@@ -16,6 +16,7 @@ envoy_cc_extension(
     external_deps = ["ssl"],
     deps = [
         ":fair_sieve_cache_lib",
+        "//envoy/common:exception_lib",
         "//envoy/common:time_interface",
         "//envoy/event:deferred_deletable",
         "//envoy/event:timer_interface",

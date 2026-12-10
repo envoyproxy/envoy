@@ -240,7 +240,8 @@ private:
   // Gauge conservation invariants (main thread, outside active mutations):
   //  - `cert_active == cache_.size() == n_ready + n_pending`
   //  - `cert_pending == n_pending`
-  //  - `cert_requested == cert_active + cert_evicted + cert_idle_expired + n_removed`
+  //  - `cert_requested == cert_active + cert_evicted + cert_idle_expired + n_removed`, where
+  //    `n_removed` also counts subscriptions rolled back because they failed to start.
   CertSelectionStatsSharedPtr stats_;
   Server::Configuration::ServerFactoryContext& factory_context_;
   const envoy::config::core::v3::ConfigSource config_source_;
@@ -263,6 +264,11 @@ private:
     std::vector<PendingCallback> callbacks_;
   };
   absl::flat_hash_map<std::string, std::unique_ptr<CacheEntry>> cache_;
+  using CacheIterator = decltype(cache_)::iterator;
+  // Erases the entry at `it` for `secret_name` from `cache_`, `policy_` and
+  // `pending_on_demand_keys_`, fails its waiting handles, and keeps the gauges and timers
+  // consistent. Does not touch the workers' lookup maps. Returns the number of notified handles.
+  size_t eraseEntry(absl::string_view secret_name, CacheIterator it);
 
   // Tracks in-flight non-prefetched pending secret names when `max_pending_secrets` is enabled so
   // `reclaim_timer_` can sweep abandoned pending subscriptions in O(max_pending) without scanning

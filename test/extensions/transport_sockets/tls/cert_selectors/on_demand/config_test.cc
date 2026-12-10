@@ -421,6 +421,10 @@ public:
 
   ::Envoy::Common::CallbackHandlePtr
   addUpdateCallback(std::function<absl::Status()> callback) override {
+    // Like DynamicSecretProvider, run the callback right away when a secret is already present.
+    if (invoke_on_add_ && has_secret_) {
+      THROW_IF_NOT_OK(callback());
+    }
     return update_callbacks_.add(std::move(callback));
   }
 
@@ -438,9 +442,12 @@ public:
     return update_callbacks_.runCallbacks();
   }
 
+  void invokeUpdateCallbackOnAdd() { invoke_on_add_ = true; }
+
 private:
   envoy::extensions::transport_sockets::tls::v3::TlsCertificate secret_;
   bool has_secret_{false};
+  bool invoke_on_add_{false};
   ::Envoy::Common::CallbackManager<absl::Status> update_callbacks_;
   ::Envoy::Common::CallbackManager<absl::Status> remove_callbacks_;
 };
@@ -769,6 +776,163 @@ TEST_F(OnDemandSecretManagerTest, UpdateAllDoesNotBroadcastBrokenContextOnFailur
   EXPECT_FALSE(secret_manager->updateAll().ok());
   ASSERT_NE(nullptr, broken_ctx);
   EXPECT_EQ(good_ctx, secret_manager->getContext("example.com").value_or(nullptr));
+}
+
+TEST_F(OnDemandSecretManagerTest, PrefetchSubscriptionFailureRollsBackEntry) {
+  envoy::extensions::transport_sockets::tls::cert_selectors::on_demand_secret::v3::Config config;
+  TestUtility::loadFromYaml(R"EOF(
+    config_source:
+      ads: {}
+    certificate_mapper:
+      name: static-name
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_mappers.static_name.v3.StaticName
+        name: server
+    prefetch_secret_names: ["first.com", "second.com"]
+  )EOF",
+                            config);
+
+  auto provider = registerFakeProvider("first.com");
+  ON_CALL(mock_secret_manager_,
+          findOrCreateTlsCertificateProvider(_, std::string("second.com"), _, _, _))
+      .WillByDefault(::testing::Throw(EnvoyException("provider creation failed")));
+
+  // The failed prefetch is rolled back like an on-demand fetch, and construction succeeds.
+  std::shared_ptr<SecretManager> secret_manager;
+  EXPECT_LOG_CONTAINS(
+      "warn",
+      "Failed to start the certificate subscription for 'second.com': provider creation failed",
+      secret_manager = std::make_shared<SecretManager>(
+          config, factory_context_,
+          [](Stats::Scope& scope, Server::Configuration::ServerFactoryContext&,
+             const Ssl::TlsCertificateConfig&,
+             absl::Status&) { return std::make_shared<FakeAsyncContext>(scope); }));
+  EXPECT_EQ(2, counterValue("on_demand_secret.cert_requested"));
+  EXPECT_EQ(1, gaugeValue("on_demand_secret.cert_active"));
+  EXPECT_EQ(1, gaugeValue("on_demand_secret.cert_pending"));
+
+  ASSERT_OK(provider->deliverSecret());
+  EXPECT_TRUE(secret_manager->getContext("first.com").has_value());
+  EXPECT_FALSE(secret_manager->getContext("second.com").has_value());
+  EXPECT_EQ(1, gaugeValue("on_demand_secret.cert_active"));
+  EXPECT_EQ(0, gaugeValue("on_demand_secret.cert_pending"));
+
+  secret_manager.reset();
+  EXPECT_EQ(0, gaugeValue("on_demand_secret.cert_active"));
+}
+
+TEST_F(OnDemandSecretManagerTest, OnDemandSubscriptionFailureRollsBackPendingEntry) {
+  envoy::extensions::transport_sockets::tls::cert_selectors::on_demand_secret::v3::Config config;
+  TestUtility::loadFromYaml(R"EOF(
+    config_source:
+      ads: {}
+    certificate_mapper:
+      name: static-name
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_mappers.static_name.v3.StaticName
+        name: server
+    max_pending_secrets: 1
+  )EOF",
+                            config);
+
+  auto& dispatcher = factory_context_.server_context_.dispatcher_;
+  EXPECT_CALL(dispatcher, post(_)).WillRepeatedly([](Event::PostCb cb) { cb(); });
+  auto* reclaim_timer = new NiceMock<Event::MockTimer>(&dispatcher);
+
+  auto provider = registerFakeProvider("example.com");
+  bool fail_provider = true;
+  ON_CALL(mock_secret_manager_,
+          findOrCreateTlsCertificateProvider(_, std::string("example.com"), _, _, _))
+      .WillByDefault([&](const envoy::config::core::v3::ConfigSource&, const std::string&,
+                         Server::Configuration::ServerFactoryContext&, OptRef<Init::Manager>,
+                         bool) -> Secret::TlsCertificateConfigProviderSharedPtr {
+        if (fail_provider) {
+          throw EnvoyException("provider creation failed");
+        }
+        return provider;
+      });
+  auto secret_manager = std::make_shared<SecretManager>(
+      config, factory_context_,
+      [](Stats::Scope& scope, Server::Configuration::ServerFactoryContext&,
+         const Ssl::TlsCertificateConfig&,
+         absl::Status&) { return std::make_shared<FakeAsyncContext>(scope); });
+
+  // The failure does not leave the manager, and the handshake fails.
+  auto cb = std::make_unique<NiceMock<MockCertificateSelectionCallback>>();
+  ON_CALL(*cb, dispatcher()).WillByDefault(::testing::ReturnRef(dispatcher));
+  EXPECT_CALL(
+      *cb, onCertificateSelectionResult(
+               ::testing::Truly([](OptRef<const Ssl::TlsContext> ctx) { return !ctx.has_value(); }),
+               false));
+  auto handle = std::make_shared<Handle>(std::move(cb), false);
+  EXPECT_LOG_CONTAINS(
+      "warn",
+      "Failed to start the certificate subscription for 'example.com': provider creation failed",
+      EXPECT_NO_THROW(secret_manager->addCertificateConfig("example.com", handle, {})));
+  EXPECT_EQ(1, counterValue("on_demand_secret.cert_requested"));
+  EXPECT_EQ(0, gaugeValue("on_demand_secret.cert_active"));
+  EXPECT_EQ(0, gaugeValue("on_demand_secret.cert_pending"));
+  EXPECT_FALSE(reclaim_timer->enabled_);
+  EXPECT_FALSE(secret_manager->getContext("example.com").has_value());
+
+  // The next fetch for the name starts a fresh entry. With `max_pending_secrets: 1`, a pending slot
+  // left in the policy would reject it.
+  fail_provider = false;
+  auto cb2 = std::make_unique<NiceMock<MockCertificateSelectionCallback>>();
+  ON_CALL(*cb2, dispatcher()).WillByDefault(::testing::ReturnRef(dispatcher));
+  EXPECT_CALL(
+      *cb2, onCertificateSelectionResult(
+                ::testing::Truly([](OptRef<const Ssl::TlsContext> ctx) { return ctx.has_value(); }),
+                false));
+  auto handle2 = std::make_shared<Handle>(std::move(cb2), false);
+  secret_manager->addCertificateConfig("example.com", handle2, {});
+  EXPECT_EQ(0, counterValue("on_demand_secret.cert_pending_rejected"));
+  EXPECT_EQ(2, counterValue("on_demand_secret.cert_requested"));
+  EXPECT_EQ(1, gaugeValue("on_demand_secret.cert_pending"));
+  EXPECT_TRUE(reclaim_timer->enabled_);
+
+  ASSERT_OK(provider->deliverSecret());
+  EXPECT_TRUE(secret_manager->getContext("example.com").has_value());
+  EXPECT_EQ(1, gaugeValue("on_demand_secret.cert_active"));
+  EXPECT_EQ(0, gaugeValue("on_demand_secret.cert_pending"));
+  EXPECT_FALSE(reclaim_timer->enabled_);
+}
+
+TEST_F(OnDemandSecretManagerTest, OnDemandSynchronousLoadFailureRollsBackPendingEntry) {
+  envoy::extensions::transport_sockets::tls::cert_selectors::on_demand_secret::v3::Config config;
+  TestUtility::loadFromYaml(defaultConfig(), config);
+
+  auto& dispatcher = factory_context_.server_context_.dispatcher_;
+  EXPECT_CALL(dispatcher, post(_)).WillRepeatedly([](Event::PostCb cb) { cb(); });
+
+  // The provider already holds a secret, so subscribing runs the update callback synchronously,
+  // and the context factory fails it.
+  auto provider = registerFakeProvider("example.com");
+  provider->invokeUpdateCallbackOnAdd();
+  ASSERT_OK(provider->deliverSecret());
+  auto secret_manager = std::make_shared<SecretManager>(
+      config, factory_context_,
+      [](Stats::Scope& scope, Server::Configuration::ServerFactoryContext&,
+         const Ssl::TlsCertificateConfig&, absl::Status& status) {
+        status = absl::InvalidArgumentError("parent tls config mismatch");
+        return std::make_shared<FakeAsyncContext>(scope);
+      });
+
+  auto cb = std::make_unique<NiceMock<MockCertificateSelectionCallback>>();
+  ON_CALL(*cb, dispatcher()).WillByDefault(::testing::ReturnRef(dispatcher));
+  EXPECT_CALL(
+      *cb, onCertificateSelectionResult(
+               ::testing::Truly([](OptRef<const Ssl::TlsContext> ctx) { return !ctx.has_value(); }),
+               false));
+  auto handle = std::make_shared<Handle>(std::move(cb), false);
+  EXPECT_LOG_CONTAINS(
+      "warn",
+      "Failed to start the certificate subscription for 'example.com': parent tls config mismatch",
+      EXPECT_NO_THROW(secret_manager->addCertificateConfig("example.com", handle, {})));
+  EXPECT_EQ(1, counterValue("on_demand_secret.cert_requested"));
+  EXPECT_EQ(0, gaugeValue("on_demand_secret.cert_active"));
+  EXPECT_EQ(0, gaugeValue("on_demand_secret.cert_pending"));
+  EXPECT_FALSE(secret_manager->getContext("example.com").has_value());
 }
 
 TEST_F(OnDemandSecretManagerTest, ServerAsyncContextReturnsNonNullOnInvalidPem) {

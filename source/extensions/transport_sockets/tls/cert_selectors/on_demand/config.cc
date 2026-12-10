@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "envoy/common/exception.h"
 #include "envoy/common/time.h"
 #include "envoy/event/timer.h"
 #include "envoy/network/transport_socket.h"
@@ -394,14 +395,29 @@ void SecretManager::addCertificateConfig(absl::string_view secret_name, HandleSh
   stats_->cert_pending_.inc();
   policy_.onPendingAdded(secret_name, tenant_id);
 
-  entry_ptr->cert_config_ = std::make_unique<AsyncContextConfig>(
-      secret_name, factory_context_, config_source_, init_manager,
-      [this](absl::string_view name, const Ssl::TlsCertificateConfig& cert_config) -> absl::Status {
-        return updateCertificate(name, cert_config);
-      },
-      [this, generation](absl::string_view name) -> absl::Status {
-        return removeCertificateConfig(name, generation);
-      });
+  // Creating the provider can throw, and so can its synchronous update callback when the provider
+  // already holds a secret that fails to load. In both cases the entry is still pending. Nothing on
+  // the main dispatcher catches the exception for an on-demand fetch, so roll the entry back and
+  // fail its handshake. A prefetch fails the same way and does not fail the config load.
+  TRY_ASSERT_MAIN_THREAD {
+    entry_ptr->cert_config_ = std::make_unique<AsyncContextConfig>(
+        secret_name, factory_context_, config_source_, init_manager,
+        [this](absl::string_view name, const Ssl::TlsCertificateConfig& cert_config)
+            -> absl::Status { return updateCertificate(name, cert_config); },
+        [this, generation](absl::string_view name) -> absl::Status {
+          return removeCertificateConfig(name, generation);
+        });
+  }
+  END_TRY
+  CATCH(const EnvoyException& e, {
+    ENVOY_LOG(warn, "Failed to start the certificate subscription for '{}': {}", secret_name,
+              e.what());
+    auto it = cache_.find(secret_name);
+    ASSERT(it != cache_.end() && it->second->generation_ == generation &&
+           it->second->cert_context_ == nullptr);
+    // The entry was never published to the workers, so there is nothing to broadcast.
+    eraseEntry(secret_name, it);
+  });
 }
 
 absl::Status SecretManager::updateCertificate(absl::string_view secret_name,
@@ -547,6 +563,13 @@ void SecretManager::doRemoveCertificateConfig(absl::string_view secret_name,
               secret_name, *expected_generation, it->second->generation_);
     return;
   }
+  const size_t notify_count = eraseEntry(secret_name, it);
+  updateContexts(secret_name, CachedCert{});
+  ENVOY_LOG(trace, "Removed certificate subscription for '{}', notified {} pending connections",
+            secret_name, notify_count);
+}
+
+size_t SecretManager::eraseEntry(absl::string_view secret_name, CacheIterator it) {
   const bool was_pending = (it->second->cert_context_ == nullptr);
   size_t notify_count = 0;
   for (const auto& pending_cb : it->second->callbacks_) {
@@ -564,13 +587,11 @@ void SecretManager::doRemoveCertificateConfig(absl::string_view secret_name,
     --active_non_prefetched_count_;
   }
   disableIdleTimerIfIdle();
-  updateContexts(secret_name, CachedCert{});
   stats_->cert_active_.dec();
   if (was_pending) {
     stats_->cert_pending_.dec();
   }
-  ENVOY_LOG(trace, "Removed certificate subscription for '{}', notified {} pending connections",
-            secret_name, notify_count);
+  return notify_count;
 }
 
 HandleSharedPtr SecretManager::fetchCertificate(absl::string_view secret_name,
