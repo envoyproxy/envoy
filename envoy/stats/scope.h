@@ -81,6 +81,13 @@ public:
 
   /**
    * Set a callback to be run when the scope is destroyed.
+   *
+   * The callback runs inline from the scope destructor, on whichever thread drops the last
+   * reference to the scope. That may be a worker thread, and it may happen after the main thread
+   * dispatcher (or the server that created the scope) has already been destroyed, for example when
+   * the store retains the scope until it is itself destroyed. The callback must therefore be
+   * thread-safe and must only capture state that is guaranteed to outlive the scope, and it must
+   * not post to or otherwise depend on a dispatcher.
    * @param callback the callback to run.
    */
   virtual void setCleanupCallback(std::function<void()> callback) = 0;

@@ -22,12 +22,12 @@ Example
 A sample filter configuration to route traffic to endpoints based on the presence or
 absence of a version attribute could be:
 
-.. literalinclude:: _include/thrift-to-metadata-filter.yaml
-    :language: yaml
-    :lines: 25-55
-    :lineno-start: 25
-    :linenos:
-    :caption: :download:`thrift-to-metadata-filter.yaml <_include/thrift-to-metadata-filter.yaml>`
+.. yamlinclude:: _include/thrift-to-metadata-filter.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.thrift_to_metadata]
 
 Statistics
 ----------

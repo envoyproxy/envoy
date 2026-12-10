@@ -1,3 +1,4 @@
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -19,12 +20,15 @@
 #include "test/mocks/http/mocks.h"
 #include "test/mocks/network/io_handle.h"
 #include "test/mocks/network/mocks.h"
+#include "test/mocks/server/overload_manager.h"
 #include "test/mocks/ssl/mocks.h"
 #include "test/mocks/tracing/mocks.h"
 #include "test/mocks/upstream/cluster_manager.h"
 #include "test/mocks/upstream/host.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/status_utility.h"
 
+#include "absl/synchronization/mutex.h"
 #include "gmock/gmock.h"
 
 namespace Envoy {
@@ -112,10 +116,9 @@ public:
     filter_config_->stat_creation_frozen_ = false;
 
     ON_CALL(callbacks_, dispatcher()).WillByDefault(testing::ReturnRef(worker_thread_dispatcher_));
-    ON_CALL(callbacks_, filterState())
-        .WillByDefault(testing::Invoke([this]() -> StreamInfo::FilterState& {
-          return *callbacks_.stream_info_.filterState();
-        }));
+    ON_CALL(callbacks_, filterState()).WillByDefault([this]() -> StreamInfo::FilterState& {
+      return *callbacks_.stream_info_.filterState();
+    });
 
     filter_ = std::make_shared<DynamicModuleListenerFilter>(filter_config_);
     filter_->onAccept(callbacks_);
@@ -131,6 +134,22 @@ public:
         .WillRepeatedly(testing::ReturnRef(metadata));
   }
 
+  // Gives the socket a remote address, and makes a continue move the socket out to the new
+  // connection as `ActiveTcpSocket` does, where `socket()` then has nothing to return. A call
+  // to `socket()` after the continue fails the test.
+  void modelSocketMovedByContinue() {
+    auto address = Network::Utility::parseInternetAddressNoThrow("1.2.3.4", 8080);
+    callbacks_.socket_.connection_info_provider_ =
+        std::make_shared<Network::ConnectionInfoSetterImpl>(address, address);
+    ON_CALL(callbacks_, continueFilterChain(_)).WillByDefault([this](bool) {
+      socket_moved_ = true;
+    });
+    ON_CALL(callbacks_, socket()).WillByDefault([this]() -> Network::ConnectionSocket& {
+      EXPECT_FALSE(socket_moved_) << "the socket was used after the continue moved it";
+      return callbacks_.socket_;
+    });
+  }
+
   Stats::IsolatedStoreImpl stats_;
   NiceMock<Upstream::MockClusterManager> cluster_manager_;
   DynamicModuleListenerFilterConfigSharedPtr filter_config_;
@@ -138,6 +157,7 @@ public:
   NiceMock<Network::MockListenerFilterCallbacks> callbacks_;
   NiceMock<Event::MockDispatcher> main_thread_dispatcher_;
   NiceMock<Event::MockDispatcher> worker_thread_dispatcher_{"worker_0"};
+  bool socket_moved_ = false;
 };
 
 // =============================================================================
@@ -1280,6 +1300,58 @@ TEST_F(DynamicModuleListenerFilterAbiCallbackTest, RestoreLocalAddressNullCallba
 // Tests for continue_filter_chain.
 // =============================================================================
 
+namespace {
+
+// What the module hooks below saw, which they reach through statics since a module hook is a C
+// function pointer.
+bool g_hook_ran = false;
+bool g_remote_address_found_after_continue = false;
+
+// Continues the chain and then reads the remote address, the way a module that accepts a socket
+// and then records its address does.
+void continueThenReadRemoteAddress(envoy_dynamic_module_type_listener_filter_envoy_ptr filter_ptr) {
+  envoy_dynamic_module_callback_listener_filter_continue_filter_chain(filter_ptr, true);
+  envoy_dynamic_module_type_envoy_buffer address = {nullptr, 0};
+  uint32_t port = 0;
+  g_remote_address_found_after_continue =
+      envoy_dynamic_module_callback_listener_filter_get_remote_address(filter_ptr, &address, &port);
+  g_hook_ran = true;
+}
+
+void onScheduledContinueThenRead(envoy_dynamic_module_type_listener_filter_envoy_ptr filter_ptr,
+                                 envoy_dynamic_module_type_listener_filter_module_ptr, uint64_t) {
+  continueThenReadRemoteAddress(filter_ptr);
+}
+
+envoy_dynamic_module_type_on_listener_filter_status
+onAcceptContinueThenRead(envoy_dynamic_module_type_listener_filter_envoy_ptr filter_ptr,
+                         envoy_dynamic_module_type_listener_filter_module_ptr) {
+  continueThenReadRemoteAddress(filter_ptr);
+  return envoy_dynamic_module_type_on_listener_filter_status_StopIteration;
+}
+
+envoy_dynamic_module_type_on_listener_filter_status
+onDataContinueThenRead(envoy_dynamic_module_type_listener_filter_envoy_ptr filter_ptr,
+                       envoy_dynamic_module_type_listener_filter_module_ptr, size_t) {
+  continueThenReadRemoteAddress(filter_ptr);
+  return envoy_dynamic_module_type_on_listener_filter_status_StopIteration;
+}
+
+void onCloseContinueThenRead(envoy_dynamic_module_type_listener_filter_envoy_ptr filter_ptr,
+                             envoy_dynamic_module_type_listener_filter_module_ptr) {
+  continueThenReadRemoteAddress(filter_ptr);
+}
+
+void onCalloutDoneContinueThenRead(envoy_dynamic_module_type_listener_filter_envoy_ptr filter_ptr,
+                                   envoy_dynamic_module_type_listener_filter_module_ptr, uint64_t,
+                                   envoy_dynamic_module_type_http_callout_result,
+                                   envoy_dynamic_module_type_envoy_http_header*, size_t,
+                                   envoy_dynamic_module_type_envoy_buffer*, size_t) {
+  continueThenReadRemoteAddress(filter_ptr);
+}
+
+} // namespace
+
 TEST_F(DynamicModuleListenerFilterAbiCallbackTest, ContinueFilterChainSuccess) {
   EXPECT_CALL(callbacks_, continueFilterChain(true));
   envoy_dynamic_module_callback_listener_filter_continue_filter_chain(filterPtr(), true);
@@ -1298,6 +1370,79 @@ TEST_F(DynamicModuleListenerFilterAbiCallbackTest, ContinueFilterChainNullCallba
   // Should not crash.
   envoy_dynamic_module_callback_listener_filter_continue_filter_chain(
       static_cast<void*>(filter.get()), true);
+}
+
+// A continue from a scheduled event runs at once, since the socket is not inside one of its hooks.
+// With the last filter it moves the socket to the new connection, so a callback after it in the
+// same hook must not reach the socket.
+TEST_F(DynamicModuleListenerFilterAbiCallbackTest, ContinueFromScheduledEventDropsCallbacks) {
+  modelSocketMovedByContinue();
+  filter_config_->on_listener_filter_scheduled_ = onScheduledContinueThenRead;
+  g_hook_ran = false;
+  g_remote_address_found_after_continue = true;
+
+  EXPECT_CALL(callbacks_, continueFilterChain(true));
+  filter_->onScheduled(1);
+
+  EXPECT_TRUE(g_hook_ran);
+  EXPECT_FALSE(g_remote_address_found_after_continue);
+  EXPECT_TRUE(socket_moved_);
+  EXPECT_EQ(nullptr, filter_->callbacks());
+}
+
+// A failed continue never moves the socket, which stays until the hook returns, so the callbacks
+// stay too.
+TEST_F(DynamicModuleListenerFilterAbiCallbackTest,
+       ContinueFailureFromScheduledEventKeepsCallbacks) {
+  EXPECT_CALL(callbacks_, continueFilterChain(false));
+  filter_config_->on_listener_filter_scheduled_ =
+      [](envoy_dynamic_module_type_listener_filter_envoy_ptr filter_ptr,
+         envoy_dynamic_module_type_listener_filter_module_ptr, uint64_t) {
+        envoy_dynamic_module_callback_listener_filter_continue_filter_chain(filter_ptr, false);
+      };
+  filter_->onScheduled(1);
+  EXPECT_EQ(&callbacks_, filter_->callbacks());
+}
+
+// A continue from inside one of the hooks the socket calls is deferred by the socket until the hook
+// returns, so the callbacks stay valid for the rest of the hook.
+TEST_F(DynamicModuleListenerFilterAbiCallbackTest, ContinueFromAcceptHooksKeepsCallbacks) {
+  auto address = Network::Utility::parseInternetAddressNoThrow("1.2.3.4", 8080);
+  callbacks_.socket_.connection_info_provider_ =
+      std::make_shared<Network::ConnectionInfoSetterImpl>(address, address);
+  Buffer::OwnedImpl buffer("data");
+  MockListenerFilterBuffer mock_buffer(buffer);
+
+  // on_accept.
+  filter_config_->on_listener_filter_on_accept_ = onAcceptContinueThenRead;
+  auto accept_filter = std::make_shared<DynamicModuleListenerFilter>(filter_config_);
+  g_remote_address_found_after_continue = false;
+  EXPECT_CALL(callbacks_, continueFilterChain(true));
+  accept_filter->onAccept(callbacks_);
+  EXPECT_TRUE(g_remote_address_found_after_continue);
+  EXPECT_EQ(&callbacks_, accept_filter->callbacks());
+
+  // on_data.
+  filter_config_->on_listener_filter_on_data_ = onDataContinueThenRead;
+  g_remote_address_found_after_continue = false;
+  EXPECT_CALL(callbacks_, continueFilterChain(true));
+  accept_filter->onData(mock_buffer);
+  EXPECT_TRUE(g_remote_address_found_after_continue);
+  EXPECT_EQ(&callbacks_, accept_filter->callbacks());
+
+  // on_close.
+  filter_config_->on_listener_filter_on_close_ = onCloseContinueThenRead;
+  g_remote_address_found_after_continue = false;
+  EXPECT_CALL(callbacks_, continueFilterChain(true));
+  accept_filter->onClose();
+  EXPECT_TRUE(g_remote_address_found_after_continue);
+  EXPECT_EQ(&callbacks_, accept_filter->callbacks());
+
+  // A scheduled event after them runs outside the hooks, so it drops the callbacks.
+  filter_config_->on_listener_filter_scheduled_ = onScheduledContinueThenRead;
+  EXPECT_CALL(callbacks_, continueFilterChain(true));
+  accept_filter->onScheduled(1);
+  EXPECT_EQ(nullptr, accept_filter->callbacks());
 }
 
 TEST_F(DynamicModuleListenerFilterAbiCallbackTest, UseOriginalDst) {
@@ -1363,11 +1508,11 @@ TEST_F(DynamicModuleListenerFilterAbiCallbackTest, WriteToSocketSuccess) {
   NiceMock<Network::MockIoHandle> io_handle;
   EXPECT_CALL(callbacks_.socket_, ioHandle()).WillOnce(testing::ReturnRef(io_handle));
   EXPECT_CALL(io_handle, write(testing::_))
-      .WillOnce(testing::Invoke([](Buffer::Instance& buffer) -> Api::IoCallUint64Result {
+      .WillOnce([](Buffer::Instance& buffer) -> Api::IoCallUint64Result {
         uint64_t len = buffer.length();
         buffer.drain(len);
         return {len, Api::IoError::none()};
-      }));
+      });
 
   char data[] = "S";
   envoy_dynamic_module_type_module_buffer data_buf = {data, 1};
@@ -1380,11 +1525,11 @@ TEST_F(DynamicModuleListenerFilterAbiCallbackTest, WriteToSocketMultipleBytes) {
   NiceMock<Network::MockIoHandle> io_handle;
   EXPECT_CALL(callbacks_.socket_, ioHandle()).WillOnce(testing::ReturnRef(io_handle));
   EXPECT_CALL(io_handle, write(testing::_))
-      .WillOnce(testing::Invoke([](Buffer::Instance& buffer) -> Api::IoCallUint64Result {
+      .WillOnce([](Buffer::Instance& buffer) -> Api::IoCallUint64Result {
         uint64_t len = buffer.length();
         buffer.drain(len);
         return {len, Api::IoError::none()};
-      }));
+      });
 
   char data[] = "hello world";
   envoy_dynamic_module_type_module_buffer data_buf = {data, 11};
@@ -1424,9 +1569,9 @@ TEST_F(DynamicModuleListenerFilterAbiCallbackTest, WriteToSocketIoError) {
   NiceMock<Network::MockIoHandle> io_handle;
   EXPECT_CALL(callbacks_.socket_, ioHandle()).WillOnce(testing::ReturnRef(io_handle));
   EXPECT_CALL(io_handle, write(testing::_))
-      .WillOnce(testing::Invoke([](Buffer::Instance&) -> Api::IoCallUint64Result {
+      .WillOnce([](Buffer::Instance&) -> Api::IoCallUint64Result {
         return {0, Network::IoSocketError::create(ECONNRESET)};
-      }));
+      });
 
   char data[] = "S";
   envoy_dynamic_module_type_module_buffer data_buf = {data, 1};
@@ -1549,6 +1694,72 @@ TEST_F(DynamicModuleListenerFilterAbiCallbackTest, SetDynamicMetadataStringBatch
   // Should not crash with null callbacks.
   envoy_dynamic_module_callback_listener_filter_set_dynamic_metadata_string_batch(
       static_cast<void*>(filter.get()), ns_buf, entries.data(), entries.size());
+}
+
+TEST_F(DynamicModuleListenerFilterAbiCallbackTest, SetDynamicMetadataStruct) {
+  const std::string ns = "test_ns";
+  const auto& metadata = callbacks_.stream_info_.metadata_;
+  // Only the two non-empty structs that parse reach the stream info.
+  EXPECT_CALL(callbacks_.stream_info_, setDynamicMetadata(ns, testing::_)).Times(2);
+
+  // A nested struct round trips into the namespace.
+  Protobuf::Struct nested;
+  (*(*nested.mutable_fields())["outer"].mutable_struct_value()->mutable_fields())["inner"]
+      .set_string_value("value");
+  (*nested.mutable_fields())["key"].set_string_value("old");
+  std::string serialized;
+  ASSERT_TRUE(nested.SerializeToString(&serialized));
+  EXPECT_TRUE(envoy_dynamic_module_callback_listener_filter_set_dynamic_metadata_struct(
+      filterPtr(), {ns.data(), ns.size()}, {serialized.data(), serialized.size()}));
+  EXPECT_EQ("value", metadata.filter_metadata()
+                         .at(ns)
+                         .fields()
+                         .at("outer")
+                         .struct_value()
+                         .fields()
+                         .at("inner")
+                         .string_value());
+
+  // A later struct overwrites the keys it sets and keeps the others.
+  Protobuf::Struct update;
+  (*update.mutable_fields())["key"].set_string_value("new");
+  ASSERT_TRUE(update.SerializeToString(&serialized));
+  EXPECT_TRUE(envoy_dynamic_module_callback_listener_filter_set_dynamic_metadata_struct(
+      filterPtr(), {ns.data(), ns.size()}, {serialized.data(), serialized.size()}));
+  EXPECT_EQ("new", metadata.filter_metadata().at(ns).fields().at("key").string_value());
+  EXPECT_TRUE(metadata.filter_metadata().at(ns).fields().contains("outer"));
+
+  // An empty struct does not create the namespace, and a buffer that does not parse as a
+  // google.protobuf.Struct is rejected.
+  const std::string invalid = serialized + '\x0f';
+  EXPECT_TRUE(envoy_dynamic_module_callback_listener_filter_set_dynamic_metadata_struct(
+      filterPtr(), {"empty_ns", 8}, {nullptr, 0}));
+  EXPECT_FALSE(envoy_dynamic_module_callback_listener_filter_set_dynamic_metadata_struct(
+      filterPtr(), {ns.data(), ns.size()}, {invalid.data(), invalid.size()}));
+  EXPECT_FALSE(metadata.filter_metadata().contains("empty_ns"));
+}
+
+TEST_F(DynamicModuleListenerFilterAbiCallbackTest, SetDynamicMetadataStructNullCallbacks) {
+  auto filter = std::make_shared<DynamicModuleListenerFilter>(filter_config_);
+  filter->onAccept(callbacks_);
+  filter->setCallbacksForTest(nullptr);
+
+  EXPECT_FALSE(envoy_dynamic_module_callback_listener_filter_set_dynamic_metadata_struct(
+      static_cast<void*>(filter.get()), {"test_ns", 7}, {"", 0}));
+}
+
+TEST_F(DynamicModuleListenerFilterAbiCallbackTest, SetDynamicMetadataStructNullNamespace) {
+  Protobuf::Struct value;
+  (*value.mutable_fields())["key"].set_string_value("value");
+  std::string serialized;
+  ASSERT_TRUE(value.SerializeToString(&serialized));
+  EXPECT_FALSE(envoy_dynamic_module_callback_listener_filter_set_dynamic_metadata_struct(
+      filterPtr(), {nullptr, 7}, {serialized.data(), serialized.size()}));
+}
+
+TEST_F(DynamicModuleListenerFilterAbiCallbackTest, SetDynamicMetadataStructNullValue) {
+  EXPECT_FALSE(envoy_dynamic_module_callback_listener_filter_set_dynamic_metadata_struct(
+      filterPtr(), {"test_ns", 7}, {nullptr, 8}));
 }
 
 // =============================================================================
@@ -1945,18 +2156,42 @@ TEST_F(DynamicModuleListenerFilterAbiCallbackTest, GetDynamicMetadataNullCallbac
   EXPECT_EQ(0, value_out.length);
 }
 
-TEST_F(DynamicModuleListenerFilterAbiCallbackTest, SetDynamicTypedMetadataSuccess) {
-  char ns[] = "test_ns";
-  char key[] = "key1";
-  char value[] = "value1";
-  envoy_dynamic_module_type_module_buffer ns_buf = {ns, 7};
-  envoy_dynamic_module_type_module_buffer key_buf = {key, 4};
-  envoy_dynamic_module_type_module_buffer value_buf = {value, 6};
+TEST_F(DynamicModuleListenerFilterAbiCallbackTest, SetDynamicTypedMetadata) {
+  const std::string ns = "test_ns";
+  const auto& typed_metadata = callbacks_.stream_info_.metadata_.typed_filter_metadata();
+  Protobuf::StringValue payload;
+  Protobuf::Any any;
 
-  EXPECT_CALL(callbacks_.stream_info_, setDynamicMetadata(testing::_, testing::_));
+  // A packed Any round trips into the typed metadata with its type URL preserved.
+  payload.set_value("hello");
+  ASSERT_TRUE(any.PackFrom(payload));
+  std::string hello;
+  ASSERT_TRUE(any.SerializeToString(&hello));
+  EXPECT_TRUE(envoy_dynamic_module_callback_listener_filter_set_dynamic_typed_metadata(
+      filterPtr(), {ns.data(), ns.size()}, {hello.data(), hello.size()}));
+  Protobuf::StringValue unpacked;
+  ASSERT_TRUE(typed_metadata.at(ns).UnpackTo(&unpacked));
+  EXPECT_EQ("hello", unpacked.value());
 
-  envoy_dynamic_module_callback_listener_filter_set_dynamic_metadata_string(filterPtr(), ns_buf,
-                                                                            key_buf, value_buf);
+  // A later Any replaces the entry even when its value is empty.
+  ASSERT_TRUE(any.PackFrom(Protobuf::StringValue()));
+  std::string empty_value;
+  ASSERT_TRUE(any.SerializeToString(&empty_value));
+  EXPECT_TRUE(envoy_dynamic_module_callback_listener_filter_set_dynamic_typed_metadata(
+      filterPtr(), {ns.data(), ns.size()}, {empty_value.data(), empty_value.size()}));
+  EXPECT_TRUE(typed_metadata.at(ns).value().empty());
+
+  // An empty buffer has no type URL, so it is rejected with the same warning as a buffer that
+  // does not parse as a google.protobuf.Any.
+  EXPECT_LOG_CONTAINS("warn", "with a buffer of 0 bytes that is not a google.protobuf.Any", {
+    EXPECT_FALSE(envoy_dynamic_module_callback_listener_filter_set_dynamic_typed_metadata(
+        filterPtr(), {ns.data(), ns.size()}, {nullptr, 0}));
+  });
+  const std::string invalid = hello + '\x0f';
+  EXPECT_FALSE(envoy_dynamic_module_callback_listener_filter_set_dynamic_typed_metadata(
+      filterPtr(), {ns.data(), ns.size()}, {invalid.data(), invalid.size()}));
+  EXPECT_TRUE(typed_metadata.at(ns).Is<Protobuf::StringValue>());
+  EXPECT_TRUE(typed_metadata.at(ns).value().empty());
 }
 
 TEST_F(DynamicModuleListenerFilterAbiCallbackTest, SetDynamicTypedMetadataNullCallbacks) {
@@ -1964,16 +2199,22 @@ TEST_F(DynamicModuleListenerFilterAbiCallbackTest, SetDynamicTypedMetadataNullCa
   filter->onAccept(callbacks_);
   filter->setCallbacksForTest(nullptr);
 
-  char ns[] = "test_ns";
-  char key[] = "key1";
-  char value[] = "value1";
-  envoy_dynamic_module_type_module_buffer ns_buf = {ns, 7};
-  envoy_dynamic_module_type_module_buffer key_buf = {key, 4};
-  envoy_dynamic_module_type_module_buffer value_buf = {value, 6};
+  EXPECT_FALSE(envoy_dynamic_module_callback_listener_filter_set_dynamic_typed_metadata(
+      static_cast<void*>(filter.get()), {"test_ns", 7}, {"", 0}));
+}
 
-  // TODO(wbpcode): this should never happen in practice, but ensure it doesn't crash.
-  envoy_dynamic_module_callback_listener_filter_set_dynamic_metadata_string(
-      static_cast<void*>(filter.get()), ns_buf, key_buf, value_buf);
+TEST_F(DynamicModuleListenerFilterAbiCallbackTest, SetDynamicTypedMetadataNullNamespace) {
+  Protobuf::Any any;
+  ASSERT_TRUE(any.PackFrom(Protobuf::StringValue()));
+  std::string serialized;
+  ASSERT_TRUE(any.SerializeToString(&serialized));
+  EXPECT_FALSE(envoy_dynamic_module_callback_listener_filter_set_dynamic_typed_metadata(
+      filterPtr(), {nullptr, 7}, {serialized.data(), serialized.size()}));
+}
+
+TEST_F(DynamicModuleListenerFilterAbiCallbackTest, SetDynamicTypedMetadataNullValue) {
+  EXPECT_FALSE(envoy_dynamic_module_callback_listener_filter_set_dynamic_typed_metadata(
+      filterPtr(), {"test_ns", 7}, {nullptr, 8}));
 }
 
 // =============================================================================
@@ -2235,6 +2476,34 @@ TEST_F(DynamicModuleListenerFilterAbiCallbackTest, ListenerFilterConfigScheduler
   envoy_dynamic_module_callback_listener_filter_config_scheduler_delete(scheduler);
 }
 
+TEST_F(DynamicModuleListenerFilterAbiCallbackTest, GetLoadShedPointWithoutProvider) {
+  const std::string name = "some_point";
+  EXPECT_EQ(nullptr, envoy_dynamic_module_callback_listener_filter_config_get_load_shed_point(
+                         filter_config_.get(), {name.data(), name.size()}));
+}
+
+TEST(DynamicModuleListenerFilterConfigTest, GetLoadShedPoint) {
+  auto dynamic_module =
+      newDynamicModule(testSharedObjectPath("listener_no_op", "c"), /*do_not_close=*/false);
+  ASSERT_OK(dynamic_module);
+  Stats::IsolatedStoreImpl stats;
+  testing::StrictMock<Upstream::MockClusterManager> cluster_manager;
+  testing::StrictMock<Event::MockDispatcher> main_thread_dispatcher;
+  testing::StrictMock<Server::MockOverloadManager> overload_manager;
+  auto filter_config = newDynamicModuleListenerFilterConfig(
+      "test_filter", "", DefaultMetricsNamespace, std::move(dynamic_module.value()),
+      cluster_manager, *stats.rootScope(), main_thread_dispatcher, overload_manager);
+  ASSERT_OK(filter_config);
+
+  testing::StrictMock<Server::MockLoadShedPoint> load_shed_point;
+  EXPECT_CALL(overload_manager, getLoadShedPoint(absl::string_view("some_point")))
+      .WillOnce(testing::Return(&load_shed_point));
+  const std::string name = "some_point";
+  EXPECT_EQ(&load_shed_point,
+            envoy_dynamic_module_callback_listener_filter_config_get_load_shed_point(
+                filter_config.value().get(), {name.data(), name.size()}));
+}
+
 TEST_F(DynamicModuleListenerFilterAbiCallbackTest,
        ListenerFilterSchedulerCommitInvokesOnScheduled) {
   auto* scheduler = envoy_dynamic_module_callback_listener_filter_scheduler_new(filterPtr());
@@ -2242,9 +2511,9 @@ TEST_F(DynamicModuleListenerFilterAbiCallbackTest,
 
   // Capture the posted callback and invoke it to verify onScheduled is called.
   Event::PostCb captured_cb;
-  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce(testing::Invoke([&](Event::PostCb cb) {
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
     captured_cb = std::move(cb);
-  }));
+  });
 
   envoy_dynamic_module_callback_listener_filter_scheduler_commit(scheduler, 789);
 
@@ -2264,9 +2533,9 @@ TEST_F(DynamicModuleListenerFilterAbiCallbackTest,
 
   // Capture the posted callback and invoke it to verify onScheduled is called.
   Event::PostCb captured_cb;
-  EXPECT_CALL(main_thread_dispatcher_, post(_)).WillOnce(testing::Invoke([&](Event::PostCb cb) {
+  EXPECT_CALL(main_thread_dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
     captured_cb = std::move(cb);
-  }));
+  });
 
   envoy_dynamic_module_callback_listener_filter_config_scheduler_commit(scheduler, 999);
 
@@ -2287,45 +2556,109 @@ TEST_F(DynamicModuleListenerFilterAbiCallbackTest,
 
   // Capture the posted callback.
   Event::PostCb captured_cb;
-  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce(testing::Invoke([&](Event::PostCb cb) {
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
     captured_cb = std::move(cb);
-  }));
+  });
 
   envoy_dynamic_module_callback_listener_filter_scheduler_commit(scheduler, 123);
 
-  // Destroy the filter before invoking the callback.
+  // The pending event does not keep the filter alive, and is dropped when it runs.
+  std::weak_ptr<DynamicModuleListenerFilter> weak_filter = filter_;
   filter_.reset();
-
-  // Invoke the captured callback - should not crash because the scheduler holds a weak_ptr.
+  EXPECT_TRUE(weak_filter.expired());
   captured_cb();
 
   envoy_dynamic_module_callback_listener_filter_scheduler_delete(scheduler);
 }
 
-// new_scheduler captures weak_from_this. On a make_unique-owned filter that is empty, so commit
-// never posts and onScheduled never runs. Shared ownership delivers the event. This guards the
-// scheduler half of the fix the same way the callout test guards the callout half.
+// The posted event locks a weak_from_this of the filter. On a make_unique-owned filter that is
+// empty, so onScheduled never runs. Shared ownership delivers the event. This guards the scheduler
+// half of the fix the same way the callout test guards the callout half.
 TEST_F(DynamicModuleListenerFilterAbiCallbackTest, SchedulerRequiresSharedOwnership) {
+  // The hook is a C function pointer, so it reaches the counter through a static.
+  static int hook_runs = 0;
+  hook_runs = 0;
+  filter_config_->on_listener_filter_scheduled_ =
+      [](envoy_dynamic_module_type_listener_filter_envoy_ptr,
+         envoy_dynamic_module_type_listener_filter_module_ptr, uint64_t) { ++hook_runs; };
+  Event::PostCb captured_cb;
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillRepeatedly([&](Event::PostCb cb) {
+    captured_cb = std::move(cb);
+  });
+
   auto unique_filter = std::make_unique<DynamicModuleListenerFilter>(filter_config_);
   unique_filter->onAccept(callbacks_);
   auto* unique_scheduler =
       envoy_dynamic_module_callback_listener_filter_scheduler_new(unique_filter.get());
-  EXPECT_CALL(worker_thread_dispatcher_, post(_)).Times(0);
   envoy_dynamic_module_callback_listener_filter_scheduler_commit(unique_scheduler, 1);
+  ASSERT_TRUE(captured_cb);
+  captured_cb();
+  EXPECT_EQ(0, hook_runs);
   envoy_dynamic_module_callback_listener_filter_scheduler_delete(unique_scheduler);
-  testing::Mock::VerifyAndClearExpectations(&worker_thread_dispatcher_);
 
   auto shared_filter = std::make_shared<DynamicModuleListenerFilter>(filter_config_);
   shared_filter->onAccept(callbacks_);
   auto* shared_scheduler =
       envoy_dynamic_module_callback_listener_filter_scheduler_new(shared_filter.get());
-  Event::PostCb captured_cb;
-  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce(testing::Invoke([&](Event::PostCb cb) {
-    captured_cb = std::move(cb);
-  }));
   envoy_dynamic_module_callback_listener_filter_scheduler_commit(shared_scheduler, 1);
   captured_cb();
+  EXPECT_EQ(1, hook_runs);
   envoy_dynamic_module_callback_listener_filter_scheduler_delete(shared_scheduler);
+}
+
+TEST_F(DynamicModuleListenerFilterAbiCallbackTest,
+       ListenerFilterSchedulerDoesNotExtendFilterLifetime) {
+  auto* scheduler = envoy_dynamic_module_callback_listener_filter_scheduler_new(filterPtr());
+  std::weak_ptr<DynamicModuleListenerFilter> weak_filter = filter_;
+
+  Event::PostCb captured_cb;
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+    captured_cb = std::move(cb);
+  });
+  std::thread module_thread(
+      [&]() { envoy_dynamic_module_callback_listener_filter_scheduler_commit(scheduler, 7); });
+  module_thread.join();
+  ASSERT_TRUE(captured_cb);
+
+  // The filter is destroyed on this thread as soon as its last reference is dropped.
+  filter_.reset();
+  EXPECT_TRUE(weak_filter.expired());
+
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).Times(0);
+  envoy_dynamic_module_callback_listener_filter_scheduler_commit(scheduler, 8);
+  captured_cb();
+
+  envoy_dynamic_module_callback_listener_filter_scheduler_delete(scheduler);
+}
+
+TEST_F(DynamicModuleListenerFilterAbiCallbackTest,
+       ListenerFilterSchedulerCommitRacesFilterDestruction) {
+  auto* scheduler = envoy_dynamic_module_callback_listener_filter_scheduler_new(filterPtr());
+
+  absl::Mutex mutex;
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillRepeatedly([&](Event::PostCb cb) {
+    absl::MutexLock lock(mutex);
+    posted.push_back(std::move(cb));
+  });
+  std::atomic<bool> started{false};
+  std::thread module_thread([&]() {
+    for (uint64_t i = 0; i < 1000; ++i) {
+      envoy_dynamic_module_callback_listener_filter_scheduler_commit(scheduler, i);
+      started.store(true);
+    }
+  });
+  while (!started.load()) {
+  }
+  filter_.reset();
+  module_thread.join();
+  envoy_dynamic_module_callback_listener_filter_scheduler_delete(scheduler);
+
+  // Every event posted before the filter was destroyed is dropped when it runs.
+  absl::MutexLock lock(mutex);
+  for (Event::PostCb& cb : posted) {
+    cb();
+  }
 }
 
 TEST_F(DynamicModuleListenerFilterAbiCallbackTest,
@@ -2336,17 +2669,19 @@ TEST_F(DynamicModuleListenerFilterAbiCallbackTest,
 
   // Capture the posted callback.
   Event::PostCb captured_cb;
-  EXPECT_CALL(main_thread_dispatcher_, post(_)).WillOnce(testing::Invoke([&](Event::PostCb cb) {
+  EXPECT_CALL(main_thread_dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
     captured_cb = std::move(cb);
-  }));
+  });
 
   envoy_dynamic_module_callback_listener_filter_config_scheduler_commit(scheduler, 456);
 
-  // Destroy the filter and config before invoking the callback.
+  // The pending event does not keep the config alive, and is dropped when it runs.
+  std::weak_ptr<DynamicModuleListenerFilterConfig> weak_config = filter_config_;
   filter_.reset();
   filter_config_.reset();
-
-  // Invoke the captured callback - should not crash because the scheduler holds a weak_ptr.
+  EXPECT_TRUE(weak_config.expired());
+  EXPECT_CALL(main_thread_dispatcher_, post(_)).Times(0);
+  envoy_dynamic_module_callback_listener_filter_config_scheduler_commit(scheduler, 457);
   captured_cb();
 
   // Clean up.
@@ -2368,6 +2703,21 @@ TEST_F(DynamicModuleListenerFilterAbiCallbackTest,
   envoy_dynamic_module_callback_listener_filter_scheduler_delete(scheduler);
 }
 
+TEST_F(DynamicModuleListenerFilterAbiCallbackTest,
+       ListenerFilterSchedulerCreatedBeforeOnAcceptPostsAfterAccept) {
+  auto fresh_filter = std::make_shared<DynamicModuleListenerFilter>(filter_config_);
+  EXPECT_EQ(nullptr, fresh_filter->schedulerTargetForTest());
+  auto* scheduler = envoy_dynamic_module_callback_listener_filter_scheduler_new(
+      static_cast<void*>(fresh_filter.get()));
+  EXPECT_NE(nullptr, fresh_filter->schedulerTargetForTest());
+  fresh_filter->onAccept(callbacks_);
+
+  EXPECT_CALL(worker_thread_dispatcher_, post(_));
+  envoy_dynamic_module_callback_listener_filter_scheduler_commit(scheduler, 123);
+
+  envoy_dynamic_module_callback_listener_filter_scheduler_delete(scheduler);
+}
+
 // Verifies `commit()` from a foreign thread before destroy posts via the cached dispatcher.
 // Run under `--config=tsan` to confirm no data race on `callbacks_`.
 TEST_F(DynamicModuleListenerFilterAbiCallbackTest,
@@ -2376,9 +2726,9 @@ TEST_F(DynamicModuleListenerFilterAbiCallbackTest,
   ASSERT_NE(nullptr, scheduler);
 
   Event::PostCb captured_cb;
-  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce(testing::Invoke([&](Event::PostCb cb) {
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
     captured_cb = std::move(cb);
-  }));
+  });
 
   std::thread foreign(
       [&]() { envoy_dynamic_module_callback_listener_filter_scheduler_commit(scheduler, 42); });
@@ -2582,12 +2932,13 @@ TEST_F(DynamicModuleListenerFilterAbiCallbackTest, GetSocketOptionIntNullCallbac
 TEST_F(DynamicModuleListenerFilterAbiCallbackTest, GetSocketOptionBytesSuccess) {
   Api::SysCallIntResult success_result{0, 0};
   EXPECT_CALL(callbacks_.socket_, getSocketOption(1, 2, testing::_, testing::_))
-      .WillOnce(testing::DoAll(testing::Invoke([](int, int, void* optval, socklen_t* optlen) {
-                                 const char* data = "test";
-                                 memcpy(optval, data, 4);
-                                 *optlen = 4;
-                               }),
-                               testing::Return(success_result)));
+      .WillOnce(testing::DoAll(
+          [](int, int, void* optval, socklen_t* optlen) {
+            const char* data = "test";
+            memcpy(optval, data, 4);
+            *optlen = 4;
+          },
+          testing::Return(success_result)));
 
   char buffer[16] = {0};
   size_t actual_size = 0;
@@ -2853,6 +3204,63 @@ TEST_F(DynamicModuleListenerFilterHttpCalloutTest, SendHttpCalloutSuccessWithCal
   filter_.reset();
 }
 
+// A continue from the callout completion runs at once, since the socket is not inside one of its
+// hooks. With the last filter it moves the socket to the new connection, so a callback after it in
+// the same hook must not reach the socket.
+TEST_F(DynamicModuleListenerFilterHttpCalloutTest, ContinueFromCalloutDoneDropsCallbacks) {
+  filter_config_->on_listener_filter_http_callout_done_ = onCalloutDoneContinueThenRead;
+  g_hook_ran = false;
+  g_remote_address_found_after_continue = true;
+  auto address = Network::Utility::parseInternetAddressNoThrow("1.2.3.4", 8080);
+  callbacks_.socket_.connection_info_provider_ =
+      std::make_shared<Network::ConnectionInfoSetterImpl>(address, address);
+  bool socket_moved = false;
+  ON_CALL(callbacks_, continueFilterChain(_)).WillByDefault([&](bool) { socket_moved = true; });
+  ON_CALL(callbacks_, socket()).WillByDefault([&]() -> Network::ConnectionSocket& {
+    EXPECT_FALSE(socket_moved) << "the socket was used after the continue moved it";
+    return callbacks_.socket_;
+  });
+
+  NiceMock<Upstream::MockThreadLocalCluster> cluster;
+  NiceMock<Http::MockAsyncClient> async_client;
+  Http::MockAsyncClientRequest request(&async_client);
+  const Http::AsyncClient::Callbacks* captured_callback = nullptr;
+  EXPECT_CALL(cluster_manager_, getThreadLocalCluster("test_cluster"))
+      .WillOnce(testing::Return(&cluster));
+  EXPECT_CALL(cluster, httpAsyncClient()).WillOnce(testing::ReturnRef(async_client));
+  EXPECT_CALL(async_client, send_(testing::_, testing::_, testing::_))
+      .WillOnce(testing::DoAll(testing::WithArg<1>([&](const Http::AsyncClient::Callbacks& cb) {
+                                 captured_callback = &cb;
+                               }),
+                               testing::Return(&request)));
+
+  uint64_t callout_id = 0;
+  std::vector<envoy_dynamic_module_type_module_http_header> headers = {
+      {.key_ptr = ":method", .key_length = 7, .value_ptr = "GET", .value_length = 3},
+      {.key_ptr = ":path", .key_length = 5, .value_ptr = "/test", .value_length = 5},
+      {.key_ptr = "host", .key_length = 4, .value_ptr = "example.com", .value_length = 11},
+  };
+  ASSERT_EQ(envoy_dynamic_module_type_http_callout_init_result_Success,
+            envoy_dynamic_module_callback_listener_filter_http_callout(
+                filterPtr(), &callout_id, {"test_cluster", 12}, headers.data(), headers.size(),
+                {nullptr, 0}, 5000));
+  ASSERT_NE(nullptr, captured_callback);
+
+  Http::ResponseMessagePtr response =
+      std::make_unique<Http::ResponseMessageImpl>(Http::ResponseHeaderMapImpl::create());
+  response->headers().setStatus(200);
+  EXPECT_CALL(callbacks_, continueFilterChain(true));
+  const_cast<Http::AsyncClient::Callbacks*>(captured_callback)
+      ->onSuccess(request, std::move(response));
+
+  EXPECT_TRUE(g_hook_ran);
+  EXPECT_FALSE(g_remote_address_found_after_continue);
+  EXPECT_TRUE(socket_moved);
+  EXPECT_EQ(nullptr, filter_->callbacks());
+
+  filter_.reset();
+}
+
 TEST_F(DynamicModuleListenerFilterHttpCalloutTest, SendHttpCalloutFailureReset) {
   NiceMock<Upstream::MockThreadLocalCluster> cluster;
   NiceMock<Http::MockAsyncClient> async_client;
@@ -2887,6 +3295,77 @@ TEST_F(DynamicModuleListenerFilterHttpCalloutTest, SendHttpCalloutFailureReset) 
       ->onFailure(request, Http::AsyncClient::FailureReason::Reset);
 
   filter_.reset();
+}
+
+namespace {
+
+size_t g_http_callout_done_calls = 0;
+uint64_t g_last_http_callout_id = 0;
+envoy_dynamic_module_type_http_callout_result g_last_http_callout_result{};
+
+void testOnHttpCalloutDone(envoy_dynamic_module_type_listener_filter_envoy_ptr,
+                           envoy_dynamic_module_type_listener_filter_module_ptr,
+                           uint64_t callout_id,
+                           envoy_dynamic_module_type_http_callout_result result,
+                           envoy_dynamic_module_type_envoy_http_header*, size_t,
+                           envoy_dynamic_module_type_envoy_buffer*, size_t) {
+  g_http_callout_done_calls++;
+  g_last_http_callout_id = callout_id;
+  g_last_http_callout_result = result;
+}
+
+} // namespace
+
+// A callout failure reaches the module from a posted callback, which does nothing once the filter
+// is gone.
+TEST_F(DynamicModuleListenerFilterHttpCalloutTest, SendHttpCalloutFailureIsPosted) {
+  filter_config_->on_listener_filter_http_callout_done_ = testOnHttpCalloutDone;
+  g_http_callout_done_calls = 0;
+  NiceMock<Upstream::MockThreadLocalCluster> cluster;
+  NiceMock<Http::MockAsyncClient> async_client;
+  Http::MockAsyncClientRequest request(&async_client);
+  const Http::AsyncClient::Callbacks* captured_callback = nullptr;
+  EXPECT_CALL(cluster_manager_, getThreadLocalCluster("test_cluster"))
+      .WillRepeatedly(testing::Return(&cluster));
+  EXPECT_CALL(cluster, httpAsyncClient()).WillRepeatedly(testing::ReturnRef(async_client));
+  EXPECT_CALL(async_client, send_(testing::_, testing::_, testing::_))
+      .WillRepeatedly(
+          testing::DoAll(testing::WithArg<1>([&](const Http::AsyncClient::Callbacks& cb) {
+                           captured_callback = &cb;
+                         }),
+                         testing::Return(&request)));
+  std::vector<envoy_dynamic_module_type_module_http_header> headers = {
+      {.key_ptr = ":method", .key_length = 7, .value_ptr = "GET", .value_length = 3},
+      {.key_ptr = ":path", .key_length = 5, .value_ptr = "/test", .value_length = 5},
+      {.key_ptr = "host", .key_length = 4, .value_ptr = "example.com", .value_length = 11},
+  };
+  for (const bool destroy_filter : {false, true}) {
+    uint64_t callout_id = 0;
+    EXPECT_EQ(envoy_dynamic_module_type_http_callout_init_result_Success,
+              envoy_dynamic_module_callback_listener_filter_http_callout(
+                  filterPtr(), &callout_id, {"test_cluster", 12}, headers.data(), headers.size(),
+                  {nullptr, 0}, 5000));
+    ASSERT_NE(nullptr, captured_callback);
+
+    Event::PostCb posted_cb;
+    EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+      posted_cb = std::move(cb);
+    });
+    const_cast<Http::AsyncClient::Callbacks*>(captured_callback)
+        ->onFailure(request, Http::AsyncClient::FailureReason::Reset);
+    ASSERT_NE(nullptr, posted_cb);
+    if (destroy_filter) {
+      filter_.reset();
+    }
+    EXPECT_EQ(0, g_http_callout_done_calls);
+    posted_cb();
+    EXPECT_EQ(destroy_filter ? 0 : 1, g_http_callout_done_calls);
+    if (!destroy_filter) {
+      EXPECT_EQ(callout_id, g_last_http_callout_id);
+      EXPECT_EQ(envoy_dynamic_module_type_http_callout_result_Reset, g_last_http_callout_result);
+    }
+    g_http_callout_done_calls = 0;
+  }
 }
 
 TEST_F(DynamicModuleListenerFilterHttpCalloutTest,

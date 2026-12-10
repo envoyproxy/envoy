@@ -10,6 +10,18 @@ licenses(["notice"])  # Apache 2
 envoy_package()
 
 envoy_cc_library(
+    name = "extensible_runtime_lib",
+    srcs = ["extensible_runtime.cc"],
+    hdrs = ["extensible_runtime.h"],
+    deps = [
+        ":runtime_features_lib",
+        "//envoy/runtime:extensible_runtime_interface",
+        "//source/common/singleton:threadsafe_singleton",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+envoy_cc_library(
     name = "runtime_keys_lib",
     srcs = [
         "runtime_keys.cc",
@@ -19,6 +31,13 @@ envoy_cc_library(
     ],
     deps = [
         "@abseil-cpp//absl/strings",
+    ],
+)
+
+envoy_cc_library(
+    name = "breaking_changes_flags",
+    hdrs = [
+        "breaking_changes_flags.h",
     ],
 )
 
@@ -46,6 +65,7 @@ envoy_cc_library(
         # AVOID ADDING TO THESE DEPENDENCIES IF POSSIBLE
         # Any code using runtime guards depends on this library, and the more dependencies there are,
         # the harder it is to runtime-guard without dependency loops.
+        ":breaking_changes_flags",
         "@abseil-cpp//absl/flags:commandlineflag",
         "@abseil-cpp//absl/flags:flag",
         "//envoy/http:codec_runtime_overrides",
@@ -100,6 +120,8 @@ envoy_cc_library(
         "//source/common/init:watcher_lib",
         "//source/common/protobuf:message_validator_lib",
         "//source/common/protobuf:utility_lib",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
         "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
         "@envoy_api//envoy/service/discovery/v3:pkg_cc_proto",
@@ -109,4 +131,21 @@ envoy_cc_library(
         "//source/common/quic/platform:quiche_flags_impl_lib",
         "@quiche//:quic_platform_base",
     ]),
+)
+
+envoy_cc_library(
+    name = "breaking_changes",
+    srcs = [
+        "breaking_changes.cc",
+    ],
+    hdrs = [
+        "breaking_changes.h",
+    ],
+    deps = [
+        ":breaking_changes_flags",
+        "//envoy/stream_info:filter_state_interface",
+        "@abseil-cpp//absl/container:inlined_vector",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/strings",
+    ],
 )

@@ -63,14 +63,7 @@ Example configuration
 Register the socket interface as a bootstrap extension and select it as the default socket
 interface:
 
-.. code-block:: yaml
-
-  bootstrap_extensions:
-  - name: envoy.extensions.network.socket_interface.sockmap
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.network.socket_interface.sockmap.v3.Sockmap
-      bpf_program_path: /etc/envoy/sockmap_kern.o
-  default_socket_interface: "envoy.extensions.network.socket_interface.sockmap"
+.. yamlinclude:: _include/sockmap-socket-interface.yaml
 
 The example accelerates proxy-to-proxy hops, which is the default. Accelerating application-to-proxy
 hops additionally requires setting ``cgroup_path``.

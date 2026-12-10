@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <string>
 
@@ -29,6 +30,7 @@
 #include "source/common/init/target_impl.h"
 #include "source/common/singleton/threadsafe_singleton.h"
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/container/node_hash_map.h"
 #include "absl/status/statusor.h"
 #include "spdlog/spdlog.h"
@@ -47,6 +49,7 @@ using RuntimeSingleton = ThreadSafeSingleton<Loader>;
   COUNTER(load_success)                                                                            \
   COUNTER(override_dir_exists)                                                                     \
   COUNTER(override_dir_not_exists)                                                                 \
+  COUNTER(restart_feature_ignored)                                                                 \
   GAUGE(admin_overrides_active, NeverImport)                                                       \
   GAUGE(deprecated_feature_seen_since_process_start, NeverImport)                                  \
   GAUGE(num_keys, NeverImport)                                                                     \
@@ -230,6 +233,8 @@ public:
   Stats::Scope& getRootScope() override;
   void countDeprecatedFeatureUse() const override;
   absl::Status onWorkerThreadsRegistered() override;
+  Common::CallbackHandlePtr addUpdateCallback(UpdateCallback callback) override;
+  void freezeRestartFeatures() { restart_features_frozen_ = true; }
 
 private:
   friend RtdsSubscription;
@@ -242,6 +247,7 @@ private:
                           ProtobufMessage::ValidationVisitor& validation_visitor);
   // Create a new Snapshot
   absl::StatusOr<SnapshotImplPtr> createNewSnapshot();
+  void maybeAddFrozenRestartFeaturesLayer(std::vector<Snapshot::OverrideLayerConstPtr>& layers);
   // Load a new Snapshot into TLS
   absl::Status loadNewSnapshot();
   RuntimeStats generateStats(Stats::Store& store);
@@ -260,11 +266,18 @@ private:
   Init::ManagerImpl init_manager_{"RTDS"};
   std::vector<RtdsSubscriptionPtr> subscriptions_;
   absl::node_hash_map<std::string, bool> runtime_feature_defaults_;
+  bool restart_features_frozen_{false};
+  absl::flat_hash_set<std::string> ignored_restart_features_;
   Upstream::ClusterManager* cm_{};
   Stats::Store& store_;
 
   absl::Mutex snapshot_mutex_;
   SnapshotConstSharedPtr thread_safe_snapshot_ ABSL_GUARDED_BY(snapshot_mutex_);
+
+  // Each handle returned by addUpdateCallback() holds a weak reference, since it can outlive the
+  // loader. Common::CallbackManager is not used because its library depends on the runtime.
+  const std::shared_ptr<std::list<UpdateCallback>> update_callbacks_{
+      std::make_shared<std::list<UpdateCallback>>()};
 };
 
 } // namespace Runtime

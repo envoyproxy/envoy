@@ -13,6 +13,7 @@
 #include "source/common/stream_info/stream_info_impl.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter_state.h"
+#include "source/extensions/filters/http/ai_protocol_manager/api_bindings.h"
 #include "source/extensions/filters/http/ai_protocol_manager/buffer_manager.h"
 #include "source/extensions/filters/http/ai_protocol_manager/external_buffer_impl.h"
 #include "source/extensions/filters/http/ai_protocol_manager/filter_manager.h"
@@ -46,12 +47,14 @@ namespace {
 using HttpFilters::AiProtocolManager::AiFilter;
 using HttpFilters::AiProtocolManager::AiFilterContext;
 using HttpFilters::AiProtocolManager::AiFilterSharedPtr;
+using HttpFilters::AiProtocolManager::AiRequest;
 using HttpFilters::AiProtocolManager::AiRequestPropagator;
 using HttpFilters::AiProtocolManager::AiRequestPtr;
 using HttpFilters::AiProtocolManager::AiRequestReceiver;
 using HttpFilters::AiProtocolManager::AiResponseStreamPropagator;
 using HttpFilters::AiProtocolManager::AiResponseStreamReceiver;
 using HttpFilters::AiProtocolManager::BufferManager;
+using HttpFilters::AiProtocolManager::clientPathMatcher;
 using HttpFilters::AiProtocolManager::FakeBridge;
 using HttpFilters::AiProtocolManager::FieldPathSegment;
 using HttpFilters::AiProtocolManager::FilterManager;
@@ -173,7 +176,7 @@ public:
                            .request_headers = request_headers_,
                            .request_protocol = source_protocol,
                            .response_protocol = target_protocol_,
-                           .request_binding = route_request_binding_,
+                           .request_binding = request_binding_,
                            .response_binding = route_response_binding_};
   }
 
@@ -197,7 +200,8 @@ public:
         [this](Http::Code code, std::string details) {
           local_reply_code_ = code;
           local_reply_details_ = std::move(details);
-        });
+        },
+        /*always_serialize=*/true, request_protocol_, binding_matcher_);
     for (int i = 0; i < 20; ++i) {
       dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
     }
@@ -289,9 +293,13 @@ public:
   Http::TestRequestHeaderMapImpl request_headers_;
   // The backend's dialect, as the route declares it for the filters `makeContext()` builds.
   LLMProtocol target_protocol_{LLMProtocol::Unspecified};
-  // The bindings the route declares for those filters.
-  LlmBindingConstSharedPtr route_request_binding_;
+  // The resolved client binding and the route's backend binding for `makeContext()`.
+  LlmBindingConstSharedPtr request_binding_;
   LlmBindingConstSharedPtr route_response_binding_;
+  // What the request itself carries: its protocol and its matcher for the client path. Unset by
+  // default, so a filter reads the path itself unless a test sets both.
+  LLMProtocol request_protocol_{LLMProtocol::Unspecified};
+  AiRequest::BindingMatcher binding_matcher_;
 
   absl::Status status_;
   bool completed_{false};
@@ -376,6 +384,72 @@ TEST_F(TranscoderFilterTest, TwoInstanceDecodeChainTranscodesToIrAppliesAiFilter
   EXPECT_EQ(out["messages"][0]["role"], "user");
   EXPECT_EQ(out["messages"][0]["content"], "Hi there!");
   EXPECT_EQ(counterValue("transcoded"), 2);
+}
+
+// A request bound for Anthropic leaves with the API's own path and version header, from its
+// binding, with no route config saying so.
+TEST_F(TranscoderFilterTest, FromIrToAnthropicSetsThePathAndTheVersionHeader) {
+  target_protocol_ = LLMProtocol::AnthropicMessages;
+
+  runSingleDecode(TranscoderProto::FROM_IR, LLMProtocol::OpenAiChatCompletions, R"({
+    "model": "claude-sonnet-4-5", "max_completion_tokens": 16,
+    "messages": [{"role": "user", "content": "Hello!"}]
+  })");
+
+  ASSERT_TRUE(status_.ok()) << status_;
+  EXPECT_EQ(request_headers_.getPathValue(), "/v1/messages");
+  EXPECT_EQ(request_headers_.get_("anthropic-version"), "2023-06-01");
+  EXPECT_EQ(forwarded()["model"], "claude-sonnet-4-5");
+  EXPECT_EQ(counterValue("transcoded"), 1);
+}
+
+// A version the request already carries is kept: the client may ask for a newer API.
+TEST_F(TranscoderFilterTest, FromIrToAnthropicKeepsAVersionHeaderTheRequestHas) {
+  target_protocol_ = LLMProtocol::AnthropicMessages;
+  request_headers_ = Http::TestRequestHeaderMapImpl{
+      {":method", "POST"}, {":path", "/v1/chat/completions"}, {"anthropic-version", "2025-01-01"}};
+  std::vector<AiFilterSharedPtr> filters;
+  filters.push_back(std::make_shared<TranscoderFilter>(
+      makeConfig(TranscoderProto::FROM_IR), makeContext(LLMProtocol::OpenAiChatCompletions)));
+  runDecodeChain(std::move(filters), R"({
+    "model": "claude-sonnet-4-5", "max_completion_tokens": 16,
+    "messages": [{"role": "user", "content": "Hello!"}]
+  })");
+
+  ASSERT_TRUE(status_.ok()) << status_;
+  EXPECT_EQ(request_headers_.get_("anthropic-version"), "2025-01-01");
+}
+
+// The header an Anthropic client sends is the provider's: it goes back out to Anthropic as the
+// client sent it, and not at all to a backend of another API. Two tests, as each needs a fresh
+// stream: the transcoder records what it read once per stream.
+class ClientBindingHeaderTest : public TranscoderFilterTest {
+public:
+  void runBothLegs(LLMProtocol target) {
+    target_protocol_ = target;
+    request_headers_ = Http::TestRequestHeaderMapImpl{
+        {":method", "POST"}, {":path", "/v1/messages"}, {"anthropic-version", "2024-01-01"}};
+    const AiFilterContext context = makeContext(LLMProtocol::AnthropicMessages);
+    runDecodeChain(
+        {std::make_shared<TranscoderFilter>(makeConfig(TranscoderProto::TO_IR), context),
+         std::make_shared<TranscoderFilter>(makeConfig(TranscoderProto::FROM_IR), context)},
+        R"({"model": "claude-sonnet-4-5", "max_tokens": 16,)"
+        R"( "messages": [{"role": "user", "content": "Hi"}]})");
+    ASSERT_TRUE(status_.ok()) << status_;
+  }
+};
+
+TEST_F(ClientBindingHeaderTest, GoesBackOutToTheSameApiAsSent) {
+  runBothLegs(LLMProtocol::AnthropicMessages);
+  EXPECT_EQ(request_headers_.getPathValue(), "/v1/messages");
+  EXPECT_EQ(request_headers_.get_("anthropic-version"), "2024-01-01");
+  EXPECT_EQ(forwarded()["model"], "claude-sonnet-4-5");
+}
+
+TEST_F(ClientBindingHeaderTest, DoesNotReachAnotherApi) {
+  runBothLegs(LLMProtocol::GeminiGenerateContent);
+  EXPECT_EQ(request_headers_.getPathValue(), "/v1beta/models/claude-sonnet-4-5:generateContent");
+  EXPECT_TRUE(request_headers_.get_("anthropic-version").empty());
 }
 
 // Bidirectional unary response transcoding. The response chain runs in reverse, so a Gemini
@@ -501,16 +575,45 @@ TEST_F(TranscoderFilterTest, RejectsToIrWhenSourceProtocolIsUnspecified) {
   EXPECT_EQ(counterValue("transcoded"), 0);
 }
 
-// Rejects `FROM_IR` when the route declared no response protocol, so the target backend protocol
-// is `Unspecified`.
-TEST_F(TranscoderFilterTest, RejectsFromIrWhenTargetProtocolIsUnspecified) {
+// `FROM_IR` with no backend API named by the route or filter state takes the backend to speak the
+// client's API: the request leaves as it came, counted as `backend_defaulted`, not `unresolved`.
+// This is a route with no backend, such as a local reply, with the client's API named ahead.
+TEST_F(TranscoderFilterTest, FromIrWithNoBackendApiAssumesTheClients) {
+  const std::string payload =
+      R"({"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]})";
+  runSingleDecode(TranscoderProto::FROM_IR, LLMProtocol::OpenAiChatCompletions, payload);
+
+  ASSERT_TRUE(status_.ok()) << status_;
+  EXPECT_EQ(local_reply_code_, Http::Code::OK);
+  EXPECT_EQ(forwarded(), nlohmann::json::parse(payload));
+  EXPECT_EQ(request_headers_.getPathValue(), "/v1/chat/completions");
+  EXPECT_EQ(counterValue("backend_defaulted"), 1);
+  EXPECT_EQ(counterValue("unresolved"), 0);
+  EXPECT_EQ(counterValue("failed"), 0);
+}
+
+// A backend named by the route is not defaulted, so a request that translates does not count.
+TEST_F(TranscoderFilterTest, FromIrWithABackendApiDoesNotDefault) {
+  target_protocol_ = LLMProtocol::AnthropicMessages;
   runSingleDecode(TranscoderProto::FROM_IR, LLMProtocol::OpenAiChatCompletions,
                   R"({"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]})");
 
-  EXPECT_EQ(local_reply_code_, Http::Code::BadRequest);
-  EXPECT_THAT(local_reply_details_, testing::HasSubstr("no target backend protocol is set"));
-  EXPECT_EQ(counterValue("unresolved"), 1);
-  EXPECT_EQ(counterValue("transcoded"), 0);
+  ASSERT_TRUE(status_.ok()) << status_;
+  EXPECT_EQ(counterValue("backend_defaulted"), 0);
+}
+
+// A route that declares a response binding but no response API: the backend is defaulted to the
+// client's, and the route's binding still applies, since the backend is still the route's.
+TEST_F(TranscoderFilterTest, RouteResponseBindingAppliesToADefaultedBackend) {
+  route_response_binding_ = *LlmBinding::parse("/gateway/{model}/{chat|chat-stream}");
+
+  runSingleDecode(TranscoderProto::FROM_IR, LLMProtocol::OpenAiChatCompletions,
+                  R"({"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]})");
+
+  ASSERT_TRUE(status_.ok()) << status_;
+  EXPECT_EQ(request_headers_.getPathValue(), "/gateway/gpt-4o/chat");
+  EXPECT_EQ(counterValue("backend_defaulted"), 1);
+  EXPECT_EQ(counterValue("unresolved"), 0);
 }
 
 // When `request_handling` is unset (`DIRECTION_UNSPECIFIED`), the filter forwards the request
@@ -591,7 +694,7 @@ TEST_F(TranscoderFilterTest, InstructionsSendTheRequestToTheBackendTheRouterChos
 // A request binding tells the `TO_IR` leg where the client's path names the model and streaming
 // mode, for a dialect whose own bindings say nothing about the path.
 TEST_F(TranscoderFilterTest, RequestBindingLiftsTheModelFromTheClientsPath) {
-  setBinding(FilterStateKeys::BindingRequest, "/anthropic/{model}/{messages|stream}");
+  request_binding_ = *LlmBinding::parse("/anthropic/{model}/{messages|stream}");
 
   runSingleDecode(TranscoderProto::TO_IR, LLMProtocol::AnthropicMessages,
                   R"({"max_tokens": 16, "messages": [{"role": "user", "content": "Hi"}]})",
@@ -606,6 +709,103 @@ TEST_F(TranscoderFilterTest, RequestBindingLiftsTheModelFromTheClientsPath) {
   const LlmBindingRead* read = LlmBindingReadObject::fromFilterState(*stream_info_.filterState());
   ASSERT_NE(read, nullptr);
   EXPECT_EQ(read->model, "claude-sonnet-4-5");
+}
+
+// A `TO_IR` leg applies the cached path match the request holds instead of matching the path
+// again. The matcher here answers for another path, and that answer is the one the body gets.
+TEST_F(TranscoderFilterTest, ToIrAppliesTheMatchTheRequestHolds) {
+  request_binding_ = *LlmBinding::parse("/anthropic/{model}/{messages|stream}");
+  request_protocol_ = LLMProtocol::AnthropicMessages;
+  binding_matcher_ = clientPathMatcher("/anthropic/from-the-request/stream", request_binding_);
+
+  runSingleDecode(TranscoderProto::TO_IR, LLMProtocol::AnthropicMessages,
+                  R"({"max_tokens": 16, "messages": [{"role": "user", "content": "Hi"}]})",
+                  "/anthropic/claude-sonnet-4-5/messages");
+
+  ASSERT_TRUE(status_.ok()) << status_;
+  const nlohmann::json out = forwarded();
+  EXPECT_EQ(out["model"], "from-the-request");
+  EXPECT_EQ(out["stream"], true);
+  const LlmBindingRead* read = LlmBindingReadObject::fromFilterState(*stream_info_.filterState());
+  ASSERT_NE(read, nullptr);
+  EXPECT_EQ(read->model, "from-the-request");
+}
+
+// The request's match is made for the request's protocol. When that is not this filter's dialect,
+// the leg reads the path itself.
+TEST_F(TranscoderFilterTest, ToIrReadsThePathItselfForAnotherProtocol) {
+  request_binding_ = *LlmBinding::parse("/anthropic/{model}/{messages|stream}");
+  binding_matcher_ = clientPathMatcher("/anthropic/from-the-request/stream", request_binding_);
+
+  runSingleDecode(TranscoderProto::TO_IR, LLMProtocol::AnthropicMessages,
+                  R"({"max_tokens": 16, "messages": [{"role": "user", "content": "Hi"}]})",
+                  "/anthropic/claude-sonnet-4-5/stream");
+
+  ASSERT_TRUE(status_.ok()) << status_;
+  const nlohmann::json out = forwarded();
+  EXPECT_EQ(out["model"], "claude-sonnet-4-5");
+}
+
+// An observer peeking `bindingRead()` before a mutating filter sets `body["model"]` must not cause
+// `TO_IR` to overwrite the mutated body model with the path model when the binding keeps `model`.
+TEST_F(TranscoderFilterTest, ToIrRespectsBodyModelSetAfterEarlierPeek) {
+  class PeekAndMutateFilter : public AiFilter {
+  public:
+    Coroutine::Task<absl::Status> decode(AiRequestReceiver receive_request,
+                                         AiRequestPropagator propagate_request,
+                                         LocalReplier) override {
+      ASSIGN_OR_CO_RETURN(AiRequestPtr request, co_await std::move(receive_request)());
+      const std::optional<LlmBindingRead> before = request->bindingRead();
+      EXPECT_TRUE(before.has_value());
+      EXPECT_TRUE(before->model_from_path);
+      request->json()["model"] = "mutated-in-body";
+      co_return co_await std::move(propagate_request)(std::move(request));
+    }
+  };
+
+  request_binding_ = *LlmBinding::parse("/anthropic/{model}/{messages|stream}");
+  request_protocol_ = LLMProtocol::AnthropicMessages;
+  int matches = 0;
+  binding_matcher_ = [&matches,
+                      matcher = clientPathMatcher("/anthropic/from-path/messages",
+                                                  request_binding_)](LLMProtocol protocol) {
+    ++matches;
+    return matcher(protocol);
+  };
+  request_headers_ = Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                    {":path", "/anthropic/from-path/messages"}};
+
+  runDecodeChain({std::make_shared<PeekAndMutateFilter>(),
+                  std::make_shared<TranscoderFilter>(makeConfig(TranscoderProto::TO_IR),
+                                                     makeContext(LLMProtocol::AnthropicMessages))},
+                 R"({"max_tokens": 16, "messages": [{"role": "user", "content": "Hi"}]})");
+
+  ASSERT_TRUE(status_.ok()) << status_;
+  EXPECT_EQ(forwarded()["model"], "mutated-in-body");
+  EXPECT_EQ(matches, 1);
+}
+
+// A response only transcoder (`request_handling` unset) reuses the cached path match on
+// `AiRequest` for `modelFromPath` instead of re-matching the request headers.
+TEST_F(TranscoderFilterTest, ResponseOnlyTranscoderReusesCachedPathMatch) {
+  target_protocol_ = LLMProtocol::GeminiGenerateContent;
+  request_protocol_ = LLMProtocol::GeminiGenerateContent;
+  binding_matcher_ =
+      clientPathMatcher("/v1beta/models/cached-model:generateContent", request_binding_);
+  request_headers_ = Http::TestRequestHeaderMapImpl{
+      {":method", "POST"}, {":path", "/v1beta/models/header-model:generateContent"}};
+
+  auto transcoder = std::make_shared<TranscoderFilter>(
+      makeConfig(TranscoderProto::DIRECTION_UNSPECIFIED, TranscoderProto::TO_IR),
+      makeContext(LLMProtocol::GeminiGenerateContent));
+  FilterManager manager({transcoder});
+  runDecodeChain(manager, R"({"contents": [{"role": "user", "parts": [{"text": "Hi"}]}]})");
+  ASSERT_TRUE(status_.ok()) << status_;
+
+  const std::string wire = runResponse(
+      manager, R"({"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}}]})",
+      /*sse=*/false);
+  EXPECT_EQ(nlohmann::json::parse(wire)["model"], "cached-model");
 }
 
 // The bindings an instance applies follow its request leg, so the AI Protocol Manager can count a
@@ -623,20 +823,6 @@ TEST_F(TranscoderFilterTest, AppliesTheBindingsOfItsRequestLeg) {
   // Without a request leg, the instance still reads the client's path for its response's model.
   EXPECT_TRUE(use(TranscoderProto::DIRECTION_UNSPECIFIED).request);
   EXPECT_FALSE(use(TranscoderProto::DIRECTION_UNSPECIFIED).response);
-}
-
-// The route's request binding reads the client's path when filter state names none.
-TEST_F(TranscoderFilterTest, RouteRequestBindingLiftsTheModelFromTheClientsPath) {
-  route_request_binding_ = *LlmBinding::parse("/anthropic/{model}/{messages|stream}");
-
-  runSingleDecode(TranscoderProto::TO_IR, LLMProtocol::AnthropicMessages,
-                  R"({"max_tokens": 16, "messages": [{"role": "user", "content": "Hi"}]})",
-                  "/anthropic/claude-sonnet-4-5/stream");
-
-  ASSERT_TRUE(status_.ok()) << status_;
-  const nlohmann::json out = forwarded();
-  EXPECT_EQ(out["model"], "claude-sonnet-4-5");
-  EXPECT_EQ(out["stream"], true);
 }
 
 constexpr absl::string_view ChatToClaude =
@@ -681,12 +867,9 @@ TEST_F(TranscoderFilterTest, RouteResponseBindingLapsesForAnotherBackendApi) {
   EXPECT_EQ(request_headers_.getPathValue(), "/v1beta/models/claude-sonnet-4-5:generateContent");
 }
 
-// A binding set once per connection is shared by every stream on it, so what one stream's path
-// held is kept on that stream alone.
+// A binding shared across streams records what one stream's path held on that stream alone.
 TEST_F(TranscoderFilterTest, ReadOfABindingSharedByStreamsStaysWithTheStream) {
-  connection_filter_state_->setData(FilterStateKeys::BindingRequest,
-                                    std::make_shared<LlmBindingObject>("/tenants/{tenant}/{model}"),
-                                    StreamInfo::FilterState::LifeSpan::Connection);
+  request_binding_ = *LlmBinding::parse("/tenants/{tenant}/{model}");
 
   runSingleDecode(TranscoderProto::TO_IR, LLMProtocol::OpenAiChatCompletions,
                   R"({"messages": [{"role": "user", "content": "Hi"}]})", "/tenants/t-1/gpt-4o");
@@ -702,7 +885,7 @@ TEST_F(TranscoderFilterTest, ReadOfABindingSharedByStreamsStaysWithTheStream) {
 // A request binding that does not match the path reads nothing from it; the request still goes
 // through on what the body says.
 TEST_F(TranscoderFilterTest, RequestBindingThatMissesThePathReadsNothing) {
-  setBinding(FilterStateKeys::BindingRequest, "/anthropic/{model}/{messages|stream}");
+  request_binding_ = *LlmBinding::parse("/anthropic/{model}/{messages|stream}");
 
   runSingleDecode(TranscoderProto::TO_IR, LLMProtocol::AnthropicMessages,
                   R"({"max_tokens": 16, "messages": [{"role": "user", "content": "Hi"}]})",
@@ -722,7 +905,7 @@ TEST_F(TranscoderFilterTest, ResponseOnlyInstanceFollowsTheInstructionsToo) {
   request_headers_ = Http::TestRequestHeaderMapImpl{{":method", "POST"},
                                                     {":path", "/gateway/gemini-2.5-pro/chat"}};
   setResponseProtocolInstruction(LLMProtocol::GeminiGenerateContent);
-  setBinding(FilterStateKeys::BindingRequest, "/gateway/{model}/{chat|chat-stream}");
+  request_binding_ = *LlmBinding::parse("/gateway/{model}/{chat|chat-stream}");
 
   FilterManager manager({std::make_shared<TranscoderFilter>(
       makeConfig(TranscoderProto::DIRECTION_UNSPECIFIED, TranscoderProto::TO_IR),
@@ -749,7 +932,7 @@ TEST_F(TranscoderFilterTest, ResponseOnlyInstanceTakesTheModelARequestLegRead) {
   request_headers_ =
       Http::TestRequestHeaderMapImpl{{":method", "POST"}, {":path", "/gateway/rewritten/chat"}};
   setResponseProtocolInstruction(LLMProtocol::GeminiGenerateContent);
-  setBinding(FilterStateKeys::BindingRequest, "/gateway/{model}/{chat|chat-stream}");
+  request_binding_ = *LlmBinding::parse("/gateway/{model}/{chat|chat-stream}");
   stream_info_.filterState()->setData(
       FilterStateKeys::BindingRead,
       std::make_shared<LlmBindingReadObject>(LlmBindingRead{nullptr, "gemini-2.5-pro", {}, {}}),
@@ -886,9 +1069,9 @@ TEST_F(TranscoderFilterTest, JsonBindingSendsTheRequestToClaudeOnVertexAi) {
       Http::TestRequestHeaderMapImpl{{":method", "POST"}, {":path", "/v1/chat/completions"}};
   setBinding(FilterStateKeys::BindingResponse, R"({
     "uri_pattern": "/v1/projects/acme/locations/us-east5/publishers/anthropic/models/{model}:{rawPredict|streamRawPredict}",
-    "mutations": [
-      {"body_field": "model"},
-      {"body_field": "anthropic_version", "value": "vertex-2023-10-16", "keep_existing": true}
+    "body_mutations": [
+      {"remove": "model"},
+      {"append": {"record": {"key": "anthropic_version", "value": "vertex-2023-10-16"}, "action": "ADD_IF_ABSENT"}}
     ]
   })");
   setInstruction(FilterStateKeys::ModelResolved, "claude-sonnet-4-5@20250929");
@@ -1024,6 +1207,44 @@ TEST_F(TranscoderFilterTest, EncodeSseCountsFailureWhenStreamCannotBeFinished) {
   // One refusal for the event, one for ending the stream.
   EXPECT_EQ(counterValue("failed"), 2);
   EXPECT_EQ(counterValue("transcoded"), 0);
+}
+
+// A Gemini request that stays Gemini leaves under the API version it arrived in.
+TEST_F(TranscoderFilterTest, SameApiGeminiV1PreservesApiVersion) {
+  target_protocol_ = LLMProtocol::GeminiGenerateContent;
+  request_headers_ = Http::TestRequestHeaderMapImpl{
+      {":method", "POST"}, {":path", "/v1/models/gemini-2.5-pro:generateContent"}};
+  setInstruction(FilterStateKeys::ModelResolved, "gemini-2.5-flash");
+
+  const AiFilterContext context = makeContext(LLMProtocol::GeminiGenerateContent);
+  runDecodeChain(
+      {std::make_shared<TranscoderFilter>(makeConfig(TranscoderProto::TO_IR), context),
+       std::make_shared<TranscoderFilter>(makeConfig(TranscoderProto::FROM_IR), context)},
+      R"({"contents": [{"role": "user", "parts": [{"text": "Hi"}]}]})");
+
+  ASSERT_TRUE(status_.ok()) << status_;
+  EXPECT_EQ(request_headers_.getPathValue(), "/v1/models/gemini-2.5-flash:generateContent");
+}
+
+// A `v1beta` path names its version like any other, so a response binding can render it.
+TEST_F(TranscoderFilterTest, GeminiV1BetaCapturesVersionForResponseBinding) {
+  target_protocol_ = LLMProtocol::GeminiGenerateContent;
+  request_headers_ = Http::TestRequestHeaderMapImpl{
+      {":method", "POST"}, {":path", "/v1beta/models/gemini-2.5-pro:generateContent"}};
+  setBinding(FilterStateKeys::BindingResponse,
+             "/{version}/publishers/google/models/"
+             "{model}:{generateContent|streamGenerateContent?alt=sse}");
+
+  const AiFilterContext context = makeContext(LLMProtocol::GeminiGenerateContent);
+  runDecodeChain(
+      {std::make_shared<TranscoderFilter>(makeConfig(TranscoderProto::TO_IR), context),
+       std::make_shared<TranscoderFilter>(makeConfig(TranscoderProto::FROM_IR), context)},
+      R"({"contents": [{"role": "user", "parts": [{"text": "Hi"}]}]})");
+
+  EXPECT_EQ(local_reply_code_, Http::Code::OK) << local_reply_details_;
+  ASSERT_TRUE(status_.ok()) << status_;
+  EXPECT_EQ(request_headers_.getPathValue(),
+            "/v1beta/publishers/google/models/gemini-2.5-pro:generateContent");
 }
 
 TEST(UnflattenFieldsTest, JoinsPartialStringChunks) {

@@ -58,6 +58,7 @@ ECN
 ECS
 EdDSA
 EKS
+LEB
 Millicores
 NID
 NIST
@@ -196,6 +197,7 @@ DESC
 DFATAL
 DGRAM
 DLOG
+DMA
 DNS
 DQUOTE
 DS
@@ -331,6 +333,7 @@ JWT
 JWTs
 alg
 aud
+audiobook
 crv
 iat
 iss
@@ -469,6 +472,7 @@ Prereq
 QDCOUNT
 QPACK
 QUIC
+QUIC's
 QUICHE
 QoS
 qat
@@ -556,6 +560,7 @@ SUBCOMMAND
 SVG
 SVID
 SXG
+Sym
 Symbolizer
 TBD
 TCLAP
@@ -577,6 +582,7 @@ TTLs
 TX
 TXT
 UA
+UB
 UAF
 UBSAN
 UDP
@@ -603,6 +609,7 @@ VM
 VPN
 WAITFORONE
 WASM
+WGS
 WIP
 WKT
 WRONGPASS
@@ -649,7 +656,7 @@ alls
 alphanumerics
 amongst
 anno
-Anthropic
+anthropic
 anonymization
 anonymizing
 anys
@@ -1288,6 +1295,7 @@ precompile
 precompiled
 precompute
 precomputed
+precomputing
 preconnect
 preconnected
 preconnecting
@@ -1543,6 +1551,7 @@ subnets
 subobject
 suboptimal
 subprocess
+subregion
 subsecond
 subseconds
 subsegment
@@ -1564,6 +1573,7 @@ superroot
 superset
 supportability
 svc
+symbolizer
 symlink
 symlinked
 symlinks
@@ -1616,6 +1626,7 @@ tos
 traceid
 traceparent
 tracestate
+tracestates
 transcode
 transcoded
 transcoder
@@ -1672,13 +1683,16 @@ util
 utils
 va
 valgrind
+valkey
 validator
 validators
+valkey
 vanishingly
 varchar
 variadic
 varint
 Vcluster
+vcluster
 vec
 vectorize
 VBC
@@ -1773,6 +1787,12 @@ cgroupv1
 cgroupv2
 cgroupsv1
 cgroupsv2
+cgroups
+cgroupfs
+kubelet
+kubepods
+systemd
+burstable
 usage_usec
 usec
 nsec
@@ -1792,6 +1812,8 @@ ztunnel
 UID
 UIDs
 configurability
+configurator
+configurators
 WDS
 OIDC
 Bredband
@@ -1807,6 +1829,7 @@ kbps
 dataset
 datasets
 smartptr
+JA
 JA3
 JA4
 AiProtocolManager
@@ -1843,7 +1866,24 @@ MLKEM
 PQC
 quantum
 X25519MLKEM768
+JIT
+checkint
+checkinteger
+checklstring
+checknumber
+checkstring
+checktype
+checkudata
+coercible
+optlstring
+optstring
 cpaths
 SynchronousFeedbackResourceMonitor
 bernoulli
 vendored
+reparent
+reparents
+reparenting
+EMFILE
+lookahead
+linearizing

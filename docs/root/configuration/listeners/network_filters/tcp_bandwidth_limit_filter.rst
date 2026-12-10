@@ -27,16 +27,11 @@ Example configuration
 
 The following example configuration limits read bandwidth to 1 MiB/s and write bandwidth to 512 KiB/s:
 
-.. code-block:: yaml
-
-  name: envoy.filters.network.tcp_bandwidth_limit
-  typed_config:
-    "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_bandwidth_limit.v3.TcpBandwidthLimit
-    stat_prefix: bandwidth_limiter
-    read_limit_kbps: 1024   # 1 MiB/s
-    write_limit_kbps: 512   # 512 KiB/s
-    fill_interval:
-      nanos: 50000000       # 50ms
+.. yamlinclude:: _include/tcp-bandwidth-limit-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.tcp_bandwidth_limit]
 
 Statistics
 ----------

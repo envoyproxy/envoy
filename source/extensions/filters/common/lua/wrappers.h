@@ -1,10 +1,14 @@
 #pragma once
 
+#include <functional>
+
 #include "envoy/buffer/buffer.h"
 #include "envoy/stream_info/stream_info.h"
 
 #include "source/common/protobuf/protobuf.h"
 #include "source/extensions/filters/common/lua/lua.h"
+
+#include "absl/types/variant.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -57,11 +61,14 @@ struct MetadataMapHelper {
   static void setValue(lua_State* state, const Protobuf::Value& value);
   static void createTable(lua_State* state,
                           const Protobuf::Map<std::string, Protobuf::Value>& fields);
-  static Protobuf::Value loadValue(lua_State* state);
+  // The load*() helpers hold partially built protobuf messages while they walk the Lua stack, so
+  // they report conversion failures as a status instead of raising the Lua error themselves. The
+  // caller raises it once those messages have been destroyed. See DECLARE_LUA_FUNCTION_EX().
+  static absl::StatusOr<Protobuf::Value> loadValue(lua_State* state);
 
 private:
-  static Protobuf::Struct loadStruct(lua_State* state);
-  static Protobuf::ListValue loadList(lua_State* state, int length);
+  static absl::StatusOr<Protobuf::Struct> loadStruct(lua_State* state);
+  static absl::StatusOr<Protobuf::ListValue> loadList(lua_State* state, int length);
   static int tableLength(lua_State* state);
 };
 
@@ -86,7 +93,13 @@ private:
  */
 class MetadataMapWrapper : public BaseLuaObject<MetadataMapWrapper> {
 public:
-  MetadataMapWrapper(const Protobuf::Struct& metadata) : metadata_{metadata} {}
+  // Copies `metadata`.
+  explicit MetadataMapWrapper(const Protobuf::Struct& metadata) : metadata_{metadata} {}
+
+  // Borrows `metadata`, which must stay alive and unchanged until the wrapper is marked dead. Pass
+  // it with `std::cref()` to pick this over the copy.
+  explicit MetadataMapWrapper(std::reference_wrapper<const Protobuf::Struct> metadata)
+      : metadata_{&metadata.get()} {}
 
   static ExportedFunctions exportedFunctions() {
     return {{"get", static_luaGet}, {"__pairs", static_luaPairs}};
@@ -112,7 +125,9 @@ private:
     iterator_.reset();
   }
 
-  const Protobuf::Struct metadata_;
+  const Protobuf::Struct& metadata() const;
+
+  const absl::variant<Protobuf::Struct, const Protobuf::Struct*> metadata_;
   LuaDeathRef<MetadataMapIterator> iterator_;
 
   friend class MetadataMapIterator;

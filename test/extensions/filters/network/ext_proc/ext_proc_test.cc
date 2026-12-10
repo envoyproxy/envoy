@@ -8,6 +8,7 @@
 #include "test/mocks/stream_info/mocks.h"
 #include "test/mocks/upstream/cluster_manager.h"
 #include "test/test_common/struct_matchers.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
@@ -318,12 +319,11 @@ TEST_F(NetworkExtProcFilterTest, GrpcErrorWithFailureModeAllow) {
 
   // Set up the client to return our mock stream
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   Buffer::OwnedImpl data("test");
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(data, false));
@@ -361,12 +361,11 @@ TEST_F(NetworkExtProcFilterTest, GrpcErrorWithFailureModeDisallow) {
   EXPECT_CALL(*stream_ptr, close()).WillOnce(Return(true));
 
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   Buffer::OwnedImpl data("test");
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(data, false));
@@ -395,12 +394,11 @@ TEST_F(NetworkExtProcFilterTest, NormalProcessingReadData) {
   EXPECT_CALL(*stream_ptr, send(_, false));
 
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   // Initial call should stop iteration until we get a response
   Buffer::OwnedImpl data("test");
@@ -435,12 +433,11 @@ TEST_F(NetworkExtProcFilterTest, NormalProcessingWriteData) {
   EXPECT_CALL(*stream_ptr, send(_, false));
 
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   // Initial call should stop iteration until we get a response
   Buffer::OwnedImpl data("test");
@@ -475,12 +472,11 @@ TEST_F(NetworkExtProcFilterTest, GrpcCloseHandling) {
   EXPECT_CALL(*stream_ptr, close()).WillOnce(Return(true));
 
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   Buffer::OwnedImpl data("test");
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(data, false));
@@ -538,12 +534,11 @@ TEST_F(NetworkExtProcFilterTest, UpdateCloseCallbackStatusEdgeCases) {
   EXPECT_CALL(*stream_ptr, send(_, false));
 
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   EXPECT_CALL(read_callbacks_, disableClose(true));
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(data, false));
@@ -585,12 +580,11 @@ TEST_F(NetworkExtProcFilterTest, DownstreamConnectionCloseEvent) {
   EXPECT_CALL(*stream_ptr, send(_, false));
 
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   Buffer::OwnedImpl data("test");
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(data, false));
@@ -662,20 +656,18 @@ TEST_F(NetworkExtProcFilterTest, NoMetadataForwardingConfigured) {
 
   // This will capture the request that's sent to the external processor
   EXPECT_CALL(*stream_ptr, send(_, false))
-      .WillOnce(
-          testing::Invoke([](envoy::service::network_ext_proc::v3::ProcessingRequest&& request,
-                             bool /*end_stream*/) {
-            // Verify the request doesn't have metadata
-            EXPECT_FALSE(request.has_metadata());
-          }));
+      .WillOnce([](envoy::service::network_ext_proc::v3::ProcessingRequest&& request,
+                   bool /*end_stream*/) {
+        // Verify the request doesn't have metadata
+        EXPECT_FALSE(request.has_metadata());
+      });
 
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   Buffer::OwnedImpl data("test");
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(data, false));
@@ -696,26 +688,24 @@ TEST_F(NetworkExtProcFilterTest, UntypedMetadataForwarding) {
 
   // This will capture the request that's sent to the external processor
   EXPECT_CALL(*stream_ptr, send(_, false))
-      .WillOnce(
-          testing::Invoke([](envoy::service::network_ext_proc::v3::ProcessingRequest&& request,
-                             bool /*end_stream*/) {
-            // Verify the request has metadata
-            EXPECT_TRUE(request.has_metadata());
+      .WillOnce([](envoy::service::network_ext_proc::v3::ProcessingRequest&& request,
+                   bool /*end_stream*/) {
+        // Verify the request has metadata
+        EXPECT_TRUE(request.has_metadata());
 
-            // Verify it has the expected test-namespace and key-value pair.
-            EXPECT_THAT(request.metadata().filter_metadata(),
-                        UnorderedElementsAre(
-                            Pair("test-namespace",
-                                 HasStructFields(Contains(IsStructString("key1", "value1"))))));
-          }));
+        // Verify it has the expected test-namespace and key-value pair.
+        EXPECT_THAT(
+            request.metadata().filter_metadata(),
+            UnorderedElementsAre(Pair(
+                "test-namespace", HasStructFields(Contains(IsStructString("key1", "value1"))))));
+      });
 
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   Buffer::OwnedImpl data("test");
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(data, false));
@@ -727,14 +717,13 @@ TEST_F(NetworkExtProcFilterTest, UntypedMetadataForwarding) {
   // By default (send_once = false), subsequent chunks also include metadata.
   Buffer::OwnedImpl data2("test2");
   EXPECT_CALL(*stream_ptr, send(_, false))
-      .WillOnce(testing::Invoke(
-          [](envoy::service::network_ext_proc::v3::ProcessingRequest&& request, bool) {
-            EXPECT_TRUE(request.has_metadata());
-            EXPECT_THAT(request.metadata().filter_metadata(),
-                        UnorderedElementsAre(
-                            Pair("test-namespace",
-                                 HasStructFields(Contains(IsStructString("key1", "value1"))))));
-          }));
+      .WillOnce([](envoy::service::network_ext_proc::v3::ProcessingRequest&& request, bool) {
+        EXPECT_TRUE(request.has_metadata());
+        EXPECT_THAT(
+            request.metadata().filter_metadata(),
+            UnorderedElementsAre(Pair(
+                "test-namespace", HasStructFields(Contains(IsStructString("key1", "value1"))))));
+      });
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(data2, false));
 }
 
@@ -763,29 +752,27 @@ TEST_F(NetworkExtProcFilterTest, TypedMetadataForwarding) {
 
   // This will capture the request that's sent to the external processor
   EXPECT_CALL(*stream_ptr, send(_, false))
-      .WillOnce(testing::Invoke(
-          [&typed_value](envoy::service::network_ext_proc::v3::ProcessingRequest&& request,
-                         bool /*end_stream*/) {
-            // Verify the request has metadata
-            EXPECT_TRUE(request.has_metadata());
+      .WillOnce([&typed_value](envoy::service::network_ext_proc::v3::ProcessingRequest&& request,
+                               bool /*end_stream*/) {
+        // Verify the request has metadata
+        EXPECT_TRUE(request.has_metadata());
 
-            // Verify it has the typed-namespace but not other-namespace
-            const auto& typed_metadata = request.metadata().typed_filter_metadata();
-            EXPECT_THAT(typed_metadata, UnorderedElementsAre(Key("typed-namespace")));
+        // Verify it has the typed-namespace but not other-namespace
+        const auto& typed_metadata = request.metadata().typed_filter_metadata();
+        EXPECT_THAT(typed_metadata, UnorderedElementsAre(Key("typed-namespace")));
 
-            // Verify the typed value matches what we set
-            const auto& actual_typed_value = typed_metadata.at("typed-namespace");
-            EXPECT_EQ(actual_typed_value.type_url(), typed_value.type_url());
-            EXPECT_EQ(actual_typed_value.value(), typed_value.value());
-          }));
+        // Verify the typed value matches what we set
+        const auto& actual_typed_value = typed_metadata.at("typed-namespace");
+        EXPECT_EQ(actual_typed_value.type_url(), typed_value.type_url());
+        EXPECT_EQ(actual_typed_value.value(), typed_value.value());
+      });
 
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   Buffer::OwnedImpl data("test");
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(data, false));
@@ -811,32 +798,30 @@ TEST_F(NetworkExtProcFilterTest, BothTypedAndUntypedMetadataForwarding) {
 
   // This will capture the request that's sent to the external processor
   EXPECT_CALL(*stream_ptr, send(_, false))
-      .WillOnce(testing::Invoke(
-          [&typed_value](envoy::service::network_ext_proc::v3::ProcessingRequest&& request,
-                         bool /*end_stream*/) {
-            // Verify the request has metadata
-            EXPECT_TRUE(request.has_metadata());
+      .WillOnce([&typed_value](envoy::service::network_ext_proc::v3::ProcessingRequest&& request,
+                               bool /*end_stream*/) {
+        // Verify the request has metadata
+        EXPECT_TRUE(request.has_metadata());
 
-            // Verify untyped metadata
-            EXPECT_THAT(request.metadata().filter_metadata(),
-                        Contains(Pair("untyped-ns", HasStructFields(Contains(
-                                                        IsStructString("key1", "value1"))))));
+        // Verify untyped metadata
+        EXPECT_THAT(request.metadata().filter_metadata(),
+                    Contains(Pair("untyped-ns",
+                                  HasStructFields(Contains(IsStructString("key1", "value1"))))));
 
-            // Verify typed metadata
-            const auto& typed_metadata = request.metadata().typed_filter_metadata();
-            EXPECT_THAT(typed_metadata, Contains(Key("typed-ns")));
-            const auto& actual_typed_value = typed_metadata.at("typed-ns");
-            EXPECT_EQ(actual_typed_value.type_url(), typed_value.type_url());
-            EXPECT_EQ(actual_typed_value.value(), typed_value.value());
-          }));
+        // Verify typed metadata
+        const auto& typed_metadata = request.metadata().typed_filter_metadata();
+        EXPECT_THAT(typed_metadata, Contains(Key("typed-ns")));
+        const auto& actual_typed_value = typed_metadata.at("typed-ns");
+        EXPECT_EQ(actual_typed_value.type_url(), typed_value.type_url());
+        EXPECT_EQ(actual_typed_value.value(), typed_value.value());
+      });
 
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   Buffer::OwnedImpl data("test");
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(data, false));
@@ -853,20 +838,18 @@ TEST_F(NetworkExtProcFilterTest, MetadataForwardingWithEmptyMetadata) {
 
   // This will capture the request that's sent to the external processor
   EXPECT_CALL(*stream_ptr, send(_, false))
-      .WillOnce(
-          testing::Invoke([](envoy::service::network_ext_proc::v3::ProcessingRequest&& request,
-                             bool /*end_stream*/) {
-            // Verify the request doesn't have metadata since no matching metadata exists
-            EXPECT_FALSE(request.has_metadata());
-          }));
+      .WillOnce([](envoy::service::network_ext_proc::v3::ProcessingRequest&& request,
+                   bool /*end_stream*/) {
+        // Verify the request doesn't have metadata since no matching metadata exists
+        EXPECT_FALSE(request.has_metadata());
+      });
 
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   Buffer::OwnedImpl data("test");
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(data, false));
@@ -955,12 +938,11 @@ TEST_F(NetworkExtProcFilterTest, WriteMessageTimeout) {
 
   EXPECT_CALL(*stream_ptr, send(_, false));
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   // Send write data which starts the timer
   EXPECT_CALL(write_callbacks_, disableClose(true));
@@ -999,12 +981,11 @@ TEST_F(NetworkExtProcFilterTest, TimeoutWithBothOperationsPending) {
 
   EXPECT_CALL(*stream_ptr, send(_, false)).Times(2); // Both read and write
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   // Send both read and write data
   EXPECT_CALL(read_callbacks_, disableClose(true));
@@ -1046,12 +1027,11 @@ TEST_F(NetworkExtProcFilterTest, TimerStopsOnResponse) {
 
   EXPECT_CALL(*stream_ptr, send(_, false));
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   // Send data which starts the timer
   EXPECT_CALL(read_callbacks_, disableClose(true));
@@ -1098,12 +1078,11 @@ TEST_F(NetworkExtProcFilterTest, WriteTimerStopsOnWriteResponse) {
 
   EXPECT_CALL(*stream_ptr, send(_, false));
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   // Expect write timer to be enabled when sending write data
   EXPECT_CALL(*write_timer, enableTimer(_, _));
@@ -1143,12 +1122,11 @@ TEST_F(NetworkExtProcFilterTest, TimeoutCleanupOnGrpcError) {
 
   EXPECT_CALL(*stream_ptr, send(_, false));
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   // Send data which starts the timer
   EXPECT_CALL(read_callbacks_, disableClose(true));
@@ -1186,12 +1164,11 @@ TEST_F(NetworkExtProcFilterTest, ZeroTimeoutDisabled) {
   auto stream = std::make_unique<NiceMock<MockExternalProcessorStream>>();
   EXPECT_CALL(*stream, send(_, false));
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   Buffer::OwnedImpl data("test");
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(data, false));
@@ -1509,12 +1486,11 @@ TEST_F(NetworkExtProcFilterTest, CloseSidestream) {
 
   EXPECT_CALL(*stream_ptr, send(_, false));
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   // Initial call, should intercept and send request
   Buffer::OwnedImpl data("test");
@@ -1546,12 +1522,11 @@ TEST_F(NetworkExtProcFilterTest, CloseSidestreamBalancedCallbacks) {
   EXPECT_CALL(*stream_ptr, send(_, false));
 
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   // Initial call should disable close callbacks
   EXPECT_CALL(read_callbacks_, disableClose(true));
@@ -1582,12 +1557,11 @@ TEST_F(NetworkExtProcFilterTest, CloseSidestreamMultipleOutstandingBalancedCallb
   EXPECT_CALL(*stream_ptr, send(_, false)).Times(3);
 
   EXPECT_CALL(*client_, start(_, _, _, _))
-      .WillOnce(testing::Invoke(
-          [&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
-              Http::AsyncClient::StreamOptions&,
-              Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
-            return std::move(stream);
-          }));
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
 
   // 3 initial calls should disable close callbacks each time
   EXPECT_CALL(read_callbacks_, disableClose(true)).Times(3);
@@ -1883,6 +1857,104 @@ TEST_F(NetworkExtProcFilterTest, MetadataForwardingSentOnlyOnceWhenFirstRequestH
     EXPECT_FALSE(req.has_metadata());
   });
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(data2, false));
+}
+
+TEST_F(NetworkExtProcFilterTest, SpuriousResponseWhenDirectionSkipped) {
+  // Configure process_read as SKIP and allow receiving dynamic metadata to verify side effects
+  // are skipped when a response is rejected as spurious.
+  auto config = createConfig(false);
+  config.mutable_processing_mode()->set_process_read(ProcessingMode::SKIP);
+  config.mutable_metadata_options()->mutable_receiving_namespaces()->add_untyped("allowed-ns");
+
+  auto filter_config = std::make_shared<Config>(config, scope_);
+  auto client = std::make_unique<NiceMock<MockExternalProcessorClient>>();
+  client_ = client.get();
+  filter_ = std::make_unique<NetworkExtProcFilter>(filter_config, std::move(client));
+  filter_->initializeReadFilterCallbacks(read_callbacks_);
+  filter_->initializeWriteFilterCallbacks(write_callbacks_);
+
+  ProcessingResponse read_response;
+  read_response.mutable_read_data()->set_data("unexpected_read");
+  read_response.set_connection_status(ProcessingResponse::CLOSE);
+  (*(*read_response.mutable_dynamic_metadata()->mutable_fields())["allowed-ns"]
+        .mutable_struct_value()
+        ->mutable_fields())["k"]
+      .set_string_value("v");
+
+  EXPECT_CALL(read_callbacks_, injectReadDataToFilterChain(_, _)).Times(0);
+  EXPECT_CALL(connection_, close(_, _)).Times(0);
+  EXPECT_CALL(stream_info_, setDynamicMetadata(_, _)).Times(0);
+
+  filter_->onReceiveMessage(Grpc::ResponsePtr<ProcessingResponse>(read_response));
+  EXPECT_EQ(1, getCounterValue("network_ext_proc.test_ext_proc.spurious_msgs_received"));
+  EXPECT_EQ(0, getCounterValue("network_ext_proc.test_ext_proc.stream_msgs_received"));
+  EXPECT_EQ(0, getCounterValue("network_ext_proc.test_ext_proc.read_data_injected"));
+
+  // Symmetric case: configure process_write as SKIP.
+  config = createConfig(false);
+  config.mutable_processing_mode()->set_process_write(ProcessingMode::SKIP);
+
+  filter_config = std::make_shared<Config>(config, scope_);
+  client = std::make_unique<NiceMock<MockExternalProcessorClient>>();
+  client_ = client.get();
+  filter_ = std::make_unique<NetworkExtProcFilter>(filter_config, std::move(client));
+  filter_->initializeReadFilterCallbacks(read_callbacks_);
+  filter_->initializeWriteFilterCallbacks(write_callbacks_);
+
+  ProcessingResponse write_response;
+  write_response.mutable_write_data()->set_data("unexpected_write");
+
+  EXPECT_CALL(write_callbacks_, injectWriteDataToFilterChain(_, _)).Times(0);
+  filter_->onReceiveMessage(Grpc::ResponsePtr<ProcessingResponse>(write_response));
+  EXPECT_EQ(2, getCounterValue("network_ext_proc.test_ext_proc.spurious_msgs_received"));
+  EXPECT_EQ(0, getCounterValue("network_ext_proc.test_ext_proc.stream_msgs_received"));
+  EXPECT_EQ(0, getCounterValue("network_ext_proc.test_ext_proc.write_data_injected"));
+}
+
+TEST_F(NetworkExtProcFilterTest, SpuriousResponseWithBothReadAndWriteData) {
+  ProcessingResponse response;
+  response.mutable_read_data()->set_data("read");
+  response.mutable_write_data()->set_data("write");
+
+  EXPECT_CALL(read_callbacks_, injectReadDataToFilterChain(_, _)).Times(0);
+  EXPECT_CALL(write_callbacks_, injectWriteDataToFilterChain(_, _)).Times(0);
+
+  filter_->onReceiveMessage(Grpc::ResponsePtr<ProcessingResponse>(response));
+  EXPECT_EQ(1, getCounterValue("network_ext_proc.test_ext_proc.spurious_msgs_received"));
+  EXPECT_EQ(0, getCounterValue("network_ext_proc.test_ext_proc.stream_msgs_received"));
+  EXPECT_EQ(0, getCounterValue("network_ext_proc.test_ext_proc.read_data_injected"));
+  EXPECT_EQ(0, getCounterValue("network_ext_proc.test_ext_proc.write_data_injected"));
+}
+
+TEST_F(NetworkExtProcFilterTest, SpuriousResponseLegacyBehaviorWhenRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.network_ext_proc_enforce_processing_mode", "false"}});
+
+  auto config = createConfig(false);
+  config.mutable_processing_mode()->set_process_write(ProcessingMode::SKIP);
+
+  auto filter_config = std::make_shared<Config>(config, scope_);
+  auto client = std::make_unique<NiceMock<MockExternalProcessorClient>>();
+  client_ = client.get();
+  filter_ = std::make_unique<NetworkExtProcFilter>(filter_config, std::move(client));
+  filter_->initializeReadFilterCallbacks(read_callbacks_);
+  filter_->initializeWriteFilterCallbacks(write_callbacks_);
+
+  ProcessingResponse write_response;
+  write_response.mutable_write_data()->set_data("legacy_write");
+
+  EXPECT_CALL(write_callbacks_, injectWriteDataToFilterChain(_, false));
+  filter_->onReceiveMessage(Grpc::ResponsePtr<ProcessingResponse>(write_response));
+  EXPECT_EQ(0, getCounterValue("network_ext_proc.test_ext_proc.spurious_msgs_received"));
+  EXPECT_EQ(1, getCounterValue("network_ext_proc.test_ext_proc.stream_msgs_received"));
+  EXPECT_EQ(1, getCounterValue("network_ext_proc.test_ext_proc.write_data_injected"));
+
+  // Verify disable_count_write_ did not underflow when no write request was in flight.
+  EXPECT_CALL(write_callbacks_, disableClose(true));
+  filter_->updateCloseCallbackStatus(true, false);
+  EXPECT_CALL(write_callbacks_, disableClose(false));
+  filter_->updateCloseCallbackStatus(false, false);
 }
 
 } // namespace

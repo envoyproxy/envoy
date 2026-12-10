@@ -24,12 +24,14 @@ Configuration
 
 A simple example configuration of a Lua cluster:
 
-.. literalinclude:: /start/sandboxes/_include/lua-cluster-specifier/envoy.yaml
-    :language: yaml
-    :lines: 22-40
-    :emphasize-lines: 3-17
-    :linenos:
-    :caption: :download:`lua-cluster-specifier.yaml </start/sandboxes/_include/lua-cluster-specifier/envoy.yaml>`
+.. yamlinclude:: /start/sandboxes/_include/lua-cluster-specifier/envoy.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=example_hosts]
+       routes[0]
+       route.inline_cluster_specifier_plugin
 
 The Lua script defined in
 :ref:`source_code <envoy_v3_api_field_extensions.router.cluster_specifiers.lua.v3.LuaConfig.source_code>`

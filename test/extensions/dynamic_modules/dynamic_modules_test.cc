@@ -13,12 +13,14 @@
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/mocks/init/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
+#include "test/test_common/environment.h"
 #include "test/test_common/logging.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "absl/strings/ascii.h"
+#include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -57,6 +59,55 @@ TEST(DynamicModuleTestGeneral, TruncatedSharedObject) {
                 HasStatusCode(absl::StatusCode::kInvalidArgument));
   });
   std::filesystem::remove(truncated);
+}
+
+// The parameter is the value of the dynamic_modules_rerun_failed_program_init runtime guard.
+class RerunFailedProgramInitTest : public testing::TestWithParam<bool> {
+protected:
+  RerunFailedProgramInitTest() {
+    scoped_runtime_.mergeValues(
+        {{"envoy.reloadable_features.dynamic_modules_rerun_failed_program_init",
+          GetParam() ? "true" : "false"}});
+  }
+
+  TestScopedRuntime scoped_runtime_;
+};
+
+INSTANTIATE_TEST_SUITE_P(RuntimeGuard, RerunFailedProgramInitTest, testing::Bool(),
+                         testing::PrintToStringParamName());
+
+TEST_P(RerunFailedProgramInitTest, NextLoadAfterAFailedProgramInit) {
+  // Every run loads a copy of its own, since do_not_close keeps the module loaded after its program
+  // init function fails.
+  static int runs = 0;
+  const std::filesystem::path path =
+      TestEnvironment::temporaryPath(absl::StrCat("program_init_fail_once_", ++runs, ".so"));
+  // A copy that an earlier process left behind is read-only, like the shared object that it copies.
+  std::filesystem::remove(path);
+  std::filesystem::copy_file(testSharedObjectPath("program_init_fail_once", "c"), path);
+  EXPECT_LOG_CONTAINS("error", "envoy_dynamic_module_on_program_init returned null", {
+    EXPECT_THAT(newDynamicModule(path, /*do_not_close=*/true),
+                HasStatusCode(absl::StatusCode::kInvalidArgument));
+  });
+  absl::StatusOr<DynamicModulePtr> module = newDynamicModule(path, /*do_not_close=*/true);
+  ASSERT_OK(module);
+  const auto get_init_calls = (*module)->getFunctionPointer<int (*)()>("get_init_calls");
+  ASSERT_OK(get_init_calls);
+  // Without the runtime guard, the next load uses the module without its program init function.
+  EXPECT_EQ(GetParam() ? 2 : 1, (*get_init_calls)());
+}
+
+TEST(DynamicModuleTestGeneral, ProgramInitRunsAgainAfterTheModuleIsUnloaded) {
+  for (int load = 0; load < 2; ++load) {
+    SCOPED_TRACE(load);
+    absl::StatusOr<DynamicModulePtr> module =
+        newDynamicModule(testSharedObjectPath("program_init_count", "c"), /*do_not_close=*/false);
+    ASSERT_OK(module);
+    const auto get_init_calls = (*module)->getFunctionPointer<int (*)()>("get_init_calls");
+    ASSERT_OK(get_init_calls);
+    // The previous load unloaded its copy, so every load initializes a fresh one.
+    EXPECT_EQ(1, (*get_init_calls)());
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(LanguageTests, DynamicModuleTestLanguages, testing::Values("c", "rust"),
@@ -205,6 +256,10 @@ TEST(CreateDynamicModulesByName, EnvoyDynamicModulesSearchPathNotSetFallbackToCw
   std::filesystem::copy(test_lib, staged_lib);
   absl::StatusOr<DynamicModulePtr> module = newDynamicModuleByName("foo", false);
   EXPECT_OK(module) << "Failed to load module";
+  // Unload the module first, since Windows cannot delete a loaded DLL.
+  if (module.ok()) {
+    module->reset();
+  }
   std::filesystem::remove(staged_lib);
 }
 
@@ -219,6 +274,10 @@ TEST(CreateDynamicModulesByName, DlopenDefaultSearchPath) {
   EXPECT_OK(module) << "Failed to load module";
 
   TestEnvironment::unsetEnvVar("ENVOY_DYNAMIC_MODULES_SEARCH_PATH");
+  // Unload the module first, since Windows cannot delete a loaded DLL.
+  if (module.ok()) {
+    module->reset();
+  }
   std::filesystem::remove(staged_lib);
 }
 
@@ -469,16 +528,24 @@ TEST(NewDynamicModuleFromBytes, RepeatedLoadReusesDlopenHandle) {
       std::filesystem::temp_directory_path() / fmt::format("envoy_dynamic_module_{}.so", sha256);
   std::filesystem::remove(temp_path);
 
+#ifdef WIN32
+  // Windows cannot delete a loaded DLL, so let the module unload once both handles are released
+  // instead of pinning it for the rest of the process.
+  constexpr bool do_not_close = false;
+#else
+  constexpr bool do_not_close = true;
+#endif
+
   // First load writes and loads the module.
   absl::StatusOr<DynamicModulePtr> module1 =
-      newDynamicModuleFromBytes(module_bytes, sha256, true, false);
+      newDynamicModuleFromBytes(module_bytes, sha256, do_not_close, false);
   ASSERT_OK(module1);
   ASSERT_TRUE(std::filesystem::exists(temp_path));
 
   // Second load with the same sha256 — writes again but the RTLD_NOLOAD check in
   // newDynamicModule returns the existing handle, so the init function is not called twice.
   absl::StatusOr<DynamicModulePtr> module2 =
-      newDynamicModuleFromBytes(module_bytes, sha256, true, false);
+      newDynamicModuleFromBytes(module_bytes, sha256, do_not_close, false);
   ASSERT_OK(module2);
 
   // Cleanup.
@@ -603,12 +670,18 @@ TEST_F(NewDynamicModuleByConfigTest, RemoteCacheHitLoads) {
   std::filesystem::create_directories(cached.parent_path());
   std::filesystem::copy_file(module_path, cached,
                              std::filesystem::copy_options::overwrite_existing);
+  // The copy keeps the read-only attribute of the Bazel output on Windows, which would prevent
+  // removing or overwriting the cached file later.
+  std::filesystem::permissions(cached, std::filesystem::perms::owner_write,
+                               std::filesystem::perm_options::add);
 
   auto result = newDynamicModuleByConfig(makeRemoteConfig(sha), "test_module", context_);
   ASSERT_OK(result);
   EXPECT_NE(result->loaded, nullptr);
   EXPECT_EQ(result->async, nullptr);
 
+  // Unload the module first, since Windows cannot delete a loaded DLL.
+  result->loaded.reset();
   std::filesystem::remove(cached);
 }
 

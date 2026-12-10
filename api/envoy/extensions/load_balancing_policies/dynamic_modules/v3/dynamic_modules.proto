@@ -21,6 +21,14 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // This enables custom load balancing algorithms to be implemented in dynamic modules
 // (shared libraries loaded at runtime).
 //
+// A dynamic module load balancer configured as a cluster's own policy can keep a cluster added
+// after startup warming until the module calls
+// ``envoy_dynamic_module_callback_lb_config_signal_init_complete``. The wait has no timeout, so
+// a module that never calls it keeps the cluster warming, which under ADS also pauses CDS
+// (including across a reconnect); setting :ref:`wait_for_warm_on_init
+// <envoy_v3_api_field_config.cluster.v3.Cluster.wait_for_warm_on_init>` to false stops that
+// CDS pause and the cluster stays warming.
+//
 // The dynamic module must implement the load balancer ABI functions defined in
 // :repo:`abi.h <source/extensions/dynamic_modules/abi/abi.h>`.
 // [#extension: envoy.load_balancing_policies.dynamic_modules]
