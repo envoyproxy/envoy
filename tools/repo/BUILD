@@ -12,9 +12,9 @@ py_binary(
         "$(location //:OWNERS.md)",
     ],
     data = [
+        "//:OWNERS.md",
         "//:reviewers.yaml",
         "//tools/oncall:rotation.yaml",
-        "//:OWNERS.md",
     ],
     visibility = ["//visibility:public"],
     deps = [
