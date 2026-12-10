@@ -93,8 +93,8 @@ on:
         default: ""
 
 env:
-  _TS_0: &ts-envoy-ci-report envoyproxy/toolshed/actions/envoy/ci/report@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
-  _TS_1: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_0: &ts-envoy-ci-report envoyproxy/toolshed/actions/envoy/ci/report@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_1: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
   # The CI site, which is released with the toolshed's bins. It is deployed when this changes.
   CI_SITE_RELEASE: bins-v0.2.40
   CI_SITE_VERSION: 0.4.0
