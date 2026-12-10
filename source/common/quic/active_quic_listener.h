@@ -147,7 +147,12 @@ public:
   }
 
   static absl::StatusOr<Extensions::TransportSockets::Tls::CertCompression::Algorithms>
-  certCompressionForListener(const envoy::config::listener::v3::Listener& config);
+  certCompressionForListener(const envoy::config::listener::v3::Listener& config,
+                             ProtobufMessage::ValidationVisitor& validation_visitor);
+
+  const Extensions::TransportSockets::Tls::CertCompression::Algorithms& certCompression() const {
+    return cert_compression_;
+  }
 
 protected:
   const Extensions::TransportSockets::Tls::CertCompression::Algorithms cert_compression_;

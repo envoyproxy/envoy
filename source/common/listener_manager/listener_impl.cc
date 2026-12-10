@@ -842,7 +842,8 @@ ListenerImpl::buildUdpListenerFactory(const envoy::config::listener::v3::Listene
           "doesn't work with connection balancer.");
     }
     absl::Status creation_status = absl::OkStatus();
-    auto cert_compression = Quic::ActiveQuicListenerFactory::certCompressionForListener(config);
+    auto cert_compression =
+        Quic::ActiveQuicListenerFactory::certCompressionForListener(config, validation_visitor_);
     RETURN_IF_NOT_OK_REF(cert_compression.status());
     auto quic_listener_factory = std::make_unique<Quic::ActiveQuicListenerFactory>(
         config.udp_listener_config().quic_options(), concurrency, quic_stat_names_,
@@ -1320,11 +1321,14 @@ ListenerImpl::supportUpdateFilterChain(const envoy::config::listener::v3::Listen
 #ifdef ENVOY_ENABLE_QUIC
   // In place updates keep the QUIC listener's SSL_CTX, where certificate compression is set.
   if (new_config.udp_listener_config().has_quic_options()) {
-    const auto old_compression =
-        Quic::ActiveQuicListenerFactory::certCompressionForListener(configInternal());
-    const auto new_compression =
-        Quic::ActiveQuicListenerFactory::certCompressionForListener(new_config);
-    if (!old_compression.ok() || !new_compression.ok() || *old_compression != *new_compression) {
+    const auto* quic_listener_factory = udp_listener_config_ == nullptr
+                                            ? nullptr
+                                            : dynamic_cast<const Quic::ActiveQuicListenerFactory*>(
+                                                  udp_listener_config_->listener_factory_.get());
+    const auto new_compression = Quic::ActiveQuicListenerFactory::certCompressionForListener(
+        new_config, validation_visitor_);
+    if (quic_listener_factory == nullptr || !new_compression.ok() ||
+        quic_listener_factory->certCompression() != *new_compression) {
       return InPlaceUpdate::None;
     }
   }

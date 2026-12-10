@@ -521,15 +521,14 @@ ActiveQuicListenerFactory::createActiveQuicListener(
 
 absl::StatusOr<Extensions::TransportSockets::Tls::CertCompression::Algorithms>
 ActiveQuicListenerFactory::certCompressionForListener(
-    const envoy::config::listener::v3::Listener& config) {
+    const envoy::config::listener::v3::Listener& config,
+    ProtobufMessage::ValidationVisitor& validation_visitor) {
   using Extensions::TransportSockets::Tls::CertCompression;
   std::optional<CertCompression::Algorithms> result;
   auto add = [&](const envoy::config::listener::v3::FilterChain& filter_chain) -> absl::Status {
     envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport quic_transport;
-    if (!MessageUtil::unpackTo(filter_chain.transport_socket().typed_config(), quic_transport)
-             .ok()) {
-      return absl::OkStatus();
-    }
+    RETURN_IF_NOT_OK(Config::Utility::translateOpaqueConfig(
+        filter_chain.transport_socket().typed_config(), validation_visitor, quic_transport));
     const CertCompression::Algorithms algorithms = CertCompression::enabledAlgorithms(
         quic_transport.downstream_tls_context().common_tls_context().certificate_compression(),
         /*quic=*/true);
