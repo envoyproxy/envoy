@@ -8,6 +8,8 @@
 #include "envoy/extensions/request_id/uuid/v3/uuid.pb.h"
 #include "envoy/extensions/upstreams/http/tcp/v3/tcp_connection_pool.pb.h"
 
+#include "source/common/http/utility.h"
+
 #include "test/integration/filters/add_header_filter.pb.h"
 #include "test/integration/filters/stop_and_continue_filter_config.pb.h"
 #include "test/integration/filters/test_filters.pb.h"
@@ -2681,6 +2683,97 @@ TEST_P(TcpTunnelingIntegrationTest, UpstreamRstAfterCompleteResponseNotPropagate
   tcp_client_->close();
 }
 
+// Downstream AbortReset (client abandoned the connection) must still reset the CONNECT stream
+// immediately — same policy as TcpUpstream's propagate_downstream_rst_to_upstream. Even when
+// request bytes are flow-control blocked in pending_send, the HttpDrainer must not kick in.
+TEST_P(TcpTunnelingIntegrationTest, DownstreamAbortResetWhileRequestBufferedDoesNotDrain) {
+  if (upstreamProtocol() != Http::CodecType::HTTP2) {
+    return;
+  }
+  if (GetParam().tunneling_with_upstream_filters) {
+    return;
+  }
+
+  const uint32_t peer_window = 65535;
+  envoy::config::core::v3::Http2ProtocolOptions http2_options =
+      ::Envoy::Http2::Utility::initializeAndValidateOptions(
+          envoy::config::core::v3::Http2ProtocolOptions())
+          .value();
+  http2_options.mutable_initial_stream_window_size()->set_value(peer_window);
+  http2_options.mutable_initial_connection_window_size()->set_value(peer_window);
+  mergeOptions(http2_options);
+
+  const uint32_t size = peer_window * 4;
+  config_helper_.setUpstreamHttp2WindowSize(size * 2, size * 2);
+
+  initialize();
+  setUpConnection(fake_upstream_connection_);
+
+  upstream_request_->readDisable(true);
+  upstream_request_->encodeData("sync", false);
+  ASSERT_TRUE(tcp_client_->waitForData(4));
+
+  ASSERT_TRUE(tcp_client_->write(std::string(size, 'a'), false));
+  test_server_->waitForGauge("cluster.cluster_0.http2.pending_send_bytes", Ge(1));
+
+  tcp_client_->close(Network::ConnectionCloseType::AbortReset);
+
+  ASSERT_TRUE(upstream_request_->waitForReset());
+  EXPECT_EQ(0, test_server_->gauge("tcp.tcp_stats.upstream_flush_active")->value());
+  EXPECT_EQ(0, test_server_->counter("tcp.tcp_stats.upstream_flush_total")->value());
+}
+
+// Same AbortReset + flow-blocked shape as above, but with
+// propagate_downstream_rst_to_upstream disabled so canDrain() no longer treats RemoteReset as an
+// abort. The CONNECT stream should enter the drain path instead of resetting immediately.
+TEST_P(TcpTunnelingIntegrationTest, DownstreamAbortResetDrainsWhenRstPropagationDisabled) {
+  if (upstreamProtocol() != Http::CodecType::HTTP2) {
+    return;
+  }
+  if (GetParam().tunneling_with_upstream_filters) {
+    return;
+  }
+
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.propagate_downstream_rst_to_upstream", "false");
+
+  const uint32_t peer_window = 65535;
+  envoy::config::core::v3::Http2ProtocolOptions http2_options =
+      ::Envoy::Http2::Utility::initializeAndValidateOptions(
+          envoy::config::core::v3::Http2ProtocolOptions())
+          .value();
+  http2_options.mutable_initial_stream_window_size()->set_value(peer_window);
+  http2_options.mutable_initial_connection_window_size()->set_value(peer_window);
+  mergeOptions(http2_options);
+
+  const uint32_t size = peer_window * 4;
+  config_helper_.setUpstreamHttp2WindowSize(size * 2, size * 2);
+
+  initialize();
+  setUpConnection(fake_upstream_connection_);
+
+  upstream_request_->readDisable(true);
+  upstream_request_->encodeData("sync", false);
+  ASSERT_TRUE(tcp_client_->waitForData(4));
+
+  ASSERT_TRUE(tcp_client_->write(std::string(size, 'a'), true));
+  test_server_->waitForGauge("cluster.cluster_0.http2.pending_send_bytes", Ge(1));
+
+  tcp_client_->close(Network::ConnectionCloseType::AbortReset);
+
+  upstream_request_->encodeData(1, false);
+
+  test_server_->waitForGauge("tcp.tcp_stats.upstream_flush_active", Eq(1));
+  EXPECT_EQ(1, test_server_->counter("tcp.tcp_stats.upstream_flush_total")->value());
+
+  upstream_request_->readDisable(false);
+  ASSERT_TRUE(upstream_request_->waitForData(*dispatcher_, size));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+
+  upstream_request_->encodeData(0, true);
+  test_server_->waitForGauge("tcp.tcp_stats.upstream_flush_active", Eq(0));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     IpAndHttpVersions, TcpTunnelingIntegrationTest,
     testing::ValuesIn(BaseTcpTunnelingIntegrationTest::getProtocolTestParams(
@@ -2808,6 +2901,139 @@ TEST_P(TcpTunnelingIntegrationTestSimTime,
     ASSERT_TRUE(upstream_request_->waitForReset());
   }
   tcp_client_->close();
+}
+
+// Clean half-close with DATA still flow-blocked, then Envoy closes the downstream via idle
+// timeout (LocalClose — not AbortReset). The CONNECT stream should be handed to HttpDrainer so
+// pending_send is flushed when the window reopens, instead of being dropped by resetEncoder.
+TEST_P(TcpTunnelingIntegrationTestSimTime, DownstreamHalfCloseDrainFlushesWhenWindowReopens) {
+  if (upstreamProtocol() != Http::CodecType::HTTP2) {
+    return;
+  }
+  if (GetParam().tunneling_with_upstream_filters) {
+    // CombinedUpstream still always resets on downstream close; deferred.
+    return;
+  }
+
+  const auto idle_timeout = 5; // seconds
+  config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) -> void {
+    auto* listener = bootstrap.mutable_static_resources()->mutable_listeners(1);
+    auto* filter_chain = listener->mutable_filter_chains(0);
+    auto* config_blob = filter_chain->mutable_filters(0)->mutable_typed_config();
+
+    ASSERT_TRUE(config_blob->Is<envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy>());
+    auto tcp_proxy_config =
+        MessageUtil::anyConvert<envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy>(
+            *config_blob);
+    tcp_proxy_config.mutable_idle_timeout()->CopyFrom(
+        ProtobufUtil::TimeUtil::SecondsToDuration(idle_timeout));
+    std::ignore = config_blob->PackFrom(tcp_proxy_config);
+  });
+
+  const uint32_t peer_window = 65535;
+  envoy::config::core::v3::Http2ProtocolOptions http2_options =
+      ::Envoy::Http2::Utility::initializeAndValidateOptions(
+          envoy::config::core::v3::Http2ProtocolOptions())
+          .value();
+  http2_options.mutable_initial_stream_window_size()->set_value(peer_window);
+  http2_options.mutable_initial_connection_window_size()->set_value(peer_window);
+  mergeOptions(http2_options);
+
+  const uint32_t size = peer_window * 4;
+  config_helper_.setUpstreamHttp2WindowSize(size * 2, size * 2);
+
+  initialize();
+  setUpConnection(fake_upstream_connection_);
+
+  // Hold the peer window closed after consuming the initial window.
+  upstream_request_->readDisable(true);
+  upstream_request_->encodeData("sync", false);
+  ASSERT_TRUE(tcp_client_->waitForData(4));
+
+  // end_stream encoded → write_half_closed_, while overflow stays in pending_send.
+  ASSERT_TRUE(tcp_client_->write(std::string(size, 'a'), true));
+  test_server_->waitForGauge("cluster.cluster_0.http2.pending_send_bytes", Ge(1));
+  const uint64_t pending_before_close =
+      test_server_->gauge("cluster.cluster_0.http2.pending_send_bytes")->value();
+  ASSERT_GT(pending_before_close, 0);
+
+  // Envoy LocalClose via idle timeout: clean wind-down, not a client AbortReset.
+  timeSystem().advanceTimeAndRun(std::chrono::seconds(idle_timeout), *dispatcher_,
+                                 Event::Dispatcher::RunType::NonBlock);
+
+  test_server_->waitForGauge("tcp.tcp_stats.upstream_flush_active", Eq(1));
+  EXPECT_EQ(1, test_server_->counter("tcp.tcp_stats.upstream_flush_total")->value());
+  // Still buffered — drain started instead of dropping pending_send via reset.
+  EXPECT_GE(test_server_->gauge("cluster.cluster_0.http2.pending_send_bytes")->value(), 1);
+
+  // Re-open the window; drained stream should flush the buffered request body.
+  upstream_request_->readDisable(false);
+  ASSERT_TRUE(upstream_request_->waitForData(*dispatcher_, size));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  test_server_->waitForGauge("cluster.cluster_0.http2.pending_send_bytes", Eq(0));
+
+  // Finish the upstream response; the drain should complete cleanly without a stream reset.
+  upstream_request_->encodeData(0, true);
+  test_server_->waitForGauge("tcp.tcp_stats.upstream_flush_active", Eq(0));
+}
+
+// Same clean half-close + flow-blocked setup, but the peer window never reopens. The HttpDrainer
+// idle timeout must force the stream closed so a stuck window cannot leak the stream.
+TEST_P(TcpTunnelingIntegrationTestSimTime, DownstreamHalfCloseStuckWindowDrainTimesOut) {
+  if (upstreamProtocol() != Http::CodecType::HTTP2) {
+    return;
+  }
+  if (GetParam().tunneling_with_upstream_filters) {
+    return;
+  }
+
+  const auto idle_timeout = 5; // seconds
+  config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) -> void {
+    auto* listener = bootstrap.mutable_static_resources()->mutable_listeners(1);
+    auto* filter_chain = listener->mutable_filter_chains(0);
+    auto* config_blob = filter_chain->mutable_filters(0)->mutable_typed_config();
+
+    ASSERT_TRUE(config_blob->Is<envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy>());
+    auto tcp_proxy_config =
+        MessageUtil::anyConvert<envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy>(
+            *config_blob);
+    tcp_proxy_config.mutable_idle_timeout()->CopyFrom(
+        ProtobufUtil::TimeUtil::SecondsToDuration(idle_timeout));
+    std::ignore = config_blob->PackFrom(tcp_proxy_config);
+  });
+
+  const uint32_t peer_window = 65535;
+  envoy::config::core::v3::Http2ProtocolOptions http2_options =
+      ::Envoy::Http2::Utility::initializeAndValidateOptions(
+          envoy::config::core::v3::Http2ProtocolOptions())
+          .value();
+  http2_options.mutable_initial_stream_window_size()->set_value(peer_window);
+  http2_options.mutable_initial_connection_window_size()->set_value(peer_window);
+  mergeOptions(http2_options);
+
+  const uint32_t size = peer_window * 4;
+  config_helper_.setUpstreamHttp2WindowSize(size * 2, size * 2);
+
+  initialize();
+  setUpConnection(fake_upstream_connection_);
+
+  upstream_request_->readDisable(true);
+  upstream_request_->encodeData("sync", false);
+  ASSERT_TRUE(tcp_client_->waitForData(4));
+
+  ASSERT_TRUE(tcp_client_->write(std::string(size, 'a'), true));
+  test_server_->waitForGauge("cluster.cluster_0.http2.pending_send_bytes", Ge(1));
+
+  // First idle timeout: Filter LocalClose → drain starts (timer handed to HttpDrainer).
+  timeSystem().advanceTimeAndRun(std::chrono::seconds(idle_timeout), *dispatcher_,
+                                 Event::Dispatcher::RunType::NonBlock);
+  test_server_->waitForGauge("tcp.tcp_stats.upstream_flush_active", Eq(1));
+
+  // Second idle timeout: HttpDrainer cancels the stuck drain via resetStream.
+  timeSystem().advanceTimeAndRun(std::chrono::seconds(idle_timeout), *dispatcher_,
+                                 Event::Dispatcher::RunType::NonBlock);
+  test_server_->waitForGauge("tcp.tcp_stats.upstream_flush_active", Eq(0));
+  ASSERT_TRUE(upstream_request_->waitForReset());
 }
 
 // Excluded HTTP/3 protocol tests as they are crashing under simulated time.

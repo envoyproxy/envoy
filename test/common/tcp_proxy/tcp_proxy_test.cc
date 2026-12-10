@@ -32,6 +32,8 @@
 #include "test/common/tcp_proxy/tcp_proxy_test_base.h"
 #include "test/common/upstream/utility.h"
 #include "test/mocks/buffer/mocks.h"
+#include "test/mocks/http/mocks.h"
+#include "test/mocks/http/stream_encoder.h"
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/server/factory_context.h"
 #include "test/mocks/ssl/mocks.h"
@@ -52,6 +54,7 @@ namespace TcpProxy {
 namespace {
 
 using ::testing::_;
+using testing::AnyNumber;
 using testing::AnyOf;
 using ::testing::DoAll;
 using testing::HasSubstr;
@@ -2102,6 +2105,120 @@ TEST_P(TcpProxyTest, UpstreamFlushReceiveUpstreamData) {
   EXPECT_CALL(*upstream_connections_.at(0), close(Network::ConnectionCloseType::NoFlush));
   upstream_callbacks_->onUpstreamData(buffer, false);
 }
+
+// Builds a standalone HttpUpstream (not wired to a running Filter) for exercising HttpDrainer /
+// UpstreamDrainManager::add(..., std::unique_ptr<GenericUpstream>&&, ...) directly, the same way
+// Filter::onDownstreamEvent() hands a draining HTTP CONNECT stream off to the drain manager.
+class TcpProxyHttpDrainerTest : public TcpProxyTest {
+public:
+  // Hands a freshly built HttpUpstream off to the drain manager, using whatever idle timer/
+  // timeout the test configured beforehand via idle_timer_arg_/idle_timeout_arg_.
+  void setUpHttpDrain() {
+    EXPECT_CALL(encoder_, getStream()).Times(AnyNumber());
+    EXPECT_CALL(encoder_, encodeHeaders(_, false));
+    EXPECT_CALL(encoder_, http1StreamEncoderOptions()).Times(AnyNumber());
+    EXPECT_CALL(encoder_, enableTcpTunneling()).Times(AnyNumber());
+
+    envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();
+    config.mutable_tunneling_config()->set_hostname("foo.lyft.com:443");
+    configure(config);
+    const TunnelingConfigHelper& tunneling_config = config_->tunnelingConfigHelper().ref();
+
+    auto http_upstream =
+        std::make_unique<HttpUpstream>(*http_upstream_callbacks_, tunneling_config,
+                                       downstream_stream_info_, Http::CodecType::HTTP2);
+    http_upstream->setRequestEncoder(encoder_, true);
+    // Simulate the downstream side having already finished writing, which is the state
+    // HttpUpstream::canDrain() requires before Filter::onDownstreamEvent() would hand the stream
+    // off to the drain manager in the first place.
+    http_upstream->doneWriting();
+
+    config_->drainManager().add(config_->sharedConfig(), std::move(http_upstream),
+                                http_upstream_callbacks_, std::move(idle_timer_arg_),
+                                idle_timeout_arg_, /*upstream_host=*/nullptr,
+                                filter_callbacks_.connection_.dispatcher_);
+  }
+
+  NiceMock<StreamInfo::MockStreamInfo> downstream_stream_info_;
+  Http::MockRequestEncoder encoder_;
+  // parent_ is left null; it is only read before drain() is called, which setUpHttpDrain()'s
+  // call to add() does immediately, so all subsequent dispatch goes to the HttpDrainer instead.
+  std::shared_ptr<Filter::UpstreamCallbacks> http_upstream_callbacks_{
+      std::make_shared<Filter::UpstreamCallbacks>(nullptr)};
+  Event::TimerPtr idle_timer_arg_;
+  std::optional<std::chrono::milliseconds> idle_timeout_arg_;
+};
+
+// Tests that draining an HTTP CONNECT stream works with an idle timeout configured, but the
+// stream finishes draining before the timer expires.
+TEST_P(TcpProxyHttpDrainerTest, HttpUpstreamFlushTimeoutConfigured) {
+  idle_timeout_arg_ = std::chrono::milliseconds(1000);
+  Event::MockTimer* idle_timer = new Event::MockTimer(&filter_callbacks_.connection_.dispatcher_);
+  idle_timer_arg_ = filter_callbacks_.connection_.dispatcher_.createTimer(
+      [callbacks = http_upstream_callbacks_]() { callbacks->onIdleTimeout(); });
+
+  EXPECT_CALL(*idle_timer, enableTimer(std::chrono::milliseconds(1000), _));
+  setUpHttpDrain();
+
+  EXPECT_EQ(1U, config_->stats().upstream_flush_active_.value());
+
+  // Simulate flush complete.
+  EXPECT_CALL(*idle_timer, disableTimer());
+  http_upstream_callbacks_->onEvent(Network::ConnectionEvent::LocalClose);
+  EXPECT_EQ(1U, config_->stats().upstream_flush_total_.value());
+  EXPECT_EQ(0U, config_->stats().upstream_flush_active_.value());
+  EXPECT_EQ(0U, config_->stats().idle_timeout_.value());
+  // Flush completion only deferred-deletes the HttpDrainer; destroy it now while encoder_ is
+  // still valid (same lifetime issue as the removed HttpUpstreamFlushNoTimeout test).
+  filter_callbacks_.connection_.dispatcher_.clearDeferredDeleteList();
+}
+
+// Tests that draining an HTTP CONNECT stream resets it when the idle timeout fires.
+TEST_P(TcpProxyHttpDrainerTest, HttpUpstreamFlushTimeoutExpired) {
+  idle_timeout_arg_ = std::chrono::milliseconds(1000);
+  Event::MockTimer* idle_timer = new Event::MockTimer(&filter_callbacks_.connection_.dispatcher_);
+  idle_timer_arg_ = filter_callbacks_.connection_.dispatcher_.createTimer(
+      [callbacks = http_upstream_callbacks_]() { callbacks->onIdleTimeout(); });
+
+  EXPECT_CALL(*idle_timer, enableTimer(std::chrono::milliseconds(1000), _));
+  setUpHttpDrain();
+
+  EXPECT_EQ(1U, config_->stats().upstream_flush_active_.value());
+
+  // Idle timeout fires: cancelDrain() forces the stream closed via a reset.
+  EXPECT_CALL(encoder_.stream_, resetStream(Http::StreamResetReason::LocalReset));
+  EXPECT_CALL(*idle_timer, disableTimer());
+  idle_timer->invokeCallback();
+  EXPECT_EQ(1U, config_->stats().upstream_flush_total_.value());
+  EXPECT_EQ(0U, config_->stats().upstream_flush_active_.value());
+  EXPECT_EQ(1U, config_->stats().idle_timeout_.value());
+  filter_callbacks_.connection_.dispatcher_.clearDeferredDeleteList();
+}
+
+// Unlike TcpDrainer, HttpDrainer must not cancel the drain just because upstream data arrives:
+// the bug this drain exists for is exactly the case where the upstream keeps responding while the
+// request body is still flow-control blocked, so the data is discarded and draining continues.
+TEST_P(TcpProxyHttpDrainerTest, HttpUpstreamFlushDiscardsReceivedUpstreamData) {
+  setUpHttpDrain();
+
+  EXPECT_EQ(1U, config_->stats().upstream_flush_active_.value());
+
+  Buffer::OwnedImpl buffer("a");
+  EXPECT_CALL(encoder_.stream_, resetStream(_)).Times(0);
+  http_upstream_callbacks_->onUpstreamData(buffer, false);
+
+  // Still draining: the data was discarded, not treated as a signal to cancel the drain.
+  EXPECT_EQ(1U, config_->stats().upstream_flush_active_.value());
+  EXPECT_EQ(1U, config_->stats().upstream_flush_total_.value());
+
+  // Complete the drain while encoder_ is still valid so fixture teardown does not MSAN.
+  EXPECT_CALL(encoder_.stream_, resetStream(Http::StreamResetReason::LocalReset));
+  http_upstream_callbacks_->onIdleTimeout();
+  filter_callbacks_.connection_.dispatcher_.clearDeferredDeleteList();
+}
+
+INSTANTIATE_TEST_SUITE_P(TcpProxyTests, TcpProxyHttpDrainerTest,
+                         testing::ValuesIn(TcpProxyTest::getRuntimeFlagsForTest()));
 
 TEST_P(TcpProxyTest, UpstreamSocketOptionsReturnedEmpty) {
   setup(1);
