@@ -28,6 +28,7 @@
 #include "test/mocks/stats/mocks.h"
 #include "test/mocks/thread_local/mocks.h"
 #include "test/test_common/logging.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/thread_factory_for_test.h"
 #include "test/test_common/utility.h"
 
@@ -84,6 +85,19 @@ public:
   static bool histogramDeletesPending(const ThreadLocalStoreImpl& store) {
     return !store.histogram_deleter_.empty();
   }
+};
+
+// Sets `envoy.restart_features.defer_stat_deletion` while in scope. `initializeThreading()` reads
+// it, so construct this first.
+class ScopedDeferStatDeletion {
+public:
+  explicit ScopedDeferStatDeletion(bool enabled = true) {
+    scoped_runtime_.mergeValues(
+        {{"envoy.restart_features.defer_stat_deletion", enabled ? "true" : "false"}});
+  }
+
+private:
+  TestScopedRuntime scoped_runtime_;
 };
 
 class StatsThreadLocalStoreTest : public testing::Test {
@@ -536,8 +550,8 @@ TEST_F(StatsThreadLocalStoreTest, BasicScope) {
 
 TEST_F(StatsThreadLocalStoreTest, HistogramScopeOverlap) {
   InSequence s;
-  // A real main dispatcher, run only by this thread, performs scope cleanup and the deferred
-  // deletion of released histograms, which also clears them from the TLS caches.
+  // A real main dispatcher, run only by this thread, runs the scope cleanup and clears released
+  // histograms from the TLS caches, which with deferred stat deletion happens as it deletes them.
   Api::ApiPtr api = Api::createApiForTest();
   Event::DispatcherPtr main_dispatcher = api->allocateDispatcher("test_main");
   store_->initializeThreading(*main_dispatcher, tls_);
@@ -756,7 +770,10 @@ TEST_F(StatsThreadLocalStoreTest, ScopeDelete) {
   EXPECT_EQ(1UL, store_->counters().size());
 
   EXPECT_EQ(1L, c1.use_count());
-  EXPECT_CALL(main_thread_dispatcher_, post(_));
+  if (alloc_.deferredDeleteActive()) {
+    // The counter is queued for deletion on the main thread, which `enqueue()` posts to.
+    EXPECT_CALL(main_thread_dispatcher_, post(_));
+  }
   c1.reset();
   // Removing the counter from the local variable, should now remove it from the
   // allocator.
@@ -2574,16 +2591,17 @@ TEST_F(StatsThreadLocalStoreTest, HistogramDestructionShutdownRace) {
     scope1->histogramFromString("h1", Histogram::Unit::Unspecified);
   }
 
-  // Run posted tasks so `clearScopesFromCaches()` drops the last reference to h1,
-  // queueing it on the histogram deleter.
+  // Run posted tasks so `clearScopesFromCaches()` drops the last reference to h1. h1 is then
+  // queued on the histogram deleter or, without deferred stat deletion, deleted after posting the
+  // cleanup of its TLS cache entries.
   main_thread_dispatcher_.run(Event::Dispatcher::RunType::NonBlock);
 
   // Initiate shutdown, which deletes any histograms that are still queued.
   tls_.shutdownGlobalThreading();
   store_->shutdownThreading();
 
-  // `ThreadLocalStoreImpl` should destruct cleanly without a `histogram_deleter_.empty()`
-  // assert failure.
+  // `ThreadLocalStoreImpl` should destruct cleanly without a `histograms_to_cleanup_.empty()` or
+  // `histogram_deleter_.empty()` assert failure.
   tls_.shutdownThread();
 }
 
@@ -3112,10 +3130,10 @@ protected:
     runOnAllWorkersBlocking([&fn]() { fn(); });
   }
 
-  // Runs the main dispatcher until every histogram has been released and deleted. Before each
-  // chunk of histograms is deleted, the main thread posts the cleanup of their TLS cache entries
-  // to the workers, so it runs ahead of anything the test later sends through the main thread.
-  void waitForDeferredHistogramDeletes() {
+  // Runs the main dispatcher until every released histogram has been deleted and the cleanup of
+  // its TLS cache entries has been posted to the workers, so that cleanup runs ahead of anything
+  // the test later sends through the main thread.
+  void waitForHistogramDeletes() {
     do {
       mainDispatchBlock();
     } while (!store_->histograms().empty() ||
@@ -3248,12 +3266,12 @@ TEST_F(HistogramThreadTest, ScopeOverlap) {
                                      2 * NumThreads, ") ")));
 
   // Now clear everything, synchronize the system by calling mergeHistograms(), and wait for the
-  // histogram's deferred deletion, which also clears its TLS cache entries. There should be no
-  // more ParentHistograms or TlsHistograms.
+  // histogram's deletion and the cleanup of its TLS cache entries. There should be no more
+  // ParentHistograms or TlsHistograms.
   scope2.reset();
   histograms.clear();
   mergeHistograms();
-  waitForDeferredHistogramDeletes();
+  waitForHistogramDeletes();
 
   EXPECT_EQ(0, store_->histograms().size());
   EXPECT_EQ(0, numTlsHistograms());
@@ -3733,6 +3751,7 @@ TEST_F(ThreadLocalStoreExplicitTagsTest, TagStatCreationMatrixOnTaggedScope) {
 }
 
 TEST_F(StatsThreadLocalStoreTest, DeferredHistogramDeleteChunkedAndShutdown) {
+  ScopedDeferStatDeletion defer_stat_deletion;
   // A real main dispatcher, run only by this thread, schedules the deletions. The mock TLS runs
   // cache cleanups inline, so the test can observe them.
   Api::ApiPtr api = Api::createApiForTest();
@@ -3852,6 +3871,7 @@ TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingConcurrentHistogramRelease) {
   HookedAllocator hooked_alloc(symbol_table_, on_counter_destroy);
   NiceMock<ThreadLocal::MockInstance> local_tls;
   ThreadLocalStoreImpl local_store(hooked_alloc);
+  ScopedDeferStatDeletion defer_stat_deletion;
   local_store.initializeThreading(*dispatcher, local_tls);
 
   // Create a counter and histogram in a temporary scope, keep a sole reference
@@ -3890,7 +3910,12 @@ TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingConcurrentHistogramRelease) {
   EXPECT_TRUE(worker_released);
 }
 
-TEST_F(HistogramThreadTest, DeferredDeleteCrossThreadRawPtrSafety) {
+// Runs `HistogramThreadTest` with deferred stat deletion. `ScopedDeferStatDeletion` is listed
+// first, so it is constructed before `HistogramThreadTest` initializes threading.
+class HistogramThreadDeferredDeletionTest : public ScopedDeferStatDeletion,
+                                            public HistogramThreadTest {};
+
+TEST_F(HistogramThreadDeferredDeletionTest, CrossThreadRawPtrSafety) {
   ScopeSharedPtr temp_scope = store_->createScope("deferred_mt.");
   runOnMainBlocking([&]() {
     Counter& c = temp_scope->counterFromString("c");
@@ -3976,12 +4001,26 @@ TEST_F(HistogramThreadTest, DeferredDeleteCrossThreadRawPtrSafety) {
   EXPECT_EQ(0, store_->histograms().size());
 }
 
+// Runs `StatsThreadLocalStoreTest` with deferred stat deletion enabled or disabled.
+class StatsThreadLocalStoreDeferStatDeletionTest : public StatsThreadLocalStoreTest,
+                                                   public testing::WithParamInterface<bool> {
+protected:
+  StatsThreadLocalStoreDeferStatDeletionTest() : defer_stat_deletion_(GetParam()) {}
+
+  ScopedDeferStatDeletion defer_stat_deletion_;
+};
+
+INSTANTIATE_TEST_SUITE_P(DeferStatDeletion, StatsThreadLocalStoreDeferStatDeletionTest,
+                         testing::Bool(), [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Enabled" : "Disabled";
+                         });
+
 // Many tests, including ones outside Envoy, pass the default `NiceMock<Event::MockDispatcher>` to
 // `initializeThreading()`. It runs `post()` callbacks inline, returns timers that never fire, and
 // returns nullptr from `createSchedulableCallback()`. Releasing more than
-// `MaxStatsToFlushPerEvent` stats with it must not crash or request a schedulable callback, and
-// the released stats are deleted by `shutdownThreading()`.
-TEST_F(StatsThreadLocalStoreTest, MockDispatcherDefersDeletionToShutdown) {
+// `MaxStatsToFlushPerEvent` stats with it must not crash or request a schedulable callback. The
+// released stats are deleted right away, or with deferred deletion, by `shutdownThreading()`.
+TEST_P(StatsThreadLocalStoreDeferStatDeletionTest, MockDispatcher) {
   EXPECT_CALL(main_thread_dispatcher_, createSchedulableCallback_(_)).Times(0);
   store_->initializeThreading(main_thread_dispatcher_, tls_);
   const uint64_t num_symbols_before = symbol_table_.numSymbols();
@@ -3993,8 +4032,39 @@ TEST_F(StatsThreadLocalStoreTest, MockDispatcherDefersDeletionToShutdown) {
   EXPECT_EQ(0, store_->counters().size());
   EXPECT_EQ(0, store_->histograms().size());
 
-  // The released stats are still queued, so their names still hold symbols.
-  EXPECT_GT(symbol_table_.numSymbols(), num_symbols_before);
+  if (GetParam()) {
+    // The released stats are still queued, so their names still hold symbols.
+    EXPECT_GT(symbol_table_.numSymbols(), num_symbols_before);
+  } else {
+    EXPECT_EQ(num_symbols_before, symbol_table_.numSymbols());
+  }
+
+  tls_.shutdownGlobalThreading();
+  store_->shutdownThreading();
+  tls_.shutdownThread();
+  EXPECT_EQ(num_symbols_before, symbol_table_.numSymbols());
+}
+
+// `initializeThreading()` captures `envoy.restart_features.defer_stat_deletion` only at startup, so
+// changing the flag afterwards has no effect.
+TEST_P(StatsThreadLocalStoreDeferStatDeletionTest, CapturedAtStartup) {
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+  ScopedDeferStatDeletion flipped(!GetParam());
+  EXPECT_EQ(GetParam(), alloc_.deferredDeleteActive());
+  EXPECT_EQ(GetParam(), store_->deferredDeleteActive());
+
+  const uint64_t num_symbols_before = symbol_table_.numSymbols();
+  {
+    ScopeSharedPtr scope = store_->createScope("flipped.");
+    scope->counterFromString("c");
+    scope->histogramFromString("h", Histogram::Unit::Unspecified);
+  }
+  if (GetParam()) {
+    // The released stats are queued, so their names still hold symbols.
+    EXPECT_GT(symbol_table_.numSymbols(), num_symbols_before);
+  } else {
+    EXPECT_EQ(num_symbols_before, symbol_table_.numSymbols());
+  }
 
   tls_.shutdownGlobalThreading();
   store_->shutdownThreading();

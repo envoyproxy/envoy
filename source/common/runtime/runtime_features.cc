@@ -440,6 +440,13 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_tls_certificate_compression_brotli
 // change.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_odcds_missing_cluster_cache);
 
+// When enabled, stats whose last reference is released while stats threading is active are
+// deleted on the main thread in bounded chunks, rather than on the releasing thread. Captured only
+// at startup, by `ThreadLocalStoreImpl::initializeThreading()`, which is necessary to keep the
+// semantics straightforward and to minimize the overhead per deletion; see source/docs/stats.md.
+// TODO: flip to true after prod testing.
+FALSE_RUNTIME_GUARD(envoy_restart_features_defer_stat_deletion);
+
 // Block of non-boolean flags. Use of int flags is deprecated. Do not add more.
 ABSL_FLAG(uint64_t, re2_max_program_size_error_level, 100, ""); // NOLINT
 ABSL_FLAG(uint64_t, re2_max_program_size_warn_level,            // NOLINT

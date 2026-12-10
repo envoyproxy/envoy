@@ -240,6 +240,10 @@ public:
   const StatNameSet& wellKnownTags() const { return *well_known_tags_; }
 
   bool decHistogramRefCount(ParentHistogramImpl& histogram, std::atomic<uint32_t>& ref_count);
+  void releaseHistogramCrossThread(uint64_t histogram_id);
+  // Whether released histograms are deleted on the main thread by `histogram_deleter_`, which
+  // `initializeThreading()` enables at startup only if `envoy.restart_features.defer_stat_deletion`
+  // is set.
   bool deferredDeleteActive() const {
     return histogram_deleter_.active() && !shutting_down_.load(std::memory_order_acquire);
   }
@@ -599,6 +603,9 @@ private:
 
   std::string getTagsForName(const std::string& name, TagVector& tags) const;
   void clearScopesFromCaches();
+  // Clears the histograms queued by `releaseHistogramCrossThread()` from the TLS caches.
+  void clearHistogramsFromCaches();
+  // Clears a chunk of histograms that `histogram_deleter_` is about to delete from the TLS caches.
   void clearHistogramsFromCaches(const std::vector<Metric*>& histograms);
   void releaseScopeCrossThread(ScopeImpl* scope);
   void mergeInternal(PostMergeCb merge_cb);
@@ -656,9 +663,9 @@ private:
   StatSet<ParentHistogramImpl> sinked_histograms_ ABSL_GUARDED_BY(hist_mutex_);
 
   // Deletes released histograms on the main thread, clearing each chunk's IDs
-  // from the TLS caches first. Declared before `deleted_histograms_` so it
-  // remains alive while `deleted_histograms_` destructors call
-  // `decHistogramRefCount()`.
+  // from the TLS caches first, if `envoy.restart_features.defer_stat_deletion`
+  // is enabled. Declared before `deleted_histograms_` so it remains alive while
+  // `deleted_histograms_` destructors call `decHistogramRefCount()`.
   DeferredMetricDeleter histogram_deleter_;
 
   // Retain storage for deleted stats; these are no longer in maps because the
@@ -677,6 +684,13 @@ private:
   // which would otherwise entail a post() per scope per thread.
   std::vector<uint64_t> scopes_to_cleanup_ ABSL_GUARDED_BY(lock_);
   std::vector<CentralCacheEntrySharedPtr> central_cache_entries_to_cleanup_ ABSL_GUARDED_BY(lock_);
+
+  // Histograms IDs that are queued for cross-scope release. Because there
+  // can be a large number of histograms, all of which are released at once,
+  // (e.g. when a scope is deleted), it is likely more efficient to batch their
+  // cleanup, which would otherwise entail a post() per histogram per thread.
+  // Unused while `histogram_deleter_` is active.
+  std::vector<uint64_t> histograms_to_cleanup_ ABSL_GUARDED_BY(hist_mutex_);
 
   CounterSharedPtr counters_overflow_;
   CounterSharedPtr gauges_overflow_;

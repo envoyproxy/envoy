@@ -53,6 +53,11 @@ bool DeferredMetricDeleter::empty() const {
 }
 
 bool DeferredMetricDeleter::enqueue(Metric* metric) {
+  // While inactive, e.g. for the whole process when deferred stat deletion is disabled at startup,
+  // return without taking `mutex_`, so a release costs one atomic load.
+  if (!active()) {
+    return false;
+  }
   OptRef<Event::Dispatcher> dispatcher;
   std::shared_ptr<std::atomic<bool>> alive;
   {

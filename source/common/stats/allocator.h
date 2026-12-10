@@ -30,7 +30,9 @@ public:
   /**
    * Initializes main-thread deferred deletion of stats. Once called, final 1->0
    * stat destruction is queued onto the main thread dispatcher rather than
-   * executing on the thread that drops the last reference.
+   * executing on the thread that drops the last reference. `ThreadLocalStoreImpl`
+   * calls this at startup, only if `envoy.restart_features.defer_stat_deletion`
+   * is enabled.
    */
   void initializeThreading(Event::Dispatcher& main_thread_dispatcher);
 

@@ -62,6 +62,7 @@ ThreadLocalStoreImpl::~ThreadLocalStoreImpl() {
   ASSERT(scopes_.empty());
   ASSERT(scopes_to_cleanup_.empty());
   ASSERT(central_cache_entries_to_cleanup_.empty());
+  ASSERT(histograms_to_cleanup_.empty());
   ASSERT(histogram_deleter_.empty());
 }
 
@@ -279,8 +280,18 @@ void ThreadLocalStoreImpl::initializeThreading(Event::Dispatcher& main_thread_di
                                                ThreadLocal::Instance& tls) {
   threading_ever_initialized_ = true;
   main_thread_dispatcher_ = main_thread_dispatcher;
-  alloc_.initializeThreading(main_thread_dispatcher);
-  histogram_deleter_.initialize(main_thread_dispatcher);
+  // This is the only place `envoy.restart_features.defer_stat_deletion` is read. It runs once, at
+  // startup, after the runtime is loaded and before worker threads start. Capturing the feature
+  // only at startup is necessary to keep the semantics straightforward: until
+  // `shutdownThreading()`, every released stat takes the same deletion path, so the store never
+  // mixes queued stats with stats deleted on the releasing thread, or the two ways of clearing
+  // released histograms from the TLS caches. It also minimizes the overhead per deletion, which
+  // checks an atomic flag in `DeferredMetricDeleter::enqueue()` instead of looking up the runtime
+  // feature on every release.
+  if (Runtime::runtimeFeatureEnabled("envoy.restart_features.defer_stat_deletion")) {
+    alloc_.initializeThreading(main_thread_dispatcher);
+    histogram_deleter_.initialize(main_thread_dispatcher);
+  }
   tls_cache_ = ThreadLocal::TypedSlot<TlsCache>::makeUnique(tls);
   tls_cache_->set(
       [](Event::Dispatcher&) -> std::shared_ptr<TlsCache> { return std::make_shared<TlsCache>(); });
@@ -302,6 +313,7 @@ void ThreadLocalStoreImpl::shutdownThreading() {
     }
     histogram_set_.clear();
     sinked_histograms_.clear();
+    histograms_to_cleanup_.clear();
   }
 
   alloc_.shutdownThreading();
@@ -398,6 +410,29 @@ void ThreadLocalStoreImpl::releaseScopeCrossThread(ScopeImpl* scope) {
   }
 }
 
+void ThreadLocalStoreImpl::releaseHistogramCrossThread(uint64_t histogram_id) {
+  // This can happen from any thread. We post() back to the main thread which will initiate the
+  // cache flush operation.
+  if (!shutting_down_ && main_thread_dispatcher_) {
+    // It's possible that many different histograms will be deleted at the same
+    // time, before the main thread gets a chance to run
+    // clearHistogramsFromCaches. If a new histogram is deleted before that
+    // post runs, we add it to our list of histograms to clear, and there's no
+    // need to issue another post.
+    bool need_post = false;
+    {
+      Thread::LockGuard lock(hist_mutex_);
+      if (!shutting_down_) {
+        need_post = histograms_to_cleanup_.empty();
+        histograms_to_cleanup_.push_back(histogram_id);
+      }
+    }
+    if (need_post) {
+      main_thread_dispatcher_->post([this]() { clearHistogramsFromCaches(); });
+    }
+  }
+}
+
 ThreadLocalStoreImpl::TlsCacheEntry&
 ThreadLocalStoreImpl::TlsCache::insertScope(uint64_t scope_id) {
   return scope_cache_[scope_id];
@@ -443,6 +478,23 @@ void ThreadLocalStoreImpl::clearScopesFromCaches() {
     tls_cache_->runOnAllThreads(
         [scope_ids](OptRef<TlsCache> tls_cache) { tls_cache->eraseScopes(*scope_ids); },
         [central_caches]() { /* Holds onto central_caches until all tls caches are clear */ });
+  }
+}
+
+void ThreadLocalStoreImpl::clearHistogramsFromCaches() {
+  // If we are shutting down we no longer perform cache flushes as workers may be shutting down
+  // at the same time.
+  if (!shutting_down_) {
+    // Move the histograms pending cleanup into a local variable. Future histogram deletions will be
+    // batched until the next time this function is called.
+    auto histograms = std::make_shared<std::vector<uint64_t>>();
+    {
+      Thread::LockGuard lock(hist_mutex_);
+      histograms->swap(histograms_to_cleanup_);
+    }
+
+    tls_cache_->runOnAllThreads(
+        [histograms](OptRef<TlsCache> tls_cache) { tls_cache->eraseHistograms(*histograms); });
   }
 }
 
@@ -1131,7 +1183,10 @@ ParentHistogramImpl::ParentHistogramImpl(StatName name, Histogram::Unit unit,
 
 ParentHistogramImpl::~ParentHistogramImpl() {
   if (!shutting_down_ && thread_local_store_.deferredDeleteActive()) {
+    // `histogram_deleter_` cleared this histogram from the TLS caches before deleting it.
     ASSERT_IS_MAIN_OR_TEST_THREAD();
+  } else {
+    thread_local_store_.releaseHistogramCrossThread(id_);
   }
   ASSERT(ref_count_ == 0);
   MetricImpl::clear(thread_local_store_.symbolTable());
