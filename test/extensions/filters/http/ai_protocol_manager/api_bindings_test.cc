@@ -2,6 +2,7 @@
 
 #include "source/extensions/filters/http/ai_protocol_manager/api_bindings.h"
 
+#include "absl/strings/str_cat.h"
 #include "gtest/gtest.h"
 #include "nlohmann/json.hpp"
 
@@ -30,7 +31,7 @@ TEST(ApiBindingsTest, EachApiHasItsOwnLayouts) {
   const ApiBindings& gemini = apiBindings(LLMProtocol::GeminiGenerateContent);
   ASSERT_NE(gemini.api, nullptr);
   EXPECT_TRUE(gemini.api->removesModel());
-  EXPECT_EQ(gemini.client.size(), 2);
+  EXPECT_EQ(gemini.client.size(), 3);
   // APIs without a built-in binding return empty bindings.
   for (const LLMProtocol protocol : {LLMProtocol::OpenAiResponses, LLMProtocol::Unspecified}) {
     EXPECT_EQ(apiBindings(protocol).api, nullptr);
@@ -108,6 +109,21 @@ TEST(ApiBindingsTest, GeminiNamesTheModelAndTheModeInThePathUnderAnyVersion) {
         "/v1/publishers/anthropic/models/gemini-2.5-pro:generateContent"}) {
     EXPECT_FALSE(peek(LLMProtocol::GeminiGenerateContent, path).has_value()) << path;
   }
+}
+
+// The API version is read from the path, `v1beta` included, so a binding that renders `{version}`
+// has it, and the API's own binding is what a request with no path of its own leaves in.
+TEST(ApiBindingsTest, GeminiReadsTheApiVersionFromThePath) {
+  for (const absl::string_view version : {"v1", "v1beta", "v1alpha"}) {
+    const std::optional<LlmBindingRead> read =
+        peek(LLMProtocol::GeminiGenerateContent,
+             absl::StrCat("/", version, "/models/gemini-2.5-pro:generateContent"));
+    ASSERT_TRUE(read.has_value()) << version;
+    EXPECT_EQ(read->path_variables.at("version"), version);
+  }
+  const ApiBindings& gemini = apiBindings(LLMProtocol::GeminiGenerateContent);
+  EXPECT_EQ(gemini.api->pattern()->source(),
+            "/v1beta/models/{model}:{generateContent|streamGenerateContent?alt=sse}");
 }
 
 // A path under a gateway prefix is not one of the API's layouts; the route's binding names it.

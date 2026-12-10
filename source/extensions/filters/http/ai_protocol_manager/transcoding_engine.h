@@ -729,7 +729,7 @@ struct DialectTranscodePack {
   // `/v1beta/models/{model}:{generateContent|streamGenerateContent}`, which takes `model` and
   // `stream` out of the body). Request `FromIr` legs send requests in it unless given another.
   LlmBindingConstSharedPtr binding{};
-  // Other bindings a client may arrive in, tried after `binding` when a request `ToIr` leg is
+  // Other bindings a client may arrive in, tried before `binding` when a request `ToIr` leg is
   // given none, e.g. Claude on Vertex AI.
   std::vector<LlmBindingConstSharedPtr> client_bindings{};
   const PayloadSchema* dialect_schema{nullptr};

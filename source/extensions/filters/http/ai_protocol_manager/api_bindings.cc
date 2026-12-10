@@ -49,14 +49,17 @@ ApiBindings anthropicBindings() {
 
 ApiBindings geminiBindings() {
   return ApiBindings{
-      // The Gemini API's layout, under `v1beta` as rendered and under any other version as
-      // received. A request leaves in it unless a binding names another, such as Vertex AI's,
-      // which nests the same methods under a project and a location.
-      .api = builtInBinding(
-          "/v1beta/models/{model}:{generateContent|streamGenerateContent?alt=sse} "
-          "/{version}/models/{model}:{generateContent|streamGenerateContent?alt=sse}",
-          geminiMutations()),
+      // The Gemini API's layout, which a request leaves in unless a binding names another, such
+      // as Vertex AI's, which nests the same methods under a project and a location.
+      .api =
+          builtInBinding("/v1beta/models/{model}:{generateContent|streamGenerateContent?alt=sse}",
+                         geminiMutations()),
+      // The Gemini API under any version. A client binding so the version is read from the path
+      // and a request that leaves in the same layout keeps it.
       .client = {builtInBinding(
+                     "/{version}/models/{model}:{generateContent|streamGenerateContent?alt=sse}",
+                     geminiMutations()),
+                 builtInBinding(
                      "/{version}/projects/{project}/locations/{location}/publishers/google/models/"
                      "{model}:{generateContent|streamGenerateContent?alt=sse}",
                      geminiMutations()),

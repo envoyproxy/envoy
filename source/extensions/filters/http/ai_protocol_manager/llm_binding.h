@@ -104,8 +104,9 @@ struct LlmBindingMatch {
   UriPattern::Match path_match;
 };
 
-// Matches `path` under `binding` (with `api_binding` filling any empty parts), or under the first
-// of `api_binding` and `client_bindings` when `binding` is null. Returns nullopt if none matches.
+// Matches `path` under `binding` (with `api_binding` filling any empty parts), or, when `binding`
+// is null, under the first of `client_bindings` that matches and then `api_binding`. Returns
+// nullopt if none matches.
 std::optional<LlmBindingMatch>
 matchClientPath(const LlmBindingConstSharedPtr& binding,
                 const LlmBindingConstSharedPtr& api_binding,
@@ -121,7 +122,7 @@ LlmBindingRead applyMatchedBinding(const LlmBindingMatch& match, nlohmann::json&
                                    const HeaderLookup& header);
 
 // Reads `path` into `body` under `binding`, with `api_binding` filling the parts it leaves empty,
-// or, when `binding` is null, under the first of `api_binding` and `client_bindings` that matches.
+// or, when `binding` is null, under the first of `client_bindings` and `api_binding` that matches.
 // `{model}` and, where its spellings differ in the path, the `{unary|stream}` choice become the
 // body's `model` and `stream`, which the path overrides for a field the binding removes, and the
 // other body fields the binding writes are taken out. The headers it writes are recorded from

@@ -1209,6 +1209,44 @@ TEST_F(TranscoderFilterTest, EncodeSseCountsFailureWhenStreamCannotBeFinished) {
   EXPECT_EQ(counterValue("transcoded"), 0);
 }
 
+// A Gemini request that stays Gemini leaves under the API version it arrived in.
+TEST_F(TranscoderFilterTest, SameApiGeminiV1PreservesApiVersion) {
+  target_protocol_ = LLMProtocol::GeminiGenerateContent;
+  request_headers_ = Http::TestRequestHeaderMapImpl{
+      {":method", "POST"}, {":path", "/v1/models/gemini-2.5-pro:generateContent"}};
+  setInstruction(FilterStateKeys::ModelResolved, "gemini-2.5-flash");
+
+  const AiFilterContext context = makeContext(LLMProtocol::GeminiGenerateContent);
+  runDecodeChain(
+      {std::make_shared<TranscoderFilter>(makeConfig(TranscoderProto::TO_IR), context),
+       std::make_shared<TranscoderFilter>(makeConfig(TranscoderProto::FROM_IR), context)},
+      R"({"contents": [{"role": "user", "parts": [{"text": "Hi"}]}]})");
+
+  ASSERT_TRUE(status_.ok()) << status_;
+  EXPECT_EQ(request_headers_.getPathValue(), "/v1/models/gemini-2.5-flash:generateContent");
+}
+
+// A `v1beta` path names its version like any other, so a response binding can render it.
+TEST_F(TranscoderFilterTest, GeminiV1BetaCapturesVersionForResponseBinding) {
+  target_protocol_ = LLMProtocol::GeminiGenerateContent;
+  request_headers_ = Http::TestRequestHeaderMapImpl{
+      {":method", "POST"}, {":path", "/v1beta/models/gemini-2.5-pro:generateContent"}};
+  setBinding(FilterStateKeys::BindingResponse,
+             "/{version}/publishers/google/models/"
+             "{model}:{generateContent|streamGenerateContent?alt=sse}");
+
+  const AiFilterContext context = makeContext(LLMProtocol::GeminiGenerateContent);
+  runDecodeChain(
+      {std::make_shared<TranscoderFilter>(makeConfig(TranscoderProto::TO_IR), context),
+       std::make_shared<TranscoderFilter>(makeConfig(TranscoderProto::FROM_IR), context)},
+      R"({"contents": [{"role": "user", "parts": [{"text": "Hi"}]}]})");
+
+  EXPECT_EQ(local_reply_code_, Http::Code::OK) << local_reply_details_;
+  ASSERT_TRUE(status_.ok()) << status_;
+  EXPECT_EQ(request_headers_.getPathValue(),
+            "/v1beta/publishers/google/models/gemini-2.5-pro:generateContent");
+}
+
 TEST(UnflattenFieldsTest, JoinsPartialStringChunks) {
   const std::vector<FlattenJsonField> fields = {
       FlattenJsonField({"id"}, "msg_1"),

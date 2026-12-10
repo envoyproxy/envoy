@@ -345,17 +345,16 @@ std::optional<LlmBindingMatch> matchClientPath(
   if (binding != nullptr) {
     return match_under(binding, api_binding);
   }
-  if (api_binding != nullptr) {
-    if (std::optional<LlmBindingMatch> matched = match_under(api_binding, nullptr);
-        matched.has_value()) {
-      return matched;
-    }
-  }
+  // Client bindings go first: they capture what the API's fixed layout spells out, such as the
+  // API version, which a request leaving in the same layout needs back.
   for (const LlmBindingConstSharedPtr& client_binding : client_bindings) {
     if (std::optional<LlmBindingMatch> matched = match_under(client_binding, nullptr);
         matched.has_value()) {
       return matched;
     }
+  }
+  if (api_binding != nullptr) {
+    return match_under(api_binding, nullptr);
   }
   return std::nullopt;
 }

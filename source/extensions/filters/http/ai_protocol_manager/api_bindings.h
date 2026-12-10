@@ -21,7 +21,7 @@ struct ApiBindings {
   // The API's own HTTP layout (path and any default headers or body edits); null for APIs with
   // no built-in layout.
   LlmBindingConstSharedPtr api{};
-  // Other layouts a client may arrive in, tried after `api`, such as Vertex AI's.
+  // Other layouts a client may arrive in, tried before `api`, such as Vertex AI's.
   std::vector<LlmBindingConstSharedPtr> client{};
 };
 
