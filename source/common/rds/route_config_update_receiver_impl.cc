@@ -63,7 +63,8 @@ RouteConfigUpdateReceiverImpl::RouteConfigUpdateReceiverImpl(
 
 void RouteConfigUpdateReceiverImpl::updateConfig(const Protobuf::Message& route_config_proto,
                                                  std::optional<ConfigHashes> hashes,
-                                                 absl::string_view version_info) {
+                                                 absl::string_view version_info,
+                                                 std::optional<std::string> serialized_config) {
   std::string route_config_name = resourceName(proto_traits_, route_config_proto);
   std::string update_id = fmt::format("rds {}:{}", route_config_name, version_info);
   // The init manager is kept local until the new route configuration is known to be built without
@@ -74,7 +75,12 @@ void RouteConfigUpdateReceiverImpl::updateConfig(const Protobuf::Message& route_
                                   false /* not validate unknown cluster */);
 
   Protobuf::Any route_config_any;
-  MessageUtil::packFrom(route_config_any, route_config_proto);
+  if (serialized_config.has_value()) {
+    MessageUtil::packFromSerialized(route_config_any, route_config_proto,
+                                    std::move(*serialized_config));
+  } else {
+    MessageUtil::packFrom(route_config_any, route_config_proto);
+  }
   updateState(std::move(route_config_any), std::move(route_config_name), hashes, version_info,
               std::move(config), std::move(update_init_manager), std::move(update_id));
 }
@@ -109,12 +115,13 @@ void RouteConfigUpdateReceiverImpl::updateState(
   warmer_.updateInitManager(std::move(update_init_manager), std::move(update_id));
 }
 
-std::optional<ConfigHashes>
+std::optional<ChangedConfig>
 RouteConfigUpdateReceiverImpl::changedConfigHashes(const Protobuf::Message& rc) {
   ConfigHashes& last_config_hashes = warming_state_.last_config_hashes_.has_value()
                                          ? *warming_state_.last_config_hashes_
                                          : last_config_hashes_;
-  const uint64_t serialized_hash = HashUtil::xxHash64(MessageUtil::serializeDeterministically(rc));
+  std::string serialized = MessageUtil::serializeDeterministically(rc);
+  const uint64_t serialized_hash = HashUtil::xxHash64(serialized);
   if (serialized_hash == last_config_hashes.serialized_hash) {
     return std::nullopt;
   }
@@ -129,20 +136,20 @@ RouteConfigUpdateReceiverImpl::changedConfigHashes(const Protobuf::Message& rc) 
     last_config_hashes.serialized_hash = serialized_hash;
     return std::nullopt;
   }
-  return ConfigHashes{hash, serialized_hash};
+  return ChangedConfig{ConfigHashes{hash, serialized_hash}, std::move(serialized)};
 }
 
 // Rds::RouteConfigUpdateReceiver
 absl::Status RouteConfigUpdateReceiverImpl::onRdsUpdate(const Protobuf::Message& rc,
                                                         const std::string& version_info) {
-  const std::optional<ConfigHashes> new_hashes = changedConfigHashes(rc);
-  if (!new_hashes.has_value()) {
+  std::optional<ChangedConfig> changed = changedConfigHashes(rc);
+  if (!changed.has_value()) {
     // The route configuration is unchanged, so there is nothing to build, warm up or publish. An
     // update that is still warming up is deliberately left alone.
     return absl::OkStatus();
   }
 
-  updateConfig(rc, new_hashes, version_info);
+  updateConfig(rc, changed->hashes, version_info, std::move(changed->serialized));
   startWarming();
   return absl::OkStatus();
 }

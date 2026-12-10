@@ -62,51 +62,55 @@ ConfigTraitsImpl::createConfig(const Protobuf::Message& rc,
 
 absl::Status RouteConfigUpdateReceiverImpl::onRdsUpdate(const Protobuf::Message& rc,
                                                         const std::string& version_info) {
-  const std::optional<Rds::ConfigHashes> new_hashes = base_.changedConfigHashes(rc);
-  if (!new_hashes.has_value()) {
+  std::optional<Rds::ChangedConfig> changed = base_.changedConfigHashes(rc);
+  if (!changed.has_value()) {
     // The route configuration is unchanged, so there is nothing to build, warm up or publish. An
     // update that is still warming up is deliberately left alone.
     return absl::OkStatus();
   }
-  auto new_route_config = std::make_unique<envoy::config::route::v3::RouteConfiguration>();
-  new_route_config->CheckTypeAndMergeFrom(rc);
+  ASSERT(Envoy::Protobuf::DynamicCastMessage<envoy::config::route::v3::RouteConfiguration>(&rc));
+  const auto& route_config = static_cast<const envoy::config::route::v3::RouteConfiguration&>(rc);
+  const bool has_vhds = route_config.has_vhds();
+
   uint64_t new_vhds_config_hash = 0ul;
-  if (new_route_config->has_vhds()) {
+  std::unique_ptr<VirtualHostMap> rds_virtual_hosts;
+  // Only deep-copy RouteConfiguration when VHDS virtual hosts must be merged into it.
+  std::unique_ptr<envoy::config::route::v3::RouteConfiguration> merged_route_config;
+  const envoy::config::route::v3::RouteConfiguration* effective_route_config = &route_config;
+  if (has_vhds) {
     // Exclude wait_for_warm_on_init from the subscription hash: vhds_configuration_changed only
     // gates post-initialization subscription replacement, where initial warming has already
     // completed.
-    auto* wait_for_warm_on_init = new_route_config->mutable_vhds()->release_wait_for_warm_on_init();
-    new_vhds_config_hash = MessageUtil::hash(new_route_config->vhds());
-    new_route_config->mutable_vhds()->set_allocated_wait_for_warm_on_init(wait_for_warm_on_init);
-  }
-  std::unique_ptr<VirtualHostMap> rds_virtual_hosts;
-  if (new_route_config->has_vhds()) {
+    envoy::config::route::v3::Vhds vhds_for_hash = route_config.vhds();
+    vhds_for_hash.clear_wait_for_warm_on_init();
+    new_vhds_config_hash = MessageUtil::hash(vhds_for_hash);
+
     // When using VHDS, stash away RDS vhosts, so that they can be merged with VHDS vhosts in
     // onVhdsUpdate.
     rds_virtual_hosts = std::make_unique<VirtualHostMap>();
-    for (const auto& vhost : new_route_config->virtual_hosts()) {
+    for (const auto& vhost : route_config.virtual_hosts()) {
       rds_virtual_hosts->emplace(vhost.name(), vhost);
     }
     if (vhds_virtual_hosts_ != nullptr && !vhds_virtual_hosts_->empty()) {
       // If there are vhosts supplied by VHDS, merge them with RDS vhosts.
-      rebuildRouteConfigVirtualHosts(*rds_virtual_hosts, *vhds_virtual_hosts_, *new_route_config);
+      merged_route_config =
+          std::make_unique<envoy::config::route::v3::RouteConfiguration>(route_config);
+      rebuildRouteConfigVirtualHosts(*rds_virtual_hosts, *vhds_virtual_hosts_,
+                                     *merged_route_config);
+      effective_route_config = merged_route_config.get();
     }
   }
 
-  std::string update_id = fmt::format("rds {}:{}", new_route_config->name(), version_info);
+  std::string update_id = fmt::format("rds {}:{}", effective_route_config->name(), version_info);
   // The init manager is kept local until the new route configuration is known to be built without
   // throwing, so that a rejected update leaves a previous update that is still warming up alone.
   auto update_init_manager = base_.warmer_.createInitManager(update_id);
   auto config =
-      config_traits_.createConfig(*new_route_config, factory_context_, *update_init_manager,
+      config_traits_.createConfig(*effective_route_config, factory_context_, *update_init_manager,
                                   false /* not validate unknown cluster */);
 
   // No exception, the route configuration is valid, now we can try to create VHDS if necessary.
   const bool vhds_configuration_changed = new_vhds_config_hash != last_vhds_config_hash_;
-
-  // Captured here because the proto is moved into the state below, before it is used to decide
-  // what happens to the VHDS subscription.
-  const bool has_vhds = new_route_config->has_vhds();
 
   std::unique_ptr<Init::Manager> vhds_noop_init_manager;
   std::unique_ptr<Init::Watcher> vhds_noop_init_watcher;
@@ -116,7 +120,8 @@ absl::Status RouteConfigUpdateReceiverImpl::onRdsUpdate(const Protobuf::Message&
       // We are still waiting for the first valid route configuration update but received a
       // different RDS update again. Then always create a new subscription because the previous init
       // manager will be dropped and we need add the VHDS subscription to the new init manager.
-      auto subscription_or_error = createVhdsSubscription(*new_route_config, *update_init_manager);
+      auto subscription_or_error =
+          createVhdsSubscription(*effective_route_config, *update_init_manager);
       RETURN_IF_NOT_OK_REF(subscription_or_error.status());
       new_vhds_subscription = std::move(subscription_or_error.value());
     } else if (vhds_configuration_changed || vhds_subscription_ == nullptr) {
@@ -126,11 +131,11 @@ absl::Status RouteConfigUpdateReceiverImpl::onRdsUpdate(const Protobuf::Message&
       // This is for backward compatibility: the previous implementation didn't block the new RDS
       // update if the updated VHDS subscription was not ready.
       vhds_noop_init_manager = std::make_unique<Init::ManagerImpl>(
-          fmt::format("VHDS noop init manager for {}", new_route_config->name()));
+          fmt::format("VHDS noop init manager for {}", effective_route_config->name()));
       vhds_noop_init_watcher = std::make_unique<Init::WatcherImpl>(
-          fmt::format("VHDS noop init watcher for {}", new_route_config->name()), []() {});
+          fmt::format("VHDS noop init watcher for {}", effective_route_config->name()), []() {});
       auto subscription_or_error =
-          createVhdsSubscription(*new_route_config, *vhds_noop_init_manager);
+          createVhdsSubscription(*effective_route_config, *vhds_noop_init_manager);
       RETURN_IF_NOT_OK_REF(subscription_or_error.status());
       new_vhds_subscription = std::move(subscription_or_error.value());
     }
@@ -142,9 +147,15 @@ absl::Status RouteConfigUpdateReceiverImpl::onRdsUpdate(const Protobuf::Message&
   // The new route configuration and VHDS subscription have been built without error, now we can
   // update the state and start warming up.
   Protobuf::Any route_config_any;
-  MessageUtil::packFrom(route_config_any, *new_route_config);
-  base_.updateState(std::move(route_config_any), new_route_config->name(), new_hashes, version_info,
-                    std::move(config), std::move(update_init_manager), std::move(update_id));
+  if (merged_route_config == nullptr) {
+    MessageUtil::packFromSerialized(route_config_any, *effective_route_config,
+                                    std::move(changed->serialized));
+  } else {
+    MessageUtil::packFrom(route_config_any, *effective_route_config);
+  }
+  base_.updateState(std::move(route_config_any), effective_route_config->name(), changed->hashes,
+                    version_info, std::move(config), std::move(update_init_manager),
+                    std::move(update_id));
 
   // Now, the state is updated and previous warming update is aborted (if any), we can update the
   // VHDS subscription here. So the destruction of the previous subscription will not bring any

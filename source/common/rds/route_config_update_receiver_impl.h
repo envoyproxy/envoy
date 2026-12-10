@@ -118,6 +118,13 @@ struct ConfigHashes {
   uint64_t serialized_hash{};
 };
 
+// Hashes and deterministic serialized bytes of a changed route configuration, so callers can
+// reuse the serialized bytes when packing the config Any instead of serializing a second time.
+struct ChangedConfig {
+  ConfigHashes hashes;
+  std::string serialized;
+};
+
 // The state of one route configuration: the route config Any, route config name,
 // the parsed configuration and the bookkeeping that goes with them.
 struct WarmingConfigState {
@@ -149,15 +156,18 @@ public:
     warmer_.abortWarming();
   }
 
-  // Returns the hashes of a route configuration that differs from the last update, or
-  // std::nullopt if it is unchanged. Equal route configurations can serialize differently, so an
-  // unchanged one also stores its serialized hash.
-  std::optional<ConfigHashes> changedConfigHashes(const Protobuf::Message& rc);
+  // Returns the hashes and deterministic serialized bytes of a route configuration that differs
+  // from the last update, or std::nullopt if it is unchanged. Equal route configurations can
+  // serialize differently, so an unchanged one also stores its serialized hash.
+  std::optional<ChangedConfig> changedConfigHashes(const Protobuf::Message& rc);
   // Builds a new route configuration and installs the init manager that its resources warm up
   // with, but doesn't warm anything up or publish anything yet. The caller finishes applying the
   // update and then calls startWarming(), which eventually publishes it.
+  // If serialized_config is provided, it is moved directly into the stored Any instead of
+  // re-serializing route_config_proto.
   void updateConfig(const Protobuf::Message& route_config_proto, std::optional<ConfigHashes> hashes,
-                    absl::string_view version_info);
+                    absl::string_view version_info,
+                    std::optional<std::string> serialized_config = std::nullopt);
   // Warms up the route configuration built by the last updateConfig() call and publishes it once
   // it's ready. Note that this may happen before this method returns, i.e. synchronously, if there
   // is nothing to warm up.
