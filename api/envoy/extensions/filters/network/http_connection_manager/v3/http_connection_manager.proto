@@ -1395,7 +1395,7 @@ message ScopedRds {
   string srds_resources_locator = 2;
 }
 
-// [#next-free-field: 8]
+// [#next-free-field: 9]
 message HttpFilter {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.config.filter.network.http_connection_manager.v2.HttpFilter";
@@ -1447,6 +1447,8 @@ message HttpFilter {
   // listeners that set
   // :ref:`bypass_overload_manager <envoy_v3_api_field_config.listener.v3.Listener.bypass_overload_manager>`.
   // If the overload manager does not configure the named point, the filter is never skipped.
+  // For ``config_discovery`` filters, shedding takes precedence over the missing-configuration
+  // 500 response.
   //
   // Terminal filters cannot set this, and neither can upstream HTTP filters.
   string load_shed_point = 8;

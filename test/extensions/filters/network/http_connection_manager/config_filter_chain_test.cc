@@ -153,6 +153,7 @@ http_filters:
   )EOF";
 
   // The server overload manager is used even if the listener bypasses it.
+  ON_CALL(context_, shouldBypassOverloadManager()).WillByDefault(Return(true));
   Server::MockLoadShedPoint optional_work;
   EXPECT_CALL(context_.server_factory_context_.overload_manager_,
               getLoadShedPoint("test.optional_work"))
@@ -245,6 +246,58 @@ http_filters:
       createHttpConnectionManagerConfig(yaml_string), EnvoyException,
       "Error: the last (terminal) filter (envoy.filters.http.router) in the chain cannot set a "
       "load shed point.");
+}
+
+TEST_F(FilterChainTest, DynamicFilterWithLoadShedPointSkipsMissingConfig) {
+  const std::string yaml_string = R"EOF(
+codec_type: http1
+stat_prefix: router
+route_config:
+  virtual_hosts:
+  - name: service
+    domains:
+    - "*"
+    routes:
+    - match:
+        prefix: "/"
+      route:
+        cluster: cluster
+http_filters:
+- name: foo
+  config_discovery:
+    config_source: { ads: {} }
+    type_urls:
+    - type.googleapis.com/envoy.extensions.filters.http.health_check.v3.HealthCheck
+  load_shed_point: test.optional_work
+- name: envoy.filters.http.router
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  )EOF";
+
+  Server::MockLoadShedPoint optional_work;
+  EXPECT_CALL(context_.server_factory_context_.overload_manager_,
+              getLoadShedPoint("test.optional_work"))
+      .WillOnce(Return(&optional_work));
+  HttpConnectionManagerConfig config(parseHttpConnectionManagerFromYaml(yaml_string), context_,
+                                     date_provider_, route_config_provider_manager_,
+                                     &scoped_routes_config_provider_manager_, tracer_manager_,
+                                     *filter_config_provider_manager_, creation_status_);
+  ASSERT_OK(creation_status_);
+
+  // Not shedding: missing config installs MissingConfigFilter (500 fallback).
+  {
+    EXPECT_CALL(optional_work, shouldShedLoad()).WillOnce(Return(false));
+    NiceMock<Http::MockFilterChainFactoryCallbacks> callbacks;
+    EXPECT_CALL(callbacks, addStreamDecoderFilter(_)).Times(2); // MissingConfigFilter + Router
+    config.createFilterChain(callbacks);
+  }
+  // Shedding takes precedence: filter skipped, no MissingConfigFilter.
+  {
+    EXPECT_CALL(optional_work, shouldShedLoad()).WillOnce(Return(true));
+    NiceMock<Http::MockFilterChainFactoryCallbacks> callbacks;
+    EXPECT_CALL(callbacks, addStreamDecoderFilter(_)); // Router only
+    config.createFilterChain(callbacks);
+  }
 }
 
 TEST_F(FilterChainTest, CreateDynamicFilterChain) {
