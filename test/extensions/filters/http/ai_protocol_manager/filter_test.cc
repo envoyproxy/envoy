@@ -166,9 +166,10 @@ public:
   LogLevelSetter log_level_setter_{spdlog::level::trace};
 
   // A test wanting a different filter-level config calls this again first. A
-  // zero threshold leaves the field unset, so the default applies.
+  // zero inline string threshold leaves the field unset, so the default applies.
   void createFilter(bool parse_unconfigured_routes = false,
-                    uint32_t inline_string_threshold_bytes = 0) {
+                    uint32_t inline_string_threshold_bytes = 0,
+                    std::optional<uint32_t> max_in_memory_bytes = std::nullopt) {
     if (filter_ != nullptr) {
       filter_->onDestroy();
     }
@@ -179,6 +180,10 @@ public:
           ->mutable_limits()
           ->mutable_inline_string_threshold_bytes()
           ->set_value(inline_string_threshold_bytes);
+    }
+    if (max_in_memory_bytes.has_value()) {
+      proto.mutable_request_handling()->mutable_limits()->mutable_max_in_memory_bytes()->set_value(
+          *max_in_memory_bytes);
     }
     filter_ = std::make_unique<AiProtocolManagerFilter>(std::make_shared<const FilterConfig>(
         proto, *stats_store_.rootScope(), AiFilterFactories{}, factory_));
@@ -2882,6 +2887,304 @@ TEST_F(AiProtocolManagerFilterTest,
   EXPECT_EQ(
       encoded_injected_.toString(),
       R"({"model":"gpt-4","usage":{"prompt_tokens":5,"completion_tokens":7,"total_tokens":12},"tagged":true})");
+}
+
+// When max_in_memory_bytes is unset, the stream's decoderBufferLimit() remains the spill
+// threshold: payloads up to that limit stay in memory without touching the external buffer.
+TEST_F(AiProtocolManagerFilterTest, MaxInMemoryBytesUnsetUsesDecoderBufferLimit) {
+  auto recording = std::make_shared<RecordingExternalBufferFactory>();
+  factory_ = recording;
+  ON_CALL(callbacks_, bufferLimit()).WillByDefault(testing::Return(1024));
+
+  createFilter(/*parse_unconfigured_routes=*/true);
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+  const std::string at_limit(1024, 'a');
+  Buffer::OwnedImpl body_at_limit(at_limit);
+  EXPECT_EQ(filter_->decodeData(body_at_limit, true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_TRUE(recording->writes_.empty());
+  ASSERT_NE(replay_cb_, nullptr);
+  ASSERT_TRUE(replay_cb_->enabled());
+  replay_cb_->invokeCallback();
+  EXPECT_TRUE(injected_end_stream_);
+  EXPECT_EQ(injected_.toString(), at_limit);
+
+  // One byte over decoderBufferLimit() spills to the external buffer.
+  injected_.drain(injected_.length());
+  injected_end_stream_ = false;
+  createFilter(/*parse_unconfigured_routes=*/true);
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+  const std::string over_limit(1025, 'b');
+  Buffer::OwnedImpl body_over_limit(over_limit);
+  EXPECT_EQ(filter_->decodeData(body_over_limit, true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  ASSERT_EQ(recording->writes_.size(), 1);
+  EXPECT_EQ(recording->writes_[0].size, 1025);
+  EXPECT_TRUE(injected_end_stream_);
+  EXPECT_EQ(injected_.toString(), over_limit);
+}
+
+// When max_in_memory_bytes is below decoderBufferLimit(), payloads spill once they exceed
+// max_in_memory_bytes and ingest back-pressure triggers at twice max_in_memory_bytes.
+TEST_F(AiProtocolManagerFilterTest,
+       MaxInMemoryBytesSpillsBelowDecoderBufferLimitAndCapsBridgeWatermark) {
+  auto recording = std::make_shared<RecordingExternalBufferFactory>();
+  factory_ = recording;
+  ON_CALL(callbacks_, bufferLimit()).WillByDefault(testing::Return(1024));
+
+  int pause_calls = 0;
+  int resume_calls = 0;
+  ON_CALL(callbacks_, onDecoderFilterAboveWriteBufferHighWatermark()).WillByDefault([&]() {
+    ++pause_calls;
+  });
+  ON_CALL(callbacks_, onDecoderFilterBelowWriteBufferLowWatermark()).WillByDefault([&]() {
+    ++resume_calls;
+  });
+
+  // A payload up to max_in_memory_bytes (64) stays in memory with zero external-buffer writes.
+  createFilter(/*parse_unconfigured_routes=*/true, /*inline_string_threshold_bytes=*/0,
+               /*max_in_memory_bytes=*/64);
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+  const std::string small(64, 'a');
+  Buffer::OwnedImpl small_body(small);
+  EXPECT_EQ(filter_->decodeData(small_body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_TRUE(recording->writes_.empty());
+  ASSERT_NE(replay_cb_, nullptr);
+  ASSERT_TRUE(replay_cb_->enabled());
+  replay_cb_->invokeCallback();
+  EXPECT_EQ(injected_.toString(), small);
+  EXPECT_EQ(pause_calls, 0);
+
+  // A streaming payload over 64 spills, and crossing 2 * 64 = 128 unacked bytes trips ingest
+  // back-pressure well before decoderBufferLimit() (1024).
+  injected_.drain(injected_.length());
+  injected_end_stream_ = false;
+  createFilter(/*parse_unconfigured_routes=*/true, /*inline_string_threshold_bytes=*/0,
+               /*max_in_memory_bytes=*/64);
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl chunk1(std::string(64, 'x'));
+  EXPECT_EQ(filter_->decodeData(chunk1, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 0);
+
+  // 128 bytes total: spills (> 64) and reaches high_watermark_ (128), not yet paused.
+  Buffer::OwnedImpl chunk2(std::string(64, 'y'));
+  EXPECT_EQ(filter_->decodeData(chunk2, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 0);
+
+  // 129 bytes total: exceeds 2 * 64 = 128, tripping back-pressure and flushing the write.
+  Buffer::OwnedImpl chunk3("z");
+  EXPECT_EQ(filter_->decodeData(chunk3, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 1);
+  EXPECT_EQ(resume_calls, 0);
+  ASSERT_EQ(recording->writes_.size(), 1);
+  EXPECT_EQ(recording->writes_[0].size, 129);
+  EXPECT_FALSE(recording->writes_[0].end_stream);
+
+  // Completing the write releases all 129 unacked bytes (<= low_watermark_ 64) and resumes reads.
+  drain();
+  EXPECT_EQ(resume_calls, 1);
+
+  Buffer::OwnedImpl empty;
+  EXPECT_EQ(filter_->decodeData(empty, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  EXPECT_TRUE(injected_end_stream_);
+  EXPECT_EQ(injected_.toString(), std::string(64, 'x') + std::string(64, 'y') + "z");
+}
+
+// When 2 * max_in_memory_bytes exceeds decoderBufferLimit(), the ingest watermark stays capped at
+// decoderBufferLimit().
+TEST_F(AiProtocolManagerFilterTest, MaxInMemoryBytesCapsDoubleWatermarkAtDecoderBufferLimit) {
+  auto recording = std::make_shared<RecordingExternalBufferFactory>();
+  factory_ = recording;
+  ON_CALL(callbacks_, bufferLimit()).WillByDefault(testing::Return(1024));
+
+  int pause_calls = 0;
+  int resume_calls = 0;
+  ON_CALL(callbacks_, onDecoderFilterAboveWriteBufferHighWatermark()).WillByDefault([&]() {
+    ++pause_calls;
+  });
+  ON_CALL(callbacks_, onDecoderFilterBelowWriteBufferLowWatermark()).WillByDefault([&]() {
+    ++resume_calls;
+  });
+
+  // Spill threshold = 768, bridge high watermark = min(2 * 768, 1024) = 1024.
+  createFilter(/*parse_unconfigured_routes=*/true, /*inline_string_threshold_bytes=*/0,
+               /*max_in_memory_bytes=*/768);
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl chunk1(std::string(768, 'a'));
+  EXPECT_EQ(filter_->decodeData(chunk1, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 0);
+
+  // Spills at 1024 bytes (> 768), at high_watermark_ (1024), not yet paused.
+  Buffer::OwnedImpl chunk2(std::string(256, 'b'));
+  EXPECT_EQ(filter_->decodeData(chunk2, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 0);
+
+  // Crossing 1024 bytes trips back-pressure at decoderBufferLimit(), not 1536.
+  Buffer::OwnedImpl chunk3("c");
+  EXPECT_EQ(filter_->decodeData(chunk3, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 1);
+  ASSERT_EQ(recording->writes_.size(), 1);
+  EXPECT_EQ(recording->writes_[0].size, 1025);
+
+  drain();
+  EXPECT_EQ(resume_calls, 1);
+
+  Buffer::OwnedImpl empty;
+  EXPECT_EQ(filter_->decodeData(empty, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  EXPECT_TRUE(injected_end_stream_);
+  EXPECT_EQ(injected_.toString(), std::string(768, 'a') + std::string(256, 'b') + "c");
+}
+
+// When max_in_memory_bytes exceeds decoderBufferLimit(), both the spill threshold and ingest
+// watermark are capped at decoderBufferLimit().
+TEST_F(AiProtocolManagerFilterTest, MaxInMemoryBytesExceedingDecoderBufferLimitIsCapped) {
+  auto recording = std::make_shared<RecordingExternalBufferFactory>();
+  factory_ = recording;
+  ON_CALL(callbacks_, bufferLimit()).WillByDefault(testing::Return(256));
+
+  int pause_calls = 0;
+  ON_CALL(callbacks_, onDecoderFilterAboveWriteBufferHighWatermark()).WillByDefault([&]() {
+    ++pause_calls;
+  });
+
+  createFilter(/*parse_unconfigured_routes=*/true, /*inline_string_threshold_bytes=*/0,
+               /*max_in_memory_bytes=*/1024);
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl chunk1(std::string(256, 'a'));
+  EXPECT_EQ(filter_->decodeData(chunk1, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 0);
+  EXPECT_TRUE(recording->writes_.empty());
+
+  // 257 bytes crosses the capped 256-byte limit: spills and pauses immediately.
+  Buffer::OwnedImpl chunk2("b");
+  EXPECT_EQ(filter_->decodeData(chunk2, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 1);
+  ASSERT_EQ(recording->writes_.size(), 1);
+  EXPECT_EQ(recording->writes_[0].size, 257);
+
+  Buffer::OwnedImpl empty;
+  EXPECT_EQ(filter_->decodeData(empty, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  EXPECT_TRUE(injected_end_stream_);
+  EXPECT_EQ(injected_.toString(), std::string(256, 'a') + "b");
+}
+
+// Setting max_in_memory_bytes to 0 offloads from the first byte while keeping ingest
+// back-pressure active at decoderBufferLimit() instead of disabling flow control.
+TEST_F(AiProtocolManagerFilterTest,
+       MaxInMemoryBytesZeroOffloadsImmediatelyAndPreservesIngestBackpressure) {
+  auto recording = std::make_shared<RecordingExternalBufferFactory>();
+  factory_ = recording;
+  ON_CALL(callbacks_, bufferLimit()).WillByDefault(testing::Return(128));
+
+  int pause_calls = 0;
+  int resume_calls = 0;
+  ON_CALL(callbacks_, onDecoderFilterAboveWriteBufferHighWatermark()).WillByDefault([&]() {
+    ++pause_calls;
+  });
+  ON_CALL(callbacks_, onDecoderFilterBelowWriteBufferLowWatermark()).WillByDefault([&]() {
+    ++resume_calls;
+  });
+
+  // Even a 10-byte payload (well below decoderBufferLimit() = 128) offloads immediately.
+  createFilter(/*parse_unconfigured_routes=*/true, /*inline_string_threshold_bytes=*/0,
+               /*max_in_memory_bytes=*/0);
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+  Buffer::OwnedImpl tiny("0123456789");
+  EXPECT_EQ(filter_->decodeData(tiny, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  ASSERT_EQ(recording->writes_.size(), 1);
+  EXPECT_EQ(recording->writes_[0].size, 10);
+  EXPECT_EQ(injected_.toString(), "0123456789");
+
+  // Streaming past decoderBufferLimit() (128) still pauses the source.
+  recording->writes_.clear();
+  injected_.drain(injected_.length());
+  injected_end_stream_ = false;
+  createFilter(/*parse_unconfigured_routes=*/true, /*inline_string_threshold_bytes=*/0,
+               /*max_in_memory_bytes=*/0);
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl chunk1(std::string(128, 'a'));
+  EXPECT_EQ(filter_->decodeData(chunk1, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 0);
+
+  Buffer::OwnedImpl chunk2("b");
+  EXPECT_EQ(filter_->decodeData(chunk2, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 1);
+  ASSERT_EQ(recording->writes_.size(), 1);
+  EXPECT_EQ(recording->writes_[0].size, 129);
+
+  drain();
+  EXPECT_EQ(resume_calls, 1);
+
+  Buffer::OwnedImpl empty;
+  EXPECT_EQ(filter_->decodeData(empty, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  EXPECT_TRUE(injected_end_stream_);
+  EXPECT_EQ(injected_.toString(), std::string(128, 'a') + "b");
+}
+
+// When the stream has no buffer limit (decoderBufferLimit() == 0), a configured
+// max_in_memory_bytes still sets both the spill threshold and the 2x ingest watermark.
+TEST_F(AiProtocolManagerFilterTest, MaxInMemoryBytesAppliesWhenDecoderBufferLimitIsZero) {
+  auto recording = std::make_shared<RecordingExternalBufferFactory>();
+  factory_ = recording;
+  ON_CALL(callbacks_, bufferLimit()).WillByDefault(testing::Return(0));
+
+  int pause_calls = 0;
+  int resume_calls = 0;
+  ON_CALL(callbacks_, onDecoderFilterAboveWriteBufferHighWatermark()).WillByDefault([&]() {
+    ++pause_calls;
+  });
+  ON_CALL(callbacks_, onDecoderFilterBelowWriteBufferLowWatermark()).WillByDefault([&]() {
+    ++resume_calls;
+  });
+
+  // Up to 64 bytes stays in memory even though decoderBufferLimit() is 0.
+  createFilter(/*parse_unconfigured_routes=*/true, /*inline_string_threshold_bytes=*/0,
+               /*max_in_memory_bytes=*/64);
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+  const std::string small(64, 'a');
+  Buffer::OwnedImpl small_body(small);
+  EXPECT_EQ(filter_->decodeData(small_body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_TRUE(recording->writes_.empty());
+  ASSERT_NE(replay_cb_, nullptr);
+  ASSERT_TRUE(replay_cb_->enabled());
+  replay_cb_->invokeCallback();
+  EXPECT_EQ(injected_.toString(), small);
+
+  // Over 64 bytes spills and trips ingest back-pressure above 2 * 64 = 128 bytes.
+  injected_.drain(injected_.length());
+  injected_end_stream_ = false;
+  createFilter(/*parse_unconfigured_routes=*/true, /*inline_string_threshold_bytes=*/0,
+               /*max_in_memory_bytes=*/64);
+  ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl chunk1(std::string(128, 'x'));
+  EXPECT_EQ(filter_->decodeData(chunk1, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 0);
+
+  Buffer::OwnedImpl chunk2("y");
+  EXPECT_EQ(filter_->decodeData(chunk2, false), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_EQ(pause_calls, 1);
+  ASSERT_EQ(recording->writes_.size(), 1);
+  EXPECT_EQ(recording->writes_[0].size, 129);
+
+  drain();
+  EXPECT_EQ(resume_calls, 1);
+
+  Buffer::OwnedImpl empty;
+  EXPECT_EQ(filter_->decodeData(empty, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  EXPECT_TRUE(injected_end_stream_);
+  EXPECT_EQ(injected_.toString(), std::string(128, 'x') + "y");
 }
 
 } // namespace

@@ -30,6 +30,7 @@
 #include "source/common/common/cleanup.h"
 #include "source/common/common/logger_delegates.h"
 #include "source/common/common/perf_tracing.h"
+#include "source/common/config/worker_config_update_notifier_impl.h"
 #include "source/common/grpc/async_client_manager_impl.h"
 #include "source/common/grpc/context_impl.h"
 #include "source/common/http/context_impl.h"
@@ -188,6 +189,9 @@ public:
   // Configuration::ServerFactoryContext
   Upstream::ClusterManager& clusterManager() override { return server_.clusterManager(); }
   Config::XdsManager& xdsManager() override { return server_.xdsManager(); }
+  Config::WorkerConfigUpdateNotifier& workerConfigUpdateNotifier() override {
+    return *Config::WorkerConfigUpdateNotifierImpl::get(singletonManager());
+  }
   Http::HttpServerPropertiesCacheManager& httpServerPropertiesCacheManager() override {
     return server_.httpServerPropertiesCacheManager();
   }

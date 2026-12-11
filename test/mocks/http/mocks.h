@@ -311,6 +311,7 @@ public:
   MOCK_METHOD(void, removeDownstreamWatermarkCallbacks, (DownstreamWatermarkCallbacks&));
   MOCK_METHOD(void, addSidestreamWatermarkCallbacks, (DownstreamWatermarkCallbacks&));
   MOCK_METHOD(void, removeSidestreamWatermarkCallbacks, (DownstreamWatermarkCallbacks&));
+  MOCK_METHOD(bool, downstreamAboveHighWatermark, (), (const));
   MOCK_METHOD(void, addUpstreamWatermarkCallbacks, (UpstreamWatermarkCallbacks&));
   MOCK_METHOD(void, removeUpstreamWatermarkCallbacks, (UpstreamWatermarkCallbacks&));
   MOCK_METHOD(void, setBufferLimit, (uint64_t));

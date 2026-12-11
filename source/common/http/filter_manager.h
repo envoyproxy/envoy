@@ -51,6 +51,8 @@ public:
   LocalReplyOwnerObject(absl::string_view filter_config_name)
       : filter_config_name_(filter_config_name) {}
 
+  absl::string_view filterConfigName() const { return filter_config_name_; }
+
   ProtobufTypes::MessagePtr serializeAsProto() const override {
     auto message = std::make_unique<Protobuf::StringValue>();
     message->set_value(filter_config_name_);
@@ -396,6 +398,7 @@ struct ActiveStreamDecoderFilter : public ActiveStreamFilterBase,
   void addSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& watermark_callbacks) override;
   void
   removeSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& watermark_callbacks) override;
+  bool downstreamAboveHighWatermark() const override;
   void addUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks& watermark_callbacks) override;
   void removeUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks& watermark_callbacks) override;
   bool recreateStream(const Http::ResponseHeaderMap* original_response_headers) override;
@@ -950,6 +953,7 @@ public:
    * @return bool whether any above high watermark triggers are currently active
    */
   bool aboveHighWatermark() const { return watermark_callbacks_.depth() != 0; }
+  bool downstreamAboveHighWatermark() const { return downstream_high_watermark_count_ > 0; }
 
   // Pass on downstream watermark callbacks to watermark subscribers (e.g. the router filter and
   // side-streams on the downstream filter manager, or UpstreamCodecFilter and subscribed upstream

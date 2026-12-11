@@ -15,6 +15,7 @@
 
 #include "test/common/http/header_formatter_test_utils.h"
 #include "test/mocks/http/mocks.h"
+#include "test/mocks/network/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/test_common/printers.h"
 #include "test/test_common/registry.h"
@@ -1419,6 +1420,47 @@ TEST(HttpUtility, ResetReasonToString) {
             Utility::resetReasonToString(Http::StreamResetReason::ConnectError));
   EXPECT_EQ("overload manager reset",
             Utility::resetReasonToString(Http::StreamResetReason::OverloadManager));
+}
+
+TEST(HttpUtility, IsConnectionResetReason) {
+  EXPECT_TRUE(Utility::isConnectionResetReason(Http::StreamResetReason::LocalConnectionFailure));
+  EXPECT_TRUE(Utility::isConnectionResetReason(Http::StreamResetReason::RemoteConnectionFailure));
+  EXPECT_TRUE(Utility::isConnectionResetReason(Http::StreamResetReason::ConnectionTermination));
+  EXPECT_FALSE(Utility::isConnectionResetReason(Http::StreamResetReason::LocalReset));
+  EXPECT_FALSE(Utility::isConnectionResetReason(Http::StreamResetReason::RemoteReset));
+  EXPECT_FALSE(Utility::isConnectionResetReason(Http::StreamResetReason::ProtocolError));
+  EXPECT_FALSE(Utility::isConnectionResetReason(Http::StreamResetReason::Overflow));
+}
+
+TEST(HttpUtility, ConnectionResetDetails) {
+  NiceMock<Network::MockConnection> connection;
+  ON_CALL(connection, transportFailureReason())
+      .WillByDefault(testing::Return("connection failure"));
+
+  // Non-internal address returns empty.
+  connection.stream_info_.downstream_connection_info_provider_->setRemoteAddress(
+      std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1", 80));
+  EXPECT_EQ("", Utility::connectionResetDetails(connection,
+                                                Http::StreamResetReason::ConnectionTermination));
+
+  // Internal address returns transportFailureReason for connection-level resets only.
+  connection.stream_info_.downstream_connection_info_provider_->setRemoteAddress(
+      std::make_shared<Network::Address::EnvoyInternalInstance>("internal_listener"));
+  EXPECT_EQ("connection failure", Utility::connectionResetDetails(
+                                      connection, Http::StreamResetReason::ConnectionTermination));
+  EXPECT_EQ("connection failure", Utility::connectionResetDetails(
+                                      connection, Http::StreamResetReason::LocalConnectionFailure));
+  EXPECT_EQ("connection failure",
+            Utility::connectionResetDetails(connection,
+                                            Http::StreamResetReason::RemoteConnectionFailure));
+  EXPECT_EQ("", Utility::connectionResetDetails(connection, Http::StreamResetReason::LocalReset));
+
+  // Runtime guard disabled returns empty.
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.internal_listener_propagate_close_details", "false"}});
+  EXPECT_EQ("", Utility::connectionResetDetails(connection,
+                                                Http::StreamResetReason::ConnectionTermination));
 }
 
 class TestConfig : public Router::RouteSpecificFilterConfig {

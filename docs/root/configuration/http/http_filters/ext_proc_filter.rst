@@ -96,6 +96,7 @@ The following statistics are supported:
   clear_route_cache_ignored, Counter, The number of clear cache request that were ignored
   clear_route_cache_disabled, Counter, The number of clear cache requests that were rejected from being disabled
   clear_route_cache_upstream_ignored, Counter, The number of clear cache request that were ignored if the filter is in upstream
+  downstream_flow_control_pushback_skipped, Counter, The number of streams where ``FULL_DUPLEX_STREAMED`` response body data was injected while downstream was or became above high watermark and sidestream backpressure was disabled because request-path processing was not yet complete
 
 Access Log Fields
 ------------------

@@ -8,6 +8,7 @@
 #include "envoy/config/route/v3/scoped_route.pb.h"
 #include "envoy/config/route/v3/scoped_route.pb.validate.h"
 #include "envoy/config/subscription.h"
+#include "envoy/config/worker_config_update_notifier.h"
 #include "envoy/event/dispatcher.h"
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
 #include "envoy/init/manager.h"
@@ -527,6 +528,82 @@ key:
 
   EXPECT_EQ(srds_subscription_->onConfigUpdate(decoded_resources.refvec_, "1").message(),
             "route_configuration_name is empty.");
+}
+
+TEST_F(ScopedRdsTest, WorkerNotificationWaitsForEveryScopedSlot) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  srdsUpdateWithYaml({R"EOF(
+name: first
+route_configuration_name: foo_routes
+key: { fragments: [{ string_key: first }] }
+)EOF",
+                      R"EOF(
+name: second
+route_configuration_name: foo_routes
+key: { fragments: [{ string_key: second }] }
+)EOF"},
+                     "1");
+  pushRdsConfig({"foo_routes"}, "1");
+
+  std::vector<std::function<void()>> worker_posts;
+  // The first post updates the provider on the main thread for afterProviderUpdate(). The
+  // remaining posts stand in for the scoped slots on workers, in dispatcher FIFO order.
+  EXPECT_CALL(server_factory_context_.thread_local_, runOnAllThreads(_))
+      .WillOnce([](std::function<void()> cb) { cb(); })
+      .WillRepeatedly([&](std::function<void()> cb) { worker_posts.push_back(std::move(cb)); });
+  EXPECT_CALL(server_factory_context_.thread_local_, runOnAllThreads(_, _))
+      .WillOnce([&](std::function<void()> cb, std::function<void()> complete) {
+        worker_posts.push_back([cb = std::move(cb), complete = std::move(complete)] {
+          cb();
+          complete();
+        });
+      });
+  int notifications = 0;
+  auto handle =
+      server_factory_context_.workerConfigUpdateNotifier()
+          .addCallback<envoy::config::route::v3::RouteConfiguration>(
+              "foo_routes", [&](const auto&, const auto& update) {
+                ++notifications;
+                if (update.version_ == "2") {
+                  for (const std::string key : {"first", "second"}) {
+                    const auto scope_key = scope_key_builder_->computeScopeKey(
+                        TestRequestHeaderMapImpl{{"Addr", absl::StrCat("x-foo-key;", key)}});
+                    const auto config =
+                        getScopedRdsProvider()->config<ScopedConfigImpl>()->getRouteConfig(
+                            scope_key);
+                    ASSERT_NE(nullptr, config);
+                    EXPECT_EQ("foo_routes", config->name());
+                    NiceMock<Envoy::StreamInfo::MockStreamInfo> info;
+                    const RouteConstSharedPtr route =
+                        config->route(TestRequestHeaderMapImpl{{":authority", "example.com"},
+                                                               {":path", "/"},
+                                                               {"x-forwarded-proto", "http"}},
+                                      info, 0);
+                    ASSERT_NE(nullptr, route);
+                    EXPECT_EQ("updated", route->routeEntry()->clusterName());
+                  }
+                }
+              });
+  EXPECT_EQ(1, notifications);
+  pushRdsConfig({"foo_routes"}, "2", R"EOF(
+name: {}
+virtual_hosts:
+- name: test
+  domains: ["*"]
+  routes:
+  - match: {{ prefix: "/" }}
+    route: {{ cluster: updated }}
+)EOF");
+  ASSERT_EQ(3, worker_posts.size());
+  EXPECT_EQ(1, notifications);
+  worker_posts[0]();
+  EXPECT_EQ(1, notifications);
+  worker_posts[1]();
+  EXPECT_EQ(1, notifications);
+  worker_posts[2]();
+  EXPECT_EQ(2, notifications);
 }
 
 // Test an exception will be throw when unknown factory in the per-virtualhost typed config.

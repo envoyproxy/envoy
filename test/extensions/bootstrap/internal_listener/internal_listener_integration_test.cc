@@ -8,6 +8,7 @@
 #include "envoy/extensions/transport_sockets/tls/v3/cert.pb.h"
 #include "envoy/network/connection.h"
 #include "envoy/service/discovery/v3/discovery.pb.h"
+#include "envoy/stream_info/stream_info.h"
 
 #include "source/common/config/api_version.h"
 
@@ -906,6 +907,204 @@ TEST_F(InternalTunnelResponseStateIntegrationTest, FailedTunnelDoesNotPublishIts
   ASSERT_TRUE(response->waitForEndStream());
   EXPECT_EQ("-|-", waitForTunnelAccessLog());
   cleanupUpstreamAndDownstream();
+}
+
+// An HTTP listener routes to an internal listener whose tcp_proxy tunnels the bytes to the fake
+// upstream over HTTP CONNECT. Verifies that the reason the internal listener closes the connection
+// is reported to the HTTP router instead of a bare connection termination.
+class InternalListenerCloseDetailsIntegrationTest
+    : public testing::TestWithParam<Network::Address::IpVersion>,
+      public HttpIntegrationTest {
+public:
+  InternalListenerCloseDetailsIntegrationTest()
+      : HttpIntegrationTest(Http::CodecType::HTTP1, GetParam()) {
+    setUpstreamProtocol(Http::CodecType::HTTP2);
+  }
+
+  void initialize() override {
+    useAccessLog("%RESPONSE_CODE% %RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS% "
+                 "%UPSTREAM_TRANSPORT_FAILURE_REASON%");
+    config_helper_.addConfigModifier([this](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      auto* bootstrap_extension = bootstrap.add_bootstrap_extensions();
+      bootstrap_extension->set_name("envoy.bootstrap.internal_listener");
+      envoy::extensions::bootstrap::internal_listener::v3::InternalListener
+          internal_listener_config;
+      std::ignore = bootstrap_extension->mutable_typed_config()->PackFrom(internal_listener_config);
+
+      // The cluster of the HTTP route, which points to the internal listener.
+      auto* internal_cluster = bootstrap.mutable_static_resources()->add_clusters();
+      internal_cluster->set_name("cluster_internal");
+      if (internal_cluster_http2_) {
+        ConfigHelper::setHttp2(*internal_cluster);
+      }
+      auto* load_assignment = internal_cluster->mutable_load_assignment();
+      load_assignment->set_cluster_name("cluster_internal");
+      load_assignment->add_endpoints()
+          ->add_lb_endpoints()
+          ->mutable_endpoint()
+          ->mutable_address()
+          ->mutable_envoy_internal_address()
+          ->set_server_listener_name("internal_listener");
+
+      // The internal listener tunnels the bytes to cluster_0 (the fake upstream) over CONNECT.
+      auto* internal_listener = bootstrap.mutable_static_resources()->add_listeners();
+      internal_listener->set_name("internal_listener");
+      internal_listener->mutable_internal_listener();
+      auto* internal_filter = internal_listener->add_filter_chains()->add_filters();
+      internal_filter->set_name("tcp_proxy");
+      envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy tcp_proxy;
+      tcp_proxy.set_cluster("cluster_0");
+      tcp_proxy.set_stat_prefix("tcp_proxy_internal");
+      if (max_connect_attempts_ > 1) {
+        tcp_proxy.mutable_max_connect_attempts()->set_value(max_connect_attempts_);
+      }
+      tcp_proxy.mutable_tunneling_config()->set_hostname("host.example.com:443");
+      std::ignore = internal_filter->mutable_typed_config()->PackFrom(tcp_proxy);
+    });
+    config_helper_.addConfigModifier(
+        [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+               hcm) {
+          hcm.mutable_route_config()
+              ->mutable_virtual_hosts(0)
+              ->mutable_routes(0)
+              ->mutable_route()
+              ->set_cluster("cluster_internal");
+        });
+    HttpIntegrationTest::initialize();
+  }
+
+  // Sends a request, and has the fake upstream reject the CONNECT request of the internal
+  // listener's tcp_proxy with the given status. Returns the access log entry of the request.
+  std::string rejectTunnel(Http::Code status) {
+    codec_client_ = makeHttpConnection(lookupPort("http"));
+    auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+
+    EXPECT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+    EXPECT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+    EXPECT_TRUE(upstream_request_->waitForHeadersComplete());
+    EXPECT_EQ("CONNECT", upstream_request_->headers().getMethodValue());
+    upstream_request_->encodeHeaders(
+        Http::TestResponseHeaderMapImpl{{":status", std::to_string(enumToInt(status))}}, false);
+    // tcp_proxy resets the rejected CONNECT stream. Wait for the fake upstream to process the reset
+    // before the stream can be destroyed, as the fake upstream runs on its own thread.
+    EXPECT_TRUE(upstream_request_->waitForReset());
+
+    return waitForResponseAndAccessLog(*response);
+  }
+
+  std::string waitForResponseAndAccessLog(IntegrationStreamDecoder& response) {
+    EXPECT_TRUE(response.waitForEndStream());
+    EXPECT_EQ("503", response.headers().getStatusValue());
+    codec_client_->close();
+    return waitForAccessLog(access_log_name_);
+  }
+
+  bool internal_cluster_http2_{false};
+  uint32_t max_connect_attempts_{1};
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, InternalListenerCloseDetailsIntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+// The upstream rejects the CONNECT request: tcp_proxy records the response status as the upstream
+// transport failure reason and closes the connection with an initialization failure.
+TEST_P(InternalListenerCloseDetailsIntegrationTest, TunnelRejectionReachesRouter) {
+  initialize();
+  // tcp_proxy closes the internal connection with an initialization failure reason, here
+  // UpstreamFailureReason::ConnectFailed (0).
+  const std::string close_details =
+      absl::StrCat("internal_listener_close:",
+                   StreamInfo::LocalCloseReasons::get().TcpProxyInitializationFailure,
+                   "0|internal_listener_upstream_failure:tunnel_response:403");
+  EXPECT_THAT(rejectTunnel(Http::Code::Forbidden),
+              testing::HasSubstr(absl::StrCat(
+                  "503 UC upstream_reset_before_response_started{connection_termination|",
+                  close_details, "} ", close_details)));
+}
+
+// Same as TunnelRejectionReachesRouter, but using HTTP/2 between the router and the internal
+// listener, exercising the HTTP/2 client codec reset path end-to-end.
+TEST_P(InternalListenerCloseDetailsIntegrationTest, TunnelRejectionReachesRouterHttp2) {
+  internal_cluster_http2_ = true;
+  initialize();
+  const std::string close_details =
+      absl::StrCat("internal_listener_close:",
+                   StreamInfo::LocalCloseReasons::get().TcpProxyInitializationFailure,
+                   "0|internal_listener_upstream_failure:tunnel_response:403");
+  EXPECT_THAT(rejectTunnel(Http::Code::Forbidden),
+              testing::HasSubstr(absl::StrCat(
+                  "503 UC upstream_reset_before_response_started{connection_termination|",
+                  close_details, "} ", close_details)));
+}
+
+TEST_P(InternalListenerCloseDetailsIntegrationTest, PropagationDisabled) {
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.internal_listener_propagate_close_details", "false");
+  initialize();
+  EXPECT_THAT(rejectTunnel(Http::Code::Forbidden),
+              testing::HasSubstr("503 UC upstream_reset_before_response_started{connection_"
+                                 "termination} -"));
+}
+
+// When the CONNECT tunnel is established and then closed mid-request before response headers, the
+// router does not receive TcpProxyInitializationFailure, distinguishing it from a refused tunnel.
+TEST_P(InternalListenerCloseDetailsIntegrationTest,
+       EstablishedTunnelClosedMidRequestHasNoInitFailure) {
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
+  EXPECT_EQ("CONNECT", upstream_request_->headers().getMethodValue());
+
+  // Accept the CONNECT tunnel, wait for the inner HTTP request bytes, then reset the tunnel.
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, false);
+  ASSERT_TRUE(upstream_request_->waitForData(
+      *dispatcher_, [](const std::string& data) { return absl::StrContains(data, "GET /"); }));
+  upstream_request_->encodeResetStream();
+
+  const std::string log = waitForResponseAndAccessLog(*response);
+  EXPECT_THAT(log, testing::HasSubstr(
+                       "503 UC upstream_reset_before_response_started{connection_termination} -"));
+  EXPECT_THAT(log, testing::Not(testing::HasSubstr("tcp_initializion_failure")));
+}
+
+// When attempt 1 fails with a CONNECT rejection, retry attempt 2 connects, and the established
+// tunnel later closes mid-request, the stale failure reason from attempt 1 is not reported.
+TEST_P(InternalListenerCloseDetailsIntegrationTest,
+       ConnectRetrySuccessThenCloseClearsStaleFailureReason) {
+  max_connect_attempts_ = 2;
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+
+  // Attempt 1: reject the CONNECT request with 403.
+  FakeStreamPtr attempt1;
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, attempt1));
+  ASSERT_TRUE(attempt1->waitForHeadersComplete());
+  EXPECT_EQ("CONNECT", attempt1->headers().getMethodValue());
+  attempt1->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "403"}}, false);
+  ASSERT_TRUE(attempt1->waitForReset());
+
+  // Attempt 2: accept the CONNECT request, receive the inner HTTP request, then close the tunnel.
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
+  EXPECT_EQ("CONNECT", upstream_request_->headers().getMethodValue());
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, false);
+  ASSERT_TRUE(upstream_request_->waitForData(
+      *dispatcher_, [](const std::string& data) { return absl::StrContains(data, "GET /"); }));
+  upstream_request_->encodeResetStream();
+
+  const std::string log = waitForResponseAndAccessLog(*response);
+  EXPECT_THAT(log, testing::HasSubstr(
+                       "503 UC upstream_reset_before_response_started{connection_termination} -"));
+  EXPECT_THAT(log, testing::Not(testing::HasSubstr("tunnel_response:403")));
+  EXPECT_THAT(log, testing::Not(testing::HasSubstr("tcp_initializion_failure")));
 }
 
 } // namespace

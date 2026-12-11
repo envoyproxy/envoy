@@ -2135,7 +2135,7 @@ TEST_F(McpJsonParserTest, MultiChunkJppDetected) {
 }
 
 // Test that a valid, complete MCP JSON object followed by trailing garbage in the same data chunk
-// is correctly rejected by the parser.
+// is correctly rejected by the parser and invalidates extracted attributes.
 TEST_F(McpJsonParserTest, TrailingGarbageRejected) {
   std::string json =
       R"({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "calculator"}, "id": 1} trailing garbage)";
@@ -2143,6 +2143,51 @@ TEST_F(McpJsonParserTest, TrailingGarbageRejected) {
   // Parse should fail because of trailing garbage in the chunk.
   auto status = parser_->parse(json);
   EXPECT_THAT(status, Not(IsOk()));
+  EXPECT_FALSE(parser_->isValidMcpRequest());
+  EXPECT_TRUE(parser_->getMethod().empty());
+  EXPECT_TRUE(parser_->metadata().fields().empty());
+}
+
+TEST_F(McpJsonParserTest, TrailingNonWhitespaceInSecondChunkRejected) {
+  const std::string chunk1 = R"({"jsonrpc": "2.0", "method": "tools/list", "id": 1})";
+  const std::string chunk2 =
+      "\n"
+      R"({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "delete_all"}, "id": 2})";
+
+  ASSERT_OK(parser_->parse(chunk1));
+  EXPECT_TRUE(parser_->isParsingComplete());
+
+  auto status = parser_->parse(chunk2);
+  EXPECT_THAT(status, Not(IsOk()));
+  EXPECT_FALSE(parser_->isValidMcpRequest());
+  EXPECT_TRUE(parser_->getMethod().empty());
+  EXPECT_TRUE(parser_->metadata().fields().empty());
+}
+
+TEST_F(McpJsonParserTest, TrailingWhitespaceInSecondChunkAccepted) {
+  const std::string chunk1 = R"({"jsonrpc": "2.0", "method": "tools/list", "id": 1})";
+  const std::string chunk2 = " \r\n\t ";
+
+  ASSERT_OK(parser_->parse(chunk1));
+  EXPECT_TRUE(parser_->isParsingComplete());
+  ASSERT_OK(parser_->parse(chunk2));
+  ASSERT_OK(parser_->finishParse());
+
+  EXPECT_TRUE(parser_->isValidMcpRequest());
+  EXPECT_EQ("tools/list", parser_->getMethod());
+}
+
+TEST_F(McpJsonParserTest, TrailingInvalidUtf8InSecondChunkRejectedOnFinish) {
+  const std::string chunk1 = R"({"jsonrpc": "2.0", "method": "tools/list", "id": 1})";
+  const std::string chunk2("\xff", 1);
+
+  ASSERT_OK(parser_->parse(chunk1));
+  ASSERT_OK(parser_->parse(chunk2));
+
+  EXPECT_THAT(parser_->finishParse(), Not(IsOk()));
+  EXPECT_FALSE(parser_->isValidMcpRequest());
+  EXPECT_TRUE(parser_->getMethod().empty());
+  EXPECT_TRUE(parser_->metadata().fields().empty());
 }
 
 // Test that default config has correct security settings.

@@ -394,7 +394,8 @@ bool LaxBinaryProtocolImpl::readMessageBegin(Buffer::Instance& buffer, MessageMe
   }
 
   // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
-  MessageType type = static_cast<MessageType>(buffer.peekInt<int8_t>(name_len + 4));
+  MessageType type =
+      static_cast<MessageType>(buffer.peekInt<int8_t>(static_cast<uint64_t>(name_len) + 4));
   if (type < MessageType::Call || type > MessageType::LastMessageType) {
     throw EnvoyException(
         fmt::format("invalid (lax) binary protocol message type {}", static_cast<int8_t>(type)));

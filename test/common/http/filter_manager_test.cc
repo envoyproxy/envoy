@@ -76,6 +76,7 @@ public:
     auto fs_value =
         filter_manager_->streamInfo().filterState()->getDataReadOnly<LocalReplyOwnerObject>(
             LocalReplyFilterStateKey);
+    EXPECT_EQ(fs_value->filterConfigName(), expected_name);
     EXPECT_EQ(fs_value->serializeAsString(), expected_name);
 
     auto expected = std::make_unique<Protobuf::StringValue>();
@@ -284,6 +285,7 @@ TEST_F(FilterManagerTest, SidestreamWatermarksSeparatedFromEncoderFilterWatermar
   decoder_filter->callbacks_->addSidestreamWatermarkCallbacks(sidestream_callbacks);
 
   EXPECT_FALSE(filter_manager_->aboveHighWatermark());
+  EXPECT_FALSE(decoder_filter->callbacks_->downstreamAboveHighWatermark());
 
   // Encoder filter high watermark: only downstream_callbacks should be notified;
   // sidestream_callbacks must NOT be notified.
@@ -291,6 +293,7 @@ TEST_F(FilterManagerTest, SidestreamWatermarksSeparatedFromEncoderFilterWatermar
   EXPECT_CALL(sidestream_callbacks, onAboveWriteBufferHighWatermark()).Times(0);
   filter_manager_->callEncoderFilterHighWatermarkCallbacks();
   EXPECT_TRUE(filter_manager_->aboveHighWatermark());
+  EXPECT_FALSE(decoder_filter->callbacks_->downstreamAboveHighWatermark());
 
   // True downstream high watermark: both downstream_callbacks and sidestream_callbacks should be
   // notified.
@@ -298,6 +301,7 @@ TEST_F(FilterManagerTest, SidestreamWatermarksSeparatedFromEncoderFilterWatermar
   EXPECT_CALL(sidestream_callbacks, onAboveWriteBufferHighWatermark());
   filter_manager_->callHighWatermarkCallbacks();
   EXPECT_TRUE(filter_manager_->aboveHighWatermark());
+  EXPECT_TRUE(decoder_filter->callbacks_->downstreamAboveHighWatermark());
 
   // True downstream low watermark: both downstream_callbacks and sidestream_callbacks should be
   // notified.
@@ -305,6 +309,7 @@ TEST_F(FilterManagerTest, SidestreamWatermarksSeparatedFromEncoderFilterWatermar
   EXPECT_CALL(sidestream_callbacks, onBelowWriteBufferLowWatermark());
   filter_manager_->callLowWatermarkCallbacks();
   EXPECT_TRUE(filter_manager_->aboveHighWatermark());
+  EXPECT_FALSE(decoder_filter->callbacks_->downstreamAboveHighWatermark());
 
   // Encoder filter low watermark: only downstream_callbacks should be notified;
   // sidestream_callbacks must NOT be notified.
@@ -312,6 +317,7 @@ TEST_F(FilterManagerTest, SidestreamWatermarksSeparatedFromEncoderFilterWatermar
   EXPECT_CALL(sidestream_callbacks, onBelowWriteBufferLowWatermark()).Times(0);
   filter_manager_->callEncoderFilterLowWatermarkCallbacks();
   EXPECT_FALSE(filter_manager_->aboveHighWatermark());
+  EXPECT_FALSE(decoder_filter->callbacks_->downstreamAboveHighWatermark());
 
   // Clean up
   decoder_filter->callbacks_->removeDownstreamWatermarkCallbacks(downstream_callbacks);
@@ -6674,6 +6680,18 @@ TEST_F(BaseFilterManagerTest, DeferredLocalReplyScopeResetStreamDropsPreparedRep
     filter_2_->callbacks_->resetStream(StreamResetReason::LocalReset, "");
   }
   destroyFiltersNow();
+}
+
+// Verify filterConfigName() exposes a zero-copy view of the underlying filter config name.
+TEST(LocalReplyOwnerObjectTest, FilterConfigName) {
+  constexpr absl::string_view kFilterConfigName = "envoy.filters.http.custom";
+  const LocalReplyOwnerObject owner(kFilterConfigName);
+  EXPECT_EQ(owner.filterConfigName(), kFilterConfigName);
+  EXPECT_EQ(owner.filterConfigName().data(), kFilterConfigName.data());
+  EXPECT_EQ(owner.serializeAsString(), kFilterConfigName);
+
+  const LocalReplyOwnerObject empty_owner("");
+  EXPECT_TRUE(empty_owner.filterConfigName().empty());
 }
 
 } // namespace

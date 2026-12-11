@@ -787,7 +787,8 @@ TEST_F(SslContextImplTest, TestExpiringCert) {
   auto cleanup = cleanUpHelper(context);
   // Calculate the days until test cert expires
   auto cert_expiry = TestUtility::parseTime(TEST_UNITTEST_CERT_NOT_AFTER, "%b %d %H:%M:%S %Y GMT");
-  int64_t days_until_expiry = absl::ToInt64Hours(cert_expiry - absl::Now()) / 24;
+  int64_t days_until_expiry =
+      absl::ToInt64Hours(cert_expiry - absl::FromChrono(time_system_.systemTime())) / 24;
   EXPECT_EQ(context->daysUntilFirstCertExpires().value(), days_until_expiry);
 }
 
@@ -851,7 +852,8 @@ TEST_F(SslContextImplTest, TestContextUpdate) {
   // Validate that when the context is updated, daysUntilFirstCertExpires reflects the current
   // context expiry.
   auto cert_expiry = TestUtility::parseTime(TEST_UNITTEST_CERT_NOT_AFTER, "%b %d %H:%M:%S %Y GMT");
-  int64_t days_until_expiry = absl::ToInt64Hours(cert_expiry - absl::Now()) / 24;
+  int64_t days_until_expiry =
+      absl::ToInt64Hours(cert_expiry - absl::FromChrono(time_system_.systemTime())) / 24;
   EXPECT_EQ(new_context->daysUntilFirstCertExpires().value(), days_until_expiry);
   EXPECT_EQ(manager_.daysUntilFirstCertExpires().value(), days_until_expiry);
 
