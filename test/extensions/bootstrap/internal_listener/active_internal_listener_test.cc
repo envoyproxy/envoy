@@ -4,6 +4,7 @@
 #include "envoy/network/filter.h"
 #include "envoy/network/listener.h"
 #include "envoy/stats/scope.h"
+#include "envoy/stream_info/stream_info.h"
 
 #include "source/common/listener_manager/connection_handler_impl.h"
 #include "source/common/network/address_impl.h"
@@ -11,6 +12,7 @@
 #include "source/common/network/raw_buffer_socket.h"
 #include "source/extensions/bootstrap/internal_listener/active_internal_listener.h"
 #include "source/extensions/bootstrap/internal_listener/thread_local_registry.h"
+#include "source/extensions/io_socket/user_space/io_handle_impl.h"
 
 #include "test/mocks/access_log/mocks.h"
 #include "test/mocks/common.h"
@@ -18,12 +20,12 @@
 #include "test/test_common/network_utility.h"
 #include "test/test_common/test_runtime.h"
 
+#include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
 using testing::_;
 using testing::InSequence;
-using testing::Invoke;
 using testing::NiceMock;
 using testing::Return;
 using testing::ReturnPointee;
@@ -78,6 +80,9 @@ public:
   std::shared_ptr<Network::MockFilterChain> filter_chain_;
   std::shared_ptr<NiceMock<Network::MockListenerFilterMatcher>> listener_filter_matcher_;
   std::shared_ptr<ActiveInternalListener> internal_listener_;
+  // The socket of the server connections created by the listener.
+  Network::ConnectionSocketPtr server_socket_{
+      std::make_unique<NiceMock<Network::MockConnectionSocket>>()};
 };
 
 TEST_F(ActiveInternalListenerTest, BasicInternalListener) {
@@ -95,17 +100,17 @@ TEST_F(ActiveInternalListenerTest, AcceptSocketAndCreateListenerFilter) {
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
 
   EXPECT_CALL(filter_chain_factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         // Insert the Mock filter.
         manager.addAcceptFilter(listener_filter_matcher_,
                                 Network::ListenerFilterPtr{test_listener_filter});
         return true;
-      }));
+      });
   EXPECT_CALL(*test_listener_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
         cb.socket().connectionInfoProvider().restoreLocalAddress(original_dst_address);
         return Network::FilterStatus::Continue;
-      }));
+      });
   EXPECT_CALL(*test_listener_filter, destroy_());
   EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(nullptr));
   internal_listener_->onAccept(Network::ConnectionSocketPtr{accepted_socket});
@@ -122,15 +127,15 @@ TEST_F(ActiveInternalListenerTest, DestroyListenerClosesActiveSocket) {
   EXPECT_CALL(io_handle, isOpen()).WillOnce(Return(true));
 
   EXPECT_CALL(filter_chain_factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         manager.addAcceptFilter(listener_filter_matcher_,
                                 Network::ListenerFilterPtr{test_listener_filter});
         return true;
-      }));
+      });
   EXPECT_CALL(*test_listener_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks&) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks&) -> Network::FilterStatus {
         return Network::FilterStatus::StopIteration;
-      }));
+      });
 
   internal_listener_->onAccept(Network::ConnectionSocketPtr{accepted_socket});
 
@@ -151,17 +156,17 @@ TEST_F(ActiveInternalListenerTest, AcceptSocketAndCreateNetworkFilter) {
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
 
   EXPECT_CALL(filter_chain_factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         // Insert the Mock filter.
         manager.addAcceptFilter(listener_filter_matcher_,
                                 Network::ListenerFilterPtr{test_listener_filter});
         return true;
-      }));
+      });
   EXPECT_CALL(*test_listener_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
         cb.socket().connectionInfoProvider().restoreLocalAddress(original_dst_address);
         return Network::FilterStatus::Continue;
-      }));
+      });
   EXPECT_CALL(*test_listener_filter, destroy_());
   auto filter_factory_callback = std::make_shared<Filter::NetworkFilterFactoriesList>();
   filter_chain_ = std::make_shared<NiceMock<Network::MockFilterChain>>();
@@ -172,6 +177,7 @@ TEST_F(ActiveInternalListenerTest, AcceptSocketAndCreateNetworkFilter) {
       .WillOnce(testing::ReturnRef(*transport_socket_factory));
   EXPECT_CALL(*filter_chain_, networkFilterFactories).WillOnce(ReturnRef(*filter_factory_callback));
   auto* connection = new NiceMock<Network::MockServerConnection>();
+  EXPECT_CALL(*connection, getSocket()).WillRepeatedly(ReturnRef(server_socket_));
   EXPECT_CALL(dispatcher_, createServerConnection_(_)).WillOnce(Return(connection));
   EXPECT_CALL(conn_handler_, incNumConnections());
   EXPECT_CALL(filter_chain_factory_, createNetworkFilterChain(_, _)).WillOnce(Return(true));
@@ -198,7 +204,7 @@ TEST_F(ActiveInternalListenerTest, PausedListenerAcceptNewSocket) {
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
 
   EXPECT_CALL(filter_chain_factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager&) -> bool { return true; }));
+      .WillRepeatedly([&](Network::ListenerFilterManager&) -> bool { return true; });
   EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(nullptr));
   internal_listener_->onAccept(Network::ConnectionSocketPtr{accepted_socket});
 }
@@ -215,12 +221,13 @@ TEST_F(ActiveInternalListenerTest, DestroyListenerCloseAllConnections) {
   auto transport_socket_factory = Network::Test::createRawBufferDownstreamSocketFactory();
 
   EXPECT_CALL(filter_chain_factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager&) -> bool { return true; }));
+      .WillRepeatedly([&](Network::ListenerFilterManager&) -> bool { return true; });
   EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(filter_chain_.get()));
   EXPECT_CALL(*filter_chain_, transportSocketFactory)
       .WillOnce(testing::ReturnRef(*transport_socket_factory));
   EXPECT_CALL(*filter_chain_, networkFilterFactories).WillOnce(ReturnRef(*filter_factory_callback));
   auto* connection = new NiceMock<Network::MockServerConnection>();
+  EXPECT_CALL(*connection, getSocket()).WillRepeatedly(ReturnRef(server_socket_));
   EXPECT_CALL(dispatcher_, createServerConnection_(_)).WillOnce(Return(connection));
   EXPECT_CALL(conn_handler_, incNumConnections());
   EXPECT_CALL(filter_chain_factory_, createNetworkFilterChain(_, _)).WillOnce(Return(true));
@@ -230,11 +237,136 @@ TEST_F(ActiveInternalListenerTest, DestroyListenerCloseAllConnections) {
 
   EXPECT_CALL(conn_handler_, decNumConnections());
   EXPECT_CALL(*connection, close(_, _))
-      .WillOnce(Invoke([&connection](Network::ConnectionCloseType, absl::string_view details) {
+      .WillOnce([&connection](Network::ConnectionCloseType, absl::string_view details) {
         EXPECT_EQ(details, "Active Internal Listener destructor");
         connection->raiseEvent(Network::ConnectionEvent::LocalClose);
-      }));
+      });
   internal_listener_.reset();
+}
+
+class ActiveInternalConnectionTest : public ActiveInternalListenerTest {
+public:
+  // Accept a connection and return the server connection created for it. If user_space_socket is
+  // true, the connection's socket is backed by a user space IO handle whose peer is
+  // client_io_handle_. Otherwise it is backed by the default IO handle of MockConnectionSocket.
+  NiceMock<Network::MockServerConnection>* acceptConnection(bool user_space_socket = true) {
+    std::tie(client_io_handle_, server_io_handle_) =
+        IoSocket::UserSpace::IoHandleFactory::createIoHandlePair();
+    auto* socket = new NiceMock<Network::MockConnectionSocket>();
+    if (user_space_socket) {
+      ON_CALL(*socket, ioHandle()).WillByDefault(ReturnRef(*server_io_handle_));
+      ON_CALL(testing::Const(*socket), ioHandle()).WillByDefault(ReturnRef(*server_io_handle_));
+    }
+    server_socket_.reset(socket);
+
+    addListenerWithRealNetworkListener();
+    expectFilterChainFactory();
+    filter_chain_ = std::make_shared<NiceMock<Network::MockFilterChain>>();
+    EXPECT_CALL(filter_chain_factory_, createListenerFilterChain(_)).WillOnce(Return(true));
+    EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(filter_chain_.get()));
+    EXPECT_CALL(*filter_chain_, transportSocketFactory)
+        .WillOnce(testing::ReturnRef(*transport_socket_factory_));
+    EXPECT_CALL(*filter_chain_, networkFilterFactories)
+        .WillOnce(ReturnRef(*filter_factory_callback_));
+    auto* connection = new NiceMock<Network::MockServerConnection>();
+    EXPECT_CALL(*connection, getSocket()).WillRepeatedly(ReturnRef(server_socket_));
+    EXPECT_CALL(dispatcher_, createServerConnection_(_)).WillOnce(Return(connection));
+    EXPECT_CALL(conn_handler_, incNumConnections());
+    EXPECT_CALL(filter_chain_factory_, createNetworkFilterChain(_, _)).WillOnce(Return(true));
+    EXPECT_CALL(listener_config_, perConnectionBufferLimitBytes());
+    EXPECT_CALL(listener_config_, perConnectionBufferHighWatermarkTimeout());
+    internal_listener_->onAccept(
+        Network::ConnectionSocketPtr{new NiceMock<Network::MockConnectionSocket>()});
+    EXPECT_CALL(conn_handler_, decNumConnections());
+    return connection;
+  }
+
+  void closeConnection(NiceMock<Network::MockServerConnection>& connection,
+                       Network::ConnectionEvent event) {
+    connection.local_close_reason_ =
+        absl::StrCat(StreamInfo::LocalCloseReasons::get().TcpProxyInitializationFailure, "0");
+    connection.stream_info_.setUpstreamInfo(std::make_shared<StreamInfo::UpstreamInfoImpl>());
+    connection.stream_info_.upstreamInfo()->setUpstreamTransportFailureReason(
+        "tunnel_response:403");
+    connection.raiseEvent(event);
+    dispatcher_.clearDeferredDeleteList();
+  }
+
+  std::unique_ptr<IoSocket::UserSpace::IoHandleImpl> client_io_handle_;
+  std::unique_ptr<IoSocket::UserSpace::IoHandleImpl> server_io_handle_;
+  Network::DownstreamTransportSocketFactoryPtr transport_socket_factory_{
+      Network::Test::createRawBufferDownstreamSocketFactory()};
+  std::shared_ptr<Filter::NetworkFilterFactoriesList> filter_factory_callback_{
+      std::make_shared<Filter::NetworkFilterFactoriesList>()};
+};
+
+// A local close records the close details in the passthrough state shared with the client side.
+TEST_F(ActiveInternalConnectionTest, LocalCloseRecordsCloseDetails) {
+  auto* connection = acceptConnection();
+  closeConnection(*connection, Network::ConnectionEvent::LocalClose);
+  EXPECT_EQ(absl::StrCat("internal_listener_close:",
+                         StreamInfo::LocalCloseReasons::get().TcpProxyInitializationFailure,
+                         "0|internal_listener_upstream_failure:tunnel_response:403"),
+            client_io_handle_->passthroughState()->closeDetails());
+}
+
+// A local close without upstream info records only the local close reason.
+TEST_F(ActiveInternalConnectionTest, LocalCloseWithoutUpstreamInfo) {
+  auto* connection = acceptConnection();
+  connection->local_close_reason_ = StreamInfo::LocalCloseReasons::get().TcpSessionIdleTimeout;
+  connection->stream_info_.upstream_info_ = nullptr;
+  connection->raiseEvent(Network::ConnectionEvent::LocalClose);
+  dispatcher_.clearDeferredDeleteList();
+  EXPECT_EQ(absl::StrCat("internal_listener_close:",
+                         StreamInfo::LocalCloseReasons::get().TcpSessionIdleTimeout),
+            client_io_handle_->passthroughState()->closeDetails());
+}
+
+// A local close with only an upstream transport failure reason omits the local close prefix.
+TEST_F(ActiveInternalConnectionTest, LocalCloseWithOnlyUpstreamFailureReason) {
+  auto* connection = acceptConnection();
+  connection->local_close_reason_.clear();
+  connection->stream_info_.setUpstreamInfo(std::make_shared<StreamInfo::UpstreamInfoImpl>());
+  connection->stream_info_.upstreamInfo()->setUpstreamTransportFailureReason("connection_failure");
+  connection->raiseEvent(Network::ConnectionEvent::LocalClose);
+  dispatcher_.clearDeferredDeleteList();
+  EXPECT_EQ("internal_listener_upstream_failure:connection_failure",
+            client_io_handle_->passthroughState()->closeDetails());
+}
+
+// A local close with neither local close reason nor upstream failure reason records nothing.
+TEST_F(ActiveInternalConnectionTest, LocalCloseWithoutReasonsRecordsNothing) {
+  auto* connection = acceptConnection();
+  connection->local_close_reason_.clear();
+  connection->stream_info_.upstream_info_ = nullptr;
+  connection->raiseEvent(Network::ConnectionEvent::LocalClose);
+  dispatcher_.clearDeferredDeleteList();
+  EXPECT_EQ("", client_io_handle_->passthroughState()->closeDetails());
+}
+
+// A close initiated by the client side records nothing.
+TEST_F(ActiveInternalConnectionTest, RemoteCloseDoesNotRecordCloseDetails) {
+  auto* connection = acceptConnection();
+  closeConnection(*connection, Network::ConnectionEvent::RemoteClose);
+  EXPECT_EQ("", client_io_handle_->passthroughState()->closeDetails());
+}
+
+// Flipping the runtime guard to false takes effect immediately, even for already-accepted
+// connections.
+TEST_F(ActiveInternalConnectionTest, RuntimeGuardDisabledAfterAccept) {
+  auto* connection = acceptConnection();
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.internal_listener_propagate_close_details", "false"}});
+  closeConnection(*connection, Network::ConnectionEvent::LocalClose);
+  EXPECT_EQ("", client_io_handle_->passthroughState()->closeDetails());
+}
+
+// A connection whose socket is not a user space socket has no passthrough state to record into.
+TEST_F(ActiveInternalConnectionTest, NonUserSpaceSocket) {
+  auto* connection = acceptConnection(/*user_space_socket=*/false);
+  closeConnection(*connection, Network::ConnectionEvent::LocalClose);
+  EXPECT_EQ("", client_io_handle_->passthroughState()->closeDetails());
 }
 
 class ConnectionHandlerTest : public testing::Test, protected Logger::Loggable<Logger::Id::main> {
@@ -402,6 +534,9 @@ public:
   TestScopedRuntime scoped_runtime_;
   Runtime::Loader& runtime_{scoped_runtime_.loader()};
   testing::NiceMock<Random::MockRandomGenerator> random_;
+  // The socket of the server connections created by the listener.
+  Network::ConnectionSocketPtr server_socket_{
+      std::make_unique<NiceMock<Network::MockConnectionSocket>>()};
 };
 
 TEST_F(ConnectionHandlerTest, DisableInternalListener) {
@@ -491,6 +626,7 @@ TEST_F(ConnectionHandlerTest, FindByAddressWhileDestroyingHandler) {
 
   EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(filter_chain_.get()));
   auto* connection = new NiceMock<Network::MockServerConnection>();
+  EXPECT_CALL(*connection, getSocket()).WillRepeatedly(ReturnRef(server_socket_));
   EXPECT_CALL(dispatcher_, createServerConnection_(_)).WillOnce(Return(connection));
   EXPECT_CALL(factory_, createNetworkFilterChain(_, _)).WillOnce(Return(true));
   internal_listener_cb.value().get().onAccept(
@@ -501,11 +637,11 @@ TEST_F(ConnectionHandlerTest, FindByAddressWhileDestroyingHandler) {
   Server::ConnectionHandlerImpl* raw_handler = handler_.get();
   bool looked_up_during_destruction = false;
   EXPECT_CALL(*connection, close(_, _))
-      .WillOnce(Invoke([&](Network::ConnectionCloseType, absl::string_view) {
+      .WillOnce([&](Network::ConnectionCloseType, absl::string_view) {
         EXPECT_FALSE(raw_handler->findByAddress(local_address).has_value());
         looked_up_during_destruction = true;
         connection->raiseEvent(Network::ConnectionEvent::LocalClose);
-      }));
+      });
   EXPECT_CALL(*access_log_, log(_, _));
   handler_.reset();
   EXPECT_TRUE(looked_up_during_destruction);

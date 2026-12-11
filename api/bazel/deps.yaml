@@ -22,7 +22,7 @@ envoy_toolshed:
   project_name: "envoy_toolshed"
   project_desc: "Tooling, libraries, runners and checkers for Envoy proxy's CI"
   project_url: "https://github.com/envoyproxy/toolshed"
-  release_date: "2026-10-15"
+  release_date: "2026-12-05"
   use_category:
   - build
   - controlplane
@@ -32,10 +32,6 @@ envoy_toolshed:
   - sysroot_linux_arm64
   - tsan_libs
   - msan_libs
-  # Prebuilt wee8 repos; must mirror bazel/deps.yaml (jq `*` merge replaces this array).
-  - wee8_prebuilt_x86_64
-  - wee8_prebuilt_x86_64_libstdcxx
-  - wee8_prebuilt_aarch64
   license: "Apache-2.0"
   license_url: "https://github.com/envoyproxy/toolshed/blob/bazel-v{version}/LICENSE"
 
@@ -95,7 +91,7 @@ rules_buf:
   project_name: "Bazel rules for Buf"
   project_desc: "Bazel rules for Buf"
   project_url: "https://github.com/bufbuild/rules_buf"
-  release_date: "2026-04-30"
+  release_date: "2026-11-05"
   use_category:
   - api
   license: "Apache-2.0"
@@ -105,7 +101,7 @@ rules_jvm_external:
   project_name: "Java Rules for Bazel"
   project_desc: "Bazel rules for Java"
   project_url: "https://github.com/bazelbuild/rules_jvm_external"
-  release_date: "2026-07-23"
+  release_date: "2026-10-12"
   use_category:
   - build
   license: "Apache-2.0"
@@ -126,7 +122,7 @@ xds:
   project_name: "xDS API"
   project_desc: "xDS API Working Group (xDS-WG)"
   project_url: "https://github.com/cncf/xds"
-  release_date: "2025-11-10"
+  release_date: "2025-12-10"
   use_category:
   - api
   license: "Apache-2.0"

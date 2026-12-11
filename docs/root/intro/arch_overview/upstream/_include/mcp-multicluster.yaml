@@ -1,0 +1,39 @@
+static_resources:
+  clusters:
+  - name: mcp_multicluster
+    connect_timeout: 0.25s
+    lb_policy: CLUSTER_PROVIDED
+    cluster_type:
+      name: envoy.clusters.mcp_multicluster
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.clusters.mcp_multicluster.v3.ClusterConfig
+        servers:
+        - name: build_tools
+          mcp_cluster:
+            cluster: build_tools
+        - name: review_tools
+          mcp_cluster:
+            cluster: review_tools
+            host_rewrite_literal: "mcp.review_tools.acme.com"
+  - name: build_tools
+    type: STRICT_DNS
+    load_assignment:
+      cluster_name: build_tools
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: build-tools
+                port_value: 8080
+  - name: review_tools
+    type: STRICT_DNS
+    load_assignment:
+      cluster_name: review_tools
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: review-tools
+                port_value: 8080

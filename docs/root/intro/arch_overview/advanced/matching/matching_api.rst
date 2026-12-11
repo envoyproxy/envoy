@@ -178,8 +178,12 @@ Filter Integration
 Within supported environments (currently only HTTP filters), a wrapper proto can be used to
 instantiate a matching filter associated with the wrapped structure:
 
-.. literalinclude:: _include/simple.yaml
-    :language: yaml
+.. yamlinclude:: _include/simple.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=with-matcher]
 
 The above example wraps a HTTP filter (the
 :ref:`HTTPFault <envoy_v3_api_msg_extensions.filters.http.fault.v3.HttpFault>` filter) in an
@@ -200,8 +204,12 @@ receive a request which contains ``some-header: some_value_to_match_on`` as a he
 action will be resolved (causing the associated HTTP filter to be skipped). If no such header is
 present, no action will be resolved and the filter will be applied as usual.
 
-.. literalinclude:: _include/complicated.yaml
-    :language: yaml
+.. yamlinclude:: _include/complicated.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=with-matcher]
 
 Above is a slightly more complicated example which combines a top level tree matcher with a
 linear matcher. While the tree matchers provide very efficient matching, they are not very
@@ -275,13 +283,13 @@ To achieve the above results, Envoy config below will create a single trie struc
 .. note::
    Changing ``prefix_match_map`` to ``exact_match_map`` in below configuration will result in use of hash-based path matching (instead of trie) and will succeed in lookup if ``:path`` header in request matches exactly with one of the routes defined.
 
-.. literalinclude:: /_configs/route/sublinear_routing_example1.yaml
-    :language: yaml
-    :lines: 25-59
-    :emphasize-lines: 7
-    :linenos:
-    :lineno-start: 1
-    :caption: :download:`single_trie.yaml </_configs/route/sublinear_routing_example1.yaml>`
+.. yamlinclude:: /_configs/route/sublinear_routing_example1.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       matcher.matcher_tree
 
 **Example 2:** Configuration for hierarchical trie structures in the example below illustrates how three different trie structures can be created by Envoy using nested ``prefix_match_map`` which can do request matching across various headers.:
 
@@ -292,35 +300,35 @@ To achieve the above results, Envoy config below will create a single trie struc
 
 For an incoming request with ``:path`` header set to say ``/new_endpoint/path/2/video``, ``x-foo-header`` set to ``foo-2`` and ``x-bar-header`` set to ``bar-2``, three longest-prefix-match trie lookups will happen across A, B and C tries in the order of nesting for a successful request match.
 
-.. literalinclude:: /_configs/route/sublinear_routing_example2.yaml
-    :language: yaml
-    :lines: 25-115
-    :emphasize-lines: 7,26,45
-    :linenos:
-    :lineno-start: 1
-    :caption: :download:`nested_trie.yaml </_configs/route/sublinear_routing_example2.yaml>`
+.. yamlinclude:: /_configs/route/sublinear_routing_example2.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       matcher.matcher_tree
 
 **Example 3:** Mixing sublinear route matching with traditional prefix based inorder linear routing.
 
 .. image:: /_static/sublinear_routing_img3.png
 
-.. literalinclude:: /_configs/route/sublinear_routing_example3.yaml
-    :language: yaml
-    :lines: 25-80
-    :emphasize-lines: 7,31
-    :linenos:
-    :lineno-start: 1
-    :caption: :download:`mix_sublinear_linear.yaml </_configs/route/sublinear_routing_example3.yaml>`
+.. yamlinclude:: /_configs/route/sublinear_routing_example3.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       matcher.matcher_tree
 
 **Example 4:** This example shows how one can run exact matches first (using hashmap) and if no matches are found then attempt prefix matches (using tries).
 
-.. literalinclude:: /_configs/route/sublinear_routing_example4.yaml
-    :language: yaml
-    :lines: 25-87
-    :emphasize-lines: 7,36,44
-    :linenos:
-    :lineno-start: 1
-    :caption: :download:`exact_prefix_mix.yaml </_configs/route/sublinear_routing_example4.yaml>`
+.. yamlinclude:: /_configs/route/sublinear_routing_example4.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       matcher
 
 Match Tree Validation
 #####################
@@ -343,5 +351,9 @@ For example, in the example below, the match tree could not be used with a filte
 match tree to only use
 :ref:`HttpRequestHeaderMatchInput <envoy_v3_api_msg_type.matcher.v3.HttpRequestHeaderMatchInput>`.
 
-.. literalinclude:: _include/request_response.yaml
-    :language: yaml
+.. yamlinclude:: _include/request_response.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=with-matcher]

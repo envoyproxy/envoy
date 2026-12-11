@@ -14,6 +14,9 @@
 #include "source/common/network/address_impl.h"
 #include "source/common/network/transport_socket_options_impl.h"
 #include "source/common/router/string_accessor_impl.h"
+#include "source/common/stats/allocator.h"
+#include "source/common/stats/symbol_table.h"
+#include "source/common/stats/thread_local_store.h"
 #include "source/common/stream_info/filter_state_impl.h"
 #include "source/common/upstream/transport_socket_match_impl.h"
 #include "source/server/transport_socket_config_impl.h"
@@ -22,6 +25,7 @@
 #include "test/mocks/server/server_factory_context.h"
 #include "test/test_common/registry.h"
 #include "test/test_common/status_utility.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
@@ -51,7 +55,7 @@ public:
   MOCK_METHOD(void, hashKey, (std::vector<uint8_t>&, Network::TransportSocketOptionsConstSharedPtr),
               (const));
   FakeTransportSocketFactory(std::string id, bool alpn) : supports_alpn_(alpn), id_(std::move(id)) {
-    ON_CALL(*this, supportsAlpn).WillByDefault(Invoke([this]() { return supports_alpn_; }));
+    ON_CALL(*this, supportsAlpn).WillByDefault([this]() { return supports_alpn_; });
   }
   std::string id() const { return id_; }
 
@@ -125,11 +129,12 @@ protected:
   Registry::InjectFactory<Server::Configuration::UpstreamTransportSocketConfigFactory>
       registration_;
 
-  TransportSocketMatcherPtr matcher_;
   NiceMock<Server::Configuration::MockTransportSocketFactoryContext> mock_factory_context_;
   Network::UpstreamTransportSocketFactoryPtr mock_default_factory_;
   Stats::IsolatedStoreImpl stats_store_;
   Stats::ScopeSharedPtr stats_scope_;
+  // Declared last so it is destroyed before the stats store its scopes belong to.
+  TransportSocketMatcherPtr matcher_;
 };
 
 TEST_F(TransportSocketMatcherTest, ReturnDefaultSocketFactoryWhenNoMatch) {
@@ -810,6 +815,204 @@ transport_socket:
     id: "b"
  )EOF"});
   EXPECT_THAT(matcher_->matchNames(), testing::UnorderedElementsAre("match_a", "match_b"));
+}
+
+class TransportSocketMatcherReuseTest : public TransportSocketMatcherTest {
+public:
+  std::unique_ptr<TransportSocketMatcherImpl>
+  build(const std::vector<std::string>& match_yaml, const TransportSocketMatcherImpl* previous,
+        uint64_t reuse_key = 0, OptRef<const xds::type::matcher::v3::Matcher> matcher = {},
+        Stats::Scope* scope = nullptr) {
+    Protobuf::RepeatedPtrField<envoy::config::cluster::v3::Cluster::TransportSocketMatch> matches;
+    for (const auto& yaml : match_yaml) {
+      TestUtility::loadFromYaml(yaml, *matches.Add());
+    }
+    Network::UpstreamTransportSocketFactoryPtr default_factory =
+        std::make_unique<NiceMock<FakeTransportSocketFactory>>("default", false);
+    return TransportSocketMatcherImpl::create(
+               matches, matcher, mock_factory_context_, default_factory,
+               scope != nullptr ? *scope : *stats_scope_, previous, reuse_key)
+        .value();
+  }
+
+  static const Network::UpstreamTransportSocketFactory&
+  resolveFactory(const TransportSocketMatcherImpl& matcher, const std::string& value) {
+    envoy::config::core::v3::Metadata metadata;
+    TestUtility::loadFromYaml(
+        fmt::format("filter_metadata: {{ envoy.transport_socket_match: {{ pod: \"{}\" }} }}",
+                    value),
+        metadata);
+    return matcher.resolve(&metadata, nullptr).factory_;
+  }
+
+  uint64_t reusedCount() {
+    Stats::CounterSharedPtr counter = TestUtility::findCounter(
+        stats_store_, "transport_socket_match.test.transport_socket_match_reused");
+    return counter == nullptr ? 0 : counter->value();
+  }
+
+  static std::string matchYaml(const std::string& name, const std::string& id) {
+    return fmt::format(R"EOF(
+name: "{0}"
+match:
+  pod: "{0}"
+transport_socket:
+  name: "foo"
+  typed_config:
+    "@type": type.googleapis.com/envoy.config.core.v3.Node
+    id: "{1}"
+)EOF",
+                       name, id);
+  }
+};
+
+TEST_F(TransportSocketMatcherReuseTest, ReusesUnchangedAndRebuildsChanged) {
+  TestScopedRuntime runtime;
+  runtime.mergeValues(
+      {{"envoy.reloadable_features.reuse_unchanged_transport_socket_factories", "true"}});
+
+  auto first = build({matchYaml("a", "a1"), matchYaml("b", "b1")}, nullptr);
+  const auto* first_a = &resolveFactory(*first, "a");
+  const auto* first_b = &resolveFactory(*first, "b");
+
+  // "a" is unchanged, "b" changes its config and "c" is new.
+  auto second =
+      build({matchYaml("a", "a1"), matchYaml("b", "b2"), matchYaml("c", "c1")}, first.get());
+  EXPECT_EQ(first_a, &resolveFactory(*second, "a"));
+  EXPECT_NE(first_b, &resolveFactory(*second, "b"));
+  EXPECT_EQ("b2",
+            dynamic_cast<const FakeTransportSocketFactory&>(resolveFactory(*second, "b")).id());
+  EXPECT_EQ("c1",
+            dynamic_cast<const FakeTransportSocketFactory&>(resolveFactory(*second, "c")).id());
+  EXPECT_EQ(1, reusedCount());
+
+  // The reused factory stays valid after the matcher that built it is gone.
+  first.reset();
+  auto third = build({matchYaml("a", "a1")}, second.get());
+  second.reset();
+  EXPECT_EQ(first_a, &resolveFactory(*third, "a"));
+  EXPECT_EQ("a1",
+            dynamic_cast<const FakeTransportSocketFactory&>(resolveFactory(*third, "a")).id());
+  EXPECT_EQ(2, reusedCount());
+}
+
+TEST_F(TransportSocketMatcherReuseTest, RebuildsAllWhenGuardOff) {
+  TestScopedRuntime runtime;
+  runtime.mergeValues(
+      {{"envoy.reloadable_features.reuse_unchanged_transport_socket_factories", "true"}});
+  auto first = build({matchYaml("a", "a1")}, nullptr);
+  const auto* first_a = &resolveFactory(*first, "a");
+
+  runtime.mergeValues(
+      {{"envoy.reloadable_features.reuse_unchanged_transport_socket_factories", "false"}});
+  auto second = build({matchYaml("a", "a1")}, first.get());
+  EXPECT_NE(first_a, &resolveFactory(*second, "a"));
+  EXPECT_EQ(0, reusedCount());
+}
+
+TEST_F(TransportSocketMatcherReuseTest, RebuildsAllWhenReuseKeyChanges) {
+  TestScopedRuntime runtime;
+  runtime.mergeValues(
+      {{"envoy.reloadable_features.reuse_unchanged_transport_socket_factories", "true"}});
+  auto first = build({matchYaml("a", "a1")}, nullptr, /*reuse_key=*/1);
+  const auto* first_a = &resolveFactory(*first, "a");
+
+  auto second = build({matchYaml("a", "a1")}, first.get(), /*reuse_key=*/2);
+  const auto* second_a = &resolveFactory(*second, "a");
+  EXPECT_NE(first_a, second_a);
+  auto third = build({matchYaml("a", "a1")}, second.get(), /*reuse_key=*/2);
+  EXPECT_EQ(second_a, &resolveFactory(*third, "a"));
+}
+
+TEST_F(TransportSocketMatcherReuseTest, ReusesThroughTransportSocketMatcher) {
+  TestScopedRuntime runtime;
+  runtime.mergeValues(
+      {{"envoy.reloadable_features.reuse_unchanged_transport_socket_factories", "true"}});
+  xds::type::matcher::v3::Matcher matcher;
+  TestUtility::loadFromYaml(R"EOF(
+matcher_tree:
+  input:
+    name: envoy.matching.inputs.endpoint_metadata
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.transport_socket.v3.EndpointMetadataInput
+      filter: envoy.lb
+      path:
+      - key: type
+  exact_match_map:
+    map:
+      "a":
+        action:
+          name: envoy.matching.action.transport_socket.name
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.transport_socket.v3.TransportSocketNameAction
+            name: a
+      "b":
+        action:
+          name: envoy.matching.action.transport_socket.name
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.transport_socket.v3.TransportSocketNameAction
+            name: b
+)EOF",
+                            matcher);
+  auto resolve = [](const TransportSocketMatcherImpl& socket_matcher,
+                    const std::string& value) -> const Network::UpstreamTransportSocketFactory* {
+    envoy::config::core::v3::Metadata metadata;
+    TestUtility::loadFromYaml(
+        fmt::format("filter_metadata: {{ envoy.lb: {{ type: \"{}\" }} }}", value), metadata);
+    return &socket_matcher.resolve(&metadata, nullptr).factory_;
+  };
+
+  auto first =
+      build({matchYaml("a", "a1"), matchYaml("b", "b1")}, nullptr, 0, makeOptRefFromPtr(&matcher));
+  const auto* first_a = resolve(*first, "a");
+  const auto* first_b = resolve(*first, "b");
+  auto second = build({matchYaml("a", "a1"), matchYaml("b", "b2")}, first.get(), 0,
+                      makeOptRefFromPtr(&matcher));
+  EXPECT_EQ(first_a, resolve(*second, "a"));
+  EXPECT_NE(first_b, resolve(*second, "b"));
+}
+
+// A reused factory holds its own child scope, so the previous version's scope is freed.
+TEST_F(TransportSocketMatcherReuseTest, ReusedFactoryDoesNotKeepTheBuildingScope) {
+  TestScopedRuntime runtime;
+  runtime.mergeValues(
+      {{"envoy.reloadable_features.reuse_unchanged_transport_socket_factories", "true"}});
+  // The isolated store keeps every scope it creates, so this uses the thread local store.
+  Stats::SymbolTableImpl symbol_table;
+  Stats::Allocator allocator{symbol_table};
+  Stats::ThreadLocalStoreImpl store{allocator};
+  Stats::ScopeSharedPtr first_scope = store.rootScope()->createScope("cluster.v1");
+  std::weak_ptr<Stats::Scope> first_scope_ref = first_scope;
+  auto first = build({matchYaml("a", "a1")}, nullptr, 0, {}, first_scope.get());
+  const auto* first_a = &resolveFactory(*first, "a");
+
+  Stats::ScopeSharedPtr second_scope = store.rootScope()->createScope("cluster.v2");
+  auto second = build({matchYaml("a", "a1")}, first.get(), 0, {}, second_scope.get());
+  first.reset();
+  first_scope.reset();
+  EXPECT_TRUE(first_scope_ref.expired());
+  EXPECT_EQ(first_a, &resolveFactory(*second, "a"));
+}
+
+// The reuse key covers the cluster config apart from its matches and endpoints.
+TEST(TransportSocketMatcherReuseKeyTest, IgnoresOnlyMatchesAndEndpoints) {
+  envoy::config::cluster::v3::Cluster cluster;
+  cluster.set_name("cluster_1");
+  const uint64_t key = TransportSocketMatcherImpl::reuseKey(cluster);
+
+  envoy::config::cluster::v3::Cluster changed = cluster;
+  changed.add_transport_socket_matches()->set_name("a");
+  changed.mutable_transport_socket_matcher()->mutable_on_no_match();
+  changed.mutable_load_assignment()->set_cluster_name("cluster_1");
+  EXPECT_EQ(key, TransportSocketMatcherImpl::reuseKey(changed));
+
+  envoy::config::cluster::v3::Cluster renamed = changed;
+  renamed.set_alt_stat_name("renamed");
+  EXPECT_NE(key, TransportSocketMatcherImpl::reuseKey(renamed));
+
+  envoy::config::cluster::v3::Cluster stats_matched = changed;
+  stats_matched.mutable_stats_matcher()->set_reject_all(true);
+  EXPECT_NE(key, TransportSocketMatcherImpl::reuseKey(stats_matched));
 }
 
 } // namespace

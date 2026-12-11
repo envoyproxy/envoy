@@ -97,7 +97,10 @@ void HistogramStatisticsImpl::refresh(const histogram_t* new_histogram_ptr) {
     computed_buckets_.emplace_back(hist_approx_count_below(new_histogram_ptr, bucket));
   }
 
-  out_of_bound_count_ = hist_approx_count_above(new_histogram_ptr, supported_buckets.back());
+  // Don't use hist_approx_count_above(): both it and hist_approx_count_below() include the bin
+  // whose lower edge equals the bound, so that bin would be counted twice. Deriving the count
+  // this way guarantees that the buckets sum to sample_count_.
+  out_of_bound_count_ = sample_count_ - computed_buckets_.back();
 }
 
 HistogramSettingsImpl::HistogramSettingsImpl(const envoy::config::metrics::v3::StatsConfig& config,

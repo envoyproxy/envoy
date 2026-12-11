@@ -14,6 +14,7 @@
 #include "source/common/config/utility.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/extensions/config_subscription/grpc/update_ack.h"
+#include "source/extensions/config_subscription/grpc/watch_map.h"
 
 #include "absl/strings/string_view.h"
 
@@ -71,13 +72,11 @@ public:
     ENVOY_LOG(debug, "Handling response for {}", typeUrl());
     TRY_ASSERT_MAIN_THREAD { handleGoodResponse(response); }
     END_TRY
-    CATCH(const EnvoyException& e, {
-      if (xds_config_tracker_.has_value()) {
-        xds_config_tracker_->onConfigRejected(response,
-                                              Config::Utility::truncateGrpcStatusMessage(e.what()));
-      }
-      handleBadResponse(e, ack);
-    });
+    // The WatchMap has already notified the watches that failed to apply the update.
+    CATCH(const WatchUpdateException& e,
+          { handleBadResponse(response, e, ack, /*notify_watches=*/false); })
+    CATCH(const EnvoyException& e,
+          { handleBadResponse(response, e, ack, /*notify_watches=*/true); });
     previously_fetched_data_ = true;
     return ack;
   }
@@ -113,12 +112,21 @@ protected:
   // May modify the order of the resources in response_proto to put all the
   // non-heartbeat resources first.
   virtual void handleGoodResponse(RS& message) PURE;
-  void handleBadResponse(const EnvoyException& e, UpdateAck& ack) {
+  // notify_watches is false when the watches that failed have already been notified.
+  void handleBadResponse(const RS& response, const EnvoyException& e, UpdateAck& ack,
+                         bool notify_watches) {
+    if (xds_config_tracker_.has_value() && xds_config_tracker_->enabled()) {
+      xds_config_tracker_->onConfigRejected(response,
+                                            Config::Utility::truncateGrpcStatusMessage(e.what()));
+    }
     // Note that error_detail being set is what indicates that a (Delta)DiscoveryRequest is a NACK.
     ack.error_detail_.set_code(Grpc::Status::WellKnownGrpcStatus::Internal);
     ack.error_detail_.set_message(Config::Utility::truncateGrpcStatusMessage(e.what()));
     ENVOY_LOG(warn, "Config for {} rejected: {}", typeUrl(), e.what());
-    callbacks().onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason::UpdateRejected, &e);
+    if (notify_watches) {
+      callbacks().onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason::UpdateRejected,
+                                       &e);
+    }
   }
 
   std::string typeUrl() const { return type_url_; }
@@ -141,9 +149,12 @@ template <class T> class SubscriptionStateFactory {
 public:
   virtual ~SubscriptionStateFactory() = default;
   // Note that, outside of tests, we expect callbacks to always be a WatchMap.
+  // 'explicit_wildcard_interest' is whether the caller passes a subscription to every resource as
+  // "*" rather than as no names.
   virtual std::unique_ptr<T>
   makeSubscriptionState(const std::string& type_url, UntypedConfigUpdateCallbacks& callbacks,
                         OpaqueResourceDecoderSharedPtr resource_decoder,
+                        bool explicit_wildcard_interest,
                         XdsConfigTrackerOptRef xds_config_tracker = std::nullopt,
                         XdsResourcesDelegateOptRef xds_resources_delegate = std::nullopt,
                         const std::string& target_xds_authority = "") PURE;

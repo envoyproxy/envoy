@@ -13,6 +13,7 @@
 #include "source/common/router/rds_impl.h"
 #include "source/common/router/route_config_update_receiver_impl.h"
 #include "source/common/router/route_provider_manager.h"
+#include "source/common/router/vhds.h"
 
 #ifdef ENVOY_ADMIN_FUNCTIONALITY
 #include "source/server/admin/admin.h"
@@ -22,6 +23,7 @@
 #include "test/mocks/server/server_factory_context.h"
 #include "test/test_common/printers.h"
 #include "test/test_common/status_utility.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
@@ -38,6 +40,15 @@ using ::testing::Not;
 class MockRouteConfigUpdateObserver : public Rds::RouteConfigUpdateObserver {
 public:
   MOCK_METHOD(void, onConfigWarmed, ());
+};
+
+class MockVhdsConfigUpdateReceiver : public VhdsConfigUpdateReceiver {
+public:
+  MOCK_METHOD(bool, onVhdsUpdate,
+              (const VirtualHostRefVector& added_vhosts, std::set<std::string>&& added_resource_ids,
+               const Protobuf::RepeatedPtrField<std::string>& removed_resources,
+               const std::string& version_info),
+              (override));
 };
 
 class VhdsTest : public testing::Test {
@@ -529,6 +540,551 @@ TEST_F(VhdsTest, VhdsAnsweredResourceIdsSurviveRdsUpdateThatKeepsTheSubscription
     vhost_names.push_back(vhost.name());
   }
   EXPECT_THAT(vhost_names, ::testing::UnorderedElementsAre("vhost_rds1", "vhost1"));
+}
+
+TEST_F(VhdsTest, AliasToDomainName) {
+  EXPECT_EQ("my_route/example.com", VhdsSubscription::domainNameToAlias("my_route", "example.com"));
+  EXPECT_EQ("example.com", VhdsSubscription::aliasToDomainName("my_route/example.com"));
+  EXPECT_EQ("example.com", VhdsSubscription::aliasToDomainName("prefix/my_route/example.com"));
+  EXPECT_EQ("example.com", VhdsSubscription::aliasToDomainName("example.com"));
+  EXPECT_EQ("", VhdsSubscription::aliasToDomainName("my_route/"));
+  EXPECT_EQ("", VhdsSubscription::aliasToDomainName(""));
+}
+
+// verify that when RDS and VHDS define virtual hosts with the same name, VHDS takes precedence
+TEST_F(VhdsTest, VhdsOverridesRdsVirtualHostWithSameName) {
+  const auto route_config =
+      TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(R"EOF(
+name: my_route
+virtual_hosts:
+- name: overlapping_vhost
+  domains: ["vhost.rds.domain"]
+  routes:
+  - match: { prefix: "/rds" }
+    route: { cluster: rds_service }
+- name: vhost_rds_only
+  domains: ["vhost.rds.only"]
+  routes:
+  - match: { prefix: "/rdsonly" }
+    route: { cluster: rds_only_service }
+vhds:
+  config_source:
+    api_config_source:
+      api_type: DELTA_GRPC
+      grpc_services:
+        envoy_grpc:
+          cluster_name: xds_cluster
+  )EOF");
+  RouteConfigUpdatePtr config_update_info = makeRouteConfigUpdate(route_config);
+  // The route configuration configures VHDS, so it isn't published until the initial VHDS fetch
+  // has landed.
+  EXPECT_EQ(0UL, routeConfiguration(*config_update_info).virtual_hosts_size());
+
+  // Add a VHDS virtual host with the same name as one of the RDS virtual hosts
+  auto vhost = buildVirtualHost("overlapping_vhost", "vhost.vhds.domain");
+  const auto& added_resources = buildAddedResources({vhost});
+  const auto decoded_resources =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(added_resources);
+  const Protobuf::RepeatedPtrField<std::string> removed_resources;
+  EXPECT_OK(factory_context_.cluster_manager_.subscription_factory_.callbacks_->onConfigUpdate(
+      decoded_resources.refvec_, removed_resources, "1"));
+
+  // Should have 2 virtual hosts: vhost_rds_only from RDS + overlapping_vhost from VHDS
+  const auto current_config = routeConfiguration(*config_update_info);
+  EXPECT_EQ(2UL, current_config.virtual_hosts_size());
+
+  // Verify the VHDS version of the overlapping vhost is used (with vhds domain, not rds domain)
+  bool found_vhds_version = false;
+  bool found_rds_only = false;
+  for (const auto& vh : current_config.virtual_hosts()) {
+    if (vh.name() == "overlapping_vhost") {
+      // The VHDS version should have "vhost.vhds.domain", not "vhost.rds.domain"
+      EXPECT_EQ("vhost.vhds.domain", vh.domains(0));
+      found_vhds_version = true;
+    } else if (vh.name() == "vhost_rds_only") {
+      found_rds_only = true;
+    }
+  }
+  EXPECT_TRUE(found_vhds_version) << "VHDS version of overlapping_vhost not found";
+  EXPECT_TRUE(found_rds_only) << "vhost_rds_only not found";
+}
+
+// verify VHDS precedence is maintained after an RDS update
+TEST_F(VhdsTest, VhdsOverridesRdsVirtualHostAfterRdsUpdate) {
+  const auto route_config =
+      TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(R"EOF(
+name: my_route
+virtual_hosts:
+- name: overlapping_vhost
+  domains: ["vhost.rds.domain"]
+  routes:
+  - match: { prefix: "/rds" }
+    route: { cluster: rds_service }
+vhds:
+  config_source:
+    api_config_source:
+      api_type: DELTA_GRPC
+      grpc_services:
+        envoy_grpc:
+          cluster_name: xds_cluster
+  )EOF");
+  RouteConfigUpdatePtr config_update_info = makeRouteConfigUpdate(route_config);
+
+  // Add a VHDS virtual host with the same name
+  auto vhost = buildVirtualHost("overlapping_vhost", "vhost.vhds.domain");
+  const auto& added_resources = buildAddedResources({vhost});
+  const auto decoded_resources =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(added_resources);
+  const Protobuf::RepeatedPtrField<std::string> removed_resources;
+  EXPECT_OK(factory_context_.cluster_manager_.subscription_factory_.callbacks_->onConfigUpdate(
+      decoded_resources.refvec_, removed_resources, "1"));
+
+  // Now trigger an RDS update that still has the same-named vhost
+  const auto updated_route_config =
+      TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(R"EOF(
+name: my_route
+virtual_hosts:
+- name: overlapping_vhost
+  domains: ["vhost.rds.updated"]
+  routes:
+  - match: { prefix: "/rds-updated" }
+    route: { cluster: rds_updated_service }
+- name: vhost_rds_new
+  domains: ["vhost.rds.new"]
+  routes:
+  - match: { prefix: "/rdsnew" }
+    route: { cluster: rds_new_service }
+vhds:
+  config_source:
+    api_config_source:
+      api_type: DELTA_GRPC
+      grpc_services:
+        envoy_grpc:
+          cluster_name: xds_cluster
+  )EOF");
+  EXPECT_OK(config_update_info->onRdsUpdate(updated_route_config, "2"));
+
+  // Should have 2: vhost_rds_new from RDS + overlapping_vhost from VHDS
+  const auto current_config = routeConfiguration(*config_update_info);
+  EXPECT_EQ(2UL, current_config.virtual_hosts_size());
+
+  // Verify VHDS version still takes precedence after RDS update
+  bool found_vhds_version = false;
+  for (const auto& vh : current_config.virtual_hosts()) {
+    if (vh.name() == "overlapping_vhost") {
+      EXPECT_EQ("vhost.vhds.domain", vh.domains(0));
+      found_vhds_version = true;
+    }
+  }
+  EXPECT_TRUE(found_vhds_version) << "VHDS version of overlapping_vhost not found after RDS update";
+}
+
+// verify that removing a VHDS virtual host that was overriding an RDS one causes the RDS vhost to
+// reappear
+TEST_F(VhdsTest, RemovingVhdsVirtualHostRestoresRdsVirtualHost) {
+  const auto route_config =
+      TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(R"EOF(
+name: my_route
+virtual_hosts:
+- name: overlapping_vhost
+  domains: ["vhost.rds.domain"]
+  routes:
+  - match: { prefix: "/rds" }
+    route: { cluster: rds_service }
+vhds:
+  config_source:
+    api_config_source:
+      api_type: DELTA_GRPC
+      grpc_services:
+        envoy_grpc:
+          cluster_name: xds_cluster
+  )EOF");
+  RouteConfigUpdatePtr config_update_info = makeRouteConfigUpdate(route_config);
+  // The route configuration configures VHDS, so it isn't published until the initial VHDS fetch
+  // has landed.
+  EXPECT_EQ(0UL, routeConfiguration(*config_update_info).virtual_hosts_size());
+
+  // Add a VHDS virtual host with the same name as the RDS one
+  auto vhost = buildVirtualHost("overlapping_vhost", "vhost.vhds.domain");
+  const auto& added_resources = buildAddedResources({vhost});
+  const auto decoded_resources =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(added_resources);
+  Protobuf::RepeatedPtrField<std::string> removed_resources;
+  EXPECT_OK(factory_context_.cluster_manager_.subscription_factory_.callbacks_->onConfigUpdate(
+      decoded_resources.refvec_, removed_resources, "1"));
+
+  // VHDS version should override
+  EXPECT_EQ(1UL, routeConfiguration(*config_update_info).virtual_hosts_size());
+  EXPECT_EQ("vhost.vhds.domain",
+            routeConfiguration(*config_update_info).virtual_hosts(0).domains(0));
+
+  // Now remove the VHDS virtual host
+  const auto no_added_resources = buildAddedResources({});
+  const auto no_decoded_resources =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(no_added_resources);
+  Protobuf::RepeatedPtrField<std::string> resources_to_remove;
+  *resources_to_remove.Add() = "overlapping_vhost";
+  EXPECT_OK(factory_context_.cluster_manager_.subscription_factory_.callbacks_->onConfigUpdate(
+      no_decoded_resources.refvec_, resources_to_remove, "2"));
+
+  // The RDS virtual host should reappear
+  EXPECT_EQ(1UL, routeConfiguration(*config_update_info).virtual_hosts_size());
+  EXPECT_EQ("overlapping_vhost", routeConfiguration(*config_update_info).virtual_hosts(0).name());
+  EXPECT_EQ("vhost.rds.domain",
+            routeConfiguration(*config_update_info).virtual_hosts(0).domains(0));
+}
+
+// verify that with the runtime guard disabled, RDS and VHDS virtual hosts with the same name are
+// both kept
+TEST_F(VhdsTest, VhdsDoesNotOverrideRdsVirtualHostWithRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.vhds_overrides_rds_virtual_hosts_with_same_name", "false"}});
+  const auto route_config =
+      TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(R"EOF(
+name: my_route
+virtual_hosts:
+- name: overlapping_vhost
+  domains: ["vhost.rds.domain"]
+  routes:
+  - match: { prefix: "/rds" }
+    route: { cluster: rds_service }
+vhds:
+  config_source:
+    api_config_source:
+      api_type: DELTA_GRPC
+      grpc_services:
+        envoy_grpc:
+          cluster_name: xds_cluster
+  )EOF");
+  RouteConfigUpdatePtr config_update_info = makeRouteConfigUpdate(route_config);
+
+  auto vhost = buildVirtualHost("overlapping_vhost", "vhost.vhds.domain");
+  const auto& added_resources = buildAddedResources({vhost});
+  const auto decoded_resources =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(added_resources);
+  const Protobuf::RepeatedPtrField<std::string> removed_resources;
+  EXPECT_OK(factory_context_.cluster_manager_.subscription_factory_.callbacks_->onConfigUpdate(
+      decoded_resources.refvec_, removed_resources, "1"));
+
+  // Both the RDS and the VHDS versions of overlapping_vhost are kept, RDS first.
+  const auto current_config = routeConfiguration(*config_update_info);
+  const auto& virtual_hosts = current_config.virtual_hosts();
+  ASSERT_EQ(2, virtual_hosts.size());
+  EXPECT_EQ("overlapping_vhost", virtual_hosts[0].name());
+  EXPECT_EQ("vhost.rds.domain", virtual_hosts[0].domains(0));
+  EXPECT_EQ("overlapping_vhost", virtual_hosts[1].name());
+  EXPECT_EQ("vhost.vhds.domain", virtual_hosts[1].domains(0));
+}
+
+TEST_F(VhdsTest, WaitForWarmOnInitFalseMarksInitTargetReadyImmediately) {
+  const auto route_config =
+      TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(R"EOF(
+name: my_route
+vhds:
+  config_source:
+    api_config_source:
+      api_type: DELTA_GRPC
+      grpc_services:
+        envoy_grpc:
+          cluster_name: xds_cluster
+  wait_for_warm_on_init: false
+)EOF");
+
+  testing::NiceMock<MockVhdsConfigUpdateReceiver> receiver;
+  auto subscription_or = VhdsSubscription::createVhdsSubscription(
+      route_config, factory_context_, "vhds_test.", /*from_rds=*/false, receiver, init_manager_);
+  ASSERT_OK(subscription_or.status());
+  VhdsSubscriptionPtr vhds_subscription = std::move(subscription_or.value());
+
+  Envoy::Config::MockSubscription* mock_subscription =
+      factory_context_.cluster_manager_.subscription_factory_.subscription_;
+  Envoy::Config::SubscriptionCallbacks* vhds_callbacks =
+      factory_context_.cluster_manager_.subscription_factory_.callbacks_;
+  ASSERT_NE(nullptr, mock_subscription);
+  ASSERT_NE(nullptr, vhds_callbacks);
+
+  {
+    testing::InSequence s;
+    EXPECT_CALL(*mock_subscription, accept(absl::flat_hash_set<std::string>{"my_route/*"}));
+    EXPECT_CALL(*mock_subscription, start(absl::flat_hash_set<std::string>{}));
+    init_watcher_.expectReady();
+  }
+  init_manager_.initialize(init_watcher_);
+  ::testing::Mock::VerifyAndClearExpectations(&init_watcher_);
+
+  // Later VHDS updates and failures must not re-fire the already-ready init watcher.
+  init_watcher_.expectReady().Times(0);
+
+  auto vhost = buildVirtualHost("vhost1", "vhost.first");
+  const auto added_resources = buildAddedResources({vhost});
+  const auto decoded_resources =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(added_resources);
+  EXPECT_CALL(receiver, onVhdsUpdate(::testing::SizeIs(1), ::testing::_, ::testing::_, "1"))
+      .WillOnce(::testing::Return(true));
+  EXPECT_OK(vhds_callbacks->onConfigUpdate(decoded_resources.refvec_, {}, "1"));
+
+  vhds_callbacks->onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason::FetchTimedout,
+                                       nullptr);
+}
+
+TEST_F(VhdsTest, ExplicitWaitForWarmOnInitTrueBlocksUntilVhdsUpdateOrFailure) {
+  const auto route_config =
+      TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(R"EOF(
+name: my_route
+vhds:
+  config_source:
+    api_config_source:
+      api_type: DELTA_GRPC
+      grpc_services:
+        envoy_grpc:
+          cluster_name: xds_cluster
+  wait_for_warm_on_init: true
+)EOF");
+
+  // Unblocks on initial VHDS update.
+  {
+    testing::NiceMock<MockVhdsConfigUpdateReceiver> receiver;
+    auto subscription_or = VhdsSubscription::createVhdsSubscription(
+        route_config, factory_context_, "vhds_test.", /*from_rds=*/false, receiver, init_manager_);
+    ASSERT_OK(subscription_or.status());
+    VhdsSubscriptionPtr vhds_subscription = std::move(subscription_or.value());
+
+    Envoy::Config::MockSubscription* mock_subscription =
+        factory_context_.cluster_manager_.subscription_factory_.subscription_;
+    Envoy::Config::SubscriptionCallbacks* vhds_callbacks =
+        factory_context_.cluster_manager_.subscription_factory_.callbacks_;
+    ASSERT_NE(nullptr, mock_subscription);
+    ASSERT_NE(nullptr, vhds_callbacks);
+
+    EXPECT_CALL(*mock_subscription, accept(absl::flat_hash_set<std::string>{"my_route/*"}));
+    EXPECT_CALL(*mock_subscription, start(absl::flat_hash_set<std::string>{}));
+    init_watcher_.expectReady().Times(0);
+    init_manager_.initialize(init_watcher_);
+    ::testing::Mock::VerifyAndClearExpectations(&init_watcher_);
+
+    auto vhost = buildVirtualHost("vhost1", "vhost.first");
+    const auto added_resources = buildAddedResources({vhost});
+    const auto decoded_resources =
+        TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(added_resources);
+    EXPECT_CALL(receiver, onVhdsUpdate(::testing::SizeIs(1), ::testing::_, ::testing::_, "1"))
+        .WillOnce(::testing::Return(true));
+    init_watcher_.expectReady();
+    EXPECT_OK(vhds_callbacks->onConfigUpdate(decoded_resources.refvec_, {}, "1"));
+  }
+
+  // Also unblocks on initial VHDS failure.
+  {
+    Init::ManagerImpl failure_init_manager("failure test route config");
+    Init::ExpectableWatcherImpl failure_init_watcher;
+    testing::NiceMock<MockVhdsConfigUpdateReceiver> receiver;
+    auto subscription_or = VhdsSubscription::createVhdsSubscription(
+        route_config, factory_context_, "vhds_test.", /*from_rds=*/false, receiver,
+        failure_init_manager);
+    ASSERT_OK(subscription_or.status());
+    VhdsSubscriptionPtr vhds_subscription = std::move(subscription_or.value());
+
+    Envoy::Config::SubscriptionCallbacks* vhds_callbacks =
+        factory_context_.cluster_manager_.subscription_factory_.callbacks_;
+    ASSERT_NE(nullptr, vhds_callbacks);
+
+    failure_init_watcher.expectReady().Times(0);
+    failure_init_manager.initialize(failure_init_watcher);
+    ::testing::Mock::VerifyAndClearExpectations(&failure_init_watcher);
+
+    failure_init_watcher.expectReady();
+    vhds_callbacks->onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason::FetchTimedout,
+                                         nullptr);
+  }
+}
+
+TEST_F(VhdsTest, WaitForWarmOnInitFalsePublishesStaticVirtualHostsBeforeVhdsUpdate) {
+  const auto route_config =
+      TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(R"EOF(
+name: my_route
+virtual_hosts:
+- name: vhost_static
+  domains: ["static.vhost"]
+  routes:
+  - match: { prefix: "/" }
+    route: { cluster: static_service }
+vhds:
+  config_source:
+    api_config_source:
+      api_type: DELTA_GRPC
+      grpc_services:
+        envoy_grpc:
+          cluster_name: xds_cluster
+  wait_for_warm_on_init: false
+)EOF");
+
+  NiceMock<MockRouteConfigUpdateObserver> observer;
+  RouteConfigUpdatePtr config_update_info = makeReceiver();
+  config_update_info->setObserver(observer);
+
+  auto mock_subscription = std::make_unique<NiceMock<Envoy::Config::MockSubscription>>();
+  Envoy::Config::MockSubscription* mock_subscription_ptr = mock_subscription.get();
+  Envoy::Config::SubscriptionCallbacks* vhds_callbacks = nullptr;
+  EXPECT_CALL(factory_context_.cluster_manager_.subscription_factory_,
+              subscriptionFromConfigSource(_, _, _, _, _, _))
+      .WillOnce([&mock_subscription,
+                 &vhds_callbacks](const envoy::config::core::v3::ConfigSource&, absl::string_view,
+                                  Stats::Scope&, Envoy::Config::SubscriptionCallbacks& callbacks,
+                                  Envoy::Config::OpaqueResourceDecoderSharedPtr,
+                                  const Envoy::Config::SubscriptionOptions&) {
+        vhds_callbacks = &callbacks;
+        return absl::StatusOr<Envoy::Config::SubscriptionPtr>(std::move(mock_subscription));
+      });
+  EXPECT_CALL(*mock_subscription_ptr, accept(absl::flat_hash_set<std::string>{"my_route/*"}));
+  EXPECT_CALL(*mock_subscription_ptr, start(absl::flat_hash_set<std::string>{}));
+  EXPECT_CALL(observer, onConfigWarmed());
+
+  EXPECT_OK(config_update_info->onRdsUpdate(route_config, "1"));
+  ::testing::Mock::VerifyAndClearExpectations(&observer);
+  ASSERT_NE(nullptr, vhds_callbacks);
+
+  // Static virtual hosts are published and routable immediately while VHDS has not responded yet.
+  EXPECT_FALSE(config_update_info->configWarming());
+  auto initial_config =
+      std::static_pointer_cast<const Config>(config_update_info->parsedConfiguration());
+  ASSERT_NE(nullptr, initial_config);
+  StreamInfo::StreamInfoImpl stream_info(Http::Protocol::Http11, factory_context_.timeSource(),
+                                         nullptr, StreamInfo::FilterState::LifeSpan::FilterChain);
+  RouteConstSharedPtr static_route = initial_config->route(
+      Http::TestRequestHeaderMapImpl{
+          {":authority", "static.vhost"}, {":path", "/"}, {"x-forwarded-proto", "http"}},
+      stream_info, 0);
+  ASSERT_NE(nullptr, static_route);
+  ASSERT_NE(nullptr, static_route->routeEntry());
+  EXPECT_EQ("static_service", static_route->routeEntry()->clusterName());
+  EXPECT_EQ(nullptr, initial_config
+                         ->route(Http::TestRequestHeaderMapImpl{{":authority", "vhost.first"},
+                                                                {":path", "/"},
+                                                                {"x-forwarded-proto", "http"}},
+                                 stream_info, 0)
+                         .route);
+
+  // Subsequent VHDS update merges cleanly into the published route configuration.
+  auto vhost = buildVirtualHost("vhost1", "vhost.first");
+  const auto added_resources = buildAddedResources({vhost});
+  const auto decoded_resources =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(added_resources);
+  EXPECT_CALL(observer, onConfigWarmed());
+  EXPECT_OK(vhds_callbacks->onConfigUpdate(decoded_resources.refvec_, {}, "2"));
+  ::testing::Mock::VerifyAndClearExpectations(&observer);
+
+  auto merged_config =
+      std::static_pointer_cast<const Config>(config_update_info->parsedConfiguration());
+  ASSERT_NE(nullptr, merged_config);
+  EXPECT_EQ("static_service",
+            merged_config
+                ->route(Http::TestRequestHeaderMapImpl{{":authority", "static.vhost"},
+                                                       {":path", "/"},
+                                                       {"x-forwarded-proto", "http"}},
+                        stream_info, 0)
+                ->routeEntry()
+                ->clusterName());
+  EXPECT_EQ("my_service", merged_config
+                              ->route(Http::TestRequestHeaderMapImpl{{":authority", "vhost.first"},
+                                                                     {":path", "/"},
+                                                                     {"x-forwarded-proto", "http"}},
+                                      stream_info, 0)
+                              ->routeEntry()
+                              ->clusterName());
+
+  // onConfigUpdateFailed is also a safe no-op after wait_for_warm_on_init: false already marked
+  // ready.
+  EXPECT_CALL(observer, onConfigWarmed()).Times(0);
+  vhds_callbacks->onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason::FetchTimedout,
+                                       nullptr);
+}
+
+TEST_F(VhdsTest, VhdsSubscriptionSurvivesRdsUpdateTogglingWaitForWarmOnInit) {
+  const auto route_config =
+      TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(default_vhds_config_);
+  RouteConfigUpdatePtr config_update_info = makeRouteConfigUpdate(route_config);
+
+  config_update_info->updateOnDemand("vhost1");
+  const auto added_resources = buildAddedResources({buildVirtualHost("vhost1", "vhost1.com")});
+  const auto decoded_resources =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(added_resources);
+  EXPECT_OK(factory_context_.cluster_manager_.subscription_factory_.callbacks_->onConfigUpdate(
+      decoded_resources.refvec_, {}, "1"));
+  ASSERT_FALSE(config_update_info->configWarming());
+  EXPECT_TRUE(config_update_info->vhdsResourceIdAnswered("vhost1"));
+  EXPECT_FALSE(routeConfiguration(*config_update_info).vhds().has_wait_for_warm_on_init());
+
+  // Toggling wait_for_warm_on_init on an already-initialized route configuration with unchanged
+  // config_source must keep the active VHDS subscription, answered resource IDs, and VHDS vhosts.
+  EXPECT_CALL(factory_context_.cluster_manager_.subscription_factory_,
+              subscriptionFromConfigSource(_, _, _, _, _, _))
+      .Times(0);
+
+  auto route_config_no_wait = route_config;
+  route_config_no_wait.mutable_vhds()->mutable_wait_for_warm_on_init()->set_value(false);
+  EXPECT_OK(config_update_info->onRdsUpdate(route_config_no_wait, "2"));
+  EXPECT_TRUE(routeConfiguration(*config_update_info).vhds().has_wait_for_warm_on_init());
+  EXPECT_FALSE(routeConfiguration(*config_update_info).vhds().wait_for_warm_on_init().value());
+  EXPECT_TRUE(config_update_info->vhdsResourceIdAnswered("vhost1"));
+  ASSERT_EQ(1, routeConfiguration(*config_update_info).virtual_hosts_size());
+  EXPECT_EQ("vhost1", routeConfiguration(*config_update_info).virtual_hosts(0).name());
+
+  // Rolling wait_for_warm_on_init back to true or unset via RDS must also preserve the
+  // subscription.
+  auto route_config_wait_true = route_config;
+  route_config_wait_true.mutable_vhds()->mutable_wait_for_warm_on_init()->set_value(true);
+  EXPECT_OK(config_update_info->onRdsUpdate(route_config_wait_true, "3"));
+  EXPECT_TRUE(routeConfiguration(*config_update_info).vhds().has_wait_for_warm_on_init());
+  EXPECT_TRUE(routeConfiguration(*config_update_info).vhds().wait_for_warm_on_init().value());
+  EXPECT_TRUE(config_update_info->vhdsResourceIdAnswered("vhost1"));
+  ASSERT_EQ(1, routeConfiguration(*config_update_info).virtual_hosts_size());
+  EXPECT_EQ("vhost1", routeConfiguration(*config_update_info).virtual_hosts(0).name());
+
+  EXPECT_OK(config_update_info->onRdsUpdate(route_config, "4"));
+  EXPECT_FALSE(routeConfiguration(*config_update_info).vhds().has_wait_for_warm_on_init());
+  EXPECT_TRUE(config_update_info->vhdsResourceIdAnswered("vhost1"));
+  ASSERT_EQ(1, routeConfiguration(*config_update_info).virtual_hosts_size());
+  EXPECT_EQ("vhost1", routeConfiguration(*config_update_info).virtual_hosts(0).name());
+}
+
+TEST_F(VhdsTest, SecondRdsUpdateWhileWarmingAppliesWaitForWarmOnInitFalseImmediately) {
+  const auto route_config =
+      TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(default_vhds_config_);
+  NiceMock<MockRouteConfigUpdateObserver> observer;
+  RouteConfigUpdatePtr config_update_info = makeReceiver();
+  config_update_info->setObserver(observer);
+
+  // First RDS update with default wait_for_warm_on_init (true) leaves the route configuration
+  // warming.
+  EXPECT_CALL(observer, onConfigWarmed()).Times(0);
+  EXPECT_OK(config_update_info->onRdsUpdate(route_config, "1"));
+  EXPECT_TRUE(config_update_info->configWarming());
+  ::testing::Mock::VerifyAndClearExpectations(&observer);
+
+  // A second RDS update arriving while still uninitialized creates a new VHDS subscription on the
+  // new update's init manager and marks initialization ready immediately when wait_for_warm_on_init
+  // is set to false.
+  auto mock_subscription = std::make_unique<NiceMock<Envoy::Config::MockSubscription>>();
+  Envoy::Config::MockSubscription* mock_subscription_ptr = mock_subscription.get();
+  EXPECT_CALL(factory_context_.cluster_manager_.subscription_factory_,
+              subscriptionFromConfigSource(_, _, _, _, _, _))
+      .WillOnce([&mock_subscription](const envoy::config::core::v3::ConfigSource&,
+                                     absl::string_view, Stats::Scope&,
+                                     Envoy::Config::SubscriptionCallbacks&,
+                                     Envoy::Config::OpaqueResourceDecoderSharedPtr,
+                                     const Envoy::Config::SubscriptionOptions&) {
+        return absl::StatusOr<Envoy::Config::SubscriptionPtr>(std::move(mock_subscription));
+      });
+  EXPECT_CALL(*mock_subscription_ptr, accept(absl::flat_hash_set<std::string>{"my_route/*"}));
+  EXPECT_CALL(*mock_subscription_ptr, start(absl::flat_hash_set<std::string>{}));
+  EXPECT_CALL(observer, onConfigWarmed());
+
+  auto route_config_no_wait = route_config;
+  route_config_no_wait.mutable_vhds()->mutable_wait_for_warm_on_init()->set_value(false);
+  EXPECT_OK(config_update_info->onRdsUpdate(route_config_no_wait, "2"));
+  EXPECT_FALSE(config_update_info->configWarming());
+  EXPECT_TRUE(routeConfiguration(*config_update_info).vhds().has_wait_for_warm_on_init());
+  EXPECT_FALSE(routeConfiguration(*config_update_info).vhds().wait_for_warm_on_init().value());
 }
 
 } // namespace
