@@ -1671,7 +1671,8 @@ CallbackResult ClientConnectionImpl::onMessageCompleteBase() {
 void ClientConnectionImpl::onResetStream(StreamResetReason reason) {
   // Only raise reset if we did not already dispatch a complete response.
   if (pending_response_.has_value() && !pending_response_done_) {
-    pending_response_.value().encoder_.runResetCallbacks(reason, absl::string_view());
+    pending_response_.value().encoder_.runResetCallbacks(
+        reason, Utility::connectionResetDetails(connection_, reason));
     pending_response_done_ = true;
     pending_response_.reset();
   }

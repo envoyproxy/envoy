@@ -31,6 +31,7 @@
 #include "quiche/quic/core/deterministic_connection_id_generator.h"
 #include "quiche/quic/core/quic_bandwidth.h"
 #include "quiche/quic/test_tools/crypto_test_utils.h"
+#include "quiche/quic/test_tools/quic_connection_peer.h"
 #include "quiche/quic/test_tools/quic_session_peer.h"
 #include "quiche/quic/test_tools/quic_test_utils.h"
 
@@ -755,6 +756,33 @@ TEST_P(EnvoyQuicClientSessionTest, DisableQpack) {
   envoy_quic_session_->setHttp3Options(http3_options);
 
   EXPECT_EQ(envoy_quic_session_->qpack_maximum_dynamic_table_capacity(), 0);
+}
+
+TEST_P(EnvoyQuicClientSessionTest, KeepAliveDefaultMaxIntervalUsesMilliseconds) {
+  envoy::config::core::v3::Http3ProtocolOptions http3_options = http3_options_;
+  // Only initial_interval is configured; max_interval is left unset.
+  http3_options.mutable_quic_protocol_options()
+      ->mutable_connection_keepalive()
+      ->mutable_initial_interval()
+      ->set_nanos(200 * 1000 * 1000);
+  envoy_quic_session_->setHttp3Options(http3_options);
+
+  Http::MockResponseDecoder response_decoder;
+  Http::MockStreamCallbacks stream_callbacks;
+  EnvoyQuicClientStream& stream = sendGetRequest(response_decoder, stream_callbacks);
+
+  // With an open stream and packets in flight the ping alarm is armed with the keepalive
+  // timeout, which defaults to quic::kPingTimeoutSecs seconds.
+  quic::QuicAlarmProxy ping_alarm = quic::test::QuicConnectionPeer::GetPingAlarm(quic_connection_);
+  ASSERT_TRUE(ping_alarm.IsSet());
+  const quic::QuicTime::Delta delay =
+      ping_alarm.deadline() - connection_helper_.GetClock()->ApproximateNow();
+  EXPECT_GE(delay, quic::QuicTime::Delta::FromSeconds(quic::kPingTimeoutSecs - 1));
+  EXPECT_LE(delay, quic::QuicTime::Delta::FromSeconds(quic::kPingTimeoutSecs + 1));
+
+  EXPECT_CALL(stream_callbacks, onResetStream(Http::StreamResetReason::LocalReset, _));
+  EXPECT_CALL(*quic_connection_, SendControlFrame(_));
+  stream.resetStream(Http::StreamResetReason::LocalReset);
 }
 
 class MockOsSysCallsImpl : public Api::OsSysCallsImpl {

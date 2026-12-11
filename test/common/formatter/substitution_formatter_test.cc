@@ -1580,15 +1580,7 @@ TEST(SubstitutionFormatterTest, streamInfoFormatter) {
     EXPECT_THAT(formatValueForTest(downstream_format, {}, stream_info),
                 ProtoEq(ValueUtil::nullValue()));
   }
-  {
-    StreamInfoFormatter format("WORKER_ID");
-    EXPECT_EQ(std::nullopt, formatForTest(format, {}, stream_info));
-    EXPECT_THAT(formatValueForTest(format, {}, stream_info), ProtoEq(ValueUtil::nullValue()));
-    uint32_t id = 123;
-    stream_info.setWorkerId({id});
-    EXPECT_EQ("123", formatForTest(format, {}, stream_info));
-    EXPECT_THAT(formatValueForTest(format, {}, stream_info), ProtoEq(ValueUtil::numberValue(123)));
-  }
+
   {
     StreamInfoFormatter upstream_format("CONNECTION_ID");
     uint64_t id = 123;
@@ -2005,39 +1997,6 @@ TEST(SubstitutionFormatterTest, streamInfoFormatter) {
     EXPECT_THAT(formatValueForTest(duration_format, {}, stream_info),
                 ProtoEq(ValueUtil::numberValue(3500)));
   }
-}
-
-TEST(SubstitutionFormatterTest, WorkerIdUnsetAndTypedJsonBehavior) {
-  NiceMock<StreamInfo::MockStreamInfo> stream_info;
-  std::optional<Http::Protocol> protocol = Http::Protocol::Http11;
-  EXPECT_CALL(stream_info, protocol()).WillRepeatedly(Return(protocol));
-
-  // Unset worker_id should render as "-" when omit_empty_values is false, and "" when true.
-  auto default_text = FormatterImpl::create("%WORKER_ID%", /*omit_empty_values=*/false).value();
-  EXPECT_EQ("-", default_text->format({}, stream_info));
-  auto omit_text = FormatterImpl::create("%WORKER_ID%", /*omit_empty_values=*/true).value();
-  EXPECT_EQ("", omit_text->format({}, stream_info));
-
-  // COALESCE should fall back to the next operator when worker_id is unset.
-  auto coalesce =
-      FormatterImpl::create(R"(%COALESCE({"operators": ["WORKER_ID", "PROTOCOL"]})%)").value();
-  EXPECT_EQ("HTTP/1.1", coalesce->format({}, stream_info));
-
-  // JSON formatters should emit null (or omit the key with OmitEmptyJsonFormatterImpl) when unset,
-  // and a JSON number when set.
-  Protobuf::Struct key_mapping;
-  TestUtility::loadFromYaml(R"EOF(
-    worker_id: "%WORKER_ID%"
-  )EOF",
-                            key_mapping);
-  auto json = JsonFormatterImpl::create(key_mapping, /*omit_empty_values=*/false).value();
-  EXPECT_TRUE(TestUtility::jsonStringEqual(json->format({}, stream_info), R"({"worker_id":null})"));
-
-  auto omit_json = OmitEmptyJsonFormatterImpl::create(key_mapping, {}).value();
-  EXPECT_TRUE(TestUtility::jsonStringEqual(omit_json->format({}, stream_info), R"({})"));
-
-  stream_info.setWorkerId(3);
-  EXPECT_TRUE(TestUtility::jsonStringEqual(json->format({}, stream_info), R"({"worker_id":3})"));
 }
 
 TEST(SubstitutionFormatterTest, streamInfoFormatterWithSsl) {

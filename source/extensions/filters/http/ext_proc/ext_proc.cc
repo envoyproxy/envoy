@@ -722,6 +722,30 @@ FilterConfigPerRoute::FilterConfigPerRoute(const FilterConfigPerRoute& less_spec
               ? more_specific.processing_request_modifier_factory_cb_
               : less_specific.processing_request_modifier_factory_cb_) {}
 
+void Filter::updateDownstreamWatermarkPushback() {
+  // For STREAMED response mode, flow control is handled by the chunk_queue size check.
+  if (encoding_state_.bodyMode() != ProcessingMode::FULL_DUPLEX_STREAMED) {
+    watermark_callbacks_.setDownstreamWatermarkPushbackEnabled(false);
+    return;
+  }
+
+  // Enable downstream watermark push back on the side-stream when it is safe to do so without
+  // causing deadlock. Either `noMoreExternalProcess()` or (`completeBodyAvailable()`
+  // with `Idle` callback state) means there will be no further external processing on the request
+  // path, so enabling push back is safe in such cases.
+  const bool no_further_request_process =
+      decoding_state_.noMoreExternalProcess() ||
+      (decoding_state_.completeBodyAvailable() &&
+       decoding_state_.callbackState() == ProcessorState::CallbackState::Idle);
+  // If request body mode is full duplex, and request end_stream is received, it is
+  // safe to enable push back in this case as well.
+  const bool request_end_stream_for_duplex =
+      decoding_state_.completeBodyAvailable() &&
+      decoding_state_.bodyMode() == ProcessingMode::FULL_DUPLEX_STREAMED;
+  watermark_callbacks_.setDownstreamWatermarkPushbackEnabled(no_further_request_process ||
+                                                             request_end_stream_for_duplex);
+}
+
 void Filter::setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) {
   Http::PassThroughFilter::setDecoderFilterCallbacks(callbacks);
   filter_callbacks_ = &callbacks;
@@ -863,6 +887,9 @@ void Filter::halfCloseAndWaitForRemoteClose() {
 
   if (stream_) {
     ENVOY_STREAM_LOG(debug, "Calling half-close on stream", *decoder_callbacks_);
+    // Unwind any active downstream push back before detaching so the side-stream can read the
+    // remote close while outliving the filter.
+    watermark_callbacks_.setDownstreamWatermarkPushbackEnabled(false);
     if (stream_->halfCloseAndDeleteOnRemoteClose()) {
       stats_.streams_closed_.inc();
     }
@@ -907,8 +934,10 @@ void Filter::onDestroy() {
     // arrives at ext_proc server. In order to prevent the data loss in this case, side stream
     // closure is deferred upon filter destruction with a timer.
 
-    // First, release the referenced filter resource.
+    // First, release the referenced filter resource. Unwind any active downstream push back before
+    // detaching so the side-stream can continue draining while outliving the filter.
     if (stream_ != nullptr) {
+      watermark_callbacks_.setDownstreamWatermarkPushbackEnabled(false);
       stream_->notifyFilterDestroy();
     }
 
@@ -974,6 +1003,7 @@ FilterHeadersStatus Filter::decodeHeaders(RequestHeaderMap& headers, bool end_st
   if (!processing_complete_ && decoding_state_.shouldRemoveContentLength()) {
     headers.removeContentLength();
   }
+  updateDownstreamWatermarkPushback();
   return status;
 }
 
@@ -1292,6 +1322,7 @@ FilterDataStatus Filter::decodeData(Buffer::Instance& data, bool end_stream) {
   ENVOY_STREAM_LOG(trace, "decodeData({}): end_stream = {}", *decoder_callbacks_, data.length(),
                    end_stream);
   const auto status = onData(decoding_state_, data, end_stream);
+  updateDownstreamWatermarkPushback();
   ENVOY_STREAM_LOG(trace, "decodeData returning {}", *decoder_callbacks_, static_cast<int>(status));
   return status;
 }
@@ -1387,6 +1418,7 @@ FilterTrailersStatus Filter::onTrailers(ProcessorState& state, Http::HeaderMap& 
 FilterTrailersStatus Filter::decodeTrailers(RequestTrailerMap& trailers) {
   ENVOY_STREAM_LOG(trace, "decodeTrailers", *decoder_callbacks_);
   const auto status = onTrailers(decoding_state_, trailers);
+  updateDownstreamWatermarkPushback();
   ENVOY_STREAM_LOG(trace, "decodeTrailers returning {}", *decoder_callbacks_,
                    static_cast<int>(status));
   return status;
@@ -1477,7 +1509,7 @@ void Filter::sendBodyChunk(ProcessorState& state, ProcessorState::CallbackState 
 void Filter::sendStreamedBodyChunk(ProcessorState& state, Buffer::Instance& data,
                                    ProcessorState::CallbackState new_state, bool end_stream) {
   if (!max_streamed_body_chunk_size_.has_value() ||
-      data.length() < *max_streamed_body_chunk_size_) {
+      data.length() <= *max_streamed_body_chunk_size_) {
     auto req = setupBodyChunk(state, data, end_stream);
     if (state.bodyMode() != ProcessingMode::FULL_DUPLEX_STREAMED) {
       state.enqueueStreamingChunk(data, end_stream);
@@ -1903,6 +1935,8 @@ void Filter::closeGrpcStreamIfLastRespReceived(const ProcessingResponse& respons
     ENVOY_STREAM_LOG(debug, "Closing gRPC stream after receiving last response",
                      *decoder_callbacks_);
     closeStreamMaybeGraceful();
+  } else {
+    updateDownstreamWatermarkPushback();
   }
 }
 
@@ -1953,6 +1987,7 @@ void Filter::onReceiveMessage(Grpc::ResponsePtr<ProcessingResponse>&& r) {
       const auto old_decoding_body_mode = decoding_state_.bodyMode();
       decoding_state_.setProcessingMode(mode_override);
       encoding_state_.setProcessingMode(mode_override);
+      updateDownstreamWatermarkPushback();
 
       // If the response case is not set, this response message is for overriding the
       // processing mode only.

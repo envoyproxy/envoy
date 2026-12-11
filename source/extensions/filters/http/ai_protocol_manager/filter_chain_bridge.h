@@ -43,9 +43,8 @@ public:
     virtual void onIngestPaused() PURE;
   };
 
-  // `buffer_limit` is the chain's ingest high watermark (the configured decoder/encoder buffer
-  // limit); 0 disables ingest flow control.
-  explicit FilterChainBridge(uint32_t buffer_limit)
+  // `buffer_limit` is the chain's ingest high watermark; 0 disables ingest flow control.
+  explicit FilterChainBridge(uint64_t buffer_limit)
       : high_watermark_(buffer_limit), low_watermark_(buffer_limit / 2) {}
 
   virtual ~FilterChainBridge();
@@ -157,8 +156,8 @@ private:
 
   // Bytes accepted by any store on this path that are not yet durable.
   uint64_t unacked_{0};
-  const uint32_t high_watermark_;
-  const uint32_t low_watermark_;
+  const uint64_t high_watermark_;
+  const uint64_t low_watermark_;
   // Tracked so each crossing pauses or resumes the source exactly once.
   bool source_paused_{false};
   bool detached_{false};
@@ -188,7 +187,11 @@ public:
   // current high-watermark depth to every new subscriber, so re-subscribing double-counts.
   DecoderFilterChainBridge(Http::StreamDecoderFilterCallbacks& callbacks,
                            AiProtocolManagerStats& stats)
-      : FilterChainBridge(callbacks.decoderBufferLimit()), callbacks_(callbacks), stats_(stats) {
+      : DecoderFilterChainBridge(callbacks, stats, callbacks.decoderBufferLimit()) {}
+
+  DecoderFilterChainBridge(Http::StreamDecoderFilterCallbacks& callbacks,
+                           AiProtocolManagerStats& stats, uint64_t buffer_limit)
+      : FilterChainBridge(buffer_limit), callbacks_(callbacks), stats_(stats) {
     callbacks_.addUpstreamWatermarkCallbacks(*this);
   }
 

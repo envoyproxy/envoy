@@ -319,19 +319,32 @@ TEST(AnthropicMessagesTest, OffloadedValueInUndeclaredFieldIsAccepted) {
   EXPECT_THAT(payload_schema.validateRequest(offloaded_req), IsOk());
 }
 
-TEST(AnthropicMessagesTest, MissingRequiredFields) {
+// Hosted providers such as Vertex AI and AWS Bedrock carry the model in the URL path instead of
+// in the JSON body.
+TEST(AnthropicMessagesTest, ModelIsOptionalInBody) {
   PayloadSchema payload_schema = createPayloadSchema();
 
-  // Missing required model.
-  nlohmann::json missing_model = {
+  nlohmann::json vertex_req = {
+      {"anthropic_version", "vertex-2023-10-16"},
       {"max_tokens", 1024},
       {"messages", nlohmann::json::array({
                        {{"role", "user"}, {"content", "Hi"}},
                    })},
   };
-  auto model_err = payload_schema.validateRequest(missing_model);
-  EXPECT_THAT(model_err, StatusCodeIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_EQ(model_err.message(), "missing required field: model");
+  EXPECT_THAT(payload_schema.validateRequest(vertex_req), IsOk());
+
+  nlohmann::json bedrock_req = {
+      {"anthropic_version", "bedrock-2023-05-31"},
+      {"max_tokens", 1024},
+      {"messages", nlohmann::json::array({
+                       {{"role", "user"}, {"content", "Hi"}},
+                   })},
+  };
+  EXPECT_THAT(payload_schema.validateRequest(bedrock_req), IsOk());
+}
+
+TEST(AnthropicMessagesTest, MissingRequiredFields) {
+  PayloadSchema payload_schema = createPayloadSchema();
 
   // Missing required max_tokens.
   nlohmann::json missing_max_tokens = {

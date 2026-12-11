@@ -43,8 +43,8 @@ DEFINE_PROTO_FUZZER(const envoy::config::bootstrap::v3::Bootstrap& input) {
   TestComponentFactory component_factory;
   ABSL_ATTRIBUTE_UNUSED Filesystem::ScopedUseMemfiles use_memfiles{true};
 
-  const std::string bootstrap_path =
-      TestEnvironment::writeStringToFileForTest("bootstrap.pb_text", sanitizedInput.DebugString());
+  const std::string bootstrap_path = TestEnvironment::writeStringToFileForTest(
+      "bootstrap.pb_text", MessageUtil::toTextProto(sanitizedInput));
   options.config_path_ = bootstrap_path;
   options.log_level_ = Fuzz::Runner::logLevel();
 

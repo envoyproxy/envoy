@@ -17,7 +17,6 @@
 #include "source/common/common/empty_string.h"
 #include "source/common/common/macros.h"
 #include "source/common/common/utility.h"
-#include "source/common/event/worker_id.h"
 #include "source/common/network/socket_impl.h"
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/stream_info/filter_state_impl.h"
@@ -167,8 +166,7 @@ struct StreamInfoImpl : public StreamInfo {
         downstream_connection_info_provider_(downstream_connection_info_provider != nullptr
                                                  ? downstream_connection_info_provider
                                                  : emptyDownstreamAddressProvider()),
-        trace_reason_(Tracing::Reason::NotTraceable),
-        worker_id_(Event::WorkerIdGuard::getCurrentWorkerId()) {}
+        trace_reason_(Tracing::Reason::NotTraceable) {}
 
   SystemTime startTime() const override { return start_time_; }
 
@@ -447,7 +445,6 @@ struct StreamInfoImpl : public StreamInfo {
     packets_retransmitted_ = info.packetsRetransmitted();
     should_drain_connection_ = info.shouldDrainConnectionUponCompletion();
     codec_stream_id_ = info.codecStreamId();
-    worker_id_ = info.workerId();
   }
 
   // This function is used to copy over every field exposed in the StreamInfo interface, with a
@@ -543,10 +540,6 @@ struct StreamInfoImpl : public StreamInfo {
 
   void setCodecStreamId(std::optional<uint32_t> id) override { codec_stream_id_ = id; }
 
-  std::optional<uint32_t> workerId() const override { return worker_id_; }
-
-  void setWorkerId(std::optional<uint32_t> id) override { worker_id_ = id; }
-
   TimeSource& time_source_;
   SystemTime start_time_;
   MonotonicTime start_time_monotonic_;
@@ -603,7 +596,6 @@ private:
   bool should_drain_connection_{false};
   bool is_shadow_{false};
   std::optional<uint32_t> codec_stream_id_;
-  std::optional<uint32_t> worker_id_;
 };
 
 } // namespace StreamInfo

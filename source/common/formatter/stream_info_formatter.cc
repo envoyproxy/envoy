@@ -1172,53 +1172,6 @@ private:
   FieldExtractor field_extractor_;
 };
 
-// StreamInfo optional uint64_t field extractor.
-class StreamInfoOptionalUInt64FormatterProvider : public StreamInfoFormatterProvider {
-public:
-  using FieldExtractor = std::function<std::optional<uint64_t>(const StreamInfo::StreamInfo&)>;
-
-  StreamInfoOptionalUInt64FormatterProvider(FieldExtractor f) : field_extractor_(std::move(f)) {}
-
-  // StreamInfoFormatterProvider
-  std::optional<std::string> format(const Context&,
-                                    const StreamInfo::StreamInfo& stream_info) const override {
-    const auto value = field_extractor_(stream_info);
-    if (!value.has_value()) {
-      return std::nullopt;
-    }
-    return fmt::format_int(*value).str();
-  }
-  bool formatTo(std::string& sink, const Context&,
-                const StreamInfo::StreamInfo& stream_info) const override {
-    const auto value = field_extractor_(stream_info);
-    if (!value.has_value()) {
-      return false;
-    }
-    const fmt::format_int formatted(*value);
-    sink.append(formatted.data(), formatted.size());
-    return true;
-  }
-  Protobuf::Value formatValue(const Context&,
-                              const StreamInfo::StreamInfo& stream_info) const override {
-    const auto value = field_extractor_(stream_info);
-    if (!value.has_value()) {
-      return ValueUtil::nullValue();
-    }
-    return ValueUtil::numberValue(*value);
-  }
-  void formatValueTo(ValueSink& sink, const Context&,
-                     const StreamInfo::StreamInfo& stream_info) const override {
-    const auto value = field_extractor_(stream_info);
-    if (!value.has_value()) {
-      return;
-    }
-    sink.addNumber(*value);
-  }
-
-private:
-  FieldExtractor field_extractor_;
-};
-
 // StreamInfo Network::Address::InstanceConstSharedPtr field extractor.
 class StreamInfoAddressFormatterProvider : public StreamInfoFormatterProvider {
 public:
@@ -2405,15 +2358,6 @@ const StreamInfoFormatterProviderLookupTable& getKnownStreamInfoFormatterProvide
                                      [](const Envoy::StreamInfo::StreamInfo& stream_info) {
                                        return stream_info.downstreamAddressProvider()
                                            .directRemoteAddress();
-                                     });
-                               }}},
-                             {"WORKER_ID",
-                              {CommandSyntaxChecker::COMMAND_ONLY,
-                               [](absl::string_view, std::optional<size_t>) {
-                                 return std::make_unique<StreamInfoOptionalUInt64FormatterProvider>(
-                                     [](const StreamInfo::StreamInfo& stream_info)
-                                         -> std::optional<uint64_t> {
-                                       return stream_info.workerId();
                                      });
                                }}},
                              {"CONNECTION_ID",

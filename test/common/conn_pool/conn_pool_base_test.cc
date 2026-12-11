@@ -12,6 +12,7 @@
 #include "test/mocks/upstream/cluster_info.h"
 #include "test/mocks/upstream/host.h"
 #include "test/test_common/simulated_time_system.h"
+#include "test/test_common/test_runtime.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -881,6 +882,59 @@ TEST_F(ConnPoolImplBaseTest, PoolIdleNotConnected) {
   EXPECT_CALL(idle_pool_callback, Call());
   pool_.addIdleCallbackImpl(idle_pool_callback.AsStdFunction());
 
+  pool_.drainConnectionsImpl(Envoy::ConnectionPool::DrainBehavior::DrainAndDelete);
+}
+
+class ScopedLrsSkipIdleClustersRuntime {
+protected:
+  explicit ScopedLrsSkipIdleClustersRuntime(bool skip_idle_clusters) {
+    scoped_runtime_.mergeValues(
+        {{"envoy.restart_features.lrs_skip_idle_clusters", skip_idle_clusters ? "true" : "false"}});
+  }
+
+  TestScopedRuntime scoped_runtime_;
+};
+
+// The test below runs with envoy.restart_features.lrs_skip_idle_clusters enabled and disabled.
+class ConnPoolImplBaseHostLoadUpdatesTest : public testing::WithParamInterface<bool>,
+                                            private ScopedLrsSkipIdleClustersRuntime,
+                                            public ConnPoolImplBaseTest {
+protected:
+  ConnPoolImplBaseHostLoadUpdatesTest() : ScopedLrsSkipIdleClustersRuntime(GetParam()) {}
+};
+
+INSTANTIATE_TEST_SUITE_P(SkipIdleClusters, ConnPoolImplBaseHostLoadUpdatesTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "SkipIdleClusters" : "VisitAllClusters";
+                         });
+
+// Attaching a stream to a client counts a request issued on the host. It also marks the host load
+// updates of the cluster (see Upstream::HostLoadUpdates) if
+// envoy.restart_features.lrs_skip_idle_clusters is enabled. Closing the stream never marks them.
+TEST_P(ConnPoolImplBaseHostLoadUpdatesTest, AttachStreamMarksHostLoadUpdates) {
+  EXPECT_CALL(dispatcher_, createTimer_(_)).Times(AnyNumber());
+  Upstream::HostLoadUpdates& host_load_updates = cluster_->host_load_updates_;
+
+  EXPECT_CALL(pool_, instantiateActiveClient);
+  pool_.newStreamImpl(context_, /*can_send_early_data=*/false);
+  ASSERT_EQ(1, clients_.size());
+  EXPECT_EQ(0U, host_->stats().rqTotal().value());
+  EXPECT_FALSE(host_load_updates.take());
+
+  // The stream is attached to the client once the connection is established.
+  EXPECT_CALL(pool_, onPoolReady);
+  clients_.back()->onEvent(Network::ConnectionEvent::Connected);
+  EXPECT_EQ(1U, host_->stats().rqTotal().value());
+  EXPECT_EQ(1U, host_->stats().rq_active_.value());
+  EXPECT_EQ(GetParam(), host_load_updates.take());
+
+  clients_.back()->active_streams_ = 0;
+  pool_.onStreamClosed(*clients_.back(), false);
+  EXPECT_EQ(0U, host_->stats().rq_active_.value());
+  EXPECT_FALSE(host_load_updates.take());
+
+  dispatcher_.clearDeferredDeleteList();
+  clients_.back()->onEvent(Network::ConnectionEvent::RemoteClose);
   pool_.drainConnectionsImpl(Envoy::ConnectionPool::DrainBehavior::DrainAndDelete);
 }
 
