@@ -159,7 +159,7 @@ public:
   // Returns the hashes and deterministic serialized bytes of a route configuration that differs
   // from the last update, or std::nullopt if it is unchanged. Equal route configurations can
   // serialize differently, so an unchanged one also stores its serialized hash.
-  std::optional<ChangedConfig> changedConfigHashes(const Protobuf::Message& rc);
+  std::optional<ChangedConfig> changedConfig(const Protobuf::Message& rc);
   // Builds a new route configuration and installs the init manager that its resources warm up
   // with, but doesn't warm anything up or publish anything yet. The caller finishes applying the
   // update and then calls startWarming(), which eventually publishes it.
