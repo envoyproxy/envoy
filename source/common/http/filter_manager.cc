@@ -2334,6 +2334,10 @@ void ActiveStreamDecoderFilter::removeSidestreamWatermarkCallbacks(
   parent_.sidestream_watermark_callbacks_.remove(&watermark_callbacks);
 }
 
+bool ActiveStreamDecoderFilter::downstreamAboveHighWatermark() const {
+  return parent_.downstreamAboveHighWatermark();
+}
+
 void ActiveStreamDecoderFilter::addUpstreamWatermarkCallbacks(
     UpstreamWatermarkCallbacks& watermark_callbacks) {
   ASSERT(std::find(parent_.upstream_watermark_callbacks_.begin(),

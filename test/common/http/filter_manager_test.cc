@@ -243,6 +243,7 @@ TEST_F(FilterManagerTest, SidestreamWatermarksSeparatedFromEncoderFilterWatermar
   decoder_filter->callbacks_->addSidestreamWatermarkCallbacks(sidestream_callbacks);
 
   EXPECT_FALSE(filter_manager_->aboveHighWatermark());
+  EXPECT_FALSE(decoder_filter->callbacks_->downstreamAboveHighWatermark());
 
   // Encoder filter high watermark: only downstream_callbacks should be notified;
   // sidestream_callbacks must NOT be notified.
@@ -250,6 +251,7 @@ TEST_F(FilterManagerTest, SidestreamWatermarksSeparatedFromEncoderFilterWatermar
   EXPECT_CALL(sidestream_callbacks, onAboveWriteBufferHighWatermark()).Times(0);
   filter_manager_->callEncoderFilterHighWatermarkCallbacks();
   EXPECT_TRUE(filter_manager_->aboveHighWatermark());
+  EXPECT_FALSE(decoder_filter->callbacks_->downstreamAboveHighWatermark());
 
   // True downstream high watermark: both downstream_callbacks and sidestream_callbacks should be
   // notified.
@@ -257,6 +259,7 @@ TEST_F(FilterManagerTest, SidestreamWatermarksSeparatedFromEncoderFilterWatermar
   EXPECT_CALL(sidestream_callbacks, onAboveWriteBufferHighWatermark());
   filter_manager_->callHighWatermarkCallbacks();
   EXPECT_TRUE(filter_manager_->aboveHighWatermark());
+  EXPECT_TRUE(decoder_filter->callbacks_->downstreamAboveHighWatermark());
 
   // True downstream low watermark: both downstream_callbacks and sidestream_callbacks should be
   // notified.
@@ -264,6 +267,7 @@ TEST_F(FilterManagerTest, SidestreamWatermarksSeparatedFromEncoderFilterWatermar
   EXPECT_CALL(sidestream_callbacks, onBelowWriteBufferLowWatermark());
   filter_manager_->callLowWatermarkCallbacks();
   EXPECT_TRUE(filter_manager_->aboveHighWatermark());
+  EXPECT_FALSE(decoder_filter->callbacks_->downstreamAboveHighWatermark());
 
   // Encoder filter low watermark: only downstream_callbacks should be notified;
   // sidestream_callbacks must NOT be notified.
@@ -271,6 +275,7 @@ TEST_F(FilterManagerTest, SidestreamWatermarksSeparatedFromEncoderFilterWatermar
   EXPECT_CALL(sidestream_callbacks, onBelowWriteBufferLowWatermark()).Times(0);
   filter_manager_->callEncoderFilterLowWatermarkCallbacks();
   EXPECT_FALSE(filter_manager_->aboveHighWatermark());
+  EXPECT_FALSE(decoder_filter->callbacks_->downstreamAboveHighWatermark());
 
   // Clean up
   decoder_filter->callbacks_->removeDownstreamWatermarkCallbacks(downstream_callbacks);
