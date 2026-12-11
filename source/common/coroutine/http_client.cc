@@ -11,7 +11,6 @@
 #include "source/common/common/assert.h"
 #include "source/common/coroutine/leaf_awaitable.h"
 #include "source/common/coroutine/status_macros.h"
-#include "source/common/http/message_impl.h"
 #include "source/common/http/utility.h"
 #include "source/common/stream_info/stream_info_impl.h"
 
@@ -52,50 +51,13 @@ public:
                   StreamInfoHandle(state)};
   }
 
-  static absl::Status sendRequestMessage(RequestHeadersSender sender,
-                                         Envoy::Http::RequestMessagePtr request) {
-    auto state = std::move(sender.state_);
-    ASSERT(state != nullptr);
-    ASSERT(request != nullptr);
-    ASSERT(!state->reset_ && !state->local_closed_ && !state->response_complete_);
-
-    state->request_message_ = std::move(request);
-    const bool has_body = state->request_message_->body().length() > 0;
-    const bool has_trailers = state->request_message_->trailers() != nullptr;
-    const bool headers_end_stream = !has_body && !has_trailers;
-
-    state->stream_->streamInfo().setRequestHeaders(state->request_message_->headers());
-    if (headers_end_stream) {
-      state->local_closed_ = true;
-    }
-    state->stream_->sendHeaders(state->request_message_->headers(), headers_end_stream);
-
-    if (!state->reset_ && !state->local_closed_ && !state->response_complete_ && has_body) {
-      const bool data_end_stream = !has_trailers;
-      if (data_end_stream) {
-        state->local_closed_ = true;
-      }
-      state->stream_->sendData(state->request_message_->body(), data_end_stream);
-    }
-
-    if (!state->reset_ && !state->local_closed_ && !state->response_complete_ && has_trailers) {
-      state->local_closed_ = true;
-      state->stream_->sendTrailers(*state->request_message_->trailers());
-    }
-
-    if (state->reset_) {
-      return absl::AbortedError("stream reset");
-    }
-    return absl::OkStatus();
-  }
-
   void attachStream(Envoy::Http::AsyncClient::Stream* stream) {
     stream_ = stream;
     stream_->setWatermarkCallbacks(*this);
     // Rely on three `AsyncStreamImpl` lifecycle guarantees:
     // 1. `destructor_callback_` is destroyed after `router_` and `stream_info_`, so capturing
-    //    `shared_from_this()` keeps `StreamState` (and stored request headers/trailers/message)
-    //    alive across synchronous callback resumptions and router teardown.
+    //    `shared_from_this()` keeps `StreamState` (and stored request headers/trailers) alive
+    //    across synchronous callback resumptions and router teardown.
     // 2. `onComplete()` is delivered only after `onHeaders()` and never after `onReset()`.
     // 3. `stream_->reset()` synchronously invokes `onReset()` and tears down the stream.
     stream_->setDestructorCallback([self = shared_from_this()]() { self->onStreamDestroyed(); });
@@ -113,8 +75,8 @@ public:
       copied->clearParentStreamInfo();
       copied_stream_info_ = std::move(copied);
     }
-    // Keep `request_headers_`, `request_message_`, and `request_trailers_` alive until
-    // `~StreamState()` runs (after `AsyncStreamImpl` destroys `router_` and `stream_info_`).
+    // Keep `request_headers_` and `request_trailers_` alive until `~StreamState()` runs (after
+    // `AsyncStreamImpl` destroys `router_` and `stream_info_`).
     stream_ = nullptr;
   }
 
@@ -130,13 +92,6 @@ public:
     }
     ASSERT(copied_stream_info_ != nullptr);
     return *copied_stream_info_;
-  }
-
-  absl::Status resetError() const {
-    if (response_body_over_limit_) {
-      return absl::ResourceExhaustedError("response body exceeded maximum size");
-    }
-    return absl::AbortedError("stream reset");
   }
 
   void addQueuedResponseBytes(uint64_t bytes) {
@@ -209,17 +164,6 @@ public:
     }
 
     const uint64_t chunk_len = data.length();
-    if (max_response_body_size_.has_value() &&
-        chunk_len > *max_response_body_size_ - total_received_response_bytes_) {
-      data.drain(chunk_len);
-      response_body_over_limit_ = true;
-      clearQueuedResponseData(/*notify_watermark=*/false);
-      ASSERT(stream_ != nullptr);
-      stream_->reset();
-      return;
-    }
-
-    total_received_response_bytes_ += chunk_len;
     if (end_stream) {
       response_complete_ = true;
     }
@@ -292,7 +236,6 @@ public:
 
     response_headers_.reset();
     clearQueuedResponseData(/*notify_watermark=*/false);
-    total_received_response_bytes_ = 0;
     response_trailers_.reset();
 
     if (write_waiter_) {
@@ -308,12 +251,12 @@ public:
     if (data_waiter_) {
       auto cb = std::move(data_waiter_);
       data_waiter_ = nullptr;
-      cb(resetError());
+      cb(absl::AbortedError("stream reset"));
     }
     if (trailers_waiter_) {
       auto cb = std::move(trailers_waiter_);
       trailers_waiter_ = nullptr;
-      cb(resetError());
+      cb(absl::AbortedError("stream reset"));
     }
   }
 
@@ -349,16 +292,12 @@ public:
   Envoy::Http::AsyncClient::Stream* stream_{nullptr};
   Envoy::Http::RequestHeaderMapPtr request_headers_;
   Envoy::Http::RequestTrailerMapPtr request_trailers_;
-  Envoy::Http::RequestMessagePtr request_message_;
   std::unique_ptr<StreamInfo::StreamInfoImpl> copied_stream_info_;
 
   const uint64_t read_buffer_high_watermark_;
   const uint64_t read_buffer_low_watermark_;
   uint64_t queued_response_bytes_{0};
-  uint64_t total_received_response_bytes_{0};
-  std::optional<uint64_t> max_response_body_size_;
   bool read_above_high_watermark_{false};
-  bool response_body_over_limit_{false};
   Envoy::Http::DownstreamWatermarkCallbacks* downstream_watermark_callbacks_{nullptr};
 
   bool local_closed_{false};
@@ -467,7 +406,7 @@ public:
 protected:
   std::optional<absl::StatusOr<Buffer::InstancePtr>> tryImmediate() override {
     if (state_->reset_) {
-      return state_->resetError();
+      return absl::AbortedError("stream reset");
     }
     if (!state_->data_queue_.empty()) {
       auto chunk = std::move(state_->data_queue_.front());
@@ -503,7 +442,7 @@ public:
 protected:
   std::optional<absl::StatusOr<Envoy::Http::ResponseTrailerMapPtr>> tryImmediate() override {
     if (state_->reset_) {
-      return state_->resetError();
+      return absl::AbortedError("stream reset");
     }
     if (state_->response_complete_) {
       return std::move(state_->response_trailers_);
@@ -593,48 +532,21 @@ ResponseHeadersReader::~ResponseHeadersReader() {
   }
 }
 
-Task<absl::StatusOr<ResponseHeadersReader::ResponseHeaders>>
+Task<absl::StatusOr<ResponseHeadersReader::GetHeadersResult>>
+ResponseHeadersReader::getHeaders() && {
+  // Move the reader into the coroutine frame so dropping an unawaited task still resets the
+  // stream.
+  return getHeadersImpl(std::move(*this));
+}
+
+Task<absl::StatusOr<ResponseHeadersReader::GetHeadersResult>>
 ResponseHeadersReader::getHeadersImpl(ResponseHeadersReader reader) {
   // Move into a local so RAII reset runs before `final_suspend()` invokes a root task's `on_done`.
   auto local_reader = std::move(reader);
   ASSERT(local_reader.state_ != nullptr);
   ASSIGN_OR_CO_RETURN(auto headers, co_await HeadersAwaitable(local_reader.state_));
   auto state = std::move(local_reader.state_);
-  co_return ResponseHeaders{std::move(headers), ResponseDataReader(std::move(state))};
-}
-
-Task<absl::StatusOr<Envoy::Http::ResponseMessagePtr>>
-ResponseHeadersReader::getFullResponseImpl(ResponseHeadersReader reader, uint64_t max_body_size) {
-  // Move into a local so RAII reset runs before `final_suspend()` invokes a root task's `on_done`.
-  auto local_reader = std::move(reader);
-  ASSERT(local_reader.state_ != nullptr);
-  local_reader.state_->max_response_body_size_ = max_body_size;
-  if (local_reader.state_->total_received_response_bytes_ > max_body_size) {
-    local_reader.state_->response_body_over_limit_ = true;
-    local_reader.state_->clearQueuedResponseData(/*notify_watermark=*/false);
-    // Destroying `local_reader` on return resets the stream if it is still active.
-    co_return absl::ResourceExhaustedError("response body exceeded maximum size");
-  }
-
-  ASSIGN_OR_CO_RETURN(auto headers_res, co_await std::move(local_reader).getHeaders());
-  auto response =
-      std::make_unique<Envoy::Http::ResponseMessageImpl>(std::move(headers_res.headers));
-
-  while (true) {
-    ASSIGN_OR_CO_RETURN(auto chunk, co_await headers_res.reader.getData());
-    if (chunk == nullptr) {
-      break;
-    }
-    ASSERT(chunk->length() <= max_body_size &&
-           response->body().length() <= max_body_size - chunk->length());
-    response->body().move(*chunk);
-  }
-
-  ASSIGN_OR_CO_RETURN(auto trailers, co_await std::move(headers_res.reader).getTrailers());
-  if (trailers != nullptr) {
-    response->trailers(std::move(trailers));
-  }
-  co_return response;
+  co_return GetHeadersResult{std::move(headers), ResponseDataReader(std::move(state))};
 }
 
 // RequestDataSender
@@ -839,23 +751,6 @@ const StreamInfo::StreamInfo& StreamInfoHandle::streamInfo() const {
 absl::StatusOr<Stream> start(Envoy::Http::AsyncClient& async_client,
                              const Envoy::Http::AsyncClient::StreamOptions& options) {
   return StreamState::start(async_client, options);
-}
-
-Task<absl::StatusOr<Envoy::Http::ResponseMessagePtr>>
-request(Envoy::Http::AsyncClient& async_client, Envoy::Http::RequestMessagePtr request,
-        Envoy::Http::AsyncClient::StreamOptions options, uint64_t max_response_body_size) {
-  if (request == nullptr) {
-    co_return absl::InvalidArgumentError("request must not be null");
-  }
-  std::optional<ResponseHeadersReader> reader;
-  {
-    ASSIGN_OR_CO_RETURN(auto stream, start(async_client, options));
-    CO_RETURN_IF_ERROR(
-        StreamState::sendRequestMessage(std::move(stream.sender), std::move(request)));
-    reader.emplace(std::move(stream.reader));
-    // `stream.stream_info` goes out of scope here so stream destruction skips copying StreamInfo.
-  }
-  co_return co_await std::move(*reader).getFullResponse(max_response_body_size);
 }
 
 } // namespace Http

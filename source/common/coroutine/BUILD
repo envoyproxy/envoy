@@ -161,10 +161,32 @@ envoy_cc_library(
         "//envoy/stream_info:stream_info_interface",
         "//source/common/buffer:buffer_lib",
         "//source/common/common:assert_lib",
-        "//source/common/http:message_lib",
         "//source/common/http:utility_lib",
         "//source/common/stream_info:stream_info_lib",
         "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+    ],
+)
+
+envoy_cc_library(
+    name = "http_client_utility_lib",
+    srcs = [
+        "http_client_utility.cc",
+    ],
+    hdrs = [
+        "http_client_utility.h",
+    ],
+    deps = [
+        ":http_client_lib",
+        ":status_macros_lib",
+        ":task_lib",
+        "//envoy/buffer:buffer_interface",
+        "//envoy/http:async_client_interface",
+        "//envoy/http:message_interface",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/http:header_map_lib",
+        "//source/common/http:message_lib",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
     ],

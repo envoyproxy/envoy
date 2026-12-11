@@ -88,20 +88,17 @@ envoy_cc_test(
     ],
 )
 
-envoy_cc_test(
-    name = "http_client_test",
-    srcs = ["http_client_test.cc"],
+# Fixtures shared by the HTTP client tests: a mock AsyncClient stream holder and a real
+# AsyncClientImpl with a router.
+envoy_cc_test_library(
+    name = "http_client_test_common_lib",
+    hdrs = ["http_client_test_common.h"],
     deps = [
         ":manual_executor_lib",
         "//source/common/buffer:buffer_lib",
-        "//source/common/coroutine:http_client_lib",
-        "//source/common/coroutine:launch_lib",
-        "//source/common/coroutine:status_macros_lib",
-        "//source/common/coroutine:task_lib",
         "//source/common/http:async_client_lib",
         "//source/common/http:context_lib",
         "//source/common/http:header_map_lib",
-        "//source/common/http:message_lib",
         "//source/common/router:context_lib",
         "//source/common/router:router_lib",
         "//source/common/stream_info:stream_info_lib",
@@ -112,12 +109,48 @@ envoy_cc_test(
         "//test/mocks/stats:stats_mocks",
         "//test/mocks/upstream:cluster_manager_mocks",
         "//test/test_common:simulated_time_system_lib",
+        "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_cc_test(
+    name = "http_client_test",
+    srcs = ["http_client_test.cc"],
+    deps = [
+        ":http_client_test_common_lib",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/coroutine:http_client_lib",
+        "//source/common/coroutine:http_client_utility_lib",
+        "//source/common/coroutine:launch_lib",
+        "//source/common/coroutine:status_macros_lib",
+        "//source/common/coroutine:task_lib",
+        "//source/common/http:header_map_lib",
+        "//source/common/stream_info:stream_info_lib",
+        "//test/mocks/http:http_mocks",
         "//test/test_common:status_utility_lib",
         "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
-        "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_cc_test(
+    name = "http_client_utility_test",
+    srcs = ["http_client_utility_test.cc"],
+    deps = [
+        ":http_client_test_common_lib",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/coroutine:http_client_lib",
+        "//source/common/coroutine:http_client_utility_lib",
+        "//source/common/coroutine:launch_lib",
+        "//source/common/http:header_map_lib",
+        "//source/common/http:message_lib",
+        "//test/mocks/http:http_mocks",
+        "//test/test_common:status_utility_lib",
+        "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
     ],
 )
 

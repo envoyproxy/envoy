@@ -1,33 +1,21 @@
 #include <chrono>
-#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "envoy/config/core/v3/base.pb.h"
-
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/coroutine/http_client.h"
+#include "source/common/coroutine/http_client_utility.h"
 #include "source/common/coroutine/launch.h"
 #include "source/common/coroutine/status_macros.h"
 #include "source/common/coroutine/task.h"
-#include "source/common/http/async_client_impl.h"
-#include "source/common/http/context_impl.h"
 #include "source/common/http/header_map_impl.h"
-#include "source/common/http/message_impl.h"
-#include "source/common/router/context_impl.h"
-#include "source/common/router/router.h"
 #include "source/common/stream_info/stream_info_impl.h"
 
-#include "test/common/coroutine/manual_executor.h"
+#include "test/common/coroutine/http_client_test_common.h"
 #include "test/mocks/http/mocks.h"
-#include "test/mocks/router/mocks.h"
-#include "test/mocks/server/server_factory_context.h"
-#include "test/mocks/stats/mocks.h"
-#include "test/mocks/upstream/cluster_manager.h"
-#include "test/test_common/simulated_time_system.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
@@ -45,146 +33,7 @@ namespace {
 using ::Envoy::StatusHelpers::HasStatusCode;
 using ::testing::_;
 using ::testing::Invoke;
-using ::testing::NiceMock;
-using ::testing::Return;
-using ::testing::ReturnRef;
 using ::testing::StrictMock;
-
-Envoy::Http::RequestHeaderMapPtr makeRequestHeaders(absl::string_view path = "/test") {
-  auto headers = Envoy::Http::RequestHeaderMapImpl::create();
-  headers->setMethod("POST");
-  headers->setPath(path);
-  headers->setHost("example.com");
-  headers->setScheme("http");
-  return headers;
-}
-
-Envoy::Http::ResponseHeaderMapPtr makeResponseHeaders(absl::string_view status = "200") {
-  auto headers = Envoy::Http::ResponseHeaderMapImpl::create();
-  headers->setStatus(status);
-  return headers;
-}
-
-Buffer::InstancePtr makeBuffer(absl::string_view data) {
-  return std::make_unique<Buffer::OwnedImpl>(data);
-}
-
-// Bundles a MockAsyncClientStream with a real StreamInfoImpl and captured callbacks so tests can
-// drive callbacks and simulate deferredDelete at any exact point.
-struct MockStreamHolder {
-  explicit MockStreamHolder(Event::SimulatedTimeSystem& time_system)
-      : stream_info(Envoy::Http::Protocol::Http2, time_system, nullptr,
-                    StreamInfo::FilterState::LifeSpan::FilterChain),
-        stream(std::make_unique<StrictMock<Envoy::Http::MockAsyncClientStream>>()) {
-    ON_CALL(*stream, streamInfo()).WillByDefault(ReturnRef(stream_info));
-    ON_CALL(std::as_const(*stream), streamInfo()).WillByDefault(ReturnRef(stream_info));
-  }
-
-  StreamInfo::StreamInfoImpl stream_info;
-  std::unique_ptr<StrictMock<Envoy::Http::MockAsyncClientStream>> stream;
-  Envoy::Http::AsyncClient::StreamCallbacks* callbacks{nullptr};
-  Envoy::Http::SidestreamWatermarkCallbacks* watermark_callbacks{nullptr};
-  uint32_t high_watermark_count{0};
-
-  void aboveHighWatermark() {
-    ASSERT_NE(watermark_callbacks, nullptr);
-    ++high_watermark_count;
-    watermark_callbacks->onSidestreamAboveHighWatermark();
-  }
-
-  void belowLowWatermark() {
-    ASSERT_NE(watermark_callbacks, nullptr);
-    ASSERT_GT(high_watermark_count, 0U);
-    --high_watermark_count;
-    watermark_callbacks->onSidestreamBelowLowWatermark();
-  }
-
-  // Matches `UpstreamRequest::cleanUp()` draining outstanding high-watermark calls before
-  // delivering `onReset()` or final response frames.
-  void drainWatermarks() {
-    while (high_watermark_count > 0) {
-      belowLowWatermark();
-    }
-  }
-
-  void deliverHeaders(absl::string_view status, bool end_stream) {
-    ASSERT_NE(callbacks, nullptr);
-    if (end_stream) {
-      drainWatermarks();
-    }
-    callbacks->onHeaders(makeResponseHeaders(status), end_stream);
-  }
-
-  void deliverData(absl::string_view data, bool end_stream) {
-    ASSERT_NE(callbacks, nullptr);
-    if (end_stream) {
-      drainWatermarks();
-    }
-    Buffer::OwnedImpl buf(data);
-    callbacks->onData(buf, end_stream);
-  }
-
-  void deliverTrailers(absl::string_view key, absl::string_view value) {
-    ASSERT_NE(callbacks, nullptr);
-    drainWatermarks();
-    auto trailers = Envoy::Http::ResponseTrailerMapImpl::create();
-    trailers->addCopy(Envoy::Http::LowerCaseString(key), value);
-    callbacks->onTrailers(std::move(trailers));
-  }
-
-  void deliverComplete() {
-    ASSERT_NE(callbacks, nullptr);
-    callbacks->onComplete();
-  }
-
-  void deliverReset() {
-    ASSERT_NE(callbacks, nullptr);
-    drainWatermarks();
-    callbacks->onReset();
-  }
-
-  void destroyStream() {
-    stream.reset();
-    callbacks = nullptr;
-    watermark_callbacks = nullptr;
-  }
-};
-
-class HttpClientCoroutineTest : public testing::Test {
-public:
-  HttpClientCoroutineTest() : executor_(std::make_shared<ManualExecutor>()) {
-    EXPECT_CALL(async_client_, dispatcher()).Times(testing::AnyNumber());
-  }
-
-  std::unique_ptr<MockStreamHolder> expectStartStream(bool allow_stream_info = true) {
-    auto holder = std::make_unique<MockStreamHolder>(time_system_);
-    MockStreamHolder* raw = holder.get();
-    EXPECT_CALL(async_client_, start(_, _))
-        .WillOnce(Invoke([raw](Envoy::Http::AsyncClient::StreamCallbacks& cb,
-                               const Envoy::Http::AsyncClient::StreamOptions&) {
-          raw->callbacks = &cb;
-          return raw->stream.get();
-        }))
-        .RetiresOnSaturation();
-    EXPECT_CALL(*raw->stream, setWatermarkCallbacks(_))
-        .WillOnce(Invoke([raw](Envoy::Http::SidestreamWatermarkCallbacks& cb) {
-          raw->watermark_callbacks = &cb;
-        }));
-    if (allow_stream_info) {
-      EXPECT_CALL(*raw->stream, streamInfo()).Times(testing::AnyNumber());
-      EXPECT_CALL(std::as_const(*raw->stream), streamInfo()).Times(testing::AnyNumber());
-    }
-    return holder;
-  }
-
-  void expectResetOnStream(MockStreamHolder& holder) {
-    EXPECT_CALL(*holder.stream, reset()).WillOnce(Invoke([&holder]() { holder.deliverReset(); }));
-  }
-
-  Event::SimulatedTimeSystem time_system_;
-  std::shared_ptr<ManualExecutor> executor_;
-  StrictMock<Envoy::Http::MockAsyncClient> async_client_;
-};
 
 // ---------------------------------------------------------------------------
 // Start & validation tests
@@ -344,7 +193,7 @@ TEST_F(HttpClientCoroutineTest, SendFinalDataNullAndSendTrailersVariants) {
                           start(async_client_, Envoy::Http::AsyncClient::StreamOptions()));
       ASSIGN_OR_CO_RETURN(auto sender, std::move(stream.sender).sendHeaders(makeRequestHeaders()));
       CO_RETURN_IF_ERROR(co_await std::move(sender).sendFinalData(nullptr));
-      ASSIGN_OR_CO_RETURN(auto resp, co_await std::move(stream.reader).getFullResponse());
+      ASSIGN_OR_CO_RETURN(auto resp, co_await getFullResponse(std::move(stream.reader)));
       EXPECT_EQ("200", resp->headers().getStatusValue());
       co_return absl::OkStatus();
     };
@@ -889,7 +738,7 @@ TEST_F(HttpClientCoroutineTest, ResetAndCompleteWhileSuspendedOnWriteWatermark) 
     // Reader still receives the early 413 response.
     std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> read_result;
     auto read_handle = launch(
-        std::move(stream_or->reader).getFullResponse(), executor_,
+        getFullResponse(std::move(stream_or->reader)), executor_,
         [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { read_result = std::move(r); },
         StartMode::Inline);
     ASSERT_TRUE(read_result.has_value());
@@ -1112,7 +961,7 @@ TEST_F(HttpClientCoroutineTest, SynchronousLocalReplyInSendFinalHeaders) {
 
   std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> resp;
   auto handle = launch(
-      std::move(stream_or->reader).getFullResponse(), executor_,
+      getFullResponse(std::move(stream_or->reader)), executor_,
       [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { resp = std::move(r); },
       StartMode::Inline);
   ASSERT_TRUE(resp.has_value());
@@ -1150,7 +999,7 @@ TEST_F(HttpClientCoroutineTest, EarlyServerResponsePreservedWhenUnfinishedSender
   // Reader still gets the full 401 response.
   std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> resp;
   auto rh = launch(
-      std::move(stream_or->reader).getFullResponse(), executor_,
+      getFullResponse(std::move(stream_or->reader)), executor_,
       [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { resp = std::move(r); },
       StartMode::Inline);
   ASSERT_TRUE(resp.has_value());
@@ -1351,7 +1200,7 @@ TEST_F(HttpClientCoroutineTest, ResetDiscardsUnreadBufferedResponseAndResetAfter
 
     std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> resp;
     auto h = launch(
-        std::move(stream_or->reader).getFullResponse(), executor_,
+        getFullResponse(std::move(stream_or->reader)), executor_,
         [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { resp = std::move(r); },
         StartMode::Inline);
     ASSERT_TRUE(resp.has_value());
@@ -1510,21 +1359,6 @@ TEST_F(HttpClientCoroutineTest, DroppingUnawaitedTasksResetsStream) {
     holder->destroyStream();
   }
 
-  // Unawaited getFullResponse()
-  {
-    auto holder = expectStartStream();
-    EXPECT_CALL(*holder->stream, sendHeaders(_, true));
-    expectResetOnStream(*holder);
-    auto stream_or = start(async_client_, Envoy::Http::AsyncClient::StreamOptions());
-    ASSERT_OK(stream_or);
-    ASSERT_OK(std::move(stream_or->sender).sendFinalHeaders(makeRequestHeaders()));
-    {
-      auto task = std::move(stream_or->reader).getFullResponse();
-      (void)task;
-    }
-    holder->destroyStream();
-  }
-
   // Unawaited getTrailers()
   {
     auto holder = expectStartStream();
@@ -1588,7 +1422,7 @@ TEST_F(HttpClientCoroutineTest, RootLaunchedConsumingTasksResetBeforeOnDone) {
     bool done_saw_reset = false;
     auto h = launch(
         std::move(stream_or->reader).getHeaders(), executor_,
-        [&](absl::StatusOr<ResponseHeadersReader::ResponseHeaders> r) {
+        [&](absl::StatusOr<ResponseHeadersReader::GetHeadersResult> r) {
           EXPECT_THAT(r, HasStatusCode(absl::StatusCode::kCancelled));
           done_saw_reset = reset_called;
         },
@@ -1598,34 +1432,7 @@ TEST_F(HttpClientCoroutineTest, RootLaunchedConsumingTasksResetBeforeOnDone) {
     holder->destroyStream();
   }
 
-  // 2. Root-launched getFullResponse() cancelled -> reset() has already run inside on_done.
-  {
-    auto holder = expectStartStream();
-    EXPECT_CALL(*holder->stream, sendHeaders(_, true));
-    bool reset_called = false;
-    EXPECT_CALL(*holder->stream, reset()).WillOnce(Invoke([&]() {
-      reset_called = true;
-      holder->deliverReset();
-    }));
-
-    auto stream_or = start(async_client_, Envoy::Http::AsyncClient::StreamOptions());
-    ASSERT_OK(stream_or);
-    ASSERT_OK(std::move(stream_or->sender).sendFinalHeaders(makeRequestHeaders()));
-
-    bool done_saw_reset = false;
-    auto h = launch(
-        std::move(stream_or->reader).getFullResponse(), executor_,
-        [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) {
-          EXPECT_THAT(r, HasStatusCode(absl::StatusCode::kCancelled));
-          done_saw_reset = reset_called;
-        },
-        StartMode::Inline);
-    h.cancel();
-    EXPECT_TRUE(done_saw_reset);
-    holder->destroyStream();
-  }
-
-  // 3. Root-launched getTrailers() cancelled -> reset() has already run inside on_done.
+  // 2. Root-launched getTrailers() cancelled -> reset() has already run inside on_done.
   {
     auto holder = expectStartStream();
     EXPECT_CALL(*holder->stream, sendHeaders(_, true));
@@ -1665,7 +1472,7 @@ TEST_F(HttpClientCoroutineTest, RootLaunchedConsumingTasksResetBeforeOnDone) {
     holder->destroyStream();
   }
 
-  // 4. Root-launched sendFinalData() cancelled -> reset() has already run inside on_done.
+  // 3. Root-launched sendFinalData() cancelled -> reset() has already run inside on_done.
   {
     auto holder = expectStartStream();
     EXPECT_CALL(*holder->stream, sendHeaders(_, false));
@@ -1802,7 +1609,7 @@ TEST_F(HttpClientCoroutineTest, DroppingAllHandlesInsideOnDataBeforeOnCompleteIs
     ASSIGN_OR_CO_RETURN(auto stream,
                         start(async_client_, Envoy::Http::AsyncClient::StreamOptions()));
     CO_RETURN_IF_ERROR(std::move(stream.sender).sendFinalHeaders(makeRequestHeaders()));
-    co_return co_await std::move(stream.reader).getFullResponse();
+    co_return co_await getFullResponse(std::move(stream.reader));
   };
 
   std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> result;
@@ -1823,270 +1630,6 @@ TEST_F(HttpClientCoroutineTest, DroppingAllHandlesInsideOnDataBeforeOnCompleteIs
   holder->deliverComplete();
   testing::Mock::VerifyAndClearExpectations(holder->stream.get());
   holder->destroyStream();
-}
-
-// ---------------------------------------------------------------------------
-// getFullResponse() & request() tests
-// ---------------------------------------------------------------------------
-
-TEST_F(HttpClientCoroutineTest, GetFullResponseEnforcesMaxBodySize) {
-  // Exact boundary succeeds.
-  {
-    auto holder = expectStartStream();
-    EXPECT_CALL(*holder->stream, sendHeaders(_, true));
-
-    auto stream_or = start(async_client_, Envoy::Http::AsyncClient::StreamOptions());
-    ASSERT_OK(stream_or);
-    ASSERT_OK(std::move(stream_or->sender).sendFinalHeaders(makeRequestHeaders()));
-
-    std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> result;
-    auto h = launch(
-        std::move(stream_or->reader).getFullResponse(/*max_body_size=*/10), executor_,
-        [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { result = std::move(r); },
-        StartMode::Inline);
-
-    holder->deliverHeaders("200", /*end_stream=*/false);
-    holder->deliverData("12345", /*end_stream=*/false);
-    holder->deliverData("67890", /*end_stream=*/true);
-    holder->deliverComplete();
-    ASSERT_TRUE(result.has_value());
-    ASSERT_OK(*result);
-    EXPECT_EQ("1234567890", result->value()->bodyAsString());
-    holder->destroyStream();
-  }
-
-  // Exceeding max_body_size resets active stream immediately in onData() -> ResourceExhausted.
-  {
-    auto holder = expectStartStream();
-    EXPECT_CALL(*holder->stream, sendHeaders(_, true));
-    expectResetOnStream(*holder);
-
-    auto stream_or = start(async_client_, Envoy::Http::AsyncClient::StreamOptions());
-    ASSERT_OK(stream_or);
-    ASSERT_OK(std::move(stream_or->sender).sendFinalHeaders(makeRequestHeaders()));
-
-    std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> result;
-    auto h = launch(
-        std::move(stream_or->reader).getFullResponse(/*max_body_size=*/8), executor_,
-        [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { result = std::move(r); },
-        StartMode::Inline);
-
-    holder->deliverHeaders("200", /*end_stream=*/false);
-    holder->deliverData("12345", /*end_stream=*/false);
-    holder->deliverData("6789", /*end_stream=*/false);
-    ASSERT_TRUE(result.has_value());
-    EXPECT_THAT(*result, HasStatusCode(absl::StatusCode::kResourceExhausted));
-    holder->destroyStream();
-  }
-
-  // max_body_size == 0 rejects any non-empty chunk (even with end_stream=true).
-  {
-    auto holder = expectStartStream();
-    EXPECT_CALL(*holder->stream, sendHeaders(_, true));
-    expectResetOnStream(*holder);
-
-    auto stream_or = start(async_client_, Envoy::Http::AsyncClient::StreamOptions());
-    ASSERT_OK(stream_or);
-    ASSERT_OK(std::move(stream_or->sender).sendFinalHeaders(makeRequestHeaders()));
-
-    std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> result;
-    auto h = launch(
-        std::move(stream_or->reader).getFullResponse(/*max_body_size=*/0), executor_,
-        [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { result = std::move(r); },
-        StartMode::Inline);
-
-    holder->deliverHeaders("200", /*end_stream=*/false);
-    holder->deliverData("a", /*end_stream=*/true);
-    ASSERT_TRUE(result.has_value());
-    EXPECT_THAT(*result, HasStatusCode(absl::StatusCode::kResourceExhausted));
-    holder->destroyStream();
-  }
-
-  // Pre-queued bytes already exceeding max_body_size fail immediately on getFullResponse() entry.
-  {
-    auto holder = expectStartStream();
-    EXPECT_CALL(*holder->stream, sendHeaders(_, true));
-    expectResetOnStream(*holder);
-
-    auto stream_or = start(async_client_, Envoy::Http::AsyncClient::StreamOptions());
-    ASSERT_OK(stream_or);
-    ASSERT_OK(std::move(stream_or->sender).sendFinalHeaders(makeRequestHeaders()));
-
-    holder->deliverHeaders("200", /*end_stream=*/false);
-    holder->deliverData("already-too-big", /*end_stream=*/false);
-
-    std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> result;
-    auto h = launch(
-        std::move(stream_or->reader).getFullResponse(/*max_body_size=*/5), executor_,
-        [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { result = std::move(r); },
-        StartMode::Inline);
-    ASSERT_TRUE(result.has_value());
-    EXPECT_THAT(*result, HasStatusCode(absl::StatusCode::kResourceExhausted));
-    holder->destroyStream();
-  }
-
-  // Overflow arriving while getFullResponse() has already started (before getData() resumes)
-  // surfaces ResourceExhaustedError via DataAwaitable::tryImmediate().
-  {
-    auto holder = expectStartStream();
-    EXPECT_CALL(*holder->stream, sendHeaders(_, true));
-    expectResetOnStream(*holder);
-
-    auto stream_or = start(async_client_, Envoy::Http::AsyncClient::StreamOptions());
-    ASSERT_OK(stream_or);
-    ASSERT_OK(std::move(stream_or->sender).sendFinalHeaders(makeRequestHeaders()));
-
-    std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> result;
-    auto h = launch(
-        std::move(stream_or->reader).getFullResponse(/*max_body_size=*/4), executor_,
-        [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { result = std::move(r); },
-        StartMode::Inline);
-
-    // Deliver headers + overflowing chunk while reader is still awaiting headers/data.
-    holder->deliverHeaders("200", /*end_stream=*/false);
-    holder->deliverData("12345", /*end_stream=*/false);
-    ASSERT_TRUE(result.has_value());
-    EXPECT_THAT(*result, HasStatusCode(absl::StatusCode::kResourceExhausted));
-    holder->destroyStream();
-  }
-}
-
-TEST_F(HttpClientCoroutineTest, RequestWrapperNullAndLazyStart) {
-  // nullptr request returns InvalidArgumentError without calling async_client.start().
-  std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> null_result;
-  auto h1 = launch(
-      request(async_client_, nullptr, Envoy::Http::AsyncClient::StreamOptions()), executor_,
-      [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { null_result = std::move(r); },
-      StartMode::Inline);
-  ASSERT_TRUE(null_result.has_value());
-  EXPECT_THAT(*null_result, HasStatusCode(absl::StatusCode::kInvalidArgument));
-
-  // Creating Task does not call start() until awaited.
-  auto msg = std::make_unique<Envoy::Http::RequestMessageImpl>(makeRequestHeaders("/lazy"));
-  auto task = request(async_client_, std::move(msg), Envoy::Http::AsyncClient::StreamOptions());
-
-  // Now set expectation and launch with StartMode::Scheduled to verify deferred start as well.
-  auto holder = expectStartStream();
-  EXPECT_CALL(*holder->stream, sendHeaders(_, true));
-
-  std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> lazy_result;
-  auto h2 = launch(
-      std::move(task), executor_,
-      [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { lazy_result = std::move(r); },
-      StartMode::Scheduled);
-  EXPECT_EQ(holder->callbacks, nullptr);
-  executor_->drain();
-  ASSERT_NE(holder->callbacks, nullptr);
-
-  holder->deliverHeaders("200", /*end_stream=*/true);
-  holder->deliverComplete();
-  ASSERT_TRUE(lazy_result.has_value());
-  ASSERT_OK(*lazy_result);
-  EXPECT_EQ("200", lazy_result->value()->headers().getStatusValue());
-
-  // request() drops StreamInfoHandle before awaiting, so destroyStream() must not copy StreamInfo.
-  testing::Mock::VerifyAndClearExpectations(holder->stream.get());
-  holder->destroyStream();
-}
-
-TEST_F(HttpClientCoroutineTest, RequestWrapperWithBodyAndTrailers) {
-  auto holder = expectStartStream();
-  std::string sent_body;
-  EXPECT_CALL(*holder->stream, sendHeaders(_, false));
-  EXPECT_CALL(*holder->stream, sendData(_, false))
-      .WillOnce(Invoke([&](Buffer::Instance& data, bool) {
-        sent_body = data.toString();
-        data.drain(data.length());
-      }));
-  EXPECT_CALL(*holder->stream, sendTrailers(_))
-      .WillOnce(Invoke([](Envoy::Http::RequestTrailerMap& t) {
-        EXPECT_EQ("sig", t.get(Envoy::Http::LowerCaseString("x-sig"))[0]->value().getStringView());
-      }));
-
-  auto msg = std::make_unique<Envoy::Http::RequestMessageImpl>(makeRequestHeaders("/full"));
-  msg->body().add("payload");
-  auto req_trailers = Envoy::Http::RequestTrailerMapImpl::create();
-  req_trailers->addCopy(Envoy::Http::LowerCaseString("x-sig"), "sig");
-  msg->trailers(std::move(req_trailers));
-
-  std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> result;
-  auto h = launch(
-      request(async_client_, std::move(msg), Envoy::Http::AsyncClient::StreamOptions()), executor_,
-      [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { result = std::move(r); },
-      StartMode::Inline);
-  EXPECT_EQ("payload", sent_body);
-  EXPECT_FALSE(result.has_value());
-
-  holder->deliverHeaders("201", /*end_stream=*/false);
-  holder->deliverData("created", /*end_stream=*/false);
-  holder->deliverTrailers("x-resp-t", "val");
-  holder->deliverComplete();
-
-  ASSERT_TRUE(result.has_value());
-  ASSERT_OK(*result);
-  EXPECT_EQ("201", result->value()->headers().getStatusValue());
-  EXPECT_EQ("created", result->value()->bodyAsString());
-  ASSERT_NE(result->value()->trailers(), nullptr);
-  EXPECT_EQ("val", result->value()
-                       ->trailers()
-                       ->get(Envoy::Http::LowerCaseString("x-resp-t"))[0]
-                       ->value()
-                       .getStringView());
-  holder->destroyStream();
-}
-
-TEST_F(HttpClientCoroutineTest, RequestWrapperBodyOnlyAndInlineLocalReply) {
-  // Body without trailers -> sendData(..., true).
-  {
-    auto holder = expectStartStream();
-    EXPECT_CALL(*holder->stream, sendHeaders(_, false));
-    EXPECT_CALL(*holder->stream, sendData(_, true))
-        .WillOnce(Invoke([](Buffer::Instance& data, bool) {
-          EXPECT_EQ("body-only", data.toString());
-          data.drain(data.length());
-        }));
-
-    auto msg = std::make_unique<Envoy::Http::RequestMessageImpl>(makeRequestHeaders("/post"));
-    msg->body().add("body-only");
-
-    std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> result;
-    auto h = launch(
-        request(async_client_, std::move(msg), Envoy::Http::AsyncClient::StreamOptions()),
-        executor_,
-        [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { result = std::move(r); },
-        StartMode::Inline);
-    holder->deliverHeaders("200", /*end_stream=*/true);
-    holder->deliverComplete();
-    ASSERT_TRUE(result.has_value());
-    ASSERT_OK(*result);
-    holder->destroyStream();
-  }
-
-  // Inline local reply during sendHeaders skips sendData and returns local reply.
-  {
-    auto holder = expectStartStream();
-    EXPECT_CALL(*holder->stream, sendHeaders(_, false))
-        .WillOnce(Invoke([&](Envoy::Http::RequestHeaderMap&, bool) {
-          holder->deliverHeaders("503", /*end_stream=*/false);
-          holder->deliverData("local-503", /*end_stream=*/true);
-          holder->deliverComplete();
-        }));
-
-    auto msg = std::make_unique<Envoy::Http::RequestMessageImpl>(makeRequestHeaders("/post"));
-    msg->body().add("skipped-body");
-
-    std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> result;
-    auto h = launch(
-        request(async_client_, std::move(msg), Envoy::Http::AsyncClient::StreamOptions()),
-        executor_,
-        [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { result = std::move(r); },
-        StartMode::Inline);
-    ASSERT_TRUE(result.has_value());
-    ASSERT_OK(*result);
-    EXPECT_EQ("503", result->value()->headers().getStatusValue());
-    EXPECT_EQ("local-503", result->value()->bodyAsString());
-    holder->destroyStream();
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2138,7 +1681,7 @@ TEST_F(HttpClientCoroutineTest, StreamInfoLiveAndCopiedAfterStreamDestruction) {
 
   std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> resp;
   auto h = launch(
-      std::move(stream_or->reader).getFullResponse(), executor_,
+      getFullResponse(std::move(stream_or->reader)), executor_,
       [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { resp = std::move(r); },
       StartMode::Inline);
   ASSERT_TRUE(resp.has_value());
@@ -2369,40 +1912,6 @@ TEST_F(HttpClientCoroutineTest, OperationsOnAlreadyResetStreamReturnAborted) {
   }
 }
 
-TEST_F(HttpClientCoroutineTest, RequestWrapperStartFailureAndInlineReset) {
-  // 1. start() failure propagates InvalidArgumentError.
-  {
-    EXPECT_CALL(async_client_, start(_, _)).WillOnce(Return(nullptr));
-    auto msg = std::make_unique<Envoy::Http::RequestMessageImpl>(makeRequestHeaders("/fail-start"));
-    std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> result;
-    auto h = launch(
-        request(async_client_, std::move(msg), Envoy::Http::AsyncClient::StreamOptions()),
-        executor_,
-        [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { result = std::move(r); },
-        StartMode::Inline);
-    ASSERT_TRUE(result.has_value());
-    EXPECT_THAT(*result, HasStatusCode(absl::StatusCode::kInvalidArgument));
-  }
-
-  // 2. Inline reset during sendHeaders() inside request() returns AbortedError.
-  {
-    auto holder = expectStartStream();
-    EXPECT_CALL(*holder->stream, sendHeaders(_, true))
-        .WillOnce(Invoke([&](Envoy::Http::RequestHeaderMap&, bool) { holder->deliverReset(); }));
-    auto msg =
-        std::make_unique<Envoy::Http::RequestMessageImpl>(makeRequestHeaders("/inline-reset"));
-    std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> result;
-    auto h = launch(
-        request(async_client_, std::move(msg), Envoy::Http::AsyncClient::StreamOptions()),
-        executor_,
-        [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { result = std::move(r); },
-        StartMode::Inline);
-    ASSERT_TRUE(result.has_value());
-    EXPECT_THAT(*result, HasStatusCode(absl::StatusCode::kAborted));
-    holder->destroyStream();
-  }
-}
-
 TEST_F(HttpClientCoroutineTest, SendFinalDataCancelledWhileSuspendedOnWriteWatermark) {
   auto holder = expectStartStream();
   EXPECT_CALL(*holder->stream, sendHeaders(_, false));
@@ -2431,64 +1940,6 @@ TEST_F(HttpClientCoroutineTest, SendFinalDataCancelledWhileSuspendedOnWriteWater
 // ---------------------------------------------------------------------------
 // Real Http::AsyncClientImpl regression tests
 // ---------------------------------------------------------------------------
-
-class HttpClientAsyncClientImplTest : public testing::Test {
-public:
-  HttpClientAsyncClientImplTest()
-      : executor_(std::make_shared<ManualExecutor>()), http_context_(stats_store_.symbolTable()),
-        router_context_(stats_store_.symbolTable()),
-        router_config_(std::make_shared<Router::FilterConfig>(
-            factory_context_, *stats_store_.rootScope(), http_context_.asyncClientStatPrefix(),
-            *stats_store_.rootScope(), cm_, factory_context_.runtime(),
-            factory_context_.api().randomGenerator(),
-            Router::ShadowWriterPtr{new NiceMock<Router::MockShadowWriter>()}, true, false, false,
-            false, false, false, false, Protobuf::RepeatedPtrField<std::string>{},
-            dispatcher_.timeSource(), http_context_, router_context_)),
-        client_(std::make_unique<Envoy::Http::AsyncClientImpl>(
-            cm_.thread_local_cluster_.cluster_.info_, dispatcher_, router_config_)) {
-    ON_CALL(*cm_.thread_local_cluster_.conn_pool_.host_, locality())
-        .WillByDefault(ReturnRef(envoy::config::core::v3::Locality().default_instance()));
-    cm_.initializeThreadLocalClusters({"fake_cluster"});
-    ON_CALL(cm_.thread_local_cluster_, chooseHost(_)).WillByDefault([this] {
-      return Upstream::HostSelectionResponse{cm_.thread_local_cluster_.lb_.host_};
-    });
-  }
-
-  ~HttpClientAsyncClientImplTest() override {
-    client_.reset();
-    dispatcher_.clearDeferredDeleteList();
-  }
-
-  void expectPoolReady() {
-    EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-        .WillOnce([this](Envoy::Http::ResponseDecoder& decoder,
-                         Envoy::Http::ConnectionPool::Callbacks& callbacks,
-                         const Envoy::Http::ConnectionPool::Instance::StreamOptions&)
-                      -> Envoy::Http::ConnectionPool::Cancellable* {
-          response_decoder_ = &decoder;
-          callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
-                                upstream_stream_info_, {});
-          return nullptr;
-        });
-  }
-
-  Envoy::Http::MockStream& upstreamStream() {
-    return dynamic_cast<Envoy::Http::MockStream&>(stream_encoder_.getStream());
-  }
-
-  std::shared_ptr<ManualExecutor> executor_;
-  Stats::MockIsolatedStatsStore stats_store_;
-  NiceMock<Server::Configuration::MockServerFactoryContext> factory_context_;
-  NiceMock<Upstream::MockClusterManager>& cm_{factory_context_.cluster_manager_};
-  NiceMock<Event::MockDispatcher>& dispatcher_{factory_context_.dispatcher_};
-  NiceMock<Envoy::Http::MockRequestEncoder> stream_encoder_;
-  NiceMock<StreamInfo::MockStreamInfo> upstream_stream_info_;
-  Envoy::Http::ResponseDecoder* response_decoder_{nullptr};
-  Envoy::Http::ContextImpl http_context_;
-  Router::ContextImpl router_context_;
-  Router::FilterConfigSharedPtr router_config_;
-  std::unique_ptr<Envoy::Http::AsyncClientImpl> client_;
-};
 
 TEST_F(HttpClientAsyncClientImplTest, ReaderDropWhileWriterBlockedOnHighWatermark) {
   expectPoolReady();
@@ -2574,7 +2025,7 @@ TEST_F(HttpClientAsyncClientImplTest, EarlyUpstreamCompleteWhileWriterBlockedOnH
 
   std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> read_result;
   auto reader_handle = launch(
-      std::move(stream_or->reader).getFullResponse(), executor_,
+      getFullResponse(std::move(stream_or->reader)), executor_,
       [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { read_result = std::move(r); },
       StartMode::Inline);
   ASSERT_TRUE(read_result.has_value());
@@ -2608,7 +2059,7 @@ TEST_F(HttpClientAsyncClientImplTest, UpstreamResetBeforeHeadersWhileWriterBlock
 
   std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> read_result;
   auto reader_handle = launch(
-      std::move(stream_or->reader).getFullResponse(), executor_,
+      getFullResponse(std::move(stream_or->reader)), executor_,
       [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { read_result = std::move(r); },
       StartMode::Inline);
   ASSERT_TRUE(read_result.has_value());
@@ -2661,7 +2112,7 @@ TEST_F(HttpClientAsyncClientImplTest, SynchronousLocalReplyAndResetInsideOnHeade
 
     std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> read_result;
     auto reader_handle = launch(
-        std::move(stream_or->reader).getFullResponse(), executor_,
+        getFullResponse(std::move(stream_or->reader)), executor_,
         [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { read_result = std::move(r); },
         StartMode::Inline);
     ASSERT_TRUE(read_result.has_value());
@@ -2717,7 +2168,7 @@ TEST_F(HttpClientAsyncClientImplTest, DeferredDeleteStreamInfoSnapshotClearsPare
 
   std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> resp;
   auto reader_handle = launch(
-      std::move(stream_or->reader).getFullResponse(), executor_,
+      getFullResponse(std::move(stream_or->reader)), executor_,
       [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { resp = std::move(r); },
       StartMode::Inline);
   ASSERT_TRUE(resp.has_value());
@@ -2780,33 +2231,6 @@ TEST_F(HttpClientAsyncClientImplTest, ReceiveSideWatermarksOnRealStream) {
 
   Buffer::OwnedImpl empty;
   response_decoder_->decodeData(empty, /*end_stream=*/true);
-  dispatcher_.clearDeferredDeleteList();
-}
-
-TEST_F(HttpClientAsyncClientImplTest, GetFullResponseOverflowResetsRealStreamInsideOnData) {
-  // getFullResponse() overflow resets the real AsyncStreamImpl from inside onData().
-  expectPoolReady();
-  EXPECT_CALL(stream_encoder_, encodeHeaders(_, true));
-
-  auto stream_or = start(*client_, Envoy::Http::AsyncClient::StreamOptions());
-  ASSERT_OK(stream_or);
-  EXPECT_OK(std::move(stream_or->sender).sendFinalHeaders(makeRequestHeaders("/overflow")));
-
-  std::optional<absl::StatusOr<Envoy::Http::ResponseMessagePtr>> result;
-  auto reader_handle = launch(
-      std::move(stream_or->reader).getFullResponse(/*max_body_size=*/10), executor_,
-      [&](absl::StatusOr<Envoy::Http::ResponseMessagePtr> r) { result = std::move(r); },
-      StartMode::Inline);
-
-  ASSERT_NE(response_decoder_, nullptr);
-  response_decoder_->decodeHeaders(makeResponseHeaders("200"), /*end_stream=*/false);
-
-  EXPECT_CALL(upstreamStream(), resetStream(Envoy::Http::StreamResetReason::LocalReset));
-  Buffer::OwnedImpl too_big(std::string(20, 'x'));
-  response_decoder_->decodeData(too_big, /*end_stream=*/false);
-
-  ASSERT_TRUE(result.has_value());
-  EXPECT_THAT(*result, HasStatusCode(absl::StatusCode::kResourceExhausted));
   dispatcher_.clearDeferredDeleteList();
 }
 
