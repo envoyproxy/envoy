@@ -442,16 +442,12 @@ void McpFieldExtractor::updateActiveTargetPaths() {
   }
   paths.insert(std::string(Paths::PARAMS_META));
 
-  if (!method_.empty()) {
-    const auto& fields = config_.getFieldsForMethod(method_);
-    for (const auto& field : fields) {
-      paths.insert(field.path);
-    }
-  } else {
-    for (const auto& entry : config_.getAllMethodFields()) {
-      for (const auto& rule : entry.second) {
-        paths.insert(rule.path);
-      }
+  // Keep the union of all configured method extraction paths throughout streaming.
+  // copySelectedFields() filters down to the final method during finalizeExtraction(),
+  // so a later duplicate "method" key still sees fields parsed from earlier "params".
+  for (const auto& entry : config_.getAllMethodFields()) {
+    for (const auto& rule : entry.second) {
+      paths.insert(rule.path);
     }
   }
 
@@ -503,7 +499,7 @@ const std::string* McpFieldExtractor::findExactTargetPath(absl::string_view leaf
 }
 
 bool McpFieldExtractor::checkDuplicateKey(absl::string_view name) {
-  if (name.empty() || scope_key_sets_.empty()) {
+  if (container_is_object_.empty() || !container_is_object_.back() || scope_key_sets_.empty()) {
     return false;
   }
   auto& current_scope = scope_key_sets_.back();
@@ -516,14 +512,85 @@ bool McpFieldExtractor::checkDuplicateKey(absl::string_view name) {
   return false;
 }
 
+void McpFieldExtractor::updateValidMcpState() {
+  is_valid_mcp_ = has_jsonrpc_ && (has_method_ || has_result_ || has_error_);
+}
+
+void McpFieldExtractor::clearTopLevelEnvelopeState(absl::string_view name) {
+  if (name == JSONRPC_FIELD) {
+    has_jsonrpc_ = false;
+  } else if (name == METHOD_FIELD) {
+    has_method_ = false;
+    method_.clear();
+    is_notification_ = false;
+    fields_needed_updated_ = false;
+  } else if (name == ERROR_FIELD) {
+    has_error_ = false;
+  }
+  updateValidMcpState();
+}
+
+void McpFieldExtractor::clearCollectedFieldsForKey(absl::string_view name) {
+  if (name.empty() || collected_fields_.empty()) {
+    return;
+  }
+  const std::string key_path =
+      current_path_segments_.empty()
+          ? std::string(name)
+          : absl::StrCat(absl::StrJoin(current_path_segments_, "."), ".", name);
+  const std::string prefix = absl::StrCat(key_path, ".");
+  for (auto it = collected_fields_.begin(); it != collected_fields_.end();) {
+    if (*it == key_path || absl::StartsWith(*it, prefix)) {
+      collected_fields_.erase(it++);
+    } else {
+      ++it;
+    }
+  }
+  fields_collected_count_ = collected_fields_.size();
+}
+
+void McpFieldExtractor::renderNonStringValue(absl::string_view name, const Protobuf::Value& value) {
+  if (can_stop_parsing_) {
+    return;
+  }
+
+  const bool is_duplicate = checkDuplicateKey(name);
+  if (array_depth_ > 0) {
+    return;
+  }
+
+  if (is_duplicate && !name.empty()) {
+    clearCollectedFieldsForKey(name);
+  }
+
+  if (depth_ == 1) {
+    clearTopLevelEnvelopeState(name);
+  }
+
+  if (!name.empty() && context_stack_.top().struct_ptr != nullptr && isPathInteresting(name)) {
+    storeField(name, value);
+  }
+}
+
 McpFieldExtractor* McpFieldExtractor::StartObject(absl::string_view name) {
   if (can_stop_parsing_) {
     return this;
   }
 
-  // Skip arrays
+  // Check for duplicate key in the parent object scope before entering this object.
+  const bool is_duplicate = checkDuplicateKey(name);
+
+  // Track object scope even inside arrays so nested duplicate keys are detected.
+  container_is_object_.push_back(true);
+  scope_key_sets_.emplace_back();
+
+  // Skip arrays for field extraction.
   if (array_depth_ > 0) {
     return this;
+  }
+
+  if (is_duplicate && !name.empty()) {
+    clearCollectedFieldsForKey(name);
   }
 
   depth_++;
@@ -531,11 +598,7 @@ McpFieldExtractor* McpFieldExtractor::StartObject(absl::string_view name) {
   // matching frame. Otherwise `{"":{}}` would pop its parent's path segment.
   path_stack_.push_back({current_path_segments_.size()});
 
-  bool is_duplicate = false;
   if (!name.empty()) {
-    // Check for duplicate key in the parent scope before entering this object
-    is_duplicate = checkDuplicateKey(name);
-
     // Update current path segments
     current_path_segments_.emplace_back(name);
 
@@ -544,24 +607,19 @@ McpFieldExtractor* McpFieldExtractor::StartObject(absl::string_view name) {
       params_depth_ = depth_;
     }
 
-    // Detect "result" or "error" objects at top level (JSON-RPC responses).
+    // Track top-level envelope fields (JSON-RPC requests/responses).
     if (depth_ == 2) {
-      if (name == "result") {
+      if (name == RESULT_FIELD) {
         has_result_ = true;
-        if (has_jsonrpc_) {
-          is_valid_mcp_ = true;
-        }
-      } else if (name == "error") {
+        updateValidMcpState();
+      } else if (name == ERROR_FIELD) {
         has_error_ = true;
-        if (has_jsonrpc_) {
-          is_valid_mcp_ = true;
-        }
+        updateValidMcpState();
+      } else if (name == JSONRPC_FIELD || name == METHOD_FIELD) {
+        clearTopLevelEnvelopeState(name);
       }
     }
   }
-
-  // Push a new key set for tracking duplicate keys within this object scope
-  scope_key_sets_.emplace_back();
 
   auto* parent = context_stack_.top().struct_ptr;
   bool should_create_node =
@@ -587,6 +645,17 @@ McpFieldExtractor* McpFieldExtractor::StartObject(absl::string_view name) {
 }
 
 McpFieldExtractor* McpFieldExtractor::EndObject() {
+  if (can_stop_parsing_) {
+    return this;
+  }
+
+  if (!container_is_object_.empty() && container_is_object_.back()) {
+    container_is_object_.pop_back();
+  }
+  if (!scope_key_sets_.empty()) {
+    scope_key_sets_.pop_back();
+  }
+
   if (array_depth_ > 0) {
     return this;
   }
@@ -604,11 +673,6 @@ McpFieldExtractor* McpFieldExtractor::EndObject() {
     }
 
     depth_--;
-
-    // Pop the key set for this object scope
-    if (!scope_key_sets_.empty()) {
-      scope_key_sets_.pop_back();
-    }
 
     // Check if we just exited the "params" object using depth tracking
     if (params_depth_ > 0 && depth_ < params_depth_) {
@@ -636,13 +700,38 @@ McpFieldExtractor* McpFieldExtractor::EndObject() {
   return this;
 }
 
-McpFieldExtractor* McpFieldExtractor::StartList(absl::string_view) {
-  // Arrays not supported - skip
+McpFieldExtractor* McpFieldExtractor::StartList(absl::string_view name) {
+  if (can_stop_parsing_) {
+    return this;
+  }
+
+  const bool is_duplicate = checkDuplicateKey(name);
+  container_is_object_.push_back(false);
+
+  if (array_depth_ == 0 && !name.empty()) {
+    if (is_duplicate) {
+      if (context_stack_.top().struct_ptr != nullptr) {
+        context_stack_.top().struct_ptr->mutable_fields()->erase(std::string(name));
+      }
+      clearCollectedFieldsForKey(name);
+    }
+    if (depth_ == 1) {
+      clearTopLevelEnvelopeState(name);
+    }
+  }
+
   array_depth_++;
   return this;
 }
 
 McpFieldExtractor* McpFieldExtractor::EndList() {
+  if (can_stop_parsing_) {
+    return this;
+  }
+
+  if (!container_is_object_.empty() && !container_is_object_.back()) {
+    container_is_object_.pop_back();
+  }
   if (array_depth_ > 0) {
     array_depth_--;
   }
@@ -651,36 +740,40 @@ McpFieldExtractor* McpFieldExtractor::EndList() {
 
 McpFieldExtractor* McpFieldExtractor::RenderString(absl::string_view name,
                                                    absl::string_view value) {
-  if (can_stop_parsing_ || array_depth_ > 0) {
+  if (can_stop_parsing_) {
     return this;
   }
 
   // Check for duplicate key in current scope
-  checkDuplicateKey(name);
+  const bool is_duplicate = checkDuplicateKey(name);
+  if (array_depth_ > 0) {
+    return this;
+  }
+
+  if (is_duplicate && !name.empty()) {
+    clearCollectedFieldsForKey(name);
+  }
 
   ENVOY_LOG_MISC(debug, "render string name {} parent path {}, value {}", name,
                  absl::StrJoin(current_path_segments_, "."), value);
 
   // Check top-level fields for method/response detection
   if (depth_ == 1) {
-    if (name == JSONRPC_FIELD && value == JSONRPC_VERSION) {
-      has_jsonrpc_ = true;
-      if (has_method_ || has_result_ || has_error_) {
-        is_valid_mcp_ = true;
-      }
+    if (name == JSONRPC_FIELD) {
+      has_jsonrpc_ = (value == JSONRPC_VERSION);
+      updateValidMcpState();
     } else if (name == RESULT_FIELD) {
       has_result_ = true;
-      if (has_jsonrpc_) {
-        is_valid_mcp_ = true;
-      }
+      updateValidMcpState();
     } else if (name == METHOD_FIELD) {
       has_method_ = true;
-      if (has_jsonrpc_) {
-        is_valid_mcp_ = true;
-      }
       method_ = std::string(value);
       is_notification_ = absl::StartsWith(method_, Methods::NOTIFICATION_PREFIX);
-      updateActiveTargetPaths();
+      fields_needed_updated_ = false;
+      updateValidMcpState();
+    } else if (name == ERROR_FIELD) {
+      has_error_ = false;
+      updateValidMcpState();
     }
   }
 
@@ -695,18 +788,9 @@ McpFieldExtractor* McpFieldExtractor::RenderString(absl::string_view name,
 }
 
 McpFieldExtractor* McpFieldExtractor::RenderBool(absl::string_view name, bool value) {
-  if (can_stop_parsing_ || array_depth_ > 0) {
-    return this;
-  }
-
-  checkDuplicateKey(name);
-
-  if (!name.empty() && context_stack_.top().struct_ptr != nullptr && isPathInteresting(name)) {
-    Protobuf::Value proto_value;
-    proto_value.set_bool_value(value);
-    storeField(name, proto_value);
-  }
-
+  Protobuf::Value proto_value;
+  proto_value.set_bool_value(value);
+  renderNonStringValue(name, proto_value);
   return this;
 }
 
@@ -719,50 +803,23 @@ McpFieldExtractor* McpFieldExtractor::RenderUint32(absl::string_view name, uint3
 }
 
 McpFieldExtractor* McpFieldExtractor::RenderInt64(absl::string_view name, int64_t value) {
-  if (can_stop_parsing_ || array_depth_ > 0) {
-    return this;
-  }
-
-  checkDuplicateKey(name);
-
-  if (!name.empty() && context_stack_.top().struct_ptr != nullptr && isPathInteresting(name)) {
-    Protobuf::Value proto_value;
-    proto_value.set_number_value(static_cast<double>(value));
-    storeField(name, proto_value);
-  }
-
+  Protobuf::Value proto_value;
+  proto_value.set_number_value(static_cast<double>(value));
+  renderNonStringValue(name, proto_value);
   return this;
 }
 
 McpFieldExtractor* McpFieldExtractor::RenderUint64(absl::string_view name, uint64_t value) {
-  if (can_stop_parsing_ || array_depth_ > 0) {
-    return this;
-  }
-
-  checkDuplicateKey(name);
-
-  if (!name.empty() && context_stack_.top().struct_ptr != nullptr && isPathInteresting(name)) {
-    Protobuf::Value proto_value;
-    proto_value.set_number_value(static_cast<double>(value));
-    storeField(name, proto_value);
-  }
-
+  Protobuf::Value proto_value;
+  proto_value.set_number_value(static_cast<double>(value));
+  renderNonStringValue(name, proto_value);
   return this;
 }
 
 McpFieldExtractor* McpFieldExtractor::RenderDouble(absl::string_view name, double value) {
-  if (can_stop_parsing_ || array_depth_ > 0) {
-    return this;
-  }
-
-  checkDuplicateKey(name);
-
-  if (!name.empty() && context_stack_.top().struct_ptr != nullptr && isPathInteresting(name)) {
-    Protobuf::Value proto_value;
-    proto_value.set_number_value(value);
-    storeField(name, proto_value);
-  }
-
+  Protobuf::Value proto_value;
+  proto_value.set_number_value(value);
+  renderNonStringValue(name, proto_value);
   return this;
 }
 
@@ -771,18 +828,9 @@ McpFieldExtractor* McpFieldExtractor::RenderFloat(absl::string_view name, float 
 }
 
 McpFieldExtractor* McpFieldExtractor::RenderNull(absl::string_view name) {
-  if (can_stop_parsing_ || array_depth_ > 0) {
-    return this;
-  }
-
-  checkDuplicateKey(name);
-
-  if (!name.empty() && context_stack_.top().struct_ptr != nullptr && isPathInteresting(name)) {
-    Protobuf::Value proto_value;
-    proto_value.set_null_value(Protobuf::NULL_VALUE);
-    storeField(name, proto_value);
-  }
-
+  Protobuf::Value proto_value;
+  proto_value.set_null_value(Protobuf::NULL_VALUE);
+  renderNonStringValue(name, proto_value);
   return this;
 }
 
@@ -896,6 +944,8 @@ void McpFieldExtractor::invalidate() {
   has_method_ = false;
   has_result_ = false;
   has_error_ = false;
+  is_notification_ = false;
+  fields_needed_updated_ = false;
   method_.clear();
   root_metadata_.Clear();
   extracted_fields_.clear();

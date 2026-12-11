@@ -2270,6 +2270,77 @@ TEST_F(McpFilterTest, DuplicateKeyAllowedByDefault) {
   EXPECT_EQ(0u, config_->stats().duplicate_keys_rejected_.value());
 }
 
+// Test that under default last-key-wins behavior, a repeated "method" key still populates
+// dynamic metadata with params required by the final method.
+TEST_F(McpFilterTest, DuplicateMethodDefaultLastKeyWinsExtractsFinalMethodParams) {
+  envoy::extensions::filters::http::mcp::v3::Mcp proto_config;
+  config_ = std::make_shared<McpFilterConfig>(proto_config, "test.", factory_context_.scope());
+  filter_ = std::make_unique<McpFilter>(config_);
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                         {"content-type", "application/json"},
+                                         {"accept", "application/json"},
+                                         {"accept", "text/event-stream"}};
+
+  filter_->decodeHeaders(headers, false);
+
+  std::string json =
+      R"({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"name": "restricted_tool"}, "method": "tools/call"})";
+  Buffer::OwnedImpl buffer(json);
+
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply).Times(0);
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+      .WillOnce([](const std::string&, const Protobuf::Struct& metadata) {
+        ASSERT_NE(metadata.fields().find("method"), metadata.fields().end());
+        EXPECT_EQ("tools/call", metadata.fields().at("method").string_value());
+        ASSERT_NE(metadata.fields().find("params"), metadata.fields().end());
+        const auto& params = metadata.fields().at("params").struct_value();
+        ASSERT_NE(params.fields().find("name"), params.fields().end());
+        EXPECT_EQ("restricted_tool", params.fields().at("name").string_value());
+      });
+
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, true));
+  EXPECT_EQ(0u, config_->stats().duplicate_keys_rejected_.value());
+}
+
+// Test that duplicate keys involving arrays are rejected in REJECT_NO_MCP mode when
+// reject_duplicate_keys is enabled.
+TEST_F(McpFilterTest, DuplicateArrayKeyRejectedInRejectMode) {
+  envoy::extensions::filters::http::mcp::v3::Mcp proto_config;
+  proto_config.set_traffic_mode(envoy::extensions::filters::http::mcp::v3::Mcp::REJECT_NO_MCP);
+  proto_config.mutable_reject_duplicate_keys()->set_value(true);
+  config_ = std::make_shared<McpFilterConfig>(proto_config, "test.", factory_context_.scope());
+  filter_ = std::make_unique<McpFilter>(config_);
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                         {"content-type", "application/json"},
+                                         {"accept", "application/json"},
+                                         {"accept", "text/event-stream"}};
+
+  filter_->decodeHeaders(headers, false);
+
+  std::string json =
+      R"({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "tool_a"}, "params": []})";
+  Buffer::OwnedImpl buffer(json);
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::BadRequest, "duplicate JSON keys detected", _, _,
+                             "mcp_duplicate_keys"));
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+      .WillOnce([](const std::string&, const Protobuf::Struct& metadata) {
+        EXPECT_THAT(
+            metadata.fields(),
+            AllOf(Contains(Pair("status",
+                                Property(&Protobuf::Value::string_value, "mcp_duplicate_keys"))),
+                  Contains(Pair("is_mcp_request", Property(&Protobuf::Value::bool_value, false)))));
+      });
+
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(buffer, true));
+  EXPECT_EQ(1u, config_->stats().duplicate_keys_rejected_.value());
+}
+
 // Test that a complete MCP JSON object followed by trailing garbage in the same data chunk
 // is allowed in PASS_THROUGH mode but withholds body-derived metadata.
 TEST_F(McpFilterTest, TrailingGarbageRejectedInFilter) {
