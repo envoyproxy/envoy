@@ -2746,7 +2746,7 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamAbortResetDrainsWhenRstPropagation
   http2_options.mutable_initial_connection_window_size()->set_value(peer_window);
   mergeOptions(http2_options);
 
-  const uint32_t size = peer_window * 4;
+  const uint32_t size = peer_window * 2;
   config_helper_.setUpstreamHttp2WindowSize(size * 2, size * 2);
 
   initialize();
@@ -2756,12 +2756,13 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamAbortResetDrainsWhenRstPropagation
   upstream_request_->encodeData("sync", false);
   ASSERT_TRUE(tcp_client_->waitForData(4));
 
-  ASSERT_TRUE(tcp_client_->write(std::string(size, 'a'), true));
+  ASSERT_TRUE(tcp_client_->write(std::string(size, 'a'), false));
+  test_server_->waitForGauge("cluster.cluster_0.http2.pending_send_bytes", Ge(1));
+
+  ASSERT_TRUE(tcp_client_->write("", true));
   test_server_->waitForGauge("cluster.cluster_0.http2.pending_send_bytes", Ge(1));
 
   tcp_client_->close(Network::ConnectionCloseType::AbortReset);
-
-  upstream_request_->encodeData(1, false);
 
   test_server_->waitForGauge("tcp.tcp_stats.upstream_flush_active", Eq(1));
   EXPECT_EQ(1, test_server_->counter("tcp.tcp_stats.upstream_flush_total")->value());
