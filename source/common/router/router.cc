@@ -1698,12 +1698,19 @@ Upstream::Outlier::Result Filter::timeoutResult(UpstreamRequest& upstream_reques
       timing.first_upstream_rx_byte_received_.has_value()) {
     return Upstream::Outlier::Result::LocalOriginTimeout;
   }
-  // A CONNECT or upgrade request sends only its headers and then waits for the upstream to accept,
-  // so the last byte is not expected yet.
-  const bool waiting_for_accept =
-      downstream_headers_ != nullptr &&
-      (downstream_headers_->getMethodValue() == Http::Headers::get().MethodValues.Connect ||
-       Http::Utility::isUpgrade(*downstream_headers_));
+  // A bodyless CONNECT or upgrade request sends only its headers and then waits for the upstream
+  // to accept, so the last byte is not expected yet. If it declares a body, the router holds that
+  // body until the upstream accepts, so a host that ignores the upgrade and waits for the body is
+  // not at fault.
+  bool waiting_for_accept = false;
+  if (downstream_headers_ != nullptr) {
+    const bool declares_body = downstream_headers_->TransferEncoding() != nullptr ||
+                               (!downstream_headers_->getContentLengthValue().empty() &&
+                                downstream_headers_->getContentLengthValue() != "0");
+    waiting_for_accept = !declares_body && (downstream_headers_->getMethodValue() ==
+                                                Http::Headers::get().MethodValues.Connect ||
+                                            Http::Utility::isUpgrade(*downstream_headers_));
+  }
   if (!waiting_for_accept && !timing.last_upstream_tx_byte_sent_.has_value()) {
     return Upstream::Outlier::Result::LocalOriginTimeout;
   }

@@ -2207,6 +2207,51 @@ TEST_F(RouterTest, TimeoutWhileFilterHoldsRequestBodyReportsLocalOriginTimeout) 
   response_timeout_->invokeCallback();
 }
 
+// A bodyless upgrade request sends only its headers and waits for the 101, so a host that never
+// answers it is charged at request level even though the last request byte was never sent.
+TEST_F(RouterTest, BodylessUpgradeTimeoutBeforeSwitchingProtocolsReportsRequestTimeout) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{
+      {"x-envoy-internal", "true"}, {"connection", "upgrade"}, {"upgrade", "websocket"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+
+  auto& outlier_detector = cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_;
+  EXPECT_CALL(outlier_detector, putResult(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginTimeout, _))
+      .Times(0);
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _));
+  response_timeout_->invokeCallback();
+}
+
+// If the upgrade request declares a body, the router holds it until the 101, so a host that
+// ignores the upgrade and waits for the body is not charged at request level.
+TEST_F(RouterTest, UpgradeWithBodyTimeoutBeforeSwitchingProtocolsReportsLocalOriginTimeout) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-internal", "true"},
+                                         {":method", "POST"},
+                                         {"connection", "upgrade"},
+                                         {"upgrade", "websocket"},
+                                         {"content-length", "4"}};
+  HttpTestUtility::addDefaultHeaders(headers, false);
+  router_->decodeHeaders(headers, false);
+
+  auto& outlier_detector = cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_;
+  EXPECT_CALL(outlier_detector, putResult(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _))
+      .Times(0);
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+  response_timeout_->invokeCallback();
+}
+
 // An upstream HTTP filter that holds the response headers, like ext_proc waiting on its server.
 class HoldResponseHeadersFilter : public Http::StreamEncoderFilter {
 public:
@@ -5336,6 +5381,7 @@ INSTANTIATE_TEST_SUITE_P(SkipIdleClusters, RouterHostLoadUpdatesTest, testing::B
 // updates of its cluster (see Upstream::HostLoadUpdates) if
 // envoy.restart_features.lrs_skip_idle_clusters is enabled, and do not mark them otherwise.
 TEST_P(RouterHostLoadUpdatesTest, ErrorAndSuccessMarkHostLoadUpdates) {
+  allowRequestCompleteReport();
   const bool mark_host_load_updates = GetParam();
   Upstream::HostLoadUpdates& host_load_updates =
       cm_.thread_local_cluster_.conn_pool_.host_->cluster_.host_load_updates_;
