@@ -359,6 +359,20 @@ message GrpcService {
   // be injected. For more information, including details on header value syntax, see the
   // documentation on :ref:`custom request headers
   // <config_http_conn_man_headers_custom_request_headers>`.
+  //
+  // For ``Grpc::AsyncClient`` consumers (both ``envoy_grpc`` and ``google_grpc``), when runtime
+  // guard ``envoy.reloadable_features.grpc_async_client_base64_bin_headers_in_header_map`` is
+  // enabled (disabled by default during migration), values for binary metadata headers (keys
+  // ending in ``-bin``) must already be Base64-encoded (padded or unpadded), matching
+  // ``Http::HeaderMap`` elsewhere in Envoy; Envoy does not automatically Base64-encode ``-bin``
+  // values configured here, including substitution formatters (such as ``%REQ(:path)%``) that
+  // evaluate to non-Base64 text. On invalid Base64 values while the guard is enabled,
+  // ``envoy_grpc`` sends the value verbatim on the HTTP/2 wire without validation, whereas
+  // ``google_grpc`` logs a rate-limited warning and falls back to passing the raw bytes to libgrpc
+  // (which Base64-encodes them on the wire; raw payloads that happen to be valid Base64 will be
+  // decoded by ``google_grpc``). Non-``AsyncClient`` consumers (such as the OpenCensus Stackdriver
+  // exporter) pass ``initial_metadata`` directly to libgrpc and are unaffected by this runtime
+  // guard.
   repeated HeaderValue initial_metadata = 5;
 
   // Optional default retry policy for RPCs or streams initiated toward this gRPC service.

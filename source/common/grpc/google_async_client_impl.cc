@@ -1,29 +1,94 @@
 #include "source/common/grpc/google_async_client_impl.h"
 
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "envoy/common/time.h"
 #include "envoy/config/core/v3/grpc_service.pb.h"
+#include "envoy/http/header_map.h"
 #include "envoy/http/protocol.h"
 #include "envoy/stats/scope.h"
 
 #include "source/common/common/base64.h"
 #include "source/common/common/empty_string.h"
 #include "source/common/common/lock_guard.h"
+#include "source/common/common/logger.h"
 #include "source/common/common/utility.h"
 #include "source/common/config/datasource.h"
 #include "source/common/grpc/common.h"
 #include "source/common/grpc/google_grpc_creds_impl.h"
 #include "source/common/grpc/google_grpc_utils.h"
 #include "source/common/router/header_parser.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/tracing/http_tracer_impl.h"
 
+#include "absl/container/flat_hash_map.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_split.h"
+#include "absl/strings/string_view.h"
 #include "grpcpp/support/proto_buffer_reader.h"
 
 namespace Envoy {
 namespace Grpc {
 namespace {
 static constexpr int DefaultBufferLimitBytes = 1024 * 1024;
+using BinHeaderCounts = absl::flat_hash_map<std::pair<std::string, std::string>, size_t>;
+
+BinHeaderCounts collectBinHeaders(const Http::HeaderMap& headers) {
+  BinHeaderCounts counts;
+  headers.iterate([&counts](const Http::HeaderEntry& header) {
+    const absl::string_view key = header.key().getStringView();
+    if (absl::EndsWith(key, "-bin")) {
+      ++counts[{std::string(key), std::string(header.value().getStringView())}];
+    }
+    return Http::HeaderMap::Iterate::Continue;
+  });
+  return counts;
 }
+
+BinHeaderCounts diffBinHeaders(const Http::HeaderMap& headers, BinHeaderCounts before) {
+  BinHeaderCounts added;
+  headers.iterate([&before, &added](const Http::HeaderEntry& header) {
+    const absl::string_view key = header.key().getStringView();
+    if (absl::EndsWith(key, "-bin")) {
+      std::pair<std::string, std::string> entry(key, header.value().getStringView());
+      auto it = before.find(entry);
+      if (it != before.end() && it->second > 0) {
+        --it->second;
+      } else {
+        ++added[std::move(entry)];
+      }
+    }
+    return Http::HeaderMap::Iterate::Continue;
+  });
+  return added;
+}
+
+// Decodes a single Base64-encoded (padded or unpadded) "-bin" header value, or a comma-delimited
+// list of Base64-encoded "-bin" values (per gRPC over HTTP/2, e.g. from HeaderMap::appendCopy()).
+// Returns decoded values on success, or std::nullopt if any segment fails Base64 decoding.
+std::optional<std::vector<std::string>> decodeBinHeaderValues(absl::string_view value) {
+  if (value.empty()) {
+    return std::vector<std::string>{""};
+  }
+  std::vector<std::string> results;
+  for (absl::string_view segment : absl::StrSplit(value, ',')) {
+    if (segment.empty()) {
+      return std::nullopt;
+    }
+    std::string decoded = Base64::decodeWithoutPadding(segment);
+    if (decoded.empty()) {
+      return std::nullopt;
+    }
+    results.push_back(std::move(decoded));
+  }
+  return results;
+}
+} // namespace
 
 GoogleAsyncClientThreadLocal::GoogleAsyncClientThreadLocal(Api::Api& api)
     : completion_thread_(api.threadFactory().createThread([this] { completionThread(); },
@@ -216,17 +281,56 @@ void GoogleAsyncStreamImpl::initialize(bool /*buffer_body_for_retry*/) {
   // request headers should not be stored in stream_info.
   // Maybe put it to parent_context?
   parent_.metadata_parser_->evaluateHeaders(*initial_metadata, options_.parent_context.stream_info);
+
+  const bool decode_bin_headers = Runtime::runtimeFeatureEnabled(
+      "envoy.reloadable_features.grpc_async_client_base64_bin_headers_in_header_map");
+  std::optional<BinHeaderCounts> tracer_bin_entries;
+  std::optional<BinHeaderCounts> before_inject_bin_entries;
+  if (!decode_bin_headers) {
+    before_inject_bin_entries = collectBinHeaders(*initial_metadata);
+  }
+
   Tracing::HttpTraceContext trace_context(*initial_metadata);
   Tracing::UpstreamContext upstream_context(nullptr,                          // host_
                                             nullptr,                          // cluster_
                                             Tracing::ServiceType::GoogleGrpc, // service_type_
                                             true                              // async_client_span_
   );
-  current_span_->injectContext(trace_context, upstream_context);
+  activeSpan().injectContext(trace_context, upstream_context);
+  if (before_inject_bin_entries.has_value()) {
+    tracer_bin_entries = diffBinHeaders(*initial_metadata, std::move(*before_inject_bin_entries));
+  }
+
   callbacks_.onCreateInitialMetadata(*initial_metadata);
-  initial_metadata->iterate([this](const Http::HeaderEntry& header) {
-    ctxt_.AddMetadata(std::string(header.key().getStringView()),
-                      std::string(header.value().getStringView()));
+
+  initial_metadata->iterate([this, decode_bin_headers,
+                             &tracer_bin_entries](const Http::HeaderEntry& header) {
+    const absl::string_view key = header.key().getStringView();
+    const absl::string_view value = header.value().getStringView();
+    bool should_decode = false;
+    if (absl::EndsWith(key, "-bin")) {
+      if (decode_bin_headers) {
+        should_decode = true;
+      } else if (tracer_bin_entries.has_value() && !tracer_bin_entries->empty()) {
+        auto it = tracer_bin_entries->find({std::string(key), std::string(value)});
+        if (it != tracer_bin_entries->end() && it->second > 0) {
+          --it->second;
+          should_decode = true;
+        }
+      }
+    }
+    if (should_decode) {
+      auto decoded_values = decodeBinHeaderValues(value);
+      if (decoded_values.has_value()) {
+        for (std::string& decoded : *decoded_values) {
+          addClientContextMetadata(std::string(key), std::move(decoded));
+        }
+        return Http::HeaderMap::Iterate::Continue;
+      }
+      ENVOY_LOG_EVERY_POW_2(
+          warn, "Failed to base64-decode binary gRPC metadata header '{}'; sending raw value", key);
+    }
+    addClientContextMetadata(std::string(key), std::string(value));
     return Http::HeaderMap::Iterate::Continue;
   });
   // Invoke stub call.
@@ -531,13 +635,6 @@ void GoogleAsyncRequestImpl::detach() {
 }
 
 void GoogleAsyncRequestImpl::onCreateInitialMetadata(Http::RequestHeaderMap& metadata) {
-  Tracing::HttpTraceContext trace_context(metadata);
-  Tracing::UpstreamContext upstream_context(nullptr,                          // host_
-                                            nullptr,                          // cluster_
-                                            Tracing::ServiceType::GoogleGrpc, // service_type_
-                                            true                              // async_client_span_
-  );
-  current_span_->injectContext(trace_context, upstream_context);
   callbacks_.onCreateInitialMetadata(metadata);
 }
 
