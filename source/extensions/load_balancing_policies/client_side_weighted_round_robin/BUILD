@@ -29,6 +29,7 @@ envoy_cc_library(
     deps = [
         "//envoy/thread_local:thread_local_interface",
         "//source/common/common:callback_impl_lib",
+        "//source/common/runtime:runtime_features_lib",
         "//source/extensions/load_balancing_policies/common:load_balancer_lib",
         "//source/extensions/load_balancing_policies/common:orca_oob_manager_lib",
         "//source/extensions/load_balancing_policies/common:orca_weight_manager_lib",
