@@ -47,7 +47,8 @@ message HeaderValidatorConfig {
     ALLOW = 0;
 
     // Reject requests with underscores in header or trailer names. HTTP/1 sends a 400 response.
-    // HTTP/2 and HTTP/3 reset the stream by default. When UHV is enabled, set
+    // HTTP/2 and HTTP/3 reset the stream by default. When the Universal Header Validator (UHV) is
+    // enabled with ``envoy.reloadable_features.enable_universal_header_validator``, set
     // ``envoy.reloadable_features.http2_h3_send_400_for_underscored_headers`` to send a 400 for
     // request headers rejected due to underscores, and
     // ``envoy.reloadable_features.http2_h3_send_400_for_invalid_trailers`` for any request trailers
