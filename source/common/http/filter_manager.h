@@ -1479,22 +1479,17 @@ private:
     }
 
     void onLowWatermark() {
-      ASSERT(depth_ > 0);
       if (depth_ == 0) [[unlikely]] {
+        IS_ENVOY_BUG("HTTP filter manager watermark callback underflow");
         return;
       }
       --depth_;
       sync();
     }
 
-    // Registers a subscriber at depth 0 and catches it up to the current depth_.
-    // Must not be called from under an active watermark callback.
+    // Registers a subscriber at depth 0 and catches it up to the current depth_. If called while
+    // sync() is active, the entry is appended at the tail and caught up by the outermost sync().
     void add(Callback& cb) {
-      if (syncing_) [[unlikely]] {
-        IS_ENVOY_BUG("Adding watermark callbacks from within a watermark callback is not "
-                     "supported");
-        return;
-      }
       ASSERT(find(cb) == callbacks_.end());
       callbacks_.push_back(Entry{&cb, 0});
       if (depth_ > 0) {
@@ -1540,23 +1535,23 @@ private:
     // Converges every live subscriber's delivered_depth to depth_; i.e. at the end of this
     // function call, every `Entry` has `delivered_depth == depth_`.
     //
-    // Only the outermost sync() triggers callbacks: nested onHighWatermark() or onLowWatermark()
-    // calls update depth_ and return immediately so the outermost loop delivers callbacks in
-    // order. That prevents an earlier subscriber that lowers depth_ inside its high callback from
-    // delivering a low before a matching high to a later subscriber.
-    //
-    // Because add() rejects reentrant calls while syncing_ is true and remove() only marks slots
-    // null instead of erasing them, callbacks_ never resizes or reallocates during the loop.
+    // Only the outermost sync() triggers callbacks: nested onHighWatermark(), onLowWatermark(), or
+    // add() calls update depth_/callbacks_ and return immediately so the outermost loop delivers
+    // callbacks in order after the active callback returns. That prevents an earlier subscriber
+    // that lowers depth_ inside its high callback from delivering a low before a matching high to a
+    // later subscriber.
     //
     // Loop invariant: on starting index i, every live subscriber in [0..i-1] has
     // delivered_depth == depth_before. The inner loop steps subscriber i all the way to depth_,
-    // updating delivered_depth before invoking each callback so any nested change sees it as
-    // already delivered.
+    // re-indexing callbacks_[i] on every step so push_back() reallocation during a reentrant add()
+    // cannot dangle, and updating delivered_depth before invoking each callback so any nested
+    // change sees it as already delivered.
     //
     // If depth_ is unchanged after subscriber i converges (or i == 0), all live subscribers in
     // [0..i] match depth_ and iteration advances linearly (single O(S) pass for normal updates,
     // O(S + D) for mid-stream add() catch-up). Only when i > 0 and a callback changed depth_ do
-    // earlier entries [0..i-1] lag behind, restarting from 0.
+    // earlier entries [0..i-1] lag behind, restarting from 0. Entries appended by add() land at
+    // the tail and are visited as i advances.
     void sync() {
       if (syncing_ || callbacks_.empty()) {
         return;
@@ -1564,15 +1559,14 @@ private:
       syncing_ = true;
       size_t i = 0;
       while (i < callbacks_.size()) {
-        Entry& entry = callbacks_[i];
         const uint32_t depth_before = depth_;
-        while (entry.cb != nullptr && entry.delivered_depth != depth_) {
-          if (entry.delivered_depth < depth_) {
-            ++entry.delivered_depth;
-            entry.cb->onAboveWriteBufferHighWatermark();
+        while (callbacks_[i].cb != nullptr && callbacks_[i].delivered_depth != depth_) {
+          if (callbacks_[i].delivered_depth < depth_) {
+            ++callbacks_[i].delivered_depth;
+            callbacks_[i].cb->onAboveWriteBufferHighWatermark();
           } else {
-            --entry.delivered_depth;
-            entry.cb->onBelowWriteBufferLowWatermark();
+            --callbacks_[i].delivered_depth;
+            callbacks_[i].cb->onBelowWriteBufferLowWatermark();
           }
         }
         // Restart from 0 only if a callback changed depth_ and earlier subscribers [0..i-1] exist

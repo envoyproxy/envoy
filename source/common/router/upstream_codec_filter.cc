@@ -56,7 +56,7 @@ void UpstreamCodecFilter::onBelowWriteBufferLowWatermark() {
     return;
   }
   --upstream_read_disable_count_;
-  if (const auto cluster_info = callbacks_->clusterInfo()) {
+  if (const auto cluster_info = callbacks_->upstreamCallbacks()->upstreamClusterInfo()) {
     cluster_info->trafficStats()->upstream_flow_control_resumed_reading_total_.inc();
   }
   // Balance a prior readDisable(true); the codec (H2/H3) or underlying Network::Connection (H1)
@@ -76,7 +76,7 @@ void UpstreamCodecFilter::onAboveWriteBufferHighWatermark() {
   // UpstreamCodecFilter is the sole owner of upstream->readDisable() and these stats so downstream
   // backpressure and upstream encoder backpressure compose without double-pausing or
   // double-counting.
-  if (const auto cluster_info = callbacks_->clusterInfo()) {
+  if (const auto cluster_info = callbacks_->upstreamCallbacks()->upstreamClusterInfo()) {
     cluster_info->trafficStats()->upstream_flow_control_paused_reading_total_.inc();
   }
   ++upstream_read_disable_count_;

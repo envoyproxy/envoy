@@ -618,8 +618,13 @@ void CombinedUpstream::onResetEncoder(Network::ConnectionEvent event, bool infor
 // Router::RouterFilterInterface
 void CombinedUpstream::onUpstreamHeaders([[maybe_unused]] uint64_t response_code,
                                          Http::ResponseHeaderMapPtr&& headers,
-                                         [[maybe_unused]] UpstreamRequest& upstream_request,
-                                         bool end_stream) {
+                                         UpstreamRequest& upstream_request, bool end_stream) {
+  if (upstream_request.propagateWatermarksThroughFilterManager() && !end_stream) {
+    upstream_request.maybeHandleDeferredReadDisable();
+    if (upstream_request.cleanedUp()) {
+      return;
+    }
+  }
   responseDecoder().decodeHeaders(std::move(headers), end_stream);
 }
 

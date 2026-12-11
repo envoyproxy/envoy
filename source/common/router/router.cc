@@ -1976,9 +1976,11 @@ void Filter::onUpstream1xxHeaders(Http::ResponseHeaderMapPtr&& headers,
   // downstream_response_started_ is set and competing hedges have been reset. Fanout may reset or
   // complete the stream synchronously via an upstream filter's watermark callback, so bail out
   // before forwarding headers if upstream_request was torn down.
-  upstream_request.maybeHandleDeferredReadDisable();
-  if (upstream_request.cleanedUp()) {
-    return;
+  if (upstream_request.propagateWatermarksThroughFilterManager()) {
+    upstream_request.maybeHandleDeferredReadDisable();
+    if (upstream_request.cleanedUp()) {
+      return;
+    }
   }
 
   // Don't send retries after 100-Continue has been sent on. Arguably we could attempt to do a
@@ -2230,7 +2232,7 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
   // downstream_response_started_ is set, and losing hedges are reset, so discarded attempts never
   // pause upstream filters or charge paused-reading stats. Skipped on end_stream since no body
   // remains; bail out if a filter watermark callback synchronously tore down the request.
-  if (!end_stream) {
+  if (upstream_request.propagateWatermarksThroughFilterManager() && !end_stream) {
     upstream_request.maybeHandleDeferredReadDisable();
     if (upstream_request.cleanedUp()) {
       return;

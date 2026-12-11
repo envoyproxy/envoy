@@ -10,6 +10,7 @@
 #include "source/common/network/utility.h"
 #include "source/common/router/upstream_codec_filter.h"
 #include "source/common/router/upstream_request.h"
+#include "source/extensions/filters/http/common/pass_through_filter.h"
 
 #include "test/common/http/common.h"
 #include "test/common/memory/memory_test_utility.h"
@@ -778,7 +779,7 @@ TEST_F(UpstreamRequestTest, CompletedCodecStreamIsNotResetOnDestroy) {
 }
 
 // Upstream filter helper for testing request- and response-direction watermark propagation.
-class WatermarkTestUpstreamFilter : public Http::StreamFilter {
+class WatermarkTestUpstreamFilter : public Http::PassThroughFilter {
 public:
   // Http::StreamDecoderFilter
   Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap&, bool) override {
@@ -787,37 +788,11 @@ public:
     }
     return Http::FilterHeadersStatus::Continue;
   }
-  Http::FilterDataStatus decodeData(Buffer::Instance&, bool) override {
-    return Http::FilterDataStatus::Continue;
-  }
-  Http::FilterTrailersStatus decodeTrailers(Http::RequestTrailerMap&) override {
-    return Http::FilterTrailersStatus::Continue;
-  }
   void setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) override {
     decoder_callbacks_ = &callbacks;
     if (early_downstream_wm_cb_ != nullptr) {
       subscribeDownstreamWatermark(*early_downstream_wm_cb_);
     }
-  }
-
-  // Http::StreamEncoderFilter
-  Http::Filter1xxHeadersStatus encode1xxHeaders(Http::ResponseHeaderMap&) override {
-    return Http::Filter1xxHeadersStatus::Continue;
-  }
-  Http::FilterHeadersStatus encodeHeaders(Http::ResponseHeaderMap&, bool) override {
-    return Http::FilterHeadersStatus::Continue;
-  }
-  Http::FilterDataStatus encodeData(Buffer::Instance&, bool) override {
-    return Http::FilterDataStatus::Continue;
-  }
-  Http::FilterTrailersStatus encodeTrailers(Http::ResponseTrailerMap&) override {
-    return Http::FilterTrailersStatus::Continue;
-  }
-  Http::FilterMetadataStatus encodeMetadata(Http::MetadataMap&) override {
-    return Http::FilterMetadataStatus::Continue;
-  }
-  void setEncoderFilterCallbacks(Http::StreamEncoderFilterCallbacks& callbacks) override {
-    encoder_callbacks_ = &callbacks;
   }
 
   void onDestroy() override {
@@ -843,8 +818,8 @@ public:
     decoder_callbacks_->addDownstreamWatermarkCallbacks(cb);
   }
 
-  Http::StreamDecoderFilterCallbacks* decoder_callbacks_{nullptr};
-  Http::StreamEncoderFilterCallbacks* encoder_callbacks_{nullptr};
+  using Http::PassThroughDecoderFilter::decoder_callbacks_;
+  using Http::PassThroughEncoderFilter::encoder_callbacks_;
   Http::UpstreamWatermarkCallbacks* upstream_wm_cb_{nullptr};
   Http::DownstreamWatermarkCallbacks* downstream_wm_cb_{nullptr};
   Http::DownstreamWatermarkCallbacks* early_downstream_wm_cb_{nullptr};
@@ -990,11 +965,9 @@ TEST_F(UpstreamRequestWatermarkTest,
   initializeWithWatermarkFilter();
   startAndEstablishPool();
 
-  int high_count = 0;
-  int low_count = 0;
-  testing::NiceMock<Http::MockUpstreamWatermarkCallbacks> upstream_wm_cb;
-  ON_CALL(upstream_wm_cb, onAboveWriteBufferHighWatermark()).WillByDefault([&] { ++high_count; });
-  ON_CALL(upstream_wm_cb, onBelowWriteBufferLowWatermark()).WillByDefault([&] { ++low_count; });
+  testing::StrictMock<Http::MockUpstreamWatermarkCallbacks> upstream_wm_cb;
+  EXPECT_CALL(upstream_wm_cb, onAboveWriteBufferHighWatermark()).Times(0);
+  EXPECT_CALL(upstream_wm_cb, onBelowWriteBufferLowWatermark()).Times(0);
   filter_->subscribeUpstreamWatermark(upstream_wm_cb);
 
   EXPECT_CALL(router_filter_interface_.callbacks_, onDecoderFilterAboveWriteBufferHighWatermark())
@@ -1002,7 +975,6 @@ TEST_F(UpstreamRequestWatermarkTest,
   EXPECT_CALL(router_filter_interface_.callbacks_, onDecoderFilterBelowWriteBufferLowWatermark());
 
   bridge_->onAboveWriteBufferHighWatermark();
-  EXPECT_EQ(high_count, low_count);
   upstream_request_.reset();
 }
 
@@ -1133,22 +1105,22 @@ TEST_F(UpstreamRequestWatermarkTest, DownstreamLowWatermarkDuringDeferredReadDis
   router_ds_wm_cb_->onAboveWriteBufferHighWatermark();
   router_ds_wm_cb_->onAboveWriteBufferHighWatermark();
 
-  int read_disable_depth = 0;
-  ON_CALL(*mock_upstream_, readDisable(_)).WillByDefault([&](bool disable) {
-    read_disable_depth += disable ? 1 : -1;
-  });
-
-  testing::NiceMock<Http::MockDownstreamWatermarkCallbacks> upstream_filter_ds_cb;
-  EXPECT_CALL(upstream_filter_ds_cb, onAboveWriteBufferHighWatermark()).WillOnce([&] {
-    // First low cancels the 2nd un-flushed deferred count; second low unwinds the 1st.
-    router_ds_wm_cb_->onBelowWriteBufferLowWatermark();
-    router_ds_wm_cb_->onBelowWriteBufferLowWatermark();
-  });
+  testing::StrictMock<Http::MockDownstreamWatermarkCallbacks> upstream_filter_ds_cb;
+  {
+    testing::InSequence s;
+    EXPECT_CALL(*mock_upstream_, readDisable(true));
+    EXPECT_CALL(upstream_filter_ds_cb, onAboveWriteBufferHighWatermark()).WillOnce([&] {
+      // First low cancels the 2nd un-flushed deferred count; second low unwinds the 1st.
+      router_ds_wm_cb_->onBelowWriteBufferLowWatermark();
+      router_ds_wm_cb_->onBelowWriteBufferLowWatermark();
+    });
+    EXPECT_CALL(upstream_filter_ds_cb, onBelowWriteBufferLowWatermark());
+    EXPECT_CALL(*mock_upstream_, readDisable(false));
+  }
   filter_->subscribeDownstreamWatermark(upstream_filter_ds_cb);
 
   ON_CALL(router_filter_interface_, downstreamResponseStarted()).WillByDefault(Return(true));
   upstream_request_->maybeHandleDeferredReadDisable();
-  EXPECT_EQ(0, read_disable_depth);
 
   upstream_request_.reset();
 }
@@ -1492,6 +1464,86 @@ TEST_F(UpstreamRequestTest, ResetStreamClearsRequestEncoderAfterUpstreamTxAndRxC
 
   codec_filter->onAboveWriteBufferHighWatermark();
   codec_filter->onBelowWriteBufferLowWatermark();
+  upstream_request_.reset();
+}
+
+// With the reloadable guard disabled, watermarks bypass UpstreamFilterManager subscriber fanout
+// and deferred downstream read disables flush inside decodeHeaders() before onUpstreamHeaders().
+TEST_F(UpstreamRequestWatermarkTest, RuntimeGuardDisabledRestoresLegacyWatermarkBehavior) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.upstream_filter_manager_watermark_propagation", "false"}});
+  initializeWithWatermarkFilter();
+  startAndEstablishPool();
+  ASSERT_NE(router_ds_wm_cb_, nullptr);
+
+  testing::StrictMock<Http::MockDownstreamWatermarkCallbacks> upstream_filter_ds_cb;
+  testing::StrictMock<Http::MockUpstreamWatermarkCallbacks> upstream_filter_us_cb;
+  filter_->subscribeDownstreamWatermark(upstream_filter_ds_cb);
+  filter_->subscribeUpstreamWatermark(upstream_filter_us_cb);
+
+  // Defer a downstream high watermark before response headers arrive, then verify decodeHeaders()
+  // flushes it directly to the upstream stream before invoking parent_.onUpstreamHeaders().
+  ON_CALL(router_filter_interface_, downstreamResponseStarted()).WillByDefault(Return(false));
+  EXPECT_CALL(*mock_upstream_, readDisable(_)).Times(0);
+  router_ds_wm_cb_->onAboveWriteBufferHighWatermark();
+  {
+    testing::InSequence s;
+    EXPECT_CALL(*mock_upstream_, readDisable(true));
+    EXPECT_CALL(router_filter_interface_, onUpstreamHeaders(200, _, _, false));
+  }
+  bridge_->decodeHeaders(
+      Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "200"}}}, false);
+  EXPECT_EQ(1U, clusterCounter("upstream_flow_control_paused_reading_total"));
+
+  // Once the response has started, downstream low/high watermarks bypass upstream filters.
+  ON_CALL(router_filter_interface_, downstreamResponseStarted()).WillByDefault(Return(true));
+  EXPECT_CALL(*mock_upstream_, readDisable(false));
+  router_ds_wm_cb_->onBelowWriteBufferLowWatermark();
+  EXPECT_EQ(1U, clusterCounter("upstream_flow_control_resumed_reading_total"));
+
+  EXPECT_CALL(*mock_upstream_, readDisable(true));
+  router_ds_wm_cb_->onAboveWriteBufferHighWatermark();
+  EXPECT_EQ(2U, clusterCounter("upstream_flow_control_paused_reading_total"));
+
+  EXPECT_CALL(*mock_upstream_, readDisable(false));
+  router_ds_wm_cb_->onBelowWriteBufferLowWatermark();
+  EXPECT_EQ(2U, clusterCounter("upstream_flow_control_resumed_reading_total"));
+
+  // Request-direction watermarks still notify the router's downstream callbacks without fanning out
+  // to upstream filter subscribers.
+  EXPECT_CALL(router_filter_interface_.callbacks_, onDecoderFilterAboveWriteBufferHighWatermark());
+  EXPECT_CALL(router_filter_interface_.callbacks_, onDecoderFilterBelowWriteBufferLowWatermark());
+  bridge_->onAboveWriteBufferHighWatermark();
+  bridge_->onBelowWriteBufferLowWatermark();
+
+  upstream_request_.reset();
+}
+
+// UpstreamCodecFilter attributes upstream read pause/resume stats to parent_.cluster() via
+// upstreamClusterInfo() rather than the downstream callbacks' clusterInfo().
+TEST_F(UpstreamRequestWatermarkTest, UpstreamCodecFilterChargesStatsToParentCluster) {
+  initializeWithWatermarkFilter();
+  auto other_cluster = std::make_shared<NiceMock<Upstream::MockClusterInfo>>();
+  router_filter_interface_.callbacks_.cluster_info_ = other_cluster;
+  startAndEstablishPool();
+  ASSERT_NE(router_ds_wm_cb_, nullptr);
+
+  ON_CALL(router_filter_interface_, downstreamResponseStarted()).WillByDefault(Return(true));
+  EXPECT_CALL(*mock_upstream_, readDisable(true));
+  EXPECT_CALL(*mock_upstream_, readDisable(false));
+  router_ds_wm_cb_->onAboveWriteBufferHighWatermark();
+  router_ds_wm_cb_->onBelowWriteBufferLowWatermark();
+
+  EXPECT_EQ(1U, clusterCounter("upstream_flow_control_paused_reading_total"));
+  EXPECT_EQ(1U, clusterCounter("upstream_flow_control_resumed_reading_total"));
+  EXPECT_EQ(
+      0U,
+      other_cluster->stats_store_.counter("upstream_flow_control_paused_reading_total").value());
+  EXPECT_EQ(
+      0U,
+      other_cluster->stats_store_.counter("upstream_flow_control_resumed_reading_total").value());
+
   upstream_request_.reset();
 }
 

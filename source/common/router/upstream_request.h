@@ -162,6 +162,9 @@ public:
   }
   bool outlierDetectionTimeoutRecorded() { return outlier_detection_timeout_recorded_; }
   bool cleanedUp() const { return cleaned_up_; }
+  bool propagateWatermarksThroughFilterManager() const {
+    return propagate_watermarks_through_filter_manager_;
+  }
   void retried(bool value) { retried_ = value; }
   bool retried() { return retried_; }
   bool grpcRqSuccessDeferred() { return grpc_rq_success_deferred_; }
@@ -301,6 +304,9 @@ private:
   // Latched at construction from the runtime guard and parent_. See
   // routeLocalReplyThroughFilterChain().
   const bool route_local_reply_through_filter_chain_ : 1;
+  // Latched at construction from
+  // envoy.reloadable_features.upstream_filter_manager_watermark_propagation.
+  const bool propagate_watermarks_through_filter_manager_ : 1;
   // Set when an upstream HTTP filter sends a local reply through the upstream filter chain. See
   // sentLocalReply().
   bool sent_local_reply_ : 1 = false;
@@ -417,6 +423,7 @@ public:
     return upstream_request_.localReplyStreamInfo();
   }
   OptRef<Http::WebTransportSession> downstreamWebTransportSession() override;
+  Upstream::ClusterInfoConstSharedPtr upstreamClusterInfo() const override;
   OptRef<GenericUpstream> upstream() override {
     return makeOptRefFromPtr(upstream_request_.upstream_.get());
   }

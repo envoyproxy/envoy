@@ -258,6 +258,11 @@ public:
   // bridge the two. Defaults to an empty OptRef for non-WebTransport streams.
   virtual OptRef<WebTransportSession> downstreamWebTransportSession() { return {}; }
 
+  // Returns the router's selected cluster info for this upstream request, or nullptr if
+  // unavailable. Stays pinned to the router's cluster even if the downstream route cache is
+  // cleared or refreshed.
+  virtual Upstream::ClusterInfoConstSharedPtr upstreamClusterInfo() const { return nullptr; }
+
   // Returns a handle to the generic upstream.
   virtual OptRef<Router::GenericUpstream> upstream() PURE;
 
@@ -896,7 +901,9 @@ public:
    * Immediately after subscribing, the filter will get a high watermark callback for each
    * outstanding backed up buffer.
    *
-   * It is not safe to call this from under the stack of a DownstreamWatermarkCallbacks callback.
+   * Nested high/low watermark updates triggered from inside a watermark callback are delivered
+   * after the outer callback returns rather than inline, so subscribers must not assume
+   * synchronous self-echo delivery when already executing under a watermark callback stack.
    */
   virtual void addDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) PURE;
 
@@ -950,7 +957,9 @@ public:
    * Immediately after subscribing, the filter will get a high watermark callback for each
    * outstanding high watermark.
    *
-   * It is not safe to call this from under the stack of an UpstreamWatermarkCallbacks callback.
+   * Nested high/low watermark updates triggered from inside a watermark callback are delivered
+   * after the outer callback returns rather than inline, so subscribers must not assume
+   * synchronous self-echo delivery when already executing under a watermark callback stack.
    */
   virtual void addUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks& callbacks) PURE;
 

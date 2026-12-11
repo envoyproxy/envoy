@@ -1993,8 +1993,8 @@ struct BidirectionalWatermarkCounts {
     StopAllAndWatermarkOnEncodeHeaders,
     ResetStreamOnDemand,
   };
-  Mode mode{Mode::ObserveOnly};
-  std::string target_path;
+  Mode mode ABSL_GUARDED_BY(mutex){Mode::ObserveOnly};
+  std::string target_path ABSL_GUARDED_BY(mutex);
 
   Event::Dispatcher* active_dispatcher ABSL_GUARDED_BY(mutex){nullptr};
   std::weak_ptr<std::atomic<bool>> active_alive ABSL_GUARDED_BY(mutex);
@@ -2004,7 +2004,8 @@ struct BidirectionalWatermarkCounts {
   bool waitForCount(int BidirectionalWatermarkCounts::* field, int min_count) {
     absl::MutexLock lock(mutex);
     auto cond = [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) { return this->*field >= min_count; };
-    return mutex.AwaitWithTimeout(absl::Condition(&cond), absl::Seconds(10));
+    return mutex.AwaitWithTimeout(absl::Condition(&cond),
+                                  absl::FromChrono(TestUtility::DefaultTimeout));
   }
 
   void runActiveAction() {
@@ -2028,66 +2029,70 @@ struct BidirectionalWatermarkCounts {
     });
     absl::MutexLock lock(mutex);
     auto cond = [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) { return action_completed; };
-    ASSERT_TRUE(mutex.AwaitWithTimeout(absl::Condition(&cond), absl::Seconds(10)));
+    ASSERT_TRUE(mutex.AwaitWithTimeout(absl::Condition(&cond),
+                                       absl::FromChrono(TestUtility::DefaultTimeout)));
   }
 };
 
 // Upstream HTTP filter that subscribes to both upstream (request-direction) and downstream
 // (response-direction) watermark callbacks and optionally triggers edge-case watermark behaviors.
-class BidirectionalWatermarkObserverFilter : public Http::StreamFilter {
+class BidirectionalWatermarkObserverFilter : public Http::PassThroughFilter {
 public:
   explicit BidirectionalWatermarkObserverFilter(std::shared_ptr<BidirectionalWatermarkCounts> state)
       : state_(std::move(state)), alive_(std::make_shared<std::atomic<bool>>(true)),
         upstream_cb_(*this), downstream_cb_(*this) {}
 
   Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap& headers, bool) override {
-    if (!state_->target_path.empty() && headers.getPathValue() != state_->target_path) {
+    BidirectionalWatermarkCounts::Mode mode;
+    std::string target_path;
+    {
+      absl::MutexLock lock(state_->mutex);
+      mode = state_->mode;
+      target_path = state_->target_path;
+    }
+    if (!target_path.empty() && headers.getPathValue() != target_path) {
       is_target_stream_ = false;
       return Http::FilterHeadersStatus::Continue;
     }
     is_target_stream_ = true;
-    if (state_->mode == BidirectionalWatermarkCounts::Mode::PrePoolEncoderHighThenTriggerLow) {
+    if (mode == BidirectionalWatermarkCounts::Mode::PrePoolEncoderHighThenTriggerLow) {
       encoder_callbacks_->onEncoderFilterAboveWriteBufferHighWatermark();
       absl::MutexLock lock(state_->mutex);
-      state_->active_dispatcher = &callbacks_->dispatcher();
+      state_->active_dispatcher = &decoder_callbacks_->dispatcher();
       state_->active_alive = alive_;
       state_->action_fn = [this]() {
         encoder_callbacks_->onEncoderFilterBelowWriteBufferLowWatermark();
       };
-    } else if (state_->mode ==
+    } else if (mode ==
                BidirectionalWatermarkCounts::Mode::RaiseDecoderHighAndLocalReplyInDecodeHeaders) {
-      callbacks_->onDecoderFilterAboveWriteBufferHighWatermark();
-      callbacks_->sendLocalReply(Http::Code::Forbidden, "blocked", nullptr, std::nullopt,
-                                 "watermark_test_local_reply");
+      decoder_callbacks_->onDecoderFilterAboveWriteBufferHighWatermark();
+      decoder_callbacks_->sendLocalReply(Http::Code::Forbidden, "blocked", nullptr, std::nullopt,
+                                         "watermark_test_local_reply");
       return Http::FilterHeadersStatus::StopIteration;
-    } else if (state_->mode == BidirectionalWatermarkCounts::Mode::ResetStreamOnDemand) {
+    } else if (mode == BidirectionalWatermarkCounts::Mode::ResetStreamOnDemand) {
       absl::MutexLock lock(state_->mutex);
-      state_->active_dispatcher = &callbacks_->dispatcher();
+      state_->active_dispatcher = &decoder_callbacks_->dispatcher();
       state_->active_alive = alive_;
-      state_->action_fn = [this]() { callbacks_->resetStream(); };
+      state_->action_fn = [this]() { decoder_callbacks_->resetStream(); };
     }
     return Http::FilterHeadersStatus::Continue;
   }
-  Http::FilterDataStatus decodeData(Buffer::Instance&, bool) override {
-    return Http::FilterDataStatus::Continue;
-  }
-  Http::FilterTrailersStatus decodeTrailers(Http::RequestTrailerMap&) override {
-    return Http::FilterTrailersStatus::Continue;
-  }
   void setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) override {
-    callbacks_ = &callbacks;
-    callbacks_->addUpstreamWatermarkCallbacks(upstream_cb_);
+    decoder_callbacks_ = &callbacks;
+    decoder_callbacks_->addUpstreamWatermarkCallbacks(upstream_cb_);
     upstream_subscribed_ = true;
-    callbacks_->addDownstreamWatermarkCallbacks(downstream_cb_);
+    decoder_callbacks_->addDownstreamWatermarkCallbacks(downstream_cb_);
     downstream_subscribed_ = true;
   }
 
-  Http::Filter1xxHeadersStatus encode1xxHeaders(Http::ResponseHeaderMap&) override {
-    return Http::Filter1xxHeadersStatus::Continue;
-  }
   Http::FilterHeadersStatus encodeHeaders(Http::ResponseHeaderMap&, bool) override {
+    BidirectionalWatermarkCounts::Mode mode;
+    {
+      absl::MutexLock lock(state_->mutex);
+      mode = state_->mode;
+    }
     if (is_target_stream_ &&
-        state_->mode == BidirectionalWatermarkCounts::Mode::StopAllAndWatermarkOnEncodeHeaders &&
+        mode == BidirectionalWatermarkCounts::Mode::StopAllAndWatermarkOnEncodeHeaders &&
         !stopped_encode_headers_) {
       stopped_encode_headers_ = true;
       continue_cb_ = encoder_callbacks_->dispatcher().createSchedulableCallback([this]() {
@@ -2104,31 +2109,19 @@ public:
     }
     return Http::FilterHeadersStatus::Continue;
   }
-  Http::FilterDataStatus encodeData(Buffer::Instance&, bool) override {
-    return Http::FilterDataStatus::Continue;
-  }
-  Http::FilterTrailersStatus encodeTrailers(Http::ResponseTrailerMap&) override {
-    return Http::FilterTrailersStatus::Continue;
-  }
-  Http::FilterMetadataStatus encodeMetadata(Http::MetadataMap&) override {
-    return Http::FilterMetadataStatus::Continue;
-  }
-  void setEncoderFilterCallbacks(Http::StreamEncoderFilterCallbacks& callbacks) override {
-    encoder_callbacks_ = &callbacks;
-  }
 
   void onDestroy() override {
     alive_->store(false);
     if (continue_cb_ != nullptr) {
       continue_cb_->cancel();
     }
-    if (callbacks_ != nullptr) {
+    if (decoder_callbacks_ != nullptr) {
       if (upstream_subscribed_) {
-        callbacks_->removeUpstreamWatermarkCallbacks(upstream_cb_);
+        decoder_callbacks_->removeUpstreamWatermarkCallbacks(upstream_cb_);
         upstream_subscribed_ = false;
       }
       if (downstream_subscribed_) {
-        callbacks_->removeDownstreamWatermarkCallbacks(downstream_cb_);
+        decoder_callbacks_->removeDownstreamWatermarkCallbacks(downstream_cb_);
         downstream_subscribed_ = false;
       }
     }
@@ -2153,19 +2146,19 @@ private:
   public:
     explicit DownstreamSubscriber(BidirectionalWatermarkObserverFilter& parent) : parent_(parent) {}
     void onAboveWriteBufferHighWatermark() override {
+      BidirectionalWatermarkCounts::Mode mode;
       {
         absl::MutexLock lock(parent_.state_->mutex);
         ++parent_.state_->downstream_high;
+        mode = parent_.state_->mode;
       }
-      if (parent_.state_->mode ==
-              BidirectionalWatermarkCounts::Mode::SelfUnsubscribeInDownstreamHighCallback &&
+      if (mode == BidirectionalWatermarkCounts::Mode::SelfUnsubscribeInDownstreamHighCallback &&
           parent_.is_target_stream_ && parent_.downstream_subscribed_) {
         parent_.downstream_subscribed_ = false;
-        parent_.callbacks_->removeDownstreamWatermarkCallbacks(*this);
+        parent_.decoder_callbacks_->removeDownstreamWatermarkCallbacks(*this);
         return;
       }
-      if (parent_.state_->mode ==
-              BidirectionalWatermarkCounts::Mode::StopAllAndWatermarkOnEncodeHeaders &&
+      if (mode == BidirectionalWatermarkCounts::Mode::StopAllAndWatermarkOnEncodeHeaders &&
           parent_.stopped_encode_headers_ && !parent_.scheduled_continue_ &&
           parent_.continue_cb_ != nullptr) {
         parent_.scheduled_continue_ = true;
@@ -2181,8 +2174,6 @@ private:
 
   std::shared_ptr<BidirectionalWatermarkCounts> state_;
   std::shared_ptr<std::atomic<bool>> alive_;
-  Http::StreamDecoderFilterCallbacks* callbacks_{nullptr};
-  Http::StreamEncoderFilterCallbacks* encoder_callbacks_{nullptr};
   Event::SchedulableCallbackPtr continue_cb_;
   UpstreamSubscriber upstream_cb_;
   DownstreamSubscriber downstream_cb_;
@@ -2248,11 +2239,12 @@ struct DownstreamWatermarkDriverState {
     });
     absl::MutexLock lock(mutex);
     auto cond = [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) { return lowered; };
-    ASSERT_TRUE(mutex.AwaitWithTimeout(absl::Condition(&cond), absl::Seconds(10)));
+    ASSERT_TRUE(mutex.AwaitWithTimeout(absl::Condition(&cond),
+                                       absl::FromChrono(TestUtility::DefaultTimeout)));
   }
 };
 
-class DownstreamPreResponseWatermarkFilter : public Http::StreamFilter {
+class DownstreamPreResponseWatermarkFilter : public Http::PassThroughFilter {
 public:
   explicit DownstreamPreResponseWatermarkFilter(
       std::shared_ptr<DownstreamWatermarkDriverState> state)
@@ -2272,40 +2264,11 @@ public:
     };
     return Http::FilterHeadersStatus::Continue;
   }
-  Http::FilterDataStatus decodeData(Buffer::Instance&, bool) override {
-    return Http::FilterDataStatus::Continue;
-  }
-  Http::FilterTrailersStatus decodeTrailers(Http::RequestTrailerMap&) override {
-    return Http::FilterTrailersStatus::Continue;
-  }
-  void setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) override {
-    decoder_callbacks_ = &callbacks;
-  }
-  Http::Filter1xxHeadersStatus encode1xxHeaders(Http::ResponseHeaderMap&) override {
-    return Http::Filter1xxHeadersStatus::Continue;
-  }
-  Http::FilterHeadersStatus encodeHeaders(Http::ResponseHeaderMap&, bool) override {
-    return Http::FilterHeadersStatus::Continue;
-  }
-  Http::FilterDataStatus encodeData(Buffer::Instance&, bool) override {
-    return Http::FilterDataStatus::Continue;
-  }
-  Http::FilterTrailersStatus encodeTrailers(Http::ResponseTrailerMap&) override {
-    return Http::FilterTrailersStatus::Continue;
-  }
-  Http::FilterMetadataStatus encodeMetadata(Http::MetadataMap&) override {
-    return Http::FilterMetadataStatus::Continue;
-  }
-  void setEncoderFilterCallbacks(Http::StreamEncoderFilterCallbacks& callbacks) override {
-    encoder_callbacks_ = &callbacks;
-  }
   void onDestroy() override { alive_->store(false); }
 
 private:
   std::shared_ptr<DownstreamWatermarkDriverState> state_;
   std::shared_ptr<std::atomic<bool>> alive_;
-  Http::StreamDecoderFilterCallbacks* decoder_callbacks_{nullptr};
-  Http::StreamEncoderFilterCallbacks* encoder_callbacks_{nullptr};
   bool raised_{false};
 };
 
@@ -2625,7 +2588,10 @@ TEST_P(StaticRouterOrClusterFiltersIntegrationTest,
        DeferredDownstreamWatermarkWithUpstreamEncoderStopAllAndWatermark) {
   autonomous_upstream_ = false;
   auto counts = std::make_shared<BidirectionalWatermarkCounts>();
-  counts->mode = BidirectionalWatermarkCounts::Mode::StopAllAndWatermarkOnEncodeHeaders;
+  {
+    absl::MutexLock lock(counts->mutex);
+    counts->mode = BidirectionalWatermarkCounts::Mode::StopAllAndWatermarkOnEncodeHeaders;
+  }
   BidirectionalWatermarkObserverFilterFactory factory(counts);
   Registry::InjectFactory<Server::Configuration::UpstreamHttpFilterConfigFactory> registration(
       factory);
@@ -2661,7 +2627,12 @@ typed_config:
   ASSERT_TRUE(counts->waitForCount(&BidirectionalWatermarkCounts::downstream_high, 2));
 
   ds_state->releaseBackpressure();
-  ASSERT_TRUE(counts->waitForCount(&BidirectionalWatermarkCounts::downstream_low, 2));
+  ASSERT_TRUE(response->waitForWithDispatcherRun(
+      [&]() {
+        absl::MutexLock lock(counts->mutex);
+        return counts->downstream_low >= 2;
+      },
+      "downstream low watermarks", TestUtility::DefaultTimeout));
 
   upstream_request_->encodeData("tail", true);
   ASSERT_TRUE(response->waitForEndStream());
@@ -2677,7 +2648,10 @@ TEST_P(StaticRouterOrClusterFiltersIntegrationTest,
        PrePoolEncoderHighWatermarkNotStolenByDownstreamBackpressure) {
   autonomous_upstream_ = false;
   auto counts = std::make_shared<BidirectionalWatermarkCounts>();
-  counts->mode = BidirectionalWatermarkCounts::Mode::PrePoolEncoderHighThenTriggerLow;
+  {
+    absl::MutexLock lock(counts->mutex);
+    counts->mode = BidirectionalWatermarkCounts::Mode::PrePoolEncoderHighThenTriggerLow;
+  }
   BidirectionalWatermarkObserverFilterFactory factory(counts);
   Registry::InjectFactory<Server::Configuration::UpstreamHttpFilterConfigFactory> registration(
       factory);
@@ -2737,7 +2711,10 @@ TEST_P(StaticRouterOrClusterFiltersIntegrationTest,
        SelfUnsubscribeInDownstreamWatermarkCallbackDoesNotUaf) {
   autonomous_upstream_ = false;
   auto counts = std::make_shared<BidirectionalWatermarkCounts>();
-  counts->mode = BidirectionalWatermarkCounts::Mode::SelfUnsubscribeInDownstreamHighCallback;
+  {
+    absl::MutexLock lock(counts->mutex);
+    counts->mode = BidirectionalWatermarkCounts::Mode::SelfUnsubscribeInDownstreamHighCallback;
+  }
   BidirectionalWatermarkObserverFilterFactory factory(counts);
   Registry::InjectFactory<Server::Configuration::UpstreamHttpFilterConfigFactory> registration(
       factory);
@@ -2778,8 +2755,11 @@ TEST_P(StaticRouterOrClusterFiltersIntegrationTest,
        ResetAndLocalReplyWhileAboveHighWatermarkReuseH2Connection) {
   autonomous_upstream_ = false;
   auto counts = std::make_shared<BidirectionalWatermarkCounts>();
-  counts->target_path = "/local-reply";
-  counts->mode = BidirectionalWatermarkCounts::Mode::RaiseDecoderHighAndLocalReplyInDecodeHeaders;
+  {
+    absl::MutexLock lock(counts->mutex);
+    counts->target_path = "/local-reply";
+    counts->mode = BidirectionalWatermarkCounts::Mode::RaiseDecoderHighAndLocalReplyInDecodeHeaders;
+  }
   BidirectionalWatermarkObserverFilterFactory factory(counts);
   Registry::InjectFactory<Server::Configuration::UpstreamHttpFilterConfigFactory> registration(
       factory);
@@ -2889,6 +2869,96 @@ TEST_P(StaticRouterOrClusterFiltersIntegrationTest,
     EXPECT_EQ("200", ok_resp->headers().getStatusValue());
     EXPECT_EQ("ok", ok_resp->body());
   }
+
+  cleanupUpstreamAndDownstream();
+}
+
+// Verifies bidirectional watermark propagation with an HTTP/1.1 upstream connection (where
+// readDisable() acts at connection granularity rather than HTTP/2 stream granularity).
+TEST_P(StaticRouterOrClusterFiltersIntegrationTest,
+       BidirectionalWatermarkPropagationHttp1Upstream) {
+  autonomous_upstream_ = false;
+  setUpstreamProtocol(Http::CodecType::HTTP1);
+  auto counts = std::make_shared<BidirectionalWatermarkCounts>();
+  BidirectionalWatermarkObserverFilterFactory factory(counts);
+  Registry::InjectFactory<Server::Configuration::UpstreamHttpFilterConfigFactory> registration(
+      factory);
+
+  config_helper_.setBufferLimits(1024, 1024);
+  addStaticTypedConfigFilter(
+      "envoy.test.bidirectional_watermark_observer",
+      test::integration::filters::BidirectionalWatermarkObserverFilterConfig());
+  addCodecFilter();
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  Http::TestRequestHeaderMapImpl post_headers{
+      {":method", "POST"}, {":path", "/"}, {":scheme", "http"}, {":authority", "host"}};
+  auto encoder_decoder = codec_client_->startRequest(post_headers);
+  request_encoder_ = &encoder_decoder.first;
+  auto response = std::move(encoder_decoder.second);
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
+
+  // 1. Request direction: pause the HTTP/1 upstream socket and pump chunks until TCP buffers fill
+  // and Envoy raises the upstream write buffer high watermark.
+  ASSERT_TRUE(fake_upstream_connection_->readDisable(true));
+  const std::string chunk(256 * 1024, 'a');
+  size_t total_sent = 0;
+  bool upstream_high_seen = false;
+  for (int i = 0; i < 256 && !upstream_high_seen; ++i) {
+    codec_client_->sendData(*request_encoder_, chunk, false);
+    total_sent += chunk.size();
+    upstream_high_seen = response->waitForWithDispatcherRun(
+        [&]() {
+          absl::MutexLock lock(counts->mutex);
+          return counts->upstream_high >= 1;
+        },
+        "upstream high watermark", std::chrono::milliseconds(50));
+  }
+  ASSERT_TRUE(upstream_high_seen);
+  test_server_->waitForCounter("cluster.cluster_0.upstream_flow_control_backed_up_total", Ge(1));
+
+  // Resume upstream reads and verify the full request drains and lowers the watermark.
+  ASSERT_TRUE(fake_upstream_connection_->readDisable(false));
+  codec_client_->sendData(*request_encoder_, "", true);
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  EXPECT_EQ(total_sent, upstream_request_->bodyLength());
+  ASSERT_TRUE(response->waitForWithDispatcherRun(
+      [&]() {
+        absl::MutexLock lock(counts->mutex);
+        return counts->upstream_low >= 1;
+      },
+      "upstream low watermark", TestUtility::DefaultTimeout));
+
+  // 2. Response direction: pause downstream HTTP/2 stream reads and send response data over HTTP/1.
+  request_encoder_->getStream().readDisable(true);
+  const std::string large_response(1024 * 1024, 'b');
+  upstream_request_->encodeHeaders(default_response_headers_, false);
+  upstream_request_->encodeData(large_response, false);
+  ASSERT_TRUE(counts->waitForCount(&BidirectionalWatermarkCounts::downstream_high, 1));
+  test_server_->waitForCounter("cluster.cluster_0.upstream_flow_control_paused_reading_total",
+                               Ge(1));
+  {
+    absl::MutexLock lock(counts->mutex);
+    EXPECT_EQ(test_server_->counter("cluster.cluster_0.upstream_flow_control_paused_reading_total")
+                  ->value(),
+              static_cast<uint64_t>(counts->downstream_high));
+  }
+
+  request_encoder_->getStream().readDisable(false);
+  ASSERT_TRUE(response->waitForWithDispatcherRun(
+      [&]() {
+        absl::MutexLock lock(counts->mutex);
+        return counts->downstream_low >= 1;
+      },
+      "downstream low watermark", TestUtility::DefaultTimeout));
+  upstream_request_->encodeData("end", true);
+  ASSERT_TRUE(response->waitForEndStream());
+  ASSERT_TRUE(response->complete());
+  EXPECT_EQ(large_response + "end", response->body());
 
   cleanupUpstreamAndDownstream();
 }
