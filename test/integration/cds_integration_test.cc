@@ -472,11 +472,20 @@ TEST_P(CdsIntegrationTest, CdsClusterWithThreadAwareLbCycleUpDownUp) {
   cleanupUpstreamAndDownstream();
 }
 
+// Only the unified SotW mux reuses unchanged decodes.
+class CdsUnifiedSotwIntegrationTest : public CdsIntegrationTest {};
+
+INSTANTIATE_TEST_SUITE_P(
+    IpVersionsClientTypeUnifiedSotwDeferredCluster, CdsUnifiedSotwIntegrationTest,
+    testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                     testing::ValuesIn(TestEnvironment::getsGrpcVersionsForTest()),
+                     testing::Values(Grpc::SotwOrDelta::UnifiedSotw), testing::Values(true, false)),
+    Grpc::DeltaSotwDeferredClustersIntegrationParamTest::protocolTestParamsToString);
+
 // With reuse_unchanged_resources set, re-sending a byte-identical resource set reuses its decode
 // and keeps the clusters serving, and a later update that adds a cluster next to the unchanged one
-// is applied. The legacy SotW mux and delta subscriptions ignore the field, so they take the same
-// steps without reuse.
-TEST_P(CdsIntegrationTest, ReuseUnchangedResourcesIdenticalResendThenAddCluster) {
+// is applied.
+TEST_P(CdsUnifiedSotwIntegrationTest, ReuseUnchangedResourcesIdenticalResendThenAddCluster) {
   config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
     bootstrap.mutable_dynamic_resources()
         ->mutable_cds_config()
@@ -490,21 +499,15 @@ TEST_P(CdsIntegrationTest, ReuseUnchangedResourcesIdenticalResendThenAddCluster)
   const uint64_t added = test_server_->counter("cluster_manager.cluster_added")->value();
   const uint64_t modified = test_server_->counter("cluster_manager.cluster_modified")->value();
   const uint64_t updates = test_server_->counter("cluster_manager.cds.update_success")->value();
-  // Only the unified SotW mux reuses decodes.
-  const bool reuse = sotwOrDelta() == Grpc::SotwOrDelta::UnifiedSotw;
   const std::string reuse_hits = "cluster_manager.cds.control_plane.resource_reuse_hit";
-  const uint64_t hits = reuse ? test_server_->counter(reuse_hits)->value() : 0;
+  const uint64_t hits = test_server_->counter(reuse_hits)->value();
 
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "55", {}, {}, {}));
   sendClusterDiscoveryResponse({cluster1_}, {cluster1_}, {}, "56");
   test_server_->waitForCounter("cluster_manager.cds.update_success", Ge(updates + 1));
   EXPECT_EQ(added, test_server_->counter("cluster_manager.cluster_added")->value());
   EXPECT_EQ(modified, test_server_->counter("cluster_manager.cluster_modified")->value());
-  if (reuse) {
-    EXPECT_EQ(hits + 1, test_server_->counter(reuse_hits)->value());
-  } else {
-    EXPECT_EQ(nullptr, test_server_->counter(reuse_hits));
-  }
+  EXPECT_EQ(hits + 1, test_server_->counter(reuse_hits)->value());
 
   testRouterHeaderOnlyRequestAndResponse(nullptr, UpstreamIndex1, "/cluster1");
   cleanupUpstreamAndDownstream();

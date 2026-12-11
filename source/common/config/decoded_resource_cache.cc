@@ -28,10 +28,6 @@ DecodedResourceCache::decode(const OpaqueResourceDecoderSharedPtr& resource_deco
     RETURN_IF_NOT_OK_REF(decoded.status());
     return DecodedResourcePtr(std::move(decoded.value()));
   }
-  if (decoder_.lock() != resource_decoder) {
-    previous_.clear();
-    decoder_ = resource_decoder;
-  }
   std::string key = keyOf(resource);
   if (auto it = current_.find(key); it != current_.end()) {
     // The same bytes twice in one update: reuse, the subscriber reports duplicates.
@@ -78,7 +74,6 @@ void DecodedResourceCache::endUpdate() {
 void DecodedResourceCache::clear() {
   previous_.clear();
   current_.clear();
-  decoder_.reset();
 }
 
 } // namespace Config

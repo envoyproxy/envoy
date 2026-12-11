@@ -44,8 +44,8 @@ public:
   static DecodedResourceCacheStats generateStats(Stats::Scope& scope);
 
   /**
-   * Decodes `resource`, or reuses the previous decode of identical bytes by the same decoder.
-   * `version` is the update's version. Requires stats.
+   * Decodes `resource`, or reuses the previous decode of identical bytes. Every call must pass
+   * the same decoder. `version` is the update's version. Requires stats.
    */
   absl::StatusOr<DecodedResourcePtr> decode(const OpaqueResourceDecoderSharedPtr& resource_decoder,
                                             const Protobuf::Any& resource,
@@ -102,8 +102,6 @@ private:
   static std::string keyOf(const Protobuf::Any& resource);
 
   const DecodedResourceCacheStats* const stats_;
-  // The decoder that built previous_; decodes by another decoder may validate differently.
-  std::weak_ptr<OpaqueResourceDecoder> decoder_;
   Map previous_;
   Map current_;
 };

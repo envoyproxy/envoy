@@ -62,9 +62,19 @@ TEST_P(AdsIntegrationTest, BasicClusterInitialWarming) {
   test_server_->waitForGauge("cluster.cluster_0.warming_state", Eq(0));
 }
 
+class AdsReuseUnchangedResourcesIntegrationTest : public AdsIntegrationTest {};
+
+INSTANTIATE_TEST_SUITE_P(
+    IpVersionsClientTypeDeltaUnified, AdsReuseUnchangedResourcesIntegrationTest,
+    testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                     testing::ValuesIn(TestEnvironment::getsGrpcVersionsForTest()),
+                     testing::Values(Grpc::SotwOrDelta::Sotw, Grpc::SotwOrDelta::UnifiedSotw,
+                                     Grpc::SotwOrDelta::Delta, Grpc::SotwOrDelta::UnifiedDelta)),
+    AdsReuseUnchangedResourcesIntegrationTest::protocolTestParamsToString);
+
 // With reuse_unchanged_resources on the ADS config, a resend of an unchanged cluster reuses its
 // decode on the unified SotW mux only.
-TEST_P(AdsIntegrationTest, ReuseUnchangedResources) {
+TEST_P(AdsReuseUnchangedResourcesIntegrationTest, ReuseUnchangedResources) {
   config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
     bootstrap.mutable_dynamic_resources()->mutable_ads_config()->set_reuse_unchanged_resources(
         true);

@@ -178,16 +178,6 @@ TEST_F(DecodedResourceCacheTest, MissesAndHitsAreCounted) {
   EXPECT_EQ(3, store_.counter("control_plane.resource_reuse_miss").value());
 }
 
-// Decoders may validate differently, so a decode by another decoder is not reused.
-TEST_F(DecodedResourceCacheTest, AnotherDecoderDecodesAgain) {
-  decode(clusterAny("a", 1), "v1");
-  cache_.endUpdate();
-  decoder_ = makeDecoder();
-  decode(clusterAny("a", 1), "v2");
-  EXPECT_EQ(2, decodes_);
-  EXPECT_EQ(0, hits());
-}
-
 TEST_F(DecodedResourceCacheTest, ClearForgetsEveryDecode) {
   decode(clusterAny("a", 1), "v1");
   cache_.endUpdate();

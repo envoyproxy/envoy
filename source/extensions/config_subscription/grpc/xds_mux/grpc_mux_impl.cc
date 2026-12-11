@@ -389,10 +389,12 @@ void GrpcMuxImpl<S, F, RQ, RS>::genericHandleResponse(const std::string& type_ur
     }
   }
 
-  pausable_ack_queue_.push(sub->second->handleResponse(response_proto));
+  // Watch callbacks may add a type, which invalidates `sub`; the state itself stays put.
+  S& sub_state = *sub->second;
+  pausable_ack_queue_.push(sub_state.handleResponse(response_proto));
   if (!watchMapFor(type_url).hasWatches()) {
     // The last watch may have gone during this update, or before the response arrived.
-    sub->second->onAllWatchesRemoved();
+    sub_state.onAllWatchesRemoved();
   }
   trySendDiscoveryRequests();
   Memory::Utils::tryShrinkHeap();
