@@ -223,7 +223,7 @@ TEST_F(DatadogTracerSpanTest, SetTagResourceName) {
 }
 
 TEST_F(DatadogTracerSpanTest, SetTagServiceNameWithoutOverride) {
-  // Without a configured service_name_override, "service.name" is an ordinary
+  // Without a configured service_name_override_tag, "service.name" is an ordinary
   // tag and does not change the span's service name.
   Span span(tracer_.create_span());
 
@@ -241,7 +241,7 @@ TEST_F(DatadogTracerSpanTest, SetTagServiceNameWithoutOverride) {
 }
 
 TEST_F(DatadogTracerSpanTest, SetTagServiceNameWithOverride) {
-  // The configured service_name_override tag sets the span's service name, and
+  // The tag named by service_name_override_tag sets the span's service name, and
   // is also recorded as a tag.
   Span span(tracer_.create_span(), false, "service.name");
 
@@ -277,7 +277,7 @@ TEST_F(DatadogTracerSpanTest, SetTagServiceNameWithCustomOverride) {
   EXPECT_TRUE(test_logger_->errors().empty());
 }
 
-TEST_F(DatadogTracerSpanTest, SpawnChildInheritsServiceNameOverride) {
+TEST_F(DatadogTracerSpanTest, SpawnChildInheritsServiceNameOverrideTag) {
   Span parent(tracer_.create_span(), false, "dd.service");
   auto child = parent.spawnChild(Tracing::MockConfig{}, "child", time_.timeSystem().systemTime());
 

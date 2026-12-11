@@ -33,12 +33,12 @@ namespace Datadog {
 class Span : public Tracing::Span {
 public:
   /**
-   * @param service_name_override name of the tag whose value also sets the
+   * @param service_name_override_tag name of the tag whose value also sets the
    * span's service name, or empty to disable. Copied, because a span may
    * outlive the tracer that created it.
    */
   explicit Span(datadog::tracing::Span&& span, bool use_local_decision = false,
-                absl::string_view service_name_override = {});
+                absl::string_view service_name_override_tag = {});
 
   const datadog::tracing::Optional<datadog::tracing::Span>& impl() const;
 
@@ -62,7 +62,7 @@ public:
 private:
   datadog::tracing::Optional<datadog::tracing::Span> span_;
   const bool use_local_decision_{false};
-  const std::string service_name_override_;
+  const std::string service_name_override_tag_;
 };
 
 } // namespace Datadog

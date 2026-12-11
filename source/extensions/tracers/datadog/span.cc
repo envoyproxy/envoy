@@ -35,9 +35,9 @@ private:
 } // namespace
 
 Span::Span(datadog::tracing::Span&& span, bool use_local_decision,
-           absl::string_view service_name_override)
+           absl::string_view service_name_override_tag)
     : span_(std::move(span)), use_local_decision_(use_local_decision),
-      service_name_override_(service_name_override) {}
+      service_name_override_tag_(service_name_override_tag) {}
 
 const datadog::tracing::Optional<datadog::tracing::Span>& Span::impl() const { return span_; }
 
@@ -66,8 +66,8 @@ void Span::setTag(absl::string_view name, absl::string_view value) {
     // resource name directly; so, here if the tag name is "resource.name", we
     // actually set the resource name instead of setting a tag.
     span_->set_resource_name(value);
-  } else if (name == service_name_override_) {
-    // The configured service_name_override tag (e.g. set via custom_tags) also
+  } else if (name == service_name_override_tag_) {
+    // The tag named by service_name_override_tag (e.g. set via custom_tags) also
     // sets the Datadog service name. The tag is kept for anyone filtering on it.
     span_->set_service_name(value);
     span_->set_tag(name, value);
@@ -122,7 +122,7 @@ Tracing::SpanPtr Span::spawnChild(const Tracing::Config&, const std::string& nam
   config.resource = name;
   config.start = estimateTime(start_time);
 
-  return std::make_unique<Span>(span_->create_child(config), false, service_name_override_);
+  return std::make_unique<Span>(span_->create_child(config), false, service_name_override_tag_);
 }
 
 void Span::setSampled(bool sampled) {

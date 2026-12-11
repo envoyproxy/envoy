@@ -152,7 +152,7 @@ TEST_F(DatadogConfigTest, ConfigureViaFactory) {
   EXPECT_NE(nullptr, datadog_tracer);
 }
 
-TEST_F(DatadogConfigTest, ServiceNameOverrideViaFactory) {
+TEST_F(DatadogConfigTest, ServiceNameOverrideTagViaFactory) {
   NiceMock<Server::Configuration::MockTracerFactoryContext> context;
   context.server_factory_context_.cluster_manager_.initializeClusters({"fake_cluster"}, {});
 
@@ -163,7 +163,7 @@ TEST_F(DatadogConfigTest, ServiceNameOverrideViaFactory) {
       "@type": type.googleapis.com/envoy.config.trace.v3.DatadogConfig
       collector_cluster: fake_cluster
       service_name: fake_file
-      service_name_override: dd.service
+      service_name_override_tag: dd.service
    )EOF");
 
   DatadogTracerFactory factory;

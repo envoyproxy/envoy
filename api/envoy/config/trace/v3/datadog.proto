@@ -56,5 +56,5 @@ message DatadogConfig {
   // setting this to ``service.name`` lets a route set its own service name with a ``service.name``
   // custom tag. If empty (the default), no tag overrides the service name and
   // :ref:`service_name <envoy_v3_api_field_config.trace.v3.DatadogConfig.service_name>` is used.
-  string service_name_override = 5;
+  string service_name_override_tag = 5;
 }

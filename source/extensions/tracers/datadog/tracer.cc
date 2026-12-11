@@ -72,8 +72,8 @@ Tracer::Tracer(const std::string& collector_cluster, const std::string& collecto
                const datadog::tracing::TracerConfig& config,
                Upstream::ClusterManager& cluster_manager, Stats::Scope& scope,
                ThreadLocal::SlotAllocator& thread_local_slot_allocator, TimeSource& time_source,
-               const std::string& service_name_override)
-    : tracer_stats_(makeTracerStats(scope)), service_name_override_(service_name_override),
+               const std::string& service_name_override_tag)
+    : tracer_stats_(makeTracerStats(scope)), service_name_override_tag_(service_name_override_tag),
       thread_local_slot_(
           ThreadLocal::TypedSlot<ThreadLocalTracer>::makeUnique(thread_local_slot_allocator)) {
   const bool allow_added_via_api = true;
@@ -129,7 +129,7 @@ Tracing::SpanPtr Tracer::startSpan(const Tracing::Config&, Tracing::TraceContext
         int(datadog::tracing::SamplingPriority::USER_DROP));
   }
 
-  return std::make_unique<Span>(std::move(span), use_local_decision, service_name_override_);
+  return std::make_unique<Span>(std::move(span), use_local_decision, service_name_override_tag_);
 }
 
 datadog::tracing::Span Tracer::extractOrCreateSpan(datadog::tracing::Tracer& tracer,

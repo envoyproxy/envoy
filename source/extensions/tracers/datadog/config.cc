@@ -65,7 +65,7 @@ Tracing::DriverSharedPtr DatadogTracerFactory::createTracerDriverTyped(
       proto_config.collector_cluster(), makeCollectorReferenceHost(proto_config),
       makeConfig(proto_config), factory_context.clusterManager(), factory_context.scope(),
       factory_context.threadLocal(), factory_context.timeSource(),
-      proto_config.service_name_override());
+      proto_config.service_name_override_tag());
 }
 
 /**
