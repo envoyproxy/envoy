@@ -85,6 +85,31 @@ matcher_list:
                                                                              input_value));
 }
 
+// Typed configs, as JSON, of built-in inputs that are in neither RBAC filter's list.
+inline constexpr absl::string_view SourceTypeInputConfig =
+    R"({"@type": "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.SourceTypeInput"})";
+inline constexpr absl::string_view QueryParamInputConfig =
+    R"({"@type": "type.googleapis.com/envoy.type.matcher.v3.HttpRequestQueryParamMatchInput", "query_param": "foo"})";
+
+// A matcher that allows when the input with typed config input_config, as JSON, is "bar".
+inline xds::type::matcher::v3::Matcher builtInInputMatcher(absl::string_view input_config) {
+  return TestUtility::parseYaml<xds::type::matcher::v3::Matcher>(fmt::format(R"EOF(
+matcher_tree:
+  input:
+    name: input
+    typed_config: {}
+  exact_match_map:
+    map:
+      "bar":
+        action:
+          name: action
+          typed_config:
+            '@type': type.googleapis.com/envoy.config.rbac.v3.Action
+            name: allow
+)EOF",
+                                                                             input_config));
+}
+
 } // namespace RBAC
 } // namespace Common
 } // namespace Filters

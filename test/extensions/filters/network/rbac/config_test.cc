@@ -254,6 +254,29 @@ TEST_F(RoleBasedAccessControlNetworkFilterConfigFactoryTest, ExtensionInput) {
   }
 }
 
+// A built-in input outside the list is accepted only when its stage is the connection.
+TEST_F(RoleBasedAccessControlNetworkFilterConfigFactoryTest, BuiltInInputsWithStage) {
+  envoy::extensions::filters::network::rbac::v3::RBAC config{};
+  config.set_stat_prefix("test");
+
+  Stats::IsolatedStoreImpl store;
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  *config.mutable_matcher() =
+      Filters::Common::RBAC::builtInInputMatcher(Filters::Common::RBAC::SourceTypeInputConfig);
+  EXPECT_NO_THROW(
+      std::ignore = std::make_shared<RoleBasedAccessControlFilterConfig>(
+          config, *store.rootScope(), context, ProtobufMessage::getStrictValidationVisitor()));
+
+  *config.mutable_matcher() =
+      Filters::Common::RBAC::builtInInputMatcher(Filters::Common::RBAC::QueryParamInputConfig);
+  EXPECT_THROW_WITH_REGEX(
+      std::ignore = std::make_shared<RoleBasedAccessControlFilterConfig>(
+          config, *store.rootScope(), context, ProtobufMessage::getStrictValidationVisitor()),
+      Envoy::EnvoyException,
+      "RBAC network filter cannot match "
+      "'type.googleapis.com/envoy.type.matcher.v3.HttpRequestQueryParamMatchInput'");
+}
+
 } // namespace RBACFilter
 } // namespace NetworkFilters
 } // namespace Extensions

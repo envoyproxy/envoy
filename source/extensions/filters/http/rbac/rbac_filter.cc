@@ -2,10 +2,8 @@
 
 #include "envoy/stats/scope.h"
 
-#include "source/common/http/matching/inputs.h"
 #include "source/common/http/utility.h"
 #include "source/common/network/matching/inputs.h"
-#include "source/common/ssl/matching/inputs.h"
 
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
@@ -16,40 +14,8 @@ namespace Extensions {
 namespace HttpFilters {
 namespace RBACFilter {
 
-// Define the static allowed_inputs_set
+// Inputs with no fixed stage that this filter accepts.
 const absl::flat_hash_set<std::string> ActionValidationVisitor::allowed_inputs_set_{
-    {TypeUtil::descriptorFullNameToTypeUrl(
-        envoy::extensions::matching::common_inputs::network::v3::DestinationIPInput::descriptor()
-            ->full_name())},
-    {TypeUtil::descriptorFullNameToTypeUrl(
-        envoy::extensions::matching::common_inputs::network::v3::DestinationPortInput::descriptor()
-            ->full_name())},
-    {TypeUtil::descriptorFullNameToTypeUrl(
-        envoy::extensions::matching::common_inputs::network::v3::SourceIPInput::descriptor()
-            ->full_name())},
-    {TypeUtil::descriptorFullNameToTypeUrl(
-        envoy::extensions::matching::common_inputs::network::v3::SourcePortInput::descriptor()
-            ->full_name())},
-    {TypeUtil::descriptorFullNameToTypeUrl(
-        envoy::extensions::matching::common_inputs::network::v3::DirectSourceIPInput::descriptor()
-            ->full_name())},
-    {TypeUtil::descriptorFullNameToTypeUrl(
-        envoy::extensions::matching::common_inputs::network::v3::ServerNameInput::descriptor()
-            ->full_name())},
-    {TypeUtil::descriptorFullNameToTypeUrl(
-        envoy::extensions::matching::common_inputs::network::v3::NetworkNamespaceInput::descriptor()
-            ->full_name())},
-    {TypeUtil::descriptorFullNameToTypeUrl(
-        envoy::type::matcher::v3::HttpRequestHeaderMatchInput::descriptor()->full_name())},
-    {TypeUtil::descriptorFullNameToTypeUrl(
-        envoy::extensions::matching::common_inputs::ssl::v3::UriSanInput::descriptor()
-            ->full_name())},
-    {TypeUtil::descriptorFullNameToTypeUrl(
-        envoy::extensions::matching::common_inputs::ssl::v3::DnsSanInput::descriptor()
-            ->full_name())},
-    {TypeUtil::descriptorFullNameToTypeUrl(
-        envoy::extensions::matching::common_inputs::ssl::v3::SubjectInput::descriptor()
-            ->full_name())},
     {TypeUtil::descriptorFullNameToTypeUrl(
         envoy::extensions::matching::common_inputs::network::v3::DynamicMetadataInput::descriptor()
             ->full_name())},
@@ -62,8 +28,8 @@ const absl::flat_hash_set<std::string> ActionValidationVisitor::allowed_inputs_s
 absl::Status ActionValidationVisitor::performDataInputValidation(
     const Matcher::DataInputFactory<Http::HttpMatchingData>& data_input,
     absl::string_view type_url) {
-  if (allowed_inputs_set_.contains(type_url) ||
-      data_input.availableAt() <= Matcher::DataInputStage::RequestHeaders) {
+  if (data_input.availableAt() <= Matcher::DataInputStage::RequestHeaders ||
+      allowed_inputs_set_.contains(type_url)) {
     return absl::OkStatus();
   }
 

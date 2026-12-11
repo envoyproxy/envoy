@@ -29,6 +29,11 @@ public:
     return std::make_unique<ProtoType>();
   }
 
+  // Inputs built on this factory read only connection data.
+  Matcher::DataInputStage availableAt() const override {
+    return Matcher::DataInputStage::Connection;
+  }
+
 private:
   const std::string name_;
 };
