@@ -78,6 +78,21 @@ absl::string_view mapFormatType(absl::string_view type) {
   return "";
 }
 
+// Validates an RFC 6838 MIME type or subtype token (`restricted-name`).
+bool isValidMimeName(absl::string_view name) {
+  if (name.empty() || !absl::ascii_isalnum(static_cast<unsigned char>(name.front()))) {
+    return false;
+  }
+  constexpr absl::string_view ExtraChars = "!#$&-^_.+";
+  for (const char c : name) {
+    if (!absl::ascii_isalnum(static_cast<unsigned char>(c)) &&
+        ExtraChars.find(c) == absl::string_view::npos) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Normalizes a Gemini `responseMimeType` (stripping optional `;...` parameters).
 absl::string_view mapMimeType(absl::string_view mime_type) {
   const size_t semicolon = mime_type.find(';');
@@ -85,17 +100,26 @@ absl::string_view mapMimeType(absl::string_view mime_type) {
     mime_type = mime_type.substr(0, semicolon);
   }
   mime_type = absl::StripAsciiWhitespace(mime_type);
-  if (absl::EqualsIgnoreCase(mime_type, "application/json") ||
-      absl::EndsWithIgnoreCase(mime_type, "+json")) {
+  const size_t slash = mime_type.find('/');
+  if (slash == absl::string_view::npos) {
+    return "";
+  }
+  const absl::string_view type = mime_type.substr(0, slash);
+  const absl::string_view subtype = mime_type.substr(slash + 1);
+  if (!isValidMimeName(type) || !isValidMimeName(subtype)) {
+    return "";
+  }
+  if ((absl::EqualsIgnoreCase(type, "application") && absl::EqualsIgnoreCase(subtype, "json")) ||
+      absl::EndsWithIgnoreCase(subtype, "+json")) {
     return OutputTypeJson;
   }
-  if (absl::StartsWithIgnoreCase(mime_type, "image/")) {
+  if (absl::EqualsIgnoreCase(type, "image")) {
     return OutputTypeImage;
   }
-  if (absl::StartsWithIgnoreCase(mime_type, "audio/")) {
+  if (absl::EqualsIgnoreCase(type, "audio")) {
     return OutputTypeSpeech;
   }
-  if (absl::StartsWithIgnoreCase(mime_type, "text/")) {
+  if (absl::EqualsIgnoreCase(type, "text")) {
     return OutputTypeText;
   }
   return "";
