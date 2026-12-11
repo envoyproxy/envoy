@@ -85,6 +85,12 @@ on:
         description: With `live`, end the window of JUnit XML N hours ago rather than now.
         type: number
         default: 0
+      junit-reindex:
+        description: >-
+          With `live`, make the index of each month of the JUnit window again from all of its runs,
+          rather than add to it.
+        type: boolean
+        default: false
       junit-collect-again-before:
         description: >-
           With `live`, collect the runs of the window created before this time (ISO 8601, UTC)
@@ -106,6 +112,8 @@ env:
   ONCALL_SHA256: 0799ad45dc564bf33371b70f25105cf3235892a811f72ae589359c4048402cb1
   # Where the report data is kept within the postsubmit artifact bucket
   PREFIX: stats
+  # Where what was fetched of the reviews of the open PRs is kept within it, for the next run
+  REVIEWS_KEPT: cache/oncall/reviews.json
   PERIOD: >-
     ${{ inputs.period
         || ((github.event.schedule == '31 2 * * 0' || github.event.schedule == '1 3 1 * *') && 'month')
@@ -299,9 +307,8 @@ jobs:
         token: ${{ secrets.SLACK_BOT_TOKEN }}
         payload: ${{ needs.postsubmit.outputs.slack }}
 
-  # The data of the CI site and the badges, kept current. Each job has its own concurrency
-  # group, so that a slow one only holds up itself, and a run waits for the last one's, with only
-  # the newest waiting.
+  # The data of the CI site and the badges, kept current. The jobs which make it see no key, and
+  # hand what they made to the one which uploads it all.
 
   live:
     # This month so far, from the checks of its commits, as is reported on above. The jobs of
@@ -338,11 +345,49 @@ jobs:
         curl -sSfL -o known-jobs.json \
             "https://storage.googleapis.com/${BUCKET}/${PREFIX}/jobs/${MONTH}.json" \
             || rm -f known-jobs.json
+    - name: Which branches have commits
+      # The report asks GitHub for the commits of each branch on its own, which costs as much
+      # for a branch with none, as most release branches have in a month. So only those whose
+      # newest commit is of this month are asked for, which one request says of them all.
+      id: branches
+      env:
+        GH_TOKEN: ${{ github.token }}
+        MONTH: ${{ steps.month.outputs.value }}
+        REPO: ${{ github.repository }}
+      run: |
+        # All of them if they cannot be listed, as the report leaves out those with no commits.
+        BRANCHES="main,release/v*"
+        if refs="$(gh api graphql -F owner="${REPO%/*}" -F name="${REPO#*/}" -f query='
+                query($owner: String!, $name: String!) {
+                  repository(owner: $owner, name: $name) {
+                    refs(refPrefix: "refs/heads/release/", first: 100) {
+                      pageInfo { hasNextPage }
+                      nodes { name target { ... on Commit { committedDate } } }
+                    }
+                  }
+                }' --jq '.data.repository.refs | select(.pageInfo.hasNextPage | not) | .nodes')" \
+                && [[ -n "$refs" ]]; then
+            # Newest version first, as the report has them.
+            BRANCHES="$(jq -r --arg since "${MONTH}-01T00:00:00Z" '
+                [.[]
+                 | select(.name | test("^v"))
+                 | select((.target.committedDate // "") >= $since)
+                 | .name]
+                | sort_by([scan("\\d+") | tonumber])
+                | reverse
+                | ["main"] + map("release/\(.)")
+                | join(",")' <<< "$refs")"
+        else
+            echo "::warning::The release branches could not be listed, so all of them are reported on"
+        fi
+        echo "$BRANCHES"
+        echo "value=${BRANCHES}" >> "${GITHUB_OUTPUT}"
     - id: report
       uses: *ts-envoy-ci-report
       with:
         period: month
         date: ${{ steps.month.outputs.value }}-01
+        branches: ${{ steps.branches.outputs.value }}
         jobs: ${{ hashFiles('known-jobs.json') != '' && 'known-jobs.json' || '' }}
         jobs-path: ci-report-jobs.json
         summary: false
@@ -354,112 +399,19 @@ jobs:
           ci-report-jobs.json
         retention-days: 1
 
-  live-upload:
-    # Uploaded only if it changed, but for when it was made, and with a short cache lifetime, as
-    # it is replaced in place. With the badges, which are of it and of last month. Separate from
-    # the report so that only this job sees the key.
-    needs: live
-    concurrency:
-      group: ${{ github.workflow }}-live-upload
-      cancel-in-progress: false
-    permissions:
-      contents: read
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
-      with:
-        sparse-checkout: ci/report
-        path: source
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-      with:
-        name: ci-report-live
-    - name: What has changed
-      id: changed
-      env:
-        BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
-        FRAME: ${{ needs.live.outputs.frame }}
-      run: |
-        if [[ -z "$BUCKET" ]]; then
-            echo "::error::No artifact bucket configured"
-            exit 1
-        fi
-        if ! [[ "$FRAME" =~ ^month-([0-9]{4}-[0-9]{2})$ ]]; then
-            echo "::error::Unexpected report name (${FRAME})"
-            exit 1
-        fi
-        MONTH="${BASH_REMATCH[1]}"
-        echo "month=${MONTH}" >> "${GITHUB_OUTPUT}"
-        BASE="https://storage.googleapis.com/${BUCKET}/${PREFIX}"
-        curl -sSfL -o kept-report.json "${BASE}/month/${MONTH}.json" || echo '{}' > kept-report.json
-        curl -sSfL -o kept-jobs.json "${BASE}/jobs/${MONTH}.json" || echo '{}' > kept-jobs.json
-        # The two months before, which the last 30 days can reach into, for the badges. A month
-        # which is not there was before there were reports, but one which could not be fetched
-        # stops the run, rather than the badges being of only some of their days.
-        mkdir -p earlier
-        for ago in 1 2; do
-            EARLIER="$(date -u -d "${MONTH}-01 -${ago} month" +%Y-%m)"
-            STATUS="$(curl -sSL --retry 3 -o "earlier/${EARLIER}.json" -w '%{http_code}' \
-                "${BASE}/month/${EARLIER}.json" || :)"
-            case "$STATUS" in
-                200) ;;
-                403|404) rm -f "earlier/${EARLIER}.json" ;;
-                *)
-                    echo "::error::The report of ${EARLIER} could not be fetched (${STATUS:-no response})"
-                    exit 1 ;;
-            esac
-        done
-        same () { cmp -s <(jq -S "$3" "$1") <(jq -S "$3" "$2"); }
-        same ci-report.json kept-report.json 'del(.generated)' || echo "report=true" >> "${GITHUB_OUTPUT}"
-        same ci-report-jobs.json kept-jobs.json '.' || echo "jobs=true" >> "${GITHUB_OUTPUT}"
-    - name: Make the badges
-      run: |
-        python3 source/ci/report/badges.py ci-report.json earlier/*.json --out badge
-    - uses: *ts-gcp-setup
-      with:
-        key: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_TRUSTED }}
-    - name: Upload to GCS
-      env:
-        BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
-        MONTH: ${{ steps.changed.outputs.month }}
-        REPORT: ${{ steps.changed.outputs.report }}
-        JOBS: ${{ steps.changed.outputs.jobs }}
-      run: |
-        URL="gs://${BUCKET}/${PREFIX}"
-        # Short-lived in caches, as each is replaced in place.
-        CACHE="public, max-age=60"
-        if [[ "$JOBS" == "true" ]]; then
-            gcloud storage cp --content-type=application/json --cache-control="$CACHE" \
-                ci-report-jobs.json "${URL}/jobs/${MONTH}.json"
-        fi
-        if [[ "$REPORT" == "true" ]]; then
-            gcloud storage cp --content-type=application/json --cache-control="$CACHE" \
-                ci-report.json "${URL}/month/${MONTH}.json"
-            echo "Uploaded to \`${URL}/month/${MONTH}.json\`" >> "${GITHUB_STEP_SUMMARY}"
-        else
-            echo "\`${URL}/month/${MONTH}.json\` is as it was" >> "${GITHUB_STEP_SUMMARY}"
-        fi
-        if [[ -d badge ]]; then
-            # Not cached, as GitHub's proxy of the images in the README keeps them as long as it is
-            # told to. Each as what it is, which is said by its extension, as they are JSON and SVG.
-            gcloud storage cp --recursive --cache-control=no-cache badge "${URL}/"
-        fi
-
   junit:
     # The JUnit XML of the runs of the last few hours, or every six hours of the last day and a
     # bit, or of the window it is asked for. Runs which are in the bucket already are not
     # collected again, unless asked to be. A window of more than six hours is split into jobs of
-    # six, as a day of runs takes a job about an hour.
+    # six, as a day of runs takes a job about an hour. Not one at a time: it is the uploading
+    # which has to be, and a run which waited here for the last would hold up the rest of what
+    # it uploads.
     if: >-
       github.repository == 'envoyproxy/envoy'
       && (github.event.schedule == '7,37,52 * * * *'
           || github.event.schedule == '22 1-5,7-11,13-17,19-23 * * *'
           || github.event.schedule == '22 */6 * * *'
           || inputs.live)
-    concurrency:
-      # One at a time, as they upload to the same place.
-      group: ci-junit
-      cancel-in-progress: false
     permissions:
       actions: read
       contents: read
@@ -470,9 +422,6 @@ jobs:
       until-hours: ${{ fromJSON(inputs.junit-until-hours || '0') }}
       slice-hours: ${{ (github.event.schedule == '22 */6 * * *' || fromJSON(inputs.junit-since-hours || '0') > 6) && 6 || 0 }}
       collect-again-before: ${{ inputs.junit-collect-again-before }}
-      upload: true
-    secrets:
-      gcp-key: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_TRUSTED }}
 
   oncall:
     # Publishes the on-call rotation (`tools/oncall/rotation.yaml`) for the CI site, plus a
@@ -497,6 +446,7 @@ jobs:
     outputs:
       published: ${{ steps.publish.outputs.published }}
       tasks: ${{ steps.tasks.outputs.tasks }}
+      reviews: ${{ steps.tasks.outputs.reviews }}
     env:
       BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
       TOOLSHED_RUN: ${{ inputs.toolshed-run }}
@@ -588,6 +538,7 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
         REPO: ${{ github.repository }}
+        REVIEWS_ALL: ${{ github.event.schedule == '22 */6 * * *' }}
       run: |
         # Check which options this `oncall` release supports (its usage text; it exits non-zero).
         USAGE="$(./oncall 2>&1 || :)"
@@ -618,50 +569,35 @@ jobs:
         }
         approvals > tasks/deploys.json &
         deploys=$!
-        # Review state, comment counts and CI status of each open PR, which only GraphQL provides.
+        wait "$pulls"
+        # Review state, comment counts and CI status of each open PR, which only GraphQL provides,
+        # and slowly. So what was fetched is kept, and only the PRs which may have changed since
+        # are asked about again, but for every six hours, when all of them are.
         REVIEWS=()
         if grep -q -- '--reviews' <<< "$USAGE"; then
-            gh api graphql --paginate -F owner="${REPO%/*}" -F name="${REPO#*/}" -f query='
-                query($owner: String!, $name: String!, $endCursor: String) {
-                  repository(owner: $owner, name: $name) {
-                    pullRequests(states: OPEN, first: 25, after: $endCursor) {
-                      pageInfo { hasNextPage endCursor }
-                      nodes {
-                        number reviewDecision mergeable baseRefName
-                        commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 50) {
-                          pageInfo { hasNextPage }
-                          nodes {
-                            ... on CheckRun {
-                              name status conclusion startedAt
-                              checkSuite { app { databaseId } workflowRun { workflow { databaseId } } } }
-                            ... on StatusContext { context state } } } } } } }
-                        comments { totalCount }
-                        reviewThreads { totalCount }
-                        latestOpinionatedReviews(first: 20) { pageInfo { hasNextPage } nodes { state author { login } } }
-                      }
-                    }
-                  }
-                }' > tasks/reviews.json &
-            reviews=$!
-            REVIEWS=(--reviews tasks/reviews.json)
-            # This check fails while a run waits for a maintainer to approve it.
-            if grep -q -- '--ci-waiting-check' <<< "$USAGE"; then
-                REVIEWS+=(--ci-waiting-check authorize)
+            mkdir -p reviews
+            FETCH=(--pulls tasks/pulls.json --out tasks/reviews.json --keep reviews/reviews.json)
+            if curl -sSfL -o tasks/kept-reviews.json "https://storage.googleapis.com/${BUCKET}/${REVIEWS_KEPT}"; then
+                FETCH+=(--kept tasks/kept-reviews.json)
             fi
-        fi
-        wait "$pulls"
-        wait "$issues"
-        wait "$deploys"
-        # The GraphQL fetch often fails part way. Use whatever it returned, or carry on without
-        # review data if it returned nothing usable.
-        if [[ ${#REVIEWS[@]} -gt 0 ]] && ! wait "$reviews"; then
-            if [[ "$(head -c1 tasks/reviews.json)" == "{" ]]; then
-                echo "::warning::Some PR review data could not be fetched; using what was returned"
+            if [[ "$REVIEWS_ALL" == "true" ]]; then
+                FETCH+=(--all)
+            fi
+            # It says which PRs it could not fetch, and fails only if it has none of them. Carry
+            # on without review data then.
+            if python3 source/tools/oncall/reviews.py "${FETCH[@]}"; then
+                REVIEWS=(--reviews tasks/reviews.json)
+                echo "reviews=true" >> "${GITHUB_OUTPUT}"
+                # This check fails while a run waits for a maintainer to approve it.
+                if grep -q -- '--ci-waiting-check' <<< "$USAGE"; then
+                    REVIEWS+=(--ci-waiting-check authorize)
+                fi
             else
                 echo "::warning::PR review data could not be fetched; building the task list without it"
-                REVIEWS=()
             fi
         fi
+        wait "$issues"
+        wait "$deploys"
         # The required checks for each base branch, so PRs whose CI never ran show as "not run".
         if [[ ${#REVIEWS[@]} -gt 0 ]] && grep -q -- '--ci-required-check' <<< "$USAGE"; then
             checks='.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context'
@@ -694,141 +630,209 @@ jobs:
         name: oncall
         path: out
         retention-days: 1
+    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+      if: steps.tasks.outputs.reviews
+      with:
+        name: oncall-reviews
+        path: reviews
+        retention-days: 1
 
-  oncall-upload:
-    # The CI site reads these from `../oncall/`. A separate job, so only it has the GCP key.
-    needs: oncall
-    if: needs.oncall.outputs.published || needs.oncall.outputs.tasks
+  publish-ci:
+    # All that the jobs above made is uploaded here, by the one job which sees the bucket's key,
+    # so that a runner is started and signed in once for all of it rather than once for each.
+    # What a job did not make, as it failed or had nothing new, is left as it is in the bucket,
+    # and the rest is uploaded all the same. The run fails if any part of this does.
+    #
+    # Last is `manifest.json`, which says what there is of the data the CI site is of, by a hash
+    # of each file, when it was updated and how often it is, and the release of the site. So that
+    # a page of the site which is open keeps up with it, fetching again only what changed.
+    needs:
+    - live
+    - junit
+    - oncall
+    if: >-
+      always()
+      && !cancelled()
+      && github.repository == 'envoyproxy/envoy'
+      && (github.event.schedule == '7,37,52 * * * *'
+          || github.event.schedule == '22 1-5,7-11,13-17,19-23 * * *'
+          || github.event.schedule == '22 */6 * * *'
+          || inputs.live)
     concurrency:
-      group: ${{ github.workflow }}-oncall-upload
+      # One at a time, as they upload to the same place.
+      group: ${{ github.workflow }}-publish-ci
       cancel-in-progress: false
     permissions:
+      actions: read
       contents: read
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 30
     env:
       BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
-      PUBLISHED: ${{ needs.oncall.outputs.published }}
-      TASKS: ${{ needs.oncall.outputs.tasks }}
+      TOOLSHED_RUN: ${{ inputs.toolshed-run }}
+      # How often the data is updated, in seconds, as it is scheduled above.
+      EVERY: 900
     steps:
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+    - name: Start reading gcloud
+      # The first run of it in a job takes 5s or more, as what it is made of is read from a disk
+      # which has not been read from yet. So it is run now, while what is to be uploaded is
+      # fetched and checked: signed in to nothing, and listing a file which anyone can, as that
+      # reads what uploading does.
+      run: |
+        CLOUDSDK_AUTH_DISABLE_CREDENTIALS=true \
+            nohup gcloud storage ls "gs://${BUCKET}/manifest.json" > /dev/null 2>&1 &
+    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
       with:
-        name: oncall
-        path: oncall
-    - name: Validate what is to be uploaded
+        sparse-checkout: |
+          ci/junit
+          ci/report
+        path: source
+    - id: config
       run: |
         if [[ -z "$BUCKET" ]]; then
             echo "::error::No artifact bucket configured"
             exit 1
         fi
+
+    # What is to be uploaded is fetched and checked before the key is there. Each part goes on
+    # whether or not the others did, so each says what it depends on.
+
+    # All that the jobs above made, each as `artifacts/<its name>/`, at once.
+    - id: artifacts
+      if: >-
+        !cancelled()
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        pattern: '{ci-report-live,oncall,oncall-reviews,junit-*}'
+        path: artifacts
+
+    # This month so far. Uploaded only if it changed, but for when it was made, with those of the
+    # badges which changed, which are of it and of the months before.
+    - name: What has changed in the report
+      id: changed
+      if: >-
+        !cancelled()
+        && steps.artifacts.outcome == 'success'
+        && needs.live.result == 'success'
+      env:
+        FRAME: ${{ needs.live.outputs.frame }}
+      run: |
+        if ! [[ "$FRAME" =~ ^month-([0-9]{4}-[0-9]{2})$ ]]; then
+            echo "::error::Unexpected report name (${FRAME})"
+            exit 1
+        fi
+        MONTH="${BASH_REMATCH[1]}"
+        LIVE=artifacts/ci-report-live
+        BASE="https://storage.googleapis.com/${BUCKET}/${PREFIX}"
+        curl -sSfL -o kept-report.json "${BASE}/month/${MONTH}.json" || echo '{}' > kept-report.json
+        curl -sSfL -o kept-jobs.json "${BASE}/jobs/${MONTH}.json" || echo '{}' > kept-jobs.json
+        # The two months before, which the last 30 days can reach into, for the badges. A month
+        # which is not there was before there were reports, but one which could not be fetched
+        # stops here, rather than the badges being of only some of their days.
+        mkdir -p earlier
+        for ago in 1 2; do
+            EARLIER="$(date -u -d "${MONTH}-01 -${ago} month" +%Y-%m)"
+            STATUS="$(curl -sSL --retry 3 -o "earlier/${EARLIER}.json" -w '%{http_code}' \
+                "${BASE}/month/${EARLIER}.json" || :)"
+            case "$STATUS" in
+                200) ;;
+                403|404) rm -f "earlier/${EARLIER}.json" ;;
+                *)
+                    echo "::error::The report of ${EARLIER} could not be fetched (${STATUS:-no response})"
+                    exit 1 ;;
+            esac
+        done
+        python3 source/ci/report/badges.py "${LIVE}/ci-report.json" earlier/*.json --out badge
+        # Those of the badges which are not as the manifest says they are in the bucket, by the
+        # hash of each as the bucket has it. All of them, if it does not say.
+        curl -sSfL -o kept-manifest.json "https://storage.googleapis.com/${BUCKET}/manifest.json" \
+            || echo '{}' > kept-manifest.json
+        while read -r file; do
+            there="$(jq -r --arg name "${PREFIX}/${file}" '.files[$name] // ""' kept-manifest.json)"
+            if [[ "$there" != "$(openssl md5 -binary "$file" | base64)" ]]; then
+                mkdir -p "changed/$(dirname "$file")"
+                cp "$file" "changed/${file}"
+            fi
+        done < <(find badge -type f)
+        echo "$(find changed -type f 2> /dev/null | wc -l) of $(find badge -type f | wc -l) badges changed"
+        same () { cmp -s <(jq -S "$3" "$1") <(jq -S "$3" "$2"); }
+        same "${LIVE}/ci-report.json" kept-report.json 'del(.generated)' || echo "report=true" >> "${GITHUB_OUTPUT}"
+        same "${LIVE}/ci-report-jobs.json" kept-jobs.json '.' || echo "jobs=true" >> "${GITHUB_OUTPUT}"
+        echo "month=${MONTH}" >> "${GITHUB_OUTPUT}"
+
+    # The on-call rotation and task list, which the CI site reads from `../oncall/`.
+    - name: Check what there is of on-call
+      id: oncall
+      if: >-
+        !cancelled()
+        && steps.artifacts.outcome == 'success'
+        && (needs.oncall.outputs.published || needs.oncall.outputs.tasks)
+      env:
+        PUBLISHED: ${{ needs.oncall.outputs.published }}
+        TASKS: ${{ needs.oncall.outputs.tasks }}
+      run: |
         # Only these files, as what is uploaded is read with the bucket's key, and a link could
         # point at anything on the runner, the key included.
-        others="$(find oncall -mindepth 1 \
+        ONCALL=artifacts/oncall
+        others="$(find "$ONCALL" -mindepth 1 \
                       ! \( -type f \( -name rotation.json -o -name rotation.ics -o -name published.txt -o -name tasks.json \) \))"
         if [[ -n "$others" ]]; then
             echo "::error::Expected rotation.json, rotation.ics, published.txt and tasks.json, and found: ${others//$'\n'/, }"
             exit 1
         fi
         if [[ "$PUBLISHED" == "true" ]]; then
-            if [[ ! -f oncall/rotation.json || ! -f oncall/rotation.ics || ! -f oncall/published.txt ]]; then
+            if [[ ! -f "${ONCALL}/rotation.json" || ! -f "${ONCALL}/rotation.ics" || ! -f "${ONCALL}/published.txt" ]]; then
                 echo "::error::Expected rotation.json, rotation.ics and published.txt"
                 exit 1
             fi
-            jq -e '(.rotation | length) > 0' oncall/rotation.json > /dev/null
-            grep -q '^BEGIN:VCALENDAR' oncall/rotation.ics
+            jq -e '(.rotation | length) > 0' "${ONCALL}/rotation.json" > /dev/null
+            grep -q '^BEGIN:VCALENDAR' "${ONCALL}/rotation.ics"
         fi
         if [[ "$TASKS" == "true" ]]; then
             jq -e '(.repo | type) == "string"
                    and ([.unassigned, .stalled, .triage, .deploys] | all(type == "array"))' \
-                oncall/tasks.json > /dev/null
+                "${ONCALL}/tasks.json" > /dev/null
         fi
-    - uses: *ts-gcp-setup
-      with:
-        key: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_TRUSTED }}
-    - name: Upload to GCS
-      run: |
-        URL="gs://${BUCKET}/oncall"
-        # Short-lived in caches, as each is replaced in place.
-        CACHE="public, max-age=60"
-        # Uploaded in parallel; any failed upload fails the step.
-        pids=()
-        if [[ "$TASKS" == "true" ]]; then
-            gcloud storage cp --content-type=application/json --cache-control="$CACHE" \
-                oncall/tasks.json "${URL}/tasks.json" &
-            pids+=($!)
-        fi
-        if [[ "$PUBLISHED" == "true" ]]; then
-            gcloud storage cp --content-type=application/json --cache-control="$CACHE" \
-                oncall/rotation.json "${URL}/rotation.json" &
-            pids+=($!)
-            gcloud storage cp --content-type=text/calendar --cache-control="$CACHE" \
-                oncall/rotation.ics "${URL}/rotation.ics" &
-            pids+=($!)
-        fi
-        for pid in "${pids[@]}"; do
-            wait "$pid"
-        done
-        # Last, as it says that the rest is there.
-        if [[ "$PUBLISHED" == "true" ]]; then
-            gcloud storage cp --content-type=text/plain --cache-control=no-cache \
-                oncall/published.txt "${URL}/published.txt"
-        fi
-        echo "Uploaded to \`${URL}\`" >> "${GITHUB_STEP_SUMMARY}"
 
-  site:
+    # What was fetched of the reviews of the open PRs, which the next run starts from.
+    - name: Check what there is of the reviews
+      id: reviews
+      if: >-
+        !cancelled()
+        && steps.artifacts.outcome == 'success'
+        && needs.oncall.outputs.reviews
+      run: |
+        # Only this file, as what is uploaded is read with the bucket's key, and a link could
+        # point at anything on the runner, the key included.
+        others="$(find artifacts/oncall-reviews -mindepth 1 ! \( -type f -name reviews.json \))"
+        if [[ -n "$others" ]]; then
+            echo "::error::Expected reviews.json, and found: ${others//$'\n'/, }"
+            exit 1
+        fi
+        jq -e '(.pulls | type) == "object"' artifacts/oncall-reviews/reviews.json > /dev/null
+
+    # The JUnit XML which was collected, also if some of the window could not be. There are no
+    # artifacts when there was nothing new.
+    - name: Gather what there is of JUnit
+      id: junit
+      if: >-
+        !cancelled()
+        && steps.artifacts.outcome == 'success'
+        && needs.junit.outputs.months
+      run: |
+        mkdir -p runs
+        shopt -s nullglob
+        for slice in artifacts/junit-*/; do
+            cp -r "${slice}." runs/
+        done
+
     # The CI site, deployed beside the data it is of, which it reads from `../stats/` and
     # `../junit/`, when the release of it which is pinned above is not the one there. Or that of
     # a run of the toolshed's CI, to try it out, in `ci-preview/`.
-    if: >-
-      github.repository == 'envoyproxy/envoy'
-      && (github.event.schedule == '7,37,52 * * * *'
-          || github.event.schedule == '22 1-5,7-11,13-17,19-23 * * *'
-          || github.event.schedule == '22 */6 * * *'
-          || inputs.live)
-    concurrency:
-      group: ${{ github.workflow }}-site
-      cancel-in-progress: false
-    permissions:
-      actions: read
-      contents: read
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    env:
-      BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
-      TOOLSHED_RUN: ${{ inputs.toolshed-run }}
-    steps:
-    - name: Whether it is there
-      id: wanted
-      run: |
-        if [[ -z "$BUCKET" ]]; then
-            echo "::error::No artifact bucket configured"
-            exit 1
-        fi
-        if [[ -n "$TOOLSHED_RUN" ]]; then
-            echo "destination=ci-preview" >> "${GITHUB_OUTPUT}"
-            echo "deploy=true" >> "${GITHUB_OUTPUT}"
-            exit 0
-        fi
-        echo "destination=ci" >> "${GITHUB_OUTPUT}"
-        if [[ -z "$CI_SITE_RELEASE" || -z "$CI_SITE_SHA256" ]]; then
-            echo "::warning::No release of the site is pinned"
-            exit 0
-        fi
-        THERE="$(curl -sSfL "https://storage.googleapis.com/${BUCKET}/ci/release.txt" || :)"
-        if [[ "$THERE" != "${CI_SITE_RELEASE} ${CI_SITE_SHA256}" ]]; then
-            echo "deploy=true" >> "${GITHUB_OUTPUT}"
-        fi
-    - name: Fetch the released site
-      if: steps.wanted.outputs.deploy && env.TOOLSHED_RUN == ''
-      run: |
-        mkdir -p site
-        curl -sSfL -o site.tar.gz \
-            "https://github.com/envoyproxy/toolshed/releases/download/${CI_SITE_RELEASE}/crusti-${CI_SITE_VERSION}.tar.gz"
-        echo "${CI_SITE_SHA256}  site.tar.gz" | sha256sum -c
-        tar xzf site.tar.gz -C site
-        echo "${CI_SITE_RELEASE} ${CI_SITE_SHA256}" > site/ci/release.txt
     - name: Fetch the site from a run of the toolshed's CI
-      if: steps.wanted.outputs.deploy && env.TOOLSHED_RUN != ''
+      if: >-
+        !cancelled()
+        && env.TOOLSHED_RUN != ''
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
       with:
         # Older toolshed runs name the artifact ci-site.
@@ -838,19 +842,37 @@ jobs:
         repository: envoyproxy/toolshed
         run-id: ${{ env.TOOLSHED_RUN }}
         github-token: ${{ github.token }}
-    - name: Unpack the site from a run of the toolshed's CI
-      if: steps.wanted.outputs.deploy && env.TOOLSHED_RUN != ''
+    - name: Fetch the site if it is not there
+      id: site
+      if: >-
+        !cancelled()
       run: |
         mkdir -p site
-        shopt -s nullglob
-        tarballs=(preview/{ci-site,crusti}-*.tar.gz)
-        if [[ ${#tarballs[@]} -ne 1 ]]; then
-            echo "::error::Expected one site in the run's artifacts, found ${#tarballs[@]}"
-            exit 1
+        if [[ -n "$TOOLSHED_RUN" ]]; then
+            DESTINATION=ci-preview
+            shopt -s nullglob
+            tarballs=(preview/{ci-site,crusti}-*.tar.gz)
+            if [[ ${#tarballs[@]} -ne 1 ]]; then
+                echo "::error::Expected one site in the run's artifacts, found ${#tarballs[@]}"
+                exit 1
+            fi
+            tar xzf "${tarballs[0]}" -C site
+        else
+            DESTINATION=ci
+            if [[ -z "$CI_SITE_RELEASE" || -z "$CI_SITE_SHA256" ]]; then
+                echo "::warning::No release of the site is pinned"
+                exit 0
+            fi
+            THERE="$(curl -sSfL "https://storage.googleapis.com/${BUCKET}/ci/release.txt" || :)"
+            if [[ "$THERE" == "${CI_SITE_RELEASE} ${CI_SITE_SHA256}" ]]; then
+                exit 0
+            fi
+            curl -sSfL -o site.tar.gz \
+                "https://github.com/envoyproxy/toolshed/releases/download/${CI_SITE_RELEASE}/crusti-${CI_SITE_VERSION}.tar.gz"
+            echo "${CI_SITE_SHA256}  site.tar.gz" | sha256sum -c
+            tar xzf site.tar.gz -C site
+            echo "${CI_SITE_RELEASE} ${CI_SITE_SHA256}" > site/ci/release.txt
         fi
-        tar xzf "${tarballs[0]}" -C site
-    - if: steps.wanted.outputs.deploy
-      run: |
         # Only files and directories, as what is uploaded is read with the bucket's key, and a
         # link could point at anything on the runner, the key included.
         others="$(find site ! -type f ! -type d)"
@@ -863,14 +885,123 @@ jobs:
             exit 1
         fi
         ls -l site/ci
-    - if: steps.wanted.outputs.deploy
+        echo "destination=${DESTINATION}" >> "${GITHUB_OUTPUT}"
+        echo "deploy=true" >> "${GITHUB_OUTPUT}"
+
+    - id: gcp
+      if: >-
+        !cancelled()
+        && steps.config.outcome == 'success'
       uses: *ts-gcp-setup
       with:
         key: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_TRUSTED }}
-    - name: Upload to GCS
-      if: steps.wanted.outputs.deploy
+    - name: Upload what changed
+      # The report, the badges, on-call and what is kept of the reviews, at once, as it is
+      # starting to upload which takes the time. Each fails this if it fails, and not the others.
+      if: >-
+        !cancelled()
+        && steps.gcp.outcome == 'success'
       env:
-        DESTINATION: ${{ steps.wanted.outputs.destination }}
+        LIVE: ${{ steps.changed.outcome }}
+        MONTH: ${{ steps.changed.outputs.month }}
+        REPORT: ${{ steps.changed.outputs.report }}
+        JOBS: ${{ steps.changed.outputs.jobs }}
+        ONCALL: ${{ steps.oncall.outcome }}
+        PUBLISHED: ${{ needs.oncall.outputs.published }}
+        TASKS: ${{ needs.oncall.outputs.tasks }}
+        REVIEWS: ${{ steps.reviews.outcome }}
+      run: |
+        # Short-lived in caches, as each is replaced in place.
+        CACHE="public, max-age=60"
+        report () {
+            local url="gs://${BUCKET}/${PREFIX}"
+            if [[ "$JOBS" == "true" ]]; then
+                gcloud storage cp --content-type=application/json --cache-control="$CACHE" \
+                    artifacts/ci-report-live/ci-report-jobs.json "${url}/jobs/${MONTH}.json"
+            fi
+            if [[ "$REPORT" == "true" ]]; then
+                gcloud storage cp --content-type=application/json --cache-control="$CACHE" \
+                    artifacts/ci-report-live/ci-report.json "${url}/month/${MONTH}.json"
+                echo "Uploaded to \`${url}/month/${MONTH}.json\`" >> "${GITHUB_STEP_SUMMARY}"
+            else
+                echo "\`${url}/month/${MONTH}.json\` is as it was" >> "${GITHUB_STEP_SUMMARY}"
+            fi
+            if [[ -d changed/badge ]]; then
+                # Not cached, as GitHub's proxy of the images in the README keeps them as long as
+                # it is told to. Each as what it is, which is said by its extension, as they are
+                # JSON and SVG.
+                gcloud storage cp --recursive --cache-control=no-cache changed/badge "${url}/"
+            fi
+        }
+        oncall () {
+            local url="gs://${BUCKET}/oncall" pids=() pid
+            if [[ "$TASKS" == "true" ]]; then
+                gcloud storage cp --content-type=application/json --cache-control="$CACHE" \
+                    artifacts/oncall/tasks.json "${url}/tasks.json" &
+                pids+=($!)
+            fi
+            if [[ "$PUBLISHED" == "true" ]]; then
+                gcloud storage cp --content-type=application/json --cache-control="$CACHE" \
+                    artifacts/oncall/rotation.json "${url}/rotation.json" &
+                pids+=($!)
+                gcloud storage cp --content-type=text/calendar --cache-control="$CACHE" \
+                    artifacts/oncall/rotation.ics "${url}/rotation.ics" &
+                pids+=($!)
+            fi
+            for pid in "${pids[@]}"; do
+                wait "$pid"
+            done
+            # Last, as it says that the rest is there.
+            if [[ "$PUBLISHED" == "true" ]]; then
+                gcloud storage cp --content-type=text/plain --cache-control=no-cache \
+                    artifacts/oncall/published.txt "${url}/published.txt"
+            fi
+            echo "Uploaded to \`${url}\`" >> "${GITHUB_STEP_SUMMARY}"
+        }
+        reviews () {
+            # Not cached, as it is replaced in place, and read by the next run.
+            gcloud storage cp --content-type=application/json --cache-control=no-cache \
+                artifacts/oncall-reviews/reviews.json "gs://${BUCKET}/${REVIEWS_KEPT}"
+        }
+        parts=()
+        if [[ "$LIVE" == "success" ]]; then
+            report &
+            parts+=($!)
+        fi
+        if [[ "$ONCALL" == "success" ]]; then
+            oncall &
+            parts+=($!)
+        fi
+        if [[ "$REVIEWS" == "success" ]]; then
+            reviews &
+            parts+=($!)
+        fi
+        failed=0
+        for part in "${parts[@]}"; do
+            wait "$part" || failed=1
+        done
+        exit "$failed"
+    - name: Upload JUnit
+      # As `junit/runs/<day>/<run id>.*`, with an index of each month's runs as
+      # `junit/months/<month>.json` for the CI site to read, as EngFlow keeps the XML for under
+      # three weeks and GitHub keeps artifacts for not much longer.
+      if: >-
+        !cancelled()
+        && steps.gcp.outcome == 'success'
+        && steps.junit.outcome == 'success'
+      env:
+        MONTHS: ${{ needs.junit.outputs.months }}
+        # The index of each month made again from all of its runs every six hours, or when asked,
+        # which mends one that missed some. Otherwise it is only added to.
+        REINDEX: ${{ github.event.schedule == '22 */6 * * *' || inputs.junit-reindex }}
+      run: source/ci/junit/upload.sh runs
+    - name: Upload the site
+      if: >-
+        !cancelled()
+        && steps.gcp.outcome == 'success'
+        && steps.site.outputs.deploy
+      env:
+        DESTINATION: ${{ steps.site.outputs.destination }}
       run: |
         URL="gs://${BUCKET}/${DESTINATION}"
         # The files other than the page are named for what is in them, so the page is uploaded
@@ -889,45 +1020,15 @@ jobs:
         fi
         PAGE="https://storage.googleapis.com/${BUCKET}/${DESTINATION}/index.html"
         echo "Deployed to ${PAGE}" >> "$GITHUB_STEP_SUMMARY"
-
-  manifest:
-    # What there is of the data the CI site is of, by a hash of each file, when it was updated
-    # and how often it is, and the release of the site, as `manifest.json` beside the data. So
-    # that a page of the site which is open keeps up with it, fetching again only what changed.
-    # After all that updates the data, whether or not each of them did, as it is of what is there.
-    needs:
-    - live-upload
-    - junit
-    - oncall-upload
-    - site
-    if: >-
-      always()
-      && !cancelled()
-      && github.repository == 'envoyproxy/envoy'
-      && (github.event.schedule == '7,37,52 * * * *'
-          || github.event.schedule == '22 1-5,7-11,13-17,19-23 * * *'
-          || github.event.schedule == '22 */6 * * *'
-          || inputs.live)
-    concurrency:
-      group: ${{ github.workflow }}-manifest
-      cancel-in-progress: false
-    permissions:
-      contents: read
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    env:
-      BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
-      # How often the data is updated, in seconds, as it is scheduled above.
-      EVERY: 900
-    steps:
-    - name: What there is
-      # With `pipefail`, so that a listing which fails is not passed over by what it is piped to.
+    - name: Upload the manifest
+      # After all that updates the data, whether or not each of them did, as it is of what is
+      # there. With `pipefail`, so that a listing which fails is not passed over by what it is
+      # piped to.
+      if: >-
+        !cancelled()
+        && steps.gcp.outcome == 'success'
       shell: bash
       run: |
-        if [[ -z "$BUCKET" ]]; then
-            echo "::error::No artifact bucket configured"
-            exit 1
-        fi
         # The bucket's own hash of each file, as it lists them, of what the site reads.
         API="https://storage.googleapis.com/storage/v1/b/${BUCKET}/o"
         for prefix in stats/month/ stats/badge/ junit/months/ oncall/; do
@@ -954,11 +1055,6 @@ jobs:
             '{updated: $updated, every: $every, site: $site, files: $files[0]}' > manifest.json
         jq -e '.files | length > 0' manifest.json > /dev/null
         jq -c '{updated, every, site, files: (.files | length)}' manifest.json
-    - uses: *ts-gcp-setup
-      with:
-        key: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_TRUSTED }}
-    - name: Upload to GCS
-      run: |
         # Not cached, as it is what says that the rest changed.
         gcloud storage cp --content-type=application/json --cache-control=no-cache \
             manifest.json "gs://${BUCKET}/manifest.json"
