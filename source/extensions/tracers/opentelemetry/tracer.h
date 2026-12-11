@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "envoy/api/api.h"
@@ -17,6 +18,7 @@
 #include "source/extensions/tracers/opentelemetry/samplers/sampler.h"
 #include "source/extensions/tracers/opentelemetry/span_context.h"
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/strings/escaping.h"
 
 namespace Envoy {
@@ -67,6 +69,8 @@ public:
                              const SpanContext& previous_span_context,
                              OptRef<const Tracing::TraceContext> trace_context,
                              OTelSpanKind span_kind, bool preserve_headers = false);
+
+  const SamplerSharedPtr& sampler() const { return sampler_; }
 
 private:
   /**
@@ -205,15 +209,24 @@ public:
   void setAttribute(absl::string_view name, const OTelAttribute& value);
 
   /**
+   * Sets a span attribute originating from a sampler and records its key so it can be cleared
+   * when resampling in `updateParent()`.
+   */
+  void setSamplerAttribute(absl::string_view name, const OTelAttribute& value);
+
+  /**
    * Method to access the span for testing.
    */
   const ::opentelemetry::proto::trace::v1::Span& spanForTest() const { return span_; }
 
 private:
+  void clearSamplerAttributes();
+
   ::opentelemetry::proto::trace::v1::Span span_;
   const StreamInfo::StreamInfo& stream_info_;
   Tracer& parent_tracer_;
   Envoy::TimeSource& time_source_;
+  absl::flat_hash_set<std::string> sampler_attribute_keys_;
   bool sampled_;
   bool use_local_decision_{false};
   bool parent_context_is_remote_{false};
