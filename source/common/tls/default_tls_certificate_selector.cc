@@ -1,6 +1,9 @@
 #include "source/common/tls/default_tls_certificate_selector.h"
 
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/tls/utility.h"
+
+#include "absl/algorithm/container.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -92,9 +95,16 @@ DefaultTlsCertificateSelector::selectTlsContext(const SSL_CLIENT_HELLO& ssl_clie
   const Ssl::CurveNIDVector client_ecdsa_capabilities =
       server_ctx_.getClientEcdsaCapabilities(ssl_client_hello);
   const bool client_ocsp_capable = isClientOcspCapable(ssl_client_hello);
+  Ssl::MlDsaPkeyTypeVector client_mldsa_capabilities;
+  const bool mldsa_selection =
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.tls_mldsa_certificate_selection");
+  if (mldsa_selection) {
+    client_mldsa_capabilities = server_ctx_.getClientMlDsaCapabilities(ssl_client_hello);
+  }
 
-  auto [selected_ctx, ocsp_staple_action] =
-      findTlsContext(sni, client_ecdsa_capabilities, client_ocsp_capable, nullptr);
+  auto [selected_ctx, ocsp_staple_action] = findTlsContextImpl(
+      sni, client_ecdsa_capabilities, mldsa_selection ? &client_mldsa_capabilities : nullptr,
+      client_ocsp_capable, nullptr);
 
   auto stats = server_ctx_.stats();
   if (client_ocsp_capable) {
@@ -167,6 +177,20 @@ std::pair<const Ssl::TlsContext&, Ssl::OcspStapleAction>
 DefaultTlsCertificateSelector::findTlsContext(absl::string_view sni,
                                               const Ssl::CurveNIDVector& client_ecdsa_capabilities,
                                               bool client_ocsp_capable, bool* cert_matched_sni) {
+  const Ssl::MlDsaPkeyTypeVector no_mldsa_capabilities;
+  return findTlsContextImpl(
+      sni, client_ecdsa_capabilities,
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.tls_mldsa_certificate_selection")
+          ? &no_mldsa_capabilities
+          : nullptr,
+      client_ocsp_capable, cert_matched_sni);
+}
+
+std::pair<const Ssl::TlsContext&, Ssl::OcspStapleAction>
+DefaultTlsCertificateSelector::findTlsContextImpl(
+    absl::string_view sni, const Ssl::CurveNIDVector& client_ecdsa_capabilities,
+    const Ssl::MlDsaPkeyTypeVector* client_mldsa_capabilities, bool client_ocsp_capable,
+    bool* cert_matched_sni) {
   bool unused = false;
   if (cert_matched_sni == nullptr) {
     // Avoid need for nullptr checks when this is set.
@@ -180,82 +204,79 @@ DefaultTlsCertificateSelector::findTlsContext(absl::string_view sni,
   // algorithms against the ClientHello, which findTlsContext does not receive (it is also the QUIC
   // entry point, where there is no ClientHello).
 
-  // selected_ctx represents the final selected certificate, it should meet all requirements or pick
-  // a candidate.
-  const Ssl::TlsContext* selected_ctx = nullptr;
-  const Ssl::TlsContext* candidate_ctx = nullptr;
-  Ssl::OcspStapleAction ocsp_staple_action;
-
   // If the capabilities list vector is not empty, then the client is ECDSA-capable.
   const bool client_ecdsa_capable = !client_ecdsa_capabilities.empty();
+  const bool client_mldsa_capable =
+      client_mldsa_capabilities != nullptr && !client_mldsa_capabilities->empty();
 
-  auto selected = [&](const Ssl::TlsContext& ctx) -> bool {
+  // The ranks of the certificates for the client, from unusable to most preferred. kRsa is also
+  // the rank of any other key type that is neither ECDSA nor ML-DSA.
+  constexpr int kUnusable = 0;
+  constexpr int kRsa = 1;
+  constexpr int kEcdsa = 2;
+  constexpr int kMlDsa = 3;
+  const int best_rank = client_mldsa_capable ? kMlDsa : (client_ecdsa_capable ? kEcdsa : kRsa);
+
+  auto rank = [&](const Ssl::TlsContext& ctx) -> int {
+    // An ML-DSA certificate is usable if the client offers the signature algorithm of its key.
+    if (client_mldsa_capabilities != nullptr && isMlDsaKeyType(ctx.pkey_type_)) {
+      return absl::c_linear_search(*client_mldsa_capabilities, ctx.pkey_type_) ? kMlDsa : kUnusable;
+    }
+    // An ECDSA certificate is usable if the client supports its curve.
+    if (ctx.ec_group_curve_name_ != Ssl::EC_CURVE_INVALID_NID) {
+      return absl::c_linear_search(client_ecdsa_capabilities, ctx.ec_group_curve_name_) ? kEcdsa
+                                                                                        : kUnusable;
+    }
+    return kRsa;
+  };
+
+  // selected_ctx represents the best certificate found so far, the final selected certificate
+  // once the search ends.
+  const Ssl::TlsContext* selected_ctx = nullptr;
+  int selected_rank = kUnusable;
+  Ssl::OcspStapleAction ocsp_staple_action;
+
+  // Considers `ctx` for the selection. Returns true if no certificate can suit the client better
+  // than the selected one.
+  auto consider = [&](const Ssl::TlsContext& ctx) -> bool {
     auto action = ocspStapleAction(ctx, client_ocsp_capable, ocsp_staple_policy_);
     if (action == Ssl::OcspStapleAction::Fail) {
       // The selected ctx must adhere to OCSP policy
       return false;
     }
-    // If the client is ECDSA-capable and the context is ECDSA, we check if it is capable of
-    // handling the curves in the cert in a given TlsContext. If the client is not ECDSA-capable,
-    // we will not std::find anything here and move on. If the context is RSA, we will not find
-    // the value of `EC_CURVE_INVALID_NID` in an vector of ECDSA capabilities.
-    // If we have a matching curve NID in our client capabilities, return `true`.
-    if (std::find(client_ecdsa_capabilities.begin(), client_ecdsa_capabilities.end(),
-                  ctx.ec_group_curve_name_) != client_ecdsa_capabilities.end()) {
+    const int ctx_rank = rank(ctx);
+    // The first certificate of the highest rank is selected. Several ML-DSA certificates, of
+    // different parameter sets, can match the same server name, so prefer the first configured.
+    if (ctx_rank > selected_rank ||
+        (ctx_rank == kMlDsa && selected_rank == kMlDsa && &ctx < selected_ctx)) {
       selected_ctx = &ctx;
+      selected_rank = ctx_rank;
       ocsp_staple_action = action;
-      return true;
     }
-
-    // If the client is not ECDSA-capable and the `ctx` is non-ECDSA, then select this `ctx`.
-    if (!client_ecdsa_capable && ctx.ec_group_curve_name_ == Ssl::EC_CURVE_INVALID_NID) {
-      selected_ctx = &ctx;
-      ocsp_staple_action = action;
-      return true;
-    }
-
-    if (client_ecdsa_capable && ctx.ec_group_curve_name_ == Ssl::EC_CURVE_INVALID_NID &&
-        candidate_ctx == nullptr) {
-      // ECDSA cert is preferred if client is ECDSA capable, so RSA cert is marked as a candidate,
-      // searching will continue until exhausting all certs or find a exact match.
-      candidate_ctx = &ctx;
-      ocsp_staple_action = action;
-      return false;
-    }
-
-    return false;
+    return selected_rank == best_rank;
   };
 
-  auto select_from_map = [this, &selected](absl::string_view server_name) -> void {
+  auto select_from_map = [this, &consider](absl::string_view server_name) -> void {
     auto it = server_names_map_.find(server_name);
     if (it == server_names_map_.end()) {
       return;
     }
+    // The map is unordered, so consider all of its certificates, at most one for each key type.
     const auto& pkey_types_map = it->second;
     for (const auto& entry : pkey_types_map) {
-      if (selected(entry.second.get())) {
-        break;
-      }
+      consider(entry.second.get());
     }
   };
 
-  auto tail_select = [&](bool go_to_next_phase) {
-    if (selected_ctx == nullptr) {
-      selected_ctx = candidate_ctx;
-    }
-
-    if (selected_ctx == nullptr && !go_to_next_phase) {
-      selected_ctx = &tls_contexts_[0];
-      ocsp_staple_action =
-          ocspStapleAction(*selected_ctx, client_ocsp_capable, ocsp_staple_policy_);
-    }
+  auto select_first = [&]() {
+    selected_ctx = &tls_contexts_[0];
+    ocsp_staple_action = ocspStapleAction(*selected_ctx, client_ocsp_capable, ocsp_staple_policy_);
   };
 
   // Select cert based on SNI if SNI is provided by client.
   if (!sni.empty()) {
     // Match on exact server name, i.e. "www.example.com" for "www.example.com".
     select_from_map(sni);
-    tail_select(true);
 
     if (selected_ctx == nullptr) {
       // Match on wildcard domain, i.e. ".example.com" for "www.example.com".
@@ -266,24 +287,26 @@ DefaultTlsCertificateSelector::findTlsContext(absl::string_view sni,
         select_from_map(wildcard);
       }
     }
-    *cert_matched_sni = (selected_ctx != nullptr || candidate_ctx != nullptr);
-    // tail_select(full_scan_certs_on_sni_mismatch_);
-    tail_select(full_scan_certs_on_sni_mismatch_);
+    *cert_matched_sni = selected_ctx != nullptr;
+    if (selected_ctx == nullptr && !full_scan_certs_on_sni_mismatch_) {
+      select_first();
+    }
   }
   // Full scan certs if SNI is not provided by client;
   // Full scan certs if client provides SNI but no cert matches to it,
   // it requires full_scan_certs_on_sni_mismatch is enabled.
   if (selected_ctx == nullptr) {
-    candidate_ctx = nullptr;
     // Skip loop when there is no cert compatible to key type
-    if (client_ecdsa_capable || (!client_ecdsa_capable && has_rsa_)) {
+    if (client_ecdsa_capable || client_mldsa_capable || has_rsa_) {
       for (const auto& ctx : tls_contexts_) {
-        if (selected(ctx)) {
+        if (consider(ctx)) {
           break;
         }
       }
     }
-    tail_select(false);
+    if (selected_ctx == nullptr) {
+      select_first();
+    }
   }
 
   ASSERT(selected_ctx != nullptr);

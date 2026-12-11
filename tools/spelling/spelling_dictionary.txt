@@ -1863,6 +1863,8 @@ CRYSTALS
 encapsulation
 Kyber
 MLKEM
+DSA
+MLDSA
 PQC
 quantum
 X25519MLKEM768

@@ -210,6 +210,7 @@ envoy_cc_library(
         "//source/common/tls/cert_validator:cert_validator_lib",
         "//source/common/tls/private_key:private_key_manager_lib",
         "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:inlined_vector",
         "@abseil-cpp//absl/container:node_hash_set",
         "@abseil-cpp//absl/strings:string_view",
         "@abseil-cpp//absl/synchronization",
@@ -237,7 +238,9 @@ envoy_cc_library(
     deps = [
         ":context_lib",
         "//source/common/common:byte_order_lib",
+        "//source/common/runtime:runtime_features_lib",
         "//source/common/tls/ocsp:ocsp_lib",
+        "@abseil-cpp//absl/algorithm:container",
         "@abseil-cpp//absl/types:span",
         "@envoy_api//envoy/admin/v3:pkg_cc_proto",
         "@envoy_api//envoy/type/matcher/v3:pkg_cc_proto",
