@@ -151,6 +151,14 @@ Stats::Scope& BaseIntegrationTest::upstreamStatsScope() {
   return *upstream_stats_store_->rootScope();
 }
 
+Stats::Store& BaseIntegrationTest::clientTlsStatsStore() {
+  if (client_tls_stats_store_ == nullptr) {
+    client_tls_stats_store_ = std::make_unique<Stats::TestIsolatedStoreImpl>(
+        server_factory_context_.serverScope().symbolTable());
+  }
+  return *client_tls_stats_store_;
+}
+
 Network::DownstreamTransportSocketFactoryPtr
 BaseIntegrationTest::createUpstreamTlsContext(const FakeUpstreamConfig& upstream_config) {
   envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
@@ -182,12 +190,22 @@ BaseIntegrationTest::createUpstreamTlsContext(const FakeUpstreamConfig& upstream
     // resumption and early data off. Enable them so upstream 0-RTT tests still exercise early data.
     quic_config.mutable_enable_resumption()->set_value(true);
     quic_config.mutable_enable_early_data()->set_value(true);
-
-    auto& config_factory = Config::Utility::getAndCheckFactoryByName<
-        Server::Configuration::DownstreamTransportSocketConfigFactory>(
-        "envoy.transport_sockets.quic");
-    return *config_factory.createTransportSocketFactory(quic_config, factory_context_, {});
+    return createQuicUpstreamTlsContext(quic_config);
   }
+}
+
+Network::DownstreamTransportSocketFactoryPtr BaseIntegrationTest::createQuicUpstreamTlsContext(
+    const envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport& quic_config) {
+  auto& config_factory = Config::Utility::getAndCheckFactoryByName<
+      Server::Configuration::DownstreamTransportSocketConfigFactory>(
+      "envoy.transport_sockets.quic");
+  // Like a TCP fake upstream, record the TLS stats in upstreamStatsScope(). The QUIC factory takes
+  // its scope from the factory context and keeps it.
+  ON_CALL(*factory_context_storage_, statsScope()).WillByDefault(ReturnRef(upstreamStatsScope()));
+  auto factory = *config_factory.createTransportSocketFactory(quic_config, factory_context_, {});
+  ON_CALL(*factory_context_storage_, statsScope())
+      .WillByDefault(ReturnRef(*stats_store_.rootScope()));
+  return factory;
 }
 
 void BaseIntegrationTest::createUpstreams() {
@@ -501,7 +519,7 @@ void BaseIntegrationTest::createGeneratedApiTestServer(
       timeSystem(), *api_, defer_listener_finalization_, process_object_, validator_config,
       concurrency_, drain_time_, drain_strategy_, proxy_buffer_factory_, use_real_stats_,
       use_bootstrap_node_metadata_, /*config_proto=*/nullptr, /*use_admin_server=*/true,
-      hot_restart_);
+      hot_restart_, cli_stats_tags_);
   if (config_helper_.bootstrap().static_resources().listeners_size() > 0 &&
       !defer_listener_finalization_) {
 
@@ -583,9 +601,16 @@ BaseIntegrationTest::waitForAccessLogEntries(const std::string& filename,
   std::string contents;
   std::vector<std::string> entries;
   const int num_iterations = TIMEOUT_FACTOR * 1000;
+  // not every access logger adds a newline, so we
+  // make sure not to break those
+  bool discarded_once = false;
   for (int i = 0; i < num_iterations; ++i) {
     contents = TestEnvironment::readFileToStringForTest(filename);
     entries = absl::StrSplit(contents, '\n', absl::SkipEmpty());
+    if (!discarded_once && !entries.empty() && contents.back() != '\n') {
+      discarded_once = true;
+      entries.pop_back();
+    }
     if (min_entries.has_value() && entries.size() >= min_entries.value()) {
       return entries;
     }

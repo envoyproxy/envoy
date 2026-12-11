@@ -2,6 +2,7 @@
 
 #include "source/common/stats/isolated_store_impl.h"
 #include "source/common/stats/stat_merger.h"
+#include "source/common/stats/tag_producer_impl.h"
 #include "source/common/stats/thread_local_store.h"
 
 #include "test/test_common/utility.h"
@@ -502,6 +503,78 @@ TEST_F(StatMergerThreadLocalTest, ProgrammaticGaugeTagsSurviveMerge) {
 // Verify that if we create a stat in the child process which then gets merged
 // from the parent, that we retain the import-mode, accumulating the updated
 // value. https://github.com/envoyproxy/envoy/issues/7227
+std::string clusterNameTag(const Metric& metric) {
+  for (const Tag& tag : metric.tags()) {
+    if (tag.name_ == "envoy.cluster_name") {
+      return tag.value_;
+    }
+  }
+  return "";
+}
+
+void setDefaultTagProducer(ThreadLocalStoreImpl& store) {
+  store.setTagProducer(
+      TagProducerImpl::createTagProducer(envoy::config::metrics::v3::StatsConfig(), TagVector())
+          .value());
+}
+
+ScopeSharedPtr createClusterScope(ThreadLocalStoreImpl& store) {
+  return store.createScopeWithTaggedName(
+      "cluster", {TagStringView{"envoy.cluster_name", "backend.default.svc"}},
+      "cluster.backend.default.svc.");
+}
+
+TEST_F(StatMergerThreadLocalTest, MergeFromTagExtractionParentKeepsExtractedTags) {
+  setDefaultTagProducer(store_);
+  store_.setUseExplicitTags(true);
+
+  // A parent in the tag extraction mode sends no tags, so the child extracts them from the name.
+  Protobuf::Map<std::string, uint64_t> counter_deltas;
+  counter_deltas["cluster.backend.default.svc.upstream_rq_503"] = 1;
+  StatMerger stat_merger(store_);
+  stat_merger.mergeStats(counter_deltas, Protobuf::Map<std::string, uint64_t>());
+
+  ScopeSharedPtr cluster_scope = createClusterScope(store_);
+  Counter& merged = cluster_scope->counterFromString("upstream_rq_503");
+  EXPECT_EQ(merged.value(), 1);
+  EXPECT_EQ(clusterNameTag(merged), "backend");
+  EXPECT_EQ(clusterNameTag(cluster_scope->counterFromString("upstream_cx_total")),
+            "backend.default.svc");
+}
+
+TEST_F(StatMergerThreadLocalTest, MergeFromExplicitTagsParentKeepsExplicitTags) {
+  setDefaultTagProducer(store_);
+
+  SymbolTableImpl parent_symbol_table;
+  Allocator parent_alloc{parent_symbol_table};
+  ThreadLocalStoreImpl parent_store{parent_alloc};
+  setDefaultTagProducer(parent_store);
+  parent_store.setUseExplicitTags(true);
+  ScopeSharedPtr parent_scope = createClusterScope(parent_store);
+  Counter& parent_counter = parent_scope->counterFromString("upstream_rq_503");
+  parent_counter.add(1);
+  ASSERT_TRUE(parent_counter.noTagExtraction());
+  const std::string full_name = parent_counter.name();
+
+  Protobuf::Map<std::string, uint64_t> counter_deltas;
+  counter_deltas[full_name] = 1;
+  StatMerger::TagsMap counter_tags;
+  StatMerger::ParentTags& parent_tag_entry = counter_tags[full_name];
+  parent_tag_entry.base_name_ = parent_counter.tagExtractedName();
+  for (const auto& tag : parent_counter.tags()) {
+    parent_tag_entry.tags_.emplace_back(tag.name_, tag.value_);
+  }
+  StatMerger stat_merger(store_);
+  stat_merger.mergeStats(counter_deltas, Protobuf::Map<std::string, uint64_t>(),
+                         StatMerger::DynamicsMap(), counter_tags, StatMerger::TagsMap());
+
+  ScopeSharedPtr cluster_scope = createClusterScope(store_);
+  Counter& merged = cluster_scope->counterFromString("upstream_rq_503");
+  EXPECT_EQ(merged.value(), 1);
+  EXPECT_EQ(clusterNameTag(merged), "backend.default.svc");
+  EXPECT_EQ(clusterNameTag(cluster_scope->counterFromString("upstream_cx_total")), "backend");
+}
+
 TEST_F(StatMergerThreadLocalTest, RetainImportModeAfterMerge) {
   Gauge& gauge = store_.gaugeFromString("mygauge", Gauge::ImportMode::Accumulate);
   gauge.set(42);

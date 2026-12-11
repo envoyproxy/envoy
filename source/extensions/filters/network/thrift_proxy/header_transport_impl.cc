@@ -82,6 +82,11 @@ bool HeaderTransportImpl::decodeFrameStart(Buffer::Instance& buffer, MessageMeta
     throw EnvoyException("no header data");
   }
 
+  if (header_size + static_cast<int32_t>(MinFrameStartSizeNoHeaders) > frame_size) {
+    throw EnvoyException(
+        fmt::format("thrift header size {} exceeds frame size {}", header_size, frame_size));
+  }
+
   if (buffer.length() < static_cast<uint64_t>(header_size) + MinDecodeBytes) {
     // Need more header data.
     return false;
@@ -286,6 +291,10 @@ void HeaderTransportImpl::encodeFrame(Buffer::Instance& buffer, const MessageMet
 int16_t HeaderTransportImpl::drainVarIntI16(Buffer::Instance& buffer, int32_t& header_size,
                                             const char* desc) {
   int32_t value = drainVarIntI32(buffer, header_size, desc);
+  if (value < static_cast<int32_t>(std::numeric_limits<int16_t>::min())) {
+    throw EnvoyException(fmt::format("header transport {}: value {} below min i16 ({})", desc,
+                                     value, std::numeric_limits<int16_t>::min()));
+  }
   if (value > static_cast<int32_t>(std::numeric_limits<int16_t>::max())) {
     throw EnvoyException(fmt::format("header transport {}: value {} exceeds max i16 ({})", desc,
                                      value, std::numeric_limits<int16_t>::max()));

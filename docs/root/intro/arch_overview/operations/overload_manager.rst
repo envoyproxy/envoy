@@ -3,58 +3,47 @@
 Overload manager
 ================
 
-The overload manager is an extensible component for protecting the Envoy server from overload
-with respect to various system resources (such as memory, cpu or file descriptors) due to too
-many client connections or requests. This is distinct from
-:ref:`circuit breaking <arch_overview_circuit_break>` which is primarily aimed at protecting
+The overload manager protects Envoy itself when it is short of a resource, such as memory, CPU or
+connections, because of too many connections or requests. It sheds load, or scales it back, before
+Envoy runs out. :ref:`Circuit breaking <arch_overview_circuit_break>`, by contrast, protects
 upstream services.
 
-The overload manager is :ref:`configured <config_overload_manager>` by specifying a set of
-resources to monitor and a set of overload actions that will be taken when some of those
-resources exceed certain pressure thresholds.
-
-Architecture
-------------
-
-The overload manager works by periodically polling the *pressure* of a set of **resources**,
-feeding those through **triggers**, and taking **actions** based on the triggers. The set of
-resource monitors, triggers, and actions are specified at startup.
+It has:
 
 Resources
-~~~~~~~~~
-
-A resource is a thing that can be monitored by the overload manager, and whose *pressure* is
-represented by a real value in the range [0, 1]. The pressure of a resource is evaluated by a
-*resource monitor*. See the :ref:`configuration page <config_overload_manager>` for setting up
-resource monitors.
-
+    What it measures. A *resource monitor* gives the *pressure* on each resource, from 0 to 1, such
+    as the heap that Envoy uses as a fraction of a maximum. The overload manager reads them at an
+    interval.
 Triggers
-~~~~~~~~
+    When to act. A trigger turns the pressure on a resource into a *state*, from 0 to 1, when the
+    pressure crosses a threshold, or as it rises between two thresholds.
+Actions
+    What to do. An *overload action*, such as refusing new requests or shortening timeouts, takes
+    the highest state of its triggers. Some actions act in proportion to it, others only when it is
+    1.
+Load shed points
+    Where to shed load. A *load shed point*, such as accepting a connection or decoding a request's
+    headers, also has triggers, and sheds load there, with a probability of their state.
 
-Triggers are evaluated on each resource pressure update, and convert a resource pressure value
-into an action state. An action state has a value in the range [0, 1], and is categorized into one of two groups:
+See the :ref:`configuration <config_overload_manager>` for the resource monitors, triggers,
+actions and load shed points.
 
 .. _arch_overview_overload_manager-triggers-state:
 
+States
+------
+
 .. csv-table::
-  :header: action state, value, description
+  :header: State, Value, Meaning
   :widths: 1, 1, 2
 
-  scaling,   "[0, 1)", the resource pressure is below the configured saturation point; action may be taken
-  saturated, 1, the resource pressure is at or above the configured saturation point; drastic action should be taken
+  scaling, "From 0, up to 1", "The pressure is below the saturation threshold: actions may act in proportion"
+  saturated, 1, "The pressure is at or above the saturation threshold: actions act in full"
 
-When a resource pressure value is updated, the relevant triggers are reevaluated. For each action
-with at least one trigger, the resulting action state is the maximum value over the configured
-triggers. What effect the action state has depends on the action's configuration and implementation.
-
-Actions
-~~~~~~~
-
-When a trigger changes state, the value is sent to registered actions, which can then affect how
-connections and requests are processed. Each action interprets the input states differently, and
-some may ignore the *scaling* state altogether, taking effect only when *saturated*.
-
-Note that, in case :ref:`append_local_overload
-<envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.append_local_overload>` has been set to true, dropping an HTTP request will cause the :ref:`x-envoy-local-overloaded
-<config_http_conn_man_headers_x-envoy-local-overloaded>` header to be set in the local reply
-sent by the connection manager.
+If :ref:`append_local_overload
+<envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.append_local_overload>`
+is set, the ``503`` responses to requests that the HTTP connection manager refuses because of
+overload (``envoy.overload_actions.stop_accepting_requests`` or the
+``envoy.load_shed_points.http_connection_manager_decode_headers`` load shed point) have the
+:ref:`x-envoy-local-overloaded <config_http_conn_man_headers_x-envoy-local-overloaded>` header.
+Requests shed later, by the router, do not.

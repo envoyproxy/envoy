@@ -14,8 +14,8 @@ assert abseil["module_url"] == "https://bcr.bazel.build/modules/abseil-cpp/20260
 assert abseil["urls"] == [abseil["module_url"]], abseil
 
 protobuf = deps["protobuf"]
-assert protobuf["version"] == "35.1.bcr.envoy", protobuf
-assert protobuf["module_url"].endswith("/modules/protobuf/35.1.bcr.envoy/"), protobuf
+assert protobuf["version"] == "37.0-rc3.bcr.envoy", protobuf
+assert protobuf["module_url"].endswith("/modules/protobuf/37.0-rc3.bcr.envoy/"), protobuf
 assert "raw.githubusercontent.com/envoyproxy/toolshed/" in protobuf["module_url"], protobuf
 
 quiche = deps["quiche"]

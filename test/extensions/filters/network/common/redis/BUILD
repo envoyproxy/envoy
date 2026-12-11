@@ -34,7 +34,7 @@ envoy_cc_test_library(
 envoy_cc_test(
     name = "codec_impl_test",
     srcs = ["codec_impl_test.cc"],
-    rbe_pool = "linux_x64_small",
+    rbe_pool = {"coverage": {"link": "linux_x64_small"}},
     deps = [
         ":redis_mocks",
         "//source/common/buffer:buffer_lib",
@@ -48,7 +48,10 @@ envoy_cc_test(
 envoy_cc_test(
     name = "client_impl_test",
     srcs = ["client_impl_test.cc"],
-    rbe_pool = "linux_x64_small",
+    rbe_pool = {
+        "gcc": {"build": "linux_x64_small"},
+        "coverage": {"link": "linux_x64_small"},
+    },
     deps = [
         ":redis_mocks",
         ":test_utils_lib",
@@ -61,6 +64,7 @@ envoy_cc_test(
         "//test/mocks/network:network_mocks",
         "//test/mocks/upstream:host_mocks",
         "//test/test_common:simulated_time_system_lib",
+        "//test/test_common:test_runtime_lib",
         "@envoy_api//envoy/extensions/filters/network/redis_proxy/v3:pkg_cc_proto",
     ],
 )
@@ -68,7 +72,7 @@ envoy_cc_test(
 envoy_cc_test(
     name = "fault_test",
     srcs = ["fault_test.cc"],
-    rbe_pool = "linux_x64_small",
+    rbe_pool = {"coverage": {"link": "linux_x64_small"}},
     deps = [
         ":redis_mocks",
         "//source/common/common:assert_lib",

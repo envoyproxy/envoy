@@ -68,21 +68,21 @@ DEFINE_FUZZER(const uint8_t* buf, size_t len) {
       size_t chunk_size = std::max(size_t(1), len / 3);
       size_t offset = 0;
 
+      bool ok = true;
       while (offset < len) {
         size_t current_chunk = std::min(chunk_size, len - offset);
         auto chunk = input.substr(offset, current_chunk);
 
         auto status = custom_parser.parse(chunk);
         if (!status.ok()) {
+          ok = false;
           break;
         }
 
         offset += current_chunk;
-
-        // Check if parsing completed (root object closed)
-        if (custom_parser.isParsingComplete()) {
-          break;
-        }
+      }
+      if (ok) {
+        (void)custom_parser.finishParse();
       }
     }
   }

@@ -19,7 +19,7 @@ When applying this filter multiple times within the same filter chain, this reta
 The implementation for IP Tagging provides a scalable way to compare an IP address to a large list of CIDR
 ranges efficiently. The underlying algorithm for storing tags and IP address subnets is a Level-Compressed trie
 described in the paper `IP-address lookup using
-LC-tries <https://www.csc.kth.se/~snilsson/publications/IP-address-lookup-using-LC-tries/text.pdf>`_ by S. Nilsson and
+LC-tries <https://ieeexplore.ieee.org/document/772439>`_ by S. Nilsson and
 G. Karlsson.
 
 IP tags can either be provided directly using the :ref:`ip_tags <envoy_v3_api_field_extensions.filters.http.ip_tagging.v3.IPTagging.ip_tags>` API field or
@@ -34,21 +34,21 @@ Configuration
 
 An example configuration of the filter with inline ip tags may look like the following:
 
-.. literalinclude:: _include/ip-tagging-filter.yaml
-    :language: yaml
-    :lines: 13-21
-    :lineno-start: 13
-    :linenos:
-    :caption: :download:`ip-tagging-filter.yaml <_include/ip-tagging-filter.yaml>`
+.. yamlinclude:: _include/ip-tagging-filter.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=ip_tagging]
 
 Below is an example configuration of the filter with the file based ip tags in yaml format:
 
-.. literalinclude:: _include/ip-tagging-filter.yaml
-    :language: yaml
-    :lines: 44-54
-    :lineno-start: 44
-    :linenos:
-    :caption: :download:`ip-tagging-filter.yaml <_include/ip-tagging-filter.yaml>`
+.. yamlinclude:: _include/ip-tagging-filter.yaml
+    :path:
+       static_resources.listeners[1]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=ip_tagging]
 
 Where the *ip-tags.yaml* file would have the following content:
 
@@ -64,12 +64,12 @@ Where the *ip-tags.yaml* file would have the following content:
 
 And here is an example configuration of the filter with the file based IP tags in JSON format:
 
-.. literalinclude:: _include/ip-tagging-filter.yaml
-    :language: yaml
-    :lines: 77-87
-    :lineno-start: 77
-    :linenos:
-    :caption: :download:`ip-tagging-filter.yaml <_include/ip-tagging-filter.yaml>`
+.. yamlinclude:: _include/ip-tagging-filter.yaml
+    :path:
+       static_resources.listeners[2]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=ip_tagging]
 
 Where the ``ip-tags.json`` file would have the following content:
 

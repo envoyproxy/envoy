@@ -69,6 +69,8 @@ and how early data is buffered.
 * ``ON_DOWNSTREAM_DATA``: Wait for initial data from the downstream connection before establishing the upstream
   connection. This allows preceding filters to inspect the initial data before the upstream connection is established.
   This mode **requires** ``max_early_data_bytes`` to be set.
+  If the downstream half-closes without sending any data, the connection is closed immediately, without connecting upstream.
+  The close reason is ``tcp_proxy_downstream_closed_without_data``, and the connection is counted in ``downstream_cx_closed_without_data``.
 * ``ON_DOWNSTREAM_TLS_HANDSHAKE``: Wait for the downstream TLS handshake to complete before establishing the upstream
   connection. This allows access to the full TLS connection information, including client certificates and negotiated
   parameters. This mode is only effective when the downstream connection uses TLS. For non-TLS connections, it behaves
@@ -89,15 +91,11 @@ This field is **independent** of ``upstream_connect_mode``. You can enable early
 
 Example configuration:
 
-.. code-block:: yaml
-
-  name: envoy.filters.network.tcp_proxy
-  typed_config:
-    "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-    stat_prefix: tcp
-    cluster: upstream_cluster
-    upstream_connect_mode: ON_DOWNSTREAM_DATA
-    max_early_data_bytes: 8192
+.. yamlinclude:: _include/tcp-proxy-filter-early-data.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.tcp_proxy]
 
 .. attention::
 
@@ -161,20 +159,11 @@ Each TLV entry specifies a type (0x00-0xFF) and either a static value or a dynam
 
 Example configuration with static and dynamic TLVs:
 
-.. code-block:: yaml
-
-  name: envoy.filters.network.tcp_proxy
-  typed_config:
-    "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-    stat_prefix: tcp
-    cluster: upstream_cluster
-    proxy_protocol_tlvs:
-      - type: 0xE0
-        value: "static_value"
-      - type: 0xE1
-        format_string:
-          text_format_source:
-            inline_string: "%DYNAMIC_METADATA(envoy.some_filter:some_key)%"
+.. yamlinclude:: _include/tcp-proxy-filter-proxy-protocol-tlvs.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.tcp_proxy]
 
 Merging TLVs with Existing PROXY Protocol State
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -228,6 +217,7 @@ The downstream statistics are rooted at *tcp.<stat_prefix>.* with the following 
   downstream_cx_total, Counter, Total number of connections handled by the filter
   downstream_cx_no_route, Counter, Number of connections for which no matching route was found or the cluster for the route was not found
   downstream_cx_drain_close, Counter, Total number of connections closed due to drain close
+  downstream_cx_closed_without_data, Counter, "Total number of connections closed because the downstream half-closed without sending any data in ``ON_DOWNSTREAM_DATA`` mode before any upstream connection was attempted"
   downstream_cx_overload_close, Counter, Total number of connections closed due to overload manager load shedding
   downstream_cx_tx_bytes_total, Counter, Total bytes written to the downstream connection
   downstream_cx_tx_bytes_buffered, Gauge, Total bytes currently buffered to the downstream connection

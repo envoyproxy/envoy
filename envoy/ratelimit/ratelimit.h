@@ -57,6 +57,9 @@ struct Descriptor {
   DescriptorEntries entries_;
   std::optional<RateLimitOverride> limit_ = std::nullopt;
   std::optional<uint64_t> hits_addend_ = std::nullopt;
+  // True when hits_addend_ came from a format, such as a request header, rather than a fixed
+  // number in the config.
+  bool hits_addend_formatted_ = false;
   bool is_negative_hits_ = false;
   XRateLimitOption x_ratelimit_option_{};
 

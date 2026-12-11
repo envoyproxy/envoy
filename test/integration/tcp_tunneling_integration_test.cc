@@ -10,9 +10,11 @@
 
 #include "test/integration/filters/add_header_filter.pb.h"
 #include "test/integration/filters/stop_and_continue_filter_config.pb.h"
+#include "test/integration/filters/test_filters.pb.h"
 #include "test/integration/http_integration.h"
 #include "test/integration/http_protocol_integration.h"
 #include "test/integration/tcp_tunneling_integration.h"
+#include "test/integration/websocket_handshake_test_utility.h"
 #include "test/test_common/logging.h"
 #include "test/test_common/simulated_time_system.h"
 
@@ -807,13 +809,13 @@ TEST_P(ProxyingConnectIntegrationTest, ProxyExtendedConnect) {
 
   // The test client H/2 or H/3 codecs expect the request header map to be in the form of H/1
   // upgrade to issue an extended CONNECT request.
-  auto encoder_decoder = codec_client_->startRequest(
-      Http::TestRequestHeaderMapImpl{{":method", "GET"},
-                                     {":path", "/"},
-                                     {"upgrade", "websocket"},
-                                     {"connection", "upgrade"},
-                                     {":scheme", "https"},
-                                     {":authority", "foo.lyft.com:80"}});
+  auto encoder_decoder = codec_client_->startRequest(withClientWebSocketKey(
+      downstreamProtocol(), Http::TestRequestHeaderMapImpl{{":method", "GET"},
+                                                           {":path", "/"},
+                                                           {"upgrade", "websocket"},
+                                                           {"connection", "upgrade"},
+                                                           {":scheme", "https"},
+                                                           {":authority", "foo.lyft.com:80"}}));
   request_encoder_ = &encoder_decoder.first;
   response_ = std::move(encoder_decoder.second);
 
@@ -839,10 +841,11 @@ TEST_P(ProxyingConnectIntegrationTest, ProxyExtendedConnect) {
   // Send response headers
   // The HTTP/1 upstream will observe the upgrade headers and needs to respond with 101
   // HTTP/2 and HTTP/3 upstreams need to respond to extended CONNECT with 200
-  upstream_request_->encodeHeaders(upstreamProtocol() == Http::CodecType::HTTP1
-                                       ? h1_upgrade_response
-                                       : default_response_headers_,
-                                   false);
+  upstream_request_->encodeHeaders(
+      withWebSocketAccept(upstreamProtocol(), upstream_request_->headers(),
+                          upstreamProtocol() == Http::CodecType::HTTP1 ? h1_upgrade_response
+                                                                       : default_response_headers_),
+      false);
 
   // Wait for them to arrive downstream.
   response_->waitForHeaders();
@@ -1003,6 +1006,17 @@ public:
           filter->set_name("envoy.filters.network.tcp_proxy");
         });
     BaseTcpTunnelingIntegrationTest::SetUp();
+  }
+
+  template <typename ConfigProto>
+  void initUpstreamTunnelFilter(absl::string_view name, const ConfigProto& config_proto) {
+    enableHalfClose(false);
+    HttpFilterProto filter_config;
+    filter_config.set_name(std::string(name));
+    std::ignore = filter_config.mutable_typed_config()->PackFrom(config_proto);
+    addHttpUpstreamFilterToCluster(filter_config);
+    addHttpUpstreamFilterToCluster(getCodecFilterConfig());
+    initialize();
   }
 
   void enableRequestIdGeneration() {
@@ -1190,6 +1204,23 @@ TEST_P(TcpTunnelingIntegrationTest, UpstreamHttpFiltersPauseAndResume) {
   } else {
     ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
   }
+}
+
+// TCP tunneling does not route upstream HTTP filter local replies through the upstream filter
+// chain. The local reply goes to the TCP proxy filter, which ignores it. Envoy opens no upstream
+// connection and keeps the downstream connection open.
+TEST_P(TcpTunnelingIntegrationTest, UpstreamHttpFiltersLocalReplyIsIgnored) {
+  if (!GetParam().tunneling_with_upstream_filters) {
+    return;
+  }
+  initUpstreamTunnelFilter("local-reply-during-host-selection",
+                           test::integration::filters::LocalReplyDuringHostSelectionConfig());
+
+  tcp_client_ = makeTcpConnection(lookupPort("tcp_proxy"));
+  test_server_->waitForCounter("tcp.tcp_stats.downstream_cx_total", testing::Eq(1));
+  EXPECT_TRUE(tcp_client_->connected());
+  EXPECT_EQ(0U, test_server_->counter("cluster.cluster_0.upstream_cx_total")->value());
+  tcp_client_->close();
 }
 
 TEST_P(TcpTunnelingIntegrationTest, SchemeHeader) {

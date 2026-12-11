@@ -53,6 +53,7 @@ envoy_cc_extension(
         "//envoy/registry",
         "//source/common/network:connection_lib",
         "//source/common/network:listen_socket_lib",
+        "//source/common/stream_info:internal_connection_tunnel_state_lib",
         "//source/extensions/io_socket/user_space:io_handle_impl_lib",
     ],
 )
@@ -99,8 +100,10 @@ envoy_cc_library(
         "//source/common/listener_manager:active_tcp_listener",
         "//source/common/network:connection_lib",
         "//source/common/network:listener_filter_buffer_lib",
+        "//source/common/runtime:runtime_features_lib",
         "//source/common/stats:timespan_lib",
         "//source/common/stream_info:stream_info_lib",
-        "//source/extensions/io_socket/user_space:config",
+        "//source/extensions/io_socket/user_space:io_handle_lib",
+        "@abseil-cpp//absl/strings",
     ],
 )

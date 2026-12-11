@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -56,6 +57,12 @@ class ShadowPolicy;
 using ShadowPolicyPtr = std::shared_ptr<ShadowPolicy>;
 class RetryPolicy;
 } // namespace Router
+
+namespace Server {
+namespace Configuration {
+class ServerFactoryContext;
+} // namespace Configuration
+} // namespace Server
 
 namespace Upstream {
 
@@ -128,13 +135,44 @@ public:
   ~UpstreamLocalAddressSelectorFactory() override = default;
 
   /**
+   * DEPRECATED: override createLocalAddressSelectorWithConfig() instead.
    * @param cluster_name is set to the name of the cluster if ``bind_config`` is
    *   from cluster config. If the bind config from the cluster manager, the param
    *   is empty.
    */
   virtual absl::StatusOr<UpstreamLocalAddressSelectorConstSharedPtr>
-  createLocalAddressSelector(std::vector<UpstreamLocalAddress> upstream_local_addresses,
-                             std::optional<std::string> cluster_name) const PURE;
+  createLocalAddressSelector(std::vector<UpstreamLocalAddress> /*upstream_local_addresses*/,
+                             std::optional<std::string> /*cluster_name*/) const {
+    return absl::UnimplementedError(fmt::format(
+        "local address selector {} must override createLocalAddressSelectorWithConfig()", name()));
+  }
+
+  /**
+   * Creates the local address selector of a cluster. Envoy always calls this one. The default
+   * ignores the config, the context and the stats scope, and calls createLocalAddressSelector().
+   * @param config is ``local_address_selector.typed_config`` unpacked into the message returned by
+   *   createEmptyConfigProto(). It is not unpacked if that message is ``google.protobuf.Empty``.
+   * @param context is the server factory context.
+   * @param stats_scope is the stats scope of the cluster that the selector is created for. It
+   *   outlives the selector.
+   * @param upstream_local_addresses are the addresses parsed from the bind config.
+   * @param cluster_name is the name of the cluster that the selector is created for.
+   * @param uses_bootstrap_bind_config is false if the bind config is the cluster's
+   *   ``upstream_bind_config``. Otherwise it is true, and the bind config, if any, is the
+   *   bootstrap's ``cluster_manager.upstream_bind_config``, which every cluster without its own
+   *   bind config shares.
+   */
+  virtual absl::StatusOr<UpstreamLocalAddressSelectorConstSharedPtr>
+  createLocalAddressSelectorWithConfig(const Protobuf::Message& /*config*/,
+                                       Server::Configuration::ServerFactoryContext& /*context*/,
+                                       Stats::Scope& /*stats_scope*/,
+                                       std::vector<UpstreamLocalAddress> upstream_local_addresses,
+                                       absl::string_view cluster_name,
+                                       bool uses_bootstrap_bind_config) const {
+    return createLocalAddressSelector(
+        std::move(upstream_local_addresses),
+        uses_bootstrap_bind_config ? std::nullopt : std::make_optional(std::string(cluster_name)));
+  }
 
   std::string category() const override { return "envoy.upstream.local_address_selector"; }
 };
@@ -1123,6 +1161,128 @@ using AddressSelectFn = std::function<const Network::Address::InstanceConstShare
     const Network::Address::InstanceConstSharedPtr&)>;
 
 /**
+ * Tracks whether the per-host load report stats of a cluster's hosts were updated since each load
+ * stats reporter last took the updates. The per-host load report stats are the requests issued
+ * (HostStats::rq_total_), the requests completed (HostStats::rq_success_ and
+ * HostStats::rq_error_) and the custom load metrics recorded (LoadMetricStats::add()). This lets
+ * LoadStatsReporter implementations detect clusters whose hosts have nothing to report, so that
+ * they do not need to visit every host of every cluster.
+ *
+ * Writers MUST update the host-level stat first and call mark() second; the request stats are
+ * updated through HostUtility::chargeRequestIssued/Success/Error(), which does both. Reporters
+ * MUST hold a ReporterSlot and call take(slot.bit()) before they visit the hosts. An update that a
+ * visit does not observe is then marked after the take() that preceded the visit, so it is found
+ * by the next take(): skipping a cluster never loses an update, it is at most reported one period
+ * later.
+ *
+ * Whether tracking is active is captured once per cluster in `enabled_` from the restart feature
+ * `envoy.restart_features.lrs_skip_idle_clusters`. Both writers and reporters read that same bit,
+ * keeping marking and skipping consistent per cluster (even if `freeze_restart_features=false`)
+ * and turning the disabled hot path into a single non-atomic branch.
+ *
+ * Multiple LoadStatsReporter instances may be active simultaneously and overlap on a cluster.
+ * Each reporter acquires its own bit via ReporterSlot; mark() sets all bits when needed and
+ * take(bit) clears only that reporter's bit. If more than 64 reporters are concurrently active,
+ * additional slots get bit 0, for which take(0) always returns true (falling back to visiting
+ * hosts) without disturbing other reporters' bits.
+ */
+class HostLoadUpdates {
+public:
+  static constexpr uint64_t AllBits = ~uint64_t{0};
+  // Default single-reporter bit, convenient for unit tests.
+  static constexpr uint64_t DefaultBit = uint64_t{1};
+
+  /**
+   * RAII handle that allocates a unique bit in `updated_mask_` for a LoadStatsReporter instance
+   * and releases it on destruction.
+   */
+  class ReporterSlot {
+  public:
+    ReporterSlot() : bit_(allocateBit()) {}
+    ~ReporterSlot() { releaseBit(bit_); }
+    ReporterSlot(const ReporterSlot&) = delete;
+    ReporterSlot& operator=(const ReporterSlot&) = delete;
+
+    // Returns a single-bit mask, or 0 if all 64 slots are currently in use.
+    uint64_t bit() const { return bit_; }
+
+  private:
+    static std::atomic<uint64_t>& usedBits() {
+      static std::atomic<uint64_t> used_bits{0};
+      return used_bits;
+    }
+
+    static uint64_t allocateBit() {
+      std::atomic<uint64_t>& used_bits = usedBits();
+      uint64_t used = used_bits.load(std::memory_order_relaxed);
+      while (used != AllBits) {
+        const uint64_t free_bit = (~used) & (used + 1);
+        if (used_bits.compare_exchange_weak(used, used | free_bit, std::memory_order_acq_rel,
+                                            std::memory_order_relaxed)) {
+          return free_bit;
+        }
+      }
+      return 0;
+    }
+
+    static void releaseBit(uint64_t bit) {
+      if (bit != 0) {
+        usedBits().fetch_and(~bit, std::memory_order_release);
+      }
+    }
+
+    const uint64_t bit_;
+  };
+
+  explicit HostLoadUpdates(bool enabled = false) : enabled_(enabled) {}
+
+  /**
+   * @return bool whether host load update tracking (and idle-cluster skipping) is enabled for this
+   *         cluster.
+   */
+  bool enabled() const { return enabled_; }
+
+  /**
+   * Marks the per-host load report stats of the cluster as updated for all reporters. This is
+   * called for every request by all workers, so when disabled it returns after a single non-atomic
+   * branch, and when enabled the mask is tested first and only written if not already AllBits:
+   * writing it unconditionally would make the workers contend for its cache line. The test must
+   * remain a sequentially consistent load; with a weaker one a writer could miss a concurrent
+   * take() and leave an update unmarked that the reporter did not observe. Because store(AllBits)
+   * only transitions bits from 0 to 1, it can never clear another reporter's bit.
+   *
+   * Correctness also relies on the preceding host-level stat updates being ordered before this
+   * load: Stats::PrimitiveCounter::add() and latch() must remain sequentially consistent
+   * (`std::memory_order_seq_cst`), and LoadMetricStatsImpl::add() must release its mutex before
+   * calling mark() (synchronizing with LoadMetricStatsImpl::latch() on the same mutex).
+   */
+  void mark() {
+    if (!enabled_) {
+      return;
+    }
+    if (updated_mask_.load() != AllBits) {
+      updated_mask_.store(AllBits);
+    }
+  }
+
+  /**
+   * @param bit the single-bit mask owned by the calling reporter (from ReporterSlot::bit()).
+   * @return bool whether mark() was called since the last call of take(bit), clearing only `bit`.
+   *         Returns true without modifying the mask if `bit == 0` (slot overflow fallback).
+   */
+  bool take(uint64_t bit = DefaultBit) {
+    if (bit == 0) {
+      return true;
+    }
+    return (updated_mask_.fetch_and(~bit) & bit) != 0;
+  }
+
+private:
+  const bool enabled_;
+  std::atomic<uint64_t> updated_mask_{0};
+};
+
+/**
  * Information about a given upstream cluster.
  * This includes the information and interfaces for building an upstream filter chain.
  */
@@ -1353,6 +1513,12 @@ public:
    * @return ClusterLoadReportStats& load report stats for this cluster.
    */
   virtual ClusterLoadReportStats& loadReportStats() const PURE;
+
+  /**
+   * @return HostLoadUpdates& whether the per-host load report stats of this cluster's hosts were
+   *         updated since the load stats reporter last took the updates.
+   */
+  virtual HostLoadUpdates& hostLoadUpdates() const PURE;
 
   /**
    * @return ClusterRequestResponseSizeStatsOptRef stats to track headers/body sizes of

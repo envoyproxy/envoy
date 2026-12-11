@@ -112,24 +112,12 @@ x-envoy-fault-throughput-response-percentage
 The following is an example configuration that enables header control for both of the above
 options:
 
-.. code-block:: yaml
-
-  name: envoy.filters.http.fault
-  typed_config:
-    "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
-    max_active_faults: 100
-    abort:
-      header_abort: {}
-      percentage:
-        numerator: 100
-    delay:
-      header_delay: {}
-      percentage:
-        numerator: 100
-    response_rate_limit:
-      header_limit: {}
-      percentage:
-        numerator: 100
+.. yamlinclude:: _include/fault-filter-header-control.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.fault]
 
 .. _config_http_filters_fault_injection_runtime:
 
@@ -179,7 +167,7 @@ fault.http.delay.fixed_duration_ms
   <envoy_v3_api_field_extensions.filters.http.fault.v3.HTTPFault.delay>`.
 
 fault.http.max_active_faults
-  The maximum number of active faults (of all types) that Envoy will will inject via the fault
+  The maximum number of active faults (of all types) that Envoy will inject via the fault
   filter. This can be used in cases where it is desired that faults are 100% injected,
   but the user wants to avoid a situation in which too many unexpected concurrent faulting requests
   cause resource constraint issues. If not specified, the :ref:`max_active_faults
@@ -220,8 +208,10 @@ owning HTTP connection manager.
 
   delays_injected, Counter, Total requests that were delayed
   aborts_injected, Counter, Total requests that were aborted
+  aborts_dry_run, Counter, "Total requests matching an abort fault in :ref:`dry_run <envoy_v3_api_field_extensions.filters.http.fault.v3.FaultAbort.dry_run>` mode without being aborted (any configured delay or response rate limit on the same request is still injected normally)"
   response_rl_injected, Counter, "Total requests that had a response rate limit selected for injection (actually injection may not occur due to disconnect, reset, no body, etc.)"
   faults_overflow, Counter, Total number of faults that were not injected due to overflowing the :ref:`max_active_faults <envoy_v3_api_field_extensions.filters.http.fault.v3.HTTPFault.max_active_faults>` setting
   active_faults, Gauge, Total number of faults active at the current time
   <downstream-cluster>.delays_injected, Counter, Total delayed requests for the given downstream cluster
   <downstream-cluster>.aborts_injected, Counter, Total aborted requests for the given downstream cluster
+  <downstream-cluster>.aborts_dry_run, Counter, Total requests matching an abort fault in dry-run mode for the given downstream cluster
