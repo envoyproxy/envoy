@@ -1317,10 +1317,8 @@ void ListenerManagerImpl::drainGroup(
     }
   }
 
-  // Start the drain sequence which completes when the listener's drain manager has completed
-  // draining at whatever the server configured drain times are.
-  // A previous listener version with no filter chains or addresses to drain has no connections to
-  // wait for, so it is released on the next loop instead of being held for the drain time.
+  // After the drain time, or at once when it has no filter chains or addresses to drain, the
+  // previous version is removed from every worker, and released once all of them have removed it.
   const bool nothing_to_drain =
       draining_group->numDrainingFilterChains() == 0 && draining_group->numDrainingAddresses() == 0;
   draining_group->startDrainSequence(
