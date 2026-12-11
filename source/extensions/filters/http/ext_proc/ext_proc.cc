@@ -747,20 +747,20 @@ void Filter::updateDownstreamWatermarkPushback() {
 }
 
 void Filter::recordDownstreamPushbackSkippedStats(const absl::Status& status) {
-  if (!Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.grpc_side_stream_flow_control_3") ||
-      !status.ok()) {
-    return;
-  }
   if (downstream_pushback_skipped_recorded_) {
     // Only record stats once per-stream, not per-data-chunk.
     return;
   }
+  if (!Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.grpc_side_stream_flow_control_3") ||
+      !status.ok() || decoder_callbacks_ == nullptr ||
+      encoding_state_.bodyMode() != ProcessingMode::FULL_DUPLEX_STREAMED) {
+    return;
+  }
 
   // Record the stats when push-back is needed but is skipped.
-  if (encoding_state_.bodyMode() == ProcessingMode::FULL_DUPLEX_STREAMED &&
-      watermark_callbacks_.hasDownstreamWatermarkCallbacks() &&
-      !watermark_callbacks_.downstreamWatermarkPushbackEnabled() && decoder_callbacks_ != nullptr &&
+  if (watermark_callbacks_.hasDownstreamWatermarkCallbacks() &&
+      !watermark_callbacks_.downstreamWatermarkPushbackEnabled() &&
       decoder_callbacks_->downstreamAboveHighWatermark()) {
     downstream_pushback_skipped_recorded_ = true;
     stats_.downstream_flow_control_pushback_skipped_.inc();

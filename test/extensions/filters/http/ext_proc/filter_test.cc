@@ -238,6 +238,23 @@ protected:
   )EOF");
   }
 
+  void initializeTestFullDuplexFlowControl(bool flow_control_enabled = true) {
+    scoped_runtime_.mergeValues({{"envoy.reloadable_features.grpc_side_stream_flow_control_3",
+                                  flow_control_enabled ? "true" : "false"}});
+    initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SEND"
+    request_body_mode: "FULL_DUPLEX_STREAMED"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    request_trailer_mode: "SEND"
+    response_trailer_mode: "SEND"
+  )EOF");
+  }
+
   void initializeTestGoogleGrpc() {
     initialize(R"EOF(
   grpc_service:
@@ -7879,20 +7896,7 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackPerRouteOverride) {
 }
 
 TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledOnDecodeTrailers) {
-  scoped_runtime_.mergeValues(
-      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
-  initialize(R"EOF(
-  grpc_service:
-    envoy_grpc:
-      cluster_name: "ext_proc_server"
-  processing_mode:
-    request_header_mode: "SEND"
-    response_header_mode: "SEND"
-    request_body_mode: "FULL_DUPLEX_STREAMED"
-    response_body_mode: "FULL_DUPLEX_STREAMED"
-    request_trailer_mode: "SEND"
-    response_trailer_mode: "SEND"
-  )EOF");
+  initializeTestFullDuplexFlowControl(true);
 
   Envoy::Http::MockDownstreamWatermarkCallbacks downstream_watermark_callbacks;
   EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(_)).Times(0);
@@ -7922,20 +7926,7 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledOnDecodeTrailers) {
 }
 
 TEST_F(HttpFilterTest, DownstreamWatermarkPushbackDisabledWhenRuntimeFlagFalse) {
-  scoped_runtime_.mergeValues(
-      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "false"}});
-  initialize(R"EOF(
-  grpc_service:
-    envoy_grpc:
-      cluster_name: "ext_proc_server"
-  processing_mode:
-    request_header_mode: "SEND"
-    response_header_mode: "SEND"
-    request_body_mode: "FULL_DUPLEX_STREAMED"
-    response_body_mode: "FULL_DUPLEX_STREAMED"
-    request_trailer_mode: "SEND"
-    response_trailer_mode: "SEND"
-  )EOF");
+  initializeTestFullDuplexFlowControl(false);
 
   Envoy::Http::MockDownstreamWatermarkCallbacks downstream_watermark_callbacks;
   EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(_)).Times(0);
@@ -8090,20 +8081,7 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledAfterRequestDataWithout
 }
 
 TEST_F(HttpFilterTest, DownstreamWatermarkPushbackSkippedStat) {
-  scoped_runtime_.mergeValues(
-      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
-  initialize(R"EOF(
-  grpc_service:
-    envoy_grpc:
-      cluster_name: "ext_proc_server"
-  processing_mode:
-    request_header_mode: "SEND"
-    response_header_mode: "SEND"
-    request_body_mode: "FULL_DUPLEX_STREAMED"
-    response_body_mode: "FULL_DUPLEX_STREAMED"
-    request_trailer_mode: "SEND"
-    response_trailer_mode: "SEND"
-  )EOF");
+  initializeTestFullDuplexFlowControl(true);
 
   Envoy::Http::MockDownstreamWatermarkCallbacks downstream_watermark_callbacks;
   EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(_)).Times(0);
@@ -8112,6 +8090,7 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackSkippedStat) {
 
   // decodeHeaders with end_stream = false keeps push-back disabled and does not subscribe.
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  processRequestHeaders(true, std::nullopt);
   EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
 
   // Start response processing in FULL_DUPLEX_STREAMED mode.
@@ -8120,29 +8099,19 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackSkippedStat) {
   Buffer::OwnedImpl resp_data("chunk");
   EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_data, false));
 
-  auto send_response_body_chunk = [&](absl::string_view body, bool end_of_stream) {
-    auto response = std::make_unique<ProcessingResponse>();
-    auto* streamed_response = response->mutable_response_body()
-                                  ->mutable_response()
-                                  ->mutable_body_mutation()
-                                  ->mutable_streamed_response();
-    streamed_response->set_body(body);
-    streamed_response->set_end_of_stream(end_of_stream);
-    stream_callbacks_->onReceiveMessage(std::move(response));
-  };
-
   // Downstream is not above high watermark: stat should not increment.
+  Buffer::OwnedImpl unused_response_body;
   EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).hasDownstreamWatermarkCallbacks());
   EXPECT_CALL(decoder_callbacks_, downstreamAboveHighWatermark()).WillOnce(Return(false));
-  send_response_body_chunk("chunk1", false);
+  processResponseBodyHelper("chunk1", unused_response_body, false);
   EXPECT_EQ(0, config_->stats().downstream_flow_control_pushback_skipped_.value());
 
   // Downstream is above high watermark while push-back is disabled: stat increments once per
   // stream.
   EXPECT_CALL(decoder_callbacks_, downstreamAboveHighWatermark()).WillOnce(Return(true));
-  send_response_body_chunk("chunk2", false);
+  processResponseBodyHelper("chunk2", unused_response_body, false);
   EXPECT_EQ(1, config_->stats().downstream_flow_control_pushback_skipped_.value());
-  send_response_body_chunk("chunk3", true);
+  processResponseBodyHelper("chunk3", unused_response_body, true);
   EXPECT_EQ(1, config_->stats().downstream_flow_control_pushback_skipped_.value());
 
   EXPECT_CALL(decoder_callbacks_, removeSidestreamWatermarkCallbacks(_)).Times(0);
@@ -8152,69 +8121,37 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackSkippedStat) {
 }
 
 TEST_F(HttpFilterTest, DownstreamWatermarkPushbackSkippedStatDisabledByRuntimeGuard) {
-  scoped_runtime_.mergeValues(
-      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "false"}});
-  initialize(R"EOF(
-  grpc_service:
-    envoy_grpc:
-      cluster_name: "ext_proc_server"
-  processing_mode:
-    request_header_mode: "SEND"
-    response_header_mode: "SEND"
-    request_body_mode: "FULL_DUPLEX_STREAMED"
-    response_body_mode: "FULL_DUPLEX_STREAMED"
-  )EOF");
+  initializeTestFullDuplexFlowControl(false);
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  processRequestHeaders(true, std::nullopt);
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
   processResponseHeaders(false, std::nullopt);
   Buffer::OwnedImpl resp_data("chunk");
   EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_data, false));
 
+  Buffer::OwnedImpl unused_response_body;
   EXPECT_CALL(decoder_callbacks_, downstreamAboveHighWatermark()).Times(0);
-  auto response = std::make_unique<ProcessingResponse>();
-  auto* streamed_response = response->mutable_response_body()
-                                ->mutable_response()
-                                ->mutable_body_mutation()
-                                ->mutable_streamed_response();
-  streamed_response->set_body("chunk1");
-  streamed_response->set_end_of_stream(true);
-  stream_callbacks_->onReceiveMessage(std::move(response));
+  processResponseBodyHelper("chunk1", unused_response_body, true);
   EXPECT_EQ(0, config_->stats().downstream_flow_control_pushback_skipped_.value());
 
   filter_->onDestroy();
 }
 
 TEST_F(HttpFilterTest, DownstreamWatermarkPushbackSkippedStatWithoutSidestreamCallbacks) {
-  scoped_runtime_.mergeValues(
-      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
-  initialize(R"EOF(
-  grpc_service:
-    envoy_grpc:
-      cluster_name: "ext_proc_server"
-  processing_mode:
-    request_header_mode: "SEND"
-    response_header_mode: "SEND"
-    request_body_mode: "FULL_DUPLEX_STREAMED"
-    response_body_mode: "FULL_DUPLEX_STREAMED"
-  )EOF");
+  initializeTestFullDuplexFlowControl(true);
 
   EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).hasDownstreamWatermarkCallbacks());
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  processRequestHeaders(true, std::nullopt);
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
   processResponseHeaders(false, std::nullopt);
   Buffer::OwnedImpl resp_data("chunk");
   EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_data, false));
 
+  Buffer::OwnedImpl unused_response_body;
   EXPECT_CALL(decoder_callbacks_, downstreamAboveHighWatermark()).Times(0);
-  auto response = std::make_unique<ProcessingResponse>();
-  auto* streamed_response = response->mutable_response_body()
-                                ->mutable_response()
-                                ->mutable_body_mutation()
-                                ->mutable_streamed_response();
-  streamed_response->set_body("chunk1");
-  streamed_response->set_end_of_stream(true);
-  stream_callbacks_->onReceiveMessage(std::move(response));
+  processResponseBodyHelper("chunk1", unused_response_body, true);
   EXPECT_EQ(0, config_->stats().downstream_flow_control_pushback_skipped_.value());
 
   filter_->onDestroy();
