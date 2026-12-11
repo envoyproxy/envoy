@@ -4,11 +4,13 @@
 
 #include "envoy/config/route/v3/route.pb.h"
 #include "envoy/config/route/v3/route_components.pb.h"
+#include "envoy/server/filter_config.h"
 #include "envoy/service/discovery/v3/discovery.pb.h"
 #include "envoy/stats/scope.h"
 
 #include "source/common/config/utility.h"
 #include "source/common/init/manager_impl.h"
+#include "source/common/init/target_impl.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/common/router/rds_impl.h"
 #include "source/common/router/route_config_update_receiver_impl.h"
@@ -18,11 +20,13 @@
 #ifdef ENVOY_ADMIN_FUNCTIONALITY
 #include "source/server/admin/admin.h"
 #endif
+#include "test/extensions/filters/http/common/empty_http_filter_config.h"
 #include "test/mocks/config/mocks.h"
 #include "test/mocks/init/mocks.h"
 #include "test/mocks/router/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/test_common/printers.h"
+#include "test/test_common/registry.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
@@ -1350,6 +1354,163 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseResolvesInFlightWorkerRequestsPostedBefor
     }
     buffered_posts.clear();
   }
+}
+
+TEST_F(VhdsTest, WaitForWarmOnInitFalseLatchesDuringInitialWarmingButNotSubsequentWarmups) {
+  class WarmingRouteFilterConfig : public Extensions::HttpFilters::Common::EmptyHttpFilterConfig {
+  public:
+    struct EmptyRouteSpecificFilterConfig : public RouteSpecificFilterConfig {};
+
+    WarmingRouteFilterConfig() : EmptyHttpFilterConfig("vhds.test.warming_filter") {}
+
+    absl::StatusOr<Http::FilterFactoryCb>
+    createFilter(const std::string&, Server::Configuration::FactoryContext&) override {
+      PANIC("not implemented");
+    }
+    ProtobufTypes::MessagePtr createEmptyRouteConfigProto() override {
+      return std::make_unique<Protobuf::Timestamp>();
+    }
+    ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+      return std::make_unique<Protobuf::Timestamp>();
+    }
+    std::set<std::string> configTypes() override { return {"google.protobuf.Timestamp"}; }
+    absl::StatusOr<RouteSpecificFilterConfigConstSharedPtr> createHttpFilterRouteConfig(
+        const Protobuf::Message&, Server::Configuration::ServerFactoryContext&,
+        Server::Configuration::ExtraFactoryContext& extra_context) override {
+      if (warming_ && extra_context.init_manager.has_value()) {
+        targets_.push_back(std::make_unique<Init::TargetImpl>("vhds_test_warming_filter", []() {}));
+        extra_context.init_manager->add(*targets_.back());
+      }
+      return std::make_shared<EmptyRouteSpecificFilterConfig>();
+    }
+
+    void setWarming(bool warming) { warming_ = warming; }
+
+    void markAllReady() {
+      for (auto& target : targets_) {
+        target->ready();
+      }
+      targets_.clear();
+    }
+
+  private:
+    bool warming_{true};
+    std::vector<std::unique_ptr<Init::TargetImpl>> targets_;
+  };
+
+  WarmingRouteFilterConfig warming_filter_factory;
+  Registry::InjectFactory<Server::Configuration::NamedHttpFilterConfigFactory> registered_factory(
+      warming_filter_factory);
+
+  auto setup = makeWaitForWarmOnInitFalseReceiver();
+  NiceMock<Event::MockDispatcher> worker_dispatcher;
+
+  // Part (a): Initial non-empty VHDS update stays warming; incoming requests still latch without
+  // issuing requestOnDemandUpdate() until the initial update publishes.
+  auto initial_vhost = buildVirtualHost("vhost_initial", "initial-warmed.com");
+  Protobuf::Timestamp filter_config;
+  filter_config.set_seconds(1);
+  ASSERT_TRUE(
+      (*initial_vhost.mutable_typed_per_filter_config())["vhds.test.warming_filter"].PackFrom(
+          filter_config));
+  const auto initial_added = buildAddedResources({initial_vhost});
+  const auto initial_decoded =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(initial_added);
+  EXPECT_CALL(*setup.observer, onConfigWarmed()).Times(0);
+  EXPECT_OK(setup.callbacks->onConfigUpdate(initial_decoded.refvec_, {}, "1"));
+  ASSERT_TRUE(setup.receiver->configWarming());
+  ::testing::Mock::VerifyAndClearExpectations(setup.observer.get());
+
+  // A subsequent rejected VHDS update while the initial VHDS update is still warming must not
+  // prematurely fail-open or discard the latched wildcard state.
+  setup.callbacks->onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason::UpdateRejected,
+                                        nullptr);
+
+  EXPECT_CALL(*setup.subscription, requestOnDemandUpdate(_)).Times(0);
+  testing::MockFunction<void(bool)> initial_warmed_cb_fn;
+  auto initial_warmed_cb =
+      std::make_shared<Http::RouteConfigUpdatedCallback>(initial_warmed_cb_fn.AsStdFunction());
+  testing::MockFunction<void(bool)> initial_missing_cb_fn;
+  auto initial_missing_cb =
+      std::make_shared<Http::RouteConfigUpdatedCallback>(initial_missing_cb_fn.AsStdFunction());
+  EXPECT_CALL(initial_warmed_cb_fn, Call(_)).Times(0);
+  EXPECT_CALL(initial_missing_cb_fn, Call(_)).Times(0);
+  setup.receiver->requestVirtualHostsUpdate("initial-warmed.com", worker_dispatcher,
+                                            initial_warmed_cb);
+  setup.receiver->requestVirtualHostsUpdate("missing-during-initial.com", worker_dispatcher,
+                                            initial_missing_cb);
+  ::testing::Mock::VerifyAndClearExpectations(setup.subscription);
+  ::testing::Mock::VerifyAndClearExpectations(&initial_warmed_cb_fn);
+  ::testing::Mock::VerifyAndClearExpectations(&initial_missing_cb_fn);
+
+  // Publishing the initial VHDS update wakes initial-warmed.com and falls through to
+  // requestOnDemandUpdate() for missing-during-initial.com.
+  EXPECT_CALL(*setup.observer, onConfigWarmed()).WillOnce([&]() {
+    setup.receiver->onVhdsConfigPublished();
+  });
+  EXPECT_CALL(initial_warmed_cb_fn, Call(true));
+  EXPECT_CALL(*setup.subscription, requestOnDemandUpdate(absl::flat_hash_set<std::string>{
+                                       "my_route/missing-during-initial.com"}));
+  EXPECT_CALL(initial_missing_cb_fn, Call(_)).Times(0);
+  warming_filter_factory.setWarming(false);
+  warming_filter_factory.markAllReady();
+  ASSERT_FALSE(setup.receiver->configWarming());
+  ::testing::Mock::VerifyAndClearExpectations(setup.subscription);
+  ::testing::Mock::VerifyAndClearExpectations(setup.observer.get());
+  ::testing::Mock::VerifyAndClearExpectations(&initial_missing_cb_fn);
+
+  // Answer missing-during-initial.com negatively so it is in requested_vhds_resource_ids_ as
+  // answered without adding a virtual host to the config.
+  Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> empty_alias_resource;
+  empty_alias_resource.Add()->set_name("my_route/missing-during-initial.com");
+  const auto empty_alias_decoded =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(empty_alias_resource);
+  EXPECT_CALL(*setup.observer, onConfigWarmed()).WillOnce([&]() {
+    setup.receiver->onVhdsConfigPublished();
+  });
+  EXPECT_CALL(initial_missing_cb_fn, Call(false));
+  EXPECT_OK(setup.callbacks->onConfigUpdate(empty_alias_decoded.refvec_, {}, "2"));
+  ::testing::Mock::VerifyAndClearExpectations(setup.observer.get());
+
+  // Part (b): After initial VHDS has published, a subsequent unrelated RDS warm-up must NOT delay
+  // on-demand discovery for either a new missing domain or a previously answered missing domain
+  // when vhds_answered_alias_cache is disabled.
+  auto warming_rds = setup.route_config;
+  *warming_rds.add_virtual_hosts() = buildVirtualHost("vhost_unrelated_rds", "unrelated-rds.com");
+  ASSERT_TRUE((*warming_rds.mutable_typed_per_filter_config())["vhds.test.warming_filter"].PackFrom(
+      filter_config));
+  warming_filter_factory.setWarming(true);
+  EXPECT_CALL(*setup.observer, onConfigWarmed()).Times(0);
+  EXPECT_OK(setup.receiver->onRdsUpdate(warming_rds, "2"));
+  ASSERT_TRUE(setup.receiver->configWarming());
+  ::testing::Mock::VerifyAndClearExpectations(setup.observer.get());
+
+  testing::MockFunction<void(bool)> new_missing_cb_fn;
+  auto new_missing_cb =
+      std::make_shared<Http::RouteConfigUpdatedCallback>(new_missing_cb_fn.AsStdFunction());
+  EXPECT_CALL(*setup.subscription, requestOnDemandUpdate(absl::flat_hash_set<std::string>{
+                                       "my_route/subsequent-missing.com"}));
+  setup.receiver->requestVirtualHostsUpdate("subsequent-missing.com", worker_dispatcher,
+                                            new_missing_cb);
+
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.vhds_answered_alias_cache", "false"}});
+  testing::MockFunction<void(bool)> repeat_missing_cb_fn;
+  auto repeat_missing_cb =
+      std::make_shared<Http::RouteConfigUpdatedCallback>(repeat_missing_cb_fn.AsStdFunction());
+  EXPECT_CALL(*setup.subscription, requestOnDemandUpdate(absl::flat_hash_set<std::string>{
+                                       "my_route/missing-during-initial.com"}));
+  setup.receiver->requestVirtualHostsUpdate("missing-during-initial.com", worker_dispatcher,
+                                            repeat_missing_cb);
+
+  EXPECT_CALL(*setup.observer, onConfigWarmed()).WillOnce([&]() {
+    setup.receiver->onVhdsConfigPublished();
+  });
+  EXPECT_CALL(new_missing_cb_fn, Call(_)).Times(0);
+  EXPECT_CALL(repeat_missing_cb_fn, Call(false));
+  warming_filter_factory.setWarming(false);
+  warming_filter_factory.markAllReady();
+  ASSERT_FALSE(setup.receiver->configWarming());
 }
 
 } // namespace

@@ -212,9 +212,11 @@ bool RouteConfigUpdateReceiverImpl::onVhdsUpdate(
     resource_ids_in_last_update_ = std::move(added_resource_ids);
     if (auto it = requested_vhds_resource_ids_.find(WildcardResourceId);
         it != requested_vhds_resource_ids_.end() && !it->second) {
-      it->second = true;
       if (!configWarming()) {
+        it->second = true;
         onVhdsConfigPublished();
+      } else {
+        resource_ids_in_last_update_.emplace(std::string(WildcardResourceId));
       }
     }
     return false;
@@ -242,15 +244,15 @@ bool RouteConfigUpdateReceiverImpl::onVhdsUpdate(
   // answering them locally later would serve permanently stale data without ever subscribing.
   // TODO(wbpcode): also take the removed_resources into account for marking requested VHDS resource
   // IDs as answered.
-  if (auto it = requested_vhds_resource_ids_.find(WildcardResourceId);
-      it != requested_vhds_resource_ids_.end() && !it->second) {
-    added_resource_ids.emplace(std::string(WildcardResourceId));
-  }
   for (absl::string_view resource_id : added_resource_ids) {
     if (auto it = requested_vhds_resource_ids_.find(resource_id);
         it != requested_vhds_resource_ids_.end()) {
       it->second = true;
     }
+  }
+  if (auto it = requested_vhds_resource_ids_.find(WildcardResourceId);
+      it != requested_vhds_resource_ids_.end() && !it->second) {
+    added_resource_ids.emplace(std::string(WildcardResourceId));
   }
   resource_ids_in_last_update_ = std::move(added_resource_ids);
   base_.startWarming();
@@ -303,7 +305,8 @@ void RouteConfigUpdateReceiverImpl::notifyCallback(
 
 void RouteConfigUpdateReceiverImpl::onVhdsFailure() {
   auto wildcard_it = requested_vhds_resource_ids_.find(WildcardResourceId);
-  if (wildcard_it == requested_vhds_resource_ids_.end() || wildcard_it->second) {
+  if (wildcard_it == requested_vhds_resource_ids_.end() || wildcard_it->second ||
+      resource_ids_in_last_update_.contains(std::string(WildcardResourceId))) {
     return;
   }
   requested_vhds_resource_ids_.erase(wildcard_it);
@@ -346,7 +349,7 @@ void RouteConfigUpdateReceiverImpl::requestVirtualHostsUpdate(
             VhdsSubscription::domainNameToAlias(route_config_name, for_domain);
         if (const auto wildcard_it = requested_vhds_resource_ids_.find(WildcardResourceId);
             wildcard_it != requested_vhds_resource_ids_.end()) {
-          if (!wildcard_it->second || configWarming()) {
+          if (!wildcard_it->second) {
             config_update_callbacks_.push_back(
                 {alias, thread_local_dispatcher, route_config_updated_cb});
             return;
@@ -374,6 +377,12 @@ void RouteConfigUpdateReceiverImpl::requestVirtualHostsUpdate(
 }
 
 void RouteConfigUpdateReceiverImpl::onVhdsConfigPublished() {
+  const auto& aliases = resourceIdsInLastVhdsUpdate();
+  if (auto wildcard_it = requested_vhds_resource_ids_.find(WildcardResourceId);
+      wildcard_it != requested_vhds_resource_ids_.end() && !wildcard_it->second &&
+      aliases.contains(std::string(WildcardResourceId))) {
+    wildcard_it->second = true;
+  }
   if (config_update_callbacks_.empty()) {
     return;
   }
@@ -385,7 +394,6 @@ void RouteConfigUpdateReceiverImpl::onVhdsConfigPublished() {
   const bool wildcard_answered = vhdsResourceIdAnswered(std::string(WildcardResourceId));
   const bool check_answered_ids =
       Runtime::runtimeFeatureEnabled("envoy.reloadable_features.vhds_answered_alias_cache");
-  const auto& aliases = resourceIdsInLastVhdsUpdate();
   // Regular (non-VHDS) updates don't populate aliases fields in resources, but any publish can
   // resolve a queued callback whose alias an earlier update already answered.
   if (aliases.empty() && !check_answered_ids && !wildcard_answered) {
