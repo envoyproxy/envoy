@@ -208,9 +208,8 @@ void UdpListenerWorkerRouterImpl::deliver(uint32_t dest_worker_index, UdpRecvDat
     // a parent whose worker count is a multiple of ours this is the worker our own connection ID
     // routing picks for the packet, so a connection accepted from a forwarded handshake stays on
     // the worker its later packets reach once the parent is gone.
-    if (workers_.empty()) {
-      return;
-    }
+    // workers_ has one slot per worker, and a server has at least one worker.
+    ASSERT(!workers_.empty());
     ENVOY_LOG_EVERY_POW_2_MISC(debug,
                                "udp worker index {} is not one of this instance's {} workers "
                                "(hot restart parent with more workers); delivering to worker {}",
