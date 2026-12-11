@@ -19,10 +19,10 @@ on:
   # New Year's Day, for the year which just ended, once its last month is in. It is posted, and
   # kept.
   - cron: '1 5 1 1 *'
-  # Every 15 minutes, the data the CI site and the badges are of is kept current: this month so
+  # Every 5 minutes, the data the CI site and the badges are of is kept current: this month so
   # far, its badges, the on-call rotation, and the JUnit XML of the runs of the last few hours.
   # Nothing is posted. Off the hour, as GitHub is busiest on it.
-  - cron: '7,37,52 * * * *'
+  - cron: '2,7,12,17,27,32,37,42,47,52,57 * * * *'
   - cron: '22 1-5,7-11,13-17,19-23 * * *'
   # Every six hours, in place of the run at :22, as above, but with the jobs of every failed run
   # fetched again, in case one was rerun, and the JUnit XML of the last day and a bit, in case a
@@ -65,7 +65,7 @@ on:
         default: '#envoy-ci'
       live:
         description: >-
-          Keep the data of the CI site and badges current, as every 15 minutes, rather than
+          Keep the data of the CI site and badges current, as every 5 minutes, rather than
           report.
         type: boolean
         default: false
@@ -114,8 +114,9 @@ env:
   PREFIX: stats
   # Where what was fetched of the reviews of the open PRs is kept within it, for the next run
   REVIEWS_KEPT: cache/oncall/reviews.json
-  # How often the data of the CI site is updated, in seconds, as it is scheduled above.
-  EVERY: 900
+  # How often the data of the CI site is updated, in seconds, as it is scheduled above. It is
+  # what the CI site says of it, and no more: an open page looks for the manifest far more often.
+  EVERY: 300
   PERIOD: >-
     ${{ inputs.period
         || ((github.event.schedule == '31 2 * * 0' || github.event.schedule == '1 3 1 * *') && 'month')
@@ -173,7 +174,7 @@ jobs:
           || github.event_name == 'workflow_dispatch')
       && (github.event.schedule
           || !contains(github.actor, '[bot]'))
-      && github.event.schedule != '7,37,52 * * * *'
+      && github.event.schedule != '2,7,12,17,27,32,37,42,47,52,57 * * * *'
       && github.event.schedule != '22 1-5,7-11,13-17,19-23 * * *'
       && github.event.schedule != '22 */6 * * *'
       && !inputs.live
@@ -315,10 +316,10 @@ jobs:
   live:
     # This month so far, from the checks of its commits, as is reported on above. The jobs of
     # runs which failed are kept with it, and only those of other runs are fetched, as there are
-    # not the requests for all of them every 15 minutes.
+    # not the requests for all of them every 5 minutes.
     if: >-
       github.repository == 'envoyproxy/envoy'
-      && (github.event.schedule == '7,37,52 * * * *'
+      && (github.event.schedule == '2,7,12,17,27,32,37,42,47,52,57 * * * *'
           || github.event.schedule == '22 1-5,7-11,13-17,19-23 * * *'
           || github.event.schedule == '22 */6 * * *'
           || inputs.live)
@@ -410,7 +411,7 @@ jobs:
     # it uploads.
     if: >-
       github.repository == 'envoyproxy/envoy'
-      && (github.event.schedule == '7,37,52 * * * *'
+      && (github.event.schedule == '2,7,12,17,27,32,37,42,47,52,57 * * * *'
           || github.event.schedule == '22 1-5,7-11,13-17,19-23 * * *'
           || github.event.schedule == '22 */6 * * *'
           || inputs.live)
@@ -431,7 +432,7 @@ jobs:
     # release pinned above, or the one from a toolshed CI run when `toolshed-run` is set.
     if: >-
       github.repository == 'envoyproxy/envoy'
-      && (github.event.schedule == '7,37,52 * * * *'
+      && (github.event.schedule == '2,7,12,17,27,32,37,42,47,52,57 * * * *'
           || github.event.schedule == '22 1-5,7-11,13-17,19-23 * * *'
           || github.event.schedule == '22 */6 * * *'
           || inputs.live)
@@ -656,7 +657,7 @@ jobs:
       always()
       && !cancelled()
       && github.repository == 'envoyproxy/envoy'
-      && (github.event.schedule == '7,37,52 * * * *'
+      && (github.event.schedule == '2,7,12,17,27,32,37,42,47,52,57 * * * *'
           || github.event.schedule == '22 1-5,7-11,13-17,19-23 * * *'
           || github.event.schedule == '22 */6 * * *'
           || inputs.live)
@@ -1058,7 +1059,7 @@ jobs:
       && !cancelled()
       && needs.junit.outputs.months
       && github.repository == 'envoyproxy/envoy'
-      && (github.event.schedule == '7,37,52 * * * *'
+      && (github.event.schedule == '2,7,12,17,27,32,37,42,47,52,57 * * * *'
           || github.event.schedule == '22 1-5,7-11,13-17,19-23 * * *'
           || github.event.schedule == '22 */6 * * *'
           || inputs.live)
