@@ -538,6 +538,7 @@ RouteEntryImplBase::RouteEntryImplBase(const CommonVirtualHostSharedPtr& vhost,
     : vhost_(vhost), cluster_name_(route.route().cluster()), route_name_(route.name()),
       timeout_(PROTOBUF_GET_MS_OR_DEFAULT(route.route(), timeout, DEFAULT_ROUTE_TIMEOUT_MS)),
       idle_timeout_(PROTOBUF_GET_MS_OR_DEFAULT(route.route(), idle_timeout, 0)),
+      request_body_buffer_limit_(getRequestBodyBufferLimit(vhost, route)),
       direct_response_code_(ConfigUtility::parseDirectResponseCode(route)),
       cluster_not_found_response_code_(ConfigUtility::parseClusterNotFoundResponseCode(
           route.route().cluster_not_found_response_code())),
@@ -634,10 +635,6 @@ RouteEntryImplBase::RouteEntryImplBase(const CommonVirtualHostSharedPtr& vhost,
   }
   if (auto route_tracing = parseRouteTracing(route); route_tracing != nullptr) {
     ensureActionFields().route_tracing_ = std::move(route_tracing);
-  }
-  if (const uint64_t limit = getRequestBodyBufferLimit(vhost, route);
-      limit != std::numeric_limits<uint64_t>::max()) {
-    ensureActionFields().request_body_buffer_limit_ = limit;
   }
 
   auto config_or_error = PerFilterConfigs::create(route.typed_per_filter_config(), factory_context,

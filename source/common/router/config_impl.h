@@ -840,10 +840,7 @@ public:
   const PathMatcherSharedPtr& pathMatcher() const override;
   const PathRewriterSharedPtr& pathRewriter() const override;
 
-  uint64_t requestBodyBufferLimit() const override {
-    return action_fields_ != nullptr ? action_fields_->request_body_buffer_limit_
-                                     : std::numeric_limits<uint64_t>::max();
-  }
+  uint64_t requestBodyBufferLimit() const override { return request_body_buffer_limit_; }
   const std::vector<ShadowPolicyPtr>& shadowPolicies() const override {
     if (action_fields_ != nullptr && !action_fields_->shadow_policies_.empty()) {
       return action_fields_->shadow_policies_;
@@ -1027,7 +1024,6 @@ private:
     Formatter::FormatterPtr direct_response_body_formatter_;
     std::string direct_response_content_type_;
     RouteSpecifierList route_specifiers_;
-    uint64_t request_body_buffer_limit_{std::numeric_limits<uint64_t>::max()};
   };
 
   MatchFields& ensureMatchFields() {
@@ -1137,6 +1133,7 @@ private:
   std::unique_ptr<RewriteFields> rewrite_fields_;
   std::unique_ptr<ActionFields> action_fields_;
 
+  const uint64_t request_body_buffer_limit_{std::numeric_limits<uint64_t>::max()};
   const std::optional<Http::Code> direct_response_code_;
   // Keep small members (bools and enums) at the end of class, to reduce alignment overhead.
   const Http::Code cluster_not_found_response_code_;

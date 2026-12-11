@@ -5297,6 +5297,7 @@ virtual_hosts:
     route:
       cluster: c1
       idle_timeout: 5s
+    request_body_buffer_limit: 2000
   - match:
       prefix: "/grpc_only"
       grpc: {}
@@ -5342,6 +5343,7 @@ virtual_hosts:
   const auto idle_only = config.route(genHeaders("example.com", "/idle_only", "GET"), 0);
   ASSERT_NE(nullptr, idle_only.route);
   EXPECT_EQ(std::chrono::milliseconds(5000), idle_only->routeEntry()->idleTimeout());
+  EXPECT_EQ(2000, idle_only->routeEntry()->requestBodyBufferLimit());
   EXPECT_EQ(std::nullopt, idle_only->routeEntry()->flushTimeout());
 
   EXPECT_EQ(nullptr, config.route(genHeaders("example.com", "/grpc_only", "POST"), 0).route);
