@@ -2102,6 +2102,9 @@ matcher:
 use_per_packet_load_balancing: true
   )EOF"));
 
+  EXPECT_TRUE(filter_->isDrained());
+  EXPECT_CALL(callbacks_, registerHotRestartSession(_, _)).Times(0);
+
   // Allow for two sessions.
   factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_.cluster_.info_
       ->resetResourceManager(2, 0, 0, 0, 0);
@@ -2123,6 +2126,8 @@ use_per_packet_load_balancing: true
   EXPECT_EQ(2, config_->stats().downstream_sess_total_.value());
   EXPECT_EQ(2, config_->stats().downstream_sess_active_.value());
 
+  EXPECT_FALSE(filter_->isDrained());
+
   // Remove a cluster we don't care about.
   cluster_update_callbacks_->onClusterRemoval("other_cluster");
   EXPECT_EQ(2, config_->stats().downstream_sess_active_.value());
@@ -2130,6 +2135,7 @@ use_per_packet_load_balancing: true
   // Remove the cluster we do care about. This should purge all sessions.
   cluster_update_callbacks_->onClusterRemoval("fake_cluster");
   EXPECT_EQ(0, config_->stats().downstream_sess_active_.value());
+  EXPECT_TRUE(filter_->isDrained());
 }
 
 // Verify that specific stat is included when connection limit is hit.

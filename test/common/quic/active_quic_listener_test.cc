@@ -478,6 +478,26 @@ TEST_P(ActiveQuicListenerTest, ReceiveCHLO) {
       static_cast<const EnvoyQuicServerConnection*>(session->connection())->actuallyDeferSend());
 #endif
   readFromClientSockets();
+
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.hot_restart_terminate_drained_parent", "true"}});
+  Network::MockNonDispatchedUdpPacketHandler packet_handler;
+  Network::ExtraShutdownListenerOptions options;
+  options.non_dispatched_udp_packet_handler_ = packet_handler;
+  quic_listener_->shutdownListener(options);
+  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
+  const_cast<quic::QuicSession*>(session)->connection()->CloseConnection(
+      quic::QUIC_NO_ERROR, "closed by test",
+      quic::ConnectionCloseBehavior::SEND_CONNECTION_CLOSE_PACKET);
+  EXPECT_EQ(0, quic_dispatcher_->NumSessions());
+  EXPECT_FALSE(quic_dispatcher_->isDrained());
+  quic_listener_->shutdownListener(options);
+  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
+  simulated_time_system_.advanceTimeAndRun(std::chrono::seconds(300), *dispatcher_,
+                                           Event::Dispatcher::RunType::NonBlock);
+  quic_listener_->shutdownListener(options);
+  EXPECT_TRUE(quic_dispatcher_->isDrained());
+  EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
 }
 
 TEST_P(ActiveQuicListenerTest, ReceiveCHLODuringHotRestartShouldForwardPacket) {
@@ -486,6 +506,7 @@ TEST_P(ActiveQuicListenerTest, ReceiveCHLODuringHotRestartShouldForwardPacket) {
   Network::ExtraShutdownListenerOptions options;
   options.non_dispatched_udp_packet_handler_ = mock_packet_forwarding;
   quic_listener_->shutdownListener(options);
+  quic_listener_->resumeListening();
   quic::QuicBufferedPacketStore* const buffered_packets =
       quic::test::QuicDispatcherPeer::GetBufferedPackets(quic_dispatcher_);
   maybeConfigureMocks(/* connection_count = */ 0);

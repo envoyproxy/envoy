@@ -48,7 +48,8 @@ public:
     envoy::HotRestartMessage
     getListenSocketsForChild(const envoy::HotRestartMessage::Request& request);
     // 'stats' is a field in the reply protobuf to be sent to the child, which we should populate.
-    void exportStatsToChild(envoy::HotRestartMessage::Reply::Stats* stats);
+    void exportStatsToChild(envoy::HotRestartMessage::Reply::Stats* stats,
+                            bool stop_udp_listeners = false);
     void recordDynamics(envoy::HotRestartMessage::Reply::Stats* stats, const std::string& name,
                         Stats::StatName stat_name);
     void drainListeners();
@@ -60,6 +61,8 @@ public:
   private:
     Server::Instance* const server_{};
     HotRestartMessageSender& udp_sender_;
+    bool draining_{false};
+    bool udp_stop_requested_{false};
   };
 
 private:
@@ -74,6 +77,7 @@ private:
   Event::TimerPtr udp_forwarding_retry_timer_;
   OptRef<Event::Dispatcher> dispatcher_;
   std::unique_ptr<Internal> internal_;
+  std::shared_ptr<void> pending_udp_forwarding_;
   // Forwarded UDP datagrams handed to the child's socket, flush attempts that found it full, and
   // datagrams dropped (queue full, or the child gone). See sendHotRestartMessage().
   Stats::Counter* udp_forwarding_datagrams_{};
