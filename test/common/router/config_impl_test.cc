@@ -5271,6 +5271,96 @@ virtual_hosts:
       config.route(genHeaders("www2.lyft.com", "/bar", "GET"), 0)->routeEntry()->shadowPolicies();
   EXPECT_EQ(1, rc_policies.size());
   EXPECT_EQ("rc_cluster", rc_policies[0]->cluster());
+
+  // Routes without their own request_mirror_policies share the virtual host's vector without
+  // copying.
+  const auto& vhost_shadow_policies =
+      dynamic_cast<const CommonVirtualHostImpl&>(
+          config.route(genHeaders("www.lyft.com", "/bar", "GET"), 0)->virtualHost())
+          .shadowPolicies();
+  EXPECT_EQ(&vhost_shadow_policies, &rc_vh_shadow_policies);
+  EXPECT_NE(&vhost_shadow_policies, &rc_vh_route_shadow_policies);
+}
+
+TEST_F(RouteMatcherTest, MinimalRouteLazySubStructs) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+- name: www
+  domains: ["*"]
+  routes:
+  - match:
+      prefix: "/minimal"
+    route:
+      cluster: c1
+  - match:
+      prefix: "/idle_only"
+    route:
+      cluster: c1
+      idle_timeout: 5s
+  - match:
+      prefix: "/grpc_only"
+      grpc: {}
+    route:
+      cluster: c1
+  - match:
+      prefix: "/direct_empty"
+    direct_response:
+      status: 204
+)EOF";
+
+  factory_context_.cluster_manager_.initializeClusters({"c1"}, {});
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                        creation_status_);
+
+  const auto minimal = config.route(genHeaders("example.com", "/minimal", "GET"), 0);
+  ASSERT_NE(nullptr, minimal.route);
+  const auto* minimal_entry = minimal->routeEntry();
+  ASSERT_NE(nullptr, minimal_entry);
+  EXPECT_EQ(nullptr, minimal_entry->pathMatcher());
+  EXPECT_EQ(nullptr, minimal_entry->pathRewriter());
+  EXPECT_TRUE(minimal_entry->opaqueConfig().empty());
+  EXPECT_TRUE(minimal_entry->upgradeMap().empty());
+  EXPECT_EQ(std::nullopt, minimal_entry->idleTimeout());
+  EXPECT_EQ(std::nullopt, minimal_entry->flushTimeout());
+  EXPECT_EQ(std::nullopt, minimal_entry->maxStreamDuration());
+  EXPECT_EQ(std::nullopt, minimal_entry->connectConfig());
+  EXPECT_EQ(std::numeric_limits<uint64_t>::max(), minimal_entry->requestBodyBufferLimit());
+  EXPECT_EQ(nullptr, minimal_entry->corsPolicy());
+  EXPECT_EQ(nullptr, minimal_entry->hashPolicy());
+  EXPECT_EQ(nullptr, minimal_entry->metadataMatchCriteria());
+  EXPECT_EQ(nullptr, minimal_entry->tlsContextMatchCriteria());
+  EXPECT_EQ(nullptr, minimal->decorator());
+  EXPECT_EQ(nullptr, minimal->tracingConfig());
+
+  Http::TestRequestHeaderMapImpl req_headers = genHeaders("example.com", "/minimal", "GET");
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  EXPECT_TRUE(minimal_entry->currentUrlPathAfterRewrite(req_headers, {}, stream_info).empty());
+  minimal_entry->finalizeRequestHeaders(req_headers, {}, stream_info, false);
+  EXPECT_EQ("/minimal", req_headers.getPathValue());
+  EXPECT_EQ("example.com", req_headers.getHostValue());
+
+  const auto idle_only = config.route(genHeaders("example.com", "/idle_only", "GET"), 0);
+  ASSERT_NE(nullptr, idle_only.route);
+  EXPECT_EQ(std::chrono::milliseconds(5000), idle_only->routeEntry()->idleTimeout());
+  EXPECT_EQ(std::nullopt, idle_only->routeEntry()->flushTimeout());
+
+  EXPECT_EQ(nullptr, config.route(genHeaders("example.com", "/grpc_only", "POST"), 0).route);
+  auto grpc_headers = genHeaders("example.com", "/grpc_only", "POST");
+  grpc_headers.setContentType("application/grpc");
+  EXPECT_NE(nullptr, config.route(grpc_headers, 0).route);
+
+  const auto direct_empty = config.route(genHeaders("example.com", "/direct_empty", "GET"), 0);
+  ASSERT_NE(nullptr, direct_empty.route);
+  const auto* direct_entry = direct_empty->directResponseEntry();
+  ASSERT_NE(nullptr, direct_entry);
+  EXPECT_EQ(Http::Code::NoContent, direct_entry->responseCode());
+  EXPECT_TRUE(direct_entry->responseContentType().empty());
+  std::string body_out;
+  Http::TestResponseHeaderMapImpl response_headers;
+  EXPECT_TRUE(direct_entry
+                  ->formatBody(genHeaders("example.com", "/direct_empty", "GET"), response_headers,
+                               stream_info, body_out)
+                  .empty());
 }
 
 // Test if the higher level mirror policies are properly applied when routes

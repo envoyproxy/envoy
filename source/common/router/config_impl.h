@@ -754,7 +754,10 @@ public:
   bool matchRoute(const RouteMatchContext& route_match_context,
                   const StreamInfo::StreamInfo& stream_info, uint64_t random_value) const;
   absl::Status validateClusters(const Upstream::ClusterManager& cluster_manager) const;
-  RouteSpecifierSpan routeSpecifiers() const { return route_specifiers_; }
+  RouteSpecifierSpan routeSpecifiers() const {
+    return action_fields_ != nullptr ? RouteSpecifierSpan(action_fields_->route_specifiers_)
+                                     : RouteSpecifierSpan{};
+  }
   // Resolves the route of a request that matched this entry, which is the entry itself unless a
   // cluster specifier plugin is configured.
   RouteConstSharedPtr clusterEntry(const Http::RequestHeaderMap& headers,
@@ -766,24 +769,26 @@ public:
   void refreshRouteCluster(const Http::RequestHeaderMap&,
                            const StreamInfo::StreamInfo&) const override {}
   const RouteStatsContextOptRef routeStatsContext() const override {
-    if (route_stats_context_ != nullptr) {
-      return *route_stats_context_;
+    if (action_fields_ != nullptr && action_fields_->route_stats_context_ != nullptr) {
+      return *action_fields_->route_stats_context_;
     }
     return RouteStatsContextOptRef();
   }
   Http::Code clusterNotFoundResponseCode() const override {
     return cluster_not_found_response_code_;
   }
-  const CorsPolicy* corsPolicy() const override { return cors_policy_.get(); }
+  const CorsPolicy* corsPolicy() const override {
+    return action_fields_ != nullptr ? action_fields_->cors_policy_.get() : nullptr;
+  }
   const HeaderParser& requestHeaderParser() const {
-    if (request_headers_parser_ != nullptr) {
-      return *request_headers_parser_;
+    if (action_fields_ != nullptr && action_fields_->request_headers_parser_ != nullptr) {
+      return *action_fields_->request_headers_parser_;
     }
     return HeaderParser::defaultParser();
   }
   const HeaderParser& responseHeaderParser() const {
-    if (response_headers_parser_ != nullptr) {
-      return *response_headers_parser_;
+    if (action_fields_ != nullptr && action_fields_->response_headers_parser_ != nullptr) {
+      return *action_fields_->response_headers_parser_;
     }
     return HeaderParser::defaultParser();
   }
@@ -797,25 +802,27 @@ public:
                                const StreamInfo::StreamInfo& stream_info) const override;
   Http::HeaderTransforms responseHeaderTransforms(const StreamInfo::StreamInfo& stream_info,
                                                   bool do_formatting = true) const override;
-  const Http::HashPolicy* hashPolicy() const override { return hash_policy_.get(); }
+  const Http::HashPolicy* hashPolicy() const override {
+    return action_fields_ != nullptr ? action_fields_->hash_policy_.get() : nullptr;
+  }
 
   const HedgePolicy& hedgePolicy() const override {
-    if (hedge_policy_ != nullptr) {
-      return *hedge_policy_;
+    if (action_fields_ != nullptr && action_fields_->hedge_policy_ != nullptr) {
+      return *action_fields_->hedge_policy_;
     }
     return DefaultHedgePolicy::get();
   }
 
   const MetadataMatchCriteria* metadataMatchCriteria() const override {
-    return metadata_match_criteria_.get();
+    return action_fields_ != nullptr ? action_fields_->metadata_match_criteria_.get() : nullptr;
   }
   const TlsContextMatchCriteria* tlsContextMatchCriteria() const override {
-    return tls_context_match_criteria_.get();
+    return match_fields_ != nullptr ? match_fields_->tls_context_match_criteria_.get() : nullptr;
   }
   Upstream::ResourcePriority priority() const override { return priority_; }
   const RateLimitPolicy& rateLimitPolicy() const override {
-    if (rate_limit_policy_ != nullptr) {
-      return *rate_limit_policy_;
+    if (action_fields_ != nullptr && action_fields_->rate_limit_policy_ != nullptr) {
+      return *action_fields_->rate_limit_policy_;
     }
     return DefaultRateLimitPolicy::get();
   }
@@ -824,37 +831,45 @@ public:
     return retry_policy_;
   }
   const InternalRedirectPolicy& internalRedirectPolicy() const override {
-    if (internal_redirect_policy_ != nullptr) {
-      return *internal_redirect_policy_;
+    if (action_fields_ != nullptr && action_fields_->internal_redirect_policy_ != nullptr) {
+      return *action_fields_->internal_redirect_policy_;
     }
     return DefaultInternalRedirectPolicy::get();
   }
 
-  const PathMatcherSharedPtr& pathMatcher() const override { return path_matcher_; }
-  const PathRewriterSharedPtr& pathRewriter() const override { return path_rewriter_; }
+  const PathMatcherSharedPtr& pathMatcher() const override;
+  const PathRewriterSharedPtr& pathRewriter() const override;
 
-  uint64_t requestBodyBufferLimit() const override { return request_body_buffer_limit_; }
-  const std::vector<ShadowPolicyPtr>& shadowPolicies() const override { return shadow_policies_; }
+  uint64_t requestBodyBufferLimit() const override {
+    return action_fields_ != nullptr ? action_fields_->request_body_buffer_limit_
+                                     : std::numeric_limits<uint64_t>::max();
+  }
+  const std::vector<ShadowPolicyPtr>& shadowPolicies() const override {
+    if (action_fields_ != nullptr && !action_fields_->shadow_policies_.empty()) {
+      return action_fields_->shadow_policies_;
+    }
+    return vhost_->shadowPolicies();
+  }
   std::chrono::milliseconds timeout() const override { return timeout_; }
   bool usingNewTimeouts() const override { return using_new_timeouts_; }
 
-  // `OptionalTimeouts` manages various `optional` values. We pack them in a
-  // separate data structure for memory efficiency -- avoiding overhead of
-  // `std::optional` per variable, and avoiding overhead of storing unset
-  // timeouts.
+  // `OptionalTimeouts` manages rarely set `optional` timeout values. `idle_timeout_` is stored
+  // inline on RouteEntryImplBase since it is commonly configured.
   enum class OptionalTimeoutNames {
-    IdleTimeout = 0,
-    MaxStreamDuration,
+    MaxStreamDuration = 0,
     GrpcTimeoutHeaderMax,
     GrpcTimeoutHeaderOffset,
     MaxGrpcTimeout,
     GrpcTimeoutOffset,
     FlushTimeout,
   };
-  using OptionalTimeouts = PackedStruct<std::chrono::milliseconds, 7, OptionalTimeoutNames>;
+  using OptionalTimeouts = PackedStruct<std::chrono::milliseconds, 6, OptionalTimeoutNames>;
 
   std::optional<std::chrono::milliseconds> idleTimeout() const override {
-    return getOptionalTimeout<OptionalTimeoutNames::IdleTimeout>();
+    if (has_idle_timeout_) {
+      return idle_timeout_;
+    }
+    return std::nullopt;
   }
   std::optional<std::chrono::milliseconds> flushTimeout() const override {
     return getOptionalTimeout<OptionalTimeoutNames::FlushTimeout>();
@@ -879,9 +894,7 @@ public:
   VirtualHostConstSharedPtr virtualHostSharedPtr() const override { return vhost_; }
   bool autoHostRewrite() const override { return auto_host_rewrite_; }
   bool appendXfh() const override { return append_xfh_; }
-  const std::multimap<std::string, std::string>& opaqueConfig() const override {
-    return opaque_config_;
-  }
+  const std::multimap<std::string, std::string>& opaqueConfig() const override;
   bool includeVirtualHostRateLimits() const override { return include_vh_rate_limits_; }
   const envoy::config::core::v3::Metadata& metadata() const override;
   const Envoy::Config::TypedMetadata& typedMetadata() const override;
@@ -893,12 +906,12 @@ public:
     return vhost_->includeAttemptCountInResponse();
   }
   const ConnectConfigOptRef connectConfig() const override {
-    if (connect_config_ != nullptr) {
-      return *connect_config_;
+    if (action_fields_ != nullptr && action_fields_->connect_config_ != nullptr) {
+      return *action_fields_->connect_config_;
     }
     return std::nullopt;
   }
-  const UpgradeMap& upgradeMap() const override { return upgrade_map_; }
+  const UpgradeMap& upgradeMap() const override;
   const EarlyDataPolicy& earlyDataPolicy() const override { return *early_data_policy_; }
 
   // Router::DirectResponseEntry
@@ -910,13 +923,21 @@ public:
                                const Http::ResponseHeaderMap& response_headers,
                                const StreamInfo::StreamInfo& stream_info,
                                std::string& body_out) const override;
-  absl::string_view responseContentType() const override { return direct_response_content_type_; }
+  absl::string_view responseContentType() const override {
+    return action_fields_ != nullptr
+               ? absl::string_view(action_fields_->direct_response_content_type_)
+               : EMPTY_STRING;
+  }
 
   // Router::Route
   const DirectResponseEntry* directResponseEntry() const override;
   const RouteEntry* routeEntry() const override;
-  const Decorator* decorator() const override { return decorator_.get(); }
-  const RouteTracing* tracingConfig() const override { return route_tracing_.get(); }
+  const Decorator* decorator() const override {
+    return action_fields_ != nullptr ? action_fields_->decorator_.get() : nullptr;
+  }
+  const RouteTracing* tracingConfig() const override {
+    return action_fields_ != nullptr ? action_fields_->route_tracing_.get() : nullptr;
+  }
   std::optional<bool> filterDisabled(absl::string_view config_name) const override;
   const RouteSpecificFilterConfig*
   mostSpecificPerFilterConfig(absl::string_view name) const override {
@@ -931,24 +952,6 @@ public:
   std::string sanitizePathBeforePathMatching(const absl::string_view path) const;
 
 protected:
-  const PathMatcherSharedPtr path_matcher_;
-
-  // Path rewrite related members.
-  const std::string prefix_rewrite_;
-  Regex::CompiledMatcherPtr regex_rewrite_;
-  std::string regex_rewrite_substitution_;
-  const PathRewriterSharedPtr path_rewriter_;
-  Formatter::FormatterPtr path_rewrite_formatter_;
-
-  // Host rewrite related members.
-  const std::string host_rewrite_;
-  const Http::LowerCaseString host_rewrite_header_;
-  const Regex::CompiledMatcherPtr host_rewrite_path_regex_;
-  const std::string host_rewrite_path_regex_substitution_;
-  Formatter::FormatterPtr host_rewrite_formatter_;
-
-  std::unique_ptr<ConnectConfig> connect_config_;
-
   bool case_sensitive() const { return case_sensitive_; }
 
   // Common logic for rewritePathHeader() of DirectResponseEntry.
@@ -970,6 +973,81 @@ private:
     std::string fractional_runtime_key_;
     envoy::type::v3::FractionalPercent fractional_runtime_default_;
   };
+
+  // Lazily allocated when a route configures match criteria beyond basic path/gRPC matching.
+  struct MatchFields {
+    PathMatcherSharedPtr path_matcher_;
+    std::unique_ptr<const RuntimeData> runtime_;
+    std::vector<Http::HeaderUtility::HeaderDataPtr> config_headers_;
+    std::vector<ConfigUtility::QueryParameterMatcherPtr> config_query_parameters_;
+    std::vector<ConfigUtility::CookieMatcherPtr> config_cookies_;
+    TlsContextMatchCriteriaConstPtr tls_context_match_criteria_;
+    std::vector<Envoy::Matchers::MetadataMatcher> dynamic_metadata_;
+    std::vector<Envoy::Matchers::FilterStateMatcher> filter_state_;
+  };
+
+  // Lazily allocated when a route configures any path or host rewrite.
+  struct RewriteFields {
+    std::string prefix_rewrite_;
+    Regex::CompiledMatcherPtr regex_rewrite_;
+    std::string regex_rewrite_substitution_;
+    PathRewriterSharedPtr path_rewriter_;
+    Formatter::FormatterPtr path_rewrite_formatter_;
+    std::string host_rewrite_;
+    Http::LowerCaseString host_rewrite_header_{""};
+    Regex::CompiledMatcherPtr host_rewrite_path_regex_;
+    std::string host_rewrite_path_regex_substitution_;
+    Formatter::FormatterPtr host_rewrite_formatter_;
+  };
+
+  // Lazily allocated when a route configures cold action, policy, redirect/direct-response,
+  // metadata, header-parser, or specifier fields.
+  struct ActionFields {
+    std::unique_ptr<const CorsPolicyImpl> cors_policy_;
+    RouteStatsContextPtr route_stats_context_;
+    ClusterSpecifierPluginSharedPtr cluster_specifier_plugin_;
+    OptionalTimeouts optional_timeouts_;
+    std::unique_ptr<::Envoy::Http::Utility::RedirectConfig> redirect_config_;
+    std::unique_ptr<const HedgePolicyImpl> hedge_policy_;
+    std::unique_ptr<const InternalRedirectPolicyImpl> internal_redirect_policy_;
+    std::unique_ptr<const RateLimitPolicyImpl> rate_limit_policy_;
+    std::vector<ShadowPolicyPtr> shadow_policies_;
+    UpgradeMap upgrade_map_;
+    std::unique_ptr<ConnectConfig> connect_config_;
+    std::unique_ptr<const Http::HashPolicyImpl> hash_policy_;
+    MetadataMatchCriteriaConstPtr metadata_match_criteria_;
+    HeaderParserPtr request_headers_parser_;
+    HeaderParserPtr response_headers_parser_;
+    RouteMetadataPackPtr metadata_;
+    // TODO(danielhochman): refactor multimap into unordered_map since JSON is unordered map.
+    std::multimap<std::string, std::string> opaque_config_;
+    DecoratorConstPtr decorator_;
+    RouteTracingConstPtr route_tracing_;
+    Envoy::Config::DataSource::DataSourceProviderPtr<std::string> direct_response_body_provider_;
+    Formatter::FormatterPtr direct_response_body_formatter_;
+    std::string direct_response_content_type_;
+    RouteSpecifierList route_specifiers_;
+    uint64_t request_body_buffer_limit_{std::numeric_limits<uint64_t>::max()};
+  };
+
+  MatchFields& ensureMatchFields() {
+    if (match_fields_ == nullptr) {
+      match_fields_ = std::make_unique<MatchFields>();
+    }
+    return *match_fields_;
+  }
+  RewriteFields& ensureRewriteFields() {
+    if (rewrite_fields_ == nullptr) {
+      rewrite_fields_ = std::make_unique<RewriteFields>();
+    }
+    return *rewrite_fields_;
+  }
+  ActionFields& ensureActionFields() {
+    if (action_fields_ == nullptr) {
+      action_fields_ = std::make_unique<ActionFields>();
+    }
+    return *action_fields_;
+  }
 
   /**
    * Returns an array of request header parsers which applied or will apply header transformations
@@ -1020,10 +1098,14 @@ private:
                               ProtobufMessage::ValidationVisitor& validator,
                               absl::string_view current_route_name) const;
 
-  OptionalTimeouts buildOptionalTimeouts(const envoy::config::route::v3::RouteAction& route) const;
+  std::optional<OptionalTimeouts>
+  buildOptionalTimeouts(const envoy::config::route::v3::RouteAction& route) const;
   template <OptionalTimeoutNames timeout_name>
   std::optional<std::chrono::milliseconds> getOptionalTimeout() const {
-    const auto timeout = optional_timeouts_.get<timeout_name>();
+    if (action_fields_ == nullptr) {
+      return std::nullopt;
+    }
+    const auto timeout = action_fields_->optional_timeouts_.get<timeout_name>();
     if (timeout.has_value()) {
       return *timeout;
     }
@@ -1041,52 +1123,20 @@ private:
   // Default timeout is 15s if nothing is specified in the route config.
   static const uint64_t DEFAULT_ROUTE_TIMEOUT_MS = 15000;
 
-  std::unique_ptr<const CorsPolicyImpl> cors_policy_;
-  // Keep an copy of the shared pointer to the shared part of the virtual host. This is needed
+  // Keep a copy of the shared pointer to the shared part of the virtual host. This is needed
   // to keep the shared part alive while the route is alive.
   const CommonVirtualHostSharedPtr vhost_;
   const std::string cluster_name_;
-  RouteStatsContextPtr route_stats_context_;
-  ClusterSpecifierPluginSharedPtr cluster_specifier_plugin_;
-  const std::chrono::milliseconds timeout_;
-  const OptionalTimeouts optional_timeouts_;
-  Runtime::Loader& loader_;
-  std::unique_ptr<const RuntimeData> runtime_;
-  std::unique_ptr<::Envoy::Http::Utility::RedirectConfig> redirect_config_;
-  std::unique_ptr<const HedgePolicyImpl> hedge_policy_;
-  RetryPolicyConstSharedPtr retry_policy_;
-  std::unique_ptr<const InternalRedirectPolicyImpl> internal_redirect_policy_;
-  std::unique_ptr<const RateLimitPolicyImpl> rate_limit_policy_;
-  std::vector<ShadowPolicyPtr> shadow_policies_;
-  std::vector<Http::HeaderUtility::HeaderDataPtr> config_headers_;
-  std::vector<ConfigUtility::QueryParameterMatcherPtr> config_query_parameters_;
-  std::vector<ConfigUtility::CookieMatcherPtr> config_cookies_;
-
-  UpgradeMap upgrade_map_;
-  std::unique_ptr<const Http::HashPolicyImpl> hash_policy_;
-  MetadataMatchCriteriaConstPtr metadata_match_criteria_;
-  TlsContextMatchCriteriaConstPtr tls_context_match_criteria_;
-  HeaderParserPtr request_headers_parser_;
-  HeaderParserPtr response_headers_parser_;
-  RouteMetadataPackPtr metadata_;
-  const std::vector<Envoy::Matchers::MetadataMatcher> dynamic_metadata_;
-  const std::vector<Envoy::Matchers::FilterStateMatcher> filter_state_;
-
-  // TODO(danielhochman): refactor multimap into unordered_map since JSON is unordered map.
-  const std::multimap<std::string, std::string> opaque_config_;
-
-  const DecoratorConstPtr decorator_;
-  const RouteTracingConstPtr route_tracing_;
-  Envoy::Config::DataSource::DataSourceProviderPtr<std::string> direct_response_body_provider_;
-  Formatter::FormatterPtr direct_response_body_formatter_;
-  std::string direct_response_content_type_;
-  RouteSpecifierList route_specifiers_;
-  std::unique_ptr<PerFilterConfigs> per_filter_configs_;
   const std::string route_name_;
-  TimeSource& time_source_;
+  RetryPolicyConstSharedPtr retry_policy_;
+  const std::chrono::milliseconds timeout_;
+  const std::chrono::milliseconds idle_timeout_;
+  std::unique_ptr<PerFilterConfigs> per_filter_configs_;
   EarlyDataPolicyPtr early_data_policy_;
+  std::unique_ptr<MatchFields> match_fields_;
+  std::unique_ptr<RewriteFields> rewrite_fields_;
+  std::unique_ptr<ActionFields> action_fields_;
 
-  const uint64_t request_body_buffer_limit_{std::numeric_limits<uint64_t>::max()};
   const std::optional<Http::Code> direct_response_code_;
   // Keep small members (bools and enums) at the end of class, to reduce alignment overhead.
   const Http::Code cluster_not_found_response_code_;
@@ -1097,6 +1147,7 @@ private:
   const bool match_grpc_ : 1;
   const bool case_sensitive_ : 1;
   bool include_vh_rate_limits_ : 1;
+  const bool has_idle_timeout_ : 1;
 };
 
 /**
@@ -1454,6 +1505,7 @@ public:
     return per_filter_configs_->disabled(config_name);
   }
   RouteSpecifierSpan routeSpecifiers() const { return route_specifiers_; }
+  Runtime::Loader& runtime() const { return loader_; }
 
   // Router::CommonConfig
   const std::vector<Http::LowerCaseString>& internalOnlyHeaders() const override {
@@ -1486,6 +1538,7 @@ private:
   HeaderParserPtr response_headers_parser_;
   const std::string name_;
   Stats::SymbolTable& symbol_table_;
+  Runtime::Loader& loader_;
   std::vector<ShadowPolicyPtr> shadow_policies_;
   // Cluster specifier plugins/providers.
   absl::flat_hash_map<std::string, ClusterSpecifierPluginSharedPtr> cluster_specifier_plugins_;
