@@ -9,6 +9,7 @@
 
 #include "test/mocks/server/server_factory_context.h"
 #include "test/test_common/environment.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
 
 #include "gtest/gtest.h"
@@ -62,7 +63,8 @@ TEST_F(IoUringWorkerFactoryImplTest, RejectsNonPowerOfTwoProvidedBufferCount) {
   envoy::extensions::network::socket_interface::v3::DefaultSocketInterface config;
   config.mutable_io_uring_options()->mutable_provided_buffer_count()->set_value(129);
   Network::SocketInterfaceImpl socket_interface;
-  EXPECT_THROW(socket_interface.createBootstrapExtension(config, context_), EnvoyException);
+  EXPECT_THAT(socket_interface.createBootstrapExtension(config, context_),
+              StatusHelpers::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST_F(IoUringWorkerFactoryImplTest, RejectsDeferredTaskrunWithSubmissionPolling) {
@@ -71,14 +73,16 @@ TEST_F(IoUringWorkerFactoryImplTest, RejectsDeferredTaskrunWithSubmissionPolling
   options->set_enable_deferred_taskrun(true);
   options->set_enable_submission_queue_polling(true);
   Network::SocketInterfaceImpl socket_interface;
-  EXPECT_THROW(socket_interface.createBootstrapExtension(config, context_), EnvoyException);
+  EXPECT_THAT(socket_interface.createBootstrapExtension(config, context_),
+              StatusHelpers::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST_F(IoUringWorkerFactoryImplTest, RejectsBatchingWithoutMultishotReceive) {
   envoy::extensions::network::socket_interface::v3::DefaultSocketInterface config;
   config.mutable_io_uring_options()->set_enable_receive_batching(true);
   Network::SocketInterfaceImpl socket_interface;
-  EXPECT_THROW(socket_interface.createBootstrapExtension(config, context_), EnvoyException);
+  EXPECT_THAT(socket_interface.createBootstrapExtension(config, context_),
+              StatusHelpers::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST_F(IoUringWorkerFactoryImplTest, InitializesWorkerWithReceiveTuningOptions) {
@@ -92,8 +96,9 @@ TEST_F(IoUringWorkerFactoryImplTest, InitializesWorkerWithReceiveTuningOptions) 
   options->set_enable_receive_batching(true);
   Network::SocketInterfaceImpl socket_interface;
   auto extension = socket_interface.createBootstrapExtension(config, context_);
-  ASSERT_NE(nullptr, extension);
-  extension->onWorkerThreadInitialized();
+  ASSERT_OK(extension);
+  ASSERT_NE(nullptr, extension.value());
+  extension.value()->onWorkerThreadInitialized();
 }
 
 } // namespace

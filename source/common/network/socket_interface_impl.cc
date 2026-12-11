@@ -201,7 +201,7 @@ Server::BootstrapExtensionCreationResult SocketInterfaceImpl::createBootstrapExt
       config, context.messageValidationVisitor());
   if (message.has_io_uring_options() && Io::isIoUringSupported()) {
     const auto& options = message.io_uring_options();
-    THROW_IF_NOT_OK(validateIoUringOptions(options));
+    RETURN_IF_NOT_OK(validateIoUringOptions(options));
     const uint32_t provided_buffer_count =
         PROTOBUF_GET_WRAPPED_OR_DEFAULT(options, provided_buffer_count, 0);
     const uint32_t write_high_watermark =
