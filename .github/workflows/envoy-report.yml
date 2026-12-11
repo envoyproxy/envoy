@@ -697,14 +697,34 @@ jobs:
     # What is to be uploaded is fetched and checked before the key is there. Each part goes on
     # whether or not the others did, so each says what it depends on.
 
-    # All that the jobs above made, each as `artifacts/<its name>/`, at once.
-    - id: artifacts
+    # All that the jobs above made, each as `artifacts/<its name>/`. Each is asked for by
+    # itself, and to be unpacked there, as one which is the only one that a pattern finds is not
+    # put in a directory of its own name: so that where each is does not depend on which of the
+    # others there are. And by a pattern, as it is not an error for one not to be there.
+    - id: live-artifact
       if: >-
         !cancelled()
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
       with:
-        pattern: '{ci-report-live,oncall,oncall-reviews}'
-        path: artifacts
+        pattern: ci-report-live
+        path: artifacts/ci-report-live
+        merge-multiple: true
+    - id: oncall-artifact
+      if: >-
+        !cancelled()
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        pattern: oncall
+        path: artifacts/oncall
+        merge-multiple: true
+    - id: reviews-artifact
+      if: >-
+        !cancelled()
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        pattern: oncall-reviews
+        path: artifacts/oncall-reviews
+        merge-multiple: true
 
     # This month so far. Uploaded only if it changed, but for when it was made, with those of the
     # badges which changed, which are of it and of the months before.
@@ -712,7 +732,7 @@ jobs:
       id: changed
       if: >-
         !cancelled()
-        && steps.artifacts.outcome == 'success'
+        && steps.live-artifact.outcome == 'success'
         && needs.live.result == 'success'
       env:
         FRAME: ${{ needs.live.outputs.frame }}
@@ -779,7 +799,7 @@ jobs:
       id: oncall
       if: >-
         !cancelled()
-        && steps.artifacts.outcome == 'success'
+        && steps.oncall-artifact.outcome == 'success'
         && (needs.oncall.outputs.published || needs.oncall.outputs.tasks)
       env:
         PUBLISHED: ${{ needs.oncall.outputs.published }}
@@ -829,7 +849,7 @@ jobs:
       id: reviews
       if: >-
         !cancelled()
-        && steps.artifacts.outcome == 'success'
+        && steps.reviews-artifact.outcome == 'success'
         && needs.oncall.outputs.reviews
       run: |
         REVIEWS=artifacts/oncall-reviews
@@ -1080,11 +1100,13 @@ jobs:
       # which mends one that missed some. Otherwise it is only added to.
       REINDEX: ${{ github.event.schedule == '22 */6 * * *' || inputs.junit-reindex }}
     steps:
-    # There are no artifacts when there was nothing new.
+    # There are no artifacts when there was nothing new. Each is unpacked into the one directory,
+    # and not one of its own name, which is not where one is put when it is the only one.
     - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
       with:
         pattern: junit-*
-        path: artifacts
+        path: runs
+        merge-multiple: true
     - name: Gather what there is of JUnit
       id: junit
       run: |
@@ -1093,10 +1115,6 @@ jobs:
             exit 1
         fi
         mkdir -p runs
-        shopt -s nullglob
-        for slice in artifacts/junit-*/; do
-            cp -r "${slice}." runs/
-        done
         FOUND="$(find runs -type f | wc -l)"
         if [[ "$FOUND" -gt 0 || "$REINDEX" == "true" ]]; then
             echo "upload=true" >> "${GITHUB_OUTPUT}"
