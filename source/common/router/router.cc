@@ -1698,10 +1698,10 @@ Upstream::Outlier::Result Filter::timeoutResult(UpstreamRequest& upstream_reques
       timing.first_upstream_rx_byte_received_.has_value()) {
     return Upstream::Outlier::Result::LocalOriginTimeout;
   }
-  // A bodyless CONNECT or upgrade request sends only its headers and then waits for the upstream
-  // to accept, so the last byte is not expected yet. If it declares a body, the router holds that
-  // body until the upstream accepts, so a host that ignores the upgrade and waits for the body is
-  // not at fault.
+  // A CONNECT or upgrade request without a body sends only its headers and then waits for the
+  // upstream to accept, so the last byte is not expected yet. If it declares a body, the router
+  // holds that body until the upstream accepts, so a host that ignores the upgrade and waits for
+  // the body is not at fault.
   bool waiting_for_accept = false;
   if (downstream_headers_ != nullptr) {
     const bool declares_body = downstream_headers_->TransferEncoding() != nullptr ||

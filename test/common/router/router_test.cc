@@ -2207,8 +2207,8 @@ TEST_F(RouterTest, TimeoutWhileFilterHoldsRequestBodyReportsLocalOriginTimeout) 
   response_timeout_->invokeCallback();
 }
 
-// A bodyless upgrade request sends only its headers and waits for the 101, so a host that never
-// answers it is charged at request level even though the last request byte was never sent.
+// An upgrade request without a body sends only its headers and waits for the 101, so a host that
+// never answers it is charged at request level even though the last request byte was never sent.
 TEST_F(RouterTest, BodylessUpgradeTimeoutBeforeSwitchingProtocolsReportsRequestTimeout) {
   NiceMock<Http::MockRequestEncoder> encoder;
   Http::ResponseDecoder* response_decoder = nullptr;
