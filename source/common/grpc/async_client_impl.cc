@@ -370,11 +370,14 @@ void AsyncStreamImpl::streamError(Status::GrpcStatus grpc_status, const std::str
 
 void AsyncStreamImpl::notifyRemoteClose(Grpc::Status::GrpcStatus status,
                                         const std::string& message) {
-  current_span_->setTag(Tracing::Tags::get().GrpcStatusCode, std::to_string(status));
-  if (status != Grpc::Status::WellKnownGrpcStatus::Ok) {
-    current_span_->setTag(Tracing::Tags::get().Error, Tracing::Tags::get().True);
+  if (!span_finished_) {
+    current_span_->setTag(Tracing::Tags::get().GrpcStatusCode, std::to_string(status));
+    if (status != Grpc::Status::WellKnownGrpcStatus::Ok) {
+      current_span_->setTag(Tracing::Tags::get().Error, Tracing::Tags::get().True);
+    }
+    span_finished_ = true;
+    current_span_->finishSpan();
   }
-  current_span_->finishSpan();
   if (callbacks_.has_value()) {
     callbacks_->onRemoteClose(status, enhancedGrpcMessage(message, stream_));
   }
@@ -406,8 +409,11 @@ void AsyncStreamImpl::closeStream() {
     Buffer::OwnedImpl empty_buffer;
     stream_->sendData(empty_buffer, true);
   }
-  current_span_->setTag(Tracing::Tags::get().Status, Tracing::Tags::get().Canceled);
-  current_span_->finishSpan();
+  if (!span_finished_) {
+    current_span_->setTag(Tracing::Tags::get().Status, Tracing::Tags::get().Canceled);
+    span_finished_ = true;
+    current_span_->finishSpan();
+  }
 }
 
 void AsyncStreamImpl::resetStream() { cleanup(); }

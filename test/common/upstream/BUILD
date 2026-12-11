@@ -638,6 +638,7 @@ envoy_cc_test(
     deps = [
         "//source/common/network:address_lib",
         "//source/common/stats:stats_lib",
+        "//source/common/upstream:host_utility_lib",
         "//source/common/upstream:load_stats_reporter_lib",
         "//test/common/upstream:utility_lib",
         "//test/mocks/event:event_mocks",
@@ -645,6 +646,7 @@ envoy_cc_test(
         "//test/mocks/local_info:local_info_mocks",
         "//test/mocks/upstream:cluster_manager_mocks",
         "//test/mocks/upstream:cluster_priority_set_mocks",
+        "//test/mocks/upstream:host_set_mocks",
         "//test/test_common:simulated_time_system_lib",
         "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
@@ -870,6 +872,7 @@ envoy_cc_test(
         "//source/common/network:utility_lib",
         "//source/common/queue_policy:queue_policy_base_lib",
         "//source/common/upstream:host_lookup_map_lib",
+        "//source/common/upstream:upstream_includes",
         "//source/extensions/clusters/dns:dns_cluster_lib",
         "//source/extensions/clusters/eds:eds_lib",
         # TODO(mattklein123): Split this into 2 tests for each cluster.
@@ -1189,6 +1192,7 @@ envoy_cc_benchmark_binary(
         "//envoy/upstream:cluster_manager_interface",
         "//envoy/upstream:upstream_interface",
         "//source/common/stats:isolated_store_lib",
+        "//source/common/upstream:host_utility_lib",
         "//source/common/upstream:load_stats_reporter_lib",
         "//test/common/upstream:utility_lib",
         "//test/mocks/event:event_mocks",

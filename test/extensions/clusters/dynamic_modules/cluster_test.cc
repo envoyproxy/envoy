@@ -13,6 +13,7 @@
 #include "source/common/router/string_accessor_impl.h"
 #include "source/common/stream_info/filter_state_impl.h"
 #include "source/common/upstream/host_lookup_map.h"
+#include "source/common/upstream/host_utility.h"
 #include "source/extensions/clusters/dynamic_modules/cluster.h"
 #include "source/extensions/clusters/dynamic_modules/persistent_host_set.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
@@ -3849,10 +3850,12 @@ TEST_F(DynamicModuleClusterTest, LbContextGetHostStat) {
   auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
 
   NiceMock<Upstream::MockHost> host;
-  host.stats_.rq_active_.add(7);
-  host.stats_.cx_active_.add(3);
-  host.stats_.rq_total_.add(42);
   ON_CALL(host, stats()).WillByDefault(testing::ReturnRef(host.stats_));
+  for (int i = 0; i < 42; ++i) {
+    Upstream::HostUtility::chargeRequestIssued(host);
+  }
+  host.stats_.rq_active_.set(7);
+  host.stats_.cx_active_.add(3);
   auto* host_ptr = static_cast<envoy_dynamic_module_type_cluster_host_envoy_ptr>(&host);
 
   EXPECT_EQ(7, envoy_dynamic_module_callback_cluster_lb_context_get_host_stat(
@@ -3899,12 +3902,18 @@ TEST_F(DynamicModuleClusterTest, LbGetHostStatReadsValues) {
   auto& stats = hosts[0]->stats();
   stats.cx_connect_fail_.add(1);
   stats.cx_total_.add(2);
-  stats.rq_error_.add(3);
-  stats.rq_success_.add(4);
+  for (int i = 0; i < 3; ++i) {
+    Upstream::HostUtility::chargeRequestError(*hosts[0]);
+  }
+  for (int i = 0; i < 4; ++i) {
+    Upstream::HostUtility::chargeRequestSuccess(*hosts[0]);
+  }
   stats.rq_timeout_.add(5);
-  stats.rq_total_.add(6);
+  for (int i = 0; i < 6; ++i) {
+    Upstream::HostUtility::chargeRequestIssued(*hosts[0]);
+  }
   stats.cx_active_.add(7);
-  stats.rq_active_.add(8);
+  stats.rq_active_.set(8);
 
   auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
   auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());

@@ -137,6 +137,7 @@ envoy_cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":ssl_handshaker_lib",
+        ":utility_lib",
         "//envoy/secret:secret_callbacks_interface",
         "//envoy/secret:secret_provider_interface",
         "//envoy/server:transport_socket_config_interface",
@@ -280,6 +281,7 @@ envoy_cc_library(
         "//source/common/common:safe_memcpy_lib",
         "//source/common/common:thread_lib",
         "//source/common/common:utility_lib",
+        "//source/common/crypto:utility_lib",
         "//source/common/network:address_lib",
         "//source/common/ssl:ssl_lib",
         "@abseil-cpp//absl/container:flat_hash_map",

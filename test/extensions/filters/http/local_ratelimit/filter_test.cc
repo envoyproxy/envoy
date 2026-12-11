@@ -1177,6 +1177,36 @@ TEST_F(DescriptorFilterTest, UseInlinedRateLimitConfigWithCustomHitsAddend) {
   }
 }
 
+// A formatted request-path cost below one, here %BYTES_RECEIVED% before any body arrives, charges
+// one token as a cost of one does, so the descriptor admits two requests and rejects the third.
+TEST_F(DescriptorFilterTest, FormattedZeroCostChargesOneToken) {
+  setUpTest(
+      fmt::format(inlined_descriptor_config_yaml_with_custom_hits_addend, 2, 2, "60s", false));
+  decoder_callbacks_.stream_info_.bytes_received_ = 0;
+  auto headers = Http::TestRequestHeaderMapImpl();
+  headers.setCopy(Http::LowerCaseString("x-header-name"), "test_value_1");
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::TooManyRequests, _, _, _, _));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+}
+
+// The runtime guard restores the older behavior, which rejects a request whose cost is zero.
+TEST_F(DescriptorFilterTest, FormattedZeroCostRejectedWhenGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.local_ratelimit_zero_cost_probe", "false"}});
+  setUpTest(
+      fmt::format(inlined_descriptor_config_yaml_with_custom_hits_addend, 2, 2, "60s", false));
+  decoder_callbacks_.stream_info_.bytes_received_ = 0;
+  auto headers = Http::TestRequestHeaderMapImpl();
+  headers.setCopy(Http::LowerCaseString("x-header-name"), "test_value_1");
+
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::TooManyRequests, _, _, _, _));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+}
+
 TEST_F(DescriptorFilterTest, RetryAfterHeaderClampsZeroResetToOne) {
   setUpTest(fmt::format(inlined_descriptor_config_yaml_with_custom_hits_addend, 1, 1, "60s", true));
 
@@ -1310,7 +1340,8 @@ TEST_F(FilterTest, StreamDoneWithoutDescriptorsDoesNotConsumeDefaultBucket) {
 class StreamDoneFilterTest : public FilterTest, public testing::WithParamInterface<bool> {
 public:
   void setupStreamDone(const std::string& format = "%RESP(x-cost)%", bool enabled = true,
-                       bool refund = false) {
+                       bool refund = false,
+                       std::optional<uint64_t> request_hits_addend = std::nullopt) {
     envoy::extensions::filters::http::local_ratelimit::v3::LocalRateLimit config;
     TestUtility::loadFromYaml(fmt::format(inlined_descriptor_config_yaml, 6, 1, "1000s"), config);
     config.mutable_token_bucket()->set_max_tokens(2);
@@ -1325,6 +1356,9 @@ public:
     completion_limit->set_apply_on_stream_done(true);
     completion_limit->mutable_hits_addend()->set_format(format);
     completion_limit->mutable_hits_addend()->set_is_negative_hits(refund);
+    if (request_hits_addend.has_value()) {
+      request_limit->mutable_hits_addend()->mutable_number()->set_value(*request_hits_addend);
+    }
     setup(MessageUtil::getJsonStringFromMessageOrError(config), enabled);
   }
 };
@@ -1348,6 +1382,30 @@ TEST_P(StreamDoneFilterTest, ChargesResponseUsageAtCompletion) {
   EXPECT_EQ(0U, findCounter("test.http_local_rate_limit.enforced"));
 
   // The next stream enforces the updated process or connection budget.
+  auto next_filter = std::make_shared<Filter>(config_);
+  next_filter->setDecoderFilterCallbacks(decoder_callbacks_);
+  testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::TooManyRequests, _, _, _, _));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            next_filter->decodeHeaders(request_headers, true));
+}
+
+// A request path that costs zero only checks the budget that stream completion charges. It admits
+// the request without consuming while the budget lasts, and denies the next one once it is spent.
+TEST_P(StreamDoneFilterTest, ZeroCostRequestChecksBudgetChargedAtCompletion) {
+  setupStreamDone("%RESP(x-cost)%", true, false, /*request_hits_addend=*/0);
+  Http::TestRequestHeaderMapImpl request_headers;
+  Http::TestResponseHeaderMapImpl response_headers{{":status", "200"}, {"x-cost", "6"}};
+  setStreamHeaders(&request_headers, &response_headers);
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, true));
+  // The check consumed nothing.
+  expectRemaining(6);
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers, true));
+  filter_->onDestroy();
+  expectRemaining(0);
+  EXPECT_EQ(1U, findCounter("test.http_local_rate_limit.ok"));
+
   auto next_filter = std::make_shared<Filter>(config_);
   next_filter->setDecoderFilterCallbacks(decoder_callbacks_);
   testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);

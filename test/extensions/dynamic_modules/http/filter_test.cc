@@ -1249,6 +1249,7 @@ TEST_P(DynamicModuleHttpLanguageTests, SpanCallbacks) {
   EXPECT_CALL(span, setBaggage("key", "value"));
   EXPECT_CALL(span, getTraceId()).WillOnce(testing::Return("trace-id"));
   EXPECT_CALL(span, getSpanId()).WillOnce(testing::Return("span-id"));
+  EXPECT_CALL(span, exportedSpan()).WillOnce(testing::Return(true));
   EXPECT_CALL(span, spawnChild_(_, "child", _)).WillOnce(testing::Return(child_span));
   EXPECT_CALL(*child_span, setTag("child-key", "child-value"));
   EXPECT_CALL(*child_span, finishSpan());
@@ -1259,6 +1260,7 @@ TEST_P(DynamicModuleHttpLanguageTests, SpanCallbacks) {
 
   EXPECT_EQ(FilterHeadersStatus::Continue, filter->decodeHeaders(request_headers, false));
   EXPECT_EQ(request_headers.get_("x-span-callbacks"), "true");
+  EXPECT_EQ(request_headers.get_("x-span-sampled"), "true");
 
   filter->onDestroy();
 }
