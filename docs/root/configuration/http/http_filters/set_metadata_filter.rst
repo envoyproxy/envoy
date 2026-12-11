@@ -61,13 +61,13 @@ For instance, if the namespace already contains this structure:
 
 and the value to set is:
 
-.. code-block:: yaml
-
-   myint: 2
-   mylist: ["b","c"]
-   mykey: 1
-   mytags:
-     tag1: 1
+.. yamlinclude:: _include/set-metadata-merge.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.set_metadata]
+       typed_config.metadata[1].value
 
 After applying this filter, the namespace will contain:
 

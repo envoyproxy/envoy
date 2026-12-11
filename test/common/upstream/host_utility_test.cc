@@ -512,6 +512,84 @@ TEST_F(PerEndpointMetricsTest, SanitizedObservabilityName) {
               Contains(Stats::Tag{"envoy.cluster_name", "observability_name"}));
 }
 
+class HostUtilityLoadStatsTest : public testing::TestWithParam<bool> {
+protected:
+  HostUtilityLoadStatsTest() {
+    scoped_runtime_.mergeValues(
+        {{"envoy.restart_features.lrs_skip_idle_clusters", GetParam() ? "true" : "false"}});
+  }
+
+  TestScopedRuntime scoped_runtime_;
+};
+
+INSTANTIATE_TEST_SUITE_P(SkipIdleClusters, HostUtilityLoadStatsTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "SkipIdleClusters" : "VisitAllClusters";
+                         });
+
+// Verify that chargeRequestIssued/Success/Error update the expected HostStats counters/gauges and
+// mark ClusterInfo::hostLoadUpdates() if and only if envoy.restart_features.lrs_skip_idle_clusters
+// is enabled.
+TEST_P(HostUtilityLoadStatsTest, ChargeRequestStatsAndMarkHostLoadUpdates) {
+  auto cluster = std::make_shared<NiceMock<MockClusterInfo>>();
+  HostSharedPtr host = makeTestHost(cluster, "tcp://127.0.0.1:80");
+  HostLoadUpdates& host_load_updates = cluster->host_load_updates_;
+  const bool mark_expected = GetParam();
+
+  EXPECT_FALSE(host_load_updates.take());
+
+  HostUtility::chargeRequestIssued(*host);
+  EXPECT_EQ(1U, host->stats().rqTotal().value());
+  EXPECT_EQ(1U, host->stats().rq_active_.value());
+  EXPECT_EQ(0U, host->stats().rqSuccess().value());
+  EXPECT_EQ(0U, host->stats().rqError().value());
+  EXPECT_EQ(mark_expected, host_load_updates.take());
+
+  HostUtility::chargeRequestSuccess(*host);
+  EXPECT_EQ(1U, host->stats().rqTotal().value());
+  EXPECT_EQ(1U, host->stats().rq_active_.value());
+  EXPECT_EQ(1U, host->stats().rqSuccess().value());
+  EXPECT_EQ(0U, host->stats().rqError().value());
+  EXPECT_EQ(mark_expected, host_load_updates.take());
+
+  HostUtility::chargeRequestError(*host);
+  EXPECT_EQ(1U, host->stats().rqTotal().value());
+  EXPECT_EQ(1U, host->stats().rq_active_.value());
+  EXPECT_EQ(1U, host->stats().rqSuccess().value());
+  EXPECT_EQ(1U, host->stats().rqError().value());
+  EXPECT_EQ(mark_expected, host_load_updates.take());
+}
+
+// Verify that latchRequestIssued/Success/Error return and clear the pending counter deltas without
+// marking ClusterInfo::hostLoadUpdates().
+TEST_P(HostUtilityLoadStatsTest, LatchRequestStatsDoesNotMarkHostLoadUpdates) {
+  auto cluster = std::make_shared<NiceMock<MockClusterInfo>>();
+  HostSharedPtr host = makeTestHost(cluster, "tcp://127.0.0.1:80");
+  HostLoadUpdates& host_load_updates = cluster->host_load_updates_;
+
+  HostUtility::chargeRequestIssued(*host);
+  HostUtility::chargeRequestIssued(*host);
+  HostUtility::chargeRequestSuccess(*host);
+  HostUtility::chargeRequestError(*host);
+  HostUtility::chargeRequestError(*host);
+  HostUtility::chargeRequestError(*host);
+  host_load_updates.take();
+
+  EXPECT_EQ(2U, HostUtility::latchRequestIssued(*host));
+  EXPECT_EQ(1U, HostUtility::latchRequestSuccess(*host));
+  EXPECT_EQ(3U, HostUtility::latchRequestError(*host));
+  EXPECT_FALSE(host_load_updates.take());
+
+  // Latching again returns 0 while leaving total counter values intact.
+  EXPECT_EQ(0U, HostUtility::latchRequestIssued(*host));
+  EXPECT_EQ(0U, HostUtility::latchRequestSuccess(*host));
+  EXPECT_EQ(0U, HostUtility::latchRequestError(*host));
+  EXPECT_EQ(2U, host->stats().rqTotal().value());
+  EXPECT_EQ(1U, host->stats().rqSuccess().value());
+  EXPECT_EQ(3U, host->stats().rqError().value());
+  EXPECT_FALSE(host_load_updates.take());
+}
+
 } // namespace
 } // namespace Upstream
 } // namespace Envoy

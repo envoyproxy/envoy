@@ -512,7 +512,7 @@ public:
     uint16_t high = 0;
     memcpy(&low, plaintext.data() + 6, sizeof(low));
     memcpy(&high, plaintext.data() + 6 + sizeof(low), sizeof(high));
-    return absl::MakeUint128(high, low);
+    return absl::MakeUint128(TestUtility::flipOrder(low), TestUtility::flipOrder(high));
   }
 
   void expectConnectionId(uint8_t version, absl::string_view key = "0123456789abcdef") {

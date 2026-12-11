@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <list>
 #include <memory>
 #include <string>
@@ -1385,6 +1386,19 @@ struct MetricBag {
 
 } // namespace
 
+uint64_t ThreadLocalStoreImpl::evictionGeneration() const {
+  if (shutting_down_) {
+    // Workers keep running callbacks until they stop, so never return a value a thread may have
+    // seen before shutdown: a cache that last saw zero must still drop metrics released earlier.
+    return std::numeric_limits<uint64_t>::max();
+  }
+  if (!tls_cache_) {
+    return 0;
+  }
+  const auto cache = tls_cache_->get();
+  return cache.has_value() ? cache->eviction_generation_ : 0;
+}
+
 void ThreadLocalStoreImpl::evictUnused() {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
 
@@ -1457,6 +1471,8 @@ void ThreadLocalStoreImpl::evictUnused() {
                              return metrics.histograms_.contains(kv.first);
                            });
           }
+          // Publish invalidation on this thread before the completion callback can release metrics.
+          ++tls_cache->eviction_generation_;
         },
         [evicted_metrics]() {
           // We want to delete stale stats on the main thread since stat

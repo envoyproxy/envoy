@@ -125,6 +125,20 @@ message RequestParsingLimits {
   // requires ``model`` inline, so it rejects an offloaded one with a 400.
   google.protobuf.UInt32Value inline_string_threshold_bytes = 1
       [(validate.rules).uint32 = {lte: 1048576 gte: 64}];
+
+  // Maximum size, in bytes, of a request body held in memory before offloading
+  // to the configured :ref:`external buffer
+  // <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.AiProtocolManager.external_buffer_config>`.
+  //
+  // When unset, defaults to the stream's decoder buffer limit. When set to a
+  // non-zero value, the effective spill threshold is capped at the stream's
+  // decoder buffer limit (when one is configured), and ingest back-pressure is
+  // capped at twice this value (or the stream's decoder buffer limit,
+  // whichever is smaller) so worker memory stays bounded without stalling on
+  // every chunk. When set to ``0``, non-empty request payloads offload from the
+  // first byte and ingest back-pressure continues to use the stream's decoder
+  // buffer limit.
+  google.protobuf.UInt32Value max_in_memory_bytes = 2;
 }
 
 // Response-side processing configuration. Individual response features are

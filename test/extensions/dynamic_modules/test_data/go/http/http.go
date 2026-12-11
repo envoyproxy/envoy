@@ -474,6 +474,7 @@ func (p *spanCallbacksFilter) OnRequestHeaders(headers shared.HeaderMap,
 		span.SetBaggage("key", "value")
 		_, _ = span.GetTraceID()
 		_, _ = span.GetSpanID()
+		headers.Set("x-span-sampled", fmt.Sprintf("%t", span.IsSampled()))
 		if child := span.SpawnChild("child"); child != nil {
 			child.SetTag("child-key", "child-value")
 			child.Finish()

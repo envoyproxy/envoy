@@ -145,7 +145,7 @@ struct FilterStateReaderLb {
 impl ClusterLb for FilterStateReaderLb {
   fn choose_host(
     &mut self,
-    context: Option<&dyn ClusterLbContext>,
+    context: Option<&mut dyn ClusterLbContext>,
     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
   ) -> HostSelectionResult {
     let Some(ctx) = context else {
@@ -220,7 +220,7 @@ struct FilterStateWriterLb {
 impl ClusterLb for FilterStateWriterLb {
   fn choose_host(
     &mut self,
-    context: Option<&dyn ClusterLbContext>,
+    context: Option<&mut dyn ClusterLbContext>,
     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
   ) -> HostSelectionResult {
     let Some(ctx) = context else {

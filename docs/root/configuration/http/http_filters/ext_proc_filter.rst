@@ -96,6 +96,7 @@ The following statistics are supported:
   clear_route_cache_ignored, Counter, The number of clear cache request that were ignored
   clear_route_cache_disabled, Counter, The number of clear cache requests that were rejected from being disabled
   clear_route_cache_upstream_ignored, Counter, The number of clear cache request that were ignored if the filter is in upstream
+  downstream_flow_control_pushback_skipped, Counter, The number of streams where ``FULL_DUPLEX_STREAMED`` response body data was injected while downstream was or became above high watermark and sidestream backpressure was disabled because request-path processing was not yet complete
 
 Access Log Fields
 ------------------
@@ -140,21 +141,12 @@ Available field names:
 
 Example usage in access log configuration:
 
-.. code-block:: yaml
-
-  access_log:
-    - name: envoy.access_loggers.stdout
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
-        log_format:
-          json_format:
-            # Individual field access
-            ext_proc_header_latency: "%FILTER_STATE(envoy.filters.http.ext_proc:FIELD:request_header_latency_us)%"
-            ext_proc_body_calls: "%FILTER_STATE(envoy.filters.http.ext_proc:FIELD:request_body_call_count)%"
-            # Full structured data
-            ext_proc_all_stats: "%FILTER_STATE(envoy.filters.http.ext_proc:TYPED)%"
-            # Compact format
-            ext_proc_summary: "%FILTER_STATE(envoy.filters.http.ext_proc:PLAIN)%"
+.. yamlinclude:: _include/ext-proc-filter-state-access-log.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.access_log
 
 .. note::
 

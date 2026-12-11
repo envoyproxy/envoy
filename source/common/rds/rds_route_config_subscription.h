@@ -12,6 +12,7 @@
 #include "envoy/stats/scope.h"
 
 #include "source/common/common/callback_impl.h"
+#include "source/common/config/worker_config_update_tracker.h"
 #include "source/common/grpc/common.h"
 #include "source/common/init/manager_impl.h"
 #include "source/common/init/target_impl.h"
@@ -26,6 +27,7 @@ namespace Rds {
  */
 #define ALL_RDS_STATS(COUNTER, GAUGE)                                                              \
   COUNTER(config_reload)                                                                           \
+  COUNTER(config_reload_worker_complete)                                                           \
   COUNTER(update_empty)                                                                            \
   GAUGE(config_reload_time_ms, NeverImport)
 
@@ -138,6 +140,7 @@ protected:
   RouteConfigUpdatePtr config_update_info_;
   Envoy::Config::OpaqueResourceDecoderSharedPtr resource_decoder_;
   Envoy::Common::CallbackManager<absl::Status> removal_callback_manager_;
+  Envoy::Config::WorkerConfigUpdateTrackerPtr worker_config_update_tracker_;
 };
 
 using RdsRouteConfigSubscriptionSharedPtr = std::shared_ptr<RdsRouteConfigSubscription>;

@@ -217,11 +217,16 @@ TEST_P(StatsIntegrationTest, WithExpiringCert) {
         TestEnvironment::runfilesPath("test/config/integration/certs/serverkey.pem"));
   });
 
-  initialize();
   auto cert_expiry = TestUtility::parseTime(TEST_SERVER_CERT_NOT_AFTER, "%b %d %H:%M:%S %Y GMT");
-  int64_t days_until_expiry = absl::ToInt64Hours(cert_expiry - absl::Now()) / 24;
-  EXPECT_EQ(test_server_->gauge("server.days_until_first_cert_expiring")->value(),
-            days_until_expiry);
+  auto days_until_expiry = [&cert_expiry]() -> uint64_t {
+    return absl::ToInt64Hours(cert_expiry - absl::Now()) / 24;
+  };
+  // A day can pass between the server setting the gauge and the test reading the time, so the
+  // gauge is checked against the days both before the server starts and after it is read.
+  const uint64_t days_before = days_until_expiry();
+  initialize();
+  const uint64_t days = test_server_->gauge("server.days_until_first_cert_expiring")->value();
+  EXPECT_THAT(days, testing::AllOf(testing::Ge(days_until_expiry()), testing::Le(days_before)));
 
   auto actual_cert_expire_time_since_epoch =
       test_server_

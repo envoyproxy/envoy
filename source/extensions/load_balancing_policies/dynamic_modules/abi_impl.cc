@@ -623,13 +623,13 @@ envoy_dynamic_module_callback_lb_get_host_stat(envoy_dynamic_module_type_lb_envo
   case envoy_dynamic_module_type_host_stat_CxTotal:
     return host_stats.cx_total_.value();
   case envoy_dynamic_module_type_host_stat_RqError:
-    return host_stats.rq_error_.value();
+    return host_stats.rqError().value();
   case envoy_dynamic_module_type_host_stat_RqSuccess:
-    return host_stats.rq_success_.value();
+    return host_stats.rqSuccess().value();
   case envoy_dynamic_module_type_host_stat_RqTimeout:
     return host_stats.rq_timeout_.value();
   case envoy_dynamic_module_type_host_stat_RqTotal:
-    return host_stats.rq_total_.value();
+    return host_stats.rqTotal().value();
   case envoy_dynamic_module_type_host_stat_CxActive:
     return host_stats.cx_active_.value();
   case envoy_dynamic_module_type_host_stat_RqActive:
@@ -659,13 +659,13 @@ uint64_t envoy_dynamic_module_callback_lb_get_healthy_host_stat(
   case envoy_dynamic_module_type_host_stat_CxTotal:
     return host_stats.cx_total_.value();
   case envoy_dynamic_module_type_host_stat_RqError:
-    return host_stats.rq_error_.value();
+    return host_stats.rqError().value();
   case envoy_dynamic_module_type_host_stat_RqSuccess:
-    return host_stats.rq_success_.value();
+    return host_stats.rqSuccess().value();
   case envoy_dynamic_module_type_host_stat_RqTimeout:
     return host_stats.rq_timeout_.value();
   case envoy_dynamic_module_type_host_stat_RqTotal:
-    return host_stats.rq_total_.value();
+    return host_stats.rqTotal().value();
   case envoy_dynamic_module_type_host_stat_CxActive:
     return host_stats.cx_active_.value();
   case envoy_dynamic_module_type_host_stat_RqActive:

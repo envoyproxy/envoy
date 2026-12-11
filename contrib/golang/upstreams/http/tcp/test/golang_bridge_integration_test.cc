@@ -61,17 +61,17 @@ public:
   }
 
   // Starts a request whose plugin queues LARGE_REQUEST_BYTES for the upstream and ends the response
-  // on the upstream's first reply. The fake upstream stops reading as soon as the test claims the
-  // connection and before the reply, so most of the request is still queued in Envoy when the
-  // response ends and the bridge is destroyed, and what the socket buffers hold at that point
-  // cannot race the test.
+  // on the upstream's first reply. The fake upstream reads nothing from the moment it accepts the
+  // connection until the test enables reads, so most of the request is still queued in Envoy when
+  // the response ends and the bridge is destroyed. Claiming the connection would otherwise enable
+  // reads, and the fake upstream could read the whole request before a later readDisable.
   void startStalledLargeRequest(IntegrationStreamDecoderPtr& response,
                                 FakeRawConnectionPtr& upstream_connection) {
     initializeConfig(LARGE_REQUEST);
+    fake_upstreams_[0]->setDisableAllAndDoNotEnable(true);
     codec_client_ = makeHttpConnection(lookupPort("http"));
     response = codec_client_->makeHeaderOnlyRequest(request_headers_);
     ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(upstream_connection));
-    ASSERT_TRUE(upstream_connection->readDisable(true));
     ASSERT_TRUE(upstream_connection->write("reply"));
     ASSERT_TRUE(response->waitForEndStream());
     EXPECT_EQ("200", response->headers().getStatusValue());

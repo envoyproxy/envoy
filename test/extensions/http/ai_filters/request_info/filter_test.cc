@@ -11,6 +11,7 @@
 #include "source/common/stream_info/stream_info_impl.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter_state.h"
+#include "source/extensions/filters/http/ai_protocol_manager/api_bindings.h"
 #include "source/extensions/filters/http/ai_protocol_manager/chain_writer.h"
 #include "source/extensions/filters/http/ai_protocol_manager/filter_manager.h"
 #include "source/extensions/filters/http/ai_protocol_manager/json_with_ext_buf.h"
@@ -34,6 +35,7 @@ namespace {
 using HttpFilters::AiProtocolManager::AiFilterContext;
 using HttpFilters::AiProtocolManager::AiFilterSharedPtr;
 using HttpFilters::AiProtocolManager::ChainWriter;
+using HttpFilters::AiProtocolManager::clientPathMatcher;
 using HttpFilters::AiProtocolManager::FakeBridge;
 using HttpFilters::AiProtocolManager::FilterManager;
 using HttpFilters::AiProtocolManager::JsonWithExtBuf;
@@ -71,11 +73,13 @@ public:
     std::vector<AiFilterSharedPtr> filters;
     filters.push_back(std::make_unique<RequestInfoFilter>(
         config != nullptr ? std::move(config) : makeConfig(),
-        AiFilterContext{stream_info_, request_headers_, protocol, payload.size()}));
+        AiFilterContext{stream_info_, request_headers_, protocol, payload.size(),
+                        LLMProtocol::Unspecified, request_binding_}));
     FilterManager manager(std::move(filters));
 
     absl::Status status;
     bool completed = false;
+    // Core hands the request the path and the binding for the filter to read.
     manager.startRequest(
         std::move(doc), &writer_, /*payload_reader=*/nullptr, *dispatcher_, stream_info_,
         [&status, &completed](absl::Status s) {
@@ -83,7 +87,7 @@ public:
           completed = true;
         },
         /*request_headers=*/nullptr, /*local_reply_fn=*/nullptr, /*always_serialize=*/true,
-        protocol);
+        protocol, clientPathMatcher(path, request_binding_));
     for (int i = 0; i < 20; ++i) {
       dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
     }
@@ -123,7 +127,19 @@ public:
   StreamInfo::StreamInfoImpl stream_info_;
   NiceMock<Stats::MockIsolatedStatsStore> stats_store_;
   Http::TestRequestHeaderMapImpl request_headers_;
+  HttpFilters::AiProtocolManager::LlmBindingConstSharedPtr request_binding_;
 };
+
+// The filter reads the client's path under the route's request binding, so a chain of it alone
+// does not leave the binding unused.
+TEST_F(RequestInfoFilterTest, AppliesTheRequestBinding) {
+  const RequestInfoFilter filter(
+      makeConfig(),
+      AiFilterContext{stream_info_, request_headers_, LLMProtocol::OpenAiChatCompletions,
+                      /*request_payload_bytes=*/0, LLMProtocol::Unspecified, request_binding_});
+  EXPECT_TRUE(filter.bindingUse().request);
+  EXPECT_FALSE(filter.bindingUse().response);
+}
 
 TEST_F(RequestInfoFilterTest, PublishesTypedRecordAndForwardsPayloadUnchanged) {
   const std::string payload =
@@ -273,6 +289,18 @@ TEST_F(RequestInfoFilterTest, FirstWriterOwnsTheNamespace) {
   EXPECT_EQ(published()->model(), "first");
   EXPECT_EQ(counterValue("published"), 0);
   EXPECT_EQ(counterValue("duplicate"), 1);
+}
+
+TEST_F(RequestInfoFilterTest, ReadsModelAndStreamUnderTheRequestBinding) {
+  request_binding_ =
+      *HttpFilters::AiProtocolManager::LlmBinding::parse("/gw/{model}/{chat|chat-stream}");
+  run(R"({"messages":[{"role":"user","content":"hi"}]})", LLMProtocol::OpenAiChatCompletions,
+      "/gw/gpt-4o/chat-stream");
+  const auto record = published();
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->model(), "gpt-4o");
+  EXPECT_TRUE(record->stream().value());
+  EXPECT_EQ(storedModel(), "gpt-4o");
 }
 
 } // namespace

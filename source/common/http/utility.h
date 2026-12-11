@@ -19,6 +19,7 @@
 #include "envoy/http/message.h"
 #include "envoy/http/metadata_interface.h"
 #include "envoy/http/query_params.h"
+#include "envoy/network/connection.h"
 #include "envoy/stream_info/stream_info.h"
 
 #include "source/common/http/exception.h"
@@ -518,6 +519,19 @@ RequestMessagePtr prepareHeaders(const envoy::config::core::v3::HttpUri& http_ur
  * Returns string representation of StreamResetReason.
  */
 const std::string resetReasonToString(const Http::StreamResetReason reset_reason);
+
+/**
+ * @return true if the reset reason means that the stream was reset because its connection failed
+ * or was closed, rather than because of something specific to the stream.
+ */
+bool isConnectionResetReason(const Http::StreamResetReason reset_reason);
+
+/**
+ * @return the connection's transport failure reason to pass to stream reset callbacks on a
+ * client-side connection-level reset of an internal listener connection, or empty otherwise.
+ */
+absl::string_view connectionResetDetails(const Network::Connection& connection,
+                                         const Http::StreamResetReason reset_reason);
 
 /**
  * Transforms the supplied headers from an HTTP/1 Upgrade request to an H2 style upgrade.
