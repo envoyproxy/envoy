@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 
 #include "envoy/common/callback.h"
 #include "envoy/common/pure.h"
@@ -43,7 +44,7 @@ struct WorkerConfigUpdate {
  *
  * Versions that are installed at startup are only notified once the workers have started, after
  * server initialization, since the workers only install them then. A subscriber must therefore not
- * hold up initialization, e.g. with an init target, until it is notified.
+ * hold up initialization, e.g. with an init target, until it is notified or reported to.
  *
  * While a callback runs, it may destroy its own handle, after which it isn't invoked again. A
  * callback must not:
@@ -77,7 +78,8 @@ public:
 
   /**
    * Adds a callback that is invoked whenever a new version of the given resource has been
-   * installed on every worker from now on. Distinct config sources with the same type and name fan
+   * installed on every worker from now on. To also receive the version that is already installed,
+   * call CallbackHandle::reportInstalled(). Distinct config sources with the same type and name fan
    * out to the same subscribers. See the class comment for what a callback may do while it runs.
    * @param resource_type supplies the type of the resource to watch, without a type URL prefix.
    * @param resource_name supplies the name of the resource to watch.

@@ -80,8 +80,8 @@ private:
 
   // Declared before source_handle_, which must be destroyed first.
   const std::shared_ptr<State> state_;
-  // Registers state_ with the notifier, so that late subscribers are told about the installed
-  // version.
+  // Registers state_ with the notifier, so that CallbackHandle::reportInstalled() can report the
+  // installed version.
   const ::Envoy::Common::CallbackHandlePtr source_handle_;
 };
 
