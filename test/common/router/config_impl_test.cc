@@ -5273,6 +5273,260 @@ virtual_hosts:
   EXPECT_EQ("rc_cluster", rc_policies[0]->cluster());
 }
 
+TEST_F(RouteMatcherTest, ClusterNameInterning) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+- name: vh1
+  domains: ["vh1.example.com"]
+  routes:
+  - match:
+      prefix: "/a"
+    route:
+      cluster: shared_long_cluster_name_exceeding_sso_threshold_1
+  - match:
+      prefix: "/b"
+    route:
+      cluster: shared_long_cluster_name_exceeding_sso_threshold_1
+  - match:
+      prefix: "/other"
+    route:
+      cluster: other_long_cluster_name_exceeding_sso_threshold_2
+  - match:
+      prefix: "/direct1"
+    direct_response:
+      status: 200
+  - match:
+      prefix: "/direct2"
+    direct_response:
+      status: 204
+- name: vh2
+  domains: ["vh2.example.com"]
+  routes:
+  - match:
+      prefix: "/c"
+    route:
+      cluster: shared_long_cluster_name_exceeding_sso_threshold_1
+- name: vh_matcher
+  domains: ["matcher.example.com"]
+  matcher:
+    matcher_tree:
+      input:
+        name: request-headers
+        typed_config:
+          "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+          header_name: :path
+      exact_match_map:
+        map:
+          "/m":
+            action:
+              name: route
+              typed_config:
+                "@type": type.googleapis.com/envoy.config.route.v3.Route
+                match:
+                  prefix: "/"
+                route:
+                  cluster: shared_long_cluster_name_exceeding_sso_threshold_1
+)EOF";
+
+  factory_context_.cluster_manager_.initializeClusters(
+      {"shared_long_cluster_name_exceeding_sso_threshold_1",
+       "other_long_cluster_name_exceeding_sso_threshold_2"},
+      {});
+  auto config_or_error = ConfigImpl::create(parseRouteConfigurationFromYaml(yaml), factory_context_,
+                                            factory_context_.messageValidationVisitor(),
+                                            factory_context_.initManager(), true);
+  ASSERT_TRUE(config_or_error.ok());
+  std::shared_ptr<ConfigImpl> config = std::move(config_or_error.value());
+
+  NiceMock<Envoy::StreamInfo::MockStreamInfo> stream_info;
+  RouteConstSharedPtr r_a =
+      config->route(genHeaders("vh1.example.com", "/a", "GET"), stream_info, 0).route;
+  RouteConstSharedPtr r_b =
+      config->route(genHeaders("vh1.example.com", "/b", "GET"), stream_info, 0).route;
+  RouteConstSharedPtr r_c =
+      config->route(genHeaders("vh2.example.com", "/c", "GET"), stream_info, 0).route;
+  RouteConstSharedPtr r_m =
+      config->route(genHeaders("matcher.example.com", "/m", "GET"), stream_info, 0).route;
+  RouteConstSharedPtr r_other =
+      config->route(genHeaders("vh1.example.com", "/other", "GET"), stream_info, 0).route;
+  RouteConstSharedPtr r_direct1 =
+      config->route(genHeaders("vh1.example.com", "/direct1", "GET"), stream_info, 0).route;
+  RouteConstSharedPtr r_direct2 =
+      config->route(genHeaders("vh1.example.com", "/direct2", "GET"), stream_info, 0).route;
+
+  ASSERT_NE(nullptr, r_a);
+  ASSERT_NE(nullptr, r_b);
+  ASSERT_NE(nullptr, r_c);
+  ASSERT_NE(nullptr, r_m);
+  ASSERT_NE(nullptr, r_other);
+  ASSERT_NE(nullptr, r_direct1);
+  ASSERT_NE(nullptr, r_direct2);
+
+  // Routes referencing the same cluster across virtual hosts and match trees share the exact same
+  // interned std::string instance.
+  EXPECT_EQ(&r_a->routeEntry()->clusterName(), &r_b->routeEntry()->clusterName());
+  EXPECT_EQ(&r_a->routeEntry()->clusterName(), &r_c->routeEntry()->clusterName());
+  EXPECT_EQ(&r_a->routeEntry()->clusterName(), &r_m->routeEntry()->clusterName());
+  EXPECT_NE(&r_a->routeEntry()->clusterName(), &r_other->routeEntry()->clusterName());
+  EXPECT_EQ("shared_long_cluster_name_exceeding_sso_threshold_1", r_a->routeEntry()->clusterName());
+  EXPECT_EQ("other_long_cluster_name_exceeding_sso_threshold_2",
+            r_other->routeEntry()->clusterName());
+
+  // Direct response routes have no static cluster and share the empty string sentinel.
+  const auto* direct1_base = dynamic_cast<const RouteEntryImplBase*>(r_direct1.get());
+  const auto* direct2_base = dynamic_cast<const RouteEntryImplBase*>(r_direct2.get());
+  ASSERT_NE(nullptr, direct1_base);
+  ASSERT_NE(nullptr, direct2_base);
+  EXPECT_TRUE(direct1_base->clusterName().empty());
+  EXPECT_EQ(&direct1_base->clusterName(), &direct2_base->clusterName());
+
+  // Interned cluster names remain valid as long as any route is alive, even after ConfigImpl is
+  // released, because each route retains CommonVirtualHostImpl -> CommonConfigImpl.
+  config.reset();
+  EXPECT_EQ("shared_long_cluster_name_exceeding_sso_threshold_1", r_a->routeEntry()->clusterName());
+  EXPECT_EQ("other_long_cluster_name_exceeding_sso_threshold_2",
+            r_other->routeEntry()->clusterName());
+}
+
+TEST_F(RouteMatcherTest, RetryPolicyDeduplication) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+- name: vh1
+  domains: ["vh1.example.com"]
+  retry_policy:
+    retry_on: "5xx,reset"
+    num_retries: 3
+    per_try_timeout: 2s
+  routes:
+  - match:
+      prefix: "/inherit"
+    route:
+      cluster: c1
+  - match:
+      prefix: "/same_as_vh"
+    route:
+      cluster: c1
+      retry_policy:
+        retry_on: "5xx,reset"
+        num_retries: 3
+        per_try_timeout: 2s
+  - match:
+      prefix: "/distinct"
+    route:
+      cluster: c1
+      retry_policy:
+        retry_on: "5xx,reset"
+        num_retries: 5
+        per_try_timeout: 2s
+- name: vh2
+  domains: ["vh2.example.com"]
+  retry_policy:
+    retry_on: "5xx,reset"
+    num_retries: 3
+    per_try_timeout: 2s
+  routes:
+  - match:
+      prefix: "/same_across_vh"
+    route:
+      cluster: c1
+      retry_policy:
+        retry_on: "5xx,reset"
+        num_retries: 3
+        per_try_timeout: 2s
+  - match:
+      prefix: "/same_distinct"
+    route:
+      cluster: c1
+      retry_policy:
+        retry_on: "5xx,reset"
+        num_retries: 5
+        per_try_timeout: 2s
+- name: vh_matcher
+  domains: ["matcher.example.com"]
+  matcher:
+    matcher_tree:
+      input:
+        name: request-headers
+        typed_config:
+          "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+          header_name: :path
+      exact_match_map:
+        map:
+          "/m":
+            action:
+              name: route
+              typed_config:
+                "@type": type.googleapis.com/envoy.config.route.v3.Route
+                match:
+                  prefix: "/"
+                route:
+                  cluster: c1
+                  retry_policy:
+                    retry_on: "5xx,reset"
+                    num_retries: 3
+                    per_try_timeout: 2s
+)EOF";
+
+  factory_context_.cluster_manager_.initializeClusters({"c1"}, {});
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                        creation_status_);
+
+  const auto r_inherit = config.route(genHeaders("vh1.example.com", "/inherit", "GET"), 0);
+  const auto r_same_as_vh = config.route(genHeaders("vh1.example.com", "/same_as_vh", "GET"), 0);
+  const auto r_distinct = config.route(genHeaders("vh1.example.com", "/distinct", "GET"), 0);
+  const auto r_vh2_same = config.route(genHeaders("vh2.example.com", "/same_across_vh", "GET"), 0);
+  const auto r_vh2_distinct =
+      config.route(genHeaders("vh2.example.com", "/same_distinct", "GET"), 0);
+  const auto r_matcher = config.route(genHeaders("matcher.example.com", "/m", "GET"), 0);
+
+  ASSERT_NE(nullptr, r_inherit.route);
+  ASSERT_NE(nullptr, r_same_as_vh.route);
+  ASSERT_NE(nullptr, r_distinct.route);
+  ASSERT_NE(nullptr, r_vh2_same.route);
+  ASSERT_NE(nullptr, r_vh2_distinct.route);
+  ASSERT_NE(nullptr, r_matcher.route);
+
+  const RetryPolicy* shared_policy = r_inherit->routeEntry()->retryPolicy().get();
+  ASSERT_NE(nullptr, shared_policy);
+  EXPECT_EQ(shared_policy, r_same_as_vh->routeEntry()->retryPolicy().get());
+  EXPECT_EQ(shared_policy, r_vh2_same->routeEntry()->retryPolicy().get());
+  EXPECT_EQ(shared_policy, r_matcher->routeEntry()->retryPolicy().get());
+
+  // Both virtual hosts with identical retry_policy also share the same instance.
+  const auto& vh1 = dynamic_cast<const CommonVirtualHostImpl&>(r_inherit->virtualHost());
+  const auto& vh2 = dynamic_cast<const CommonVirtualHostImpl&>(r_vh2_same->virtualHost());
+  EXPECT_EQ(shared_policy, vh1.retryPolicy().get());
+  EXPECT_EQ(shared_policy, vh2.retryPolicy().get());
+
+  // Routes with a different retry_policy get a distinct instance, shared across virtual hosts.
+  const RetryPolicy* distinct_policy = r_distinct->routeEntry()->retryPolicy().get();
+  ASSERT_NE(nullptr, distinct_policy);
+  EXPECT_NE(shared_policy, distinct_policy);
+  EXPECT_EQ(distinct_policy, r_vh2_distinct->routeEntry()->retryPolicy().get());
+  EXPECT_EQ(5, distinct_policy->numRetries());
+
+  // Invalid retry_policy still fails config creation.
+  const std::string invalid_yaml = R"EOF(
+virtual_hosts:
+- name: invalid_vh
+  domains: ["*"]
+  routes:
+  - match:
+      prefix: "/"
+    route:
+      cluster: c1
+      retry_policy:
+        retry_on: "5xx"
+        retry_back_off:
+          base_interval: 5s
+          max_interval: 1s
+)EOF";
+  auto invalid_config = ConfigImpl::create(
+      parseRouteConfigurationFromYaml(invalid_yaml), factory_context_,
+      factory_context_.messageValidationVisitor(), factory_context_.initManager(), true);
+  EXPECT_FALSE(invalid_config.ok());
+}
+
 // Test if the higher level mirror policies are properly applied when routes
 // don't have one and not applied when they do.
 // In this test case, request_mirror_policies is *not* set in route config level.
