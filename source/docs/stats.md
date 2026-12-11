@@ -95,6 +95,23 @@ whenever accessed from a worker thread. They are strongly referenced in the
 `ParentHistogram` as well as in a cache in the `ThreadLocalStore`, to help
 maintain data continuity as scopes are re-created during operation.
 
+### Deferred stat deletion
+
+By default, a stat is deleted on whichever thread releases its last reference. If the restart
+feature `envoy.restart_features.defer_stat_deletion` is enabled, a stat released while stats
+threading is active is still removed from the store right away, but it is deleted later on the
+main thread by a `DeferredMetricDeleter`, at most `DeferredMetricDeleter::MaxStatsToFlushPerEvent`
+stats per event-loop iteration. Main-thread code that holds stats by reference, such as stats sinks
+and admin handlers, then cannot race with their deletion on a worker thread.
+
+The feature is captured only at startup, by `ThreadLocalStoreImpl::initializeThreading()`, which
+runs after the runtime is loaded and before worker threads start. Capturing it only at startup is
+necessary to keep the semantics straightforward: until `shutdownThreading()`, every released stat
+takes the same deletion path, so the store never mixes queued stats with stats deleted on the
+releasing thread, or the two ways of clearing released histograms from the thread-local caches. It
+also minimizes the overhead per deletion: checking whether deferred deletion is active costs one
+atomic load, rather than a runtime feature lookup on every release.
+
 ## Stat naming infrastructure and memory consumption
 
 Stat names are replicated in several places in various forms.

@@ -14,6 +14,7 @@
 #include "source/common/common/hash.h"
 #include "source/common/common/thread_synchronizer.h"
 #include "source/common/stats/allocator.h"
+#include "source/common/stats/deferred_metric_deleter.h"
 #include "source/common/stats/histogram_impl.h"
 #include "source/common/stats/null_counter.h"
 #include "source/common/stats/null_gauge.h"
@@ -134,6 +135,7 @@ public:
   void setShuttingDown(bool shutting_down) { shutting_down_ = shutting_down; }
   bool shuttingDown() const { return shutting_down_; }
   std::optional<uint32_t> bins() const { return bins_; }
+  uint64_t id() const { return id_; }
 
 private:
   bool usedLockHeld() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(merge_lock_);
@@ -240,6 +242,12 @@ public:
 
   bool decHistogramRefCount(ParentHistogramImpl& histogram, std::atomic<uint32_t>& ref_count);
   void releaseHistogramCrossThread(uint64_t histogram_id);
+  // Whether released histograms are deleted on the main thread by `histogram_deleter_`, which
+  // `initializeThreading()` enables at startup only if `envoy.restart_features.defer_stat_deletion`
+  // is set.
+  bool deferredDeleteActive() const {
+    return histogram_deleter_.active() && !shutting_down_.load(std::memory_order_acquire);
+  }
 
   const TagProducer& tagProducer() const { return *tag_producer_; }
   void extractAndAppendTags(StatName name, StatNamePool& pool, StatNameTagVector& tags) override;
@@ -598,7 +606,10 @@ private:
 
   std::string getTagsForName(const std::string& name, TagVector& tags) const;
   void clearScopesFromCaches();
+  // Clears the histograms queued by `releaseHistogramCrossThread()` from the TLS caches.
   void clearHistogramsFromCaches();
+  // Clears a chunk of histograms that `histogram_deleter_` is about to delete from the TLS caches.
+  void clearHistogramsFromCaches(const std::vector<Metric*>& histograms);
   void releaseScopeCrossThread(ScopeImpl* scope);
   void mergeInternal(PostMergeCb merge_cb);
   bool slowRejects(StatsMatcher::FastResult fast_reject_result, StatName name) const;
@@ -618,7 +629,7 @@ private:
 
   OptRef<SinkPredicates> sink_predicates_;
   Allocator& alloc_;
-  Event::Dispatcher* main_thread_dispatcher_{};
+  OptRef<Event::Dispatcher> main_thread_dispatcher_;
   using TlsCacheSlot = ThreadLocal::TypedSlotPtr<TlsCache>;
   ThreadLocal::TypedSlotPtr<TlsCache> tls_cache_;
   mutable Thread::MutexBasicLockable lock_;
@@ -654,6 +665,12 @@ private:
   StatSet<ParentHistogramImpl> histogram_set_ ABSL_GUARDED_BY(hist_mutex_);
   StatSet<ParentHistogramImpl> sinked_histograms_ ABSL_GUARDED_BY(hist_mutex_);
 
+  // Deletes released histograms on the main thread, clearing each chunk's IDs
+  // from the TLS caches first, if `envoy.restart_features.defer_stat_deletion`
+  // is enabled. Declared before `deleted_histograms_` so it remains alive while
+  // `deleted_histograms_` destructors call `decHistogramRefCount()`.
+  DeferredMetricDeleter histogram_deleter_;
+
   // Retain storage for deleted stats; these are no longer in maps because the
   // matcher-pattern was established after they were created. Since the stats
   // are held by reference in code that expects them to be there, we can't
@@ -675,6 +692,7 @@ private:
   // can be a large number of histograms, all of which are released at once,
   // (e.g. when a scope is deleted), it is likely more efficient to batch their
   // cleanup, which would otherwise entail a post() per histogram per thread.
+  // Unused while `histogram_deleter_` is active.
   std::vector<uint64_t> histograms_to_cleanup_ ABSL_GUARDED_BY(hist_mutex_);
 
   CounterSharedPtr counters_overflow_;

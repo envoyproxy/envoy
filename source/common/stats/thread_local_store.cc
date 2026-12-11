@@ -35,7 +35,10 @@ ThreadLocalStoreImpl::ThreadLocalStoreImpl(Allocator& alloc)
       histogram_settings_(std::make_unique<HistogramSettingsImpl>()),
       null_counter_(alloc.symbolTable()), null_gauge_(alloc.symbolTable()),
       null_histogram_(alloc.symbolTable()), null_text_readout_(alloc.symbolTable()),
-      well_known_tags_(alloc.symbolTable().makeSet("well_known_tags")) {
+      well_known_tags_(alloc.symbolTable().makeSet("well_known_tags")),
+      histogram_deleter_([this](const std::vector<Metric*>& histograms) {
+        clearHistogramsFromCaches(histograms);
+      }) {
   for (const auto& desc : Config::TagNames::get().descriptorVec()) {
     well_known_tags_->rememberBuiltin(desc.name_);
   }
@@ -61,6 +64,7 @@ ThreadLocalStoreImpl::~ThreadLocalStoreImpl() {
   ASSERT(scopes_to_cleanup_.empty());
   ASSERT(central_cache_entries_to_cleanup_.empty());
   ASSERT(histograms_to_cleanup_.empty());
+  ASSERT(histogram_deleter_.empty());
 }
 
 void ThreadLocalStoreImpl::setHistogramSettings(HistogramSettingsConstPtr&& histogram_settings) {
@@ -276,7 +280,19 @@ std::vector<ParentHistogramSharedPtr> ThreadLocalStoreImpl::histograms() const {
 void ThreadLocalStoreImpl::initializeThreading(Event::Dispatcher& main_thread_dispatcher,
                                                ThreadLocal::Instance& tls) {
   threading_ever_initialized_ = true;
-  main_thread_dispatcher_ = &main_thread_dispatcher;
+  main_thread_dispatcher_ = main_thread_dispatcher;
+  // This is the only place `envoy.restart_features.defer_stat_deletion` is read. It runs once, at
+  // startup, after the runtime is loaded and before worker threads start. Capturing the feature
+  // only at startup is necessary to keep the semantics straightforward: until
+  // `shutdownThreading()`, every released stat takes the same deletion path, so the store never
+  // mixes queued stats with stats deleted on the releasing thread, or the two ways of clearing
+  // released histograms from the TLS caches. It also minimizes the overhead per deletion, which
+  // checks an atomic flag in `DeferredMetricDeleter::enqueue()` instead of looking up the runtime
+  // feature on every release.
+  if (Runtime::runtimeFeatureEnabled("envoy.restart_features.defer_stat_deletion")) {
+    alloc_.initializeThreading(main_thread_dispatcher);
+    histogram_deleter_.initialize(main_thread_dispatcher);
+  }
   tls_cache_ = ThreadLocal::TypedSlot<TlsCache>::makeUnique(tls);
   tls_cache_->set(
       [](Event::Dispatcher&) -> std::shared_ptr<TlsCache> { return std::make_shared<TlsCache>(); });
@@ -284,9 +300,24 @@ void ThreadLocalStoreImpl::initializeThreading(Event::Dispatcher& main_thread_di
 }
 
 void ThreadLocalStoreImpl::shutdownThreading() {
-  // This will block both future cache fills as well as cache flushes.
-  shutting_down_ = true;
   ASSERT(!tls_.has_value() || tls_->isShutdown());
+
+  {
+    Thread::LockGuard lock(hist_mutex_);
+    // Set `shutting_down_` and mark/clear `histogram_set_` together under `hist_mutex_`
+    // so a worker releasing the final reference to a `ParentHistogramImpl` cannot
+    // observe `shutting_down_ == true`, skip erasing from `histogram_set_`, and free
+    // the histogram before the loop below marks it as shutting down.
+    shutting_down_ = true;
+    for (ParentHistogramImpl* histogram : histogram_set_) {
+      histogram->setShuttingDown(true);
+    }
+    histogram_set_.clear();
+    sinked_histograms_.clear();
+    histograms_to_cleanup_.clear();
+  }
+
+  alloc_.shutdownThreading();
 
   // We can't call runOnAllThreads here as global threading has already been shutdown. It is okay
   // to simply clear the scopes and central cache entries here as they will be cleaned up during
@@ -297,13 +328,7 @@ void ThreadLocalStoreImpl::shutdownThreading() {
     central_cache_entries_to_cleanup_.clear();
   }
 
-  Thread::LockGuard lock(hist_mutex_);
-  for (ParentHistogramImpl* histogram : histogram_set_) {
-    histogram->setShuttingDown(true);
-  }
-  histogram_set_.clear();
-  sinked_histograms_.clear();
-  histograms_to_cleanup_.clear();
+  histogram_deleter_.shutdown();
 }
 
 void ThreadLocalStoreImpl::mergeHistograms(PostMergeCb merge_complete_cb) {
@@ -433,6 +458,7 @@ void ThreadLocalStoreImpl::clearScopesFromCaches() {
   // If we are shutting down we no longer perform cache flushes as workers may be shutting down
   // at the same time.
   if (!shutting_down_) {
+    ASSERT_IS_MAIN_OR_TEST_THREAD();
     // Perform a cache flush on all threads.
 
     // Capture all the pending scope ids in a local, clearing the list held in
@@ -1157,7 +1183,12 @@ ParentHistogramImpl::ParentHistogramImpl(StatName name, Histogram::Unit unit,
       cumulative_statistics_(cumulative_histogram_, unit, supported_buckets), id_(id) {}
 
 ParentHistogramImpl::~ParentHistogramImpl() {
-  thread_local_store_.releaseHistogramCrossThread(id_);
+  if (!shutting_down_ && thread_local_store_.deferredDeleteActive()) {
+    // `histogram_deleter_` cleared this histogram from the TLS caches before deleting it.
+    ASSERT_IS_MAIN_OR_TEST_THREAD();
+  } else {
+    thread_local_store_.releaseHistogramCrossThread(id_);
+  }
   ASSERT(ref_count_ == 0);
   MetricImpl::clear(thread_local_store_.symbolTable());
   hist_free(interval_histogram_);
@@ -1201,17 +1232,39 @@ bool ThreadLocalStoreImpl::decHistogramRefCount(ParentHistogramImpl& hist,
   // same name'd stat after we decrement it, and we'll wind up with a
   // dtor/update race. To avoid this we must hold the lock until the stat is
   // removed from the map.
-  Thread::LockGuard lock(hist_mutex_);
-  ASSERT(ref_count >= 1);
-  if (--ref_count == 0) {
-    if (!shutting_down_) {
-      const size_t count = histogram_set_.erase(hist.statName());
-      ASSERT(shutting_down_ || count == 1);
-      sinked_histograms_.erase(&hist);
+  {
+    Thread::LockGuard lock(hist_mutex_);
+    ASSERT(ref_count >= 1);
+    if (--ref_count != 0) {
+      return false;
     }
-    return true;
+    if (shutting_down_) {
+      return true;
+    }
+    const size_t count = histogram_set_.erase(hist.statName());
+    ASSERT(shutting_down_ || count == 1);
+    sinked_histograms_.erase(&hist);
   }
-  return false;
+  return !histogram_deleter_.enqueue(&hist);
+}
+
+void ThreadLocalStoreImpl::clearHistogramsFromCaches(const std::vector<Metric*>& histograms) {
+  ASSERT_IS_MAIN_OR_TEST_THREAD();
+  // If we are shutting down we no longer perform cache flushes as workers may be shutting down
+  // at the same time.
+  if (shutting_down_ || tls_cache_ == nullptr) {
+    return;
+  }
+  // Clear only the IDs of the chunk of histograms about to be deleted, so per-thread cleanup work
+  // is bounded by `DeferredMetricDeleter::MaxStatsToFlushPerEvent` like the deletions themselves.
+  auto histogram_ids = std::make_shared<std::vector<uint64_t>>();
+  histogram_ids->reserve(histograms.size());
+  for (Metric* histogram : histograms) {
+    // `histogram_deleter_` only holds `ParentHistogramImpl`s; see `decHistogramRefCount()`.
+    histogram_ids->push_back(static_cast<ParentHistogramImpl*>(histogram)->id());
+  }
+  tls_cache_->runOnAllThreads(
+      [histogram_ids](OptRef<TlsCache> tls_cache) { tls_cache->eraseHistograms(*histogram_ids); });
 }
 
 SymbolTable& ParentHistogramImpl::symbolTable() { return thread_local_store_.symbolTable(); }

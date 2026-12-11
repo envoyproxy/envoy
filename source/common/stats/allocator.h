@@ -1,12 +1,15 @@
 #pragma once
 
+#include <memory>
 #include <vector>
 
+#include "envoy/event/dispatcher.h"
 #include "envoy/stats/sink.h"
 #include "envoy/stats/stats.h"
 
 #include "source/common/common/thread.h"
 #include "source/common/common/thread_synchronizer.h"
+#include "source/common/stats/deferred_metric_deleter.h"
 #include "source/common/stats/metric_impl.h"
 
 #include "absl/container/flat_hash_set.h"
@@ -23,6 +26,32 @@ public:
 
   Allocator(SymbolTable& symbol_table) : symbol_table_(symbol_table) {}
   virtual ~Allocator();
+
+  /**
+   * Initializes main-thread deferred deletion of stats. Once called, final 1->0
+   * stat destruction is queued onto the main thread dispatcher rather than
+   * executing on the thread that drops the last reference. `ThreadLocalStoreImpl`
+   * calls this at startup, only if `envoy.restart_features.defer_stat_deletion`
+   * is enabled.
+   */
+  void initializeThreading(Event::Dispatcher& main_thread_dispatcher);
+
+  /**
+   * Disables deferred deletion and synchronously deletes any stats already
+   * queued for main-thread deletion. Must be called on the main thread before
+   * destroying the `Allocator`. Worker threads may still be running, since
+   * `InstanceBase::terminate()` shuts down stats threading before stopping
+   * workers: a worker that releases a stat after deferred deletion is disabled
+   * deletes it synchronously on that worker. The dispatcher passed to
+   * `initializeThreading()` must outlive any release that may still be posting
+   * to it, i.e. until worker threads have been joined.
+   */
+  void shutdownThreading();
+
+  // Returns `true` while main-thread deferred deletion is active (between
+  // `initializeThreading()` and `shutdownThreading()`). Used to enforce debug
+  // assertions that stats are only destroyed on the main thread during that phase.
+  bool deferredDeleteActive() const { return deferred_deleter_.active(); }
 
   /**
    * Finds an existing stat by its full name without creating one. Stats marked for deletion are
@@ -101,6 +130,11 @@ public:
   Thread::ThreadSynchronizer& sync() { return sync_; }
 
   /**
+   * @return the deferred metric deleter's thread synchronizer, exposed for testing.
+   */
+  Thread::ThreadSynchronizer& deferredDeleterSyncForTest() { return deferred_deleter_.sync(); }
+
+  /**
    * @return whether the allocator's mutex is locked, exposed for testing purposes.
    */
   bool isMutexLockedForTest();
@@ -148,6 +182,10 @@ private:
 
   Thread::ThreadSynchronizer sync_;
 
+  // Deferred main-thread deletion state. Must be declared before `deleted_*_` so
+  // it remains alive while `deleted_*_` destructors call `decRefCount()`.
+  DeferredMetricDeleter deferred_deleter_;
+
   // Retain storage for deleted stats; these are no longer in maps because
   // the matcher-pattern was established after they were created. Since the
   // stats are held by reference in code that expects them to be there, we
@@ -156,6 +194,9 @@ private:
   // It seems like it would be better to have each client that expects a stat
   // to exist to hold it as (e.g.) a CounterSharedPtr rather than a Counter&
   // but that would be fairly complex to change.
+  //
+  // Must be declared last so these vectors are destroyed before the stat sets,
+  // mutex, and deferred-deletion state accessed by `decRefCount()`.
   std::vector<CounterSharedPtr> deleted_counters_ ABSL_GUARDED_BY(mutex_);
   std::vector<GaugeSharedPtr> deleted_gauges_ ABSL_GUARDED_BY(mutex_);
   std::vector<TextReadoutSharedPtr> deleted_text_readouts_ ABSL_GUARDED_BY(mutex_);

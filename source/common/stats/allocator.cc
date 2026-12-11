@@ -25,8 +25,10 @@ namespace Stats {
 const char Allocator::DecrementToZeroSyncPoint[] = "decrement-zero";
 
 Allocator::~Allocator() {
+  shutdownThreading();
   ASSERT(counters_.empty());
   ASSERT(gauges_.empty());
+  ASSERT(deferred_deleter_.empty());
 
 #ifndef NDEBUG
   // Move deleted stats into the sets for the ASSERTs in removeFromSetLockHeld to function.
@@ -76,6 +78,13 @@ public:
         alloc_(alloc) {}
 
   ~StatsSharedImpl() override {
+    // Ensure stats are destructed on the main thread while deferred deletion is
+    // active. Otherwise stats held by raw pointer during main-thread operations
+    // such as stats sinks or admin endpoints can race destruction.
+    if (alloc_.deferredDeleteActive()) {
+      ASSERT_IS_MAIN_OR_TEST_THREAD();
+    }
+
     // MetricImpl must be explicitly cleared() before destruction, otherwise it
     // will not be able to access the SymbolTable& to free the symbols. An RAII
     // alternative would be to store the SymbolTable reference in the
@@ -101,24 +110,51 @@ public:
     }
     // Another thread may call incRefCount at this point. The lock path still does the right thing
     // because the stat is not freed if ref_count_ is not 0.
-    Thread::LockGuard lock(alloc_.mutex_);
-    if (--ref_count_ == 0) {
+    // Cache `alloc_` on the stack before enqueueing: once `deferred_deleter_.enqueue()`
+    // queues `metric`, the main thread can delete `this` before `enqueue()` returns.
+    Allocator& alloc = alloc_;
+    Metric* metric = nullptr;
+    {
+      Thread::LockGuard lock(alloc_.mutex_);
+      if (--ref_count_ != 0) {
+        return false;
+      }
       alloc_.sync().syncPoint(Allocator::DecrementToZeroSyncPoint);
-      removeFromSetLockHeld();
-      return true;
+      metric = removeFromSetLockHeld();
     }
-    return false;
+    return !alloc.deferred_deleter_.enqueue(metric);
   }
   uint32_t use_count() const override { return ref_count_.load(std::memory_order_relaxed); }
 
   /**
    * We must atomically remove the counter/gauges from the allocator's sets when
    * our ref-count decrement hits zero. The counters and gauges are held in
-   * distinct sets so we virtualize this removal helper.
+   * distinct sets so we virtualize this removal helper. Returns the owning
+   * `Metric*` stored in the allocator's set (which may wrap `this`, e.g. in test
+   * subclasses overriding `makeCounterInternal()`).
    */
-  virtual void removeFromSetLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) PURE;
+  virtual Metric* removeFromSetLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) PURE;
 
 protected:
+  /**
+   * Implements `removeFromSetLockHeld()` given the allocator's sets for this
+   * stat type: erases this stat from `stats` and `sinked_stats` and returns the
+   * pointer held in `stats`.
+   */
+  Metric* removeFromSetsLockHeldHelper(StatSet<BaseClass>& stats,
+                                       Allocator::StatPointerSet<BaseClass>& sinked_stats)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) {
+    BaseClass* stat = this;
+    auto iter = stats.find(this->statName());
+    ASSERT(iter != stats.end());
+    if (iter != stats.end()) {
+      stat = *iter;
+      stats.erase(iter);
+    }
+    sinked_stats.erase(stat);
+    return stat;
+  }
+
   Allocator& alloc_;
 
   // ref_count_ can be incremented as an atomic, without taking a new lock, as
@@ -142,10 +178,8 @@ public:
               StatNameTagSpan stat_name_tags)
       : StatsSharedImpl(name, alloc, tag_extracted_name, stat_name_tags) {}
 
-  void removeFromSetLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) override {
-    const size_t count = alloc_.counters_.erase(statName());
-    ASSERT(count == 1);
-    alloc_.sinked_counters_.erase(this);
+  Metric* removeFromSetLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) override {
+    return removeFromSetsLockHeldHelper(alloc_.counters_, alloc_.sinked_counters_);
   }
 
   // Stats::Counter
@@ -191,10 +225,8 @@ public:
     }
   }
 
-  void removeFromSetLockHeld() override ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) {
-    const size_t count = alloc_.gauges_.erase(statName());
-    ASSERT(count == 1);
-    alloc_.sinked_gauges_.erase(this);
+  Metric* removeFromSetLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) override {
+    return removeFromSetsLockHeldHelper(alloc_.gauges_, alloc_.sinked_gauges_);
   }
 
   // Stats::Gauge
@@ -273,10 +305,8 @@ public:
                   StatNameTagSpan stat_name_tags)
       : StatsSharedImpl(name, alloc, tag_extracted_name, stat_name_tags) {}
 
-  void removeFromSetLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) override {
-    const size_t count = alloc_.text_readouts_.erase(statName());
-    ASSERT(count == 1);
-    alloc_.sinked_text_readouts_.erase(this);
+  Metric* removeFromSetLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) override {
+    return removeFromSetsLockHeldHelper(alloc_.text_readouts_, alloc_.sinked_text_readouts_);
   }
 
   // Stats::TextReadout
@@ -525,6 +555,12 @@ void Allocator::markTextReadoutForDeletion(const TextReadoutSharedPtr& text_read
   text_readouts_.erase(iter);
   sinked_text_readouts_.erase(text_readout.get());
 }
+
+void Allocator::initializeThreading(Event::Dispatcher& main_thread_dispatcher) {
+  deferred_deleter_.initialize(main_thread_dispatcher);
+}
+
+void Allocator::shutdownThreading() { deferred_deleter_.shutdown(); }
 
 } // namespace Stats
 } // namespace Envoy
