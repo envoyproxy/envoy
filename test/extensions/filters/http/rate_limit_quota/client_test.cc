@@ -1276,7 +1276,7 @@ TEST_F(GlobalClientTest, TestTlsCacheUpdatedPerEntry) {
   BucketId sample_bucket_id2 = sample_bucket_id_;
   (*sample_bucket_id2.mutable_bucket())["mock_id_key"] = "mutable_id_value3";
   (*sample_bucket_id2.mutable_bucket())["mock_id_key2"] = "mutable_id_value4";
-  size_t sample_id_hash2 = MessageUtil::hash(sample_bucket_id2);
+  size_t sample_id_hash2 = hashBucketId(sample_bucket_id2);
 
   cb_ptr_->expectBuckets({sample_id_hash_});
   global_client_->createBucket(sample_bucket_id_, sample_id_hash_, default_allow_action, nullptr,
