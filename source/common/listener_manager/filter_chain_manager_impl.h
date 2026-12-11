@@ -486,8 +486,9 @@ class FcdsClientCallbacks {
 public:
   virtual ~FcdsClientCallbacks() = default;
   virtual void drainFilterChain(Network::DrainableFilterChainSharedPtr draining) PURE;
-  // Callbacks that share a key drain a replaced chain once: every version of an in-place updated
-  // listener keeps the listener tag, and one drain covers that tag's connections on all workers.
+  // Callbacks with the same key drain the same connections, so a replaced or removed chain drains
+  // through one of them, in no defined order, and every callback without a key is called. A
+  // listener returns its tag, which each version of a listener updated in place keeps.
   virtual std::optional<uint64_t> fcdsDrainKey() const { return std::nullopt; }
 };
 
