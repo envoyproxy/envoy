@@ -4374,8 +4374,10 @@ TEST_F(McpFilterTest, TraceContextRewriteContentLengthBeforeEndStream) {
     std::optional<std::string> expected_content_length;
   };
 
+  // SPELLCHECKER(off)
   // kChunk1WithTracestate has tracestate "rojo=00f067aa0ba902b7" (21 bytes).
   // kChunk1WithoutTracestate inserts `,"tracestate":"<ts>"` (16 + ts.size() bytes).
+  // SPELLCHECKER(on)
   const uint64_t total_with_ts = kChunk1WithTracestate.size() + kChunk2.size();
   const uint64_t total_without_ts = kChunk1WithoutTracestate.size() + kChunk2.size();
   // "a=1" is 3 bytes vs 21 bytes => delta = -18.
