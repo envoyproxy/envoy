@@ -602,6 +602,47 @@ TEST_P(TcpProxyTest, ConnectAttemptsUpstreamLocalFailNoBackoffOptions) {
   EXPECT_CALL(*retry_timer, disableTimer());
 }
 
+// Verify that when an earlier connect attempt fails with a transport failure reason and a retry
+// succeeds, the stale failure reason is cleared, and a subsequent upstream close does not use
+// TcpProxyInitializationFailure.
+TEST_P(TcpProxyTest, ConnectRetryClearsStaleTransportFailureReason) {
+  envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();
+  config.mutable_idle_timeout()->set_seconds(0);
+  config.mutable_max_connect_attempts()->set_value(2);
+
+  Event::MockTimer* retry_timer = new Event::MockTimer(&filter_callbacks_.connection_.dispatcher_);
+  setup(2, config);
+
+  EXPECT_CALL(*retry_timer, enableTimer(std::chrono::milliseconds(0), _));
+  raiseEventUpstreamConnectFailed(0, ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
+                                  "tunnel_response:403");
+  EXPECT_EQ("tunnel_response:403",
+            filter_->getStreamInfo().upstreamInfo()->upstreamTransportFailureReason());
+
+  retry_timer->invokeCallback();
+  raiseEventUpstreamConnected(1);
+  EXPECT_EQ("", filter_->getStreamInfo().upstreamInfo()->upstreamTransportFailureReason());
+
+  // Closing the established upstream closes downstream with FlushWrite and no init-failure reason.
+  EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::FlushWrite));
+  upstream_callbacks_->onEvent(Network::ConnectionEvent::RemoteClose);
+  EXPECT_CALL(*retry_timer, disableTimer());
+}
+
+// Verify that TcpProxyInitializationFailure is used when upstream connection establishment fails.
+TEST_P(TcpProxyTest, InitFailureCloseReasonBeforeUpstreamEstablished) {
+  envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();
+  config.mutable_idle_timeout()->set_seconds(0);
+  setup(1, config);
+
+  EXPECT_CALL(
+      filter_callbacks_.connection_,
+      close(Network::ConnectionCloseType::NoFlush,
+            absl::StrCat(StreamInfo::LocalCloseReasons::get().TcpProxyInitializationFailure, "0")));
+  raiseEventUpstreamConnectFailed(0, ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
+                                  "tunnel_response:403");
+}
+
 // Test that reconnect is attempted after a local connect failure, backoff options configured.
 TEST_P(TcpProxyTest, ConnectAttemptsUpstreamLocalFailWithBackoffOptions) {
   envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();
