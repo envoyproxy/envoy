@@ -78,7 +78,10 @@ impl TracerConfig for RustTracerConfig {
     _traced: bool,
     _reason: TraceReason,
   ) -> Option<Box<dyn TracerSpan>> {
-    let _ = self.metrics.ctx.increment_counter(self.metrics.spans_started, 1);
+    let _ = self
+      .metrics
+      .ctx
+      .increment_counter(self.metrics.spans_started, 1);
     let id = self.metrics.next_id.fetch_add(1, Ordering::Relaxed);
     Some(Box::new(RustTracerSpan::new(self.metrics.clone(), id)))
   }
