@@ -1,9 +1,15 @@
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
 
+#include "source/server/config_validation/server.h"
+
 #include "test/integration/ads_integration.h"
 #include "test/integration/http_integration.h"
+#include "test/mocks/server/options.h"
+#include "test/test_common/environment.h"
+#include "test/test_common/file_system_for_test.h"
 #include "test/test_common/logging.h"
+#include "test/test_common/thread_factory_for_test.h"
 #include "test/test_common/utility.h"
 
 #include "gtest/gtest.h"
@@ -587,6 +593,68 @@ TEST_P(StatsAccessLogIntegrationTest, SharedScope) {
 
   auto store_counter = test_server_->counter("shared_scope_limits.formatcounter2");
   EXPECT_EQ(store_counter, nullptr);
+}
+
+// Regression test: in config validation mode the stats store retains every scope and outlives the
+// validation server (and its main thread dispatcher), so shared scopes are destroyed after the
+// dispatcher. This used to crash after printing "configuration OK".
+TEST(StatsAccessLogConfigValidationTest, SharedScope) {
+  const std::string config_path =
+      TestEnvironment::writeStringToFileForTest("stats_access_log_shared_scope.yaml", R"EOF(
+static_resources:
+  listeners:
+  - name: listener_0
+    address:
+      socket_address:
+        address: 127.0.0.1
+        port_value: 0
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: ingress_http
+          route_config:
+            virtual_hosts:
+            - name: local
+              domains: ["*"]
+              routes:
+              - match:
+                  prefix: "/"
+                direct_response:
+                  status: 200
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+          access_log:
+          - name: envoy.access_loggers.stats
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.access_loggers.stats.v3.Config
+              stats_scope:
+                sharing_name: shared_scope
+                prefix: shared_scope_validation
+              counters:
+              - stat:
+                  name: counter1
+                value_fixed: 1
+          - name: envoy.access_loggers.stats
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.access_loggers.stats.v3.Config
+              stats_scope:
+                sharing_name: shared_scope
+                prefix: shared_scope_validation
+              counters:
+              - stat:
+                  name: counter2
+                value_fixed: 1
+)EOF");
+
+  Server::TestComponentFactory component_factory;
+  EXPECT_TRUE(Server::validateConfig(testing::NiceMock<Server::MockOptions>(config_path),
+                                     Network::Address::InstanceConstSharedPtr(), component_factory,
+                                     Thread::threadFactoryForTest(),
+                                     Filesystem::fileSystemForTest()));
 }
 
 } // namespace

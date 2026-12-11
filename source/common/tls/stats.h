@@ -55,6 +55,7 @@ public:
   const Stats::StatName ssl_ciphers_;
   const Stats::StatName ssl_versions_;
   const Stats::StatName ssl_curves_;
+  const Stats::StatName ssl_hello_retry_requests_;
   const Stats::StatName ssl_sigalgs_;
   const Stats::StatName ssl_local_sigalgs_;
   // The names of the tags of the handshake stats. The cipher tag matches the
@@ -74,6 +75,10 @@ std::shared_ptr<TlsBuiltinStatNames>
 getTlsBuiltinStatNames(Server::Configuration::CommonFactoryContext& factory_context);
 
 Stats::Gauge& createCertificateExpirationGauge(Stats::Scope& scope, const std::string& cert_name);
+
+// Creates the ssl.certificate.<cert_name>.selected counter, which counts the selections of a server
+// certificate for a connection.
+Stats::Counter& createCertificateSelectedCounter(Stats::Scope& scope, const std::string& cert_name);
 
 } // namespace Tls
 } // namespace TransportSockets

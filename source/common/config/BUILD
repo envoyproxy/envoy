@@ -390,3 +390,32 @@ envoy_cc_library(
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
     ],
 )
+
+envoy_cc_library(
+    name = "worker_config_update_notifier_lib",
+    srcs = ["worker_config_update_notifier_impl.cc"],
+    hdrs = ["worker_config_update_notifier_impl.h"],
+    deps = [
+        "//envoy/config:worker_config_update_notifier_interface",
+        "//envoy/singleton:instance_interface",
+        "//envoy/singleton:manager_interface",
+        "//source/common/common:assert_lib",
+        "//source/common/common:cleanup_lib",
+        "@abseil-cpp//absl/base:core_headers",
+    ],
+)
+
+envoy_cc_library(
+    name = "worker_config_update_tracker_lib",
+    srcs = ["worker_config_update_tracker.cc"],
+    hdrs = ["worker_config_update_tracker.h"],
+    deps = [
+        ":worker_config_update_notifier_lib",
+        "//envoy/common:callback",
+        "//envoy/singleton:manager_interface",
+        "//source/common/common:assert_lib",
+        "//source/common/common:minimal_logger_lib",
+        "//source/common/protobuf",
+        "@abseil-cpp//absl/strings",
+    ],
+)

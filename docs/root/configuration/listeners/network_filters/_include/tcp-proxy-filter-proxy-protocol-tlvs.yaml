@@ -1,0 +1,47 @@
+static_resources:
+  listeners:
+  - name: listener_0
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 10000
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: tcp
+          cluster: upstream_cluster
+          proxy_protocol_tlvs:
+          - type: 0xE0
+            value: "c3RhdGljX3ZhbHVl"  # "static_value", as bytes are base64 encoded
+          - type: 0xE1
+            format_string:
+              text_format_source:
+                inline_string: "%DYNAMIC_METADATA(envoy.some_filter:some_key)%"
+  clusters:
+  - name: upstream_cluster
+    type: STATIC
+    transport_socket:
+      name: envoy.transport_sockets.upstream_proxy_protocol
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.proxy_protocol.v3.ProxyProtocolUpstreamTransport
+        config:
+          version: V2
+          # The TLVs set by the TCP proxy are only sent where they are passed through.
+          pass_through_tlvs:
+            match_type: INCLUDE
+            tlv_type: [0xE0, 0xE1]
+        transport_socket:
+          name: envoy.transport_sockets.raw_buffer
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer
+    load_assignment:
+      cluster_name: upstream_cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 10001

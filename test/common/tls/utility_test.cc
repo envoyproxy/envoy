@@ -580,6 +580,25 @@ TEST(UtilityTest, EffectiveTlsParamsSkipsHandshakerOwnedFields) {
   EXPECT_TRUE(none.signature_algorithms.empty());
 }
 
+TEST(UtilityTest, ApplyTlsParamsToSslOrFailHandshake) {
+  bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_method()));
+  bssl::UniquePtr<SSL> ssl(SSL_new(ctx.get()));
+  const uint16_t default_min = SSL_get_min_proto_version(ssl.get());
+  const uint16_t default_max = SSL_get_max_proto_version(ssl.get());
+
+  EXPECT_TRUE(Utility::applyTlsParamsToSslOrFailHandshake(Ssl::TlsParams{.ecdh_curves = "P-256"},
+                                                          false, false, ssl.get())
+                  .ok());
+  EXPECT_EQ(default_min, SSL_get_min_proto_version(ssl.get()));
+  EXPECT_EQ(default_max, SSL_get_max_proto_version(ssl.get()));
+
+  EXPECT_THAT(Utility::applyTlsParamsToSslOrFailHandshake(
+                  Ssl::TlsParams{.ecdh_curves = "not-a-curve"}, false, false, ssl.get()),
+              HasStatusMessage(testing::HasSubstr("Failed to set ECDH curves")));
+  EXPECT_EQ(TLS1_3_VERSION, SSL_get_min_proto_version(ssl.get()));
+  EXPECT_EQ(TLS1_2_VERSION, SSL_get_max_proto_version(ssl.get()));
+}
+
 // Looks up `pem` in `cache`, parsing it as a CRL blob on a miss.
 absl::StatusOr<CrlListSharedPtr> getCrlList(CrlCache& cache, const std::string& pem,
                                             absl::string_view path) {

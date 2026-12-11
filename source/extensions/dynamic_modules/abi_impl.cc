@@ -1862,6 +1862,16 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_access_logger_get_filter_state, fa
           envoy_dynamic_module_type_access_logger_envoy_ptr,
           envoy_dynamic_module_type_module_buffer, envoy_dynamic_module_type_envoy_buffer*)
 
+WEAK_STUB(bool, envoy_dynamic_module_callback_access_logger_get_filter_state_field_string, false,
+          envoy_dynamic_module_type_access_logger_envoy_ptr,
+          envoy_dynamic_module_type_filter_state_source, envoy_dynamic_module_type_module_buffer,
+          envoy_dynamic_module_type_module_buffer, envoy_dynamic_module_type_envoy_buffer*)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_access_logger_get_filter_state_field_int, false,
+          envoy_dynamic_module_type_access_logger_envoy_ptr,
+          envoy_dynamic_module_type_filter_state_source, envoy_dynamic_module_type_module_buffer,
+          envoy_dynamic_module_type_module_buffer, int64_t*)
+
 WEAK_STUB(bool, envoy_dynamic_module_callback_access_logger_get_header_value, false,
           envoy_dynamic_module_type_access_logger_envoy_ptr,
           envoy_dynamic_module_type_http_header_type, envoy_dynamic_module_type_module_buffer,
@@ -3762,6 +3772,9 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_http_span_get_trace_id, false,
 
 WEAK_STUB(bool, envoy_dynamic_module_callback_http_span_get_span_id, false,
           envoy_dynamic_module_type_span_envoy_ptr, envoy_dynamic_module_type_envoy_buffer*)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_http_span_is_sampled, false,
+          envoy_dynamic_module_type_span_envoy_ptr)
 
 WEAK_STUB(envoy_dynamic_module_type_child_span_module_ptr,
           envoy_dynamic_module_callback_http_span_spawn_child, nullptr,

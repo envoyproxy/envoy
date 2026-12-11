@@ -34,17 +34,12 @@ Later calls can continue decoding with a fresh threshold.
 
 An example configuration of the filter may look like the following:
 
-.. code-block:: yaml
-
-    http_filters:
-    - name: decompressor
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.http.decompressor.v3.Decompressor
-        decompressor_library:
-          name: basic
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.compression.gzip.decompressor.v3.Gzip
-            window_bits: 10
+.. yamlinclude:: _include/decompressor-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=decompressor]
 
 By *default* decompression will be *skipped* when:
 
@@ -77,39 +72,15 @@ Using different decompressors for requests and responses
 If different compression libraries are desired for requests and responses, it is possible to install
 multiple decompressor filters enabled only for requests or responses. For instance:
 
-.. code-block:: yaml
-
-  http_filters:
-  # This filter is only enabled for requests.
-  - name: envoy.filters.http.decompressor
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.decompressor.v3.Decompressor
-      decompressor_library:
-        name: small
-        typed_config:
-          "@type": "type.googleapis.com/envoy.extensions.compression.gzip.decompressor.v3.Gzip"
-          window_bits: 9
-          chunk_size: 8192
-      response_direction_config:
-        common_config:
-          enabled:
-            default_value: false
-            runtime_key: response_decompressor_enabled
-  # This filter is only enabled for responses.
-  - name: envoy.filters.http.decompressor
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.decompressor.v3.Decompressor
-      decompressor_library:
-        name: large
-        typed_config:
-          "@type": "type.googleapis.com/envoy.extensions.compression.gzip.decompressor.v3.Gzip"
-          window_bits: 12
-          chunk_size: 16384
-      request_direction_config:
-        common_config:
-          enabled:
-            default_value: false
-            runtime_key: request_decompressor_enabled
+.. yamlinclude:: _include/decompressor-filter-request-response.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
+    :emphasize:
+       [0]
+       [1]
 
 Upstream HTTP Filter Support
 ----------------------------

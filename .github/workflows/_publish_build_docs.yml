@@ -69,7 +69,7 @@ jobs:
       uploads: |
         docs: generated/docs
       steps-post: |
-        - uses: envoyproxy/toolshed/actions/jq@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+        - uses: envoyproxy/toolshed/actions/jq@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
           with:
             output-path: generated/docs/gcs-metadata.json
             input-format: yaml

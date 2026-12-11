@@ -194,6 +194,7 @@ public:
   void forEachScope(SizeFn f_size, StatFn<const Scope> f_stat) const override;
 
   void evictUnused() override;
+  uint64_t evictionGeneration() const override;
 
   // Stats::StoreRoot
   void addSink(Sink& sink) override { timer_sinks_.push_back(sink); }
@@ -536,6 +537,8 @@ private:
   };
 
   struct TlsCache : public ThreadLocal::ThreadLocalObject {
+    uint64_t eviction_generation_{0};
+
     TlsCacheEntry& insertScope(uint64_t scope_id);
     void eraseScopes(const std::vector<uint64_t>& scope_ids);
     void eraseHistograms(const std::vector<uint64_t>& histograms);

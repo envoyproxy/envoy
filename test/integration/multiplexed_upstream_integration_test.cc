@@ -769,6 +769,32 @@ TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamFilterSendLocalReply) {
   EXPECT_EQ(0, test_server_->gauge("cluster.cluster_0.http2.streams_active")->value());
 }
 
+TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamFilterContinuesOnConnectionEstablished) {
+  if (upstreamProtocol() != Http::CodecType::HTTP2) {
+    return;
+  }
+  autonomous_upstream_ = true;
+  config_helper_.prependFilter(R"EOF(
+    name: local-reply-during-decode
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.LocalReplyDuringDecodeConfig
+  )EOF",
+                               false);
+
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  auto response = codec_client_->makeHeaderOnlyRequest(
+      Http::TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":path", "/test/long/url"},
+                                     {":scheme", "http"},
+                                     {":authority", "sni.lyft.com"},
+                                     {"wait-upstream-connection", "true"},
+                                     {"skip-local-reply", "true"}});
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+}
+
 // Regression test for https://github.com/envoyproxy/envoy/issues/13933
 TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamGoaway) {
   initialize();

@@ -82,6 +82,10 @@ public:
                                          const Instance::StreamOptions& options) override;
   bool maybePreconnect(float ratio) override { return maybePreconnectImpl(ratio); }
   bool hasActiveConnections() const override;
+  ConnectionPool::OpenIdleConnectionResult openIdleConnection() override {
+    return http2_only_ ? openIdleConnectionImpl()
+                       : ConnectionPool::OpenIdleConnectionResult::NotSupported;
+  }
 
   // Creates a new PendingStream and enqueues it into the queue.
   ConnectionPool::Cancellable* newPendingStream(Envoy::ConnectionPool::AttachContext& context,
@@ -110,6 +114,9 @@ protected:
 
 private:
   std::optional<HttpServerPropertiesCache::Origin> origin_;
+  // True if the pool serves HTTP/2 alone. A pool that negotiates its protocol by ALPN is false,
+  // since its caller cannot know an idle connection it asked for will be HTTP/2.
+  const bool http2_only_;
 };
 
 // An implementation of Envoy::ConnectionPool::ActiveClient for HTTP/1.1 and HTTP/2

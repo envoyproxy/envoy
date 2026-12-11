@@ -425,6 +425,7 @@ public:
   virtual void setBaggage(std::string_view key, std::string_view value) = 0;
   virtual std::optional<std::string_view> getTraceID() = 0;
   virtual std::optional<std::string_view> getSpanID() = 0;
+  virtual bool isSampled() = 0;
   virtual std::unique_ptr<ChildSpan> spawnChild(std::string_view operation) = 0;
 };
 

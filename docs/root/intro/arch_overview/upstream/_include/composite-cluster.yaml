@@ -1,0 +1,75 @@
+static_resources:
+  listeners:
+  - name: listener_0
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 10000
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: ingress_http
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+          route_config:
+            name: local_route
+            virtual_hosts:
+            - name: local_service
+              domains: ["*"]
+              routes:
+              - match:
+                  prefix: "/"
+                route:
+                  cluster: composite_cluster
+                  retry_policy:
+                    retry_on: "5xx,gateway-error,connect-failure,refused-stream"
+                    num_retries: 2  # Enables attempts 1, 2, and 3 (3 total attempts)
+  clusters:
+  - name: composite_cluster
+    connect_timeout: 0.25s
+    lb_policy: CLUSTER_PROVIDED
+    cluster_type:
+      name: envoy.clusters.composite
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.clusters.composite.v3.ClusterConfig
+        clusters:
+        - name: primary_cluster
+        - name: secondary_cluster
+        - name: fallback_cluster
+  - name: primary_cluster
+    type: STRICT_DNS
+    load_assignment:
+      cluster_name: primary_cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: primary
+                port_value: 8080
+  - name: secondary_cluster
+    type: STRICT_DNS
+    load_assignment:
+      cluster_name: secondary_cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: secondary
+                port_value: 8080
+  - name: fallback_cluster
+    type: STRICT_DNS
+    load_assignment:
+      cluster_name: fallback_cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: fallback
+                port_value: 8080
