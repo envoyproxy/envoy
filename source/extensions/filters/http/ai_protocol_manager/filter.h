@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -54,6 +55,7 @@ public:
   bool parseUnconfiguredRoutes() const { return parse_unconfigured_routes_; }
   bool alwaysSerializeRequest() const { return always_serialize_request_; }
   uint32_t inlineStringThresholdBytes() const { return inline_string_threshold_bytes_; }
+  std::optional<uint32_t> maxInMemoryBytes() const { return max_in_memory_bytes_; }
   bool tokenUsageEnabled() const { return token_usage_enabled_; }
   bool includeUnconfiguredRoutes() const { return include_unconfigured_routes_; }
   LLMProtocol defaultLLMProtocol() const { return default_llm_protocol_; }
@@ -73,6 +75,7 @@ private:
   const bool parse_unconfigured_routes_ = false;
   const bool always_serialize_request_ = true;
   const uint32_t inline_string_threshold_bytes_ = 0;
+  const std::optional<uint32_t> max_in_memory_bytes_;
   const bool token_usage_enabled_ = false;
   const bool include_unconfigured_routes_ = false;
   const LLMProtocol default_llm_protocol_ = LLMProtocol::Unspecified;
@@ -168,8 +171,8 @@ private:
 // in `envoy.ai.llm_protocol.request` filter state; such a request is held only
 // if it can be held to end of stream (see below), since the writer may not
 // have looked at its framing. A route without either is parsed only if the
-// filter opted into parse_unconfigured_routes -- offered for compatibility with
-// chains that want a parsed body on ordinary routes, never a reason to fail a
+// filter opted into parse_unconfigured_routes -- offered for routes that
+// declare no API, where a parse failure is never a reason to fail a
 // request -- and is otherwise untouched. That opt-in covers routes that never
 // asked for it, so it takes only a request it can hold to end of stream
 // without stalling it, which rules out gRPC and Connect streaming, upgrades,
@@ -258,9 +261,12 @@ private:
   LLMProtocol request_protocol_{LLMProtocol::Unspecified};
   LLMProtocol route_response_protocol_{LLMProtocol::Unspecified};
   LlmBindingConstSharedPtr route_request_binding_;
+  LlmBindingConstSharedPtr request_binding_;
   LlmBindingConstSharedPtr route_response_binding_;
 
   JsonWithExtBuf request_json_;
+  // Whether request_json_ holds the whole payload, for the AI filters to run over.
+  bool request_parsed_{false};
   // Cleared once parsing is done with, whether it completed, was abandoned, or
   // failed the request.
   std::unique_ptr<JsonWithExtBufParser> request_parser_;

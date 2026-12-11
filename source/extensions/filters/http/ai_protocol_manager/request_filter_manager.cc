@@ -6,6 +6,7 @@
 
 #include "source/common/common/assert.h"
 #include "source/common/coroutine/status_macros.h"
+#include "source/extensions/filters/http/ai_protocol_manager/ai_filter_state.h"
 #include "source/extensions/filters/http/ai_protocol_manager/filter_pipeline.h"
 #include "source/extensions/filters/http/ai_protocol_manager/replay_awaitable.h"
 #include "source/extensions/filters/http/ai_protocol_manager/serializer.h"
@@ -25,13 +26,15 @@ public:
              BufferManager* buffer_manager, Event::Dispatcher& dispatcher,
              StreamInfo::StreamInfo& stream_info, OnCompleteFn on_complete,
              Http::RequestHeaderMap* request_headers, LocalReplyFn local_reply_fn,
-             bool always_serialize, LLMProtocol request_protocol)
+             bool always_serialize, LLMProtocol request_protocol,
+             AiRequest::BindingMatcher binding_matcher)
       : TaskGroup(dispatcher), filters_(std::move(filters)),
         payload_index_(std::move(payload_index)), pipeline_(filters_.size()),
         buffer_manager_(buffer_manager), stream_info_(stream_info),
         on_complete_(std::move(on_complete)), request_headers_(request_headers),
         local_reply_fn_(std::move(local_reply_fn)), always_serialize_(always_serialize),
-        request_protocol_(request_protocol), filter_handoff_status_(filters_.size()) {}
+        request_protocol_(request_protocol), binding_matcher_(std::move(binding_matcher)),
+        filter_handoff_status_(filters_.size()) {}
 
   ~AsyncState() override { cancel(); }
 
@@ -45,8 +48,8 @@ public:
     if (terminated()) {
       return;
     }
-    bool payload_index_pushed = pipeline_.stage(0)->tryPush(
-        std::make_unique<AiRequest>(std::move(payload_index_), request_protocol_));
+    bool payload_index_pushed = pipeline_.stage(0)->tryPush(std::make_unique<AiRequest>(
+        std::move(payload_index_), request_protocol_, std::move(binding_matcher_)));
     ASSERT(payload_index_pushed);
   }
 
@@ -157,6 +160,7 @@ private:
 
     final_req_ = std::move(*res);
     ASSERT(final_req_ != nullptr);
+    publishRequestProtocol();
 
     if (always_serialize_) {
       CO_RETURN_IF_ERROR(co_await serializeFinalRequest());
@@ -190,6 +194,18 @@ private:
     publishPayloadIndex(final_req_->takeRequestIndex());
     setContentLength(length);
     co_return co_await ReplayAwaitable(*buffer_manager_, 0, length);
+  }
+
+  // Names the API a filter detected, which makes the request an AI call to whatever reads the key.
+  void publishRequestProtocol() {
+    const LLMProtocol protocol = final_req_->protocol();
+    if (protocol == LLMProtocol::Unspecified || stream_info_.filterState() == nullptr ||
+        stream_info_.filterState()->hasDataWithName(FilterStateKeys::LlmProtocolRequest)) {
+      return;
+    }
+    stream_info_.filterState()->setData(FilterStateKeys::LlmProtocolRequest,
+                                        std::make_shared<RequestLlmProtocol>(protocol),
+                                        StreamInfo::FilterState::LifeSpan::FilterChain);
   }
 
   void publishPayloadIndex(JsonWithExtBuf index) {
@@ -290,6 +306,7 @@ private:
   LocalReplyFn local_reply_fn_;
   const bool always_serialize_{true};
   const LLMProtocol request_protocol_;
+  AiRequest::BindingMatcher binding_matcher_;
   AiRequestPtr final_req_;
   std::vector<FilterHandoffStatus> filter_handoff_status_;
 };
@@ -299,11 +316,11 @@ RequestFilterManager::RequestFilterManager(
     BufferManager* buffer_manager, Event::Dispatcher& dispatcher,
     StreamInfo::StreamInfo& stream_info, OnCompleteFn on_complete,
     Http::RequestHeaderMap* request_headers, LocalReplyFn local_reply_fn, bool always_serialize,
-    LLMProtocol request_protocol)
+    LLMProtocol request_protocol, AiRequest::BindingMatcher binding_matcher)
     : async_state_(std::make_shared<AsyncState>(
           std::move(filters), std::move(payload_index), buffer_manager, dispatcher, stream_info,
           std::move(on_complete), request_headers, std::move(local_reply_fn), always_serialize,
-          request_protocol)) {}
+          request_protocol, std::move(binding_matcher))) {}
 
 RequestFilterManager::~RequestFilterManager() { cancel(); }
 

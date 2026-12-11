@@ -11,7 +11,9 @@
 #include "test/integration/http_integration.h"
 #include "test/integration/integration.h"
 #include "test/integration/utility.h"
+#include "test/test_common/utility.h"
 
+#include "absl/synchronization/mutex.h"
 #include "contrib/envoy/extensions/reverse_tunnel_reporters/v3alpha/clients/grpc_client/grpc_client.pb.h"
 #include "contrib/envoy/extensions/reverse_tunnel_reporters/v3alpha/clients/grpc_client/stream_reverse_tunnels.grpc.pb.h"
 #include "contrib/envoy/extensions/reverse_tunnel_reporters/v3alpha/reporters/event_reporter.pb.h"
@@ -48,7 +50,8 @@ using envoy::extensions::reverse_tunnel_reporters::v3alpha::reporters::EventRepo
 using envoy::extensions::upstreams::http::v3::HttpProtocolOptions;
 
 class TestingService final : public ReverseTunnelReportingService::Service {
-  absl::flat_hash_map<std::string, ReverseTunnelEvent::Connected> state_;
+  absl::Mutex lock_;
+  absl::flat_hash_map<std::string, ReverseTunnelEvent::Connected> state_ ABSL_GUARDED_BY(lock_);
   std::atomic<std::size_t> num_events_{0};
   std::optional<std::chrono::milliseconds> newInterval;
 
@@ -87,6 +90,7 @@ public:
   }
 
   void process(StreamReverseTunnelsRequest& req) {
+    absl::MutexLock lock(lock_);
     for (auto& conn : req.added_tunnels()) {
       state_[conn.name()] =
           ReverseTunnelEvent::Connected{.node_id = conn.identity().node_id(),
@@ -102,7 +106,10 @@ public:
     num_events_ += 1;
   }
 
-  absl::flat_hash_map<std::string, ReverseTunnelEvent::Connected> getState() { return state_; }
+  absl::flat_hash_map<std::string, ReverseTunnelEvent::Connected> getState() {
+    absl::MutexLock lock(lock_);
+    return state_;
+  }
 
   std::size_t numEvents() { return num_events_.load(); }
 
@@ -227,17 +234,24 @@ protected:
     updateLds(new_config);
   }
 
+  // Waits for the reporting server to hold the `expected` tunnels. `ms` is how long the change is
+  // expected to take. The server is polled, and for longer than `ms`: a change is reported on the
+  // client's next send timer after it happens, so a fixed wait races with that timer (a listener
+  // removal takes the 1s drain plus up to one send interval, which is all of a 3 * sendInterval
+  // wait).
   void
   validateEqual(std::chrono::milliseconds ms,
                 const absl::flat_hash_map<std::string, ReverseTunnelEvent::Connected>& expected) {
-    timeSystem().advanceTimeWait(ms);
-    dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+    const auto deadline = timeSystem().monotonicTime() + ms + TestUtility::DefaultTimeout;
+    std::size_t size = grpc_server_->service_.getState().size();
+    while (size != expected.size() && timeSystem().monotonicTime() < deadline) {
+      timeSystem().advanceTimeWait(std::chrono::milliseconds(10));
+      dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+      size = grpc_server_->service_.getState().size();
+    }
 
-    // This is fine no concern about thread safety -> we have slept for some time and no extra
-    // events should be coming now.
-    auto state = grpc_server_->service_.getState();
     // EXPECT_THAT(state_, testing::ContainerEq(expected));
-    EXPECT_EQ(state.size(), expected.size());
+    EXPECT_EQ(size, expected.size());
   }
 
   // Waits until the event reporter observes `count` active reverse tunnels. A completed handshake
@@ -555,7 +569,7 @@ TEST_P(GrpcClientIntegrationTest, ListenerDrain) {
   // keep one request open on the downstream listener.
   auto client = makeHttpConnection(egressPort);
   auto resp = makeClientRequest("/slow", client);
-  test_server_->waitForGauge("http.node-1.downstream_cx_active", testing::Eq(1),
+  test_server_->waitForGauge("http.node-1.fault.active_faults", testing::Eq(1),
                              std::chrono::milliseconds(sendInterval * 3));
 
   removeListenerLds("node-1");
@@ -700,6 +714,90 @@ TEST_P(GrpcClientIntegrationTest, ListenerDrainMetadataThreePhase) {
 
   // The stream held across the drain finishes on the old tunnel after the final GOAWAY.
   completeReq(std::chrono::milliseconds((inFlightRequestDelay.count() + 1) * 1000), in_flight_resp);
+}
+
+// Upstream-initiated drain: the admin endpoint /reverse_tunnel/drain_clusters triggers the upstream
+// (client) codec's startGracefulDrain, which sends a stream-0 METADATA frame immediately (drain
+// key -> the downstream redials a replacement tunnel) and a final GOAWAY after drain_time (pool
+// drain, old tunnel closes). The downstream listener uses a long max_connection_duration so it does
+// NOT self-drain during the test; the only drain is the upstream admin trigger. Validated as a
+// gradual cutover:
+//   (1) tunnel established (established_total==1), nothing closed, traffic flows;
+//   (2) admin drain -> upstream sends METADATA -> downstream redials (established_total==2),
+//       no GOAWAY yet (goaway_sent==0), no close yet (reverse_tunnel_closed==0), traffic flows;
+//   (3) after drain_time -> upstream sends final GOAWAY (goaway_sent==1), the pool drains the
+//       old connection, the old tunnel closes (reverse_tunnel_closed==1), traffic flows on the
+//       replacement.
+TEST_P(GrpcClientIntegrationTest, UpstreamAdminDrainMetadata) {
+  enable_drain_metadata_ = true;
+  initialize();
+  makeNewServer();
+
+  // Long max_connection_duration so the downstream does not self-drain during the test; the only
+  // drain is the upstream admin trigger. drain_time_ms=5000 -> METADATA now, final GOAWAY ~5s.
+  // The in-flight /slow request started before the drain must outlive the final GOAWAY at ~5s.
+  constexpr std::chrono::seconds inFlightRequestDelay{10};
+  addListenerLds(getDownstreamListenerWithMetadata(
+      "node-1", 1, std::chrono::seconds(120), std::chrono::milliseconds(1000),
+      std::chrono::milliseconds(5000), std::chrono::seconds(10), inFlightRequestDelay));
+  waitForActiveTunnels(1);
+  validateEqual(std::chrono::milliseconds(sendInterval * 3), getConns({"node-1"}));
+
+  auto sendDirectRequest = [&]() {
+    auto client = makeHttpConnection(egressPort);
+    auto resp = makeClientRequest("/direct", client);
+    completeReq(std::chrono::milliseconds(1000), resp);
+  };
+
+  // Convenience aliases for the long stat names.
+  const std::string closed_total =
+      "envoy.extensions.reverse_tunnel.reverse_tunnel_reporting_service.reporters.event_reporter."
+      "reverse_tunnel_closed_total";
+  const std::string established_total =
+      "envoy.extensions.reverse_tunnel.reverse_tunnel_reporting_service.reporters.event_reporter."
+      "reverse_tunnel_established_total";
+  const std::string drain_started = "reverse_tunnel_upstream_codec.drain_started";
+  const std::string goaway_sent = "cluster.reverse_connection_cluster.http2.goaway_sent";
+
+  // (1) Tunnel established, nothing closed yet. Baseline: the tunnel is routable.
+  EXPECT_EQ(0, test_server_->counter(closed_total)->value());
+  EXPECT_EQ(0, test_server_->counter(drain_started)->value());
+  sendDirectRequest();
+  ASSERT_NE(nullptr, test_server_->counter(goaway_sent));
+  EXPECT_EQ(0, test_server_->counter(goaway_sent)->value());
+
+  // Hold a /slow stream open on the old tunnel before starting the drain so we verify in-flight
+  // requests survive both the drain METADATA and the final GOAWAY + pool drain.
+  auto in_flight_client = makeHttpConnection(egressPort);
+  auto in_flight_resp = makeClientRequest("/slow", in_flight_client);
+
+  // (2) Trigger the upstream-initiated drain. The upstream sends METADATA now -> the downstream
+  // redials a replacement (established_total==2). No GOAWAY yet (goaway_sent==0) and no close yet
+  // (reverse_tunnel_closed==0); traffic still flows on the old tunnel.
+  BufferingStreamDecoderPtr admin_response = IntegrationUtil::makeSingleRequest(
+      test_server_->adminAddress(), "POST", "/reverse_tunnel/drain_clusters?drain_time_ms=5000", "",
+      Http::CodecType::HTTP1);
+  ASSERT_TRUE(admin_response != nullptr);
+  ASSERT_TRUE(admin_response->complete());
+  EXPECT_EQ("200", admin_response->headers().Status()->value().getStringView());
+  test_server_->waitForCounter(drain_started, testing::Eq(1));
+
+  // The downstream redials as soon as it receives the drain METADATA (sent immediately on the admin
+  // trigger), so established_total==2 follows within ~1-2s; ~10s is a tight CI-safe bound.
+  test_server_->waitForCounter(established_total, testing::Eq(2), std::chrono::milliseconds(10000));
+  EXPECT_EQ(0, test_server_->counter(goaway_sent)->value());
+  EXPECT_EQ(0, test_server_->counter(closed_total)->value());
+  sendDirectRequest();
+
+  // (3) After drain_time (~5s) the upstream sends the final GOAWAY (goaway_sent==1) and drains the
+  // old pool connection. New traffic routes to the replacement while the in-flight /slow request
+  // finishes cleanly on the old tunnel, after which the old tunnel closes
+  // (reverse_tunnel_closed==1).
+  test_server_->waitForCounter(goaway_sent, testing::Eq(1), std::chrono::milliseconds(10000));
+  sendDirectRequest();
+  completeReq(std::chrono::milliseconds((inFlightRequestDelay.count() + 1) * 1000), in_flight_resp);
+  test_server_->waitForCounter(closed_total, testing::Eq(1), std::chrono::milliseconds(10000));
+  sendDirectRequest();
 }
 
 TEST_P(GrpcClientIntegrationTest, ListenerDrainMaxDurationNoActiveRequest) {

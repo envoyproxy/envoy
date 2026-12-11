@@ -164,6 +164,14 @@ public:
 
   PassthroughStateSharedPtr passthroughState() override { return passthrough_state_; }
 
+  void mergeStateInto(envoy::config::core::v3::Metadata& metadata,
+                      StreamInfo::FilterState& filter_state) override {
+    // This must be called only once as the internal listener does not allow listener handoff.
+    if (passthrough_state_) {
+      passthrough_state_->mergeInto(metadata, filter_state);
+    }
+  }
+
 private:
   friend class IoHandleFactory;
   explicit IoHandleImpl(PassthroughStateSharedPtr passthrough_state = nullptr);
@@ -211,12 +219,15 @@ public:
                   const StreamInfo::FilterState::Objects& filter_state_objects) override;
   void mergeInto(envoy::config::core::v3::Metadata& metadata,
                  StreamInfo::FilterState& filter_state) override;
+  void setCloseDetails(absl::string_view close_details) override;
+  absl::string_view closeDetails() const override { return close_details_; }
 
 protected:
   enum class State { Created, Initialized, Done };
   State state_{State::Created};
   std::unique_ptr<envoy::config::core::v3::Metadata> metadata_;
   StreamInfo::FilterState::Objects filter_state_objects_;
+  std::string close_details_;
 };
 
 using IoHandleImplPtr = std::unique_ptr<IoHandleImpl>;
@@ -237,7 +248,7 @@ public:
    * newly constructed PassthroughStateImpl will be used.
    */
   static std::pair<IoHandleImplPtr, IoHandleImplPtr>
-  createBufferLimitedIoHandlePair(uint32_t buffer_size, PassthroughStatePtr state = nullptr);
+  createBufferLimitedIoHandlePair(uint32_t buffer_size, PassthroughStateSharedPtr state = nullptr);
 };
 } // namespace UserSpace
 } // namespace IoSocket

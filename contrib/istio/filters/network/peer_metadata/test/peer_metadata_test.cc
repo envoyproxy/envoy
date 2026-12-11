@@ -531,6 +531,29 @@ TEST_P(PeerMetadataUpstreamFilterTest, TestPeerMetadataConsumedAndPropagated) {
   EXPECT_EQ(peer_info->baggage(), defaultBaggage);
 }
 
+// Hosts built from endpoints without metadata have a null metadata pointer. That must not
+// disable discovery (or be dereferenced).
+TEST_P(PeerMetadataUpstreamFilterTest, TestPeerMetadataConsumedWhenHostHasNoMetadata) {
+  initialize();
+  host_metadata_ = nullptr;
+  setUpstreamHost(makeInternalListenerHost(std::get<1>(GetParam())));
+
+  Buffer::OwnedImpl data;
+  data.add("application data");
+  deliverPeerMetadata(data, defaultBaggage, defaultIdentity);
+
+  EXPECT_EQ(filter_->onNewConnection(), Network::FilterStatus::Continue);
+  EXPECT_EQ(filter_->onData(data, /*end_stream*/ false), Network::FilterStatus::Continue);
+
+  EXPECT_EQ(data.toString(), "application data");
+  EXPECT_FALSE(registry_->getValue(registry_key_).has_value());
+
+  const auto peer_info = peerInfoFromFilterState();
+  ASSERT_TRUE(peer_info.has_value());
+  EXPECT_EQ(peer_info->identity(), defaultIdentity);
+  EXPECT_EQ(peer_info->baggage(), defaultBaggage);
+}
+
 TEST_P(PeerMetadataUpstreamFilterTest, TestPeerMetadataNotConsumedForUnknownInternalListeners) {
   initialize();
   setUpstreamHost(makeInternalListenerHost("not_connect_originate"));
