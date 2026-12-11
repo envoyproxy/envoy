@@ -726,6 +726,14 @@ jobs:
         BASE="https://storage.googleapis.com/${BUCKET}/${PREFIX}"
         curl -sSfL -o kept-report.json "${BASE}/month/${MONTH}.json" || echo '{}' > kept-report.json
         curl -sSfL -o kept-jobs.json "${BASE}/jobs/${MONTH}.json" || echo '{}' > kept-jobs.json
+        # A run which took longer can get here after one which started later, and is then left
+        # out, rather than older data put in place of newer.
+        THERE="$(jq -r '.generated // ""' kept-report.json)"
+        OURS="$(jq -r '.generated // ""' "${LIVE}/ci-report.json")"
+        if [[ "$THERE" > "$OURS" ]]; then
+            echo "::notice::The report in the bucket is newer (${THERE}) than this one (${OURS}), so it is left as it is"
+            exit 0
+        fi
         # The two months before, which the last 30 days can reach into, for the badges. A month
         # which is not there was before there were reports, but one which could not be fetched
         # stops here, rather than the badges being of only some of their days.
@@ -743,12 +751,15 @@ jobs:
             esac
         done
         python3 source/ci/report/badges.py "${LIVE}/ci-report.json" earlier/*.json --out badge
-        # Those of the badges which are not as the manifest says they are in the bucket, by the
-        # hash of each as the bucket has it. All of them, if it does not say.
-        curl -sSfL -o kept-manifest.json "https://storage.googleapis.com/${BUCKET}/manifest.json" \
-            || echo '{}' > kept-manifest.json
+        # Those of the badges which are not as they are in the bucket, by the hash of each as the
+        # bucket lists it. All of them, if they cannot be listed, or not on a page.
+        API="https://storage.googleapis.com/storage/v1/b/${BUCKET}/o"
+        curl -sSf --retry 3 "${API}?prefix=${PREFIX}/badge/&fields=items(name,md5Hash),nextPageToken" \
+            -o kept-badges.json || echo '{}' > kept-badges.json
         while read -r file; do
-            there="$(jq -r --arg name "${PREFIX}/${file}" '.files[$name] // ""' kept-manifest.json)"
+            there="$(jq -r --arg name "${PREFIX}/${file}" '
+                if .nextPageToken then "" else (.items // [] | map(select(.name == $name)) | .[0].md5Hash) // "" end
+                ' kept-badges.json)"
             if [[ "$there" != "$(openssl md5 -binary "$file" | base64)" ]]; then
                 mkdir -p "changed/$(dirname "$file")"
                 cp "$file" "changed/${file}"
@@ -759,6 +770,7 @@ jobs:
         same "${LIVE}/ci-report.json" kept-report.json 'del(.generated)' || echo "report=true" >> "${GITHUB_OUTPUT}"
         same "${LIVE}/ci-report-jobs.json" kept-jobs.json '.' || echo "jobs=true" >> "${GITHUB_OUTPUT}"
         echo "month=${MONTH}" >> "${GITHUB_OUTPUT}"
+        echo "upload=true" >> "${GITHUB_OUTPUT}"
 
     # The on-call rotation and task list, which the CI site reads from `../oncall/`.
     - name: Check what there is of on-call
@@ -771,9 +783,14 @@ jobs:
         PUBLISHED: ${{ needs.oncall.outputs.published }}
         TASKS: ${{ needs.oncall.outputs.tasks }}
       run: |
+        ONCALL=artifacts/oncall
+        if [[ ! -d "$ONCALL" ]]; then
+            # As when the job failed after it said what it had made, and before it was kept.
+            echo "::warning::There is no artifact of on-call, so there is nothing of it to upload"
+            exit 0
+        fi
         # Only these files, as what is uploaded is read with the bucket's key, and a link could
         # point at anything on the runner, the key included.
-        ONCALL=artifacts/oncall
         others="$(find "$ONCALL" -mindepth 1 \
                       ! \( -type f \( -name rotation.json -o -name rotation.ics -o -name published.txt -o -name tasks.json \) \))"
         if [[ -n "$others" ]]; then
@@ -787,11 +804,20 @@ jobs:
             fi
             jq -e '(.rotation | length) > 0' "${ONCALL}/rotation.json" > /dev/null
             grep -q '^BEGIN:VCALENDAR' "${ONCALL}/rotation.ics"
+            echo "published=true" >> "${GITHUB_OUTPUT}"
         fi
         if [[ "$TASKS" == "true" ]]; then
             jq -e '(.repo | type) == "string"
                    and ([.unassigned, .stalled, .triage, .deploys] | all(type == "array"))' \
                 "${ONCALL}/tasks.json" > /dev/null
+            # Left out if a run which started later got here first, as the report is.
+            THERE="$(curl -sSfL "https://storage.googleapis.com/${BUCKET}/oncall/tasks.json" | jq -r '.generated // ""' || :)"
+            OURS="$(jq -r '.generated // ""' "${ONCALL}/tasks.json")"
+            if [[ "$THERE" > "$OURS" ]]; then
+                echo "::notice::The task list in the bucket is newer (${THERE}) than this one (${OURS}), so it is left as it is"
+            else
+                echo "tasks=true" >> "${GITHUB_OUTPUT}"
+            fi
         fi
 
     # What was fetched of the reviews of the open PRs, which the next run starts from.
@@ -802,14 +828,28 @@ jobs:
         && steps.artifacts.outcome == 'success'
         && needs.oncall.outputs.reviews
       run: |
+        REVIEWS=artifacts/oncall-reviews
+        if [[ ! -d "$REVIEWS" ]]; then
+            # As when the job failed after it said what it had made, and before it was kept.
+            echo "::warning::There is no artifact of the reviews, so there is nothing of them to upload"
+            exit 0
+        fi
         # Only this file, as what is uploaded is read with the bucket's key, and a link could
         # point at anything on the runner, the key included.
-        others="$(find artifacts/oncall-reviews -mindepth 1 ! \( -type f -name reviews.json \))"
+        others="$(find "$REVIEWS" -mindepth 1 ! \( -type f -name reviews.json \))"
         if [[ -n "$others" ]]; then
             echo "::error::Expected reviews.json, and found: ${others//$'\n'/, }"
             exit 1
         fi
-        jq -e '(.pulls | type) == "object"' artifacts/oncall-reviews/reviews.json > /dev/null
+        jq -e '(.pulls | type) == "object"' "${REVIEWS}/reviews.json" > /dev/null
+        # Left out if a run which started later got here first, as the report is.
+        THERE="$(curl -sSfL "https://storage.googleapis.com/${BUCKET}/${REVIEWS_KEPT}" | jq -r '.generated // ""' || :)"
+        OURS="$(jq -r '.generated // ""' "${REVIEWS}/reviews.json")"
+        if [[ "$THERE" > "$OURS" ]]; then
+            echo "::notice::The reviews in the bucket are newer (${THERE}) than these (${OURS}), so they are left as they are"
+        else
+            echo "upload=true" >> "${GITHUB_OUTPUT}"
+        fi
 
     # The JUnit XML which was collected, also if some of the window could not be. There are no
     # artifacts when there was nothing new.
@@ -902,14 +942,13 @@ jobs:
         !cancelled()
         && steps.gcp.outcome == 'success'
       env:
-        LIVE: ${{ steps.changed.outcome }}
+        LIVE: ${{ steps.changed.outputs.upload }}
         MONTH: ${{ steps.changed.outputs.month }}
         REPORT: ${{ steps.changed.outputs.report }}
         JOBS: ${{ steps.changed.outputs.jobs }}
-        ONCALL: ${{ steps.oncall.outcome }}
-        PUBLISHED: ${{ needs.oncall.outputs.published }}
-        TASKS: ${{ needs.oncall.outputs.tasks }}
-        REVIEWS: ${{ steps.reviews.outcome }}
+        PUBLISHED: ${{ steps.oncall.outputs.published }}
+        TASKS: ${{ steps.oncall.outputs.tasks }}
+        REVIEWS: ${{ steps.reviews.outputs.upload }}
       run: |
         # Short-lived in caches, as each is replaced in place.
         CACHE="public, max-age=60"
@@ -964,15 +1003,15 @@ jobs:
                 artifacts/oncall-reviews/reviews.json "gs://${BUCKET}/${REVIEWS_KEPT}"
         }
         parts=()
-        if [[ "$LIVE" == "success" ]]; then
+        if [[ "$LIVE" == "true" ]]; then
             report &
             parts+=($!)
         fi
-        if [[ "$ONCALL" == "success" ]]; then
+        if [[ "$PUBLISHED" == "true" || "$TASKS" == "true" ]]; then
             oncall &
             parts+=($!)
         fi
-        if [[ "$REVIEWS" == "success" ]]; then
+        if [[ "$REVIEWS" == "true" ]]; then
             reviews &
             parts+=($!)
         fi

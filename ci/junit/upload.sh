@@ -42,9 +42,8 @@ listing () {
 # What is there already, by day. A listing which fails stops here, as what is uploaded
 # depends on it.
 DAYS="$(listing "${URL}/")"
-for day in */; do
-    day="${day%/}"
-    THERE=""
+upload_day () {
+    local day="$1" THERE="" partial json id archives jsons stale
     if grep -q "/${day}/$" <<< "$DAYS"; then
         THERE="$(listing "${URL}/${day}/")"
     fi
@@ -95,6 +94,21 @@ for day in */; do
     done < <(grep -o '[^/]*\.partial\.json$' <<< "$THERE" || :)
     if [[ ${#stale[@]} -gt 0 ]]; then
         gcloud storage rm "${stale[@]}"
+    fi
+}
+# Each day on its own, so that one which fails does not stop the rest, nor the index, which is
+# then made from what is in the bucket, as what of that day is there is not known.
+failed=0
+for day in */; do
+    day="${day%/}"
+    set +e
+    (set -e; upload_day "$day")
+    status=$?
+    set -e
+    if [[ "$status" -ne 0 ]]; then
+        echo "::error::Not all of ${day} could be uploaded"
+        failed=1
+        REINDEX=true
     fi
 done
 summary () {
@@ -156,3 +170,4 @@ if compgen -G "../months/*.json" > /dev/null; then
         ../months/*.json "gs://${BUCKET}/junit/months/"
 fi
 summary
+exit "$failed"
