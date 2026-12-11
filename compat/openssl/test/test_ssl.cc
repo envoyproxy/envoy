@@ -12,6 +12,7 @@
 #include <ossl.h> // For ossl_SSL_SESSION_get0_hostname() (no BoringSSL equivalent exists).
 #endif
 
+#include <atomic>
 #include <future>
 #include <thread>
 
@@ -252,6 +253,15 @@ TEST(SSLTest, SSL_set_ocsp_response) {
   EXPECT_TRUE(SSL_set_ocsp_response(ssl.get(), response1, sizeof(response1)));
   EXPECT_TRUE(SSL_set_ocsp_response(ssl.get(), response2, sizeof(response2)));
   EXPECT_TRUE(SSL_set_ocsp_response(ssl.get(), nullptr, 0));
+}
+
+// The compat layer cannot send post-handshake alerts on OpenSSL; it must
+// return an error instead of terminating the process.
+TEST(SSLTest, SSL_send_fatal_alert) {
+  bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
+  bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
+
+  EXPECT_EQ(-1, SSL_send_fatal_alert(ssl.get(), SSL_AD_ACCESS_DENIED));
 }
 
 TEST(SSLTest, SSL_SESSION_should_be_single_use) {
@@ -685,6 +695,8 @@ struct Sigalgs {
 
 class SSLTestWithSigalgs : public testing::TestWithParam<Sigalgs> {};
 
+static std::atomic<uint16_t> server_sigalg_used{0};
+
 TEST_P(SSLTestWithSigalgs, TestSSLGetPeerSignatureAlgorithm) {
   TempFile server_2_key_pem{server_2_key_pem_str};
   TempFile server_2_cert_chain_pem{server_2_cert_chain_pem_str};
@@ -705,6 +717,12 @@ TEST_P(SSLTestWithSigalgs, TestSSLGetPeerSignatureAlgorithm) {
       ASSERT_EQ(1, SSL_CTX_set1_sigalgs_list(ctx.get(), sigalgs.server_sigalgs))
           << ERR_error_string(ERR_get_error(), nullptr);
     }
+    server_sigalg_used = 0;
+    SSL_CTX_set_info_callback(ctx.get(), [](const SSL* ssl, int type, int) {
+      if (type == SSL_CB_HANDSHAKE_DONE) {
+        server_sigalg_used = SSL_get_signature_algorithm_used(ssl);
+      }
+    });
     bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
 
     struct sockaddr_in addr;
@@ -725,6 +743,7 @@ TEST_P(SSLTestWithSigalgs, TestSSLGetPeerSignatureAlgorithm) {
     ASSERT_EQ(1, SSL_set_fd(ssl.get(), client));
     ASSERT_EQ(1, SSL_accept(ssl.get())) << ERR_error_string(ERR_get_error(), nullptr);
     ASSERT_EQ(1, SSL_is_server(ssl.get()));
+    ASSERT_EQ(sigalgs.expected_sigalg, server_sigalg_used);
 
     char buf[sizeof(MESSAGE)];
     ASSERT_EQ(sizeof(MESSAGE), SSL_read(ssl.get(), buf, sizeof(buf)));

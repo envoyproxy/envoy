@@ -130,6 +130,13 @@ DEFINE_PROTO_FUZZER(const envoy::config::bootstrap::v3::Bootstrap& input) {
   if (!validateUpstreamConfig(input)) {
     return;
   }
+  // CustomInlineHeaderRegistry is process-wide and is finalized during the first server
+  // initialization. libFuzzer runs many inputs (and re-runs inputs for leak detection) in one
+  // process, so registering custom inline headers again would trip
+  // ASSERT(!mutableFinalized<type>()). Envoy only initializes once per process, so skip these.
+  if (input.inline_headers_size() > 0) {
+    return;
+  }
 
   testing::NiceMock<MockOptions> options;
   DefaultListenerHooks hooks;
@@ -145,7 +152,7 @@ DEFINE_PROTO_FUZZER(const envoy::config::bootstrap::v3::Bootstrap& input) {
   {
     const std::string bootstrap_path = test_env.temporaryPath("bootstrap.pb_text");
     std::ofstream bootstrap_file(bootstrap_path);
-    bootstrap_file << makeHermeticPathsAndPorts(test_env, input).DebugString();
+    bootstrap_file << MessageUtil::toTextProto(makeHermeticPathsAndPorts(test_env, input));
     options.config_path_ = bootstrap_path;
     options.log_level_ = Fuzz::Runner::logLevel();
   }

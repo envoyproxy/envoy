@@ -259,7 +259,8 @@ private:
       bool is_valid_response = parent_.isValidResponse(*headers);
       const uint64_t response_code = Http::Utility::getResponseStatus(*headers);
       parent_.config_.propagateResponseHeaders(std::move(headers),
-                                               parent_.downstream_info_.filterState());
+                                               parent_.downstream_info_.filterState(),
+                                               is_valid_response && !end_stream);
       if (!is_valid_response || end_stream) {
         parent_.tunnel_response_status_ = response_code;
         if (parent_.conn_pool_callbacks_ != nullptr) {
@@ -372,6 +373,10 @@ public:
   bool downstreamResponseStarted() const override { return false; }
   bool downstreamEndStream() const override { return false; }
   uint32_t attemptCount() const override { return 0; }
+  // TODO(rblaze): Route upstream HTTP filter local replies through the upstream filter chain for
+  // TCP tunneling in a follow-up PR. Currently the local reply goes to the decoder filter callbacks
+  // of the TCP proxy filter instead.
+  bool routeUpstreamLocalReplyThroughFilterChain() const override { return false; }
   uint64_t tunnelResponseStatus() const { return tunnel_response_status_; }
 
 protected:
@@ -395,7 +400,8 @@ private:
       bool is_valid_response = parent_.isValidResponse(*headers);
       const uint64_t response_code = Http::Utility::getResponseStatus(*headers);
       parent_.config_.propagateResponseHeaders(std::move(headers),
-                                               parent_.downstream_info_.filterState());
+                                               parent_.downstream_info_.filterState(),
+                                               is_valid_response && !end_stream);
       if (!is_valid_response || end_stream) {
         parent_.tunnel_response_status_ = response_code;
         if (parent_.conn_pool_callbacks_ != nullptr) {

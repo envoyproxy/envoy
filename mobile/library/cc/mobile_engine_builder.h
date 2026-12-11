@@ -55,6 +55,11 @@ public:
   MobileEngineBuilder& setDeviceOs(std::string app_id);
 
   MobileEngineBuilder& setPerTryIdleTimeoutSeconds(int per_try_idle_timeout_seconds);
+  // Sets the maximum number of request body bytes buffered per request for retries and internal
+  // redirects. A request with a larger body is not retried, and fails with a 507 if it exceeds
+  // the limit while a retry is pending. A limit above the stream buffer limit also raises the
+  // buffer limit for every request. Defaults to 4096.
+  MobileEngineBuilder& setRequestBodyBufferLimitBytes(uint32_t request_body_buffer_limit_bytes);
   MobileEngineBuilder& enableGzipDecompression(bool gzip_decompression_on);
   MobileEngineBuilder& enableBrotliDecompression(bool brotli_decompression_on);
   MobileEngineBuilder& enableSocketTagging(bool socket_tagging_on);
@@ -219,6 +224,7 @@ private:
   std::string app_id_ = "unspecified";
   std::string device_os_ = "unspecified";
   int per_try_idle_timeout_seconds_ = 15;
+  uint32_t request_body_buffer_limit_bytes_ = 4096;
   bool gzip_decompression_filter_ = true;
   bool brotli_decompression_filter_ = false;
   bool socket_tagging_filter_ = false;

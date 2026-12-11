@@ -39,7 +39,8 @@ public:
                        StreamInfo::StreamInfo& stream_info, OnCompleteFn on_complete,
                        Http::RequestHeaderMap* request_headers = nullptr,
                        LocalReplyFn local_reply_fn = nullptr, bool always_serialize = true,
-                       LLMProtocol request_protocol = LLMProtocol::Unspecified);
+                       LLMProtocol request_protocol = LLMProtocol::Unspecified,
+                       AiRequest::BindingMatcher binding_matcher = nullptr);
   ~RequestFilterManager();
 
   // Starts the request filter pipeline and sink coroutines.

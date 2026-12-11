@@ -862,11 +862,16 @@ void ConnectionImpl::ServerStreamImpl::resetStream(StreamResetReason reason) {
   StreamImpl::resetStream(reason);
 }
 
+absl::string_view
+ConnectionImpl::ClientStreamImpl::resetTransportFailureReason(StreamResetReason reason) const {
+  return Http::Utility::connectionResetDetails(parent_.connection_, reason);
+}
+
 void ConnectionImpl::StreamImpl::resetStream(StreamResetReason reason) {
   reset_reason_ = reason;
 
   // Higher layers expect calling resetStream() to immediately raise reset callbacks.
-  runResetCallbacks(reason, absl::string_view());
+  runResetCallbacks(reason, resetTransportFailureReason(reason));
 
   // If we've bufferedOnStreamClose for this stream, we shouldn't propagate this
   // reset as nghttp2 will have forgotten about the stream.

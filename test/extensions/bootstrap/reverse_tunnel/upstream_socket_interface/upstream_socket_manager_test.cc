@@ -34,11 +34,14 @@
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
+#include "absl/container/flat_hash_map.h"
+#include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
 using testing::_;
 using testing::Contains;
+using testing::ElementsAre;
 using testing::Eq;
 using testing::IsSupersetOf;
 using testing::NiceMock;
@@ -126,6 +129,15 @@ protected:
     return socket_manager_->fd_to_ping_send_timer_map_.find(fd) !=
            socket_manager_->fd_to_ping_send_timer_map_.end();
   }
+
+  bool verifyFDToPingIntervalMap(int fd) {
+    return socket_manager_->fd_to_ping_interval_map_.contains(fd);
+  }
+  size_t getFDToPingIntervalMapSize() { return socket_manager_->fd_to_ping_interval_map_.size(); }
+  std::chrono::milliseconds pingIntervalFor(int fd) {
+    return socket_manager_->fd_to_ping_interval_map_.at(fd);
+  }
+  void erasePingInterval(int fd) { socket_manager_->fd_to_ping_interval_map_.erase(fd); }
 
   bool verifyFDToSocketItMap(int fd) {
     return socket_manager_->fd_to_socket_it_map_.find(fd) !=
@@ -272,6 +284,56 @@ protected:
   }
 
   OptRef<const MonotonicTime> findStartTime(int fd) { return socket_manager_->findStartTime(fd); }
+
+  // Expects each idle close counter at its count in `expected`, and every other one at zero.
+  void expectIdleCloses(const absl::flat_hash_map<std::string, uint64_t>& expected) {
+    for (absl::string_view reason :
+         {kLifecycleCloseReasonIdlePeerClose, kLifecycleCloseReasonIdleReadError,
+          kLifecycleCloseReasonIdlePingWriteFailure, kLifecycleCloseReasonIdlePingTimeout,
+          kLifecycleCloseReasonIdleUnexpectedData}) {
+      const std::string stat_name = absl::StrCat("test_scope.test_prefix.idle_close.", reason);
+      const auto counter = TestUtility::findCounter(stats_store_, stat_name);
+      ASSERT_NE(counter, nullptr) << stat_name;
+      const auto it = expected.find(reason);
+      EXPECT_EQ(counter->value(), it == expected.end() ? 0 : it->second) << stat_name;
+    }
+  }
+
+  // Records the event and the close_reason of every lifecycle log the extension emits.
+  void recordLifecycleLogs() {
+    lifecycle_log_ = std::make_shared<NiceMock<AccessLog::MockInstance>>();
+    ON_CALL(*lifecycle_log_, log(_, _))
+        .WillByDefault(
+            [this](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+              const auto& fields = lifecycleMetadata(stream_info).fields();
+              lifecycle_events_.push_back(fields.at("event").string_value());
+              if (const auto it = fields.find("close_reason"); it != fields.end()) {
+                close_reasons_.push_back(it->second.string_value());
+              }
+            });
+    extension_->setTestOnlyAccessLogs({lifecycle_log_});
+  }
+
+  // Feeds `fd` one read of `data` through the idle ping read path.
+  void readOnIdleSocket(int fd, const std::string& data) {
+    NiceMock<Network::MockIoHandle> io_handle;
+    EXPECT_CALL(io_handle, fdDoNotUse()).WillRepeatedly(Return(fd));
+    EXPECT_CALL(io_handle, read(_, _))
+        .WillOnce([&](Buffer::Instance& buffer, std::optional<uint64_t>) {
+          buffer.add(data);
+          return Api::IoCallUint64Result{data.size(), Api::IoError::none()};
+        });
+    socket_manager_->onPingResponse(io_handle);
+  }
+
+  NiceMock<Network::MockIoHandle>& idleIoHandle(const std::string& node_id) {
+    return dynamic_cast<NiceMock<Network::MockIoHandle>&>(
+        getSocketsForNode(node_id).front()->ioHandle());
+  }
+
+  std::shared_ptr<NiceMock<AccessLog::MockInstance>> lifecycle_log_;
+  std::vector<std::string> lifecycle_events_;
+  std::vector<std::string> close_reasons_;
 
   NiceMock<Server::Configuration::MockServerFactoryContext> context_;
   NiceMock<ThreadLocal::MockInstance> thread_local_;
@@ -1055,6 +1117,26 @@ TEST_F(TestUpstreamSocketManager, CanAcceptConnectionWithTenantIsolation) {
 
   EXPECT_FALSE(socket_manager_->canAcceptConnection("node", "tenant-a")); // at cap for tenant-a
   EXPECT_TRUE(socket_manager_->canAcceptConnection("node", "tenant-b"));  // independent tenant
+}
+
+TEST_F(TestUpstreamSocketManager, CanAcceptConnectionWithPerFilterOverride) {
+  const std::chrono::seconds ping_interval(30);
+
+  // A bootstrap cap of 0 rejects every connection; a non-zero per-filter cap admits up to itself.
+  EXPECT_FALSE(socket_manager_->canAcceptConnection("node-a", ""));
+  EXPECT_TRUE(socket_manager_->canAcceptConnection("node-a", "", /*max_connections_override=*/2));
+
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(401), ping_interval);
+  EXPECT_TRUE(socket_manager_->canAcceptConnection("node-a", "", /*max_connections_override=*/2));
+  EXPECT_FALSE(socket_manager_->canAcceptConnection("node-a", "", /*max_connections_override=*/1));
+
+  // With a non-zero bootstrap cap, the per-filter override can raise or lower the effective limit.
+  socket_manager_->setMaxConnectionsPerNode(1);
+  EXPECT_FALSE(socket_manager_->canAcceptConnection("node-a", ""));
+  EXPECT_TRUE(socket_manager_->canAcceptConnection("node-a", "", /*max_connections_override=*/2));
+
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(402), ping_interval);
+  EXPECT_FALSE(socket_manager_->canAcceptConnection("node-a", "", /*max_connections_override=*/2));
 }
 
 TEST_F(TestUpstreamSocketManager, SendTimerCleanupOnGetConnectionSocket) {
@@ -1964,6 +2046,52 @@ TEST_F(TestUpstreamSocketManagerRebalancing, RebalanceToLeastLoadedWorker) {
   EXPECT_EQ(getNodeConnCount(socket_manager3_.get(), node_id), 3);
 }
 
+TEST_F(TestUpstreamSocketManagerRebalancing, RebalancedSocketKeepsSkipDetailedStats) {
+  socket_manager1_.reset();
+  socket_manager2_.reset();
+  socket_manager3_.reset();
+  config_.set_enable_detailed_stats(true);
+  extension_ =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config_);
+  socket_manager1_ = std::make_unique<UpstreamSocketManager>(dispatcher1_, extension_.get());
+  socket_manager2_ = std::make_unique<UpstreamSocketManager>(dispatcher2_, extension_.get());
+  socket_manager3_ = std::make_unique<UpstreamSocketManager>(dispatcher3_, extension_.get());
+  const auto has_gauge = [&](const std::string& substr) {
+    for (const auto& gauge : stats_store_.gauges()) {
+      if (gauge->name().find(substr) != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Worker 2 is the least loaded for both nodes, so worker 1 forwards each socket to it.
+  for (const std::string node_id : {"skip-node", "normal-node"}) {
+    setNodeConnCount(socket_manager1_.get(), node_id, 5);
+    setNodeConnCount(socket_manager3_.get(), node_id, 3);
+  }
+  EXPECT_CALL(dispatcher2_, post(_)).Times(2).WillRepeatedly([](Event::PostCb callback) {
+    callback();
+  });
+
+  socket_manager1_->addConnectionSocket("skip-node", "skip-cluster", createMockSocket(123),
+                                        std::chrono::seconds(30), false /* rebalanced */, "", "",
+                                        "", false, /*skip_detailed_stats=*/true);
+  socket_manager1_->addConnectionSocket("normal-node", "normal-cluster", createMockSocket(124),
+                                        std::chrono::seconds(30), false /* rebalanced */, "", "",
+                                        "", false, /*skip_detailed_stats=*/false);
+  ASSERT_EQ(verifyAcceptedReverseConnectionsMap(socket_manager2_.get(), "skip-node"), 1);
+  ASSERT_EQ(verifyAcceptedReverseConnectionsMap(socket_manager2_.get(), "normal-node"), 1);
+
+  EXPECT_FALSE(has_gauge("skip-node"));
+  EXPECT_FALSE(has_gauge("skip-cluster"));
+  EXPECT_TRUE(has_gauge("normal-node"));
+
+  socket_manager2_->markSocketDead(123);
+  EXPECT_FALSE(has_gauge("skip-node"));
+  socket_manager2_->markSocketDead(124);
+}
+
 TEST_F(TestUpstreamSocketManagerRebalancing, NoRebalancingWhenCurrentWorkerIsLeastLoaded) {
   const std::string node_id = "test-node";
   const std::string cluster_id = "test-cluster";
@@ -2652,6 +2780,241 @@ TEST_F(TestUpstreamSocketManager, OnPingResponseStopsRearmingWhenMissThresholdMa
   EXPECT_FALSE(verifyFDToNodeMap(123));
 }
 
+TEST_F(TestUpstreamSocketManager, IdleCloseCountsReadError) {
+  recordLifecycleLogs();
+  socket_manager_->addConnectionSocket("test-node", "test-cluster", createMockSocket(123),
+                                       std::chrono::seconds(30));
+  expectIdleCloses({});
+
+  NiceMock<Network::MockIoHandle> io_handle;
+  EXPECT_CALL(io_handle, fdDoNotUse()).WillRepeatedly(Return(123));
+  EXPECT_CALL(io_handle, read(_, _))
+      .WillOnce(Return(Api::IoCallUint64Result{0, Network::IoSocketError::create(ECONNRESET)}));
+  socket_manager_->onPingResponse(io_handle);
+
+  EXPECT_FALSE(verifyFDToNodeMap(123));
+  expectIdleCloses({{std::string(kLifecycleCloseReasonIdleReadError), 1}});
+  EXPECT_THAT(close_reasons_, ElementsAre(std::string(kLifecycleCloseReasonIdleReadError)));
+}
+
+TEST_F(TestUpstreamSocketManager, IdleCloseCountsPeerClose) {
+  recordLifecycleLogs();
+  socket_manager_->addConnectionSocket("test-node", "test-cluster", createMockSocket(123),
+                                       std::chrono::seconds(30));
+
+  NiceMock<Network::MockIoHandle> io_handle;
+  EXPECT_CALL(io_handle, fdDoNotUse()).WillRepeatedly(Return(123));
+  EXPECT_CALL(io_handle, read(_, _))
+      .WillOnce(Return(Api::IoCallUint64Result{0, Api::IoError::none()}));
+  socket_manager_->onPingResponse(io_handle);
+
+  EXPECT_FALSE(verifyFDToNodeMap(123));
+  expectIdleCloses({{std::string(kLifecycleCloseReasonIdlePeerClose), 1}});
+  EXPECT_THAT(close_reasons_, ElementsAre(std::string(kLifecycleCloseReasonIdlePeerClose)));
+}
+
+TEST_F(TestUpstreamSocketManager, IdleCloseCountsPingWriteFailure) {
+  recordLifecycleLogs();
+  socket_manager_->addConnectionSocket("test-node", "test-cluster", createMockSocket(123),
+                                       std::chrono::seconds(30));
+  EXPECT_CALL(idleIoHandle("test-node"), write(_)).WillOnce([](Buffer::Instance& buffer) {
+    buffer.drain(buffer.length());
+    return Api::IoCallUint64Result{0, Network::IoSocketError::create(EPIPE)};
+  });
+
+  socket_manager_->sendPingForConnection(123);
+
+  EXPECT_FALSE(verifyFDToNodeMap(123));
+  expectIdleCloses({{std::string(kLifecycleCloseReasonIdlePingWriteFailure), 1}});
+  EXPECT_THAT(close_reasons_, ElementsAre(std::string(kLifecycleCloseReasonIdlePingWriteFailure)));
+}
+
+TEST_F(TestUpstreamSocketManager, IdlePingWriteAgainClosesNothing) {
+  socket_manager_->addConnectionSocket("test-node", "test-cluster", createMockSocket(123),
+                                       std::chrono::seconds(30));
+  EXPECT_CALL(idleIoHandle("test-node"), write(_))
+      .WillOnce([](Buffer::Instance&) {
+        return Api::IoCallUint64Result{0, Network::IoSocketError::getIoSocketEagainError()};
+      })
+      .WillRepeatedly([](Buffer::Instance& buffer) {
+        const uint64_t length = buffer.length();
+        buffer.drain(length);
+        return Api::IoCallUint64Result{length, Api::IoError::none()};
+      });
+
+  socket_manager_->sendPingForConnection(123);
+
+  EXPECT_TRUE(verifyFDToNodeMap(123));
+  expectIdleCloses({});
+}
+
+TEST_F(TestUpstreamSocketManager, IdleCloseCountsPingTimeoutOnceAtThreshold) {
+  recordLifecycleLogs();
+  socket_manager_->addConnectionSocket("test-node", "test-cluster", createMockSocket(123),
+                                       std::chrono::seconds(30));
+
+  // The default threshold is three misses, so the first two close nothing.
+  socket_manager_->onPingTimeout(123);
+  socket_manager_->onPingTimeout(123);
+  EXPECT_TRUE(verifyFDToNodeMap(123));
+  expectIdleCloses({});
+
+  socket_manager_->onPingTimeout(123);
+  EXPECT_FALSE(verifyFDToNodeMap(123));
+  expectIdleCloses({{std::string(kLifecycleCloseReasonIdlePingTimeout), 1}});
+  EXPECT_THAT(close_reasons_, ElementsAre(std::string(kLifecycleCloseReasonIdlePingTimeout)));
+}
+
+TEST_F(TestUpstreamSocketManager, IdleCloseCountsUnexpectedData) {
+  recordLifecycleLogs();
+  socket_manager_->addConnectionSocket("test-node", "test-cluster", createMockSocket(123),
+                                       std::chrono::seconds(30));
+
+  readOnIdleSocket(123, "WRONG");
+  readOnIdleSocket(123, "WRONG");
+  EXPECT_TRUE(verifyFDToNodeMap(123));
+  expectIdleCloses({});
+
+  readOnIdleSocket(123, "WRONG");
+  EXPECT_FALSE(verifyFDToNodeMap(123));
+  expectIdleCloses({{std::string(kLifecycleCloseReasonIdleUnexpectedData), 1}});
+  EXPECT_THAT(close_reasons_, ElementsAre(std::string(kLifecycleCloseReasonIdleUnexpectedData)));
+  // Unexpected bytes are misses, so they emit the same miss and timeout events as unanswered pings.
+  EXPECT_THAT(lifecycle_events_, ElementsAre(std::string(kLifecycleEventTunnelSetup),
+                                             std::string(kLifecycleEventIdlePingMiss),
+                                             std::string(kLifecycleEventIdlePingMiss),
+                                             std::string(kLifecycleEventIdlePingTimeout),
+                                             std::string(kLifecycleEventTunnelClosed)));
+}
+
+TEST_F(TestUpstreamSocketManager, ShortIdleReadIsNoMiss) {
+  socket_manager_->addConnectionSocket("test-node", "test-cluster", createMockSocket(123),
+                                       std::chrono::seconds(30));
+  socket_manager_->setMissThreshold(1);
+
+  readOnIdleSocket(123, "RP");
+
+  EXPECT_TRUE(verifyFDToNodeMap(123));
+  expectIdleCloses({});
+}
+
+// A read that is not RPING leaves an outstanding ping's response timer armed, so that timer can add
+// a timeout miss after it. These sequences interleave onPingTimeout() the way that timer does.
+TEST_F(TestUpstreamSocketManager, IdleCloseCountsUnexpectedDataAnywhereInTheMissRun) {
+  recordLifecycleLogs();
+  socket_manager_->addConnectionSocket("node-a", "test-cluster", createMockSocket(123),
+                                       std::chrono::seconds(30));
+  socket_manager_->addConnectionSocket("node-b", "test-cluster", createMockSocket(456),
+                                       std::chrono::seconds(30));
+  socket_manager_->addConnectionSocket("node-c", "test-cluster", createMockSocket(789),
+                                       std::chrono::seconds(30));
+
+  // The peer speaks twice before the outstanding ping's timer fires.
+  readOnIdleSocket(123, "WRONG");
+  readOnIdleSocket(123, "WRONG");
+  socket_manager_->onPingTimeout(123);
+  EXPECT_FALSE(verifyFDToNodeMap(123));
+  expectIdleCloses({{std::string(kLifecycleCloseReasonIdleUnexpectedData), 1}});
+
+  // One wrong answer, then only timeouts.
+  readOnIdleSocket(456, "WRONG");
+  socket_manager_->onPingTimeout(456);
+  socket_manager_->onPingTimeout(456);
+  EXPECT_FALSE(verifyFDToNodeMap(456));
+  expectIdleCloses({{std::string(kLifecycleCloseReasonIdleUnexpectedData), 2}});
+
+  // A timeout first, then a wrong answer in the middle of the run.
+  socket_manager_->onPingTimeout(789);
+  readOnIdleSocket(789, "WRONG");
+  socket_manager_->onPingTimeout(789);
+  EXPECT_FALSE(verifyFDToNodeMap(789));
+  expectIdleCloses({{std::string(kLifecycleCloseReasonIdleUnexpectedData), 3}});
+  EXPECT_THAT(close_reasons_, ElementsAre(std::string(kLifecycleCloseReasonIdleUnexpectedData),
+                                          std::string(kLifecycleCloseReasonIdleUnexpectedData),
+                                          std::string(kLifecycleCloseReasonIdleUnexpectedData)));
+}
+
+TEST_F(TestUpstreamSocketManager, WrongAnswerLeavesResponseTimerArmedForASecondMiss) {
+  recordLifecycleLogs();
+  // addConnectionSocket() creates the response timer and then the send timer, and the newest
+  // expectation matches first, so the response timer is created second here.
+  auto* send_timer = new NiceMock<Event::MockTimer>(&dispatcher_);
+  auto* response_timer = new NiceMock<Event::MockTimer>(&dispatcher_);
+  socket_manager_->addConnectionSocket("test-node", "test-cluster", createMockSocket(123),
+                                       std::chrono::seconds(30));
+  EXPECT_CALL(idleIoHandle("test-node"), write(_)).WillOnce([](Buffer::Instance& buffer) {
+    const uint64_t length = buffer.length();
+    buffer.drain(length);
+    return Api::IoCallUint64Result{length, Api::IoError::none()};
+  });
+
+  send_timer->invokeCallback();
+  ASSERT_TRUE(response_timer->enabled_);
+  readOnIdleSocket(123, "WRONG");
+  EXPECT_TRUE(response_timer->enabled_);
+
+  // The response timer fires for the ping the wrong answer did not answer, a second miss.
+  response_timer->invokeCallback();
+  EXPECT_TRUE(verifyFDToNodeMap(123));
+  expectIdleCloses({});
+
+  // So the third miss under the default threshold of three is the next wrong answer.
+  readOnIdleSocket(123, "WRONG");
+  EXPECT_FALSE(verifyFDToNodeMap(123));
+  expectIdleCloses({{std::string(kLifecycleCloseReasonIdleUnexpectedData), 1}});
+  EXPECT_THAT(close_reasons_, ElementsAre(std::string(kLifecycleCloseReasonIdleUnexpectedData)));
+}
+
+TEST_F(TestUpstreamSocketManager, AnsweredPingClearsUnexpectedDataFromTheMissRun) {
+  recordLifecycleLogs();
+  socket_manager_->setMissThreshold(2);
+  socket_manager_->addConnectionSocket("node-a", "test-cluster", createMockSocket(123),
+                                       std::chrono::seconds(30));
+  socket_manager_->addConnectionSocket("node-b", "test-cluster", createMockSocket(456),
+                                       std::chrono::seconds(30));
+
+  // At an even threshold, every ping answered with other bytes still closes as unexpected data.
+  readOnIdleSocket(123, "WRONG");
+  socket_manager_->onPingTimeout(123);
+  EXPECT_FALSE(verifyFDToNodeMap(123));
+  expectIdleCloses({{std::string(kLifecycleCloseReasonIdleUnexpectedData), 1}});
+
+  // An answered RPING ends the miss run, so the later timeouts name the reason.
+  readOnIdleSocket(456, "WRONG");
+  readOnIdleSocket(456, "RPING");
+  socket_manager_->onPingTimeout(456);
+  EXPECT_TRUE(verifyFDToNodeMap(456));
+  socket_manager_->onPingTimeout(456);
+  EXPECT_FALSE(verifyFDToNodeMap(456));
+  expectIdleCloses({{std::string(kLifecycleCloseReasonIdleUnexpectedData), 1},
+                    {std::string(kLifecycleCloseReasonIdlePingTimeout), 1}});
+  EXPECT_THAT(close_reasons_, ElementsAre(std::string(kLifecycleCloseReasonIdleUnexpectedData),
+                                          std::string(kLifecycleCloseReasonIdlePingTimeout)));
+}
+
+TEST_F(TestUpstreamSocketManager, CheckedOutTunnelCloseCountsUnderNoIdleCloseReason) {
+  auto remote_closed = addActiveSocket("node-a", "test-cluster", 123);
+  socket_manager_->setCloseReason(123, kLifecycleCloseReasonRemoteClose);
+  socket_manager_->markSocketDead(123);
+
+  auto ping_timed_out = addActiveSocket("node-b", "test-cluster", 456);
+  socket_manager_->setCloseReason(456, StreamInfo::LocalCloseReasons::get().Http2PingTimeout);
+  socket_manager_->markSocketDead(456);
+
+  auto closed_without_reason = addActiveSocket("node-c", "test-cluster", 789);
+  socket_manager_->markSocketDead(789);
+
+  // Even a checked-out close that carries an idle reason is not an idle close.
+  auto idle_reason = addActiveSocket("node-d", "test-cluster", 321);
+  socket_manager_->setCloseReason(321, kLifecycleCloseReasonIdlePeerClose);
+  socket_manager_->markSocketDead(321);
+
+  for (const int fd : {123, 456, 789, 321}) {
+    EXPECT_FALSE(verifyFDToNodeMap(fd)) << fd;
+  }
+  expectIdleCloses({});
+}
+
 TEST_F(TestUpstreamSocketManager, FindStartTimeReturnsNulloptIfNotFound) {
   EXPECT_EQ(findStartTime(123).has_value(), false);
 }
@@ -2665,6 +3028,250 @@ TEST_F(TestUpstreamSocketManager, FindStartTimeReturnsValueIfFound) {
   socket_manager_->addConnectionSocket(node_id, cluster_id, std::move(socket), ping_interval);
   EXPECT_EQ(findStartTime(123).has_value(), true);
   EXPECT_EQ(*findStartTime(123), MonotonicTime(std::chrono::milliseconds(1000)));
+}
+
+TEST_F(TestUpstreamSocketManager, SkipDetailedStatsSuppressesPerNodeGauges) {
+  config_.set_enable_detailed_stats(true);
+  extension_ =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config_);
+  socket_manager_ = std::make_unique<UpstreamSocketManager>(dispatcher_, extension_.get());
+
+  socket_manager_->addConnectionSocket("steady-node", "steady-cluster", createMockSocket(201),
+                                       std::chrono::seconds(10), true, "", "", "", false,
+                                       /*skip_detailed_stats=*/false);
+  socket_manager_->addConnectionSocket("eph-node-1", "eph-node-1", createMockSocket(202),
+                                       std::chrono::seconds(10), true, "", "", "", false,
+                                       /*skip_detailed_stats=*/true);
+
+  auto has_gauge = [&](const std::string& substr) {
+    for (const auto& gauge : stats_store_.gauges()) {
+      if (gauge->name().find(substr) != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  EXPECT_TRUE(has_gauge("steady-node"));
+  EXPECT_TRUE(has_gauge("steady-cluster"));
+  EXPECT_FALSE(has_gauge("eph-node-1"));
+
+  // Closing the ephemeral socket still creates no detailed gauges.
+  socket_manager_->markSocketDead(202);
+  EXPECT_FALSE(has_gauge("eph-node-1"));
+  socket_manager_->markSocketDead(201);
+}
+
+TEST_F(TestUpstreamSocketManager, SkipDetailedStatsCountsOnlyNormalSocketsOfANode) {
+  config_.set_enable_detailed_stats(true);
+  extension_ =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config_);
+  socket_manager_ = std::make_unique<UpstreamSocketManager>(dispatcher_, extension_.get());
+  const auto node_gauge = [&]() {
+    return TestUtility::findGauge(stats_store_, "test_scope.test_prefix.nodes.mixed-node")->value();
+  };
+
+  socket_manager_->addConnectionSocket("mixed-node", "mixed-cluster", createMockSocket(401),
+                                       std::chrono::seconds(10), true, "", "", "", false,
+                                       /*skip_detailed_stats=*/true);
+  socket_manager_->addConnectionSocket("mixed-node", "mixed-cluster", createMockSocket(402),
+                                       std::chrono::seconds(10), true, "", "", "", false,
+                                       /*skip_detailed_stats=*/false);
+  socket_manager_->addConnectionSocket("mixed-node", "mixed-cluster", createMockSocket(403),
+                                       std::chrono::seconds(10), true, "", "", "", false,
+                                       /*skip_detailed_stats=*/true);
+  EXPECT_EQ(node_gauge(), 1);
+
+  // An idle skip socket closing leaves the normal socket's count.
+  socket_manager_->markSocketDead(401);
+  EXPECT_EQ(node_gauge(), 1);
+
+  // A skip socket closing after a request took it also leaves it, here 402 is taken first.
+  ASSERT_NE(socket_manager_->getConnectionSocket("mixed-node"), nullptr);
+  ASSERT_NE(socket_manager_->getConnectionSocket("mixed-node"), nullptr);
+  socket_manager_->markSocketDead(403);
+  EXPECT_EQ(node_gauge(), 1);
+
+  socket_manager_->markSocketDead(402);
+  EXPECT_EQ(node_gauge(), 0);
+}
+
+TEST_F(TestUpstreamSocketManager, HandoffKeepsThePingInterval) {
+  Event::PostCb posted_cb;
+  EXPECT_CALL(dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) { posted_cb = std::move(cb); });
+
+  setNodeConnCount(socket_manager_.get(), "handoff-node", 1);
+  socket_manager_->handoffSocketToWorker("handoff-node", "handoff-cluster", createMockSocket(311),
+                                         std::chrono::milliseconds(500));
+  ASSERT_TRUE(posted_cb != nullptr);
+  posted_cb();
+
+  EXPECT_EQ(pingIntervalFor(311), std::chrono::milliseconds(500));
+}
+
+TEST_F(TestUpstreamSocketManager, PerConnectionPingIntervalHonoredAcrossDifferentFilters) {
+  std::vector<NiceMock<Event::MockTimer>*> timers;
+  std::vector<std::chrono::milliseconds> enabled_durations;
+  EXPECT_CALL(dispatcher_, createTimer_(_)).WillRepeatedly([&](Event::TimerCb) {
+    auto* timer = new NiceMock<Event::MockTimer>();
+    ON_CALL(*timer, enableTimer(_, _))
+        .WillByDefault([&](const std::chrono::milliseconds d, const ScopeTrackedObject*) {
+          enabled_durations.push_back(d);
+        });
+    timers.push_back(timer);
+    return timer;
+  });
+
+  // First socket uses a 2s ping interval; second uses 20s on the same worker.
+  socket_manager_->addConnectionSocket("node-fast", "cluster-fast", createMockSocket(101),
+                                       std::chrono::seconds(2));
+  ASSERT_EQ(enabled_durations.size(), 1);
+  EXPECT_GE(enabled_durations[0], std::chrono::milliseconds(2000));
+  EXPECT_LE(enabled_durations[0], std::chrono::milliseconds(2300));
+
+  socket_manager_->addConnectionSocket("node-slow", "cluster-slow", createMockSocket(102),
+                                       std::chrono::seconds(20));
+  ASSERT_EQ(enabled_durations.size(), 2);
+  EXPECT_GE(enabled_durations[1], std::chrono::milliseconds(20000));
+  EXPECT_LE(enabled_durations[1], std::chrono::milliseconds(23000));
+
+  EXPECT_TRUE(verifyFDToPingIntervalMap(101));
+  EXPECT_TRUE(verifyFDToPingIntervalMap(102));
+  EXPECT_EQ(getFDToPingIntervalMapSize(), 2);
+
+  // Sending pings arms each socket response timeout at half of its own ping interval.
+  auto* io1 = dynamic_cast<NiceMock<Network::MockIoHandle>*>(
+      &getSocketsForNode("node-fast").front()->ioHandle());
+  auto* io2 = dynamic_cast<NiceMock<Network::MockIoHandle>*>(
+      &getSocketsForNode("node-slow").front()->ioHandle());
+  EXPECT_CALL(*io1, write(_)).WillOnce([](Buffer::Instance& b) {
+    const uint64_t n = b.length();
+    b.drain(n);
+    return Api::IoCallUint64Result{n, Api::IoError::none()};
+  });
+  EXPECT_CALL(*io2, write(_)).WillOnce([](Buffer::Instance& b) {
+    const uint64_t n = b.length();
+    b.drain(n);
+    return Api::IoCallUint64Result{n, Api::IoError::none()};
+  });
+
+  socket_manager_->sendPingForConnection(101);
+  ASSERT_EQ(enabled_durations.size(), 3);
+  EXPECT_EQ(enabled_durations[2], std::chrono::milliseconds(1000));
+
+  socket_manager_->sendPingForConnection(102);
+  ASSERT_EQ(enabled_durations.size(), 4);
+  EXPECT_EQ(enabled_durations[3], std::chrono::milliseconds(10000));
+
+  // Receiving RPING responses re-arms each send timer with its own interval.
+  auto respond = [&](int fd) {
+    auto mock_io = std::make_unique<NiceMock<Network::MockIoHandle>>();
+    EXPECT_CALL(*mock_io, fdDoNotUse()).WillRepeatedly(Return(fd));
+    EXPECT_CALL(*mock_io, read(_, _)).WillOnce([](Buffer::Instance& buf, std::optional<uint64_t>) {
+      buf.add("RPING");
+      return Api::IoCallUint64Result{5, Api::IoError::none()};
+    });
+    socket_manager_->onPingResponse(*mock_io);
+  };
+
+  respond(101);
+  ASSERT_EQ(enabled_durations.size(), 5);
+  EXPECT_GE(enabled_durations[4], std::chrono::milliseconds(2000));
+  EXPECT_LE(enabled_durations[4], std::chrono::milliseconds(2300));
+
+  respond(102);
+  ASSERT_EQ(enabled_durations.size(), 6);
+  EXPECT_GE(enabled_durations[5], std::chrono::milliseconds(20000));
+  EXPECT_LE(enabled_durations[5], std::chrono::milliseconds(23000));
+
+  // Cleanup on getConnectionSocket and markSocketDead removes the per-fd interval entry.
+  EXPECT_NE(socket_manager_->getConnectionSocket("node-fast"), nullptr);
+  EXPECT_FALSE(verifyFDToPingIntervalMap(101));
+  EXPECT_TRUE(verifyFDToPingIntervalMap(102));
+
+  socket_manager_->markSocketDead(102);
+  EXPECT_FALSE(verifyFDToPingIntervalMap(102));
+  EXPECT_EQ(getFDToPingIntervalMapSize(), 0);
+}
+
+TEST_F(TestUpstreamSocketManager, MissingPingIntervalIsABug) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(211),
+                                       std::chrono::seconds(1));
+  socket_manager_->addConnectionSocket("node-b", "cluster-b", createMockSocket(212),
+                                       std::chrono::seconds(1));
+  erasePingInterval(211);
+  erasePingInterval(212);
+
+  EXPECT_ENVOY_BUG(socket_manager_->sendPingForConnection(211),
+                   "reverse_tunnel: no ping interval for fd 211");
+#if defined(NDEBUG) || defined(ENVOY_CONFIG_COVERAGE)
+  // Where ENVOY_BUG only logs, markSocketDead removed 211 from the idle pool.
+  EXPECT_FALSE(verifyFDToSocketItMap(211));
+  EXPECT_EQ(socket_manager_->getConnectionSocket("node-a"), nullptr);
+#endif
+
+  auto mock_io = std::make_unique<NiceMock<Network::MockIoHandle>>();
+  EXPECT_CALL(*mock_io, fdDoNotUse()).WillRepeatedly(Return(212));
+  // The read happens in the death test's child process in debug builds.
+  ON_CALL(*mock_io, read(_, _)).WillByDefault([](Buffer::Instance& buf, std::optional<uint64_t>) {
+    buf.add("RPING");
+    return Api::IoCallUint64Result{5, Api::IoError::none()};
+  });
+  EXPECT_ENVOY_BUG(socket_manager_->onPingResponse(*mock_io),
+                   "reverse_tunnel: no ping interval for fd 212");
+#if defined(NDEBUG) || defined(ENVOY_CONFIG_COVERAGE)
+  // Where ENVOY_BUG only logs, markSocketDead removed 212 from the idle pool.
+  EXPECT_FALSE(verifyFDToSocketItMap(212));
+  EXPECT_EQ(socket_manager_->getConnectionSocket("node-b"), nullptr);
+#endif
+}
+
+TEST_F(TestUpstreamSocketManager, ShortAndSubSecondPingIntervalsPreserveMillisecondTimeouts) {
+  std::vector<std::chrono::milliseconds> enabled_durations;
+  EXPECT_CALL(dispatcher_, createTimer_(_)).WillRepeatedly([&](Event::TimerCb) {
+    auto* timer = new NiceMock<Event::MockTimer>();
+    ON_CALL(*timer, enableTimer(_, _))
+        .WillByDefault([&](const std::chrono::milliseconds d, const ScopeTrackedObject*) {
+          enabled_durations.push_back(d);
+        });
+    return timer;
+  });
+
+  // 500ms sub-second interval and 1s interval must not truncate to 0ms timeouts.
+  socket_manager_->addConnectionSocket("node-500ms", "cluster-a", createMockSocket(201),
+                                       std::chrono::milliseconds(500));
+  ASSERT_EQ(enabled_durations.size(), 1);
+  EXPECT_GE(enabled_durations[0], std::chrono::milliseconds(500));
+  EXPECT_LE(enabled_durations[0], std::chrono::milliseconds(575));
+
+  socket_manager_->addConnectionSocket("node-1s", "cluster-b", createMockSocket(202),
+                                       std::chrono::seconds(1));
+  ASSERT_EQ(enabled_durations.size(), 2);
+  EXPECT_GE(enabled_durations[1], std::chrono::milliseconds(1000));
+  EXPECT_LE(enabled_durations[1], std::chrono::milliseconds(1150));
+
+  auto* io1 = dynamic_cast<NiceMock<Network::MockIoHandle>*>(
+      &getSocketsForNode("node-500ms").front()->ioHandle());
+  auto* io2 = dynamic_cast<NiceMock<Network::MockIoHandle>*>(
+      &getSocketsForNode("node-1s").front()->ioHandle());
+  EXPECT_CALL(*io1, write(_)).WillOnce([](Buffer::Instance& b) {
+    const uint64_t n = b.length();
+    b.drain(n);
+    return Api::IoCallUint64Result{n, Api::IoError::none()};
+  });
+  EXPECT_CALL(*io2, write(_)).WillOnce([](Buffer::Instance& b) {
+    const uint64_t n = b.length();
+    b.drain(n);
+    return Api::IoCallUint64Result{n, Api::IoError::none()};
+  });
+
+  socket_manager_->sendPingForConnection(201);
+  ASSERT_EQ(enabled_durations.size(), 3);
+  EXPECT_EQ(enabled_durations[2], std::chrono::milliseconds(250));
+
+  socket_manager_->sendPingForConnection(202);
+  ASSERT_EQ(enabled_durations.size(), 4);
+  EXPECT_EQ(enabled_durations[3], std::chrono::milliseconds(500));
 }
 
 } // namespace ReverseConnection.
