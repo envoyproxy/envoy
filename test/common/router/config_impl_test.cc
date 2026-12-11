@@ -13067,7 +13067,7 @@ virtual_hosts:
   const TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
                               creation_status_);
 
-  for (const std::string& path : {"/single", "/weighted"}) {
+  for (const char* path : {"/single", "/weighted"}) {
     const auto route = config.route(genHeaders("host", path, "GET"), 0);
     ASSERT_NE(nullptr, route.route);
     EXPECT_EQ(nullptr, route->mostSpecificPerFilterConfig("test.filter"));
