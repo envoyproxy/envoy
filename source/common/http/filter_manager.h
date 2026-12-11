@@ -49,6 +49,8 @@ public:
   LocalReplyOwnerObject(absl::string_view filter_config_name)
       : filter_config_name_(filter_config_name) {}
 
+  absl::string_view filterConfigName() const { return filter_config_name_; }
+
   ProtobufTypes::MessagePtr serializeAsProto() const override {
     auto message = std::make_unique<Protobuf::StringValue>();
     message->set_value(filter_config_name_);
