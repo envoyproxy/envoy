@@ -723,8 +723,10 @@ jobs:
         MONTH="${BASH_REMATCH[1]}"
         LIVE=artifacts/ci-report-live
         BASE="https://storage.googleapis.com/${BUCKET}/${PREFIX}"
-        curl -sSfL -o kept-report.json "${BASE}/month/${MONTH}.json" || echo '{}' > kept-report.json
-        curl -sSfL -o kept-jobs.json "${BASE}/jobs/${MONTH}.json" || echo '{}' > kept-jobs.json
+        # As they are there now, and not as a cache has them, which may be as they were before
+        # another run replaced them, moments ago.
+        source/ci/report/kept.sh "${PREFIX}/month/${MONTH}.json" > kept-report.json
+        source/ci/report/kept.sh "${PREFIX}/jobs/${MONTH}.json" > kept-jobs.json
         # A run which took longer can get here after one which started later, and is then left
         # out, rather than older data put in place of newer.
         THERE="$(jq -r '.generated // ""' kept-report.json)"
@@ -810,7 +812,9 @@ jobs:
                    and ([.unassigned, .stalled, .triage, .deploys] | all(type == "array"))' \
                 "${ONCALL}/tasks.json" > /dev/null
             # Left out if a run which started later got here first, as the report is.
-            THERE="$(curl -sSfL "https://storage.googleapis.com/${BUCKET}/oncall/tasks.json" | jq -r '.generated // ""' || :)"
+            # As it is there now, and not as a cache has it.
+            source/ci/report/kept.sh oncall/tasks.json > kept-tasks.json
+            THERE="$(jq -r '.generated // ""' kept-tasks.json)"
             OURS="$(jq -r '.generated // ""' "${ONCALL}/tasks.json")"
             if [[ "$THERE" > "$OURS" ]]; then
                 echo "::notice::The task list in the bucket is newer (${THERE}) than this one (${OURS}), so it is left as it is"
@@ -842,7 +846,8 @@ jobs:
         fi
         jq -e '(.pulls | type) == "object"' "${REVIEWS}/reviews.json" > /dev/null
         # Left out if a run which started later got here first, as the report is.
-        THERE="$(curl -sSfL "https://storage.googleapis.com/${BUCKET}/${REVIEWS_KEPT}" | jq -r '.generated // ""' || :)"
+        source/ci/report/kept.sh "$REVIEWS_KEPT" > kept-reviews.json
+        THERE="$(jq -r '.generated // ""' kept-reviews.json)"
         OURS="$(jq -r '.generated // ""' "${REVIEWS}/reviews.json")"
         if [[ "$THERE" > "$OURS" ]]; then
             echo "::notice::The reviews in the bucket are newer (${THERE}) than these (${OURS}), so they are left as they are"
