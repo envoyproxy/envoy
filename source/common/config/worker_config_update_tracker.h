@@ -20,8 +20,8 @@ namespace Config {
  * ThreadLocal::TypedSlot::runOnAllThreads(), have been installed on every worker, and notifies the
  * WorkerConfigUpdateNotifier subscribers that watch the resource. Only the latest version is
  * notified: a version that is superseded by a newer one before every worker has installed it is
- * skipped. Callbacks that are added to the notifier after the latest version has been installed on
- * every worker are invoked with it right away.
+ * skipped. Once the latest version has been installed on every worker, it is also reported to
+ * subscribers that call WorkerConfigUpdateNotifier::CallbackHandle::reportInstalled().
  *
  * A subsystem uses it as follows, on the main thread:
  * - It calls publish() whenever the resource that current_resource returns changes to a new
