@@ -2756,8 +2756,10 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamAbortResetDrainsWhenRstPropagation
   upstream_request_->encodeData("sync", false);
   ASSERT_TRUE(tcp_client_->waitForData(4));
 
+  // Wait for full overflow (~size - peer_window), not Ge(1): otherwise AbortReset can race
+  // ahead of FIN and canDrain() sees write_half_closed_ == false.
   ASSERT_TRUE(tcp_client_->write(std::string(size, 'a'), true));
-  test_server_->waitForGauge("cluster.cluster_0.http2.pending_send_bytes", Ge(1));
+  test_server_->waitForGauge("cluster.cluster_0.http2.pending_send_bytes", Ge(size - peer_window));
 
   tcp_client_->close(Network::ConnectionCloseType::AbortReset);
 
