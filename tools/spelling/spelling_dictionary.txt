@@ -67,6 +67,7 @@ Radix
 SQLSTATE
 bm
 BSON
+BER
 BPF
 Bdecoded
 Bencoded
@@ -348,6 +349,8 @@ kty
 LBs
 LC
 LCOV
+LDAP
+LDAPS
 LDS
 LEDS
 LEV

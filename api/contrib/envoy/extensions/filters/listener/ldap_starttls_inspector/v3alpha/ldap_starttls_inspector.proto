@@ -1,0 +1,38 @@
+syntax = "proto3";
+
+package envoy.extensions.filters.listener.ldap_starttls_inspector.v3alpha;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/wrappers.proto";
+
+import "udpa/annotations/status.proto";
+import "validate/validate.proto";
+
+option java_package = "io.envoyproxy.envoy.extensions.filters.listener.ldap_starttls_inspector.v3alpha";
+option java_outer_classname = "LdapStartTlsInspectorProto";
+option java_multiple_files = true;
+option go_package = "github.com/envoyproxy/go-control-plane/contrib/envoy/extensions/filters/listener/ldap_starttls_inspector/v3alpha";
+option (udpa.annotations.file_status).work_in_progress = true;
+option (udpa.annotations.file_status).package_version_status = ACTIVE;
+
+// [#protodoc-title: LDAP StartTLS Inspector]
+// LDAP StartTLS Inspector :ref:`configuration overview <config_listener_filters_ldap_starttls_inspector>`.
+// [#extension: envoy.filters.listener.ldap_starttls_inspector]
+
+// Answers an LDAPv3 StartTLS ``ExtendedRequest`` (OID ``1.3.6.1.4.1.1466.20037``) on a new
+// connection, so that the TLS handshake that follows can be inspected by the
+// :ref:`TLS inspector <config_listener_filters_tls_inspector>` and routed on SNI.
+message LdapStartTlsInspector {
+  // The maximum size of the LDAP message that the inspector will look at, including the BER
+  // header. A StartTLS request is about 31 bytes. Messages that claim to be larger than this are
+  // never treated as StartTLS and are passed on untouched.
+  //
+  // If not specified, defaults to 512 bytes. Valid range is 32 bytes to 4096 bytes.
+  google.protobuf.UInt32Value max_message_size = 1 [(validate.rules).uint32 = {lte: 4096 gte: 32}];
+
+  // Timeout for the inspector to receive a complete first LDAP message. The timeout starts when
+  // the connection is accepted by the listener. If it is reached first, the connection is closed.
+  //
+  // If not specified, defaults to 10 seconds. Minimum is 1 second.
+  google.protobuf.Duration timeout = 2 [(validate.rules).duration = {gte {seconds: 1}}];
+}

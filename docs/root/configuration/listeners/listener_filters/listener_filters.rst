@@ -9,6 +9,7 @@ Envoy has the following builtin listener filters.
   :maxdepth: 2
 
   http_inspector
+  ldap_starttls_inspector_filter
   local_rate_limit_filter
   original_dst_filter
   original_src_filter
