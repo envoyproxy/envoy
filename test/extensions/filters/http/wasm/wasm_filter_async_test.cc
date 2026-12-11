@@ -1,4 +1,5 @@
 #include "test/extensions/filters/http/wasm/wasm_filter_test_base.h"
+#include "test/test_common/test_runtime.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -29,6 +30,7 @@ TEST_P(WasmHttpFilterTest, AsyncCall) {
                       message->headers());
             EXPECT_EQ((Http::TestRequestTrailerMapImpl{{"trail", "cow"}}), *message->trailers());
             EXPECT_EQ(options.send_xff, false);
+            EXPECT_EQ(options.parent_span_, &decoder_callbacks_.active_span_);
             callbacks = &cb;
             return &request;
           });
@@ -37,6 +39,47 @@ TEST_P(WasmHttpFilterTest, AsyncCall) {
   EXPECT_CALL(filter(), log_(spdlog::level::info, Eq(":status -> 200")));
   EXPECT_CALL(filter(), log_(spdlog::level::info, Eq("onRequestHeaders")))
       .WillOnce([&](uint32_t, absl::string_view) -> proxy_wasm::WasmResult {
+        Http::ResponseMessagePtr response_message(new Http::ResponseMessageImpl(
+            Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "200"}}}));
+        response_message->body().add("response");
+        NiceMock<Tracing::MockSpan> span;
+        Http::TestResponseHeaderMapImpl response_header{{":status", "200"}};
+        callbacks->onBeforeFinalizeUpstreamSpan(span, &response_header);
+        callbacks->onSuccess(request, std::move(response_message));
+        return proxy_wasm::WasmResult::Ok;
+      });
+  EXPECT_EQ(Http::FilterHeadersStatus::StopAllIterationAndWatermark,
+            filter().decodeHeaders(request_headers, false));
+
+  EXPECT_NE(callbacks, nullptr);
+}
+
+TEST_P(WasmHttpFilterTest, AsyncCallTracingDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.wasm_trace_async_calls", "false"}});
+  setupTest("async_call");
+  setupFilter();
+
+  Http::TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  Http::MockAsyncClientRequest request(&cluster_manager_.thread_local_cluster_.async_client_);
+  Http::AsyncClient::Callbacks* callbacks = nullptr;
+  cluster_manager_.initializeThreadLocalClusters({"cluster"});
+  EXPECT_CALL(cluster_manager_.thread_local_cluster_, httpAsyncClient());
+  EXPECT_CALL(cluster_manager_.thread_local_cluster_.async_client_, send_(_, _, _))
+      .WillOnce(
+          [&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+              const Http::AsyncClient::RequestOptions& options) -> Http::AsyncClient::Request* {
+            // No span is created when the runtime guard is disabled.
+            EXPECT_EQ(options.parent_span_, nullptr);
+            callbacks = &cb;
+            return &request;
+          });
+
+  EXPECT_CALL(filter(), log_(spdlog::level::debug, Eq("response")));
+  EXPECT_CALL(filter(), log_(spdlog::level::info, Eq(":status -> 200")));
+  EXPECT_CALL(filter(), log_(spdlog::level::info, Eq("onRequestHeaders")))
+      .WillOnce([&](uint32_t, absl::string_view) -> proxy_wasm::WasmResult {
+        // Complete the call, so that no request is pending when the filter is destroyed.
         Http::ResponseMessagePtr response_message(new Http::ResponseMessageImpl(
             Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "200"}}}));
         response_message->body().add("response");
@@ -87,7 +130,7 @@ TEST_P(WasmHttpFilterTest, StopAndResumeViaAsyncCall) {
       });
   EXPECT_CALL(filter(), log_(spdlog::level::info, Eq("continueRequest")));
 
-  Http::MockStreamDecoderFilterCallbacks decoder_callbacks;
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
   filter().setDecoderFilterCallbacks(decoder_callbacks);
   EXPECT_CALL(decoder_callbacks, continueDecoding()).WillOnce([&]() {
     // Verify that we're not resuming processing from within Wasm callback.
@@ -294,6 +337,8 @@ TEST_P(WasmHttpFilterTest, GrpcCall) {
     EXPECT_TRUE(value.SerializeToString(&response_string));
     auto response = std::make_unique<Buffer::OwnedImpl>(response_string);
     EXPECT_NE(callbacks, nullptr);
+    // The span of the call must be a child of the active span of the stream.
+    EXPECT_EQ(parent_span, &decoder_callbacks_.active_span_);
     NiceMock<Tracing::MockSpan> span;
     if (callbacks) {
       callbacks->onCreateInitialMetadata(request_headers);
@@ -662,6 +707,7 @@ void WasmHttpFilterTest::setupGrpcStreamTest(Grpc::RawAsyncStreamCallbacks*& cal
                         const Http::AsyncClient::StreamOptions& options) -> Grpc::RawAsyncStream* {
                       EXPECT_EQ(service_full_name, "service");
                       EXPECT_EQ(options.send_xff, false);
+                      EXPECT_EQ(options.parent_span_, &decoder_callbacks_.active_span_);
                       if (method_name != "method") {
                         return nullptr;
                       }
