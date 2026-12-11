@@ -172,7 +172,7 @@ static_assert(std::is_trivially_destructible<LuaErrorMessage>::value,
  *    sees are unchanged. Each takes the name the method is exported under, which the caller knows
  *    statically.
  *
- * 2) The stringOrError()/coercibleStringOrError()/integerOrError() family further down reads a
+ * 2) The stringOrError()/coercibleStringOrError()/numberOrError() family further down reads a
  *    value that is *not* an argument -- a table key or entry reached by lua_next(), say -- and
  *    takes a caller-supplied label, because "bad argument #2" would be the wrong description.
  */
@@ -328,19 +328,6 @@ inline absl::StatusOr<absl::string_view> coercibleStringOrError(lua_State* state
   size_t length = 0;
   const char* value = lua_tolstring(state, index, &length);
   return absl::string_view(value, length);
-}
-
-/**
- * Read a Lua integer, applying the same coercion checkIntegerOrError() does. This never modifies
- * the slot.
- */
-inline absl::StatusOr<lua_Integer> integerOrError(lua_State* state, int index,
-                                                  absl::string_view what) {
-  if (lua_isnumber(state, index) == 0) {
-    return absl::InvalidArgumentError(
-        absl::StrCat(what, " must be a number, got ", lua_typename(state, lua_type(state, index))));
-  }
-  return lua_tointeger(state, index);
 }
 
 /**
