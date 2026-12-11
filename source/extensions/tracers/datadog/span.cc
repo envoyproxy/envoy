@@ -66,7 +66,7 @@ void Span::setTag(absl::string_view name, absl::string_view value) {
     // resource name directly; so, here if the tag name is "resource.name", we
     // actually set the resource name instead of setting a tag.
     span_->set_resource_name(value);
-  } else if (!service_name_override_.empty() && name == service_name_override_) {
+  } else if (name == service_name_override_) {
     // The configured service_name_override tag (e.g. set via custom_tags) also
     // sets the Datadog service name. The tag is kept for anyone filtering on it.
     span_->set_service_name(value);
