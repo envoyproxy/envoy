@@ -22,7 +22,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 
 // Configuration for the OpenTelemetry tracer.
 //  [#extension: envoy.tracers.opentelemetry]
-// [#next-free-field: 13]
+// [#next-free-field: 14]
 message OpenTelemetryConfig {
   // Trace context formats that can be extracted from downstream requests and injected into
   // upstream requests.
@@ -141,4 +141,44 @@ message OpenTelemetryConfig {
   // Each format may be listed at most once. If not specified, the default is ``[TRACE_CONTEXT]``.
   repeated TraceContextFormat outgoing_trace_context = 12
       [(validate.rules).repeated = {items {enum {defined_only: true}}}];
+
+  // Whether a sampled parent span context extracted from the downstream request is honored when
+  // Envoy's tracing decision did not select the request.
+  //
+  // If false or not set (the default), Envoy's tracing decision is final: a request that Envoy does
+  // not trace is not sampled, even if its parent span context is sampled.
+  //
+  // If true, a request with a sampled parent span context (W3C ``traceparent`` or B3) is sampled
+  // when, in this Envoy's tracing decision, it was only not selected by
+  // :ref:`random_sampling <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.Tracing.random_sampling>`
+  // and it passes
+  // :ref:`overall_sampling <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.Tracing.overall_sampling>`.
+  // If a :ref:`sampler <envoy_v3_api_field_config.trace.v3.OpenTelemetryConfig.sampler>` is
+  // configured, the sampler must also sample it. This setting never samples a request whose parent
+  // span context is not sampled.
+  // The request is still not sampled when it is rejected by ``overall_sampling``, when it carries
+  // :ref:`x-client-trace-id <config_http_conn_man_headers_x-client-trace-id>` and is rejected by
+  // :ref:`client_sampling <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.Tracing.client_sampling>`,
+  // when it has no usable request ID, and when it is known to be a health check when the span
+  // starts. A ``traceparent`` must pass the strict W3C format check. Requests without a parent span
+  // context are not affected.
+  //
+  // ``random_sampling`` and ``overall_sampling`` use the same value derived from the request ID, so
+  // only requests whose value falls at or above the ``random_sampling`` percentage and below the
+  // ``overall_sampling`` percentage can follow their parent.
+  //
+  // The decision is made once, when the span starts. As for other spans that continue a parent span
+  // context, a later route refresh does not change it. Internally created streams, such as
+  // internal redirects, keep Envoy's tracing decision. Requests that follow their parent are still
+  // counted as ``not_traceable`` in the
+  // :ref:`connection manager tracing statistics <config_http_conn_man_stats>`. Their request ID is
+  // not marked as traced, so each Envoy on the path decides again, and an Envoy that does not set
+  // this field still vetoes the parent.
+  //
+  // .. attention::
+  //
+  //   Any downstream that sends a sampled parent span context can request tracing, up to
+  //   ``overall_sampling``. Consider this before enabling it for untrusted downstreams, such as at
+  //   the edge.
+  google.protobuf.BoolValue honor_parent_sampling_decision = 13;
 }

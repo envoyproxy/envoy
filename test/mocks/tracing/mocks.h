@@ -77,6 +77,7 @@ public:
   MOCK_METHOD(Span*, startSpan_,
               (const Config& config, TraceContext& trace_context,
                const StreamInfo::StreamInfo& stream_info, Tracing::Decision tracing_decision));
+  MOCK_METHOD(bool, usesParentSamplingAllowed, (), (const, override));
 };
 
 class MockDriver : public Driver {
@@ -95,6 +96,7 @@ public:
               (const Config& config, TraceContext& trace_context,
                const StreamInfo::StreamInfo& stream_info, const std::string& operation_name,
                Tracing::Decision tracing_decision));
+  MOCK_METHOD(bool, usesParentSamplingAllowed, (), (const, override));
 };
 
 class MockTracerManager : public TracerManager {
