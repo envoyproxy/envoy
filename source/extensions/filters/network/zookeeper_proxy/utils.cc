@@ -50,8 +50,12 @@ absl::StatusOr<std::string> BufferHelper::peekString(Buffer::Instance& buffer, u
   RETURN_INVALID_ARG_ERR_IF_STATUS_NOT_OK(len,
                                           fmt::format("peekString: {}", len.status().message()));
 
-  if (len.value() == 0) {
+  if (len.value() == 0 || len.value() == -1) {
     return val;
+  }
+
+  if (len.value() < -1) {
+    return absl::InvalidArgumentError("peekString: negative string length");
   }
 
   absl::Status status = ensureMinLen(buffer, offset, len.value());
@@ -68,24 +72,30 @@ absl::StatusOr<std::string> BufferHelper::peekString(Buffer::Instance& buffer, u
   return val;
 }
 
-void BufferHelper::skip(const uint32_t len, uint64_t& offset) {
+absl::Status BufferHelper::skip(const Buffer::Instance& buffer, const uint32_t len,
+                                uint64_t& offset) {
+  absl::Status status = ensureMinLen(buffer, offset, len);
+  RETURN_INVALID_ARG_ERR_IF_STATUS_NOT_OK(status, fmt::format("skip: {}", status.message()));
+
+  status = ensureMaxLen(len);
+  RETURN_INVALID_ARG_ERR_IF_STATUS_NOT_OK(status, fmt::format("skip: {}", status.message()));
+
   offset += len;
-  current_ += len;
+  return absl::OkStatus();
 }
 
 absl::Status BufferHelper::ensureMaxLen(const uint32_t size) {
-  current_ += size;
-
-  if (current_ > max_len_) {
+  if (size > max_len_ || current_ > max_len_ - size) {
     return absl::InvalidArgumentError("read beyond max length");
   }
 
+  current_ += size;
   return absl::OkStatus();
 }
 
 absl::Status BufferHelper::ensureMinLen(const Buffer::Instance& buffer, const uint64_t offset,
                                         const uint32_t size) {
-  if (buffer.length() < (offset + size)) {
+  if (offset > buffer.length() || (buffer.length() - offset) < size) {
     return absl::InvalidArgumentError("read beyond buffer size");
   }
 
