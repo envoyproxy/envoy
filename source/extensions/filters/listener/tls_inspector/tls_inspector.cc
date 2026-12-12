@@ -334,10 +334,13 @@ void writeEllipticCurves(const SSL_CLIENT_HELLO* ssl_client_hello, std::string& 
     uint16_t id;
     bool write_elliptic_curve = CBS_get_u16(&ec, &id);
 
+    // `JA3` ignores GREASE values, which clients may also send as supported groups.
+    const bool filter_grease = Runtime::runtimeFeatureEnabled(
+        "envoy.reloadable_features.ja3_filter_grease_supported_groups");
     bool first = true;
     while (write_elliptic_curve && CBS_len(&ec) > 0) {
       write_elliptic_curve = CBS_get_u16(&ec, &id);
-      if (write_elliptic_curve) {
+      if (write_elliptic_curve && (!filter_grease || JA4Fingerprinter::isNotGrease(id))) {
         if (!first) {
           absl::StrAppend(&fingerprint, "-");
         }
