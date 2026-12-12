@@ -99,6 +99,7 @@ public:
 
   // GenericConnPool
   void newStream(GenericConnectionPoolCallbacks& callbacks) override;
+  void deleteIsPending() override;
 
   // Http::ConnectionPool::Callbacks,
   void onPoolFailure(ConnectionPool::PoolFailureReason reason,
@@ -322,6 +323,7 @@ public:
   using UpstreamRequestPtr = std::unique_ptr<UpstreamRequest>;
   void setRouterUpstreamRequest(UpstreamRequestPtr);
   void newStream(GenericConnectionPoolCallbacks& callbacks);
+  void deleteIsPending() override;
   void encodeData(Buffer::Instance& data, bool end_stream) override;
   Tcp::ConnectionPool::ConnectionData* onDownstreamEvent(Network::ConnectionEvent event,
                                                          absl::string_view details = "") override;
@@ -373,10 +375,6 @@ public:
   bool downstreamResponseStarted() const override { return false; }
   bool downstreamEndStream() const override { return false; }
   uint32_t attemptCount() const override { return 0; }
-  // TODO(rblaze): Route upstream HTTP filter local replies through the upstream filter chain for
-  // TCP tunneling in a follow-up PR. Currently the local reply goes to the decoder filter callbacks
-  // of the TCP proxy filter instead.
-  bool routeUpstreamLocalReplyThroughFilterChain() const override { return false; }
   uint64_t tunnelResponseStatus() const { return tunnel_response_status_; }
 
 protected:
@@ -390,6 +388,13 @@ protected:
   HttpConnPool& parent_;
 
 private:
+  // Returns true if an upstream HTTP filter sent a local reply on the tunnel request. The tunnel
+  // response always comes through the tunnel request, so the request exists.
+  bool sentLocalReply() const {
+    ASSERT(upstream_request_ != nullptr);
+    return upstream_request_->sentLocalReply();
+  }
+
   Http::StreamDecoderFilterCallbacks& decoder_filter_callbacks_;
   class DecoderShim : public Http::ResponseDecoderImplBase {
   public:
@@ -397,12 +402,15 @@ private:
     // Http::ResponseDecoder
     void decode1xxHeaders(Http::ResponseHeaderMapPtr&&) override {}
     void decodeHeaders(Http::ResponseHeaderMapPtr&& headers, bool end_stream) override {
-      bool is_valid_response = parent_.isValidResponse(*headers);
+      // A local reply from an upstream HTTP filter does not come from the upstream host. It never
+      // establishes the tunnel, whatever its status.
+      const bool is_valid_response = !parent_.sentLocalReply() && parent_.isValidResponse(*headers);
       const uint64_t response_code = Http::Utility::getResponseStatus(*headers);
       parent_.config_.propagateResponseHeaders(std::move(headers),
                                                parent_.downstream_info_.filterState(),
                                                is_valid_response && !end_stream);
       if (!is_valid_response || end_stream) {
+        tunnel_failed_ = true;
         parent_.tunnel_response_status_ = response_code;
         if (parent_.conn_pool_callbacks_ != nullptr) {
           parent_.conn_pool_callbacks_->cacheTunnelResponseStatus(response_code);
@@ -418,12 +426,18 @@ private:
       }
     }
     void decodeData(Buffer::Instance& data, bool end_stream) override {
+      if (tunnel_failed_) {
+        return;
+      }
       parent_.upstream_callbacks_.onUpstreamData(data, end_stream);
       if (end_stream) {
         parent_.doneReading();
       }
     }
     void decodeTrailers(Http::ResponseTrailerMapPtr&& trailers) override {
+      if (tunnel_failed_) {
+        return;
+      }
       parent_.config_.propagateResponseTrailers(std::move(trailers),
                                                 parent_.downstream_info_.filterState());
       Buffer::OwnedImpl data;
@@ -437,12 +451,14 @@ private:
 
   private:
     CombinedUpstream& parent_;
+    bool tunnel_failed_{false};
   };
   DecoderShim response_decoder_;
   Tcp::ConnectionPool::UpstreamCallbacks& upstream_callbacks_;
   std::unique_ptr<HttpConnPool::Callbacks> conn_pool_callbacks_;
   bool read_half_closed_{};
   bool write_half_closed_{};
+  bool delete_is_pending_{false};
   uint64_t tunnel_response_status_{0};
   // upstream_request_ has to be destroyed first as they may use CombinedUpstream parent
   // during destruction.
