@@ -47,6 +47,10 @@ independently.
  The old process socket options will be used. If it is required to update socket options either do a full restart or perform an LDS based listener update.
  For HTTP/3 listeners, an LDS based listener update may drop traffic, see :ref:`HTTP/3 hot restarts and listener updates
  <arch_overview_http3_downstream_hot_restart>`.
+ The exception is an IPv6 TCP listener whose :ref:`ipv4_compat <envoy_v3_api_field_config.core.v3.SocketAddress.ipv4_compat>`
+ changed, since a bound socket keeps its ``IPV6_V6ONLY`` mode. When both the listener and the parent's socket use reuse
+ port, the new process opens its own sockets, and connections still queued on the parent's sockets when it closes them are
+ reset. Otherwise it uses the parent's sockets and logs a warning.
 
 .. note::
 

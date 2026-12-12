@@ -48,6 +48,7 @@ envoy_cc_library(
         "//source/common/http:conn_manager_lib",
         "//source/common/init:manager_lib",
         "//source/common/init:target_lib",
+        "//source/common/network:address_lib",
         "//source/common/network:connection_balancer_lib",
         "//source/common/network:filter_matcher_lib",
         "//source/common/network:listen_socket_lib",

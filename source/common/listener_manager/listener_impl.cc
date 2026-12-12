@@ -24,6 +24,7 @@
 #include "source/common/listener_manager/active_raw_udp_listener_config.h"
 #include "source/common/listener_manager/filter_chain_manager_impl.h"
 #include "source/common/listener_manager/listener_manager_impl.h"
+#include "source/common/network/address_impl.h"
 #include "source/common/network/connection_balancer_impl.h"
 #include "source/common/network/resolver_impl.h"
 #include "source/common/network/socket_option_factory.h"
@@ -112,6 +113,28 @@ bool containsAddress(const std::vector<Network::Address::InstanceConstSharedPtr>
                      [&address](const Network::Address::InstanceConstSharedPtr& other) {
                        return *other == address;
                      });
+}
+
+// Whether a socket bound to one address can serve the other. The kernel accepts IPV6_V6ONLY only
+// before a socket binds, so an IPv6 socket keeps the mode it bound with, which the address
+// equality does not compare. Only a TCP listener takes new sockets for another mode, since it
+// closes the sockets of the listener it replaces when that listener drains, while a UDP listener
+// keeps them through the drain and they would keep receiving the IPv6 datagrams.
+bool canShareSocket(Network::Socket::Type socket_type, const Network::Address::Instance& address,
+                    const Network::Address::Instance& other) {
+  if (address != other) {
+    return false;
+  }
+  // A socket that forceV6() makes never sets IPV6_V6ONLY, so its mode does not follow the address.
+  if (socket_type != Network::Socket::Type::Stream || address.ip() == nullptr ||
+      address.ip()->ipv6() == nullptr || other.ip() == nullptr || other.ip()->ipv6() == nullptr ||
+      Network::Address::forceV6() ||
+      !Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.listener_socket_reuse_compares_v6only")) {
+    return true;
+  }
+  return ListenerImpl::boundSocketV6only(*address.ip()) ==
+         ListenerImpl::boundSocketV6only(*other.ip());
 }
 
 } // namespace
@@ -1522,13 +1545,20 @@ bool ListenerImpl::getReusePortOrDefault(Server::Instance& server,
   return initial_reuse_port_value;
 }
 
+bool ListenerImpl::boundSocketV6only(const Network::Address::Ip& ip) {
+  ASSERT(ip.ipv6() != nullptr);
+  // v4CompatibleAddress() returns an IPv4-mapped address only when the address is not v6only.
+  return ip.ipv6()->v6only() || (!ip.isAnyAddress() && ip.ipv6()->v4CompatibleAddress() == nullptr);
+}
+
 bool ListenerImpl::hasCompatibleAddress(const ListenerImpl& other) const {
   // First, check if the listener has the same socket type and the same number of addresses.
   if (socket_type_ != other.socket_type_ || addresses_.size() != other.addresses().size()) {
     return false;
   }
 
-  // Second, check if the listener has the same addresses (including network namespaces if Linux).
+  // Second, check if the listener has the same addresses (including network namespaces if Linux)
+  // and the same IPV6_V6ONLY mode of each IPv6 address, which a bound socket cannot change.
   // The listener support listening on the zero port address for test. Multiple zero
   // port addresses are also supported. For comparing two listeners with multiple
   // zero port addresses, only need to ensure there are the same number of zero
@@ -1536,10 +1566,13 @@ bool ListenerImpl::hasCompatibleAddress(const ListenerImpl& other) const {
   // finding to avoid matching same zero port address to the same one.
   auto other_addresses = other.addresses();
   for (auto& addr : addresses()) {
-    auto iter = std::find_if(other_addresses.begin(), other_addresses.end(),
-                             [&addr](const Network::Address::InstanceConstSharedPtr& other_addr) {
-                               return *addr == *other_addr;
-                             });
+    auto iter =
+        std::find_if(other_addresses.begin(), other_addresses.end(),
+                     [this, &addr](const Network::Address::InstanceConstSharedPtr& other_addr) {
+                       // A listener that does not bind holds no socket of either mode.
+                       return bindToPort() ? canShareSocket(socket_type_, *addr, *other_addr)
+                                           : *addr == *other_addr;
+                     });
     if (iter == other_addresses.end()) {
       return false;
     }
