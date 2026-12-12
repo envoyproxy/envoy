@@ -2084,7 +2084,7 @@ pub extern "C" fn envoy_dynamic_module_callback_network_set_socket_option_int(
   name: i64,
   state: abi::envoy_dynamic_module_type_socket_option_state,
   value: i64,
-) -> bool {
+) {
   STORED_OPTIONS.lock().unwrap().push(StoredOption {
     level,
     name,
@@ -2092,7 +2092,6 @@ pub extern "C" fn envoy_dynamic_module_callback_network_set_socket_option_int(
     value: None,
     int_value: Some(value),
   });
-  true
 }
 
 #[no_mangle]
@@ -2102,7 +2101,7 @@ pub extern "C" fn envoy_dynamic_module_callback_network_set_socket_option_bytes(
   name: i64,
   state: abi::envoy_dynamic_module_type_socket_option_state,
   value: abi::envoy_dynamic_module_type_module_buffer,
-) -> bool {
+) {
   let slice = unsafe { std::slice::from_raw_parts(value.ptr as *const u8, value.length) };
   STORED_OPTIONS.lock().unwrap().push(StoredOption {
     level,
@@ -2111,7 +2110,6 @@ pub extern "C" fn envoy_dynamic_module_callback_network_set_socket_option_bytes(
     value: Some(slice.to_vec()),
     int_value: None,
   });
-  true
 }
 
 #[no_mangle]
@@ -7595,12 +7593,12 @@ fn test_catch_unwind_http_reentrant_status_callback_is_not_poisoned() {
   RESET_STREAM_CALLED.store(false, std::sync::atomic::Ordering::SeqCst);
   RESPONSE_HEADERS_RAN.with(|c| c.set(false));
 
-  let mut wrapper = CatchUnwind::new(ReentrantFilter);
+  let wrapper = CatchUnwind::new(ReentrantFilter);
   WRAPPER_PTR
-    .with(|p| p.set(&mut wrapper as *mut CatchUnwind<ReentrantFilter> as *mut std::ffi::c_void));
+    .with(|p| p.set(&wrapper as *const CatchUnwind<ReentrantFilter> as *mut std::ffi::c_void));
 
   HttpFilter::on_scheduled(
-    &mut wrapper,
+    &wrapper,
     &mut http::EnvoyHttpFilterImpl::new(std::ptr::null_mut()),
     1,
   );
