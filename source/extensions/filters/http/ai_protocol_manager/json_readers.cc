@@ -1,5 +1,6 @@
 #include "source/extensions/filters/http/ai_protocol_manager/json_readers.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -9,6 +10,43 @@ namespace Envoy {
 namespace Extensions {
 namespace HttpFilters {
 namespace AiProtocolManager {
+
+std::optional<uint64_t> readCountValue(const nlohmann::json& value, bool& malformed,
+                                       uint64_t max_value) {
+  const uint64_t bound = std::min(max_value, MaxSafeCount);
+  // JsonWithExtBufParser stores any literal that fits int64 as a *signed*
+  // integer (is_number_unsigned() is true only above INT64_MAX), so probe the
+  // signed representation first.
+  if (value.is_number_integer()) {
+    if (value.is_number_unsigned()) {
+      const uint64_t count = value.get<uint64_t>();
+      if (count > bound) {
+        malformed = true;
+        return std::nullopt;
+      }
+      return count;
+    }
+    const int64_t count = value.get<int64_t>();
+    if (count < 0 || static_cast<uint64_t>(count) > bound) {
+      malformed = true;
+      return std::nullopt;
+    }
+    return static_cast<uint64_t>(count);
+  }
+  if (value.is_number_float()) {
+    const double as_double = value.get<double>();
+    // Range-check before the float-to-integer cast: converting an
+    // out-of-range double to uint64_t is undefined behavior.
+    if (!std::isfinite(as_double) || as_double < 0 || as_double > static_cast<double>(bound) ||
+        std::trunc(as_double) != as_double) {
+      malformed = true;
+      return std::nullopt;
+    }
+    return static_cast<uint64_t>(as_double);
+  }
+  malformed = true; // Present with a non-numeric value (string, bool, null, container).
+  return std::nullopt;
+}
 
 std::optional<uint64_t> readCount(const nlohmann::json& json, absl::string_view key,
                                   bool& malformed, NullPolicy null_policy) {
@@ -20,38 +58,7 @@ std::optional<uint64_t> readCount(const nlohmann::json& json, absl::string_view 
   if (value.is_null() && null_policy == NullPolicy::AllowNullAsAbsent) {
     return std::nullopt;
   }
-  // JsonWithExtBufParser stores any literal that fits int64 as a *signed*
-  // integer (is_number_unsigned() is true only above INT64_MAX), so probe the
-  // signed representation first.
-  if (value.is_number_integer()) {
-    if (value.is_number_unsigned()) {
-      const uint64_t count = value.get<uint64_t>();
-      if (count > MaxSafeCount) {
-        malformed = true;
-        return std::nullopt;
-      }
-      return count;
-    }
-    const int64_t count = value.get<int64_t>();
-    if (count < 0 || static_cast<uint64_t>(count) > MaxSafeCount) {
-      malformed = true;
-      return std::nullopt;
-    }
-    return static_cast<uint64_t>(count);
-  }
-  if (value.is_number_float()) {
-    const double as_double = value.get<double>();
-    // Range-check before the float-to-integer cast: converting an
-    // out-of-range double to uint64_t is undefined behavior.
-    if (!std::isfinite(as_double) || as_double < 0 ||
-        as_double > static_cast<double>(MaxSafeCount) || std::trunc(as_double) != as_double) {
-      malformed = true;
-      return std::nullopt;
-    }
-    return static_cast<uint64_t>(as_double);
-  }
-  malformed = true; // Present with a non-numeric value (string, bool, null, container).
-  return std::nullopt;
+  return readCountValue(value, malformed);
 }
 
 std::optional<std::string> readString(const nlohmann::json& json, absl::string_view key) {

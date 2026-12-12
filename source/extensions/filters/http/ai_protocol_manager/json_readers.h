@@ -37,6 +37,12 @@ constexpr size_t MaxStringValueSize = 256;
 // malformed when null.
 enum class NullPolicy { AllowNullAsAbsent, NullIsMalformed };
 
+// Reads a count value (integer or integral double, at most `max_value`, capped at MaxSafeCount).
+// A non-numeric, negative, fractional, non-finite, or out-of-range value reads as absent and sets
+// `malformed`.
+std::optional<uint64_t> readCountValue(const nlohmann::json& value, bool& malformed,
+                                       uint64_t max_value = MaxSafeCount);
+
 // Reads a count (integer or integral double, at most MaxSafeCount). A present but unusable
 // value, null included unless `null_policy` allows it, reads as absent and sets `malformed`,
 // so a corrupt final update is never published as complete.
@@ -115,6 +121,16 @@ constexpr absl::string_view Messages = "messages";
 constexpr absl::string_view Input = "input";
 constexpr absl::string_view Contents = "contents";
 constexpr absl::string_view Tools = "tools";
+constexpr absl::string_view ResponseFormat = "response_format";
+constexpr absl::string_view Modalities = "modalities";
+constexpr absl::string_view Text = "text";
+constexpr absl::string_view Format = "format";
+constexpr absl::string_view OutputConfig = "output_config";
+constexpr absl::string_view OutputFormat = "output_format";
+constexpr absl::string_view ResponseMimeType = "responseMimeType";
+constexpr absl::string_view ResponseMimeTypeSnake = "response_mime_type";
+constexpr absl::string_view ResponseModalities = "responseModalities";
+constexpr absl::string_view ResponseModalitiesSnake = "response_modalities";
 } // namespace Keys
 
 } // namespace AiProtocolManager

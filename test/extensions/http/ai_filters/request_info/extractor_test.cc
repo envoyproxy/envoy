@@ -1,5 +1,7 @@
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "source/extensions/filters/http/ai_protocol_manager/api_bindings.h"
 #include "source/extensions/filters/http/ai_protocol_manager/json_readers.h"
@@ -282,6 +284,7 @@ TEST(RequestInfoExtractorTest, ReadsTheGivenBinding) {
 TEST(RequestInfoExtractorTest, UnspecifiedReadsSharedAttributesOnly) {
   const RequestAttributes attrs = extract(LLMProtocol::Unspecified,
                                           R"({"model":"m","stream":false,"max_tokens":5,
+          "response_format":{"type":"json_object"},
           "messages":[{"role":"user","content":"hi"}],"tools":[]})");
   EXPECT_EQ(attrs.llm_protocol, LLMProtocol::Unspecified);
   EXPECT_EQ(attrs.model, "m");
@@ -289,6 +292,7 @@ TEST(RequestInfoExtractorTest, UnspecifiedReadsSharedAttributesOnly) {
   EXPECT_FALSE(attrs.max_output_tokens.has_value());
   EXPECT_FALSE(attrs.message_count.has_value());
   EXPECT_FALSE(attrs.tool_count.has_value());
+  EXPECT_TRUE(attrs.output_type.empty());
   EXPECT_FALSE(attrs.malformed);
 }
 
@@ -303,6 +307,7 @@ TEST(RequestInfoExtractorTest, AbsentAttributesStayAbsent) {
     EXPECT_FALSE(attrs.max_output_tokens.has_value()) << llmProtocolName(protocol);
     EXPECT_FALSE(attrs.message_count.has_value()) << llmProtocolName(protocol);
     EXPECT_FALSE(attrs.tool_count.has_value()) << llmProtocolName(protocol);
+    EXPECT_TRUE(attrs.output_type.empty()) << llmProtocolName(protocol);
     EXPECT_FALSE(attrs.malformed) << llmProtocolName(protocol);
   }
 }
@@ -364,6 +369,230 @@ TEST(RequestInfoExtractorTest, EmptyModelReadsAsAbsentWithoutFlag) {
   const RequestAttributes attrs = extract(LLMProtocol::OpenAiChatCompletions, R"({"model":""})");
   EXPECT_TRUE(attrs.model.empty());
   EXPECT_FALSE(attrs.malformed);
+}
+
+TEST(RequestInfoExtractorTest, OpenAiChatCompletionsOutputTypeFromResponseFormat) {
+  for (const auto& [payload, expected] : std::vector<std::pair<std::string, std::string>>{
+           {R"({"response_format":{"type":"json_object"}})", "json"},
+           {R"({"response_format":{"type":"json_schema","json_schema":{"name":"s"}}})", "json"},
+           {R"({"response_format":{"type":"JSON_SCHEMA"}})", "json"},
+           {R"({"response_format":{"type":"text"}})", "text"},
+       }) {
+    const RequestAttributes attrs = extract(LLMProtocol::OpenAiChatCompletions, payload);
+    EXPECT_EQ(attrs.output_type, expected) << payload;
+    EXPECT_FALSE(attrs.malformed) << payload;
+  }
+}
+
+TEST(RequestInfoExtractorTest, OpenAiChatCompletionsOutputTypeFromModalitiesAndPrecedence) {
+  for (const auto& [payload, expected] : std::vector<std::pair<std::string, std::string>>{
+           {R"({"modalities":["text"]})", "text"},
+           {R"({"modalities":["audio"]})", "speech"},
+           {R"({"modalities":["text","audio"]})", "speech"},
+           {R"({"modalities":["image"]})", "image"},
+           {R"({"modalities":["text","audio","image"]})", "image"},
+           {R"({"modalities":["text"],"response_format":{"type":"json_object"}})", "json"},
+           {R"({"modalities":["text","audio"],"response_format":{"type":"text"}})", "speech"},
+       }) {
+    const RequestAttributes attrs = extract(LLMProtocol::OpenAiChatCompletions, payload);
+    EXPECT_EQ(attrs.output_type, expected) << payload;
+    EXPECT_FALSE(attrs.malformed) << payload;
+  }
+}
+
+TEST(RequestInfoExtractorTest, OpenAiResponsesOutputType) {
+  for (const auto& [payload, expected] : std::vector<std::pair<std::string, std::string>>{
+           {R"({"text":{"format":{"type":"json_schema","name":"s"}}})", "json"},
+           {R"({"text":{"format":{"type":"json_object"}}})", "json"},
+           {R"({"text":{"format":{"type":"text"}}})", "text"},
+           {R"({"text":{"verbosity":"low"}})", ""},
+       }) {
+    const RequestAttributes attrs = extract(LLMProtocol::OpenAiResponses, payload, "/v1/responses");
+    EXPECT_EQ(attrs.output_type, expected) << payload;
+    EXPECT_FALSE(attrs.malformed) << payload;
+  }
+}
+
+TEST(RequestInfoExtractorTest, AnthropicMessagesOutputType) {
+  for (
+      const auto& [payload, expected] : std::vector<std::pair<std::string, std::string>>{
+          {R"({"output_config":{"format":{"type":"json_schema","schema":{}}}})", "json"},
+          {R"({"output_config":{"format":{"type":"text"}}})", "text"},
+          {R"({"output_format":{"type":"json_schema","schema":{}}})", "json"},
+          {R"({"output_config":{"format":{"type":"text"}},"output_format":{"type":"json_schema"}})",
+           "text"},
+          {R"({"output_config":{"effort":"high"}})", ""},
+          {R"({"output_config":{"effort":"high"},"output_format":{"type":"json_schema"}})", "json"},
+          {R"({"output_config":{"format":{"type":"xml"}},"output_format":{"type":"json_schema"}})",
+           ""},
+      }) {
+    const RequestAttributes attrs =
+        extract(LLMProtocol::AnthropicMessages, payload, "/v1/messages");
+    EXPECT_EQ(attrs.output_type, expected) << payload;
+    EXPECT_FALSE(attrs.malformed) << payload;
+  }
+}
+
+TEST(RequestInfoExtractorTest, GeminiOutputTypeFromMimeType) {
+  for (
+      const auto& [payload, expected] : std::vector<std::pair<std::string, std::string>>{
+          {R"({"generationConfig":{"responseMimeType":"application/json"}})", "json"},
+          {R"({"generationConfig":{"responseMimeType":"application/json; charset=utf-8"}})",
+           "json"},
+          {R"({"generationConfig":{"responseMimeType":"APPLICATION/VND.API+JSON"}})", "json"},
+          {R"({"generationConfig":{"responseMimeType":"image/png"}})", "image"},
+          {R"({"generationConfig":{"responseMimeType":"audio/mpeg"}})", "speech"},
+          {R"({"generationConfig":{"responseMimeType":"text/plain"}})", "text"},
+          {R"({"generationConfig":{"responseMimeType":"text/x.enum"}})", "text"},
+          {R"({"generation_config":{"response_mime_type":"application/json"}})", "json"},
+          {R"({"generationConfig":{"responseMimeType":"application/json","response_mime_type":"text/plain"}})",
+           "json"},
+      }) {
+    const RequestAttributes attrs =
+        extract(LLMProtocol::GeminiGenerateContent, payload, "/v1beta/models/g:generateContent");
+    EXPECT_EQ(attrs.output_type, expected) << payload;
+    EXPECT_FALSE(attrs.malformed) << payload;
+  }
+}
+
+TEST(RequestInfoExtractorTest, GeminiOutputTypeFromModalitiesAndPrecedence) {
+  for (
+      const auto& [payload, expected] : std::vector<std::pair<std::string, std::string>>{
+          {R"({"generationConfig":{"responseModalities":["TEXT"]}})", "text"},
+          {R"({"generationConfig":{"responseModalities":["TEXT","IMAGE"]}})", "image"},
+          {R"({"generationConfig":{"responseModalities":["AUDIO"]}})", "speech"},
+          {R"({"generationConfig":{"responseModalities":[1]}})", "text"},
+          {R"({"generationConfig":{"responseModalities":[2]}})", "image"},
+          {R"({"generationConfig":{"responseModalities":[3]}})", "speech"},
+          {R"({"generationConfig":{"responseModalities":[2.0]}})", "image"},
+          {R"({"generationConfig":{"responseModalities":[0]}})", ""},
+          {R"({"generation_config":{"response_modalities":["IMAGE"]}})", "image"},
+          {R"({"generationConfig":{"responseModalities":["TEXT"],"responseMimeType":"application/json"}})",
+           "json"},
+          {R"({"generationConfig":{"responseModalities":["TEXT","IMAGE"],"responseMimeType":"text/plain"}})",
+           "image"},
+      }) {
+    const RequestAttributes attrs =
+        extract(LLMProtocol::GeminiGenerateContent, payload, "/v1beta/models/g:generateContent");
+    EXPECT_EQ(attrs.output_type, expected) << payload;
+    EXPECT_FALSE(attrs.malformed) << payload;
+  }
+}
+
+TEST(RequestInfoExtractorTest, NullOutputTypeFieldsReadAsAbsent) {
+  for (const auto& [protocol, payload] : std::vector<std::pair<LLMProtocol, std::string>>{
+           {LLMProtocol::OpenAiChatCompletions, R"({"response_format":null,"modalities":null})"},
+           {LLMProtocol::OpenAiChatCompletions, R"({"response_format":{"type":null}})"},
+           {LLMProtocol::OpenAiResponses, R"({"text":null})"},
+           {LLMProtocol::OpenAiResponses, R"({"text":{"format":null}})"},
+           {LLMProtocol::AnthropicMessages, R"({"output_config":null,"output_format":null})"},
+           {LLMProtocol::AnthropicMessages, R"({"output_config":{"format":null}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseMimeType":null,"responseModalities":null}})"},
+       }) {
+    const RequestAttributes attrs = extract(protocol, payload);
+    EXPECT_TRUE(attrs.output_type.empty()) << payload;
+    EXPECT_FALSE(attrs.malformed) << payload;
+  }
+}
+
+TEST(RequestInfoExtractorTest, UnrecognizedOutputTypeReadsAsAbsentWithoutFlag) {
+  for (const auto& [protocol, payload] : std::vector<std::pair<LLMProtocol, std::string>>{
+           {LLMProtocol::OpenAiChatCompletions, R"({"response_format":{"type":"xml"}})"},
+           {LLMProtocol::OpenAiChatCompletions, R"({"response_format":{"type":""}})"},
+           {LLMProtocol::OpenAiChatCompletions, R"({"modalities":["video"]})"},
+           {LLMProtocol::OpenAiChatCompletions, R"({"modalities":["speech"]})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseMimeType":"application/octet-stream"}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseMimeType":"image/"}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseMimeType":"audio/"}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseMimeType":"text/"}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseMimeType":"/json"}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseMimeType":"+json"}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseMimeType":"foo+json"}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseMimeType":"application/+json"}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseMimeType":"image/png/extra"}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseMimeType":"image/ png"}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseMimeType":"text /plain"}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseMimeType":"image/*"}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseMimeType":"; charset=utf-8"}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseModalities":["VIDEO"]}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseModalities":[4]}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseModalities":[2147483647]}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseModalities":[2147483647.0]}})"},
+       }) {
+    const RequestAttributes attrs = extract(protocol, payload);
+    EXPECT_TRUE(attrs.output_type.empty()) << payload;
+    EXPECT_FALSE(attrs.malformed) << payload;
+  }
+}
+
+TEST(RequestInfoExtractorTest, MalformedOutputTypeFieldsReadAsAbsentAndFlag) {
+  const std::string oversized(MaxStringValueSize + 1, 'a');
+  for (const auto& [protocol, payload] : std::vector<std::pair<LLMProtocol, std::string>>{
+           {LLMProtocol::OpenAiChatCompletions, R"({"response_format":"json"})"},
+           {LLMProtocol::OpenAiChatCompletions, R"({"response_format":{"type":42}})"},
+           {LLMProtocol::OpenAiChatCompletions, R"({"modalities":"audio"})"},
+           {LLMProtocol::OpenAiChatCompletions, R"({"modalities":[123]})"},
+           {LLMProtocol::OpenAiChatCompletions, R"({"modalities":[")" + oversized + R"("]})"},
+           {LLMProtocol::OpenAiResponses, R"({"text":"plain"})"},
+           {LLMProtocol::OpenAiResponses, R"({"text":{"format":42}})"},
+           {LLMProtocol::OpenAiResponses, R"({"text":{"format":{"type":true}}})"},
+           {LLMProtocol::AnthropicMessages, R"({"output_config":"json"})"},
+           {LLMProtocol::AnthropicMessages, R"({"output_config":{"format":[]}})"},
+           {LLMProtocol::AnthropicMessages,
+            R"({"output_config":{"format":{"type":42}},"output_format":{"type":"json_schema"}})"},
+           {LLMProtocol::AnthropicMessages, R"({"output_format":42})"},
+           {LLMProtocol::GeminiGenerateContent, R"({"generationConfig":{"responseMimeType":42}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseModalities":"IMAGE"}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseModalities":[true]}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseModalities":[null]}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseModalities":[-1]}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseModalities":[1.5]}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseModalities":[2147483648]}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseModalities":[2147483648.0]}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseModalities":[9223372036854775808]}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseModalities":[")" + oversized + R"("]}})"},
+       }) {
+    const RequestAttributes attrs = extract(protocol, payload);
+    EXPECT_TRUE(attrs.output_type.empty()) << payload;
+    EXPECT_TRUE(attrs.malformed) << payload;
+  }
+}
+
+TEST(RequestInfoExtractorTest, OffloadedOutputTypeReadsAsAbsentAndFlags) {
+  nlohmann::json json = parse(R"({"response_format":{}})");
+  json["response_format"]["type"] =
+      JsonWithExtBuf::makeExternalRef(JsonWithExtBuf::ExternalRef{10, 20});
+  const RequestAttributes attrs =
+      extractJson(LLMProtocol::OpenAiChatCompletions, json, "/v1/chat/completions");
+  EXPECT_TRUE(attrs.output_type.empty());
+  EXPECT_TRUE(attrs.malformed);
 }
 
 } // namespace

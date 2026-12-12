@@ -22,6 +22,7 @@ struct RequestAttributes {
   std::optional<uint64_t> max_output_tokens;
   std::optional<uint32_t> message_count;
   std::optional<uint32_t> tool_count;
+  std::string output_type;
   // Set when a present attribute was unusable and so reads as absent.
   bool malformed{false};
 };

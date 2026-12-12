@@ -235,6 +235,7 @@ TEST_F(RequestInfoFilterTest, AbsentAttributesAreLeftUnset) {
   EXPECT_FALSE(record->has_max_output_tokens());
   EXPECT_EQ(record->message_count().value(), 0);
   EXPECT_FALSE(record->has_tool_count());
+  EXPECT_TRUE(record->output_type().empty());
   EXPECT_FALSE(storedModel().has_value());
 }
 
@@ -264,7 +265,8 @@ TEST_F(RequestInfoFilterTest, ReadsGeminiTargetFromRequestPath) {
 }
 
 TEST_F(RequestInfoFilterTest, UnspecifiedProtocolPublishesSharedAttributesOnly) {
-  run(R"({"model":"m","stream":false,"max_tokens":5,"messages":[{"role":"user","content":"hi"}]})",
+  run(R"({"model":"m","stream":false,"max_tokens":5,"response_format":{"type":"json_object"},
+          "messages":[{"role":"user","content":"hi"}]})",
       LLMProtocol::Unspecified);
   const auto record = published();
   ASSERT_TRUE(record.has_value());
@@ -273,6 +275,28 @@ TEST_F(RequestInfoFilterTest, UnspecifiedProtocolPublishesSharedAttributesOnly) 
   EXPECT_FALSE(record->stream().value());
   EXPECT_FALSE(record->has_max_output_tokens());
   EXPECT_FALSE(record->has_message_count());
+  EXPECT_TRUE(record->output_type().empty());
+}
+
+TEST_F(RequestInfoFilterTest, PublishesOutputType) {
+  run(R"({"model":"gpt-4o","response_format":{"type":"json_schema"},"messages":[]})",
+      LLMProtocol::OpenAiChatCompletions);
+  const auto record = published();
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->output_type(), "json");
+  EXPECT_EQ(counterValue("published"), 1);
+  EXPECT_EQ(counterValue("partial"), 0);
+}
+
+TEST_F(RequestInfoFilterTest, FlagsPartialWhenOutputTypeIsUnusable) {
+  run(R"({"model":"gpt-4o","response_format":"json","messages":[]})",
+      LLMProtocol::OpenAiChatCompletions);
+  const auto record = published();
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->model(), "gpt-4o");
+  EXPECT_TRUE(record->output_type().empty());
+  EXPECT_EQ(counterValue("published"), 1);
+  EXPECT_EQ(counterValue("partial"), 1);
 }
 
 TEST_F(RequestInfoFilterTest, PublishesUnderConfiguredNamespace) {
