@@ -4279,6 +4279,211 @@ TEST_F(HttpFilterTest, CreatePerRouteHttpClientWithServerContext) {
             test_filter->decodeHeaders(request_headers_, false));
 }
 
+class PerRouteHttpAllowedHeadersTest : public HttpFilterTest {
+public:
+  // Sends a request through a per-route HTTP service override of a filter-level gRPC service with
+  // no allowed_headers, and returns the headers of the request sent to the HTTP authz server.
+  Http::RequestMessagePtr sendThroughPerRouteHttpOverride() {
+    initialize(getFilterConfig(false, false));
+    prepareCheck();
+
+    envoy::extensions::filters::http::ext_authz::v3::ExtAuthzPerRoute per_route_config;
+    auto* http_service = per_route_config.mutable_check_settings()->mutable_http_service();
+    http_service->mutable_server_uri()->set_uri("https://per-route.example.com");
+    http_service->mutable_server_uri()->set_cluster("per_route_cluster");
+    FilterConfigPerRoute per_route_filter_config = makePerRoute(per_route_config);
+    ON_CALL(decoder_filter_callbacks_, perFilterConfigs())
+        .WillByDefault(Return(Router::RouteSpecificFilterConfigs{&per_route_filter_config}));
+
+    auto default_client = std::make_unique<Filters::Common::ExtAuthz::MockClient>();
+    EXPECT_CALL(*default_client, check(_, _, _, _)).Times(0);
+    auto test_filter =
+        std::make_unique<Filter>(config_, std::move(default_client), factory_context_);
+    test_filter->setDecoderFilterCallbacks(decoder_filter_callbacks_);
+
+    auto& cluster_manager = factory_context_.cluster_manager_;
+    auto& async_client = cluster_manager.thread_local_cluster_.async_client_;
+    EXPECT_CALL(cluster_manager, getThreadLocalCluster(absl::string_view("per_route_cluster")))
+        .WillOnce(Return(&cluster_manager.thread_local_cluster_));
+    NiceMock<Http::MockAsyncClientRequest> async_request(&async_client);
+    Http::RequestMessagePtr sent_message;
+    EXPECT_CALL(async_client, send_(_, _, _))
+        .WillOnce([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks&,
+                      const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+          sent_message = std::move(message);
+          return &async_request;
+        });
+
+    request_headers_.addCopy(Http::Headers::get().Host, "example.com");
+    request_headers_.addCopy(Http::Headers::get().Method, "GET");
+    request_headers_.addCopy(Http::Headers::get().Path, "/test");
+    request_headers_.addCopy(Http::CustomHeaders::get().Authorization, "Bearer token");
+    request_headers_.addCopy(Http::LowerCaseString("x-not-allowed"), "secret");
+
+    EXPECT_EQ(Http::FilterHeadersStatus::StopAllIterationAndWatermark,
+              test_filter->decodeHeaders(request_headers_, false));
+    EXPECT_CALL(async_request, cancel());
+    test_filter->onDestroy();
+    return sent_message;
+  }
+};
+
+// Verifies that a per-route HTTP service override of a filter-level gRPC service without
+// allowed_headers receives only the default HTTP authorization request headers.
+TEST_F(PerRouteHttpAllowedHeadersTest, PerRouteHttpOverrideUsesHttpDefaultAllowedHeaders) {
+  Http::RequestMessagePtr sent_message = sendThroughPerRouteHttpOverride();
+  ASSERT_NE(sent_message, nullptr);
+  const auto& headers = sent_message->headers();
+  EXPECT_EQ("Bearer token",
+            headers.get(Http::CustomHeaders::get().Authorization)[0]->value().getStringView());
+  EXPECT_EQ("example.com", headers.getHostValue());
+  EXPECT_EQ("GET", headers.getMethodValue());
+  EXPECT_EQ("/test", headers.getPathValue());
+  EXPECT_TRUE(headers.get(Http::LowerCaseString("x-not-allowed")).empty());
+}
+
+// Verifies that the previous behavior, which sends a per-route HTTP service override every request
+// header, is restored when the runtime guard is disabled.
+TEST_F(PerRouteHttpAllowedHeadersTest, PerRouteHttpOverrideAllowedHeadersRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.ext_authz_per_route_service_type_allowed_headers", "false"}});
+  Http::RequestMessagePtr sent_message = sendThroughPerRouteHttpOverride();
+  ASSERT_NE(sent_message, nullptr);
+  const auto not_allowed = sent_message->headers().get(Http::LowerCaseString("x-not-allowed"));
+  ASSERT_FALSE(not_allowed.empty());
+  EXPECT_EQ("secret", not_allowed[0]->value().getStringView());
+}
+
+class PerRouteGrpcAllowedHeadersTest : public HttpFilterTest {
+public:
+  // Sends a request through a per-route gRPC service override of the given filter-level HTTP
+  // service config, and returns the check request sent to the gRPC authz server.
+  envoy::service::auth::v3::CheckRequest sendThroughPerRouteGrpcOverride(
+      const envoy::extensions::filters::http::ext_authz::v3::ExtAuthz& proto_config) {
+    initialize(proto_config);
+    prepareCheck();
+
+    envoy::extensions::filters::http::ext_authz::v3::ExtAuthzPerRoute per_route_config;
+    auto* grpc_service = per_route_config.mutable_check_settings()->mutable_grpc_service();
+    grpc_service->mutable_envoy_grpc()->set_cluster_name("per_route_cluster");
+    FilterConfigPerRoute per_route_filter_config = makePerRoute(per_route_config);
+    ON_CALL(decoder_filter_callbacks_, perFilterConfigs())
+        .WillByDefault(Return(Router::RouteSpecificFilterConfigs{&per_route_filter_config}));
+
+    auto default_client = std::make_unique<Filters::Common::ExtAuthz::MockClient>();
+    EXPECT_CALL(*default_client, check(_, _, _, _)).Times(0);
+    auto test_filter =
+        std::make_unique<Filter>(config_, std::move(default_client), factory_context_);
+    test_filter->setDecoderFilterCallbacks(decoder_filter_callbacks_);
+
+    auto mock_async_client = std::make_shared<Grpc::MockAsyncClient>();
+    EXPECT_CALL(
+        factory_context_.cluster_manager_.async_client_manager_,
+        getOrCreateRawAsyncClientWithHashKey(Ref(*per_route_filter_config.grpcService()), _, true))
+        .WillOnce(Return(absl::StatusOr<Grpc::RawAsyncClientSharedPtr>(mock_async_client)));
+    Grpc::MockAsyncRequest async_request;
+    envoy::service::auth::v3::CheckRequest check_request;
+    EXPECT_CALL(*mock_async_client, sendRaw(_, _, _, _, _, _))
+        .WillOnce([&](absl::string_view, absl::string_view, Buffer::InstancePtr&& request,
+                      Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
+                      const Http::AsyncClient::RequestOptions&) -> Grpc::AsyncRequest* {
+          EXPECT_TRUE(check_request.ParseFromString(request->toString()));
+          return &async_request;
+        });
+
+    request_headers_.addCopy(Http::Headers::get().Host, "example.com");
+    request_headers_.addCopy(Http::Headers::get().Method, "GET");
+    request_headers_.addCopy(Http::Headers::get().Path, "/test");
+    request_headers_.addCopy(Http::CustomHeaders::get().Authorization, "Bearer token");
+    request_headers_.addCopy(Http::LowerCaseString("x-allowed"), "allowed");
+    request_headers_.addCopy(Http::LowerCaseString("x-not-allowed"), "secret");
+
+    EXPECT_EQ(Http::FilterHeadersStatus::StopAllIterationAndWatermark,
+              test_filter->decodeHeaders(request_headers_, false));
+    EXPECT_CALL(async_request, cancel());
+    test_filter->onDestroy();
+    return check_request;
+  }
+};
+
+// Verifies that a per-route gRPC service override of a filter-level HTTP service without
+// allowed_headers receives every request header, as documented for gRPC authorization servers.
+TEST_F(PerRouteGrpcAllowedHeadersTest, PerRouteGrpcOverrideReceivesAllHeaders) {
+  const auto check_request = sendThroughPerRouteGrpcOverride(getFilterConfig(false, true));
+  const auto& headers = check_request.attributes().request().http().headers();
+  EXPECT_EQ("Bearer token", headers.at("authorization"));
+  EXPECT_EQ("allowed", headers.at("x-allowed"));
+  EXPECT_EQ("secret", headers.at("x-not-allowed"));
+}
+
+// Verifies that a per-route gRPC service override of a filter-level HTTP service with
+// allowed_headers receives only the matching request headers, without the default HTTP headers.
+TEST_F(PerRouteGrpcAllowedHeadersTest, PerRouteGrpcOverrideUsesConfiguredAllowedHeaders) {
+  auto proto_config = getFilterConfig(false, true);
+  proto_config.mutable_allowed_headers()->add_patterns()->set_exact("x-allowed");
+  const auto check_request = sendThroughPerRouteGrpcOverride(proto_config);
+  const auto& headers = check_request.attributes().request().http().headers();
+  EXPECT_EQ("allowed", headers.at("x-allowed"));
+  EXPECT_FALSE(headers.contains("x-not-allowed"));
+  EXPECT_FALSE(headers.contains("authorization"));
+}
+
+// Verifies that the previous behavior, which sends a per-route gRPC service override only the
+// filter-level HTTP allowlist, is restored when the runtime guard is disabled.
+TEST_F(PerRouteGrpcAllowedHeadersTest, PerRouteGrpcOverrideAllowedHeadersRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.ext_authz_per_route_service_type_allowed_headers", "false"}});
+  const auto check_request = sendThroughPerRouteGrpcOverride(getFilterConfig(false, true));
+  const auto& headers = check_request.attributes().request().http().headers();
+  EXPECT_EQ("Bearer token", headers.at("authorization"));
+  EXPECT_FALSE(headers.contains("x-allowed"));
+  EXPECT_FALSE(headers.contains("x-not-allowed"));
+}
+
+// Verifies that disallowed_headers still applies to a per-route gRPC service override of a
+// filter-level HTTP service.
+TEST_F(PerRouteGrpcAllowedHeadersTest, PerRouteGrpcOverrideAppliesDisallowedHeaders) {
+  auto proto_config = getFilterConfig(false, true);
+  proto_config.mutable_disallowed_headers()->add_patterns()->set_exact("x-not-allowed");
+  const auto check_request = sendThroughPerRouteGrpcOverride(proto_config);
+  const auto& headers = check_request.attributes().request().http().headers();
+  EXPECT_EQ("allowed", headers.at("x-allowed"));
+  EXPECT_FALSE(headers.contains("x-not-allowed"));
+}
+
+// Verifies that when a per-route gRPC client of a filter-level HTTP service can't be created, the
+// filter-level HTTP client is used with the HTTP request header allowlist.
+TEST_F(HttpFilterTest, PerRouteGrpcClientCreationFailureUsesFilterLevelAllowedHeaders) {
+  initialize(getFilterConfig(false, true));
+  prepareCheck();
+
+  envoy::extensions::filters::http::ext_authz::v3::ExtAuthzPerRoute per_route_config;
+  auto* grpc_service = per_route_config.mutable_check_settings()->mutable_grpc_service();
+  grpc_service->mutable_envoy_grpc()->set_cluster_name("per_route_cluster");
+  FilterConfigPerRoute per_route_filter_config = makePerRoute(per_route_config);
+  ON_CALL(decoder_filter_callbacks_, perFilterConfigs())
+      .WillByDefault(Return(Router::RouteSpecificFilterConfigs{&per_route_filter_config}));
+  EXPECT_CALL(factory_context_.cluster_manager_.async_client_manager_,
+              getOrCreateRawAsyncClientWithHashKey(_, _, _))
+      .WillOnce(Return(absl::InternalError("failed")));
+
+  request_headers_.addCopy(Http::CustomHeaders::get().Authorization, "Bearer token");
+  request_headers_.addCopy(Http::LowerCaseString("x-not-allowed"), "secret");
+
+  EXPECT_CALL(*client_, check(_, _, _, _))
+      .WillOnce([](Filters::Common::ExtAuthz::RequestCallbacks&,
+                   const envoy::service::auth::v3::CheckRequest& check_request, Tracing::Span&,
+                   const StreamInfo::StreamInfo&) -> void {
+        const auto& headers = check_request.attributes().request().http().headers();
+        EXPECT_EQ("Bearer token", headers.at("authorization"));
+        EXPECT_FALSE(headers.contains("x-not-allowed"));
+      });
+  EXPECT_EQ(Http::FilterHeadersStatus::StopAllIterationAndWatermark,
+            filter_->decodeHeaders(request_headers_, false));
+}
+
 // Verifies that valid error response mutations are allowed when validate_mutations is true.
 TEST_F(HttpFilterTest, ValidErrorResponseWithMutations) {
   initialize(R"EOF(
