@@ -240,6 +240,7 @@ RUNTIME_GUARD(envoy_reloadable_features_response_headers_to_remove_on_1xx);
 // transport_socket_matches entry whose transport_socket config is unchanged. Disable to build a
 // new factory for every entry.
 RUNTIME_GUARD(envoy_reloadable_features_reuse_unchanged_transport_socket_factories);
+RUNTIME_GUARD(envoy_reloadable_features_router_refresh_transport_and_lb_on_retry);
 RUNTIME_GUARD(envoy_reloadable_features_sanitize_html_stats_names);
 RUNTIME_GUARD(envoy_reloadable_features_sanitize_upstream_stream_duration_header);
 RUNTIME_GUARD(envoy_reloadable_features_scope_upstream_tls_session_cache_by_sni);
