@@ -6,6 +6,7 @@
 #include "envoy/common/exception.h"
 
 #include "source/common/protobuf/utility.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/extensions/load_balancing_policies/common/load_balancer_impl.h"
 
 #include "absl/status/status.h"
@@ -35,7 +36,13 @@ ClientSideWeightedRoundRobinLbConfig::ClientSideWeightedRoundRobinLbConfig(
   metric_names_for_computing_utilization =
       std::vector<std::string>(lb_proto.metric_names_for_computing_utilization().begin(),
                                lb_proto.metric_names_for_computing_utilization().end());
-  error_utilization_penalty = lb_proto.error_utilization_penalty().value();
+  const float default_error_utilization_penalty =
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.cswrr_default_error_utilization_penalty")
+          ? 1.0f
+          : 0.0f;
+  error_utilization_penalty = PROTOBUF_GET_WRAPPED_OR_DEFAULT(lb_proto, error_utilization_penalty,
+                                                              default_error_utilization_penalty);
   blackout_period =
       std::chrono::milliseconds(PROTOBUF_GET_MS_OR_DEFAULT(lb_proto, blackout_period, 10000));
   weight_expiration_period = std::chrono::milliseconds(
