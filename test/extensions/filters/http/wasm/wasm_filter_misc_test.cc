@@ -463,6 +463,28 @@ TEST_P(WasmHttpFilterTest, SignAndVerifySignature) {
   rootContext().onTick(0);
 }
 
+TEST_P(WasmHttpFilterTest, EncryptDecrypt) {
+  if (std::get<1>(GetParam()) == "rust") {
+    // The Rust test plugin does not implement this test.
+    return;
+  }
+  setupTest("", "encrypt_decrypt");
+  setupFilter();
+  for (absl::string_view message :
+       {"A256GCM round trip succeeded", "RSA-OAEP-256 round trip succeeded",
+        "encrypt rejected both DER and PEM keys", "decrypt rejected a missing key",
+        "encrypt rejected a PEM key for A128GCM", "decrypt rejected a PEM key for A128GCM",
+        "encrypt rejected malformed arguments", "decrypt rejected malformed arguments"}) {
+    EXPECT_CALL(rootContext(), log_(spdlog::level::info, Eq(message)));
+  }
+  for (absl::string_view message :
+       {"Failed to decrypt: authentication failed.", "A512GCM is not supported.",
+        "Invalid key length for A128GCM: expected 16 bytes, got 15."}) {
+    EXPECT_CALL(rootContext(), log_(spdlog::level::err, Eq(message)));
+  }
+  rootContext().onTick(0);
+}
+
 } // namespace Wasm
 } // namespace HttpFilters
 } // namespace Extensions
