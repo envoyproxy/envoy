@@ -1408,6 +1408,12 @@ void ThreadLocalStoreImpl::evictUnused() {
     return;
   }
 
+  // Someone holds raw pointers to the metrics of the scopes they hold, e.g. a chunked admin
+  // request. The unused metrics are evicted on a later call.
+  if (eviction_pause_count_ > 0) {
+    return;
+  }
+
   auto evicted_metrics = std::make_shared<std::vector<MetricBag>>();
   {
     Thread::LockGuard lock(lock_);
@@ -1494,6 +1500,17 @@ void ThreadLocalStoreImpl::evictUnused() {
                     counters, gauges, readouts, histograms, scopes);
         });
   }
+}
+
+void ThreadLocalStoreImpl::pauseEviction() {
+  ASSERT_IS_MAIN_OR_TEST_THREAD();
+  ++eviction_pause_count_;
+}
+
+void ThreadLocalStoreImpl::resumeEviction() {
+  ASSERT_IS_MAIN_OR_TEST_THREAD();
+  ASSERT(eviction_pause_count_ > 0);
+  --eviction_pause_count_;
 }
 
 bool ThreadLocalStoreImpl::iterateScopesLockHeld(
