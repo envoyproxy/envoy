@@ -126,11 +126,11 @@ public:
 
     // Called if the initial HTTP/3 connection fails.
     // Returns true if an HTTP/3 happy eyeballs attempt can be kicked off
-    // (runtime guard is on, IPv6 and IPv6 addresses are present, happy eyeballs
+    // (runtime guard is on, IPv4 and IPv6 addresses are present, happy eyeballs
     // has not been tried yet for this wrapper, grid is not in shutdown).
     bool shouldAttemptSecondHttp3Connection();
-    // This kicks off an HTTP/3 happy eyeballs attempt, connecting to the second
-    // address in the host's address list.
+    // This kicks off an HTTP/3 happy eyeballs attempt, connecting to the first
+    // address of a different IP family in the host's address list.
     void attemptSecondHttp3Connection();
 
   private:

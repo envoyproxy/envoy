@@ -189,9 +189,12 @@ public:
 #else
         std::make_unique<PersistentQuicInfo>();
 #endif
+    const auto primary_address = address_list_.empty()
+                                     ? *Network::Utility::resolveUrl("tcp://127.0.0.1:9000")
+                                     : address_list_.front();
     host_ = std::shared_ptr<Upstream::HostImpl>(*Upstream::HostImpl::create(
-        cluster_, host_impl_hostname_, *Network::Utility::resolveUrl("tcp://127.0.0.1:9000"),
-        nullptr, nullptr, 1, std::make_shared<const envoy::config::core::v3::Locality>(),
+        cluster_, host_impl_hostname_, primary_address, nullptr, nullptr, 1,
+        std::make_shared<const envoy::config::core::v3::Locality>(),
         envoy::config::endpoint::v3::Endpoint::HealthCheckConfig::default_instance(), 0,
         envoy::config::core::v3::UNKNOWN, address_list_));
 
@@ -796,6 +799,73 @@ TEST_F(ConnectivityGridTest, ParallelConnectionsTcpConnects) {
   EXPECT_LOG_CONTAINS("trace", "http2 pool successfully connected to host 'hostname'",
                       grid_->callbacks(1)->onPoolReady(encoder_, host_, info_, std::nullopt));
   EXPECT_TRUE(grid_->isHttp3Broken());
+}
+
+// Verify HTTP/3 happy eyeballs attempts the alternate family pool even when the host address list
+// has multiple addresses of the primary family (e.g., multiple AAAA records) before the secondary
+// family.
+TEST_F(ConnectivityGridTest, TimeoutThenAlternateHttp3MultiIpv6BeforeIpv4) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.http3_happy_eyeballs", "true"}});
+
+  address_list_ = {*Network::Utility::resolveUrl("tcp://[::1]:9000"),
+                   *Network::Utility::resolveUrl("tcp://[::2]:9000"),
+                   *Network::Utility::resolveUrl("tcp://127.0.0.1:9000"),
+                   *Network::Utility::resolveUrl("tcp://127.0.0.2:9000")};
+  initialize();
+  grid_->alternate_immediate_ = false;
+  addHttp3AlternateProtocol();
+  EXPECT_EQ(grid_->http3Pool(), nullptr);
+
+  Event::MockTimer* failover_timer = new StrictMock<MockTimer>(&dispatcher_);
+  EXPECT_CALL(*failover_timer, enableTimer(std::chrono::milliseconds(300), nullptr)).Times(2);
+  EXPECT_CALL(*failover_timer, enabled()).WillRepeatedly(Return(false));
+
+  EXPECT_NE(nullptr, grid_->newStream(decoder_, callbacks_,
+                                      {/*can_send_early_data_=*/false,
+                                       /*can_use_http3_=*/true}));
+  EXPECT_NE(grid_->http3Pool(), nullptr);
+  EXPECT_EQ(grid_->http2Pool(), nullptr);
+  EXPECT_EQ(grid_->alternate(), nullptr);
+
+  // The failover timer should start both H2 and the alternate-family H3 pool.
+  failover_timer->invokeCallback();
+  EXPECT_NE(grid_->http2Pool(), nullptr);
+  EXPECT_NE(grid_->alternate(), nullptr);
+
+  // Alternate H3 succeeds, cancelling the pending primary H3 and H2 attempts.
+  EXPECT_CALL(cancel_, cancel(_)).Times(2);
+  EXPECT_CALL(callbacks_.pool_ready_, ready());
+  grid_->callbacks(2)->onPoolReady(encoder_, host_, info_, std::nullopt);
+  EXPECT_FALSE(grid_->isHttp3Broken());
+}
+
+TEST_F(ConnectivityGridTest, ImmediateH3FailureMultiIpv6BeforeIpv4TriesAlternate) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.http3_happy_eyeballs", "true"}});
+
+  address_list_ = {*Network::Utility::resolveUrl("tcp://[::1]:9000"),
+                   *Network::Utility::resolveUrl("tcp://[::2]:9000"),
+                   *Network::Utility::resolveUrl("tcp://127.0.0.1:9000")};
+  initialize();
+  grid_->alternate_immediate_ = false;
+  addHttp3AlternateProtocol();
+
+  EXPECT_NE(nullptr, grid_->newStream(decoder_, callbacks_,
+                                      {/*can_send_early_data_=*/false,
+                                       /*can_use_http3_=*/true}));
+  ASSERT_NE(grid_->http3Pool(), nullptr);
+
+  // Primary H3 failure should immediately attempt the alternate H3 pool rather than skipping to H2.
+  EXPECT_CALL(callbacks_.pool_failure_, ready()).Times(0);
+  grid_->callbacks(0)->onPoolFailure(ConnectionPool::PoolFailureReason::LocalConnectionFailure,
+                                     "reason", host_);
+  EXPECT_NE(grid_->alternate(), nullptr);
+  EXPECT_EQ(grid_->http2Pool(), nullptr);
+
+  EXPECT_CALL(callbacks_.pool_ready_, ready());
+  grid_->callbacks(1)->onPoolReady(encoder_, host_, info_, std::nullopt);
+  EXPECT_FALSE(grid_->isHttp3Broken());
 }
 
 // Test all three connections in parallel, TCP fails and H3 connecting.
