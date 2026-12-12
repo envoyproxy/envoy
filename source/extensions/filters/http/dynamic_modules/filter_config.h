@@ -25,6 +25,8 @@ namespace HttpFilters {
 constexpr absl::string_view DefaultMetricsNamespace = "dynamicmodulescustom";
 
 using OnHttpConfigDestroyType = decltype(&envoy_dynamic_module_on_http_filter_config_destroy);
+using OnHttpConfigGetSkippedHooksType =
+    decltype(&envoy_dynamic_module_on_http_filter_config_get_skipped_hooks);
 using OnHttpFilterNewType = decltype(&envoy_dynamic_module_on_http_filter_new);
 
 using OnHttpPerRouteConfigDestroyType =
@@ -109,8 +111,10 @@ public:
   // The corresponding in-module configuration.
   envoy_dynamic_module_type_http_filter_config_module_ptr in_module_config_ = nullptr;
 
-  // The function pointers for the module related to the HTTP filter. All of them are resolved
-  // during the construction of the config and made sure they are not nullptr after that.
+  // The function pointers for the module related to the HTTP filter. The required ones are resolved
+  // during the construction of the config and made sure they are not nullptr after that, except
+  // for the hooks the configuration skips. Those are nullptr, and the filter answers them without
+  // calling the module. See envoy_dynamic_module_on_http_filter_config_get_skipped_hooks.
 
   OnHttpConfigDestroyType on_http_filter_config_destroy_ = nullptr;
   OnHttpFilterNewType on_http_filter_new_ = nullptr;

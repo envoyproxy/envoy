@@ -181,6 +181,24 @@ stream complete and callout callbacks, so a module that releases a resource in o
 rely on it after a panic. A panic in a notification callback, such as a watermark or the local
 reply callback, is only logged, and the filter keeps running.
 
+With the wrapper, a panic in an HTTP filter's callout stream complete or reset callback, or in a
+downstream watermark callback, schedules the stream reset rather than resetting from inside the
+callback, since those callbacks can run inside the stream's own write or teardown, and the next
+scheduled event of the filter carries it out.
+
+Skipping HTTP filter hooks
+--------------------------
+A module serves every HTTP filter configuration that names it, so it exports each per-stream event
+hook once for all of them. A configuration whose filters answer some hooks with ``Continue`` and do
+nothing else can name them through the optional
+``envoy_dynamic_module_on_http_filter_config_get_skipped_hooks`` event hook, which Envoy calls once
+after it creates the configuration. Envoy then does not call those hooks for the configuration's
+filters, and goes on as if they had returned ``Continue``. The response headers, request and
+response body, request and response trailers and stream complete hooks can be skipped. A module
+without the hook, a configuration that returns 0, and a set that holds a bit Envoy does not define
+keep every call. The Rust SDK exposes it as ``HttpFilterConfig::skipped_hooks``, which skips
+nothing by default.
+
 Getting started
 --------------------------
 

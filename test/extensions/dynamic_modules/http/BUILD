@@ -1,9 +1,11 @@
 load(
     "//bazel:envoy_build_system.bzl",
+    "envoy_cc_benchmark_dyn_module_binary",
     "envoy_package",
 )
 load(
     "//test/extensions:extensions_build_system.bzl",
+    "envoy_extension_benchmark_test",
     "envoy_extension_cc_dyn_module_test",
     "envoy_extension_cc_test",
 )
@@ -96,11 +98,14 @@ envoy_extension_cc_dyn_module_test(
     name = "filter_test",
     srcs = ["filter_test.cc"],
     data = [
+        "//test/extensions/dynamic_modules/test_data/c:http_skipped_hooks",
         "//test/extensions/dynamic_modules/test_data/c:no_op",
+        "//test/extensions/dynamic_modules/test_data/c:no_op_no_optional_abi",
         "//test/extensions/dynamic_modules/test_data/go:http",
         "//test/extensions/dynamic_modules/test_data/go:http_integration_test",
         "//test/extensions/dynamic_modules/test_data/rust:http",
         "//test/extensions/dynamic_modules/test_data/rust:http_integration_test",
+        "//test/extensions/dynamic_modules/test_data/rust:http_skipped_hooks",
         "//test/extensions/dynamic_modules/test_data/rust:no_op",
     ] + select({
         "//bazel:asan_build": [],
@@ -228,4 +233,37 @@ envoy_extension_cc_dyn_module_test(
         "//test/test_common:logging_lib",
         "@envoy_api//envoy/extensions/filters/http/dynamic_modules/v3:pkg_cc_proto",
     ],
+)
+
+# The Rust module calls into Envoy, so the binary exports Envoy's symbols to the modules it loads.
+envoy_cc_benchmark_dyn_module_binary(
+    name = "filter_speed_test",
+    srcs = ["filter_speed_test.cc"],
+    data = [
+        "//test/extensions/dynamic_modules/test_data/c:http_skipped_hooks",
+        "//test/extensions/dynamic_modules/test_data/c:no_op",
+        "//test/extensions/dynamic_modules/test_data/rust:http_skipped_hooks",
+    ],
+    rbe_pool = {"build": "linux_x64_small"},
+    deps = [
+        "//bazel:cpp_runfiles",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/stats:isolated_store_lib",
+        "//source/extensions/dynamic_modules:abi_impl",
+        "//source/extensions/dynamic_modules:dynamic_modules_lib",
+        "//source/extensions/filters/http/dynamic_modules:abi_impl",
+        "//source/extensions/filters/http/dynamic_modules:filter_config_lib",
+        "//source/extensions/filters/http/dynamic_modules:filter_lib",
+        "//test/extensions/dynamic_modules:util",
+        "//test/mocks/server:server_factory_context_mocks",
+        "//test/test_common:environment_lib",
+        "//test/test_common:utility_lib",
+        "@benchmark",
+    ],
+)
+
+envoy_extension_benchmark_test(
+    name = "filter_speed_test_benchmark_test",
+    benchmark_binary = "filter_speed_test",
+    extension_names = ["envoy.filters.http.dynamic_modules"],
 )
