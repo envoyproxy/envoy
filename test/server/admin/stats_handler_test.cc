@@ -1392,7 +1392,8 @@ TEST_F(ThreadedTest, Threaded) {
   real_threads_.runOnAllWorkersBlocking([this]() {
     for (uint32_t i = 0; i < NumIters; ++i) {
       addStats();
-      statsEndpoint();
+      // Admin requests run on the main thread, and pauseEviction() asserts that.
+      real_threads_.runOnMainBlocking([this]() { statsEndpoint(); });
     }
   });
 
