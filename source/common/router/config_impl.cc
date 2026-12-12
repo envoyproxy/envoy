@@ -535,60 +535,9 @@ RouteEntryImplBase::RouteEntryImplBase(const CommonVirtualHostSharedPtr& vhost,
                                        Server::Configuration::ServerFactoryContext& factory_context,
                                        ProtobufMessage::ValidationVisitor& validator,
                                        Init::Manager& init_manager, absl::Status& creation_status)
-    : path_matcher_(
-          THROW_OR_RETURN_VALUE(buildPathMatcher(route, validator), PathMatcherSharedPtr)),
-      prefix_rewrite_(route.route().prefix_rewrite()),
-      path_rewriter_(
-          THROW_OR_RETURN_VALUE(buildPathRewriter(route, validator), PathRewriterSharedPtr)),
-      host_rewrite_(route.route().host_rewrite_literal()),
-      host_rewrite_header_(route.route().host_rewrite_header()),
-      host_rewrite_path_regex_(
-          route.route().has_host_rewrite_path_regex()
-              ? THROW_OR_RETURN_VALUE(
-                    Regex::Utility::parseRegex(route.route().host_rewrite_path_regex().pattern(),
-                                               factory_context.regexEngine()),
-                    Regex::CompiledMatcherPtr)
-              : nullptr),
-      host_rewrite_path_regex_substitution_(
-          route.route().has_host_rewrite_path_regex()
-              ? route.route().host_rewrite_path_regex().substitution()
-              : ""),
-      vhost_(vhost), cluster_name_(route.route().cluster()),
+    : vhost_(vhost), cluster_name_(route.route().cluster()), route_name_(route.name()),
       timeout_(PROTOBUF_GET_MS_OR_DEFAULT(route.route(), timeout, DEFAULT_ROUTE_TIMEOUT_MS)),
-      optional_timeouts_(buildOptionalTimeouts(route.route())), loader_(factory_context.runtime()),
-      runtime_(loadRuntimeData(route.match())),
-      redirect_config_(
-          route.has_redirect()
-              ? THROW_OR_RETURN_VALUE(createRedirectConfig(route, factory_context.regexEngine()),
-                                      std::unique_ptr<::Envoy::Http::Utility::RedirectConfig>)
-              : nullptr),
-      hedge_policy_(buildHedgePolicy(vhost->hedgePolicy(), route.route())),
-      internal_redirect_policy_(
-          THROW_OR_RETURN_VALUE(buildInternalRedirectPolicy(route.route(), validator, route.name()),
-                                std::unique_ptr<InternalRedirectPolicyImpl>)),
-      config_headers_(
-          Http::HeaderUtility::buildHeaderDataVector(route.match().headers(), factory_context)),
-      dynamic_metadata_([&]() {
-        std::vector<Envoy::Matchers::MetadataMatcher> vec;
-        for (const auto& elt : route.match().dynamic_metadata()) {
-          vec.emplace_back(elt, factory_context);
-        }
-        return vec;
-      }()),
-      filter_state_([&]() {
-        std::vector<Envoy::Matchers::FilterStateMatcher> vec;
-        vec.reserve(route.match().filter_state().size());
-        for (const auto& elt : route.match().filter_state()) {
-          Envoy::Matchers::FilterStateMatcherPtr match = THROW_OR_RETURN_VALUE(
-              Envoy::Matchers::FilterStateMatcher::create(elt, factory_context),
-              Envoy::Matchers::FilterStateMatcherPtr);
-          vec.emplace_back(std::move(*match));
-        }
-        return vec;
-      }()),
-      opaque_config_(parseOpaqueConfig(route)), decorator_(parseDecorator(route)),
-      route_tracing_(parseRouteTracing(route)), route_name_(route.name()),
-      time_source_(factory_context.mainThreadDispatcher().timeSource()),
+      idle_timeout_(PROTOBUF_GET_MS_OR_DEFAULT(route.route(), idle_timeout, 0)),
       request_body_buffer_limit_(getRequestBodyBufferLimit(vhost, route)),
       direct_response_code_(ConfigUtility::parseDirectResponseCode(route)),
       cluster_not_found_response_code_(ConfigUtility::parseClusterNotFoundResponseCode(
@@ -598,7 +547,95 @@ RouteEntryImplBase::RouteEntryImplBase(const CommonVirtualHostSharedPtr& vhost,
       append_xfh_(route.route().append_x_forwarded_host()),
       using_new_timeouts_(route.route().has_max_stream_duration()),
       match_grpc_(route.match().has_grpc()),
-      case_sensitive_(PROTOBUF_GET_WRAPPED_OR_DEFAULT(route.match(), case_sensitive, true)) {
+      case_sensitive_(PROTOBUF_GET_WRAPPED_OR_DEFAULT(route.match(), case_sensitive, true)),
+      include_vh_rate_limits_(
+          PROTOBUF_GET_WRAPPED_OR_DEFAULT(route.route(), include_vh_rate_limits, false)),
+      has_idle_timeout_(route.route().has_idle_timeout()) {
+
+  if (auto path_matcher =
+          THROW_OR_RETURN_VALUE(buildPathMatcher(route, validator), PathMatcherSharedPtr);
+      path_matcher != nullptr) {
+    ensureMatchFields().path_matcher_ = std::move(path_matcher);
+  }
+
+  if (!route.route().prefix_rewrite().empty()) {
+    ensureRewriteFields().prefix_rewrite_ = route.route().prefix_rewrite();
+  }
+  if (auto path_rewriter =
+          THROW_OR_RETURN_VALUE(buildPathRewriter(route, validator), PathRewriterSharedPtr);
+      path_rewriter != nullptr) {
+    ensureRewriteFields().path_rewriter_ = std::move(path_rewriter);
+  }
+  if (!route.route().host_rewrite_literal().empty()) {
+    ensureRewriteFields().host_rewrite_ = route.route().host_rewrite_literal();
+  }
+  if (!route.route().host_rewrite_header().empty()) {
+    ensureRewriteFields().host_rewrite_header_ =
+        Http::LowerCaseString(route.route().host_rewrite_header());
+  }
+  if (route.route().has_host_rewrite_path_regex()) {
+    auto& rw = ensureRewriteFields();
+    rw.host_rewrite_path_regex_ = THROW_OR_RETURN_VALUE(
+        Regex::Utility::parseRegex(route.route().host_rewrite_path_regex().pattern(),
+                                   factory_context.regexEngine()),
+        Regex::CompiledMatcherPtr);
+    rw.host_rewrite_path_regex_substitution_ =
+        route.route().host_rewrite_path_regex().substitution();
+  }
+
+  if (auto timeouts = buildOptionalTimeouts(route.route()); timeouts.has_value()) {
+    ensureActionFields().optional_timeouts_ = std::move(*timeouts);
+  }
+  if (auto runtime_data = loadRuntimeData(route.match()); runtime_data != nullptr) {
+    ensureMatchFields().runtime_ = std::move(runtime_data);
+  }
+  if (route.has_redirect()) {
+    ensureActionFields().redirect_config_ =
+        THROW_OR_RETURN_VALUE(createRedirectConfig(route, factory_context.regexEngine()),
+                              std::unique_ptr<::Envoy::Http::Utility::RedirectConfig>);
+  }
+  if (auto hedge_policy = buildHedgePolicy(vhost->hedgePolicy(), route.route());
+      hedge_policy != nullptr) {
+    ensureActionFields().hedge_policy_ = std::move(hedge_policy);
+  }
+  if (auto internal_redirect_policy =
+          THROW_OR_RETURN_VALUE(buildInternalRedirectPolicy(route.route(), validator, route.name()),
+                                std::unique_ptr<InternalRedirectPolicyImpl>);
+      internal_redirect_policy != nullptr) {
+    ensureActionFields().internal_redirect_policy_ = std::move(internal_redirect_policy);
+  }
+
+  if (!route.match().headers().empty()) {
+    ensureMatchFields().config_headers_ =
+        Http::HeaderUtility::buildHeaderDataVector(route.match().headers(), factory_context);
+  }
+  if (!route.match().dynamic_metadata().empty()) {
+    auto& dynamic_metadata = ensureMatchFields().dynamic_metadata_;
+    dynamic_metadata.reserve(route.match().dynamic_metadata().size());
+    for (const auto& elt : route.match().dynamic_metadata()) {
+      dynamic_metadata.emplace_back(elt, factory_context);
+    }
+  }
+  if (!route.match().filter_state().empty()) {
+    auto& filter_state = ensureMatchFields().filter_state_;
+    filter_state.reserve(route.match().filter_state().size());
+    for (const auto& elt : route.match().filter_state()) {
+      Envoy::Matchers::FilterStateMatcherPtr match =
+          THROW_OR_RETURN_VALUE(Envoy::Matchers::FilterStateMatcher::create(elt, factory_context),
+                                Envoy::Matchers::FilterStateMatcherPtr);
+      filter_state.emplace_back(std::move(*match));
+    }
+  }
+
+  if (auto opaque_config = parseOpaqueConfig(route); !opaque_config.empty()) {
+    ensureActionFields().opaque_config_ = std::move(opaque_config);
+  }
+  if (auto decorator = parseDecorator(route); decorator != nullptr) {
+    ensureActionFields().decorator_ = std::move(decorator);
+  }
+  if (auto route_tracing = parseRouteTracing(route); route_tracing != nullptr) {
+    ensureActionFields().route_tracing_ = std::move(route_tracing);
+  }
 
   auto config_or_error = PerFilterConfigs::create(route.typed_per_filter_config(), factory_context,
                                                   validator, init_manager);
@@ -618,7 +655,7 @@ RouteEntryImplBase::RouteEntryImplBase(const CommonVirtualHostSharedPtr& vhost,
         [](absl::string_view data) { return std::make_shared<std::string>(data); },
         vhost_->globalRouteConfig().maxDirectResponseBodySizeBytes());
     SET_AND_RETURN_IF_NOT_OK(provider_or_error.status(), creation_status);
-    direct_response_body_provider_ = std::move(provider_or_error.value());
+    ensureActionFields().direct_response_body_provider_ = std::move(provider_or_error.value());
   }
 
   if (route.direct_response().has_body_format()) {
@@ -627,16 +664,17 @@ RouteEntryImplBase::RouteEntryImplBase(const CommonVirtualHostSharedPtr& vhost,
     auto formatter_or_error = Formatter::SubstitutionFormatStringUtils::fromProtoConfig(
         route.direct_response().body_format(), generic_context);
     SET_AND_RETURN_IF_NOT_OK(formatter_or_error.status(), creation_status);
-    direct_response_body_formatter_ = std::move(formatter_or_error.value());
+    auto& action = ensureActionFields();
+    action.direct_response_body_formatter_ = std::move(formatter_or_error.value());
     // Capture the content_type from body_format, using the same defaulting logic as
     // local_reply.cc BodyFormatter: explicit content_type > JSON format default > empty
     // (text/plain).
     const auto& body_format = route.direct_response().body_format();
     if (!body_format.content_type().empty()) {
-      direct_response_content_type_ = body_format.content_type();
+      action.direct_response_content_type_ = body_format.content_type();
     } else if (body_format.format_case() ==
                envoy::config::core::v3::SubstitutionFormatString::FormatCase::kJsonFormat) {
-      direct_response_content_type_ = Http::Headers::get().ContentTypeValues.Json;
+      action.direct_response_content_type_ = Http::Headers::get().ContentTypeValues.Json;
     }
     // else: leave empty; sendLocalReply will use its default "text/plain"
   }
@@ -645,127 +683,141 @@ RouteEntryImplBase::RouteEntryImplBase(const CommonVirtualHostSharedPtr& vhost,
     auto parser_or_error =
         HeaderParser::configure(route.request_headers_to_add(), route.request_headers_to_remove());
     SET_AND_RETURN_IF_NOT_OK(parser_or_error.status(), creation_status);
-    request_headers_parser_ = std::move(parser_or_error.value());
+    ensureActionFields().request_headers_parser_ = std::move(parser_or_error.value());
   }
   if (!route.response_headers_to_add().empty() || !route.response_headers_to_remove().empty()) {
     auto parser_or_error = HeaderParser::configure(route.response_headers_to_add(),
                                                    route.response_headers_to_remove());
     SET_AND_RETURN_IF_NOT_OK(parser_or_error.status(), creation_status);
-    response_headers_parser_ = std::move(parser_or_error.value());
+    ensureActionFields().response_headers_parser_ = std::move(parser_or_error.value());
   }
   if (route.has_metadata()) {
-    metadata_ = std::make_unique<RouteMetadataPack>(route.metadata());
+    ensureActionFields().metadata_ = std::make_unique<RouteMetadataPack>(route.metadata());
   }
   if (route.route().has_metadata_match()) {
     const auto filter_it = route.route().metadata_match().filter_metadata().find(
         Envoy::Config::MetadataFilters::get().ENVOY_LB);
     if (filter_it != route.route().metadata_match().filter_metadata().end()) {
-      metadata_match_criteria_ = std::make_unique<MetadataMatchCriteriaImpl>(filter_it->second);
+      ensureActionFields().metadata_match_criteria_ =
+          std::make_unique<MetadataMatchCriteriaImpl>(filter_it->second);
     }
   }
 
-  shadow_policies_.reserve(route.route().request_mirror_policies().size());
-  for (const auto& mirror_policy_config : route.route().request_mirror_policies()) {
-    auto policy_or_error = ShadowPolicyImpl::create(mirror_policy_config, factory_context);
-    SET_AND_RETURN_IF_NOT_OK(policy_or_error.status(), creation_status);
-    shadow_policies_.push_back(std::move(policy_or_error.value()));
-  }
-
-  // Inherit policies from the virtual host, which might be from the route config.
-  if (shadow_policies_.empty()) {
-    shadow_policies_ = vhost->shadowPolicies();
+  if (!route.route().request_mirror_policies().empty()) {
+    auto& shadow_policies = ensureActionFields().shadow_policies_;
+    shadow_policies.reserve(route.route().request_mirror_policies().size());
+    for (const auto& mirror_policy_config : route.route().request_mirror_policies()) {
+      auto policy_or_error = ShadowPolicyImpl::create(mirror_policy_config, factory_context);
+      SET_AND_RETURN_IF_NOT_OK(policy_or_error.status(), creation_status);
+      shadow_policies.push_back(std::move(policy_or_error.value()));
+    }
   }
 
   if (route.route().has_weighted_clusters()) {
-    cluster_specifier_plugin_ = std::make_shared<WeightedClusterSpecifierPlugin>(
-        route.route().weighted_clusters(), metadata_match_criteria_.get(), route_name_,
-        factory_context, init_manager, creation_status);
+    const MetadataMatchCriteria* metadata_match =
+        action_fields_ != nullptr ? action_fields_->metadata_match_criteria_.get() : nullptr;
+    ensureActionFields().cluster_specifier_plugin_ =
+        std::make_shared<WeightedClusterSpecifierPlugin>(
+            route.route().weighted_clusters(), metadata_match, route_name_, factory_context,
+            init_manager, creation_status);
     RETURN_ONLY_IF_NOT_OK_REF(creation_status);
   } else if (route.route().has_inline_cluster_specifier_plugin()) {
     auto plugin_or_error = getClusterSpecifierPluginByTheProto(
         route.route().inline_cluster_specifier_plugin(), validator, factory_context);
     SET_AND_RETURN_IF_NOT_OK(plugin_or_error.status(), creation_status);
-    cluster_specifier_plugin_ = std::move(plugin_or_error.value());
+    ensureActionFields().cluster_specifier_plugin_ = std::move(plugin_or_error.value());
   } else if (route.route().has_cluster_specifier_plugin()) {
     auto plugin_or_error = vhost_->globalRouteConfig().clusterSpecifierPlugin(
         route.route().cluster_specifier_plugin());
     SET_AND_RETURN_IF_NOT_OK(plugin_or_error.status(), creation_status);
-    cluster_specifier_plugin_ = std::move(plugin_or_error.value());
+    ensureActionFields().cluster_specifier_plugin_ = std::move(plugin_or_error.value());
   } else if (route.route().has_cluster_header()) {
-    cluster_specifier_plugin_ =
+    ensureActionFields().cluster_specifier_plugin_ =
         std::make_shared<HeaderClusterSpecifierPlugin>(route.route().cluster_header());
   }
 
-  for (const auto& query_parameter : route.match().query_parameters()) {
-    config_query_parameters_.push_back(
-        std::make_unique<ConfigUtility::QueryParameterMatcher>(query_parameter, factory_context));
+  if (!route.match().query_parameters().empty()) {
+    auto& query_parameters = ensureMatchFields().config_query_parameters_;
+    query_parameters.reserve(route.match().query_parameters().size());
+    for (const auto& query_parameter : route.match().query_parameters()) {
+      query_parameters.push_back(
+          std::make_unique<ConfigUtility::QueryParameterMatcher>(query_parameter, factory_context));
+    }
   }
 
-  for (const auto& cookie_matcher : route.match().cookies()) {
-    config_cookies_.push_back(
-        std::make_unique<ConfigUtility::CookieMatcher>(cookie_matcher, factory_context));
+  if (!route.match().cookies().empty()) {
+    auto& cookies = ensureMatchFields().config_cookies_;
+    cookies.reserve(route.match().cookies().size());
+    for (const auto& cookie_matcher : route.match().cookies()) {
+      cookies.push_back(
+          std::make_unique<ConfigUtility::CookieMatcher>(cookie_matcher, factory_context));
+    }
   }
 
   if (!route.route().hash_policy().empty()) {
-    hash_policy_ = THROW_OR_RETURN_VALUE(
+    ensureActionFields().hash_policy_ = THROW_OR_RETURN_VALUE(
         Http::HashPolicyImpl::create(route.route().hash_policy(), factory_context.regexEngine()),
         std::unique_ptr<Http::HashPolicyImpl>);
   }
 
   if (route.match().has_tls_context()) {
-    tls_context_match_criteria_ =
+    ensureMatchFields().tls_context_match_criteria_ =
         std::make_unique<TlsContextMatchCriteriaImpl>(route.match().tls_context());
   }
 
   if (!route.route().rate_limits().empty()) {
-    rate_limit_policy_ = std::make_unique<RateLimitPolicyImpl>(route.route().rate_limits(),
-                                                               factory_context, creation_status);
+    ensureActionFields().rate_limit_policy_ = std::make_unique<RateLimitPolicyImpl>(
+        route.route().rate_limits(), factory_context, creation_status);
     if (!creation_status.ok()) {
       return;
     }
   }
 
-  // Returns true if include_vh_rate_limits is explicitly set to true otherwise it defaults to false
-  // which is similar to VhRateLimitOptions::Override and will only use virtual host rate limits if
-  // the route is empty
-  include_vh_rate_limits_ =
-      PROTOBUF_GET_WRAPPED_OR_DEFAULT(route.route(), include_vh_rate_limits, false);
-
   if (route.route().has_cors()) {
-    cors_policy_ = std::make_unique<CorsPolicyImpl>(route.route().cors(), factory_context);
+    ensureActionFields().cors_policy_ =
+        std::make_unique<CorsPolicyImpl>(route.route().cors(), factory_context);
   }
-  for (const auto& upgrade_config : route.route().upgrade_configs()) {
-    const bool enabled = upgrade_config.has_enabled() ? upgrade_config.enabled().value() : true;
-    const bool success =
-        upgrade_map_
-            .emplace(std::make_pair(
-                Envoy::Http::LowerCaseString(upgrade_config.upgrade_type()).get(), enabled))
-            .second;
-    if (!success) {
-      creation_status = absl::InvalidArgumentError(
-          absl::StrCat("Duplicate upgrade ", upgrade_config.upgrade_type()));
-      return;
-    }
-    if (upgrade_config.has_connect_config()) {
-      if (absl::EqualsIgnoreCase(upgrade_config.upgrade_type(),
-                                 Http::Headers::get().MethodValues.Connect) ||
-          absl::EqualsIgnoreCase(upgrade_config.upgrade_type(),
-                                 Http::Headers::get().UpgradeValues.ConnectUdp)) {
-        connect_config_ = std::make_unique<ConnectConfig>(upgrade_config.connect_config());
-      } else {
-        creation_status = absl::InvalidArgumentError(absl::StrCat(
-            "Non-CONNECT upgrade type ", upgrade_config.upgrade_type(), " has ConnectConfig"));
+  if (!route.route().upgrade_configs().empty()) {
+    auto& action = ensureActionFields();
+    for (const auto& upgrade_config : route.route().upgrade_configs()) {
+      const bool enabled = upgrade_config.has_enabled() ? upgrade_config.enabled().value() : true;
+      const bool success =
+          action.upgrade_map_
+              .emplace(std::make_pair(
+                  Envoy::Http::LowerCaseString(upgrade_config.upgrade_type()).get(), enabled))
+              .second;
+      if (!success) {
+        creation_status = absl::InvalidArgumentError(
+            absl::StrCat("Duplicate upgrade ", upgrade_config.upgrade_type()));
         return;
+      }
+      if (upgrade_config.has_connect_config()) {
+        if (absl::EqualsIgnoreCase(upgrade_config.upgrade_type(),
+                                   Http::Headers::get().MethodValues.Connect) ||
+            absl::EqualsIgnoreCase(upgrade_config.upgrade_type(),
+                                   Http::Headers::get().UpgradeValues.ConnectUdp)) {
+          action.connect_config_ = std::make_unique<ConnectConfig>(upgrade_config.connect_config());
+        } else {
+          creation_status = absl::InvalidArgumentError(absl::StrCat(
+              "Non-CONNECT upgrade type ", upgrade_config.upgrade_type(), " has ConnectConfig"));
+          return;
+        }
       }
     }
   }
 
+  const bool has_path_rewriter =
+      rewrite_fields_ != nullptr && rewrite_fields_->path_rewriter_ != nullptr;
+  const bool has_prefix_rewrite =
+      rewrite_fields_ != nullptr && !rewrite_fields_->prefix_rewrite_.empty();
+  const bool has_path_matcher = match_fields_ != nullptr && match_fields_->path_matcher_ != nullptr;
+
   int num_rewrite_polices = 0;
-  if (path_rewriter_ != nullptr) {
+  if (has_path_rewriter) {
     ++num_rewrite_polices;
   }
 
-  if (!prefix_rewrite_.empty()) {
+  if (has_prefix_rewrite) {
     ++num_rewrite_polices;
   }
 
@@ -783,14 +835,14 @@ RouteEntryImplBase::RouteEntryImplBase(const CommonVirtualHostSharedPtr& vhost,
     return;
   }
 
-  if (!prefix_rewrite_.empty() && path_matcher_ != nullptr) {
+  if (has_prefix_rewrite && has_path_matcher) {
     creation_status =
         absl::InvalidArgumentError("Cannot use prefix_rewrite with matcher extension");
     return;
   }
 
-  if (redirect_config_ != nullptr && !redirect_config_->prefix_rewrite_redirect_.empty() &&
-      path_matcher_ != nullptr) {
+  if (action_fields_ != nullptr && action_fields_->redirect_config_ != nullptr &&
+      !action_fields_->redirect_config_->prefix_rewrite_redirect_.empty() && has_path_matcher) {
     if (Runtime::runtimeFeatureEnabled(
             "envoy.reloadable_features.disallow_redirect_prefix_rewrite_with_path_match_policy")) {
       creation_status =
@@ -801,10 +853,11 @@ RouteEntryImplBase::RouteEntryImplBase(const CommonVirtualHostSharedPtr& vhost,
 
   if (route.route().has_regex_rewrite()) {
     auto rewrite_spec = route.route().regex_rewrite();
-    regex_rewrite_ = THROW_OR_RETURN_VALUE(
+    auto& rw = ensureRewriteFields();
+    rw.regex_rewrite_ = THROW_OR_RETURN_VALUE(
         Regex::Utility::parseRegex(rewrite_spec.pattern(), factory_context.regexEngine()),
         Regex::CompiledMatcherPtr);
-    regex_rewrite_substitution_ = rewrite_spec.substitution();
+    rw.regex_rewrite_substitution_ = rewrite_spec.substitution();
   }
 
   if (!route.route().path_rewrite().empty()) {
@@ -814,12 +867,12 @@ RouteEntryImplBase::RouteEntryImplBase(const CommonVirtualHostSharedPtr& vhost,
           absl::StrCat("Failed to create path rewrite formatter: ", formatter_or.status()));
       return;
     }
-    path_rewrite_formatter_ = std::move(formatter_or.value());
+    ensureRewriteFields().path_rewrite_formatter_ = std::move(formatter_or.value());
   }
 
-  if (path_rewriter_ != nullptr) {
-    SET_AND_RETURN_IF_NOT_OK(path_rewriter_->isCompatiblePathMatcher(path_matcher_),
-                             creation_status);
+  if (has_path_rewriter) {
+    SET_AND_RETURN_IF_NOT_OK(
+        rewrite_fields_->path_rewriter_->isCompatiblePathMatcher(pathMatcher()), creation_status);
   }
 
   if (!route.route().host_rewrite().empty()) {
@@ -830,19 +883,20 @@ RouteEntryImplBase::RouteEntryImplBase(const CommonVirtualHostSharedPtr& vhost,
           absl::StrCat("Failed to create host rewrite formatter: ", formatter_or.status()));
       return;
     }
-    host_rewrite_formatter_ = std::move(formatter_or.value());
+    ensureRewriteFields().host_rewrite_formatter_ = std::move(formatter_or.value());
   }
 
-  if (redirect_config_ != nullptr && redirect_config_->path_redirect_has_query_ &&
-      redirect_config_->strip_query_) {
+  if (action_fields_ != nullptr && action_fields_->redirect_config_ != nullptr &&
+      action_fields_->redirect_config_->path_redirect_has_query_ &&
+      action_fields_->redirect_config_->strip_query_) {
     ENVOY_LOG(debug,
               "`strip_query` is set to true, but `path_redirect` contains query string and it will "
               "not be stripped: {}",
-              redirect_config_->path_redirect_);
+              action_fields_->redirect_config_->path_redirect_);
   }
 
   if (!route.stat_prefix().empty()) {
-    route_stats_context_ = std::make_unique<RouteStatsContextImpl>(
+    ensureActionFields().route_stats_context_ = std::make_unique<RouteStatsContextImpl>(
         vhost->statsScope(), factory_context.routerContext().routeStatNames(), vhost->statName(),
         route.stat_prefix());
   }
@@ -857,20 +911,52 @@ RouteEntryImplBase::RouteEntryImplBase(const CommonVirtualHostSharedPtr& vhost,
     early_data_policy_ = std::make_unique<DefaultEarlyDataPolicy>(/*allow_safe_request*/ true);
   }
 
-  RouteBuilderImpl route_builder(vhost, factory_context, validator, init_manager);
-  RouteSpecifierFactoryContextImpl specifier_context(factory_context, route_builder);
-  auto route_specifiers_or_error =
-      createRouteSpecifiers(route.route_specifiers(), specifier_context);
-  SET_AND_RETURN_IF_NOT_OK(route_specifiers_or_error.status(), creation_status);
-  route_specifiers_ = std::move(route_specifiers_or_error.value());
+  if (!route.route_specifiers().empty()) {
+    RouteBuilderImpl route_builder(vhost, factory_context, validator, init_manager);
+    RouteSpecifierFactoryContextImpl specifier_context(factory_context, route_builder);
+    auto route_specifiers_or_error =
+        createRouteSpecifiers(route.route_specifiers(), specifier_context);
+    SET_AND_RETURN_IF_NOT_OK(route_specifiers_or_error.status(), creation_status);
+    ensureActionFields().route_specifiers_ = std::move(route_specifiers_or_error.value());
+  }
+}
+
+const PathMatcherSharedPtr& RouteEntryImplBase::pathMatcher() const {
+  if (match_fields_ != nullptr) {
+    return match_fields_->path_matcher_;
+  }
+  CONSTRUCT_ON_FIRST_USE(PathMatcherSharedPtr);
+}
+
+const PathRewriterSharedPtr& RouteEntryImplBase::pathRewriter() const {
+  if (rewrite_fields_ != nullptr) {
+    return rewrite_fields_->path_rewriter_;
+  }
+  CONSTRUCT_ON_FIRST_USE(PathRewriterSharedPtr);
+}
+
+const std::multimap<std::string, std::string>& RouteEntryImplBase::opaqueConfig() const {
+  if (action_fields_ != nullptr) {
+    return action_fields_->opaque_config_;
+  }
+  using OpaqueConfigMap = std::multimap<std::string, std::string>;
+  CONSTRUCT_ON_FIRST_USE(OpaqueConfigMap);
+}
+
+const RouteEntry::UpgradeMap& RouteEntryImplBase::upgradeMap() const {
+  if (action_fields_ != nullptr) {
+    return action_fields_->upgrade_map_;
+  }
+  CONSTRUCT_ON_FIRST_USE(RouteEntry::UpgradeMap);
 }
 
 bool RouteEntryImplBase::evaluateRuntimeMatch(const uint64_t random_value) const {
-  return runtime_ == nullptr
+  ASSERT(match_fields_ != nullptr);
+  return match_fields_->runtime_ == nullptr
              ? true
-             : loader_.snapshot().featureEnabled(runtime_->fractional_runtime_key_,
-                                                 runtime_->fractional_runtime_default_,
-                                                 random_value);
+             : vhost_->globalRouteConfig().runtime().snapshot().featureEnabled(
+                   match_fields_->runtime_->fractional_runtime_key_,
+                   match_fields_->runtime_->fractional_runtime_default_, random_value);
 }
 
 std::string RouteEntryImplBase::sanitizePathBeforePathMatching(const absl::string_view path) const {
@@ -910,24 +996,25 @@ bool RouteEntryImplBase::evaluateTlsContextMatch(const StreamInfo::StreamInfo& s
 }
 
 bool RouteEntryImplBase::isRedirect() const {
-  if (!isDirectResponse()) {
+  if (!isDirectResponse() || action_fields_ == nullptr ||
+      action_fields_->redirect_config_ == nullptr) {
     return false;
   }
-  if (redirect_config_ == nullptr) {
-    return false;
-  }
-  return !redirect_config_->host_redirect_.empty() || !redirect_config_->path_redirect_.empty() ||
-         !redirect_config_->prefix_rewrite_redirect_.empty() ||
-         redirect_config_->regex_rewrite_redirect_ != nullptr ||
-         redirect_config_->path_rewrite_formatter_ != nullptr;
+  const auto& redirect_config = *action_fields_->redirect_config_;
+  return !redirect_config.host_redirect_.empty() || !redirect_config.path_redirect_.empty() ||
+         !redirect_config.prefix_rewrite_redirect_.empty() ||
+         redirect_config.regex_rewrite_redirect_ != nullptr ||
+         redirect_config.path_rewrite_formatter_ != nullptr;
 }
 
 bool RouteEntryImplBase::matchRoute(const RouteMatchContext& route_match_context,
                                     const StreamInfo::StreamInfo& stream_info,
                                     uint64_t random_value) const {
-  bool matches = true;
+  if (match_fields_ == nullptr) {
+    return !match_grpc_ || route_match_context.isGrpc();
+  }
 
-  matches &= evaluateRuntimeMatch(random_value);
+  bool matches = evaluateRuntimeMatch(random_value);
   if (!matches) {
     // No need to waste further cycles calculating a route match.
     return false;
@@ -940,27 +1027,28 @@ bool RouteEntryImplBase::matchRoute(const RouteMatchContext& route_match_context
   }
 
   const Http::RequestHeaderMap& headers = route_match_context.headers();
-  matches &= Http::HeaderUtility::matchHeaders(headers, config_headers_);
+  matches &= Http::HeaderUtility::matchHeaders(headers, match_fields_->config_headers_);
   if (!matches) {
     return false;
   }
-  if (!config_query_parameters_.empty()) {
+  if (!match_fields_->config_query_parameters_.empty()) {
     matches &= ConfigUtility::matchQueryParams(route_match_context.queryParams(),
-                                               config_query_parameters_);
+                                               match_fields_->config_query_parameters_);
     if (!matches) {
       return false;
     }
   }
 
-  if (!config_cookies_.empty()) {
-    if (!ConfigUtility::matchCookies(route_match_context.cookies(), config_cookies_)) {
+  if (!match_fields_->config_cookies_.empty()) {
+    if (!ConfigUtility::matchCookies(route_match_context.cookies(),
+                                     match_fields_->config_cookies_)) {
       return false;
     }
   }
 
   matches &= evaluateTlsContextMatch(stream_info);
 
-  for (const auto& m : dynamic_metadata_) {
+  for (const auto& m : match_fields_->dynamic_metadata_) {
     if (!matches) {
       // No need to check anymore as all dynamic metadata matchers must match for a match to occur.
       break;
@@ -968,7 +1056,7 @@ bool RouteEntryImplBase::matchRoute(const RouteMatchContext& route_match_context
     matches &= m.match(stream_info.dynamicMetadata());
   }
 
-  for (const auto& m : filter_state_) {
+  for (const auto& m : match_fields_->filter_state_) {
     if (!matches) {
       // No need to check anymore as all filter state matchers must match for a match to occur.
       break;
@@ -984,13 +1072,14 @@ const std::string& RouteEntryImplBase::clusterName() const { return cluster_name
 void RouteEntryImplBase::finalizePathHeaderForRedirect(Http::RequestHeaderMap& headers,
                                                        absl::string_view matched_path,
                                                        bool keep_old_path) const {
-  if (redirect_config_ == nullptr) {
+  if (action_fields_ == nullptr || action_fields_->redirect_config_ == nullptr) {
     return;
   }
+  const auto& redirect_config = *action_fields_->redirect_config_;
   const std::optional<std::string> new_path = rewritePathByPrefixOrRegex(
-      headers.getPathValue(), matched_path, redirect_config_->prefix_rewrite_redirect_,
-      redirect_config_->regex_rewrite_redirect_.get(),
-      redirect_config_->regex_rewrite_redirect_substitution_, std::numeric_limits<size_t>::max());
+      headers.getPathValue(), matched_path, redirect_config.prefix_rewrite_redirect_,
+      redirect_config.regex_rewrite_redirect_.get(),
+      redirect_config.regex_rewrite_redirect_substitution_, std::numeric_limits<size_t>::max());
 
   // A missing new_path means there is no rewrite or the rewrite fails. Then we do nothing.
   if (new_path.has_value()) {
@@ -1020,22 +1109,27 @@ void RouteEntryImplBase::finalizeHostHeader(Http::RequestHeaderMap& headers,
                                             const Formatter::Context& context,
                                             const StreamInfo::StreamInfo& stream_info,
                                             bool keep_old_host) const {
+  if (rewrite_fields_ == nullptr) {
+    return;
+  }
+
   absl::string_view hostname;
   std::string buffer;
 
-  if (!host_rewrite_.empty()) {
-    hostname = host_rewrite_;
-  } else if (!host_rewrite_header_.get().empty()) {
-    if (const auto header = headers.get(host_rewrite_header_); !header.empty()) {
+  if (!rewrite_fields_->host_rewrite_.empty()) {
+    hostname = rewrite_fields_->host_rewrite_;
+  } else if (!rewrite_fields_->host_rewrite_header_.get().empty()) {
+    if (const auto header = headers.get(rewrite_fields_->host_rewrite_header_); !header.empty()) {
       hostname = header[0]->value().getStringView();
     }
-  } else if (host_rewrite_path_regex_) {
+  } else if (rewrite_fields_->host_rewrite_path_regex_) {
     absl::string_view path = headers.getPathValue();
-    buffer = host_rewrite_path_regex_->replaceAll(Http::PathUtil::removeQueryAndFragment(path),
-                                                  host_rewrite_path_regex_substitution_);
+    buffer = rewrite_fields_->host_rewrite_path_regex_->replaceAll(
+        Http::PathUtil::removeQueryAndFragment(path),
+        rewrite_fields_->host_rewrite_path_regex_substitution_);
     hostname = buffer;
-  } else if (host_rewrite_formatter_) {
-    buffer = host_rewrite_formatter_->format(context, stream_info);
+  } else if (rewrite_fields_->host_rewrite_formatter_) {
+    buffer = rewrite_fields_->host_rewrite_formatter_->format(context, stream_info);
     hostname = buffer;
   }
 
@@ -1143,11 +1237,16 @@ RouteEntryImplBase::loadRuntimeData(const envoy::config::route::v3::RouteMatch& 
 std::string RouteEntryImplBase::currentUrlPathAfterRewriteWithMatchedPath(
     const Http::RequestHeaderMap& headers, const Formatter::Context& context,
     const StreamInfo::StreamInfo& info, absl::string_view matched_path) const {
+  if (rewrite_fields_ == nullptr) {
+    return {};
+  }
+
   absl::string_view path_with_query = headers.getPathValue();
 
   // Handle the case where a path formatter is configured.
-  if (path_rewrite_formatter_ != nullptr) {
-    const std::string new_path_only = path_rewrite_formatter_->format(context, info);
+  if (rewrite_fields_->path_rewrite_formatter_ != nullptr) {
+    const std::string new_path_only =
+        rewrite_fields_->path_rewrite_formatter_->format(context, info);
     // If formatter produces empty string then return nothing.
     if (new_path_only.empty()) {
       return {};
@@ -1161,10 +1260,10 @@ std::string RouteEntryImplBase::currentUrlPathAfterRewriteWithMatchedPath(
   }
 
   // Handle the case where path_rewrite_policy is configured.
-  if (path_rewriter_ != nullptr) {
+  if (rewrite_fields_->path_rewriter_ != nullptr) {
     absl::string_view path_only = Http::PathUtil::removeQueryAndFragment(path_with_query);
     absl::StatusOr<std::string> new_path_only =
-        path_rewriter_->rewritePath(path_only, matched_path);
+        rewrite_fields_->path_rewriter_->rewritePath(path_only, matched_path);
 
     // If rewrite fails or produces empty string then return nothing.
     if (!new_path_only.ok() || new_path_only->empty()) {
@@ -1177,8 +1276,9 @@ std::string RouteEntryImplBase::currentUrlPathAfterRewriteWithMatchedPath(
   }
 
   // Handle the case where prefix_rewrite or regex_rewrite is configured.
-  return rewritePathByPrefixOrRegex(path_with_query, matched_path, prefix_rewrite_,
-                                    regex_rewrite_.get(), regex_rewrite_substitution_,
+  return rewritePathByPrefixOrRegex(path_with_query, matched_path, rewrite_fields_->prefix_rewrite_,
+                                    rewrite_fields_->regex_rewrite_.get(),
+                                    rewrite_fields_->regex_rewrite_substitution_,
                                     std::numeric_limits<size_t>::max())
       .value_or(std::string{});
 }
@@ -1186,11 +1286,12 @@ std::string RouteEntryImplBase::currentUrlPathAfterRewriteWithMatchedPath(
 std::string RouteEntryImplBase::newUri(const Http::RequestHeaderMap& headers,
                                        const StreamInfo::StreamInfo& stream_info) const {
   ASSERT(isDirectResponse());
-  const auto redirect_config_ref = ::Envoy::makeOptRefFromPtr(
-      const_cast<const ::Envoy::Http::Utility::RedirectConfig*>(redirect_config_.get()));
-  if (redirect_config_ != nullptr && redirect_config_->path_rewrite_formatter_ != nullptr) {
+  const auto* redirect_config =
+      action_fields_ != nullptr ? action_fields_->redirect_config_.get() : nullptr;
+  const auto redirect_config_ref = ::Envoy::makeOptRefFromPtr(redirect_config);
+  if (redirect_config != nullptr && redirect_config->path_rewrite_formatter_ != nullptr) {
     return ::Envoy::Http::Utility::newUriWithFormatter(
-        redirect_config_ref, headers, *redirect_config_->path_rewrite_formatter_, stream_info);
+        redirect_config_ref, headers, *redirect_config->path_rewrite_formatter_, stream_info);
   }
   return ::Envoy::Http::Utility::newUri(redirect_config_ref, headers);
 }
@@ -1199,15 +1300,19 @@ absl::string_view RouteEntryImplBase::formatBody(const Http::RequestHeaderMap& r
                                                  const Http::ResponseHeaderMap& response_headers,
                                                  const StreamInfo::StreamInfo& stream_info,
                                                  std::string& body_out) const {
-  absl::string_view direct_body = (direct_response_body_provider_ != nullptr &&
-                                   direct_response_body_provider_->data() != nullptr)
-                                      ? *direct_response_body_provider_->data()
-                                      : EMPTY_STRING;
-  if (direct_response_body_formatter_ == nullptr) {
+  if (action_fields_ == nullptr) {
+    return EMPTY_STRING;
+  }
+  absl::string_view direct_body =
+      (action_fields_->direct_response_body_provider_ != nullptr &&
+       action_fields_->direct_response_body_provider_->data() != nullptr)
+          ? *action_fields_->direct_response_body_provider_->data()
+          : EMPTY_STRING;
+  if (action_fields_->direct_response_body_formatter_ == nullptr) {
     return direct_body;
   }
 
-  body_out = direct_response_body_formatter_->format(
+  body_out = action_fields_->direct_response_body_formatter_->format(
       {&request_headers, &response_headers, nullptr, direct_body}, stream_info);
   return body_out;
 }
@@ -1293,12 +1398,11 @@ RouteEntryImplBase::buildInternalRedirectPolicy(
   return InternalRedirectPolicyImpl::create(policy_config, validator, current_route_name);
 }
 
-RouteEntryImplBase::OptionalTimeouts RouteEntryImplBase::buildOptionalTimeouts(
+std::optional<RouteEntryImplBase::OptionalTimeouts> RouteEntryImplBase::buildOptionalTimeouts(
     const envoy::config::route::v3::RouteAction& route) const {
   // Calculate how many values are actually set, to initialize `OptionalTimeouts` packed_struct,
   // avoiding memory re-allocation on each set() call.
-  int num_timeouts_set = route.has_idle_timeout() ? 1 : 0;
-  num_timeouts_set += route.has_flush_timeout() ? 1 : 0;
+  int num_timeouts_set = route.has_flush_timeout() ? 1 : 0;
   num_timeouts_set += route.has_max_grpc_timeout() ? 1 : 0;
   num_timeouts_set += route.has_grpc_timeout_offset() ? 1 : 0;
   if (route.has_max_stream_duration()) {
@@ -1306,11 +1410,10 @@ RouteEntryImplBase::OptionalTimeouts RouteEntryImplBase::buildOptionalTimeouts(
     num_timeouts_set += route.max_stream_duration().has_grpc_timeout_header_max() ? 1 : 0;
     num_timeouts_set += route.max_stream_duration().has_grpc_timeout_header_offset() ? 1 : 0;
   }
-  OptionalTimeouts timeouts(num_timeouts_set);
-  if (route.has_idle_timeout()) {
-    timeouts.set<OptionalTimeoutNames::IdleTimeout>(
-        std::chrono::milliseconds(PROTOBUF_GET_MS_REQUIRED(route, idle_timeout)));
+  if (num_timeouts_set == 0) {
+    return std::nullopt;
   }
+  OptionalTimeouts timeouts(num_timeouts_set);
   if (route.has_flush_timeout()) {
     timeouts.set<OptionalTimeoutNames::FlushTimeout>(
         std::chrono::milliseconds(PROTOBUF_GET_MS_REQUIRED(route, flush_timeout)));
@@ -1417,8 +1520,9 @@ const RouteEntry* RouteEntryImplBase::routeEntry() const {
 RouteConstSharedPtr RouteEntryImplBase::clusterEntry(const Http::RequestHeaderMap& headers,
                                                      const StreamInfo::StreamInfo& stream_info,
                                                      uint64_t random_value) const {
-  if (cluster_specifier_plugin_ != nullptr) {
-    return cluster_specifier_plugin_->route(shared_from_this(), headers, stream_info, random_value);
+  if (action_fields_ != nullptr && action_fields_->cluster_specifier_plugin_ != nullptr) {
+    return action_fields_->cluster_specifier_plugin_->route(shared_from_this(), headers,
+                                                            stream_info, random_value);
   }
   return shared_from_this();
 }
@@ -1429,8 +1533,8 @@ absl::Status RouteEntryImplBase::validateClusters(const Upstream::ClusterManager
                                                "route: unknown cluster '{}'", cluster_name_))
                                          : absl::OkStatus();
   }
-  if (cluster_specifier_plugin_ != nullptr) {
-    return cluster_specifier_plugin_->validateClusters(cm);
+  if (action_fields_ != nullptr && action_fields_->cluster_specifier_plugin_ != nullptr) {
+    return action_fields_->cluster_specifier_plugin_->validateClusters(cm);
   }
   return absl::OkStatus();
 }
@@ -1455,14 +1559,14 @@ RouteEntryImplBase::perFilterConfigs(absl::string_view filter_name) const {
 }
 
 const envoy::config::core::v3::Metadata& RouteEntryImplBase::metadata() const {
-  if (metadata_ != nullptr) {
-    return metadata_->proto_metadata_;
+  if (action_fields_ != nullptr && action_fields_->metadata_ != nullptr) {
+    return action_fields_->metadata_->proto_metadata_;
   }
   return DefaultRouteMetadataPack::get().proto_metadata_;
 }
 const Envoy::Config::TypedMetadata& RouteEntryImplBase::typedMetadata() const {
-  if (metadata_ != nullptr) {
-    return metadata_->typed_metadata_;
+  if (action_fields_ != nullptr && action_fields_->metadata_ != nullptr) {
+    return action_fields_->metadata_->typed_metadata_;
   }
   return DefaultRouteMetadataPack::get().typed_metadata_;
 }
@@ -1473,25 +1577,25 @@ UriTemplateMatcherRouteEntryImpl::UriTemplateMatcherRouteEntryImpl(
     ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager,
     absl::Status& creation_status)
     : RouteEntryImplBase(vhost, route, factory_context, validator, init_manager, creation_status),
-      uri_template_(path_matcher_->uriTemplate()) {};
+      uri_template_(pathMatcher()->uriTemplate()) {};
 
 void UriTemplateMatcherRouteEntryImpl::rewritePathHeader(Http::RequestHeaderMap& headers,
                                                          bool insert_envoy_original_path) const {
-  finalizePathHeaderForRedirect(headers, path_matcher_->uriTemplate(), insert_envoy_original_path);
+  finalizePathHeaderForRedirect(headers, pathMatcher()->uriTemplate(), insert_envoy_original_path);
 }
 
 std::string UriTemplateMatcherRouteEntryImpl::currentUrlPathAfterRewrite(
     const Http::RequestHeaderMap& headers, const Formatter::Context& context,
     const StreamInfo::StreamInfo& stream_info) const {
   return currentUrlPathAfterRewriteWithMatchedPath(headers, context, stream_info,
-                                                   path_matcher_->uriTemplate());
+                                                   pathMatcher()->uriTemplate());
 }
 
 bool UriTemplateMatcherRouteEntryImpl::matches(const RouteMatchContext& route_match_context,
                                                const StreamInfo::StreamInfo& stream_info,
                                                uint64_t random_value) const {
   if (RouteEntryImplBase::matchRoute(route_match_context, stream_info, random_value) &&
-      path_matcher_->match(route_match_context.path())) {
+      pathMatcher()->match(route_match_context.path())) {
     return true;
   }
   return false;
@@ -2295,6 +2399,7 @@ CommonConfigImpl::CommonConfigImpl(const envoy::config::route::v3::RouteConfigur
                                    ProtobufMessage::ValidationVisitor& validator,
                                    Init::Manager& init_manager, absl::Status& creation_status)
     : name_(config.name()), symbol_table_(factory_context.scope().symbolTable()),
+      loader_(factory_context.runtime()),
       per_filter_configs_(
           THROW_OR_RETURN_VALUE(PerFilterConfigs::create(config.typed_per_filter_config(),
                                                          factory_context, validator, init_manager),
