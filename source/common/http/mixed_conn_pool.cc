@@ -12,7 +12,7 @@ namespace Http {
 
 Envoy::ConnectionPool::ActiveClientPtr HttpConnPoolImplMixed::instantiateActiveClient() {
   uint32_t initial_streams = Http2::ActiveClient::calculateInitialStreamsLimit(
-      http_server_properties_cache_, origin_, host());
+      http_server_properties_cache_, origin(), host());
   auto client = std::make_unique<Tcp::ActiveTcpClient>(
       *this, Envoy::ConnectionPool::ConnPoolImplBase::host(), initial_streams, std::nullopt);
   // The underlying connection could not be created (e.g. network namespace binding failure).
@@ -63,8 +63,8 @@ void HttpConnPoolImplMixed::onConnected(Envoy::ConnectionPool::ActiveClient& cli
     uint32_t delta = client.concurrent_stream_limit_ - 1;
     client.concurrent_stream_limit_ = 1;
     decrConnectingAndConnectedStreamCapacity(delta, client);
-    if (http_server_properties_cache_ && origin_.has_value()) {
-      http_server_properties_cache_->setConcurrentStreams(origin_.value(), 1);
+    if (http_server_properties_cache_ && origin().has_value()) {
+      http_server_properties_cache_->setConcurrentStreams(origin().value(), 1);
     }
   }
 
@@ -78,11 +78,16 @@ void HttpConnPoolImplMixed::onConnected(Envoy::ConnectionPool::ActiveClient& cli
   data.connection_->removeReadFilter(tcp_client->read_filter_handle_);
   dispatcher_.deferredDelete(client.removeFromList(owningList(client.state())));
 
+  Envoy::ConnectionPool::ActiveClient* handoff_client = nullptr;
+  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.mixed_conn_pool_handover_stats")) {
+    handoff_client = &client;
+  }
+
   std::unique_ptr<ActiveClient> new_client;
   if (protocol_ == Http::Protocol::Http11) {
-    new_client = std::make_unique<Http1::ActiveClient>(*this, data);
+    new_client = std::make_unique<Http1::ActiveClient>(*this, data, handoff_client);
   } else {
-    new_client = std::make_unique<Http2::ActiveClient>(*this, data);
+    new_client = std::make_unique<Http2::ActiveClient>(*this, data, handoff_client);
   }
   // When we switch from TCP to HTTP clients, the base class onConnectionEvent
   // will be called for both, so add to the connecting stream capacity to
