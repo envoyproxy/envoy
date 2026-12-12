@@ -50,13 +50,20 @@ public:
 
   // Watches the resource, recording "<type>/<name>@<version>=<value>" for each notified
   // update in updates_.
-  ::Envoy::Common::CallbackHandlePtr subscribe() {
+  WorkerConfigUpdateNotifier::CallbackHandlePtr subscribe() {
     return WorkerConfigUpdateNotifierImpl::get(singleton_manager_)
         ->addCallback<Protobuf::StringValue>(
             "foo", [this](const Protobuf::StringValue& value, const WorkerConfigUpdate& update) {
               updates_.push_back(absl::StrCat(update.resource_type_, "/", update.resource_name_,
                                               "@", update.version_, "=", value.value()));
             });
+  }
+
+  // Like subscribe(), also reporting what is already installed.
+  WorkerConfigUpdateNotifier::CallbackHandlePtr subscribeAndReport() {
+    WorkerConfigUpdateNotifier::CallbackHandlePtr handle = subscribe();
+    handle->reportInstalled();
+    return handle;
   }
 
   Singleton::ManagerImpl singleton_manager_;
@@ -94,36 +101,37 @@ TEST_F(WorkerConfigUpdateTrackerTest, SupersededVersionIsNotNotified) {
   EXPECT_THAT(updates_, testing::ElementsAre("google.protobuf.StringValue/foo@2=2"));
 }
 
-// A late subscriber is told about the version that every worker has installed, and only that one.
-TEST_F(WorkerConfigUpdateTrackerTest, ReportsInstalledVersionToLateSubscribers) {
+// The version that every worker has installed is reported to subscribers that ask for it, and
+// only that one.
+TEST_F(WorkerConfigUpdateTrackerTest, ReportsInstalledVersion) {
   {
     // Nothing has been published yet.
-    auto handle = subscribe();
+    auto handle = subscribeAndReport();
     EXPECT_TRUE(updates_.empty());
   }
 
   auto complete_1 = publish("1");
   {
     // Not yet installed on every worker.
-    auto handle = subscribe();
+    auto handle = subscribeAndReport();
     EXPECT_TRUE(updates_.empty());
   }
 
   complete_1();
   {
-    auto handle = subscribe();
+    auto handle = subscribeAndReport();
     EXPECT_THAT(updates_, testing::ElementsAre("google.protobuf.StringValue/foo@1=1"));
   }
 
   // A newer version that fails to be installed on the workers, i.e. whose completion never runs,
   // isn't reported, since the workers still have the previous one.
   publish("2");
-  auto handle = subscribe();
+  auto handle = subscribeAndReport();
   EXPECT_EQ(1, updates_.size());
 }
 
 // A completion that runs after the tracker is destroyed does nothing, and the destroyed tracker is
-// no longer reported to late subscribers.
+// no longer reported.
 TEST_F(WorkerConfigUpdateTrackerTest, TrackerDestroyed) {
   auto complete_1 = publish("1");
   complete_1();
@@ -132,12 +140,12 @@ TEST_F(WorkerConfigUpdateTrackerTest, TrackerDestroyed) {
 
   complete_2();
   EXPECT_EQ(1, workers_updated_);
-  auto handle = subscribe();
+  auto handle = subscribeAndReport();
   EXPECT_TRUE(updates_.empty());
 }
 
 // A callback must not destroy the tracker while it runs, since the tracker owns the resource that
-// the callback is being invoked with, whether it is being notified or caught up.
+// the callback is being invoked with, whether it is being notified or reported to.
 TEST_F(WorkerConfigUpdateTrackerTest, DestroyingTrackerWhileInvokedIsFatal) {
   auto notifier = WorkerConfigUpdateNotifierImpl::get(singleton_manager_);
   auto destroy_tracker = [this](const WorkerConfigUpdate&) { tracker_.reset(); };
@@ -145,11 +153,12 @@ TEST_F(WorkerConfigUpdateTrackerTest, DestroyingTrackerWhileInvokedIsFatal) {
   auto complete = publish("1");
   EXPECT_DEATH(complete(), "source was destroyed while callbacks were being invoked");
 
+  // Installs the version without the callback, so that it is reported once the callback is added.
   handle.reset();
   complete();
-  EXPECT_DEATH(
-      { auto caught_up = notifier->addCallback(Type, "foo", destroy_tracker); },
-      "source was destroyed while callbacks were being invoked");
+  handle = notifier->addCallback(Type, "foo", destroy_tracker);
+  EXPECT_DEATH(handle->reportInstalled(),
+               "source was destroyed while callbacks were being invoked");
 }
 
 // A version that is installed on every worker but no longer available is a bug.
