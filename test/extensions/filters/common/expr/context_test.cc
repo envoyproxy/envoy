@@ -252,6 +252,120 @@ TEST(Context, RequestAttributes) {
   }
 }
 
+TEST(Context, HeadersValueList) {
+  Http::TestRequestHeaderMapImpl header_map{
+      {":method", "POST"},      {"referer", "dogs.com"}, {"double-header", "foo"},
+      {"double-header", "bar"}, {"x-empty", ""},
+  };
+  Protobuf::Arena arena;
+  HeadersWrapper<Http::RequestHeaderMap> headers(arena, &header_map);
+  HeadersWrapper<Http::RequestHeaderMap> empty_headers(arena, nullptr);
+
+  {
+    const auto* values = headers.valueList(arena, "double-header");
+    ASSERT_NE(values, nullptr);
+    ASSERT_EQ(2, values->size());
+    EXPECT_EQ("foo", (*values)[0].StringOrDie().value());
+    EXPECT_EQ("bar", (*values)[1].StringOrDie().value());
+  }
+
+  {
+    const auto* values = headers.valueList(arena, "DOUBLE-HEADER");
+    ASSERT_NE(values, nullptr);
+    ASSERT_EQ(2, values->size());
+    EXPECT_EQ("foo", (*values)[0].StringOrDie().value());
+    EXPECT_EQ("bar", (*values)[1].StringOrDie().value());
+  }
+
+  {
+    const auto* values = headers.valueList(arena, "referer");
+    ASSERT_NE(values, nullptr);
+    ASSERT_EQ(1, values->size());
+    EXPECT_EQ("dogs.com", (*values)[0].StringOrDie().value());
+  }
+
+  {
+    const auto* values = headers.valueList(arena, ":method");
+    ASSERT_NE(values, nullptr);
+    ASSERT_EQ(1, values->size());
+    EXPECT_EQ("POST", (*values)[0].StringOrDie().value());
+  }
+
+  {
+    const auto* values = headers.valueList(arena, "x-empty");
+    ASSERT_NE(values, nullptr);
+    ASSERT_EQ(1, values->size());
+    EXPECT_EQ("", (*values)[0].StringOrDie().value());
+  }
+
+  {
+    const auto* values = headers.valueList(arena, Undefined);
+    ASSERT_NE(values, nullptr);
+    EXPECT_EQ(0, values->size());
+  }
+
+  {
+    const auto* values = headers.valueList(arena, "");
+    ASSERT_NE(values, nullptr);
+    EXPECT_EQ(0, values->size());
+  }
+
+  {
+    const auto* values = headers.valueList(arena, "referer\n");
+    ASSERT_NE(values, nullptr);
+    EXPECT_EQ(0, values->size());
+  }
+
+  {
+    const auto* values = headers.valueList(arena, ":");
+    ASSERT_NE(values, nullptr);
+    EXPECT_EQ(0, values->size());
+  }
+
+  {
+    const auto* values = headers.valueList(arena, absl::string_view("bad\0name", 8));
+    ASSERT_NE(values, nullptr);
+    EXPECT_EQ(0, values->size());
+  }
+
+  {
+    const auto* values = empty_headers.valueList(arena, "referer");
+    ASSERT_NE(values, nullptr);
+    EXPECT_EQ(0, values->size());
+  }
+
+  {
+    Http::TestResponseHeaderMapImpl response_header_map{{"set-cookie", "a=1"},
+                                                        {"set-cookie", "b=2"}};
+    HeadersWrapper<Http::ResponseHeaderMap> response_headers(arena, &response_header_map);
+    const auto* values = response_headers.valueList(arena, "set-cookie");
+    ASSERT_NE(values, nullptr);
+    ASSERT_EQ(2, values->size());
+    EXPECT_EQ("a=1", (*values)[0].StringOrDie().value());
+    EXPECT_EQ("b=2", (*values)[1].StringOrDie().value());
+  }
+
+  {
+    Http::TestRequestTrailerMapImpl request_trailer_map{{"x-req-tr", "t1"}, {"x-req-tr", "t2"}};
+    HeadersWrapper<Http::RequestTrailerMap> request_trailers(arena, &request_trailer_map);
+    const auto* values = request_trailers.valueList(arena, "x-req-tr");
+    ASSERT_NE(values, nullptr);
+    ASSERT_EQ(2, values->size());
+    EXPECT_EQ("t1", (*values)[0].StringOrDie().value());
+    EXPECT_EQ("t2", (*values)[1].StringOrDie().value());
+  }
+
+  {
+    Http::TestResponseTrailerMapImpl response_trailer_map{{"x-resp-tr", "r1"}, {"x-resp-tr", "r2"}};
+    HeadersWrapper<Http::ResponseTrailerMap> response_trailers(arena, &response_trailer_map);
+    const auto* values = response_trailers.valueList(arena, "x-resp-tr");
+    ASSERT_NE(values, nullptr);
+    ASSERT_EQ(2, values->size());
+    EXPECT_EQ("r1", (*values)[0].StringOrDie().value());
+    EXPECT_EQ("r2", (*values)[1].StringOrDie().value());
+  }
+}
+
 TEST(Context, RequestAttributesNoHeaders) {
   NiceMock<StreamInfo::MockStreamInfo> info;
   Http::TestRequestHeaderMapImpl header_map{};

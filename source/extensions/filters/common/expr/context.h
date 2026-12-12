@@ -33,6 +33,7 @@ constexpr absl::string_view Method = "method";
 constexpr absl::string_view Referer = "referer";
 constexpr absl::string_view Headers = "headers";
 constexpr absl::string_view HeadersBytes = "headers_bytes";
+constexpr absl::string_view ValueList = "value_list";
 constexpr absl::string_view Time = "time";
 constexpr absl::string_view ID = "id";
 constexpr absl::string_view UserAgent = "useragent";
@@ -176,7 +177,32 @@ std::optional<CelValue>
 convertHeaderEntry(Protobuf::Arena& arena,
                    Http::HeaderUtility::GetAllOfHeaderAsStringResult&& result);
 
-template <class T> class HeadersWrapper : public google::api::expr::runtime::CelMap {
+class HeadersWrapperBase : public google::api::expr::runtime::CelMap {
+public:
+  const google::api::expr::runtime::CelList* valueList(Protobuf::Arena& arena,
+                                                       absl::string_view key) const {
+    const Http::HeaderMap* headers = rawHeaders();
+    if (headers == nullptr || key.empty() || !Http::HeaderUtility::headerNameIsValid(key)) {
+      return &WrapperFields::get().Empty;
+    }
+    const auto header_values = headers->get(::Envoy::Http::LowerCaseString(key));
+    if (header_values.empty()) {
+      return &WrapperFields::get().Empty;
+    }
+    std::vector<CelValue> values;
+    values.reserve(header_values.size());
+    for (size_t i = 0; i < header_values.size(); ++i) {
+      values.push_back(CelValue::CreateStringView(header_values[i]->value().getStringView()));
+    }
+    return Protobuf::Arena::Create<google::api::expr::runtime::ContainerBackedListImpl>(
+        &arena, std::move(values));
+  }
+
+protected:
+  virtual const Http::HeaderMap* rawHeaders() const PURE;
+};
+
+template <class T> class HeadersWrapper : public HeadersWrapperBase {
 public:
   HeadersWrapper(Protobuf::Arena& arena, const T* value) : arena_(arena), value_(value) {}
   std::optional<CelValue> operator[](CelValue key) const override {
@@ -216,6 +242,7 @@ public:
 protected:
   friend class RequestLookupValues;
   friend class ResponseLookupValues;
+  const Http::HeaderMap* rawHeaders() const override { return value_; }
   Protobuf::Arena& arena_;
   const T* value_;
 };

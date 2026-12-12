@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package envoy.config.core.v3;
 
+import "google/protobuf/wrappers.proto";
+
 import "udpa/annotations/status.proto";
 
 option java_package = "io.envoyproxy.envoy.config.core.v3";
@@ -15,6 +17,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // CEL expression evaluation configuration.
 // These options control the behavior of the Common Expression Language runtime for
 // individual CEL expressions.
+// [#next-free-field: 8]
 message CelExpressionConfig {
   // Enable string conversion functions for CEL expressions. When enabled, CEL expressions
   // can convert values to strings using the ``string()`` function.
@@ -60,4 +63,43 @@ message CelExpressionConfig {
   //   proportional to input data size. Under adversarial inputs this can lead to
   //   unbounded allocations and memory exhaustion.
   bool enable_string_functions = 3;
+
+  // Enable comprehension macros (such as ``all``, ``exists``, ``exists_one``, ``filter``, and
+  // ``map``) for CEL expressions. When enabled, comprehensions run with bounded iteration (see
+  // ``comprehension_max_iterations``) and compile-time vulnerability checks.
+  //
+  // .. attention::
+  //
+  //   This option is disabled by default to avoid excessive CPU or memory consumption from loops
+  //   and nested comprehensions over untrusted inputs.
+  bool enable_comprehension = 4;
+
+  // Maximum number of iterations allowed across all comprehension expressions during a single
+  // CEL evaluation, including nested loops. Defaults to 100 if not specified. Set to 0 to disable
+  // the upper bound.
+  //
+  // .. attention::
+  //
+  //   Setting this to 0 (unbounded) or a very large value can allow adversarial inputs or
+  //   nested comprehensions to consume excessive CPU time.
+  google.protobuf.UInt32Value comprehension_max_iterations = 5;
+
+  // Enable CEL lists extension library functions (such as ``slice``, ``flatten``, ``distinct``,
+  // ``reverse``, ``sort``, and ``lists.range``) for CEL expressions.
+  //
+  // .. attention::
+  //
+  //   This option is disabled by default to avoid unbounded CPU or memory allocation from list
+  //   construction and transformation functions (for example, ``lists.range`` or ``flatten``) over
+  //   untrusted inputs.
+  bool enable_lists_library = 6;
+
+  // Enable CEL sets extension library functions (``sets.contains``, ``sets.intersects``, and
+  // ``sets.equivalent``) for CEL expressions.
+  //
+  // .. attention::
+  //
+  //   This option is disabled by default to avoid quadratic CPU cost when comparing large lists
+  //   from untrusted inputs.
+  bool enable_sets_library = 7;
 }

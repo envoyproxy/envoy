@@ -756,6 +756,54 @@ TEST_F(CELFormatterTest, TestTypedFilterMetadata) {
             "\"gpt-4o\",\"output_tokens\":\"30\"},\"status\":1,\"totalTokens\":null}\n",
             formatter->format(formatter_context_, stream_info_));
 }
+
+TEST_F(CELFormatterTest, TestHeaderValueListExistsOne) {
+  request_headers_.addCopy("x-multi", "foo");
+  request_headers_.addCopy("x-multi", "bar");
+  request_headers_.addCopy("x-multi", "foo");
+
+  envoy::config::core::v3::CelExpressionConfig cel_config;
+  cel_config.set_enable_comprehension(true);
+  auto builder =
+      Filters::Common::Expr::getBuilder(context_.server_factory_context_, makeOptRef(cel_config));
+  auto cel_parser = std::make_unique<CELFormatterCommandParser>(builder);
+  std::optional<size_t> max_length = std::nullopt;
+
+  auto single_match =
+      cel_parser
+          ->parse("TYPED_CEL", "request.headers.value_list('x-multi').exists_one(v, v == 'bar')",
+                  max_length)
+          .value();
+  EXPECT_THAT(Envoy::Formatter::formatValueForTest(*single_match, formatter_context_, stream_info_),
+              ProtoEq(ValueUtil::boolValue(true)));
+
+  auto duplicate_match =
+      cel_parser
+          ->parse("TYPED_CEL", "request.headers.value_list('x-multi').exists_one(v, v == 'foo')",
+                  max_length)
+          .value();
+  EXPECT_THAT(
+      Envoy::Formatter::formatValueForTest(*duplicate_match, formatter_context_, stream_info_),
+      ProtoEq(ValueUtil::boolValue(false)));
+
+  auto no_match =
+      cel_parser
+          ->parse("TYPED_CEL", "request.headers.value_list('x-multi').exists_one(v, v == 'baz')",
+                  max_length)
+          .value();
+  EXPECT_THAT(Envoy::Formatter::formatValueForTest(*no_match, formatter_context_, stream_info_),
+              ProtoEq(ValueUtil::boolValue(false)));
+
+  auto missing_header =
+      cel_parser
+          ->parse("TYPED_CEL", "request.headers.value_list('missing').exists_one(v, v == 'bar')",
+                  max_length)
+          .value();
+  EXPECT_THAT(
+      Envoy::Formatter::formatValueForTest(*missing_header, formatter_context_, stream_info_),
+      ProtoEq(ValueUtil::boolValue(false)));
+}
+
 #endif
 
 } // namespace Formatter

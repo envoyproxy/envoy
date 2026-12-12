@@ -1,3 +1,5 @@
+#include <limits>
+
 #include "source/extensions/filters/common/expr/evaluator.h"
 
 #include "test/mocks/server/server_factory_context.h"
@@ -299,6 +301,320 @@ TEST_F(CelConfigTest, CreateBuilderForArenaAllFeatures) {
   ASSERT_OK(result);
   EXPECT_TRUE(result.value().IsString());
   EXPECT_EQ(result.value().StringOrDie().value(), "foobar");
+}
+
+cel::expr::Expr makeComprehensionExpr(int list_size = 3) {
+  // Comprehension AST for: [1, 2, ..., list_size].exists_one(x, x == 2)
+  cel::expr::Expr expr;
+  auto* comp = expr.mutable_comprehension_expr();
+  comp->set_iter_var("x");
+  auto* list = comp->mutable_iter_range()->mutable_list_expr();
+  for (int i = 1; i <= list_size; ++i) {
+    list->add_elements()->mutable_const_expr()->set_int64_value(i);
+  }
+  comp->set_accu_var("__result__");
+  comp->mutable_accu_init()->mutable_const_expr()->set_int64_value(0);
+  comp->mutable_loop_condition()->mutable_const_expr()->set_bool_value(true);
+
+  auto* step = comp->mutable_loop_step()->mutable_call_expr();
+  step->set_function("_?_:_");
+  auto* pred = step->add_args()->mutable_call_expr();
+  pred->set_function("_==_");
+  pred->add_args()->mutable_ident_expr()->set_name("x");
+  pred->add_args()->mutable_const_expr()->set_int64_value(2);
+  auto* inc = step->add_args()->mutable_call_expr();
+  inc->set_function("_+_");
+  inc->add_args()->mutable_ident_expr()->set_name("__result__");
+  inc->add_args()->mutable_const_expr()->set_int64_value(1);
+  step->add_args()->mutable_ident_expr()->set_name("__result__");
+
+  auto* result = comp->mutable_result()->mutable_call_expr();
+  result->set_function("_==_");
+  result->add_args()->mutable_ident_expr()->set_name("__result__");
+  result->add_args()->mutable_const_expr()->set_int64_value(1);
+  return expr;
+}
+
+TEST_F(CelConfigTest, ComprehensionDisabledByDefault) {
+  auto builder = getBuilder(context_);
+  ASSERT_NE(builder, nullptr);
+
+  auto compiled = CompiledExpression::Create(builder, makeComprehensionExpr());
+  EXPECT_THAT(compiled, Not(IsOk()));
+}
+
+TEST_F(CelConfigTest, ComprehensionDisabled) {
+  envoy::config::core::v3::CelExpressionConfig config;
+  config.set_enable_comprehension(false);
+
+  auto builder = getBuilder(context_, config);
+  ASSERT_NE(builder, nullptr);
+
+  auto compiled = CompiledExpression::Create(builder, makeComprehensionExpr());
+  EXPECT_THAT(compiled, Not(IsOk()));
+}
+
+TEST_F(CelConfigTest, ComprehensionEnabled) {
+  Protobuf::Arena arena;
+  envoy::config::core::v3::CelExpressionConfig config;
+  config.set_enable_comprehension(true);
+
+  auto builder = getBuilder(context_, config);
+  ASSERT_NE(builder, nullptr);
+
+  auto compiled = CompiledExpression::Create(builder, makeComprehensionExpr());
+  ASSERT_OK(compiled);
+
+  auto activation = createActivation(nullptr, *stream_info_, nullptr, nullptr, nullptr);
+  auto result = compiled.value().evaluate(*activation, &arena);
+
+  ASSERT_OK(result);
+  ASSERT_TRUE(result.value().IsBool());
+  EXPECT_TRUE(result.value().BoolOrDie());
+}
+
+TEST_F(CelConfigTest, ComprehensionMaxIterationsDefault) {
+  Protobuf::Arena arena;
+  envoy::config::core::v3::CelExpressionConfig config;
+  config.set_enable_comprehension(true);
+
+  auto builder = getBuilder(context_, config);
+  ASSERT_NE(builder, nullptr);
+  auto activation = createActivation(nullptr, *stream_info_, nullptr, nullptr, nullptr);
+
+  // cel-cpp enforces iterations < max_iterations, so default 100 allows 99 and rejects 100.
+  auto compiled_ok = CompiledExpression::Create(builder, makeComprehensionExpr(99));
+  ASSERT_OK(compiled_ok);
+  auto result_ok = compiled_ok.value().evaluate(*activation, &arena);
+  ASSERT_OK(result_ok);
+  ASSERT_TRUE(result_ok.value().IsBool());
+  EXPECT_TRUE(result_ok.value().BoolOrDie());
+
+  auto compiled_exceeded = CompiledExpression::Create(builder, makeComprehensionExpr(100));
+  ASSERT_OK(compiled_exceeded);
+  auto result_exceeded = compiled_exceeded.value().evaluate(*activation, &arena);
+  EXPECT_THAT(result_exceeded, Not(IsOk()));
+}
+
+TEST_F(CelConfigTest, ComprehensionMaxIterationsCustomLimit) {
+  Protobuf::Arena arena;
+  auto activation = createActivation(nullptr, *stream_info_, nullptr, nullptr, nullptr);
+
+  envoy::config::core::v3::CelExpressionConfig small_config;
+  small_config.set_enable_comprehension(true);
+  small_config.mutable_comprehension_max_iterations()->set_value(2);
+  auto small_builder = getBuilder(context_, small_config);
+  auto compiled_small = CompiledExpression::Create(small_builder, makeComprehensionExpr(3));
+  ASSERT_OK(compiled_small);
+  EXPECT_THAT(compiled_small.value().evaluate(*activation, &arena), Not(IsOk()));
+
+  envoy::config::core::v3::CelExpressionConfig large_config;
+  large_config.set_enable_comprehension(true);
+  large_config.mutable_comprehension_max_iterations()->set_value(200);
+  auto large_builder = getBuilder(context_, large_config);
+  auto compiled_large = CompiledExpression::Create(large_builder, makeComprehensionExpr(150));
+  ASSERT_OK(compiled_large);
+  auto result_large = compiled_large.value().evaluate(*activation, &arena);
+  ASSERT_OK(result_large);
+  ASSERT_TRUE(result_large.value().IsBool());
+  EXPECT_TRUE(result_large.value().BoolOrDie());
+}
+
+TEST_F(CelConfigTest, ComprehensionMaxIterationsUnbounded) {
+  Protobuf::Arena arena;
+  envoy::config::core::v3::CelExpressionConfig config;
+  config.set_enable_comprehension(true);
+  config.mutable_comprehension_max_iterations()->set_value(0);
+
+  auto builder = getBuilder(context_, config);
+  auto compiled = CompiledExpression::Create(builder, makeComprehensionExpr(150));
+  ASSERT_OK(compiled);
+
+  auto activation = createActivation(nullptr, *stream_info_, nullptr, nullptr, nullptr);
+  auto result = compiled.value().evaluate(*activation, &arena);
+  ASSERT_OK(result);
+  ASSERT_TRUE(result.value().IsBool());
+  EXPECT_TRUE(result.value().BoolOrDie());
+}
+
+TEST_F(CelConfigTest, ComprehensionMaxIterationsClampsToIntMax) {
+  Protobuf::Arena arena;
+  envoy::config::core::v3::CelExpressionConfig config;
+  config.set_enable_comprehension(true);
+  config.mutable_comprehension_max_iterations()->set_value(std::numeric_limits<uint32_t>::max());
+
+  auto builder = getBuilder(context_, config);
+  auto compiled = CompiledExpression::Create(builder, makeComprehensionExpr(3));
+  ASSERT_OK(compiled);
+
+  auto activation = createActivation(nullptr, *stream_info_, nullptr, nullptr, nullptr);
+  auto result = compiled.value().evaluate(*activation, &arena);
+  ASSERT_OK(result);
+  ASSERT_TRUE(result.value().IsBool());
+  EXPECT_TRUE(result.value().BoolOrDie());
+}
+
+cel::expr::Expr makeIntListExpr(std::initializer_list<int64_t> values) {
+  cel::expr::Expr expr;
+  auto* list = expr.mutable_list_expr();
+  for (int64_t v : values) {
+    list->add_elements()->mutable_const_expr()->set_int64_value(v);
+  }
+  return expr;
+}
+
+cel::expr::Expr makeDistinctExpr(std::initializer_list<int64_t> values) {
+  cel::expr::Expr expr;
+  auto* call = expr.mutable_call_expr();
+  call->set_function("distinct");
+  *call->mutable_target() = makeIntListExpr(values);
+  return expr;
+}
+
+cel::expr::Expr makeSetsCallExpr(absl::string_view fn, std::initializer_list<int64_t> lhs,
+                                 std::initializer_list<int64_t> rhs) {
+  cel::expr::Expr expr;
+  auto* call = expr.mutable_call_expr();
+  call->set_function(std::string(fn));
+  call->mutable_target()->mutable_ident_expr()->set_name("sets");
+  *call->add_args() = makeIntListExpr(lhs);
+  *call->add_args() = makeIntListExpr(rhs);
+  return expr;
+}
+
+TEST_F(CelConfigTest, ListsLibraryDisabledByDefault) {
+  auto builder = getBuilder(context_);
+  ASSERT_NE(builder, nullptr);
+
+  auto compiled = CompiledExpression::Create(builder, makeDistinctExpr({3, 1, 2, 1}));
+  EXPECT_THAT(compiled, Not(IsOk()));
+}
+
+TEST_F(CelConfigTest, ListsLibraryDisabled) {
+  envoy::config::core::v3::CelExpressionConfig config;
+  config.set_enable_lists_library(false);
+
+  auto builder = getBuilder(context_, config);
+  ASSERT_NE(builder, nullptr);
+
+  auto compiled = CompiledExpression::Create(builder, makeDistinctExpr({3, 1, 2, 1}));
+  EXPECT_THAT(compiled, Not(IsOk()));
+}
+
+TEST_F(CelConfigTest, ListsLibraryEnabled) {
+  Protobuf::Arena arena;
+  envoy::config::core::v3::CelExpressionConfig config;
+  config.set_enable_lists_library(true);
+
+  auto builder = getBuilder(context_, config);
+  ASSERT_NE(builder, nullptr);
+  auto activation = createActivation(nullptr, *stream_info_, nullptr, nullptr, nullptr);
+
+  // Test receiver-style list function: [3, 1, 2, 1].distinct() == [3, 1, 2]
+  {
+    auto compiled = CompiledExpression::Create(builder, makeDistinctExpr({3, 1, 2, 1}));
+    ASSERT_OK(compiled);
+    auto result = compiled.value().evaluate(*activation, &arena);
+    ASSERT_OK(result);
+    ASSERT_TRUE(result.value().IsList());
+    const auto& list = *result.value().ListOrDie();
+    ASSERT_EQ(list.size(), 3);
+    EXPECT_EQ(list[0].Int64OrDie(), 3);
+    EXPECT_EQ(list[1].Int64OrDie(), 1);
+    EXPECT_EQ(list[2].Int64OrDie(), 2);
+  }
+
+  // Test receiver-style list function with args: [10, 20, 30].slice(1, 3) == [20, 30]
+  {
+    cel::expr::Expr slice_expr;
+    auto* call = slice_expr.mutable_call_expr();
+    call->set_function("slice");
+    *call->mutable_target() = makeIntListExpr({10, 20, 30});
+    call->add_args()->mutable_const_expr()->set_int64_value(1);
+    call->add_args()->mutable_const_expr()->set_int64_value(3);
+
+    auto compiled = CompiledExpression::Create(builder, slice_expr);
+    ASSERT_OK(compiled);
+    auto result = compiled.value().evaluate(*activation, &arena);
+    ASSERT_OK(result);
+    ASSERT_TRUE(result.value().IsList());
+    const auto& list = *result.value().ListOrDie();
+    ASSERT_EQ(list.size(), 2);
+    EXPECT_EQ(list[0].Int64OrDie(), 20);
+    EXPECT_EQ(list[1].Int64OrDie(), 30);
+  }
+
+  // Test namespaced list function: lists.range(3) == [0, 1, 2]
+  {
+    cel::expr::Expr range_expr;
+    auto* call = range_expr.mutable_call_expr();
+    call->set_function("range");
+    call->mutable_target()->mutable_ident_expr()->set_name("lists");
+    call->add_args()->mutable_const_expr()->set_int64_value(3);
+
+    auto compiled = CompiledExpression::Create(builder, range_expr);
+    ASSERT_OK(compiled);
+    auto result = compiled.value().evaluate(*activation, &arena);
+    ASSERT_OK(result);
+    ASSERT_TRUE(result.value().IsList());
+    const auto& list = *result.value().ListOrDie();
+    ASSERT_EQ(list.size(), 3);
+    EXPECT_EQ(list[0].Int64OrDie(), 0);
+    EXPECT_EQ(list[1].Int64OrDie(), 1);
+    EXPECT_EQ(list[2].Int64OrDie(), 2);
+  }
+}
+
+TEST_F(CelConfigTest, SetsLibraryDisabledByDefault) {
+  auto builder = getBuilder(context_);
+  ASSERT_NE(builder, nullptr);
+
+  auto compiled = CompiledExpression::Create(builder, makeSetsCallExpr("contains", {1, 2}, {1}));
+  EXPECT_THAT(compiled, Not(IsOk()));
+}
+
+TEST_F(CelConfigTest, SetsLibraryDisabled) {
+  envoy::config::core::v3::CelExpressionConfig config;
+  config.set_enable_sets_library(false);
+
+  auto builder = getBuilder(context_, config);
+  ASSERT_NE(builder, nullptr);
+
+  auto compiled = CompiledExpression::Create(builder, makeSetsCallExpr("contains", {1, 2}, {1}));
+  EXPECT_THAT(compiled, Not(IsOk()));
+}
+
+TEST_F(CelConfigTest, SetsLibraryEnabled) {
+  Protobuf::Arena arena;
+  envoy::config::core::v3::CelExpressionConfig config;
+  config.set_enable_sets_library(true);
+
+  auto builder = getBuilder(context_, config);
+  ASSERT_NE(builder, nullptr);
+  auto activation = createActivation(nullptr, *stream_info_, nullptr, nullptr, nullptr);
+
+  auto eval_sets = [&](absl::string_view fn, std::initializer_list<int64_t> lhs,
+                       std::initializer_list<int64_t> rhs) -> bool {
+    auto compiled = CompiledExpression::Create(builder, makeSetsCallExpr(fn, lhs, rhs));
+    EXPECT_OK(compiled);
+    if (!compiled.ok()) {
+      return false;
+    }
+    auto result = compiled.value().evaluate(*activation, &arena);
+    EXPECT_OK(result);
+    if (!result.ok()) {
+      return false;
+    }
+    EXPECT_TRUE(result.value().IsBool());
+    return result.value().IsBool() && result.value().BoolOrDie();
+  };
+
+  EXPECT_TRUE(eval_sets("contains", {1, 2, 3}, {1, 3}));
+  EXPECT_FALSE(eval_sets("contains", {1, 2}, {1, 3}));
+  EXPECT_TRUE(eval_sets("intersects", {1, 2}, {2, 3}));
+  EXPECT_FALSE(eval_sets("intersects", {1, 2}, {3, 4}));
+  EXPECT_TRUE(eval_sets("equivalent", {1, 2, 1}, {2, 1}));
+  EXPECT_FALSE(eval_sets("equivalent", {1, 2}, {1, 3}));
 }
 
 } // namespace
