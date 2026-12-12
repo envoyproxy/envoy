@@ -52,6 +52,12 @@ message ThresholdTrigger {
   // If the resource pressure is greater than or equal to this value, the trigger
   // will enter saturation.
   double value = 1 [(validate.rules).double = {lte: 1.0 gte: 0.0}];
+
+  // Optional :ref:`runtime key <config_runtime>` for the threshold. The key must resolve to
+  // a finite double in [0, 1]. If the key is empty, missing, or has an invalid value, Envoy
+  // uses :ref:`value <envoy_v3_api_field_config.overload.v3.ThresholdTrigger.value>`.
+  // Keys reserved for Envoy runtime feature flags are invalid.
+  string runtime_key = 2;
 }
 
 message ScaledTrigger {

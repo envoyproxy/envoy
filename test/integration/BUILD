@@ -2516,6 +2516,7 @@ envoy_cc_test(
         "cpu:3",
     ],
     deps = [
+        ":base_overload_integration_test_lib",
         ":http_integration_lib",
         "//envoy/http:codes_interface",
         "//envoy/http:filter_interface",
@@ -2527,6 +2528,7 @@ envoy_cc_test(
         "//test/config:v2_link_hacks",
         "//test/extensions/filters/http/common:empty_http_filter_config_lib",
         "//test/integration/filters:test_filters_proto_cc_proto",
+        "@envoy_api//envoy/config/overload/v3:pkg_cc_proto",
         "@envoy_api//envoy/service/runtime/v3:pkg_cc_proto",
     ],
 )
