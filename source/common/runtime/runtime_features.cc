@@ -233,6 +233,11 @@ RUNTIME_GUARD(envoy_reloadable_features_quic_upstream_client_certificates);
 RUNTIME_GUARD(envoy_reloadable_features_quic_upstream_reads_fixed_number_packets);
 RUNTIME_GUARD(envoy_reloadable_features_quic_validate_headers_only_content_length);
 RUNTIME_GUARD(envoy_reloadable_features_rbac_respect_ignore_path_parameters);
+// When enabled, RDS updates reuse the deterministic serialized RouteConfiguration bytes computed
+// during change detection instead of re-serializing, and skip deep-copying RouteConfiguration
+// unless VHDS virtual hosts must be merged. Disable to restore the previous copy and
+// re-serialization behavior.
+RUNTIME_GUARD(envoy_reloadable_features_rds_reuse_serialized_route_config);
 RUNTIME_GUARD(envoy_reloadable_features_re2_use_latin1_mode);
 RUNTIME_GUARD(envoy_reloadable_features_report_load_for_non_zero_stats);
 RUNTIME_GUARD(envoy_reloadable_features_response_headers_to_remove_on_1xx);

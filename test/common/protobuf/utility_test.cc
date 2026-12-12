@@ -243,6 +243,34 @@ TEST_F(ProtobufUtilityTest, MessageUtilSerializeDeterministicallyKeepsAnyPayload
   EXPECT_EQ(MessageUtil::hash(a1), MessageUtil::hash(a2));
 }
 
+TEST_F(ProtobufUtilityTest, MessageUtilPackFromSerialized) {
+  Protobuf::Struct s;
+  (*s.mutable_fields())["b"].set_string_value("two");
+  (*s.mutable_fields())["a"].set_number_value(1);
+
+  std::string serialized = MessageUtil::serializeDeterministically(s);
+  Protobuf::Any packed_from_serialized;
+  MessageUtil::packFromSerialized(packed_from_serialized, s, std::move(serialized));
+
+  Protobuf::Any packed;
+  MessageUtil::packFrom(packed, s);
+  EXPECT_EQ(packed.type_url(), packed_from_serialized.type_url());
+
+  Protobuf::Struct unpacked;
+  EXPECT_OK(MessageUtil::unpackTo(packed_from_serialized, unpacked));
+  EXPECT_TRUE(TestUtility::protoEqual(s, unpacked));
+
+  Protobuf::Struct empty_struct;
+  Protobuf::Any packed_empty;
+  MessageUtil::packFromSerialized(packed_empty, empty_struct,
+                                  MessageUtil::serializeDeterministically(empty_struct));
+  EXPECT_EQ(packed.type_url(), packed_empty.type_url());
+  EXPECT_TRUE(packed_empty.value().empty());
+  Protobuf::Struct unpacked_empty;
+  EXPECT_OK(MessageUtil::unpackTo(packed_empty, unpacked_empty));
+  EXPECT_TRUE(TestUtility::protoEqual(empty_struct, unpacked_empty));
+}
+
 TEST_F(ProtobufUtilityTest, RepeatedPtrUtilDebugString) {
   Protobuf::RepeatedPtrField<Protobuf::UInt32Value> repeated;
   EXPECT_EQ("[]", RepeatedPtrUtil::debugString(repeated));
