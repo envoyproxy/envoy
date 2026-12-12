@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <string>
 
 #include "envoy/common/optref.h"
 #include "envoy/common/pure.h"
@@ -56,6 +57,24 @@ public:
    */
   virtual void setResource(absl::string_view resource_name,
                            const envoy::config::endpoint::v3::ClusterLoadAssignment& resource) PURE;
+
+  /**
+   * Same as the setResource() above, and also records the version of the xDS response
+   * that delivered the resource, so the resource can later be replayed with that version.
+   * @param resource_name the name of the resource to add/update.
+   * @param resource the contents of the resource.
+   * @param version the version of the xDS response that delivered the resource.
+   */
+  virtual void setResource(absl::string_view resource_name,
+                           const envoy::config::endpoint::v3::ClusterLoadAssignment& resource,
+                           absl::string_view version) PURE;
+
+  /**
+   * @param resource_name the name of the resource.
+   * @return the version recorded for the resource by setResource(), or an empty string if the
+   *         resource isn't cached or no version was recorded.
+   */
+  virtual std::string resourceVersion(absl::string_view resource_name) const PURE;
 
   /**
    * Removes a resource from the resource cache given the resource name.

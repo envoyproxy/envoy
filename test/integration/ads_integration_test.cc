@@ -833,6 +833,10 @@ TEST_P(AdsIntegrationTest, CdsEdsReplacementWarming) {
 // Validate that an update to a Cluster that doesn't receive updated ClusterLoadAssignment
 // uses the previous (cached) cluster load assignment.
 TEST_P(AdsIntegrationTest, CdsKeepEdsAfterWarmingFailure) {
+  // This covers the fallback to the EDS resources cache after the initial fetch times out.
+  // Replaying the cached assignment would warm the cluster before the timeout, so turn it off.
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.xds_replay_cached_eds_resources",
+                                    "false");
   initialize();
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "", {}, {}, {}, true));
   envoy::config::cluster::v3::Cluster cluster = buildCluster("cluster_0");
@@ -902,6 +906,10 @@ TEST_P(AdsIntegrationTest, CdsKeepEdsAfterWarmingFailure) {
 
 TEST_P(AdsIntegrationTest, CdsKeepEdsDropOverloadAfterWarmingFailure) {
   // This test should be kept after the runtime guard is deprecated
+  // This covers the fallback to the EDS resources cache after the initial fetch times out.
+  // Replaying the cached assignment would warm the cluster before the timeout, so turn it off.
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.xds_replay_cached_eds_resources",
+                                    "false");
   initialize();
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "", {}, {}, {}, true));
   envoy::config::cluster::v3::Cluster cluster = buildCluster("cluster_0");
@@ -953,6 +961,10 @@ TEST_P(AdsIntegrationTest, CdsKeepEdsDropOverloadAfterWarmingFailure) {
 // that don't receive updated ClusterLoadAssignment use the previous (cached) cluster
 // load assignment.
 TEST_P(AdsIntegrationTest, DoubleClustersCachedLoadAssignment) {
+  // This covers the fallback to the EDS resources cache after the initial fetch times out.
+  // Replaying the cached assignment would warm the cluster before the timeout, so turn it off.
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.xds_replay_cached_eds_resources",
+                                    "false");
   initialize();
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "", {}, {}, {}, true));
   envoy::config::cluster::v3::Cluster cluster0 = buildCluster("cluster_0");
@@ -3496,6 +3508,62 @@ TEST_P(AdsSdsReplayIntegrationTest, ClusterSdsConfigChangeReceivesCachedSecret) 
   // update_success follows the warming gauge update, so the gauge below cannot be read stale.
   test_server_->waitForCounter("cluster_manager.cds.update_success", Ge(2));
   test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+}
+
+class AdsEdsReplayIntegrationTest : public AdsIntegrationTest {
+public:
+  // An EDS cluster whose assignment is named independently of the cluster, so a CDS update that
+  // re-creates the cluster joins an EDS name that is already subscribed. An unset (zero)
+  // initial_fetch_timeout disables the timeout, so a cluster that misses the assignment warms
+  // forever.
+  envoy::config::cluster::v3::Cluster buildEdsCluster(uint32_t connect_timeout_seconds) {
+    auto cluster = ConfigHelper::buildCluster("cluster_0");
+    cluster.mutable_connect_timeout()->set_seconds(connect_timeout_seconds);
+    auto* eds_cluster_config = cluster.mutable_eds_cluster_config();
+    eds_cluster_config->set_service_name("eds_service");
+    eds_cluster_config->mutable_eds_config()->mutable_initial_fetch_timeout();
+    return cluster;
+  }
+};
+
+// The legacy SotW mux does not use the WatchMap, so it has no replay.
+INSTANTIATE_TEST_SUITE_P(
+    IpVersionsClientTypeUnifiedOrDelta, AdsEdsReplayIntegrationTest,
+    testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                     testing::Values(Grpc::ClientType::EnvoyGrpc),
+                     testing::Values(Grpc::SotwOrDelta::Delta, Grpc::SotwOrDelta::UnifiedSotw,
+                                     Grpc::SotwOrDelta::UnifiedDelta)),
+    AdsEdsReplayIntegrationTest::protocolTestParamsToString);
+
+TEST_P(AdsEdsReplayIntegrationTest, RecreatedClusterReceivesCachedAssignment) {
+  initialize();
+  const auto cds_type_url = Config::getTypeUrl<envoy::config::cluster::v3::Cluster>();
+  const auto eds_type_url =
+      Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>();
+
+  EXPECT_TRUE(compareDiscoveryRequest(cds_type_url, "", {}, {}, {}, true));
+  auto cluster = buildEdsCluster(5);
+  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(cds_type_url, {cluster}, {cluster}, {},
+                                                             "1");
+  EXPECT_TRUE(compareDiscoveryRequest(eds_type_url, "", {"eds_service"}, {"eds_service"}, {}));
+  test_server_->waitForGauge("cluster.cluster_0.warming_state", Eq(1));
+
+  auto assignment = buildClusterLoadAssignment("eds_service");
+  sendDiscoveryResponse<envoy::config::endpoint::v3::ClusterLoadAssignment>(
+      eds_type_url, {assignment}, {assignment}, {}, "1");
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+  test_server_->waitForGauge("cluster_manager.active_clusters", Ge(2));
+
+  // The re-created cluster opens a new EDS watch on a name that is already subscribed, so the
+  // server is not asked again; it must leave warming from the cached assignment alone.
+  auto updated = buildEdsCluster(6);
+  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(cds_type_url, {updated}, {updated}, {},
+                                                             "2");
+  // update_success follows the warming gauge update, so the gauge below cannot be read stale.
+  test_server_->waitForCounter("cluster_manager.cds.update_success", Ge(2));
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+  // The initial fetch timeout is off, so only the replay could have warmed it, with the endpoint.
+  test_server_->waitForGauge("cluster.cluster_0.membership_total", Eq(1));
 }
 
 } // namespace Envoy

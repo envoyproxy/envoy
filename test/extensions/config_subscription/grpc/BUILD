@@ -249,6 +249,7 @@ envoy_extension_cc_test(
     extension_names = ["envoy.config_subscription.grpc"],
     deps = [
         "//envoy/config:xds_config_tracker_interface",
+        "//source/extensions/config_subscription/grpc:eds_resources_cache_lib",
         "//source/extensions/config_subscription/grpc:watch_map_lib",
         "//test/mocks/config:config_mocks",
         "//test/mocks/config:custom_config_validators_mocks",

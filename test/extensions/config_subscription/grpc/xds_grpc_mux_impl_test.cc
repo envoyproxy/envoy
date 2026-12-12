@@ -1147,7 +1147,7 @@ TEST_P(GrpcMuxImplTest, CacheEdsResource) {
           EXPECT_EQ(1, resources.size());
           return absl::OkStatus();
         });
-    EXPECT_CALL(*eds_resources_cache_, setResource("x", ProtoEq(load_assignment)));
+    EXPECT_CALL(*eds_resources_cache_, setResource("x", ProtoEq(load_assignment), _));
     expectSendMessage(type_url, {"x"}, "1");
     grpc_mux_->onDiscoveryResponse(std::move(response), control_plane_stats_);
   }
@@ -1189,7 +1189,7 @@ TEST_P(GrpcMuxImplTest, UpdateCacheEdsResource) {
           EXPECT_EQ(1, resources.size());
           return absl::OkStatus();
         });
-    EXPECT_CALL(*eds_resources_cache_, setResource("x", ProtoEq(load_assignment)));
+    EXPECT_CALL(*eds_resources_cache_, setResource("x", ProtoEq(load_assignment), _));
     expectSendMessage(type_url, {"x"}, "1");
     grpc_mux_->onDiscoveryResponse(std::move(response), control_plane_stats_);
   }
@@ -1238,7 +1238,7 @@ TEST_P(GrpcMuxImplTest, AddRemoveSubscriptions) {
             EXPECT_EQ(1, resources.size());
             return absl::OkStatus();
           });
-      EXPECT_CALL(*eds_resources_cache_, setResource("x", ProtoEq(load_assignment)));
+      EXPECT_CALL(*eds_resources_cache_, setResource("x", ProtoEq(load_assignment), _));
       expectSendMessage(type_url, {"x"}, "1"); // Ack.
       grpc_mux_->onDiscoveryResponse(std::move(response), control_plane_stats_);
     }
@@ -1268,7 +1268,7 @@ TEST_P(GrpcMuxImplTest, AddRemoveSubscriptions) {
             EXPECT_EQ(1, resources.size());
             return absl::OkStatus();
           });
-      EXPECT_CALL(*eds_resources_cache_, setResource("y", ProtoEq(load_assignment)));
+      EXPECT_CALL(*eds_resources_cache_, setResource("y", ProtoEq(load_assignment), _));
       expectSendMessage(type_url, {"y"}, "2"); // Ack.
       grpc_mux_->onDiscoveryResponse(std::move(response), control_plane_stats_);
     }
@@ -1777,6 +1777,55 @@ TEST_P(GrpcMuxImplTest, ReplaysCachedSecretToLateWatch) {
   replay_cb->invokeCallback();
 
   // Unsubscribe when the last watch on "alice" goes away.
+  expectSendMessage(type_url, {}, "1");
+}
+
+TEST_P(GrpcMuxImplTest, ReplaysCachedClusterLoadAssignmentToLateWatch) {
+  // EDS replays from the EDS resources cache, so the mux needs one.
+  eds_resources_cache_ = new NiceMock<MockEdsResourcesCache>();
+  setup();
+  const std::string& type_url = Config::TestTypeUrl::get().ClusterLoadAssignment;
+  auto* replay_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher_);
+  NiceMock<MockSubscriptionCallbacks> callbacks1;
+  auto watch1 = makeWatch(type_url, {"x"}, callbacks1, resource_decoder_);
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage(type_url, {"x"}, "", true);
+  grpc_mux_->start();
+
+  auto response = std::make_unique<envoy::service::discovery::v3::DiscoveryResponse>();
+  response->set_type_url(type_url);
+  response->set_version_info("1");
+  envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
+  load_assignment.set_cluster_name("x");
+  std::ignore = response->add_resources()->PackFrom(load_assignment);
+  // The assignment and the response version are kept only in the EDS resources cache.
+  EXPECT_CALL(*eds_resources_cache_, setResource("x", ProtoEq(load_assignment), "1"));
+  ON_CALL(*eds_resources_cache_, getResource("x", nullptr))
+      .WillByDefault(Return(
+          makeOptRef<const envoy::config::endpoint::v3::ClusterLoadAssignment>(load_assignment)));
+  ON_CALL(*eds_resources_cache_, resourceVersion("x")).WillByDefault(Return("1"));
+  EXPECT_CALL(callbacks1, onConfigUpdate(_, "1"));
+  expectSendMessage(type_url, {"x"}, "1");
+  grpc_mux_->onDiscoveryResponse(std::move(response), control_plane_stats_);
+
+  // A cluster re-created by a CDS update opens a second watch on the same, already-subscribed
+  // name, so no request goes out and the assignment is replayed with the SotW form.
+  EXPECT_CALL(*replay_cb, scheduleCallbackNextIteration());
+  NiceMock<MockSubscriptionCallbacks> callbacks2;
+  auto watch2 = makeWatch(type_url, {"x"}, callbacks2, resource_decoder_);
+  EXPECT_CALL(callbacks2, onConfigUpdate(_, "1"))
+      .WillOnce(
+          [&load_assignment](const std::vector<DecodedResourceRef>& resources, const std::string&) {
+            EXPECT_EQ(1, resources.size());
+            EXPECT_EQ("x", resources[0].get().name());
+            EXPECT_TRUE(TestUtility::protoEqual(resources[0].get().resource(), load_assignment));
+            EXPECT_TRUE(resources[0].get().fromCache());
+            return absl::OkStatus();
+          });
+  replay_cb->invokeCallback();
+
+  // Unsubscribe when the last watch on "x" goes away.
+  EXPECT_CALL(*eds_resources_cache_, removeResource("x"));
   expectSendMessage(type_url, {}, "1");
 }
 

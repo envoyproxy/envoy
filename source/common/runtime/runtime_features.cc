@@ -300,6 +300,10 @@ RUNTIME_GUARD(envoy_reloadable_features_vhds_answered_alias_cache);
 RUNTIME_GUARD(envoy_reloadable_features_vhds_overrides_rds_virtual_hosts_with_same_name);
 RUNTIME_GUARD(envoy_reloadable_features_xds_continue_on_watch_update_error);
 RUNTIME_GUARD(envoy_reloadable_features_xds_failover_to_primary_enabled);
+// Extends envoy.reloadable_features.xds_replay_cached_resources to EDS over ADS: a new EDS watch
+// on an already-subscribed name is replayed the assignment from the EDS resources cache instead of
+// waiting for the server to resend it. Both guards must be enabled for an EDS replay.
+RUNTIME_GUARD(envoy_reloadable_features_xds_replay_cached_eds_resources);
 // When a never-notified SDS watch is added for a secret name that another watch on the same mux
 // already subscribes to, replay the last delivered secret to the new watch instead of waiting for
 // the server to resend it.
