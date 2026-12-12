@@ -578,6 +578,16 @@ Api::IoCallUint64Result IoSocketHandleImpl::recv(void* buffer, size_t length, in
   return sysCallResultToIoCallResult(result);
 }
 
+std::optional<uint64_t> IoSocketHandleImpl::tcpSendQueueSize() {
+#if ENVOY_PLATFORM_ENABLE_SEND_RST && defined(TIOCOUTQ)
+  int pending = 0;
+  if (ioctl(TIOCOUTQ, &pending, sizeof(pending), nullptr, 0, nullptr).return_value_ == 0) {
+    return pending;
+  }
+#endif
+  return std::nullopt;
+}
+
 Api::SysCallIntResult IoSocketHandleImpl::bind(Address::InstanceConstSharedPtr address) {
   return Api::OsSysCallsSingleton::get().bind(fd_, address->sockAddr(), address->sockAddrLen());
 }

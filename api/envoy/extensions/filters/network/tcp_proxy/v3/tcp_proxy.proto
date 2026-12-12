@@ -81,7 +81,7 @@ enum ProxyProtocolTlvMergePolicy {
   APPEND_IF_EXISTS_OR_ADD = 2;
 }
 
-// [#next-free-field: 25]
+// [#next-free-field: 26]
 message TcpProxy {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.config.filter.network.tcp_proxy.v2.TcpProxy";
@@ -404,4 +404,15 @@ message TcpProxy {
   //
   // This is disabled by default for backward compatibility.
   google.protobuf.BoolValue check_drain_close = 24;
+
+  // Maximum time to drain the downstream connection after an established upstream TCP connection
+  // is reset. The proxy discards downstream input and waits for the downstream peer to acknowledge
+  // buffered output before sending a TCP reset. If the timeout expires, the proxy resets the
+  // downstream connection even if data is still pending.
+  //
+  // If unset, the proxy resets the downstream connection immediately. This option requires a Linux
+  // downstream TCP socket with send queue inspection. It does not apply to ``io_uring`` sockets or
+  // when HTTP tunneling is configured. The minimum duration is 1 millisecond.
+  google.protobuf.Duration upstream_reset_drain_timeout = 25
+      [(validate.rules).duration = {gte {nanos: 1000000}}];
 }

@@ -148,7 +148,8 @@ public:
   void raiseEvent(ConnectionEvent event) override;
   // Should the read buffer be drained?
   bool shouldDrainReadBuffer() override {
-    return read_buffer_limit_ > 0 && read_buffer_->length() >= read_buffer_limit_;
+    return resetDrainRequested() ||
+           (read_buffer_limit_ > 0 && read_buffer_->length() >= read_buffer_limit_);
   }
   // Mark read buffer ready to read in the event loop. This is used when yielding following
   // shouldDrainReadBuffer().
@@ -243,6 +244,15 @@ private:
   bool bothSidesHalfClosed();
 
   void closeInternal(ConnectionCloseType type);
+  void startResetDrain();
+  void prepareResetDrain();
+  bool resetDrainRequested() const { return reset_close_pending_ || drainingForReset(); }
+  void checkResetDrain();
+  void discardResetDrainInput();
+  void updateResetDrainFileEvents();
+  bool drainingForReset() const {
+    return delayed_close_state_ == DelayedCloseState::ResetAfterFlush;
+  }
 
   void onBufferHighWatermarkTimeout();
   void scheduleBufferHighWatermarkTimeout();
@@ -263,6 +273,8 @@ private:
   StreamInfo::DetectedCloseType detected_close_type_{StreamInfo::DetectedCloseType::Normal};
   std::chrono::milliseconds buffer_high_watermark_timeout_{};
   Event::TimerPtr buffer_high_watermark_timer_{nullptr};
+  Event::TimerPtr reset_drain_timer_;
+  bool reset_close_pending_ : 1 = false;
   bool detect_early_close_ : 1 = true;
   bool enable_half_close_ : 1 = false;
   bool read_end_stream_raised_ : 1 = false;
