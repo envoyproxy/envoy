@@ -2110,5 +2110,56 @@ typed_config:
   ASSERT_EQ("403", resp->headers().getStatusValue());
 }
 
+TEST_P(RBACIntegrationTest, RouteRbacWithNoPolicyWithMultiValueHeader) {
+  config_helper_.prependFilter(R"EOF(
+name: envoy.filters.http.rbac
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC
+)EOF");
+
+  // Add route level RBAC, that requires Envoy to match on the header value.
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        auto* vh = hcm.mutable_route_config()->mutable_virtual_hosts(0);
+        vh->clear_routes();
+
+        // route[0]: admin-tier → per-route RBAC DENY-ALL.
+        auto* admin_route = vh->add_routes();
+        admin_route->set_name("admin-tier");
+        admin_route->mutable_match()->set_prefix("/");
+        auto* hdr = admin_route->mutable_match()->add_headers();
+        hdr->set_name("x-api-tier");
+        hdr->mutable_string_match()->set_exact("admin");
+        admin_route->mutable_route()->set_cluster("cluster_0");
+
+        // Per-route RBAC: rules { action: ALLOW } with zero policies → DENY all.
+        envoy::extensions::filters::http::rbac::v3::RBACPerRoute per_route;
+        per_route.mutable_rbac()->mutable_rules()->set_action(envoy::config::rbac::v3::RBAC::ALLOW);
+        std::ignore =
+            (*admin_route->mutable_typed_per_filter_config())["envoy.filters.http.rbac"].PackFrom(
+                per_route);
+
+        // route[1]: catch-all.
+        auto* default_route = vh->add_routes();
+        default_route->set_name("default");
+        default_route->mutable_match()->set_prefix("/");
+        default_route->mutable_route()->set_cluster("cluster_0");
+      });
+
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  Http::TestRequestHeaderMapImpl bypass_headers{
+      {":method", "GET"}, {":path", "/resource"}, {":scheme", "http"}, {":authority", "h"}};
+  // Check the route match with RBAC policy works with multiple value header.
+  bypass_headers.addCopy("x-api-tier", "admin");
+  bypass_headers.addCopy("x-api-tier", "x");
+  auto resp = codec_client_->makeHeaderOnlyRequest(bypass_headers);
+
+  ASSERT_TRUE(resp->waitForEndStream());
+  ASSERT_EQ("403", resp->headers().getStatusValue());
+}
+
 } // namespace
 } // namespace Envoy
