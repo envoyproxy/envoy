@@ -138,7 +138,7 @@ protected:
       const TransportSocketMatcherImpl* previous, uint64_t reuse_key,
       absl::Status& creation_status);
 
-  TransportSocketMatchStats generateStats(const std::string& prefix) const;
+  TransportSocketMatchStats generateStats(absl::string_view name) const;
 
 private:
   // A match factory that a later version of the cluster may reuse. It owns the factory context
@@ -198,6 +198,9 @@ private:
       const TransportSocketMatcherImpl* previous, absl::Status& creation_status);
 
   Stats::Scope& stats_scope_;
+  // Whether the stats are named transport_socket.<name>.match_total with the name as a tag,
+  // rather than the legacy <name>.total_match_count. Must be initialized before default_match_.
+  const bool transport_socket_stat_names_;
   const bool reuse_factories_;
   const uint64_t reuse_key_;
   // Populated only when reuse_factories_ is true. Keyed by match name.

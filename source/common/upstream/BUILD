@@ -509,6 +509,7 @@ envoy_cc_library(
         "//source/common/protobuf",
         "//source/common/protobuf:utility_lib",
         "//source/common/runtime:runtime_features_lib",
+        "//source/common/stats:utility_lib",
         "//source/common/stream_info:filter_state_lib",
         "//source/extensions/matching/common_inputs/transport_socket:config_lib",
         "//source/server:generic_factory_context_lib",

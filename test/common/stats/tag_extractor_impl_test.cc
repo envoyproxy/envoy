@@ -182,6 +182,15 @@ TEST(TagExtractorTest, DefaultTagExtractors) {
   regex_tester.testRegex("cluster.ratelimit.health_check.name.hc.attempt",
                          "cluster.health_check.attempt", {cluster_tag, health_check_tag});
 
+  // Transport socket match name
+  Tag transport_socket_match_tag;
+  transport_socket_match_tag.name_ = tag_names.TRANSPORT_SOCKET_MATCH;
+  transport_socket_match_tag.value_ = "sidecar";
+
+  regex_tester.testRegex("cluster.ratelimit.transport_socket.sidecar.match_total",
+                         "cluster.transport_socket.match_total",
+                         {cluster_tag, transport_socket_match_tag});
+
   // Listener SSL
   Tag listener_address;
   listener_address.name_ = tag_names.LISTENER_ADDRESS;

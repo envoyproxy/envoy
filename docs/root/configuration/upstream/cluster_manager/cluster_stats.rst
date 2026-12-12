@@ -335,6 +335,24 @@ TLS and CA certificate statistics are rooted in the ``cluster.<name>.ssl.certifi
 
 .. include:: ../../../_include/cert_stats.rst
 
+.. _config_cluster_manager_cluster_stats_transport_socket_match:
+
+Transport socket match statistics
+---------------------------------
+
+Transport socket match statistics are rooted at *cluster.<name>.*. Every cluster has a
+``transport_socket.<match_name>.match_total`` counter for each of its
+:ref:`transport socket matches <envoy_v3_api_field_config.cluster.v3.Cluster.transport_socket_matches>`,
+plus one named ``default`` for the cluster's default transport socket. The match name is extracted
+as the ``envoy.transport_socket_match`` tag:
+
+.. csv-table::
+  :header: Name, Type, Description
+  :widths: 1, 1, 2
+
+  transport_socket.<match_name>.match_total, Counter, "Number of times this transport socket match was selected. The transport socket is resolved when a host is created and again when its metadata is updated. It is also resolved for each new connection when the matcher reads filter state that the downstream connection shares with the upstream, and for each health check or ORCA reporting connection that carries its own transport socket match metadata"
+  transport_socket_match_reused, Counter, Total matches whose transport socket factory a cluster update reused instead of building a new one
+
 .. _config_cluster_manager_cluster_stats_tcp:
 
 TCP statistics
@@ -371,19 +389,6 @@ Envoy will track the following statistics in *cluster.<name>.zone.<from_zone>.<t
   upstream_rq_<\*xx>, Counter, "Aggregate HTTP response codes (e.g., 2xx, 3xx, etc.)"
   upstream_rq_<\*>, Counter, "Specific HTTP response codes (e.g., 201, 302, etc.)"
   upstream_rq_time, Histogram, Request time milliseconds
-
-Transport socket match statistics
----------------------------------
-
-If a cluster has :ref:`transport_socket_matches
-<envoy_v3_api_field_config.cluster.v3.Cluster.transport_socket_matches>`, statistics are rooted at
-*cluster.<name>.* and contain the following statistics:
-
-.. csv-table::
-  :header: Name, Type, Description
-  :widths: 1, 1, 2
-
-  transport_socket_match_reused, Counter, Total matches whose transport socket factory a cluster update reused instead of building a new one
 
 Load balancer statistics
 ------------------------
