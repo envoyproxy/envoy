@@ -1,16 +1,23 @@
 #include "source/extensions/filters/http/ai_protocol_manager/request_filter_manager.h"
 
+#include <cstdint>
 #include <memory>
 #include <utility>
 #include <vector>
 
+#include "envoy/event/dispatcher.h"
+
 #include "source/common/common/assert.h"
 #include "source/common/coroutine/status_macros.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter_state.h"
+#include "source/extensions/filters/http/ai_protocol_manager/chain_writer.h"
 #include "source/extensions/filters/http/ai_protocol_manager/filter_pipeline.h"
-#include "source/extensions/filters/http/ai_protocol_manager/replay_awaitable.h"
+#include "source/extensions/filters/http/ai_protocol_manager/payload_reader.h"
 #include "source/extensions/filters/http/ai_protocol_manager/serializer.h"
+#include "source/extensions/filters/http/ai_protocol_manager/stream_payload.h"
 #include "source/extensions/filters/http/ai_protocol_manager/task_group.h"
+
+#include "absl/status/status.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -23,14 +30,14 @@ class RequestFilterManager::AsyncState
       public Logger::Loggable<Logger::Id::ai_protocol_manager> {
 public:
   AsyncState(std::vector<AiFilterSharedPtr> filters, JsonWithExtBuf payload_index,
-             BufferManager* buffer_manager, Event::Dispatcher& dispatcher,
+             ChainWriter* writer, PayloadReader* payload_reader, Event::Dispatcher& dispatcher,
              StreamInfo::StreamInfo& stream_info, OnCompleteFn on_complete,
              Http::RequestHeaderMap* request_headers, LocalReplyFn local_reply_fn,
              bool always_serialize, LLMProtocol request_protocol,
              AiRequest::BindingMatcher binding_matcher)
       : TaskGroup(dispatcher), filters_(std::move(filters)),
-        payload_index_(std::move(payload_index)), pipeline_(filters_.size()),
-        buffer_manager_(buffer_manager), stream_info_(stream_info),
+        payload_index_(std::move(payload_index)), pipeline_(filters_.size()), writer_(writer),
+        payload_reader_(payload_reader), stream_info_(stream_info),
         on_complete_(std::move(on_complete)), request_headers_(request_headers),
         local_reply_fn_(std::move(local_reply_fn)), always_serialize_(always_serialize),
         request_protocol_(request_protocol), binding_matcher_(std::move(binding_matcher)),
@@ -182,18 +189,17 @@ private:
         co_await Serializer::calculateSerializedOffsets(final_req_->request_index()));
     publishPayloadIndex(std::move(serialized_offsets.doc));
     setContentLength(serialized_offsets.total_size);
-    ASSIGN_OR_CO_RETURN(std::ignore,
-                        co_await Serializer::serialize(final_req_->request_index(), buffer_manager_,
-                                                       buffer_manager_));
+    ASSIGN_OR_CO_RETURN(std::ignore, co_await Serializer::serialize(final_req_->request_index(),
+                                                                    writer_, payload_reader_));
     co_return absl::OkStatus();
   }
 
   // The request's own index already locates its external references in the received body.
   Coroutine::Task<absl::Status> forwardReceivedBody() {
-    const uint64_t length = buffer_manager_->length();
+    const uint64_t length = payload_reader_->length();
     publishPayloadIndex(final_req_->takeRequestIndex());
     setContentLength(length);
-    co_return co_await ReplayAwaitable(*buffer_manager_, 0, length);
+    co_return co_await streamPayload(*payload_reader_, 0, length, *writer_);
   }
 
   // Names the API a filter detected, which makes the request an AI call to whatever reads the key.
@@ -264,7 +270,7 @@ private:
     cancel();
     ENVOY_LOG(debug, "ai_protocol_manager: filter chain error: {}", status.message());
 
-    if (reply_fn != nullptr) {
+    if (reply_fn != nullptr && !absl::IsDataLoss(status)) {
       reply_fn(Http::Code::BadGateway, std::string(status.message()));
     }
     if (on_complete != nullptr) {
@@ -299,7 +305,8 @@ private:
   std::vector<AiFilterSharedPtr> filters_;
   JsonWithExtBuf payload_index_;
   FilterPipeline<AiRequestPtr> pipeline_;
-  BufferManager* buffer_manager_{nullptr};
+  ChainWriter* writer_{nullptr};
+  PayloadReader* payload_reader_{nullptr};
   StreamInfo::StreamInfo& stream_info_;
   OnCompleteFn on_complete_;
   Http::RequestHeaderMap* request_headers_{nullptr};
@@ -312,15 +319,15 @@ private:
 };
 
 RequestFilterManager::RequestFilterManager(
-    std::vector<AiFilterSharedPtr> filters, JsonWithExtBuf payload_index,
-    BufferManager* buffer_manager, Event::Dispatcher& dispatcher,
+    std::vector<AiFilterSharedPtr> filters, JsonWithExtBuf payload_index, ChainWriter* writer,
+    PayloadReader* payload_reader, Event::Dispatcher& dispatcher,
     StreamInfo::StreamInfo& stream_info, OnCompleteFn on_complete,
     Http::RequestHeaderMap* request_headers, LocalReplyFn local_reply_fn, bool always_serialize,
     LLMProtocol request_protocol, AiRequest::BindingMatcher binding_matcher)
     : async_state_(std::make_shared<AsyncState>(
-          std::move(filters), std::move(payload_index), buffer_manager, dispatcher, stream_info,
-          std::move(on_complete), request_headers, std::move(local_reply_fn), always_serialize,
-          request_protocol, std::move(binding_matcher))) {}
+          std::move(filters), std::move(payload_index), writer, payload_reader, dispatcher,
+          stream_info, std::move(on_complete), request_headers, std::move(local_reply_fn),
+          always_serialize, request_protocol, std::move(binding_matcher))) {}
 
 RequestFilterManager::~RequestFilterManager() { cancel(); }
 
