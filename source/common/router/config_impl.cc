@@ -853,8 +853,6 @@ RouteEntryImplBase::RouteEntryImplBase(const CommonVirtualHostSharedPtr& vhost,
     auto message = Envoy::Config::Utility::translateToFactoryConfig(
         route.route().early_data_policy(), validator, factory);
     early_data_policy_ = factory.createEarlyDataPolicy(*message);
-  } else {
-    early_data_policy_ = std::make_unique<DefaultEarlyDataPolicy>(/*allow_safe_request*/ true);
   }
 
   RouteBuilderImpl route_builder(vhost, factory_context, validator, init_manager);
@@ -1435,10 +1433,19 @@ absl::Status RouteEntryImplBase::validateClusters(const Upstream::ClusterManager
   return absl::OkStatus();
 }
 
+const EarlyDataPolicy& RouteEntryImplBase::earlyDataPolicy() const {
+  if (early_data_policy_ != nullptr) {
+    return *early_data_policy_;
+  }
+  CONSTRUCT_ON_FIRST_USE(DefaultEarlyDataPolicy, /*allow_safe_request=*/true);
+}
+
 std::optional<bool> RouteEntryImplBase::filterDisabled(absl::string_view config_name) const {
-  std::optional<bool> result = per_filter_configs_->disabled(config_name);
-  if (result.has_value()) {
-    return result.value();
+  if (per_filter_configs_ != nullptr) {
+    std::optional<bool> result = per_filter_configs_->disabled(config_name);
+    if (result.has_value()) {
+      return result.value();
+    }
   }
   return vhost_->filterDisabled(config_name);
 }
@@ -1446,10 +1453,11 @@ std::optional<bool> RouteEntryImplBase::filterDisabled(absl::string_view config_
 RouteSpecificFilterConfigs
 RouteEntryImplBase::perFilterConfigs(absl::string_view filter_name) const {
   auto result = vhost_->perFilterConfigs(filter_name);
-
-  const auto* maybe_route_config = per_filter_configs_->get(filter_name);
-  if (maybe_route_config != nullptr) {
-    result.push_back(maybe_route_config);
+  if (per_filter_configs_ != nullptr) {
+    const auto* maybe_route_config = per_filter_configs_->get(filter_name);
+    if (maybe_route_config != nullptr) {
+      result.push_back(maybe_route_config);
+    }
   }
   return result;
 }
@@ -1816,16 +1824,19 @@ CommonVirtualHostImpl::CatchAllVirtualCluster::CatchAllVirtualCluster(
 const CommonConfig& CommonVirtualHostImpl::routeConfig() const { return *global_route_config_; }
 
 std::optional<bool> CommonVirtualHostImpl::filterDisabled(absl::string_view config_name) const {
-  std::optional<bool> result = per_filter_configs_->disabled(config_name);
-  if (result.has_value()) {
-    return result.value();
+  if (per_filter_configs_ != nullptr) {
+    std::optional<bool> result = per_filter_configs_->disabled(config_name);
+    if (result.has_value()) {
+      return result.value();
+    }
   }
   return global_route_config_->filterDisabled(config_name);
 }
 
 const RouteSpecificFilterConfig*
 CommonVirtualHostImpl::mostSpecificPerFilterConfig(absl::string_view name) const {
-  auto* per_filter_config = per_filter_configs_->get(name);
+  auto* per_filter_config =
+      per_filter_configs_ != nullptr ? per_filter_configs_->get(name) : nullptr;
   return per_filter_config != nullptr ? per_filter_config
                                       : global_route_config_->perFilterConfig(name);
 }
@@ -1838,9 +1849,11 @@ CommonVirtualHostImpl::perFilterConfigs(absl::string_view filter_name) const {
       maybe_rc_config != nullptr) {
     result.push_back(maybe_rc_config);
   }
-  if (auto* maybe_vhost_config = per_filter_configs_->get(filter_name);
-      maybe_vhost_config != nullptr) {
-    result.push_back(maybe_vhost_config);
+  if (per_filter_configs_ != nullptr) {
+    if (auto* maybe_vhost_config = per_filter_configs_->get(filter_name);
+        maybe_vhost_config != nullptr) {
+      result.push_back(maybe_vhost_config);
+    }
   }
   return result;
 }

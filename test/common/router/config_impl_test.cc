@@ -8681,6 +8681,10 @@ virtual_hosts:
     route:
       cluster: www2
   - match:
+      prefix: "/foo2"
+    route:
+      cluster: www2
+  - match:
       prefix: "/bar"
     route:
       cluster: www2
@@ -8694,29 +8698,26 @@ virtual_hosts:
   TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
                         creation_status_);
 
-  // Default allows safe requests using early data.
+  // Default allows safe requests using early data and shares the singleton policy instance.
   Http::TestRequestHeaderMapImpl foo_request1 = genHeaders("www.lyft.com", "/foo", "GET");
-  EXPECT_TRUE(config.route(foo_request1, 0)
-                  ->routeEntry()
-                  ->earlyDataPolicy()
-                  .allowsEarlyDataForRequest(foo_request1));
+  const auto foo_route = config.route(foo_request1, 0);
+  EXPECT_TRUE(foo_route->routeEntry()->earlyDataPolicy().allowsEarlyDataForRequest(foo_request1));
   Http::TestRequestHeaderMapImpl foo_request2 = genHeaders("www.lyft.com", "/foo", "POST");
-  EXPECT_FALSE(config.route(foo_request2, 0)
-                   ->routeEntry()
-                   ->earlyDataPolicy()
-                   .allowsEarlyDataForRequest(foo_request2));
+  EXPECT_FALSE(foo_route->routeEntry()->earlyDataPolicy().allowsEarlyDataForRequest(foo_request2));
+
+  Http::TestRequestHeaderMapImpl foo2_request = genHeaders("www.lyft.com", "/foo2", "GET");
+  const auto foo2_route = config.route(foo2_request, 0);
+  EXPECT_EQ(&foo_route->routeEntry()->earlyDataPolicy(),
+            &foo2_route->routeEntry()->earlyDataPolicy());
 
   // Disable early data.
   Http::TestRequestHeaderMapImpl bar_request1 = genHeaders("www.lyft.com", "/bar", "GET");
-  EXPECT_FALSE(config.route(bar_request1, 0)
-                   ->routeEntry()
-                   ->earlyDataPolicy()
-                   .allowsEarlyDataForRequest(bar_request1));
+  const auto bar_route = config.route(bar_request1, 0);
+  EXPECT_NE(&foo_route->routeEntry()->earlyDataPolicy(),
+            &bar_route->routeEntry()->earlyDataPolicy());
+  EXPECT_FALSE(bar_route->routeEntry()->earlyDataPolicy().allowsEarlyDataForRequest(bar_request1));
   Http::TestRequestHeaderMapImpl bar_request2 = genHeaders("www.lyft.com", "/bar", "POST");
-  EXPECT_FALSE(config.route(bar_request2, 0)
-                   ->routeEntry()
-                   ->earlyDataPolicy()
-                   .allowsEarlyDataForRequest(bar_request2));
+  EXPECT_FALSE(bar_route->routeEntry()->earlyDataPolicy().allowsEarlyDataForRequest(bar_request2));
 }
 
 TEST_F(RouteMatcherTest, ConfigRouteStats) {
@@ -13047,6 +13048,41 @@ virtual_hosts:
 
   const auto route5 = config.route(genHeaders("host3", "/route5", "GET"), 0);
   EXPECT_TRUE(route5->filterDisabled("test.filter").value());
+}
+
+TEST_F(PerFilterConfigsTest, EmptyPerFilterConfigsReturnsNullptr) {
+  Protobuf::Map<std::string, Protobuf::Any> empty_configs;
+  NiceMock<Init::MockManager> init_manager;
+  auto empty_or_error = PerFilterConfigs::create(
+      empty_configs, factory_context_, ProtobufMessage::getStrictValidationVisitor(), init_manager);
+  ASSERT_OK(empty_or_error.status());
+  EXPECT_EQ(nullptr, empty_or_error.value());
+
+  const std::string yaml = R"EOF(
+virtual_hosts:
+  - name: bar
+    domains: ["*"]
+    routes:
+      - match: { prefix: "/single" }
+        route: { cluster: baz }
+      - match: { prefix: "/weighted" }
+        route:
+          weighted_clusters:
+            clusters:
+              - name: baz
+                weight: 100
+)EOF";
+  factory_context_.cluster_manager_.initializeClusters({"baz"}, {});
+  const TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                              creation_status_);
+
+  for (const char* path : {"/single", "/weighted"}) {
+    const auto route = config.route(genHeaders("host", path, "GET"), 0);
+    ASSERT_NE(nullptr, route.route);
+    EXPECT_EQ(nullptr, route->mostSpecificPerFilterConfig("test.filter"));
+    EXPECT_TRUE(route->perFilterConfigs("test.filter").empty());
+    EXPECT_EQ(std::nullopt, route->filterDisabled("test.filter"));
+  }
 }
 
 class RouteMatchOverrideTest : public testing::Test, public ConfigImplTestBase {};
