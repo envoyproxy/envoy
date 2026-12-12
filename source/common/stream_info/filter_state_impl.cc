@@ -1,5 +1,7 @@
 #include "source/common/stream_info/filter_state_impl.h"
 
+#include <cstddef>
+
 #include "envoy/common/exception.h"
 
 #include "source/common/common/compiled_string_map.h"
@@ -193,6 +195,55 @@ FilterState::ObjectsPtr FilterStateImpl::objectsSharedWithUpstreamConnection() c
     }
   }
   return objects;
+}
+
+void FilterStateImpl::mergeInto(FilterState& target, FilterState::LifeSpan max_life_span) const {
+  if (&target == this || life_span_ > max_life_span) {
+    return;
+  }
+  if (const auto* parent_impl = dynamic_cast<const FilterStateImpl*>(parent_.get());
+      parent_impl != nullptr) {
+    parent_impl->mergeInto(target, max_life_span);
+  }
+  for (const auto& [name, obj] : data_storage_) {
+    target.setData(name, obj.data_, life_span_, obj.stream_sharing_);
+  }
+  if (indexed_count_ > 0) {
+    for (size_t i = 0; i < FilterStateIndexCount; ++i) {
+      if (const auto& obj = indexed_data_storage_[i]; obj != nullptr) {
+        const auto index = static_cast<FilterStateIndex>(i);
+        if (obj->is_canonical_) {
+          target.setIndexedDataGeneric(index, obj->data_, life_span_, obj->stream_sharing_);
+        } else {
+          target.setIndexedData(index, obj->data_, life_span_, obj->stream_sharing_);
+        }
+      }
+    }
+  }
+}
+
+void FilterStateImpl::eraseKeysPresentIn(const FilterState& other) {
+  if (&other == this) {
+    data_storage_.clear();
+    if (indexed_count_ > 0) {
+      for (auto& obj : indexed_data_storage_) {
+        obj.reset();
+      }
+      indexed_count_ = 0;
+    }
+    return;
+  }
+  absl::erase_if(data_storage_,
+                 [&other](const auto& entry) { return other.hasDataWithName(entry.first); });
+  if (indexed_count_ > 0) {
+    for (size_t i = 0; i < FilterStateIndexCount; ++i) {
+      if (indexed_data_storage_[i] != nullptr &&
+          other.hasIndexedData(static_cast<FilterStateIndex>(i))) {
+        indexed_data_storage_[i].reset();
+        --indexed_count_;
+      }
+    }
+  }
 }
 
 bool FilterStateImpl::hasDataWithNameInternally(absl::string_view data_name) const {
