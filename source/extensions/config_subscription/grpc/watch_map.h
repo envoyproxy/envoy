@@ -156,6 +156,13 @@ public:
   // updateWatchInterest().
   void removeWatch(Watch* watch);
 
+  // Whether any watch is left, not counting watches removed during the current update.
+  bool hasWatches() const {
+    return watches_.size() > (deferred_removed_during_update_ != nullptr
+                                  ? deferred_removed_during_update_->size()
+                                  : 0);
+  }
+
   // UntypedConfigUpdateCallbacks.
   void onConfigUpdate(const Protobuf::RepeatedPtrField<Protobuf::Any>& resources,
                       const std::string& version_info) override;

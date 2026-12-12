@@ -63,6 +63,9 @@ public:
 
   virtual void markStreamFresh(bool should_send_initial_resource_versions) PURE;
 
+  // Called when the type has no watches left.
+  virtual void onAllWatchesRemoved() {}
+
   // May modify the order of the resources in response_proto to put all the
   // non-heartbeat resources first.
   UpdateAck handleResponse(RS& response) {

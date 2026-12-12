@@ -134,6 +134,13 @@ private:
   std::list<NiceMock<Network::MockListenerConfig>> listeners_;
 };
 
+// LDS names a nameless listener anew on every decode, so its decodes are never reused.
+TEST_F(LdsApiTest, ListenerDecodesAreNotReusable) {
+  InSequence s;
+  setup();
+  EXPECT_FALSE(cluster_manager_.subscription_factory_.resource_decoder_->isDeterministic());
+}
+
 TEST_F(LdsApiTest, MisconfiguredListenerNameIsPresentInException) {
   InSequence s;
 
