@@ -139,6 +139,8 @@ public:
   absl::Status initializeCidGeneratorAndWorkerRouting();
   absl::Status initializeWorkerRouting(
       absl::Span<const Network::ListenSocketFactoryPtr> socket_factories) override;
+  uint32_t selectForwardedPacketWorker(const Buffer::Instance& packet,
+                                       uint32_t parent_worker_index) const override;
 
   static void setDisableKernelBpfPacketRoutingForTest(bool val) {
     disable_kernel_bpf_packet_routing_for_test_ = val;

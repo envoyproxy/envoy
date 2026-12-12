@@ -19,6 +19,7 @@ using testing::_;
 using testing::AnyNumber;
 using testing::DoAll;
 using testing::Eq;
+using testing::NiceMock;
 using testing::Return;
 using testing::ReturnRef;
 using testing::SaveArg;
@@ -296,7 +297,7 @@ TEST_F(HotRestartingChildTest, ForwardsPacketToRegisteredListenerOnMatch) {
   std::string udp_contents = "beep boop";
   envoy::HotRestartMessage msg;
   auto* packet = msg.mutable_request()->mutable_forwarded_udp_packet();
-  auto mock_udp_listener_config = std::make_shared<Network::MockUdpListenerConfig>();
+  auto mock_udp_listener_config = std::make_shared<NiceMock<Network::MockUdpListenerConfig>>();
   auto test_listener_addr = *Network::Utility::resolveUrl("udp://127.0.0.1:1234");
   auto test_remote_addr = *Network::Utility::resolveUrl("udp://127.0.0.1:4321");
   HotRestartUdpForwardingTestHelper(*hot_restarting_child_)
@@ -316,6 +317,33 @@ TEST_F(HotRestartingChildTest, ForwardsPacketToRegisteredListenerOnMatch) {
   EXPECT_CALL(mock_worker_router,
               deliver(worker_index, IsUdpWith(test_listener_addr, test_remote_addr, udp_contents,
                                               packet_timestamp)));
+  EXPECT_LOG_NOT_CONTAINS("error", "", fake_parent_->sendUdpForwardingMessage(msg));
+}
+
+// The listener, not the parent's worker index, determines the worker of a forwarded packet.
+TEST_F(HotRestartingChildTest, ForwardedPacketGoesToTheWorkerTheListenerSelects) {
+  auto listener_config = std::make_shared<NiceMock<Network::MockUdpListenerConfig>>();
+  auto listener_addr = *Network::Utility::resolveUrl("udp://127.0.0.1:1234");
+  HotRestartUdpForwardingTestHelper(*hot_restarting_child_)
+      .registerUdpForwardingListener(
+          listener_addr, std::dynamic_pointer_cast<Network::UdpListenerConfig>(listener_config));
+
+  envoy::HotRestartMessage msg;
+  auto* packet = msg.mutable_request()->mutable_forwarded_udp_packet();
+  packet->set_local_addr("udp://127.0.0.1:1234");
+  packet->set_peer_addr("udp://127.0.0.1:4321");
+  packet->set_worker_index(3);
+  packet->set_payload("beep boop");
+
+  EXPECT_CALL(*listener_config, listenerFactory());
+  EXPECT_CALL(listener_config->listener_factory_, selectForwardedPacketWorker(_, 3))
+      .WillOnce([](const Buffer::Instance& buffer, uint32_t) {
+        EXPECT_EQ(buffer.toString(), "beep boop");
+        return 1;
+      });
+  Network::MockUdpListenerWorkerRouter worker_router;
+  EXPECT_CALL(*listener_config, listenerWorkerRouter(_)).WillOnce(ReturnRef(worker_router));
+  EXPECT_CALL(worker_router, deliver(1, _));
   EXPECT_LOG_NOT_CONTAINS("error", "", fake_parent_->sendUdpForwardingMessage(msg));
 }
 
@@ -383,7 +411,7 @@ public:
 
   std::unique_ptr<HotRestartUdpForwardingTestHelper> helper_;
   std::shared_ptr<Network::MockUdpListenerConfig> mock_udp_listener_config_ =
-      std::make_shared<Network::MockUdpListenerConfig>();
+      std::make_shared<NiceMock<Network::MockUdpListenerConfig>>();
   Network::MockUdpListenerWorkerRouter mock_worker_router_;
   Network::Address::InstanceConstSharedPtr test_listener_addr_ =
       *Network::Utility::resolveUrl("udp://127.0.0.1:1234");
@@ -621,7 +649,7 @@ TEST_F(HotRestartingChildTest, ForwardsPacketToAnyAddressListenerByDestination) 
   uint32_t worker_index = 1;
   envoy::HotRestartMessage msg;
   auto* packet = msg.mutable_request()->mutable_forwarded_udp_packet();
-  auto mock_udp_listener_config = std::make_shared<Network::MockUdpListenerConfig>();
+  auto mock_udp_listener_config = std::make_shared<NiceMock<Network::MockUdpListenerConfig>>();
   auto test_listener_addr = *Network::Utility::resolveUrl("udp://0.0.0.0:1234");
   auto test_local_addr = *Network::Utility::resolveUrl("udp://127.0.0.1:1234");
   auto test_remote_addr = *Network::Utility::resolveUrl("udp://127.0.0.1:4321");
@@ -650,8 +678,8 @@ TEST_F(HotRestartingChildTest, ForwardsPacketToListenerInNamedNetworkNamespace) 
   uint32_t worker_index = 2;
   envoy::HotRestartMessage msg;
   auto* packet = msg.mutable_request()->mutable_forwarded_udp_packet();
-  auto listener_config_a = std::make_shared<Network::MockUdpListenerConfig>();
-  auto listener_config_b = std::make_shared<Network::MockUdpListenerConfig>();
+  auto listener_config_a = std::make_shared<NiceMock<Network::MockUdpListenerConfig>>();
+  auto listener_config_b = std::make_shared<NiceMock<Network::MockUdpListenerConfig>>();
   auto listener_addr_a =
       Network::Utility::resolveUrl("udp://0.0.0.0:1234").value()->withNetworkNamespace("/ns/a");
   auto listener_addr_b =
@@ -685,7 +713,7 @@ TEST_F(HotRestartingChildTest, ForwardsPacketToListenerInNamedNetworkNamespace) 
 TEST_F(HotRestartingChildTest, DoesNotForwardAcrossNetworkNamespaces) {
   envoy::HotRestartMessage msg;
   auto* packet = msg.mutable_request()->mutable_forwarded_udp_packet();
-  auto listener_config = std::make_shared<Network::MockUdpListenerConfig>();
+  auto listener_config = std::make_shared<NiceMock<Network::MockUdpListenerConfig>>();
   auto listener_addr =
       Network::Utility::resolveUrl("udp://0.0.0.0:1234").value()->withNetworkNamespace("/ns/a");
   HotRestartUdpForwardingTestHelper(*hot_restarting_child_)
