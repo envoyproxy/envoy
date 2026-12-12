@@ -1,5 +1,6 @@
 #include <optional>
 
+#include "envoy/extensions/transport_sockets/tls/v3/secret.pb.h"
 #include "envoy/http/filter.h"
 #include "envoy/http/filter_factory.h"
 #include "envoy/server/lifecycle_notifier.h"
@@ -9,10 +10,12 @@
 #include "source/common/event/dispatcher_impl.h"
 #include "source/common/http/filter_manager.h"
 #include "source/common/stats/isolated_store_impl.h"
+#include "source/extensions/common/wasm/generic_secrets.h"
 #include "source/extensions/common/wasm/wasm.h"
 
 #include "test/extensions/common/wasm/wasm_runtime.h"
 #include "test/mocks/local_reply/mocks.h"
+#include "test/mocks/secret/mocks.h"
 #include "test/mocks/server/overload_manager.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/server/server_lifecycle_notifier.h"
@@ -20,6 +23,7 @@
 #include "test/mocks/upstream/mocks.h"
 #include "test/test_common/environment.h"
 #include "test/test_common/registry.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 #include "test/test_common/wasm_base.h"
@@ -804,6 +808,68 @@ TEST_P(WasmCommonTest, Foreign) {
                     log_(spdlog::level::trace, MatchesRegex("compress 2000 -> 2[0-9]")));
         EXPECT_CALL(*root_context,
                     log_(spdlog::level::debug, MatchesRegex("uncompress 2[0-9] -> 2000")));
+        return root_context;
+      });
+  wasm->start(plugin);
+}
+
+TEST_P(WasmCommonTest, GenericSecret) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> server_context;
+  for (const std::string yaml : {R"EOF(
+name: api-key
+generic_secret:
+  secret:
+    inline_string: "s3cr3t"
+)EOF",
+                                 R"EOF(
+name: credentials
+generic_secret:
+  secrets:
+    client_id:
+      inline_string: "id"
+)EOF"}) {
+    envoy::extensions::transport_sockets::tls::v3::Secret secret;
+    TestUtility::loadFromYaml(yaml, secret);
+    ASSERT_OK(server_context.secretManager().addStaticSecret(secret));
+  }
+
+  envoy::extensions::wasm::v3::PluginConfig plugin_config;
+  TestUtility::loadFromYaml(R"EOF(
+generic_secrets:
+  api_key:
+    name: api-key
+  oauth:
+    name: credentials
+)EOF",
+                            plugin_config);
+  *plugin_config.mutable_vm_config()->mutable_runtime() =
+      absl::StrCat("envoy.wasm.runtime.", std::get<0>(GetParam()));
+  plugin_config.mutable_vm_config()->mutable_configuration()->set_value("generic_secret");
+
+  auto secrets = GenericSecrets::create(plugin_config, server_context, std::nullopt);
+  ASSERT_OK(secrets);
+  auto plugin = std::make_shared<Extensions::Common::Wasm::Plugin>(plugin_config, local_info_,
+                                                                   std::move(secrets.value()));
+  auto wasm = std::make_unique<Extensions::Common::Wasm::Wasm>(
+      plugin->wasmConfig(), "", scope_, *api_, cluster_manager_, *dispatcher_);
+  EXPECT_NE(wasm, nullptr);
+  std::string code;
+  if (std::get<0>(GetParam()) != "null") {
+    code = TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
+        absl::StrCat("{{ test_rundir }}/test/extensions/common/wasm/test_data/test_cpp.wasm")));
+  } else {
+    // The name of the Null VM plugin.
+    code = "CommonWasmTestCpp";
+  }
+  EXPECT_FALSE(code.empty());
+  EXPECT_TRUE(wasm->load(code, true));
+  EXPECT_TRUE(wasm->initialize());
+  wasm->setCreateContextForTesting(
+      nullptr, [](Wasm* wasm, const std::shared_ptr<Plugin>& plugin) -> ContextBase* {
+        auto root_context = new TestContext(wasm, plugin);
+        EXPECT_CALL(*root_context, log_(spdlog::level::info, Eq("secret api_key = s3cr3t")));
+        EXPECT_CALL(*root_context, log_(spdlog::level::info, Eq("secret oauth.client_id = id")));
+        EXPECT_CALL(*root_context, log_(spdlog::level::info, Eq("secret undeclared not found")));
         return root_context;
       });
   wasm->start(plugin);
@@ -2116,6 +2182,63 @@ public:
 INSTANTIATE_TEST_SUITE_P(PluginConfigRuntimes, PluginConfigTest,
                          Envoy::Extensions::Common::Wasm::runtime_and_cpp_values,
                          Envoy::Extensions::Common::Wasm::wasmTestParamsToString);
+
+// The generic secrets are wired by the PluginConfig and do not depend on the runtime, so these
+// tests only run with the Null VM.
+constexpr absl::string_view GenericSecretPluginConfig = R"EOF(
+name: secrets_test
+vm_config:
+  runtime: envoy.wasm.runtime.null
+  code:
+    local:
+      inline_string: CommonWasmTestCpp
+generic_secrets:
+  key:
+    name: {}
+{}
+)EOF";
+
+TEST_P(PluginConfigTest, UnknownStaticGenericSecret) {
+  if (std::get<0>(GetParam()) != "null") {
+    return;
+  }
+  EXPECT_THROW_WITH_MESSAGE(
+      setUp(fmt::format(GenericSecretPluginConfig, "does-not-exist", ""), false), EnvoyException,
+      "Wasm plugin secrets_test: generic secret 'key' refers to an unknown static secret "
+      "'does-not-exist'");
+}
+
+TEST_P(PluginConfigTest, SdsGenericSecretInitManager) {
+  if (std::get<0>(GetParam()) != "null") {
+    return;
+  }
+  const std::string yaml =
+      fmt::format(GenericSecretPluginConfig, "api-key", "    sds_config:\n      ads: {}");
+
+  for (const bool initialized : {false, true}) {
+    SCOPED_TRACE(initialized);
+    ON_CALL(server_.init_manager_, state())
+        .WillByDefault(Return(initialized ? Init::Manager::State::Initialized
+                                          : Init::Manager::State::Initializing));
+    auto secret_manager = std::make_unique<NiceMock<Secret::MockSecretManager>>();
+    // SDS secrets join the init manager only while it has not initialized yet, because adding a
+    // target to an initialized manager is an error.
+    EXPECT_CALL(*secret_manager,
+                findOrCreateGenericSecretProvider(
+                    _, "api-key", _, testing::Truly([&](OptRef<Init::Manager> manager) {
+                      return initialized
+                                 ? !manager.has_value()
+                                 : manager.has_value() && &manager.ref() == &server_.init_manager_;
+                    }),
+                    true))
+        .WillOnce(Return(std::make_shared<NiceMock<Secret::MockGenericSecretConfigProvider>>()));
+    server_.secret_manager_ = std::move(secret_manager);
+
+    setUp(yaml, false);
+    ASSERT_NE(nullptr, plugin_config_->plugin()->genericSecrets());
+    plugin_config_.reset();
+  }
+}
 
 TEST_P(PluginConfigTest, FailReloadPolicy) {
   auto [runtime, language] = GetParam();
