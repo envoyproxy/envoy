@@ -1049,7 +1049,8 @@ void EdfLoadBalancerBase::refresh(uint32_t priority) {
     // case EDF creation is skipped. When all original weights are equal and no hosts are in slow
     // start mode we can rely on unweighted host pick to do optimal round robin and least-loaded
     // host selection with lower memory and CPU overhead.
-    if (hostWeightsAreEqual(hosts) && noHostsAreInSlowStart()) {
+    const bool in_slow_start = !noHostsAreInSlowStart();
+    if (hostWeightsAreEqual(hosts) && !in_slow_start) {
       // Skip edf creation.
       return;
     }
@@ -1060,6 +1061,11 @@ void EdfLoadBalancerBase::refresh(uint32_t priority) {
     if (hosts.size() <= 1) {
       return;
     }
+
+    // A schedule built during slow start holds slow start weights, and a pick reinserts only the
+    // host it picks, so the first pick after the window rebuilds it with the full weights, or with
+    // no schedule at all when the weights are equal.
+    scheduler.built_in_slow_start_ = in_slow_start;
 
     // Populate the scheduler with the host list with a randomized starting point.
     // TODO(mattklein123): We must build the EDF schedule even if all of the hosts are currently
@@ -1111,6 +1117,24 @@ bool EdfLoadBalancerBase::noHostsAreInSlowStart() const {
   return true;
 }
 
+EdfLoadBalancerBase::Scheduler& EdfLoadBalancerBase::schedulerForPick(const HostsSource& source) {
+  auto scheduler_it = scheduler_.find(source);
+  // We should always have a scheduler for any return value from
+  // hostSourceToUse() via the construction in refresh();
+  ASSERT(scheduler_it != scheduler_.end());
+  if (scheduler_it->second.built_in_slow_start_ &&
+      ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.edf_lb_refresh_after_slow_start") &&
+      noHostsAreInSlowStart()) {
+    ENVOY_LOG(debug, "slow start window ended, rebuilding load balancer priority {}",
+              static_cast<uint32_t>(source.priority_));
+    // Rebuilding replaces every scheduler of the priority, so look the source up again.
+    refresh(source.priority_);
+    scheduler_it = scheduler_.find(source);
+    ASSERT(scheduler_it != scheduler_.end());
+  }
+  return scheduler_it->second;
+}
+
 HostConstSharedPtr EdfLoadBalancerBase::peekAnotherHost(LoadBalancerContext* context) {
   if (tooManyPreconnects(stashed_random_.size(), total_healthy_hosts_)) {
     return nullptr;
@@ -1121,11 +1145,7 @@ HostConstSharedPtr EdfLoadBalancerBase::peekAnotherHost(LoadBalancerContext* con
     return nullptr;
   }
 
-  auto scheduler_it = scheduler_.find(*hosts_source);
-  // We should always have a scheduler for any return value from
-  // hostSourceToUse() via the construction in refresh();
-  ASSERT(scheduler_it != scheduler_.end());
-  auto& scheduler = scheduler_it->second;
+  auto& scheduler = schedulerForPick(*hosts_source);
 
   // As has been commented in both EdfLoadBalancerBase::refresh and
   // BaseDynamicClusterImpl::updateDynamicHostList, we must do a runtime pivot here to determine
@@ -1147,11 +1167,7 @@ HostConstSharedPtr EdfLoadBalancerBase::chooseHostOnce(LoadBalancerContext* cont
   if (!hosts_source) {
     return nullptr;
   }
-  auto scheduler_it = scheduler_.find(*hosts_source);
-  // We should always have a scheduler for any return value from
-  // hostSourceToUse() via the construction in refresh();
-  ASSERT(scheduler_it != scheduler_.end());
-  auto& scheduler = scheduler_it->second;
+  auto& scheduler = schedulerForPick(*hosts_source);
 
   // As has been commented in both EdfLoadBalancerBase::refresh and
   // BaseDynamicClusterImpl::updateDynamicHostList, we must do a runtime pivot here to determine

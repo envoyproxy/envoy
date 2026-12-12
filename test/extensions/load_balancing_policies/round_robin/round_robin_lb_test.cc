@@ -1784,6 +1784,49 @@ TEST_P(RoundRobinLoadBalancerTest, SlowStartWithMinWeightPercent) {
   EXPECT_DOUBLE_EQ(slow_start_min_weight_percent, 0.3);
 }
 
+// A weighted schedule built during slow start holds each host's slow start weight until it is
+// picked, so without a rebuild the heavy host takes every pick for a while after the window. The
+// rebuild restores the full weights. A schedule rebuilt on every pick would restart from the same
+// seed and pick one host each time.
+TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndKeepsWeightedRotation) {
+  round_robin_lb_config_.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
+  hostSet().healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80", 1),
+                              makeTestHost(info_, "tcp://127.0.0.1:81", 3)};
+  hostSet().hosts_ = hostSet().healthy_hosts_;
+  init(false);
+  simTime().advanceTimeWait(std::chrono::seconds(61));
+
+  int light = 0;
+  int heavy = 0;
+  for (int i = 0; i < 8; ++i) {
+    const auto host = lb_->chooseHost(nullptr).host;
+    light += host == hostSet().healthy_hosts_[0] ? 1 : 0;
+    heavy += host == hostSet().healthy_hosts_[1] ? 1 : 0;
+  }
+  EXPECT_GE(light, 1);
+  EXPECT_GE(heavy, 5);
+  EXPECT_EQ(8, light + heavy);
+}
+
+// Equal weight hosts in slow start get an EDF schedule, and the first pick after the window ends
+// rebuilds the schedulers so round robin goes back to its unweighted rotation.
+TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndRestoresUnweightedPick) {
+  round_robin_lb_config_.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
+  hostSet().healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80"),
+                              makeTestHost(info_, "tcp://127.0.0.1:81")};
+  hostSet().hosts_ = hostSet().healthy_hosts_;
+  init(false);
+  hostSet().runCallbacks({}, {});
+  EXPECT_LT(0, EdfLoadBalancerBasePeer::edfSchedulerCount(static_cast<EdfLoadBalancerBase&>(*lb_)));
+
+  simTime().advanceTimeWait(std::chrono::seconds(61));
+  const auto first = lb_->chooseHost(nullptr).host;
+  EXPECT_EQ(0, EdfLoadBalancerBasePeer::edfSchedulerCount(static_cast<EdfLoadBalancerBase&>(*lb_)));
+  const auto second = lb_->chooseHost(nullptr).host;
+  EXPECT_NE(first, second);
+  EXPECT_EQ(first, lb_->chooseHost(nullptr).host);
+}
+
 TEST_P(RoundRobinLoadBalancerTest, SlowStartNoWait) {
   const auto initial_time = simTime().monotonicTime();
   round_robin_lb_config_.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
