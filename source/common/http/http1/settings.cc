@@ -56,6 +56,8 @@ Http1Settings parseHttp1Settings(const envoy::config::core::v3::Http1ProtocolOpt
   }
 
   ret.allow_custom_methods_ = config.allow_custom_methods();
+  ret.reject_obsolete_line_folding_ =
+      PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, reject_obsolete_line_folding, false);
 
   return ret;
 }

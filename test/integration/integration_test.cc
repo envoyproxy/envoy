@@ -1319,6 +1319,63 @@ TEST_P(IntegrationTest, MissingDelimiter) {
   EXPECT_THAT(log, Not(HasSubstr("DC")));
 }
 
+// With `reject_obsolete_line_folding` on the connection manager, a request with a folded header
+// gets a 400 that names the cause, and nothing reaches the upstream.
+TEST_P(IntegrationTest, RejectObsFoldInRequest) {
+  config_helper_.addConfigModifier(
+      [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+              hcm) -> void {
+        hcm.mutable_http_protocol_options()->mutable_reject_obsolete_line_folding()->set_value(
+            true);
+      });
+  useAccessLog("%RESPONSE_CODE% %RESPONSE_CODE_DETAILS%");
+  initialize();
+
+  std::string response;
+  sendRawHttpAndWaitForResponse(
+      lookupPort("http"), "GET / HTTP/1.1\r\nHost: host\r\nfoo: bar\r\n baz\r\n\r\n", &response);
+  EXPECT_THAT(response, StartsWith("HTTP/1.1 400 Bad Request\r\n"));
+  EXPECT_THAT(waitForAccessLog(access_log_name_), HasSubstr("400 http1.obsolete_line_folding"));
+  test_server_->waitForCounter("http.config_test.downstream_cx_protocol_error", Eq(1));
+  EXPECT_EQ(test_server_->counter("http1.obsolete_line_folding")->value(), 1);
+  EXPECT_EQ(test_server_->counter("cluster.cluster_0.upstream_rq_total")->value(), 0);
+}
+
+// With `reject_obsolete_line_folding` on the cluster, an upstream response with a folded header
+// fails as a protocol error and the client gets a 502.
+TEST_P(IntegrationTest, RejectObsFoldInResponse) {
+  config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) -> void {
+    ConfigHelper::HttpProtocolOptions protocol_options;
+    protocol_options.mutable_explicit_http_config()
+        ->mutable_http_protocol_options()
+        ->mutable_reject_obsolete_line_folding()
+        ->set_value(true);
+    ConfigHelper::setProtocolOptions(*bootstrap.mutable_static_resources()->mutable_clusters(0),
+                                     protocol_options);
+  });
+  initialize();
+
+  auto tcp_client = makeTcpConnection(lookupPort("http"));
+  ASSERT_TRUE(tcp_client->write("GET / HTTP/1.1\r\nHost: host\r\n\r\n"));
+
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+  std::string data;
+  ASSERT_TRUE(fake_upstream_connection->waitForData(
+      FakeRawConnection::waitForInexactMatch("\r\n\r\n"), &data));
+  ASSERT_TRUE(fake_upstream_connection->write("HTTP/1.1 200 OK\r\n"
+                                              "foo: bar\r\n"
+                                              " baz\r\n"
+                                              "Content-Length: 0\r\n\r\n"));
+
+  tcp_client->waitForData("\r\n\r\n", false);
+  EXPECT_THAT(tcp_client->data(), StartsWith("HTTP/1.1 502 Bad Gateway\r\n"));
+  ASSERT_TRUE(fake_upstream_connection->waitForDisconnect());
+  tcp_client->close();
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_protocol_error", Eq(1));
+  EXPECT_EQ(test_server_->counter("cluster.cluster_0.http1.obsolete_line_folding")->value(), 1);
+}
+
 TEST_P(IntegrationTest, ConnectionTermination) {
   useAccessLog("%RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS%");
   initialize();

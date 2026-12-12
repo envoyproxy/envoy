@@ -170,14 +170,19 @@ bool isHeaderNameValid(absl::string_view name) {
 } // anonymous namespace
 
 BalsaParser::BalsaParser(MessageType type, ParserCallbacks* connection, size_t max_header_length,
-                         bool enable_trailers, bool allow_custom_methods)
+                         bool enable_trailers, bool allow_custom_methods,
+                         bool reject_obsolete_line_folding)
     : message_type_(type), connection_(connection), enable_trailers_(enable_trailers),
       allow_custom_methods_(allow_custom_methods),
+      reject_obsolete_line_folding_(reject_obsolete_line_folding),
       allow_query_method_(
           Runtime::runtimeFeatureEnabled("envoy.reloadable_features.http1_allow_query_method")) {
   ASSERT(connection_ != nullptr);
 
   quiche::HttpValidationPolicy http_validation_policy;
+  // `HandleWarning()` rejects folded lines when configured. This policy would fail them as
+  // `INVALID_HEADER_FORMAT` or `INVALID_TRAILER_FORMAT` before BalsaFrame reports the folding
+  // warning that the counter reads.
   http_validation_policy.disallow_header_continuation_lines = false;
   http_validation_policy.require_header_colon = true;
   http_validation_policy.disallow_multiple_content_length = true;
@@ -217,6 +222,7 @@ size_t BalsaParser::execute(const char* slice, size_t len) {
     } else {
       framer_.Reset();
     }
+    obsolete_line_folding_seen_ = false;
 
     if (message_type_ == MessageType::Response && *slice != kResponseFirstByte) {
       status_ = ParserStatus::Error;
@@ -422,6 +428,21 @@ void BalsaParser::HandleError(BalsaFrameEnums::ErrorCode error_code) {
 void BalsaParser::HandleWarning(BalsaFrameEnums::ErrorCode error_code) {
   if (error_code == BalsaFrameEnums::TRAILER_MISSING_COLON) {
     HandleError(error_code);
+  }
+  // BalsaFrame reports each folded line as a warning. The first one in a message is reported to
+  // the connection, and with `reject_obsolete_line_folding_` it fails the message, unless the
+  // message already failed, such as on an invalid method. An error BalsaFrame reports later in the
+  // same message replaces this one, as `HandleError()` replaces any error.
+  if (error_code == BalsaFrameEnums::OBS_FOLD_IN_HEADERS ||
+      error_code == BalsaFrameEnums::OBS_FOLD_IN_TRAILERS) {
+    if (!obsolete_line_folding_seen_) {
+      obsolete_line_folding_seen_ = true;
+      connection_->onObsoleteLineFolding();
+    }
+    if (reject_obsolete_line_folding_ && status_ != ParserStatus::Error) {
+      status_ = ParserStatus::Error;
+      error_message_ = "obsolete line folding";
+    }
   }
 }
 
