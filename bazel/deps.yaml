@@ -1091,7 +1091,7 @@ rules_go:
   project_desc: "Bazel rules for the Go language"
   project_url: "https://github.com/bazelbuild/rules_go"
   apparent_name: io_bazel_rules_go
-  release_date: "2026-08-16"
+  release_date: "2026-10-22"
   use_category:
   - build
   - api

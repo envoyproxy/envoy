@@ -9,6 +9,10 @@ def test_program(name, extra_srcs = [], gotags = []):
         cgo = True,
         gotags = gotags,
         linkmode = "c-shared",
+        # Keep the build ID redacted (rules_go's default before 0.65.0): a content-hashed
+        # build ID is rewritten into the ELF post-link, which is non-reproducible, busts the
+        # cache on every change, and desyncs coverage of the instrumented c-shared module.
+        gc_linkopts = ["-buildid=redacted"],
         visibility = ["//visibility:public"],
         deps = [
             "@envoy//source/extensions/dynamic_modules:go_sdk",
