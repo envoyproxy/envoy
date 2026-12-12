@@ -13,6 +13,7 @@
 #include "source/common/common/assert.h"
 #include "source/common/common/logger.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
+#include "source/extensions/dynamic_modules/config_new_rejection.h"
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/synchronization/mutex.h"
@@ -135,6 +136,15 @@ bool envoy_dynamic_module_callback_is_validation_mode() {
     return false;
   }
   return context->options().mode() == Server::Mode::Validate;
+}
+
+bool envoy_dynamic_module_callback_http_filter_config_new_set_rejection_message(
+    envoy_dynamic_module_type_module_buffer rejection_message) {
+  if (rejection_message.ptr == nullptr && rejection_message.length != 0) {
+    return false;
+  }
+  return Envoy::Extensions::DynamicModules::ConfigNewRejectionScope::setMessage(
+      absl::string_view(rejection_message.ptr, rejection_message.length));
 }
 
 // ---------------------- Runtime callbacks --------------------------------

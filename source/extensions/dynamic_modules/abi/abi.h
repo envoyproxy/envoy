@@ -830,6 +830,41 @@ uint32_t envoy_dynamic_module_callback_get_concurrency();
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_is_validation_mode();
 
+// ----------------------- Configuration Rejection -----------------------------
+
+/**
+ * envoy_dynamic_module_callback_http_filter_config_new_set_rejection_message is called by the
+ * module during envoy_dynamic_module_on_http_filter_config_new or
+ * envoy_dynamic_module_on_http_filter_per_route_config_new to set the rejection message for a
+ * configuration that the hook refuses by returning nullptr. Envoy copies the buffer immediately,
+ * so the module does not need to keep it alive after this call returns. A later call replaces the
+ * message of an earlier one.
+ *
+ * Envoy appends the message to the error it reports for the rejected configuration, as in "Failed
+ * to initialize dynamic module: <message>" or, for a per-route configuration, "Failed to initialize
+ * per-route dynamic module: <message>". That error is sent to the management server in the xDS
+ * rejection, shown in the error state of a rejected listener in the admin config dump and written
+ * to Envoy's log, so the message must not contain secrets. For a module that Envoy fetches from a
+ * remote source, a filter configuration that is refused after the fetch is only logged. Envoy
+ * replaces each byte that is not part of a valid UTF-8 sequence with '!' and each ASCII control
+ * character with a space, and keeps at most 512 bytes of the message, cut at a character boundary.
+ * If the hook returns a configuration instead, the message is discarded.
+ *
+ * Unlike envoy_dynamic_module_callback_config_validator_set_rejection_message, this callback takes
+ * no context pointer: envoy_dynamic_module_on_http_filter_per_route_config_new receives no Envoy
+ * pointer that the module could pass back. Envoy instead records the message for the hook that is
+ * running on the calling thread, so this must be called from inside one of the two hooks, on the
+ * thread that runs it. A call made at any other time, or from another thread (including one
+ * started by the hook), records nothing and returns false.
+ *
+ * @param rejection_message is the rejection details string owned by the module. An empty message is
+ * treated the same as not setting a rejection message, and clears an earlier one.
+ * @return true if the message was recorded for the running event hook, false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_http_filter_config_new_set_rejection_message(
+    envoy_dynamic_module_type_module_buffer rejection_message);
+
 // ----------------------------- Runtime -----------------------------------
 //
 // The callbacks in this section each read a single value from the Envoy runtime, i.e. the layered
@@ -1245,7 +1280,9 @@ typedef enum envoy_dynamic_module_type_http_filter_stream_reset_reason {
  * @param config is the configuration for the module.
  * @return envoy_dynamic_module_type_http_filter_config_module_ptr is the pointer to the
  * in-module HTTP filter configuration. Returning nullptr indicates a failure to initialize the
- * module. When it fails, the filter configuration will be rejected.
+ * module. When it fails, the filter configuration will be rejected. A rejection message may be set
+ * with envoy_dynamic_module_callback_http_filter_config_new_set_rejection_message before returning
+ * nullptr.
  */
 envoy_dynamic_module_type_http_filter_config_module_ptr
 envoy_dynamic_module_on_http_filter_config_new(
@@ -1271,7 +1308,9 @@ void envoy_dynamic_module_on_http_filter_config_destroy(
  * @param config is the configuration for the module.
  * @return envoy_dynamic_module_type_http_filter_per_route_config_module_ptr is the pointer to the
  * in-module HTTP filter configuration. Returning nullptr indicates a failure to initialize the
- * module. When it fails, the filter configuration will be rejected.
+ * module. When it fails, the filter configuration will be rejected. A rejection message may be set
+ * with envoy_dynamic_module_callback_http_filter_config_new_set_rejection_message before returning
+ * nullptr.
  */
 envoy_dynamic_module_type_http_filter_per_route_config_module_ptr
 envoy_dynamic_module_on_http_filter_per_route_config_new(

@@ -197,10 +197,29 @@ func (f *EmptyHttpFilterFactory) OnDestroy() {
 // The implementation of this interface should be thread-safe and be stateless in most cases.
 type HttpFilterConfigFactory interface {
 	// Create creates a HttpFilterFactory based on the unparsed configuration.
+	// If it returns an error, the configuration is rejected. Envoy reports the reason only if the
+	// error is or wraps a *HttpFilterConfigRejection.
 	Create(handle HttpFilterConfigHandle, unparsedConfig []byte) (HttpFilterFactory, error)
 
 	// CreatePerRoute creates a per-route configuration based on the unparsed configuration.
+	// An error it returns is handled in the same way as one from Create.
 	CreatePerRoute(unparsedConfig []byte) (any, error)
+}
+
+// HttpFilterConfigRejection is the error with which a HttpFilterConfigFactory rejects a
+// configuration and gives Envoy the reason. Envoy appends Message to the error that it reports for
+// the rejected configuration, which reaches the management server, the admin config dump and the
+// logs, so Message must not contain secrets. The error can be wrapped. An error that neither is nor
+// wraps a *HttpFilterConfigRejection rejects the configuration without a reason, and its text is
+// only logged. An empty Message gives no reason, as if the error were not a rejection.
+type HttpFilterConfigRejection struct {
+	// Message is the reason that Envoy reports.
+	Message string
+}
+
+// Error returns Message.
+func (r *HttpFilterConfigRejection) Error() string {
+	return r.Message
 }
 
 type EmptyHttpFilterConfigFactory struct {

@@ -278,8 +278,108 @@ TEST_P(DynamicModuleHttpLanguageTests, ConfigInitializationFailure) {
   auto filter_config_or_status = newDynamicModuleHttpFilterConfig(
       "config_init_failure", "", DefaultMetricsNamespace, false, std::move(dynamic_module.value()),
       *stats_store.createScope(""), context);
-  EXPECT_THAT(filter_config_or_status,
-              HasStatusMessage(HasSubstr("Failed to initialize dynamic module")));
+  // The Rust module sets a rejection message. The Go module returns an error that is not a
+  // rejection and the C++ module sets no message, so both get the message Envoy gave before
+  // rejection messages existed.
+  if (GetParam() == "rust") {
+    EXPECT_THAT(filter_config_or_status,
+                HasStatusMessage("Failed to initialize dynamic module: config init failure"));
+  } else {
+    EXPECT_THAT(filter_config_or_status, HasStatusMessage("Failed to initialize dynamic module"));
+  }
+}
+
+// The module runs the case that its configuration names: it refuses the configuration with or
+// without a rejection message, or sets one and then accepts the configuration.
+class DynamicModuleConfigNewRejectionTest : public testing::Test {
+public:
+  absl::Status createConfig(absl::string_view config_case) {
+    auto dynamic_module = newDynamicModule(testSharedObjectPath(module_, language_), false);
+    EXPECT_OK(dynamic_module);
+    return newDynamicModuleHttpFilterConfig(filter_name_, config_case, DefaultMetricsNamespace,
+                                            false, std::move(dynamic_module.value()),
+                                            *stats_store_.createScope(""), context_)
+        .status();
+  }
+
+  absl::Status createPerRouteConfig(absl::string_view config_case) {
+    auto dynamic_module = newDynamicModule(testSharedObjectPath(module_, language_), false);
+    EXPECT_OK(dynamic_module);
+    return newDynamicModuleHttpPerRouteConfig(filter_name_, config_case,
+                                              std::move(dynamic_module.value()),
+                                              context_.mainThreadDispatcher())
+        .status();
+  }
+
+  std::string module_{"http_filter_config_new_fail_with_reason"};
+  std::string language_{"c"};
+  std::string filter_name_{"foo"};
+  Stats::IsolatedStoreImpl stats_store_;
+  NiceMock<Server::Configuration::MockServerFactoryContext> context_;
+};
+
+TEST_F(DynamicModuleConfigNewRejectionTest, FilterConfig) {
+  const std::string message = "Failed to initialize dynamic module";
+  EXPECT_THAT(createConfig("reason"), HasStatusMessage(message + ": invalid directive at line 3"));
+  // Without a rejection message the message is exactly the one Envoy gave before rejection messages
+  // existed, also right after a configuration that was refused with one.
+  EXPECT_THAT(createConfig("no_reason"), HasStatusMessage(message));
+  // Control characters become spaces and the invalid byte becomes '!'.
+  EXPECT_THAT(createConfig("dirty"), HasStatusMessage(message + ": a  b c !z\xC3\xA9"));
+  // The two-byte character that crosses the 512-byte cap is left out whole.
+  EXPECT_THAT(createConfig("long"), HasStatusMessage(message + ": " + std::string(511, 'x')));
+  // A message set by a hook that then accepts the configuration is discarded, and does not reach
+  // the next configuration.
+  EXPECT_OK(createConfig("accepted"));
+  EXPECT_THAT(createConfig("no_reason"), HasStatusMessage(message));
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_http_filter_config_new_set_rejection_message({"late", 4}));
+}
+
+TEST_F(DynamicModuleConfigNewRejectionTest, PerRouteConfig) {
+  const std::string message = "Failed to initialize per-route dynamic module";
+  EXPECT_THAT(createPerRouteConfig("reason"),
+              HasStatusMessage(message + ": invalid directive at line 3"));
+  EXPECT_THAT(createPerRouteConfig("no_reason"), HasStatusMessage(message));
+  EXPECT_THAT(createPerRouteConfig("dirty"), HasStatusMessage(message + ": a  b c !z\xC3\xA9"));
+  EXPECT_THAT(createPerRouteConfig("long"),
+              HasStatusMessage(message + ": " + std::string(511, 'x')));
+  EXPECT_OK(createPerRouteConfig("accepted"));
+  EXPECT_THAT(createPerRouteConfig("no_reason"), HasStatusMessage(message));
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_http_filter_config_new_set_rejection_message({"late", 4}));
+}
+
+// A Go module sets a rejection message by returning an error that is or wraps a
+// shared.HttpFilterConfigRejection. The text of any other error is not reported.
+class DynamicModuleConfigNewRejectionGoTest : public DynamicModuleConfigNewRejectionTest {
+public:
+  DynamicModuleConfigNewRejectionGoTest() {
+    module_ = "http";
+    language_ = "go";
+    filter_name_ = "config_new_rejection";
+  }
+};
+
+TEST_F(DynamicModuleConfigNewRejectionGoTest, FilterConfig) {
+  const std::string message = "Failed to initialize dynamic module";
+  EXPECT_THAT(createConfig("rejection"),
+              HasStatusMessage(message + ": invalid directive at line 3"));
+  // Only the message of the rejection is reported, not the text of the error that wraps it.
+  EXPECT_THAT(createConfig("wrapped"), HasStatusMessage(message + ": invalid directive at line 3"));
+  EXPECT_THAT(createConfig("other"), HasStatusMessage(message));
+}
+
+TEST_F(DynamicModuleConfigNewRejectionGoTest, PerRouteConfig) {
+  const std::string message = "Failed to initialize per-route dynamic module";
+  EXPECT_THAT(createPerRouteConfig("rejection"),
+              HasStatusMessage(message + ": invalid directive at line 3"));
+  EXPECT_THAT(createPerRouteConfig("wrapped"),
+              HasStatusMessage(message + ": invalid directive at line 3"));
+  EXPECT_THAT(createPerRouteConfig("other"), HasStatusMessage(message));
+  // The SDK sets no message of its own when it has no factory for the filter name.
+  filter_name_ = "no_such_filter";
+  EXPECT_THAT(createPerRouteConfig(""), HasStatusMessage(message));
 }
 
 // Creating an SDS subscription reaches for the dispatcher's time source, so the simulated time

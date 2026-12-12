@@ -21,6 +21,7 @@ handleToFilterStateObject(uintptr_t handle) {
 import "C"
 import (
 	_ "embed"
+	"errors"
 	"fmt"
 	"runtime"
 	"runtime/cgo"
@@ -187,6 +188,20 @@ func envoyBufferSliceToUnsafeEnvoyBufferSlice(
 		})
 	}
 	return chunks
+}
+
+// setHttpFilterConfigNewRejectionMessage sets the rejection message for a configuration that a
+// config_new hook refuses, for Envoy to append to the error it reports. The message is that of the
+// *shared.HttpFilterConfigRejection that err is or wraps. Any other error sets no message. It must
+// be called from that hook, on the thread that runs it, before the hook returns nil.
+func setHttpFilterConfigNewRejectionMessage(err error) {
+	var rejection *shared.HttpFilterConfigRejection
+	if !errors.As(err, &rejection) || rejection == nil {
+		return
+	}
+	C.envoy_dynamic_module_callback_http_filter_config_new_set_rejection_message(
+		stringToModuleBuffer(rejection.Message))
+	runtime.KeepAlive(rejection)
 }
 
 func hostLog(level shared.LogLevel, format string, args []any) {
@@ -2274,6 +2289,7 @@ func envoy_dynamic_module_on_http_filter_config_new(
 	factory, err := sdk.NewHttpFilterFactory(configHandle, nameString, configBytes)
 	if err != nil || factory == nil {
 		configHandle.Log(shared.LogLevelWarn, "Failed to load configuration: %v", err)
+		setHttpFilterConfigNewRejectionMessage(err)
 		return nil
 	}
 	configPtr := configManager.record(&httpFilterConfigWrapper{pluginFactory: factory, configHandle: configHandle})
@@ -2316,6 +2332,7 @@ func envoy_dynamic_module_on_http_filter_per_route_config_new(
 	if err != nil || parsedConfig == nil {
 		configHandle.Log(shared.LogLevelWarn,
 			"Failed to load per-route configuration: %v", err)
+		setHttpFilterConfigNewRejectionMessage(err)
 		return nil
 	}
 

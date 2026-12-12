@@ -2,6 +2,7 @@
 
 #include "source/common/common/logger.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
+#include "source/extensions/dynamic_modules/config_new_rejection.h"
 
 #include "test/mocks/server/overload_manager.h"
 #include "test/mocks/server/server_factory_context.h"
@@ -63,6 +64,91 @@ TEST(CommonAbiImplTest, IsValidationModeBeforeServerContextFailsClosed) {
   EXPECT_ENVOY_BUG(EXPECT_FALSE(envoy_dynamic_module_callback_is_validation_mode()),
                    "envoy_dynamic_module_callback_is_validation_mode called before the server "
                    "context was initialized");
+}
+
+// =============================================================================
+// Configuration Rejection Tests
+// =============================================================================
+
+bool setRejectionMessage(absl::string_view message) {
+  return envoy_dynamic_module_callback_http_filter_config_new_set_rejection_message(
+      {message.data(), message.size()});
+}
+
+TEST(CommonAbiImplTest, ConfigNewSetRejectionMessageOutsideAScopeIsRefused) {
+  EXPECT_FALSE(setRejectionMessage("reason"));
+}
+
+TEST(CommonAbiImplTest, ConfigNewSetRejectionMessageRecordsTheLastMessage) {
+  ConfigNewRejectionScope scope;
+  EXPECT_EQ("message", scope.appendMessage("message"));
+  EXPECT_TRUE(setRejectionMessage("first"));
+  EXPECT_TRUE(setRejectionMessage("second"));
+  EXPECT_EQ("message: second", scope.appendMessage("message"));
+  // An empty message clears the earlier one, and a null buffer of length zero is an empty message.
+  EXPECT_TRUE(
+      envoy_dynamic_module_callback_http_filter_config_new_set_rejection_message({nullptr, 0}));
+  EXPECT_EQ("message", scope.appendMessage("message"));
+  // A null buffer with a length is refused and leaves the recorded message alone.
+  EXPECT_TRUE(setRejectionMessage("third"));
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_http_filter_config_new_set_rejection_message({nullptr, 3}));
+  EXPECT_EQ("message: third", scope.appendMessage("message"));
+}
+
+TEST(CommonAbiImplTest, ConfigNewRejectionScopesNestAndEnd) {
+  {
+    ConfigNewRejectionScope outer;
+    EXPECT_TRUE(setRejectionMessage("outer"));
+    {
+      ConfigNewRejectionScope inner;
+      EXPECT_EQ("message", inner.appendMessage("message"));
+      EXPECT_TRUE(setRejectionMessage("inner"));
+      EXPECT_EQ("message: inner", inner.appendMessage("message"));
+    }
+    EXPECT_EQ("message: outer", outer.appendMessage("message"));
+    EXPECT_TRUE(setRejectionMessage("outer again"));
+    EXPECT_EQ("message: outer again", outer.appendMessage("message"));
+  }
+  EXPECT_FALSE(setRejectionMessage("after the scopes ended"));
+  ConfigNewRejectionScope next;
+  EXPECT_EQ("message", next.appendMessage("message"));
+}
+
+TEST(CommonAbiImplTest, ConfigNewRejectionScopeBelongsToItsThread) {
+  ConfigNewRejectionScope scope;
+  std::thread other([] { EXPECT_FALSE(setRejectionMessage("from another thread")); });
+  other.join();
+  EXPECT_EQ("message", scope.appendMessage("message"));
+}
+
+TEST(CommonAbiImplTest, ConfigNewRejectionMessageIsCleaned) {
+  EXPECT_EQ("", cleanConfigNewRejectionMessage(""));
+  // Valid one- to four-byte characters are kept.
+  EXPECT_EQ("line 3: \xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80",
+            cleanConfigNewRejectionMessage("line 3: \xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80"));
+  // CR, LF, NUL and DEL become spaces.
+  EXPECT_EQ("a  b c z", cleanConfigNewRejectionMessage(absl::string_view("a\r\nb\0c\x7fz", 8)));
+  // Each byte that is not part of a valid sequence becomes '!', here a lone continuation byte and
+  // a sequence cut short by the end of the buffer.
+  EXPECT_EQ("!", cleanConfigNewRejectionMessage("\x80"));
+  EXPECT_EQ("!", cleanConfigNewRejectionMessage(absl::string_view("\xC3\xA9", 1)));
+  // Both replacements apply to the same message.
+  EXPECT_EQ("! x", cleanConfigNewRejectionMessage("\xFF\tx"));
+}
+
+TEST(CommonAbiImplTest, ConfigNewRejectionMessageIsCappedOnACharacterBoundary) {
+  ASSERT_EQ(512U, MaxConfigNewRejectionMessageLength);
+  EXPECT_EQ(std::string(512, 'x'), cleanConfigNewRejectionMessage(std::string(512, 'x')));
+  EXPECT_EQ(std::string(512, 'x'), cleanConfigNewRejectionMessage(std::string(513, 'x')));
+  // A three-byte character that would cross the cap is left out whole.
+  EXPECT_EQ(std::string(510, 'x'),
+            cleanConfigNewRejectionMessage(std::string(510, 'x') + "\xE2\x82\xAC" + "yy"));
+  // A three-byte character that ends exactly at the cap is kept.
+  EXPECT_EQ(std::string(509, 'x') + "\xE2\x82\xAC",
+            cleanConfigNewRejectionMessage(std::string(509, 'x') + "\xE2\x82\xAC" + "yy"));
+  // Control characters are replaced after the cut, so they still count towards the cap.
+  EXPECT_EQ(std::string(512, ' '), cleanConfigNewRejectionMessage(std::string(600, '\n')));
 }
 
 // =============================================================================

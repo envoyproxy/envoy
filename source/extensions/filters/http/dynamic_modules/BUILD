@@ -21,6 +21,7 @@ envoy_cc_library(
         "//source/common/common:thread_lib",
         "//source/common/protobuf:utility_lib",
         "//source/common/secret:secret_provider_impl_lib",
+        "//source/extensions/dynamic_modules:config_new_rejection_lib",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",
         "//source/extensions/dynamic_modules:metric_registry",
         "//source/extensions/dynamic_modules:scheduler_lib",

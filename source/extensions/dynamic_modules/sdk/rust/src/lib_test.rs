@@ -189,6 +189,30 @@ fn test_runtime_string_callback() {
   assert_eq!(get_runtime_string("missing.key"), None);
 }
 
+// Records the message the SDK wrapper passes across the ABI boundary.
+static MOCK_CONFIG_NEW_REJECTION_MESSAGE: std::sync::Mutex<Option<String>> =
+  std::sync::Mutex::new(None);
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_http_filter_config_new_set_rejection_message(
+  rejection_message: abi::envoy_dynamic_module_type_module_buffer,
+) -> bool {
+  *MOCK_CONFIG_NEW_REJECTION_MESSAGE.lock().unwrap() =
+    Some(module_buffer_to_string(rejection_message));
+  true
+}
+
+#[test]
+fn test_set_http_filter_config_new_rejection_message() {
+  assert!(set_http_filter_config_new_rejection_message(
+    "line 3: unknown operator"
+  ));
+  assert_eq!(
+    MOCK_CONFIG_NEW_REJECTION_MESSAGE.lock().unwrap().as_deref(),
+    Some("line 3: unknown operator")
+  );
+}
+
 #[test]
 fn test_runtime_callbacks() {
   *MOCK_RUNTIME_BOOLS.lock().unwrap() = Some(std::collections::HashMap::from([
