@@ -1770,6 +1770,11 @@ void ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::drainConnP
   for (auto& host_set : priority_set_.hostSetsPerPriority()) {
     drainConnPools(host_set->hosts());
   }
+  if (lb_ != nullptr) {
+    lb_->forEachLocalHost([this](const HostSharedPtr& host) {
+      parent_.drainOrCloseConnPools(host, ConnectionPool::DrainBehavior::DrainAndDelete);
+    });
+  }
 }
 
 void ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::drainConnPools(
@@ -1782,6 +1787,15 @@ void ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::drainConnP
 
       parent_.drainOrCloseConnPools(host, behavior);
     }
+  }
+  if (lb_ != nullptr) {
+    lb_->forEachLocalHost([this, &predicate, behavior](const HostSharedPtr& host) {
+      if (predicate != nullptr && !predicate(*host)) {
+        return;
+      }
+
+      parent_.drainOrCloseConnPools(host, behavior);
+    });
   }
 }
 
