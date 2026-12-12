@@ -117,6 +117,7 @@ envoy_cc_library(
         "//envoy/server:transport_socket_config_interface",
         "//source/common/config:resource_type_helper_lib",
         "//source/common/config:utility_lib",
+        "//source/common/config:well_known_names",
         "//source/common/grpc:common_lib",
         "//source/common/init:manager_lib",
         "//source/common/init:target_lib",
