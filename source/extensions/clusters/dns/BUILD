@@ -14,6 +14,7 @@ envoy_cc_extension(
     hdrs = ["dns_cluster.h"],
     visibility = ["//visibility:public"],
     deps = [
+        "//envoy/common:time_interface",
         "//source/common/common:dns_utils_lib",
         "//source/common/network/dns_resolver:dns_factory_util_lib",
         "//source/common/upstream:cluster_factory_includes",

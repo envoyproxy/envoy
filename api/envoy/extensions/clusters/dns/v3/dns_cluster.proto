@@ -22,7 +22,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // Configuration for DNS discovery clusters.
 // [#extension: envoy.clusters.dns]
 
-// [#next-free-field: 12]
+// [#next-free-field: 13]
 message DnsCluster {
   message RefreshRate {
     // Specifies the base interval between refreshes. This parameter is required and must be greater
@@ -110,4 +110,29 @@ message DnsCluster {
   // so that connections to addresses that are no longer resolved are drained as well.
   // Defaults to true.
   google.protobuf.BoolValue skip_draining_on_resolution = 11;
+
+  // Only takes effect when
+  // :ref:`all_addresses_in_single_endpoint <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.all_addresses_in_single_endpoint>`
+  // is false, since logical DNS never accepts a response with no addresses. If set, a DNS
+  // resolution that completes with no addresses, such as an NXDOMAIN or a NODATA answer, keeps the
+  // hosts of the last resolution that returned addresses until this much time has passed since that
+  // resolution. The first resolution with no addresses that completes after the hold removes the
+  // hosts, as one does at once when this field is not set. A resolution that fails keeps the hosts
+  // whether or not this field is set. The hold is checked when a resolution completes, so it keeps
+  // hosts only when it is longer than the interval between resolutions, which is the refresh rate,
+  // or the TTL when :ref:`respect_dns_ttl <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.respect_dns_ttl>`
+  // is set, plus any jitter. A held response counts as ``update_empty``. The hold lives with the
+  // cluster, so a cluster update that rebuilds the cluster starts without it. The field is ignored,
+  // with a warning at load, for logical DNS and when
+  // ``envoy.reloadable_features.enable_new_dns_implementation`` is false. It must be at least 1ms.
+  //
+  // .. note::
+  //
+  //   A held address may stop serving while it is held, for example when every pod behind a
+  //   headless Kubernetes service has gone and its name returns no records. Keep the hold no longer
+  //   than such an address can safely receive traffic. Health checking and outlier detection can take
+  //   such a host out of rotation, within the limits the panic threshold and the maximum ejection
+  //   percentage set.
+  google.protobuf.Duration empty_response_hold_time = 12
+      [(validate.rules).duration = {gte {nanos: 1000000}}];
 }

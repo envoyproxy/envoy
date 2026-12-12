@@ -32,9 +32,11 @@ host in the upstream cluster. This means that if the query returns three IP addr
 assume the cluster has three hosts, and all three should be load balanced to. If a host is removed
 from the result Envoy assumes it no longer exists and will drain traffic from any existing
 connection pools. Consequently, if a successful DNS resolution returns 0 hosts, Envoy will assume
-that the cluster does not have any hosts. Note that Envoy never synchronously resolves DNS in the
-forwarding path. At the expense of eventual consistency, there is never a worry of blocking on a
-long running DNS query.
+that the cluster does not have any hosts, unless
+:ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
+keeps the hosts of the last resolution that returned addresses for a bounded time. Note that Envoy
+never synchronously resolves DNS in the forwarding path. At the expense of eventual consistency,
+there is never a worry of blocking on a long running DNS query.
 
 If a single DNS name resolves to the same IP multiple times, these IPs will be de-duplicated.
 
