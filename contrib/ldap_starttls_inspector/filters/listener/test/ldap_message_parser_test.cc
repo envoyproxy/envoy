@@ -30,7 +30,7 @@ ParseResult parse(const std::vector<uint8_t>& bytes, StartTlsRequest& request,
   return parseStartTlsRequest(bytes.data(), bytes.size(), max, request);
 }
 
-// The request with the given Control SEQUENCEs appended as the [0] controls of the message.
+// The request with the given Control SEQUENCE items appended as the [0] controls of the message.
 std::vector<uint8_t> withControls(const std::vector<std::vector<uint8_t>>& controls) {
   auto bytes = startTlsRequest();
   std::vector<uint8_t> content;

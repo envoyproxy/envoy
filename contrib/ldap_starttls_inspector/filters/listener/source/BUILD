@@ -10,7 +10,7 @@ licenses(["notice"])  # Apache 2
 envoy_contrib_package()
 
 # LDAP StartTLS inspector listener filter.
-# Answers the LDAPv3 StartTLS ExtendedRequest so the TLS handshake can be routed on SNI.
+# Answers the LDAP v3 StartTLS ExtendedRequest so the TLS handshake can be routed on SNI.
 
 envoy_cc_library(
     name = "ldap_message_parser_lib",

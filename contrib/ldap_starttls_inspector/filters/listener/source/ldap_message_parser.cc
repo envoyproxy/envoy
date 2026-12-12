@@ -90,7 +90,7 @@ enum class ControlsResult { NoCriticalControl, CriticalControl, Malformed };
 // Scans the optional [0] Controls that follow the protocolOp (RFC 4511 section 4.1.11) for a
 // control with criticality TRUE. This filter implements no control, so any such control makes the
 // request unavailable.
-//   Control ::= SEQUENCE { controlType LDAPOID, criticality BOOLEAN DEFAULT FALSE,
+//   Control ::= SEQUENCE { controlType OID, criticality BOOLEAN DEFAULT FALSE,
 //                          controlValue OCTET STRING OPTIONAL }
 ControlsResult scanControls(const uint8_t* p, size_t len) {
   if (len == 0) {
@@ -223,7 +223,7 @@ ParseResult parseStartTlsRequest(const uint8_t* data, size_t len, uint32_t max_m
   }
   const size_t op_end = op_start + static_cast<size_t>(op_content_len);
 
-  // ExtendedRequest ::= [APPLICATION 23] SEQUENCE { requestName [0] LDAPOID, requestValue [1]
+  // ExtendedRequest ::= [APPLICATION 23] SEQUENCE { requestName [0] OID, requestValue [1]
   // OPTIONAL }
   if (op_end - op_start < 2) {
     return ParseResult::ProtocolError;

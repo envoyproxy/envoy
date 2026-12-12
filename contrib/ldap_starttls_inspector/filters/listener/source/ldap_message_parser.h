@@ -38,7 +38,7 @@ struct StartTlsRequest {
 };
 
 /**
- * Minimal BER decoder that recognises an LDAPv3 StartTLS ExtendedRequest at the start of
+ * Minimal BER decoder that recognises an LDAP v3 StartTLS ExtendedRequest at the start of
  * data. It never reads past data + len and never looks at more than max_message_size bytes.
  * request is only filled in when StartTls or CriticalControl is returned.
  */
