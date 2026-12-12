@@ -337,15 +337,19 @@ Address::InstanceConstSharedPtr Utility::getAddressWithPort(const Address::Insta
 }
 
 Address::InstanceConstSharedPtr Utility::getOriginalDst(Socket& sock) {
+  return lookupOriginalDst(sock).address;
+}
+
+Utility::OriginalDstLookup Utility::lookupOriginalDst(Socket& sock) {
 #ifdef SOL_IP
 
   if (sock.addressType() != Address::Type::Ip) {
-    return nullptr;
+    return {};
   }
 
   auto ipVersion = sock.ipVersion();
   if (!ipVersion.has_value()) {
-    return nullptr;
+    return {};
   }
 
   SocketOptionName opt_dst;
@@ -361,39 +365,41 @@ Address::InstanceConstSharedPtr Utility::getOriginalDst(Socket& sock) {
   sockaddr_storage orig_addr;
   memset(&orig_addr, 0, sizeof(orig_addr));
   socklen_t addr_len = sizeof(sockaddr_storage);
-  int status =
-      sock.getSocketOption(opt_dst.level(), opt_dst.option(), &orig_addr, &addr_len).return_value_;
+  const Api::SysCallIntResult result =
+      sock.getSocketOption(opt_dst.level(), opt_dst.option(), &orig_addr, &addr_len);
 
-  if (status != 0) {
+  if (result.return_value_ != 0) {
+    OriginalDstLookup lookup{nullptr, result.errno_, false};
     if (Api::OsSysCallsSingleton::get().supportsIpTransparent(*ipVersion)) {
       socklen_t flag_len = sizeof(int);
       int is_tp;
-      status =
+      const int status =
           sock.getSocketOption(opt_tp.level(), opt_tp.option(), &is_tp, &flag_len).return_value_;
       if (status == 0 && is_tp) {
         auto address_or_error = sock.ioHandle().localAddress();
         if (address_or_error.status().ok()) {
-          return *address_or_error;
+          lookup.address = *address_or_error;
+          lookup.transparent = true;
         }
       }
     }
-    return nullptr;
+    return lookup;
   }
 
   auto address_or_status =
       Address::addressFromSockAddr(orig_addr, 0, true /* default for v6 constructor */);
   if (!address_or_status.ok()) {
-    ENVOY_LOG_MISC(debug, "Failed to get address from sockaddr for getOriginalDst: {}",
+    ENVOY_LOG_MISC(debug, "Failed to get address from sockaddr for lookupOriginalDst: {}",
                    address_or_status.status().message());
-    return nullptr;
+    return {};
   }
-  return *address_or_status;
+  return {*address_or_status, 0, false};
 
 #else
   // TODO(zuercher): determine if connection redirection is possible under macOS (c.f. pfctl and
   // divert), and whether it's possible to find the learn destination address.
   UNREFERENCED_PARAMETER(sock);
-  return nullptr;
+  return {nullptr, ENOPROTOOPT, false};
 #endif
 }
 

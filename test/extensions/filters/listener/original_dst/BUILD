@@ -22,6 +22,7 @@ envoy_extension_cc_fuzz_test(
         "fuzz_coverage": {"link": "linux_x64_small"},
     },
     deps = [
+        "//source/common/stats:isolated_store_lib",
         "//source/extensions/filters/listener/original_dst:original_dst_lib",
         "//test/extensions/filters/listener/common/fuzz:listener_filter_fuzzer_lib",
     ],
@@ -67,8 +68,10 @@ envoy_extension_cc_test(
         "//source/common/network:filter_state_dst_address_lib",
         "//source/common/network:listener_filter_buffer_lib",
         "//source/common/network:utility_lib",
+        "//source/common/stats:isolated_store_lib",
         "//source/extensions/filters/listener/original_dst:original_dst_lib",
         "//test/mocks/network:network_mocks",
+        "//test/test_common:logging_lib",
         "//test/test_common:utility_lib",
     ],
 )
