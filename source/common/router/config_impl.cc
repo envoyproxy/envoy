@@ -1503,11 +1503,7 @@ PrefixRouteEntryImpl::PrefixRouteEntryImpl(
     ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager,
     absl::Status& creation_status)
     : RouteEntryImplBase(vhost, route, factory_context, validator, init_manager, creation_status),
-      path_matcher_(Matchers::PathMatcher::createPrefix(route.match().prefix(), !case_sensitive(),
-                                                        factory_context)) {
-  // The createPrefix function never returns nullptr.
-  ASSERT(path_matcher_ != nullptr);
-}
+      prefix_(route.match().prefix()) {}
 
 void PrefixRouteEntryImpl::rewritePathHeader(Http::RequestHeaderMap& headers,
                                              bool insert_envoy_original_path) const {
@@ -1525,7 +1521,10 @@ bool PrefixRouteEntryImpl::matches(const RouteMatchContext& route_match_context,
                                    const StreamInfo::StreamInfo& stream_info,
                                    uint64_t random_value) const {
   // Compare the path first, since it is cheaper than the other matchers and every check must pass.
-  return path_matcher_->matchPathWithoutQuery(route_match_context.sanitizedPathWithoutQuery()) &&
+  const absl::string_view sanitized_path = route_match_context.sanitizedPathWithoutQuery();
+  const bool path_matched = case_sensitive() ? absl::StartsWith(sanitized_path, prefix_)
+                                             : absl::StartsWithIgnoreCase(sanitized_path, prefix_);
+  return path_matched &&
          RouteEntryImplBase::matchRoute(route_match_context, stream_info, random_value);
 }
 
@@ -1535,11 +1534,7 @@ PathRouteEntryImpl::PathRouteEntryImpl(const CommonVirtualHostSharedPtr& vhost,
                                        ProtobufMessage::ValidationVisitor& validator,
                                        Init::Manager& init_manager, absl::Status& creation_status)
     : RouteEntryImplBase(vhost, route, factory_context, validator, init_manager, creation_status),
-      path_matcher_(Matchers::PathMatcher::createExact(route.match().path(), !case_sensitive(),
-                                                       factory_context)) {
-  // The createExact function never returns nullptr.
-  ASSERT(path_matcher_ != nullptr);
-}
+      path_(route.match().path()) {}
 
 void PathRouteEntryImpl::rewritePathHeader(Http::RequestHeaderMap& headers,
                                            bool insert_envoy_original_path) const {
@@ -1557,7 +1552,10 @@ bool PathRouteEntryImpl::matches(const RouteMatchContext& route_match_context,
                                  const StreamInfo::StreamInfo& stream_info,
                                  uint64_t random_value) const {
   // Compare the path first, since it is cheaper than the other matchers and every check must pass.
-  return path_matcher_->matchPathWithoutQuery(route_match_context.sanitizedPathWithoutQuery()) &&
+  const absl::string_view sanitized_path = route_match_context.sanitizedPathWithoutQuery();
+  const bool path_matched =
+      case_sensitive() ? sanitized_path == path_ : absl::EqualsIgnoreCase(sanitized_path, path_);
+  return path_matched &&
          RouteEntryImplBase::matchRoute(route_match_context, stream_info, random_value);
 }
 
@@ -1642,11 +1640,7 @@ PathSeparatedPrefixRouteEntryImpl::PathSeparatedPrefixRouteEntryImpl(
     ProtobufMessage::ValidationVisitor& validator, Init::Manager& init_manager,
     absl::Status& creation_status)
     : RouteEntryImplBase(vhost, route, factory_context, validator, init_manager, creation_status),
-      path_matcher_(Matchers::PathMatcher::createPrefix(route.match().path_separated_prefix(),
-                                                        !case_sensitive(), factory_context)) {
-  // The createPrefix function never returns nullptr.
-  ASSERT(path_matcher_ != nullptr);
-}
+      path_separated_prefix_(route.match().path_separated_prefix()) {}
 
 void PathSeparatedPrefixRouteEntryImpl::rewritePathHeader(Http::RequestHeaderMap& headers,
                                                           bool insert_envoy_original_path) const {
@@ -1665,9 +1659,13 @@ bool PathSeparatedPrefixRouteEntryImpl::matches(const RouteMatchContext& route_m
   // Compare the path first, since it is cheaper than the other matchers and every check must pass.
   const absl::string_view sanitized_path = route_match_context.sanitizedPathWithoutQuery();
   const size_t sanitized_size = sanitized_path.size();
-  const size_t matcher_size = matcher().size();
-  return sanitized_size >= matcher_size && path_matcher_->matchPathWithoutQuery(sanitized_path) &&
-         (sanitized_size == matcher_size || sanitized_path[matcher_size] == '/') &&
+  const size_t matcher_size = path_separated_prefix_.size();
+  const bool path_matched =
+      sanitized_size >= matcher_size &&
+      (case_sensitive() ? absl::StartsWith(sanitized_path, path_separated_prefix_)
+                        : absl::StartsWithIgnoreCase(sanitized_path, path_separated_prefix_)) &&
+      (sanitized_size == matcher_size || sanitized_path[matcher_size] == '/');
+  return path_matched &&
          RouteEntryImplBase::matchRoute(route_match_context, stream_info, random_value);
 }
 

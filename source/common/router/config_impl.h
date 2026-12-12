@@ -1139,7 +1139,7 @@ private:
 class PrefixRouteEntryImpl : public RouteEntryImplBase {
 public:
   // Router::PathMatchCriterion
-  const std::string& matcher() const override { return path_matcher_->stringRepresentation(); }
+  const std::string& matcher() const override { return prefix_; }
   PathMatchType matchType() const override { return PathMatchType::Prefix; }
 
   // Router::Matchable
@@ -1164,7 +1164,7 @@ public:
                        absl::Status& creation_status);
 
 private:
-  const Matchers::PathMatcherConstSharedPtr path_matcher_;
+  const std::string prefix_;
 };
 
 /**
@@ -1173,7 +1173,7 @@ private:
 class PathRouteEntryImpl : public RouteEntryImplBase {
 public:
   // Router::PathMatchCriterion
-  const std::string& matcher() const override { return path_matcher_->stringRepresentation(); }
+  const std::string& matcher() const override { return path_; }
   PathMatchType matchType() const override { return PathMatchType::Exact; }
 
   // Router::Matchable
@@ -1198,7 +1198,7 @@ public:
                      absl::Status& creation_status);
 
 private:
-  const Matchers::PathMatcherConstSharedPtr path_matcher_;
+  const std::string path_;
 };
 
 /**
@@ -1273,7 +1273,7 @@ public:
 class PathSeparatedPrefixRouteEntryImpl : public RouteEntryImplBase {
 public:
   // Router::PathMatchCriterion
-  const std::string& matcher() const override { return path_matcher_->stringRepresentation(); }
+  const std::string& matcher() const override { return path_separated_prefix_; }
   PathMatchType matchType() const override { return PathMatchType::PathSeparatedPrefix; }
 
   // Router::Matchable
@@ -1298,7 +1298,7 @@ public:
                                     Init::Manager& init_manager, absl::Status& creation_status);
 
 private:
-  const Matchers::PathMatcherConstSharedPtr path_matcher_;
+  const std::string path_separated_prefix_;
 };
 
 // Contextual information used to construct the route actions for a match tree.
