@@ -218,6 +218,60 @@ by the ``envoy.load_shed_points.http_connection_manager_decode_headers`` load sh
 Responses to requests shed by the router (``envoy.load_shed_points.http_downstream_filter_check``)
 do not.
 
+Exempting trusted requests
+--------------------------------
+
+To allow selected requests through while shedding ordinary traffic, configure the HTTP connection
+manager's :ref:`overload_exemption_matcher
+<envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.overload_exemption_matcher>`.
+Matching requests bypass ``envoy.overload_actions.stop_accepting_requests`` and
+``envoy.load_shed_points.http_connection_manager_decode_headers``. By default, no requests are exempt.
+The exemption applies only to that HTTP connection manager; other connection managers on the same
+listener retain their own rejection policy. Other overload actions and load shed points, including
+connection rejection, codec creation shedding, keepalive disabling and timeout reduction, still apply.
+
+The predicate uses the existing matching API with direct source IP and request header inputs,
+including AND, OR and NOT combinations. It is evaluated after header decoding and before creating
+HTTP filters, when the overload action is active or the load shed point is configured. Unsupported
+inputs are rejected when configuring the HTTP connection manager; insufficient data never grants
+an exemption.
+
+For example, the following HTTP connection manager field requires a direct loopback peer and a
+probe marker header:
+
+.. code-block:: yaml
+
+  overload_exemption_matcher:
+    and_matcher:
+      predicate:
+      - single_predicate:
+          input:
+            name: envoy.matching.inputs.direct_source_ip
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DirectSourceIPInput
+          value_match:
+            exact: 127.0.0.1
+      - single_predicate:
+          input:
+            name: envoy.matching.inputs.request_headers
+            typed_config:
+              "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+              header_name: x-health-probe
+          value_match:
+            exact: "true"
+
+The direct source IP is the connected peer's address, unaffected by PROXY protocol or
+``x-forwarded-for``. Request headers have not passed through HTTP filters, so filter-based header
+sanitization or authorization cannot establish trust for this check. Do not rely on a probe header
+alone if untrusted clients can supply it. A direct-IP-only rule exempts every request from the
+matching peer, including any traffic that peer forwards. Use an OR predicate matching ``127.0.0.1``
+and ``::1`` to exempt all direct loopback requests.
+
+For a dedicated administrative listener, :ref:`bypass_overload_manager
+<envoy_v3_api_field_config.listener.v3.Listener.bypass_overload_manager>` remains available to bypass
+overload management for that listener. The listener bypass takes precedence: a non-matching HCM
+exemption predicate does not re-enable overload protection on a bypassed listener.
+
 .. _config_overload_manager_shrink_heap:
 
 Shrinking the heap

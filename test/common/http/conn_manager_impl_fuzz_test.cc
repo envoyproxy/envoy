@@ -247,6 +247,9 @@ public:
     return nullptr;
   }
   bool appendLocalOverload() const override { return false; }
+  bool isOverloadExempt(const RequestHeaderMap&, const StreamInfo::StreamInfo&) const override {
+    return false;
+  }
   bool appendXForwardedPort() const override { return false; }
   bool addProxyProtocolConnectionState() const override { return true; }
   const absl::flat_hash_set<uint32_t>& httpsDestinationPorts() const override {

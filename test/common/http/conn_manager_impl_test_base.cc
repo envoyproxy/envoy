@@ -146,6 +146,10 @@ public:
   }
   bool appendXForwardedPort() const override { return parent_.appendXForwardedPort(); }
   bool appendLocalOverload() const override { return parent_.appendLocalOverload(); }
+  bool isOverloadExempt(const RequestHeaderMap& headers,
+                        const StreamInfo::StreamInfo& stream_info) const override {
+    return parent_.isOverloadExempt(headers, stream_info);
+  }
   bool addProxyProtocolConnectionState() const override {
     return parent_.addProxyProtocolConnectionState();
   }
