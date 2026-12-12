@@ -356,6 +356,7 @@ void DnsCacheImpl::removeHost(const std::string& host, const PrimaryHostInfo& pr
 
 void DnsCacheImpl::forceRefreshHosts() {
   ENVOY_LOG(debug, "beginning DNS cache force refresh");
+  dns_refresh_stopped_ = false;
   // Tell the underlying resolver to reset itself since we likely just went through a network
   // transition and parameters may have changed.
   resolver_->resetNetworking();
@@ -394,6 +395,7 @@ std::optional<Network::Address::IpVersion> DnsCacheImpl::getIpVersionToRemove() 
 
 void DnsCacheImpl::stop() {
   ENVOY_LOG(debug, "stopping DNS cache");
+  dns_refresh_stopped_ = true;
   // Tell the underlying resolver to reset itself since we likely just went through a network
   // transition and parameters may have changed.
   resolver_->resetNetworking();
@@ -412,6 +414,37 @@ void DnsCacheImpl::stop() {
     }
     primary_host.second->refresh_timer_->disableTimer();
     ENVOY_LOG_EVENT(debug, "stop_host", "stop host='{}'", primary_host.first);
+  }
+}
+
+void DnsCacheImpl::restart() {
+  if (!dns_refresh_stopped_) {
+    return;
+  }
+  ENVOY_LOG(debug, "restarting DNS cache");
+  dns_refresh_stopped_ = false;
+
+  const MonotonicTime now = main_thread_dispatcher_.timeSource().monotonicTime();
+  absl::ReaderMutexLock reader_lock{primary_hosts_lock_};
+  for (auto& primary_host : primary_hosts_) {
+    // A host added while stopped can have a lookup in flight; it re-arms the timer itself.
+    if (primary_host.second->active_query_ != nullptr) {
+      continue;
+    }
+    // When disable_dns_refresh_on_failure is set, failed hosts resolve on demand and never had
+    // a refresh timer running.
+    if (config_.disable_dns_refresh_on_failure() &&
+        primary_host.second->host_info_->firstResolveComplete() &&
+        primary_host.second->host_info_->resolutionStatus() ==
+            Network::DnsResolver::ResolutionStatus::Failure) {
+      continue;
+    }
+    // Refresh when the current addresses expire: right away if there are none (the lookup was
+    // cancelled or failed) or they already expired.
+    const auto time_until_stale = std::chrono::duration_cast<std::chrono::milliseconds>(
+        primary_host.second->host_info_->staleAtTime() - now);
+    primary_host.second->refresh_timer_->enableTimer(
+        std::max(time_until_stale, std::chrono::milliseconds(0)), nullptr);
   }
 }
 
@@ -854,6 +887,8 @@ bool DnsCacheImpl::DnsHostInfoImpl::isStale() {
   return parent_.main_thread_dispatcher_.timeSource().monotonicTime() >
          static_cast<MonotonicTime>(stale_at_time_);
 }
+
+MonotonicTime DnsCacheImpl::DnsHostInfoImpl::staleAtTime() const { return stale_at_time_.load(); }
 
 void DnsCacheImpl::DnsHostInfoImpl::setAddresses(
     std::vector<Network::Address::InstanceConstSharedPtr>&& list, absl::string_view details,
