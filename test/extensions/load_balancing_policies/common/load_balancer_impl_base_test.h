@@ -46,6 +46,14 @@ public:
   static double slowStartMinWeightPercent(const EdfLoadBalancerBase& edf_lb) {
     return edf_lb.slow_start_min_weight_percent_;
   }
+  static bool hasEdfScheduler(const EdfLoadBalancerBase& edf_lb) {
+    for (const auto& scheduler : edf_lb.scheduler_) {
+      if (scheduler.second.edf_ != nullptr) {
+        return true;
+      }
+    }
+    return false;
+  }
 };
 
 class TestZoneAwareLoadBalancer : public ZoneAwareLoadBalancerBase {
