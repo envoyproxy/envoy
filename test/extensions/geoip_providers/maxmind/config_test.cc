@@ -633,6 +633,7 @@ TEST_F(MaxmindProviderConfigTest, ReusesDbFileProviderForSameDbPath) {
   TestUtility::loadFromYaml(absl::StrFormat(other_provider_config_yaml, city_db_path),
                             other_provider_config);
 
+  provider_config.set_allow_missing_database(true);
   MaxmindProviderFactory factory;
   Geolocation::DriverSharedPtr driver =
       factory.createGeoipProviderDriver(provider_config, "maxmind", server_factory_context_);
@@ -645,6 +646,33 @@ TEST_F(MaxmindProviderConfigTest, ReusesDbFileProviderForSameDbPath) {
   // But a single loaded database file behind them.
   EXPECT_EQ(dbFileProviderOf(driver, GeoDbType::City),
             dbFileProviderOf(other_driver, GeoDbType::City));
+}
+
+TEST_F(MaxmindProviderConfigTest, DoesNotShareMissingDbWithStrictConfig) {
+  const auto provider_config_yaml = R"EOF(
+    common_provider_config:
+      geo_field_keys:
+        city: "x-geo-city"
+    city_db_path: %s
+    allow_missing_database: %s
+  )EOF";
+  const std::string missing_db_path = TestEnvironment::temporaryPath("missing-city.mmdb");
+  MaxmindProviderConfig permissive_config;
+  TestUtility::loadFromYaml(absl::StrFormat(provider_config_yaml, missing_db_path, "true"),
+                            permissive_config);
+  MaxmindProviderConfig strict_config;
+  TestUtility::loadFromYaml(absl::StrFormat(provider_config_yaml, missing_db_path, "false"),
+                            strict_config);
+
+  MaxmindProviderFactory factory;
+  Geolocation::DriverSharedPtr permissive_driver;
+  EXPECT_LOG_CONTAINS("warning", "Starting without Maxmind database city_db",
+                      permissive_driver = factory.createGeoipProviderDriver(
+                          permissive_config, "maxmind", server_factory_context_));
+  ASSERT_NE(permissive_driver, nullptr);
+  EXPECT_THROW_WITH_REGEX(
+      factory.createGeoipProviderDriver(strict_config, "maxmind", server_factory_context_),
+      EnvoyException, "Unable to open Maxmind database file");
 }
 
 TEST_F(MaxmindProviderConfigTest, SharesDbFilesBetweenPartiallyOverlappingConfigs) {
