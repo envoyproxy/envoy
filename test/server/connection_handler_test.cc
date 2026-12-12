@@ -2625,12 +2625,17 @@ TEST_F(ConnectionHandlerTest, TcpListenerRemoveFilterChainsOfStoppedAddresses) {
 
   EXPECT_CALL(*listener2, onDestroy());
   handler_->stopListenerAddresses(*test_listener, {address2});
+  // The connection of the stopped address counts for its filter chain.
+  EXPECT_EQ(1UL, handler_->numConnectionsOnFilterChains(1, {filter_chain_.get()}));
+  EXPECT_EQ(0UL, handler_->numConnectionsOnFilterChains(1, {}));
+  EXPECT_EQ(0UL, handler_->numConnectionsOnFilterChains(2, {filter_chain_.get()}));
 
   EXPECT_CALL(*access_log_, log(_, _));
   const std::list<const Network::FilterChain*> filter_chains{filter_chain_.get()};
   handler_->removeFilterChains(1, filter_chains, []() {});
   dispatcher_.clearDeferredDeleteList();
   EXPECT_EQ(0UL, handler_->numConnections());
+  EXPECT_EQ(0UL, handler_->numConnectionsOnFilterChains(1, {filter_chain_.get()}));
 
   // Removing a listener also removes the listeners of its stopped addresses.
   EXPECT_CALL(*listener1, onDestroy());
@@ -2965,6 +2970,7 @@ TEST_F(ConnectionHandlerTest, TcpListenerRemoveFilterChain) {
   EXPECT_EQ(1UL, TestUtility::findGauge(stats_store_, "downstream_cx_active")->value());
   EXPECT_EQ(1UL, TestUtility::findCounter(stats_store_, "test.downstream_cx_total")->value());
   EXPECT_EQ(1UL, TestUtility::findGauge(stats_store_, "test.downstream_cx_active")->value());
+  EXPECT_EQ(1UL, handler_->numConnectionsOnFilterChains(listener_tag, {filter_chain_.get()}));
 
   const std::list<const Network::FilterChain*> filter_chains{filter_chain_.get()};
 

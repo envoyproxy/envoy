@@ -436,6 +436,31 @@ void ConnectionHandlerImpl::removeListenerAddresses(const Network::ListenerConfi
   }
 }
 
+uint64_t ConnectionHandlerImpl::numConnectionsOnFilterChains(
+    uint64_t listener_tag,
+    const absl::flat_hash_set<const Network::FilterChain*>& filter_chains) const {
+  auto it = listener_map_by_tag_.find(listener_tag);
+  if (it == listener_map_by_tag_.end()) {
+    return 0;
+  }
+  uint64_t connections = 0;
+  auto count = [&connections, &filter_chains](PerAddressActiveListenerDetails& details) {
+    if (auto tcp_listener = details.tcpListener(); tcp_listener.has_value()) {
+      connections += tcp_listener->numConnectionsOnFilterChains(filter_chains);
+    } else {
+      // Only TCP listeners track their connections by filter chain.
+      connections += 1;
+    }
+  };
+  for (const auto& details : it->second->per_address_details_list_) {
+    count(*details);
+  }
+  for (const StoppedAddressDetails& stopped : it->second->stopped_per_address_details_list_) {
+    count(*stopped.details_);
+  }
+  return connections;
+}
+
 void ConnectionHandlerImpl::stopListeners() {
   for (auto& iter : listener_map_by_tag_) {
     iter.second->invokeListenerMethod([](Network::ConnectionHandler::ActiveListener& listener) {

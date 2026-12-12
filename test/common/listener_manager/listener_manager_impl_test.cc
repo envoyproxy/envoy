@@ -85,6 +85,15 @@ using testing::Throw;
 // For internal listener test only.
 SINGLETON_MANAGER_REGISTRATION(internal_listener_registry);
 
+// A drain of filter chains with a long drain time creates an idle check timer after its drain
+// timer, unless the release_idle_draining_filter_chains runtime guard is disabled.
+void expectIdleCheckTimer(Event::MockDispatcher& dispatcher) {
+  if (Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.release_idle_draining_filter_chains")) {
+    new NiceMock<Event::MockTimer>(&dispatcher);
+  }
+}
+
 class ListenerManagerImplWithDispatcherStatsTest : public ListenerManagerImplTest {
 protected:
   ListenerManagerImplWithDispatcherStatsTest() { enable_dispatcher_stats_ = true; }
@@ -8849,6 +8858,7 @@ filter_chains:
       .WillOnce([&captured](uint64_t, const std::list<const Network::FilterChain*>&,
                             Network::ConnectionDrainEvent event) { captured = event; });
   EXPECT_CALL(*worker_, addListener(_, _, _, _, _));
+  expectIdleCheckTimer(server_.dispatcher_);
   Event::MockTimer* filter_chain_drain_timer = new Event::MockTimer(&server_.dispatcher_);
   EXPECT_CALL(*filter_chain_drain_timer, enableTimer(std::chrono::milliseconds(600000), _));
   listener_foo_update1->target_.ready();
@@ -8863,6 +8873,72 @@ filter_chains:
 
   EXPECT_CALL(*listener_foo_update1, onDestroy());
   return captured;
+}
+
+// A previous listener version with nothing to drain is released without waiting for the drain
+// time.
+TEST_P(ListenerManagerImplForInPlaceFilterChainUpdateTest, NothingToDrainReleasesAtOnce) {
+  EXPECT_CALL(*worker_, start(_, _, _));
+  EXPECT_TRUE(manager_->startWorkers(guard_dog_, callback_.AsStdFunction()).ok());
+
+  const std::string listener_foo_yaml = R"EOF(
+name: foo
+traffic_direction: INBOUND
+address:
+  socket_address:
+    address: 127.0.0.1
+    port_value: 1234
+filter_chains:
+- filters: []
+  )EOF";
+
+  ListenerHandle* listener_foo = expectListenerCreate(true, true);
+  EXPECT_CALL(listener_factory_, createListenSocket(_, _, _, default_bind_type, _, 0));
+  EXPECT_CALL(listener_foo->target_, initialize());
+  EXPECT_TRUE(addOrUpdateListener(parseListenerFromV3Yaml(listener_foo_yaml)));
+  EXPECT_CALL(*worker_, addListener(_, _, _, _, _));
+  listener_foo->target_.ready();
+  worker_->callAddCompletion();
+
+  // The update keeps the original filter chain and adds one, so no filter chain drains.
+  const auto listener_foo_update1_proto = parseListenerFromV3Yaml(R"EOF(
+name: foo
+traffic_direction: INBOUND
+address:
+  socket_address:
+    address: 127.0.0.1
+    port_value: 1234
+filter_chains:
+- filters: []
+- filters:
+  filter_chain_match:
+    destination_port: 1234
+  )EOF");
+
+  ListenerHandle* listener_foo_update1 = expectListenerOverridden(true, listener_foo);
+  auto duplicated_socket = new NiceMock<Network::MockListenSocket>();
+  EXPECT_CALL(*listener_factory_.socket_, duplicate())
+      .WillOnce(Return(ByMove(std::unique_ptr<Network::Socket>(duplicated_socket))));
+  EXPECT_CALL(listener_foo_update1->target_, initialize());
+  EXPECT_TRUE(addOrUpdateListener(listener_foo_update1_proto));
+
+  ON_CALL(server_.options_, drainTime()).WillByDefault(Return(std::chrono::seconds(600)));
+  EXPECT_CALL(*worker_, addListener(_, _, _, _, _));
+  Event::MockTimer* filter_chain_drain_timer = new Event::MockTimer(&server_.dispatcher_);
+  EXPECT_CALL(*filter_chain_drain_timer, enableTimer(std::chrono::milliseconds(0), _));
+  listener_foo_update1->target_.ready();
+  worker_->callAddCompletion();
+  EXPECT_EQ(0, server_.stats_store_
+                   .gauge("listener_manager.total_filter_chains_draining",
+                          Stats::Gauge::ImportMode::NeverImport)
+                   .value());
+
+  EXPECT_CALL(*worker_, removeFilterChains(_, _, _));
+  filter_chain_drain_timer->invokeCallback();
+  EXPECT_CALL(*listener_foo, onDestroy());
+  worker_->callDrainFilterChainsComplete();
+
+  EXPECT_CALL(*listener_foo_update1, onDestroy());
 }
 
 // A draining filter chain is notified with the configured server drain strategy.
@@ -8937,6 +9013,7 @@ filter_chains:
   ON_CALL(server_.options_, drainTime()).WillByDefault(Return(std::chrono::seconds(600)));
   Event::MockTimer* filter_chain_drain_timer = new Event::MockTimer(&server_.dispatcher_);
   EXPECT_CALL(*filter_chain_drain_timer, enableTimer(std::chrono::milliseconds(600000), _));
+  expectIdleCheckTimer(server_.dispatcher_);
   listener_foo_update1->target_.ready();
   // Sub warming and bump draining filter chain.
   checkStats(__LINE__, 1, 1, 0, 0, 1, 0, 1);
@@ -9021,6 +9098,7 @@ filter_chains:
   ON_CALL(server_.options_, drainTime()).WillByDefault(Return(std::chrono::seconds(600)));
   Event::MockTimer* filter_chain_drain_timer = new Event::MockTimer(&server_.dispatcher_);
   EXPECT_CALL(*filter_chain_drain_timer, enableTimer(std::chrono::milliseconds(600000), _));
+  expectIdleCheckTimer(server_.dispatcher_);
   listener_foo_update1->target_.ready();
   checkStats(__LINE__, 1, 1, 0, 0, 1, 0, 1);
 
@@ -9153,6 +9231,7 @@ filter_chains:
   ON_CALL(server_.options_, drainTime()).WillByDefault(Return(std::chrono::seconds(600)));
   Event::MockTimer* filter_chain_drain_timer = new Event::MockTimer(&server_.dispatcher_);
   EXPECT_CALL(*filter_chain_drain_timer, enableTimer(std::chrono::milliseconds(600000), _));
+  expectIdleCheckTimer(server_.dispatcher_);
   listener_foo_update1->target_.ready();
   checkStats(__LINE__, 1, 1, 0, 0, 1, 0, 1);
   EXPECT_CALL(*worker_, removeFilterChains(_, _, _));
@@ -9259,6 +9338,7 @@ filter_chains:
   ON_CALL(server_.options_, drainTime()).WillByDefault(Return(std::chrono::seconds(600)));
   Event::MockTimer* filter_chain_drain_timer = new Event::MockTimer(&server_.dispatcher_);
   EXPECT_CALL(*filter_chain_drain_timer, enableTimer(std::chrono::milliseconds(600000), _));
+  expectIdleCheckTimer(server_.dispatcher_);
   listener_foo_update1->target_.ready();
   checkStats(__LINE__, 1, 1, 0, 0, 1, 0, 1);
   EXPECT_CALL(*worker_, removeFilterChains(_, _, _));
@@ -10885,6 +10965,124 @@ TEST_P(ListenerManagerImplFcdsInPlaceUpdateTest, FcdsListenerUpdateRequirements)
   default_filter_chain_only.mutable_default_filter_chain()->set_name("bar");
   EXPECT_EQ(InPlaceUpdate::None, default_filter_chain_listener->supportUpdateFilterChain(
                                      default_filter_chain_only, true));
+}
+
+// An FCDS filter chain removed while no worker has a connection on it is released at the first idle
+// check instead of at the end of the drain time.
+TEST_P(ListenerManagerImplFcdsInPlaceUpdateTest, IdleRemovedFcdsFilterChainIsReleasedAtOnce) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.release_idle_draining_filter_chains", "true"}});
+  ON_CALL(server_.options_, drainTime()).WillByDefault(Return(std::chrono::seconds(600)));
+  startWorkers();
+  ListenerHandle* listener_foo = addActiveFcdsListener();
+  // The drain timer is created before the idle check timer, and gmock matches the newest
+  // expectation first.
+  auto* idle_check_timer = new Event::MockTimer(&server_.dispatcher_);
+  auto* drain_timer = new Event::MockTimer(&server_.dispatcher_);
+  EXPECT_CALL(*drain_timer, enableTimer(std::chrono::milliseconds(600000), _));
+  EXPECT_CALL(*idle_check_timer, enableTimer(std::chrono::milliseconds(1000), _));
+  Protobuf::RepeatedPtrField<std::string> removed_resources;
+  removed_resources.Add(std::string("dynamic_2"));
+  EXPECT_OK(fcds_callbacks_.at("dynamic_2")->onConfigUpdate({}, removed_resources, "2"));
+  EXPECT_EQ(1, filterChainsDraining());
+
+  EXPECT_CALL(*worker_, countFilterChainConnections(_, _, _))
+      .WillOnce(
+          [](uint64_t,
+             std::shared_ptr<const absl::flat_hash_set<const Network::FilterChain*>> filter_chains,
+             std::function<void(uint64_t)> on_count) {
+            ASSERT_EQ(1, filter_chains->size());
+            EXPECT_EQ("dynamic_2", (*filter_chains->begin())->name());
+            on_count(0);
+          });
+  EXPECT_CALL(*drain_timer, enabled()).WillOnce(Return(true));
+  EXPECT_CALL(*drain_timer, disableTimer());
+  EXPECT_CALL(*worker_,
+              removeFilterChains(
+                  _, ElementsAre(Pointee(Property(&Network::FilterChain::name, "dynamic_2"))), _));
+  idle_check_timer->invokeCallback();
+  worker_->callDrainFilterChainsComplete();
+  EXPECT_EQ(0, filterChainsDraining());
+
+  EXPECT_CALL(*listener_foo, onDestroy());
+}
+
+// A removed FCDS filter chain that still has a connection is checked again later, and the drain
+// timer releases it if the connection stays.
+TEST_P(ListenerManagerImplFcdsInPlaceUpdateTest, BusyRemovedFcdsFilterChainKeepsDrainTime) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.release_idle_draining_filter_chains", "true"}});
+  ON_CALL(server_.options_, drainTime()).WillByDefault(Return(std::chrono::seconds(600)));
+  startWorkers();
+  ListenerHandle* listener_foo = addActiveFcdsListener();
+  auto* idle_check_timer = new Event::MockTimer(&server_.dispatcher_);
+  auto* drain_timer = new Event::MockTimer(&server_.dispatcher_);
+  EXPECT_CALL(*drain_timer, enableTimer(std::chrono::milliseconds(600000), _));
+  EXPECT_CALL(*idle_check_timer, enableTimer(std::chrono::milliseconds(1000), _));
+  Protobuf::RepeatedPtrField<std::string> removed_resources;
+  removed_resources.Add(std::string("dynamic_2"));
+  EXPECT_OK(fcds_callbacks_.at("dynamic_2")->onConfigUpdate({}, removed_resources, "2"));
+
+  EXPECT_CALL(*worker_, countFilterChainConnections(_, _, _))
+      .WillOnce([](uint64_t,
+                   std::shared_ptr<const absl::flat_hash_set<const Network::FilterChain*>>,
+                   std::function<void(uint64_t)> on_count) { on_count(1); });
+  EXPECT_CALL(*idle_check_timer, enableTimer(std::chrono::milliseconds(2000), _));
+  EXPECT_CALL(*worker_, removeFilterChains(_, _, _)).Times(0);
+  idle_check_timer->invokeCallback();
+  EXPECT_EQ(1, filterChainsDraining());
+
+  // The next count is still pending when the drain timer releases the filter chain.
+  std::function<void(uint64_t)> pending_on_count;
+  EXPECT_CALL(*worker_, countFilterChainConnections(_, _, _))
+      .WillOnce([&pending_on_count](
+                    uint64_t,
+                    std::shared_ptr<const absl::flat_hash_set<const Network::FilterChain*>>,
+                    std::function<void(uint64_t)> on_count) { pending_on_count = on_count; });
+  idle_check_timer->invokeCallback();
+
+  EXPECT_CALL(*worker_,
+              removeFilterChains(
+                  _, ElementsAre(Pointee(Property(&Network::FilterChain::name, "dynamic_2"))), _));
+  drain_timer->invokeCallback();
+  worker_->callDrainFilterChainsComplete();
+  EXPECT_EQ(0, filterChainsDraining());
+
+  // A count that arrives after the filter chain was released changes nothing.
+  EXPECT_CALL(*worker_, removeFilterChains(_, _, _)).Times(0);
+  pending_on_count(0);
+
+  EXPECT_CALL(*listener_foo, onDestroy());
+}
+
+// Without the release_idle_draining_filter_chains runtime guard, a removed FCDS filter chain is
+// held for the drain time without checking its connections.
+TEST_P(ListenerManagerImplFcdsInPlaceUpdateTest,
+       IdleRemovedFcdsFilterChainKeepsDrainTimeWhenGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.release_idle_draining_filter_chains", "false"}});
+  ON_CALL(server_.options_, drainTime()).WillByDefault(Return(std::chrono::seconds(600)));
+  startWorkers();
+  ListenerHandle* listener_foo = addActiveFcdsListener();
+  auto* drain_timer = new Event::MockTimer(&server_.dispatcher_);
+  EXPECT_CALL(*drain_timer, enableTimer(std::chrono::milliseconds(600000), _));
+  EXPECT_CALL(*worker_, countFilterChainConnections(_, _, _)).Times(0);
+  Protobuf::RepeatedPtrField<std::string> removed_resources;
+  removed_resources.Add(std::string("dynamic_2"));
+  EXPECT_OK(fcds_callbacks_.at("dynamic_2")->onConfigUpdate({}, removed_resources, "2"));
+  EXPECT_EQ(1, filterChainsDraining());
+
+  EXPECT_CALL(*worker_,
+              removeFilterChains(
+                  _, ElementsAre(Pointee(Property(&Network::FilterChain::name, "dynamic_2"))), _));
+  drain_timer->invokeCallback();
+  worker_->callDrainFilterChainsComplete();
+  EXPECT_EQ(0, filterChainsDraining());
+
+  EXPECT_CALL(*listener_foo, onDestroy());
 }
 
 // An in place update that drops an FCDS filter chain drains the connections of the listener on it,

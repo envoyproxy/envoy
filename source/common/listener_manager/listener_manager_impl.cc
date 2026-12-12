@@ -49,6 +49,11 @@ namespace Envoy {
 namespace Server {
 namespace {
 
+// When a group drains only filter chains, the workers count the connections left on them after
+// these delays, and the drain completes early once there are none.
+constexpr std::chrono::milliseconds FirstIdleDrainCheckDelay{1000};
+constexpr std::chrono::milliseconds NextIdleDrainCheckDelay{2000};
+
 std::string toString(Network::Socket::Type socket_type) {
   switch (socket_type) {
   case Network::Socket::Type::Stream:
@@ -1319,8 +1324,13 @@ void ListenerManagerImpl::drainGroup(
 
   // Start the drain sequence which completes when the listener's drain manager has completed
   // draining at whatever the server configured drain times are.
+  // A previous listener version with no filter chains or addresses to drain has no connections to
+  // wait for, so it is released on the next loop instead of being held for the drain time.
+  const bool nothing_to_drain =
+      draining_group->numDrainingFilterChains() == 0 && draining_group->numDrainingAddresses() == 0;
   draining_group->startDrainSequence(
-      server_.options().drainTime(), server_.dispatcher(), [this, draining_group]() -> void {
+      nothing_to_drain ? std::chrono::seconds(0) : server_.options().drainTime(),
+      server_.dispatcher(), [this, draining_group]() -> void {
         if (auto listener = draining_group->getDrainingListener(); listener) {
           listener->debugLog(
               absl::StrCat("removing draining filter chains from listener ", listener->name()));
@@ -1357,6 +1367,55 @@ void ListenerManagerImpl::drainGroup(
               });
         }
       });
+
+  // A removed filter chain accepts no new connections, so once its connections are gone there is
+  // nothing left to wait for. Groups that also drain stopped addresses keep the full drain time,
+  // and a drain time shorter than the first check needs no check.
+  if (!nothing_to_drain && server_.options().drainTime() > FirstIdleDrainCheckDelay &&
+      draining_group->numDrainingFilterChains() != 0 &&
+      draining_group->numDrainingAddresses() == 0 &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.release_idle_draining_filter_chains")) {
+    draining_group->setIdleCheck(server_.dispatcher(), [this, draining_group]() -> void {
+      checkDrainingFilterChainsIdle(draining_group);
+    });
+    draining_group->scheduleIdleCheck(FirstIdleDrainCheckDelay);
+  }
+}
+
+void ListenerManagerImpl::checkDrainingFilterChainsIdle(
+    std::list<DrainingFilterChainsManager>::iterator draining_group) {
+  auto filter_chains = std::make_shared<const absl::flat_hash_set<const Network::FilterChain*>>(
+      draining_group->liveDrainingFilterChains());
+  auto pending_workers = std::make_shared<uint64_t>(workers_.size());
+  auto connections = std::make_shared<uint64_t>(0);
+  Event::Dispatcher& main_dispatcher = server_.dispatcher();
+  const uint64_t listener_tag = draining_group->getDrainingListenerTag();
+  std::weak_ptr<bool> alive = draining_group->aliveToken();
+  for (const auto& worker : workers_) {
+    worker->countFilterChainConnections(
+        listener_tag, filter_chains,
+        [&main_dispatcher, draining_group, alive, pending_workers,
+         connections](uint64_t worker_connections) -> void {
+          // The count is called on the worker thread. We post back to the main thread to avoid
+          // locking.
+          main_dispatcher.post(
+              [draining_group, alive, pending_workers, connections, worker_connections]() -> void {
+                if (alive.expired()) {
+                  return;
+                }
+                *connections += worker_connections;
+                if (--*pending_workers != 0) {
+                  return;
+                }
+                if (*connections == 0) {
+                  draining_group->completeDrainSequenceEarly();
+                } else {
+                  draining_group->scheduleIdleCheck(NextIdleDrainCheckDelay);
+                }
+              });
+        });
+  }
 }
 
 void ListenerManagerImpl::drainFilterChains(
