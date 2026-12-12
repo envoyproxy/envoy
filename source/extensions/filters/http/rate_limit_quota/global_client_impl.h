@@ -99,6 +99,9 @@ public:
     callbacks_ = std::move(callbacks);
   }
 
+  // Interval at which usage reports are sent to the RLQS server.
+  std::chrono::milliseconds sendReportsInterval() const { return send_reports_interval_; }
+
 private:
   // Build usage reports (i.e., the request sent to RLQS server) from the
   // buckets in quota bucket cache. If specified, the usage reports will only
