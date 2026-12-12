@@ -5,6 +5,9 @@ package envoy.extensions.transport_sockets.tls.cert_selectors.on_demand_secret.v
 import "envoy/config/core/v3/config_source.proto";
 import "envoy/config/core/v3/extension.proto";
 
+import "google/protobuf/duration.proto";
+import "google/protobuf/wrappers.proto";
+
 import "udpa/annotations/status.proto";
 import "validate/validate.proto";
 
@@ -25,6 +28,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 //
 // Similar to the regular SDS, the certificate is configured using the outer common TLS context,
 // e.g. by setting the FIPS compliance policy on the loaded certificate.
+// [#next-free-field: 7]
 message Config {
   // Defines the configuration source of the secrets.
   config.core.v3.ConfigSource config_source = 1 [(validate.rules).message = {required: true}];
@@ -41,4 +45,68 @@ message Config {
   // requests). The parent resource initializes immediately without waiting for the fetch to
   // complete.
   repeated string prefetch_secret_names = 3;
+
+  // Maximum number of active (loaded) secrets cached in memory. When unset, the cache is unbounded.
+  // If set, the number of unique ``prefetch_secret_names`` must not exceed this value.
+  //
+  // When the active cache reaches this limit and a newly fetched secret finishes loading, an
+  // existing active secret is evicted to make room. Eviction is fair across tenants: it takes
+  // secrets from the tenants that hold the most, and it prefers secrets that handshakes have not
+  // selected recently. A secret shared by several tenants is reassigned to a tenant holding fewer
+  // secrets instead of being evicted, which increments ``cert_ownership_transferred``. See
+  // :ref:`on-demand certificates <config_secret_on_demand>` for the algorithm.
+  //
+  // Connections supply their tenant ID as a string filter state object named
+  // ``envoy.tls.certificate_selectors.on_demand_secret.tenant_id``, for example one created with
+  // the ``envoy.string`` factory (see :ref:`well known filter state <well_known_filter_state>`).
+  // Upstream selectors need the object shared from the downstream connection. Connections without
+  // it share a single default tenant.
+  //
+  // Prefetched secrets count toward this limit and can be evicted for capacity like any other
+  // secret, unlike ``idle_timeout``, which exempts them.
+  //
+  // Stats note: ``on_demand_secret.cert_active`` tracks all cached entries (both loaded and
+  // in-flight pending, so it can reach up to ``max_active_secrets + max_pending_secrets``; ready
+  // secrets equal ``cert_active - cert_pending``). Bounded eviction also exports
+  // ``cert_evicted``, ``cert_idle_expired``, ``cert_ownership_transferred``,
+  // ``cert_pending_rejected``, and ``cert_pending``.
+  google.protobuf.UInt32Value max_active_secrets = 4 [(validate.rules).uint32 = {gt: 0}];
+
+  // Maximum number of in-flight (pending) secret subscriptions waiting for an initial SDS response.
+  // When unset, pending subscriptions are unbounded.
+  //
+  // When this limit is reached, new on-demand secret fetches are rejected (failing the requesting
+  // handshake and incrementing ``cert_pending_rejected``) while duplicate handshakes for an
+  // already-pending secret continue to coalesce. Abandoned non-prefetched pending subscriptions
+  // (all waiting handshakes disconnected) are periodically reclaimed after a 5-second grace period
+  // (the cooldown prevents fast-disconnecting clients from bypassing ``max_pending_secrets`` and
+  // amplifying SDS load). For full fail-fast release of unresolvable secrets, pair this setting
+  // with Delta SDS ``removed_resources`` responses.
+  //
+  // Once tenant IDs are in use (see ``max_active_secrets``), admission applies per-tenant dynamic
+  // thresholds (Choudhury & Hahne, alpha=1). A tenant with fetches already pending is admitted only
+  // while its pending count is below the remaining headroom, which is ``max_pending_secrets`` minus
+  // all pending fetches. A tenant with none pending is admitted whenever any headroom remains. A
+  // single flooding tenant therefore stops at ``ceil(max_pending_secrets / 2)``, and lower when
+  // other tenants also have fetches pending. Until the first tenant ID is seen, unattributed
+  // traffic may use the whole limit.
+  //
+  // Prefetch fetches are never rejected, count toward the pending total while warming, and are
+  // never reclaimed as abandoned.
+  google.protobuf.UInt32Value max_pending_secrets = 5 [(validate.rules).uint32 = {gt: 0}];
+
+  // Maximum idle duration for loaded secrets. When unset, loaded secrets do not expire due to
+  // inactivity and remain cached until evicted for capacity or removed by the SDS server.
+  //
+  // When set, a loaded secret that no handshake selects for at least this duration is removed:
+  // its SDS subscription is cancelled and its TLS context is dropped from all workers
+  // (connections already using that context keep it until they close), freeing its active slot
+  // and per-tenant fair share. The next handshake for that name fetches the secret on demand.
+  //
+  // Idleness is sampled periodically (4 sweeps per ``idle_timeout``) via lock-free hit marks
+  // rather than per-handshake timestamps, so an unused secret expires between 1x and 1.25x
+  // ``idle_timeout`` after its last use. Removals are paced across main-thread event-loop ticks
+  // to bound per-tick work after large bursts. Secrets listed in ``prefetch_secret_names`` are
+  // exempt from idle expiration. Expired secrets increment ``on_demand_secret.cert_idle_expired``.
+  google.protobuf.Duration idle_timeout = 6 [(validate.rules).duration = {gte {seconds: 1}}];
 }
