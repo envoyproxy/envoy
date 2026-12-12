@@ -162,7 +162,12 @@ HttpUpstream::HttpUpstream(Tcp::ConnectionPool::UpstreamCallbacks& callbacks,
     : config_(config), downstream_info_(downstream_info), response_decoder_(*this),
       upstream_callbacks_(callbacks), type_(type) {}
 
-HttpUpstream::~HttpUpstream() { resetEncoder(Network::ConnectionEvent::LocalClose); }
+HttpUpstream::~HttpUpstream() {
+  // Do not inform downstream/drain callbacks: this object is already being destroyed (either by
+  // the Filter, a unit test, or HttpDrainer), so re-entering UpstreamCallbacks::onEvent() would
+  // touch a Drainer mid-destruction. If the stream is still open, just reset it.
+  resetEncoder(Network::ConnectionEvent::LocalClose, false);
+}
 
 StreamInfo::DetectedCloseType HttpUpstream::detectedCloseType() const {
   return detected_close_type_;
@@ -245,14 +250,47 @@ void HttpUpstream::addBytesSentCallback(Network::Connection::BytesSentCb) {
   // between it being sent to the HTTP/2 stack and out to the kernel.
 }
 
+bool HttpUpstream::canDrain() const {
+  // No real half-close for H1; resetEncoder() there tears down the whole connection rather than
+  // just the stream, so draining would gain nothing. See the comment in encodeData().
+  if (type_ == Http::CodecType::HTTP1) {
+    return false;
+  }
+  // Only worth draining if the downstream side already finished writing (end_stream encoded) but
+  // the upstream response is not done yet; otherwise resetEncoder() would reset a stream that
+  // either has nothing buffered to flush, or is already complete.
+  if (!write_half_closed_ || read_half_closed_) {
+    return false;
+  }
+  // A detected downstream RST is deliberately propagated upstream as an abort (mirroring
+  // TcpUpstream's propagate_downstream_rst_to_upstream handling); don't drain in that case.
+  if (ENVOY_PLATFORM_ENABLE_SEND_RST &&
+      downstream_info_.downstreamDetectedCloseType() ==
+          StreamInfo::DetectedCloseType::RemoteReset &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.propagate_downstream_rst_to_upstream")) {
+    return false;
+  }
+
+  return request_encoder_ != nullptr && conn_pool_callbacks_ == nullptr;
+}
+
 Tcp::ConnectionPool::ConnectionData*
 HttpUpstream::onDownstreamEvent(Network::ConnectionEvent event, absl::string_view /*details*/) {
   if (event == Network::ConnectionEvent::LocalClose ||
       event == Network::ConnectionEvent::RemoteClose) {
+    if (canDrain()) {
+      // Leave the stream (request_encoder_, callbacks) intact so the caller can hand this
+      // upstream off to a drain manager instead of resetting it immediately.
+      draining_ = true;
+      return nullptr;
+    }
     resetEncoder(Network::ConnectionEvent::LocalClose, false);
   }
   return nullptr;
 }
+
+void HttpUpstream::resetStream() { resetEncoder(Network::ConnectionEvent::LocalClose); }
 
 void HttpUpstream::onResetStream(Http::StreamResetReason reason, absl::string_view) {
   const bool already_complete = read_half_closed_;
@@ -570,6 +608,15 @@ CombinedUpstream::onDownstreamEvent(Network::ConnectionEvent event, absl::string
     return nullptr;
   }
 
+  // TODO(#49118): CombinedUpstream (the upstream_http_filters_with_tcp_proxy path) has the same
+  // unconditional-reset bug as HttpUpstream::onDownstreamEvent did, but isn't drained here yet.
+  // decoder_filter_callbacks_ (and, through it, downstream_info_) is a reference to a sub-object
+  // owned by the TcpProxy::Filter itself (HttpStreamDecoderFilterCallbacks), which does not
+  // outlive onDownstreamEvent()'s caller the way a real downstream HTTP stream's callbacks would.
+  // Moving this upstream into a drain manager the same way HttpUpstream does would leave
+  // upstream_request_ holding a dangling reference once Filter is destroyed. Fixing this needs
+  // either decoupling those callbacks' lifetime from Filter, or a different drain strategy for
+  // this path.
   if (event == Network::ConnectionEvent::LocalClose ||
       event == Network::ConnectionEvent::RemoteClose) {
     upstream_request_->resetStream();

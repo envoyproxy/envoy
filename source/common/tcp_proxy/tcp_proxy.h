@@ -819,23 +819,43 @@ protected:
   bool delay_route_selection_{false};
 };
 
-// This class deals with an upstream connection that needs to finish flushing, when the downstream
-// connection has been closed. The TcpProxy is destroyed when the downstream connection is closed,
-// so handling the upstream connection here allows it to finish draining or timeout.
+// Common base for upstreams that need to finish flushing after the downstream connection has
+// been closed. The TcpProxy Filter is destroyed when the downstream connection is closed, so
+// handling the upstream here allows it to finish draining or timeout. TcpDrainer (raw TCP, or an
+// HTTP/1 CONNECT connection) and HttpDrainer (an HTTP/2 or HTTP/3 CONNECT stream) are the two
+// concrete subclasses, both owned by UpstreamDrainManager.
 class Drainer : public Event::DeferredDeletable, protected Logger::Loggable<Logger::Id::filter> {
 public:
-  Drainer(UpstreamDrainManager& parent, const Config::SharedConfigSharedPtr& config,
-          const std::shared_ptr<Filter::UpstreamCallbacks>& callbacks,
-          Tcp::ConnectionPool::ConnectionDataPtr&& conn_data, Event::TimerPtr&& idle_timer,
-          std::optional<std::chrono::milliseconds> idle_timeout,
-          const Upstream::HostDescriptionConstSharedPtr& upstream_host);
+  ~Drainer() override = default;
 
-  void onEvent(Network::ConnectionEvent event);
-  void onData(Buffer::Instance& data, bool end_stream);
-  void onIdleTimeout();
-  void onBytesSent();
-  void cancelDrain();
-  Event::Dispatcher& dispatcher();
+  virtual void onEvent(Network::ConnectionEvent event) PURE;
+  virtual void onData(Buffer::Instance& data, bool end_stream) PURE;
+  virtual void onIdleTimeout() PURE;
+  virtual void onBytesSent() PURE;
+  virtual void cancelDrain() PURE;
+  virtual Event::Dispatcher& dispatcher() PURE;
+};
+
+using DrainerPtr = std::unique_ptr<Drainer>;
+
+// Drains a raw TCP (or HTTP/1 CONNECT) upstream connection. Cancels the drain as soon as any
+// upstream data arrives, mirroring what the kernel would do on a connection whose application
+// has closed the read side.
+class TcpDrainer : public Drainer {
+public:
+  TcpDrainer(UpstreamDrainManager& parent, const Config::SharedConfigSharedPtr& config,
+             const std::shared_ptr<Filter::UpstreamCallbacks>& callbacks,
+             Tcp::ConnectionPool::ConnectionDataPtr&& conn_data, Event::TimerPtr&& idle_timer,
+             std::optional<std::chrono::milliseconds> idle_timeout,
+             const Upstream::HostDescriptionConstSharedPtr& upstream_host);
+
+  // Drainer
+  void onEvent(Network::ConnectionEvent event) override;
+  void onData(Buffer::Instance& data, bool end_stream) override;
+  void onIdleTimeout() override;
+  void onBytesSent() override;
+  void cancelDrain() override;
+  Event::Dispatcher& dispatcher() override;
 
 private:
   UpstreamDrainManager& parent_;
@@ -847,7 +867,38 @@ private:
   Config::SharedConfigSharedPtr config_;
 };
 
-using DrainerPtr = std::unique_ptr<Drainer>;
+// Drains an HTTP/2 or HTTP/3 CONNECT stream left open by GenericUpstream::isDraining() ==
+// true (see HttpUpstream::canDrain()/CombinedUpstream). Unlike TcpDrainer, upstream data arriving
+// during the drain is discarded rather than cancelling the drain: the bug this exists for is
+// exactly the case where the upstream is still responding while the request body is still
+// flow-control blocked, so cancelling on data would make the drain useless for that case.
+class HttpDrainer : public Drainer {
+public:
+  HttpDrainer(UpstreamDrainManager& parent, const Config::SharedConfigSharedPtr& config,
+              const std::shared_ptr<Filter::UpstreamCallbacks>& callbacks,
+              std::unique_ptr<GenericUpstream>&& upstream, Event::TimerPtr&& idle_timer,
+              std::optional<std::chrono::milliseconds> idle_timeout,
+              const Upstream::HostDescriptionConstSharedPtr& upstream_host,
+              Event::Dispatcher& dispatcher);
+
+  // Drainer
+  void onEvent(Network::ConnectionEvent event) override;
+  void onData(Buffer::Instance& data, bool end_stream) override;
+  void onIdleTimeout() override;
+  void onBytesSent() override {}
+  void cancelDrain() override;
+  Event::Dispatcher& dispatcher() override { return dispatcher_; }
+
+private:
+  UpstreamDrainManager& parent_;
+  std::shared_ptr<Filter::UpstreamCallbacks> callbacks_;
+  std::unique_ptr<GenericUpstream> upstream_;
+  Event::TimerPtr idle_timer_;
+  std::optional<std::chrono::milliseconds> idle_timeout_;
+  Upstream::HostDescriptionConstSharedPtr upstream_host_;
+  Config::SharedConfigSharedPtr config_;
+  Event::Dispatcher& dispatcher_;
+};
 
 class UpstreamDrainManager : public ThreadLocal::ThreadLocalObject {
 public:
@@ -857,6 +908,11 @@ public:
            const std::shared_ptr<Filter::UpstreamCallbacks>& callbacks,
            Event::TimerPtr&& idle_timer, std::optional<std::chrono::milliseconds> idle_timeout,
            const Upstream::HostDescriptionConstSharedPtr& upstream_host);
+  void add(const Config::SharedConfigSharedPtr& config, std::unique_ptr<GenericUpstream>&& upstream,
+           const std::shared_ptr<Filter::UpstreamCallbacks>& callbacks,
+           Event::TimerPtr&& idle_timer, std::optional<std::chrono::milliseconds> idle_timeout,
+           const Upstream::HostDescriptionConstSharedPtr& upstream_host,
+           Event::Dispatcher& dispatcher);
   void remove(Drainer& drainer, Event::Dispatcher& dispatcher);
 
 private:

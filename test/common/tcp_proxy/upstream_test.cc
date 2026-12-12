@@ -29,6 +29,7 @@
 using testing::_;
 using testing::AnyNumber;
 using testing::EndsWith;
+using testing::Mock;
 using testing::Return;
 
 namespace Envoy {
@@ -252,6 +253,120 @@ TEST_P(HttpUpstreamTest, DownstreamDisconnect) {
   EXPECT_CALL(this->encoder_.stream_, resetStream(Http::StreamResetReason::LocalReset));
   EXPECT_CALL(this->callbacks_, onEvent(_)).Times(0);
   EXPECT_TRUE(this->upstream_->onDownstreamEvent(Network::ConnectionEvent::LocalClose) == nullptr);
+}
+
+TEST_P(HttpUpstreamTest, DownstreamDisconnectBeforeAnyHalfCloseResetsImmediately) {
+  this->setupUpstream();
+  EXPECT_FALSE(this->upstream_->isDraining());
+  EXPECT_CALL(this->encoder_.stream_, resetStream(Http::StreamResetReason::LocalReset));
+  EXPECT_TRUE(this->upstream_->onDownstreamEvent(Network::ConnectionEvent::LocalClose) == nullptr);
+  EXPECT_FALSE(this->upstream_->isDraining());
+}
+
+TEST_P(HttpUpstreamTest, DownstreamDisconnectDrainsWhenEligible) {
+  this->setupUpstream();
+  this->upstream_->doneWriting();
+
+  if (GetParam() == Http::CodecType::HTTP1) {
+    EXPECT_CALL(this->encoder_.stream_, resetStream(Http::StreamResetReason::LocalReset));
+    EXPECT_TRUE(this->upstream_->onDownstreamEvent(Network::ConnectionEvent::LocalClose) ==
+                nullptr);
+    EXPECT_FALSE(this->upstream_->isDraining());
+  } else {
+    EXPECT_CALL(this->encoder_.stream_, resetStream(_)).Times(0);
+    EXPECT_TRUE(this->upstream_->onDownstreamEvent(Network::ConnectionEvent::LocalClose) ==
+                nullptr);
+    EXPECT_TRUE(this->upstream_->isDraining());
+    // ~HttpUpstream resets a still-open draining stream; clear the Times(0) expectation first.
+    Mock::VerifyAndClearExpectations(&this->encoder_.stream_);
+    EXPECT_CALL(this->encoder_.stream_, resetStream(Http::StreamResetReason::LocalReset));
+  }
+}
+
+TEST_P(HttpUpstreamTest, DownstreamDisconnectDoesNotDrainAfterResponseComplete) {
+  this->setupUpstream();
+
+  EXPECT_CALL(this->encoder_.stream_, resetStream(_)).Times(0);
+  this->upstream_->doneWriting();
+  this->upstream_->doneReading();
+  EXPECT_FALSE(this->upstream_->isDraining());
+
+  EXPECT_TRUE(this->upstream_->onDownstreamEvent(Network::ConnectionEvent::LocalClose) == nullptr);
+  EXPECT_FALSE(this->upstream_->isDraining());
+}
+
+TEST_P(HttpUpstreamTest, DownstreamDisconnectDoesNotDrainOnDownstreamRst) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.propagate_downstream_rst_to_upstream", "true"}});
+
+  this->setupUpstream();
+  this->upstream_->doneWriting();
+  ON_CALL(this->downstream_stream_info_, downstreamDetectedCloseType())
+      .WillByDefault(Return(StreamInfo::DetectedCloseType::RemoteReset));
+
+  EXPECT_CALL(this->encoder_.stream_, resetStream(Http::StreamResetReason::LocalReset));
+  EXPECT_TRUE(this->upstream_->onDownstreamEvent(Network::ConnectionEvent::LocalClose) == nullptr);
+  EXPECT_FALSE(this->upstream_->isDraining());
+}
+
+TEST_P(HttpUpstreamTest, DownstreamDisconnectDrainsOnDownstreamRstWhenPropagationDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.propagate_downstream_rst_to_upstream", "false"}});
+
+  this->setupUpstream();
+  this->upstream_->doneWriting();
+  ON_CALL(this->downstream_stream_info_, downstreamDetectedCloseType())
+      .WillByDefault(Return(StreamInfo::DetectedCloseType::RemoteReset));
+
+  if (GetParam() == Http::CodecType::HTTP1) {
+    EXPECT_CALL(this->encoder_.stream_, resetStream(Http::StreamResetReason::LocalReset));
+    EXPECT_TRUE(this->upstream_->onDownstreamEvent(Network::ConnectionEvent::LocalClose) ==
+                nullptr);
+    EXPECT_FALSE(this->upstream_->isDraining());
+  } else {
+    EXPECT_CALL(this->encoder_.stream_, resetStream(_)).Times(0);
+    EXPECT_TRUE(this->upstream_->onDownstreamEvent(Network::ConnectionEvent::LocalClose) ==
+                nullptr);
+    EXPECT_TRUE(this->upstream_->isDraining());
+    Mock::VerifyAndClearExpectations(&this->encoder_.stream_);
+    EXPECT_CALL(this->encoder_.stream_, resetStream(Http::StreamResetReason::LocalReset));
+  }
+}
+
+TEST_P(HttpUpstreamTest, ResetStreamTearsDownDrainingStream) {
+  this->setupUpstream();
+  this->upstream_->doneWriting();
+  if (GetParam() == Http::CodecType::HTTP1) {
+    return;
+  }
+  EXPECT_CALL(this->encoder_.stream_, resetStream(_)).Times(0);
+  this->upstream_->onDownstreamEvent(Network::ConnectionEvent::LocalClose);
+  ASSERT_TRUE(this->upstream_->isDraining());
+
+  EXPECT_CALL(this->encoder_.stream_, resetStream(Http::StreamResetReason::LocalReset));
+  this->upstream_->resetStream();
+}
+
+TEST_P(HttpUpstreamTest, TrailersWhileDrainingSkipDownstreamInfoAccess) {
+  auto tunnel_state = this->enableResponsePublication();
+  this->setupUpstream();
+  this->upstream_->doneWriting();
+  if (GetParam() == Http::CodecType::HTTP1) {
+    return;
+  }
+  EXPECT_CALL(this->encoder_.stream_, resetStream(_)).Times(0);
+  this->upstream_->onDownstreamEvent(Network::ConnectionEvent::LocalClose);
+  ASSERT_TRUE(this->upstream_->isDraining());
+
+  EXPECT_CALL(this->callbacks_, onUpstreamData(BufferString(""), true));
+  // decodeTrailers() ends the stream via doneReading(), which clears the encoder without a reset
+  // once both halves are closed.
+  Http::ResponseTrailerMapPtr trailers{new Http::TestResponseTrailerMapImpl{{"key", "value"}}};
+  this->upstream_->responseDecoder().decodeTrailers(std::move(trailers));
+  // propagateResponseTrailers() was not invoked, so the tunnel state was never touched.
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(tunnel_state->getField(":status")));
 }
 
 TEST_P(HttpUpstreamTest, UpstreamReset) {
@@ -1033,6 +1148,20 @@ TEST_F(CombinedUpstreamTest, DownstreamDisconnect) {
   this->setup();
   EXPECT_CALL(this->callbacks_, onEvent(_)).Times(0);
   EXPECT_TRUE(this->upstream_->onDownstreamEvent(Network::ConnectionEvent::LocalClose) == nullptr);
+}
+
+// Unlike HttpUpstream, CombinedUpstream (the upstream_http_filters_with_tcp_proxy path) does not
+// yet support draining on downstream disconnect: it always resets the stream via
+// upstream_request_->resetStream(), even once write_half_closed_ is true and the response is
+// still pending. See TODO(#49118) in CombinedUpstream::onDownstreamEvent().
+TEST_F(CombinedUpstreamTest, DownstreamDisconnectAlwaysResetsStreamEvenWhenDrainEligible) {
+  this->setup();
+  this->upstream_->doneWriting();
+  EXPECT_FALSE(this->upstream_->isDraining());
+
+  EXPECT_TRUE(this->upstream_->onDownstreamEvent(Network::ConnectionEvent::LocalClose) == nullptr);
+
+  EXPECT_FALSE(this->upstream_->isDraining());
 }
 
 TEST_F(CombinedUpstreamTest, OnSuccessCalledOnValidResponse) {

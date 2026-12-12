@@ -1344,9 +1344,18 @@ void Filter::onDownstreamEvent(Network::ConnectionEvent event) {
       config_->drainManager().add(config_->sharedConfig(), std::move(conn_data),
                                   std::move(upstream_callbacks_), std::move(idle_timer_),
                                   idle_timeout_, read_callbacks_->upstreamHost());
+    } else if (upstream_ != nullptr && upstream_->isDraining()) {
+      // The HTTP CONNECT stream was left open (instead of being reset) so it can keep flushing
+      // already-buffered request data; hand it off to the drain manager the same way the TCP
+      // path above hands off a live ConnectionData.
+      config_->drainManager().add(config_->sharedConfig(), std::move(upstream_),
+                                  std::move(upstream_callbacks_), std::move(idle_timer_),
+                                  idle_timeout_, read_callbacks_->upstreamHost(),
+                                  read_callbacks_->connection().dispatcher());
     }
     if (event == Network::ConnectionEvent::LocalClose ||
         event == Network::ConnectionEvent::RemoteClose) {
+      // No-op if upstream_ was already moved into the drain manager above.
       upstream_.reset();
       disableIdleTimer();
     }
@@ -1671,8 +1680,25 @@ void UpstreamDrainManager::add(const Config::SharedConfigSharedPtr& config,
                                Event::TimerPtr&& idle_timer,
                                std::optional<std::chrono::milliseconds> idle_timeout,
                                const Upstream::HostDescriptionConstSharedPtr& upstream_host) {
-  DrainerPtr drainer(new Drainer(*this, config, callbacks, std::move(upstream_conn_data),
-                                 std::move(idle_timer), idle_timeout, upstream_host));
+  DrainerPtr drainer(new TcpDrainer(*this, config, callbacks, std::move(upstream_conn_data),
+                                    std::move(idle_timer), idle_timeout, upstream_host));
+  callbacks->drain(*drainer);
+
+  // Use temporary to ensure we get the pointer before we move it out of drainer
+  Drainer* ptr = drainer.get();
+  drainers_[ptr] = std::move(drainer);
+}
+
+void UpstreamDrainManager::add(const Config::SharedConfigSharedPtr& config,
+                               std::unique_ptr<GenericUpstream>&& upstream,
+                               const std::shared_ptr<Filter::UpstreamCallbacks>& callbacks,
+                               Event::TimerPtr&& idle_timer,
+                               std::optional<std::chrono::milliseconds> idle_timeout,
+                               const Upstream::HostDescriptionConstSharedPtr& upstream_host,
+                               Event::Dispatcher& dispatcher) {
+  DrainerPtr drainer(new HttpDrainer(*this, config, callbacks, std::move(upstream),
+                                     std::move(idle_timer), idle_timeout, upstream_host,
+                                     dispatcher));
   callbacks->drain(*drainer);
 
   // Use temporary to ensure we get the pointer before we move it out of drainer
@@ -1687,11 +1713,12 @@ void UpstreamDrainManager::remove(Drainer& drainer, Event::Dispatcher& dispatche
   drainers_.erase(it);
 }
 
-Drainer::Drainer(UpstreamDrainManager& parent, const Config::SharedConfigSharedPtr& config,
-                 const std::shared_ptr<Filter::UpstreamCallbacks>& callbacks,
-                 Tcp::ConnectionPool::ConnectionDataPtr&& conn_data, Event::TimerPtr&& idle_timer,
-                 std::optional<std::chrono::milliseconds> idle_timeout,
-                 const Upstream::HostDescriptionConstSharedPtr& upstream_host)
+TcpDrainer::TcpDrainer(UpstreamDrainManager& parent, const Config::SharedConfigSharedPtr& config,
+                       const std::shared_ptr<Filter::UpstreamCallbacks>& callbacks,
+                       Tcp::ConnectionPool::ConnectionDataPtr&& conn_data,
+                       Event::TimerPtr&& idle_timer,
+                       std::optional<std::chrono::milliseconds> idle_timeout,
+                       const Upstream::HostDescriptionConstSharedPtr& upstream_host)
     : parent_(parent), callbacks_(callbacks), upstream_conn_data_(std::move(conn_data)),
       idle_timer_(std::move(idle_timer)), idle_timeout_(idle_timeout),
       upstream_host_(upstream_host), config_(config) {
@@ -1700,7 +1727,7 @@ Drainer::Drainer(UpstreamDrainManager& parent, const Config::SharedConfigSharedP
   config_->stats().upstream_flush_active_.inc();
 }
 
-void Drainer::onEvent(Network::ConnectionEvent event) {
+void TcpDrainer::onEvent(Network::ConnectionEvent event) {
   if (event == Network::ConnectionEvent::RemoteClose ||
       event == Network::ConnectionEvent::LocalClose) {
     if (idle_timer_ != nullptr) {
@@ -1711,7 +1738,7 @@ void Drainer::onEvent(Network::ConnectionEvent event) {
   }
 }
 
-void Drainer::onData(Buffer::Instance& data, bool) {
+void TcpDrainer::onData(Buffer::Instance& data, bool) {
   if (data.length() > 0) {
     // There is no downstream connection to send any data to, but the upstream
     // sent some data. Try to behave similar to what the kernel would do
@@ -1721,23 +1748,72 @@ void Drainer::onData(Buffer::Instance& data, bool) {
   }
 }
 
-void Drainer::onIdleTimeout() {
+void TcpDrainer::onIdleTimeout() {
   config_->stats().idle_timeout_.inc();
   cancelDrain();
 }
 
-void Drainer::onBytesSent() {
+void TcpDrainer::onBytesSent() {
   if (idle_timer_ != nullptr) {
     idle_timer_->enableTimer(idle_timeout_.value());
   }
 }
 
-void Drainer::cancelDrain() {
+void TcpDrainer::cancelDrain() {
   // This sends onEvent(LocalClose).
   upstream_conn_data_->connection().close(Network::ConnectionCloseType::NoFlush);
 }
 
-Event::Dispatcher& Drainer::dispatcher() { return upstream_conn_data_->connection().dispatcher(); }
+Event::Dispatcher& TcpDrainer::dispatcher() {
+  return upstream_conn_data_->connection().dispatcher();
+}
+
+HttpDrainer::HttpDrainer(UpstreamDrainManager& parent, const Config::SharedConfigSharedPtr& config,
+                         const std::shared_ptr<Filter::UpstreamCallbacks>& callbacks,
+                         std::unique_ptr<GenericUpstream>&& upstream, Event::TimerPtr&& idle_timer,
+                         std::optional<std::chrono::milliseconds> idle_timeout,
+                         const Upstream::HostDescriptionConstSharedPtr& upstream_host,
+                         Event::Dispatcher& dispatcher)
+    : parent_(parent), callbacks_(callbacks), upstream_(std::move(upstream)),
+      idle_timer_(std::move(idle_timer)), idle_timeout_(idle_timeout),
+      upstream_host_(upstream_host), config_(config), dispatcher_(dispatcher) {
+  ENVOY_LOG(trace, "draining an upstream HTTP CONNECT stream");
+  config_->stats().upstream_flush_total_.inc();
+  config_->stats().upstream_flush_active_.inc();
+  if (idle_timer_ != nullptr && idle_timeout_.has_value()) {
+    idle_timer_->enableTimer(idle_timeout_.value());
+  }
+}
+
+void HttpDrainer::onEvent(Network::ConnectionEvent event) {
+  if (event == Network::ConnectionEvent::RemoteClose ||
+      event == Network::ConnectionEvent::LocalClose) {
+    if (idle_timer_ != nullptr) {
+      idle_timer_->disableTimer();
+    }
+    config_->stats().upstream_flush_active_.dec();
+    parent_.remove(*this, dispatcher_);
+  }
+}
+
+void HttpDrainer::onData(Buffer::Instance& data, bool) {
+  // Unlike TcpDrainer, do not cancel the drain just because upstream data arrived: the bug this
+  // drain exists for is exactly the case where the upstream keeps responding while the request
+  // body is still flow-control blocked. There is no downstream connection to forward the
+  // response to, so just discard it.
+  data.drain(data.length());
+}
+
+void HttpDrainer::onIdleTimeout() {
+  config_->stats().idle_timeout_.inc();
+  cancelDrain();
+}
+
+void HttpDrainer::cancelDrain() {
+  // Synchronously triggers resetEncoder() -> upstream_callbacks_.onEvent(), which routes back to
+  // onEvent() above and removes this drainer.
+  upstream_->resetStream();
+}
 
 } // namespace TcpProxy
 } // namespace Envoy
