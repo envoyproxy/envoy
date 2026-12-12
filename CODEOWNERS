@@ -527,6 +527,7 @@
 /contrib/stat_sinks/wasm_filter/ @prashanthjos @UNOWNED
 /contrib/rocketmq_proxy/ @aaron-ai @lizhanhui
 /contrib/mysql_proxy/ @rshriram @venilnoronha
+# TODO(sponsor): owners pending, see PR description
 /contrib/postgres/protocol/ @agrawroh @cpakulski @jarupatj
 /contrib/postgres_inspector/ @agrawroh @cpakulski @jarupatj
 /contrib/postgres_proxy/ @fabriziomello @cpakulski

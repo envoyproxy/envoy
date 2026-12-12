@@ -12,6 +12,7 @@ Contrib extensions
   cryptomb/cryptomb
   hyperscan/matcher
   hyperscan/regex_engine
+  ldap_starttls_inspector/ldap_starttls_inspector
   postgres/postgres
   qat/qat
   kae/kae
