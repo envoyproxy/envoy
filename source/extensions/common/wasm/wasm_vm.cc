@@ -68,6 +68,22 @@ bool EnvoyWasmVmIntegration::getNullVmFunction(std::string_view function_name, b
       }
     };
     return true;
+  } else if (function_name == "envoy_on_redis_call_result" && returns_word == false &&
+             number_of_arguments == 3) {
+    *reinterpret_cast<proxy_wasm::WasmCallVoid<3>*>(ptr_to_function_return) =
+        [plugin](ContextBase* context, Word context_id, Word call_id, Word data_size) {
+          proxy_wasm::SaveRestoreContext saved_context(context);
+          // Need to add a new API header available to both .wasm and null vm targets.
+          auto context_base = plugin->getContextBase(context_id);
+          if (auto root = context_base->asRoot()) {
+            static_cast<proxy_wasm::null_plugin::EnvoyRootContext*>(root)->onRedisCallResult(
+                call_id, data_size);
+          } else {
+            static_cast<proxy_wasm::null_plugin::EnvoyContext*>(context_base)
+                ->onRedisCallResult(call_id, data_size);
+          }
+        };
+    return true;
   }
   return false;
 }

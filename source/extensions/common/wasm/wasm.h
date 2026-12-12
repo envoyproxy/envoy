@@ -1,9 +1,9 @@
 #pragma once
 
-#include <atomic>
 #include <chrono>
 #include <map>
 #include <memory>
+#include <utility>
 
 #include "envoy/common/exception.h"
 #include "envoy/extensions/wasm/v3/wasm.pb.h"
@@ -26,6 +26,7 @@
 #include "source/extensions/common/wasm/stats_handler.h"
 #include "source/extensions/common/wasm/wasm_vm.h"
 
+#include "absl/container/flat_hash_map.h"
 #include "include/proxy-wasm/exports.h"
 #include "include/proxy-wasm/wasm.h"
 
@@ -51,6 +52,13 @@ public:
   Upstream::ClusterManager& clusterManager() const { return cluster_manager_; }
   Event::Dispatcher& dispatcher() { return dispatcher_; }
   Api::Api& api() { return api_; }
+
+  // Test-only stand-in for a loaded module's exported envoy_on_redis_call_result, letting a test
+  // exercise the real finishRedisCall() -> on_redis_call_result_ dispatch path without a wasm
+  // binary.
+  void setOnRedisCallResultForTesting(proxy_wasm::WasmCallVoid<3> on_redis_call_result) {
+    on_redis_call_result_ = std::move(on_redis_call_result);
+  }
   Context* getRootContext(const std::shared_ptr<PluginBase>& plugin, bool allow_closed) override {
     return static_cast<Context*>(WasmBase::getRootContext(plugin, allow_closed));
   }
@@ -99,6 +107,7 @@ protected:
   // Calls into the VM.
   proxy_wasm::WasmCallVoid<3> on_resolve_dns_;
   proxy_wasm::WasmCallVoid<2> on_stats_update_;
+  proxy_wasm::WasmCallVoid<3> on_redis_call_result_;
 
   Stats::ScopeSharedPtr scope_;
   Api::Api& api_;
