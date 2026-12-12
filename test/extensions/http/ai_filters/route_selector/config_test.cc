@@ -51,6 +51,29 @@ TEST(RouteSelectorConfigTest, CreatesFilterFromEmptyConfig) {
   EXPECT_NE((*factory_cb)(stream_context), nullptr);
 }
 
+TEST(RouteSelectorConfigTest, RejectsEqualQuotaAndSelectedRouteNamespaces) {
+  RouteSelectorFilterConfigFactory factory;
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  NiceMock<Stats::MockIsolatedStatsStore> stats_store;
+
+  // Explicit identical namespaces.
+  envoy::extensions::http::ai_filters::route_selector::v3::RouteSelector explicit_same;
+  explicit_same.set_quota_metadata_namespace("shared.ns");
+  explicit_same.set_selected_route_metadata_namespace("shared.ns");
+  const auto status1 =
+      factory.createAiFilterFactory(explicit_same, context, *stats_store.rootScope());
+  EXPECT_FALSE(status1.ok());
+  EXPECT_EQ(status1.status().code(), absl::StatusCode::kInvalidArgument);
+
+  // Explicit namespace colliding with the other field's default.
+  envoy::extensions::http::ai_filters::route_selector::v3::RouteSelector collides_with_default;
+  collides_with_default.set_quota_metadata_namespace("envoy.ai.selected_route");
+  const auto status2 =
+      factory.createAiFilterFactory(collides_with_default, context, *stats_store.rootScope());
+  EXPECT_FALSE(status2.ok());
+  EXPECT_EQ(status2.status().code(), absl::StatusCode::kInvalidArgument);
+}
+
 } // namespace
 } // namespace RouteSelector
 } // namespace AiFilters

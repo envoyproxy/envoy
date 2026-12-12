@@ -145,10 +145,10 @@ routes:
 
   const auto fast_it = routes.find("fast-model");
   ASSERT_NE(fast_it, routes.end());
-  ASSERT_NE(fast_it->second, nullptr);
-  ASSERT_EQ(fast_it->second->routes().size(), 3);
+  ASSERT_NE(fast_it->second.routes, nullptr);
+  ASSERT_EQ(fast_it->second.routes->routes().size(), 3);
 
-  const auto& r0 = fast_it->second->routes()[0];
+  const auto& r0 = fast_it->second.routes->routes()[0];
   EXPECT_EQ(r0.llm_protocol, LLMProtocol::AnthropicMessages);
   EXPECT_EQ(r0.model, "claude-haiku-4-5");
   EXPECT_EQ(r0.host_and_port, "api.anthropic.com");
@@ -156,7 +156,7 @@ routes:
   ASSERT_NE(r0.binding, nullptr);
   EXPECT_EQ(r0.binding->pattern()->source(), "/v1/messages");
 
-  const auto& r1 = fast_it->second->routes()[1];
+  const auto& r1 = fast_it->second.routes->routes()[1];
   EXPECT_EQ(r1.llm_protocol, LLMProtocol::AnthropicMessages);
   EXPECT_EQ(r1.model, "claude-sonnet-4-5");
   EXPECT_EQ(r1.host_and_port, "api.anthropic.com");
@@ -164,7 +164,7 @@ routes:
   ASSERT_NE(r1.binding, nullptr);
   EXPECT_EQ(r1.binding->pattern()->source(), "/v1/messages");
 
-  const auto& r2 = fast_it->second->routes()[2];
+  const auto& r2 = fast_it->second.routes->routes()[2];
   EXPECT_EQ(r2.llm_protocol, LLMProtocol::AnthropicMessages);
   EXPECT_EQ(r2.model, "claude-opus-4-5");
   EXPECT_EQ(r2.host_and_port, "api.anthropic.com");
@@ -174,25 +174,27 @@ routes:
 
   const auto reasoning_it = routes.find("reasoning-model");
   ASSERT_NE(reasoning_it, routes.end());
-  ASSERT_NE(reasoning_it->second, nullptr);
-  ASSERT_EQ(reasoning_it->second->routes().size(), 1);
-  EXPECT_EQ(reasoning_it->second->routes()[0].llm_protocol, LLMProtocol::GeminiGenerateContent);
-  EXPECT_EQ(reasoning_it->second->routes()[0].model, "gemini-2.5-pro");
-  EXPECT_EQ(reasoning_it->second->routes()[0].host_and_port, "generativelanguage.googleapis.com");
-  EXPECT_EQ(reasoning_it->second->routes()[0].api_key, "Bearer g-pro");
-  ASSERT_NE(reasoning_it->second->routes()[0].binding, nullptr);
-  EXPECT_EQ(reasoning_it->second->routes()[0].binding->pattern()->source(),
+  ASSERT_NE(reasoning_it->second.routes, nullptr);
+  ASSERT_EQ(reasoning_it->second.routes->routes().size(), 1);
+  EXPECT_EQ(reasoning_it->second.routes->routes()[0].llm_protocol,
+            LLMProtocol::GeminiGenerateContent);
+  EXPECT_EQ(reasoning_it->second.routes->routes()[0].model, "gemini-2.5-pro");
+  EXPECT_EQ(reasoning_it->second.routes->routes()[0].host_and_port,
+            "generativelanguage.googleapis.com");
+  EXPECT_EQ(reasoning_it->second.routes->routes()[0].api_key, "Bearer g-pro");
+  ASSERT_NE(reasoning_it->second.routes->routes()[0].binding, nullptr);
+  EXPECT_EQ(reasoning_it->second.routes->routes()[0].binding->pattern()->source(),
             "/v1beta/models/{model}:{generateContent|streamGenerateContent}");
 
   const auto openai_it = routes.find("openai-model");
   ASSERT_NE(openai_it, routes.end());
-  ASSERT_NE(openai_it->second, nullptr);
-  ASSERT_EQ(openai_it->second->routes().size(), 1);
-  EXPECT_EQ(openai_it->second->routes()[0].llm_protocol, LLMProtocol::OpenAiChatCompletions);
-  EXPECT_EQ(openai_it->second->routes()[0].model, "gpt-4o-mini");
-  EXPECT_EQ(openai_it->second->routes()[0].host_and_port, "api.openai.com:443");
-  EXPECT_EQ(openai_it->second->routes()[0].api_key, "Bearer sk-oai");
-  EXPECT_EQ(openai_it->second->routes()[0].binding, nullptr);
+  ASSERT_NE(openai_it->second.routes, nullptr);
+  ASSERT_EQ(openai_it->second.routes->routes().size(), 1);
+  EXPECT_EQ(openai_it->second.routes->routes()[0].llm_protocol, LLMProtocol::OpenAiChatCompletions);
+  EXPECT_EQ(openai_it->second.routes->routes()[0].model, "gpt-4o-mini");
+  EXPECT_EQ(openai_it->second.routes->routes()[0].host_and_port, "api.openai.com:443");
+  EXPECT_EQ(openai_it->second.routes->routes()[0].api_key, "Bearer sk-oai");
+  EXPECT_EQ(openai_it->second.routes->routes()[0].binding, nullptr);
 }
 
 TEST_F(ModelRouterConfigTest, ReadsAndTrimsApiKeyFromDataSource) {
@@ -226,10 +228,10 @@ routes:
 
   const auto it = config_or.value()->routes().find("fast-model");
   ASSERT_NE(it, config_or.value()->routes().end());
-  ASSERT_NE(it->second, nullptr);
-  ASSERT_EQ(it->second->routes().size(), 2);
-  EXPECT_EQ(it->second->routes()[0].api_key, "Bearer file-sk-123");
-  EXPECT_EQ(it->second->routes()[1].api_key, "Bearer inline-sk-456");
+  ASSERT_NE(it->second.routes, nullptr);
+  ASSERT_EQ(it->second.routes->routes().size(), 2);
+  EXPECT_EQ(it->second.routes->routes()[0].api_key, "Bearer file-sk-123");
+  EXPECT_EQ(it->second.routes->routes()[1].api_key, "Bearer inline-sk-456");
 }
 
 TEST_F(ModelRouterConfigTest, FailsWhenApiKeyFileDoesNotExist) {

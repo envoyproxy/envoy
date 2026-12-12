@@ -135,6 +135,7 @@ decrypted
 decrypts
 gperf
 gperftools
+gpt
 HEXDIG
 HEXDIGIT
 HPE
@@ -963,6 +964,7 @@ functors
 gRPC
 gateway
 gcov
+gemini
 genrule
 geolocation
 geo
@@ -1230,7 +1232,7 @@ oob
 opcode
 openid
 openssl
-OpenAI
+openai
 opentracing
 optimizations
 optname
