@@ -2146,89 +2146,87 @@ TEST_F(ZooKeeperFilterTest, MultipleResponsesWithMultipleOnWriteCalls4) {
   EXPECT_EQ(0UL, config_->stats().getdata_decoder_error_.value());
 }
 
-TEST_F(ZooKeeperFilterTest, SkipStringExceedsBufferOrMaxPacketBytes) {
-  {
-    initialize();
+TEST_F(ZooKeeperFilterTest, SkipStringExceedsBuffer) {
+  initialize();
 
-    // Malformed AuthRequest whose declared frame length (36) fits in the buffer, but whose
-    // skipped credential length (0x7fffffff) jumps past the buffer and a trailing Ping packet.
-    Buffer::OwnedImpl data;
-    data.writeBEInt<uint32_t>(36);
-    data.writeBEInt<int32_t>(enumToSignedInt(XidCodes::AuthXid));
-    data.writeBEInt<int32_t>(enumToSignedInt(OpCodes::SetAuth));
-    data.writeBEInt<int32_t>(0);
-    addString(data, "digest");
-    data.writeBEInt<int32_t>(0x7fffffff);
-    data.add(std::string(10, 'x'));
-    data.add(encodePing());
+  // Malformed AuthRequest whose declared frame length (36) fits in the buffer, but whose
+  // skipped credential length (0x7fffffff) jumps past the buffer and a trailing Ping packet.
+  Buffer::OwnedImpl data;
+  data.writeBEInt<uint32_t>(36);
+  data.writeBEInt<int32_t>(enumToSignedInt(XidCodes::AuthXid));
+  data.writeBEInt<int32_t>(enumToSignedInt(OpCodes::SetAuth));
+  data.writeBEInt<int32_t>(0);
+  addString(data, "digest");
+  data.writeBEInt<int32_t>(0x7fffffff);
+  data.add(std::string(10, 'x'));
+  data.add(encodePing());
 
-    EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(data, false));
-    EXPECT_EQ(0UL, store_.counter("test.zookeeper.auth.digest_rq").value());
-    EXPECT_EQ(0UL, config_->stats().ping_rq_.value());
-    EXPECT_EQ(0UL, config_->stats().request_bytes_.value());
-    EXPECT_EQ(0UL, config_->stats().auth_rq_bytes_.value());
-    EXPECT_EQ(1UL, config_->stats().decoder_error_.value());
-    EXPECT_EQ(1UL, config_->stats().auth_decoder_error_.value());
-  }
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(data, false));
+  EXPECT_EQ(0UL, store_.counter("test.zookeeper.auth.digest_rq").value());
+  EXPECT_EQ(0UL, config_->stats().ping_rq_.value());
+  EXPECT_EQ(0UL, config_->stats().request_bytes_.value());
+  EXPECT_EQ(0UL, config_->stats().auth_rq_bytes_.value());
+  EXPECT_EQ(1UL, config_->stats().decoder_error_.value());
+  EXPECT_EQ(1UL, config_->stats().auth_decoder_error_.value());
+}
 
-  {
-    // Malformed Connect request and ConnectResponse with out-of-bounds skipped password length.
-    initialize();
+TEST_F(ZooKeeperFilterTest, SkipConnectPasswordExceedsBuffer) {
+  // Malformed Connect request and ConnectResponse with out-of-bounds skipped password length.
+  initialize();
 
-    Buffer::OwnedImpl bad_connect;
-    bad_connect.writeBEInt<uint32_t>(28);
-    bad_connect.writeBEInt<uint32_t>(0);
-    bad_connect.writeBEInt<uint64_t>(100);
-    bad_connect.writeBEInt<uint32_t>(10);
-    bad_connect.writeBEInt<uint64_t>(200);
-    bad_connect.writeBEInt<int32_t>(0x7fffffff);
+  Buffer::OwnedImpl bad_connect;
+  bad_connect.writeBEInt<uint32_t>(28);
+  bad_connect.writeBEInt<uint32_t>(0);
+  bad_connect.writeBEInt<uint64_t>(100);
+  bad_connect.writeBEInt<uint32_t>(10);
+  bad_connect.writeBEInt<uint64_t>(200);
+  bad_connect.writeBEInt<int32_t>(0x7fffffff);
 
-    EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(bad_connect, false));
-    EXPECT_EQ(0UL, config_->stats().connect_rq_.value());
-    EXPECT_EQ(0UL, config_->stats().connect_readonly_rq_.value());
-    EXPECT_EQ(0UL, config_->stats().request_bytes_.value());
-    EXPECT_EQ(1UL, config_->stats().decoder_error_.value());
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(bad_connect, false));
+  EXPECT_EQ(0UL, config_->stats().connect_rq_.value());
+  EXPECT_EQ(0UL, config_->stats().connect_readonly_rq_.value());
+  EXPECT_EQ(0UL, config_->stats().request_bytes_.value());
+  EXPECT_EQ(1UL, config_->stats().decoder_error_.value());
 
-    // Queue a valid Connect request so decodeOnWrite reaches parseConnectResponse.
-    Buffer::OwnedImpl valid_connect = encodeConnect();
-    EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(valid_connect, false));
-    EXPECT_EQ(1UL, config_->stats().connect_rq_.value());
+  // Queue a valid Connect request so decodeOnWrite reaches parseConnectResponse.
+  Buffer::OwnedImpl valid_connect = encodeConnect();
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(valid_connect, false));
+  EXPECT_EQ(1UL, config_->stats().connect_rq_.value());
 
-    Buffer::OwnedImpl bad_connect_resp;
-    bad_connect_resp.writeBEInt<uint32_t>(20);
-    bad_connect_resp.writeBEInt<uint32_t>(0);
-    bad_connect_resp.writeBEInt<uint32_t>(10);
-    bad_connect_resp.writeBEInt<uint64_t>(200);
-    bad_connect_resp.writeBEInt<int32_t>(0x7fffffff);
+  Buffer::OwnedImpl bad_connect_resp;
+  bad_connect_resp.writeBEInt<uint32_t>(20);
+  bad_connect_resp.writeBEInt<uint32_t>(0);
+  bad_connect_resp.writeBEInt<uint32_t>(10);
+  bad_connect_resp.writeBEInt<uint64_t>(200);
+  bad_connect_resp.writeBEInt<int32_t>(0x7fffffff);
 
-    EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onWrite(bad_connect_resp, false));
-    EXPECT_EQ(0UL, config_->stats().connect_resp_.value());
-    EXPECT_EQ(0UL, config_->stats().response_bytes_.value());
-    EXPECT_EQ(2UL, config_->stats().decoder_error_.value());
-  }
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onWrite(bad_connect_resp, false));
+  EXPECT_EQ(0UL, config_->stats().connect_resp_.value());
+  EXPECT_EQ(0UL, config_->stats().response_bytes_.value());
+  EXPECT_EQ(2UL, config_->stats().decoder_error_.value());
+}
 
-  {
-    // Skipped credential fits in the combined buffer (ensureMinLen passes) but exceeds
-    // max_packet_bytes (ensureMaxLen fails).
-    initializeWithMaxPacketBytes(64);
+TEST_F(ZooKeeperFilterTest, SkipStringExceedsMaxPacketBytes) {
+  // Skipped credential fits in the combined buffer (ensureMinLen passes) but exceeds
+  // max_packet_bytes (ensureMaxLen fails).
+  initializeWithMaxPacketBytes(64);
 
-    Buffer::OwnedImpl data;
-    data.writeBEInt<uint32_t>(40);
-    data.writeBEInt<int32_t>(enumToSignedInt(XidCodes::AuthXid));
-    data.writeBEInt<int32_t>(enumToSignedInt(OpCodes::SetAuth));
-    data.writeBEInt<int32_t>(0);
-    addString(data, "digest");
-    data.writeBEInt<int32_t>(50);
-    data.add(std::string(14, 'x'));
-    data.add(encodeCreateRequest("/baz", "abcd", 0, false, 1001, enumToSignedInt(OpCodes::Create)));
-    data.add(encodePing());
+  Buffer::OwnedImpl data;
+  data.writeBEInt<uint32_t>(40);
+  data.writeBEInt<int32_t>(enumToSignedInt(XidCodes::AuthXid));
+  data.writeBEInt<int32_t>(enumToSignedInt(OpCodes::SetAuth));
+  data.writeBEInt<int32_t>(0);
+  addString(data, "digest");
+  data.writeBEInt<int32_t>(50);
+  data.add(std::string(14, 'x'));
+  data.add(encodeCreateRequest("/baz", "abcd", 0, false, 1001, enumToSignedInt(OpCodes::Create)));
+  data.add(encodePing());
 
-    EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(data, false));
-    EXPECT_EQ(0UL, store_.counter("test.zookeeper.auth.digest_rq").value());
-    EXPECT_EQ(0UL, config_->stats().request_bytes_.value());
-    EXPECT_EQ(1UL, config_->stats().decoder_error_.value());
-    EXPECT_EQ(1UL, config_->stats().auth_decoder_error_.value());
-  }
+  EXPECT_EQ(Envoy::Network::FilterStatus::Continue, filter_->onData(data, false));
+  EXPECT_EQ(0UL, store_.counter("test.zookeeper.auth.digest_rq").value());
+  EXPECT_EQ(0UL, config_->stats().request_bytes_.value());
+  EXPECT_EQ(1UL, config_->stats().decoder_error_.value());
+  EXPECT_EQ(1UL, config_->stats().auth_decoder_error_.value());
 }
 
 TEST_F(ZooKeeperFilterTest, NegativeStringLengthInPeekString) {
@@ -2332,7 +2330,8 @@ TEST_F(ZooKeeperFilterTest, BufferHelperBoundsAndOverflow) {
   EXPECT_TRUE(helper2.skip(large_buf, 60, offset2).ok());
   EXPECT_EQ(64UL, offset2);
 
-  // 3. Verify valid Jute -1 null znode buffer and Connect/ConnectResponse 0-length password with
+  // 3. Verify valid Jute -1 null ZooKeeper node buffer and Connect/ConnectResponse 0-length
+  // password with
   // both readonly=false and readonly=true (maybeReadBool false and true branches) remain intact.
   initialize();
   Buffer::OwnedImpl null_znode =
