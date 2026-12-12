@@ -37,7 +37,7 @@ Jwt& Jwt::operator=(const Jwt& rhs) {
   return *this;
 }
 
-Status Jwt::parseFromString(const std::string& jwt) {
+Status Jwt::parseFromString(const std::string& jwt, bool allow_unimplemented_alg) {
   // jwt must have exactly 2 dots with 3 sections.
   jwt_ = jwt;
   std::vector<absl::string_view> jwt_split = absl::StrSplit(jwt, '.', absl::SkipEmpty());
@@ -63,7 +63,7 @@ Status Jwt::parseFromString(const std::string& jwt) {
     return Status::JwtHeaderBadAlg;
   }
 
-  if (!isImplemented(alg_)) {
+  if (!allow_unimplemented_alg && !isImplemented(alg_)) {
     return Status::JwtHeaderNotImplementedAlg;
   }
 

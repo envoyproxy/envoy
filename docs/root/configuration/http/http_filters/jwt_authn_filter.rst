@@ -288,17 +288,25 @@ Extract-Only Mode Security Considerations
 
    **Verification status header (default on):**
 
-   When this mode is active, Envoy sets a verification status header on
-   requests whose JWT is present but fails signature verification:
+   Because this mode forwards claims without ever verifying the JWT, Envoy
+   sets a verification status header on every request that carries a JWT:
 
    .. code-block:: yaml
 
       x-jwt-signature-verified: false
 
-   The header is NOT set when the JWT is valid or when no JWT is present.
-   This means the header's presence is a meaningful signal: if set, the
-   JWT failed verification and downstream filters should not trust any
-   JWT-derived claim headers.
+   The header is NOT set when no JWT is present. Its presence is therefore a
+   meaningful signal: if set, the request's JWT-derived claim headers were
+   forwarded without any signature verification and downstream filters
+   should not trust them.
+
+   **The JWT is left on the request:**
+
+   Because nothing is verified, the JWT is never removed from the request in
+   this mode, even when the provider's ``forward`` is ``false`` (which only
+   removes a JWT after it has been successfully verified). A downstream
+   verifier, such as another ``jwt_authn`` requirement, can therefore still see
+   an invalid token and reject it instead of mistaking it for a missing one.
 
    **RBAC integration:**
 
