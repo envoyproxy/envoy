@@ -161,6 +161,12 @@ TEST_F(RdsConfigUpdateReceiverTest, OnRdsUpdate) {
   EXPECT_TRUE(config_update_->configInfo().has_value());
   EXPECT_EQ("2", config_update_->configInfo().value().version_);
   EXPECT_EQ(time2, config_update_->lastUpdated());
+  EXPECT_EQ(MessageUtil::serializeDeterministically(response2),
+            config_update_->configInfo().value().config_.value());
+  envoy::config::route::v3::RouteConfiguration unpacked_response2;
+  EXPECT_OK(
+      MessageUtil::unpackTo(config_update_->configInfo().value().config_, unpacked_response2));
+  EXPECT_TRUE(TestUtility::protoEqual(response2, unpacked_response2));
 
   EXPECT_EQ(1, config.use_count());
 }

@@ -3636,6 +3636,117 @@ dynamic_warming_clusters:
 )EOF");
 }
 
+TEST_F(ClusterManagerImplTest, WireFormatAnyWithNestedAnyAndMaps) {
+  time_system_.setSystemTime(std::chrono::milliseconds(1234567891234));
+  const std::string static_yaml = R"EOF(
+  static_resources:
+    clusters:
+    - name: static_cluster
+      connect_timeout: 0.250s
+      type: STATIC
+      lb_policy: ROUND_ROBIN
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config:
+            http2_protocol_options: {}
+      metadata:
+        typed_filter_metadata:
+          b_filter:
+            "@type": type.googleapis.com/google.protobuf.StringValue
+            value: second
+          a_filter:
+            "@type": type.googleapis.com/google.protobuf.StringValue
+            value: first
+      load_assignment:
+        cluster_name: static_cluster
+        endpoints:
+        - lb_endpoints:
+          - endpoint:
+              address:
+                socket_address:
+                  address: 127.0.0.1
+                  port_value: 11001
+  )EOF";
+  const auto bootstrap = parseBootstrapFromV3Yaml(static_yaml);
+  const auto& static_cluster = bootstrap.static_resources().clusters(0);
+  create(bootstrap);
+
+  const std::string dynamic_yaml = R"EOF(
+    name: dynamic_cluster
+    connect_timeout: 0.500s
+    type: EDS
+    eds_cluster_config:
+      eds_config:
+        path_config_source:
+          path: /dev/null
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config:
+          http_protocol_options: {}
+    metadata:
+      typed_filter_metadata:
+        z_key:
+          "@type": type.googleapis.com/google.protobuf.StringValue
+          value: z_val
+        a_key:
+          "@type": type.googleapis.com/google.protobuf.StringValue
+          value: a_val
+  )EOF";
+  const auto dynamic_cluster = parseClusterFromV3Yaml(dynamic_yaml);
+
+  std::shared_ptr<MockClusterMockPrioritySet> mock_dynamic_cluster =
+      std::make_shared<NiceMock<MockClusterMockPrioritySet>>();
+  mock_dynamic_cluster->info_->name_ = "dynamic_cluster";
+  std::function<void()> cluster_init_callback;
+  EXPECT_CALL(*mock_dynamic_cluster, initialize(_)).WillOnce(SaveArg<0>(&cluster_init_callback));
+  EXPECT_CALL(factory_, clusterFromProto_(ProtoEq(dynamic_cluster), _, true))
+      .WillOnce(Return(std::make_pair(mock_dynamic_cluster, nullptr)));
+
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(dynamic_cluster, "version1"));
+
+  auto verify_dumped_cluster = [](const Protobuf::Any& dumped_any,
+                                  const envoy::config::cluster::v3::Cluster& expected_cluster) {
+    Protobuf::Any expected_any;
+    MessageUtil::packFrom(expected_any, expected_cluster);
+    EXPECT_EQ(expected_any.type_url(), dumped_any.type_url());
+    EXPECT_EQ(MessageUtil::serializeDeterministically(expected_cluster), dumped_any.value());
+
+    envoy::config::cluster::v3::Cluster unpacked_cluster;
+    EXPECT_OK(MessageUtil::unpackTo(dumped_any, unpacked_cluster));
+    EXPECT_TRUE(TestUtility::protoEqual(expected_cluster, unpacked_cluster));
+  };
+
+  auto dump_clusters = [&]() {
+    auto message_ptr =
+        factory_.server_context_.admin_.config_tracker_.config_tracker_callbacks_["clusters"](
+            Matchers::UniversalStringMatcher());
+    return Envoy::Protobuf::DynamicCastMessage<envoy::admin::v3::ClustersConfigDump>(*message_ptr);
+  };
+
+  {
+    const auto dump = dump_clusters();
+    ASSERT_EQ(1, dump.static_clusters_size());
+    verify_dumped_cluster(dump.static_clusters(0).cluster(), static_cluster);
+    ASSERT_EQ(1, dump.dynamic_warming_clusters_size());
+    verify_dumped_cluster(dump.dynamic_warming_clusters(0).cluster(), dynamic_cluster);
+    EXPECT_EQ(0, dump.dynamic_active_clusters_size());
+  }
+
+  // Promote the dynamic cluster from warming to active and verify /config_dump again.
+  cluster_init_callback();
+
+  {
+    const auto dump = dump_clusters();
+    ASSERT_EQ(1, dump.static_clusters_size());
+    verify_dumped_cluster(dump.static_clusters(0).cluster(), static_cluster);
+    EXPECT_EQ(0, dump.dynamic_warming_clusters_size());
+    ASSERT_EQ(1, dump.dynamic_active_clusters_size());
+    verify_dumped_cluster(dump.dynamic_active_clusters(0).cluster(), dynamic_cluster);
+  }
+}
+
 } // namespace
 } // namespace Upstream
 } // namespace Envoy
