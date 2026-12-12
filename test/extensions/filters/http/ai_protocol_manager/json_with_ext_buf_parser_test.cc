@@ -339,6 +339,20 @@ TEST_F(JsonWithExtBufParserTest, CallbacksNoOpOnceAnErrorIsRecorded) {
   EXPECT_TRUE(parser.takeDocument().json().is_null());
 }
 
+// Once an error is recorded, onKey/onNumber/onBoolean return it so the cursor stops.
+TEST_F(JsonWithExtBufParserTest, ValueCallbacksReturnTheRecordedError) {
+  JsonWithExtBufParser parser(config_);
+  // Record an error: a close with nothing open.
+  parser.onContainerClose(/*depth=*/1, /*token_end=*/0);
+
+  EXPECT_THAT(parser.onKey("k", /*depth=*/1, /*token_start=*/0),
+              HasStatusCode(absl::StatusCode::kInternal));
+  EXPECT_THAT(parser.onNumber("k", "7", /*depth=*/1, /*token_start=*/0, /*token_end=*/1),
+              HasStatusCode(absl::StatusCode::kInternal));
+  EXPECT_THAT(parser.onBoolean("k", true, /*depth=*/1, /*token_start=*/0, /*token_end=*/4),
+              HasStatusCode(absl::StatusCode::kInternal));
+}
+
 // Trailing bytes are rejected by the cursor, so a value can only follow the
 // root if the callback sequence is broken; the first root is not overwritten.
 TEST_F(JsonWithExtBufParserTest, SecondRootValueIsRejected) {
