@@ -251,6 +251,8 @@ class ClusterManagerImpl : public ClusterManager,
                            public MissingClusterNotifier,
                            Logger::Loggable<Logger::Id::upstream> {
 public:
+  static constexpr uint32_t DefaultMaxClusterUpdateBatchSize = 32;
+
   absl::Status initialize(const envoy::config::bootstrap::v3::Bootstrap& bootstrap) override;
 
   bool initialized() override { return initialized_; }
@@ -429,6 +431,29 @@ public:
 
   void
   createNetworkObserverRegistries(Quic::EnvoyQuicNetworkObserverRegistryFactory& factory) override;
+
+  /**
+   * RAII implementation of ClusterUpdateBatch.
+   * Increments the active batch count in ClusterManagerImpl on construction and
+   * decrements it on destruction. When the active batch count reaches zero, all
+   * accumulated thread-local cluster updates and removals are drained and dispatched
+   * to worker threads in a single bulk TLS callback.
+   */
+  class ClusterUpdateBatchImpl : public ClusterUpdateBatch {
+  public:
+    ClusterUpdateBatchImpl(ClusterManagerImpl& parent) : parent_(parent) { parent_.startBatch(); }
+    ~ClusterUpdateBatchImpl() override { parent_.endBatch(); }
+
+  private:
+    ClusterManagerImpl& parent_;
+  };
+
+  /**
+   * Factory method to create an RAII cluster update batch.
+   * Returns a valid ClusterUpdateBatch if the
+   * runtime feature flag is enabled, or nullptr if disabled.
+   */
+  ClusterUpdateBatchPtr createSourceBatch() override;
 
 protected:
   // ClusterManagerImpl's constructor should not be invoked directly; create instances from the
@@ -1018,6 +1043,13 @@ private:
 
   bool deferralIsSupportedForCluster(const ClusterInfoConstSharedPtr& info) const;
 
+  using TlsUpdateCb = ThreadLocal::TypedSlot<ThreadLocalClusterManagerImpl>::UpdateCb;
+
+  void startBatch();
+  void endBatch();
+  void postOrQueue(TlsUpdateCb&& cb);
+  void flushPendingTlsCallbacks();
+
   Server::Configuration::ServerFactoryContext& context_;
   ClusterManagerFactory& factory_;
   Runtime::Loader& runtime_;
@@ -1028,6 +1060,7 @@ private:
   Config::XdsManager& xds_manager_;
   Random::RandomGenerator& random_;
   const bool deferred_cluster_creation_;
+  const uint32_t max_cluster_update_batch_size_;
   std::optional<envoy::config::core::v3::BindConfig> bind_config_;
   Outlier::EventLoggerSharedPtr outlier_event_logger_;
   const LocalInfo::LocalInfo& local_info_;
@@ -1069,6 +1102,12 @@ private:
 
   bool initialized_{};
   bool ads_mux_initialized_{};
+  bool pending_start_ads_mux_{false};
+  // Nesting counter of currently active RAII batch update scopes.
+  uint32_t active_batches_{0};
+  // Queue of deferred thread-local cluster update/removal callbacks to be dispatched in
+  // bulk when active_batches_ reaches 0 or max_cluster_update_batch_size_ is reached.
+  std::vector<TlsUpdateCb> pending_tls_callbacks_;
   std::atomic<bool> shutdown_;
 
   // Keep all the ClusterMaps at the end, so that they get destroyed first.
