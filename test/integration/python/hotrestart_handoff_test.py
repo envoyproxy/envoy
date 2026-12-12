@@ -6,6 +6,7 @@ Specifically, tests that:
    go to the new instance.
 3. UDP sessions established before hot restart keep being served by the old instance during
    drain, while new UDP sessions are forwarded to the new instance.
+4. QUIC connections opened before hot restart survive a decrease of --concurrency.
 TODO(ravenblack): perform the same tests for QUIC connections once they will work as expected.
 """
 
@@ -88,6 +89,7 @@ class Upstream:
         self.app = web.Application()
         self.app.add_routes([
             web.get("/", self.fast_response) if fast_version else web.get("/", self.slow_response),
+            web.post("/", self.echo_response),
         ])
 
     async def start(self):
@@ -120,6 +122,15 @@ class Upstream:
         except asyncio.TimeoutError:
             log.warning("timed out waiting to release slow upstream response")
         await response.write(b"end\n")
+        await response.write_eof()
+        return response
+
+    async def echo_response(self, request):
+        response = web.StreamResponse(
+            status=200, reason="OK", headers={"content-type": "text/plain"})
+        await response.prepare(request)
+        async for line in request.content:
+            await response.write(line)
         await response.write_eof()
         return response
 
@@ -167,6 +178,35 @@ class Http3RequestLineGenerator(LineGenerator):
         async for line in proc.stdout:
             await self._queue.put(line)
         await proc.wait()
+
+
+class Http3EchoStream:
+    """An HTTP/3 request that stays open, whose body the upstream echoes."""
+
+    @classmethod
+    async def open(cls) -> Self:
+        stream = cls()
+        stream._proc = await asyncio.create_subprocess_exec(
+            IntegrationTest.h3_request,
+            f"--ca-certs={IntegrationTest.ca_certs}",
+            "--post-stdin",
+            ENVOY_HTTPS_URL,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+        )
+        return stream
+
+    async def echo(self, line: bytes) -> bytes:
+        self._proc.stdin.write(line)
+        await self._proc.stdin.drain()
+        return await asyncio.wait_for(self._proc.stdout.readline(), timeout=10)
+
+    async def finish(self) -> int:
+        self._proc.stdin.close()
+        return await asyncio.wait_for(self._proc.wait(), timeout=10)
+
+    async def close(self) -> None:
+        await _terminate_process(self._proc)
 
 
 class HttpRequestLineGenerator(LineGenerator):
@@ -460,7 +500,8 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
         stack.callback(session.close)
         return session
 
-    async def _start_parent_envoy(self, stack: contextlib.AsyncExitStack) -> asyncio.subprocess.Process:
+    async def _start_parent_envoy(
+            self, stack: contextlib.AsyncExitStack, *args: str) -> asyncio.subprocess.Process:
         log.info("starting envoy")
         process = await self._start_envoy(
             stack,
@@ -471,6 +512,7 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
             self.base_id_path,
             "-c",
             self.slow_config_path,
+            *args,
         )
         log.info(f"cert path = {IntegrationTest.server_cert}")
         log.info("waiting for envoy ready")
@@ -517,7 +559,8 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
         return udp_session
 
     async def _start_hot_restart_child(
-            self, stack: contextlib.AsyncExitStack, base_id: int) -> asyncio.subprocess.Process:
+            self, stack: contextlib.AsyncExitStack, base_id: int,
+            *args: str) -> asyncio.subprocess.Process:
         log.info(f"starting envoy hot restart for base id {base_id}")
         process = await self._start_envoy(
             stack,
@@ -529,6 +572,7 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
             str(base_id),
             "-c",
             self.fast_config_path,
+            *args,
         )
         log.info("waiting for new envoy instance to begin")
         await _wait_for_envoy_epoch(1)
@@ -604,6 +648,34 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
             request_log="sending second request to fast upstream",
         )
         await self._assert_udp_sessions_after_drain(udp_session_a, udp_session_b)
+
+    async def test_quic_connections_survive_concurrency_decrease(self) -> None:
+        for parent_concurrency, child_concurrency in ((4, 2), (4, 3)):
+            with self.subTest(parent=parent_concurrency, child=child_concurrency):
+                async with contextlib.AsyncExitStack() as stack:
+                    await self._test_quic_connections_survive_concurrency_decrease(
+                        stack, parent_concurrency, child_concurrency)
+
+    async def _test_quic_connections_survive_concurrency_decrease(
+            self, stack: contextlib.AsyncExitStack, parent_concurrency: int,
+            child_concurrency: int) -> None:
+        await self._start_parent_envoy(stack, "--concurrency", str(parent_concurrency))
+        # Enough connections that it is practically certain that the child's routing does not pick
+        # the parent's worker for some of them.
+        streams = []
+        for _ in range(4 * PARALLEL_REQUESTS):
+            stream = await Http3EchoStream.open()
+            stack.push_async_callback(stream.close)
+            streams.append(stream)
+        for echoed in await asyncio.gather(*(s.echo(b"before\n") for s in streams)):
+            self.assertEqual(echoed, b"before\n")
+        base_id = int(self.base_id_path.read_text())
+        await self._start_hot_restart_child(stack, base_id, "--concurrency", str(child_concurrency))
+        # The kernel now routes the packets of these connections by the child's concurrency.
+        for echoed in await asyncio.gather(*(s.echo(b"during\n") for s in streams)):
+            self.assertEqual(echoed, b"during\n")
+        for exit_code in await asyncio.gather(*(s.finish() for s in streams)):
+            self.assertEqual(exit_code, 0)
 
 
 def generate_server_cert(

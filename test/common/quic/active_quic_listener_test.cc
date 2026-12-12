@@ -85,6 +85,10 @@ class TestActiveQuicListenerFactory : public ActiveQuicListenerFactory {
 public:
   using ActiveQuicListenerFactory::ActiveQuicListenerFactory;
 
+  // Overrides the concurrency that is passed to the listener.
+  std::optional<uint32_t> listener_concurrency_;
+  QuicConnectionIdWorkerSelector worker_selector_{testWorkerSelector};
+
 protected:
   Network::ConnectionHandler::ActiveUdpListenerPtr createActiveQuicListener(
       Runtime::Loader& runtime, uint32_t worker_index, uint32_t concurrency,
@@ -97,10 +101,10 @@ protected:
       EnvoyQuicProofSourceFactoryInterface& proof_source_factory,
       QuicConnectionIdGeneratorPtr&& cid_generator) override {
     return std::make_unique<TestActiveQuicListener>(
-        runtime, worker_index, concurrency, dispatcher, parent, std::move(listen_socket),
-        listener_config, quic_config, kernel_worker_routing, enabled, quic_stat_names,
-        packets_to_read_to_connection_count_ratio, crypto_server_stream_factory,
-        proof_source_factory, std::move(cid_generator), testWorkerSelector, std::nullopt);
+        runtime, worker_index, listener_concurrency_.value_or(concurrency), dispatcher, parent,
+        std::move(listen_socket), listener_config, quic_config, kernel_worker_routing, enabled,
+        quic_stat_names, packets_to_read_to_connection_count_ratio, crypto_server_stream_factory,
+        proof_source_factory, std::move(cid_generator), worker_selector_, std::nullopt);
   }
 };
 
@@ -229,6 +233,8 @@ protected:
         options, /*concurrency=*/1, quic_stat_names_, validation_visitor_, context_,
         creation_status);
     EXPECT_OK(creation_status);
+    factory->listener_concurrency_ = listener_concurrency_;
+    factory->worker_selector_ = worker_selector_;
     return factory;
   }
 
@@ -431,6 +437,8 @@ protected:
   uint32_t stream_window_size_{1024u};
   float idle_timeout_{5};
   float handshake_timeout_{30};
+  std::optional<uint32_t> listener_concurrency_;
+  QuicConnectionIdWorkerSelector worker_selector_{testWorkerSelector};
   QuicStatNames quic_stat_names_;
 };
 
@@ -496,6 +504,60 @@ TEST_P(ActiveQuicListenerTest, ReceiveCHLODuringHotRestartShouldForwardPacket) {
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   EXPECT_FALSE(buffered_packets->HasChlosBuffered());
   EXPECT_EQ(0u, quic_dispatcher_->NumSessions());
+}
+
+class ActiveQuicListenerRedispatchTest : public ActiveQuicListenerTest {
+protected:
+  // A listener on worker 0 of 2 that uses kernel worker routing, and whose packets all belong to
+  // worker 1.
+  void initializeWithMisroutedPackets() {
+    listener_concurrency_ = 2;
+    worker_selector_ = [](const Buffer::Instance&, uint32_t) { return 1; };
+    ON_CALL(udp_listener_config_, listenerWorkerRouter(_)).WillByDefault(ReturnRef(worker_router_));
+    EXPECT_CALL(worker_router_, registerWorkerForListener(_));
+    initialize();
+    // The listener must be unregistered exactly once, while other workers can still post to it.
+    EXPECT_CALL(worker_router_, unregisterWorkerForListener(_))
+        .WillOnce([this](Network::UdpListenerCallbacks&) {
+          EXPECT_NE(quic_listener_->listener(), nullptr);
+        });
+  }
+
+  // Must outlive the listener.
+  void TearDown() override {
+    ActiveQuicListenerTest::TearDown();
+    quic_listener_.reset();
+  }
+
+  size_t chloPackets() {
+    return generateChloPacketsToSend(quic_version_, quic_config_, connection_id_).size();
+  }
+
+  const quic::QuicConnectionId connection_id_ = quic::test::TestConnectionId(1);
+  StrictMock<Network::MockUdpListenerWorkerRouter> worker_router_;
+};
+
+INSTANTIATE_TEST_SUITE_P(ActiveQuicListenerRedispatchTests, ActiveQuicListenerRedispatchTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+TEST_P(ActiveQuicListenerRedispatchTest, RedispatchesMisroutedPackets) {
+  initializeWithMisroutedPackets();
+  EXPECT_CALL(worker_router_, deliver(1, _)).Times(chloPackets());
+  sendCHLO(connection_id_);
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+  EXPECT_EQ(0u, quic_dispatcher_->NumSessions());
+}
+
+TEST_P(ActiveQuicListenerRedispatchTest, KeepsMisroutedPacketsWhenGuardIsOff) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.quic_redispatch_misrouted_packets", "false"}});
+  initializeWithMisroutedPackets();
+  maybeConfigureMocks(/* connection_count = */ 1);
+  sendCHLO(connection_id_);
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+  EXPECT_EQ(1u, quic_dispatcher_->NumSessions());
+  readFromClientSockets();
 }
 
 TEST_P(ActiveQuicListenerTest, NormalizeTimeouts) {
