@@ -27,6 +27,7 @@
 #include "source/common/http/message_impl.h"
 #include "source/common/http/utility.h"
 #include "source/common/protobuf/utility.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/tracing/http_tracer_impl.h"
 #include "source/extensions/common/wasm/plugin.h"
 #include "source/extensions/common/wasm/wasm.h"
@@ -53,6 +54,7 @@
 #pragma GCC diagnostic pop
 #endif
 
+#include "include/proxy-wasm/exports.h"
 #include "include/proxy-wasm/pairs_util.h"
 #include "openssl/bytestring.h"
 #include "openssl/hmac.h"
@@ -881,6 +883,21 @@ void Context::onUpstreamConnectionClose(CloseType close_type) {
   }
 }
 
+Tracing::Span* Context::parentSpanForAsyncCall() {
+  if (!Runtime::runtimeFeatureEnabled("envoy.reloadable_features.wasm_trace_async_calls")) {
+    return nullptr;
+  }
+  // The proxy-wasm host dispatches the HTTP and gRPC calls on the root context, so the stream that
+  // made the call is the one currently executing in the VM (or its effective context).
+  auto* stream_context = static_cast<Context*>(proxy_wasm::contextOrEffectiveContext());
+  // Only HTTP stream contexts have a span. Both the decoder and encoder callbacks are always set
+  // for them, so the decoder callbacks are used for requests made on either direction.
+  if (stream_context == nullptr || stream_context->decoder_callbacks_ == nullptr) {
+    return nullptr;
+  }
+  return &stream_context->decoder_callbacks_->activeSpan();
+}
+
 // Async call via HTTP
 WasmResult Context::httpCall(std::string_view cluster, const Pairs& request_headers,
                              std::string_view request_body, const Pairs& request_trailers,
@@ -929,6 +946,9 @@ WasmResult Context::httpCall(std::string_view cluster, const Pairs& request_head
   hash_policy.Add()->mutable_header()->set_header_name(Http::Headers::get().Host.get());
   options.setHashPolicy(hash_policy);
   options.setSendXff(false);
+  if (auto* parent_span = parentSpanForAsyncCall(); parent_span != nullptr) {
+    options.setParentSpan(*parent_span);
+  }
   auto http_request =
       thread_local_cluster->httpAsyncClient().send(std::move(message), handler, options);
   if (!http_request) {
@@ -976,10 +996,13 @@ WasmResult Context::grpcCall(std::string_view grpc_service, std::string_view ser
   options.setHashPolicy(hash_policy);
   options.setSendXff(false);
 
-  auto grpc_request =
-      grpc_client->sendRaw(toAbslStringView(service_name), toAbslStringView(method_name),
-                           std::make_unique<::Envoy::Buffer::OwnedImpl>(toAbslStringView(request)),
-                           handler, Tracing::NullSpan::instance(), options);
+  // The gRPC async client spawns the child span from the span passed to sendRaw(), so the parent
+  // span must not also be set in the options, otherwise two spans would be created.
+  auto* parent_span = parentSpanForAsyncCall();
+  auto grpc_request = grpc_client->sendRaw(
+      toAbslStringView(service_name), toAbslStringView(method_name),
+      std::make_unique<::Envoy::Buffer::OwnedImpl>(toAbslStringView(request)), handler,
+      parent_span != nullptr ? *parent_span : Tracing::NullSpan::instance(), options);
   if (!grpc_request) {
     grpc_call_request_.erase(token);
     return WasmResult::InternalFailure;
@@ -1023,6 +1046,9 @@ WasmResult Context::grpcStream(std::string_view grpc_service, std::string_view s
   hash_policy.Add()->mutable_header()->set_header_name(Http::Headers::get().Host.get());
   options.setHashPolicy(hash_policy);
   options.setSendXff(false);
+  if (auto* parent_span = parentSpanForAsyncCall(); parent_span != nullptr) {
+    options.setParentSpan(*parent_span);
+  }
 
   auto grpc_stream = grpc_client->startRaw(toAbslStringView(service_name),
                                            toAbslStringView(method_name), handler, options);

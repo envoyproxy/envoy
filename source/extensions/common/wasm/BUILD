@@ -106,6 +106,7 @@ envoy_cc_extension(
         "//source/common/http:message_lib",
         "//source/common/http:utility_lib",
         "//source/common/network/dns_resolver:dns_factory_util_lib",
+        "//source/common/runtime:runtime_features_lib",
         "//source/common/tracing:http_tracer_lib",
         "//source/extensions/common/wasm:remote_async_datasource_lib",
         "//source/extensions/common/wasm/ext:declare_property_cc_proto",
