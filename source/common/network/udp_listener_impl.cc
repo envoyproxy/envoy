@@ -200,9 +200,8 @@ void UdpListenerWorkerRouterImpl::unregisterWorkerForListener(UdpListenerCallbac
 void UdpListenerWorkerRouterImpl::deliver(uint32_t dest_worker_index, UdpRecvData&& data) {
   absl::ReaderMutexLock lock(mutex_);
 
-  ASSERT(dest_worker_index < workers_.size(),
-         "UdpListenerCallbacks::destination returned out-of-range value");
-  auto* worker = workers_[dest_worker_index];
+  // A hot restart parent with more workers forwards packets tagged with its own worker index.
+  auto* worker = workers_[dest_worker_index % workers_.size()];
 
   // When a listener is being removed, packets could be processed on some workers after the
   // listener is removed from other workers, which could result in a nullptr for that worker.
