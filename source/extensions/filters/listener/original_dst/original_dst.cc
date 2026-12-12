@@ -75,11 +75,21 @@ Network::FilterStatus OriginalDstFilter::onAccept(Network::ListenerFilterCallbac
     const auto* local_port = cb.filterState().getDataReadOnly<StreamInfo::UInt32Accessor>(
         FilterNames::get().LocalPortFilterStateKey);
     if (local_port != nullptr) {
-      const auto local_address = Network::Utility::getAddressWithPort(
-          *socket.connectionInfoProvider().localAddress(), local_port->value());
-      ENVOY_LOG(debug, "original_dst: set destination port from filter state to {}",
-                local_port->value());
-      socket.connectionInfoProvider().restoreLocalAddress(local_address);
+      const uint32_t port = local_port->value();
+      const Network::Address::InstanceConstSharedPtr current_address =
+          socket.connectionInfoProvider().localAddress();
+      // Another factory, e.g. one picked with set_filter_state's factory_key, can store a value
+      // that the local_port factory would reject.
+      if (port == 0 || port > 65535) {
+        ENVOY_LOG(debug, "original_dst: ignoring invalid destination port {} from filter state",
+                  port);
+      } else if (port != current_address->ip()->port()) {
+        // Only restore a different address: a restored address makes a listener with
+        // use_original_dst look for a listener to hand the connection to, which can be itself.
+        ENVOY_LOG(debug, "original_dst: set destination port from filter state to {}", port);
+        socket.connectionInfoProvider().restoreLocalAddress(
+            Network::Utility::getAddressWithPort(*current_address, port));
+      }
     }
     break;
   }

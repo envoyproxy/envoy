@@ -188,6 +188,40 @@ TEST_F(OriginalDstIpTest, LocalPortFilterStateAfterOriginalDst) {
   EXPECT_EQ("10.0.0.2:443", localAddress());
 }
 
+// A value stored by another factory is not range checked, so the filter checks it again.
+TEST_F(OriginalDstIpTest, LocalPortFilterStateOutOfRange) {
+  setLocalAddress("10.0.0.1", 10443);
+  setLocalPort(65979);
+  filter_.onAccept(cb_);
+  EXPECT_FALSE(socket_.connectionInfoProvider().localAddressRestored());
+  EXPECT_EQ("10.0.0.1:10443", localAddress());
+}
+
+TEST_F(OriginalDstIpTest, LocalPortFilterStateZero) {
+  setLocalAddress("10.0.0.1", 10443);
+  setLocalPort(0);
+  filter_.onAccept(cb_);
+  EXPECT_FALSE(socket_.connectionInfoProvider().localAddressRestored());
+  EXPECT_EQ("10.0.0.1:10443", localAddress());
+}
+
+TEST_F(OriginalDstIpTest, LocalPortFilterStateSamePort) {
+  setLocalAddress("10.0.0.1", 443);
+  setLocalPort(443);
+  filter_.onAccept(cb_);
+  EXPECT_FALSE(socket_.connectionInfoProvider().localAddressRestored());
+  EXPECT_EQ("10.0.0.1:443", localAddress());
+}
+
+TEST_F(OriginalDstIpTest, LocalPortFilterStateSamePortAfterOriginalDst) {
+  setLocalAddress("10.0.0.1", 10443);
+  filter_.original_dst_ = Network::Utility::parseInternetAddressNoThrow("10.0.0.2", 443, false);
+  setLocalPort(443);
+  filter_.onAccept(cb_);
+  EXPECT_TRUE(socket_.connectionInfoProvider().localAddressRestored());
+  EXPECT_EQ("10.0.0.2:443", localAddress());
+}
+
 TEST(OriginalDstLocalPortFactoryTest, CreateFromBytes) {
   auto* factory = Registry::FactoryRegistry<StreamInfo::FilterState::ObjectFactory>::getFactory(
       "envoy.filters.listener.original_dst.local_port");

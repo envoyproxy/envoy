@@ -54,7 +54,8 @@ privileged port. Setting the object to ``443`` with the :ref:`set filter state l
 such as an upstream PROXY protocol header, see port 443 as the destination port. As with an address
 restored from the socket option, a listener with :ref:`use_original_dst
 <envoy_v3_api_field_config.listener.v3.Listener.use_original_dst>` then hands the connection off to
-the listener for the new port, if there is one.
+the listener for the new port, if there is one. A value equal to the current port leaves the address
+unchanged, and values outside 1-65535 are ignored.
 
 .. yamlinclude:: _include/original-dst-local-port.yaml
     :path: static_resources.listeners[name=listener_0].listener_filters
