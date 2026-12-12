@@ -133,6 +133,8 @@ envoy_cc_library(
         "//source/common/common:assert_lib",
         "//source/common/common:macros",
         "//source/common/runtime:runtime_features_lib",
+        "//source/common/tls:ja3_fingerprint_lib",
+        "//source/common/tls:ja4_fingerprint_lib",
         "//source/common/tls:server_context_lib",
         "@abseil-cpp//absl/types:span",
         "@quiche//:quic_server_session_lib",

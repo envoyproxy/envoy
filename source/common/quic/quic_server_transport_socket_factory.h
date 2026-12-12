@@ -22,7 +22,8 @@ class QuicServerTransportSocketFactory : public Network::DownstreamTransportSock
 public:
   static absl::StatusOr<std::unique_ptr<QuicServerTransportSocketFactory>>
   create(bool enable_early_data, bool enable_resumption, Stats::Scope& store,
-         Ssl::ServerContextConfigPtr config, Envoy::Ssl::ContextManager& manager);
+         Ssl::ServerContextConfigPtr config, Envoy::Ssl::ContextManager& manager,
+         bool enable_ja3_fingerprinting = false, bool enable_ja4_fingerprinting = false);
   ~QuicServerTransportSocketFactory() override;
 
   // Network::DownstreamTransportSocketFactory
@@ -47,6 +48,8 @@ public:
 
   bool earlyDataEnabled() const { return enable_early_data_; }
   bool resumptionEnabled() const { return enable_resumption_; }
+  bool ja3FingerprintingEnabled() const { return enable_ja3_fingerprinting_; }
+  bool ja4FingerprintingEnabled() const { return enable_ja4_fingerprinting_; }
 
   struct SessionTicketConfig {
     // True when session ticket encryption keys are explicitly configured via
@@ -91,6 +94,7 @@ protected:
   QuicServerTransportSocketFactory(bool enable_early_data, bool enable_resumption,
                                    Stats::Scope& store, Ssl::ServerContextConfigPtr config,
                                    Envoy::Ssl::ContextManager& manager,
+                                   bool enable_ja3_fingerprinting, bool enable_ja4_fingerprinting,
                                    absl::Status& creation_status);
 
   absl::Status onSecretUpdated() override;
@@ -106,6 +110,8 @@ private:
   Envoy::Ssl::ServerContextSharedPtr ssl_ctx_ ABSL_GUARDED_BY(ssl_ctx_mu_);
   bool enable_early_data_;
   bool enable_resumption_;
+  const bool enable_ja3_fingerprinting_;
+  const bool enable_ja4_fingerprinting_;
 };
 
 class QuicServerTransportSocketConfigFactory

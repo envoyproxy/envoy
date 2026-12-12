@@ -14,12 +14,9 @@ envoy_extension_package()
 
 envoy_cc_library(
     name = "ja4_fingerprint_lib",
-    srcs = ["ja4_fingerprint.cc"],
     hdrs = ["ja4_fingerprint.h"],
-    external_deps = ["ssl"],
     deps = [
-        "//source/common/common:hex_lib",
-        "//source/common/runtime:runtime_features_lib",
+        "//source/common/tls:ja4_fingerprint_lib",
     ],
 )
 
@@ -29,7 +26,6 @@ envoy_cc_library(
     hdrs = ["tls_inspector.h"],
     external_deps = ["ssl"],
     deps = [
-        ":ja4_fingerprint_lib",
         "//envoy/network:filter_interface",
         "//envoy/network:listen_socket_interface",
         "//envoy/network:listener_filter_buffer_interface",
@@ -42,6 +38,8 @@ envoy_cc_library(
         "//source/common/protobuf",
         "//source/common/protobuf:utility_lib",
         "//source/common/runtime:runtime_features_lib",
+        "//source/common/tls:ja3_fingerprint_lib",
+        "//source/common/tls:ja4_fingerprint_lib",
         "//source/common/tls:utility_lib",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:str_format",
