@@ -412,6 +412,15 @@ public:
   void setDisableActiveHealthCheck(bool disable_active_health_check) override {
     disable_active_health_check_ = disable_active_health_check;
   }
+  absl::string_view hostMapKeyOverride() const override {
+    return host_map_key_override_ != nullptr ? absl::string_view(*host_map_key_override_)
+                                             : absl::string_view();
+  }
+  // Sets the key returned by hostMapKeyOverride(). Must be called before the host is added to a
+  // priority set, since the key of a host in the host map must not change.
+  void setHostMapKeyOverride(std::string key) {
+    host_map_key_override_ = std::make_unique<const std::string>(std::move(key));
+  }
 
   // Upstream::Host
   std::vector<std::pair<absl::string_view, Stats::PrimitiveCounterReference>>
@@ -556,6 +565,8 @@ private:
   std::atomic<uint32_t> health_flags_{0};
   std::atomic<uint32_t> weight_;
   bool disable_active_health_check_;
+  // Null unless the host is keyed by something other than its address in the host map.
+  std::unique_ptr<const std::string> host_map_key_override_;
   // TODO(wbpcode): should we store the EDS health status to health_flags_ to get unified status or
   // flag access? May be we could refactor HealthFlag to contain all these statuses and flags in the
   // future.
@@ -1456,11 +1467,15 @@ public:
   //
   // The specified health_checker_flag is used to set the registered-host's health-flag when the
   // lb_endpoint health status is unhealthy, draining or timeout.
+  //
+  // If host_map_key_override is not empty, it is set as the host's
+  // Host::hostMapKeyOverride().
   void registerHostForPriority(
       const std::string& hostname, Network::Address::InstanceConstSharedPtr address,
       const HostDescription::AddressVector& address_list,
       const envoy::config::endpoint::v3::LocalityLbEndpoints& locality_lb_endpoint,
-      const envoy::config::endpoint::v3::LbEndpoint& lb_endpoint);
+      const envoy::config::endpoint::v3::LbEndpoint& lb_endpoint,
+      std::string host_map_key_override = {});
 
   void registerHostForPriority(
       const HostSharedPtr& host,
@@ -1505,13 +1520,15 @@ protected:
    * @param host_lookup returns the known host for a host address string across all priorities
    * prior to this host update, or nullptr if there is none.
    * @param all_new_hosts addresses of all hosts in the new configuration across all priorities.
+   * @param obsolete_host_keys old identities of endpoints that now use another key.
    * @return whether the hosts for the priority changed.
    */
   bool updateDynamicHostList(const HostVector& new_hosts, HostVector& current_priority_hosts,
                              HostVector& hosts_added_to_current_priority,
                              HostVector& hosts_removed_from_current_priority,
                              absl::FunctionRef<HostSharedPtr(const std::string&)> host_lookup,
-                             const absl::flat_hash_set<std::string>& all_new_hosts);
+                             const absl::flat_hash_set<std::string>& all_new_hosts,
+                             const absl::flat_hash_set<std::string>& obsolete_host_keys = {});
 };
 
 /**

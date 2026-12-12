@@ -139,6 +139,7 @@ Every cluster has a statistics tree rooted at *cluster.<name>.* with the followi
   update_success, Counter, Total successful cluster membership updates by service discovery
   update_failure, Counter, Total failed cluster membership updates by service discovery
   update_duration, Histogram, Amount of time in milliseconds spent updating configs
+  update_duplicate_host, Counter, Total endpoints dropped from EDS updates because an earlier endpoint in the same update has the same address. Endpoints that select a different transport socket than every earlier endpoint with their address are not dropped
   update_empty, Counter, Total cluster membership updates ending with empty cluster load assignment and continuing with previous config
   update_no_rebuild, Counter, Total successful cluster membership updates that didn't result in any cluster load balancing structure rebuilds
   version, Gauge, Hash of the contents from the last successful API fetch

@@ -12,6 +12,9 @@
 #include "source/common/grpc/common.h"
 #include "source/common/runtime/runtime_features.h"
 
+#include "absl/algorithm/container.h"
+#include "absl/strings/str_cat.h"
+
 namespace Envoy {
 namespace Upstream {
 
@@ -75,6 +78,13 @@ void EdsClusterImpl::startPreInit() { subscription_->start({edsServiceName()}); 
 void EdsClusterImpl::BatchUpdateHelper::batchUpdate(PrioritySet::HostUpdateCb& host_update_cb) {
   absl::flat_hash_set<std::string> all_new_hosts;
   PriorityStateManager priority_state_manager(parent_, parent_.local_info_, &host_update_cb);
+  // Endpoints can only select different transport sockets if the cluster has transport socket
+  // matches, and only if the selection doesn't depend on the downstream connection.
+  const TransportSocketMatcher& transport_socket_matcher = parent_.info_->transportSocketMatcher();
+  distinct_transport_sockets_ =
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.eds_distinct_hosts_per_transport_socket") &&
+      !transport_socket_matcher.usesFilterState() && !transport_socket_matcher.matchNames().empty();
   // Snapshot of the current hosts, used to reuse hosts for unchanged endpoints.
   const HostLookupMapConstSharedPtr existing_hosts =
       Runtime::runtimeFeatureEnabled("envoy.reloadable_features.eds_reuse_unchanged_hosts")
@@ -92,9 +102,26 @@ void EdsClusterImpl::BatchUpdateHelper::batchUpdate(PrioritySet::HostUpdateCb& h
       // were received.
       const auto it = parent_.leds_localities_.find(leds_config);
       ASSERT(it != parent_.leds_localities_.end() && it->second->isUpdated());
-      for (const auto& [_, lb_endpoint] : it->second->getEndpointsMap()) {
-        updateLocalityEndpoints(lb_endpoint, locality_lb_endpoint, priority_state_manager,
-                                all_new_hosts, existing_hosts.get());
+      const auto& endpoints = it->second->getEndpointsMap();
+      if (distinct_transport_sockets_) {
+        // LEDS map iteration is unordered. Resource names provide a stable order for deciding
+        // which shared-address endpoint gets the address-only key.
+        std::vector<const LedsSubscription::LbEndpointsMap::value_type*> ordered_endpoints;
+        ordered_endpoints.reserve(endpoints.size());
+        for (const auto& endpoint : endpoints) {
+          ordered_endpoints.push_back(&endpoint);
+        }
+        absl::c_sort(ordered_endpoints,
+                     [](const auto* lhs, const auto* rhs) { return lhs->first < rhs->first; });
+        for (const auto* endpoint : ordered_endpoints) {
+          updateLocalityEndpoints(endpoint->second, locality_lb_endpoint, priority_state_manager,
+                                  all_new_hosts, existing_hosts.get());
+        }
+      } else {
+        for (const auto& [_, lb_endpoint] : endpoints) {
+          updateLocalityEndpoints(lb_endpoint, locality_lb_endpoint, priority_state_manager,
+                                  all_new_hosts, existing_hosts.get());
+        }
       }
     } else {
       for (const auto& lb_endpoint : locality_lb_endpoint.lb_endpoints()) {
@@ -122,6 +149,37 @@ void EdsClusterImpl::BatchUpdateHelper::batchUpdate(PrioritySet::HostUpdateCb& h
   // Loop over all priorities that exist in the new configuration.
   auto& priority_state = priority_state_manager.priorityState();
   THROW_IF_NOT_OK(parent_.validateEndpoints(cluster_load_assignment_.endpoints(), priority_state));
+  // A shared-address endpoint can acquire another key when the first endpoint is removed or
+  // reordered. Do not retain its old identity as a healthy, dynamically removed host, including
+  // when the endpoint also moves to another priority. When disabling the feature, remove all
+  // synthetic identities to restore address-only deduplication.
+  absl::flat_hash_set<std::string> obsolete_host_keys;
+  if (parent_.healthChecker() != nullptr && !parent_.info()->drainConnectionsOnHostRemoval()) {
+    absl::flat_hash_set<std::pair<std::string, const Network::UpstreamTransportSocketFactory*>>
+        new_sockets;
+    for (const auto& state : priority_state) {
+      if (state.first != nullptr) {
+        for (const auto& host : *state.first) {
+          new_sockets.emplace(host->address()->asString(), &host->transportSocketFactory());
+        }
+      }
+    }
+    for (const auto& host_set : parent_.prioritySet().hostSetsPerPriority()) {
+      for (const auto& host : host_set->hosts()) {
+        const std::string key = host->hostMapKeyOverride().empty()
+                                    ? host->address()->asString()
+                                    : std::string(host->hostMapKeyOverride());
+        if (!all_new_hosts.contains(key)) {
+          if ((!distinct_transport_sockets_ && !host->hostMapKeyOverride().empty()) ||
+              (distinct_transport_sockets_ &&
+               new_sockets.contains(
+                   std::make_pair(host->address()->asString(), &host->transportSocketFactory())))) {
+            obsolete_host_keys.insert(key);
+          }
+        }
+      }
+    }
+  }
   for (size_t i = 0; i < priority_state.size(); ++i) {
     if (parent_.locality_weights_map_.size() <= i) {
       parent_.locality_weights_map_.resize(i + 1);
@@ -130,14 +188,14 @@ void EdsClusterImpl::BatchUpdateHelper::batchUpdate(PrioritySet::HostUpdateCb& h
       cluster_rebuilt |= parent_.updateHostsPerLocality(
           i, weighted_priority_health, overprovisioning_factor, *priority_state[i].first,
           parent_.locality_weights_map_[i], priority_state[i].second, priority_state_manager,
-          *all_hosts, all_new_hosts);
+          *all_hosts, all_new_hosts, obsolete_host_keys);
     } else {
       // If the new update contains a priority with no hosts, call the update function with an empty
       // set of hosts.
-      cluster_rebuilt |=
-          parent_.updateHostsPerLocality(i, weighted_priority_health, overprovisioning_factor, {},
-                                         parent_.locality_weights_map_[i], empty_locality_map,
-                                         priority_state_manager, *all_hosts, all_new_hosts);
+      cluster_rebuilt |= parent_.updateHostsPerLocality(
+          i, weighted_priority_health, overprovisioning_factor, {},
+          parent_.locality_weights_map_[i], empty_locality_map, priority_state_manager, *all_hosts,
+          all_new_hosts, obsolete_host_keys);
     }
   }
 
@@ -150,7 +208,7 @@ void EdsClusterImpl::BatchUpdateHelper::batchUpdate(PrioritySet::HostUpdateCb& h
     }
     cluster_rebuilt |= parent_.updateHostsPerLocality(
         i, weighted_priority_health, overprovisioning_factor, {}, parent_.locality_weights_map_[i],
-        empty_locality_map, priority_state_manager, *all_hosts, all_new_hosts);
+        empty_locality_map, priority_state_manager, *all_hosts, all_new_hosts, obsolete_host_keys);
   }
 
   if (!cluster_rebuilt) {
@@ -189,26 +247,98 @@ void EdsClusterImpl::BatchUpdateHelper::updateLocalityEndpoints(
     }
   }
 
-  // When the configuration contains duplicate hosts, only the first one will be retained.
+  // Hosts are keyed by address. When more than one endpoint has the same address, only the first
+  // one is kept, unless distinct_transport_sockets_ is set and a later endpoint selects a
+  // different transport socket: that endpoint is kept too, keyed by its address and transport
+  // socket match name.
   const auto address_as_string = address->asString();
+  std::string host_map_key_override;
   if (all_new_hosts.contains(address_as_string)) {
-    return;
+    if (distinct_transport_sockets_) {
+      host_map_key_override = hostMapKeyForSharedAddress(address_as_string, lb_endpoint,
+                                                         locality_lb_endpoint, all_new_hosts);
+    }
+    if (host_map_key_override.empty()) {
+      parent_.info_->configUpdateStats().update_duplicate_host_.inc();
+      ENVOY_LOG_EVERY_POW_2(warn,
+                            "eds: cluster '{}' dropped an endpoint with address {} because an "
+                            "earlier endpoint has the same address",
+                            parent_.edsServiceName(), address_as_string);
+      return;
+    }
+  } else if (distinct_transport_sockets_) {
+    endpoints_by_address_.try_emplace(address_as_string, &lb_endpoint, &locality_lb_endpoint);
   }
+  const std::string& host_map_key =
+      host_map_key_override.empty() ? address_as_string : host_map_key_override;
 
   if (existing_hosts != nullptr) {
-    HostSharedPtr existing_host = existing_hosts->findHost(address_as_string);
+    HostSharedPtr existing_host = existing_hosts->findHost(host_map_key);
     if (existing_host != nullptr &&
         EdsClusterImpl::endpointMatchesHost(lb_endpoint, locality_lb_endpoint, *address,
-                                            *existing_host, parent_.constMetadataSharedPool())) {
+                                            *existing_host, parent_.constMetadataSharedPool()) &&
+        (!distinct_transport_sockets_ ||
+         &existing_host->transportSocketFactory() ==
+             &resolveTransportSocket(lb_endpoint, locality_lb_endpoint).factory_)) {
       priority_state_manager.registerHostForPriority(existing_host, locality_lb_endpoint);
-      all_new_hosts.emplace(address_as_string);
+      all_new_hosts.emplace(host_map_key);
       return;
     }
   }
 
+  all_new_hosts.emplace(host_map_key);
   priority_state_manager.registerHostForPriority(lb_endpoint.endpoint().hostname(), address,
-                                                 address_list, locality_lb_endpoint, lb_endpoint);
-  all_new_hosts.emplace(address_as_string);
+                                                 address_list, locality_lb_endpoint, lb_endpoint,
+                                                 std::move(host_map_key_override));
+}
+
+TransportSocketMatcher::MatchData EdsClusterImpl::BatchUpdateHelper::resolveTransportSocket(
+    const envoy::config::endpoint::v3::LbEndpoint& lb_endpoint,
+    const envoy::config::endpoint::v3::LocalityLbEndpoints& locality_lb_endpoint) const {
+  // Resolve the same way the host does when it is created, see
+  // HostDescriptionImplBase::resolveTransportSocketFactory().
+  return parent_.info_->transportSocketMatcher().resolve(
+      lb_endpoint.has_metadata() ? &lb_endpoint.metadata() : nullptr,
+      locality_lb_endpoint.has_metadata() ? &locality_lb_endpoint.metadata() : nullptr);
+}
+
+std::string EdsClusterImpl::BatchUpdateHelper::hostMapKeyForSharedAddress(
+    const std::string& address, const envoy::config::endpoint::v3::LbEndpoint& lb_endpoint,
+    const envoy::config::endpoint::v3::LocalityLbEndpoints& locality_lb_endpoint,
+    const absl::flat_hash_set<std::string>& all_new_hosts) {
+  const auto it = endpoints_by_address_.find(address);
+  ASSERT(it != endpoints_by_address_.end());
+  SharedAddress& shared_address = it->second;
+  // The transport socket of the first endpoint is only resolved once its address turns out to be
+  // shared. Host reuse separately resolves the socket to detect locality metadata changes.
+  if (shared_address.factories_.empty()) {
+    shared_address.factories_.push_back(
+        &resolveTransportSocket(*shared_address.first_lb_endpoint_,
+                                *shared_address.first_locality_lb_endpoint_)
+             .factory_);
+  }
+  const TransportSocketMatcher::MatchData match =
+      resolveTransportSocket(lb_endpoint, locality_lb_endpoint);
+  if (absl::c_linear_search(shared_address.factories_, &match.factory_)) {
+    return {};
+  }
+  shared_address.factories_.push_back(&match.factory_);
+  // The key is "\0<name length>:<name><n>/<address>". No address string starts with a NUL byte
+  // (IP addresses start with a digit or '[', pipe paths are C strings and abstract ones start with
+  // '@', internal addresses start with "envoy://"), so synthetic keys never collide with real
+  // addresses, even though internal addresses can contain NUL bytes. The match name is
+  // length-prefixed and n is followed by '/', so distinct (name, n, address) triples give distinct
+  // keys. The key only depends on the configuration, not on factory identities, so all Envoy
+  // instances give a host the same key: consistent hashing load balancers hash a host by its key
+  // when it has one, see ThreadAwareLoadBalancerBase::HashingLoadBalancer::hashKey(). n is 0 unless
+  // match names are repeated and more than one match with this name is selected at this address.
+  for (uint32_t n = 0;; ++n) {
+    std::string key = absl::StrCat(absl::string_view("\0", 1), match.name_.size(), ":", match.name_,
+                                   n, "/", address);
+    if (!all_new_hosts.contains(key)) {
+      return key;
+    }
+  }
 }
 
 bool EdsClusterImpl::endpointMatchesHost(
@@ -455,7 +585,8 @@ bool EdsClusterImpl::updateHostsPerLocality(
     const uint32_t priority, bool weighted_priority_health, const uint32_t overprovisioning_factor,
     const HostVector& new_hosts, LocalityWeightsMap& locality_weights_map,
     LocalityWeightsMap& new_locality_weights_map, PriorityStateManager& priority_state_manager,
-    const HostLookupMap& all_hosts, const absl::flat_hash_set<std::string>& all_new_hosts) {
+    const HostLookupMap& all_hosts, const absl::flat_hash_set<std::string>& all_new_hosts,
+    const absl::flat_hash_set<std::string>& obsolete_host_keys) {
   const auto& host_set = priority_set_.getOrCreateHostSet(priority, overprovisioning_factor);
   HostVectorSharedPtr current_hosts_copy(new HostVector(host_set.hosts()));
 
@@ -476,7 +607,7 @@ bool EdsClusterImpl::updateHostsPerLocality(
   const bool hosts_updated = updateDynamicHostList(
       new_hosts, *current_hosts_copy, hosts_added, hosts_removed,
       [&all_hosts](const std::string& address) { return all_hosts.findHost(address); },
-      all_new_hosts);
+      all_new_hosts, obsolete_host_keys);
   if (hosts_updated || host_set.weightedPriorityHealth() != weighted_priority_health ||
       host_set.overprovisioningFactor() != overprovisioning_factor ||
       locality_weights_map != new_locality_weights_map) {

@@ -393,6 +393,15 @@ public:
   virtual void setDisableActiveHealthCheck(bool disable_active_health_check) PURE;
 
   /**
+   * @return the key of this host in its cluster's host map, or an empty string if the host is
+   *         keyed by its address string. EDS sets a key for an endpoint that shares its address
+   *         with an earlier endpoint of the same update but selects a different transport socket.
+   *         The key only depends on configuration, so it is the same on every Envoy instance,
+   *         and it never equals an address string.
+   */
+  virtual absl::string_view hostMapKeyOverride() const PURE;
+
+  /**
    * Store the HTTP status code from the last active health check response.
    * Used by HDS to report richer health state to the control plane.
    * 0 means no response has been recorded yet.
@@ -833,6 +842,7 @@ public:
   COUNTER(assignment_timeout_received)                                                             \
   COUNTER(assignment_use_cached)                                                                   \
   COUNTER(update_attempt)                                                                          \
+  COUNTER(update_duplicate_host)                                                                   \
   COUNTER(update_empty)                                                                            \
   COUNTER(update_failure)                                                                          \
   COUNTER(update_no_rebuild)                                                                       \
