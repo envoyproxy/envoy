@@ -222,6 +222,76 @@ TEST_F(DatadogTracerSpanTest, SetTagResourceName) {
   EXPECT_TRUE(test_logger_->errors().empty());
 }
 
+TEST_F(DatadogTracerSpanTest, SetTagServiceNameWithoutOverride) {
+  // Without a configured service_name_override_tag, "service.name" is an ordinary
+  // tag and does not change the span's service name.
+  Span span(tracer_.create_span());
+
+  span.setTag("service.name", "zerg-hive");
+
+  const datadog::tracing::Optional<datadog::tracing::Span>& impl = span.impl();
+  ASSERT_TRUE(impl);
+  EXPECT_EQ("test-service", impl->service_name());
+  const auto tag = impl->lookup_tag("service.name");
+  ASSERT_TRUE(tag);
+  EXPECT_EQ("zerg-hive", *tag);
+
+  span.finishSpan();
+  EXPECT_TRUE(test_logger_->errors().empty());
+}
+
+TEST_F(DatadogTracerSpanTest, SetTagServiceNameWithOverride) {
+  // The tag named by service_name_override_tag sets the span's service name, and
+  // is also recorded as a tag.
+  Span span(tracer_.create_span(), false, "service.name");
+
+  span.setTag("service.name", "zerg-hive");
+
+  const datadog::tracing::Optional<datadog::tracing::Span>& impl = span.impl();
+  ASSERT_TRUE(impl);
+  EXPECT_EQ("zerg-hive", impl->service_name());
+  const auto tag = impl->lookup_tag("service.name");
+  ASSERT_TRUE(tag);
+  EXPECT_EQ("zerg-hive", *tag);
+
+  span.finishSpan();
+  EXPECT_TRUE(test_logger_->errors().empty());
+}
+
+TEST_F(DatadogTracerSpanTest, SetTagServiceNameWithCustomOverride) {
+  // Only the configured tag overrides the service name.
+  Span span(tracer_.create_span(), false, "dd.service");
+
+  span.setTag("service.name", "zerg-hive");
+  const datadog::tracing::Optional<datadog::tracing::Span>& impl = span.impl();
+  ASSERT_TRUE(impl);
+  EXPECT_EQ("test-service", impl->service_name());
+
+  span.setTag("dd.service", "protoss-nexus");
+  EXPECT_EQ("protoss-nexus", impl->service_name());
+  const auto tag = impl->lookup_tag("dd.service");
+  ASSERT_TRUE(tag);
+  EXPECT_EQ("protoss-nexus", *tag);
+
+  span.finishSpan();
+  EXPECT_TRUE(test_logger_->errors().empty());
+}
+
+TEST_F(DatadogTracerSpanTest, SpawnChildInheritsServiceNameOverrideTag) {
+  Span parent(tracer_.create_span(), false, "dd.service");
+  auto child = parent.spawnChild(Tracing::MockConfig{}, "child", time_.timeSystem().systemTime());
+
+  child->setTag("dd.service", "terran-barracks");
+  const auto* dd_child = dynamic_cast<Span*>(child.get());
+  ASSERT_NE(nullptr, dd_child);
+  ASSERT_TRUE(dd_child->impl());
+  EXPECT_EQ("terran-barracks", dd_child->impl()->service_name());
+
+  child->finishSpan();
+  parent.finishSpan();
+  EXPECT_TRUE(test_logger_->errors().empty());
+}
+
 // The "error" and "error.reason" tags are special.
 //
 // - The "error" tag is only ever set to "true", and doing so indicates that
