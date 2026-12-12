@@ -13,7 +13,7 @@ namespace Envoy {
 namespace Network {
 
 void FilterManagerImpl::addWriteFilter(WriteFilterSharedPtr filter) {
-  ASSERT(connection_.state() == Connection::State::Open);
+  ASSERT(connection_.state() == Connection::State::Open || !socket_.isOpen());
   ActiveWriteFilterPtr new_filter = std::make_unique<ActiveWriteFilter>(*this, filter);
   filter->initializeWriteFilterCallbacks(*new_filter);
   LinkedList::moveIntoList(std::move(new_filter), downstream_filters_);
@@ -25,7 +25,7 @@ void FilterManagerImpl::addFilter(FilterSharedPtr filter) {
 }
 
 void FilterManagerImpl::addReadFilter(ReadFilterSharedPtr filter) {
-  ASSERT(connection_.state() == Connection::State::Open);
+  ASSERT(connection_.state() == Connection::State::Open || !socket_.isOpen());
   ActiveReadFilterPtr new_filter = std::make_unique<ActiveReadFilter>(*this, filter);
   filter->initializeReadFilterCallbacks(*new_filter);
   LinkedList::moveIntoListBack(std::move(new_filter), upstream_filters_);
