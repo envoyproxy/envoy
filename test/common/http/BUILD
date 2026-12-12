@@ -445,6 +445,7 @@ envoy_cc_test(
         ":conn_manager_impl_test_base_lib",
         ":custom_header_extension_lib",
         "//envoy/network:proxy_protocol_options_lib",
+        "//source/common/router:config_lib",
         "//test/extensions/filters/network/common/fuzz/utils:network_filter_fuzzer_fakes_lib",
         "//test/server:utility_lib",
     ],
