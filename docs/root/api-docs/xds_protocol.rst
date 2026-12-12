@@ -531,6 +531,13 @@ And in incremental:
 - Client sends a request with :ref:`resource_names_unsubscribe <envoy_v3_api_field_service.discovery.v3.DeltaDiscoveryRequest.resource_names_unsubscribe>` set to ``*``. Server interprets this as unsubscribing to ``*`` and continuing the existing subscription to ``A``.
 - Client sends a request with :ref:`resource_names_unsubscribe <envoy_v3_api_field_service.discovery.v3.DeltaDiscoveryRequest.resource_names_unsubscribe>` set to ``A``. Server interprets this as unsubscribing to ``A`` (i.e., the client has now unsubscribed to all resources). Although the set of subscribed resources is now empty, just as it was after the initial request, it is not interpreted as a wildcard subscription, because there has previously been a request on this stream for this resource type that set the :ref:`resource_names_subscribe <envoy_v3_api_field_service.discovery.v3.DeltaDiscoveryRequest.resource_names_subscribe>` field.
 
+.. note::
+
+  Envoy also defines opt-in subscription selectors (``*``, ``-``, and ``<prefix>/-``) for
+  non-``xdstp://`` resource names. See
+  :ref:`Envoy-Specific Extensions: Subscription Selectors
+  <xds_protocol_envoy_subscription_selectors>` for details.
+
 Client Behavior
 """""""""""""""
 
@@ -992,6 +999,117 @@ When the poll period is set to a small value, with the intention of long
 polling, then there is also a requirement to avoid sending a
 :ref:`DiscoveryResponse <envoy_v3_api_msg_service.discovery.v3.DiscoveryResponse>` unless a change to the underlying resources has
 occurred via a :ref:`resource update <xds_protocol_resource_update>`.
+
+.. _xds_protocol_envoy_extensions:
+
+Envoy-Specific Extensions
+-------------------------
+
+This section documents opt-in extensions implemented specifically by Envoy on top of the standard
+xDS transport protocol. They are **not** part of the base CNCF xDS specification (``cncf/xds``)
+and are disabled by default unless explicitly enabled in Envoy's configuration.
+
+.. _xds_protocol_envoy_subscription_selectors:
+
+Subscription Selectors
+~~~~~~~~~~~~~~~~~~~~~~
+
+The extension is enabled by :ref:`enable_xds_subscription_selectors
+<envoy_v3_api_field_config.bootstrap.v3.Bootstrap.enable_xds_subscription_selectors>`, and Envoy then
+advertises ``envoy.config.xds_subscription_selectors`` in :ref:`node.client_features
+<envoy_v3_api_field_config.core.v3.Node.client_features>`. That field is the only switch: Envoy
+rejects a bootstrap that lists the feature in ``node.client_features`` without enabling the field.
+Management servers must not apply these semantics unless the client advertises that feature. The
+extension requires the ``envoy.reloadable_features.unified_mux`` runtime feature: Envoy rejects the
+bootstrap if it is disabled at startup, and it must not be disabled later at runtime either, as
+subscriptions created afterwards would then not follow these semantics.
+
+When the extension is enabled, Envoy never relies on the legacy wildcard (no resource names), for
+any resource type and on every management server:
+
+- A subscription to every resource of a type is always sent as an explicit ``*``, in both Delta and
+  SotW xDS, including the first request on a stream.
+- No request is sent for a type with no interest on a new stream, in both Delta and SotW xDS.
+- A SotW request that drops the last resource name lists ``-`` instead of no resource names.
+
+This applies to every subscription on every management server, so only enable the extension when
+all of them support it. A supporting management server must answer ``*`` in SotW xDS, and must
+answer the placeholders below in Delta xDS. The extension also makes the
+``envoy.restart_features.xds_explicit_wildcard_interest`` runtime feature a no-op: the wildcard is
+always tracked and sent explicitly, even if that feature is disabled. REST and filesystem
+subscriptions are unchanged.
+
+For non-``xdstp://`` resource names, Envoy reserves ``-`` and ``<prefix>/-`` as **placeholder
+resource names** that stand for "no resource". They never name a real resource, and are plain
+resource names to a server that does not support this extension. Their only use is to subscribe to
+nothing explicitly, and, in Delta xDS, to be listed in ``removed_resources`` to tell the client that
+the subscription is ready.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 18 34 48
+
+   * - Selector
+     - Meaning
+     - Management server behavior
+   * - ``*``
+     - All resources of this type (standard wildcard)
+     - As in base xDS, but always sent explicitly, also when it is the only name on a stream.
+   * - ``-``
+     - Explicitly subscribed to nothing
+     - Suppresses legacy wildcard. In Delta xDS, answered by listing ``-`` in ``removed_resources``.
+   * - ``<prefix>/-``
+     - Explicitly subscribed to nothing, in the context of ``<prefix>``
+     - Suppresses legacy wildcard. In Delta xDS, answered by listing ``<prefix>/-`` in
+       ``removed_resources``.
+
+``<prefix>/-`` lets several subscriptions of the same type that share a stream each tell when they
+are ready. For example, each VHDS subscription uses its own route configuration name as
+``<prefix>``.
+
+Grammar
+^^^^^^^
+
+- Selectors apply **only** to non-``xdstp://`` resource names. ``xdstp://`` URIs are never
+  interpreted under these rules.
+- ``-`` is recognized only as the entire resource name or as the final ``/`` segment with a
+  non-empty prefix (``<prefix>/-``). An empty prefix (``/-``) or a mid-path ``-`` (``a/-/b``) is
+  not a selector.
+
+Delta xDS Semantics
+^^^^^^^^^^^^^^^^^^^
+
+- **Legacy wildcard suppression**: Including ``-`` or ``<prefix>/-`` in
+  ``resource_names_subscribe`` counts as an explicit subscription, disabling legacy wildcard
+  interpretation on the stream.
+- **Readiness**: A placeholder never names a real resource, so a Delta xDS server answers ``-``
+  and ``<prefix>/-`` like any nonexistent name, by listing it in :ref:`removed_resources
+  <envoy_v3_api_field_service.discovery.v3.DeltaDiscoveryResponse.removed_resources>`. A server
+  that never answers a placeholder leaves the initial fetch to complete only when
+  :ref:`initial_fetch_timeout
+  <envoy_v3_api_field_config.core.v3.ConfigSource.initial_fetch_timeout>` expires, and never if
+  that timeout is disabled.
+- **Reconnects**: Placeholders are re-sent in ``resource_names_subscribe`` when a stream
+  reconnects. As they never name a resource, they never appear in ``initial_resource_versions``.
+
+SotW xDS Semantics
+^^^^^^^^^^^^^^^^^^
+
+- ``*`` is sent explicitly, and a request that drops the last resource name lists ``-`` instead of
+  no resource names. This includes ACKs and NACKs. No request is sent for a type with no interest
+  on a new stream.
+- SotW has no ``removed_resources`` field, so Envoy can't tell when a subscription to only ``-`` or
+  ``<prefix>/-`` is ready. Its initial fetch completes only when :ref:`initial_fetch_timeout
+  <envoy_v3_api_field_config.core.v3.ConfigSource.initial_fetch_timeout>` expires, and never if
+  that timeout is disabled. Delta xDS is recommended when using selectors.
+
+On-Demand xDS
+^^^^^^^^^^^^^
+
+When enabled, :ref:`VHDS <envoy_v3_api_msg_config.route.v3.Vhds>` subscriptions start with
+``<route_config_name>/-`` (or ``-`` if the route configuration name is empty) instead of the legacy
+wildcard, so the management server sends only the virtual hosts that are requested on demand.
+On-demand CDS is unchanged: it always starts with the first requested cluster name.
 
 .. |Multiple EDS requests on the same stream| image:: diagrams/eds-same-stream.svg
 .. |Multiple EDS requests on distinct streams| image:: diagrams/eds-distinct-stream.svg

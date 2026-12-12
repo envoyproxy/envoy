@@ -1,0 +1,8 @@
+admin:
+  address:
+    socket_address:
+      address: 0.0.0.0
+      port_value: 9000
+node:
+  client_features:
+  - envoy.config.xds_subscription_selectors

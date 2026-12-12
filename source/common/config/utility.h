@@ -28,6 +28,7 @@
 #include "source/common/version/api_version.h"
 #include "source/common/version/api_version_struct.h"
 
+#include "absl/strings/match.h"
 #include "udpa/type/v1/typed_struct.pb.h"
 #include "xds/type/v3/typed_struct.pb.h"
 
@@ -35,6 +36,9 @@ namespace Envoy {
 namespace Config {
 
 constexpr absl::string_view Wildcard = "*";
+constexpr absl::string_view EmptySubscription = "-";
+constexpr absl::string_view SubscriptionSelectorsClientFeature =
+    "envoy.config.xds_subscription_selectors";
 
 /**
  * Constant Api Type Values, used by envoy::config::core::v3::ApiConfigSource.
@@ -519,6 +523,39 @@ public:
     }
     return buildJitteredExponentialBackOffStrategy(std::nullopt, random, default_base_interval_ms,
                                                    default_max_interval_ms);
+  }
+
+  /**
+   * Returns true if `node` advertises `feature` in `node.client_features`.
+   */
+  static bool hasClientFeature(const envoy::config::core::v3::Node& node,
+                               absl::string_view feature) {
+    for (const std::string& client_feature : node.client_features()) {
+      if (client_feature == feature) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Adds `feature` to `node.client_features` if not already present.
+   */
+  static void addClientFeature(envoy::config::core::v3::Node& node, absl::string_view feature) {
+    if (!hasClientFeature(node, feature)) {
+      node.add_client_features(std::string(feature));
+    }
+  }
+
+  /**
+   * Returns true if `name` is one of the selectors of Envoy's xDS subscription selector extension:
+   * the "*" wildcard, or the "-" and "<prefix>/-" placeholders. "xdstp:" URIs are never selectors.
+   */
+  static bool isSubscriptionSelector(absl::string_view name) {
+    if (name == Wildcard || name == EmptySubscription) {
+      return true;
+    }
+    return !absl::StartsWith(name, "xdstp:") && name.size() > 2 && absl::EndsWith(name, "/-");
   }
 
 private:

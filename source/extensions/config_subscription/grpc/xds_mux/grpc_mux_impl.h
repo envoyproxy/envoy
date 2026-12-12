@@ -263,8 +263,8 @@ private:
   std::list<std::string> subscription_ordering_;
 
   // Whether a subscription to every resource of a type is tracked as the "*" wildcard instead of an
-  // empty interest (envoy.restart_features.xds_explicit_wildcard_interest).
-  const bool explicit_wildcard_interest_{false};
+  // empty interest, and whether it is always sent as "*". See WildcardMode.
+  const WildcardMode wildcard_mode_;
 
   // Whether to enable the optimization of only including the node field in the very first
   // discovery request in an xDS gRPC stream (really just one: *not* per-type_url).

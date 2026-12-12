@@ -1081,6 +1081,35 @@ TEST(UtilityTest, ValidateEmptyFactoryNameError) {
                             EnvoyException,
                             "Provided name for static registration lookup was empty.");
 }
+
+TEST(UtilityTest, ClientFeaturesHelpers) {
+  envoy::config::core::v3::Node node;
+  EXPECT_FALSE(Utility::hasClientFeature(node, SubscriptionSelectorsClientFeature));
+
+  Utility::addClientFeature(node, SubscriptionSelectorsClientFeature);
+  EXPECT_TRUE(Utility::hasClientFeature(node, SubscriptionSelectorsClientFeature));
+  EXPECT_EQ(1, node.client_features_size());
+
+  // Adding the same feature again is a no-op.
+  Utility::addClientFeature(node, SubscriptionSelectorsClientFeature);
+  EXPECT_EQ(1, node.client_features_size());
+}
+
+TEST(UtilityTest, IsSubscriptionSelector) {
+  EXPECT_TRUE(Utility::isSubscriptionSelector("*"));
+  EXPECT_TRUE(Utility::isSubscriptionSelector("-"));
+  EXPECT_TRUE(Utility::isSubscriptionSelector("route_a/-"));
+  EXPECT_TRUE(Utility::isSubscriptionSelector("a/b/-"));
+
+  // Empty prefix, mid-path placeholder, prefix glob and concrete names are not selectors.
+  EXPECT_FALSE(Utility::isSubscriptionSelector("/-"));
+  EXPECT_FALSE(Utility::isSubscriptionSelector("a/-/b"));
+  EXPECT_FALSE(Utility::isSubscriptionSelector("route_a/*"));
+  EXPECT_FALSE(Utility::isSubscriptionSelector("route_a/vhost1"));
+  EXPECT_FALSE(Utility::isSubscriptionSelector("concrete_name"));
+  EXPECT_FALSE(
+      Utility::isSubscriptionSelector("xdstp://auth/envoy.config.cluster.v3.Cluster/prefix/-"));
+}
 } // namespace
 } // namespace Config
 } // namespace Envoy

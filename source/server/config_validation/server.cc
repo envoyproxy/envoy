@@ -13,6 +13,7 @@
 #include "source/common/local_info/local_info_impl.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/runtime/extensible_runtime.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/tag_producer_impl.h"
 #include "source/common/tls/context_manager_impl.h"
 #include "source/common/version/version.h"
@@ -123,6 +124,18 @@ void ValidationInstance::initialize(const Options& options,
     *bootstrap_.mutable_node()->mutable_user_agent_build_version() = VersionInfo::buildVersion();
   }
 
+  // The bootstrap field is the only switch for the subscription selectors. A hand-listed client
+  // feature would advertise them on an older Envoy that doesn't implement them.
+  if (PROTOBUF_GET_WRAPPED_OR_DEFAULT(bootstrap_, enable_xds_subscription_selectors, false)) {
+    Config::Utility::addClientFeature(*bootstrap_.mutable_node(),
+                                      Config::SubscriptionSelectorsClientFeature);
+  } else if (Config::Utility::hasClientFeature(bootstrap_.node(),
+                                               Config::SubscriptionSelectorsClientFeature)) {
+    throwEnvoyExceptionOrPanic(
+        "the envoy.config.xds_subscription_selectors client feature requires "
+        "enable_xds_subscription_selectors");
+  }
+
   local_info_ = std::make_unique<LocalInfo::LocalInfoImpl>(
       stats().symbolTable(), bootstrap_.node(), bootstrap_.node_context_params(), local_address,
       options.serviceZone(), options.serviceClusterName(), options.serviceNodeName());
@@ -154,6 +167,15 @@ void ValidationInstance::initialize(const Options& options,
       ExtensibleRuntime::ProviderSingleton::clear();
       ExtensibleRuntime::ProviderSingleton::initialize(extensible_runtime_.get());
     }
+  }
+
+  // The subscription selectors are only implemented by the unified xDS mux. The client feature is
+  // set iff they are enabled, and it is what every xDS component reads.
+  if (Config::Utility::hasClientFeature(bootstrap_.node(),
+                                        Config::SubscriptionSelectorsClientFeature) &&
+      !Runtime::runtimeFeatureEnabled("envoy.reloadable_features.unified_mux")) {
+    throwEnvoyExceptionOrPanic(
+        "enable_xds_subscription_selectors requires envoy.reloadable_features.unified_mux");
   }
 
   // Create bootstrap extensions to validate their configs and register any providers

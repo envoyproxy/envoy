@@ -145,16 +145,25 @@ protected:
   bool previously_fetched_data_{};
 };
 
+// How a subscription to every resource of a type is passed to and sent by the subscription state.
+enum class WildcardMode {
+  // Passed as no names, and sent as no names (the legacy wildcard).
+  Legacy,
+  // Passed as "*" (envoy.restart_features.xds_explicit_wildcard_interest). A lone "*" is still sent
+  // in the legacy form where that is equivalent.
+  Explicit,
+  // Passed as "*", and always sent as "*": the legacy wildcard is never used (Envoy's xDS
+  // subscription selector extension).
+  SubscriptionSelectors,
+};
+
 template <class T> class SubscriptionStateFactory {
 public:
   virtual ~SubscriptionStateFactory() = default;
   // Note that, outside of tests, we expect callbacks to always be a WatchMap.
-  // 'explicit_wildcard_interest' is whether the caller passes a subscription to every resource as
-  // "*" rather than as no names.
   virtual std::unique_ptr<T>
   makeSubscriptionState(const std::string& type_url, UntypedConfigUpdateCallbacks& callbacks,
-                        OpaqueResourceDecoderSharedPtr resource_decoder,
-                        bool explicit_wildcard_interest,
+                        OpaqueResourceDecoderSharedPtr resource_decoder, WildcardMode wildcard_mode,
                         XdsConfigTrackerOptRef xds_config_tracker = std::nullopt,
                         XdsResourcesDelegateOptRef xds_resources_delegate = std::nullopt,
                         const std::string& target_xds_authority = "") PURE;

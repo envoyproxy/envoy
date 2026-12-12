@@ -557,6 +557,23 @@ TEST_P(ServerInstanceImplTest, WithCustomInlineHeaders) {
   }
 }
 
+TEST_P(ServerInstanceImplTest, XdsSubscriptionSelectorsRequireUnifiedMux) {
+  EXPECT_THROW_WITH_MESSAGE(
+      initialize(
+          "test/server/test_data/server/xds_subscription_selectors_without_unified_mux.yaml"),
+      EnvoyException,
+      "enable_xds_subscription_selectors requires envoy.reloadable_features.unified_mux");
+}
+
+TEST_P(ServerInstanceImplTest, XdsSubscriptionSelectorsClientFeatureRequiresField) {
+  EXPECT_THROW_WITH_MESSAGE(
+      initialize("test/server/test_data/server/"
+                 "xds_subscription_selectors_client_feature_without_field.yaml"),
+      EnvoyException,
+      "the envoy.config.xds_subscription_selectors client feature requires "
+      "enable_xds_subscription_selectors");
+}
+
 // Boots a server backed by a real ThreadLocalStoreImpl (the production store type, unlike the base
 // fixture's TestIsolatedStoreImpl) and returns the explicit-tags decision made during
 // initialization, observed via ThreadLocalStoreImpl::useExplicitTags(). The tests using this live

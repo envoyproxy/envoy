@@ -64,6 +64,11 @@ public:
     std::vector<envoy::service::discovery::v3::Resource> resources;
     resources.reserve(resource_names.size());
     for (const std::string& resource_name : resources_to_generate) {
+      // Placeholder names never name a stored resource.
+      if (resource_name != Envoy::Config::Wildcard &&
+          Utility::isSubscriptionSelector(resource_name)) {
+        continue;
+      }
       envoy::config::endpoint::v3::ClusterLoadAssignment cla;
       cla.set_cluster_name(resource_name);
       if (resource_name == std::string(BAD_CLA_RESOURCE_NAME)) {
@@ -96,7 +101,7 @@ private:
 
 class SotwSubscriptionStateTest : public testing::Test {
 protected:
-  SotwSubscriptionStateTest(bool explicit_wildcard_interest = false)
+  SotwSubscriptionStateTest(XdsMux::WildcardMode wildcard_mode = XdsMux::WildcardMode::Legacy)
       : resource_decoder_(
             std::make_shared<TestUtility::TestOpaqueResourceDecoderImpl<
                 envoy::config::endpoint::v3::ClusterLoadAssignment>>("cluster_name")) {
@@ -105,8 +110,7 @@ protected:
     state_ = std::make_unique<XdsMux::SotwSubscriptionState>(
         Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>(), callbacks_,
         dispatcher_, resource_decoder_, /*xds_config_tracker=*/XdsConfigTrackerOptRef(),
-        *xds_resources_delegate_, /*target_xds_authority=*/"some_random_xds_server",
-        explicit_wildcard_interest);
+        *xds_resources_delegate_, /*target_xds_authority=*/"some_random_xds_server", wildcard_mode);
     state_->updateSubscriptionInterest({"name1", "name2", "name3"}, {});
     auto cur_request = getNextDiscoveryRequestAckless();
     EXPECT_THAT(cur_request->resource_names(), UnorderedElementsAre("name1", "name2", "name3"));
@@ -202,7 +206,13 @@ protected:
 class ExplicitWildcardSotwSubscriptionStateTest : public SotwSubscriptionStateTest {
 protected:
   ExplicitWildcardSotwSubscriptionStateTest()
-      : SotwSubscriptionStateTest(/*explicit_wildcard_interest=*/true) {}
+      : SotwSubscriptionStateTest(XdsMux::WildcardMode::Explicit) {}
+};
+
+class SubscriptionSelectorsSotwSubscriptionStateTest : public SotwSubscriptionStateTest {
+protected:
+  SubscriptionSelectorsSotwSubscriptionStateTest()
+      : SotwSubscriptionStateTest(XdsMux::WildcardMode::SubscriptionSelectors) {}
 };
 
 // Basic gaining/losing interest in resources should lead to changes in subscriptions.
@@ -472,6 +482,77 @@ TEST_F(ExplicitWildcardSotwSubscriptionStateTest,
   EXPECT_EQ(getNextDiscoveryRequestAckless()->version_info(), RESOURCE_VERSION);
 }
 
+TEST_F(SubscriptionSelectorsSotwSubscriptionStateTest, WildcardIsSentExplicitly) {
+  state_->updateSubscriptionInterest({"*"}, {});
+  EXPECT_TRUE(state_->subscriptionUpdatePending());
+  EXPECT_THAT(getNextDiscoveryRequestAckless()->resource_names(),
+              UnorderedElementsAre("name1", "name2", "name3", "*"));
+
+  // A lone wildcard is sent as "*", not as no names.
+  state_->updateSubscriptionInterest({}, {"name1", "name2", "name3"});
+  EXPECT_THAT(getNextDiscoveryRequestAckless()->resource_names(), UnorderedElementsAre("*"));
+  state_->markStreamFresh(true);
+  EXPECT_THAT(getNextDiscoveryRequestAckless()->resource_names(), UnorderedElementsAre("*"));
+}
+
+TEST_F(SubscriptionSelectorsSotwSubscriptionStateTest, DroppingLastNameSendsEmptySubscription) {
+  // Some servers read no names as the legacy wildcard.
+  state_->updateSubscriptionInterest({}, {"name1", "name2", "name3"});
+  EXPECT_TRUE(state_->subscriptionUpdatePending());
+  EXPECT_THAT(getNextDiscoveryRequestAckless()->resource_names(), UnorderedElementsAre("-"));
+
+  state_->updateSubscriptionInterest({"*"}, {});
+  EXPECT_THAT(getNextDiscoveryRequestAckless()->resource_names(), UnorderedElementsAre("*"));
+  state_->updateSubscriptionInterest({}, {"*"});
+  EXPECT_TRUE(state_->subscriptionUpdatePending());
+  EXPECT_THAT(getNextDiscoveryRequestAckless()->resource_names(), UnorderedElementsAre("-"));
+}
+
+TEST_F(SubscriptionSelectorsSotwSubscriptionStateTest, FreshStreamWithNoInterestSendsNoRequest) {
+  state_->updateSubscriptionInterest({}, {"name1", "name2", "name3"});
+  getNextDiscoveryRequestAckless();
+
+  state_->markStreamFresh(true);
+  EXPECT_FALSE(state_->subscriptionUpdatePending());
+  // Not even for a dynamic context change.
+  state_->setDynamicContextChanged();
+  EXPECT_FALSE(state_->subscriptionUpdatePending());
+
+  // The first request on the stream then states the new interest.
+  state_->updateSubscriptionInterest({"name4"}, {});
+  EXPECT_TRUE(state_->subscriptionUpdatePending());
+  EXPECT_THAT(getNextDiscoveryRequestAckless()->resource_names(), UnorderedElementsAre("name4"));
+}
+
+TEST_F(SubscriptionSelectorsSotwSubscriptionStateTest,
+       HandleEstablishmentFailureDoesNotExpectResourcesForSelectors) {
+  state_->updateSubscriptionInterest({"-", "ns/-"}, {});
+  EXPECT_CALL(callbacks_, onConfigUpdateFailed(_, _));
+  EXPECT_CALL(callbacks_,
+              onConfigUpdate(testing::Matcher<const std::vector<DecodedResourcePtr>&>(SizeIs(3)),
+                             std::string(RESOURCE_VERSION)));
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  state_->handleEstablishmentFailure();
+  EXPECT_THAT(xds_resources_delegate_->requestedNames(),
+              UnorderedElementsAre("name1", "name2", "name3", "-", "ns/-"));
+  // Every concrete name was loaded, so the version is reused.
+  EXPECT_EQ(getNextDiscoveryRequestAckless()->version_info(), RESOURCE_VERSION);
+}
+
+TEST_F(SubscriptionSelectorsSotwSubscriptionStateTest,
+       HandleEstablishmentFailureWithMissingConcreteResourceKeepsNoVersion) {
+  state_->updateSubscriptionInterest({"ns/-", std::string(BAD_CLA_RESOURCE_NAME)}, {});
+  EXPECT_CALL(callbacks_, onConfigUpdateFailed(_, _));
+  EXPECT_CALL(callbacks_,
+              onConfigUpdate(testing::Matcher<const std::vector<DecodedResourcePtr>&>(SizeIs(3)),
+                             std::string(RESOURCE_VERSION)));
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  state_->handleEstablishmentFailure();
+  EXPECT_THAT(xds_resources_delegate_->failedResourceNames(),
+              UnorderedElementsAre(std::string(BAD_CLA_RESOURCE_NAME)));
+  EXPECT_TRUE(getNextDiscoveryRequestAckless()->version_info().empty());
+}
+
 TEST_F(SotwSubscriptionStateTest, ResourceTTL) {
   Event::SimulatedTimeSystem time_system;
   time_system.setSystemTime(std::chrono::milliseconds(0));
@@ -519,7 +600,7 @@ TEST_F(SotwSubscriptionStateTest, TypeUrlMismatch) {
   envoy::service::discovery::v3::DiscoveryResponse response;
   response.set_version_info("version1");
   response.set_nonce("nonce1");
-  response.set_type_url("badtypeurl");
+  response.set_type_url("bad_type_url");
   std::ignore = response.add_resources()->PackFrom(resource("resource"));
   EXPECT_CALL(callbacks_,
               onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason::UpdateRejected, _))
@@ -527,7 +608,7 @@ TEST_F(SotwSubscriptionStateTest, TypeUrlMismatch) {
         EXPECT_TRUE(IsSubstring(
             "", "",
             "type URL type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment embedded "
-            "in an individual Any does not match the message-wide type URL badtypeurl",
+            "in an individual Any does not match the message-wide type URL bad_type_url",
             e->what()));
       });
   EXPECT_CALL(*ttl_timer_, disableTimer());

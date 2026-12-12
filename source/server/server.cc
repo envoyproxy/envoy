@@ -698,6 +698,18 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
     }
   }
 
+  // The bootstrap field is the only switch for the subscription selectors. A hand-listed client
+  // feature would advertise them on an older Envoy that doesn't implement them.
+  if (PROTOBUF_GET_WRAPPED_OR_DEFAULT(bootstrap_, enable_xds_subscription_selectors, false)) {
+    Config::Utility::addClientFeature(*bootstrap_.mutable_node(),
+                                      Config::SubscriptionSelectorsClientFeature);
+  } else if (Config::Utility::hasClientFeature(bootstrap_.node(),
+                                               Config::SubscriptionSelectorsClientFeature)) {
+    return absl::InvalidArgumentError(
+        "the envoy.config.xds_subscription_selectors client feature requires "
+        "enable_xds_subscription_selectors");
+  }
+
   local_info_ = std::make_unique<LocalInfo::LocalInfoImpl>(
       stats().symbolTable(), bootstrap_.node(), bootstrap_.node_context_params(), local_address,
       options_.serviceZone(), options_.serviceClusterName(), options_.serviceNodeName());
@@ -760,6 +772,15 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
       ExtensibleRuntime::ProviderSingleton::clear();
       ExtensibleRuntime::ProviderSingleton::initialize(extensible_runtime_.get());
     }
+  }
+
+  // The subscription selectors are only implemented by the unified xDS mux. The client feature is
+  // set iff they are enabled, and it is what every xDS component reads.
+  if (Config::Utility::hasClientFeature(bootstrap_.node(),
+                                        Config::SubscriptionSelectorsClientFeature) &&
+      !Runtime::runtimeFeatureEnabled("envoy.reloadable_features.unified_mux")) {
+    return absl::InvalidArgumentError(
+        "enable_xds_subscription_selectors requires envoy.reloadable_features.unified_mux");
   }
 
   // Initialize the overload manager early so other modules can register for actions.
