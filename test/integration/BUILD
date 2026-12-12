@@ -1069,6 +1069,7 @@ envoy_cc_test(
         "//test/integration/filters:repick_cluster_filter_lib",
         "//test/integration/filters:test_filters_proto_cc_proto",
         "//test/mocks/http:http_mocks",
+        "//test/test_common:registry_lib",
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/strings",

@@ -272,6 +272,70 @@ TEST_F(FilterManagerTest, LowWatermarkWithoutHighWatermark) {
   filter_manager_->destroyFilters();
 }
 
+TEST_F(FilterManagerTest, AddWatermarkCallbacksDuringWatermarkCallbackCatchesUpOnce) {
+  initialize();
+  auto decoder_filter = std::make_shared<NiceMock<MockStreamDecoderFilter>>();
+  EXPECT_CALL(filter_factory_, createFilterChain(_))
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+        callbacks.setFilterConfigName("");
+        createDecoderFilterFactoryCb(decoder_filter)(callbacks);
+        return true;
+      });
+  filter_manager_->createDownstreamFilterChain();
+
+  // Start with two subscribers to match inline capacity so the reentrant add forces reallocation.
+  StrictMock<MockDownstreamWatermarkCallbacks> downstream_cb1;
+  StrictMock<MockDownstreamWatermarkCallbacks> downstream_cb2;
+  StrictMock<MockDownstreamWatermarkCallbacks> downstream_cb3;
+  decoder_filter->callbacks_->addDownstreamWatermarkCallbacks(downstream_cb1);
+  decoder_filter->callbacks_->addDownstreamWatermarkCallbacks(downstream_cb2);
+
+  EXPECT_CALL(downstream_cb1, onAboveWriteBufferHighWatermark()).WillOnce([&]() {
+    decoder_filter->callbacks_->addDownstreamWatermarkCallbacks(downstream_cb3);
+  });
+  EXPECT_CALL(downstream_cb2, onAboveWriteBufferHighWatermark());
+  EXPECT_CALL(downstream_cb3, onAboveWriteBufferHighWatermark());
+  filter_manager_->callHighWatermarkCallbacks();
+  EXPECT_CALL(downstream_cb1, onBelowWriteBufferLowWatermark());
+  EXPECT_CALL(downstream_cb2, onBelowWriteBufferLowWatermark());
+  EXPECT_CALL(downstream_cb3, onBelowWriteBufferLowWatermark());
+  filter_manager_->callLowWatermarkCallbacks();
+  decoder_filter->callbacks_->removeDownstreamWatermarkCallbacks(downstream_cb1);
+  decoder_filter->callbacks_->removeDownstreamWatermarkCallbacks(downstream_cb2);
+  decoder_filter->callbacks_->removeDownstreamWatermarkCallbacks(downstream_cb3);
+
+  StrictMock<MockUpstreamWatermarkCallbacks> upstream_cb1;
+  StrictMock<MockUpstreamWatermarkCallbacks> upstream_cb2;
+  StrictMock<MockUpstreamWatermarkCallbacks> upstream_cb3;
+  decoder_filter->callbacks_->addUpstreamWatermarkCallbacks(upstream_cb1);
+  decoder_filter->callbacks_->addUpstreamWatermarkCallbacks(upstream_cb2);
+
+  EXPECT_CALL(upstream_cb1, onAboveWriteBufferHighWatermark()).WillOnce([&]() {
+    decoder_filter->callbacks_->addUpstreamWatermarkCallbacks(upstream_cb3);
+  });
+  EXPECT_CALL(upstream_cb2, onAboveWriteBufferHighWatermark());
+  EXPECT_CALL(upstream_cb3, onAboveWriteBufferHighWatermark());
+  filter_manager_->callUpstreamHighWatermarkCallbacks();
+  EXPECT_CALL(upstream_cb1, onBelowWriteBufferLowWatermark());
+  EXPECT_CALL(upstream_cb2, onBelowWriteBufferLowWatermark());
+  EXPECT_CALL(upstream_cb3, onBelowWriteBufferLowWatermark());
+  filter_manager_->callUpstreamLowWatermarkCallbacks();
+  decoder_filter->callbacks_->removeUpstreamWatermarkCallbacks(upstream_cb1);
+  decoder_filter->callbacks_->removeUpstreamWatermarkCallbacks(upstream_cb2);
+  decoder_filter->callbacks_->removeUpstreamWatermarkCallbacks(upstream_cb3);
+
+  filter_manager_->destroyFilters();
+}
+
+TEST_F(FilterManagerTest, UpstreamLowWatermarkWithoutHighWatermark) {
+  initialize();
+
+  EXPECT_ENVOY_BUG(filter_manager_->callUpstreamLowWatermarkCallbacks(),
+                   "HTTP filter manager watermark callback underflow");
+  EXPECT_EQ(0U, filter_manager_->upstreamHighWatermarkCount());
+  filter_manager_->destroyFilters();
+}
+
 TEST_F(FilterManagerTest, EncoderFilterLowWatermarkWithoutHighWatermark) {
   initialize();
 

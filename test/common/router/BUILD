@@ -804,6 +804,7 @@ envoy_cc_test(
     deps = [
         "//source/common/network:address_lib",
         "//source/common/router:router_lib",
+        "//source/extensions/filters/http/common:pass_through_filter_lib",
         "//test/common/http:common_lib",
         "//test/common/memory:memory_test_utility_lib",
         "//test/mocks:common_lib",

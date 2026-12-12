@@ -28,6 +28,8 @@
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/stream_info/stream_info_impl.h"
 
+#include "absl/container/inlined_vector.h"
+
 namespace Envoy {
 namespace Http {
 
@@ -952,13 +954,12 @@ public:
   /**
    * @return bool whether any above high watermark triggers are currently active
    */
-  bool aboveHighWatermark() const {
-    return downstream_high_watermark_count_ > 0 || encoder_filter_high_watermark_count_ > 0;
-  }
+  bool aboveHighWatermark() const { return watermark_callbacks_.depth() != 0; }
   bool downstreamAboveHighWatermark() const { return downstream_high_watermark_count_ > 0; }
 
-  // Pass on watermark callbacks to watermark subscribers. This boils down to passing watermark
-  // events for this stream and the downstream connection to the router filter and side-streams.
+  // Pass on downstream watermark callbacks to watermark subscribers (e.g. the router filter and
+  // side-streams on the downstream filter manager, or UpstreamCodecFilter and subscribed upstream
+  // filters on an UpstreamFilterManager).
   void callHighWatermarkCallbacks();
   void callLowWatermarkCallbacks();
 
@@ -973,6 +974,7 @@ public:
   // own pause/resume in step with the upstream.
   void callUpstreamHighWatermarkCallbacks();
   void callUpstreamLowWatermarkCallbacks();
+  uint32_t upstreamHighWatermarkCount() const { return upstream_watermark_callbacks_.depth(); }
 
   void requestHeadersInitialized() {
     const RequestHeaderMap& headers = filter_manager_callbacks_.requestHeaders().ref();
@@ -1471,14 +1473,138 @@ private:
   Buffer::InstancePtr buffered_response_data_;
   Buffer::InstancePtr buffered_request_data_;
   uint64_t buffer_limit_{0};
+
+  // Reentrancy-safe watermark callback list. Owns the current watermark depth and tracks each
+  // subscriber's delivered depth so nested high/low updates cannot invert callback order (e.g.
+  // delivering a low before a high to a later subscriber), while clearing removed slots during
+  // fanout instead of erasing them mid-iteration.
+  template <typename Callback> class WatermarkCallbackList {
+  public:
+    uint32_t depth() const { return depth_; }
+
+    void onHighWatermark() {
+      ++depth_;
+      sync();
+    }
+
+    void onLowWatermark() {
+      if (depth_ == 0) [[unlikely]] {
+        IS_ENVOY_BUG("HTTP filter manager watermark callback underflow");
+        return;
+      }
+      --depth_;
+      sync();
+    }
+
+    // Registers a subscriber at depth 0 and catches it up to the current depth_. If called while
+    // sync() is active, the entry is appended at the tail and caught up by the outermost sync().
+    void add(Callback& cb) {
+      ASSERT(find(cb) == callbacks_.end());
+      callbacks_.push_back(Entry{&cb, 0});
+      if (depth_ > 0) {
+        sync();
+      }
+    }
+
+    // Unregisters a subscriber. Marks the slot null while sync() is active so the active loop
+    // never sees shifted indices; sync() compacts null slots once it finishes.
+    // `callback`: callback to remove from the list.
+    // `allow_empty`: if true, allows for calling `remove` even if every entry in `this` is nulled.
+    void remove(Callback& cb, bool allow_empty) {
+      auto it = find(cb);
+      if (it == callbacks_.end()) {
+        ASSERT(allow_empty && std::all_of(callbacks_.begin(), callbacks_.end(),
+                                          [](const Entry& e) { return e.cb == nullptr; }));
+        return;
+      }
+      if (syncing_) {
+        // We can't just erase because we are currently iterating through the list of
+        // callbacks. Mark the callback as null.
+        it->cb = nullptr;
+      } else {
+        callbacks_.erase(it);
+      }
+    }
+
+  private:
+    struct Entry {
+      // Null once cleared by remove() during an active sync(); compacted when sync() exits.
+      Callback* cb;
+      // Net high-watermark callbacks delivered to cb (highs minus lows). Starts at 0 on add() and
+      // converges toward depth_ in sync(), so cb never receives a low before a matching high even
+      // if another subscriber lowers depth_ mid-fanout.
+      uint32_t delivered_depth;
+    };
+
+    auto find(Callback& cb) {
+      return std::find_if(callbacks_.begin(), callbacks_.end(),
+                          [&cb](const Entry& e) { return e.cb == &cb; });
+    }
+
+    // Converges every live subscriber's delivered_depth to depth_; i.e. at the end of this
+    // function call, every `Entry` has `delivered_depth == depth_`.
+    //
+    // Only the outermost sync() triggers callbacks: nested onHighWatermark(), onLowWatermark(), or
+    // add() calls update depth_/callbacks_ and return immediately so the outermost loop delivers
+    // callbacks in order after the active callback returns. That prevents an earlier subscriber
+    // that lowers depth_ inside its high callback from delivering a low before a matching high to a
+    // later subscriber.
+    //
+    // Loop invariant: on starting index i, every live subscriber in [0..i-1] has
+    // delivered_depth == depth_before. The inner loop steps subscriber i all the way to depth_,
+    // re-indexing callbacks_[i] on every step so push_back() reallocation during a reentrant add()
+    // cannot dangle, and updating delivered_depth before invoking each callback so any nested
+    // change sees it as already delivered.
+    //
+    // If depth_ is unchanged after subscriber i converges (or i == 0), all live subscribers in
+    // [0..i] match depth_ and iteration advances linearly (single O(S) pass for normal updates,
+    // O(S + D) for mid-stream add() catch-up). Only when i > 0 and a callback changed depth_ do
+    // earlier entries [0..i-1] lag behind, restarting from 0. Entries appended by add() land at
+    // the tail and are visited as i advances.
+    void sync() {
+      if (syncing_ || callbacks_.empty()) {
+        return;
+      }
+      syncing_ = true;
+      size_t i = 0;
+      while (i < callbacks_.size()) {
+        const uint32_t depth_before = depth_;
+        while (callbacks_[i].cb != nullptr && callbacks_[i].delivered_depth != depth_) {
+          if (callbacks_[i].delivered_depth < depth_) {
+            ++callbacks_[i].delivered_depth;
+            callbacks_[i].cb->onAboveWriteBufferHighWatermark();
+          } else {
+            --callbacks_[i].delivered_depth;
+            callbacks_[i].cb->onBelowWriteBufferLowWatermark();
+          }
+        }
+        // Restart from 0 only if a callback changed depth_ and earlier subscribers [0..i-1] exist
+        // to reconcile against the new depth_.
+        i = (i > 0 && depth_ != depth_before) ? 0 : i + 1;
+      }
+      // Compact any entries marked null by remove() during fanout before re-enabling direct
+      // erasures.
+      callbacks_.erase(std::remove_if(callbacks_.begin(), callbacks_.end(),
+                                      [](const Entry& e) { return e.cb == nullptr; }),
+                       callbacks_.end());
+      syncing_ = false;
+    }
+
+    absl::InlinedVector<Entry, 2> callbacks_;
+    // Current outstanding high-watermark count for this direction.
+    uint32_t depth_{0};
+    // True while the outermost sync() is running; suppresses nested fanout and tells remove() to
+    // mark slots null instead of erasing them mid-iteration.
+    bool syncing_{false};
+  };
+
   uint32_t downstream_high_watermark_count_{0};
   uint32_t encoder_filter_high_watermark_count_{0};
-  std::list<DownstreamWatermarkCallbacks*> watermark_callbacks_;
+  WatermarkCallbackList<DownstreamWatermarkCallbacks> watermark_callbacks_;
   std::list<DownstreamWatermarkCallbacks*> sidestream_watermark_callbacks_;
-  // Upstream-request watermark subscribers and the count of outstanding high watermarks, so a
-  // filter subscribing mid-stream is brought up to the current back-pressure state.
-  uint32_t upstream_high_watermark_count_{0};
-  std::list<UpstreamWatermarkCallbacks*> upstream_watermark_callbacks_;
+  // Upstream-request watermark subscribers and the outstanding high-watermark depth, so a filter
+  // subscribing mid-stream is brought up to the current back-pressure state.
+  WatermarkCallbackList<UpstreamWatermarkCallbacks> upstream_watermark_callbacks_;
   Network::Socket::OptionsSharedPtr upstream_options_;
   Upstream::LoadBalancerContext::OverrideHost upstream_override_host_;
 
