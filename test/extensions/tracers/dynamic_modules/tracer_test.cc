@@ -354,6 +354,132 @@ TEST_F(DriverTest, AllTraceReasons) {
   }
 }
 
+// =============================================================================
+// Drives the Rust SDK module through the Driver/Span API and verifies its per-span state and
+// stats counters update correctly.
+// =============================================================================
+
+class DriverWithRustSdkTest : public ::testing::Test {
+public:
+  DriverWithRustSdkTest() {
+    TestEnvironment::setEnvVar(
+        "ENVOY_DYNAMIC_MODULES_SEARCH_PATH",
+        TestEnvironment::substitute(
+            "{{ test_rundir }}/test/extensions/dynamic_modules/test_data/rust"),
+        1);
+    config_ = createTracerConfig("tracer_integration_test", *store_.rootScope());
+    driver_ = std::make_shared<DynamicModuleDriver>(config_);
+  }
+
+  Stats::IsolatedStoreImpl store_;
+  DynamicModuleTracerConfigSharedPtr config_;
+  std::shared_ptr<DynamicModuleDriver> driver_;
+  NiceMock<Tracing::MockConfig> tracing_config_;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info_;
+};
+
+TEST_F(DriverWithRustSdkTest, StartSpanIncrementsSpansStartedCounter) {
+  Tracing::TestTraceContextImpl trace_context{};
+  Tracing::Decision decision{Tracing::Reason::Sampling, true};
+
+  auto span =
+      driver_->startSpan(tracing_config_, trace_context, stream_info_, "test_operation", decision);
+  EXPECT_NE(span, nullptr);
+
+  auto counter = TestUtility::findCounter(store_, "test_ns.spans_started");
+  ASSERT_NE(counter, nullptr);
+  EXPECT_EQ(counter->value(), 1);
+}
+
+TEST_F(DriverWithRustSdkTest, SpanSetTagIncrementsTagsSetCounter) {
+  Tracing::TestTraceContextImpl trace_context{};
+  Tracing::Decision decision{Tracing::Reason::Sampling, true};
+
+  auto span =
+      driver_->startSpan(tracing_config_, trace_context, stream_info_, "test_operation", decision);
+  span->setTag("component", "proxy");
+  span->setTag("http.status_code", "200");
+
+  auto counter = TestUtility::findCounter(store_, "test_ns.tags_set");
+  ASSERT_NE(counter, nullptr);
+  EXPECT_EQ(counter->value(), 2);
+}
+
+TEST_F(DriverWithRustSdkTest, SpanFinishIncrementsSpansFinishedCounter) {
+  Tracing::TestTraceContextImpl trace_context{};
+  Tracing::Decision decision{Tracing::Reason::Sampling, true};
+
+  auto span =
+      driver_->startSpan(tracing_config_, trace_context, stream_info_, "test_operation", decision);
+  span->finishSpan();
+
+  auto counter = TestUtility::findCounter(store_, "test_ns.spans_finished");
+  ASSERT_NE(counter, nullptr);
+  EXPECT_EQ(counter->value(), 1);
+}
+
+TEST_F(DriverWithRustSdkTest, SpanBaggageRoundTrips) {
+  Tracing::TestTraceContextImpl trace_context{};
+  Tracing::Decision decision{Tracing::Reason::Sampling, true};
+
+  auto span =
+      driver_->startSpan(tracing_config_, trace_context, stream_info_, "test_operation", decision);
+  span->setBaggage("key", "value");
+  EXPECT_EQ(span->getBaggage("key"), "value");
+  EXPECT_TRUE(span->getBaggage("unset_key").empty());
+}
+
+TEST_F(DriverWithRustSdkTest, SpanGetTraceIdAndSpanIdAreGeneratedPerSpan) {
+  Tracing::TestTraceContextImpl trace_context{};
+  Tracing::Decision decision{Tracing::Reason::Sampling, true};
+
+  auto span =
+      driver_->startSpan(tracing_config_, trace_context, stream_info_, "test_operation", decision);
+  EXPECT_EQ(span->getTraceId(), "rust-trace-0");
+  EXPECT_EQ(span->getSpanId(), "rust-span-0");
+}
+
+TEST_F(DriverWithRustSdkTest, SpanSpawnChildIncrementsCounterAndGetsItsOwnId) {
+  Tracing::TestTraceContextImpl trace_context{};
+  Tracing::Decision decision{Tracing::Reason::Sampling, true};
+
+  auto span =
+      driver_->startSpan(tracing_config_, trace_context, stream_info_, "test_operation", decision);
+  auto child = span->spawnChild(tracing_config_, "child_operation", SystemTime{});
+  ASSERT_NE(child, nullptr);
+  // Shares the parent's id counter, so the child gets 1.
+  EXPECT_EQ(child->getTraceId(), "rust-trace-1");
+
+  auto counter = TestUtility::findCounter(store_, "test_ns.children_spawned");
+  ASSERT_NE(counter, nullptr);
+  EXPECT_EQ(counter->value(), 1);
+}
+
+TEST_F(DriverWithRustSdkTest, SpanUseLocalDecisionIsFalse) {
+  Tracing::TestTraceContextImpl trace_context{};
+  Tracing::Decision decision{Tracing::Reason::Sampling, true};
+
+  auto span =
+      driver_->startSpan(tracing_config_, trace_context, stream_info_, "test_operation", decision);
+  // Returns false, not the SDK's true default, so this assertion only passes if the module's
+  // actual value propagated.
+  EXPECT_FALSE(span->useLocalDecision());
+}
+
+TEST_F(DriverWithRustSdkTest, SpanInjectContextWritesToOutgoingContext) {
+  Tracing::TestTraceContextImpl trace_context{};
+  Tracing::Decision decision{Tracing::Reason::Sampling, true};
+
+  auto span =
+      driver_->startSpan(tracing_config_, trace_context, stream_info_, "test_operation", decision);
+  Tracing::TestTraceContextImpl outgoing_context{};
+  span->injectContext(outgoing_context, Tracing::UpstreamContext{});
+
+  auto value = outgoing_context.get("x-rust-trace-id");
+  ASSERT_TRUE(value.has_value());
+  EXPECT_EQ(*value, "rust-trace-0");
+}
+
 } // namespace
 } // namespace DynamicModules
 } // namespace Tracers
