@@ -1,6 +1,7 @@
 #include "source/extensions/filters/listener/original_dst/original_dst.h"
 
 #include "envoy/network/listen_socket.h"
+#include "envoy/stream_info/uint32_accessor.h"
 
 #include "source/common/common/assert.h"
 #include "source/common/config/metadata.h"
@@ -68,6 +69,27 @@ Network::FilterStatus OriginalDstFilter::onAccept(Network::ListenerFilterCallbac
 
       // Restore the local address to the original one.
       socket.connectionInfoProvider().restoreLocalAddress(original_local_address);
+    }
+    // The port can be translated outside of this network namespace, e.g. by a Kubernetes Service
+    // mapping port 443 to a container port 10443, where SO_ORIGINAL_DST cannot see it.
+    const auto* local_port = cb.filterState().getDataReadOnly<StreamInfo::UInt32Accessor>(
+        FilterNames::get().LocalPortFilterStateKey);
+    if (local_port != nullptr) {
+      const uint32_t port = local_port->value();
+      const Network::Address::InstanceConstSharedPtr current_address =
+          socket.connectionInfoProvider().localAddress();
+      // Another factory, e.g. one picked with set_filter_state's factory_key, can store a value
+      // that the local_port factory would reject.
+      if (port == 0 || port > 65535) {
+        ENVOY_LOG(debug, "original_dst: ignoring invalid destination port {} from filter state",
+                  port);
+      } else if (port != current_address->ip()->port()) {
+        // Only restore a different address: a restored address makes a listener with
+        // use_original_dst look for a listener to hand the connection to, which can be itself.
+        ENVOY_LOG(debug, "original_dst: set destination port from filter state to {}", port);
+        socket.connectionInfoProvider().restoreLocalAddress(
+            Network::Utility::getAddressWithPort(*current_address, port));
+      }
     }
     break;
   }
