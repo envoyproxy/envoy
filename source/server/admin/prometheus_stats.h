@@ -7,6 +7,7 @@
 #include "envoy/buffer/buffer.h"
 #include "envoy/stats/custom_stat_namespaces.h"
 #include "envoy/stats/histogram.h"
+#include "envoy/stats/scope.h"
 #include "envoy/stats/stats.h"
 #include "envoy/stats/tag.h"
 
@@ -14,6 +15,16 @@
 
 namespace Envoy {
 namespace Server {
+
+// A counter or gauge with its value captured up front, so that the values of one response are read
+// together, even if it is rendered in chunks over time.
+template <class StatType> struct CapturedMetric {
+  const StatType* metric_;
+  uint64_t value_;
+};
+using CapturedCounter = CapturedMetric<Stats::Counter>;
+using CapturedGauge = CapturedMetric<Stats::Gauge>;
+
 /**
  * Formatter for metric/labels exported to Prometheus.
  *
@@ -44,7 +55,7 @@ public:
 
     // Return the prometheus output for a group of Counters.
     virtual void generateOutput(Buffer::Instance& output,
-                                const std::vector<const Stats::Counter*>& counters,
+                                const std::vector<CapturedCounter>& counters,
                                 const std::string& prefixed_tag_extracted_name) const PURE;
 
     // Return the prometheus output for a group of PrimitiveCounters.
@@ -53,8 +64,7 @@ public:
                                 const std::string& prefixed_tag_extracted_name) const PURE;
 
     // Return the prometheus output for a group of Gauges.
-    virtual void generateOutput(Buffer::Instance& output,
-                                const std::vector<const Stats::Gauge*>& gauges,
+    virtual void generateOutput(Buffer::Instance& output, const std::vector<CapturedGauge>& gauges,
                                 const std::string& prefixed_tag_extracted_name) const PURE;
 
     // Returns the prometheus output for a group of TextReadouts.
@@ -100,6 +110,17 @@ public:
                     const Upstream::ClusterManager& cluster_manager, const StatsParams& params,
                     const Stats::CustomStatNamespaces& custom_namespaces,
                     OutputFormat& output_format, Stats::TagSpan fixed_tags);
+
+    /**
+     * Same as above, but collects the metrics from the scopes instead of from snapshots, so no
+     * reference is taken on each metric. The scopes are only iterated in the constructor, but the
+     * caller must keep holding them, with Stats::Store::pauseEviction() in effect, until this
+     * object is destroyed, as that is what keeps their metrics alive.
+     */
+    ChunkedRenderer(const std::vector<Stats::ConstScopeSharedPtr>& scopes,
+                    const Upstream::ClusterManager& cluster_manager, const StatsParams& params,
+                    const Stats::CustomStatNamespaces& custom_namespaces,
+                    OutputFormat& output_format, Stats::TagSpan fixed_tags);
     ~ChunkedRenderer();
 
     /**
@@ -126,6 +147,9 @@ public:
     };
 
   private:
+    // Adds the per-endpoint metric phases, which are rendered last.
+    void addHostMetricPhases(const Upstream::ClusterManager& cluster_manager,
+                             const StatsParams& params);
     // Skips the stat types with no families left. Returns false when everything is rendered.
     bool advance();
 

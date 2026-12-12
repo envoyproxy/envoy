@@ -967,6 +967,36 @@ TEST_F(StatsThreadLocalStoreTest, Eviction) {
   tls_.shutdownThread();
 }
 
+TEST_F(StatsThreadLocalStoreTest, EvictionSkippedWhilePaused) {
+  InSequence s;
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+
+  ScopeSharedPtr scope = store_->createScope("scope.", true);
+  Counter& c1 = scope->counterFromString("c1");
+  c1.add(1);
+  // Marks the counter unused.
+  store_->evictUnused();
+  EXPECT_FALSE(c1.used());
+
+  store_->pauseEviction();
+  store_->pauseEviction();
+  store_->evictUnused();
+  store_->resumeEviction();
+  store_->evictUnused();
+  EXPECT_EQ(&c1, &scope->counterFromString("c1"));
+  EXPECT_EQ(1UL, store_->counters().size());
+
+  // The last resume lets the unused counter be evicted.
+  store_->resumeEviction();
+  EXPECT_CALL(tls_, runOnAllThreads(_, _)).Times(testing::AtLeast(1));
+  store_->evictUnused();
+  EXPECT_EQ(0UL, store_->counters().size());
+
+  tls_.shutdownGlobalThreading();
+  store_->shutdownThreading();
+  tls_.shutdownThread();
+}
+
 TEST_F(StatsThreadLocalStoreTest, EvictionGaugesInterleavedOperations) {
   InSequence s;
   store_->initializeThreading(main_thread_dispatcher_, tls_);
