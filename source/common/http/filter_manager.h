@@ -817,6 +817,8 @@ public:
             [this]() -> void { responseDataDrained(); }),
         forward_held_trailers_(Runtime::runtimeFeatureEnabled(
             "envoy.reloadable_features.filter_manager_forward_held_trailers")),
+        grpc_local_reply_requires_post_(Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.grpc_local_reply_requires_post")),
         buffer_limit_(buffer_limit) {}
 
   ~FilterManager() override {
@@ -973,12 +975,16 @@ public:
   void callUpstreamLowWatermarkCallbacks();
 
   void requestHeadersInitialized() {
-    if (Http::Headers::get().MethodValues.Head ==
-        filter_manager_callbacks_.requestHeaders()->getMethodValue()) {
+    const RequestHeaderMap& headers = filter_manager_callbacks_.requestHeaders().ref();
+    if (Http::Headers::get().MethodValues.Head == headers.getMethodValue()) {
       state_.is_head_request_ = true;
     }
-    state_.is_grpc_request_ =
-        Grpc::Common::isGrpcRequestHeaders(filter_manager_callbacks_.requestHeaders().ref());
+    // Only a POST request can be a gRPC request. A GET or HEAD request that carries a gRPC
+    // content type gets an ordinary HTTP local reply instead of a trailers-only 200 that an HTTP
+    // cache could store (https://github.com/envoyproxy/envoy/issues/48070).
+    state_.is_grpc_request_ = grpc_local_reply_requires_post_
+                                  ? Grpc::Common::isGrpcPostRequestHeaders(headers)
+                                  : Grpc::Common::isGrpcRequestHeaders(headers);
   }
 
   /**
@@ -1435,6 +1441,9 @@ private:
   // Runtime flag latched when the filter manager is created, so the trailers handling stays
   // consistent for the lifetime of the stream.
   const bool forward_held_trailers_;
+  // Runtime flag latched when the filter manager is created: whether a request must use the POST
+  // method to be treated as gRPC when formatting local replies.
+  const bool grpc_local_reply_requires_post_;
 
   StreamDecoderFilters decoder_filters_;
   StreamEncoderFilters encoder_filters_;
