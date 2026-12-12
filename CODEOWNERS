@@ -174,7 +174,7 @@
 /*/extensions/retry/host @ravenblackx @mattklein123
 /*/extensions/filters/network/http_connection_manager @yanavlasov @mattklein123
 /*/extensions/filters/network/tcp_bandwidth_limit @yanavlasov @nezdolik @antonkanug
-/*/extensions/filters/network/tcp_proxy @ggreenway @UNOWNED
+/*/extensions/filters/network/tcp_proxy @ggreenway @nezdolik @UNOWNED
 /*/extensions/filters/network/echo @yanavlasov @UNOWNED
 /*/extensions/filters/udp/dns_filter @mattklein123 @yanjunxiang-google
 /*/extensions/filters/network/direct_response @kyessenov @UNOWNED
