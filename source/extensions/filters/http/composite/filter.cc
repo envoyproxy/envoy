@@ -1,11 +1,13 @@
 #include "source/extensions/filters/http/composite/filter.h"
 
+#include <algorithm>
 #include <ranges>
 
 #include "envoy/http/filter.h"
 
 #include "source/common/common/stl_helpers.h"
 #include "source/common/http/utility.h"
+#include "source/common/runtime/runtime_features.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -390,11 +392,477 @@ void Filter::StreamFilterWrapper::onStreamComplete() {
   }
 }
 
-// DelegatedFilterChain implementation.
-// For decode operations, iterate filters in order from first to last.
-// For encode operations, iterate filters in reverse order from last to first.
+// The parts of the filter interface that differ between decoding and encoding.
+struct DelegatedFilterChain::DecodeDirection {
+  using HeaderMap = Http::RequestHeaderMap;
+  using TrailerMap = Http::RequestTrailerMap;
+  using Callbacks = Http::StreamDecoderFilterCallbacks;
+
+  // Decoding calls the filters in order from first to last.
+  static size_t filterIndex(size_t step, size_t) { return step; }
+
+  static Http::FilterHeadersStatus headers(Http::StreamFilter& filter, HeaderMap& headers,
+                                           bool end_stream) {
+    return filter.decodeHeaders(headers, end_stream);
+  }
+  static Http::FilterDataStatus data(Http::StreamFilter& filter, Buffer::Instance& data,
+                                     bool end_stream) {
+    return filter.decodeData(data, end_stream);
+  }
+  static Http::FilterTrailersStatus trailers(Http::StreamFilter& filter, TrailerMap& trailers) {
+    return filter.decodeTrailers(trailers);
+  }
+  static const Buffer::Instance* bufferedData(Callbacks& callbacks) {
+    return callbacks.decodingBuffer();
+  }
+  static void modifyBufferedData(Callbacks& callbacks,
+                                 std::function<void(Buffer::Instance&)> callback) {
+    callbacks.modifyDecodingBuffer(std::move(callback));
+  }
+  static void continueIteration(Callbacks& callbacks) { callbacks.continueDecoding(); }
+};
+
+struct DelegatedFilterChain::EncodeDirection {
+  using HeaderMap = Http::ResponseHeaderMap;
+  using TrailerMap = Http::ResponseTrailerMap;
+  using Callbacks = Http::StreamEncoderFilterCallbacks;
+
+  // Encoding calls the filters in reverse order from last to first.
+  static size_t filterIndex(size_t step, size_t size) { return size - 1 - step; }
+
+  static Http::FilterHeadersStatus headers(Http::StreamFilter& filter, HeaderMap& headers,
+                                           bool end_stream) {
+    return filter.encodeHeaders(headers, end_stream);
+  }
+  static Http::FilterDataStatus data(Http::StreamFilter& filter, Buffer::Instance& data,
+                                     bool end_stream) {
+    return filter.encodeData(data, end_stream);
+  }
+  static Http::FilterTrailersStatus trailers(Http::StreamFilter& filter, TrailerMap& trailers) {
+    return filter.encodeTrailers(trailers);
+  }
+  static const Buffer::Instance* bufferedData(Callbacks& callbacks) {
+    return callbacks.encodingBuffer();
+  }
+  static void modifyBufferedData(Callbacks& callbacks,
+                                 std::function<void(Buffer::Instance&)> callback) {
+    callbacks.modifyEncodingBuffer(std::move(callback));
+  }
+  static void continueIteration(Callbacks& callbacks) { callbacks.continueEncoding(); }
+};
+
+// Tracks how far the request or the response has got through the chain, so that a filter that
+// stopped iteration resumes it at the next filter in the chain. As in the filter manager, a filter
+// resumes iteration by calling continueDecoding()/continueEncoding(), or by returning Continue
+// from a later data or trailers callback, and the filters after it then get the headers, the
+// buffered body and the trailers it held back, in that order. A "step" is a position in the order
+// the filters are called in, which is reversed for encoding.
+//
+// The composite filter only ever returns StopIteration for the headers, even when a filter in the
+// chain stopped all iteration, so that the filter manager keeps handing the body and trailers to
+// the chain. The chain holds them back from that filter, and has the filter manager buffer the
+// body, until it resumes. Otherwise a later filter in the chain that waits for the body after the
+// first one resumes would never get it.
+template <class Direction> class DelegatedFilterChain::Iteration {
+public:
+  using HeaderMap = typename Direction::HeaderMap;
+  using TrailerMap = typename Direction::TrailerMap;
+  using Callbacks = typename Direction::Callbacks;
+
+  explicit Iteration(const std::vector<Http::StreamFilterSharedPtr>& filters)
+      : filters_(filters), stops_(filters.size(), Stop::None) {}
+
+  void setCallbacks(Callbacks& callbacks) { callbacks_ = &callbacks; }
+
+  Http::FilterHeadersStatus onHeaders(HeaderMap& headers, bool end_stream) {
+    headers_ = &headers;
+    headers_end_stream_ = end_stream;
+    if (!iterateHeaders(0)) {
+      return Http::FilterHeadersStatus::StopIteration;
+    }
+    return dont_end_stream_ ? Http::FilterHeadersStatus::ContinueAndDontEndStream
+                            : Http::FilterHeadersStatus::Continue;
+  }
+
+  Http::FilterDataStatus onData(Buffer::Instance& data, bool end_stream) {
+    if (&data == Direction::bufferedData(*callbacks_)) {
+      // The filter manager is handing the buffered body to the chain again from its start.
+      buffered_data_step_.reset();
+    }
+    const Http::FilterDataStatus status = iterateData(0, data, end_stream);
+    data_end_stream_ = end_stream;
+    return status;
+  }
+
+  Http::FilterTrailersStatus onTrailers(TrailerMap& trailers) {
+    trailers_ = &trailers;
+    return iterateTrailers(0) ? Http::FilterTrailersStatus::Continue
+                              : Http::FilterTrailersStatus::StopIteration;
+  }
+
+  // Called when the filter at `step` calls continueDecoding()/continueEncoding().
+  void onContinue(size_t step) {
+    if (stops_[step] != Stop::None) {
+      resume(step);
+    }
+    // The filter manager continues past the composite filter once no filter in the chain holds the
+    // stream. This also passes on the continuation of a frame that the chain does not hold back
+    // itself, such as 1xx headers.
+    if (std::ranges::none_of(stops_, [](Stop stop) { return stop != Stop::None; })) {
+      Direction::continueIteration(*callbacks_);
+    }
+  }
+
+private:
+  enum class Stop : uint8_t {
+    None,
+    // The filter stopped iteration for the frame it was handed.
+    Single,
+    // The filter stopped all iteration on the headers, and is not handed the body or trailers until
+    // it resumes.
+    AllAndBuffer,
+    AllAndWatermark,
+  };
+
+  Http::StreamFilter& filterAt(size_t step) {
+    return *filters_[Direction::filterIndex(step, filters_.size())];
+  }
+
+  bool stoppedAll(size_t step) const {
+    return stops_[step] == Stop::AllAndBuffer || stops_[step] == Stop::AllAndWatermark;
+  }
+
+  // Hands the headers to the filters from `step` on. Returns false if a filter stopped iteration.
+  bool iterateHeaders(size_t step) {
+    for (; step < filters_.size(); ++step) {
+      switch (Direction::headers(filterAt(step), *headers_, headers_end_stream_)) {
+      case Http::FilterHeadersStatus::Continue:
+        break;
+      case Http::FilterHeadersStatus::ContinueAndDontEndStream:
+        headers_end_stream_ = false;
+        dont_end_stream_ = true;
+        break;
+      case Http::FilterHeadersStatus::StopIteration:
+        stops_[step] = Stop::Single;
+        headers_step_ = step;
+        return false;
+      case Http::FilterHeadersStatus::StopAllIterationAndBuffer:
+        stops_[step] = Stop::AllAndBuffer;
+        headers_step_ = step;
+        return false;
+      case Http::FilterHeadersStatus::StopAllIterationAndWatermark:
+        stops_[step] = Stop::AllAndWatermark;
+        headers_step_ = step;
+        return false;
+      }
+      headers_step_ = step + 1;
+    }
+    return true;
+  }
+
+  // Hands `data` to the filters from `step` on.
+  Http::FilterDataStatus iterateData(size_t step, Buffer::Instance& data, bool end_stream) {
+    for (; step < filters_.size(); ++step) {
+      if (stoppedAll(step)) {
+        buffered_data_step_ = step;
+        return stops_[step] == Stop::AllAndBuffer
+                   ? Http::FilterDataStatus::StopIterationAndBuffer
+                   : Http::FilterDataStatus::StopIterationAndWatermark;
+      }
+      const Http::FilterDataStatus status = Direction::data(filterAt(step), data, end_stream);
+      if (status != Http::FilterDataStatus::Continue) {
+        stops_[step] = Stop::Single;
+        if (status != Http::FilterDataStatus::StopIterationNoBuffer) {
+          buffered_data_step_ = step + 1;
+        }
+        return status;
+      }
+      if (stops_[step] != Stop::None) {
+        resume(step);
+      }
+    }
+    return Http::FilterDataStatus::Continue;
+  }
+
+  // Hands the body buffered by the filter manager to the filters from `step` on.
+  void iterateBufferedData(size_t step) {
+    if (Direction::bufferedData(*callbacks_) == nullptr) {
+      return;
+    }
+    Direction::modifyBufferedData(*callbacks_, [this, step](Buffer::Instance& data) {
+      iterateData(step, data, data_end_stream_);
+    });
+  }
+
+  // Hands the trailers to the filters from `step` on. Returns false if a filter stopped iteration.
+  bool iterateTrailers(size_t step) {
+    for (; step < filters_.size(); ++step) {
+      if (stoppedAll(step)) {
+        trailers_step_ = step;
+        return false;
+      }
+      if (Direction::trailers(filterAt(step), *trailers_) != Http::FilterTrailersStatus::Continue) {
+        stops_[step] = Stop::Single;
+        trailers_step_ = step + 1;
+        return false;
+      }
+      if (stops_[step] != Stop::None) {
+        resume(step);
+      }
+    }
+    return true;
+  }
+
+  // Resumes iteration at the filter after the one at `step`, handing on what it held back.
+  void resume(size_t step) {
+    // A filter that stopped all iteration has not seen the body or the trailers yet.
+    const size_t next_step = stoppedAll(step) ? step : step + 1;
+    stops_[step] = Stop::None;
+    if (headers_ != nullptr && headers_step_ == step) {
+      headers_step_ = step + 1;
+      iterateHeaders(step + 1);
+    }
+    if (buffered_data_step_ == next_step) {
+      buffered_data_step_.reset();
+      iterateBufferedData(next_step);
+    }
+    if (trailers_step_ == next_step) {
+      trailers_step_.reset();
+      iterateTrailers(next_step);
+    }
+  }
+
+  const std::vector<Http::StreamFilterSharedPtr>& filters_;
+  // Whether the filter at each step currently holds the stream.
+  std::vector<Stop> stops_;
+  Callbacks* callbacks_{};
+  HeaderMap* headers_{};
+  bool headers_end_stream_{};
+  bool dont_end_stream_{};
+  // The first step that has not let the headers through.
+  size_t headers_step_{};
+  // Whether the last data frame handed to the chain ended the stream.
+  bool data_end_stream_{};
+  // The first step that has not seen the body buffered by the filter manager for the chain, if the
+  // chain holds it back.
+  std::optional<size_t> buffered_data_step_;
+  TrailerMap* trailers_{};
+  // The first step that has not seen the trailers, if the chain holds them back.
+  std::optional<size_t> trailers_step_;
+};
+
+// Forwards every callback to the composite filter's own callbacks.
+template <class CallbacksType>
+class DelegatedFilterChain::ForwardingCallbacks : public CallbacksType {
+public:
+  explicit ForwardingCallbacks(CallbacksType& parent) : parent_(parent) {}
+
+  // Http::StreamFilterCallbacks
+  OptRef<const Network::Connection> connection() override { return parent_.connection(); }
+  Event::Dispatcher& dispatcher() override { return parent_.dispatcher(); }
+  void resetStream(Http::StreamResetReason reset_reason,
+                   absl::string_view transport_failure_reason) override {
+    parent_.resetStream(reset_reason, transport_failure_reason);
+  }
+  OptRef<const Router::Route> route() override { return parent_.route(); }
+  Router::RouteConstSharedPtr routeSharedPtr() override { return parent_.routeSharedPtr(); }
+  OptRef<const Upstream::ClusterInfo> clusterInfo() override { return parent_.clusterInfo(); }
+  Upstream::ClusterInfoConstSharedPtr clusterInfoSharedPtr() override {
+    return parent_.clusterInfoSharedPtr();
+  }
+  uint64_t streamId() const override { return parent_.streamId(); }
+  StreamInfo::StreamInfo& streamInfo() override { return parent_.streamInfo(); }
+  Tracing::Span& activeSpan() override { return parent_.activeSpan(); }
+  OptRef<const Tracing::Config> tracingConfig() const override { return parent_.tracingConfig(); }
+  const ScopeTrackedObject& scope() override { return parent_.scope(); }
+  void restoreContextOnContinue(ScopeTrackedObjectStack& tracked_object_stack) override {
+    parent_.restoreContextOnContinue(tracked_object_stack);
+  }
+  void resetIdleTimer() override { parent_.resetIdleTimer(); }
+  const Router::RouteSpecificFilterConfig* mostSpecificPerFilterConfig() const override {
+    return parent_.mostSpecificPerFilterConfig();
+  }
+  Router::RouteSpecificFilterConfigs perFilterConfigs() const override {
+    return parent_.perFilterConfigs();
+  }
+  Http::Http1StreamEncoderOptionsOptRef http1StreamEncoderOptions() override {
+    return parent_.http1StreamEncoderOptions();
+  }
+  OptRef<Http::UpstreamStreamFilterCallbacks> upstreamCallbacks() override {
+    return parent_.upstreamCallbacks();
+  }
+  OptRef<Http::DownstreamStreamFilterCallbacks> downstreamCallbacks() override {
+    return parent_.downstreamCallbacks();
+  }
+  absl::string_view filterConfigName() const override { return parent_.filterConfigName(); }
+  Http::RequestHeaderMapOptRef requestHeaders() override { return parent_.requestHeaders(); }
+  Http::RequestTrailerMapOptRef requestTrailers() override { return parent_.requestTrailers(); }
+  Http::ResponseHeaderMapOptRef informationalHeaders() override {
+    return parent_.informationalHeaders();
+  }
+  Http::ResponseHeaderMapOptRef responseHeaders() override { return parent_.responseHeaders(); }
+  Http::ResponseTrailerMapOptRef responseTrailers() override { return parent_.responseTrailers(); }
+  void setBufferLimit(uint64_t limit) override { parent_.setBufferLimit(limit); }
+  uint64_t bufferLimit() override { return parent_.bufferLimit(); }
+
+  // Http::StreamDecoderFilterCallbacks and Http::StreamEncoderFilterCallbacks
+  void sendLocalReply(Http::Code response_code, absl::string_view body_text,
+                      std::function<void(Http::ResponseHeaderMap& headers)> modify_headers,
+                      const std::optional<Grpc::Status::GrpcStatus> grpc_status,
+                      absl::string_view details) override {
+    parent_.sendLocalReply(response_code, body_text, std::move(modify_headers), grpc_status,
+                           details);
+  }
+
+protected:
+  CallbacksType& parent_;
+};
+
+class DelegatedFilterChain::DecoderCallbacks
+    : public ForwardingCallbacks<Http::StreamDecoderFilterCallbacks> {
+public:
+  DecoderCallbacks(Http::StreamDecoderFilterCallbacks& parent,
+                   Iteration<DecodeDirection>& iteration, size_t step)
+      : ForwardingCallbacks<Http::StreamDecoderFilterCallbacks>(parent), iteration_(iteration),
+        step_(step) {}
+
+  // Http::StreamDecoderFilterCallbacks
+  void continueDecoding() override { iteration_.onContinue(step_); }
+  OptRef<Http::WebTransportSession> webTransportSession() override {
+    return parent_.webTransportSession();
+  }
+  const Buffer::Instance* decodingBuffer() override { return parent_.decodingBuffer(); }
+  void modifyDecodingBuffer(std::function<void(Buffer::Instance&)> callback) override {
+    parent_.modifyDecodingBuffer(std::move(callback));
+  }
+  void addDecodedData(Buffer::Instance& data, bool streaming_filter) override {
+    parent_.addDecodedData(data, streaming_filter);
+  }
+  void injectDecodedDataToFilterChain(Buffer::Instance& data, bool end_stream) override {
+    parent_.injectDecodedDataToFilterChain(data, end_stream);
+  }
+  void injectDecodedHeadersToFilterChain(bool end_stream) override {
+    parent_.injectDecodedHeadersToFilterChain(end_stream);
+  }
+  Http::RequestTrailerMap& addDecodedTrailers() override { return parent_.addDecodedTrailers(); }
+  void sendGoAwayAndClose(bool graceful) override { parent_.sendGoAwayAndClose(graceful); }
+  Http::MetadataMapVector& addDecodedMetadata() override { return parent_.addDecodedMetadata(); }
+  void encode1xxHeaders(Http::ResponseHeaderMapPtr&& headers) override {
+    parent_.encode1xxHeaders(std::move(headers));
+  }
+  void encodeHeaders(Http::ResponseHeaderMapPtr&& headers, bool end_stream,
+                     absl::string_view details) override {
+    parent_.encodeHeaders(std::move(headers), end_stream, details);
+  }
+  void encodeData(Buffer::Instance& data, bool end_stream) override {
+    parent_.encodeData(data, end_stream);
+  }
+  void encodeTrailers(Http::ResponseTrailerMapPtr&& trailers) override {
+    parent_.encodeTrailers(std::move(trailers));
+  }
+  void encodeMetadata(Http::MetadataMapPtr&& metadata_map) override {
+    parent_.encodeMetadata(std::move(metadata_map));
+  }
+  void onDecoderFilterAboveWriteBufferHighWatermark() override {
+    parent_.onDecoderFilterAboveWriteBufferHighWatermark();
+  }
+  void onDecoderFilterBelowWriteBufferLowWatermark() override {
+    parent_.onDecoderFilterBelowWriteBufferLowWatermark();
+  }
+  void addDownstreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks& callbacks) override {
+    parent_.addDownstreamWatermarkCallbacks(callbacks);
+  }
+  void removeDownstreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks& callbacks) override {
+    parent_.removeDownstreamWatermarkCallbacks(callbacks);
+  }
+  void addUpstreamWatermarkCallbacks(Http::UpstreamWatermarkCallbacks& callbacks) override {
+    parent_.addUpstreamWatermarkCallbacks(callbacks);
+  }
+  void removeUpstreamWatermarkCallbacks(Http::UpstreamWatermarkCallbacks& callbacks) override {
+    parent_.removeUpstreamWatermarkCallbacks(callbacks);
+  }
+  Buffer::BufferMemoryAccountSharedPtr account() const override { return parent_.account(); }
+  bool recreateStream(const Http::ResponseHeaderMap* original_response_headers) override {
+    return parent_.recreateStream(original_response_headers);
+  }
+  void addUpstreamSocketOptions(const Network::Socket::OptionsSharedPtr& options) override {
+    parent_.addUpstreamSocketOptions(options);
+  }
+  Network::Socket::OptionsSharedPtr getUpstreamSocketOptions() const override {
+    return parent_.getUpstreamSocketOptions();
+  }
+  void setUpstreamOverrideHost(Upstream::LoadBalancerContext::OverrideHost host) override {
+    parent_.setUpstreamOverrideHost(std::move(host));
+  }
+  OptRef<const Upstream::LoadBalancerContext::OverrideHost> upstreamOverrideHost() const override {
+    return parent_.upstreamOverrideHost();
+  }
+  bool shouldLoadShed() const override { return parent_.shouldLoadShed(); }
+
+private:
+  Iteration<DecodeDirection>& iteration_;
+  const size_t step_;
+};
+
+class DelegatedFilterChain::EncoderCallbacks
+    : public ForwardingCallbacks<Http::StreamEncoderFilterCallbacks> {
+public:
+  EncoderCallbacks(Http::StreamEncoderFilterCallbacks& parent,
+                   Iteration<EncodeDirection>& iteration, size_t step)
+      : ForwardingCallbacks<Http::StreamEncoderFilterCallbacks>(parent), iteration_(iteration),
+        step_(step) {}
+
+  // Http::StreamEncoderFilterCallbacks
+  void continueEncoding() override { iteration_.onContinue(step_); }
+  const Buffer::Instance* encodingBuffer() override { return parent_.encodingBuffer(); }
+  void modifyEncodingBuffer(std::function<void(Buffer::Instance&)> callback) override {
+    parent_.modifyEncodingBuffer(std::move(callback));
+  }
+  void addEncodedData(Buffer::Instance& data, bool streaming_filter) override {
+    parent_.addEncodedData(data, streaming_filter);
+  }
+  void injectEncodedDataToFilterChain(Buffer::Instance& data, bool end_stream) override {
+    parent_.injectEncodedDataToFilterChain(data, end_stream);
+  }
+  void injectEncodedHeadersToFilterChain(bool end_stream) override {
+    parent_.injectEncodedHeadersToFilterChain(end_stream);
+  }
+  Http::ResponseTrailerMap& addEncodedTrailers() override { return parent_.addEncodedTrailers(); }
+  void addEncodedMetadata(Http::MetadataMapPtr&& metadata_map) override {
+    parent_.addEncodedMetadata(std::move(metadata_map));
+  }
+  void onEncoderFilterAboveWriteBufferHighWatermark() override {
+    parent_.onEncoderFilterAboveWriteBufferHighWatermark();
+  }
+  void onEncoderFilterBelowWriteBufferLowWatermark() override {
+    parent_.onEncoderFilterBelowWriteBufferLowWatermark();
+  }
+
+private:
+  Iteration<EncodeDirection>& iteration_;
+  const size_t step_;
+};
+
+DelegatedFilterChain::DelegatedFilterChain(std::vector<Http::StreamFilterSharedPtr> filters)
+    : filters_(std::move(filters)),
+      resume_iteration_(Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.composite_filter_chain_resume_iteration")) {
+  if (resume_iteration_) {
+    decode_iteration_ = std::make_unique<Iteration<DecodeDirection>>(filters_);
+    encode_iteration_ = std::make_unique<Iteration<EncodeDirection>>(filters_);
+  }
+}
+
+DelegatedFilterChain::~DelegatedFilterChain() = default;
+
+// When resume_iteration_ is false, decode operations iterate filters in order from first to last,
+// encode operations iterate filters in reverse order from last to first, and every filter is
+// handed the composite filter's own callbacks.
 Http::FilterHeadersStatus DelegatedFilterChain::decodeHeaders(Http::RequestHeaderMap& headers,
                                                               bool end_stream) {
+  if (resume_iteration_) {
+    return decode_iteration_->onHeaders(headers, end_stream);
+  }
   for (auto& filter : filters_) {
     auto status = filter->decodeHeaders(headers, end_stream);
     if (status != Http::FilterHeadersStatus::Continue) {
@@ -405,6 +873,9 @@ Http::FilterHeadersStatus DelegatedFilterChain::decodeHeaders(Http::RequestHeade
 }
 
 Http::FilterDataStatus DelegatedFilterChain::decodeData(Buffer::Instance& data, bool end_stream) {
+  if (resume_iteration_) {
+    return decode_iteration_->onData(data, end_stream);
+  }
   for (auto& filter : filters_) {
     auto status = filter->decodeData(data, end_stream);
     if (status != Http::FilterDataStatus::Continue) {
@@ -415,6 +886,9 @@ Http::FilterDataStatus DelegatedFilterChain::decodeData(Buffer::Instance& data, 
 }
 
 Http::FilterTrailersStatus DelegatedFilterChain::decodeTrailers(Http::RequestTrailerMap& trailers) {
+  if (resume_iteration_) {
+    return decode_iteration_->onTrailers(trailers);
+  }
   for (auto& filter : filters_) {
     auto status = filter->decodeTrailers(trailers);
     if (status != Http::FilterTrailersStatus::Continue) {
@@ -436,8 +910,18 @@ Http::FilterMetadataStatus DelegatedFilterChain::decodeMetadata(Http::MetadataMa
 
 void DelegatedFilterChain::setDecoderFilterCallbacks(
     Http::StreamDecoderFilterCallbacks& callbacks) {
-  for (auto& filter : filters_) {
-    filter->setDecoderFilterCallbacks(callbacks);
+  if (!resume_iteration_) {
+    for (auto& filter : filters_) {
+      filter->setDecoderFilterCallbacks(callbacks);
+    }
+    return;
+  }
+  decode_iteration_->setCallbacks(callbacks);
+  decoder_callbacks_.reserve(filters_.size());
+  for (size_t i = 0; i < filters_.size(); ++i) {
+    decoder_callbacks_.push_back(
+        std::make_unique<DecoderCallbacks>(callbacks, *decode_iteration_, i));
+    filters_[i]->setDecoderFilterCallbacks(*decoder_callbacks_.back());
   }
 }
 
@@ -461,7 +945,9 @@ DelegatedFilterChain::encode1xxHeaders(Http::ResponseHeaderMap& headers) {
 
 Http::FilterHeadersStatus DelegatedFilterChain::encodeHeaders(Http::ResponseHeaderMap& headers,
                                                               bool end_stream) {
-  // Encode operations iterate in reverse order.
+  if (resume_iteration_) {
+    return encode_iteration_->onHeaders(headers, end_stream);
+  }
   for (auto& filter : std::ranges::reverse_view(filters_)) {
     auto status = filter->encodeHeaders(headers, end_stream);
     if (status != Http::FilterHeadersStatus::Continue) {
@@ -472,7 +958,9 @@ Http::FilterHeadersStatus DelegatedFilterChain::encodeHeaders(Http::ResponseHead
 }
 
 Http::FilterDataStatus DelegatedFilterChain::encodeData(Buffer::Instance& data, bool end_stream) {
-  // Encode operations iterate in reverse order.
+  if (resume_iteration_) {
+    return encode_iteration_->onData(data, end_stream);
+  }
   for (auto& filter : std::ranges::reverse_view(filters_)) {
     auto status = filter->encodeData(data, end_stream);
     if (status != Http::FilterDataStatus::Continue) {
@@ -484,7 +972,9 @@ Http::FilterDataStatus DelegatedFilterChain::encodeData(Buffer::Instance& data, 
 
 Http::FilterTrailersStatus
 DelegatedFilterChain::encodeTrailers(Http::ResponseTrailerMap& trailers) {
-  // Encode operations iterate in reverse order.
+  if (resume_iteration_) {
+    return encode_iteration_->onTrailers(trailers);
+  }
   for (auto& filter : std::ranges::reverse_view(filters_)) {
     auto status = filter->encodeTrailers(trailers);
     if (status != Http::FilterTrailersStatus::Continue) {
@@ -507,8 +997,19 @@ Http::FilterMetadataStatus DelegatedFilterChain::encodeMetadata(Http::MetadataMa
 
 void DelegatedFilterChain::setEncoderFilterCallbacks(
     Http::StreamEncoderFilterCallbacks& callbacks) {
-  for (auto& filter : filters_) {
-    filter->setEncoderFilterCallbacks(callbacks);
+  if (!resume_iteration_) {
+    for (auto& filter : filters_) {
+      filter->setEncoderFilterCallbacks(callbacks);
+    }
+    return;
+  }
+  encode_iteration_->setCallbacks(callbacks);
+  encoder_callbacks_.reserve(filters_.size());
+  for (size_t i = 0; i < filters_.size(); ++i) {
+    // Encoding reaches the filter at index i at step size - 1 - i.
+    encoder_callbacks_.push_back(
+        std::make_unique<EncoderCallbacks>(callbacks, *encode_iteration_, filters_.size() - 1 - i));
+    filters_[i]->setEncoderFilterCallbacks(*encoder_callbacks_.back());
   }
 }
 
