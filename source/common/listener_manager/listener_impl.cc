@@ -842,10 +842,14 @@ ListenerImpl::buildUdpListenerFactory(const envoy::config::listener::v3::Listene
           "doesn't work with connection balancer.");
     }
     absl::Status creation_status = absl::OkStatus();
-    udp_listener_config_->listener_factory_ = std::make_unique<Quic::ActiveQuicListenerFactory>(
+    auto cert_compression =
+        Quic::ActiveQuicListenerFactory::certCompressionForListener(config, validation_visitor_);
+    RETURN_IF_NOT_OK_REF(cert_compression.status());
+    auto quic_listener_factory = std::make_unique<Quic::ActiveQuicListenerFactory>(
         config.udp_listener_config().quic_options(), concurrency, quic_stat_names_,
-        validation_visitor_, *listener_factory_context_, creation_status);
+        validation_visitor_, *listener_factory_context_, *cert_compression, creation_status);
     RETURN_IF_NOT_OK(creation_status);
+    udp_listener_config_->listener_factory_ = std::move(quic_listener_factory);
 
     if (config.udp_listener_config().has_udp_packet_packet_writer_config()) {
       auto* quic_packet_writer_factory_factory =
@@ -1314,6 +1318,21 @@ ListenerImpl::supportUpdateFilterChain(const envoy::config::listener::v3::Listen
     return InPlaceUpdate::None;
   }
 
+#ifdef ENVOY_ENABLE_QUIC
+  // In place updates keep the QUIC listener's SSL_CTX, where certificate compression is set.
+  if (new_config.udp_listener_config().has_quic_options()) {
+    const auto* quic_listener_factory = udp_listener_config_ == nullptr
+                                            ? nullptr
+                                            : dynamic_cast<const Quic::ActiveQuicListenerFactory*>(
+                                                  udp_listener_config_->listener_factory_.get());
+    const auto new_compression = Quic::ActiveQuicListenerFactory::certCompressionForListener(
+        new_config, validation_visitor_);
+    if (quic_listener_factory == nullptr || !new_compression.ok() ||
+        quic_listener_factory->certCompression() != *new_compression) {
+      return InPlaceUpdate::None;
+    }
+  }
+#endif
   if (ListenerMessageUtil::filterChainOnlyChange(configInternal(), new_config)) {
     // We need to calculate the reuse port's default value then ensure whether it is changed or not.
     // Since reuse port's default value isn't the YAML bool field default value. When

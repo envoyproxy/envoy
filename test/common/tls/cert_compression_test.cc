@@ -34,8 +34,8 @@ class RegisteredSsl {
 public:
   RegisteredSsl() {
     ctx_.reset(SSL_CTX_new(TLS_method()));
-    CertCompression::registerBrotli(ctx_.get());
-    CertCompression::registerZlib(ctx_.get());
+    CertCompression::registerAlgorithms(ctx_.get(), CertCompression::Mode::Compress,
+                                        {/*brotli=*/true, /*zlib=*/true});
     ssl_.reset(SSL_new(ctx_.get()));
   }
   SSL* get() const { return ssl_.get(); }
@@ -300,8 +300,8 @@ bssl::UniquePtr<SSL_CTX> makeCompressionServerCtx(X509* cert, EVP_PKEY* key) {
   RELEASE_ASSERT(SSL_CTX_set_max_proto_version(ctx.get(), TLS1_3_VERSION) == 1, "");
   RELEASE_ASSERT(SSL_CTX_use_certificate(ctx.get(), cert) == 1, "use_certificate failed");
   RELEASE_ASSERT(SSL_CTX_use_PrivateKey(ctx.get(), key) == 1, "use_PrivateKey failed");
-  CertCompression::registerBrotli(ctx.get());
-  CertCompression::registerZlib(ctx.get());
+  CertCompression::registerAlgorithms(ctx.get(), CertCompression::Mode::Compress,
+                                      {/*brotli=*/true, /*zlib=*/true});
   return ctx;
 }
 
@@ -404,38 +404,6 @@ TEST(CertCompressionMatrixTest, CorrectCertPerAlgorithmAcrossHandshakes) {
   }
 }
 #endif // ENVOY_SSL_OPENSSL
-
-//
-// Registration Tests
-// These tests verify that the compression algorithms can be registered with SSL_CTX
-//
-
-class CertCompressionRegistrationTest : public testing::Test {
-protected:
-  void SetUp() override {
-    ssl_ctx_.reset(SSL_CTX_new(TLS_method()));
-    ASSERT_NE(nullptr, ssl_ctx_.get());
-  }
-
-  bssl::UniquePtr<SSL_CTX> ssl_ctx_;
-};
-
-TEST_F(CertCompressionRegistrationTest, RegisterBrotli) {
-  // Verify brotli registration succeeds without crashing
-  EXPECT_NO_THROW(CertCompression::registerBrotli(ssl_ctx_.get()));
-}
-
-TEST_F(CertCompressionRegistrationTest, RegisterZlib) {
-  // Verify zlib registration succeeds without crashing
-  EXPECT_NO_THROW(CertCompression::registerZlib(ssl_ctx_.get()));
-}
-
-TEST_F(CertCompressionRegistrationTest, RegisterAllAlgorithms) {
-  // Verify all algorithms can be registered on the same context
-  // Order matters: brotli > zlib (by priority)
-  EXPECT_NO_THROW(CertCompression::registerBrotli(ssl_ctx_.get()));
-  EXPECT_NO_THROW(CertCompression::registerZlib(ssl_ctx_.get()));
-}
 
 } // namespace Tls
 } // namespace TransportSockets

@@ -23,6 +23,8 @@
 #include "absl/strings/match.h"
 #include "quiche/quic/core/quic_packet_writer_wrapper.h"
 #include "quiche/quic/test_tools/quic_connection_peer.h"
+#include "udpa/type/v1/typed_struct.pb.h"
+#include "xds/type/v3/typed_struct.pb.h"
 
 namespace Envoy {
 
@@ -34,6 +36,31 @@ using testing::Ge;
 namespace Quic {
 
 namespace {
+
+enum class QuicTransportConfigWrapper { None, Xds, Udpa };
+
+void wrapQuicTransportSocketConfig(envoy::config::listener::v3::FilterChain& filter_chain,
+                                   QuicTransportConfigWrapper wrapper) {
+  if (wrapper == QuicTransportConfigWrapper::None) {
+    return;
+  }
+  auto* transport_socket = filter_chain.mutable_transport_socket();
+  const auto quic_config = MessageUtil::anyConvert<
+      envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport>(
+      transport_socket->typed_config());
+  const auto pack = [&](auto& typed_struct) {
+    typed_struct.set_type_url(transport_socket->typed_config().type_url());
+    MessageUtil::jsonConvert(quic_config, *typed_struct.mutable_value());
+    std::ignore = transport_socket->mutable_typed_config()->PackFrom(typed_struct);
+  };
+  if (wrapper == QuicTransportConfigWrapper::Xds) {
+    xds::type::v3::TypedStruct typed_struct;
+    pack(typed_struct);
+  } else {
+    udpa::type::v1::TypedStruct typed_struct;
+    pack(typed_struct);
+  }
+}
 
 bool dualStackUdpIsBindable() {
   const auto address = Network::Test::getAnyAddress(Network::Address::IpVersion::v6, true);
@@ -218,8 +245,6 @@ TEST_P(QuicHttpIntegrationTest, RuntimeEnableDraft29) {
 }
 
 TEST_P(QuicHttpIntegrationTest, CertCompressionEnabled) {
-  // Brotli certificate compression is opt-in, so enable the runtime guard explicitly to exercise
-  // the brotli compression path.
   config_helper_.addRuntimeOverride("envoy.reloadable_features.tls_certificate_compression_brotli",
                                     "true");
   initialize();
@@ -228,6 +253,82 @@ TEST_P(QuicHttpIntegrationTest, CertCompressionEnabled) {
       Envoy::ExpectedLogMessages({{"trace", "Cert brotli compression successful"},
                                   {"trace", "Cert brotli decompression successful"}}),
       { testRouterHeaderOnlyRequestAndResponse(); });
+}
+
+TEST_P(QuicHttpIntegrationTest, CertCompressionDefaultsToZlib) {
+  initialize();
+  transport_socket_factory_.reset(static_cast<QuicClientTransportSocketFactory*>(
+      IntegrationUtil::createQuicUpstreamTransportSocketFactory(*api_, clientTlsStatsStore(),
+                                                                context_manager_, thread_local_,
+                                                                ssl_client_option_.setAlpn(true))
+          .release()));
+  EXPECT_LOG_CONTAINS_ALL_OF(
+      Envoy::ExpectedLogMessages({{"trace", "Cert zlib compression successful"},
+                                  {"trace", "Cert zlib decompression successful"}}),
+      { testRouterHeaderOnlyRequestAndResponse(); });
+}
+
+TEST_P(QuicHttpIntegrationTest, CertCompressionExplicitBrotli) {
+  envoy::extensions::transport_sockets::tls::v3::CertificateCompression compression;
+  compression.mutable_brotli()->set_value(true);
+  configureCertificateCompression(compression);
+  ssl_client_option_.setCertificateCompression(compression);
+  initialize();
+  EXPECT_LOG_CONTAINS_ALL_OF(
+      Envoy::ExpectedLogMessages({{"trace", "Cert brotli compression successful"},
+                                  {"trace", "Cert brotli decompression successful"}}),
+      { testRouterHeaderOnlyRequestAndResponse(); });
+}
+
+TEST_P(QuicHttpIntegrationTest, CertCompressionListenerDisabled) {
+  envoy::extensions::transport_sockets::tls::v3::CertificateCompression compression;
+  compression.mutable_zlib()->set_value(false);
+  configureCertificateCompression(compression);
+  initialize();
+  EXPECT_LOG_NOT_CONTAINS("trace", "compression successful",
+                          { testRouterHeaderOnlyRequestAndResponse(); });
+}
+
+TEST_P(QuicHttpIntegrationTest, CertCompressionListenerDisabledXdsTypedStruct) {
+  envoy::extensions::transport_sockets::tls::v3::CertificateCompression compression;
+  compression.mutable_zlib()->set_value(false);
+  configureCertificateCompression(compression);
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    wrapQuicTransportSocketConfig(
+        *bootstrap.mutable_static_resources()->mutable_listeners(0)->mutable_filter_chains(0),
+        QuicTransportConfigWrapper::Xds);
+  });
+  initialize();
+  EXPECT_LOG_NOT_CONTAINS("trace", "compression successful",
+                          { testRouterHeaderOnlyRequestAndResponse(); });
+}
+
+TEST_P(QuicHttpIntegrationTest, CertCompressionListenerDisabledUdpaTypedStruct) {
+  envoy::extensions::transport_sockets::tls::v3::CertificateCompression compression;
+  compression.mutable_zlib()->set_value(false);
+  configureCertificateCompression(compression);
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    wrapQuicTransportSocketConfig(
+        *bootstrap.mutable_static_resources()->mutable_listeners(0)->mutable_filter_chains(0),
+        QuicTransportConfigWrapper::Udpa);
+  });
+  initialize();
+  EXPECT_LOG_NOT_CONTAINS("trace", "compression successful",
+                          { testRouterHeaderOnlyRequestAndResponse(); });
+}
+
+TEST_P(QuicHttpIntegrationTest, CertCompressionClientDisabled) {
+  envoy::extensions::transport_sockets::tls::v3::CertificateCompression compression;
+  compression.mutable_zlib()->set_value(false);
+  ssl_client_option_.setCertificateCompression(compression);
+  initialize();
+  transport_socket_factory_.reset(static_cast<QuicClientTransportSocketFactory*>(
+      IntegrationUtil::createQuicUpstreamTransportSocketFactory(*api_, clientTlsStatsStore(),
+                                                                context_manager_, thread_local_,
+                                                                ssl_client_option_.setAlpn(true))
+          .release()));
+  EXPECT_LOG_NOT_CONTAINS("trace", "compression successful",
+                          { testRouterHeaderOnlyRequestAndResponse(); });
 }
 
 TEST_P(QuicHttpIntegrationTest, ZeroRtt) {
@@ -1708,6 +1809,130 @@ public:
 INSTANTIATE_TEST_SUITE_P(QuicHttpIntegrationTests, QuicInplaceLdsIntegrationTest,
                          testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                          TestUtility::ipTestParamsToString);
+
+TEST_P(QuicInplaceLdsIntegrationTest, CertCompressionUpdateReplacesListener) {
+  configureTlsOptions(false, false);
+  inplaceInitialize(true);
+
+  EXPECT_LOG_CONTAINS_ALL_OF(
+      Envoy::ExpectedLogMessages({{"trace", "Cert zlib compression successful"},
+                                  {"trace", "Cert zlib decompression successful"}}),
+      {
+        auto client =
+            makeHttpConnection(makeClientConnectionWithHost(lookupPort("http"), "www.lyft.com"));
+        makeRequestAndWaitForResponse(*client);
+        client->close();
+      });
+
+  const auto in_place_updates =
+      test_server_->counter("listener_manager.listener_in_place_updated")->value();
+  const auto listener_creations =
+      test_server_->counter("listener_manager.listener_create_success")->value();
+  ConfigHelper updated_config(version_, config_helper_.bootstrap());
+  envoy::extensions::transport_sockets::tls::v3::CertificateCompression compression;
+  compression.mutable_zlib()->set_value(false);
+  configureCertificateCompression(compression, &updated_config);
+  updated_config.setLds("1");
+  test_server_->waitForCounter("listener_manager.listener_create_success",
+                               Ge(listener_creations + concurrency_));
+  EXPECT_EQ(in_place_updates,
+            test_server_->counter("listener_manager.listener_in_place_updated")->value());
+
+  EXPECT_LOG_NOT_CONTAINS("trace", "compression successful", {
+    auto client = makeHttpConnection(makeClientConnectionWithHost(lookupPort("http"), "lyft.com"));
+    makeRequestAndWaitForResponse(*client);
+    client->close();
+  });
+}
+
+TEST_P(QuicInplaceLdsIntegrationTest, CertCompressionRuntimeUpdateReplacesListener) {
+  configureTlsOptions(false, false);
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.tls_certificate_compression_brotli",
+                                    "true");
+  envoy::extensions::transport_sockets::tls::v3::CertificateCompression compression;
+  compression.mutable_brotli()->set_value(true);
+  ssl_client_option_.setCertificateCompression(compression);
+  inplaceInitialize(true);
+
+  EXPECT_LOG_CONTAINS_ALL_OF(
+      Envoy::ExpectedLogMessages({{"trace", "Cert brotli compression successful"},
+                                  {"trace", "Cert brotli decompression successful"}}),
+      {
+        auto client =
+            makeHttpConnection(makeClientConnectionWithHost(lookupPort("http"), "www.lyft.com"));
+        makeRequestAndWaitForResponse(*client);
+        client->close();
+      });
+
+  const auto runtime_response = IntegrationUtil::makeSingleRequest(
+      lookupPort("admin"), "POST",
+      "/runtime_modify?envoy.reloadable_features.tls_certificate_compression_brotli=false", "",
+      Http::CodecType::HTTP1, version_);
+  ASSERT_TRUE(runtime_response->complete());
+  ASSERT_EQ("200", runtime_response->headers().getStatusValue());
+
+  const auto in_place_updates =
+      test_server_->counter("listener_manager.listener_in_place_updated")->value();
+  const auto listener_creations =
+      test_server_->counter("listener_manager.listener_create_success")->value();
+  ConfigHelper updated_config(version_, config_helper_.bootstrap());
+  compression.mutable_brotli()->set_value(false);
+  configureCertificateCompression(compression, &updated_config);
+  updated_config.setLds("1");
+  test_server_->waitForCounter("listener_manager.listener_create_success",
+                               Ge(listener_creations + concurrency_));
+  EXPECT_EQ(in_place_updates,
+            test_server_->counter("listener_manager.listener_in_place_updated")->value());
+
+  EXPECT_LOG_CONTAINS_ALL_OF(
+      Envoy::ExpectedLogMessages({{"trace", "Cert zlib compression successful"},
+                                  {"trace", "Cert zlib decompression successful"}}),
+      {
+        auto client =
+            makeHttpConnection(makeClientConnectionWithHost(lookupPort("http"), "lyft.com"));
+        makeRequestAndWaitForResponse(*client);
+        client->close();
+      });
+}
+
+TEST_P(QuicInplaceLdsIntegrationTest, CertCompressionFilterChainsDisagree) {
+  inplaceInitialize(true);
+  uint32_t rejected_updates = 0;
+  for (const auto wrapper : {QuicTransportConfigWrapper::None, QuicTransportConfigWrapper::Xds,
+                             QuicTransportConfigWrapper::Udpa}) {
+    for (const bool update_default : {false, true}) {
+      ConfigHelper updated_config(version_, config_helper_.bootstrap());
+      updated_config.addConfigModifier(
+          [update_default, wrapper](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+            auto* listener = bootstrap.mutable_static_resources()->mutable_listeners(0);
+            auto* filter_chain = update_default ? listener->mutable_default_filter_chain()
+                                                : listener->mutable_filter_chains(1);
+            auto* transport_socket = filter_chain->mutable_transport_socket();
+            auto quic_config = MessageUtil::anyConvert<
+                envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport>(
+                transport_socket->typed_config());
+            quic_config.mutable_downstream_tls_context()
+                ->mutable_common_tls_context()
+                ->mutable_certificate_compression()
+                ->mutable_zlib()
+                ->set_value(false);
+            std::ignore = transport_socket->mutable_typed_config()->PackFrom(quic_config);
+            wrapQuicTransportSocketConfig(*filter_chain, wrapper);
+          });
+      updated_config.setLds(absl::StrCat(++rejected_updates));
+      test_server_->waitForCounter("listener_manager.lds.update_rejected", Ge(rejected_updates));
+    }
+  }
+  EXPECT_LOG_CONTAINS_ALL_OF(
+      Envoy::ExpectedLogMessages({{"trace", "Cert zlib compression successful"},
+                                  {"trace", "Cert zlib decompression successful"}}),
+      {
+        auto client =
+            makeHttpConnection(makeClientConnectionWithHost(lookupPort("http"), "lyft.com"));
+        makeRequestAndWaitForResponse(*client);
+        client->close();
+      });
+}
 
 TEST_P(QuicInplaceLdsIntegrationTest, ReloadConfigUpdateNonDefaultFilterChain) {
   inplaceInitialize(/*add_default_filter_chain=*/false);
