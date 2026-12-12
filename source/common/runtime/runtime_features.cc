@@ -236,6 +236,7 @@ RUNTIME_GUARD(envoy_reloadable_features_rbac_respect_ignore_path_parameters);
 RUNTIME_GUARD(envoy_reloadable_features_re2_use_latin1_mode);
 RUNTIME_GUARD(envoy_reloadable_features_report_load_for_non_zero_stats);
 RUNTIME_GUARD(envoy_reloadable_features_response_headers_to_remove_on_1xx);
+RUNTIME_GUARD(envoy_reloadable_features_retain_evictable_scope_stats_until_eviction);
 // On a cluster update, reuse the previous version's transport socket factory for each named
 // transport_socket_matches entry whose transport_socket config is unchanged. Disable to build a
 // new factory for every entry.
