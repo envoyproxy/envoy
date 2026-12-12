@@ -972,10 +972,17 @@ bool Filter::continueDecodeHeaders(Http::RequestHeaderMap& headers, bool end_str
       // NOLINTNEXTLINE(bugprone-use-after-move)
       shadow_headers = Http::createHeaderMap<Http::RequestHeaderMapImpl>(*original_shadow_headers);
     }
+    if (shadow_policy.timeout().has_value() || shadow_policy.retryPolicy() != nullptr) {
+      // With respect_expected_rq_timeout, the mirror's router would take its timeout from the
+      // headers of the primary request, which may hold the primary's per try timeout, instead of
+      // the timeout covering all the mirror attempts. The header mutations can still set them.
+      shadow_headers->removeEnvoyExpectedRequestTimeoutMs();
+      shadow_headers->removeEnvoyUpstreamRequestTimeoutMs();
+    }
     applyShadowPolicyHeaders(shadow_policy, *shadow_headers);
     auto options =
         Http::AsyncClient::RequestOptions()
-            .setTimeout(timeout_.global_timeout_)
+            .setTimeout(shadow_policy.timeout().value_or(timeout_.global_timeout_))
             .setParentSpan(callbacks_->activeSpan())
             .setChildSpanName("mirror")
             .setSampled(shadow_policy.traceSampled())
@@ -992,6 +999,11 @@ bool Filter::continueDecodeHeaders(Http::RequestHeaderMap& headers, bool end_str
             .setDiscardResponseBody(true)
             .setFilterConfig(config_)
             .setParentContext(Http::AsyncClient::ParentContext{&callbacks_->streamInfo()});
+    if (shadow_policy.retryPolicy() != nullptr) {
+      // TODO(wdauchy): share the body with the primary's buffer, e.g. via ref-counted read-only
+      // slices, instead of a copy per mirror.
+      options.setRetryPolicy(shadow_policy.retryPolicy()).setBufferBodyForRetry(!end_stream);
+    }
 
     // The last policy can move the metadata since no later policy needs it.
     if (shadow_metadata.has_value()) {
@@ -1261,7 +1273,7 @@ Http::FilterDataStatus Filter::decodeData(Buffer::Instance& data, bool end_strea
       // Drop any body buffered on earlier frames instead of keeping this frame.
       dropKeptBody(callbacks_->decodingBuffer(), data);
     } else {
-      // If we are potentially going to retry or buffer shadow this request we need to buffer.
+      // If we are potentially going to retry or redirect this request we need to buffer.
       // This will not cause the connection manager to 413 because before we hit the
       // buffer limit we give up on retries and buffering. We must buffer using addDecodedData()
       // so that all buffered data is available by the time we do request complete processing and
@@ -1470,8 +1482,10 @@ void Filter::onRequestComplete() {
 
   // Possible that we got an immediate reset. An upstream HTTP filter local reply on the last
   // request frame can also be retried synchronously, leaving no upstream request but a pending
-  // retry, which still needs the global timeout.
-  if (!upstream_requests_.empty() || pending_retries_ > 0) {
+  // retry. A retry waiting for its backoff timer still needs the global timeout, which
+  // continueDoRetry() does not arm. completeRetry() cancels the backoff timer but does not clear
+  // pending_retries_, hence the retry_complete_ check.
+  if (!upstream_requests_.empty() || (pending_retries_ > 0 && !retry_complete_)) {
     // Even if we got an immediate reset, we could still shadow, but that is a riskier change and
     // seems unnecessary right now.
     if (timeout_.global_timeout_.count() > 0 && !response_timeout_) {
