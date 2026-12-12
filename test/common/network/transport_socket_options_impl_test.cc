@@ -375,6 +375,97 @@ TEST_F(TransportSocketOptionsImplTest, ServerNameDecoratingTransportSocketOption
   EXPECT_TRUE(decorated.downstreamSharedFilterStateObjects().empty());
 }
 
+TEST(PeerAddressDecoratingTransportSocketOptionsTest, OverridesPeerAddressAndForwardsTheRest) {
+  const auto peer = std::make_shared<Address::Ipv4Instance>("10.0.0.1", 9001);
+  const auto proxy = std::make_shared<Address::Ipv4Instance>("10.0.0.9", 3128);
+  auto inner = std::make_shared<TransportSocketOptionsImpl>(
+      "www.example.com", std::vector<std::string>{"san"}, std::vector<std::string>{"h2"},
+      std::vector<std::string>{"http/1.1"}, std::nullopt,
+      std::make_unique<StreamInfo::FilterState::Objects>(),
+      std::make_unique<TransportSocketOptions::Http11ProxyInfo>("target:443", proxy));
+
+  const PeerAddressDecoratingTransportSocketOptions decorated(peer, inner);
+  EXPECT_EQ(peer, decorated.peerAddressOverride());
+  EXPECT_EQ(inner->serverNameOverride(), decorated.serverNameOverride());
+  EXPECT_EQ(inner->verifySubjectAltNameListOverride(),
+            decorated.verifySubjectAltNameListOverride());
+  EXPECT_EQ(inner->applicationProtocolListOverride(), decorated.applicationProtocolListOverride());
+  EXPECT_EQ(inner->applicationProtocolFallback(), decorated.applicationProtocolFallback());
+  EXPECT_EQ(std::nullopt, decorated.proxyProtocolOptions());
+  ASSERT_TRUE(decorated.http11ProxyInfo().has_value());
+  EXPECT_EQ("target:443", decorated.http11ProxyInfo()->hostname);
+  EXPECT_EQ(proxy, decorated.http11ProxyInfo()->proxy_address);
+  EXPECT_EQ(&inner->downstreamSharedFilterStateObjects(),
+            &decorated.downstreamSharedFilterStateObjects());
+}
+
+TEST(PeerAddressDecoratingTransportSocketOptionsTest, NullInnerOptionsUseDefaults) {
+  const auto peer = std::make_shared<Address::Ipv4Instance>("10.0.0.1", 9001);
+  const PeerAddressDecoratingTransportSocketOptions decorated(peer, nullptr);
+  EXPECT_EQ(peer, decorated.peerAddressOverride());
+  EXPECT_EQ(std::nullopt, decorated.serverNameOverride());
+  EXPECT_TRUE(decorated.verifySubjectAltNameListOverride().empty());
+  EXPECT_TRUE(decorated.applicationProtocolListOverride().empty());
+  EXPECT_TRUE(decorated.applicationProtocolFallback().empty());
+  EXPECT_EQ(std::nullopt, decorated.proxyProtocolOptions());
+  EXPECT_FALSE(decorated.http11ProxyInfo().has_value());
+  EXPECT_TRUE(decorated.downstreamSharedFilterStateObjects().empty());
+}
+
+TEST(PeerAddressDecoratingTransportSocketOptionsTest, OtherDecoratorsForwardPeerAddress) {
+  const auto peer = std::make_shared<Address::Ipv4Instance>("10.0.0.1", 9001);
+  const auto inner = std::make_shared<PeerAddressDecoratingTransportSocketOptions>(peer, nullptr);
+  EXPECT_EQ(
+      peer,
+      ServerNameDecoratingTransportSocketOptions("www.example.com", inner).peerAddressOverride());
+  EXPECT_EQ(peer, AlpnDecoratingTransportSocketOptions({"h2"}, inner).peerAddressOverride());
+  EXPECT_EQ(nullptr, TransportSocketOptionsImpl().peerAddressOverride());
+}
+
+TEST(TransportSocketOptionsUtilityTest, WithPeerAddressKeepsOptionsForTheHostAddress) {
+  const auto host_address = std::make_shared<Address::Ipv4Instance>("10.0.0.1", 9000);
+  // A different instance with the same value is the host's address too.
+  const auto peer = std::make_shared<Address::Ipv4Instance>("10.0.0.1", 9000);
+  const auto options = std::make_shared<TransportSocketOptionsImpl>("www.example.com");
+
+  EXPECT_EQ(options, TransportSocketOptionsUtility::withPeerAddress(options, peer, host_address));
+  EXPECT_EQ(nullptr, TransportSocketOptionsUtility::withPeerAddress(nullptr, peer, host_address));
+}
+
+TEST(TransportSocketOptionsUtilityTest, WithPeerAddressOverridesAnotherAddress) {
+  const auto host_address = std::make_shared<Address::Ipv4Instance>("10.0.0.1", 9000);
+  const auto options = std::make_shared<TransportSocketOptionsImpl>("www.example.com");
+
+  for (const auto& peer : std::vector<Address::InstanceConstSharedPtr>{
+           std::make_shared<Address::Ipv4Instance>("10.0.0.1", 9001),
+           std::make_shared<Address::Ipv4Instance>("10.0.0.2", 9000)}) {
+    const auto decorated =
+        TransportSocketOptionsUtility::withPeerAddress(options, peer, host_address);
+    ASSERT_NE(nullptr, decorated);
+    EXPECT_EQ(peer, decorated->peerAddressOverride()) << peer->asString();
+    EXPECT_EQ(options->serverNameOverride(), decorated->serverNameOverride());
+  }
+}
+
+TEST(TransportSocketOptionsUtilityTest, WithPeerAddressOverridesWhenTheHostAddressIsUnknown) {
+  const auto peer = std::make_shared<Address::Ipv4Instance>("10.0.0.1", 9000);
+  const auto decorated = TransportSocketOptionsUtility::withPeerAddress(nullptr, peer, nullptr);
+  ASSERT_NE(nullptr, decorated);
+  EXPECT_EQ(peer, decorated->peerAddressOverride());
+}
+
+TEST(TransportSocketOptionsUtilityTest, WithPeerAddressReplacesAnEarlierOverride) {
+  const auto host_address = std::make_shared<Address::Ipv4Instance>("10.0.0.1", 9000);
+  const auto earlier = std::make_shared<PeerAddressDecoratingTransportSocketOptions>(
+      std::make_shared<Address::Ipv4Instance>("10.0.0.1", 9001), nullptr);
+
+  // Dialing the host's own address must not keep the override of an earlier dial.
+  const auto decorated =
+      TransportSocketOptionsUtility::withPeerAddress(earlier, host_address, host_address);
+  ASSERT_NE(nullptr, decorated);
+  EXPECT_EQ(host_address, decorated->peerAddressOverride());
+}
+
 } // namespace
 } // namespace Network
 } // namespace Envoy

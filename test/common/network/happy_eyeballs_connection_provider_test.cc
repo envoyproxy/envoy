@@ -4,7 +4,14 @@
 
 #include "source/common/network/address_impl.h"
 #include "source/common/network/happy_eyeballs_connection_impl.h"
+#include "source/common/network/transport_socket_options_impl.h"
 
+#include "test/mocks/event/mocks.h"
+#include "test/mocks/network/transport_socket.h"
+#include "test/mocks/upstream/cluster_info.h"
+#include "test/mocks/upstream/host.h"
+
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
 namespace Envoy {
@@ -242,6 +249,49 @@ TEST_F(HappyEyeballsConnectionProviderTest, SortAddressesWithNonIpFamilies) {
   expected = {pipe_1,  pipe_2,     pipe_3,  ip_v6_1,   internal_1,
               ip_v6_2, internal_2, ip_v6_3, internal_3};
   EXPECT_EQ(expected, HappyEyeballsConnectionProvider::sortAddresses(mixed, config));
+}
+
+TEST_F(HappyEyeballsConnectionProviderTest, EachAttemptReportsItsAddressAsPeer) {
+  const Address::InstanceConstSharedPtr host_address =
+      std::make_shared<Address::Ipv4Instance>("10.0.0.1", 9000);
+  // The first entry is a different instance with the host's address value.
+  const auto address_list = std::make_shared<const Upstream::HostDescription::AddressVector>(
+      Upstream::HostDescription::AddressVector{
+          std::make_shared<Address::Ipv4Instance>("10.0.0.1", 9000),
+          std::make_shared<Address::Ipv4Instance>("10.0.0.2", 9000),
+          std::make_shared<Address::Ipv4Instance>("10.0.0.1", 9001)});
+
+  auto host = std::make_shared<testing::NiceMock<Upstream::MockHostDescription>>();
+  ON_CALL(*host, address()).WillByDefault(testing::Return(host_address));
+  Address::InstanceConstSharedPtr local_address;
+  auto local_address_selector =
+      std::make_shared<testing::NiceMock<Upstream::MockUpstreamLocalAddressSelector>>(
+          local_address);
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  testing::NiceMock<MockTransportSocketFactory> socket_factory;
+  std::vector<TransportSocketOptionsConstSharedPtr> attempt_options;
+  ON_CALL(socket_factory, createTransportSocket(testing::_, testing::_))
+      .WillByDefault([&](TransportSocketOptionsConstSharedPtr options,
+                         Upstream::HostDescriptionConstSharedPtr) -> TransportSocketPtr {
+        attempt_options.push_back(std::move(options));
+        return nullptr;
+      });
+  const auto options = std::make_shared<TransportSocketOptionsImpl>("www.example.com");
+
+  HappyEyeballsConnectionProvider provider(dispatcher, address_list, local_address_selector,
+                                           socket_factory, options, host, nullptr);
+  for (uint64_t id = 0; provider.hasNextConnection(); ++id) {
+    provider.createNextConnection(id);
+  }
+
+  ASSERT_EQ(3, attempt_options.size());
+  // The attempt to the host's address shares the caller's options without a copy.
+  EXPECT_EQ(options, attempt_options[0]);
+  for (size_t i = 1; i < attempt_options.size(); ++i) {
+    ASSERT_NE(nullptr, attempt_options[i]->peerAddressOverride()) << i;
+    EXPECT_EQ(*(*address_list)[i], *attempt_options[i]->peerAddressOverride());
+    EXPECT_EQ(options->serverNameOverride(), attempt_options[i]->serverNameOverride());
+  }
 }
 
 } // namespace Network

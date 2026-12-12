@@ -8,6 +8,7 @@
 
 #include "envoy/common/hashable.h"
 
+#include "source/common/common/assert.h"
 #include "source/common/common/scalar_to_byte_vector.h"
 #include "source/common/common/utility.h"
 #include "source/common/network/application_protocol.h"
@@ -113,6 +114,19 @@ TransportSocketOptionsUtility::fromFilterState(const StreamInfo::FilterState& fi
   } else {
     return nullptr;
   }
+}
+
+TransportSocketOptionsConstSharedPtr TransportSocketOptionsUtility::withPeerAddress(
+    TransportSocketOptionsConstSharedPtr options,
+    const Address::InstanceConstSharedPtr& peer_address,
+    const Address::InstanceConstSharedPtr& host_address) {
+  ASSERT(peer_address != nullptr);
+  const bool has_override = options != nullptr && options->peerAddressOverride() != nullptr;
+  if (!has_override && host_address != nullptr && *peer_address == *host_address) {
+    return options;
+  }
+  return std::make_shared<PeerAddressDecoratingTransportSocketOptions>(peer_address,
+                                                                       std::move(options));
 }
 
 } // namespace Network

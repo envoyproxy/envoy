@@ -1,3 +1,4 @@
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -118,7 +119,14 @@ public:
     return std::dynamic_pointer_cast<ClientContextImpl>(client_ssl_socket_factory.sslCtx());
   }
 
-  static SSL_SESSION* newSession(SSL* ssl) { return SSL_SESSION_new(SSL_get_SSL_CTX(ssl)); }
+  // BoringSSL treats TLS 1.3 sessions as single-use and older sessions as reusable, so the
+  // protocol version selects which cache path a synthetic session exercises.
+  static SSL_SESSION* newSession(SSL* ssl, uint16_t protocol_version = TLS1_2_VERSION) {
+    SSL_SESSION* session = SSL_SESSION_new(SSL_get_SSL_CTX(ssl));
+    RELEASE_ASSERT(session != nullptr, "");
+    RELEASE_ASSERT(SSL_SESSION_set_protocol_version(session, protocol_version) == 1, "");
+    return session;
+  }
 
   static int newSessionKey(ClientContextImpl& context, SSL* ssl, SSL_SESSION* session) {
     return context.newSessionKey(ssl, session);
@@ -155,7 +163,106 @@ public:
 
   static size_t cachedSniSessionCount(ClientContextImpl& context) {
     absl::WriterMutexLock lock(context.session_keys_mu_);
-    return context.sni_session_keys_lru_.size();
+    return context.session_keys_lru_.size();
+  }
+
+  static bool hasCachedEndpoint(ClientContextImpl& context, absl::string_view sni,
+                                absl::string_view endpoint) {
+    absl::WriterMutexLock lock(context.session_keys_mu_);
+    auto sni_it = context.session_keys_by_sni_.find(sni);
+    return sni_it != context.session_keys_by_sni_.end() &&
+           sni_it->second.sessions_by_endpoint.contains(endpoint);
+  }
+
+  static size_t cachedEndpointSessionCount(ClientContextImpl& context, absl::string_view sni,
+                                           absl::string_view endpoint) {
+    absl::WriterMutexLock lock(context.session_keys_mu_);
+    auto sni_it = context.session_keys_by_sni_.find(sni);
+    if (sni_it == context.session_keys_by_sni_.end()) {
+      return 0;
+    }
+    auto endpoint_it = sni_it->second.sessions_by_endpoint.find(endpoint);
+    return endpoint_it == sni_it->second.sessions_by_endpoint.end() ? 0
+                                                                    : endpoint_it->second.size();
+  }
+
+  static SSL_SESSION* cachedEndpointSession(ClientContextImpl& context, absl::string_view sni,
+                                            absl::string_view endpoint) {
+    absl::WriterMutexLock lock(context.session_keys_mu_);
+    auto sni_it = context.session_keys_by_sni_.find(sni);
+    if (sni_it == context.session_keys_by_sni_.end()) {
+      return nullptr;
+    }
+    auto endpoint_it = sni_it->second.sessions_by_endpoint.find(endpoint);
+    return endpoint_it != sni_it->second.sessions_by_endpoint.end()
+               ? endpoint_it->second.front()->session.get()
+               : nullptr;
+  }
+
+  // Checks that every cached session is linked exactly once into its SNI and endpoint index,
+  // that no index bucket is empty, and that each index keeps the global most recently used order.
+  static testing::AssertionResult indexesConsistent(ClientContextImpl& context) {
+    absl::WriterMutexLock lock(context.session_keys_mu_);
+    absl::flat_hash_map<const ClientContextImpl::SessionCacheEntry*, size_t> recency;
+    size_t rank = 0;
+    for (auto entry = context.session_keys_lru_.begin(); entry != context.session_keys_lru_.end();
+         ++entry) {
+      recency[&*entry] = rank++;
+      auto sni_it = context.session_keys_by_sni_.find(entry->key.sni);
+      if (sni_it == context.session_keys_by_sni_.end()) {
+        return testing::AssertionFailure() << "missing SNI bucket for " << entry->key.sni;
+      }
+      if (*entry->sni_position != entry) {
+        return testing::AssertionFailure() << "stale SNI position for " << entry->key.sni;
+      }
+      if (!sni_it->second.sessions_by_endpoint.contains(entry->key.endpoint)) {
+        return testing::AssertionFailure()
+               << "missing endpoint bucket for " << entry->key.sni << "/" << entry->key.endpoint;
+      }
+      if (*entry->endpoint_position != entry) {
+        return testing::AssertionFailure()
+               << "stale endpoint position for " << entry->key.sni << "/" << entry->key.endpoint;
+      }
+    }
+
+    auto check_index = [&](const ClientContextImpl::SessionIndexList& index,
+                           absl::string_view name) -> testing::AssertionResult {
+      if (index.empty()) {
+        return testing::AssertionFailure() << "empty index bucket " << name;
+      }
+      size_t previous_rank = 0;
+      bool first = true;
+      for (const auto& entry : index) {
+        const size_t entry_rank = recency.at(&*entry);
+        if (!first && entry_rank <= previous_rank) {
+          return testing::AssertionFailure() << "index " << name << " is out of recency order";
+        }
+        previous_rank = entry_rank;
+        first = false;
+      }
+      return testing::AssertionSuccess();
+    };
+
+    size_t sni_indexed = 0;
+    size_t endpoint_indexed = 0;
+    for (const auto& [sni, bucket] : context.session_keys_by_sni_) {
+      if (auto result = check_index(bucket.sessions, sni); !result) {
+        return result;
+      }
+      sni_indexed += bucket.sessions.size();
+      for (const auto& [endpoint, sessions] : bucket.sessions_by_endpoint) {
+        if (auto result = check_index(sessions, absl::StrCat(sni, "/", endpoint)); !result) {
+          return result;
+        }
+        endpoint_indexed += sessions.size();
+      }
+    }
+    if (sni_indexed != rank || endpoint_indexed != rank) {
+      return testing::AssertionFailure()
+             << "indexed " << sni_indexed << " by SNI and " << endpoint_indexed
+             << " by endpoint, but " << rank << " sessions are cached";
+    }
+    return testing::AssertionSuccess();
   }
 
   static size_t cachedContextSessionCount(ClientContextImpl& context) {
@@ -1543,6 +1650,11 @@ protected:
                                               const std::string& client_ctx_yaml,
                                               const std::vector<uint64_t>& expected_reuse_counts,
                                               const Network::Address::IpVersion version);
+  void testClientSessionResumptionEndpointSequence(const std::string& server_a_ctx_yaml,
+                                                   const std::string& server_b_ctx_yaml,
+                                                   const std::string& client_ctx_yaml,
+                                                   bool expect_cross_endpoint_reuse,
+                                                   const Network::Address::IpVersion version);
 
   Network::ListenerPtr createListener(Network::SocketSharedPtr&& socket,
                                       Network::TcpListenerCallbacks& cb, Runtime::Loader& runtime,
@@ -1566,6 +1678,15 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, SslSocketTest,
                          testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                          TestUtility::ipTestParamsToString);
 
+// Address constructors throw when the host does not support the address family, so each IP
+// version instance of a test uses addresses of only its own family.
+std::string sessionCacheEndpoint(Network::Address::IpVersion version, size_t index,
+                                 uint32_t port = 9000) {
+  return version == Network::Address::IpVersion::v4
+             ? absl::StrCat("10.0.0.", index, ":", port)
+             : absl::StrCat("[2001:db8::", absl::Hex(index), "]:", port);
+}
+
 class ClientSessionCacheTestContext {
 public:
   // Builds the real client TLS context/factory used by ClientContextImpl while
@@ -1587,7 +1708,54 @@ public:
     return *client_context_;
   }
 
+  static Upstream::HostDescriptionConstSharedPtr hostAt(absl::string_view address) {
+    auto host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
+    host->address_ = *Network::Utility::resolveUrl(absl::StrCat("tcp://", address));
+    ON_CALL(*host, address()).WillByDefault(Return(host->address_));
+    return host;
+  }
+
+  bssl::UniquePtr<SSL> newSsl(Upstream::HostDescriptionConstSharedPtr host,
+                              Network::TransportSocketOptionsConstSharedPtr options = nullptr) {
+    auto ssl_or_error = clientContext().newSsl(options, std::move(host));
+    RELEASE_ASSERT(ssl_or_error.ok(), ssl_or_error.status().ToString());
+    return std::move(ssl_or_error.value());
+  }
+
+  // Returns the session that the cache installs on a new connection to host, or nullptr. The
+  // caller owns a reference, so the pointer stays valid after the cache drops a single-use entry.
+  bssl::UniquePtr<SSL_SESSION>
+  sessionOffered(Upstream::HostDescriptionConstSharedPtr host,
+                 Network::TransportSocketOptionsConstSharedPtr options = nullptr) {
+    return retain(SSL_get_session(newSsl(std::move(host), std::move(options)).get()));
+  }
+
+  // Delivers a new session on an open connection, as BoringSSL does when a ticket arrives, and
+  // returns a reference to it so tests can compare later cache selections against it.
+  bssl::UniquePtr<SSL_SESSION> deliverSession(SSL* ssl,
+                                              uint16_t protocol_version = TLS1_2_VERSION) {
+    SSL_SESSION* session = ClientContextImplPeer::newSession(ssl, protocol_version);
+    bssl::UniquePtr<SSL_SESSION> delivered = retain(session);
+    RELEASE_ASSERT(ClientContextImplPeer::newSessionKey(clientContext(), ssl, session) == 1, "");
+    return delivered;
+  }
+
+  // Opens a new connection to host and delivers one session on it. Opening the connection first
+  // takes a cached session, exactly as a real handshake would.
+  bssl::UniquePtr<SSL_SESSION>
+  learnSession(Upstream::HostDescriptionConstSharedPtr host,
+               Network::TransportSocketOptionsConstSharedPtr options = nullptr) {
+    return deliverSession(newSsl(std::move(host), std::move(options)).get());
+  }
+
 private:
+  static bssl::UniquePtr<SSL_SESSION> retain(SSL_SESSION* session) {
+    if (session != nullptr) {
+      SSL_SESSION_up_ref(session);
+    }
+    return bssl::UniquePtr<SSL_SESSION>(session);
+  }
+
   NiceMock<Server::Configuration::MockServerFactoryContext> server_factory_context_;
   ContextManagerImpl manager_;
   Stats::TestUtil::TestStore client_stats_store_;
@@ -7426,6 +7594,124 @@ void SslSocketTest::testClientSessionResumptionSniSequence(
   connect("a.example.com", expected_reuse_counts[2]);
 }
 
+void SslSocketTest::testClientSessionResumptionEndpointSequence(
+    const std::string& server_a_ctx_yaml, const std::string& server_b_ctx_yaml,
+    const std::string& client_ctx_yaml, bool expect_cross_endpoint_reuse,
+    const Network::Address::IpVersion version) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> server_factory_context;
+  ContextManagerImpl manager(server_factory_context);
+
+  Stats::TestUtil::TestStore server_a_stats_store;
+  Api::ApiPtr server_api = Api::createApiForTest(server_a_stats_store, time_system_);
+  NiceMock<Server::Configuration::MockTransportSocketFactoryContext>
+      transport_socket_factory_context;
+  ON_CALL(transport_socket_factory_context.server_context_, api())
+      .WillByDefault(ReturnRef(*server_api));
+
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_a_ctx_proto;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(server_a_ctx_yaml), server_a_ctx_proto);
+  auto server_a_cfg = *ServerContextConfigImpl::create(server_a_ctx_proto,
+                                                       transport_socket_factory_context, {}, false);
+  auto server_a_ssl_socket_factory = *ServerSslSocketFactory::create(
+      std::move(server_a_cfg), manager, *server_a_stats_store.rootScope());
+
+  Stats::TestUtil::TestStore server_b_stats_store;
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_b_ctx_proto;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(server_b_ctx_yaml), server_b_ctx_proto);
+  auto server_b_cfg = *ServerContextConfigImpl::create(server_b_ctx_proto,
+                                                       transport_socket_factory_context, {}, false);
+  auto server_b_ssl_socket_factory = *ServerSslSocketFactory::create(
+      std::move(server_b_cfg), manager, *server_b_stats_store.rootScope());
+
+  auto socket_a = std::make_shared<Network::Test::TcpListenSocketImmediateListen>(
+      Network::Test::getCanonicalLoopbackAddress(version));
+  auto socket_b = std::make_shared<Network::Test::TcpListenSocketImmediateListen>(
+      Network::Test::getCanonicalLoopbackAddress(version));
+  NiceMock<Network::MockTcpListenerCallbacks> callbacks_a;
+  NiceMock<Network::MockTcpListenerCallbacks> callbacks_b;
+  NiceMock<Network::MockListenerConfig> listener_config;
+  Event::DispatcherPtr dispatcher(server_api->allocateDispatcher("test_thread"));
+  Server::ThreadLocalOverloadStateOptRef overload_state;
+  Network::ListenerPtr listener_a =
+      createListener(socket_a, callbacks_a, runtime_, listener_config, overload_state, *dispatcher);
+  Network::ListenerPtr listener_b =
+      createListener(socket_b, callbacks_b, runtime_, listener_config, overload_state, *dispatcher);
+
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client_ctx_proto;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(client_ctx_yaml), client_ctx_proto);
+
+  Stats::TestUtil::TestStore client_stats_store;
+  Api::ApiPtr client_api = Api::createApiForTest(client_stats_store, time_system_);
+  NiceMock<Server::Configuration::MockTransportSocketFactoryContext> client_factory_context;
+  ON_CALL(client_factory_context.server_context_, api()).WillByDefault(ReturnRef(*client_api));
+
+  auto client_cfg = *ClientContextConfigImpl::create(client_ctx_proto, client_factory_context);
+  auto client_ssl_socket_factory = *ClientSslSocketFactory::create(std::move(client_cfg), manager,
+                                                                   *client_stats_store.rootScope());
+
+  auto connect = [&](Network::Test::TcpListenSocketImmediateListen& socket,
+                     Network::MockTcpListenerCallbacks& callbacks,
+                     ServerSslSocketFactory& server_ssl_socket_factory,
+                     Stats::TestUtil::TestStore& server_stats_store,
+                     uint64_t expected_server_reuse_count, uint64_t expected_client_reuse_count) {
+    auto host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
+    host->address_ = socket.connectionInfoProvider().localAddress();
+    ON_CALL(*host, address()).WillByDefault(Return(host->address_));
+
+    Network::ConnectionPtr server_connection;
+    NiceMock<Network::MockConnectionCallbacks> server_connection_callbacks;
+    NiceMock<Network::MockConnectionCallbacks> client_connection_callbacks;
+
+    Network::ClientConnectionPtr client_connection = dispatcher->createClientConnection(
+        host->address(), Network::Address::InstanceConstSharedPtr(),
+        client_ssl_socket_factory->createTransportSocket(nullptr, host), nullptr, nullptr);
+    client_connection->addConnectionCallbacks(client_connection_callbacks);
+    client_connection->connect();
+
+    size_t connect_count = 0;
+    auto connection_complete = [&]() {
+      if (++connect_count == 2) {
+        EXPECT_EQ(expected_server_reuse_count,
+                  server_stats_store.counter("ssl.session_reused").value());
+        EXPECT_EQ(expected_client_reuse_count,
+                  client_stats_store.counter("ssl.session_reused").value());
+        // With TLS 1.3, the server sends session tickets after the handshake. Close the connection
+        // from the server, so that the client reads the tickets before it sees the close.
+        server_connection->close(Network::ConnectionCloseType::NoFlush);
+      }
+    };
+
+    EXPECT_CALL(callbacks, onAccept_(_))
+        .WillOnce([&](Network::ConnectionSocketPtr& socket) -> void {
+          server_connection = dispatcher->createServerConnection(
+              std::move(socket), server_ssl_socket_factory.createDownstreamTransportSocket(),
+              stream_info_);
+          server_connection->addConnectionCallbacks(server_connection_callbacks);
+        });
+    EXPECT_CALL(callbacks, recordConnectionsAcceptedOnSocketEvent(_));
+
+    EXPECT_CALL(server_connection_callbacks, onEvent(_)).Times(testing::AnyNumber());
+    EXPECT_CALL(client_connection_callbacks, onEvent(_)).Times(testing::AnyNumber());
+    EXPECT_CALL(server_connection_callbacks, onEvent(Network::ConnectionEvent::Connected))
+        .WillOnce([&](Network::ConnectionEvent) -> void { connection_complete(); });
+    EXPECT_CALL(client_connection_callbacks, onEvent(Network::ConnectionEvent::Connected))
+        .WillOnce([&](Network::ConnectionEvent) -> void { connection_complete(); });
+    EXPECT_CALL(client_connection_callbacks, onEvent(Network::ConnectionEvent::RemoteClose))
+        .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher->exit(); });
+
+    dispatcher->run(Event::Dispatcher::RunType::Block);
+  };
+
+  const uint64_t cross_endpoint_reuse_count = expect_cross_endpoint_reuse ? 1 : 0;
+  connect(*socket_a, callbacks_a, *server_a_ssl_socket_factory, server_a_stats_store, 0, 0);
+  connect(*socket_b, callbacks_b, *server_b_ssl_socket_factory, server_b_stats_store,
+          cross_endpoint_reuse_count, cross_endpoint_reuse_count);
+  connect(*socket_a, callbacks_a, *server_a_ssl_socket_factory, server_a_stats_store, 1,
+          cross_endpoint_reuse_count + 1);
+  connect(*socket_b, callbacks_b, *server_b_ssl_socket_factory, server_b_stats_store,
+          cross_endpoint_reuse_count + 1, cross_endpoint_reuse_count + 2);
+}
+
 TEST_P(SslSocketTest, ClientSessionCacheDoesNotCrossSni) {
   ClientSessionCacheTestContext context(R"EOF(
 common_tls_context:
@@ -7503,6 +7789,7 @@ max_session_keys: 2
 
   EXPECT_EQ(2, ClientContextImplPeer::cachedSessionCount(context.clientContext(),
                                                          "sessions.example.com"));
+  EXPECT_TRUE(ClientContextImplPeer::indexesConsistent(context.clientContext()));
 }
 
 TEST_P(SslSocketTest, ClientSessionCacheCachesSessionWithoutSni) {
@@ -7561,6 +7848,483 @@ max_session_keys: 3
   EXPECT_TRUE(ClientContextImplPeer::hasCachedSni(context.clientContext(), "override.example.com"));
 }
 
+TEST_P(SslSocketTest, ClientSessionCachePrefersExactEndpoint) {
+  ClientSessionCacheTestContext context(R"EOF(
+sni: service.example.com
+common_tls_context:
+max_session_keys: 2
+)EOF");
+
+  const auto host_a = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 1));
+  const auto host_b = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 2));
+
+  auto ssl_a_or_error = context.clientContext().newSsl(nullptr, host_a);
+  ASSERT_TRUE(ssl_a_or_error.ok()) << ssl_a_or_error.status();
+  auto ssl_a = std::move(ssl_a_or_error.value());
+  ASSERT_EQ(1,
+            ClientContextImplPeer::newSessionKey(context.clientContext(), ssl_a.get(),
+                                                 ClientContextImplPeer::newSession(ssl_a.get())));
+  SSL_SESSION* session_a = ClientContextImplPeer::cachedEndpointSession(
+      context.clientContext(), "service.example.com", sessionCacheEndpoint(version_, 1));
+  ASSERT_NE(nullptr, session_a);
+
+  auto ssl_b_or_error = context.clientContext().newSsl(nullptr, host_b);
+  ASSERT_TRUE(ssl_b_or_error.ok()) << ssl_b_or_error.status();
+  auto ssl_b = std::move(ssl_b_or_error.value());
+  EXPECT_EQ(session_a, SSL_get_session(ssl_b.get()));
+  ASSERT_EQ(1,
+            ClientContextImplPeer::newSessionKey(context.clientContext(), ssl_b.get(),
+                                                 ClientContextImplPeer::newSession(ssl_b.get())));
+  SSL_SESSION* session_b = ClientContextImplPeer::cachedEndpointSession(
+      context.clientContext(), "service.example.com", sessionCacheEndpoint(version_, 2));
+  ASSERT_NE(nullptr, session_b);
+  EXPECT_NE(session_a, session_b);
+
+  auto ssl_a_again_or_error = context.clientContext().newSsl(nullptr, host_a);
+  ASSERT_TRUE(ssl_a_again_or_error.ok()) << ssl_a_again_or_error.status();
+  EXPECT_EQ(session_a, SSL_get_session(ssl_a_again_or_error.value().get()));
+
+  auto ssl_b_again_or_error = context.clientContext().newSsl(nullptr, host_b);
+  ASSERT_TRUE(ssl_b_again_or_error.ok()) << ssl_b_again_or_error.status();
+  EXPECT_EQ(session_b, SSL_get_session(ssl_b_again_or_error.value().get()));
+}
+
+// TLS 1.2 and TLS 1.3 resume differently: TLS 1.3 tickets arrive after the handshake and are
+// single-use, so endpoint-scoped selection is checked with both.
+constexpr std::array<absl::string_view, 2> kEndpointResumptionTlsVersions = {"TLSv1_2", "TLSv1_3"};
+
+std::string endpointResumptionServerYaml(absl::string_view tls_version,
+                                         absl::string_view ticket_key_file) {
+  return fmt::format(R"EOF(
+common_tls_context:
+  tls_params:
+    tls_minimum_protocol_version: {0}
+    tls_maximum_protocol_version: {0}
+  tls_certificates:
+    certificate_chain:
+      filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/unittest_cert.pem"
+    private_key:
+      filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/unittest_key.pem"
+session_ticket_keys:
+  keys:
+    filename: "{{{{ test_rundir }}}}/test/common/tls/test_data/{1}"
+)EOF",
+                     tls_version, ticket_key_file);
+}
+
+std::string endpointResumptionClientYaml(absl::string_view tls_version, uint32_t max_session_keys) {
+  return fmt::format(R"EOF(
+sni: service.example.com
+common_tls_context:
+  tls_params:
+    tls_minimum_protocol_version: {0}
+    tls_maximum_protocol_version: {0}
+max_session_keys: {1}
+)EOF",
+                     tls_version, max_session_keys);
+}
+
+TEST_P(SslSocketTest, ClientSessionCacheResumesAcrossIndependentEndpoints) {
+  // A TLS 1.3 server sends two tickets per connection, and an offered ticket leaves the cache even
+  // when the server rejects it. Four keys keep both endpoints' tickets for the whole sequence.
+  constexpr uint32_t kMaxSessionKeys = 4;
+  for (const absl::string_view tls_version : kEndpointResumptionTlsVersions) {
+    SCOPED_TRACE(tls_version);
+    testClientSessionResumptionEndpointSequence(
+        endpointResumptionServerYaml(tls_version, "ticket_key_a"),
+        endpointResumptionServerYaml(tls_version, "ticket_key_b"),
+        endpointResumptionClientYaml(tls_version, kMaxSessionKeys), false, version_);
+  }
+}
+
+TEST_P(SslSocketTest, ClientSessionCacheFallsBackAcrossEndpointsWithSharedTicketKeys) {
+  // Every connection after the first one resumes, so later connections need the tickets that a
+  // server sends on a resumed handshake. An OpenSSL server sends a TLS 1.3 ticket there only when
+  // the ticket key callback asks for renewal, and Envoy asks only when an older key decrypted it.
+#ifdef ENVOY_SSL_OPENSSL
+  constexpr std::array<absl::string_view, 1> kTlsVersions = {"TLSv1_2"};
+#else
+  constexpr std::array<absl::string_view, 2> kTlsVersions = kEndpointResumptionTlsVersions;
+#endif
+  // With the default single key, every cached TLS 1.3 ticket is its owner's last one, so
+  // cross-endpoint reuse depends on an endpoint miss taking another endpoint's last ticket.
+  constexpr std::array<uint32_t, 2> kMaxSessionKeys = {1, 4};
+  for (const absl::string_view tls_version : kTlsVersions) {
+    for (const uint32_t max_session_keys : kMaxSessionKeys) {
+      SCOPED_TRACE(absl::StrCat(tls_version, " max_session_keys=", max_session_keys));
+      const std::string server_ctx_yaml = endpointResumptionServerYaml(tls_version, "ticket_key_a");
+      testClientSessionResumptionEndpointSequence(
+          server_ctx_yaml, server_ctx_yaml,
+          endpointResumptionClientYaml(tls_version, max_session_keys), true, version_);
+    }
+  }
+}
+
+TEST_P(SslSocketTest, ClientSessionCacheEndpointIdentityIncludesAddressAndPort) {
+  ClientSessionCacheTestContext context(R"EOF(
+sni: service.example.com
+common_tls_context:
+max_session_keys: 3
+)EOF");
+
+  auto add_session = [&](Network::Address::InstanceConstSharedPtr address) {
+    auto host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
+    host->address_ = std::move(address);
+    ON_CALL(*host, address()).WillByDefault(Return(host->address_));
+    auto ssl_or_error = context.clientContext().newSsl(nullptr, host);
+    ASSERT_TRUE(ssl_or_error.ok()) << ssl_or_error.status();
+    auto ssl = std::move(ssl_or_error.value());
+    EXPECT_EQ(1,
+              ClientContextImplPeer::newSessionKey(context.clientContext(), ssl.get(),
+                                                   ClientContextImplPeer::newSession(ssl.get())));
+  };
+
+  // The same address with another port, and another address with the same port, are distinct
+  // endpoints. IPv6 endpoints are bracketed so the port cannot be read as part of the address.
+  const std::vector<std::string> endpoints =
+      version_ == Network::Address::IpVersion::v4
+          ? std::vector<std::string>{"10.0.0.1:9000", "10.0.0.1:9001", "10.0.0.2:9000"}
+          : std::vector<std::string>{"[2001:db8::1]:9000", "[2001:db8::1]:9001",
+                                     "[2001:db8::2]:9000"};
+  for (const std::string& endpoint : endpoints) {
+    add_session(*Network::Utility::resolveUrl(absl::StrCat("tcp://", endpoint)));
+  }
+
+  for (const std::string& endpoint : endpoints) {
+    EXPECT_TRUE(ClientContextImplPeer::hasCachedEndpoint(context.clientContext(),
+                                                         "service.example.com", endpoint))
+        << endpoint;
+  }
+  EXPECT_EQ(3, ClientContextImplPeer::cachedSniSessionCount(context.clientContext()));
+}
+
+TEST_P(SslSocketTest, ClientSessionCacheEndpointScopeHandlesEmptySni) {
+  ClientSessionCacheTestContext context(R"EOF(
+common_tls_context:
+max_session_keys: 2
+)EOF");
+
+  const auto host_a = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 1));
+  const auto host_b = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 2));
+
+  auto ssl_a_or_error = context.clientContext().newSsl(nullptr, host_a);
+  ASSERT_TRUE(ssl_a_or_error.ok()) << ssl_a_or_error.status();
+  auto ssl_a = std::move(ssl_a_or_error.value());
+  ASSERT_EQ(1,
+            ClientContextImplPeer::newSessionKey(context.clientContext(), ssl_a.get(),
+                                                 ClientContextImplPeer::newSession(ssl_a.get())));
+
+  auto ssl_b_or_error = context.clientContext().newSsl(nullptr, host_b);
+  ASSERT_TRUE(ssl_b_or_error.ok()) << ssl_b_or_error.status();
+  auto ssl_b = std::move(ssl_b_or_error.value());
+  ASSERT_EQ(1,
+            ClientContextImplPeer::newSessionKey(context.clientContext(), ssl_b.get(),
+                                                 ClientContextImplPeer::newSession(ssl_b.get())));
+
+  EXPECT_EQ(1, ClientContextImplPeer::cachedEndpointSessionCount(
+                   context.clientContext(), "", sessionCacheEndpoint(version_, 1)));
+  EXPECT_EQ(1, ClientContextImplPeer::cachedEndpointSessionCount(
+                   context.clientContext(), "", sessionCacheEndpoint(version_, 2)));
+}
+
+TEST_P(SslSocketTest, ClientSessionCacheWithoutHostUsesSniFallback) {
+  ClientSessionCacheTestContext context(R"EOF(
+sni: service.example.com
+common_tls_context:
+max_session_keys: 1
+)EOF");
+
+  const auto host = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 1));
+  auto ssl_with_host_or_error = context.clientContext().newSsl(nullptr, host);
+  ASSERT_TRUE(ssl_with_host_or_error.ok()) << ssl_with_host_or_error.status();
+  auto ssl_with_host = std::move(ssl_with_host_or_error.value());
+  ASSERT_EQ(1, ClientContextImplPeer::newSessionKey(
+                   context.clientContext(), ssl_with_host.get(),
+                   ClientContextImplPeer::newSession(ssl_with_host.get())));
+  SSL_SESSION* cached_session =
+      ClientContextImplPeer::cachedSession(context.clientContext(), "service.example.com");
+
+  auto ssl_without_host_or_error = context.clientContext().newSsl(nullptr, nullptr);
+  ASSERT_TRUE(ssl_without_host_or_error.ok()) << ssl_without_host_or_error.status();
+  EXPECT_EQ(cached_session, SSL_get_session(ssl_without_host_or_error.value().get()));
+}
+
+TEST_P(SslSocketTest, ClientSessionCacheRemovesEmptyEndpointBucketAfterGlobalEviction) {
+  ClientSessionCacheTestContext context(R"EOF(
+sni: service.example.com
+common_tls_context:
+max_session_keys: 2
+)EOF");
+
+  auto add_session = [&](absl::string_view address) -> Upstream::HostDescriptionConstSharedPtr {
+    auto host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
+    host->address_ = *Network::Utility::resolveUrl(absl::StrCat("tcp://", address));
+    ON_CALL(*host, address()).WillByDefault(Return(host->address_));
+    auto ssl_or_error = context.clientContext().newSsl(nullptr, host);
+    EXPECT_TRUE(ssl_or_error.ok()) << ssl_or_error.status();
+    if (!ssl_or_error.ok()) {
+      return nullptr;
+    }
+    auto ssl = std::move(ssl_or_error.value());
+    EXPECT_EQ(1,
+              ClientContextImplPeer::newSessionKey(context.clientContext(), ssl.get(),
+                                                   ClientContextImplPeer::newSession(ssl.get())));
+    return host;
+  };
+
+  auto host_a = add_session(sessionCacheEndpoint(version_, 1));
+  ASSERT_NE(nullptr, host_a);
+  ASSERT_NE(nullptr, add_session(sessionCacheEndpoint(version_, 2)));
+
+  auto use_a_or_error = context.clientContext().newSsl(nullptr, host_a);
+  ASSERT_TRUE(use_a_or_error.ok()) << use_a_or_error.status();
+
+  add_session(sessionCacheEndpoint(version_, 3));
+
+  EXPECT_TRUE(ClientContextImplPeer::hasCachedEndpoint(
+      context.clientContext(), "service.example.com", sessionCacheEndpoint(version_, 1)));
+  EXPECT_FALSE(ClientContextImplPeer::hasCachedEndpoint(
+      context.clientContext(), "service.example.com", sessionCacheEndpoint(version_, 2)));
+  EXPECT_TRUE(ClientContextImplPeer::hasCachedEndpoint(
+      context.clientContext(), "service.example.com", sessionCacheEndpoint(version_, 3)));
+  EXPECT_EQ(2, ClientContextImplPeer::cachedSniSessionCount(context.clientContext()));
+  EXPECT_TRUE(ClientContextImplPeer::indexesConsistent(context.clientContext()));
+}
+
+TEST_P(SslSocketTest, ClientSessionCacheRemovesSingleUseSessionFromEveryIndex) {
+  ClientSessionCacheTestContext context(R"EOF(
+sni: service.example.com
+common_tls_context:
+max_session_keys: 4
+)EOF");
+  ClientContextImpl& cache = context.clientContext();
+  const auto host_a = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 1));
+  const auto host_b = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 2));
+  const auto host_c = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 3));
+
+  // Open both connections before any ticket arrives, so neither takes a ticket from the cache.
+  const auto ssl_a = context.newSsl(host_a);
+  const auto ssl_b = context.newSsl(host_b);
+  const auto session_a1 = context.deliverSession(ssl_a.get(), TLS1_3_VERSION);
+  const auto session_a2 = context.deliverSession(ssl_a.get(), TLS1_3_VERSION);
+  const auto session_b = context.deliverSession(ssl_b.get(), TLS1_3_VERSION);
+
+  // An endpoint hit takes the endpoint's newest ticket, even though B's ticket is newer for the
+  // SNI as a whole, and removes only that ticket.
+  EXPECT_EQ(session_a2.get(), context.sessionOffered(host_a).get());
+  EXPECT_EQ(1, ClientContextImplPeer::cachedEndpointSessionCount(
+                   cache, "service.example.com", sessionCacheEndpoint(version_, 1)));
+  EXPECT_EQ(2, ClientContextImplPeer::cachedSessionCount(cache, "service.example.com"));
+  EXPECT_TRUE(ClientContextImplPeer::indexesConsistent(cache));
+
+  // An endpoint miss falls back to the SNI's newest ticket and removes it from the endpoint that
+  // learned it.
+  EXPECT_EQ(session_b.get(), context.sessionOffered(host_c).get());
+  EXPECT_FALSE(ClientContextImplPeer::hasCachedEndpoint(cache, "service.example.com",
+                                                        sessionCacheEndpoint(version_, 2)));
+  EXPECT_TRUE(ClientContextImplPeer::indexesConsistent(cache));
+
+  EXPECT_EQ(session_a1.get(), context.sessionOffered(host_a).get());
+  EXPECT_FALSE(ClientContextImplPeer::hasCachedSni(cache, "service.example.com"));
+  EXPECT_EQ(0, ClientContextImplPeer::cachedSniSessionCount(cache));
+  EXPECT_TRUE(ClientContextImplPeer::indexesConsistent(cache));
+
+  EXPECT_EQ(nullptr, context.sessionOffered(host_a).get());
+}
+
+TEST_P(SslSocketTest, ClientSessionCacheRetainsReusableSessionAsMostRecentlyUsed) {
+  ClientSessionCacheTestContext context(R"EOF(
+sni: service.example.com
+common_tls_context:
+max_session_keys: 3
+)EOF");
+  ClientContextImpl& cache = context.clientContext();
+  const auto host_a = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 1));
+  const auto host_b = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 2));
+  const auto host_c = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 3));
+  const auto host_d = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 4));
+  const auto unseen_host = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 5));
+
+  const auto session_a = context.learnSession(host_a);
+  context.learnSession(host_b);
+  const auto session_c = context.learnSession(host_c);
+  EXPECT_EQ(session_c.get(), context.sessionOffered(unseen_host).get());
+
+  // Reusing A keeps it cached and makes it the newest session for the SNI.
+  EXPECT_EQ(session_a.get(), context.sessionOffered(host_a).get());
+  EXPECT_EQ(session_a.get(), context.sessionOffered(host_a).get());
+  EXPECT_EQ(3, ClientContextImplPeer::cachedSniSessionCount(cache));
+  EXPECT_EQ(session_a.get(), context.sessionOffered(unseen_host).get());
+  EXPECT_TRUE(ClientContextImplPeer::indexesConsistent(cache));
+
+  // B is now the least recently used session globally, so D's session evicts it rather than A's.
+  context.learnSession(host_d);
+  EXPECT_TRUE(ClientContextImplPeer::hasCachedEndpoint(cache, "service.example.com",
+                                                       sessionCacheEndpoint(version_, 1)));
+  EXPECT_FALSE(ClientContextImplPeer::hasCachedEndpoint(cache, "service.example.com",
+                                                        sessionCacheEndpoint(version_, 2)));
+  EXPECT_TRUE(ClientContextImplPeer::hasCachedEndpoint(cache, "service.example.com",
+                                                       sessionCacheEndpoint(version_, 3)));
+  EXPECT_TRUE(ClientContextImplPeer::hasCachedEndpoint(cache, "service.example.com",
+                                                       sessionCacheEndpoint(version_, 4)));
+  EXPECT_TRUE(ClientContextImplPeer::indexesConsistent(cache));
+}
+
+TEST_P(SslSocketTest, ClientSessionCacheKeepsIndexesConsistentWithManySessionsForOneSni) {
+  constexpr size_t kEndpoints = 64;
+  constexpr size_t kSessionsPerEndpoint = 8;
+  constexpr size_t kMaxSessionKeys = kEndpoints * kSessionsPerEndpoint;
+  ClientSessionCacheTestContext context(fmt::format(R"EOF(
+sni: service.example.com
+common_tls_context:
+max_session_keys: {}
+)EOF",
+                                                    kMaxSessionKeys));
+  ClientContextImpl& cache = context.clientContext();
+
+  auto endpoint = [this](size_t index) { return sessionCacheEndpoint(version_, index + 1); };
+  std::vector<Upstream::HostDescriptionConstSharedPtr> hosts;
+  for (size_t i = 0; i < kEndpoints; ++i) {
+    hosts.push_back(ClientSessionCacheTestContext::hostAt(endpoint(i)));
+  }
+
+  // Interleave endpoints so each endpoint's sessions are spread across the whole SNI list.
+  std::vector<bssl::UniquePtr<SSL_SESSION>> newest_by_endpoint(kEndpoints);
+  for (size_t round = 0; round < kSessionsPerEndpoint; ++round) {
+    for (size_t i = 0; i < kEndpoints; ++i) {
+      newest_by_endpoint[i] = context.learnSession(hosts[i]);
+    }
+  }
+  ASSERT_EQ(kMaxSessionKeys, ClientContextImplPeer::cachedSniSessionCount(cache));
+  ASSERT_TRUE(ClientContextImplPeer::indexesConsistent(cache));
+
+  for (size_t i = 0; i < kEndpoints; ++i) {
+    EXPECT_EQ(newest_by_endpoint[i].get(), context.sessionOffered(hosts[i]).get())
+        << "endpoint " << endpoint(i);
+  }
+  ASSERT_TRUE(ClientContextImplPeer::indexesConsistent(cache));
+
+  // The reused sessions are now the most recent, so a new endpoint's sessions evict the oldest
+  // untouched session of every existing endpoint.
+  const auto new_host =
+      ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, kEndpoints + 1));
+  for (size_t i = 0; i < kEndpoints; ++i) {
+    context.learnSession(new_host);
+  }
+  EXPECT_EQ(kMaxSessionKeys, ClientContextImplPeer::cachedSniSessionCount(cache));
+  EXPECT_EQ(kEndpoints,
+            ClientContextImplPeer::cachedEndpointSessionCount(
+                cache, "service.example.com", sessionCacheEndpoint(version_, kEndpoints + 1)));
+  for (size_t i = 0; i < kEndpoints; ++i) {
+    EXPECT_EQ(kSessionsPerEndpoint - 1, ClientContextImplPeer::cachedEndpointSessionCount(
+                                            cache, "service.example.com", endpoint(i)))
+        << "endpoint " << endpoint(i);
+    EXPECT_EQ(newest_by_endpoint[i].get(), context.sessionOffered(hosts[i]).get())
+        << "endpoint " << endpoint(i);
+  }
+  EXPECT_TRUE(ClientContextImplPeer::indexesConsistent(cache));
+}
+
+TEST_P(SslSocketTest, ClientSessionCacheKeysByThePeerAddressOverride) {
+  ClientSessionCacheTestContext context(R"EOF(
+sni: service.example.com
+common_tls_context:
+max_session_keys: 4
+)EOF");
+  ClientContextImpl& cache = context.clientContext();
+  const auto host = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 1));
+  auto peer_options = [&](const std::string& endpoint) {
+    return std::make_shared<Network::PeerAddressDecoratingTransportSocketOptions>(
+        *Network::Utility::resolveUrl(absl::StrCat("tcp://", endpoint)), nullptr);
+  };
+  // A health check to another port of the host, and a Happy Eyeballs attempt to another address
+  // of the host, reach peers that can have their own ticket keys.
+  const std::string health_check_endpoint = sessionCacheEndpoint(version_, 1, 9001);
+  const std::string alternate_endpoint = sessionCacheEndpoint(version_, 2);
+
+  const auto data_session = context.learnSession(host);
+  const auto health_check_session = context.learnSession(host, peer_options(health_check_endpoint));
+  const auto alternate_session = context.learnSession(host, peer_options(alternate_endpoint));
+
+  for (const std::string& endpoint :
+       {sessionCacheEndpoint(version_, 1), health_check_endpoint, alternate_endpoint}) {
+    EXPECT_EQ(1, ClientContextImplPeer::cachedEndpointSessionCount(cache, "service.example.com",
+                                                                   endpoint))
+        << endpoint;
+  }
+  EXPECT_EQ(data_session.get(), context.sessionOffered(host).get());
+  EXPECT_EQ(health_check_session.get(),
+            context.sessionOffered(host, peer_options(health_check_endpoint)).get());
+  EXPECT_EQ(alternate_session.get(),
+            context.sessionOffered(host, peer_options(alternate_endpoint)).get());
+  EXPECT_TRUE(ClientContextImplPeer::indexesConsistent(cache));
+}
+
+TEST_P(SslSocketTest, ClientSessionCacheKeysProxiedConnectionsByTheHostAddress) {
+  ClientSessionCacheTestContext context(R"EOF(
+sni: service.example.com
+common_tls_context:
+max_session_keys: 2
+)EOF");
+  ClientContextImpl& cache = context.clientContext();
+  const auto host = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 1));
+  const std::string proxy_endpoint = sessionCacheEndpoint(version_, 9, 3128);
+  // Upstream connection code reports no peer address override for proxied connections, because
+  // the proxy tunnels to the host.
+  auto proxied_options = std::make_shared<Network::TransportSocketOptionsImpl>(
+      "", std::vector<std::string>(), std::vector<std::string>(), std::vector<std::string>(),
+      std::nullopt, std::make_unique<StreamInfo::FilterState::Objects>(),
+      std::make_unique<Network::TransportSocketOptions::Http11ProxyInfo>(
+          "service.example.com:443",
+          *Network::Utility::resolveUrl(absl::StrCat("tcp://", proxy_endpoint))));
+
+  const auto proxied_session = context.learnSession(host, proxied_options);
+  EXPECT_EQ(1, ClientContextImplPeer::cachedEndpointSessionCount(
+                   cache, "service.example.com", sessionCacheEndpoint(version_, 1)));
+  EXPECT_FALSE(
+      ClientContextImplPeer::hasCachedEndpoint(cache, "service.example.com", proxy_endpoint));
+  EXPECT_EQ(proxied_session.get(), context.sessionOffered(host).get());
+}
+
+TEST_P(SslSocketTest, ClientSessionCacheUsesSniScopeWhenEndpointScopeDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.scope_upstream_tls_session_cache_by_endpoint", "false"}});
+
+  ClientSessionCacheTestContext context(R"EOF(
+sni: service.example.com
+common_tls_context:
+max_session_keys: 2
+)EOF");
+
+  const auto host_a = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 1));
+  const auto host_b = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 2));
+
+  auto ssl_a_or_error = context.clientContext().newSsl(nullptr, host_a);
+  ASSERT_TRUE(ssl_a_or_error.ok()) << ssl_a_or_error.status();
+  auto ssl_a = std::move(ssl_a_or_error.value());
+  ASSERT_EQ(1,
+            ClientContextImplPeer::newSessionKey(context.clientContext(), ssl_a.get(),
+                                                 ClientContextImplPeer::newSession(ssl_a.get())));
+  SSL_SESSION* session_a = ClientContextImplPeer::cachedEndpointSession(
+      context.clientContext(), "service.example.com", sessionCacheEndpoint(version_, 1));
+
+  auto ssl_b_or_error = context.clientContext().newSsl(nullptr, host_b);
+  ASSERT_TRUE(ssl_b_or_error.ok()) << ssl_b_or_error.status();
+  auto ssl_b = std::move(ssl_b_or_error.value());
+  ASSERT_EQ(1,
+            ClientContextImplPeer::newSessionKey(context.clientContext(), ssl_b.get(),
+                                                 ClientContextImplPeer::newSession(ssl_b.get())));
+  SSL_SESSION* session_b = ClientContextImplPeer::cachedEndpointSession(
+      context.clientContext(), "service.example.com", sessionCacheEndpoint(version_, 2));
+  ASSERT_NE(session_a, session_b);
+
+  auto ssl_a_again_or_error = context.clientContext().newSsl(nullptr, host_a);
+  ASSERT_TRUE(ssl_a_again_or_error.ok()) << ssl_a_again_or_error.status();
+  EXPECT_EQ(session_b, SSL_get_session(ssl_a_again_or_error.value().get()));
+  EXPECT_TRUE(ClientContextImplPeer::indexesConsistent(context.clientContext()));
+}
+
 TEST_P(SslSocketTest, ClientSessionCacheEvictsGloballyLeastRecentlyUsedSession) {
   ClientSessionCacheTestContext context(R"EOF(
 common_tls_context:
@@ -7597,6 +8361,7 @@ max_session_keys: 2
   EXPECT_TRUE(ClientContextImplPeer::hasCachedSni(context.clientContext(), "a.example.com"));
   EXPECT_FALSE(ClientContextImplPeer::hasCachedSni(context.clientContext(), "b.example.com"));
   EXPECT_TRUE(ClientContextImplPeer::hasCachedSni(context.clientContext(), "c.example.com"));
+  EXPECT_TRUE(ClientContextImplPeer::indexesConsistent(context.clientContext()));
 }
 
 TEST_P(SslSocketTest, ClientSessionCacheDoesNotReuseAcrossSniHandshake) {
@@ -7604,11 +8369,6 @@ TEST_P(SslSocketTest, ClientSessionCacheDoesNotReuseAcrossSniHandshake) {
   // logical hosts distinguished by SNI. A session learned for SNI A must not be
   // resumed when connecting with SNI B, but it should still be available when
   // connecting to SNI A again.
-  // Some CI/build hosts do not have IPv6 loopback enabled.
-  if (version_ == Network::Address::IpVersion::v6) {
-    return;
-  }
-
   const std::string server_ctx_yaml = R"EOF(
   common_tls_context:
     tls_params:
@@ -7639,11 +8399,6 @@ TEST_P(SslSocketTest, ClientSessionCacheReusesAcrossSniWhenSniScopeDisabled) {
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.scope_upstream_tls_session_cache_by_sni", "false"}});
 
-  // Some CI/build hosts do not have IPv6 loopback enabled.
-  if (version_ == Network::Address::IpVersion::v6) {
-    return;
-  }
-
   const std::string server_ctx_yaml = R"EOF(
   common_tls_context:
     tls_params:
@@ -7672,11 +8427,6 @@ TEST_P(SslSocketTest, ClientSessionCacheReusesAcrossSniWhenSniScopeDisabled) {
 // With TLS 1.3, the client caches the session tickets that the server sends after the handshake,
 // and uses each one once.
 TEST_P(SslSocketTest, ClientSessionCacheDoesNotReuseAcrossSniHandshakeTls13) {
-  // Some CI/build hosts do not have IPv6 loopback enabled.
-  if (version_ == Network::Address::IpVersion::v6) {
-    return;
-  }
-
   const std::string server_ctx_yaml = R"EOF(
   common_tls_context:
     tls_params:
@@ -7706,11 +8456,6 @@ TEST_P(SslSocketTest, ClientSessionCacheReusesAcrossSniWhenSniScopeDisabledTls13
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.scope_upstream_tls_session_cache_by_sni", "false"}});
-
-  // Some CI/build hosts do not have IPv6 loopback enabled.
-  if (version_ == Network::Address::IpVersion::v6) {
-    return;
-  }
 
   const std::string server_ctx_yaml = R"EOF(
   common_tls_context:
