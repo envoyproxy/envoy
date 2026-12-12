@@ -171,6 +171,12 @@ private:
   // Update required/optional field lists once method is known
   void updateFieldRequirements();
 
+  // Synchronize top-level envelope state on duplicate keys
+  void clearTopLevelEnvelopeState(absl::string_view name);
+  void updateValidMcpState();
+  void clearCollectedFieldsForKey(absl::string_view name);
+  void renderNonStringValue(absl::string_view name, const Protobuf::Value& value);
+
   // Verify required fields are present
   bool requiredFieldsCollected() const;
 
@@ -235,6 +241,7 @@ private:
 
   // Duplicate key detection
   bool has_duplicate_keys_{false};
+  std::vector<bool> container_is_object_;
   std::vector<absl::flat_hash_set<std::string>> scope_key_sets_;
 
   // Validation
