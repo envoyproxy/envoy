@@ -28,7 +28,7 @@ public:
   PrometheusRequest(Server::Instance& server, const StatsParams& params, AdminStream& admin_stream)
       : server_(server), params_(params), admin_stream_(admin_stream) {}
   ~PrometheusRequest() override {
-    // Destroy renderer_ before releasing scopes_ since it holds raw pointers to their stats.
+    // Destroy the formatter before releasing scopes_ since it holds raw pointers to their stats.
     renderer_.reset();
     if (eviction_paused_) {
       server_.stats().resumeEviction();
