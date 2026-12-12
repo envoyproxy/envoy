@@ -12,6 +12,7 @@
 #include "envoy/network/filter.h"
 #include "envoy/service/network_ext_proc/v3/network_external_processor.pb.h"
 
+#include "source/common/buffer/buffer_impl.h"
 #include "source/common/grpc/typed_async_client.h"
 #include "source/extensions/filters/network/ext_proc/client_impl.h"
 #include "source/extensions/filters/network/ext_proc/matching_utils.h"
@@ -40,7 +41,11 @@ namespace ExtProc {
   COUNTER(failure_mode_allowed)                                                                    \
   COUNTER(stream_open_failures)                                                                    \
   COUNTER(connections_reset)                                                                       \
-  COUNTER(message_timeouts)
+  COUNTER(message_timeouts)                                                                        \
+  COUNTER(read_data_buffered)                                                                      \
+  COUNTER(write_data_buffered)                                                                     \
+  COUNTER(read_data_flushed)                                                                       \
+  COUNTER(write_data_flushed)
 
 struct NetworkExtProcStats {
   ALL_NETWORK_EXT_PROC_FILTER_STATS(GENERATE_COUNTER_STRUCT)
@@ -134,6 +139,8 @@ public:
 
   const ExpressionManager& expressionManager() const { return expression_manager_; }
 
+  bool lockStep() const { return lock_step_; }
+
 private:
   static constexpr uint64_t DefaultMessageTimeoutMs = 200;
 
@@ -152,6 +159,7 @@ private:
   NetworkExtProcStats stats_;
   const std::chrono::milliseconds message_timeout_;
   const ExpressionManager expression_manager_;
+  const bool lock_step_;
 };
 
 using ConfigConstSharedPtr = std::shared_ptr<const Config>;
@@ -248,6 +256,22 @@ private:
     NetworkExtProcFilter& parent_;
   };
 
+  // Data retained by Envoy for one direction when lock-step mode is enabled. Nothing is retained
+  // when lock-step mode is disabled.
+  struct LockStepState {
+    // The bytes of the request awaiting a response from the external processor.
+    Buffer::OwnedImpl in_flight_data_;
+    bool in_flight_end_stream_{false};
+    // The bytes received while a request was awaiting a response.
+    Buffer::OwnedImpl buffered_data_;
+    bool buffered_end_stream_{false};
+
+    void clearInFlight() {
+      in_flight_data_.drain(in_flight_data_.length());
+      in_flight_end_stream_ = false;
+    }
+  };
+
   // Stream management
   StreamOpenState openStream();
   void closeStream();
@@ -255,6 +279,18 @@ private:
   void sendRequest(Envoy::Buffer::Instance& data, bool end_stream, bool is_read);
   void addDynamicMetadata(ProcessingRequest& req);
   void addAttributes(ProcessingRequest& req);
+
+  // Lock-step mode. Holds data that arrived while a request is pending in the given direction.
+  // Returns true if the data was held, in which case the caller must stop iteration.
+  bool maybeBufferData(Envoy::Buffer::Instance& data, bool end_stream, bool is_read);
+  // Lock-step mode. Sends the data held while the previous request was pending.
+  void sendBufferedData(bool is_read);
+  // Lock-step mode. Passes all retained data, which the external processor has not processed, to
+  // the next filter in both directions. Must be called before closing the stream whenever the
+  // connection outlives the stream.
+  void flushRetainedData();
+  void flushRetainedData(bool is_read);
+  void enableReadIfDisabled();
 
   Envoy::Network::FilterStatus handleStreamError();
   void closeConnection(const std::string& reason, Network::ConnectionCloseType close_type);
@@ -287,6 +323,11 @@ private:
 
   bool read_pending_{false};
   bool write_pending_{false};
+
+  LockStepState read_lock_step_;
+  LockStepState write_lock_step_;
+  // Whether this filter disabled reading on the connection due to too much buffered read data.
+  bool read_disabled_{false};
 
   // Delay close counters
   uint32_t disable_count_write_{0};
