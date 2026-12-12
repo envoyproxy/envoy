@@ -1317,10 +1317,13 @@ void ListenerManagerImpl::drainGroup(
     }
   }
 
-  // Start the drain sequence which completes when the listener's drain manager has completed
-  // draining at whatever the server configured drain times are.
+  // After the drain time, or at once when it has no filter chains or addresses to drain, the
+  // previous version is removed from every worker, and released once all of them have removed it.
+  const bool nothing_to_drain =
+      draining_group->numDrainingFilterChains() == 0 && draining_group->numDrainingAddresses() == 0;
   draining_group->startDrainSequence(
-      server_.options().drainTime(), server_.dispatcher(), [this, draining_group]() -> void {
+      nothing_to_drain ? std::chrono::seconds(0) : server_.options().drainTime(),
+      server_.dispatcher(), [this, draining_group]() -> void {
         if (auto listener = draining_group->getDrainingListener(); listener) {
           listener->debugLog(
               absl::StrCat("removing draining filter chains from listener ", listener->name()));
