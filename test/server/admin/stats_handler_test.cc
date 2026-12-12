@@ -1831,5 +1831,86 @@ envoy_cluster_upstream_cx_active{envoy_cluster_name="c3"} 32
   EXPECT_EQ(3, renderer.metricNameCount());
 }
 
+TEST_F(StatsHandlerPrometheusDefaultTest, ScopeFreedBetweenChunks) {
+  // Default tag extractors turn cluster.<name>.<stat> into cluster.<stat>.
+  store_->setTagProducer(Stats::TagProducerImpl::createTagProducer({}, {}).value());
+
+  store_->rootScope()->counterFromString("cluster.c1.bind_errors").add(1);
+  store_->rootScope()->counterFromString("cluster.c1.upstream_cx_total").add(10);
+  // These stats are only referenced by this scope.
+  Stats::ScopeSharedPtr scope = store_->createScope("cluster.c2");
+  Stats::Counter& counter = scope->counterFromString("upstream_cx_total");
+  counter.add(20);
+  Stats::Gauge& gauge =
+      scope->gaugeFromString("upstream_cx_active", Stats::Gauge::ImportMode::Accumulate);
+  gauge.set(22);
+  Stats::TextReadout& text_readout = scope->textReadoutFromString("version");
+  text_readout.set("v2");
+  Stats::Histogram& histogram =
+      scope->histogramFromString("upstream_rq_time", Stats::Histogram::Unit::Unspecified);
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 300, _));
+  histogram.recordValue(300);
+  store_->mergeHistograms([]() -> void {});
+
+  // Snapshot the stats like PrometheusRequest::start() does.
+  Http::TestRequestHeaderMapImpl request_headers;
+  Http::TestResponseHeaderMapImpl response_headers;
+  const StatsParams params;
+  std::unique_ptr<PrometheusStatsFormatter::OutputFormat> output_format =
+      PrometheusStatsFormatter::makeOutputFormat(params, request_headers, response_headers);
+  const std::vector<Stats::CounterSharedPtr> counters = store_->counters();
+  const std::vector<Stats::GaugeSharedPtr> gauges = store_->gauges();
+  const std::vector<Stats::ParentHistogramSharedPtr> histograms = store_->histograms();
+  const std::vector<Stats::TextReadoutSharedPtr> text_readouts = store_->textReadouts();
+  PrometheusStatsFormatter::ChunkedRenderer renderer(counters, gauges, histograms, text_readouts,
+                                                     endpoints_helper_.cm_, params,
+                                                     custom_namespaces_, *output_format, {});
+
+  // The first family only holds a root scope stat.
+  Buffer::OwnedImpl first_chunk;
+  ASSERT_TRUE(renderer.nextChunk(first_chunk, 1));
+  EXPECT_EQ(R"EOF(# TYPE envoy_cluster_bind_errors counter
+envoy_cluster_bind_errors{envoy_cluster_name="c1"} 1
+)EOF",
+            first_chunk.toString());
+
+  scope.reset();
+  // The snapshots now hold the only references.
+  EXPECT_EQ(1, counter.use_count());
+  EXPECT_EQ(1, gauge.use_count());
+  EXPECT_EQ(1, text_readout.use_count());
+  EXPECT_EQ(1, histogram.use_count());
+
+  std::vector<std::string> chunks;
+  bool more_data;
+  do {
+    Buffer::OwnedImpl chunk;
+    more_data = renderer.nextChunk(chunk, 1);
+    chunks.push_back(chunk.toString());
+  } while (more_data);
+
+  ASSERT_EQ(4, chunks.size());
+  EXPECT_EQ(R"EOF(# TYPE envoy_cluster_upstream_cx_total counter
+envoy_cluster_upstream_cx_total{envoy_cluster_name="c1"} 10
+envoy_cluster_upstream_cx_total{envoy_cluster_name="c2"} 20
+)EOF",
+            chunks[0]);
+  EXPECT_EQ(R"EOF(# TYPE envoy_cluster_upstream_cx_active gauge
+envoy_cluster_upstream_cx_active{envoy_cluster_name="c2"} 22
+)EOF",
+            chunks[1]);
+  EXPECT_EQ(R"EOF(# TYPE envoy_cluster_version gauge
+envoy_cluster_version{envoy_cluster_name="c2",text_value="v2"} 0
+)EOF",
+            chunks[2]);
+  EXPECT_THAT(chunks[3], testing::StartsWith("# TYPE envoy_cluster_upstream_rq_time histogram\n"));
+  EXPECT_THAT(chunks[3],
+              HasSubstr("envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name=\"c2\","
+                        "le=\"500\"} 1\n"));
+  EXPECT_THAT(chunks[3],
+              HasSubstr("envoy_cluster_upstream_rq_time_count{envoy_cluster_name=\"c2\"} 1\n"));
+  EXPECT_EQ(5, renderer.metricNameCount());
+}
+
 } // namespace Server
 } // namespace Envoy

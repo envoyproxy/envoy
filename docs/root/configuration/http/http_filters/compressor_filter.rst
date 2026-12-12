@@ -149,10 +149,13 @@ When a response has an ``ETag`` header, the filter's behavior depends on
 To weaken strong ETags when compressing instead of removing them, set
 ``weaken_etag_on_compress`` in ``response_direction_config``:
 
-.. code-block:: yaml
-
-  response_direction_config:
-    weaken_etag_on_compress: true
+.. yamlinclude:: _include/compressor-filter-weaken-etag.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.compressor]
+       typed_config.response_direction_config
 
 Compression Status Header
 -------------------------
@@ -202,21 +205,13 @@ different routes to use different compression algorithms (e.g., gzip, brotli, zs
 maintaining the same filter configuration. For example, to use brotli compression for a
 specific route while using gzip as the default:
 
-.. code-block:: yaml
-
-  routes:
-  - match:
-      prefix: "/api"
-    route:
-      cluster: service
-    typed_per_filter_config:
-      envoy.filters.http.compressor:
-        "@type": type.googleapis.com/envoy.extensions.filters.http.compressor.v3.CompressorPerRoute
-        overrides:
-          compressor_library:
-            name: brotli
-            typed_config:
-              "@type": type.googleapis.com/envoy.extensions.compression.brotli.compressor.v3.Brotli
+.. yamlinclude:: _include/compressor-filter-per-route-library.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0]
 
 Using different compressors for requests and responses
 --------------------------------------------------------

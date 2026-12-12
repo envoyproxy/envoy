@@ -1,5 +1,6 @@
 #include "source/extensions/filters/http/ai_protocol_manager/filter.h"
 
+#include <algorithm>
 #include <memory>
 
 #include "envoy/common/exception.h"
@@ -15,6 +16,7 @@
 #include "source/common/http/utility.h"
 #include "source/common/protobuf/utility.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter_state.h"
+#include "source/extensions/filters/http/ai_protocol_manager/api_bindings.h"
 #include "source/extensions/filters/http/ai_protocol_manager/filter_chain_bridge.h"
 #include "source/extensions/filters/http/ai_protocol_manager/filter_manager.h"
 #include "source/extensions/filters/http/ai_protocol_manager/llm_protocol_adapter.h"
@@ -204,6 +206,11 @@ FilterConfig::FilterConfig(
       inline_string_threshold_bytes_(PROTOBUF_GET_WRAPPED_OR_DEFAULT(
           proto.request_handling().limits(), inline_string_threshold_bytes,
           JsonWithExtBufParser::kDefaultInlineStringThresholdBytes)),
+      max_in_memory_bytes_(
+          proto.request_handling().limits().has_max_in_memory_bytes()
+              ? std::optional<uint32_t>(
+                    proto.request_handling().limits().max_in_memory_bytes().value())
+              : std::nullopt),
       token_usage_enabled_(proto.response_handling().has_token_usage()),
       include_unconfigured_routes_(
           proto.response_handling().token_usage().include_unconfigured_routes()),
@@ -342,20 +349,60 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHe
     return Http::FilterHeadersStatus::Continue;
   }
 
+  // Resolve the client binding once for every AI filter, failing fast on unparseable filter state.
+  absl::StatusOr<LlmBindingConstSharedPtr> named_binding =
+      LlmBindingObject::fromFilterState(filter_state, FilterStateKeys::BindingRequest);
+  if (!named_binding.ok()) {
+    ENVOY_LOG(debug, "ai_protocol_manager: rejecting request: filter state `{}`: {}",
+              FilterStateKeys::BindingRequest, named_binding.status().message());
+    config_->stats().request_binding_error_.inc();
+    payload_rejected_ = true;
+    decoder_callbacks_->sendLocalReply(
+        Http::Code::InternalServerError,
+        absl::StrCat("ai_protocol_manager: filter state `", FilterStateKeys::BindingRequest,
+                     "`: ", named_binding.status().message()),
+        nullptr, std::nullopt, "ai_protocol_manager_invalid_request_binding");
+    return Http::FilterHeadersStatus::StopIteration;
+  }
+  if (*named_binding != nullptr) {
+    request_binding_ = *std::move(named_binding);
+  } else if (route_request_binding_ != nullptr) {
+    request_binding_ = route_request_binding_;
+    // Mirror LlmProtocolRequest so an upstream instance without route config sees the binding.
+    filter_state.setData(FilterStateKeys::BindingRequest,
+                         std::make_shared<LlmBindingObject>(route_request_binding_),
+                         StreamInfo::FilterState::LifeSpan::FilterChain);
+  }
+
   JsonWithExtBufParser::Config parser_config;
   parser_config.inline_string_threshold_bytes = inlineStringThresholdBytes();
   request_parser_ = std::make_unique<JsonWithExtBufParser>(parser_config);
+  const uint64_t decoder_limit = decoder_callbacks_->decoderBufferLimit();
+  uint64_t max_in_memory_bytes = decoder_limit;
+  uint64_t bridge_buffer_limit = decoder_limit;
+  if (const std::optional<uint32_t> configured = config_->maxInMemoryBytes();
+      configured.has_value()) {
+    const uint64_t limit = *configured;
+    max_in_memory_bytes = decoder_limit > 0 ? std::min(limit, decoder_limit) : limit;
+    if (limit > 0) {
+      // Cap ingest back-pressure at twice the spill threshold (up to decoder_limit) so
+      // double-buffering (one write in flight while the next chunk accumulates) stays bounded
+      // without tripping back-pressure on every chunk.
+      const uint64_t double_limit = 2 * limit;
+      bridge_buffer_limit =
+          decoder_limit > 0 ? std::min(double_limit, decoder_limit) : double_limit;
+    }
+  }
   // Built here, not at setDecoderFilterCallbacks(), so a pass-through stream pays
   // for none of it: constructing it subscribes to upstream watermarks and claims
   // a schedulable callback.
-  decode_bridge_ =
-      std::make_unique<DecoderFilterChainBridge>(*decoder_callbacks_, config_->stats());
-  // A request small enough that the chain would have buffered it anyway is held in memory and
-  // replayed from there, so it costs no storage IO at all. Past that the chain would have pushed
-  // back, which is exactly the point at which offloading starts to pay for itself.
-  decode_manager_ = std::make_shared<BufferManager>(
-      BufferManager::Config{decoder_callbacks_->decoderBufferLimit()}, config_->bufferFactory(),
-      *decode_bridge_);
+  decode_bridge_ = std::make_unique<DecoderFilterChainBridge>(*decoder_callbacks_, config_->stats(),
+                                                              bridge_buffer_limit);
+  // A request small enough to stay within the in-memory threshold (the stream's decoder buffer
+  // limit by default, or the configured max_in_memory_bytes cap) is held in memory and replayed
+  // from there without storage IO. Past that point it spills to the external buffer.
+  decode_manager_ = std::make_shared<BufferManager>(BufferManager::Config{max_in_memory_bytes},
+                                                    config_->bufferFactory(), *decode_bridge_);
 
   // Pin the headers so routing and admission filters do not act on them before
   // the payload is offloaded. decodeData() still fires while iteration is stopped
@@ -434,13 +481,13 @@ void AiProtocolManagerFilter::rejectInvalidPayload(const absl::Status& status) {
 
 Http::FilterDataStatus AiProtocolManagerFilter::decodeData(Buffer::Instance& data,
                                                            bool end_stream) {
-  if (decode_manager_ == nullptr) {
-    // decodeHeaders() decided this stream is none of our business.
-    return Http::FilterDataStatus::Continue;
-  }
   if (payload_rejected_) {
     // Already terminated by the local reply; drop whatever is still in flight.
     return Http::FilterDataStatus::StopIterationNoBuffer;
+  }
+  if (decode_manager_ == nullptr) {
+    // decodeHeaders() decided this stream is none of our business.
+    return Http::FilterDataStatus::Continue;
   }
 
   if (request_parser_ != nullptr) {
@@ -465,11 +512,11 @@ Http::FilterDataStatus AiProtocolManagerFilter::decodeData(Buffer::Instance& dat
 }
 
 Http::FilterTrailersStatus AiProtocolManagerFilter::decodeTrailers(Http::RequestTrailerMap&) {
-  if (decode_manager_ == nullptr) {
-    return Http::FilterTrailersStatus::Continue;
-  }
   if (payload_rejected_) {
     return Http::FilterTrailersStatus::StopIteration;
+  }
+  if (decode_manager_ == nullptr) {
+    return Http::FilterTrailersStatus::Continue;
   }
   // A trailer-only request (no body) has nothing to replay; let the trailers flow.
   if (decode_manager_->empty()) {
@@ -522,7 +569,7 @@ void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
                                   .request_protocol = request_protocol_,
                                   .request_payload_bytes = decode_manager_->length(),
                                   .response_protocol = route_response_protocol_,
-                                  .request_binding = route_request_binding_,
+                                  .request_binding = request_binding_,
                                   .response_binding = route_response_binding_};
     std::vector<AiFilterSharedPtr> filters;
     filters.reserve(config_->aiFilterFactories().size());
@@ -557,7 +604,8 @@ void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
           decoder_callbacks_->sendLocalReply(code, details, nullptr, std::nullopt,
                                              "ai_protocol_manager_filter_rejected");
         },
-        config_->alwaysSerializeRequest(), request_protocol_);
+        config_->alwaysSerializeRequest(), request_protocol_,
+        clientPathMatcher(request_headers_->getPathValue(), request_binding_));
   } else {
     decode_manager_->replay(0, decode_manager_->length(), std::move(on_complete));
   }

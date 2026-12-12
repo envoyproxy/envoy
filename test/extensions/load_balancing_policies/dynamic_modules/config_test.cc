@@ -3,6 +3,7 @@
 
 #include "envoy/extensions/load_balancing_policies/dynamic_modules/v3/dynamic_modules.pb.h"
 
+#include "source/common/upstream/host_utility.h"
 #include "source/common/upstream/upstream_impl.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
 #include "source/extensions/load_balancing_policies/dynamic_modules/config.h"
@@ -1109,10 +1110,18 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksHostStatsAndLocality) {
   host1_->stats().cx_connect_fail_.inc();
   host1_->stats().cx_connect_fail_.inc();
   host1_->stats().cx_total_.add(100);
-  host1_->stats().rq_error_.add(3);
-  host1_->stats().rq_success_.add(42);
+  for (int i = 0; i < 3; ++i) {
+    Upstream::HostUtility::chargeRequestError(*host1_);
+  }
+  for (int i = 0; i < 42; ++i) {
+    Upstream::HostUtility::chargeRequestSuccess(*host1_);
+  }
   host1_->stats().rq_timeout_.inc();
-  host1_->stats().rq_total_.add(46);
+  for (int i = 0; i < 46; ++i) {
+    Upstream::HostUtility::chargeRequestIssued(*host1_);
+  }
+  // Restore active request count after charging issued requests above.
+  host1_->stats().rq_active_.set(5);
 
   envoy::extensions::load_balancing_policies::dynamic_modules::v3::DynamicModulesLoadBalancerConfig
       config;

@@ -1,3 +1,5 @@
+#include <sstream>
+
 #include "envoy/config/core/v3/extension.pb.h"
 #include "envoy/extensions/transport_sockets/tls/v3/common.pb.h"
 
@@ -5,6 +7,7 @@
 #include "source/common/quic/quic_server_transport_socket_factory.h"
 #include "source/common/tls/client_context_impl.h"
 #include "source/common/tls/context_config_impl.h"
+#include "source/common/tls/context_manager_impl.h"
 
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/ssl/mocks.h"
@@ -13,6 +16,7 @@
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
+#include "quiche/quic/core/crypto/certificate_view.h"
 #include "quiche/quic/test_tools/test_certificates.h"
 
 using ::Envoy::StatusHelpers::IsOk;
@@ -490,6 +494,82 @@ downstream_tls_context:
   EXPECT_FALSE(config.handles_session_resumption);
 }
 
+// QUIC selects the certificate with the most preferred key for the server name, assuming that the
+// client supports RSA and the curves that QUIC supports.
+TEST_F(QuicServerTransportSocketFactoryConfigTest, CertificateKeyPreference) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
+  const std::string rsa_and_p256_certs = R"EOF(
+downstream_tls_context:
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_4096_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_rsa_4096_key.pem"
+)EOF";
+  const std::string p384_cert = R"EOF(
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_p384_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_ecdsa_p384_key.pem"
+)EOF";
+  Extensions::TransportSockets::Tls::ContextManagerImpl ssl_context_manager{
+      context_.server_context_};
+  ON_CALL(context_.server_context_, sslContextManager())
+      .WillByDefault(ReturnRef(ssl_context_manager));
+  const auto create_factory = [&](const std::string& yaml) {
+    envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport proto_config;
+    TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), proto_config);
+    return THROW_OR_RETURN_VALUE(
+        config_factory_.createTransportSocketFactory(proto_config, context_, {}),
+        Network::DownstreamTransportSocketFactoryPtr);
+  };
+  const auto selected_cert =
+      [](const Network::DownstreamTransportSocketFactory& factory) -> std::string {
+    bool cert_matched_sni = false;
+    const auto cert = static_cast<const QuicServerTransportSocketFactory&>(factory)
+                          .getTlsCertificateAndKey("server1.example.com", &cert_matched_sni,
+                                                   /*count_selection=*/false)
+                          .cert_;
+    EXPECT_TRUE(cert_matched_sni);
+    if (cert == nullptr) {
+      ADD_FAILURE() << "No certificate selected";
+      return "";
+    }
+    return cert->certs[0];
+  };
+  const auto cert = [](absl::string_view name) {
+    std::stringstream pem(TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
+        absl::StrCat("{{ test_rundir }}/test/common/tls/test_data/", name, "_cert.pem"))));
+    return quic::CertificateView::LoadPemFromStream(&pem)[0];
+  };
+
+  EXPECT_EQ(cert("san_dns_ecdsa_p384_1"),
+            selected_cert(*create_factory(rsa_and_p256_certs + p384_cert)));
+  // RSA 4096 is preferred over P-256.
+  const Network::DownstreamTransportSocketFactoryPtr factory = create_factory(rsa_and_p256_certs);
+  EXPECT_EQ(cert("san_dns_rsa_4096_1"), selected_cert(*factory));
+
+  // Without the key preference, ECDSA is preferred. The runtime guard is read for each selection,
+  // so flipping it applies to an existing context, both ways.
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "false"}});
+  EXPECT_EQ(cert("san_dns_ecdsa_1"), selected_cert(*factory));
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
+  EXPECT_EQ(cert("san_dns_rsa_4096_1"), selected_cert(*factory));
+}
+
 class QuicClientTransportSocketFactoryTest : public testing::Test {
 public:
   QuicClientTransportSocketFactoryTest() {
@@ -758,10 +838,10 @@ downstream_tls_context:
   EXPECT_TRUE(factory.clientCertificateValidationConfigured());
 }
 
-// The resumption default follows the resolved validation context, which is still pending when a
-// validation context is delivered over SDS. Such a filter chain therefore keeps the default
-// resumption and early data behavior, unlike one with an inline validation context.
-TEST_F(QuicServerTransportSocketFactoryConfigTest, SdsValidationContextKeepsResumptionDefault) {
+// A validation context delivered over SDS is configured before its secret is resolved. Resumption
+// and early data therefore default to off just as they do for an inline validation context.
+TEST_F(QuicServerTransportSocketFactoryConfigTest,
+       SdsValidationContextDisablesResumptionByDefault) {
   const std::string yaml = TestEnvironment::substitute(R"EOF(
 downstream_tls_context:
   common_tls_context:
@@ -775,8 +855,8 @@ downstream_tls_context:
       sds_config:
         ads: {}
 )EOF");
-  verifyQuicServerTransportSocketFactory(yaml, /*expect_early_data=*/true,
-                                         /*expect_resumption=*/true);
+  verifyQuicServerTransportSocketFactory(yaml, /*expect_early_data=*/false,
+                                         /*expect_resumption=*/false);
 }
 
 // A validation context which can neither verify nor deliberately skip verification is rejected

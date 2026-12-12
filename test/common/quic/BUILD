@@ -330,6 +330,7 @@ envoy_cc_test(
         "//test/test_common:test_runtime_lib",
         "//test/test_common:threadsafe_singleton_injector_lib",
         "@quiche//:quic_test_tools_session_peer_lib",
+        "@quiche//:quic_test_tools_test_utils_lib",
     ]),
 )
 
@@ -461,6 +462,8 @@ envoy_cc_test(
     deps = envoy_select_enable_http3([
         "//source/common/event:dispatcher_lib",
         "//source/common/http/http3:conn_pool_lib",
+        "//source/common/network:default_socket_interface_lib",
+        "//source/common/network:udp_packet_writer_handler_lib",
         "//source/common/network:utility_lib",
         "//source/common/upstream:upstream_includes",
         "//source/common/upstream:upstream_lib",
@@ -561,6 +564,7 @@ envoy_cc_test(
         "//test/test_common:environment_lib",
         "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
+        "@quiche//:quic_core_crypto_certificate_view_lib",
         "@quiche//:quic_test_tools_test_certificates_lib",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",

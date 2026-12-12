@@ -540,6 +540,13 @@ func (s *dymSpan) GetSpanID() (shared.UnsafeEnvoyBuffer, bool) {
 	return envoyBufferToUnsafeEnvoyBuffer(valueView), true
 }
 
+func (s *dymSpan) IsSampled() bool {
+	if s == nil || s.spanPtr == nil {
+		return false
+	}
+	return bool(C.envoy_dynamic_module_callback_http_span_is_sampled(s.spanPtr))
+}
+
 func (s *dymSpan) SpawnChild(operation string) shared.ChildSpan {
 	if s == nil || s.spanPtr == nil {
 		return nil

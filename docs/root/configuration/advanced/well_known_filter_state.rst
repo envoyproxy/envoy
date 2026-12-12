@@ -75,7 +75,8 @@ The following lists the filter state object keys used by the Envoy extensions to
 ``envoy.tcp_proxy.per_connection_idle_timeout_ms``
   :ref:`TCP proxy idle timeout duration
   <envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.idle_timeout>` override on a per-connection
-  basis. Accepts a count of milliseconds number string as a constructor.
+  basis. Accepts a count of milliseconds number string as a constructor. A value of ``0`` disables
+  the idle timeout for the connection.
 
 ``envoy.ratelimit.hits_addend``
   :ref:`Rate Limit Hits Addend
@@ -125,8 +126,8 @@ The following lists the filter state object keys used by the Envoy extensions to
 ``envoy.ai.model.request``
   The model the request names, as the :ref:`request info AI filter
   <envoy_v3_api_msg_extensions.http.ai_filters.request_info.v3.RequestInfo>` read it from the
-  payload or, for Gemini, the request path. Accepts a non-empty model name as a constructor, e.g.
-  "gpt-4o".
+  payload or, when the request's binding carries it there, the request path. Accepts a non-empty
+  model name as a constructor, e.g. "gpt-4o".
 
 ``envoy.ai.llm_protocol.response``
   Names the backend's wire API to the :ref:`transcoder AI filter
@@ -137,9 +138,11 @@ The following lists the filter state object keys used by the Envoy extensions to
 
 ``envoy.ai.binding.request``
   The :ref:`binding <config_http_ai_filters_transcoder_instructions>` the
-  client's request arrived in, under which the transcoder's ``TO_IR`` leg reads its path and
-  body. Accepts a URI pattern (``/...``) or an :ref:`LLMBinding
-  <envoy_v3_api_msg_type.ai.v3.LLMBinding>` in JSON (``{...}``) as a constructor.
+  client's request arrived in, resolved once by the :ref:`AI Protocol Manager
+  <config_http_filters_ai_protocol_manager>` and shared with every AI filter (including
+  ``schema_validation``, ``request_info``, and the transcoder's ``TO_IR`` leg). Accepts a URI
+  pattern (``/...``) or an :ref:`LLMBinding <envoy_v3_api_msg_type.ai.v3.LLMBinding>` in JSON
+  (``{...}``) as a constructor.
 
 ``envoy.ai.binding.response``
   The :ref:`binding <config_http_ai_filters_transcoder_instructions>` the
@@ -190,13 +193,13 @@ configuration with a :ref:`factory lookup key
 
   Example configuration:
 
-  .. code-block:: yaml
-
-    object_key: my.custom.key
-    factory_key: envoy.string
-    format_string:
-      text_format_source:
-        inline_string: "my-value"
+  .. yamlinclude:: _include/well-known-filter-state-factories.yaml
+      :path:
+         static_resources.listeners[name=listener_0]
+         filter_chains[0]
+         filters[name=envoy.filters.network.http_connection_manager]
+         typed_config.http_filters[name=envoy.filters.http.set_filter_state]
+         typed_config.on_request_headers[object_key=my.custom.key]
 
   This creates a filter state entry named ``my.custom.key`` containing the string ``my-value``.
   The value can be accessed in access logs using ``%FILTER_STATE(my.custom.key)%``.
@@ -214,13 +217,13 @@ configuration with a :ref:`factory lookup key
 
   Example configuration:
 
-  .. code-block:: yaml
-
-    object_key: my.custom.gate
-    factory_key: envoy.bool
-    format_string:
-      text_format_source:
-        inline_string: "true"
+  .. yamlinclude:: _include/well-known-filter-state-factories.yaml
+      :path:
+         static_resources.listeners[name=listener_0]
+         filter_chains[0]
+         filters[name=envoy.filters.network.http_connection_manager]
+         typed_config.http_filters[name=envoy.filters.http.set_filter_state]
+         typed_config.on_request_headers[object_key=my.custom.gate]
 
 ``envoy.network.ip``
   A factory to create IP addresses from ``IPv4`` and ``IPv6`` address strings.

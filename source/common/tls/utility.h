@@ -102,6 +102,14 @@ std::string getSha256DigestFromCertificate(X509& cert);
 std::string getSha1DigestFromCertificate(X509& cert);
 
 /**
+ * Hashes the data of a certificate, which names the certificates and CA certificates that are
+ * configured without a name.
+ * @param data the data that holds a certificate, such as a PEM certificate chain.
+ * @return std::string the first 8 hex digits of the SHA-256 digest of the data.
+ */
+std::string generateCertificateHash(absl::string_view data);
+
+/**
  * Maps a stack of x509 certificates to a vector of strings extracted from the certificates.
  * @param stack the stack of certificates
  * @param field_extractor the function to extract the field from each certificate.
@@ -284,6 +292,21 @@ absl::Status applyCompliancePolicyToSslCtx(
 absl::Status applyCompliancePolicyToSsl(
     envoy::extensions::transport_sockets::tls::v3::TlsParameters::CompliancePolicy policy,
     SSL* ssl);
+
+/**
+ * Applies params to a single connection. Fields a custom handshaker provides (per the two
+ * capability flags) are skipped, and the compliance policy is applied last.
+ */
+absl::Status applyTlsParamsToSsl(const Ssl::TlsParams& params, bool provides_ciphers_and_curves,
+                                 bool provides_sigalgs, SSL* ssl);
+
+/**
+ * Like applyTlsParamsToSsl, for a connection that must not fall back to the TLS library's defaults:
+ * if params cannot be applied, the connection's handshake is made to fail.
+ */
+absl::Status applyTlsParamsToSslOrFailHandshake(const Ssl::TlsParams& params,
+                                                bool provides_ciphers_and_curves,
+                                                bool provides_sigalgs, SSL* ssl);
 
 /**
  * The subset of certificate-level params that Envoy is responsible for applying. Fields a custom

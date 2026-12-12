@@ -10971,6 +10971,46 @@ TEST_P(ListenerManagerImplFcdsInPlaceUpdateTest, InPlaceUpdateDropsRemovedFcdsFi
   EXPECT_CALL(*listener_foo, onDestroy());
 }
 
+// While an in place update that keeps both FCDS filter chains drains the previous listener version,
+// a replaced and a removed filter chain each drain once, not once per listener version.
+TEST_P(ListenerManagerImplFcdsInPlaceUpdateTest, FcdsFilterChainDrainsOncePerListenerTag) {
+  startWorkers();
+  ListenerHandle* listener_foo = addActiveFcdsListener();
+  auto* drain_timer = updateInPlace(fcdsListenerProto("dynamic_2", "dynamic_1"));
+  EXPECT_EQ(0, filterChainsDraining());
+
+  // dynamic_1 comes back with a changed body.
+  auto* replace_drain_timer = new Event::MockTimer(&server_.dispatcher_);
+  EXPECT_CALL(*replace_drain_timer, enableTimer(_, _));
+  EXPECT_CALL(listener_factory_, createNetworkFilterFactoryList(_, _))
+      .WillOnce(Return(Filter::NetworkFilterFactoriesList{}));
+  envoy::config::listener::v3::FilterChain changed;
+  changed.set_name("dynamic_1");
+  changed.mutable_transport_socket_connect_timeout()->set_seconds(5);
+  const auto decoded_resources = TestUtility::decodeResources({changed});
+  EXPECT_OK(fcds_callbacks_.at("dynamic_1")
+                ->onConfigUpdate(decoded_resources.refvec_,
+                                 Protobuf::RepeatedPtrField<std::string>(), "2"));
+  fcds_tls_update_cb_->invokeCallback();
+  EXPECT_EQ(1, filterChainsDraining());
+
+  auto* remove_drain_timer = new Event::MockTimer(&server_.dispatcher_);
+  EXPECT_CALL(*remove_drain_timer, enableTimer(_, _));
+  Protobuf::RepeatedPtrField<std::string> removed_resources;
+  removed_resources.Add(std::string("dynamic_2"));
+  EXPECT_OK(fcds_callbacks_.at("dynamic_2")->onConfigUpdate({}, removed_resources, "2"));
+  EXPECT_EQ(2, filterChainsDraining());
+
+  for (Event::MockTimer* timer : {replace_drain_timer, remove_drain_timer, drain_timer}) {
+    EXPECT_CALL(*worker_, removeFilterChains(_, _, _));
+    timer->invokeCallback();
+    worker_->callDrainFilterChainsComplete();
+  }
+  EXPECT_EQ(0, filterChainsDraining());
+
+  EXPECT_CALL(*listener_foo, onDestroy());
+}
+
 // The drain of an in place update that dropped an FCDS filter chain no longer removes it when a
 // later update uses it again, since the listener accepts connections on it again.
 TEST_P(ListenerManagerImplFcdsInPlaceUpdateTest, InPlaceUpdateKeepsReaddedFcdsFilterChain) {

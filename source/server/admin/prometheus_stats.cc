@@ -756,7 +756,8 @@ public:
     for (auto& [name, group] : groups) {
       families_.emplace_back(name, std::move(group));
     }
-    if (sort_) {
+    // symbol_table_ is only set if there was at least one metric.
+    if (sort_ && !families_.empty()) {
       Stats::StatNameLessThan comp(*symbol_table_);
       std::sort(families_.begin(), families_.end(),
                 [&comp](const Family& a, const Family& b) { return comp(a.first, b.first); });

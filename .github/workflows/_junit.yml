@@ -1,0 +1,137 @@
+name: JUnit
+
+permissions:
+  contents: read
+
+# The JUnit XML of the postsubmit runs of a window, collected from EngFlow, which keeps it for
+# under three weeks, as `junit-*` artifacts of the run. Called by the CI report, which keeps it
+# current, collects a window again when it is asked to, and uploads the artifacts to the
+# postsubmit artifact bucket with `ci/junit/upload.sh`, in a job of its own, so that nothing
+# here sees the bucket's key.
+on:
+  workflow_call:
+    outputs:
+      months:
+        description: The months of the window (`YYYY-MM`, space-separated), or none if it is empty.
+        value: ${{ jobs.slices.outputs.months }}
+    inputs:
+      since-hours:
+        description: Collect runs created in the last N hours.
+        type: number
+        default: 30
+      until-hours:
+        description: End the window N hours ago rather than now.
+        type: number
+        default: 0
+      slice-hours:
+        description: >-
+          Split the window into jobs of N hours each (0 for one job). A day of runs takes a
+          job about an hour.
+        type: number
+        default: 6
+      max-parallel:
+        description: How many of the window's jobs to run at once.
+        type: number
+        default: 2
+      collect-again-before:
+        description: >-
+          Collect runs created before this time (ISO 8601, UTC) again, even if they are in the
+          bucket.
+        type: string
+        default: ""
+      workflows:
+        description: Comma-separated workflow names to collect from.
+        type: string
+        default: Envoy/Checks,Envoy/Prechecks
+
+jobs:
+  slices:
+    # The window as fixed times, in slices, as the jobs for them do not all start at once.
+    permissions: {}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      slices: ${{ steps.slices.outputs.slices }}
+      months: ${{ steps.slices.outputs.months }}
+    steps:
+    - id: slices
+      run: |
+        python3 - >> "$GITHUB_OUTPUT" <<'EOF'
+        import datetime
+        import json
+        import os
+
+        now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        since = now - datetime.timedelta(hours=float(os.environ["SINCE_HOURS"]))
+        until = now - datetime.timedelta(hours=float(os.environ["UNTIL_HOURS"]))
+        size = datetime.timedelta(hours=float(os.environ["SLICE_HOURS"])) or until - since
+        slices = []
+        # Oldest first, as the oldest results are the first to be dropped by EngFlow, which
+        # keeps the XML for under three weeks.
+        while since < until and len(slices) < 256:
+            end = min(until, since + size)
+            slices.append({"since": since.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                           "until": end.strftime("%Y-%m-%dT%H:%M:%SZ")})
+            since = end
+        print(f"slices={json.dumps(slices)}")
+        # The months of the window, which are indexed again once it is uploaded.
+        months = sorted({s[k][:7] for s in slices for k in ("since", "until")})
+        print(f"months={' '.join(months)}")
+        EOF
+      env:
+        SINCE_HOURS: ${{ inputs.since-hours }}
+        UNTIL_HOURS: ${{ inputs.until-hours }}
+        SLICE_HOURS: ${{ inputs.slice-hours }}
+
+  collect:
+    # Not run on each CI run, so collecting never slows CI down. Each job takes a slice of the
+    # window and pulls the `test.xml` of every test the matched runs' Bazel invocations actually
+    # executed, from EngFlow.
+    needs: slices
+    if: needs.slices.outputs.slices != '[]'
+    name: collect (${{ matrix.slice.since }} to ${{ matrix.slice.until }})
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.max-parallel }}
+      matrix:
+        slice: ${{ fromJSON(needs.slices.outputs.slices) }}
+    env:
+      # So that the step logs are timestamped as things happen.
+      PYTHONUNBUFFERED: "1"
+    steps:
+    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+      with:
+        sparse-checkout: ci/junit
+    - name: Collect JUnit XML from EngFlow
+      run: >-
+        python3 ci/junit/collect.py
+        --repo "$REPO"
+        --since "$SINCE"
+        --until "$UNTIL"
+        --workflows "$WORKFLOWS"
+        --bucket "$BUCKET"
+        --collect-again-before "$COLLECT_AGAIN_BEFORE"
+        --out junit
+      env:
+        BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
+        COLLECT_AGAIN_BEFORE: ${{ inputs.collect-again-before }}
+        GITHUB_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        SINCE: ${{ matrix.slice.since }}
+        UNTIL: ${{ matrix.slice.until }}
+        WORKFLOWS: ${{ inputs.workflows }}
+    - name: Pack it as it is kept
+      run: python3 ci/junit/pack.py --junit-dir junit --out runs
+    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+      with:
+        name: junit-${{ strategy.job-index }}
+        path: runs
+        if-no-files-found: ignore
+        # Compressed already.
+        compression-level: 0
+        retention-days: 7

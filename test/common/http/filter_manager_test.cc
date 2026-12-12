@@ -76,6 +76,7 @@ public:
     auto fs_value =
         filter_manager_->streamInfo().filterState()->getDataReadOnly<LocalReplyOwnerObject>(
             LocalReplyFilterStateKey);
+    EXPECT_EQ(fs_value->filterConfigName(), expected_name);
     EXPECT_EQ(fs_value->serializeAsString(), expected_name);
 
     auto expected = std::make_unique<Protobuf::StringValue>();
@@ -164,6 +165,7 @@ public:
   }
 
   void runAddDecodedDataOnContinueTest(bool forward_data);
+  void runSidestreamWatermarkResponseBufferTest(bool per_filter_buffer);
 
   // Encoder chain used by the added-trailer tests. Encode order is first_filter,
   // [middle_filter,] last_filter, codec; router_filter is the terminal decoder filter.
@@ -208,6 +210,219 @@ TEST_F(FilterManagerTest, LowWatermarkWithoutHighWatermark) {
       "HTTP filter manager low watermark callback without a preceding high watermark callback");
   EXPECT_FALSE(filter_manager_->aboveHighWatermark());
   filter_manager_->destroyFilters();
+}
+
+TEST_F(FilterManagerTest, EncoderFilterLowWatermarkWithoutHighWatermark) {
+  initialize();
+
+  EXPECT_ENVOY_BUG(filter_manager_->callEncoderFilterLowWatermarkCallbacks(),
+                   "HTTP filter manager encoder filter low watermark callback without a preceding "
+                   "high watermark callback");
+  EXPECT_FALSE(filter_manager_->aboveHighWatermark());
+  filter_manager_->destroyFilters();
+}
+
+TEST_F(FilterManagerTest, SidestreamWatermarksSeparatedFromEncoderFilterWatermarks) {
+  initialize();
+
+  auto decoder_filter = std::make_shared<NiceMock<MockStreamDecoderFilter>>();
+  EXPECT_CALL(filter_factory_, createFilterChain(_))
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+        auto decoder_factory = createDecoderFilterFactoryCb(decoder_filter);
+        callbacks.setFilterConfigName("");
+        decoder_factory(callbacks);
+        return true;
+      });
+
+  filter_manager_->createDownstreamFilterChain();
+
+  MockDownstreamWatermarkCallbacks downstream_callbacks;
+  MockDownstreamWatermarkCallbacks sidestream_callbacks;
+
+  decoder_filter->callbacks_->addDownstreamWatermarkCallbacks(downstream_callbacks);
+  decoder_filter->callbacks_->addSidestreamWatermarkCallbacks(sidestream_callbacks);
+
+  EXPECT_FALSE(filter_manager_->aboveHighWatermark());
+  EXPECT_FALSE(decoder_filter->callbacks_->downstreamAboveHighWatermark());
+
+  // Encoder filter high watermark: only downstream_callbacks should be notified;
+  // sidestream_callbacks must NOT be notified.
+  EXPECT_CALL(downstream_callbacks, onAboveWriteBufferHighWatermark());
+  EXPECT_CALL(sidestream_callbacks, onAboveWriteBufferHighWatermark()).Times(0);
+  filter_manager_->callEncoderFilterHighWatermarkCallbacks();
+  EXPECT_TRUE(filter_manager_->aboveHighWatermark());
+  EXPECT_FALSE(decoder_filter->callbacks_->downstreamAboveHighWatermark());
+
+  // True downstream high watermark: both downstream_callbacks and sidestream_callbacks should be
+  // notified.
+  EXPECT_CALL(downstream_callbacks, onAboveWriteBufferHighWatermark());
+  EXPECT_CALL(sidestream_callbacks, onAboveWriteBufferHighWatermark());
+  filter_manager_->callHighWatermarkCallbacks();
+  EXPECT_TRUE(filter_manager_->aboveHighWatermark());
+  EXPECT_TRUE(decoder_filter->callbacks_->downstreamAboveHighWatermark());
+
+  // True downstream low watermark: both downstream_callbacks and sidestream_callbacks should be
+  // notified.
+  EXPECT_CALL(downstream_callbacks, onBelowWriteBufferLowWatermark());
+  EXPECT_CALL(sidestream_callbacks, onBelowWriteBufferLowWatermark());
+  filter_manager_->callLowWatermarkCallbacks();
+  EXPECT_TRUE(filter_manager_->aboveHighWatermark());
+  EXPECT_FALSE(decoder_filter->callbacks_->downstreamAboveHighWatermark());
+
+  // Encoder filter low watermark: only downstream_callbacks should be notified;
+  // sidestream_callbacks must NOT be notified.
+  EXPECT_CALL(downstream_callbacks, onBelowWriteBufferLowWatermark());
+  EXPECT_CALL(sidestream_callbacks, onBelowWriteBufferLowWatermark()).Times(0);
+  filter_manager_->callEncoderFilterLowWatermarkCallbacks();
+  EXPECT_FALSE(filter_manager_->aboveHighWatermark());
+  EXPECT_FALSE(decoder_filter->callbacks_->downstreamAboveHighWatermark());
+
+  // Clean up
+  decoder_filter->callbacks_->removeDownstreamWatermarkCallbacks(downstream_callbacks);
+  decoder_filter->callbacks_->removeSidestreamWatermarkCallbacks(sidestream_callbacks);
+  filter_manager_->destroyFilters();
+}
+
+TEST_F(FilterManagerTest, SidestreamWatermarkReplayOnRegistration) {
+  initialize();
+
+  auto decoder_filter = std::make_shared<NiceMock<MockStreamDecoderFilter>>();
+  EXPECT_CALL(filter_factory_, createFilterChain(_))
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+        auto decoder_factory = createDecoderFilterFactoryCb(decoder_filter);
+        callbacks.setFilterConfigName("");
+        decoder_factory(callbacks);
+        return true;
+      });
+
+  filter_manager_->createDownstreamFilterChain();
+
+  // Raise encoder filter high watermark before registration.
+  filter_manager_->callEncoderFilterHighWatermarkCallbacks();
+  EXPECT_TRUE(filter_manager_->aboveHighWatermark());
+
+  // New downstream watermark callback should receive replayed encoder filter high watermark.
+  MockDownstreamWatermarkCallbacks downstream_callbacks;
+  EXPECT_CALL(downstream_callbacks, onAboveWriteBufferHighWatermark());
+  decoder_filter->callbacks_->addDownstreamWatermarkCallbacks(downstream_callbacks);
+
+  // New sidestream watermark callback should NOT receive replayed encoder filter high watermark.
+  MockDownstreamWatermarkCallbacks sidestream_callbacks;
+  EXPECT_CALL(sidestream_callbacks, onAboveWriteBufferHighWatermark()).Times(0);
+  decoder_filter->callbacks_->addSidestreamWatermarkCallbacks(sidestream_callbacks);
+
+  // Now raise true downstream high watermark and verify a newly registered sidestream callback
+  // receives the replayed downstream high watermark.
+  EXPECT_CALL(downstream_callbacks, onAboveWriteBufferHighWatermark());
+  EXPECT_CALL(sidestream_callbacks, onAboveWriteBufferHighWatermark());
+  filter_manager_->callHighWatermarkCallbacks();
+
+  MockDownstreamWatermarkCallbacks late_sidestream_callbacks;
+  EXPECT_CALL(late_sidestream_callbacks, onAboveWriteBufferHighWatermark());
+  decoder_filter->callbacks_->addSidestreamWatermarkCallbacks(late_sidestream_callbacks);
+
+  // Removing a sidestream callback while downstream high watermark is active should not unwind it;
+  // unwinding is owned by StreamFilterSidestreamWatermarkCallbacks.
+  EXPECT_CALL(late_sidestream_callbacks, onBelowWriteBufferLowWatermark()).Times(0);
+  decoder_filter->callbacks_->removeSidestreamWatermarkCallbacks(late_sidestream_callbacks);
+
+  // Clear downstream watermark.
+  EXPECT_CALL(downstream_callbacks, onBelowWriteBufferLowWatermark());
+  EXPECT_CALL(sidestream_callbacks, onBelowWriteBufferLowWatermark());
+  EXPECT_CALL(late_sidestream_callbacks, onBelowWriteBufferLowWatermark()).Times(0);
+  filter_manager_->callLowWatermarkCallbacks();
+  EXPECT_TRUE(filter_manager_->aboveHighWatermark());
+
+  // Clear encoder filter watermark.
+  EXPECT_CALL(downstream_callbacks, onBelowWriteBufferLowWatermark());
+  EXPECT_CALL(sidestream_callbacks, onBelowWriteBufferLowWatermark()).Times(0);
+  EXPECT_CALL(late_sidestream_callbacks, onBelowWriteBufferLowWatermark()).Times(0);
+  filter_manager_->callEncoderFilterLowWatermarkCallbacks();
+  EXPECT_FALSE(filter_manager_->aboveHighWatermark());
+
+  decoder_filter->callbacks_->removeDownstreamWatermarkCallbacks(downstream_callbacks);
+  decoder_filter->callbacks_->removeSidestreamWatermarkCallbacks(sidestream_callbacks);
+  filter_manager_->destroyFilters();
+}
+
+void FilterManagerTest::runSidestreamWatermarkResponseBufferTest(bool per_filter_buffer) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.filter_manager_per_filter_buffer",
+                               per_filter_buffer ? "true" : "false"}});
+  initialize();
+
+  auto decoder_filter = std::make_shared<NiceMock<MockStreamDecoderFilter>>();
+  auto encoder_filter = std::make_shared<NiceMock<MockStreamEncoderFilter>>();
+  EXPECT_CALL(filter_factory_, createFilterChain(_))
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+        auto decoder_factory = createDecoderFilterFactoryCb(decoder_filter);
+        callbacks.setFilterConfigName("");
+        decoder_factory(callbacks);
+        auto encoder_factory = createEncoderFilterFactoryCb(encoder_filter);
+        callbacks.setFilterConfigName("");
+        encoder_factory(callbacks);
+        return true;
+      });
+
+  ON_CALL(filter_manager_callbacks_, responseHeaders())
+      .WillByDefault([this]() -> ResponseHeaderMapOptRef {
+        return makeOptRefFromPtr(filter_manager_callbacks_.response_headers_.get());
+      });
+
+  filter_manager_->createDownstreamFilterChain();
+  filter_manager_->setBufferLimit(8);
+
+  StrictMock<MockDownstreamWatermarkCallbacks> downstream_callbacks;
+  StrictMock<MockDownstreamWatermarkCallbacks> sidestream_callbacks;
+  decoder_filter->callbacks_->addDownstreamWatermarkCallbacks(downstream_callbacks);
+  decoder_filter->callbacks_->addSidestreamWatermarkCallbacks(sidestream_callbacks);
+
+  EXPECT_CALL(*encoder_filter, encodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(filter_manager_callbacks_, encodeHeaders(_, false));
+  decoder_filter->callbacks_->encodeHeaders(
+      std::make_unique<TestResponseHeaderMapImpl>(TestResponseHeaderMapImpl{{":status", "200"}}),
+      false, "upstream_response");
+
+  // Buffer response data past buffer_limit_ with StopIterationAndWatermark.
+  // responseDataTooLarge() should notify downstream_callbacks (via encoder filter watermark)
+  // without notifying sidestream_callbacks.
+  EXPECT_CALL(*encoder_filter, encodeData(_, false))
+      .WillOnce(Return(FilterDataStatus::StopIterationAndWatermark));
+  EXPECT_CALL(downstream_callbacks, onAboveWriteBufferHighWatermark());
+  EXPECT_CALL(sidestream_callbacks, onAboveWriteBufferHighWatermark()).Times(0);
+  Buffer::OwnedImpl response_data(std::string(16, 'a'));
+  decoder_filter->callbacks_->encodeData(response_data, false);
+  EXPECT_TRUE(filter_manager_->aboveHighWatermark());
+
+  // A sidestream callback registered while the response buffer watermark is active must NOT
+  // receive a replayed high watermark.
+  StrictMock<MockDownstreamWatermarkCallbacks> late_sidestream_callbacks;
+  EXPECT_CALL(late_sidestream_callbacks, onAboveWriteBufferHighWatermark()).Times(0);
+  decoder_filter->callbacks_->addSidestreamWatermarkCallbacks(late_sidestream_callbacks);
+
+  // Continuing encoding drains the response buffer and triggers responseDataDrained().
+  // Only downstream_callbacks should receive the low watermark.
+  EXPECT_CALL(filter_manager_callbacks_, encodeData(_, false))
+      .WillOnce([](Buffer::Instance& data, bool) { data.drain(data.length()); });
+  EXPECT_CALL(downstream_callbacks, onBelowWriteBufferLowWatermark());
+  EXPECT_CALL(sidestream_callbacks, onBelowWriteBufferLowWatermark()).Times(0);
+  EXPECT_CALL(late_sidestream_callbacks, onBelowWriteBufferLowWatermark()).Times(0);
+  encoder_filter->callbacks_->continueEncoding();
+  EXPECT_FALSE(filter_manager_->aboveHighWatermark());
+
+  decoder_filter->callbacks_->removeDownstreamWatermarkCallbacks(downstream_callbacks);
+  decoder_filter->callbacks_->removeSidestreamWatermarkCallbacks(sidestream_callbacks);
+  decoder_filter->callbacks_->removeSidestreamWatermarkCallbacks(late_sidestream_callbacks);
+  filter_manager_->destroyFilters();
+}
+
+TEST_F(FilterManagerTest, SidestreamWatermarkExcludesResponseBufferWatermark) {
+  runSidestreamWatermarkResponseBufferTest(false);
+}
+
+TEST_F(FilterManagerTest, SidestreamWatermarkExcludesResponseBufferWatermarkPerFilterBuffer) {
+  runSidestreamWatermarkResponseBufferTest(true);
 }
 
 TEST_F(FilterManagerTest, RequestHeadersOrResponseHeadersAccess) {
@@ -5450,6 +5665,8 @@ public:
                       std::move(account), proxy_100_continue, buffer_limit),
         stream_info_(stream_info) {}
 
+  using FilterManager::DeferredLocalReplyScope;
+
   StreamInfo::StreamInfo& streamInfo() override { return stream_info_; }
   const StreamInfo::StreamInfo& streamInfo() const override { return stream_info_; }
 
@@ -6295,6 +6512,144 @@ TEST_F(BaseFilterManagerTest, DirectLocalReplyOnLocalResetInEncodeHeadersSkipsBo
   filter_1_->encoder_callbacks_->sendLocalReply(Code::InternalServerError, "direct_body", nullptr,
                                                 std::nullopt, "direct_error");
   destroyFiltersNow();
+}
+
+TEST_F(BaseFilterManagerTest, FirstOfTwoLocalRepliesInOneCallbackIsEncoded) {
+  initializeBaseFilterManager();
+
+  EXPECT_CALL(*filter_1_, decodeHeaders(_, true)).WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*filter_2_, decodeHeaders(_, true))
+      .WillOnce([this](RequestHeaderMap&, bool) -> FilterHeadersStatus {
+        filter_2_->callbacks_->sendLocalReply(Code::ServiceUnavailable, "first", nullptr,
+                                              std::nullopt, "first_details");
+        filter_2_->callbacks_->sendLocalReply(Code::BadGateway, "second", nullptr, std::nullopt,
+                                              "second_details");
+        return FilterHeadersStatus::StopIteration;
+      });
+  expectDecodeComplete();
+  expectOnLocalReply(1);
+  EXPECT_CALL(stream_info_, setResponseCodeDetails(absl::string_view("first_details")));
+  EXPECT_CALL(stream_info_, setResponseCodeDetails(absl::string_view("second_details"))).Times(0);
+  EXPECT_CALL(*filter_1_, encodeHeaders(_, false))
+      .WillOnce([](ResponseHeaderMap& headers, bool) -> FilterHeadersStatus {
+        EXPECT_EQ("503", headers.getStatusValue());
+        return FilterHeadersStatus::Continue;
+      });
+  EXPECT_CALL(*filter_1_, encodeData(_, true))
+      .WillOnce([](Buffer::Instance& data, bool) -> FilterDataStatus {
+        EXPECT_EQ("first", data.toString());
+        return FilterDataStatus::Continue;
+      });
+  EXPECT_CALL(*filter_1_, encodeComplete());
+  EXPECT_CALL(filter_manager_callbacks_, encodeHeaders(_, false));
+  EXPECT_CALL(filter_manager_callbacks_, encodeData(_, true));
+  EXPECT_CALL(filter_manager_callbacks_, endStream());
+
+  base_fm_->decodeHeaders(*request_headers_, true);
+  destroyFiltersNow();
+}
+
+TEST_F(BaseFilterManagerTest, DeferredLocalReplyScopeEncodesWhenOutermostScopeExits) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.reverse_conn_force_local_reply", "true"}});
+  initializeBaseFilterManager();
+
+  expectOnLocalReply(1);
+  bool encoded = false;
+  EXPECT_CALL(*filter_1_, encodeHeaders(ContainsHeader(":status", "403"), false))
+      .WillOnce([&encoded](ResponseHeaderMap&, bool) -> FilterHeadersStatus {
+        encoded = true;
+        return FilterHeadersStatus::Continue;
+      });
+  EXPECT_CALL(*filter_1_, encodeData(_, true))
+      .WillOnce([](Buffer::Instance& data, bool) -> FilterDataStatus {
+        EXPECT_EQ("deferred_body", data.toString());
+        return FilterDataStatus::Continue;
+      });
+  EXPECT_CALL(*filter_1_, encodeComplete());
+  EXPECT_CALL(filter_manager_callbacks_, encodeHeaders(_, false));
+  EXPECT_CALL(filter_manager_callbacks_, encodeData(_, true));
+  EXPECT_CALL(filter_manager_callbacks_, endStream());
+
+  {
+    TestBaseFilterManager::DeferredLocalReplyScope outer_scope(*base_fm_);
+    {
+      TestBaseFilterManager::DeferredLocalReplyScope inner_scope(*base_fm_);
+      filter_2_->callbacks_->sendLocalReply(Code::Forbidden, "deferred_body", nullptr, std::nullopt,
+                                            "deferred_details");
+      EXPECT_FALSE(encoded);
+    }
+    EXPECT_FALSE(encoded);
+  }
+  EXPECT_TRUE(encoded);
+  destroyFiltersNow();
+}
+
+TEST_F(BaseFilterManagerTest, DeferredLocalReplyScopeAllowsContinueDecodingAndDefersReply) {
+  initializeBaseFilterManager();
+
+  EXPECT_CALL(*filter_1_, decodeHeaders(_, true))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+  EXPECT_CALL(*filter_1_, decodeComplete());
+  base_fm_->decodeHeaders(*request_headers_, true);
+
+  expectOnLocalReply(1);
+  bool encoded = false;
+  EXPECT_CALL(*filter_2_, decodeHeaders(_, true))
+      .WillOnce([this](RequestHeaderMap&, bool) -> FilterHeadersStatus {
+        filter_2_->callbacks_->sendLocalReply(Code::ServiceUnavailable, "continued_reply", nullptr,
+                                              std::nullopt, "continued_details");
+        return FilterHeadersStatus::StopIteration;
+      });
+  EXPECT_CALL(*filter_2_, decodeComplete());
+  EXPECT_CALL(*filter_1_, encodeHeaders(ContainsHeader(":status", "503"), false))
+      .WillOnce([&encoded](ResponseHeaderMap&, bool) -> FilterHeadersStatus {
+        encoded = true;
+        return FilterHeadersStatus::Continue;
+      });
+  EXPECT_CALL(*filter_1_, encodeData(_, true)).WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*filter_1_, encodeComplete());
+  EXPECT_CALL(filter_manager_callbacks_, encodeHeaders(_, false));
+  EXPECT_CALL(filter_manager_callbacks_, encodeData(_, true));
+  EXPECT_CALL(filter_manager_callbacks_, endStream());
+
+  {
+    TestBaseFilterManager::DeferredLocalReplyScope scope(*base_fm_);
+    filter_1_->decoder_callbacks_->continueDecoding();
+    EXPECT_FALSE(encoded);
+  }
+  EXPECT_TRUE(encoded);
+  destroyFiltersNow();
+}
+
+TEST_F(BaseFilterManagerTest, DeferredLocalReplyScopeResetStreamDropsPreparedReply) {
+  initializeBaseFilterManager();
+
+  expectOnLocalReply(1);
+  EXPECT_CALL(filter_manager_callbacks_, resetStream(StreamResetReason::LocalReset, ""));
+  EXPECT_CALL(*filter_1_, encodeHeaders(_, _)).Times(0);
+  EXPECT_CALL(filter_manager_callbacks_, encodeHeaders(_, _)).Times(0);
+
+  {
+    TestBaseFilterManager::DeferredLocalReplyScope scope(*base_fm_);
+    filter_2_->callbacks_->sendLocalReply(Code::Forbidden, "dropped", nullptr, std::nullopt,
+                                          "dropped_details");
+    filter_2_->callbacks_->resetStream(StreamResetReason::LocalReset, "");
+  }
+  destroyFiltersNow();
+}
+
+// Verify filterConfigName() exposes a zero-copy view of the underlying filter config name.
+TEST(LocalReplyOwnerObjectTest, FilterConfigName) {
+  constexpr absl::string_view kFilterConfigName = "envoy.filters.http.custom";
+  const LocalReplyOwnerObject owner(kFilterConfigName);
+  EXPECT_EQ(owner.filterConfigName(), kFilterConfigName);
+  EXPECT_EQ(owner.filterConfigName().data(), kFilterConfigName.data());
+  EXPECT_EQ(owner.serializeAsString(), kFilterConfigName);
+
+  const LocalReplyOwnerObject empty_owner("");
+  EXPECT_TRUE(empty_owner.filterConfigName().empty());
 }
 
 } // namespace

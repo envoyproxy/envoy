@@ -58,6 +58,36 @@ This extension emits the following statistics:
    no_metadata, Counter, Metadata key is absent from the import location.
 
 
+.. _config_internal_listener_close_details:
+
+Close details
+-------------
+
+When an internal listener closes a connection, the client side reports the local close reason and upstream transport
+failure reason set by the internal listener's network filters as its transport failure reason:
+``internal_listener_close:<local close reason>|internal_listener_upstream_failure:<upstream transport failure reason>``,
+omitting empty fields. Nothing is reported for closes initiated by the client side, or if the client side connection has
+a failure reason of its own, e.g. from its transport socket.
+
+An HTTP router using the internal listener as its upstream reports this reason in ``%UPSTREAM_TRANSPORT_FAILURE_REASON%``
+and its response code details, e.g. ``upstream_reset_before_response_started{connection_termination|<reason>}`` (it is
+omitted from the 503 response body by default while ``hide_transport_failure_reason_in_response_body`` is enabled).
+
+For :ref:`tcp_proxy <config_network_filters_tcp_proxy>`, a failure before the upstream connection is established has two
+shapes depending on when ``tcp_proxy`` closes the internal connection:
+
+* **Synchronous close during accept** (no route, no healthy upstream, or resource limit exceeded): the client side fails
+  to connect before sending the request, and the router reports a connection pool failure, e.g.
+  ``upstream_reset_before_response_started{remote_connection_failure|...}``.
+* **Asynchronous connect or tunnel failure** (e.g. the upstream rejects the CONNECT request, refuses the connection, or
+  times out): ``tcp_proxy`` closes the connection with ``tcp_initializion_failure:0`` (where ``0`` is
+  ``UpstreamFailureReason::ConnectFailed``), so the router reports e.g.
+  ``upstream_reset_before_response_started{connection_termination|internal_listener_close:tcp_initializion_failure:0|internal_listener_upstream_failure:tunnel_response:<status>}``.
+
+``tcp_proxy`` uses ``tcp_initializion_failure:`` only if it never established its upstream connection (so no client data
+reached the upstream), and clears any earlier connect failure reason once an upstream connection is established.
+
+
 Endpoint disambiguation
 -----------------------
 
@@ -67,6 +97,44 @@ in the cluster pool. This field in combination with the internal listener name u
 pool. For example, if multiple endpoints use distinct upstream host metadata, the value of the field should be a hash or
 a distinct value from the host metadata. For tunneling internal listeners, the value should be the actual destination
 address propagated to the internal listener.
+
+.. _config_internal_listener_tunnel_response_headers:
+
+Tunnel response headers
+-----------------------
+
+When an internal listener's TCP proxy tunnels over HTTP CONNECT, the CONNECT response is consumed by
+that TCP proxy. It is separate from the application HTTP responses seen by the HTTP connection
+manager that sends requests through the internal listener. To make the tunnel response headers
+available to those requests, enable
+:ref:`propagate_response_headers
+<envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.TunnelingConfig.propagate_response_headers>`
+in the internal TCP proxy's tunneling config. On an internal listener, this saves the headers both
+in the TCP proxy's own connection filter state, as on any listener, and in the tunnel state of the
+internal connection described below.
+
+For example, if the tunnel proxy reports its destination in ``x-destination-ip``, an access log of
+the outer HTTP connection manager can use::
+
+  %UPSTREAM_FILTER_STATE(envoy.internal_listener.tunnel_state:FIELD:x-destination-ip)%
+
+Each internal connection has one tunnel state object. Requests using the connection find it in their
+upstream connection's filter state under the key ``envoy.internal_listener.tunnel_state``. The
+internal TCP proxy sets the headers on it once, when a response establishes an open tunnel, so every
+request on that connection reads the same headers. This also works when an access log retains the
+connection state after the connection closes. A different upstream connection has independent state,
+and a retried request reads the state of whichever connection it lands on. The listener side holds
+the same object under a key only the TCP proxy reads, so access logs on the internal listener do not
+find an empty copy of it.
+
+Before the tunnel is established, or if the header is missing or repeated, the field is absent.
+Rejected responses and responses that immediately end the tunnel are not saved in the tunnel state,
+although the ``envoy.tcp_proxy.propagate_response_headers`` object still records them as before. No
+application HTTP headers are added or changed.
+
+Each internal connection created through the internal listener installs this object whether or not a
+TCP proxy enables ``propagate_response_headers``. It is part of an allocation the connection already
+makes, and adds one filter state entry on each side of the connection.
 
 Examples
 --------

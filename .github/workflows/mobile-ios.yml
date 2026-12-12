@@ -103,7 +103,7 @@ jobs:
   #       source ./ci/mac_ci_setup.sh
   #       bazel shutdown
   #     steps-post: |
-  #       - uses: envoyproxy/toolshed/actions/envoy/ios/post@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  #       - uses: envoyproxy/toolshed/actions/envoy/ios/post@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
   #         with:
   #           app: ${{ matrix.app }}
   #           args: ${{ matrix.args || '--config=mobile-ios' }}
@@ -148,7 +148,7 @@ jobs:
   #     source: |
   #       source ./ci/mac_ci_setup.sh
   #     steps-post: |
-  #       - uses: envoyproxy/toolshed/actions/envoy/ios/post@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  #       - uses: envoyproxy/toolshed/actions/envoy/ios/post@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
   #         with:
   #           app: ${{ matrix.app }}
   #           args: ${{ matrix.args || '--config=mobile-ios' }}

@@ -255,6 +255,15 @@ TEST(SSLTest, SSL_set_ocsp_response) {
   EXPECT_TRUE(SSL_set_ocsp_response(ssl.get(), nullptr, 0));
 }
 
+// The compat layer cannot send post-handshake alerts on OpenSSL; it must
+// return an error instead of terminating the process.
+TEST(SSLTest, SSL_send_fatal_alert) {
+  bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
+  bssl::UniquePtr<SSL> ssl{SSL_new(ctx.get())};
+
+  EXPECT_EQ(-1, SSL_send_fatal_alert(ssl.get(), SSL_AD_ACCESS_DENIED));
+}
+
 TEST(SSLTest, SSL_SESSION_should_be_single_use) {
   bssl::UniquePtr<SSL_CTX> ctx{SSL_CTX_new(TLS_server_method())};
   bssl::UniquePtr<SSL_SESSION> session{SSL_SESSION_new(ctx.get())};
