@@ -35,5 +35,21 @@ bool requestRuntimeFeatureEnabled(absl::string_view feature,
   return Runtime::runtimeFeatureEnabled(feature);
 }
 
+void onConnectionAccepted(const Network::ConnectionSocket& socket,
+                          StreamInfo::StreamInfo& stream_info) {
+  Provider* provider = ProviderSingleton::getExisting();
+  if (provider != nullptr) {
+    provider->onConnectionAccepted(socket, stream_info);
+  }
+}
+
+void onRequestHeaders(const Http::RequestHeaderMap& request_headers,
+                      StreamInfo::StreamInfo& stream_info) {
+  Provider* provider = ProviderSingleton::getExisting();
+  if (provider != nullptr) {
+    provider->onRequestHeaders(request_headers, stream_info);
+  }
+}
+
 } // namespace ExtensibleRuntime
 } // namespace Envoy

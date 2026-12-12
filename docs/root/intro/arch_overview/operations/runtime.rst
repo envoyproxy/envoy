@@ -240,3 +240,16 @@ To use extensible runtime:
    same ``StreamInfo`` are not guaranteed to return the same value. As with
    ``Runtime::runtimeFeatureEnabled``, callers that need the same value across multiple calls should
    evaluate the feature once and store the result.
+
+``ExtensibleRuntime::Provider`` also has two optional hooks. They let a provider give the same
+answer for the whole connection or request: decide once in the hook, store the decision in the
+``StreamInfo``, and return it from later evaluations.
+
+* ``onConnectionAccepted`` is called when a downstream connection is accepted, before listener
+  filters run.
+* ``onRequestHeaders`` is called when the HTTP connection manager receives the headers of a
+  downstream request, before it validates or modifies them or selects a route.
+
+The hooks are called for downstream connections and downstream HTTP requests only. A request that
+Envoy creates itself, such as a mirrored request, has its own ``StreamInfo``, which holds no stored
+decision. A provider must handle this case.

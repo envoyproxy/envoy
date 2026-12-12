@@ -13,6 +13,8 @@ envoy_cc_mock(
     srcs = ["mocks.cc"],
     hdrs = ["mocks.h"],
     deps = [
+        "//envoy/http:header_map_interface",
+        "//envoy/network:listen_socket_interface",
         "//envoy/runtime:extensible_runtime_interface",
         "//envoy/runtime:runtime_interface",
         "//envoy/upstream:cluster_manager_interface",

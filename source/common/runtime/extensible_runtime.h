@@ -30,5 +30,15 @@ bool connectionRuntimeFeatureEnabled(absl::string_view feature,
 bool requestRuntimeFeatureEnabled(absl::string_view feature,
                                   const StreamInfo::StreamInfo& stream_info);
 
+// Notify the registered provider, if any, that a downstream connection has been accepted. Called
+// before any listener filter runs.
+void onConnectionAccepted(const Network::ConnectionSocket& socket,
+                          StreamInfo::StreamInfo& stream_info);
+
+// Notify the registered provider, if any, that the HTTP connection manager has received the headers
+// of a downstream request. Called before the connection manager processes the headers.
+void onRequestHeaders(const Http::RequestHeaderMap& request_headers,
+                      StreamInfo::StreamInfo& stream_info);
+
 } // namespace ExtensibleRuntime
 } // namespace Envoy
