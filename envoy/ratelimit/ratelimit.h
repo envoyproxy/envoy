@@ -141,6 +141,46 @@ public:
                                   const std::string& local_service_cluster,
                                   const Http::RequestHeaderMap& headers,
                                   const StreamInfo::StreamInfo& info) const PURE;
+
+  /**
+   * Append one or more descriptor-entry tuples to ``entry_tuples`` to expand a single rate limit
+   * policy into multiple descriptors. Callers pass an empty ``entry_tuples`` vector; each appended
+   * tuple is combined with the entries produced by the other actions in the same policy.
+   *
+   * Implementations should emit distinct tuples containing entries with non-empty keys. Any
+   * entries with empty keys are dropped during combination, and duplicate resulting descriptors
+   * are deduplicated by the caller. Each policy enforces a per-policy cap on cartesian expansion
+   * (currently 64 descriptors), checked before empty-key collapsing and deduplication; exceeding
+   * the cap logs a warning and aborts descriptor generation for this policy. Returning ``false``
+   * or returning ``true`` without appending any tuple also aborts descriptor generation for this
+   * policy.
+   *
+   * The default implementation delegates to ``populateDescriptor()``: returning ``false`` aborts
+   * the policy; returning ``true`` with an empty key appends a single empty tuple (preserving
+   * ``skip_if_absent`` behavior); returning ``true`` with a non-empty key appends a single
+   * 1-entry tuple.
+   *
+   * @param entry_tuples output vector to append produced entry tuples to (empty on entry).
+   * @param local_service_cluster supplies the name of the local service cluster.
+   * @param headers supplies the header for the request.
+   * @param info stream info associated with the request.
+   * @return true if the producer succeeded (and appended at least one tuple), false to skip
+   *         generating descriptors for this policy.
+   */
+  virtual bool populateDescriptors(std::vector<DescriptorEntries>& entry_tuples,
+                                   const std::string& local_service_cluster,
+                                   const Http::RequestHeaderMap& headers,
+                                   const StreamInfo::StreamInfo& info) const {
+    DescriptorEntry entry;
+    if (!populateDescriptor(entry, local_service_cluster, headers, info)) {
+      return false;
+    }
+    entry_tuples.emplace_back();
+    if (!entry.key_.empty()) {
+      entry_tuples.back().push_back(std::move(entry));
+    }
+    return true;
+  }
 };
 
 using DescriptorProducerPtr = std::unique_ptr<DescriptorProducer>;

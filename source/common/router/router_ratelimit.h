@@ -304,6 +304,24 @@ private:
 };
 
 /*
+ * Maximum number of descriptors a single rate limit policy may expand into via fan-out actions.
+ */
+constexpr size_t MaxDescriptorsPerPolicy = 64;
+
+/**
+ * Evaluates a sequence of rate limit actions and expands any multi-tuple producers into
+ * deduplicated descriptor-entry lists (capped at ``MaxDescriptorsPerPolicy``).
+ *
+ * @return true if descriptor generation succeeded, false if any action aborted or the fan-out cap
+ *         was exceeded (in which case ``expanded_entries`` is cleared).
+ */
+bool populateDescriptorEntries(const std::vector<RateLimit::DescriptorProducerPtr>& actions,
+                               std::vector<RateLimit::DescriptorEntries>& expanded_entries,
+                               const std::string& local_service_cluster,
+                               const Http::RequestHeaderMap& headers,
+                               const StreamInfo::StreamInfo& info);
+
+/*
  * Implementation of RateLimitPolicyEntry that holds the action for the configuration.
  */
 class RateLimitPolicyEntryImpl : public RateLimitPolicyEntry {
