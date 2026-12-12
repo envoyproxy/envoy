@@ -241,6 +241,7 @@ envoy_cc_library(
         "//envoy/api:io_error_interface",
         "//source/common/common:assert_lib",
         "//source/common/common:utility_lib",
+        "//source/common/runtime:runtime_features_lib",
     ],
 )
 
