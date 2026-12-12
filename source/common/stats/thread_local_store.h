@@ -166,6 +166,7 @@ public:
   static const char DeleteScopeSync[];
   static const char IterateScopeSync[];
   static const char MainDispatcherCleanupSync[];
+  static const char ShutdownThreadingSync[];
 
   explicit ThreadLocalStoreImpl(Allocator& alloc);
   ~ThreadLocalStoreImpl() override;
