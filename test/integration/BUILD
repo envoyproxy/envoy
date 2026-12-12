@@ -550,6 +550,7 @@ envoy_cc_test(
         # Required so the on_demand HTTP filter is linked into this test
         # binary and can be referenced by name from the filter-chain YAML in
         # OnDemandVhdsRecreateStreamRegressionTest.
+        "//source/common/config:utility_lib",
         "//source/extensions/filters/http/on_demand:config",
         # Required so the trivial ``add-header-filter`` used by the
         # regression tests (to count decode-chain invocations) is available.

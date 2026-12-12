@@ -60,7 +60,10 @@ GrpcMuxImpl<S, F, RQ, RS>::GrpcMuxImpl(std::unique_ptr<F> subscription_state_fac
                                           std::move(grpc_mux_context.backoff_strategy_),
                                           grpc_mux_context.rate_limit_settings_)),
       subscription_state_factory_(std::move(subscription_state_factory)),
+      enable_subscription_selectors_(Utility::hasClientFeature(grpc_mux_context.local_info_.node(),
+                                                               SubscriptionSelectorsClientFeature)),
       explicit_wildcard_interest_(
+          enable_subscription_selectors_ ||
           Runtime::runtimeFeatureEnabled("envoy.restart_features.xds_explicit_wildcard_interest")),
       skip_subsequent_node_(grpc_mux_context.skip_subsequent_node_),
       local_info_(grpc_mux_context.local_info_),
@@ -159,7 +162,8 @@ Config::GrpcMuxWatchPtr GrpcMuxImpl<S, F, RQ, RS>::addWatch(
     watch_map = watch_maps_
                     .emplace(type_url, std::make_unique<WatchMap>(
                                            type_url, config_validators_.get(), resources_cache,
-                                           dispatcher_, std::is_same_v<S, DeltaSubscriptionState>))
+                                           dispatcher_, std::is_same_v<S, DeltaSubscriptionState>,
+                                           enable_subscription_selectors_))
                     .first;
     subscriptions_.emplace(type_url, subscription_state_factory_->makeSubscriptionState(
                                          type_url, *watch_maps_[type_url], resource_decoder,
@@ -210,8 +214,9 @@ void GrpcMuxImpl<S, F, RQ, RS>::updateWatch(const std::string& type_url, Watch* 
                                             const SubscriptionOptions& options) {
   // An empty set of names asks for every resource of the type. It is tracked as an explicit
   // wildcard, so that the watch map and the subscription state count it like any other name instead
-  // of inferring it from an empty interest. The subscription state still sends a lone wildcard in
-  // the legacy form (no names) where that is equivalent.
+  // of inferring it from an empty interest. Unless the subscription selectors are enabled, the
+  // subscription state still sends a lone wildcard in the legacy form (no names) where that is
+  // equivalent.
   if (resources.empty() && explicit_wildcard_interest_) {
     setWatchInterest(type_url, watch, wildcardInterest());
     return;
@@ -547,11 +552,17 @@ template class GrpcMuxImpl<SotwSubscriptionState, SotwSubscriptionStateFactory,
 
 // Delta- and SotW-specific concrete subclasses:
 GrpcMuxDelta::GrpcMuxDelta(GrpcMuxContext& grpc_mux_context)
-    : GrpcMuxImpl(std::make_unique<DeltaSubscriptionStateFactory>(grpc_mux_context.dispatcher_),
+    : GrpcMuxImpl(std::make_unique<DeltaSubscriptionStateFactory>(
+                      grpc_mux_context.dispatcher_,
+                      Utility::hasClientFeature(grpc_mux_context.local_info_.node(),
+                                                SubscriptionSelectorsClientFeature)),
                   grpc_mux_context) {}
 
 GrpcMuxSotw::GrpcMuxSotw(GrpcMuxContext& grpc_mux_context)
-    : GrpcMuxImpl(std::make_unique<SotwSubscriptionStateFactory>(grpc_mux_context.dispatcher_),
+    : GrpcMuxImpl(std::make_unique<SotwSubscriptionStateFactory>(
+                      grpc_mux_context.dispatcher_,
+                      Utility::hasClientFeature(grpc_mux_context.local_info_.node(),
+                                                SubscriptionSelectorsClientFeature)),
                   grpc_mux_context) {}
 
 Config::GrpcMuxWatchPtr NullGrpcMuxImpl::addWatch(const std::string&,

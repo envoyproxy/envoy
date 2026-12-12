@@ -13,11 +13,11 @@ SotwSubscriptionState::SotwSubscriptionState(
     std::string type_url, UntypedConfigUpdateCallbacks& callbacks, Event::Dispatcher& dispatcher,
     OpaqueResourceDecoderSharedPtr resource_decoder, XdsConfigTrackerOptRef xds_config_tracker,
     XdsResourcesDelegateOptRef xds_resources_delegate, const std::string& target_xds_authority,
-    bool explicit_wildcard_interest)
+    bool explicit_wildcard_interest, bool enable_subscription_selectors)
     : BaseSubscriptionState(std::move(type_url), callbacks, dispatcher, xds_config_tracker,
                             xds_resources_delegate, target_xds_authority),
-      resource_decoder_(resource_decoder), explicit_wildcard_interest_(explicit_wildcard_interest) {
-}
+      resource_decoder_(resource_decoder), explicit_wildcard_interest_(explicit_wildcard_interest),
+      enable_subscription_selectors_(enable_subscription_selectors) {}
 
 SotwSubscriptionState::~SotwSubscriptionState() = default;
 
@@ -48,7 +48,10 @@ bool SotwSubscriptionState::isRequestedName(absl::string_view name) const {
   //    name on the stream. After that it means "nothing". Sending "*" right needs to track this
   //    for each stream.
   //  - Nothing built in mixes "*" with other names here. On-demand CDS and VHDS only use delta.
-  return !explicit_wildcard_interest_ || name != Envoy::Config::Wildcard;
+  // A server that supports the subscription selectors understands "*", and getNextRequestInternal()
+  // sends "-" instead of no names, so "*" is sent then.
+  return !explicit_wildcard_interest_ || enable_subscription_selectors_ ||
+         name != Envoy::Config::Wildcard;
 }
 
 absl::flat_hash_set<std::string> SotwSubscriptionState::requestedNames() const {
@@ -149,6 +152,13 @@ void SotwSubscriptionState::handleEstablishmentFailure() {
     if (requested_names.size() == 1 && requested_names.contains(Envoy::Config::Wildcard)) {
       // For wildcard requests, there are no expectations for the number of resources returned.
       unaccounted = 0;
+    } else if (enable_subscription_selectors_) {
+      unaccounted = 0;
+      for (const auto& name : requested_names) {
+        if (!Utility::isSubscriptionSelector(name)) {
+          ++unaccounted;
+        }
+      }
     }
 
     for (const auto& resource : resources) {
@@ -197,6 +207,10 @@ SotwSubscriptionState::getNextRequestInternal() {
     if (isRequestedName(name)) {
       request->add_resource_names(name);
     }
+  }
+  if (enable_subscription_selectors_ && request->resource_names().empty()) {
+    // No names would be read as the legacy wildcard on a new stream, so ask for nothing explicitly.
+    request->add_resource_names(std::string(EmptySubscription));
   }
   if (last_good_version_info_.has_value()) {
     request->set_version_info(last_good_version_info_.value());

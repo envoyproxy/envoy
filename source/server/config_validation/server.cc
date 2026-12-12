@@ -13,6 +13,7 @@
 #include "source/common/local_info/local_info_impl.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/runtime/extensible_runtime.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/tag_producer_impl.h"
 #include "source/common/tls/context_manager_impl.h"
 #include "source/common/version/version.h"
@@ -123,6 +124,11 @@ void ValidationInstance::initialize(const Options& options,
     *bootstrap_.mutable_node()->mutable_user_agent_build_version() = VersionInfo::buildVersion();
   }
 
+  if (PROTOBUF_GET_WRAPPED_OR_DEFAULT(bootstrap_, enable_xds_subscription_selectors, false)) {
+    Config::Utility::addClientFeature(*bootstrap_.mutable_node(),
+                                      Config::SubscriptionSelectorsClientFeature);
+  }
+
   local_info_ = std::make_unique<LocalInfo::LocalInfoImpl>(
       stats().symbolTable(), bootstrap_.node(), bootstrap_.node_context_params(), local_address,
       options.serviceZone(), options.serviceClusterName(), options.serviceNodeName());
@@ -154,6 +160,18 @@ void ValidationInstance::initialize(const Options& options,
       ExtensibleRuntime::ProviderSingleton::clear();
       ExtensibleRuntime::ProviderSingleton::initialize(extensible_runtime_.get());
     }
+  }
+
+  // The subscription selectors are only implemented by the unified xDS mux. Check the client
+  // feature rather than the bootstrap field: it is what every xDS component reads, and it may also
+  // be set directly in node.client_features.
+  if (Config::Utility::hasClientFeature(bootstrap_.node(),
+                                        Config::SubscriptionSelectorsClientFeature) &&
+      !Runtime::runtimeFeatureEnabled("envoy.reloadable_features.unified_mux")) {
+    throwEnvoyExceptionOrPanic(
+        "xDS subscription selectors (enable_xds_subscription_selectors or the "
+        "envoy.config.xds_subscription_selectors client feature) require "
+        "envoy.reloadable_features.unified_mux");
   }
 
   // Create bootstrap extensions to validate their configs and register any providers
