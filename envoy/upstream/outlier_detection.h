@@ -26,7 +26,16 @@ namespace Outlier {
  */
 enum class Result {
   // Local origin errors detected by Envoy.
-  LocalOriginTimeout,             // Timed out while connecting or executing a request.
+  LocalOriginTimeout,             // Timed out connecting, or any other local timeout
+                                  // that is not reported as LocalOriginRequestTimeout.
+                                  // In split mode it lands on the connection level
+                                  // count, which a successful connection resets. Only the
+                                  // http router, with the
+                                  // outlier_split_local_origin_request_failures runtime
+                                  // guard on, reports a timeout as LocalOriginRequestTimeout.
+                                  // Redis op timeouts and Dubbo server timeouts always
+                                  // report this value, even for a request the upstream
+                                  // got.
   LocalOriginConnectFailed,       // Remote host rejected the connection.
   LocalOriginConnectSuccess,      // Successfully established a connection to upstream host.
                                   // Use this code when there is another protocol on top of
@@ -38,6 +47,15 @@ enum class Result {
                                   // protocol used by a filter. For example tcp_proxy filter
                                   // serves only tcp level. There is no other protocol on top of
                                   // tcp which the tcp_proxy filter is aware of.
+  LocalOriginRequestTimeout,      // The upstream accepted the request but timed out before
+                                  // responding. With split_external_local_origin_errors this is
+                                  // counted as a request level failure, which a successful
+                                  // connection does not reset.
+  LocalOriginRequestComplete,     // The upstream response finished (end_stream was received, with
+                                  // any status). With split_external_local_origin_errors this
+                                  // resets the consecutive local origin failure counters. It does
+                                  // not count towards success rate, so also report the response
+                                  // result as usual.
 
   // The entries below only make sense when Envoy understands requests/responses for the
   // protocol being proxied. They do not make sense for TcpProxy, for example.

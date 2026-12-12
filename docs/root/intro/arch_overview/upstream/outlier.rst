@@ -153,6 +153,27 @@ by the :ref:`outlier_detection.consecutive_local_origin_failure
 This detection type is supported by :ref:`http router <config_http_filters_router>`,
 :ref:`tcp proxy <config_network_filters_tcp_proxy>`  and :ref:`redis proxy <config_network_filters_redis_proxy>`.
 
+Connection level failures (connect failures and connect timeouts) and request level failures (the upstream accepted
+a request but timed out before responding) are counted separately, and each counter ejects the host when it reaches the
+threshold. A successful connection resets only the connection level count. A completed response that the router
+forwards downstream (``end_stream``, with any status) resets both. Responses the router retries or redirects don't reset
+the count. A request the upstream resets still counts as a connection level failure. For example, a host that accepts
+connections but never answers requests is ejected after the threshold is reached, even though every new connection
+succeeds.
+
+Only the :ref:`http router <config_http_filters_router>` reports request level failures, and only when the
+``envoy.reloadable_features.outlier_split_local_origin_request_failures`` runtime guard is on. Other filters, such as
+Redis op timeouts and Dubbo server timeouts, still count as connection level failures. A per try idle timeout that fires
+after the upstream response headers arrived, a timeout once the first response byte arrived (even if an upstream filter
+still holds the headers), or a timeout before the last request byte reached the upstream (for example while an
+upstream filter such as ext_proc holds the request headers or body), is counted
+as a connection level failure, so the next successful connection clears it. Bodyless CONNECT and upgrade requests are the exception:
+they only send headers until the upstream accepts, so a timeout while waiting for that answer is a request level failure.
+An upgrade request that declares a body (``content-length`` other than ``0`` or ``transfer-encoding``) is not exempt: the router
+holds the body until the upstream accepts, so a timeout before that is a connection level failure.
+This keeps downstream backpressure and a slow upstream filter from ejecting a healthy host. For the same reason, a host that resets every request it accepts
+still isn't ejected: the reset counts as a connection level failure and the next connection clears it.
+
 Success Rate
 ^^^^^^^^^^^^
 
