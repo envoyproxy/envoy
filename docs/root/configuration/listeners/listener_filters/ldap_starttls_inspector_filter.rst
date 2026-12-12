@@ -13,8 +13,10 @@ The filter reads the first LDAP message on the connection. If it is a StartTLS `
 (request name ``1.3.6.1.4.1.1466.20037``), the filter writes a successful ``ExtendedResponse`` with
 the same message ID, removes the request from the connection, and lets the rest of the listener
 filter chain run. The client then starts the TLS handshake and the TLS inspector picks up the
-ClientHello. Anything else is passed on untouched: other LDAP operations, TLS (LDAPS) and non-LDAP
-bytes.
+ClientHello. If the request carries a control with criticality ``TRUE``, the filter doesn't start
+TLS. It supports no controls, so it answers with the result code ``unavailableCriticalExtension``
+(RFC 4511 section 4.1.11) and removes the request. Anything else is passed on untouched: other LDAP
+operations, TLS (LDAPS) and non-LDAP bytes.
 
 The filter only answers the StartTLS request, it doesn't proxy LDAP. What happens after the
 handshake is up to the filter chain that matches on SNI. Since Envoy has already answered StartTLS,
@@ -56,6 +58,7 @@ This filter has a statistics tree rooted at *ldap_starttls_inspector* with the f
   starttls_not_requested, Counter, Total number of first messages that were not a StartTLS request
   message_too_large, Counter, Total number of first messages larger than ``max_message_size``
   message_timeout, Counter, Total number of connections closed because no complete message arrived in time
+  critical_control_rejected, Counter, Total number of StartTLS requests with an unsupported critical control that were answered with ``unavailableCriticalExtension``
   protocol_error, Counter, Total number of first messages that started like LDAP but had malformed BER
   write_failed, Counter, Total number of StartTLS responses that could not be written
   bytes_processed, Histogram, Number of bytes inspected per connection

@@ -87,7 +87,7 @@ public:
 
   void init(const ProtoConfig& proto = ProtoConfig()) {
     cfg_ = std::make_shared<Config>(*stats_store_.rootScope(), proto);
-    timer_ = new Event::MockTimer(&dispatcher_);
+    timer_ = new NiceMock<Event::MockTimer>(&dispatcher_);
     filter_ = std::make_unique<Filter>(cfg_);
     EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onAccept(cb_));
   }
@@ -318,6 +318,73 @@ TEST_F(LdapStartTlsInspectorTest, LongFormLengthOnOuterSequence) {
   EXPECT_EQ("", buffer.remaining());
 }
 
+TEST_F(LdapStartTlsInspectorTest, LongFormMessageIdLength) {
+  init();
+
+  // 0x81 0x01 is a long form encoding of the messageID length 1.
+  std::string request = startTlsRequest();
+  request[1] = 0x1e;
+  request.replace(3, 1, std::string("\x81\x01", 2));
+  MockListenerFilterBuffer buffer(request);
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onData(buffer));
+
+  // The messageID is echoed as received.
+  ASSERT_EQ(39, written_.size());
+  EXPECT_EQ(std::string("\x02\x81\x01\x01", 4), written_.substr(2, 4));
+  EXPECT_EQ("", buffer.remaining());
+  EXPECT_EQ(1, cfg_->stats().starttls_requested_.value());
+}
+
+TEST_F(LdapStartTlsInspectorTest, LongFormRequestNameLength) {
+  init();
+
+  // 0x81 0x16 is a long form encoding of the requestName length 22.
+  std::string request = startTlsRequest();
+  request[1] = 0x1e;
+  request[6] = 0x19;
+  request.replace(8, 1, std::string("\x81\x16", 2));
+  MockListenerFilterBuffer buffer(request);
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onData(buffer));
+
+  EXPECT_EQ(startTlsResponse(), written_);
+  EXPECT_EQ("", buffer.remaining());
+  EXPECT_EQ(1, cfg_->stats().starttls_requested_.value());
+}
+
+TEST_F(LdapStartTlsInspectorTest, CriticalControlIsRejected) {
+  init();
+
+  // [0] Controls with one Control { controlType "1.2.3", criticality TRUE }.
+  std::string request = startTlsRequest();
+  request.append(std::string("\xa0\x0c\x30\x0a\x04\x05\x31\x2e\x32\x2e\x33\x01\x01\xff", 14));
+  request[1] = static_cast<char>(request.size() - 2);
+  MockListenerFilterBuffer buffer(request);
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onData(buffer));
+
+  // unavailableCriticalExtension(12), and the request is consumed without starting TLS.
+  EXPECT_EQ(std::string("\x30\x0c\x02\x01\x01\x78\x07\x0a\x01\x0c\x04\x00\x04\x00", 14), written_);
+  EXPECT_EQ("", buffer.remaining());
+  EXPECT_FALSE(closed_);
+  EXPECT_EQ(1, cfg_->stats().critical_control_rejected_.value());
+  EXPECT_EQ(0, cfg_->stats().starttls_requested_.value());
+}
+
+TEST_F(LdapStartTlsInspectorTest, NonCriticalControlIsIgnored) {
+  init();
+
+  // Same control with criticality FALSE.
+  std::string request = startTlsRequest();
+  request.append(std::string("\xa0\x0c\x30\x0a\x04\x05\x31\x2e\x32\x2e\x33\x01\x01\x00", 14));
+  request[1] = static_cast<char>(request.size() - 2);
+  MockListenerFilterBuffer buffer(request);
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onData(buffer));
+
+  EXPECT_EQ(startTlsResponse(), written_);
+  EXPECT_EQ("", buffer.remaining());
+  EXPECT_EQ(1, cfg_->stats().starttls_requested_.value());
+  EXPECT_EQ(0, cfg_->stats().critical_control_rejected_.value());
+}
+
 TEST_F(LdapStartTlsInspectorTest, WriteFailureClosesSocket) {
   init();
   ON_CALL(io_handle_, write(_)).WillByDefault(Invoke([](Buffer::Instance&) {
@@ -349,6 +416,8 @@ TEST_F(LdapStartTlsInspectorTest, TimeoutClosesSocket) {
   init();
   EXPECT_FALSE(closed_);
 
+  // The listener filter manager has to hear about the failure, the socket is gone.
+  EXPECT_CALL(cb_, continueFilterChain(false));
   timer_->invokeCallback();
 
   EXPECT_TRUE(closed_);

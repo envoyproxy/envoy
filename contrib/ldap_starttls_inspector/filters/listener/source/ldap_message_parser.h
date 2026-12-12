@@ -19,6 +19,9 @@ enum class ParseResult {
   NeedMoreData,
   // A complete StartTLS ExtendedRequest.
   StartTls,
+  // A complete StartTLS ExtendedRequest carrying a control with criticality TRUE. The filter
+  // supports no controls, so RFC 4511 section 4.1.11 requires unavailableCriticalExtension.
+  CriticalControl,
   // Not LDAP, or an LDAP message that is not a StartTLS request.
   NotStartTls,
   // Starts like an LDAP message but the BER is malformed.
@@ -37,7 +40,7 @@ struct StartTlsRequest {
 /**
  * Minimal BER decoder that recognises an LDAPv3 StartTLS ExtendedRequest at the start of
  * data. It never reads past data + len and never looks at more than max_message_size bytes.
- * request is only filled in when StartTls is returned.
+ * request is only filled in when StartTls or CriticalControl is returned.
  */
 ParseResult parseStartTlsRequest(const uint8_t* data, size_t len, uint32_t max_message_size,
                                  StartTlsRequest& request);
@@ -47,6 +50,13 @@ ParseResult parseStartTlsRequest(const uint8_t* data, size_t len, uint32_t max_m
  * @param message_id_tlv the messageID INTEGER of the request, tag and length included.
  */
 std::string buildStartTlsResponse(const std::string& message_id_tlv);
+
+/**
+ * Builds the LDAPMessage answering a StartTLS request that carries an unsupported critical
+ * control: an ExtendedResponse with resultCode unavailableCriticalExtension(12).
+ * @param message_id_tlv the messageID INTEGER of the request, tag and length included.
+ */
+std::string buildUnavailableCriticalExtensionResponse(const std::string& message_id_tlv);
 
 } // namespace LdapStartTlsInspector
 } // namespace ListenerFilters

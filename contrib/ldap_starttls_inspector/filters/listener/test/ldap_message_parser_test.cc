@@ -30,6 +30,29 @@ ParseResult parse(const std::vector<uint8_t>& bytes, StartTlsRequest& request,
   return parseStartTlsRequest(bytes.data(), bytes.size(), max, request);
 }
 
+// The request with the given Control SEQUENCEs appended as the [0] controls of the message.
+std::vector<uint8_t> withControls(const std::vector<std::vector<uint8_t>>& controls) {
+  auto bytes = startTlsRequest();
+  std::vector<uint8_t> content;
+  for (const auto& control : controls) {
+    content.insert(content.end(), control.begin(), control.end());
+  }
+  bytes.push_back(0xa0);
+  bytes.push_back(static_cast<uint8_t>(content.size()));
+  bytes.insert(bytes.end(), content.begin(), content.end());
+  bytes[1] = static_cast<uint8_t>(bytes.size() - 2);
+  return bytes;
+}
+
+// Control { controlType "1.2.3", criticality, controlValue }.
+const std::vector<uint8_t> NonCriticalControl = {0x30, 0x0a, 0x04, 0x05, '1',  '.',
+                                                 '2',  '.',  '3',  0x01, 0x01, 0x00};
+const std::vector<uint8_t> CriticalControl = {0x30, 0x0a, 0x04, 0x05, '1',  '.',
+                                              '2',  '.',  '3',  0x01, 0x01, 0xff};
+// criticality omitted, so FALSE by default.
+const std::vector<uint8_t> DefaultCriticalityControl = {0x30, 0x07, 0x04, 0x05, '1',
+                                                        '.',  '2',  '.',  '3'};
+
 TEST(LdapMessageParserTest, ValidStartTls) {
   StartTlsRequest request;
   EXPECT_EQ(ParseResult::StartTls, parse(startTlsRequest(), request));
@@ -58,6 +81,100 @@ TEST(LdapMessageParserTest, ExtraMessageContentAfterRequestIsIgnored) {
   StartTlsRequest request;
   EXPECT_EQ(ParseResult::StartTls, parse(bytes, request));
   EXPECT_EQ(33, request.message_length);
+}
+
+TEST(LdapMessageParserTest, NonCriticalControlsAreIgnored) {
+  StartTlsRequest request;
+  EXPECT_EQ(ParseResult::StartTls, parse(withControls({NonCriticalControl}), request));
+  EXPECT_EQ(ParseResult::StartTls, parse(withControls({DefaultCriticalityControl}), request));
+  EXPECT_EQ(ParseResult::StartTls,
+            parse(withControls({DefaultCriticalityControl, NonCriticalControl}), request));
+}
+
+TEST(LdapMessageParserTest, CriticalControl) {
+  StartTlsRequest request;
+  auto bytes = withControls({CriticalControl});
+  EXPECT_EQ(ParseResult::CriticalControl, parse(bytes, request));
+  EXPECT_EQ(bytes.size(), request.message_length);
+  EXPECT_EQ(std::string("\x02\x01\x01", 3), request.message_id_tlv);
+  // A critical control anywhere in the list counts.
+  EXPECT_EQ(ParseResult::CriticalControl,
+            parse(withControls({NonCriticalControl, CriticalControl}), request));
+}
+
+TEST(LdapMessageParserTest, CriticalControlWithValue) {
+  StartTlsRequest request;
+  // criticality TRUE followed by a controlValue.
+  const std::vector<uint8_t> control = {0x30, 0x0c, 0x04, 0x05, '1',  '.',  '2',
+                                        '.',  '3',  0x01, 0x01, 0xff, 0x04, 0x00};
+  EXPECT_EQ(ParseResult::CriticalControl, parse(withControls({control}), request));
+}
+
+TEST(LdapMessageParserTest, ControlsMalformed) {
+  StartTlsRequest request;
+  // Not a [0] tag after the ExtendedRequest.
+  auto bytes = startTlsRequest();
+  bytes[1] = 0x1f;
+  bytes.push_back(0xa1);
+  bytes.push_back(0x00);
+  EXPECT_EQ(ParseResult::ProtocolError, parse(bytes, request));
+  // Controls length doesn't match what is left of the message.
+  bytes = withControls({NonCriticalControl});
+  bytes[bytes.size() - NonCriticalControl.size() - 1] += 1;
+  EXPECT_EQ(ParseResult::ProtocolError, parse(bytes, request));
+  // A control that is not a SEQUENCE.
+  EXPECT_EQ(ParseResult::ProtocolError, parse(withControls({{0x04, 0x00}}), request));
+  // controlType missing.
+  EXPECT_EQ(ParseResult::ProtocolError, parse(withControls({{0x30, 0x00}}), request));
+  // criticality that is not one byte.
+  EXPECT_EQ(ParseResult::ProtocolError, parse(withControls({{0x30, 0x0b, 0x04, 0x05, '1', '.', '2',
+                                                             '.', '3', 0x01, 0x02, 0xff, 0xff}}),
+                                              request));
+}
+
+TEST(LdapMessageParserTest, LongFormMessageIdLength) {
+  // 02 81 01 01 is a long form encoding of messageID 1.
+  auto bytes = startTlsRequest();
+  bytes[1] = 0x1e;
+  bytes.insert(bytes.begin() + 3, 0x81);
+  StartTlsRequest request;
+  EXPECT_EQ(ParseResult::StartTls, parse(bytes, request));
+  EXPECT_EQ(32, request.message_length);
+  EXPECT_EQ(std::string("\x02\x81\x01\x01", 4), request.message_id_tlv);
+  // Every truncation still waits for more data.
+  for (size_t len = 0; len < bytes.size(); len++) {
+    EXPECT_EQ(ParseResult::NeedMoreData, parseStartTlsRequest(bytes.data(), len, MaxSize, request))
+        << "len=" << len;
+  }
+  // More than four content bytes is still not a messageID.
+  bytes = startTlsRequest();
+  bytes.insert(bytes.begin() + 3, 0x81);
+  bytes[4] = 0x05;
+  EXPECT_EQ(ParseResult::ProtocolError, parse(bytes, request));
+}
+
+TEST(LdapMessageParserTest, LongFormRequestNameLength) {
+  // 80 81 16 is a long form encoding of a 22 byte requestName.
+  auto bytes = startTlsRequest();
+  bytes[1] = 0x1e;
+  bytes[6] = 0x19;
+  bytes.insert(bytes.begin() + 8, 0x81);
+  StartTlsRequest request;
+  EXPECT_EQ(ParseResult::StartTls, parse(bytes, request));
+  EXPECT_EQ(32, request.message_length);
+  // A long form length of a different size is another operation.
+  bytes[9] = 0x15;
+  bytes[6] = 0x18;
+  bytes.pop_back();
+  bytes[1] = 0x1d;
+  EXPECT_EQ(ParseResult::NotStartTls, parse(bytes, request));
+  // A long form length that runs past the operation.
+  bytes = startTlsRequest();
+  bytes[1] = 0x1e;
+  bytes[6] = 0x19;
+  bytes.insert(bytes.begin() + 8, 0x81);
+  bytes[9] = 0x17;
+  EXPECT_EQ(ParseResult::ProtocolError, parse(bytes, request));
 }
 
 TEST(LdapMessageParserTest, EveryTruncationNeedsMoreData) {
@@ -201,6 +318,18 @@ TEST(LdapMessageParserTest, BuildResponseEchoesMultiByteMessageId) {
   EXPECT_EQ(39, response.size());
   EXPECT_EQ(0x25, static_cast<uint8_t>(response[1]));
   EXPECT_EQ(std::string("\x02\x02\x01\x02", 4), response.substr(2, 4));
+}
+
+TEST(LdapMessageParserTest, BuildUnavailableCriticalExtensionResponse) {
+  const std::string expected(
+      "\x30\x0c"     // LDAPMessage SEQUENCE, 12 content bytes
+      "\x02\x01\x01" // messageID 1, echoed
+      "\x78\x07"     // [APPLICATION 24] ExtendedResponse, 7 bytes
+      "\x0a\x01\x0c" // resultCode ENUMERATED unavailableCriticalExtension(12)
+      "\x04\x00"     // matchedDN ""
+      "\x04\x00",    // diagnosticMessage ""
+      14);
+  EXPECT_EQ(expected, buildUnavailableCriticalExtensionResponse(std::string("\x02\x01\x01", 3)));
 }
 
 } // namespace

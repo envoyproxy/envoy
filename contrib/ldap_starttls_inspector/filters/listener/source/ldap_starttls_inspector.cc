@@ -59,7 +59,14 @@ Network::FilterStatus Filter::onData(Network::ListenerFilterBuffer& buffer) {
   case ParseResult::NeedMoreData:
     return Network::FilterStatus::StopIteration;
   case ParseResult::StartTls:
-    return handleStartTls(buffer, request);
+    return respond(buffer, request, buildStartTlsResponse(request.message_id_tlv),
+                   config_->stats().starttls_requested_);
+  case ParseResult::CriticalControl:
+    // Not supporting any control, the request must not be performed (RFC 4511 section 4.1.11).
+    ENVOY_LOG(debug, "ldap starttls inspector: unsupported critical control in the request");
+    return respond(buffer, request,
+                   buildUnavailableCriticalExtensionResponse(request.message_id_tlv),
+                   config_->stats().critical_control_rejected_);
   case ParseResult::NotStartTls:
     ENVOY_LOG(debug, "ldap starttls inspector: not a StartTLS request");
     config_->stats().starttls_not_requested_.inc();
@@ -80,8 +87,9 @@ Network::FilterStatus Filter::onData(Network::ListenerFilterBuffer& buffer) {
   return Network::FilterStatus::Continue;
 }
 
-Network::FilterStatus Filter::handleStartTls(Network::ListenerFilterBuffer& buffer,
-                                             const StartTlsRequest& request) {
+Network::FilterStatus Filter::respond(Network::ListenerFilterBuffer& buffer,
+                                      const StartTlsRequest& request, const std::string& message,
+                                      Stats::Counter& counter) {
   // Consume the request first so that the next listener filter (tls_inspector) only sees what
   // the client sends after our response, i.e. the ClientHello.
   if (!buffer.drain(request.message_length)) {
@@ -90,7 +98,7 @@ Network::FilterStatus Filter::handleStartTls(Network::ListenerFilterBuffer& buff
     return closeSocket();
   }
 
-  Buffer::OwnedImpl response(buildStartTlsResponse(request.message_id_tlv));
+  Buffer::OwnedImpl response(message);
   const uint64_t response_size = response.length();
   const auto result = cb_->socket().ioHandle().write(response);
   if (!result.ok() || result.return_value_ != response_size) {
@@ -100,7 +108,7 @@ Network::FilterStatus Filter::handleStartTls(Network::ListenerFilterBuffer& buff
   }
 
   ENVOY_LOG(debug, "ldap starttls inspector: answered StartTLS request");
-  config_->stats().starttls_requested_.inc();
+  counter.inc();
   done(request.message_length);
   return Network::FilterStatus::Continue;
 }
@@ -123,6 +131,10 @@ void Filter::onTimeout() {
   config_->stats().message_timeout_.inc();
   state_ = FilterState::Error;
   cb_->socket().ioHandle().close();
+  // Closing the socket from a timer doesn't reach the listener filter manager, so tell it that
+  // this filter failed. Otherwise the pending socket stays around until the listener filter
+  // timeout, which is never when that is 0.
+  cb_->continueFilterChain(false);
 }
 
 void Filter::done(uint64_t bytes_processed) {

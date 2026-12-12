@@ -31,6 +31,7 @@ using ProtoConfig =
   COUNTER(message_too_large)                                                                       \
   COUNTER(message_timeout)                                                                         \
   COUNTER(protocol_error)                                                                          \
+  COUNTER(critical_control_rejected)                                                               \
   COUNTER(write_failed)                                                                            \
   HISTOGRAM(bytes_processed, Bytes)
 
@@ -86,8 +87,9 @@ public:
   size_t maxReadBytes() const override { return config_->maxMessageSize(); }
 
 private:
-  Network::FilterStatus handleStartTls(Network::ListenerFilterBuffer& buffer,
-                                       const StartTlsRequest& request);
+  Network::FilterStatus respond(Network::ListenerFilterBuffer& buffer,
+                                const StartTlsRequest& request, const std::string& message,
+                                Stats::Counter& counter);
   Network::FilterStatus closeSocket();
   void onTimeout();
   void done(uint64_t bytes_processed);
