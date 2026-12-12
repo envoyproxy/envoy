@@ -24,8 +24,14 @@ using testing::SaveArg;
 namespace Envoy {
 namespace Network {
 
+MockActiveUdpListenerFactory::MockActiveUdpListenerFactory() {
+  ON_CALL(*this, selectForwardedPacketWorker(_, _)).WillByDefault(testing::ReturnArg<1>());
+}
+MockActiveUdpListenerFactory::~MockActiveUdpListenerFactory() = default;
+
 MockUdpListenerConfig::MockUdpListenerConfig(uint32_t concurrency)
     : udp_listener_worker_router_(std::make_unique<UdpListenerWorkerRouterImpl>(concurrency)) {
+  ON_CALL(*this, listenerFactory()).WillByDefault(ReturnRef(listener_factory_));
   ON_CALL(*this, listenerWorkerRouter(_)).WillByDefault(ReturnRef(*udp_listener_worker_router_));
   ON_CALL(*this, config()).WillByDefault(ReturnRef(config_));
 }

@@ -434,6 +434,19 @@ absl::Status ActiveQuicListenerFactory::initializeWorkerRouting(
   return absl::OkStatus();
 }
 
+uint32_t
+ActiveQuicListenerFactory::selectForwardedPacketWorker(const Buffer::Instance& packet,
+                                                       uint32_t parent_worker_index) const {
+  // Forwarded packets can arrive while the sockets of the listener's other addresses are still
+  // being created, which is before initializeWorkerRouting() sets the selector.
+  if (worker_selector_ == nullptr ||
+      !Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.quic_hot_restart_select_forwarded_packet_worker")) {
+    return parent_worker_index;
+  }
+  return worker_selector_(packet, parent_worker_index);
+}
+
 Network::ConnectionHandler::ActiveUdpListenerPtr ActiveQuicListenerFactory::createActiveUdpListener(
     Runtime::Loader& runtime, uint32_t worker_index, Network::UdpConnectionHandler& parent,
     Network::SocketSharedPtr&& listen_socket_ptr, Event::Dispatcher& dispatcher,

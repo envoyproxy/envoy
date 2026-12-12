@@ -879,6 +879,22 @@ TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, CreateFactoryAndSet
             default_cid_worker_selector_(buffer, 0));
 }
 
+TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, SelectForwardedPacketWorker) {
+  Buffer::OwnedImpl buffer;
+  // The worker selector does not exist yet.
+  EXPECT_EQ(factory_->selectForwardedPacketWorker(buffer, 3), 3);
+
+  makeCidGeneratorFactory(std::make_shared<NiceMock<Network::MockSocketOption>>());
+  ASSERT_OK(factory_->initializeWorkerRouting(socket_factories_));
+  EXPECT_EQ(factory_->selectForwardedPacketWorker(buffer, 3),
+            default_cid_worker_selector_(buffer, 3));
+
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.quic_hot_restart_select_forwarded_packet_worker", "false"}});
+  EXPECT_EQ(factory_->selectForwardedPacketWorker(buffer, 3), 3);
+}
+
 TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, KernelRoutingUnimplementedLogsWarn) {
   makeCidGeneratorFactory(absl::UnimplementedError("test platform"));
 

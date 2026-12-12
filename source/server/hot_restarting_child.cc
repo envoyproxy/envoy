@@ -2,6 +2,8 @@
 
 #include <chrono>
 
+#include "envoy/network/connection_handler.h"
+
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/utility.h"
 #include "source/common/network/utility.h"
@@ -132,23 +134,12 @@ void HotRestartingChild::onForwardedUdpPacket(uint32_t worker_index,
   auto addr_and_listener = udp_forwarding_context_.getListenerForDestination(listener_address);
   if (addr_and_listener.has_value()) {
     auto [addr, listener_config] = *addr_and_listener;
-    // We send to the worker index from the parent instance.
-    // In the case that the number of workers changes between instances,
-    // or the quic connection id generator changes how it selects worker
-    // ids, the hot restart packet transfer will fail.
-    //
-    // One option would be to dispatch an onData call to have the receiving
-    // worker forward the packet if the calculated destination differs from
-    // the parent instance worker index; however, this would require
-    // temporarily disabling kernel_worker_routing_ in each instance of
-    // ActiveQuicListener, and a much more convoluted pipeline to collect
-    // the set of destinations (listenerWorkerRouter doesn't currently
-    // expose the actual listeners.)
-    //
-    // Since the vast majority of hot restarts will change neither of these
-    // things, this implementation is "pretty good", and much better than no
-    // hot restart capability at all.
-    listener_config->listenerWorkerRouter(*addr).deliver(worker_index, std::move(data));
+    // The parent may run a different number of workers, or route connection IDs differently, so its
+    // worker index is only a fallback. A connection must start on the worker that this instance
+    // routes its packets to, as that is where they arrive once the parent is gone.
+    const uint32_t dest_worker_index =
+        listener_config->listenerFactory().selectForwardedPacketWorker(*data.buffer_, worker_index);
+    listener_config->listenerWorkerRouter(*addr).deliver(dest_worker_index, std::move(data));
   }
 }
 
