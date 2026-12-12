@@ -672,6 +672,26 @@ TEST(HeaderMapImplTest, Get) {
   }
 }
 
+TEST(HeaderMapImplTest, GetMultivalue) {
+  auto headers = TestRequestHeaderMapImpl({{Headers::get().Path.get(), "/"},
+                                           {"hello", "world"},
+                                           {"hello", "world2"},
+                                           {"hello", "world3"}});
+  HeaderMap::GetResult result = headers.get(LowerCaseString("hello"));
+  EXPECT_EQ(3UL, result.size());
+  EXPECT_EQ("world", result[0]->value().getStringView());
+  EXPECT_EQ("world2", result[1]->value().getStringView());
+  EXPECT_EQ("world3", result[2]->value().getStringView());
+}
+
+TEST(HeaderMapImplTest, GetMultivalueConcatenated) {
+  auto headers = TestRequestHeaderMapImpl(
+      {{Headers::get().Path.get(), "/"}, {"hello", "world, world2,world3"}});
+  HeaderMap::GetResult result = headers.get(LowerCaseString("hello"));
+  EXPECT_EQ(1UL, result.size());
+  EXPECT_EQ("world, world2,world3", result[0]->value().getStringView());
+}
+
 TEST(HeaderMapImplTest, CreateHeaderMapFromIterator) {
   std::vector<std::pair<LowerCaseString, std::string>> iter_headers{
       {LowerCaseString(Headers::get().Path), "/"}, {LowerCaseString("hello"), "world"}};
