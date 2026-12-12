@@ -118,6 +118,10 @@ quic::QuicSpdyStream* EnvoyQuicServerSession::CreateIncomingStream(quic::QuicStr
   if (!ShouldCreateIncomingStream(id)) {
     return nullptr;
   }
+  if (deferred_close_type_.has_value()) {
+    // The connection is about to close, so no request may start.
+    return nullptr;
+  }
   if (!codec_stats_.has_value() || !http3_options_.has_value()) {
     ENVOY_BUG(false,
               fmt::format(
@@ -136,6 +140,16 @@ quic::QuicSpdyStream* EnvoyQuicServerSession::CreateIncomingStream(quic::QuicStr
       SendHttp3GoAway(quic::QUIC_PEER_GOING_AWAY, "Server overloaded");
       h3_go_away_sent_ = true;
       codec_stats_->goaway_sent_.inc();
+    }
+  }
+  if (!zero_rtt_event_raised_ && !connection()->IsHandshakeComplete() &&
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.network_rbac_enforce_on_quic")) {
+    // A request stream before the handshake completes carries early data. Let network filters
+    // act on the connection before the first early request reaches HCM.
+    zero_rtt_event_raised_ = true;
+    raiseConnectionEvent(Network::ConnectionEvent::ConnectedZeroRtt);
+    if (!connection()->connected()) {
+      return nullptr;
     }
   }
   auto stream = new EnvoyQuicServerStream(id, this, quic::BIDIRECTIONAL, codec_stats_.value(),
@@ -233,7 +247,25 @@ void EnvoyQuicServerSession::OnTlsHandshakeComplete() {
   }
   logTlsHandshake();
   streamInfo().downstreamTiming().onDownstreamHandshakeComplete(dispatcher_.timeSource());
+  if (!Runtime::runtimeFeatureEnabled("envoy.reloadable_features.network_rbac_enforce_on_quic")) {
+    raiseConnectionEvent(Network::ConnectionEvent::Connected);
+    return;
+  }
+  // quiche keeps finishing the handshake after this returns, which must not run on a closed
+  // connection. A close from a Connected callback runs later in this loop iteration instead.
+  defer_close_ = true;
   raiseConnectionEvent(Network::ConnectionEvent::Connected);
+  defer_close_ = false;
+  if (deferred_close_type_.has_value()) {
+    deferred_close_cb_ = dispatcher_.createSchedulableCallback([this]() {
+      const Network::ConnectionCloseType type = deferred_close_type_.value();
+      deferred_close_type_ = std::nullopt;
+      if (state() == Network::Connection::State::Open) {
+        close(type);
+      }
+    });
+    deferred_close_cb_->scheduleCallbackCurrentIteration();
+  }
 }
 
 void EnvoyQuicServerSession::logTlsHandshake() {

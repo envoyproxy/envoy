@@ -37,7 +37,7 @@ public:
   RoleBasedAccessControlFilterConfig(
       const envoy::extensions::filters::network::rbac::v3::RBAC& proto_config, Stats::Scope& scope,
       Server::Configuration::ServerFactoryContext& context,
-      ProtobufMessage::ValidationVisitor& validation_visitor);
+      ProtobufMessage::ValidationVisitor& validation_visitor, bool is_quic);
 
   Filters::Common::RBAC::RoleBasedAccessControlFilterStats& stats() { return stats_; }
   std::string shadowEffectivePolicyIdField() const {
@@ -61,6 +61,9 @@ public:
 
   std::chrono::milliseconds delayDenyMs() const { return delay_deny_ms_; }
 
+  // Whether the filter is on a QUIC listener, whose connections never call onData().
+  bool isQuic() const { return is_quic_; }
+
 private:
   Filters::Common::RBAC::RoleBasedAccessControlFilterStats stats_;
   const std::string shadow_rules_stat_prefix_;
@@ -70,6 +73,7 @@ private:
   std::unique_ptr<const Filters::Common::RBAC::RoleBasedAccessControlEngine> shadow_engine_;
   const envoy::extensions::filters::network::rbac::v3::RBAC::EnforcementType enforcement_type_;
   std::chrono::milliseconds delay_deny_ms_;
+  const bool is_quic_;
 };
 
 using RoleBasedAccessControlFilterConfigSharedPtr =
@@ -109,6 +113,7 @@ private:
   EngineResult engine_result_{Unknown};
   EngineResult shadow_engine_result_{Unknown};
 
+  Network::FilterStatus checkConnection();
   Result checkEngine(Filters::Common::RBAC::EnforcementMode mode) const;
   void closeConnection() const;
   void resetTimerState();
