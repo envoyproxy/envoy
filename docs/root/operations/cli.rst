@@ -294,6 +294,18 @@ following are the command line options that Envoy supports.
   when tailing :ref:`access logs <arch_overview_access_logs>` in order to
   get more (or less) immediate flushing.
 
+.. option:: --file-buffer-max-size-kb <integer>
+
+  *(optional)* The soft limit in kilobytes of data that may be buffered in memory for each
+  log file, including data that is currently being written. Defaults to 0, which means unlimited.
+  When writes to a file block, e.g. when the file is a named pipe whose reader has stalled, log
+  entries written once the buffered data has reached this limit are dropped and counted in the
+  ``filesystem.write_dropped`` :ref:`statistic <config_access_log_stats>`. The entry that reaches
+  the limit is still buffered, so the buffered data may exceed the limit by up to one entry. If
+  set, it must be greater than :option:`--file-flush-min-size-kb`. The limit applies to every file
+  opened through the access log manager, including file, stdout and stderr access logs, and the
+  :option:`--log-path` log.
+
 .. option:: --drain-time-s <integer>
 
   *(optional)* The time in seconds that Envoy will drain connections during
