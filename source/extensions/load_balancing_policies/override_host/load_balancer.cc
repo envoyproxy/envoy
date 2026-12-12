@@ -10,6 +10,7 @@
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/extensions/load_balancing_policies/override_host/v3/override_host.pb.h"
 #include "envoy/http/header_map.h"
+#include "envoy/network/address.h"
 #include "envoy/upstream/load_balancer.h"
 #include "envoy/upstream/upstream.h"
 
@@ -210,7 +211,14 @@ void OverrideHostLoadBalancer::LoadBalancerImpl::addSelectedHostKey(
     return;
   }
 
-  const std::string selected_endpoint = response.host->address()->asString();
+  // A host with an internal address is reported by its endpoint_id (for example IP:Port) so the
+  // picker sees the same value it sent, as it can also be matched by that value.
+  const Network::Address::EnvoyInternalAddress* internal_address =
+      response.host->address()->envoyInternalAddress();
+  const std::string selected_endpoint =
+      (internal_address != nullptr && !internal_address->endpointId().empty())
+          ? internal_address->endpointId()
+          : response.host->address()->asString();
   const Config::MetadataKey& metadata_key = config_.selectedHostKey().value();
   if (metadata_key.path_.empty()) {
     // Should not be possible based on proto validation, catching anyways.
@@ -313,7 +321,35 @@ OverrideHostLoadBalancer::LoadBalancerImpl::findHost(absl::string_view endpoint)
   }
 
   // TODO(yanavlasov): Validate that host health status did not change.
-  return hosts->findHost(endpoint);
+  if (const HostSharedPtr& host = hosts->findHost(endpoint); host != nullptr) {
+    return host;
+  }
+  return findHostByEndpointId(hosts, endpoint);
+}
+
+HostConstSharedPtr OverrideHostLoadBalancer::LoadBalancerImpl::findHostByEndpointId(
+    const HostLookupMapConstSharedPtr& hosts, absl::string_view endpoint) {
+  // The cross priority host map is replaced whenever hosts are added or removed, so a different
+  // map means the index is out of date.
+  if (endpoint_id_index_source_ != hosts) {
+    endpoint_id_index_.clear();
+    hosts->forEach([this](absl::string_view, const HostSharedPtr& host) {
+      const Network::Address::EnvoyInternalAddress* internal_address =
+          host->address()->envoyInternalAddress();
+      if (internal_address != nullptr && !internal_address->endpointId().empty()) {
+        // If hosts behind different internal listeners share an endpoint_id, one of them wins.
+        endpoint_id_index_.insert_or_assign(internal_address->endpointId(), host);
+      }
+    });
+    endpoint_id_index_source_ = hosts;
+  }
+
+  if (auto it = endpoint_id_index_.find(endpoint); it != endpoint_id_index_.end()) {
+    ENVOY_LOG(trace, "Matched {} as endpoint id of {}", endpoint,
+              it->second->address()->asString());
+    return it->second;
+  }
+  return nullptr;
 }
 
 HostConstSharedPtr OverrideHostLoadBalancer::LoadBalancerImpl::getEndpoint(
