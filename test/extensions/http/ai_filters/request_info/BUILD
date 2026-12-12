@@ -16,6 +16,8 @@ envoy_extension_cc_test(
     srcs = ["extractor_test.cc"],
     extension_names = ["envoy.http.ai_filters.request_info"],
     deps = [
+        "//source/common/protobuf",
+        "//source/common/protobuf:utility_lib",
         "//source/extensions/filters/http/ai_protocol_manager:api_bindings_lib",
         "//source/extensions/filters/http/ai_protocol_manager:json_readers_lib",
         "//source/extensions/filters/http/ai_protocol_manager:json_with_ext_buf_lib",
@@ -33,6 +35,8 @@ envoy_extension_cc_test(
     extension_names = ["envoy.http.ai_filters.request_info"],
     deps = [
         "//envoy/router:string_accessor_interface",
+        "//source/common/protobuf",
+        "//source/common/protobuf:utility_lib",
         "//source/common/router:string_accessor_lib",
         "//source/common/stream_info:stream_info_lib",
         "//source/extensions/filters/http/ai_protocol_manager:ai_filter_lib",
@@ -94,6 +98,8 @@ envoy_extension_cc_test(
         "asan": {"link": "linux_x64_small"},
     },
     deps = [
+        "//source/common/protobuf",
+        "//source/common/protobuf:utility_lib",
         "//source/extensions/filters/http/ai_protocol_manager:config",
         "//source/extensions/filters/http/ext_proc:config",
         "//source/extensions/http/ai_filters/request_info:config",
