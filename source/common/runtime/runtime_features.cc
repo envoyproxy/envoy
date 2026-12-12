@@ -181,6 +181,7 @@ RUNTIME_GUARD(envoy_reloadable_features_jwt_authn_select_key_by_x5t);
 // listeners that other components add. Disable to remove every dynamic listener not in the
 // update.
 RUNTIME_GUARD(envoy_reloadable_features_lds_sotw_track_resources);
+RUNTIME_GUARD(envoy_reloadable_features_least_request_lb_active_request_bias_forces_weighted);
 RUNTIME_GUARD(envoy_reloadable_features_limit_json_parser_nesting_depth);
 RUNTIME_GUARD(envoy_reloadable_features_listener_filter_reentrant_continue_guard);
 RUNTIME_GUARD(envoy_reloadable_features_listener_in_place_address_update);
