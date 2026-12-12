@@ -27,6 +27,8 @@ envoy_extension_cc_test(
         "//envoy/router:router_interface",
         "//source/common/buffer:buffer_lib",
         "//source/common/network:address_lib",
+        "//source/common/network:io_socket_error_lib",
+        "//source/common/network:socket_lib",
         "//source/common/router:router_lib",
         "//source/common/upstream:upstream_includes",
         "//source/common/upstream:upstream_lib",

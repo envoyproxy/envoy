@@ -4,6 +4,8 @@
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/network/address_impl.h"
+#include "source/common/network/io_socket_error_impl.h"
+#include "source/common/network/socket_impl.h"
 #include "source/common/network/socket_option_factory.h"
 #include "source/common/network/utility.h"
 #include "source/common/router/config_impl.h"
@@ -31,18 +33,23 @@ namespace Http {
 namespace Udp {
 
 using ::Envoy::StatusHelpers::IsOk;
+using ::testing::ByMove;
 using ::testing::Eq;
+using ::testing::InvokeWithoutArgs;
 using ::testing::NiceMock;
 using ::testing::Not;
 using ::testing::NotNull;
 using ::testing::Return;
+using ::testing::SaveArg;
 
 class UdpUpstreamTest : public ::testing::Test {
 public:
   UdpUpstreamTest() {
     auto mock_socket = std::make_unique<NiceMock<Network::MockSocket>>();
     mock_socket_ = mock_socket.get();
-    EXPECT_CALL(*mock_socket_->io_handle_, createFileEvent_);
+    mock_socket_->connection_info_provider_ = std::make_shared<Network::ConnectionInfoSetterImpl>(
+        Network::Utility::parseInternetAddressAndPortNoThrow("127.0.0.1:10001", false), nullptr);
+    EXPECT_CALL(*mock_socket_->io_handle_, createFileEvent_).WillOnce(SaveArg<1>(&file_event_cb_));
     auto mock_host = std::make_shared<NiceMock<Upstream::MockHost>>();
     mock_host_ = mock_host.get();
     ON_CALL(*mock_host_, address)
@@ -55,6 +62,25 @@ public:
   }
 
 protected:
+  // Makes each recvmsg call return the next payload, followed by EAGAIN.
+  void expectRecvmsg(const std::vector<std::string>& payloads) {
+    EXPECT_CALL(*mock_socket_->io_handle_, supportsUdpGro()).WillOnce(Return(false));
+    EXPECT_CALL(*mock_socket_->io_handle_, supportsMmsg()).WillOnce(Return(false));
+    auto& recvmsg_call = EXPECT_CALL(*mock_socket_->io_handle_, recvmsg(_, 1, _, _, _));
+    for (const std::string& payload : payloads) {
+      recvmsg_call.WillOnce([payload](Buffer::RawSlice* slices, const uint64_t, uint32_t,
+                                      const Network::IoHandle::UdpSaveCmsgConfig&,
+                                      Network::IoHandle::RecvMsgOutput& output) {
+        memcpy(slices[0].mem_, payload.data(), payload.size());
+        output.msg_[0].peer_address_ =
+            Network::Utility::parseInternetAddressAndPortNoThrow("127.0.0.1:80", false);
+        return Api::IoCallUint64Result(payload.size(), Api::IoError::none());
+      });
+    }
+    recvmsg_call.WillOnce(Return(
+        ByMove(Api::IoCallUint64Result(0, Network::IoSocketError::getIoSocketEagainError()))));
+  }
+
   ::Envoy::Http::TestRequestHeaderMapImpl connect_udp_headers_{
       {":path", "/.well-known/masque/udp/foo.lyft.com/80/"},
       {"upgrade", "connect-udp"},
@@ -66,6 +92,7 @@ protected:
   NiceMock<Event::MockDispatcher> mock_dispatcher_;
   NiceMock<Upstream::MockHost>* mock_host_;
   std::unique_ptr<UdpUpstream> udp_upstream_;
+  Event::FileReadyCb file_event_cb_;
 };
 
 TEST_F(UdpUpstreamTest, ExchangeCapsules) {
@@ -104,13 +131,54 @@ TEST_F(UdpUpstreamTest, ExchangeCapsules) {
                              "00"             // Context ID
                              "b1b2b3b4b5b6b7" // UDP Proxying Payload
       );
-  Buffer::InstancePtr received_data =
-      std::make_unique<Buffer::OwnedImpl>(absl::HexStringToBytes("b1b2b3b4b5b6b7"));
+  expectRecvmsg({absl::HexStringToBytes("b1b2b3b4b5b6b7")});
   EXPECT_CALL(mock_upstream_to_downstream_,
               decodeData(BufferString(decoded_capsule_fragment), false));
-  Envoy::MonotonicTime timestamp;
-  udp_upstream_->processPacket(nullptr, nullptr, std::move(received_data), timestamp, /*tos=*/0,
-                               /*saved_cmsg=*/{});
+  // The packet is read from the socket and delivered after the read loop.
+  EXPECT_OK(file_event_cb_(Event::FileReadyType::Read));
+}
+
+TEST_F(UdpUpstreamTest, DestroyedWhileDeliveringReceivedPackets) {
+  EXPECT_OK(udp_upstream_->encodeHeaders(connect_udp_headers_, false));
+
+  // Both packets are read before anything is delivered downstream.
+  expectRecvmsg({"ping", "pong"});
+  // Delivering the first packet destroys the upstream, like the router does on a downstream
+  // reset. The second packet must be dropped without touching the destroyed upstream.
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeData(_, false))
+      .WillOnce(InvokeWithoutArgs([this]() { udp_upstream_.reset(); }));
+  EXPECT_OK(file_event_cb_(Event::FileReadyType::Read));
+}
+
+TEST_F(UdpUpstreamTest, ResetWhileDeliveringReceivedPackets) {
+  EXPECT_OK(udp_upstream_->encodeHeaders(connect_udp_headers_, false));
+
+  expectRecvmsg({"ping", "pong"});
+  // Delivering the first packet resets the upstream; the second packet must not be delivered.
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeData(_, false))
+      .WillOnce(InvokeWithoutArgs([this]() { udp_upstream_->resetStream(); }));
+  EXPECT_OK(file_event_cb_(Event::FileReadyType::Read));
+}
+
+TEST_F(UdpUpstreamTest, ResetWhileDeliveringLastReceivedPacket) {
+  EXPECT_OK(udp_upstream_->encodeHeaders(connect_udp_headers_, false));
+
+  expectRecvmsg({"ping"});
+  // Delivering the only packet resets the upstream; the closed socket must not be re-armed.
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeData(_, false))
+      .WillOnce(InvokeWithoutArgs([this]() { udp_upstream_->resetStream(); }));
+  EXPECT_CALL(*mock_socket_->io_handle_, activateFileEvents).Times(0);
+  EXPECT_OK(file_event_cb_(Event::FileReadyType::Read));
+}
+
+TEST_F(UdpUpstreamTest, CapsuleParseFailureAfterReset) {
+  EXPECT_OK(udp_upstream_->encodeHeaders(connect_udp_headers_, false));
+  udp_upstream_->resetStream();
+
+  // A truncated capsule fails parsing at end of stream, but there is no downstream to reset.
+  Buffer::OwnedImpl invalid_capsule(absl::HexStringToBytes("0001"));
+  EXPECT_CALL(mock_upstream_to_downstream_, onResetStream).Times(0);
+  udp_upstream_->encodeData(invalid_capsule, true);
 }
 
 TEST_F(UdpUpstreamTest, HeaderOnlyRequest) {
