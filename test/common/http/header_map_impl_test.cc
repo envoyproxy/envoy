@@ -290,6 +290,48 @@ TEST(HeaderMapImplTest, RemoveIf) {
   }
 }
 
+// Regression test for removeIf() removing the first of several entries with the same key when the
+// keys are owned by the entries. The lazy map key is a view into the first entry's key, so it must
+// not be left pointing into the removed entry.
+TEST(HeaderMapImplTest, RemoveIfFirstDuplicateWithOwnedKey) {
+  TestRequestHeaderMapImpl headers;
+  const std::string duplicate_name = "x-duplicate-header-name-with-owned-storage";
+  const LowerCaseString duplicate_key(duplicate_name);
+
+  const auto add_owned = [&headers](absl::string_view key, absl::string_view value) {
+    HeaderString key_string;
+    key_string.setCopy(key);
+    HeaderString value_string;
+    value_string.setCopy(value);
+    headers.addViaMove(std::move(key_string), std::move(value_string));
+  };
+  add_owned(duplicate_name, "drop");
+  add_owned(duplicate_name, "keep");
+  add_owned("x-third-header-name-with-owned-storage", "third");
+
+  // This lookup builds the lazy map.
+  ASSERT_EQ(2, headers.get(duplicate_key).size());
+  EXPECT_EQ(1, headers.removeIf([&duplicate_name](const HeaderEntry& entry) {
+    return entry.key().getStringView() == duplicate_name && entry.value().getStringView() == "drop";
+  }));
+
+  // Add a header whose key has the same length as the removed one. Without sanitizers this tends
+  // to reuse the freed key storage, which changes what a dangling map key reads as. Under ASan the
+  // lookup below reports a heap-use-after-free.
+  std::string other_name = duplicate_name;
+  other_name[0] = 'y';
+  add_owned(other_name, "other");
+
+  const auto surviving = headers.get(duplicate_key);
+  ASSERT_EQ(1, surviving.size());
+  EXPECT_EQ("keep", surviving[0]->value().getStringView());
+
+  // Entries added after the removal are still found under the same key.
+  add_owned(duplicate_name, "added");
+  EXPECT_EQ(2, headers.get(duplicate_key).size());
+  EXPECT_EQ(1, headers.get(LowerCaseString(other_name)).size());
+}
+
 TEST(HeaderMapImplTest, RemovePrefix) {
   // These will match.
   LowerCaseString key1 = LowerCaseString("X-prefix-foo");
