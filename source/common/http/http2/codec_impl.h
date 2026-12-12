@@ -151,11 +151,12 @@ class ConnectionImpl : public virtual Connection,
                        protected Logger::Loggable<Logger::Id::http2>,
                        public ScopeTrackedObject {
 public:
+  // A `glitch_threshold` of 0 keeps no glitch score.
   ConnectionImpl(Network::Connection& connection, CodecStats& stats,
                  Random::RandomGenerator& random_generator,
                  const envoy::config::core::v3::Http2ProtocolOptions& http2_options,
                  const uint32_t max_headers_kb, const uint32_t max_headers_count,
-                 OptRef<Runtime::Loader> runtime = std::nullopt);
+                 OptRef<Runtime::Loader> runtime = std::nullopt, uint32_t glitch_threshold = 0);
 
   ~ConnectionImpl() override;
 
@@ -788,6 +789,15 @@ protected:
   // RST_STREAM.
   bool is_outbound_flood_monitored_control_frame_ = 0;
   ProtocolConstraints protocol_constraints_;
+  // Set once the glitch score reaches its threshold. Every gate that reads it:
+  // - ServerConnectionImpl::onBeginHeaders() refuses each new stream;
+  // - onHeaders(), onBeginData() and StreamImpl::onMetadataDecoded() call
+  //   resetIfGlitchClosePending(), which resets the stream once and decodes nothing;
+  // - ConnectionImpl::onMetadataDecoded() drops connection-level metadata;
+  // - dispatch() sends a GOAWAY whose last stream ID is `glitch_close_last_stream_id_` once the
+  //   codec library returns from the current input, and closes the connection.
+  bool glitch_close_pending_ = false;
+  int32_t glitch_close_last_stream_id_ = 0;
 
   // For the flood mitigation to work the onSend callback must be called once for each outbound
   // frame. This is what the nghttp2 library is doing, however this is not documented. The
@@ -842,6 +852,17 @@ private:
   void addOutboundFrameFragment(Buffer::OwnedImpl& output, const uint8_t* data, size_t length);
   Status trackInboundFrames(int32_t stream_id, size_t length, uint8_t type, uint8_t flags,
                             uint32_t padding_length);
+  // Submits a GOAWAY frame and counts it in `goaway_sent`.
+  void submitGoAway(int32_t last_stream_id, http2::adapter::Http2ErrorCode error_code);
+  // Add `weight` to the glitch score, if the connection keeps one. `site` names the anomaly in
+  // the debug log.
+  void trackGlitch(uint32_t weight, absl::string_view site);
+  void onGlitchAction(ProtocolConstraints::GlitchAction action, absl::string_view site);
+  // Returns true, after resetting `stream` once, when the connection is closing for its glitch
+  // score, so that the caller decodes nothing more on the stream.
+  bool resetIfGlitchClosePending(StreamImpl& stream);
+  // Asks the owner of a server connection to drain it. Returns whether that started a drain.
+  virtual bool requestDrain() PURE;
   void onKeepaliveResponse();
   void onKeepaliveResponseTimeout();
   bool slowContainsStreamId(int32_t stream_id) const;
@@ -895,6 +916,8 @@ private:
   ConnectionCallbacks& callbacks() override { return callbacks_; }
   Status onBeginHeaders(int32_t stream_id) override;
   int onHeader(int32_t stream_id, HeaderString&& name, HeaderString&& value) override;
+  // A client connection keeps no glitch score, so it never asks for a drain.
+  bool requestDrain() override { return false; }
   void dumpStreams(std::ostream& os, int indent_level) const override;
   StreamResetReason getMessagingErrorResetReason() const override;
   Http::ConnectionCallbacks& callbacks_;
@@ -921,6 +944,7 @@ private:
   ConnectionCallbacks& callbacks() override { return callbacks_; }
   Status onBeginHeaders(int32_t stream_id) override;
   int onHeader(int32_t stream_id, HeaderString&& name, HeaderString&& value) override;
+  bool requestDrain() override { return callbacks_.onDrainRequested(); }
   std::optional<int> checkHeaderNameForUnderscores(absl::string_view header_name) override;
   StreamResetReason getMessagingErrorResetReason() const override {
     return StreamResetReason::LocalReset;

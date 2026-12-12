@@ -1,3 +1,5 @@
+#include <limits>
+
 #include "source/common/common/utility.h"
 #include "source/common/http/http2/protocol_constraints.h"
 
@@ -311,7 +313,152 @@ TEST_F(ProtocolConstraintsTest, DumpsStateWithoutAllocatingMemory) {
           "active_streams_: 0, inbound_priority_frames_: 0, "
           "max_inbound_priority_frames_per_stream_: "
           "0, inbound_window_update_frames_: 0, outbound_data_frames_: 0, "
-          "max_inbound_window_update_frames_per_data_frame_sent_: 0"));
+          "max_inbound_window_update_frames_per_data_frame_sent_: 0, glitch_score_: 0, "
+          "glitch_threshold_: 0, glitch_drain_score_: 0, glitch_drain_sent_: 0, "
+          "header_block_continuation_frames_: 0, header_block_length_: 0"));
+}
+
+TEST_F(ProtocolConstraintsTest, GlitchScoreDisabledByDefault) {
+  ProtocolConstraints constraints(http2CodecStats(), options_, true);
+  EXPECT_FALSE(constraints.glitchScoreEnabled());
+  ProtocolConstraints with_threshold(http2CodecStats(), options_, true, 1);
+  EXPECT_TRUE(with_threshold.glitchScoreEnabled());
+}
+
+// The connection drains once at (3 * threshold + 1) / 4 and closes once at the threshold.
+TEST_F(ProtocolConstraintsTest, GlitchScoreDrainsThenCloses) {
+  ProtocolConstraints constraints(http2CodecStats(), options_, true, 4);
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::None, constraints.trackGlitch(1));
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::None, constraints.trackGlitch(1));
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::Drain, constraints.trackGlitch(1));
+  EXPECT_EQ(0, stats_store_.counter("http2.glitch_flood").value());
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::Close, constraints.trackGlitch(1));
+  EXPECT_EQ(1, stats_store_.counter("http2.glitch_flood").value());
+  // The connection is already closing, so later glitches do nothing.
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::None, constraints.trackGlitch(1));
+  EXPECT_EQ(1, stats_store_.counter("http2.glitch_flood").value());
+  // The glitch score does not touch the flood status.
+  EXPECT_OK(constraints.status());
+}
+
+TEST_F(ProtocolConstraintsTest, GlitchScoreDrainsOnce) {
+  ProtocolConstraints constraints(http2CodecStats(), options_, true, 10);
+  // The drain score is (3 * 10 + 1) / 4 = 7.
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::None, constraints.trackGlitch(6));
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::Drain, constraints.trackGlitch(1));
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::None, constraints.trackGlitch(1));
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::None, constraints.trackGlitch(1));
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::Close, constraints.trackGlitch(1));
+  EXPECT_EQ(1, stats_store_.counter("http2.glitch_flood").value());
+}
+
+// The drain score rounds three quarters of the threshold to the nearest integer, halves down.
+TEST_F(ProtocolConstraintsTest, GlitchScoreDrainScoreRounding) {
+  // (3 * 5 + 1) / 4 = 4, since 3.75 rounds up.
+  ProtocolConstraints threshold_five(http2CodecStats(), options_, true, 5);
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::None, threshold_five.trackGlitch(3));
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::Drain, threshold_five.trackGlitch(1));
+  // (3 * 2 + 1) / 4 = 1, since 1.5 rounds down.
+  ProtocolConstraints threshold_two(http2CodecStats(), options_, true, 2);
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::Drain, threshold_two.trackGlitch(1));
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::Close, threshold_two.trackGlitch(1));
+}
+
+// A threshold of 1 closes at the first glitch, and a glitch that crosses both scores closes.
+TEST_F(ProtocolConstraintsTest, GlitchScoreCloseWinsOverDrain) {
+  ProtocolConstraints threshold_one(http2CodecStats(), options_, true, 1);
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::Close, threshold_one.trackGlitch(1));
+  ProtocolConstraints threshold_four(http2CodecStats(), options_, true, 4);
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::Close, threshold_four.trackGlitch(5));
+  EXPECT_EQ(2, stats_store_.counter("http2.glitch_flood").value());
+}
+
+TEST_F(ProtocolConstraintsTest, GlitchScoreMaximumThreshold) {
+  const uint32_t threshold = std::numeric_limits<uint32_t>::max();
+  ProtocolConstraints constraints(http2CodecStats(), options_, true, threshold);
+  // The drain score, (3 * threshold + 1) / 4, does not overflow.
+  const uint32_t drain_score =
+      static_cast<uint32_t>((3 * static_cast<uint64_t>(threshold) + 1) / 4);
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::None, constraints.trackGlitch(drain_score - 1));
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::Drain, constraints.trackGlitch(1));
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::None,
+            constraints.trackGlitch(threshold - drain_score - 1));
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::Close, constraints.trackGlitch(1));
+}
+
+class ProtocolConstraintsHeaderBlockTest : public ProtocolConstraintsTest {
+protected:
+  // Tracks a header block of a HEADERS frame and `continuations` CONTINUATION frames, each frame
+  // with `fragment_length` bytes of payload.
+  static ProtocolConstraints::GlitchAction trackHeaderBlock(ProtocolConstraints& constraints,
+                                                            uint32_t continuations,
+                                                            size_t fragment_length) {
+    ProtocolConstraints::GlitchAction action = constraints.trackHeaderBlockFrame(
+        OGHTTP2_HEADERS_FRAME_TYPE, fragment_length, continuations == 0);
+    for (uint32_t i = 1; i <= continuations; ++i) {
+      EXPECT_EQ(ProtocolConstraints::GlitchAction::None, action);
+      action = constraints.trackHeaderBlockFrame(OGHTTP2_CONTINUATION_FRAME_TYPE, fragment_length,
+                                                 i == continuations);
+    }
+    return action;
+  }
+};
+
+// A header block weighs one glitch per 16 CONTINUATION frames, rounded up, when it has more than
+// four of them and their average payload is under 1 KiB.
+TEST_F(ProtocolConstraintsHeaderBlockTest, ContinuationWeight) {
+  ProtocolConstraints constraints(http2CodecStats(), options_, true, 8);
+  // The drain score is (3 * 8 + 1) / 4 = 6.
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::None, trackHeaderBlock(constraints, 0, 10));
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::None, trackHeaderBlock(constraints, 4, 10));
+  // Six frames of 1 KiB each are not suspicious.
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::None, trackHeaderBlock(constraints, 5, 1024));
+  // The score becomes 1.
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::None, trackHeaderBlock(constraints, 5, 10));
+  // The score becomes 1 + 1.
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::None, trackHeaderBlock(constraints, 16, 10));
+  // The score becomes 2 + 2.
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::None, trackHeaderBlock(constraints, 17, 10));
+  // The score becomes 4 + 2 and reaches the drain score.
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::Drain, trackHeaderBlock(constraints, 32, 10));
+  // The score becomes 6 + 2 and reaches the threshold.
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::Close, trackHeaderBlock(constraints, 17, 10));
+}
+
+// A header block of more than four CONTINUATION frames that average at least 1 KiB does not count.
+TEST_F(ProtocolConstraintsHeaderBlockTest, LargeContinuationFramesDoNotCount) {
+  ProtocolConstraints constraints(http2CodecStats(), options_, true, 1);
+  for (uint32_t continuations = 5; continuations <= 64; ++continuations) {
+    EXPECT_EQ(ProtocolConstraints::GlitchAction::None,
+              trackHeaderBlock(constraints, continuations, 1024));
+  }
+  EXPECT_EQ(0, stats_store_.counter("http2.glitch_flood").value());
+  // Frames of 1008 bytes bring the average under 1 KiB.
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::Close, trackHeaderBlock(constraints, 64, 1008));
+}
+
+// A header block counts only when its CONTINUATION count exceeds its payload in KiB.
+TEST_F(ProtocolConstraintsHeaderBlockTest, ContinuationCountAtPayloadKibDoesNotCount) {
+  ProtocolConstraints constraints(http2CodecStats(), options_, true, 1);
+  // Six frames of 900 bytes total 5400 bytes, and 5400 / 1024 = 5 equals the five CONTINUATION
+  // frames.
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::None, trackHeaderBlock(constraints, 5, 900));
+  EXPECT_EQ(0, constraints.glitchScore());
+  // Six frames of 800 bytes total 4800 bytes, and 4800 / 1024 = 4 is under five.
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::Close, trackHeaderBlock(constraints, 5, 800));
+  EXPECT_EQ(1, constraints.glitchScore());
+}
+
+// The CONTINUATION count and length start over with each HEADERS frame.
+TEST_F(ProtocolConstraintsHeaderBlockTest, HeaderBlockStartsOverAtHeaders) {
+  ProtocolConstraints constraints(http2CodecStats(), options_, true, 1);
+  for (int i = 0; i < 100; ++i) {
+    EXPECT_EQ(ProtocolConstraints::GlitchAction::None, trackHeaderBlock(constraints, 4, 10));
+  }
+  // A large block followed by a block of five small frames: the earlier length does not dilute
+  // the later block.
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::None, trackHeaderBlock(constraints, 0, 16384));
+  EXPECT_EQ(ProtocolConstraints::GlitchAction::Close, trackHeaderBlock(constraints, 5, 10));
 }
 
 } // namespace Http2
