@@ -170,6 +170,7 @@ RUNTIME_GUARD(envoy_reloadable_features_incremental_health_transition);
 // transport failure reason to the client side connection and surface them through HTTP/1 and
 // HTTP/2 client codecs and the router on connection resets.
 RUNTIME_GUARD(envoy_reloadable_features_internal_listener_propagate_close_details);
+RUNTIME_GUARD(envoy_reloadable_features_ja3_filter_grease_supported_groups);
 RUNTIME_GUARD(envoy_reloadable_features_ja4_alpn_hex_conversion_fix);
 RUNTIME_GUARD(envoy_reloadable_features_ja4_filter_grease_signature_algorithms);
 RUNTIME_GUARD(envoy_reloadable_features_json_formatter_omit_empty_values);
