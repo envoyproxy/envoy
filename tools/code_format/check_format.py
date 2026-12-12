@@ -402,6 +402,59 @@ class FormatChecker:
     def allow_listed_for_optional_reference_wrapper(self, file_path):
         return file_path in self.config.paths["optional_reference_wrapper"]["include"]
 
+    def allow_listed_for_type_alias(self, file_path):
+        return file_path in self.config.paths["type_alias"]["include"]
+
+    def check_type_alias(self, line, file_path, report_error):
+        if not file_path.endswith((".cc", ".h")) or "NOLINT(type-alias)" in line:
+            return
+        if self.allow_listed_for_type_alias(file_path):
+            return
+        if re.match(
+                r"\s*typedef\s+(?:const\s+)?(?:::)?[A-Za-z_][\w:]*(?:<[^;()]*>)?"
+                r"\s*\*\s*[A-Za-z_]\w*\s*;", line):
+            report_error("Regular pointers should not be type aliased. See STYLE.md")
+            return
+        match = re.match(
+            r"\s*(?:template\s*<[^>]*>\s*)?using\s+([A-Za-z_]\w*)\s*=\s*(.+?);"
+            r"\s*(?://.*)?$", line)
+        if not match:
+            return
+        name, target = match.groups()
+        if name in ("element_type", "pointer"):
+            return
+        unique = re.match(r"std::unique_ptr\s*<", target)
+        shared = re.match(r"std::shared_ptr\s*<\s*(const\s+)?", target)
+        optref = re.match(r"(?:Envoy::)?OptRef\s*<\s*(const\s+)?", target)
+        if unique and name.endswith("SharedPtr"):
+            report_error(
+                "Type alias %s for std::unique_ptr should use the Ptr suffix, "
+                "not SharedPtr. See STYLE.md" % name)
+        elif shared and name.endswith("UniquePtr"):
+            report_error(
+                "Type alias %s for std::shared_ptr should use the SharedPtr suffix, "
+                "not UniquePtr. See STYLE.md" % name)
+        elif shared and not shared.group(1) and name.endswith("ConstSharedPtr"):
+            report_error(
+                "Type alias %s is named ConstSharedPtr but std::shared_ptr target "
+                "is not const. See STYLE.md" % name)
+        elif (unique or shared) and name.endswith(("OptRef", "OptConstRef")):
+            report_error(
+                "Type alias %s for a smart pointer should not use the OptRef suffix. "
+                "See STYLE.md" % name)
+        elif optref and name.endswith("Ptr"):
+            report_error(
+                "Type alias %s for OptRef should use the OptRef or OptConstRef suffix, "
+                "not Ptr. See STYLE.md" % name)
+        elif optref and not optref.group(1) and name.endswith("OptConstRef"):
+            report_error(
+                "Type alias %s is named OptConstRef but OptRef target is not const. "
+                "See STYLE.md" % name)
+        elif re.match(
+                r"(?:const\s+)?(?:::)?[A-Za-z_][\w:]*(?:<[^;()]*>)?\s*\*\s*"
+                r"(?:const\s*)?$", target):
+            report_error("Regular pointers should not be type aliased. See STYLE.md")
+
     def allow_listed_for_grpc_init(self, file_path):
         return file_path in self.config.paths["grpc_init"]["include"]
 
@@ -762,6 +815,7 @@ class FormatChecker:
             report_error("The MOCK_METHODn() macros should not be used, use MOCK_METHOD() instead")
         if self.config.re["for_each_n"].search(line):
             report_error("std::for_each_n should not be used, use an alternative for loop instead")
+        self.check_type_alias(line, file_path, report_error)
 
         if not self.allow_listed_for_serialize_as_string(file_path) and "SerializeAsString" in line:
             # The MessageLite::SerializeAsString doesn't generate deterministic serialization,

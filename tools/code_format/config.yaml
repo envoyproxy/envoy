@@ -386,6 +386,14 @@ paths:
     include:
     - test/common/common/optref_test.cc
 
+  type_alias:
+    include:
+    - contrib/kafka/filters/network/source/mesh/librdkafka_utils.h
+    - contrib/kae/private_key_providers/source/libuadk.h
+    - contrib/rocketmq_proxy/filters/network/source/protocol.h
+    - source/common/protobuf/protobuf.h
+    - source/extensions/filters/http/lua/lua_filter.h
+
 dir_order:
 - envoy
 - common
