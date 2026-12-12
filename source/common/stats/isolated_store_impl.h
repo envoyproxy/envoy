@@ -86,6 +86,8 @@ public:
   void evictUnused() override {
     // Do nothing. Eviction is only supported on the thread local stores.
   }
+  void pauseEviction() override {}
+  void resumeEviction() override {}
 
   void forEachSinkedCounter(SizeFn f_size, StatFn<Counter> f_stat) const override {
     forEachCounter(f_size, f_stat);
