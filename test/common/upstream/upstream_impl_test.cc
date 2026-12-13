@@ -8250,24 +8250,22 @@ TEST_P(StrictDnsClusterImplParamTest, WarnEmptyResponseHoldTimeWhereIgnored) {
   Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
                                                              false);
 
-  // Logical DNS ignores the field with either implementation.
-  EXPECT_LOG_CONTAINS("warn", "empty_response_hold_time only takes effect for strict DNS", {
-    auto cluster = *createStrictDnsCluster(parseClusterFromV3Yaml(fmt::format(yaml_template, true)),
-                                           factory_context, dns_resolver_);
-  });
-  // Strict DNS ignores it only with the older implementation.
-  if (std::string(GetParam()) == "true") {
-    EXPECT_LOG_NOT_CONTAINS("warn", "empty_response_hold_time only takes effect for strict DNS", {
-      auto cluster =
-          *createStrictDnsCluster(parseClusterFromV3Yaml(fmt::format(yaml_template, false)),
-                                  factory_context, dns_resolver_);
-    });
-  } else {
-    EXPECT_LOG_CONTAINS("warn", "empty_response_hold_time only takes effect for strict DNS", {
-      auto cluster =
-          *createStrictDnsCluster(parseClusterFromV3Yaml(fmt::format(yaml_template, false)),
-                                  factory_context, dns_resolver_);
-    });
+  // Strict and logical DNS both take the field with the new implementation, and the older one
+  // ignores it for both.
+  for (const bool logical : {false, true}) {
+    if (std::string(GetParam()) == "true") {
+      EXPECT_LOG_NOT_CONTAINS("warn", "empty_response_hold_time only takes effect", {
+        auto cluster =
+            *createStrictDnsCluster(parseClusterFromV3Yaml(fmt::format(yaml_template, logical)),
+                                    factory_context, dns_resolver_);
+      });
+    } else {
+      EXPECT_LOG_CONTAINS("warn", "empty_response_hold_time only takes effect", {
+        auto cluster =
+            *createStrictDnsCluster(parseClusterFromV3Yaml(fmt::format(yaml_template, logical)),
+                                    factory_context, dns_resolver_);
+      });
+    }
   }
 }
 
@@ -8331,8 +8329,10 @@ TEST_P(StrictDnsClusterImplParamTest, WarnSkipDrainingOnResolutionWithoutSingleE
 
 // The server context's mock dispatcher reads the global time system, which
 // Event::TestUsingSimulatedTime makes simulated, so simTime() moves the clock the cluster reads.
-class StrictDnsEmptyResponseHoldTest : public Event::TestUsingSimulatedTime,
-                                       public StrictDnsClusterImplTest {
+// The parameter is all_addresses_in_single_endpoint, so each case runs for strict and logical DNS.
+class DnsEmptyResponseHoldTest : public Event::TestUsingSimulatedTime,
+                                 public StrictDnsClusterImplTest,
+                                 public testing::WithParamInterface<bool> {
 protected:
   void setUpCluster(absl::string_view hold) {
     scoped_runtime_.mergeValues(
@@ -8345,6 +8345,7 @@ protected:
       name: envoy.cluster.dns
       typed_config:
         "@type": type.googleapis.com/envoy.extensions.clusters.dns.v3.DnsCluster
+        all_addresses_in_single_endpoint: {}
         dns_refresh_rate: 5s
         {}
     lb_policy: ROUND_ROBIN
@@ -8357,12 +8358,20 @@ protected:
                     address: foo.bar.com
                     port_value: 443
   )EOF",
-                                         hold);
+                                         logical(), hold);
     factory_context_ = std::make_unique<Envoy::Upstream::ClusterFactoryContextImpl>(
         server_context_, nullptr, nullptr, false);
     cluster_ =
         *createStrictDnsCluster(parseClusterFromV3Yaml(yaml), *factory_context_, dns_resolver_);
     cluster_->initialize([] { return absl::OkStatus(); });
+  }
+
+  bool logical() const { return GetParam(); }
+
+  // The hosts that a resolution with this many distinct addresses gives, which is one host for
+  // logical DNS.
+  size_t hostsFor(size_t addresses) const {
+    return logical() ? std::min<size_t>(addresses, 1) : addresses;
   }
 
   void respond(const std::list<std::string>& addresses) {
@@ -8387,22 +8396,24 @@ protected:
   std::shared_ptr<ClusterImplBase> cluster_;
 };
 
+INSTANTIATE_TEST_SUITE_P(StrictAndLogical, DnsEmptyResponseHoldTest, testing::Bool());
+
 // A response with no addresses within the hold keeps the hosts, and the first one after it removes
 // them.
-TEST_F(StrictDnsEmptyResponseHoldTest, KeepsHostsUntilHoldEnds) {
+TEST_P(DnsEmptyResponseHoldTest, KeepsHostsUntilHoldEnds) {
   setUpCluster("empty_response_hold_time: 30s");
   respond({"127.0.0.1", "127.0.0.2"});
-  EXPECT_EQ(2, hostCount());
+  EXPECT_EQ(hostsFor(2), hostCount());
 
   simTime().advanceTimeWait(std::chrono::seconds(10));
   EXPECT_EQ(0, emptyUpdates());
   respond({});
-  EXPECT_EQ(2, hostCount());
+  EXPECT_EQ(hostsFor(2), hostCount());
   EXPECT_EQ(1, emptyUpdates());
 
   simTime().advanceTimeWait(std::chrono::seconds(19));
   respond({});
-  EXPECT_EQ(2, hostCount());
+  EXPECT_EQ(hostsFor(2), hostCount());
 
   simTime().advanceTimeWait(std::chrono::seconds(1));
   respond({});
@@ -8412,11 +8423,13 @@ TEST_F(StrictDnsEmptyResponseHoldTest, KeepsHostsUntilHoldEnds) {
   respond({});
   EXPECT_EQ(0, hostCount());
   respond({"127.0.0.3"});
-  EXPECT_EQ(1, hostCount());
+  ASSERT_EQ(1, hostCount());
+  EXPECT_EQ("127.0.0.3:443",
+            cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0]->address()->asString());
 }
 
 // The hold counts from the last response that returned addresses.
-TEST_F(StrictDnsEmptyResponseHoldTest, ResponseWithAddressesRestartsHold) {
+TEST_P(DnsEmptyResponseHoldTest, ResponseWithAddressesRestartsHold) {
   setUpCluster("empty_response_hold_time: 30s");
   respond({"127.0.0.1"});
   simTime().advanceTimeWait(std::chrono::seconds(20));
@@ -8425,11 +8438,11 @@ TEST_F(StrictDnsEmptyResponseHoldTest, ResponseWithAddressesRestartsHold) {
 
   simTime().advanceTimeWait(std::chrono::seconds(5));
   respond({"127.0.0.1", "127.0.0.2"});
-  EXPECT_EQ(2, hostCount());
+  EXPECT_EQ(hostsFor(2), hostCount());
 
   simTime().advanceTimeWait(std::chrono::seconds(25));
   respond({});
-  EXPECT_EQ(2, hostCount());
+  EXPECT_EQ(hostsFor(2), hostCount());
 
   simTime().advanceTimeWait(std::chrono::seconds(5));
   respond({});
@@ -8437,7 +8450,7 @@ TEST_F(StrictDnsEmptyResponseHoldTest, ResponseWithAddressesRestartsHold) {
 }
 
 // A repeated answer with the same addresses restarts the hold, as a changed one does.
-TEST_F(StrictDnsEmptyResponseHoldTest, UnchangedResponseRestartsHold) {
+TEST_P(DnsEmptyResponseHoldTest, UnchangedResponseRestartsHold) {
   setUpCluster("empty_response_hold_time: 30s");
   respond({"127.0.0.1"});
   simTime().advanceTimeWait(std::chrono::seconds(20));
@@ -8448,7 +8461,7 @@ TEST_F(StrictDnsEmptyResponseHoldTest, UnchangedResponseRestartsHold) {
 }
 
 // A first answer with no addresses has nothing to hold.
-TEST_F(StrictDnsEmptyResponseHoldTest, FirstEmptyResponseHoldsNothing) {
+TEST_P(DnsEmptyResponseHoldTest, FirstEmptyResponseHoldsNothing) {
   setUpCluster("empty_response_hold_time: 30s");
   respond({});
   EXPECT_EQ(0, hostCount());
@@ -8457,29 +8470,39 @@ TEST_F(StrictDnsEmptyResponseHoldTest, FirstEmptyResponseHoldsNothing) {
 }
 
 // A failed resolution keeps the hosts and does not restart the hold.
-TEST_F(StrictDnsEmptyResponseHoldTest, FailureKeepsHostsAndHoldClock) {
+TEST_P(DnsEmptyResponseHoldTest, FailureKeepsHostsAndHoldClock) {
   setUpCluster("empty_response_hold_time: 30s");
   respond({"127.0.0.1", "127.0.0.2"});
   simTime().advanceTimeWait(std::chrono::seconds(20));
   fail();
-  EXPECT_EQ(2, hostCount());
+  EXPECT_EQ(hostsFor(2), hostCount());
   // The failure neither clears the hold nor restarts it.
   simTime().advanceTimeWait(std::chrono::seconds(5));
   respond({});
-  EXPECT_EQ(2, hostCount());
+  EXPECT_EQ(hostsFor(2), hostCount());
   simTime().advanceTimeWait(std::chrono::seconds(5));
   respond({});
   EXPECT_EQ(0, hostCount());
 }
 
-// Without the field, a response with no addresses removes the hosts at once.
-TEST_F(StrictDnsEmptyResponseHoldTest, NoHoldRemovesHostsAtOnce) {
+// Without the field, strict DNS removes the hosts on the first response with no addresses, and
+// logical DNS keeps its host and counts the response as a failure.
+TEST_P(DnsEmptyResponseHoldTest, NoHoldKeepsEachDefault) {
   setUpCluster("");
   respond({"127.0.0.1", "127.0.0.2"});
-  EXPECT_EQ(2, hostCount());
+  EXPECT_EQ(hostsFor(2), hostCount());
   simTime().advanceTimeWait(std::chrono::seconds(1));
-  respond({});
-  EXPECT_EQ(0, hostCount());
+  if (logical()) {
+    EXPECT_CALL(*resolver_->timer_, enableTimer(_, _));
+    resolver_->dns_callback_(Network::DnsResolver::ResolutionStatus::Completed, "",
+                             TestUtility::makeDnsResponse({}));
+    EXPECT_EQ(1, hostCount());
+    EXPECT_EQ(1, cluster_->info()->configUpdateStats().update_failure_.value());
+  } else {
+    respond({});
+    EXPECT_EQ(0, hostCount());
+  }
+  EXPECT_EQ(0, emptyUpdates());
 }
 
 } // namespace

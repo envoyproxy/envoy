@@ -74,8 +74,8 @@ private:
     ParsedDnsResponse parseDnsResponse(const std::list<Network::DnsResponse>& response);
     absl::Status updateLogicalDnsHosts(const ParsedDnsResponse& parsed);
     absl::Status updateStrictDnsHosts(const ParsedDnsResponse& parsed);
-    // True when a strict DNS response with no addresses arrives within empty_response_hold_time of
-    // the last one that returned addresses, so the hosts stay as they are.
+    // True when a response with no addresses arrives within empty_response_hold_time of the last
+    // one that returned addresses, so the hosts stay as they are.
     bool holdHostsOnEmptyResponse(const ParsedDnsResponse& parsed);
 
     DnsClusterImpl& parent_;
@@ -89,8 +89,8 @@ private:
     TimeSource& time_source_;
     HostVector hosts_;
     // When the last resolution whose addresses became hosts_ completed, which bounds how long
-    // empty_response_hold_time keeps strict DNS hosts_ after a response with no addresses. It is
-    // set only while the hold is configured.
+    // empty_response_hold_time keeps hosts_ after a response with no addresses. It is set only
+    // while the hold is configured.
     std::optional<MonotonicTime> last_non_empty_resolution_;
 
     // Host map for current resolve target. When we have multiple resolve targets, multiple targets

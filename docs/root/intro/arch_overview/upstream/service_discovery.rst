@@ -65,7 +65,10 @@ strictly taking the results of the DNS query and assuming that they comprise the
 cluster, a logical DNS cluster only uses the first IP address returned *when a new connection needs
 to be initiated*. Thus, a single logical connection pool may contain physical connections to a
 variety of different upstream hosts. Connections are never drained,
-including on a successful DNS resolution that returns 0 hosts.
+including on a successful DNS resolution that returns 0 hosts, unless
+:ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
+is set, in which case the first such resolution after the hold removes the host and drains its
+connections.
 
 This service discovery type is
 optimal for large scale web services that must be accessed via DNS. Such services typically use
