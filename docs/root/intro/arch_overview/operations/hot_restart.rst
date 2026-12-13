@@ -44,10 +44,10 @@ independently.
 .. note::
 
  Currently, updating a listener's :ref:`socket_options <envoy_v3_api_field_config.listener.v3.Listener.socket_options>` during a hot restart isn't supported.
- The old process socket options will be used. An IPv6 TCP listener on ``::`` whose
- :ref:`ipv4_compat <envoy_v3_api_field_config.core.v3.SocketAddress.ipv4_compat>` changed is an exception, since a bound
- socket keeps its ``IPV6_V6ONLY`` mode. When both the listener and the parent's socket use reuse port, the new process opens
- its own sockets, and connections still queued on the parent's sockets when it closes them are reset. Otherwise it uses the
+ The old process socket options will be used. A bound socket also keeps its ``IPV6_V6ONLY`` mode, so for an IPv6 TCP
+ listener on ``::`` whose :ref:`ipv4_compat <envoy_v3_api_field_config.core.v3.SocketAddress.ipv4_compat>` changed, when
+ both the listener and the parent's socket use reuse port, the new process opens its own sockets, and connections still
+ queued on the parent's sockets when it closes them are reset. Otherwise it uses the
  parent's sockets and logs a warning, and the mode changes only once Envoy opens new sockets for the address.
  Setting the runtime guard ``envoy.reloadable_features.listener_socket_reuse_compares_v6only`` to ``false`` keeps the
  parent's sockets as before.
@@ -66,7 +66,8 @@ By default, Envoy uses :ref:`reuse_port
 <envoy_v3_api_field_config.listener.v3.Listener.enable_reuse_port>` sockets on Linux for better
 performance. This feature works correctly during hot restart because Envoy passes each socket
 to the new process by worker index. Thus, no connections are dropped in the accept queues of
-the draining process.
+the draining process, except when the new process opens its own sockets for a changed
+``ipv4_compat`` as the note above says.
 
 .. attention::
 
