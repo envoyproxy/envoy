@@ -75,10 +75,11 @@ constexpr absl::string_view ConnectionTerminationCountedFilterStateName =
 class ConnectionTerminationCounted : public StreamInfo::FilterState::Object {};
 
 // Returns true if outlier detection has already counted the termination of the upstream connection
-// the request ran on, and marks that connection as counted otherwise. Every upstream that raises
-// ConnectionTermination, the HTTP/1, HTTP/2 and HTTP/3 pools and the TCP and dynamic modules
-// upstreams, hands the request its connection's own filter state, which every stream on that
-// connection shares, so of the streams that one close resets only the first counts.
+// the request ran on, and marks that connection as counted otherwise. A generic connection pool
+// hands onPoolReady the stream info of the upstream connection, so every stream on that connection
+// shares its filter state, and of the streams that one close resets only the first counts. This
+// relies on ConnectionTermination being raised only when the connection closes, since a marked
+// connection counts no later termination.
 bool checkAndMarkConnectionTerminationCounted(UpstreamRequest& upstream_request) {
   const StreamInfo::FilterStateSharedPtr filter_state =
       upstream_request.streamInfo().upstreamInfo()->upstreamFilterState();

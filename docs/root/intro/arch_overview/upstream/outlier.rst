@@ -28,19 +28,6 @@ the transaction with the server may fail.
 By contrast, the :ref:`tcp proxy <config_network_filters_tcp_proxy>` filter does not understand any protocol above
 the TCP layer and reports only locally originated errors.
 
-When an upstream connection closes while it carries several requests, as an HTTP/2 or HTTP/3
-connection can, the :ref:`http router <config_http_filters_router>` counts one locally originated
-error per request it resets. With the runtime guard
-``envoy.reloadable_features.outlier_detection_count_connection_termination_once``, which is disabled
-by default, it counts the lost connection as one error instead, and the other requests the close
-resets report nothing, so success rate and failure percentage detection do not see them either. A
-close after a protocol error still counts once per request, and on HTTP/2 the requests that the
-upstream refuses after a GOAWAY are reset as refused streams and still count once each. In split mode
-(:ref:`outlier_detection.split_external_local_origin_errors<envoy_v3_api_field_config.cluster.v3.OutlierDetection.split_external_local_origin_errors>`
-is *true*), the next connection's first successful connect clears that one error, so
-:ref:`outlier_detection.consecutive_local_origin_failure<envoy_v3_api_field_config.cluster.v3.OutlierDetection.consecutive_local_origin_failure>`
-does not reach a threshold above 1 from lost connections alone.
-
 Under the default configuration (:ref:`outlier_detection.split_external_local_origin_errors<envoy_v3_api_field_config.cluster.v3.OutlierDetection.split_external_local_origin_errors>` is *false*)
 locally originated errors are not distinguished from externally generated (transaction) errors, all end up
 in the same bucket, and are compared against the
@@ -62,6 +49,21 @@ In that mode locally originated errors are tracked by separate counters than ext
 (transaction) errors and
 the outlier detector may be configured to react to locally originated errors and ignore externally originated errors
 or vice-versa.
+
+When an upstream connection closes while it carries several requests, as an HTTP/2 or HTTP/3
+connection can, the close resets every request and the :ref:`http router <config_http_filters_router>`
+reports one locally originated error per request. With the runtime guard
+``envoy.reloadable_features.outlier_detection_count_connection_termination_once``, which is disabled
+by default, the router reports one error for the lost connection instead, and the other requests the
+close resets report no error. Without that split no detector then sees those requests. With it, each
+of them already reported a successful connect when it got its upstream stream, so the locally
+originated success rate and failure percentage detectors count them as successes, and the connect
+success of any later request to the host clears the one error, so
+:ref:`outlier_detection.consecutive_local_origin_failure<envoy_v3_api_field_config.cluster.v3.OutlierDetection.consecutive_local_origin_failure>`
+reaches a threshold above 1 from lost connections only when several connections to the host close
+before another request gets an upstream stream. On HTTP/2 a close after a protocol error that Envoy
+detects still reports one error per request, and the requests that the upstream refuses after a
+GOAWAY are reset as refused streams and still report one error each.
 
 It is important to understand that a cluster may be shared among several filter chains. If one filter chain
 ejects a host based on its outlier detection type, other filter chains will be also affected even though their
