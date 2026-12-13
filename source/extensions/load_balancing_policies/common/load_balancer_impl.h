@@ -529,9 +529,12 @@ public:
 protected:
   struct Scheduler {
     // EdfScheduler for weighted LB. The edf_ is only created when the original
-    // host weights of 2 or more hosts differ. When not present, the
-    // implementation of chooseHostOnce falls back to unweightedHostPick.
+    // host weights of 2 or more hosts differ, or when hosts are in slow start. When not present,
+    // the implementation of chooseHostOnce falls back to unweightedHostPick.
     std::unique_ptr<EdfScheduler<Host>> edf_;
+    // True when edf_ was built while hosts were in slow start, so the first pick after the window
+    // rebuilds it with the full weights.
+    bool built_in_slow_start_{false};
   };
 
   void initialize();
@@ -560,6 +563,10 @@ private:
                                                 const HostsSource& source) PURE;
   virtual HostConstSharedPtr unweightedHostPick(const HostVector& hosts_to_use,
                                                 const HostsSource& source) PURE;
+
+  // Returns the scheduler for the source, first rebuilding its priority when its EDF schedule was
+  // built during a slow start window that has ended, since no host update may follow the window.
+  Scheduler& schedulerForPick(const HostsSource& source);
 
   // Scheduler for each valid HostsSource.
   absl::flat_hash_map<HostsSource, Scheduler, HostsSourceHash> scheduler_;

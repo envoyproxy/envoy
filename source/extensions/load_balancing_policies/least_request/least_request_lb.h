@@ -79,12 +79,12 @@ private:
 
   // The exponent used to calculate host weights can be configured via runtime. We cache it for
   // performance reasons and refresh it in `LeastRequestLoadBalancer::refresh(uint32_t priority)`
-  // whenever a `HostSet` is updated.
+  // whenever a `HostSet` is updated or a slow start window ends.
   double active_request_bias_{};
 
   // Whether to include pending requests in the per-host load value. Cached for performance and
   // consistency reasons and refreshed in `LeastRequestLoadBalancer::refresh(uint32_t priority)`
-  // whenever a `HostSet` is updated.
+  // whenever a `HostSet` is updated or a slow start window ends.
   bool count_pending_requests_{};
 
   const std::optional<Runtime::Double> active_request_bias_runtime_;
