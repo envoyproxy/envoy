@@ -1816,7 +1816,6 @@ TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndRestoresUnweightedPick) {
                               makeTestHost(info_, "tcp://127.0.0.1:81")};
   hostSet().hosts_ = hostSet().healthy_hosts_;
   init(false);
-  hostSet().runCallbacks({}, {});
   EXPECT_LT(0, EdfLoadBalancerBasePeer::edfSchedulerCount(static_cast<EdfLoadBalancerBase&>(*lb_)));
 
   simTime().advanceTimeWait(std::chrono::seconds(61));
@@ -1838,7 +1837,6 @@ TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndKeepsEdfWhenGuardDisabled) 
                               makeTestHost(info_, "tcp://127.0.0.1:81")};
   hostSet().hosts_ = hostSet().healthy_hosts_;
   init(false);
-  hostSet().runCallbacks({}, {});
   const auto& edf_lb = static_cast<EdfLoadBalancerBase&>(*lb_);
   const size_t schedulers = EdfLoadBalancerBasePeer::edfSchedulerCount(edf_lb);
   EXPECT_LT(0, schedulers);

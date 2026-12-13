@@ -528,12 +528,12 @@ public:
 
 protected:
   struct Scheduler {
-    // EdfScheduler for weighted LB. The edf_ is only created when the original
-    // host weights of 2 or more hosts differ, or when hosts are in slow start. When not present,
-    // the implementation of chooseHostOnce falls back to unweightedHostPick.
+    // EdfScheduler for weighted LB. The edf_ is only created when the source has 2 or more hosts
+    // and either their original weights differ or it was built during a slow start window. When
+    // not present, chooseHostOnce and peekAnotherHost fall back to the unweighted pick and peek.
     std::unique_ptr<EdfScheduler<Host>> edf_;
-    // True when edf_ was built while hosts were in slow start, so the first pick after the window
-    // rebuilds it with the full weights.
+    // True when edf_ was built during a slow start window, so the first pick or peek after the
+    // window rebuilds it with the full weights, or with no schedule when the weights are equal.
     bool built_in_slow_start_{false};
   };
 
