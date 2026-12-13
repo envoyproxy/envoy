@@ -566,6 +566,7 @@ private:
 
   // Returns the scheduler for the source, first rebuilding its priority when its EDF schedule was
   // built during a slow start window that has ended, since no host update may follow the window.
+  // The rebuild runs only while envoy.reloadable_features.edf_lb_refresh_after_slow_start is on.
   Scheduler& schedulerForPick(const HostsSource& source);
 
   // Scheduler for each valid HostsSource.

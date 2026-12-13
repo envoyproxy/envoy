@@ -1063,8 +1063,8 @@ void EdfLoadBalancerBase::refresh(uint32_t priority) {
     }
 
     // A schedule built during slow start holds slow start weights, and a pick reinserts only the
-    // host it picks, so the first pick after the window rebuilds it with the full weights, or with
-    // no schedule at all when the weights are equal.
+    // host it picks, so the first pick or peek after the window rebuilds it with the full weights,
+    // or with no schedule at all when the weights are equal.
     scheduler.built_in_slow_start_ = in_slow_start;
 
     // Populate the scheduler with the host list with a randomized starting point.
@@ -1150,8 +1150,8 @@ HostConstSharedPtr EdfLoadBalancerBase::peekAnotherHost(LoadBalancerContext* con
 
   // As has been commented in both EdfLoadBalancerBase::refresh and
   // BaseDynamicClusterImpl::updateDynamicHostList, we must do a runtime pivot here to determine
-  // whether to use EDF or do unweighted (fast) selection. EDF is non-null iff the original
-  // weights of 2 or more hosts differ, or the schedule was built while hosts were in slow start.
+  // whether to use EDF or do unweighted (fast) selection. EDF is non-null iff the source has 2 or
+  // more hosts and either their original weights differ or hosts were in slow start at the build.
   if (scheduler.edf_ != nullptr) {
     return scheduler.edf_->peekAgain([this](const Host& host) { return hostWeight(host); });
   } else {
@@ -1172,8 +1172,8 @@ HostConstSharedPtr EdfLoadBalancerBase::chooseHostOnce(LoadBalancerContext* cont
 
   // As has been commented in both EdfLoadBalancerBase::refresh and
   // BaseDynamicClusterImpl::updateDynamicHostList, we must do a runtime pivot here to determine
-  // whether to use EDF or do unweighted (fast) selection. EDF is non-null iff the original
-  // weights of 2 or more hosts differ, or the schedule was built while hosts were in slow start.
+  // whether to use EDF or do unweighted (fast) selection. EDF is non-null iff the source has 2 or
+  // more hosts and either their original weights differ or hosts were in slow start at the build.
   if (scheduler.edf_ != nullptr) {
     auto host = scheduler.edf_->pickAndAdd([this](const Host& host) { return hostWeight(host); });
     return host;
