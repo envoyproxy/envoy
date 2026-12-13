@@ -8237,22 +8237,51 @@ enable_reuse_port: true
   // The socket_options that set IPV6_V6ONLY decide the mode of both sockets.
   auto create_with_option = [this](bool ipv4_compat) {
     envoy::config::listener::v3::Listener config =
-        TestUtility::parseYaml<envoy::config::listener::v3::Listener>(fmt::format(R"EOF(
+        TestUtility::parseYaml<envoy::config::listener::v3::Listener>(
+            fmt::format(R"EOF(
 name: listener_0
 address:
   socket_address: {{ address: "::", port_value: 10001, ipv4_compat: {} }}
 enable_reuse_port: true
 socket_options:
-- {{ level: 41, name: 26, int_value: 0 }}
+- {{ level: {}, name: {}, int_value: 0 }}
 filter_chains: {{}}
 )EOF",
-                                                                                  ipv4_compat));
+                        ipv4_compat, static_cast<int>(IPPROTO_IPV6), IPV6_V6ONLY));
     auto listener = ListenerImpl::create(config, "", *manager_, config.name(), false, false,
                                          MessageUtil::hash(config), /*serialized_hash=*/0);
     EXPECT_OK(listener);
     return std::move(listener.value());
   };
   EXPECT_TRUE(create_with_option(true)->hasCompatibleAddress(*create_with_option(false)));
+
+  // The socket_options of an additional address decide the mode of its sockets alone.
+  auto create_with_additional_option = [this](bool ipv4_compat, bool additional_ipv4_compat) {
+    envoy::config::listener::v3::Listener config =
+        TestUtility::parseYaml<envoy::config::listener::v3::Listener>(fmt::format(
+            R"EOF(
+name: listener_0
+address:
+  socket_address: {{ address: "::", port_value: 10001, ipv4_compat: {} }}
+additional_addresses:
+- address:
+    socket_address: {{ address: "::", port_value: 10002, ipv4_compat: {} }}
+  socket_options:
+    socket_options:
+    - {{ level: {}, name: {}, int_value: 0 }}
+enable_reuse_port: true
+filter_chains: {{}}
+)EOF",
+            ipv4_compat, additional_ipv4_compat, static_cast<int>(IPPROTO_IPV6), IPV6_V6ONLY));
+    auto listener = ListenerImpl::create(config, "", *manager_, config.name(), false, false,
+                                         MessageUtil::hash(config), /*serialized_hash=*/0);
+    EXPECT_OK(listener);
+    return std::move(listener.value());
+  };
+  EXPECT_TRUE(create_with_additional_option(false, true)
+                  ->hasCompatibleAddress(*create_with_additional_option(false, false)));
+  EXPECT_FALSE(create_with_additional_option(true, false)
+                   ->hasCompatibleAddress(*create_with_additional_option(false, false)));
 
   // A socket bound to an IPv4-mapped address accepts only that address whatever its mode.
   EXPECT_TRUE(create("::ffff:10.0.0.1", true, true)
@@ -8392,8 +8421,8 @@ address:
 enable_reuse_port: false
 per_connection_buffer_limit_bytes: {}
 socket_options:
-- level: 41
-  name: 26
+- level: {}
+  name: {}
   int_value: 0
 filter_chains:
 - filters: []
@@ -8408,7 +8437,8 @@ filter_chains:
   EXPECT_CALL(listener_factory_,
               createListenSocket(_, _, _, ListenerComponentFactory::BindType::NoReusePort, _, 0));
   EXPECT_CALL(*worker_, addListener(_, _, _, _, _));
-  EXPECT_TRUE(addOrUpdateListener(parseListenerFromV3Yaml(fmt::format(listener_yaml, 1024))));
+  EXPECT_TRUE(addOrUpdateListener(parseListenerFromV3Yaml(
+      fmt::format(listener_yaml, 1024, static_cast<int>(IPPROTO_IPV6), IPV6_V6ONLY))));
   worker_->callAddCompletion();
 
   ListenerHandle* listener_updated_handle = expectListenerCreate(false, true);
@@ -8417,9 +8447,9 @@ filter_chains:
   EXPECT_CALL(*worker_, stopListener(_, _, _));
   EXPECT_CALL(*listener_origin_handle->drain_manager_,
               startDrainSequence(Network::DrainDirection::All, _));
-  EXPECT_LOG_NOT_CONTAINS(
-      "warn", "IPV6_V6ONLY mode differs",
-      EXPECT_TRUE(addOrUpdateListener(parseListenerFromV3Yaml(fmt::format(listener_yaml, 2048)))));
+  EXPECT_LOG_NOT_CONTAINS("warn", "IPV6_V6ONLY mode differs",
+                          EXPECT_TRUE(addOrUpdateListener(parseListenerFromV3Yaml(fmt::format(
+                              listener_yaml, 2048, static_cast<int>(IPPROTO_IPV6), IPV6_V6ONLY)))));
   worker_->callAddCompletion();
 
   EXPECT_CALL(*listener_origin_handle, onDestroy());

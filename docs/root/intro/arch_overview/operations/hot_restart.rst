@@ -49,6 +49,8 @@ independently.
  socket keeps its ``IPV6_V6ONLY`` mode. When both the listener and the parent's socket use reuse port, the new process opens
  its own sockets, and connections still queued on the parent's sockets when it closes them are reset. Otherwise it uses the
  parent's sockets and logs a warning, and the mode changes only once Envoy opens new sockets for the address.
+ Setting the runtime guard ``envoy.reloadable_features.listener_socket_reuse_compares_v6only`` to ``false`` keeps the
+ parent's sockets as before.
  If it is required to update socket options either do a full restart or perform an LDS based listener update.
  For HTTP/3 listeners, an LDS based listener update may drop traffic, see :ref:`HTTP/3 hot restarts and listener updates
  <arch_overview_http3_downstream_hot_restart>`.

@@ -1661,10 +1661,16 @@ TEST_P(ListenerIntegrationTest, Ipv4CompatChangeOpensDualStackSockets) {
   EXPECT_FALSE(codec_client_->connected());
   codec_client_->close();
 
-  listener_config_.mutable_address()->mutable_socket_address()->set_ipv4_compat(true);
+  // An unrelated full update clones the sockets, so the change below reads the modes of clones.
+  listener_config_.mutable_per_connection_buffer_limit_bytes()->set_value(1024 * 1024);
   sendLdsResponse({MessageUtil::getYamlStringFromMessage(listener_config_)}, "2");
-  sendRdsResponse(fmt::format(route_config_tmpl, route_table_name_, "cluster_0"), "2");
   test_server_->waitForCounter("listener_manager.listener_create_success", Ge(2));
+  test_server_->waitForGauge("listener_manager.total_listeners_draining", Eq(0));
+
+  listener_config_.mutable_address()->mutable_socket_address()->set_ipv4_compat(true);
+  sendLdsResponse({MessageUtil::getYamlStringFromMessage(listener_config_)}, "3");
+  sendRdsResponse(fmt::format(route_config_tmpl, route_table_name_, "cluster_0"), "2");
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(3));
   registerTestServerPorts({listener_name_});
 
   EXPECT_EQ(port, lookupPort(listener_name_));

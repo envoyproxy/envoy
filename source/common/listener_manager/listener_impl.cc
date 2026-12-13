@@ -116,15 +116,27 @@ bool containsAddress(const std::vector<Network::Address::InstanceConstSharedPtr>
                      });
 }
 
-// Whether sockets bound to two equal addresses differ in their IPV6_V6ONLY mode, which the address
-// equality does not compare. Only a TCP listener takes new sockets for another mode, since it
-// closes the sockets of the listener it replaces when that listener drains, while a UDP listener
-// keeps them through the drain and they would keep receiving the IPv6 datagrams.
+// Whether the configs of two equal addresses give their sockets different IPV6_V6ONLY modes, which
+// the address equality does not compare, so both addresses are IPv6 when the first is. Only a TCP
+// listener takes new sockets for another mode, since it closes the sockets of the listener it
+// replaces when that listener drains, while a UDP listener keeps them through the drain and they
+// would keep receiving the IPv6 datagrams.
 bool socketModesDiffer(Network::Socket::Type socket_type, const Network::Address::Instance& address,
                        const Network::Address::Instance& other) {
   return socket_type == Network::Socket::Type::Stream && ListenerImpl::comparesV6only(address) &&
-         other.ip() != nullptr && other.ip()->ipv6() != nullptr &&
          address.ip()->ipv6()->v6only() != other.ip()->ipv6()->v6only();
+}
+
+// Whether socket options set IPV6_V6ONLY on a TCP IPv6 socket before it binds, which then decides
+// the mode of the socket rather than ipv4_compat.
+bool optionsSetV6only(
+    const Protobuf::RepeatedPtrField<envoy::config::core::v3::SocketOption>& options) {
+  return std::any_of(
+      options.begin(), options.end(), [](const envoy::config::core::v3::SocketOption& option) {
+        return option.level() == IPPROTO_IPV6 && option.name() == IPV6_V6ONLY &&
+               !(option.type().has_datagram() && !option.type().has_stream()) &&
+               option.ip_version() != envoy::config::core::v3::SocketOption::SOCKET_IP_VERSION_IPV4;
+      });
 }
 
 } // namespace
@@ -560,6 +572,7 @@ ListenerImpl::ListenerImpl(ListenerImpl& origin,
           fmt::format("Listener-local-init-manager {} {}", name, hash))),
       config_maybe_partial_filter_chains_(config), version_info_(version_info),
       listen_socket_options_list_(origin.listen_socket_options_list_),
+      v6only_set_by_socket_options_(origin.v6only_set_by_socket_options_),
       listener_filters_timeout_(
           PROTOBUF_GET_MS_OR_DEFAULT(config, listener_filters_timeout, 15000)),
       continue_on_listener_filters_timeout_(config.continue_on_listener_filters_timeout()),
@@ -585,6 +598,7 @@ ListenerImpl::ListenerImpl(ListenerImpl& origin,
   if (in_place_address_update_) {
     addresses_.clear();
     listen_socket_options_list_.clear();
+    v6only_set_by_socket_options_.clear();
     std::vector<Network::Socket::OptionsSharedPtr> address_opts_list;
     SET_AND_RETURN_IF_NOT_OK(buildAddresses(config, address_opts_list), creation_status);
     buildListenSocketOptions(config, address_opts_list);
@@ -625,6 +639,7 @@ ListenerImpl::buildAddresses(const envoy::config::listener::v3::Listener& config
         std::make_shared<Network::Address::EnvoyInternalInstance>(config.name()));
     address_opts_list.emplace_back(
         Network::SocketOptionFactory::buildLiteralOptions(config.socket_options()));
+    v6only_set_by_socket_options_.push_back(false);
     return absl::OkStatus();
   }
   // All the addresses should be same socket type, so get the first address's socket type is
@@ -646,6 +661,7 @@ ListenerImpl::buildAddresses(const envoy::config::listener::v3::Listener& config
   addListenSocketOptions(
       opts, Network::SocketOptionFactory::buildLiteralOptions(config.socket_options()));
   address_opts_list.emplace_back(opts);
+  v6only_set_by_socket_options_.push_back(optionsSetV6only(config.socket_options()));
 
   for (auto i = 0; i < config.additional_addresses_size(); i++) {
     if (socket_type_ !=
@@ -682,15 +698,13 @@ ListenerImpl::buildAddresses(const envoy::config::listener::v3::Listener& config
       addListenSocketOptions(opts, additional_keepalive_opts);
     }
 
-    if (config.additional_addresses(i).has_socket_options()) {
-      addListenSocketOptions(opts,
-                             Network::SocketOptionFactory::buildLiteralOptions(
-                                 config.additional_addresses(i).socket_options().socket_options()));
-    } else {
-      addListenSocketOptions(
-          opts, Network::SocketOptionFactory::buildLiteralOptions(config.socket_options()));
-    }
+    const auto& socket_options =
+        config.additional_addresses(i).has_socket_options()
+            ? config.additional_addresses(i).socket_options().socket_options()
+            : config.socket_options();
+    addListenSocketOptions(opts, Network::SocketOptionFactory::buildLiteralOptions(socket_options));
     address_opts_list.emplace_back(opts);
+    v6only_set_by_socket_options_.push_back(optionsSetV6only(socket_options));
   }
   return absl::OkStatus();
 }
@@ -1536,8 +1550,8 @@ bool ListenerImpl::getReusePortOrDefault(Server::Instance& server,
 }
 
 bool ListenerImpl::comparesV6only(const Network::Address::Instance& address) {
-  // A socket that forceV6() makes never sets IPV6_V6ONLY, and the options of a socket that another
-  // socket interface makes may not follow the address either.
+  // A socket that forceV6() makes never sets IPV6_V6ONLY, and the options of a socket that a socket
+  // interface other than the process default makes may not follow the address either.
   return address.ip() != nullptr && address.ip()->ipv6() != nullptr &&
          address.ip()->isAnyAddress() && !Network::Address::forceV6() &&
          &address.socketInterface() == &Network::SocketInterfaceSingleton::get() &&
@@ -1555,15 +1569,8 @@ std::optional<bool> ListenerImpl::socketFlag(Network::IoHandle& io_handle, int l
 }
 
 bool ListenerImpl::socketOptionsSetV6only(uint32_t address_index) const {
-  const envoy::config::listener::v3::Listener& config = configInternal();
-  const auto& socket_options =
-      address_index > 0 && config.additional_addresses(address_index - 1).has_socket_options()
-          ? config.additional_addresses(address_index - 1).socket_options().socket_options()
-          : config.socket_options();
-  return std::any_of(socket_options.begin(), socket_options.end(),
-                     [](const envoy::config::core::v3::SocketOption& option) {
-                       return option.level() == IPPROTO_IPV6 && option.name() == IPV6_V6ONLY;
-                     });
+  ASSERT(address_index < v6only_set_by_socket_options_.size());
+  return v6only_set_by_socket_options_[address_index];
 }
 
 bool ListenerImpl::socketsReusePort() const {

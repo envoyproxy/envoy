@@ -380,8 +380,8 @@ public:
   // the mode decides whether a socket on `::` accepts IPv4 connections. A socket bound to another
   // IPv6 address accepts only that address whatever its mode, and Linux sets the mode of such a
   // socket at bind while other platforms do not. A socket binds to an IPv4-mapped address only
-  // without the option, and a socket that forceV6() or another socket interface makes may not set
-  // it. The runtime guard
+  // without the option, and a socket that forceV6() or a socket interface other than the process
+  // default makes may not set it. The runtime guard
   // envoy.reloadable_features.listener_socket_reuse_compares_v6only turns the comparison off.
   static bool comparesV6only(const Network::Address::Instance& address);
   // The value of a socket option that holds a flag, or nullopt when it cannot be read.
@@ -389,12 +389,6 @@ public:
 
   // Check whether a new listener can share sockets with this listener.
   bool hasCompatibleAddress(const ListenerImpl& other) const;
-  // Whether the socket_options of an address set IPV6_V6ONLY, which then decides the mode of its
-  // sockets rather than ipv4_compat.
-  bool socketOptionsSetV6only(uint32_t address_index) const;
-  // Whether the sockets of every address of the listener set SO_REUSEPORT, as the first worker's
-  // socket of each address reads.
-  bool socketsReusePort() const;
   // Check whether a new listener has duplicated listening address this listener.
   bool hasDuplicatedAddress(const ListenerImpl& other) const;
 
@@ -484,6 +478,13 @@ public:
   SystemTime last_updated_;
 
 private:
+  // Whether the socket_options of an address set IPV6_V6ONLY, which then decides the mode of its
+  // sockets rather than ipv4_compat.
+  bool socketOptionsSetV6only(uint32_t address_index) const;
+  // Whether the sockets of every address of the listener set SO_REUSEPORT, as the first worker's
+  // socket of each address reads, which holds for a listener that holds no socket yet.
+  bool socketsReusePort() const;
+
   ListenerImpl(const envoy::config::listener::v3::Listener& config, const std::string& version_info,
                ListenerManagerImpl& parent, const std::string& name, bool added_via_api,
                bool workers_started, uint64_t hash, uint64_t serialized_hash,
@@ -634,6 +635,9 @@ private:
   const std::string version_info_;
   // Using std::vector instead of hash map for supporting multiple zero port addresses.
   std::vector<Network::Socket::OptionsSharedPtr> listen_socket_options_list_;
+  // Whether the socket options that buildAddresses() applied to each address set IPV6_V6ONLY. An in
+  // place filter chain update keeps the addresses of its origin, so it keeps these too.
+  std::vector<bool> v6only_set_by_socket_options_;
   const std::chrono::milliseconds listener_filters_timeout_;
   const bool continue_on_listener_filters_timeout_;
   std::shared_ptr<UdpListenerConfigImpl> udp_listener_config_;
