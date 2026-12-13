@@ -25,7 +25,7 @@ fn new_tracer_config_fn(
   _config: &[u8],
 ) -> Option<Box<dyn TracerConfig>> {
   match name {
-    "test_tracer" => Some(Box::new(RustTracerConfig {
+    "test_tracer" => Some(Box::new(TracerConfigImpl {
       metrics: Arc::new(TracerMetrics::new(ctx)),
     })),
     _ => None,
@@ -66,51 +66,87 @@ impl TracerMetrics {
   }
 }
 
-struct RustTracerConfig {
+struct TracerConfigImpl {
   metrics: Arc<TracerMetrics>,
 }
 
-impl TracerConfig for RustTracerConfig {
+impl TracerConfig for TracerConfigImpl {
   fn start_span(
     &self,
-    _envoy_span: &dyn EnvoyTracerSpan,
-    _operation_name: &str,
-    _traced: bool,
-    _reason: TraceReason,
+    envoy_span: &dyn EnvoyTracerSpan,
+    operation_name: &str,
+    traced: bool,
+    reason: TraceReason,
   ) -> Option<Box<dyn TracerSpan>> {
+    if operation_name == "null_span" {
+      return None;
+    }
     let _ = self
       .metrics
       .ctx
       .increment_counter(self.metrics.spans_started, 1);
     let id = self.metrics.next_id.fetch_add(1, Ordering::Relaxed);
-    Some(Box::new(RustTracerSpan::new(self.metrics.clone(), id)))
+    let trace_id = format!("rust-trace-{}", id);
+    let mut span = TracerSpanImpl::new(self.metrics.clone(), trace_id, id);
+    span
+      .baggage
+      .insert("operation_name".to_string(), operation_name.to_string());
+    span
+      .baggage
+      .insert("traced".to_string(), traced.to_string());
+    span
+      .baggage
+      .insert("reason".to_string(), format!("{:?}", reason));
+    if let Some(value) = envoy_span.get_context_value("x-test-header") {
+      span.baggage.insert(
+        "x-test-header".to_string(),
+        String::from_utf8(value).unwrap(),
+      );
+    }
+    Some(Box::new(span))
   }
 }
 
-struct RustTracerSpan {
+struct TracerSpanImpl {
   metrics: Arc<TracerMetrics>,
+  trace_id: String,
   id: u64,
   baggage: HashMap<String, String>,
 }
 
-impl RustTracerSpan {
-  fn new(metrics: Arc<TracerMetrics>, id: u64) -> Self {
+impl TracerSpanImpl {
+  fn new(metrics: Arc<TracerMetrics>, trace_id: String, id: u64) -> Self {
     Self {
       metrics,
+      trace_id,
       id,
       baggage: HashMap::new(),
     }
   }
 }
 
-impl TracerSpan for RustTracerSpan {
-  fn set_operation(&mut self, _operation: &str) {}
-
-  fn set_tag(&mut self, _key: &str, _value: &str) {
-    let _ = self.metrics.ctx.increment_counter(self.metrics.tags_set, 1);
+impl TracerSpan for TracerSpanImpl {
+  fn set_operation(&mut self, operation: &str) {
+    self
+      .baggage
+      .insert("operation".to_string(), operation.to_string());
   }
 
-  fn log(&mut self, _timestamp_ns: i64, _event: &str) {}
+  fn set_tag(&mut self, key: &str, value: &str) {
+    let _ = self.metrics.ctx.increment_counter(self.metrics.tags_set, 1);
+    self.baggage.insert(key.to_string(), value.to_string());
+  }
+
+  fn reserve_tags(&mut self, size: usize) {
+    self.baggage.insert("size".to_string(), size.to_string());
+  }
+
+  fn log(&mut self, timestamp_ns: i64, event: &str) {
+    self
+      .baggage
+      .insert("timestamp_ns".to_string(), timestamp_ns.to_string());
+    self.baggage.insert("event".to_string(), event.to_string());
+  }
 
   fn finish(&mut self) {
     let _ = self
@@ -125,16 +161,28 @@ impl TracerSpan for RustTracerSpan {
     }
   }
 
-  fn spawn_child(&mut self, _name: &str, _start_time_ns: i64) -> Option<Box<dyn TracerSpan>> {
+  fn spawn_child(&mut self, name: &str, _start_time_ns: i64) -> Option<Box<dyn TracerSpan>> {
+    if name == "null_span" {
+      return None;
+    }
     let _ = self
       .metrics
       .ctx
       .increment_counter(self.metrics.children_spawned, 1);
+
     let id = self.metrics.next_id.fetch_add(1, Ordering::Relaxed);
-    Some(Box::new(RustTracerSpan::new(self.metrics.clone(), id)))
+    Some(Box::new(TracerSpanImpl::new(
+      self.metrics.clone(),
+      self.trace_id.clone(),
+      id,
+    )))
   }
 
-  fn set_sampled(&mut self, _sampled: bool) {}
+  fn set_sampled(&mut self, sampled: bool) {
+    self
+      .baggage
+      .insert("sampled".to_string(), sampled.to_string());
+  }
 
   // Deliberately overrides the SDK's `true` default.
   fn use_local_decision(&self) -> bool {
@@ -150,7 +198,7 @@ impl TracerSpan for RustTracerSpan {
   }
 
   fn get_trace_id(&self) -> Option<String> {
-    Some(format!("rust-trace-{}", self.id))
+    Some(self.trace_id.clone())
   }
 
   fn get_span_id(&self) -> Option<String> {
