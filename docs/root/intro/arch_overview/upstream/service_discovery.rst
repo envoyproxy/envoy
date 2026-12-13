@@ -52,7 +52,10 @@ will be used as the cluster's DNS refresh rate. :ref:`dns_refresh_rate <envoy_v3
 defaults to 5000ms if not specified. The :ref:`dns_failure_refresh_rate <envoy_v3_api_field_config.cluster.v3.Cluster.dns_failure_refresh_rate>`
 controls the refresh frequency during failures, and, if not configured, the DNS refresh rate will be used.
 
-DNS resolving emits :ref:`cluster statistics <config_cluster_manager_cluster_stats>` fields *update_attempt*, *update_success* and *update_failure*.
+DNS resolving emits :ref:`cluster statistics <config_cluster_manager_cluster_stats>` fields *update_attempt*, *update_success* and *update_failure*,
+and *update_empty* for a resolution with no addresses that
+:ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
+holds.
 
 .. _arch_overview_service_discovery_types_logical_dns:
 .. _extension_envoy.clusters.logical_dns:
@@ -87,7 +90,10 @@ will be used as the cluster's DNS refresh rate. :ref:`dns_refresh_rate <envoy_v3
 defaults to 5000ms if not specified. The :ref:`dns_failure_refresh_rate <envoy_v3_api_field_config.cluster.v3.Cluster.dns_failure_refresh_rate>`
 controls the refresh frequency during failures, and, if not configured, the DNS refresh rate will be used.
 
-DNS resolving emits :ref:`cluster statistics <config_cluster_manager_cluster_stats>` fields *update_attempt*, *update_success* and *update_failure*.
+DNS resolving emits :ref:`cluster statistics <config_cluster_manager_cluster_stats>` fields *update_attempt*, *update_success* and *update_failure*,
+and *update_empty* for a resolution with no addresses that
+:ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
+holds.
 
 .. _arch_overview_service_discovery_types_original_destination:
 
