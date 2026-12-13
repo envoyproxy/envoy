@@ -1122,7 +1122,7 @@ EdfLoadBalancerBase::Scheduler& EdfLoadBalancerBase::schedulerForPick(const Host
   // We should always have a scheduler for any return value from
   // hostSourceToUse() via the construction in refresh();
   ASSERT(scheduler_it != scheduler_.end());
-  // The guard is read only once the window has ended, so a pick during the window never reads it,
+  // The guard is read only after the window has ended, so a pick during the window never reads it,
   // and it is not latched, so flipping it reaches a balancer that already exists.
   if (scheduler_it->second.built_in_slow_start_ && noHostsAreInSlowStart() &&
       ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.edf_lb_refresh_after_slow_start")) {
@@ -1151,7 +1151,7 @@ HostConstSharedPtr EdfLoadBalancerBase::peekAnotherHost(LoadBalancerContext* con
   // As has been commented in both EdfLoadBalancerBase::refresh and
   // BaseDynamicClusterImpl::updateDynamicHostList, we must do a runtime pivot here to determine
   // whether to use EDF or do unweighted (fast) selection. EDF is non-null iff the original
-  // weights of 2 or more hosts differ.
+  // weights of 2 or more hosts differ, or the schedule was built while hosts were in slow start.
   if (scheduler.edf_ != nullptr) {
     return scheduler.edf_->peekAgain([this](const Host& host) { return hostWeight(host); });
   } else {
@@ -1173,7 +1173,7 @@ HostConstSharedPtr EdfLoadBalancerBase::chooseHostOnce(LoadBalancerContext* cont
   // As has been commented in both EdfLoadBalancerBase::refresh and
   // BaseDynamicClusterImpl::updateDynamicHostList, we must do a runtime pivot here to determine
   // whether to use EDF or do unweighted (fast) selection. EDF is non-null iff the original
-  // weights of 2 or more hosts differ.
+  // weights of 2 or more hosts differ, or the schedule was built while hosts were in slow start.
   if (scheduler.edf_ != nullptr) {
     auto host = scheduler.edf_->pickAndAdd([this](const Host& host) { return hostWeight(host); });
     return host;

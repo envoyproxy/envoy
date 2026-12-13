@@ -1827,6 +1827,29 @@ TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndRestoresUnweightedPick) {
   EXPECT_EQ(first, lb_->chooseHost(nullptr).host);
 }
 
+// With the guard off, neither a peek nor a pick after the window rebuilds the schedulers, so round
+// robin keeps the schedule it built during the window until the next host update.
+TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndKeepsEdfWhenGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.edf_lb_refresh_after_slow_start", "false"}});
+  round_robin_lb_config_.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
+  hostSet().healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80"),
+                              makeTestHost(info_, "tcp://127.0.0.1:81")};
+  hostSet().hosts_ = hostSet().healthy_hosts_;
+  init(false);
+  hostSet().runCallbacks({}, {});
+  const auto& edf_lb = static_cast<EdfLoadBalancerBase&>(*lb_);
+  const size_t schedulers = EdfLoadBalancerBasePeer::edfSchedulerCount(edf_lb);
+  EXPECT_LT(0, schedulers);
+
+  simTime().advanceTimeWait(std::chrono::seconds(61));
+  EXPECT_NE(nullptr, lb_->peekAnotherHost(nullptr));
+  EXPECT_EQ(schedulers, EdfLoadBalancerBasePeer::edfSchedulerCount(edf_lb));
+  EXPECT_NE(nullptr, lb_->chooseHost(nullptr).host);
+  EXPECT_EQ(schedulers, EdfLoadBalancerBasePeer::edfSchedulerCount(edf_lb));
+}
+
 TEST_P(RoundRobinLoadBalancerTest, SlowStartNoWait) {
   const auto initial_time = simTime().monotonicTime();
   round_robin_lb_config_.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
