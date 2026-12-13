@@ -37,6 +37,7 @@ public:
   void bidirectionalStreaming(uint32_t bytes);
   void manySimultaneousRequests(uint32_t request_bytes, uint32_t max_response_bytes,
                                 uint32_t num_streams = 50);
+  void countConnectionTerminationOnce();
   void configureEjectionOnTwoGatewayFailures();
   void configureSplitModeEjectionOnLocalOriginFailures(uint32_t threshold);
   void closeUpstreamConnectionWithStreams(uint32_t num_streams);
@@ -489,6 +490,12 @@ TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseWithManyStream
   EXPECT_NE(0, downstreamRxResetCounterValue());
 }
 
+// Turns on counting each upstream connection termination once, which is off by default.
+void MultiplexedUpstreamIntegrationTest::countConnectionTerminationOnce() {
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.outlier_detection_count_connection_termination_once", "true");
+}
+
 // Ejects the upstream host on its second consecutive gateway failure, and on nothing else.
 void MultiplexedUpstreamIntegrationTest::configureEjectionOnTwoGatewayFailures() {
   config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
@@ -562,6 +569,7 @@ void MultiplexedUpstreamIntegrationTest::expectEjectionsEnforced(uint64_t expect
 // connection close that fails three streams counts as one failure, so it does not eject the host,
 // and the close of the next connection is the second failure.
 TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseCountsOneOutlierFailure) {
+  countConnectionTerminationOnce();
   configureEjectionOnTwoGatewayFailures();
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -574,10 +582,8 @@ TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseCountsOneOutli
                                Eq(1));
 }
 
-// With the runtime guard off, each stream the close fails counts, so one close ejects the host.
-TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseCountsEveryStreamWithGuardOff) {
-  config_helper_.addRuntimeOverride(
-      "envoy.reloadable_features.outlier_detection_count_connection_termination_once", "false");
+// By default each stream the close fails counts, so one close ejects the host.
+TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseCountsEveryStreamByDefault) {
   configureEjectionOnTwoGatewayFailures();
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -591,6 +597,7 @@ TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseCountsEveryStr
 // so with one failure per lost connection, two connections that each close with streams in flight
 // never reach a threshold of two.
 TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseInSplitModeCountsOneFailureEach) {
+  countConnectionTerminationOnce();
   configureSplitModeEjectionOnLocalOriginFailures(2);
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -604,6 +611,7 @@ TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseInSplitModeCou
 // In split mode with a threshold of one, the first close ejects the host, so the lost connection
 // counts once rather than not at all. With the threshold of two above, it counts no more than once.
 TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseInSplitModeCountsOnce) {
+  countConnectionTerminationOnce();
   configureSplitModeEjectionOnLocalOriginFailures(1);
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -614,12 +622,9 @@ TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseInSplitModeCou
       Eq(1));
 }
 
-// With the runtime guard off, split mode counts each stream the close fails, so one close ejects
-// the host.
+// By default split mode counts each stream the close fails, so one close ejects the host.
 TEST_P(MultiplexedUpstreamIntegrationTest,
-       UpstreamConnectionCloseInSplitModeCountsEveryStreamWithGuardOff) {
-  config_helper_.addRuntimeOverride(
-      "envoy.reloadable_features.outlier_detection_count_connection_termination_once", "false");
+       UpstreamConnectionCloseInSplitModeCountsEveryStreamByDefault) {
   configureSplitModeEjectionOnLocalOriginFailures(2);
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));

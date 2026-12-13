@@ -198,8 +198,12 @@ RUNTIME_GUARD(envoy_reloadable_features_on_demand_vhds_require_route_match);
 RUNTIME_GUARD(envoy_reloadable_features_orca_accept_unpadded_base64);
 RUNTIME_GUARD(envoy_reloadable_features_orca_weight_manager_use_named_metrics_first);
 // When enabled, outlier detection counts the streams that one upstream connection close resets with
-// ConnectionTermination as one locally originated failure instead of one per stream.
-RUNTIME_GUARD(envoy_reloadable_features_outlier_detection_count_connection_termination_once);
+// ConnectionTermination as one locally originated failure instead of one per stream. Disabled by
+// default because in split mode the next connection's connect success clears that one failure, and
+// the other streams the close resets reach no success rate or failure percentage detector.
+// TODO(agrawroh): flip to true, or replace with an OutlierDetection field, once outlier detection
+// can tell a lost connection from a failed connect in split mode.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_outlier_detection_count_connection_termination_once);
 RUNTIME_GUARD(envoy_reloadable_features_p384_default_ecdh_curves);
 RUNTIME_GUARD(envoy_reloadable_features_pqc_default_ecdh_curves);
 RUNTIME_GUARD(envoy_reloadable_features_preserve_downstream_keepalive);

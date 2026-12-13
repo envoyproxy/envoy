@@ -1881,6 +1881,13 @@ public:
         .Times(connect_failures);
   }
 
+  // Turns on counting each upstream connection termination once, which is off by default.
+  void countConnectionTerminationOnce() {
+    scoped_runtime_.mergeValues(
+        {{"envoy.reloadable_features.outlier_detection_count_connection_termination_once",
+          "true"}});
+  }
+
   bool connectionMarkedCounted() const {
     return upstream_stream_info_.filter_state_->hasDataWithName(
         "envoy.router.outlier_detection_connection_termination_counted");
@@ -1889,11 +1896,13 @@ public:
   static constexpr absl::string_view ConnectionTerminationDetails =
       "upstream_reset_before_response_started{connection_termination}";
 
+  TestScopedRuntime scoped_runtime_;
   std::list<NiceMock<Http::MockRequestEncoder>> encoders_;
 };
 
 // One close that resets three streams of one upstream connection counts as one failure.
 TEST_F(RouterConnectionResetTest, ConnectionTerminationCountsOncePerUpstreamConnection) {
+  countConnectionTerminationOnce();
   expectOutlierResults(3, 1);
   newUpstreamConnection();
   for (int i = 0; i < 3; ++i) {
@@ -1905,6 +1914,7 @@ TEST_F(RouterConnectionResetTest, ConnectionTerminationCountsOncePerUpstreamConn
 
 // The termination of each upstream connection counts once.
 TEST_F(RouterConnectionResetTest, ConnectionTerminationCountsOncePerEachUpstreamConnection) {
+  countConnectionTerminationOnce();
   expectOutlierResults(4, 2);
   for (int connection = 0; connection < 2; ++connection) {
     newUpstreamConnection();
@@ -1915,11 +1925,8 @@ TEST_F(RouterConnectionResetTest, ConnectionTerminationCountsOncePerEachUpstream
   }
 }
 
-// With the runtime guard off, every stream that the close resets counts.
-TEST_F(RouterConnectionResetTest, ConnectionTerminationCountsEveryStreamWithGuardOff) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.outlier_detection_count_connection_termination_once", "false"}});
+// By default, every stream that the close resets counts.
+TEST_F(RouterConnectionResetTest, ConnectionTerminationCountsEveryStreamByDefault) {
   expectOutlierResults(2, 2);
   newUpstreamConnection();
   sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
@@ -1928,11 +1935,8 @@ TEST_F(RouterConnectionResetTest, ConnectionTerminationCountsEveryStreamWithGuar
                       Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
 }
 
-// With the runtime guard off, a connection termination leaves the connection unmarked.
-TEST_F(RouterConnectionResetTest, ConnectionTerminationLeavesNoMarkerWithGuardOff) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.outlier_detection_count_connection_termination_once", "false"}});
+// By default, a connection termination leaves the connection unmarked.
+TEST_F(RouterConnectionResetTest, ConnectionTerminationLeavesNoMarkerByDefault) {
   expectOutlierResults(1, 1);
   newUpstreamConnection();
   sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
@@ -1942,6 +1946,7 @@ TEST_F(RouterConnectionResetTest, ConnectionTerminationLeavesNoMarkerWithGuardOf
 
 // A protocol error can reset one stream of a connection that stays open, so each counts.
 TEST_F(RouterConnectionResetTest, ProtocolErrorCountsEveryStream) {
+  countConnectionTerminationOnce();
   expectOutlierResults(2, 2);
   newUpstreamConnection();
   sendAndResetRequest(Http::StreamResetReason::ProtocolError, Http::Code::BadGateway,
