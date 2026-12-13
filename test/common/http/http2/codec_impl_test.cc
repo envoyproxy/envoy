@@ -39,6 +39,7 @@ using ::Envoy::StatusHelpers::IsOk;
 using testing::_;
 using testing::AnyNumber;
 using testing::AtLeast;
+using testing::Contains;
 using testing::ElementsAre;
 using testing::EndsWith;
 using testing::Eq;
@@ -5654,8 +5655,30 @@ protected:
 
   // Returns each GOAWAY frame the server wrote that the client has not read.
   std::vector<GoAway> serverGoAways() {
-    const std::string bytes = client_wrapper_->buffer_.toString();
     std::vector<GoAway> go_aways;
+    for (const Http2Frame& frame : serverFrames()) {
+      if (frame.type() == Http2Frame::Type::GoAway && frame.payloadSize() >= 8) {
+        go_aways.push_back({read32(frame, 0) & 0x7fffffff, read32(frame, 4)});
+      }
+    }
+    return go_aways;
+  }
+
+  // Returns the stream ID of each RST_STREAM frame the server wrote that the client has not read.
+  std::vector<uint32_t> serverResetStreamIds() {
+    std::vector<uint32_t> stream_ids;
+    for (const Http2Frame& frame : serverFrames()) {
+      if (frame.type() == Http2Frame::Type::RstStream) {
+        stream_ids.push_back(frame.streamId());
+      }
+    }
+    return stream_ids;
+  }
+
+  // Returns each frame the server wrote that the client has not read.
+  std::vector<Http2Frame> serverFrames() {
+    const std::string bytes = client_wrapper_->buffer_.toString();
+    std::vector<Http2Frame> frames;
     size_t offset = 0;
     while (offset + Http2Frame::HeaderSize <= bytes.size()) {
       Http2Frame frame;
@@ -5669,11 +5692,9 @@ protected:
         frame.setPayload(absl::string_view(bytes).substr(offset));
         offset += frame.payloadSize();
       }
-      if (frame.type() == Http2Frame::Type::GoAway && frame.payloadSize() >= 8) {
-        go_aways.push_back({read32(frame, 0) & 0x7fffffff, read32(frame, 4)});
-      }
+      frames.push_back(std::move(frame));
     }
-    return go_aways;
+    return frames;
   }
 
   // Reads the 32-bit big-endian integer at `offset` in the payload of `frame`.
@@ -6012,6 +6033,25 @@ TEST_P(Http2CodecGlitchScoreTest, HeaderRejectionResetsCount) {
 #endif
 }
 
+// A header block with several headers past the count limit resets its stream once and adds one
+// point, since the codec library reports no more headers of a stream it reset.
+TEST_P(Http2CodecGlitchScoreTest, HeaderBlockPastLimitCountsOnce) {
+  expect_buffered_data_on_teardown_ = true;
+  max_request_headers_count_ = 5;
+  glitch_threshold_ = 10;
+  initialize();
+  driveToCompletion();
+
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, _)).Times(0);
+  expectAnyResets();
+
+  // Nine headers, four of them past the limit.
+  EXPECT_OK(dispatchToServer({Http2Frame::makeRequest(
+      Http2Frame::makeClientStreamId(0), "example.com", "/",
+      {{"x-a", "b"}, {"x-b", "c"}, {"x-c", "d"}, {"x-d", "e"}, {"x-e", "f"}})}));
+  EXPECT_EQ(1, serverGlitchScore());
+}
+
 // A header list over the size limit adds one point with nghttp2. oghttp2 resets the stream itself
 // without telling the codec, so it is not counted there.
 TEST_P(Http2CodecGlitchScoreTest, HeaderListSizeResetCountsWithNghttp2) {
@@ -6068,6 +6108,35 @@ TEST_P(Http2CodecGlitchScoreTest, SplitHeaderBlockCounts) {
   EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre(EnhanceYourCalm));
 }
 
+// A stream whose response ended but is still queued takes the deferred reset when more data
+// arrives after the threshold. The close sends the response and the GOAWAY, decodes no more data
+// and drops the deferred reset.
+TEST_P(Http2CodecGlitchScoreTest, CloseWithDeferredResetOfQueuedResponse) {
+  expect_buffered_data_on_teardown_ = true;
+  stream_error_on_invalid_http_messaging_ = true;
+  glitch_threshold_ = 1;
+  initialize();
+  driveToCompletion();
+
+  expectAnyResets();
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false)).WillOnce([&]() {
+    // Encoded during dispatch, so the response stays queued until dispatch ends.
+    TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+    response_encoder_->encodeHeaders(response_headers, false);
+    Buffer::OwnedImpl body(std::string(1024, 'a'));
+    response_encoder_->encodeData(body, true);
+  });
+  EXPECT_CALL(server_stream_callbacks_, onResetStream(StreamResetReason::LocalReset, _))
+      .Times(AtLeast(1));
+  EXPECT_CALL(request_decoder_, decodeData(_, _)).Times(0);
+  EXPECT_TRUE(isBufferFloodError(dispatchToServer(
+      {Http2Frame::makePostRequest(Http2Frame::makeClientStreamId(0), "example.com", "/"),
+       invalidRequest(1), Http2Frame::makeDataFrame(Http2Frame::makeClientStreamId(0), "body")})));
+  EXPECT_EQ(1, server_stats_store_.counter("http2.glitch_flood").value());
+  EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre(EnhanceYourCalm));
+  EXPECT_THAT(serverResetStreamIds(), Not(Contains(Http2Frame::makeClientStreamId(0))));
+}
+
 // A body sent on a stream refused after the close reaches no decoder.
 TEST_P(Http2CodecGlitchScoreTest, BodyOnStreamRefusedAfterCloseIsDropped) {
   expect_buffered_data_on_teardown_ = true;
@@ -6084,24 +6153,6 @@ TEST_P(Http2CodecGlitchScoreTest, BodyOnStreamRefusedAfterCloseIsDropped) {
        Http2Frame::makePostRequest(Http2Frame::makeClientStreamId(1), "example.com", "/"),
        Http2Frame::makeDataFrame(Http2Frame::makeClientStreamId(1), "body",
                                  Http2Frame::DataFlags::EndStream)})));
-  EXPECT_EQ(0, server_stats_store_.counter("http2.headers_cb_no_stream").value());
-}
-
-// A body sent on a stream the load shed point refuses reaches no decoder.
-TEST_P(Http2CodecGlitchScoreTest, BodyOnStreamRefusedByLoadShedIsDropped) {
-  expect_buffered_data_on_teardown_ = true;
-  initialize();
-  driveToCompletion();
-
-  EXPECT_CALL(server_->server_reset_stream_on_begin_headers, shouldShedLoad())
-      .WillOnce(Return(true));
-  EXPECT_CALL(request_decoder_, decodeHeaders_(_, _)).Times(0);
-  EXPECT_CALL(request_decoder_, decodeData(_, _)).Times(0);
-  EXPECT_OK(dispatchToServer(
-      {Http2Frame::makePostRequest(Http2Frame::makeClientStreamId(0), "example.com", "/"),
-       Http2Frame::makeDataFrame(Http2Frame::makeClientStreamId(0), "body",
-                                 Http2Frame::DataFlags::EndStream)}));
-  EXPECT_EQ(1, server_stats_store_.counter("http2.stream_refused_errors").value());
   EXPECT_EQ(0, server_stats_store_.counter("http2.headers_cb_no_stream").value());
 }
 

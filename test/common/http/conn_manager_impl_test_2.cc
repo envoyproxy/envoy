@@ -644,7 +644,7 @@ TEST_F(HttpConnectionManagerImplTest, MaxRequests) {
 }
 
 // A codec's drain request starts the drain sequence once, and the idle connection closes at the
-// drain timeout.
+// drain timeout. A request on the closing connection starts nothing.
 TEST_F(HttpConnectionManagerImplTest, CodecDrainRequestStartsDrainOnce) {
   codec_->protocol_ = Protocol::Http2;
   setup();
@@ -666,6 +666,8 @@ TEST_F(HttpConnectionManagerImplTest, CodecDrainRequestStartsDrainOnce) {
               close(Network::ConnectionCloseType::FlushWriteAndDelay, _));
   EXPECT_CALL(*drain_timer, disableTimer());
   drain_timer->invokeCallback();
+
+  EXPECT_FALSE(conn_manager_->onDrainRequested());
 }
 
 // max_requests_per_connection is met first then the drain timer fires. Drain timer should be

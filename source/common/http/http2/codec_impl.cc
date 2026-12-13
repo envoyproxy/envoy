@@ -1148,9 +1148,10 @@ Http::Status ConnectionImpl::dispatch(Buffer::Instance& data) {
     current_stream_id_.reset();
 
     if (glitch_close_pending_) {
-      // Submit the GOAWAY after the resets of this input, so they reach the peer before it. Its
-      // error code makes onFrameSend() fail the send once the GOAWAY is written, so the error is
-      // expected and dropped.
+      // Submit the GOAWAY after the resets this input submitted, so they reach the peer before it.
+      // A reset deferred behind unsent response data is dropped, as on the other flood closes. The
+      // error code of the GOAWAY makes onFrameSend() fail the send once the GOAWAY is written, so
+      // the error is expected and dropped.
       submitGoAway(glitch_close_last_stream_id_, http2::adapter::Http2ErrorCode::ENHANCE_YOUR_CALM);
       (void)sendPendingFrames();
       return bufferFloodError("Too many glitches");

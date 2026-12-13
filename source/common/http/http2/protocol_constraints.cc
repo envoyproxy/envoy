@@ -22,7 +22,9 @@ ProtocolConstraints::ProtocolConstraints(
           http2_options.max_inbound_window_update_frames_per_data_frame_sent().value()),
       use_active_streams_for_limits_(use_active_streams_for_limits),
       glitch_threshold_(glitch_threshold),
-      glitch_drain_score_((3 * static_cast<uint64_t>(glitch_threshold) + 1) / 4) {}
+      // At most `glitch_threshold`, so it fits.
+      glitch_drain_score_(
+          static_cast<uint32_t>((3 * static_cast<uint64_t>(glitch_threshold) + 1) / 4)) {}
 
 ProtocolConstraints::ReleasorProc
 ProtocolConstraints::incrementOutboundFrameCount(bool is_outbound_flood_monitored_control_frame) {

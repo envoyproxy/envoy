@@ -190,14 +190,14 @@ private:
 
   const bool use_active_streams_for_limits_;
 
-  // The glitch score, and the scores at which the connection drains and closes. A threshold of 0
-  // keeps no score.
-  uint64_t glitch_score_ = 0;
-  const uint32_t glitch_threshold_;
-  const uint64_t glitch_drain_score_;
+  // The glitch score, and the scores at which the connection closes and drains. A threshold of 0
+  // keeps no score. The fields are ordered to pack.
   bool glitch_drain_sent_ = false;
+  const uint32_t glitch_threshold_;
+  const uint32_t glitch_drain_score_;
   // The CONTINUATION frames and the payload bytes of the header block being received.
   uint32_t header_block_continuation_frames_ = 0;
+  uint64_t glitch_score_ = 0;
   uint64_t header_block_length_ = 0;
 };
 
