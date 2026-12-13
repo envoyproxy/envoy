@@ -8376,7 +8376,8 @@ filter_chains:
 }
 
 // An update that makes a listener on `::` bind clones the sockets of the listener that did not
-// bind, which have no handle, so the mode of the kept socket is not read.
+// bind, as it did before the mode check, and those sockets have no handle. Neither that update nor
+// a later one that flips ipv4_compat reads an option of them.
 TEST_P(ListenerManagerImplTest, UpdateListenerToBindOnAnyAddressReadsNoSocketMode) {
   constexpr absl::string_view listener_yaml = R"EOF(
 name: foo
@@ -8384,12 +8385,20 @@ address:
   socket_address:
     address: "::"
     port_value: 1234
+    ipv4_compat: {}
 bind_to_port: {}
 filter_chains:
 - filters: []
   )EOF";
+  // The clones of a socket without a handle have none either.
+  auto socket_without_handle = []() {
+    auto socket = std::make_unique<NiceMock<Network::MockListenSocket>>();
+    ON_CALL(testing::Const(*socket), isOpen()).WillByDefault(Return(false));
+    EXPECT_CALL(*socket, ioHandle()).Times(0);
+    return socket;
+  };
 
-  InSequence s;
+  auto sequence = std::make_unique<InSequence>();
   EXPECT_CALL(*worker_, start(_, _, _));
   ASSERT_OK(manager_->startWorkers(guard_dog_, callback_.AsStdFunction()));
 
@@ -8400,20 +8409,35 @@ filter_chains:
   EXPECT_CALL(listener_factory_,
               createListenSocket(_, _, _, ListenerComponentFactory::BindType::NoBind, _, 0));
   EXPECT_CALL(*worker_, addListener(_, _, _, _, _));
-  EXPECT_TRUE(addOrUpdateListener(parseListenerFromV3Yaml(fmt::format(listener_yaml, false))));
+  EXPECT_TRUE(
+      addOrUpdateListener(parseListenerFromV3Yaml(fmt::format(listener_yaml, false, false))));
   worker_->callAddCompletion();
 
-  ListenerHandle* listener_updated_handle = expectListenerCreate(false, true);
-  EXPECT_CALL(*listener_factory_.socket_, duplicate());
+  ListenerHandle* listener_bound_handle = expectListenerCreate(false, true);
+  EXPECT_CALL(*listener_factory_.socket_, duplicate()).WillOnce(socket_without_handle);
   EXPECT_CALL(*worker_, addListener(_, _, _, _, _));
   EXPECT_CALL(*worker_, stopListener(_, _, _));
   EXPECT_CALL(*listener_origin_handle->drain_manager_,
               startDrainSequence(Network::DrainDirection::All, _));
-  EXPECT_TRUE(addOrUpdateListener(parseListenerFromV3Yaml(fmt::format(listener_yaml, true))));
+  EXPECT_TRUE(
+      addOrUpdateListener(parseListenerFromV3Yaml(fmt::format(listener_yaml, false, true))));
   worker_->callAddCompletion();
 
+  // The listener that binds keeps the clones, whose reuse port cannot be read.
+  ListenerHandle* listener_flipped_handle = expectListenerCreate(false, true);
+  EXPECT_CALL(listener_factory_, createListenSocket(_, _, _, _, _, _)).Times(0);
+  EXPECT_CALL(*worker_, addListener(_, _, _, _, _));
+  EXPECT_CALL(*worker_, stopListener(_, _, _));
+  EXPECT_CALL(*listener_bound_handle->drain_manager_,
+              startDrainSequence(Network::DrainDirection::All, _));
+  EXPECT_TRUE(addOrUpdateListener(parseListenerFromV3Yaml(fmt::format(listener_yaml, true, true))));
+  worker_->callAddCompletion();
+
+  // The listeners are destroyed in no set order.
+  sequence.reset();
   EXPECT_CALL(*listener_origin_handle, onDestroy());
-  EXPECT_CALL(*listener_updated_handle, onDestroy());
+  EXPECT_CALL(*listener_bound_handle, onDestroy());
+  EXPECT_CALL(*listener_flipped_handle, onDestroy());
 }
 
 #ifdef __linux__

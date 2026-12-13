@@ -1579,7 +1579,7 @@ bool ListenerImpl::hasCompatibleAddress(const ListenerImpl& other) const {
   // A bound socket keeps its IPV6_V6ONLY mode, so an address of the other mode needs a new socket.
   // It binds beside the old one only when both set SO_REUSEPORT, so otherwise the listener keeps
   // the old socket, and cloneSocketFactoryFrom() warns. The modes compared are those of the
-  // configs, so a socket kept with another mode stays until an update changes ipv4_compat. A
+  // configs, so a socket kept with another mode stays until the address gets new sockets. A
   // listener that does not bind holds no socket, and one that holds no socket yet opens them with
   // the reuse port of its config.
   const bool compares_modes = bindToPort() && reuse_port_ && other.reuse_port_;
@@ -1667,8 +1667,7 @@ absl::Status ListenerImpl::cloneSocketFactoryFrom(const ListenerImpl& other) {
       if (v6only.has_value() && *v6only != address->ip()->ipv6()->v6only()) {
         ENVOY_LOG(warn,
                   "listener '{}' keeps the socket for address {}, whose IPV6_V6ONLY mode differs "
-                  "from the ipv4_compat of the listener, since a new socket binds beside it only "
-                  "when both sockets use reuse port",
+                  "from the ipv4_compat of the listener, until the address gets new sockets",
                   name_, address->asStringView());
       }
     }

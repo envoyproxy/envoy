@@ -388,7 +388,7 @@ public:
 
   // Check whether a new listener can share sockets with this listener.
   bool hasCompatibleAddress(const ListenerImpl& other) const;
-  // Whether every socket of the listener set SO_REUSEPORT.
+  // Whether the sockets of every address of the listener set SO_REUSEPORT, read from the first.
   bool socketsReusePort() const;
   // Check whether a new listener has duplicated listening address this listener.
   bool hasDuplicatedAddress(const ListenerImpl& other) const;

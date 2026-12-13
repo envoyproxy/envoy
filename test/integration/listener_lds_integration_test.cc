@@ -1605,12 +1605,18 @@ TEST_P(ListenerIntegrationTest, ChangeListenerAddress) {
 TEST_P(ListenerIntegrationTest, Ipv4CompatChangeOpensDualStackSockets) {
   const bool has_both_loopbacks =
       version_ == Network::Address::IpVersion::v6 &&
-      TestEnvironment::shouldRunTestForIpVersion(Network::Address::IpVersion::v4);
+      TestEnvironment::shouldRunTestForIpVersion(Network::Address::IpVersion::v4) &&
+      Network::Test::supportsIpVersion(Network::Address::IpVersion::v4);
   // A reuse port socket on the IPv4 loopback holds a fixed port, so that no other process takes the
   // IPv4 side of the port and the new socket of the update binds beside the old one on that port.
-  auto [held_address, held_socket] = Network::Test::bindFreeLoopbackPort(
-      Network::Address::IpVersion::v4, Network::Socket::Type::Stream, true);
-  const uint32_t port = held_address->ip()->port();
+  Network::SocketPtr held_socket;
+  uint32_t port = 0;
+  if (has_both_loopbacks) {
+    auto held = Network::Test::bindFreeLoopbackPort(Network::Address::IpVersion::v4,
+                                                    Network::Socket::Type::Stream, true);
+    port = held.first->ip()->port();
+    held_socket = std::move(held.second);
+  }
   on_server_init_function_ = [&]() {
     if (has_both_loopbacks) {
       auto* socket_address = listener_config_.mutable_address()->mutable_socket_address();
