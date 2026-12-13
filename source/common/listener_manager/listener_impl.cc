@@ -115,26 +115,15 @@ bool containsAddress(const std::vector<Network::Address::InstanceConstSharedPtr>
                      });
 }
 
-// Whether a socket bound to one address can serve the other. The kernel accepts IPV6_V6ONLY only
-// before a socket binds, so an IPv6 socket keeps the mode it bound with, which the address
+// Whether sockets bound to two equal addresses differ in their IPV6_V6ONLY mode, which the address
 // equality does not compare. Only a TCP listener takes new sockets for another mode, since it
 // closes the sockets of the listener it replaces when that listener drains, while a UDP listener
 // keeps them through the drain and they would keep receiving the IPv6 datagrams.
-bool canShareSocket(Network::Socket::Type socket_type, const Network::Address::Instance& address,
-                    const Network::Address::Instance& other) {
-  if (address != other) {
-    return false;
-  }
-  // A socket that forceV6() makes never sets IPV6_V6ONLY, so its mode does not follow the address.
-  if (socket_type != Network::Socket::Type::Stream || address.ip() == nullptr ||
-      address.ip()->ipv6() == nullptr || other.ip() == nullptr || other.ip()->ipv6() == nullptr ||
-      Network::Address::forceV6() ||
-      !Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.listener_socket_reuse_compares_v6only")) {
-    return true;
-  }
-  return ListenerImpl::boundSocketV6only(*address.ip()) ==
-         ListenerImpl::boundSocketV6only(*other.ip());
+bool socketModesDiffer(Network::Socket::Type socket_type, const Network::Address::Instance& address,
+                       const Network::Address::Instance& other) {
+  return socket_type == Network::Socket::Type::Stream && ListenerImpl::socketModeMatters(address) &&
+         other.ip() != nullptr && other.ip()->ipv6() != nullptr &&
+         address.ip()->ipv6()->v6only() != other.ip()->ipv6()->v6only();
 }
 
 } // namespace
@@ -1545,10 +1534,12 @@ bool ListenerImpl::getReusePortOrDefault(Server::Instance& server,
   return initial_reuse_port_value;
 }
 
-bool ListenerImpl::boundSocketV6only(const Network::Address::Ip& ip) {
-  ASSERT(ip.ipv6() != nullptr);
-  // v4CompatibleAddress() returns an IPv4-mapped address only when the address is not v6only.
-  return ip.ipv6()->v6only() || (!ip.isAnyAddress() && ip.ipv6()->v4CompatibleAddress() == nullptr);
+bool ListenerImpl::socketModeMatters(const Network::Address::Instance& address) {
+  // A socket that forceV6() makes never sets IPV6_V6ONLY, so its mode does not follow the address.
+  return address.ip() != nullptr && address.ip()->ipv6() != nullptr &&
+         address.ip()->isAnyAddress() && !Network::Address::forceV6() &&
+         Runtime::runtimeFeatureEnabled(
+             "envoy.reloadable_features.listener_socket_reuse_compares_v6only");
 }
 
 bool ListenerImpl::hasCompatibleAddress(const ListenerImpl& other) const {
@@ -1558,21 +1549,24 @@ bool ListenerImpl::hasCompatibleAddress(const ListenerImpl& other) const {
   }
 
   // Second, check if the listener has the same addresses (including network namespaces if Linux)
-  // and the same IPV6_V6ONLY mode of each IPv6 address, which a bound socket cannot change.
+  // and the same IPV6_V6ONLY mode of each IPv6 address, which a bound socket cannot change. A new
+  // socket of the other mode binds beside the old one only when both listeners use reuse port, so
+  // otherwise the listener keeps the old socket and its mode, and cloneSocketFactoryFrom() warns.
   // The listener support listening on the zero port address for test. Multiple zero
   // port addresses are also supported. For comparing two listeners with multiple
   // zero port addresses, only need to ensure there are the same number of zero
   // port addresses. So create a copy of other's addresses here, remove it for any
   // finding to avoid matching same zero port address to the same one.
+  // A listener that does not bind holds no socket of either mode.
+  const bool compares_modes = bindToPort() && reuse_port_ && other.reuse_port_;
   auto other_addresses = other.addresses();
   for (auto& addr : addresses()) {
-    auto iter =
-        std::find_if(other_addresses.begin(), other_addresses.end(),
-                     [this, &addr](const Network::Address::InstanceConstSharedPtr& other_addr) {
-                       // A listener that does not bind holds no socket of either mode.
-                       return bindToPort() ? canShareSocket(socket_type_, *addr, *other_addr)
-                                           : *addr == *other_addr;
-                     });
+    auto iter = std::find_if(
+        other_addresses.begin(), other_addresses.end(),
+        [this, compares_modes, &addr](const Network::Address::InstanceConstSharedPtr& other_addr) {
+          return *addr == *other_addr &&
+                 !(compares_modes && socketModesDiffer(socket_type_, *addr, *other_addr));
+        });
     if (iter == other_addresses.end()) {
       return false;
     }
@@ -1615,6 +1609,20 @@ void ListenerImpl::registerInitTargetIfWorkersNotStarted() {
 
 absl::Status ListenerImpl::cloneSocketFactoryFrom(const ListenerImpl& other) {
   has_unapplied_config_change_ = has_unapplied_config_change_ || other.has_unapplied_config_change_;
+  if (bindToPort()) {
+    for (const auto& address : addresses_) {
+      for (const auto& other_address : other.addresses()) {
+        if (*address == *other_address &&
+            socketModesDiffer(socket_type_, *address, *other_address)) {
+          ENVOY_LOG(warn,
+                    "listener '{}' keeps the socket for address {}, whose IPV6_V6ONLY mode differs "
+                    "from the ipv4_compat of the listener, since without reuse port on both "
+                    "listeners a new socket cannot bind beside it",
+                    name_, address->asStringView());
+        }
+      }
+    }
+  }
   for (auto& socket_factory : other.getSocketFactories()) {
     // Clone the existing socket factory but override tcp_backlog_size with the new listener's
     // configured value. Prior to clone() taking tcp_backlog_size as a parameter, the plain

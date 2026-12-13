@@ -23,6 +23,7 @@
 #include "test/mocks/stream_info/mocks.h"
 #include "test/server/utility.h"
 #include "test/test_common/environment.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/simulated_time_system.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
@@ -477,6 +478,71 @@ protected:
                               message);
 
     EXPECT_CALL(*listener_origin, onDestroy());
+  }
+
+  // Adds a listener on `::`, removes it while the workers keep its sockets open, and adds it back
+  // with ipv4_compat. Only with reuse port does the new listener open new sockets.
+  void testAddDrainingListenerWithIpv4CompatChange(bool reuse_port) {
+    constexpr absl::string_view listener_yaml = R"EOF(
+name: foo
+address:
+  socket_address:
+    address: "::"
+    port_value: 1234
+    ipv4_compat: {}
+enable_reuse_port: {}
+filter_chains:
+- filters: []
+  )EOF";
+    const ListenerComponentFactory::BindType bind_type =
+        reuse_port ? ListenerComponentFactory::BindType::ReusePort
+                   : ListenerComponentFactory::BindType::NoReusePort;
+    InSequence s;
+
+    EXPECT_CALL(*worker_, start(_, _, _));
+    ASSERT_OK(manager_->startWorkers(guard_dog_, callback_.AsStdFunction()));
+
+    ListenerHandle* listener_foo = expectListenerCreate(false, true);
+    EXPECT_CALL(listener_factory_, createListenSocket(_, _, _, bind_type, _, 0));
+    EXPECT_CALL(*worker_, addListener(_, _, _, _, _));
+    EXPECT_TRUE(addOrUpdateListener(
+        parseListenerFromV3Yaml(fmt::format(listener_yaml, false, reuse_port))));
+    worker_->callAddCompletion();
+
+    std::function<void()> stop_completion;
+    EXPECT_CALL(*worker_, stopListener(_, _, _))
+        .WillOnce([&stop_completion](Network::ListenerConfig&,
+                                     const Network::ExtraShutdownListenerOptions&,
+                                     std::function<void()> completion) -> void {
+          stop_completion = std::move(completion);
+        });
+    EXPECT_CALL(*listener_foo->drain_manager_, startDrainSequence(Network::DrainDirection::All, _));
+    EXPECT_TRUE(manager_->removeListener("foo"));
+    EXPECT_CALL(*worker_, removeListener(_, _));
+    listener_foo->drain_manager_->drain_sequence_completion_();
+
+    ListenerHandle* listener_foo2 = expectListenerCreate(false, true);
+    if (reuse_port) {
+      EXPECT_CALL(listener_factory_, createListenSocket(_, _, _, bind_type, _, 0));
+    } else {
+      EXPECT_CALL(*listener_factory_.socket_, duplicate());
+    }
+    EXPECT_CALL(*worker_, addListener(_, _, _, _, _));
+    const std::string warning = "listener 'foo' keeps the socket for address [::]:1234, whose "
+                                "IPV6_V6ONLY mode differs from the ipv4_compat of the listener";
+    const envoy::config::listener::v3::Listener updated =
+        parseListenerFromV3Yaml(fmt::format(listener_yaml, true, reuse_port));
+    if (reuse_port) {
+      EXPECT_TRUE(addOrUpdateListener(updated));
+    } else {
+      EXPECT_LOG_CONTAINS("warn", warning, EXPECT_TRUE(addOrUpdateListener(updated)));
+    }
+    worker_->callAddCompletion();
+
+    stop_completion();
+    EXPECT_CALL(*listener_foo, onDestroy());
+    worker_->callRemovalCompletion();
+    EXPECT_CALL(*listener_foo2, onDestroy());
   }
 
   NiceMock<Api::MockOsSysCalls> os_sys_calls_;

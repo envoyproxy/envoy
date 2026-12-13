@@ -369,9 +369,7 @@ namespace {
 // string, which does not carry the mode.
 bool parentSocketModeMatches(Network::IoHandle& io_handle,
                              const Network::Address::Instance& address) {
-  if (address.ip() == nullptr || address.ip()->ipv6() == nullptr || Network::Address::forceV6() ||
-      !Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.listener_socket_reuse_compares_v6only")) {
+  if (!ListenerImpl::socketModeMatters(address)) {
     return true;
   }
   int v6only = 0;
@@ -380,7 +378,7 @@ bool parentSocketModeMatches(Network::IoHandle& io_handle,
           io_handle.getOption(IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &size).return_value_)) {
     return true;
   }
-  return (v6only != 0) == ListenerImpl::boundSocketV6only(*address.ip());
+  return (v6only != 0) == address.ip()->ipv6()->v6only();
 }
 
 // Whether a new reuse port socket can bind beside the parent's socket, which the kernel allows only
