@@ -2203,9 +2203,9 @@ TEST_F(McpJsonParserTest, DuplicateMethodUpdatesFieldRequirements) {
   EXPECT_TRUE(parser_->hasDuplicateKeys());
 }
 
-// Test that duplicate keys involving array values are detected and obey last-key-wins semantics.
+// Test that duplicate keys involving array values are detected.
 TEST_F(McpJsonParserTest, DuplicateKeyWithArrayValuesDetected) {
-  // Scalar followed by array clears prior scalar under last-key-wins.
+  // Scalar followed by array detects duplicate.
   {
     std::string json =
         R"({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "tool_a", "name": ["tool_b"]}})";
@@ -2213,7 +2213,6 @@ TEST_F(McpJsonParserTest, DuplicateKeyWithArrayValuesDetected) {
     ASSERT_OK(parser_->finishParse());
 
     EXPECT_TRUE(parser_->hasDuplicateKeys());
-    EXPECT_EQ(parser_->getNestedValue("params.name"), nullptr);
   }
 
   // Array followed by scalar detects duplicate and retains final scalar.
@@ -2230,7 +2229,7 @@ TEST_F(McpJsonParserTest, DuplicateKeyWithArrayValuesDetected) {
     EXPECT_EQ(name->string_value(), "tool_b");
   }
 
-  // Object followed by array clears prior nested fields under last-key-wins.
+  // Object followed by array detects duplicate.
   {
     parser_->reset();
     std::string json =
@@ -2239,8 +2238,6 @@ TEST_F(McpJsonParserTest, DuplicateKeyWithArrayValuesDetected) {
     ASSERT_OK(parser_->finishParse());
 
     EXPECT_TRUE(parser_->hasDuplicateKeys());
-    EXPECT_EQ(parser_->getNestedValue("params.name"), nullptr);
-    EXPECT_FALSE(parser_->hasAllRequiredFields());
   }
 
   // Array followed by object detects duplicate and extracts final object fields.
@@ -2299,81 +2296,56 @@ TEST_F(McpJsonParserTest, DuplicateKeyInsideObjectInArrayDetected) {
     ASSERT_OK(parser_->finishParse());
     EXPECT_FALSE(parser_->hasDuplicateKeys());
   }
+
+  // Multi-chunk split inside an array of objects preserves the scope stack across parse() calls.
+  {
+    parser_->reset();
+    EXPECT_OK(parser_->parse(
+        R"({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "tool_a", "items": [{"a": 1,)"));
+    EXPECT_FALSE(parser_->hasDuplicateKeys());
+    EXPECT_OK(parser_->parse(R"( "a": 2}]}})"));
+    ASSERT_OK(parser_->finishParse());
+    EXPECT_TRUE(parser_->hasDuplicateKeys());
+  }
+
+  // Multi-chunk split between distinct objects in an array does not false-positive.
+  {
+    parser_->reset();
+    EXPECT_OK(parser_->parse(
+        R"({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "tool_a", "items": [{"a": 1},)"));
+    EXPECT_OK(parser_->parse(R"( {"a": 2}]}})"));
+    ASSERT_OK(parser_->finishParse());
+    EXPECT_FALSE(parser_->hasDuplicateKeys());
+  }
 }
 
-// Test that duplicate top-level envelope keys synchronize parser validation state.
-TEST_F(McpJsonParserTest, DuplicateTopLevelEnvelopeKeySynchronizesState) {
-  // Duplicate "method" overridden with a non-string invalidates method state.
+// Test that repeated empty-string keys ("") are detected as duplicate keys.
+TEST_F(McpJsonParserTest, DuplicateEmptyKeyDetected) {
   {
     std::string json =
-        R"({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "tool_a"}, "method": 123})";
+        R"({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "tool_a"}, "": 1, "": 2})";
     EXPECT_OK(parser_->parse(json));
     ASSERT_OK(parser_->finishParse());
-
     EXPECT_TRUE(parser_->hasDuplicateKeys());
-    EXPECT_FALSE(parser_->isValidMcpRequest());
-    EXPECT_TRUE(parser_->getMethod().empty());
-  }
-
-  // Duplicate "method" overridden with an array invalidates method state.
-  {
-    parser_->reset();
-    std::string json =
-        R"({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "tool_a"}, "method": []})";
-    EXPECT_OK(parser_->parse(json));
-    ASSERT_OK(parser_->finishParse());
-
-    EXPECT_TRUE(parser_->hasDuplicateKeys());
-    EXPECT_FALSE(parser_->isValidMcpRequest());
-    EXPECT_TRUE(parser_->getMethod().empty());
-  }
-
-  // Duplicate "method" overridden with an object invalidates method state.
-  {
-    parser_->reset();
-    std::string json =
-        R"({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "tool_a"}, "method": {}})";
-    EXPECT_OK(parser_->parse(json));
-    ASSERT_OK(parser_->finishParse());
-
-    EXPECT_TRUE(parser_->hasDuplicateKeys());
-    EXPECT_FALSE(parser_->isValidMcpRequest());
-    EXPECT_TRUE(parser_->getMethod().empty());
-  }
-
-  // Duplicate "jsonrpc" overridden with a wrong version or non-string invalidates the message.
-  {
-    parser_->reset();
-    std::string json =
-        R"({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "tool_a"}, "jsonrpc": "1.0"})";
-    EXPECT_OK(parser_->parse(json));
-    ASSERT_OK(parser_->finishParse());
-
-    EXPECT_TRUE(parser_->hasDuplicateKeys());
-    EXPECT_FALSE(parser_->isValidMcpRequest());
   }
 
   {
     parser_->reset();
     std::string json =
-        R"({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "tool_a"}, "jsonrpc": 2})";
+        R"({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "tool_a", "": 1, "": 2}})";
     EXPECT_OK(parser_->parse(json));
     ASSERT_OK(parser_->finishParse());
-
     EXPECT_TRUE(parser_->hasDuplicateKeys());
-    EXPECT_FALSE(parser_->isValidMcpRequest());
   }
 
-  // Duplicate "error" overridden with a non-object invalidates error response state.
+  // A single empty key is not a duplicate.
   {
     parser_->reset();
-    std::string json = R"({"jsonrpc": "2.0", "id": 1, "error": {"code": -1}, "error": 123})";
+    std::string json =
+        R"({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "tool_a", "": 1}})";
     EXPECT_OK(parser_->parse(json));
     ASSERT_OK(parser_->finishParse());
-
-    EXPECT_TRUE(parser_->hasDuplicateKeys());
-    EXPECT_FALSE(parser_->isValidMcpRequest());
-    EXPECT_FALSE(parser_->isResponse());
+    EXPECT_FALSE(parser_->hasDuplicateKeys());
   }
 }
 
