@@ -349,8 +349,8 @@ private:
   // streaming-response ABI (sendResponseHeaders and friends) sets it for the same reason.
   bool sent_local_reply_ = false;
 
-  // True while the module's local reply hook runs, and after its stream complete hook has been
-  // called. See streamControlBlocked().
+  // True while the module's local reply hook runs, and once the stream completed, whether or not
+  // the configuration disabled the stream complete hook. See streamControlBlocked().
   bool in_local_reply_hook_ = false;
   bool stream_completed_ = false;
 

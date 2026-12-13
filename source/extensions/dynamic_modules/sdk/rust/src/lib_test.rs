@@ -17215,6 +17215,23 @@ pub extern "C" fn envoy_dynamic_module_callback_load_shed_point_should_shed_load
   unsafe { *(load_shed_point_envoy_ptr as *const bool) }
 }
 
+// The calls the HTTP filter config disable hooks stub received.
+static HTTP_FILTER_CONFIG_DISABLE_HOOKS_CALLS: std::sync::Mutex<Vec<(usize, u64)>> =
+  std::sync::Mutex::new(Vec::new());
+
+// Accepts any set but one, so the test sees both results pass through.
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_http_filter_config_disable_hooks(
+  filter_config_envoy_ptr: abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr,
+  hooks: u64,
+) -> bool {
+  HTTP_FILTER_CONFIG_DISABLE_HOOKS_CALLS
+    .lock()
+    .unwrap()
+    .push((filter_config_envoy_ptr as usize, hooks));
+  hooks != u64::MAX
+}
+
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
   filter_config_envoy_ptr: abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr,
@@ -17265,6 +17282,20 @@ fn test_http_filter_config_get_load_shed_point() {
     raw_ptr: load_shed_point_filter_config(LoadShedPointFilter::Http),
   };
   check_load_shed_points(|name| config.get_load_shed_point(name));
+}
+
+// The SDK passes the set and the result through as they are, so a set with a bit this SDK does not
+// define reaches Envoy, which refuses it.
+#[test]
+fn test_http_filter_config_disable_hooks() {
+  let raw_ptr = 0x5eed as abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr;
+  let mut config = EnvoyHttpFilterConfigImpl { raw_ptr };
+  assert!(config.disable_hooks(0x3f));
+  assert!(!config.disable_hooks(u64::MAX));
+  assert_eq!(
+    *HTTP_FILTER_CONFIG_DISABLE_HOOKS_CALLS.lock().unwrap(),
+    vec![(0x5eed, 0x3f), (0x5eed, u64::MAX)]
+  );
 }
 
 #[test]

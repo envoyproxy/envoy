@@ -384,7 +384,8 @@ TEST_F(DynamicModuleHttpDisabledHooksTest, CallsAddUp) {
 }
 
 // A call off the main thread disables nothing, even while the configuration is created, so a
-// thread of the module cannot race the factory that applies the hooks.
+// thread of the module cannot race the factory that applies the hooks. A debug build aborts at the
+// Envoy bug, so the checks of the result and of the hooks run in release and coverage builds.
 TEST_F(DynamicModuleHttpDisabledHooksTest, CallOffTheMainThreadDisablesNothing) {
   auto config = newConfig("http_disabled_hooks", "0");
   // Reopen the window that envoy_dynamic_module_on_http_filter_config_new holds open.
