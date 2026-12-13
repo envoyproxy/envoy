@@ -1122,9 +1122,10 @@ EdfLoadBalancerBase::Scheduler& EdfLoadBalancerBase::schedulerForPick(const Host
   // We should always have a scheduler for any return value from
   // hostSourceToUse() via the construction in refresh();
   ASSERT(scheduler_it != scheduler_.end());
-  if (scheduler_it->second.built_in_slow_start_ &&
-      ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.edf_lb_refresh_after_slow_start") &&
-      noHostsAreInSlowStart()) {
+  // The guard is read only once the window has ended, so a pick during the window never reads it,
+  // and it is not latched, so flipping it reaches a balancer that already exists.
+  if (scheduler_it->second.built_in_slow_start_ && noHostsAreInSlowStart() &&
+      ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.edf_lb_refresh_after_slow_start")) {
     ENVOY_LOG(debug, "slow start window ended, rebuilding load balancer priority {}",
               static_cast<uint32_t>(source.priority_));
     // Rebuilding replaces every scheduler of the priority, so look the source up again.
