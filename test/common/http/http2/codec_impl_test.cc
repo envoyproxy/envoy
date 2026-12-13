@@ -5624,9 +5624,9 @@ protected:
                                                     {":path", "/"}});
   }
 
-  // Splits the header block of `frame` into a HEADERS frame of `first_length` bytes and
-  // `continuations` CONTINUATION frames of `fragment_length` bytes each, and the last
-  // CONTINUATION frame carries the rest.
+  // Splits the header block of `frame` into a HEADERS frame of `fragment_length` bytes and
+  // `continuations` CONTINUATION frames, each of `fragment_length` bytes but the last, which
+  // carries the rest.
   static std::vector<Http2Frame> splitHeaderBlock(const Http2Frame& frame, uint32_t index,
                                                   uint32_t continuations,
                                                   size_t fragment_length = 1) {
@@ -6171,7 +6171,29 @@ TEST_P(Http2CodecGlitchScoreTest, CloseGoAwayKeepsEarlierLastStreamId) {
   EXPECT_EQ(NoError, go_aways[0].error_code);
   EXPECT_EQ(Http2Frame::makeClientStreamId(0), go_aways[0].last_stream_id);
   EXPECT_EQ(EnhanceYourCalm, go_aways[1].error_code);
-  EXPECT_LE(go_aways[1].last_stream_id, go_aways[0].last_stream_id);
+  EXPECT_EQ(go_aways[0].last_stream_id, go_aways[1].last_stream_id);
+}
+
+// A close that another flood check of the same input overtakes is counted as that flood only.
+TEST_P(Http2CodecGlitchScoreTest, CloseOvertakenByFloodIsNotCounted) {
+  stream_error_on_invalid_http_messaging_ = true;
+  glitch_threshold_ = 1;
+  initialize();
+  driveToCompletion();
+
+  expectAnyResets();
+  // The invalid request reaches the threshold, and more PRIORITY frames than one opened stream
+  // allows end the input as a PRIORITY flood.
+  std::vector<Http2Frame> frames = {invalidRequest(0)};
+  for (uint32_t i = 0;
+       i < 2 * CommonUtility::OptionsLimits::DEFAULT_MAX_INBOUND_PRIORITY_FRAMES_PER_STREAM + 1;
+       ++i) {
+    frames.push_back(Http2Frame::makePriorityFrame(Http2Frame::makeClientStreamId(2), 0));
+  }
+  EXPECT_TRUE(isBufferFloodError(dispatchToServer(frames)));
+  EXPECT_EQ(1, server_stats_store_.counter("http2.inbound_priority_frames_flood").value());
+  EXPECT_EQ(0, server_stats_store_.counter("http2.glitch_flood").value());
+  EXPECT_THAT(serverGoAwayErrorCodes(), Not(Contains(EnhanceYourCalm)));
 }
 
 // A stream opened after the close is refused on the wire, and its body reaches no decoder.

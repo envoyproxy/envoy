@@ -921,8 +921,12 @@ private:
   ConnectionCallbacks& callbacks() override { return callbacks_; }
   Status onBeginHeaders(int32_t stream_id) override;
   int onHeader(int32_t stream_id, HeaderString&& name, HeaderString&& value) override;
-  // A client connection keeps no glitch score, so it never asks for a drain.
-  bool requestDrain() override { return false; }
+  // A client connection keeps no glitch score, since only ServerConnectionImpl passes a threshold,
+  // so nothing asks it to drain.
+  bool requestDrain() override {
+    IS_ENVOY_BUG("a client connection keeps no glitch score");
+    return false;
+  }
   void dumpStreams(std::ostream& os, int indent_level) const override;
   StreamResetReason getMessagingErrorResetReason() const override;
   Http::ConnectionCallbacks& callbacks_;

@@ -51,8 +51,8 @@ public:
     // The score reached three quarters of the threshold for the first time, so the connection
     // should drain.
     Drain,
-    // The score reached the threshold, so the connection must close. The `glitch_flood` stat
-    // counts it.
+    // The score reached the threshold, so the connection must close. The codec counts the close
+    // in the `glitch_flood` stat when it closes for it.
     Close,
   };
 

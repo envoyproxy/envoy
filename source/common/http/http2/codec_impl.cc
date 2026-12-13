@@ -1155,6 +1155,7 @@ Http::Status ConnectionImpl::dispatch(Buffer::Instance& data) {
       submitGoAway(std::min(glitch_close_last_stream_id_, goaway_last_stream_id_),
                    http2::adapter::Http2ErrorCode::ENHANCE_YOUR_CALM);
       (void)sendPendingFrames();
+      stats_.glitch_flood_.inc();
       return bufferFloodError("Too many glitches");
     }
   }

@@ -131,7 +131,6 @@ ProtocolConstraints::GlitchAction ProtocolConstraints::trackGlitch(uint32_t weig
   }
   glitch_score_ += weight;
   if (glitch_score_ >= glitch_threshold_) {
-    stats_.glitch_flood_.inc();
     return GlitchAction::Close;
   }
   if (!glitch_drain_sent_ && glitch_score_ >= glitch_drain_score_) {

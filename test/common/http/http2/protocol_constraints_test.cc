@@ -331,12 +331,9 @@ TEST_F(ProtocolConstraintsTest, GlitchScoreDrainsThenCloses) {
   EXPECT_EQ(ProtocolConstraints::GlitchAction::None, constraints.trackGlitch(1));
   EXPECT_EQ(ProtocolConstraints::GlitchAction::None, constraints.trackGlitch(1));
   EXPECT_EQ(ProtocolConstraints::GlitchAction::Drain, constraints.trackGlitch(1));
-  EXPECT_EQ(0, stats_store_.counter("http2.glitch_flood").value());
   EXPECT_EQ(ProtocolConstraints::GlitchAction::Close, constraints.trackGlitch(1));
-  EXPECT_EQ(1, stats_store_.counter("http2.glitch_flood").value());
   // The connection is already closing, so later glitches do nothing.
   EXPECT_EQ(ProtocolConstraints::GlitchAction::None, constraints.trackGlitch(1));
-  EXPECT_EQ(1, stats_store_.counter("http2.glitch_flood").value());
   // The glitch score does not touch the flood status.
   EXPECT_OK(constraints.status());
 }
@@ -349,7 +346,6 @@ TEST_F(ProtocolConstraintsTest, GlitchScoreDrainsOnce) {
   EXPECT_EQ(ProtocolConstraints::GlitchAction::None, constraints.trackGlitch(1));
   EXPECT_EQ(ProtocolConstraints::GlitchAction::None, constraints.trackGlitch(1));
   EXPECT_EQ(ProtocolConstraints::GlitchAction::Close, constraints.trackGlitch(1));
-  EXPECT_EQ(1, stats_store_.counter("http2.glitch_flood").value());
 }
 
 // The drain score rounds three quarters of the threshold to the nearest integer, halves down.
@@ -370,7 +366,6 @@ TEST_F(ProtocolConstraintsTest, GlitchScoreCloseWinsOverDrain) {
   EXPECT_EQ(ProtocolConstraints::GlitchAction::Close, threshold_one.trackGlitch(1));
   ProtocolConstraints threshold_four(http2CodecStats(), options_, true, 4);
   EXPECT_EQ(ProtocolConstraints::GlitchAction::Close, threshold_four.trackGlitch(5));
-  EXPECT_EQ(2, stats_store_.counter("http2.glitch_flood").value());
 }
 
 TEST_F(ProtocolConstraintsTest, GlitchScoreMaximumThreshold) {
@@ -432,7 +427,6 @@ TEST_F(ProtocolConstraintsHeaderBlockTest, LargeContinuationFramesDoNotCount) {
     EXPECT_EQ(ProtocolConstraints::GlitchAction::None,
               trackHeaderBlock(constraints, continuations, 1024));
   }
-  EXPECT_EQ(0, stats_store_.counter("http2.glitch_flood").value());
   // Frames of 1008 bytes bring the average under 1 KiB.
   EXPECT_EQ(ProtocolConstraints::GlitchAction::Close, trackHeaderBlock(constraints, 64, 1008));
 }
