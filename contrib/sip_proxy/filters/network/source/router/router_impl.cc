@@ -646,6 +646,7 @@ void UpstreamRequest::onResetStream(ConnectionPool::PoolFailureReason reason) {
     break;
   case ConnectionPool::PoolFailureReason::RemoteConnectionFailure:
   case ConnectionPool::PoolFailureReason::Timeout:
+  case ConnectionPool::PoolFailureReason::PendingTimeout:
     // TODO(zuercher): distinguish between these cases where appropriate (particularly timeout)
     // if (!response_started_) {
     //  callbacks_->sendLocalReply(

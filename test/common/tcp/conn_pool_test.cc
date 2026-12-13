@@ -699,6 +699,38 @@ TEST_F(TcpConnPoolImplTest, MaxPendingRequests) {
 }
 
 /**
+ * Test that a connection request still pending when the cluster's pending request timeout passes
+ * fails with PendingTimeout, and that the connection it waited for stays up.
+ */
+TEST_F(TcpConnPoolImplTest, PendingRequestTimeout) {
+  ON_CALL(*cluster_, pendingRqTimeout()).WillByDefault(Return(std::chrono::milliseconds(100)));
+  initialize();
+
+  ConnPoolCallbacks callbacks;
+  // The pool arms the request's timer after it creates the connection, so this timer is set up
+  // before the connect timer, whose newer expectation the first createTimer() call takes.
+  Event::MockTimer* pending_timer = new NiceMock<Event::MockTimer>(&dispatcher_);
+  EXPECT_CALL(*pending_timer, enableTimer(std::chrono::milliseconds(100), _));
+  conn_pool_->expectConnCreate();
+  Tcp::ConnectionPool::Cancellable* handle = conn_pool_->newConnection(callbacks);
+  EXPECT_NE(nullptr, handle);
+
+  EXPECT_CALL(callbacks.mock_pool_failure_cb_, Call);
+  EXPECT_CALL(*conn_pool_->test_conns_[0].connect_timer_, disableTimer()).Times(0);
+  pending_timer->invokeCallback();
+  EXPECT_EQ(ConnectionPool::PoolFailureReason::PendingTimeout, callbacks.reason_);
+  EXPECT_EQ("pending request timeout", callbacks.failure_reason_string_);
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_rq_pending_timeout_.value());
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_rq_pending_active_.value());
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_cx_destroy_.value());
+  testing::Mock::VerifyAndClearExpectations(conn_pool_->test_conns_[0].connect_timer_);
+
+  EXPECT_CALL(*conn_pool_, onConnDestroyedForTest());
+  conn_pool_->test_conns_[0].connection_->raiseEvent(Network::ConnectionEvent::RemoteClose);
+  dispatcher_.clearDeferredDeleteList();
+}
+
+/**
  * Tests a connection failure before a request is bound which should result in the pending request
  * getting purged.
  */

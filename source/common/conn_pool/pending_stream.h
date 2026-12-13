@@ -3,6 +3,7 @@
 #include <chrono>
 
 #include "envoy/common/conn_pool.h"
+#include "envoy/event/timer.h"
 
 #include "source/common/common/linked_object.h"
 
@@ -29,6 +30,9 @@ public:
   ConnPoolImplBase& parent_;
   // The request can be sent as early data.
   bool can_send_early_data_;
+  // Fails the stream once it has waited the cluster's pending request timeout. Set only when the
+  // cluster configures one. Owned here so that the stream leaving the queue disarms it.
+  Event::TimerPtr timeout_timer_;
 };
 
 using PendingStreamPtr = std::unique_ptr<PendingStream>;

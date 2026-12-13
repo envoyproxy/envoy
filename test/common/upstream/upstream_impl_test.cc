@@ -9,6 +9,7 @@
 
 #include "envoy/api/api.h"
 #include "envoy/config/cluster/v3/cluster.pb.h"
+#include "envoy/config/cluster/v3/cluster.pb.validate.h"
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/config/core/v3/health_check.pb.h"
 #include "envoy/config/endpoint/v3/endpoint_components.pb.h"
@@ -7929,6 +7930,75 @@ TEST_F(ClusterInfoImplTest, QueuePolicyCreationSuccess) {
   EXPECT_EQ("google.protobuf.Struct", policy->config_->GetTypeName());
   EXPECT_EQ("cluster.cluster1.envoy.queue_policy.successful", policy->stat_prefix_);
   EXPECT_EQ(policy->stat_prefix_, factory.stat_prefix_);
+}
+
+TEST_F(ClusterInfoImplTest, PendingRqTimeout) {
+  const std::string yaml = R"EOF(
+  name: cluster1
+  type: STRICT_DNS
+  lb_policy: ROUND_ROBIN
+  connect_timeout: 0.1s
+)EOF";
+
+  const std::string with_timeout = R"EOF(
+  queuing_policies:
+    pending_rq_timeout: 0.25s
+)EOF";
+
+  EXPECT_EQ(std::nullopt, makeCluster(yaml)->info()->pendingRqTimeout());
+  auto cluster = makeCluster(yaml + with_timeout);
+  EXPECT_EQ(std::chrono::milliseconds(250), cluster->info()->pendingRqTimeout());
+}
+
+// A pending request timeout at or below the connect timeout would fail the stream that started a
+// connection before that connection's connect timeout reports the host, so it is rejected.
+TEST_F(ClusterInfoImplTest, PendingRqTimeoutMustExceedConnectTimeout) {
+  const std::string yaml = R"EOF(
+  name: cluster1
+  type: STRICT_DNS
+  lb_policy: ROUND_ROBIN
+  connect_timeout: 0.25s
+  queuing_policies:
+    pending_rq_timeout: )EOF";
+
+  EXPECT_THROW_WITH_MESSAGE(makeCluster(yaml + "0.25s"), EnvoyException,
+                            "cluster cluster1: queuing_policies.pending_rq_timeout (250 ms) must "
+                            "be greater than connect_timeout (250 ms)");
+  EXPECT_THROW_WITH_MESSAGE(makeCluster(yaml + "0.1s"), EnvoyException,
+                            "cluster cluster1: queuing_policies.pending_rq_timeout (100 ms) must "
+                            "be greater than connect_timeout (250 ms)");
+  EXPECT_EQ(std::chrono::milliseconds(251),
+            makeCluster(yaml + "0.251s")->info()->pendingRqTimeout());
+}
+
+// Without a connect_timeout, the bound is the 5 s default.
+TEST_F(ClusterInfoImplTest, PendingRqTimeoutMustExceedDefaultConnectTimeout) {
+  const std::string yaml = R"EOF(
+  name: cluster1
+  type: STRICT_DNS
+  lb_policy: ROUND_ROBIN
+  queuing_policies:
+    pending_rq_timeout: )EOF";
+
+  EXPECT_THROW_WITH_MESSAGE(makeCluster(yaml + "5s"), EnvoyException,
+                            "cluster cluster1: queuing_policies.pending_rq_timeout (5000 ms) must "
+                            "be greater than connect_timeout (5000 ms)");
+  EXPECT_EQ(std::chrono::milliseconds(5001),
+            makeCluster(yaml + "5.001s")->info()->pendingRqTimeout());
+}
+
+// The pending request timeout must be at least one millisecond.
+TEST(ClusterPendingRqTimeoutValidationTest, AtLeastOneMillisecond) {
+  const std::string yaml = R"EOF(
+  name: cluster1
+  type: STRICT_DNS
+  lb_policy: ROUND_ROBIN
+  queuing_policies:
+    pending_rq_timeout: )EOF";
+
+  EXPECT_THROW_WITH_REGEX(TestUtility::validate(parseClusterFromV3Yaml(yaml + "0.000999s")),
+                          EnvoyException, "Proto constraint validation failed.*PendingRqTimeout");
+  EXPECT_NO_THROW(TestUtility::validate(parseClusterFromV3Yaml(yaml + "0.001s")));
 }
 
 TEST_F(ClusterInfoImplTest, DeprecatedMaxRequestsPerConnection) {

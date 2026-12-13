@@ -771,6 +771,38 @@ message Cluster {
     // Queue policy for cluster pending requests. If unset, Envoy uses the FIFO queue policy.
     // [#extension-category: envoy.queue_policy]
     core.v3.TypedExtensionConfig pending_rq_policy = 1;
+
+    // The maximum time a request may wait in a connection pool's pending queue of this cluster for
+    // an upstream connection or a stream on one. It must be at least one millisecond and greater
+    // than ``connect_timeout``. It applies to the HTTP and TCP connection pools, and each queued
+    // request is timed from when it entered the queue, whatever the queue policy. If unset, a pending request waits until it gets a connection, its
+    // connection attempt fails or its caller gives up, such as on the route's
+    // :ref:`timeout <envoy_v3_api_field_config.route.v3.RouteAction.timeout>`.
+    //
+    // A request still pending when this timeout passes is failed by the connection pool, and a
+    // connection still being established for it stays up for the next request. The
+    // :ref:`router <config_http_filters_router>` resets the request with the ``connection timeout``
+    // reason and the ``UF`` response flag, so it is retried under the ``connect-failure``,
+    // ``reset``, ``reset-before-request``, ``5xx`` and ``gateway-error``
+    // :ref:`retry policies <config_http_filters_router_x-envoy-retry-on>`. The TCP proxy treats it
+    // as a local connection failure and retries it up to
+    // :ref:`max_connect_attempts
+    // <envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.max_connect_attempts>`.
+    // Since a long wait says the connection pool is saturated rather than that the host failed,
+    // the failure is not reported to outlier detection. A retry may return to the same saturated
+    // connection pool unless the retry policy skips previously attempted hosts. Each one is counted
+    // in the cluster's ``upstream_rq_pending_timeout`` statistic.
+    //
+    // This timeout is separate from :ref:`connect_timeout
+    // <envoy_v3_api_field_config.cluster.v3.Cluster.connect_timeout>`, which bounds one connection
+    // attempt, and from the route's
+    // :ref:`per_try_timeout <envoy_v3_api_field_config.route.v3.RetryPolicy.per_try_timeout>`,
+    // which starts only once the request has a connection. A cluster that sets it at or below
+    // ``connect_timeout`` is rejected, so that a request that starts a connection is still waiting
+    // when that connection's connect timeout fires: a host that never accepts is then charged as a
+    // connect failure through the connections that queued requests start.
+    google.protobuf.Duration pending_rq_timeout = 2
+        [(validate.rules).duration = {gte {nanos: 1000000}}];
   }
 
   reserved 12, 15, 7, 11, 35;

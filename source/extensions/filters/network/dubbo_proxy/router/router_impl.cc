@@ -333,6 +333,9 @@ void Router::UpstreamRequest::onPoolFailure(ConnectionPool::PoolFailureReason re
       host->outlierDetector().putResult(Upstream::Outlier::Result::LocalOriginConnectFailed);
     }
     parent_.callbacks_->continueDecoding();
+  } else if (reason == ConnectionPool::PoolFailureReason::PendingTimeout) {
+    // Also asynchronous, but it says the pool lacked capacity, so the host is not charged.
+    parent_.callbacks_->continueDecoding();
   }
 }
 
@@ -415,6 +418,12 @@ void Router::UpstreamRequest::onResetStream(ConnectionPool::PoolFailureReason re
         AppException(ResponseStatus::ServerError,
                      fmt::format("dubbo upstream request: connection failure '{}' due to timeout",
                                  upstream_host_->address()->asString())),
+        false);
+    break;
+  case ConnectionPool::PoolFailureReason::PendingTimeout:
+    parent_.callbacks_->sendLocalReply(
+        AppException(ResponseStatus::ServerError,
+                     fmt::format("dubbo upstream request: pending request timeout")),
         false);
     break;
   }
