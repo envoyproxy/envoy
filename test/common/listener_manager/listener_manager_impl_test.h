@@ -499,8 +499,9 @@ protected:
   }
 
   // Adds a listener on `::`, removes it while the workers keep its sockets open, and adds it back
-  // with ipv4_compat. Only with reuse port does the new listener open new sockets.
-  void testAddDrainingListenerWithIpv4CompatChange(bool reuse_port) {
+  // with ipv4_compat. Only with reuse port on both listeners and on the draining socket does the
+  // new listener open new sockets.
+  void testAddDrainingListenerWithIpv4CompatChange(bool reuse_port, bool socket_reuses_port) {
     constexpr absl::string_view listener_yaml = R"EOF(
 name: foo
 address:
@@ -520,7 +521,9 @@ filter_chains:
     EXPECT_CALL(*worker_, start(_, _, _));
     ASSERT_OK(manager_->startWorkers(guard_dog_, callback_.AsStdFunction()));
 
-    setSocketModes(*listener_factory_.socket_, /*v6only=*/true, reuse_port);
+    // A new socket binds beside the draining one only when both set SO_REUSEPORT.
+    const bool opens_new_sockets = reuse_port && socket_reuses_port;
+    setSocketModes(*listener_factory_.socket_, /*v6only=*/true, socket_reuses_port);
     ListenerHandle* listener_foo = expectListenerCreate(false, true);
     EXPECT_CALL(listener_factory_, createListenSocket(_, _, _, bind_type, _, 0));
     EXPECT_CALL(*worker_, addListener(_, _, _, _, _));
@@ -541,7 +544,7 @@ filter_chains:
     listener_foo->drain_manager_->drain_sequence_completion_();
 
     ListenerHandle* listener_foo2 = expectListenerCreate(false, true);
-    if (reuse_port) {
+    if (opens_new_sockets) {
       EXPECT_CALL(listener_factory_, createListenSocket(_, _, _, bind_type, _, 0));
     } else {
       EXPECT_CALL(*listener_factory_.socket_, duplicate());
@@ -551,7 +554,7 @@ filter_chains:
                                 "IPV6_V6ONLY mode differs from the ipv4_compat of the listener";
     const envoy::config::listener::v3::Listener updated =
         parseListenerFromV3Yaml(fmt::format(listener_yaml, true, reuse_port));
-    if (reuse_port) {
+    if (opens_new_sockets) {
       EXPECT_TRUE(addOrUpdateListener(updated));
     } else {
       EXPECT_LOG_CONTAINS("warn", warning, EXPECT_TRUE(addOrUpdateListener(updated)));

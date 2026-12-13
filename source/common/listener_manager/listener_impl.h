@@ -380,7 +380,8 @@ public:
   // the mode decides whether a socket on `::` accepts IPv4 connections. A socket bound to another
   // IPv6 address accepts only that address whatever its mode, and Linux sets the mode of such a
   // socket at bind while other platforms do not. A socket binds to an IPv4-mapped address only
-  // without the option, and a socket that forceV6() makes never sets it. The runtime guard
+  // without the option, and a socket that forceV6() or another socket interface makes may not set
+  // it. The runtime guard
   // envoy.reloadable_features.listener_socket_reuse_compares_v6only turns the comparison off.
   static bool comparesV6only(const Network::Address::Instance& address);
   // The value of a socket option that holds a flag, or nullopt when it cannot be read.
@@ -388,7 +389,11 @@ public:
 
   // Check whether a new listener can share sockets with this listener.
   bool hasCompatibleAddress(const ListenerImpl& other) const;
-  // Whether the sockets of every address of the listener set SO_REUSEPORT, read from the first.
+  // Whether the socket_options of an address set IPV6_V6ONLY, which then decides the mode of its
+  // sockets rather than ipv4_compat.
+  bool socketOptionsSetV6only(uint32_t address_index) const;
+  // Whether the sockets of every address of the listener set SO_REUSEPORT, as the first worker's
+  // socket of each address reads.
   bool socketsReusePort() const;
   // Check whether a new listener has duplicated listening address this listener.
   bool hasDuplicatedAddress(const ListenerImpl& other) const;

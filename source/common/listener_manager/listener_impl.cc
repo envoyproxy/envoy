@@ -27,6 +27,7 @@
 #include "source/common/network/address_impl.h"
 #include "source/common/network/connection_balancer_impl.h"
 #include "source/common/network/resolver_impl.h"
+#include "source/common/network/socket_interface.h"
 #include "source/common/network/socket_option_factory.h"
 #include "source/common/network/socket_option_impl.h"
 #include "source/common/network/udp_listener_impl.h"
@@ -1535,9 +1536,11 @@ bool ListenerImpl::getReusePortOrDefault(Server::Instance& server,
 }
 
 bool ListenerImpl::comparesV6only(const Network::Address::Instance& address) {
-  // A socket that forceV6() makes never sets IPV6_V6ONLY, so its mode does not follow the address.
+  // A socket that forceV6() makes never sets IPV6_V6ONLY, and the options of a socket that another
+  // socket interface makes may not follow the address either.
   return address.ip() != nullptr && address.ip()->ipv6() != nullptr &&
          address.ip()->isAnyAddress() && !Network::Address::forceV6() &&
+         &address.socketInterface() == &Network::SocketInterfaceSingleton::get() &&
          Runtime::runtimeFeatureEnabled(
              "envoy.reloadable_features.listener_socket_reuse_compares_v6only");
 }
@@ -1549,6 +1552,18 @@ std::optional<bool> ListenerImpl::socketFlag(Network::IoHandle& io_handle, int l
     return std::nullopt;
   }
   return value != 0;
+}
+
+bool ListenerImpl::socketOptionsSetV6only(uint32_t address_index) const {
+  const envoy::config::listener::v3::Listener& config = configInternal();
+  const auto& socket_options =
+      address_index > 0 && config.additional_addresses(address_index - 1).has_socket_options()
+          ? config.additional_addresses(address_index - 1).socket_options().socket_options()
+          : config.socket_options();
+  return std::any_of(socket_options.begin(), socket_options.end(),
+                     [](const envoy::config::core::v3::SocketOption& option) {
+                       return option.level() == IPPROTO_IPV6 && option.name() == IPV6_V6ONLY;
+                     });
 }
 
 bool ListenerImpl::socketsReusePort() const {
@@ -1584,12 +1599,15 @@ bool ListenerImpl::hasCompatibleAddress(const ListenerImpl& other) const {
   // the reuse port of its config.
   const bool compares_modes = bindToPort() && reuse_port_ && other.reuse_port_;
   auto other_addresses = other.addresses();
-  for (auto& addr : addresses()) {
+  for (uint32_t i = 0; i < addresses_.size(); i++) {
+    const Network::Address::InstanceConstSharedPtr& addr = addresses_[i];
+    // Equal socket options, which the third check requires, set the same mode on both sockets.
+    const bool compares_address_modes = compares_modes && !socketOptionsSetV6only(i);
     auto iter = std::find_if(other_addresses.begin(), other_addresses.end(),
-                             [this, &other, compares_modes,
+                             [this, &other, compares_address_modes,
                               &addr](const Network::Address::InstanceConstSharedPtr& other_addr) {
                                return *addr == *other_addr &&
-                                      !(compares_modes &&
+                                      !(compares_address_modes &&
                                         socketModesDiffer(socket_type_, *addr, *other_addr) &&
                                         socketsReusePort() && other.socketsReusePort());
                              });
@@ -1655,10 +1673,11 @@ absl::Status ListenerImpl::cloneSocketFactoryFrom(const ListenerImpl& other) {
   // port. The mode is read from the cloned socket, which an earlier listener or the hot restart
   // parent bound.
   if (bindToPort() && socket_type_ == Network::Socket::Type::Stream) {
-    for (const auto& address : addresses_) {
+    for (uint32_t i = 0; i < addresses_.size(); i++) {
+      const Network::Address::InstanceConstSharedPtr& address = addresses_[i];
       Network::ListenSocketFactory* socket_factory = other.listenSocketFactory(*address);
       // A listener that did not bind, which an update to bind_to_port clones, has no handle.
-      if (socket_factory == nullptr || !comparesV6only(*address) ||
+      if (socket_factory == nullptr || !comparesV6only(*address) || socketOptionsSetV6only(i) ||
           !socket_factory->getListenSocket(0)->isOpen()) {
         continue;
       }
