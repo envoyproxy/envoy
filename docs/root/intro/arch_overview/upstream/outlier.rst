@@ -66,7 +66,7 @@ to the host resets the consecutive count, so
 :ref:`outlier_detection.consecutive_local_origin_failure<envoy_v3_api_field_config.cluster.v3.OutlierDetection.consecutive_local_origin_failure>`
 reaches a threshold above 1 from lost connections only when several connections to the host close
 before another request gets an upstream stream. On HTTP/2 a close after a protocol error that Envoy
-detects still reports one error per request, while on HTTP/3 only a close after an HTTP/3 frame error
+detects still reports one error per request, while on HTTP/3 only a close after an ``H3_FRAME_ERROR``
 does. On HTTP/2 the requests that the upstream refuses after a GOAWAY are reset as refused streams
 and still report one error each.
 
