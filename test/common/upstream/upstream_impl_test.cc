@@ -8488,6 +8488,8 @@ protected:
         "@type": type.googleapis.com/envoy.extensions.clusters.dns.v3.DnsCluster
         all_addresses_in_single_endpoint: {}
         dns_refresh_rate: 5s
+        dns_failure_refresh_rate:
+          base_interval: 1s
         {}
     lb_policy: ROUND_ROBIN
     load_assignment:
@@ -8498,7 +8500,7 @@ protected:
   }
 
   // Sets up one resolver per name. The mock matches the newest expectation first, so the resolvers
-  // are created in reverse order to line up with the targets.
+  // are stored in reverse order of creation to line up with the targets.
   void setUpCluster(absl::string_view hold,
                     const std::vector<std::string>& names = {"foo.bar.com"}) {
     scoped_runtime_.mergeValues(
@@ -8530,7 +8532,8 @@ protected:
   }
 
   void respond(const std::list<std::string>& addresses, size_t target = 0) {
-    // Every completed resolution, a held one included, keeps the 5s refresh rate.
+    // Every completed resolution, a held one included, keeps the 5s refresh rate rather than the
+    // 1s failure refresh rate.
     EXPECT_CALL(*resolvers_[target]->timer_, enableTimer(std::chrono::milliseconds(5000), _));
     resolvers_[target]->dns_callback_(Network::DnsResolver::ResolutionStatus::Completed, "",
                                       TestUtility::makeDnsResponse(addresses));
@@ -8579,6 +8582,7 @@ TEST_P(DnsEmptyResponseHoldTest, KeepsHostsUntilHoldEnds) {
   respond({});
   EXPECT_EQ(hostsFor(2), hostCount());
   EXPECT_EQ(2, emptyUpdates());
+  EXPECT_EQ(3, stats().update_success_.value());
   EXPECT_EQ(updates_before_hold, member_updates_);
 
   simTime().advanceTimeWait(std::chrono::seconds(1));
@@ -8660,9 +8664,9 @@ TEST_P(DnsEmptyResponseHoldTest, FailureKeepsHostsAndHoldClock) {
   EXPECT_EQ(0, hostCount());
 }
 
-// Each DNS name keeps its own hold, so a name that keeps answering does not hold another name's
-// hosts. Logical DNS takes a single endpoint, so this runs for strict DNS only.
-TEST_P(DnsEmptyResponseHoldTest, HoldIsPerName) {
+// Each endpoint keeps its own hold, so an endpoint that keeps answering does not hold another
+// endpoint's hosts. Logical DNS takes a single endpoint, so this runs for strict DNS only.
+TEST_P(DnsEmptyResponseHoldTest, HoldIsPerEndpoint) {
   if (logical()) {
     GTEST_SKIP() << "logical DNS takes a single endpoint";
   }

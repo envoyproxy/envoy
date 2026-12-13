@@ -334,7 +334,7 @@ DnsClusterImpl::ResolveTarget::parseDnsResponse(const std::list<Network::DnsResp
 absl::Status DnsClusterImpl::ResolveTarget::updateLogicalDnsHosts(const ParsedDnsResponse& parsed) {
   if (parsed.address_list.empty()) {
     // Only empty_response_hold_time lets logical DNS accept a response with no addresses, and this
-    // one is past the hold, so the logical host goes.
+    // one is not held, so the logical host goes.
     if (logical_host_ == nullptr) {
       parent_.info_->configUpdateStats().update_no_rebuild_.inc();
       return absl::OkStatus();
