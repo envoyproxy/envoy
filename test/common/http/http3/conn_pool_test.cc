@@ -271,6 +271,13 @@ void Http3ConnPoolImplTest::createNewStream() {
 
 TEST_F(Http3ConnPoolImplTest, CreationAndNewStream) { createNewStream(); }
 
+// An HTTP/3 pool refuses to open an idle connection and creates none.
+TEST_F(Http3ConnPoolImplTest, OpenIdleConnectionNotSupported) {
+  initialize();
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::NotSupported, pool_->openIdleConnection());
+  EXPECT_TRUE(pool_->isIdle());
+}
+
 // The cluster that creates the persistent QUIC info can be removed while one of its HTTP/3 pools
 // still has active streams: the pool is only drained, and lives on until they end. Its connections
 // keep raw pointers into the info (clock, alarm factory, config), so the pool must keep the info

@@ -7235,6 +7235,15 @@ pub extern "C" fn envoy_dynamic_module_callback_http_span_get_span_id(
   false
 }
 
+static SPAN_IS_SAMPLED_RESULT: AtomicBool = AtomicBool::new(false);
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_http_span_is_sampled(
+  _span: abi::envoy_dynamic_module_type_span_envoy_ptr,
+) -> bool {
+  SPAN_IS_SAMPLED_RESULT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_http_span_spawn_child(
   _filter: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
@@ -7266,6 +7275,22 @@ fn test_span_set_tags_batch() {
 
   assert!(SET_TAG_BATCH_CALLED.load(Ordering::SeqCst));
   assert_eq!(SET_TAG_BATCH_COUNT.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn test_span_is_sampled() {
+  use std::sync::atomic::Ordering;
+
+  let envoy_filter = http::EnvoyHttpFilterImpl {
+    raw_ptr: std::ptr::null_mut(),
+  };
+  let span = envoy_filter
+    .get_active_span()
+    .expect("stub returns non-null");
+  SPAN_IS_SAMPLED_RESULT.store(true, Ordering::SeqCst);
+  assert!(span.is_sampled());
+  SPAN_IS_SAMPLED_RESULT.store(false, Ordering::SeqCst);
+  assert!(!span.is_sampled());
 }
 
 static NETWORK_CLOSE_CALLED: AtomicBool = AtomicBool::new(false);

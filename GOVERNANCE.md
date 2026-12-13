@@ -54,7 +54,7 @@ Envoy for the foreseeable future. You should have domain expertise and be extrem
   being actively covered by someone.
 * The on-call rotation is kept in [`tools/oncall/rotation.yaml`](tools/oncall/rotation.yaml), and
   is changed there (see its [README](tools/oncall/README.md)). Who is on-call, and who will be, is
-  shown [here](https://storage.googleapis.com/envoy-cncf-postsubmit/ci/index.html#/oncall), or you can
+  shown [here](https://www.envoyproxy.io/ci/#/oncall), or you can
   subscribe to the iCal feed
   [here](https://storage.googleapis.com/envoy-cncf-postsubmit/oncall/rotation.ics).
 

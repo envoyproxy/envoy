@@ -32,6 +32,9 @@ public:
 
   const Protobuf::ArenaOptions& arenaOptions() const override { return arena_options_; }
 
+  // A subclass that overrides decodeResource() must also say whether its decodes can be reused.
+  bool isDeterministic() const override { return true; }
+
 private:
   // Decoded resources are ephemeral; these arena options are optimized to reduce memory allocations
   // and memory fragmentation when decoding wire-encoded opaque resources rather than space

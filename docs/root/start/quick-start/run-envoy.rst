@@ -130,13 +130,8 @@ This option can only be specified once.
 
 Save the following snippet to ``envoy-override.yaml``:
 
-.. code-block:: yaml
-
-   admin:
-     address:
-       socket_address:
-         address: 127.0.0.1
-         port_value: 9902
+.. yamlinclude:: _include/envoy-override.yaml
+    :path: admin
 
 .. warning::
 

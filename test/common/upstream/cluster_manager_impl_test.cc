@@ -2020,6 +2020,14 @@ TEST_F(ClusterManagerImplTest, HttpPoolDataForwardsCallsToConnectionPool) {
   EXPECT_CALL(*pool_mock, hasActiveConnections()).WillOnce(Return(true));
   opt_cp.value().hasActiveConnections();
 
+  EXPECT_CALL(*pool_mock, openIdleConnection())
+      .WillOnce(Return(Http::ConnectionPool::OpenIdleConnectionResult::Opened))
+      .WillOnce(Return(Http::ConnectionPool::OpenIdleConnectionResult::Overflow));
+  EXPECT_EQ(Http::ConnectionPool::OpenIdleConnectionResult::Opened,
+            opt_cp.value().openIdleConnection());
+  EXPECT_EQ(Http::ConnectionPool::OpenIdleConnectionResult::Overflow,
+            opt_cp.value().openIdleConnection());
+
   ConnectionPool::Instance::IdleCb drained_cb = []() {};
   EXPECT_CALL(*pool_mock, addIdleCallback(_));
   opt_cp.value().addIdleCallback(drained_cb);
