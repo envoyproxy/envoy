@@ -1148,11 +1148,12 @@ Http::Status ConnectionImpl::dispatch(Buffer::Instance& data) {
     current_stream_id_.reset();
 
     if (glitch_close_pending_) {
-      // Submit the GOAWAY after the resets this input submitted, so they reach the peer before it.
+      // Submit the GOAWAY after the resets this slice submitted, so they reach the peer before it.
       // A reset deferred behind unsent response data is dropped, as on the other flood closes. The
       // error code of the GOAWAY makes onFrameSend() fail the send once the GOAWAY is written, so
       // the error is expected and dropped.
-      submitGoAway(glitch_close_last_stream_id_, http2::adapter::Http2ErrorCode::ENHANCE_YOUR_CALM);
+      submitGoAway(std::min(glitch_close_last_stream_id_, goaway_last_stream_id_),
+                   http2::adapter::Http2ErrorCode::ENHANCE_YOUR_CALM);
       (void)sendPendingFrames();
       return bufferFloodError("Too many glitches");
     }
@@ -1204,6 +1205,7 @@ int ConnectionImpl::onData(int32_t stream_id, const uint8_t* data, size_t len) {
 void ConnectionImpl::submitGoAway(int32_t last_stream_id,
                                   http2::adapter::Http2ErrorCode error_code) {
   adapter_->SubmitGoAway(last_stream_id, error_code, "");
+  goaway_last_stream_id_ = std::min(goaway_last_stream_id_, last_stream_id);
   stats_.goaway_sent_.inc();
 }
 
@@ -2091,8 +2093,7 @@ bool ConnectionImpl::Http2Visitor::OnFrameHeader(Http2StreamId stream_id, size_t
     if (mask_continuation_flags_) {
       // Retain only known flags per RFC 9113 §6.10 (only END_HEADERS is defined; all other flags
       // are reserved and must be ignored per §4.1).
-      static constexpr uint8_t CONTINUATION_END_HEADERS_FLAG = 0x04;
-      current_frame_.flags |= (flags & CONTINUATION_END_HEADERS_FLAG);
+      current_frame_.flags |= (flags & FLAG_END_HEADERS);
     } else {
       current_frame_.flags |= flags;
     }

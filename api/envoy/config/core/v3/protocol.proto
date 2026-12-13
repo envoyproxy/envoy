@@ -863,13 +863,11 @@ message Http2ProtocolOptions {
   //   limit the connection is closed with a protocol error instead, which is not counted. A
   //   client may open more streams than a low limit allows before it reads that frame, so keep the
   //   threshold above the streams a client opens in its first round trip;
-  // * a stream reset for an invalid HTTP message, when
-  //   :ref:`override_stream_error_on_invalid_http_message
+  // * a stream reset for an invalid HTTP message, when an invalid message resets only its stream,
+  //   as :ref:`override_stream_error_on_invalid_http_message
   //   <envoy_v3_api_field_config.core.v3.Http2ProtocolOptions.override_stream_error_on_invalid_http_message>`
-  //   is true, or is unset and the connection manager's
-  //   :ref:`stream_error_on_invalid_http_message
-  //   <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.stream_error_on_invalid_http_message>`
-  //   is true. Otherwise an invalid message closes the connection and is not counted;
+  //   and the settings it overrides decide. Otherwise an invalid message closes the connection
+  //   and is not counted;
   // * a stream reset because its headers exceed :ref:`max_request_headers_kb
   //   <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.max_request_headers_kb>`
   //   or :ref:`max_headers_count
@@ -887,24 +885,26 @@ message Http2ProtocolOptions {
   // Some resets are not counted. A stream reset by the client is counted by the connection
   // manager's premature reset check instead. That check also counts the resets above on the
   // streams the connection manager created, so either one can close the connection first. With
-  // ``oghttp2``, a stream whose single header field
-  // or whole header list exceeds ``max_request_headers_kb`` is reset by the library without
-  // notice to the codec, and ``CONTINUATION`` frames of a stream the library already reset are
-  // not reported. In builds with the universal header validator, the connection manager answers
+  // ``oghttp2``, a stream whose single header field or whole header list exceeds
+  // ``max_request_headers_kb`` is reset by the library without notice to the codec, and
+  // ``CONTINUATION`` frames of a stream the library already reset are not reported. In builds with the universal header validator, the connection manager answers
   // the requests that validator rejects, the underscore check included, and they are not counted.
   //
   // The score never decays: it sums every counted anomaly over the life of the connection.
   //
   // When the score first reaches ``(3 * glitch_threshold + 1) / 4``, in integer arithmetic, the
-  // data plane starts the connection manager's graceful drain of the connection. The drain sends
-  // the final ``GOAWAY`` frame after the :ref:`drain_timeout
+  // data plane starts the connection manager's graceful drain of the connection. The drain sends a
+  // ``GOAWAY`` frame without an error at once, sends the final ``GOAWAY`` frame after the
+  // :ref:`drain_timeout
   // <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.drain_timeout>`
-  // and closes the connection once its streams complete. The ``http2.glitch_drain`` counter is
-  // incremented when this starts a drain, and not when the connection is already draining.
+  // and closes the connection once its streams complete. On a reverse tunnel whose drain-aware
+  // connection manager sets ``enable_drain_with_goaway``, the first ``GOAWAY`` frame waits for
+  // its ``shutdown_notice_delay`` and is not sent without one. The ``http2.glitch_drain`` counter
+  // is incremented when this starts a drain, and not when the connection is already draining.
   //
   // When the score reaches the threshold, the data plane resets every stream that would receive
   // more headers, data, trailers or metadata, and refuses every new stream, until it has decoded
-  // the input buffer at hand. It then sends a ``GOAWAY`` frame with the ``ENHANCE_YOUR_CALM``
+  // the chunk of input it is processing. It then sends a ``GOAWAY`` frame with the ``ENHANCE_YOUR_CALM``
   // error code of `RFC 9113, sec. 7 <https://www.rfc-editor.org/rfc/rfc9113.html#section-7>`_,
   // closes the connection without decoding the rest of the input and increments the
   // ``http2.glitch_flood`` counter. An anomaly that takes the score to the threshold closes the

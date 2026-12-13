@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <list>
 #include <memory>
 #include <optional>
@@ -794,10 +795,14 @@ protected:
   // - onHeaders(), onBeginData() and StreamImpl::onMetadataDecoded() call
   //   resetIfGlitchClosePending(), which resets the stream once and decodes nothing;
   // - ConnectionImpl::onMetadataDecoded() drops connection-level metadata;
-  // - dispatch() sends a GOAWAY whose last stream ID is `glitch_close_last_stream_id_` once the
-  //   codec library returns from the current input, and closes the connection.
+  // - dispatch() sends a GOAWAY whose last stream ID is `glitch_close_last_stream_id_`, or that of
+  //   an earlier GOAWAY if lower, once the codec library returns from the current input slice,
+  //   and closes the connection.
   bool glitch_close_pending_ = false;
   int32_t glitch_close_last_stream_id_ = 0;
+  // The lowest last stream ID that submitGoAway() has sent. RFC 9113, sec. 6.8, forbids a later
+  // GOAWAY to raise it, and oghttp2 raises its highest received stream ID on any frame.
+  int32_t goaway_last_stream_id_ = std::numeric_limits<int32_t>::max();
 
   // For the flood mitigation to work the onSend callback must be called once for each outbound
   // frame. This is what the nghttp2 library is doing, however this is not documented. The

@@ -57,9 +57,9 @@ public:
   };
 
   // A `glitch_threshold` of 0 keeps no glitch score.
-  ProtocolConstraints(CodecStats& stats,
-                      const envoy::config::core::v3::Http2ProtocolOptions& http2_options,
-                      bool use_active_streams_for_limits, uint32_t glitch_threshold = 0);
+  explicit ProtocolConstraints(CodecStats& stats,
+                               const envoy::config::core::v3::Http2ProtocolOptions& http2_options,
+                               bool use_active_streams_for_limits, uint32_t glitch_threshold = 0);
 
   // Return ok status if no protocol constraints were violated.
   // Return error status of the first detected violation. Subsequent violations of constraints
@@ -114,8 +114,8 @@ public:
   // `glitchScoreEnabled()` is true.
   GlitchAction trackGlitch(uint32_t weight);
   // Track a HEADERS or CONTINUATION frame, and add to the glitch score when a header block ends
-  // after more than four CONTINUATION frames whose average payload is under 1 KiB. Only call this
-  // when `glitchScoreEnabled()` is true.
+  // after more than four CONTINUATION frames and less than 1 KiB of block payload, the HEADERS
+  // frame included, per CONTINUATION frame. Only call this when `glitchScoreEnabled()` is true.
   GlitchAction trackHeaderBlockFrame(uint8_t type, size_t length, bool end_headers);
 
   // ScopeTrackedObject
@@ -190,14 +190,15 @@ private:
 
   const bool use_active_streams_for_limits_;
 
-  // The glitch score, and the scores at which the connection closes and drains. A threshold of 0
-  // keeps no score. The fields are ordered to pack.
+  // The glitch fields are ordered to pack. A threshold of 0 keeps no score.
   bool glitch_drain_sent_ = false;
+  // The scores at which the connection closes and drains.
   const uint32_t glitch_threshold_;
   const uint32_t glitch_drain_score_;
-  // The CONTINUATION frames and the payload bytes of the header block being received.
+  // The CONTINUATION frames of the header block being received.
   uint32_t header_block_continuation_frames_ = 0;
   uint64_t glitch_score_ = 0;
+  // The payload bytes of the HEADERS and CONTINUATION frames of the header block being received.
   uint64_t header_block_length_ = 0;
 };
 

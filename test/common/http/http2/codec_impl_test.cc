@@ -5664,15 +5664,16 @@ protected:
     return go_aways;
   }
 
-  // Returns the stream ID of each RST_STREAM frame the server wrote that the client has not read.
-  std::vector<uint32_t> serverResetStreamIds() {
-    std::vector<uint32_t> stream_ids;
+  // Returns the stream ID and the error code of each RST_STREAM frame the server wrote that the
+  // client has not read.
+  std::vector<std::pair<uint32_t, uint32_t>> serverResets() {
+    std::vector<std::pair<uint32_t, uint32_t>> resets;
     for (const Http2Frame& frame : serverFrames()) {
-      if (frame.type() == Http2Frame::Type::RstStream) {
-        stream_ids.push_back(frame.streamId());
+      if (frame.type() == Http2Frame::Type::RstStream && frame.payloadSize() >= 4) {
+        resets.emplace_back(frame.streamId(), read32(frame, 0));
       }
     }
-    return stream_ids;
+    return resets;
   }
 
   // Returns each frame the server wrote that the client has not read.
@@ -5728,6 +5729,8 @@ protected:
   static constexpr uint32_t NoError = static_cast<uint32_t>(Http2Frame::ErrorCode::NoError);
   static constexpr uint32_t EnhanceYourCalm =
       static_cast<uint32_t>(Http2Frame::ErrorCode::EnhanceYourCalm);
+  static constexpr uint32_t RefusedStream =
+      static_cast<uint32_t>(Http2Frame::ErrorCode::RefusedStream);
 };
 
 INSTANTIATE_TEST_SUITE_P(
@@ -6109,8 +6112,7 @@ TEST_P(Http2CodecGlitchScoreTest, SplitHeaderBlockCounts) {
 }
 
 // A stream whose response ended but is still queued takes the deferred reset when more data
-// arrives after the threshold. The close sends the response and the GOAWAY, decodes no more data
-// and drops the deferred reset.
+// arrives after the threshold. The close decodes no more data and sends the GOAWAY.
 TEST_P(Http2CodecGlitchScoreTest, CloseWithDeferredResetOfQueuedResponse) {
   expect_buffered_data_on_teardown_ = true;
   stream_error_on_invalid_http_messaging_ = true;
@@ -6119,25 +6121,60 @@ TEST_P(Http2CodecGlitchScoreTest, CloseWithDeferredResetOfQueuedResponse) {
   driveToCompletion();
 
   expectAnyResets();
+  Stream* queued_stream = nullptr;
   EXPECT_CALL(request_decoder_, decodeHeaders_(_, false)).WillOnce([&]() {
     // Encoded during dispatch, so the response stays queued until dispatch ends.
+    queued_stream = &response_encoder_->getStream();
     TestResponseHeaderMapImpl response_headers{{":status", "200"}};
     response_encoder_->encodeHeaders(response_headers, false);
     Buffer::OwnedImpl body(std::string(1024, 'a'));
     response_encoder_->encodeData(body, true);
   });
-  EXPECT_CALL(server_stream_callbacks_, onResetStream(StreamResetReason::LocalReset, _))
-      .Times(AtLeast(1));
   EXPECT_CALL(request_decoder_, decodeData(_, _)).Times(0);
   EXPECT_TRUE(isBufferFloodError(dispatchToServer(
       {Http2Frame::makePostRequest(Http2Frame::makeClientStreamId(0), "example.com", "/"),
        invalidRequest(1), Http2Frame::makeDataFrame(Http2Frame::makeClientStreamId(0), "body")})));
+  // The stream is reset for the glitch score, and its deferred reset keeps it alive.
+  ASSERT_NE(nullptr, queued_stream);
+  EXPECT_EQ("http2.too_many_glitches", queued_stream->responseDetails());
   EXPECT_EQ(1, server_stats_store_.counter("http2.glitch_flood").value());
   EXPECT_THAT(serverGoAwayErrorCodes(), ElementsAre(EnhanceYourCalm));
-  EXPECT_THAT(serverResetStreamIds(), Not(Contains(Http2Frame::makeClientStreamId(0))));
 }
 
-// A body sent on a stream refused after the close reaches no decoder.
+// The GOAWAY of the close never raises the last stream ID of an earlier GOAWAY, even after the
+// client sends a frame on a higher stream, which oghttp2 counts as received.
+TEST_P(Http2CodecGlitchScoreTest, CloseGoAwayKeepsEarlierLastStreamId) {
+  expect_buffered_data_on_teardown_ = true;
+  glitch_threshold_ = 2;
+  initialize();
+  driveToCompletion();
+
+  expectAnyResets();
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false));
+  EXPECT_OK(dispatchToServer(
+      {Http2Frame::makePostRequest(Http2Frame::makeClientStreamId(0), "example.com", "/")}));
+  server_->goAway();
+
+  // A PRIORITY frame on an idle stream past the GOAWAY, then trailers of the open stream split
+  // into 17 CONTINUATION frames, which weigh 2 and reach the threshold.
+  std::vector<Http2Frame> frames = {
+      Http2Frame::makePriorityFrame(Http2Frame::makeClientStreamId(2), 0)};
+  for (Http2Frame& frame :
+       splitHeaderBlock(Http2Frame::makeHeadersFrameWithHeaders(Http2Frame::makeClientStreamId(0),
+                                                                {{"x-pad", std::string(40, 'a')}}),
+                        0, 17)) {
+    frames.push_back(std::move(frame));
+  }
+  EXPECT_TRUE(isBufferFloodError(dispatchToServer(frames)));
+  const std::vector<GoAway> go_aways = serverGoAways();
+  ASSERT_EQ(2, go_aways.size());
+  EXPECT_EQ(NoError, go_aways[0].error_code);
+  EXPECT_EQ(Http2Frame::makeClientStreamId(0), go_aways[0].last_stream_id);
+  EXPECT_EQ(EnhanceYourCalm, go_aways[1].error_code);
+  EXPECT_LE(go_aways[1].last_stream_id, go_aways[0].last_stream_id);
+}
+
+// A stream opened after the close is refused on the wire, and its body reaches no decoder.
 TEST_P(Http2CodecGlitchScoreTest, BodyOnStreamRefusedAfterCloseIsDropped) {
   expect_buffered_data_on_teardown_ = true;
   stream_error_on_invalid_http_messaging_ = true;
@@ -6153,7 +6190,8 @@ TEST_P(Http2CodecGlitchScoreTest, BodyOnStreamRefusedAfterCloseIsDropped) {
        Http2Frame::makePostRequest(Http2Frame::makeClientStreamId(1), "example.com", "/"),
        Http2Frame::makeDataFrame(Http2Frame::makeClientStreamId(1), "body",
                                  Http2Frame::DataFlags::EndStream)})));
-  EXPECT_EQ(0, server_stats_store_.counter("http2.headers_cb_no_stream").value());
+  EXPECT_THAT(serverResets(),
+              Contains(std::make_pair(Http2Frame::makeClientStreamId(1), RefusedStream)));
 }
 
 // A client connection keeps no score even when its options set a threshold.
