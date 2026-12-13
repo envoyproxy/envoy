@@ -43,8 +43,8 @@ void runStream(benchmark::State& state, const std::string& module_name,
   Stats::IsolatedStoreImpl stats_store;
   auto dynamic_module = newDynamicModule(testSharedObjectPath(module_name, language), false);
   RELEASE_ASSERT(dynamic_module.ok(), std::string(dynamic_module.status().message()));
-  auto stream_calls =
-      dynamic_module.value()->getFunctionPointer<uint64_t (*)()>("http_skipped_hooks_stream_calls");
+  auto stream_calls = dynamic_module.value()->getFunctionPointer<uint64_t (*)()>(
+      "http_disabled_hooks_stream_calls");
   auto config = newDynamicModuleHttpFilterConfig(
       "speed_test", filter_config, DefaultMetricsNamespace, false,
       std::move(dynamic_module.value()), *stats_store.createScope(""), context);
@@ -79,27 +79,26 @@ void runStream(benchmark::State& state, const std::string& module_name,
   }
 }
 
-// The configuration asks Envoy to skip all six skippable hooks, 63 being the OR of every
+// The configuration disables all six hooks a configuration can disable, 63 being the OR of every
 // envoy_dynamic_module_type_http_filter_skippable_hook bit.
-void bmStreamSkipsEverySkippableHook(benchmark::State& state) {
-  runStream(state, "http_skipped_hooks", "63");
+void bmStreamDisablesEverySkippableHook(benchmark::State& state) {
+  runStream(state, "http_disabled_hooks", "63");
 }
-BENCHMARK(bmStreamSkipsEverySkippableHook);
+BENCHMARK(bmStreamDisablesEverySkippableHook);
 
-// The configuration answers the query with no hook to skip, as a filter that reads bodies does.
-void bmStreamSkipsNoHook(benchmark::State& state) { runStream(state, "http_skipped_hooks", "0"); }
-BENCHMARK(bmStreamSkipsNoHook);
-
-// The module does not export the query, as a module built before it existed.
-void bmStreamWithoutSkippedHooksQuery(benchmark::State& state) { runStream(state, "no_op", ""); }
-BENCHMARK(bmStreamWithoutSkippedHooksQuery);
+// The configuration disables no hook, as a filter that reads bodies does, which is what a module
+// that never calls envoy_dynamic_module_callback_http_filter_config_disable_hooks gets.
+void bmStreamDisablesNoHook(benchmark::State& state) {
+  runStream(state, "http_disabled_hooks", "0");
+}
+BENCHMARK(bmStreamDisablesNoHook);
 
 // A Rust SDK module whose filters answer every hook with Continue and count the calls into them,
-// and whose configuration skips all six skippable hooks through HttpFilterConfig::skipped_hooks.
-void bmRustStreamSkipsEverySkippableHook(benchmark::State& state) {
-  runStream(state, "http_skipped_hooks", "63", "rust");
+// and whose configuration disables all six hooks through EnvoyHttpFilterConfig::disable_hooks.
+void bmRustStreamDisablesEverySkippableHook(benchmark::State& state) {
+  runStream(state, "http_disabled_hooks", "63", "rust");
 }
-BENCHMARK(bmRustStreamSkipsEverySkippableHook);
+BENCHMARK(bmRustStreamDisablesEverySkippableHook);
 
 } // namespace
 } // namespace HttpFilters

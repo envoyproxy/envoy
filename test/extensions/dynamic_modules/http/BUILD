@@ -98,14 +98,14 @@ envoy_extension_cc_dyn_module_test(
     name = "filter_test",
     srcs = ["filter_test.cc"],
     data = [
-        "//test/extensions/dynamic_modules/test_data/c:http_skipped_hooks",
+        "//test/extensions/dynamic_modules/test_data/c:http_disabled_hooks",
         "//test/extensions/dynamic_modules/test_data/c:no_op",
         "//test/extensions/dynamic_modules/test_data/c:no_op_no_optional_abi",
         "//test/extensions/dynamic_modules/test_data/go:http",
         "//test/extensions/dynamic_modules/test_data/go:http_integration_test",
         "//test/extensions/dynamic_modules/test_data/rust:http",
+        "//test/extensions/dynamic_modules/test_data/rust:http_disabled_hooks",
         "//test/extensions/dynamic_modules/test_data/rust:http_integration_test",
-        "//test/extensions/dynamic_modules/test_data/rust:http_skipped_hooks",
         "//test/extensions/dynamic_modules/test_data/rust:no_op",
     ] + select({
         "//bazel:asan_build": [],
@@ -240,9 +240,8 @@ envoy_cc_benchmark_dyn_module_binary(
     name = "filter_speed_test",
     srcs = ["filter_speed_test.cc"],
     data = [
-        "//test/extensions/dynamic_modules/test_data/c:http_skipped_hooks",
-        "//test/extensions/dynamic_modules/test_data/c:no_op",
-        "//test/extensions/dynamic_modules/test_data/rust:http_skipped_hooks",
+        "//test/extensions/dynamic_modules/test_data/c:http_disabled_hooks",
+        "//test/extensions/dynamic_modules/test_data/rust:http_disabled_hooks",
     ],
     rbe_pool = {"build": "linux_x64_small"},
     deps = [

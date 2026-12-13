@@ -1,22 +1,28 @@
 // An HTTP filter module that counts the calls Envoy makes into its per-stream event hooks. The
-// filter config is the decimal set of hooks the configuration asks Envoy to skip through
-// envoy_dynamic_module_on_http_filter_config_get_skipped_hooks.
+// filter config is a comma separated list of decimal sets of hooks, and the configuration passes
+// each set to envoy_dynamic_module_callback_http_filter_config_disable_hooks in turn while it is
+// created.
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "source/extensions/dynamic_modules/abi/abi.h"
 
-// Calls into the six hooks a configuration can skip, the response headers, the request and
+// Calls into the six hooks a configuration can disable, the response headers, the request and
 // response body, the request and response trailers and the stream complete hooks.
 static uint64_t skippable_hook_calls = 0;
 // Calls into every per-stream hook, from the filter creation to its destruction.
 static uint64_t stream_hook_calls = 0;
+// What envoy_dynamic_module_callback_http_filter_config_disable_hooks returned to the last call of
+// the last configuration this module created.
+static bool last_disable_hooks_result = false;
 
 // The tests read the counters through the module handle and compare them before and after a stream.
-uint64_t http_skipped_hooks_skippable_calls(void) { return skippable_hook_calls; }
-uint64_t http_skipped_hooks_stream_calls(void) { return stream_hook_calls; }
+uint64_t http_disabled_hooks_skippable_calls(void) { return skippable_hook_calls; }
+uint64_t http_disabled_hooks_stream_calls(void) { return stream_hook_calls; }
+bool http_disabled_hooks_last_disable_result(void) { return last_disable_hooks_result; }
 
 envoy_dynamic_module_type_abi_version_module_ptr envoy_dynamic_module_on_program_init(void) {
   return envoy_dynamic_modules_abi_version;
@@ -33,17 +39,15 @@ envoy_dynamic_module_on_http_filter_config_new(
   if (config.length > 0) {
     memcpy(text, config.ptr, config.length);
   }
-  uint64_t* skipped_hooks = malloc(sizeof(uint64_t));
-  if (skipped_hooks == NULL) {
-    return NULL;
-  }
-  *skipped_hooks = strtoull(text, NULL, 10);
-  return skipped_hooks;
-}
-
-uint64_t envoy_dynamic_module_on_http_filter_config_get_skipped_hooks(
-    envoy_dynamic_module_type_http_filter_config_module_ptr filter_config_ptr) {
-  return *(const uint64_t*)filter_config_ptr;
+  const char* next = text;
+  do {
+    char* end = NULL;
+    last_disable_hooks_result = envoy_dynamic_module_callback_http_filter_config_disable_hooks(
+        filter_config_envoy_ptr, strtoull(next, &end, 10));
+    next = *end == ',' ? end + 1 : NULL;
+  } while (next != NULL);
+  // The module keeps no configuration, but Envoy takes a null configuration as a failure.
+  return malloc(1);
 }
 
 void envoy_dynamic_module_on_http_filter_config_destroy(

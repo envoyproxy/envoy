@@ -88,7 +88,7 @@ test_program(name = "no_http_filter_response_body")
 
 test_program(name = "no_http_filter_response_trailers")
 
-test_program(name = "http_skipped_hooks")
+test_program(name = "http_disabled_hooks")
 
 test_program(name = "program_global")
 

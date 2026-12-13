@@ -110,28 +110,6 @@ pub trait HttpFilterConfig<EHF: EnvoyHttpFilter>: Sync {
     panic!("not implemented");
   }
 
-  /// Returns the per-stream hooks that Envoy may skip for every [`HttpFilter`] this configuration
-  /// creates, as the bitwise OR of [`abi::envoy_dynamic_module_type_http_filter_skippable_hook`]
-  /// values. Envoy calls this once, right after the configuration is created. It does not call a
-  /// skipped hook, and goes on with the stream as if the hook had returned `Continue`, which saves
-  /// a call into the module for the response headers, each body chunk, each set of trailers and
-  /// each stream end.
-  ///
-  /// The SDK cannot see which [`HttpFilter`] methods a filter overrides, so the default is `0`,
-  /// which skips nothing. Name a hook only when every filter this configuration creates answers it
-  /// with `Continue` and does nothing else, as the trait's default method does. A filter wrapped in
-  /// [`crate::CatchUnwind`] qualifies when the filter it wraps does. Envoy does not call a named
-  /// hook even when a filter implements it, so that work is silently lost. A skipped hook continues
-  /// its direction, so a filter that can stop a direction, such as one whose `on_request_headers`
-  /// waits for a callout, must not skip that direction's later hooks. The value holds for every
-  /// filter, whatever per-route configuration it resolves. Return only bits the enum defines,
-  /// since Envoy skips nothing for a value that holds any other bit. The
-  /// `assert_skipped_hooks_are_no_ops` test helper of the `mock` feature checks a filter, the one
-  /// inside a [`crate::CatchUnwind`] for a wrapped filter, against the returned value.
-  fn skipped_hooks(&self) -> u64 {
-    0
-  }
-
   /// This is called when the new event is scheduled via the
   /// [`EnvoyHttpFilterConfigScheduler::commit`] for this [`HttpFilterConfig`].
   ///
@@ -265,8 +243,8 @@ pub trait HttpFilterConfig<EHF: EnvoyHttpFilter>: Sync {
 /// `on_stream_complete` and the callout stream hooks included. A panic in `on_stream_complete`, in
 /// a watermark hook or in `on_local_reply` is only logged, and the filter keeps running.
 ///
-/// Envoy calls every hook unless the configuration's [`HttpFilterConfig::skipped_hooks`] names
-/// it, and never calls a named one.
+/// Envoy calls every hook unless the configuration disabled it with
+/// [`EnvoyHttpFilterConfig::disable_hooks`], and never calls a disabled one.
 pub trait HttpFilter<EHF: EnvoyHttpFilter> {
   /// This is called when the request headers are received.
   /// The `envoy_filter` can be used to interact with the underlying Envoy filter object.
@@ -488,10 +466,10 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
   }
 }
 
-/// Checks a value of [`HttpFilterConfig::skipped_hooks`] against a filter the configuration
-/// creates, for a module's unit tests.
+/// Checks a set of hooks for [`EnvoyHttpFilterConfig::disable_hooks`] against a filter the
+/// configuration creates, for a module's unit tests.
 ///
-/// It calls each hook that `skipped_hooks` names on `filter`, the response headers and body hooks
+/// It calls each hook that `disabled_hooks` names on `filter`, the response headers and body hooks
 /// once with `end_of_stream` false and once with it true, through a [`MockEnvoyHttpFilter`] that
 /// expects no call. It panics when a named hook returns anything but `Continue` or calls into
 /// Envoy, which covers a filter that changes the response headers or reads, buffers or rewrites a
@@ -502,51 +480,51 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
 /// wrapper catches the panic of an unexpected call into the mock, and its `on_stream_complete`
 /// returns nothing the check could read.
 #[cfg(any(test, feature = "mock"))]
-pub fn assert_skipped_hooks_are_no_ops(
-  skipped_hooks: u64,
+pub fn assert_disabled_hooks_are_no_ops(
+  disabled_hooks: u64,
   filter: &dyn HttpFilter<MockEnvoyHttpFilter>,
 ) {
   use abi::envoy_dynamic_module_type_http_filter_skippable_hook as Hook;
-  let skips = |hook: Hook| (skipped_hooks & hook as u64) != 0;
+  let disabled = |hook: Hook| (disabled_hooks & hook as u64) != 0;
   let mut envoy_filter = MockEnvoyHttpFilter::default();
   for end_of_stream in [false, true] {
-    if skips(Hook::ResponseHeaders) {
+    if disabled(Hook::ResponseHeaders) {
       assert_eq!(
         filter.on_response_headers(&mut envoy_filter, end_of_stream),
         abi::envoy_dynamic_module_type_on_http_filter_response_headers_status::Continue,
-        "on_response_headers is skipped but does not return Continue"
+        "on_response_headers is disabled but does not return Continue"
       );
     }
-    if skips(Hook::RequestBody) {
+    if disabled(Hook::RequestBody) {
       assert_eq!(
         filter.on_request_body(&mut envoy_filter, end_of_stream),
         abi::envoy_dynamic_module_type_on_http_filter_request_body_status::Continue,
-        "on_request_body is skipped but does not return Continue"
+        "on_request_body is disabled but does not return Continue"
       );
     }
-    if skips(Hook::ResponseBody) {
+    if disabled(Hook::ResponseBody) {
       assert_eq!(
         filter.on_response_body(&mut envoy_filter, end_of_stream),
         abi::envoy_dynamic_module_type_on_http_filter_response_body_status::Continue,
-        "on_response_body is skipped but does not return Continue"
+        "on_response_body is disabled but does not return Continue"
       );
     }
   }
-  if skips(Hook::RequestTrailers) {
+  if disabled(Hook::RequestTrailers) {
     assert_eq!(
       filter.on_request_trailers(&mut envoy_filter),
       abi::envoy_dynamic_module_type_on_http_filter_request_trailers_status::Continue,
-      "on_request_trailers is skipped but does not return Continue"
+      "on_request_trailers is disabled but does not return Continue"
     );
   }
-  if skips(Hook::ResponseTrailers) {
+  if disabled(Hook::ResponseTrailers) {
     assert_eq!(
       filter.on_response_trailers(&mut envoy_filter),
       abi::envoy_dynamic_module_type_on_http_filter_response_trailers_status::Continue,
-      "on_response_trailers is skipped but does not return Continue"
+      "on_response_trailers is disabled but does not return Continue"
     );
   }
-  if skips(Hook::StreamComplete) {
+  if disabled(Hook::StreamComplete) {
     filter.on_stream_complete(&mut envoy_filter);
   }
 }
@@ -617,6 +595,29 @@ pub trait EnvoyHttpFilterConfig {
     name: &str,
     sds_config_source: Option<&str>,
   ) -> Option<EnvoyGenericSecretId>;
+
+  /// Tells Envoy not to call some per-stream hooks for every [`HttpFilter`] this configuration
+  /// creates, given as the bitwise OR of
+  /// [`abi::envoy_dynamic_module_type_http_filter_skippable_hook`] values. Envoy does not call a
+  /// disabled hook, and goes on with the stream as if the hook had returned `Continue`, which
+  /// saves a call into the module for the response headers, each body chunk, each set of trailers
+  /// and each stream end. A call adds its hooks to those that earlier calls disabled.
+  ///
+  /// The SDK cannot see which [`HttpFilter`] methods a filter overrides, so it disables nothing on
+  /// its own. Disable a hook only when every filter this configuration creates answers it with
+  /// `Continue` and does nothing else, as the trait's default method does. A filter wrapped in
+  /// [`crate::CatchUnwind`] qualifies when the filter it wraps does. Envoy does not call a disabled
+  /// hook even when a filter implements it, so that work is silently lost. A disabled hook
+  /// continues its direction, so a filter that can stop a direction, such as one whose
+  /// `on_request_headers` waits for a callout, must not disable that direction's later hooks. The
+  /// hooks stay disabled for every filter, whatever per-route configuration it resolves. The
+  /// `assert_disabled_hooks_are_no_ops` test helper of the `mock` feature checks a filter, the one
+  /// inside a [`crate::CatchUnwind`] for a wrapped filter, against a set of hooks.
+  ///
+  /// This can only be called while the filter config is being created, i.e. from
+  /// [`HttpFilterConfig`]'s constructor. Returns `false` and disables nothing when called at any
+  /// other time, or when `hooks` holds a bit that the Envoy running the module does not define.
+  fn disable_hooks(&mut self, hooks: u64) -> bool;
 
   /// Get the current value of a previously subscribed generic secret from the config context.
   ///
@@ -916,6 +917,14 @@ impl EnvoyHttpFilterConfig for EnvoyHttpFilterConfigImpl {
       None
     } else {
       Some(EnvoyGenericSecretId(id))
+    }
+  }
+
+  fn disable_hooks(&mut self, hooks: u64) -> bool {
+    // Passed on as is, so a value with a bit Envoy does not define disables nothing there, rather
+    // than the bits this SDK defines.
+    unsafe {
+      abi::envoy_dynamic_module_callback_http_filter_config_disable_hooks(self.raw_ptr, hooks)
     }
   }
 
@@ -5145,23 +5154,6 @@ ffi_export! {
   ) {
     crate::drop_wrapped_c_void_ptr!(config_ptr, HttpFilterConfig<EnvoyHttpFilterImpl>);
   }
-}
-
-ffi_export! {
-  /// # Safety
-  ///
-  /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
-  /// by the Envoy dynamic module ABI.
-  unsafe fn envoy_dynamic_module_on_http_filter_config_get_skipped_hooks(
-    config_ptr: abi::envoy_dynamic_module_type_http_filter_config_module_ptr,
-  ) -> u64 {
-    // Passed on as is, so a value with a bit Envoy does not define skips nothing there, rather than
-    // the bits this SDK defines.
-    let config = config_ptr as *const *const dyn HttpFilterConfig<EnvoyHttpFilterImpl>;
-    (**config).skipped_hooks()
-  }
-  // Skipping nothing keeps every hook, which is safe whatever the filters implement.
-  on_panic = 0
 }
 
 ffi_export! {

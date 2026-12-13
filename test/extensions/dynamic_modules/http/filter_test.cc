@@ -25,6 +25,7 @@
 #include "test/test_common/struct_matchers.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
 
 using testing::_;
@@ -259,10 +260,10 @@ TEST_P(DynamicModuleTestLanguages, NullInModuleFilterEncodePassesThrough) {
   filter->onDestroy();
 }
 
-// Tests of envoy_dynamic_module_on_http_filter_config_get_skipped_hooks. The http_skipped_hooks
-// module takes the set of hooks to skip as its filter config and counts the calls Envoy makes into
-// its hooks.
-class DynamicModuleHttpSkippedHooksTest : public testing::Test {
+// Tests of envoy_dynamic_module_callback_http_filter_config_disable_hooks. The http_disabled_hooks
+// module takes the sets of hooks to disable as its filter config and counts the calls Envoy makes
+// into its hooks.
+class DynamicModuleHttpDisabledHooksTest : public testing::Test {
 public:
   static constexpr uint64_t EverySkippableHook =
       envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody |
@@ -277,14 +278,21 @@ public:
                                                    const std::string& language = "c") {
     auto dynamic_module = newDynamicModule(testSharedObjectPath(module_name, language), false);
     RELEASE_ASSERT(dynamic_module.ok(), std::string(dynamic_module.status().message()));
-    if (module_name == "http_skipped_hooks") {
+    if (module_name == "http_disabled_hooks") {
       auto skippable_calls = dynamic_module.value()->getFunctionPointer<uint64_t (*)()>(
-          "http_skipped_hooks_skippable_calls");
+          "http_disabled_hooks_skippable_calls");
       RELEASE_ASSERT(skippable_calls.ok(), std::string(skippable_calls.status().message()));
       skippable_calls_ = skippable_calls.value();
+      if (language == "c") {
+        auto last_disable_result = dynamic_module.value()->getFunctionPointer<bool (*)()>(
+            "http_disabled_hooks_last_disable_result");
+        RELEASE_ASSERT(last_disable_result.ok(),
+                       std::string(last_disable_result.status().message()));
+        last_disable_result_ = last_disable_result.value();
+      }
     }
     auto config = newDynamicModuleHttpFilterConfig(
-        "skipped_hooks", filter_config, DefaultMetricsNamespace, false,
+        "disabled_hooks", filter_config, DefaultMetricsNamespace, false,
         std::move(dynamic_module.value()), *stats_store_.createScope(""), context_);
     RELEASE_ASSERT(config.ok(), std::string(config.status().message()));
     return config.value();
@@ -300,7 +308,7 @@ public:
   }
 
   // Drives a stream with a body and trailers in both directions and returns the calls the module
-  // saw into the hooks a configuration can skip.
+  // saw into the hooks a configuration can disable.
   uint64_t skippableCallsOfStream(const DynamicModuleHttpFilterConfigSharedPtr& config) {
     const uint64_t before = skippable_calls_();
     auto filter = newFilter(config);
@@ -322,7 +330,7 @@ public:
     return calls;
   }
 
-  // Expects every hook a configuration can skip to be resolved.
+  // Expects every hook a configuration can disable to be resolved.
   static void expectEveryHook(const DynamicModuleHttpFilterConfig& config) {
     EXPECT_NE(nullptr, config.on_http_filter_request_body_);
     EXPECT_NE(nullptr, config.on_http_filter_request_trailers_);
@@ -337,20 +345,57 @@ public:
   NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks_;
   NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks_;
   uint64_t (*skippable_calls_)() = nullptr;
+  bool (*last_disable_result_)() = nullptr;
 };
 
-TEST_F(DynamicModuleHttpSkippedHooksTest, SkippedHooksAreNotCalled) {
-  // A configuration that skips hooks says which when it loads.
+TEST_F(DynamicModuleHttpDisabledHooksTest, DisabledHooksAreNotCalled) {
+  // A configuration that disables hooks says which when it loads.
   DynamicModuleHttpFilterConfigSharedPtr config;
-  EXPECT_LOG_CONTAINS("info",
-                      "dynamic module http filter config 'skipped_hooks' skips the hooks 0x3f",
-                      config = newConfig("http_skipped_hooks", std::to_string(EverySkippableHook)));
+  EXPECT_LOG_CONTAINS(
+      "info", "dynamic module http filter config 'disabled_hooks' disables the hooks 0x3f",
+      config = newConfig("http_disabled_hooks", std::to_string(EverySkippableHook)));
+  EXPECT_TRUE(last_disable_result_());
   EXPECT_EQ(0U, skippableCallsOfStream(config));
-  // The same module keeps every hook for a configuration that skips none of them.
-  EXPECT_EQ(6U, skippableCallsOfStream(newConfig("http_skipped_hooks", "0")));
+  // The same module keeps every hook for a configuration that disables none of them.
+  config = newConfig("http_disabled_hooks", "0");
+  EXPECT_TRUE(last_disable_result_());
+  expectEveryHook(*config);
+  EXPECT_EQ(6U, skippableCallsOfStream(config));
 }
 
-TEST_F(DynamicModuleHttpSkippedHooksTest, EachHookIsSkippedOnItsOwn) {
+// Each call adds its hooks to those of the configuration's earlier calls, and a refused call
+// leaves the hooks the earlier calls disabled.
+TEST_F(DynamicModuleHttpDisabledHooksTest, CallsAddUp) {
+  auto config = newConfig("http_disabled_hooks", "1,2,4,8,16,32");
+  EXPECT_TRUE(last_disable_result_());
+  EXPECT_EQ(0U, skippableCallsOfStream(config));
+
+  config = newConfig("http_disabled_hooks",
+                     absl::StrCat(envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody,
+                                  ",", EverySkippableHook + 1));
+  EXPECT_FALSE(last_disable_result_());
+  EXPECT_EQ(nullptr, config->on_http_filter_request_body_);
+  EXPECT_NE(nullptr, config->on_http_filter_request_trailers_);
+  EXPECT_NE(nullptr, config->on_http_filter_response_headers_);
+  EXPECT_NE(nullptr, config->on_http_filter_response_body_);
+  EXPECT_NE(nullptr, config->on_http_filter_response_trailers_);
+  EXPECT_NE(nullptr, config->on_http_filter_stream_complete_);
+  EXPECT_EQ(5U, skippableCallsOfStream(config));
+}
+
+// Once the configuration is created, a call disables nothing, so no worker sees its hooks change.
+TEST_F(DynamicModuleHttpDisabledHooksTest, CallAfterTheConfigurationIsCreatedDisablesNothing) {
+  auto config = newConfig("http_disabled_hooks", "0");
+  EXPECT_LOG_CONTAINS("error",
+                      "dynamic module http filter config 'disabled_hooks' can only disable hooks "
+                      "while it is created",
+                      EXPECT_FALSE(envoy_dynamic_module_callback_http_filter_config_disable_hooks(
+                          config.get(), EverySkippableHook)));
+  expectEveryHook(*config);
+  EXPECT_EQ(6U, skippableCallsOfStream(config));
+}
+
+TEST_F(DynamicModuleHttpDisabledHooksTest, EachHookIsDisabledOnItsOwn) {
   for (const uint64_t hook :
        {envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody,
         envoy_dynamic_module_type_http_filter_skippable_hook_RequestTrailers,
@@ -359,7 +404,8 @@ TEST_F(DynamicModuleHttpSkippedHooksTest, EachHookIsSkippedOnItsOwn) {
         envoy_dynamic_module_type_http_filter_skippable_hook_ResponseTrailers,
         envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete}) {
     SCOPED_TRACE(hook);
-    auto config = newConfig("http_skipped_hooks", std::to_string(hook));
+    auto config = newConfig("http_disabled_hooks", std::to_string(hook));
+    EXPECT_TRUE(last_disable_result_());
     EXPECT_EQ(hook == envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody,
               config->on_http_filter_request_body_ == nullptr);
     EXPECT_EQ(hook == envoy_dynamic_module_type_http_filter_skippable_hook_RequestTrailers,
@@ -376,51 +422,53 @@ TEST_F(DynamicModuleHttpSkippedHooksTest, EachHookIsSkippedOnItsOwn) {
   }
 }
 
-TEST_F(DynamicModuleHttpSkippedHooksTest, UndefinedBitSkipsNothing) {
-  // A set that holds a bit this Envoy does not define skips nothing, even beside every defined bit,
-  // and says so when the configuration loads.
-  for (const uint64_t skipped_hooks :
+TEST_F(DynamicModuleHttpDisabledHooksTest, UndefinedBitDisablesNothing) {
+  // A set that holds a bit this Envoy does not define disables nothing, even beside every defined
+  // bit, and the call says so to the module and in the log.
+  for (const uint64_t hooks :
        {EverySkippableHook | (EverySkippableHook + 1), std::numeric_limits<uint64_t>::max()}) {
-    SCOPED_TRACE(skipped_hooks);
+    SCOPED_TRACE(hooks);
     DynamicModuleHttpFilterConfigSharedPtr config;
-    EXPECT_LOG_CONTAINS("warn", "which hold a bit this Envoy does not define, so it skips none",
-                        config = newConfig("http_skipped_hooks", std::to_string(skipped_hooks)));
+    EXPECT_LOG_CONTAINS("warn", "which hold a bit this Envoy does not define, so it disables none",
+                        config = newConfig("http_disabled_hooks", std::to_string(hooks)));
+    EXPECT_FALSE(last_disable_result_());
     expectEveryHook(*config);
     EXPECT_EQ(6U, skippableCallsOfStream(config));
   }
 }
 
-TEST_F(DynamicModuleHttpSkippedHooksTest, ModuleWithoutTheHookKeepsEveryHook) {
+TEST_F(DynamicModuleHttpDisabledHooksTest, ModuleThatDoesNotCallKeepsEveryHook) {
   for (const char* module_name : {"no_op", "no_op_no_optional_abi"}) {
     SCOPED_TRACE(module_name);
     expectEveryHook(*newConfig(module_name, std::to_string(EverySkippableHook)));
   }
 }
 
-// The Rust SDK's export reaches Envoy, so a Rust module skips the hooks its configuration names,
-// and a value with an undefined bit, which the SDK passes on as is, skips nothing.
-TEST_F(DynamicModuleHttpSkippedHooksTest, RustModuleSkipsTheHooksItsConfigurationNames) {
-  auto skipping = newConfig("http_skipped_hooks", std::to_string(EverySkippableHook), "rust");
-  EXPECT_EQ(nullptr, skipping->on_http_filter_request_body_);
-  EXPECT_EQ(nullptr, skipping->on_http_filter_request_trailers_);
-  EXPECT_EQ(nullptr, skipping->on_http_filter_response_headers_);
-  EXPECT_EQ(nullptr, skipping->on_http_filter_response_body_);
-  EXPECT_EQ(nullptr, skipping->on_http_filter_response_trailers_);
-  EXPECT_EQ(nullptr, skipping->on_http_filter_stream_complete_);
-  EXPECT_EQ(0U, skippableCallsOfStream(skipping));
+// The Rust SDK's EnvoyHttpFilterConfig::disable_hooks reaches Envoy, so a Rust module's
+// configuration disables the hooks it names, and a value with an undefined bit, which the SDK
+// passes on as is, disables nothing.
+TEST_F(DynamicModuleHttpDisabledHooksTest, RustModuleDisablesTheHooksItsConfigurationNames) {
+  auto disabling = newConfig("http_disabled_hooks", std::to_string(EverySkippableHook), "rust");
+  EXPECT_EQ(nullptr, disabling->on_http_filter_request_body_);
+  EXPECT_EQ(nullptr, disabling->on_http_filter_request_trailers_);
+  EXPECT_EQ(nullptr, disabling->on_http_filter_response_headers_);
+  EXPECT_EQ(nullptr, disabling->on_http_filter_response_body_);
+  EXPECT_EQ(nullptr, disabling->on_http_filter_response_trailers_);
+  EXPECT_EQ(nullptr, disabling->on_http_filter_stream_complete_);
+  EXPECT_EQ(0U, skippableCallsOfStream(disabling));
 
-  for (const uint64_t skipped_hooks : {uint64_t{0}, std::numeric_limits<uint64_t>::max()}) {
-    SCOPED_TRACE(skipped_hooks);
-    auto keeping = newConfig("http_skipped_hooks", std::to_string(skipped_hooks), "rust");
+  for (const uint64_t hooks : {uint64_t{0}, std::numeric_limits<uint64_t>::max()}) {
+    SCOPED_TRACE(hooks);
+    auto keeping = newConfig("http_disabled_hooks", std::to_string(hooks), "rust");
     expectEveryHook(*keeping);
     EXPECT_EQ(6U, skippableCallsOfStream(keeping));
   }
 }
 
-// A skipped hook leaves its direction continued, as a hook that returned Continue does, so a later
-// continueDecoding() or continueEncoding() stays a no-op for that direction only.
-TEST_F(DynamicModuleHttpSkippedHooksTest, SkippedHookContinuesItsDirection) {
-  auto config = newConfig("http_skipped_hooks", std::to_string(EverySkippableHook));
+// A disabled hook leaves its direction continued, as a hook that returned Continue does, so a
+// later continueDecoding() or continueEncoding() stays a no-op for that direction only.
+TEST_F(DynamicModuleHttpDisabledHooksTest, DisabledHookContinuesItsDirection) {
+  auto config = newConfig("http_disabled_hooks", std::to_string(EverySkippableHook));
   {
     auto filter = newFilter(config);
     Buffer::OwnedImpl data;
@@ -476,15 +524,15 @@ TEST_F(DynamicModuleHttpSkippedHooksTest, SkippedHookContinuesItsDirection) {
   }
 }
 
-// A skipped stream complete hook still marks the stream completed, so a module call that would
+// A disabled stream complete hook still marks the stream completed, so a module call that would
 // send, reset or continue the stream afterwards, such as one from a callout that ends later, is
 // dropped as it is when the hook runs.
-TEST_F(DynamicModuleHttpSkippedHooksTest, SkippedStreamCompleteStillCompletesTheStream) {
-  for (const uint64_t skipped_hooks :
+TEST_F(DynamicModuleHttpDisabledHooksTest, DisabledStreamCompleteStillCompletesTheStream) {
+  for (const uint64_t hooks :
        {uint64_t{0},
         uint64_t{envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete}}) {
-    SCOPED_TRACE(skipped_hooks);
-    auto filter = newFilter(newConfig("http_skipped_hooks", std::to_string(skipped_hooks)));
+    SCOPED_TRACE(hooks);
+    auto filter = newFilter(newConfig("http_disabled_hooks", std::to_string(hooks)));
     EXPECT_FALSE(filter->streamControlBlocked("reset"));
     filter->onStreamComplete();
     EXPECT_TRUE(filter->streamControlBlocked("reset"));
@@ -492,12 +540,12 @@ TEST_F(DynamicModuleHttpSkippedHooksTest, SkippedStreamCompleteStillCompletesThe
   }
 }
 
-// The scope that releases the getter scratch wraps only a call into the module, so a skipped hook
+// The scope that releases the getter scratch wraps only a call into the module, so a disabled hook
 // does no scope work, and a called hook still releases what a getter left outside a hook.
-TEST_F(DynamicModuleHttpSkippedHooksTest, HookScopeWrapsOnlyTheCall) {
-  for (const uint64_t skipped_hooks : {uint64_t{0}, EverySkippableHook}) {
-    SCOPED_TRACE(skipped_hooks);
-    auto filter = newFilter(newConfig("http_skipped_hooks", std::to_string(skipped_hooks)));
+TEST_F(DynamicModuleHttpDisabledHooksTest, HookScopeWrapsOnlyTheCall) {
+  for (const uint64_t disabled_hooks : {uint64_t{0}, EverySkippableHook}) {
+    SCOPED_TRACE(disabled_hooks);
+    auto filter = newFilter(newConfig("http_disabled_hooks", std::to_string(disabled_hooks)));
     Buffer::OwnedImpl data;
     TestRequestTrailerMapImpl request_trailers;
     TestResponseHeaderMapImpl response_headers{{":status", "200"}};
@@ -515,7 +563,7 @@ TEST_F(DynamicModuleHttpSkippedHooksTest, HookScopeWrapsOnlyTheCall) {
       filter->filter_state_scratch_.clear();
       filter->filter_state_scratch_.push_back("left by a getter outside a hook");
       hooks[i]();
-      EXPECT_EQ(skipped_hooks == 0 ? 0U : 1U, filter->filterStateScratchSizeForTest());
+      EXPECT_EQ(disabled_hooks == 0 ? 0U : 1U, filter->filterStateScratchSizeForTest());
     }
     filter->onDestroy();
   }
@@ -523,8 +571,8 @@ TEST_F(DynamicModuleHttpSkippedHooksTest, HookScopeWrapsOnlyTheCall) {
 
 // A filter whose module failed to create it still fails the request closed, and the response of a
 // local reply the module sent still passes through without continuing the encode direction.
-TEST_F(DynamicModuleHttpSkippedHooksTest, EarlierGuardsWinOverSkippedHooks) {
-  auto config = newConfig("http_skipped_hooks", std::to_string(EverySkippableHook));
+TEST_F(DynamicModuleHttpDisabledHooksTest, EarlierGuardsWinOverDisabledHooks) {
+  auto config = newConfig("http_disabled_hooks", std::to_string(EverySkippableHook));
   {
     auto filter = std::make_shared<DynamicModuleHttpFilter>(config, stats_store_.symbolTable(), 0);
     filter->setDecoderFilterCallbacks(decoder_callbacks_);
@@ -535,9 +583,9 @@ TEST_F(DynamicModuleHttpSkippedHooksTest, EarlierGuardsWinOverSkippedHooks) {
     filter->onDestroy();
   }
   {
-    // A configuration that skips nothing still never calls a hook of a filter the module failed to
-    // create.
-    auto keeping_config = newConfig("http_skipped_hooks", "0");
+    // A configuration that disables nothing still never calls a hook of a filter the module failed
+    // to create.
+    auto keeping_config = newConfig("http_disabled_hooks", "0");
     const uint64_t before = skippable_calls_();
     auto filter =
         std::make_shared<DynamicModuleHttpFilter>(keeping_config, stats_store_.symbolTable(), 0);
