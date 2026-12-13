@@ -81,10 +81,10 @@ void runStream(benchmark::State& state, const std::string& filter_config, uint64
   const uint64_t calls = stream_calls.value()() - calls_before;
   state.counters["module_calls"] =
       benchmark::Counter(static_cast<double>(calls), benchmark::Counter::kAvgIterations);
-  if (calls != expected_calls * streams) {
-    state.SkipWithError(absl::StrCat("the module saw ", calls, " calls in ", streams,
-                                     " streams, not ", expected_calls, " per stream"));
-  }
+  // The benchmark main ignores an error a benchmark reports, so the check aborts to fail the run.
+  RELEASE_ASSERT(calls == expected_calls * streams,
+                 absl::StrCat("the module saw ", calls, " calls in ", streams, " streams, not ",
+                              expected_calls, " per stream"));
 }
 
 // Every stream calls into the module to create the filter, for the request headers and to destroy

@@ -1234,7 +1234,8 @@ typedef enum envoy_dynamic_module_type_http_filter_stream_reset_reason {
  * envoy_dynamic_module_type_http_filter_skippable_hook names a per-stream HTTP filter event hook
  * that an HTTP filter configuration can disable through
  * envoy_dynamic_module_callback_http_filter_config_disable_hooks. Each value is one bit, so a set
- * of hooks is the bitwise OR of their values.
+ * of hooks is the bitwise OR of their values. The request headers hook cannot be disabled, since
+ * Envoy fails the request there when the module could not create the filter.
  */
 typedef enum envoy_dynamic_module_type_http_filter_skippable_hook {
   envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody = 0x1,
@@ -2243,7 +2244,8 @@ envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
  * Continue, so a configuration may only disable a hook whose implementation always returns Continue
  * and does nothing else. Disabling any other hook silently drops its work, such as changing the
  * response headers, reading or buffering a body, or the end of stream that the response headers,
- * body and trailers hooks report. A configuration that disables
+ * request and response body and request and response trailers hooks report. A configuration that
+ * disables
  * envoy_dynamic_module_on_http_filter_stream_complete learns that the stream ended only from
  * envoy_dynamic_module_on_http_filter_destroy. The module still exports every hook it disables,
  * since Envoy resolves them when it loads the configuration.
@@ -2254,7 +2256,8 @@ envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
  * configuration, whatever per-route configuration the filter resolves.
  *
  * This must be called on the main thread while envoy_dynamic_module_on_http_filter_config_new runs.
- * A call at any other time disables nothing and returns false. A call whose hooks hold a bit that
+ * A call at any other time disables nothing and returns false, and a call off the main thread also
+ * reports an Envoy bug. A call whose hooks hold a bit that
  * this Envoy's envoy_dynamic_module_type_http_filter_skippable_hook does not define also disables
  * nothing and returns false, and Envoy logs it, so a module built against a newer header learns
  * that this Envoy keeps calling those hooks. A module that calls this needs an Envoy that defines
@@ -2264,9 +2267,9 @@ envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
  * envoy_dynamic_module_on_http_filter_config_new received.
  * @param hooks is the bitwise OR of the envoy_dynamic_module_type_http_filter_skippable_hook values
  * of the hooks to disable.
- * @return false if Envoy refused the call and disabled none of the hooks, because
- * envoy_dynamic_module_on_http_filter_config_new had returned, the call was made off the main
- * thread or hooks holds a bit this Envoy does not define, and true otherwise, including for 0.
+ * @return true if Envoy accepted the call, including for 0, and false if it refused the call and
+ * disabled none of the hooks, because envoy_dynamic_module_on_http_filter_config_new had returned,
+ * the call was made off the main thread or hooks holds a bit this Envoy does not define.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_filter_config_disable_hooks(

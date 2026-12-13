@@ -402,7 +402,8 @@ TEST_F(DynamicModuleHttpDisabledHooksTest, CallOffTheMainThreadDisablesNothing) 
   EXPECT_EQ(0U, config->disabled_hooks_);
 }
 
-// Each configuration of one module disables its own hooks, so two live configurations keep apart.
+// Each configuration of one module disables its own hooks, so two live configurations stay
+// independent.
 TEST_F(DynamicModuleHttpDisabledHooksTest, ConfigurationsOfOneModuleKeepTheirOwnHooks) {
   auto disabling = newConfig("http_disabled_hooks", std::to_string(EverySkippableHook));
   auto keeping = newConfig("http_disabled_hooks", "0");

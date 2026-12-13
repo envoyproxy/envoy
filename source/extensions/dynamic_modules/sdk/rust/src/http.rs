@@ -621,9 +621,9 @@ pub trait EnvoyHttpFilterConfig {
   /// saves a call into the module for the response headers, each body chunk, each set of trailers
   /// and each stream end. A call adds its hooks to those that earlier calls disabled.
   ///
-  /// Disabling the response headers, body or trailers hooks also drops the end of stream they
-  /// report, and a filter whose configuration disables `on_stream_complete` learns that the stream
-  /// ended only when it is dropped.
+  /// Disabling the response headers hook, either body hook or either trailers hook also drops the
+  /// end of stream it reports, and a filter whose configuration disables `on_stream_complete`
+  /// learns that the stream ended only when it is dropped.
   ///
   /// The SDK cannot see which [`HttpFilter`] methods a filter overrides, so it disables nothing on
   /// its own. Disable a hook only when every filter this configuration creates answers it with
