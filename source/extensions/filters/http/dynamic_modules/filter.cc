@@ -62,13 +62,16 @@ bool DynamicModuleHttpFilter::streamControlBlocked(absl::string_view operation) 
 }
 
 void DynamicModuleHttpFilter::onStreamComplete() {
-  HookScope hook_scope(*this);
-  // The stream is already complete, so nothing the module sends or resets from here on reaches it.
+  // The stream is already complete, so nothing the module sends or resets from here on reaches it,
+  // whether or not the configuration skips the hook.
   stream_completed_ = true;
-  if (in_module_filter_ == nullptr) {
+  // The hook is null when the configuration skips it.
+  const auto on_stream_complete = config_->on_http_filter_stream_complete_;
+  if (in_module_filter_ == nullptr || on_stream_complete == nullptr) {
     return;
   }
-  config_->on_http_filter_stream_complete_(thisAsVoidPtr(), in_module_filter_);
+  HookScope hook_scope(*this);
+  on_stream_complete(thisAsVoidPtr(), in_module_filter_);
 }
 
 void DynamicModuleHttpFilter::onDestroy() {
@@ -159,13 +162,19 @@ FilterHeadersStatus DynamicModuleHttpFilter::decodeHeaders(RequestHeaderMap&, bo
 };
 
 FilterDataStatus DynamicModuleHttpFilter::decodeData(Buffer::Instance& chunk, bool end_of_stream) {
-  HookScope hook_scope(*this);
   if (in_module_filter_ == nullptr) {
     return FilterDataStatus::StopIterationNoBuffer;
   }
+  const auto on_request_body = config_->on_http_filter_request_body_;
+  if (on_request_body == nullptr) {
+    // The configuration skips this hook, so go on as if it returned Continue.
+    decode_in_continue_ = true;
+    return FilterDataStatus::Continue;
+  }
+  HookScope hook_scope(*this);
   current_request_body_ = &chunk;
   const envoy_dynamic_module_type_on_http_filter_request_body_status status =
-      config_->on_http_filter_request_body_(thisAsVoidPtr(), in_module_filter_, end_of_stream);
+      on_request_body(thisAsVoidPtr(), in_module_filter_, end_of_stream);
   current_request_body_ = nullptr;
   decode_in_continue_ =
       status == envoy_dynamic_module_type_on_http_filter_request_body_status_Continue;
@@ -173,12 +182,18 @@ FilterDataStatus DynamicModuleHttpFilter::decodeData(Buffer::Instance& chunk, bo
 };
 
 FilterTrailersStatus DynamicModuleHttpFilter::decodeTrailers(RequestTrailerMap&) {
-  HookScope hook_scope(*this);
   if (in_module_filter_ == nullptr) {
     return FilterTrailersStatus::StopIteration;
   }
+  const auto on_request_trailers = config_->on_http_filter_request_trailers_;
+  if (on_request_trailers == nullptr) {
+    // The configuration skips this hook, so go on as if it returned Continue.
+    decode_in_continue_ = true;
+    return FilterTrailersStatus::Continue;
+  }
+  HookScope hook_scope(*this);
   const envoy_dynamic_module_type_on_http_filter_request_trailers_status status =
-      config_->on_http_filter_request_trailers_(thisAsVoidPtr(), in_module_filter_);
+      on_request_trailers(thisAsVoidPtr(), in_module_filter_);
   decode_in_continue_ =
       status == envoy_dynamic_module_type_on_http_filter_request_trailers_status_Continue;
   return static_cast<FilterTrailersStatus>(status);
@@ -197,25 +212,37 @@ Filter1xxHeadersStatus DynamicModuleHttpFilter::encode1xxHeaders(ResponseHeaderM
 }
 
 FilterHeadersStatus DynamicModuleHttpFilter::encodeHeaders(ResponseHeaderMap&, bool end_of_stream) {
-  HookScope hook_scope(*this);
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
     return FilterHeadersStatus::Continue;
   }
+  const auto on_response_headers = config_->on_http_filter_response_headers_;
+  if (on_response_headers == nullptr) {
+    // The configuration skips this hook, so go on as if it returned Continue.
+    encode_in_continue_ = true;
+    return FilterHeadersStatus::Continue;
+  }
+  HookScope hook_scope(*this);
   const envoy_dynamic_module_type_on_http_filter_response_headers_status status =
-      config_->on_http_filter_response_headers_(thisAsVoidPtr(), in_module_filter_, end_of_stream);
+      on_response_headers(thisAsVoidPtr(), in_module_filter_, end_of_stream);
   encode_in_continue_ =
       status == envoy_dynamic_module_type_on_http_filter_response_headers_status_Continue;
   return static_cast<FilterHeadersStatus>(status);
 };
 
 FilterDataStatus DynamicModuleHttpFilter::encodeData(Buffer::Instance& chunk, bool end_of_stream) {
-  HookScope hook_scope(*this);
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
     return FilterDataStatus::Continue;
   }
+  const auto on_response_body = config_->on_http_filter_response_body_;
+  if (on_response_body == nullptr) {
+    // The configuration skips this hook, so go on as if it returned Continue.
+    encode_in_continue_ = true;
+    return FilterDataStatus::Continue;
+  }
+  HookScope hook_scope(*this);
   current_response_body_ = &chunk;
   const envoy_dynamic_module_type_on_http_filter_response_body_status status =
-      config_->on_http_filter_response_body_(thisAsVoidPtr(), in_module_filter_, end_of_stream);
+      on_response_body(thisAsVoidPtr(), in_module_filter_, end_of_stream);
   current_response_body_ = nullptr;
   encode_in_continue_ =
       status == envoy_dynamic_module_type_on_http_filter_response_body_status_Continue;
@@ -223,12 +250,18 @@ FilterDataStatus DynamicModuleHttpFilter::encodeData(Buffer::Instance& chunk, bo
 };
 
 FilterTrailersStatus DynamicModuleHttpFilter::encodeTrailers(ResponseTrailerMap&) {
-  HookScope hook_scope(*this);
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
     return FilterTrailersStatus::Continue;
   }
+  const auto on_response_trailers = config_->on_http_filter_response_trailers_;
+  if (on_response_trailers == nullptr) {
+    // The configuration skips this hook, so go on as if it returned Continue.
+    encode_in_continue_ = true;
+    return FilterTrailersStatus::Continue;
+  }
+  HookScope hook_scope(*this);
   const envoy_dynamic_module_type_on_http_filter_response_trailers_status status =
-      config_->on_http_filter_response_trailers_(thisAsVoidPtr(), in_module_filter_);
+      on_response_trailers(thisAsVoidPtr(), in_module_filter_);
   encode_in_continue_ =
       status == envoy_dynamic_module_type_on_http_filter_response_trailers_status_Continue;
   return static_cast<FilterTrailersStatus>(status);

@@ -10,6 +10,15 @@
 /// - Status-returning callbacks fail closed (apply the same fail-closed action as a panic).
 /// - Late async, event, and cleanup callbacks are silently skipped.
 ///
+/// An HTTP filter that panics in an asynchronous or event hook ends the stream, so the stream fails
+/// closed even when its configuration lets Envoy skip the later hooks that would otherwise fail it.
+/// A panic in `on_http_callout_done`, `on_scheduled` or a callout stream headers, data or trailers
+/// hook resets the stream from that hook. A panic in a callout stream complete or reset hook, or in
+/// a downstream watermark hook, schedules the reset instead, which the next scheduled event of the
+/// poisoned wrapper carries out, since those hooks can run inside the stream's own write or
+/// teardown. Until that event runs, a hook Envoy skips passes the stream on, and Envoy drops the
+/// reset once the stream has completed.
+///
 /// The filter is borrowed in place for each callback rather than moved out, so synchronous
 /// re-entrancy (Envoy calling back into the same wrapper while a callback is still on the stack,
 /// e.g. `on_stream_complete` fired inline while completing a response from `on_scheduled`) sees a
@@ -36,6 +45,8 @@ pub struct CatchUnwind<F> {
   filter: F,
   // Cell so the `&self` HTTP hooks can still mark the wrapper poisoned.
   poisoned: std::cell::Cell<bool>,
+  // Set when a panic scheduled a stream reset that the next `on_scheduled` carries out.
+  reset_scheduled: std::cell::Cell<bool>,
 }
 
 enum CatchError {
@@ -48,6 +59,7 @@ impl<F> CatchUnwind<F> {
     Self {
       filter,
       poisoned: std::cell::Cell::new(false),
+      reset_scheduled: std::cell::Cell::new(false),
     }
   }
 
@@ -151,7 +163,7 @@ use crate::buffer::EnvoyBuffer;
 // ---------------------------------------------------------------------------
 // HttpFilter
 // ---------------------------------------------------------------------------
-use crate::http::{EnvoyHttpFilter, HttpFilter};
+use crate::http::{EnvoyHttpFilter, EnvoyHttpFilterScheduler, HttpFilter};
 
 /// Fail-closed 500 response sent when an HTTP filter panics on the request path.
 pub(crate) fn send_500<EHF: EnvoyHttpFilter>(envoy: &mut EHF) {
@@ -170,6 +182,15 @@ pub(crate) fn reset_stream<EHF: EnvoyHttpFilter>(envoy: &mut EHF) {
     abi::envoy_dynamic_module_type_http_filter_stream_reset_reason::LocalReset,
     "filter panic",
   );
+}
+
+impl<F> CatchUnwind<F> {
+  /// Resets the HTTP stream from a scheduled event, which `on_scheduled` carries out once the
+  /// current callback has returned.
+  fn schedule_reset<EHF: EnvoyHttpFilter>(&self, envoy: &mut EHF) {
+    self.reset_scheduled.set(true);
+    envoy.new_scheduler().commit(0);
+  }
 }
 
 impl<EHF: EnvoyHttpFilter, F: HttpFilter<EHF>> HttpFilter<EHF> for CatchUnwind<F> {
@@ -346,10 +367,18 @@ impl<EHF: EnvoyHttpFilter, F: HttpFilter<EHF>> HttpFilter<EHF> for CatchUnwind<F
     }
   }
 
+  // The callout stream end hooks can run nested in another hook of this filter that resets a
+  // callout, so a panic in them schedules the reset, as the watermark hooks do, rather than
+  // resetting the stream from inside that call. Envoy drops a reset once the stream has completed.
   fn on_http_stream_complete(&self, envoy_filter: &mut EHF, stream_handle: u64) {
-    let _ = self.catch_or_skip_ref("on_http_stream_complete", |f| {
-      f.on_http_stream_complete(envoy_filter, stream_handle)
-    });
+    if matches!(
+      self.catch_or_skip_ref("on_http_stream_complete", |f| {
+        f.on_http_stream_complete(envoy_filter, stream_handle)
+      }),
+      Err(CatchError::Panicked)
+    ) {
+      self.schedule_reset(envoy_filter);
+    }
   }
 
   fn on_http_stream_reset(
@@ -358,30 +387,48 @@ impl<EHF: EnvoyHttpFilter, F: HttpFilter<EHF>> HttpFilter<EHF> for CatchUnwind<F
     stream_handle: u64,
     reset_reason: abi::envoy_dynamic_module_type_http_stream_reset_reason,
   ) {
-    let _ = self.catch_or_skip_ref("on_http_stream_reset", |f| {
-      f.on_http_stream_reset(envoy_filter, stream_handle, reset_reason)
-    });
-  }
-
-  fn on_scheduled(&self, envoy_filter: &mut EHF, event_id: u64) {
     if matches!(
-      self.catch_or_skip_ref("on_scheduled", |f| f.on_scheduled(envoy_filter, event_id)),
+      self.catch_or_skip_ref("on_http_stream_reset", |f| {
+        f.on_http_stream_reset(envoy_filter, stream_handle, reset_reason)
+      }),
       Err(CatchError::Panicked)
     ) {
-      reset_stream(envoy_filter);
+      self.schedule_reset(envoy_filter);
     }
   }
 
+  fn on_scheduled(&self, envoy_filter: &mut EHF, event_id: u64) {
+    match self.catch_or_skip_ref("on_scheduled", |f| f.on_scheduled(envoy_filter, event_id)) {
+      Err(CatchError::Panicked) => reset_stream(envoy_filter),
+      Err(CatchError::Poisoned) if self.reset_scheduled.replace(false) => {
+        reset_stream(envoy_filter)
+      },
+      _ => {},
+    }
+  }
+
+  // The watermark hooks run inside the codec's write of the downstream stream, so a panic there
+  // schedules the reset rather than resetting the stream under that write.
   fn on_downstream_above_write_buffer_high_watermark(&self, envoy_filter: &mut EHF) {
-    let _ = self.catch_or_skip_ref("on_downstream_above_write_buffer_high_watermark", |f| {
-      f.on_downstream_above_write_buffer_high_watermark(envoy_filter)
-    });
+    if matches!(
+      self.catch_or_skip_ref("on_downstream_above_write_buffer_high_watermark", |f| {
+        f.on_downstream_above_write_buffer_high_watermark(envoy_filter)
+      }),
+      Err(CatchError::Panicked)
+    ) {
+      self.schedule_reset(envoy_filter);
+    }
   }
 
   fn on_downstream_below_write_buffer_low_watermark(&self, envoy_filter: &mut EHF) {
-    let _ = self.catch_or_skip_ref("on_downstream_below_write_buffer_low_watermark", |f| {
-      f.on_downstream_below_write_buffer_low_watermark(envoy_filter)
-    });
+    if matches!(
+      self.catch_or_skip_ref("on_downstream_below_write_buffer_low_watermark", |f| {
+        f.on_downstream_below_write_buffer_low_watermark(envoy_filter)
+      }),
+      Err(CatchError::Panicked)
+    ) {
+      self.schedule_reset(envoy_filter);
+    }
   }
 
   // on_local_reply is invoked synchronously by sendLocalReply (triggered by send_500 above),

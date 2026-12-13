@@ -1,4 +1,7 @@
 #include <cstring>
+#include <functional>
+#include <limits>
+#include <vector>
 
 #include "envoy/extensions/transport_sockets/tls/v3/secret.pb.h"
 #include "envoy/registry/registry.h"
@@ -254,6 +257,317 @@ TEST_P(DynamicModuleTestLanguages, NullInModuleFilterEncodePassesThrough) {
   TestResponseTrailerMapImpl response_trailers;
   EXPECT_EQ(FilterTrailersStatus::Continue, filter->encodeTrailers(response_trailers));
   filter->onDestroy();
+}
+
+// Tests of envoy_dynamic_module_on_http_filter_config_get_skipped_hooks. The http_skipped_hooks
+// module takes the set of hooks to skip as its filter config and counts the calls Envoy makes into
+// its hooks.
+class DynamicModuleHttpSkippedHooksTest : public testing::Test {
+public:
+  static constexpr uint64_t EverySkippableHook =
+      envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody |
+      envoy_dynamic_module_type_http_filter_skippable_hook_RequestTrailers |
+      envoy_dynamic_module_type_http_filter_skippable_hook_ResponseBody |
+      envoy_dynamic_module_type_http_filter_skippable_hook_ResponseTrailers |
+      envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete |
+      envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders;
+
+  DynamicModuleHttpFilterConfigSharedPtr newConfig(const std::string& module_name,
+                                                   const std::string& filter_config,
+                                                   const std::string& language = "c") {
+    auto dynamic_module = newDynamicModule(testSharedObjectPath(module_name, language), false);
+    RELEASE_ASSERT(dynamic_module.ok(), std::string(dynamic_module.status().message()));
+    if (module_name == "http_skipped_hooks") {
+      auto skippable_calls = dynamic_module.value()->getFunctionPointer<uint64_t (*)()>(
+          "http_skipped_hooks_skippable_calls");
+      RELEASE_ASSERT(skippable_calls.ok(), std::string(skippable_calls.status().message()));
+      skippable_calls_ = skippable_calls.value();
+    }
+    auto config = newDynamicModuleHttpFilterConfig(
+        "skipped_hooks", filter_config, DefaultMetricsNamespace, false,
+        std::move(dynamic_module.value()), *stats_store_.createScope(""), context_);
+    RELEASE_ASSERT(config.ok(), std::string(config.status().message()));
+    return config.value();
+  }
+
+  std::shared_ptr<DynamicModuleHttpFilter>
+  newFilter(const DynamicModuleHttpFilterConfigSharedPtr& config) {
+    auto filter = std::make_shared<DynamicModuleHttpFilter>(config, stats_store_.symbolTable(), 0);
+    filter->setDecoderFilterCallbacks(decoder_callbacks_);
+    filter->setEncoderFilterCallbacks(encoder_callbacks_);
+    filter->initializeInModuleFilter();
+    return filter;
+  }
+
+  // Drives a stream with a body and trailers in both directions and returns the calls the module
+  // saw into the hooks a configuration can skip.
+  uint64_t skippableCallsOfStream(const DynamicModuleHttpFilterConfigSharedPtr& config) {
+    const uint64_t before = skippable_calls_();
+    auto filter = newFilter(config);
+    TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+    EXPECT_EQ(FilterHeadersStatus::Continue, filter->decodeHeaders(request_headers, false));
+    Buffer::OwnedImpl request_body("request");
+    EXPECT_EQ(FilterDataStatus::Continue, filter->decodeData(request_body, false));
+    TestRequestTrailerMapImpl request_trailers{{"checksum", "1"}};
+    EXPECT_EQ(FilterTrailersStatus::Continue, filter->decodeTrailers(request_trailers));
+    TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+    EXPECT_EQ(FilterHeadersStatus::Continue, filter->encodeHeaders(response_headers, false));
+    Buffer::OwnedImpl response_body("response");
+    EXPECT_EQ(FilterDataStatus::Continue, filter->encodeData(response_body, false));
+    TestResponseTrailerMapImpl response_trailers{{"checksum", "2"}};
+    EXPECT_EQ(FilterTrailersStatus::Continue, filter->encodeTrailers(response_trailers));
+    filter->onStreamComplete();
+    const uint64_t calls = skippable_calls_() - before;
+    filter->onDestroy();
+    return calls;
+  }
+
+  // Expects every hook a configuration can skip to be resolved.
+  static void expectEveryHook(const DynamicModuleHttpFilterConfig& config) {
+    EXPECT_NE(nullptr, config.on_http_filter_request_body_);
+    EXPECT_NE(nullptr, config.on_http_filter_request_trailers_);
+    EXPECT_NE(nullptr, config.on_http_filter_response_headers_);
+    EXPECT_NE(nullptr, config.on_http_filter_response_body_);
+    EXPECT_NE(nullptr, config.on_http_filter_response_trailers_);
+    EXPECT_NE(nullptr, config.on_http_filter_stream_complete_);
+  }
+
+  NiceMock<Server::Configuration::MockServerFactoryContext> context_;
+  Stats::IsolatedStoreImpl stats_store_;
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks_;
+  NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks_;
+  uint64_t (*skippable_calls_)() = nullptr;
+};
+
+TEST_F(DynamicModuleHttpSkippedHooksTest, SkippedHooksAreNotCalled) {
+  // A configuration that skips hooks says which when it loads.
+  DynamicModuleHttpFilterConfigSharedPtr config;
+  EXPECT_LOG_CONTAINS("info",
+                      "dynamic module http filter config 'skipped_hooks' skips the hooks 0x3f",
+                      config = newConfig("http_skipped_hooks", std::to_string(EverySkippableHook)));
+  EXPECT_EQ(0U, skippableCallsOfStream(config));
+  // The same module keeps every hook for a configuration that skips none of them.
+  EXPECT_EQ(6U, skippableCallsOfStream(newConfig("http_skipped_hooks", "0")));
+}
+
+TEST_F(DynamicModuleHttpSkippedHooksTest, EachHookIsSkippedOnItsOwn) {
+  for (const uint64_t hook :
+       {envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody,
+        envoy_dynamic_module_type_http_filter_skippable_hook_RequestTrailers,
+        envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders,
+        envoy_dynamic_module_type_http_filter_skippable_hook_ResponseBody,
+        envoy_dynamic_module_type_http_filter_skippable_hook_ResponseTrailers,
+        envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete}) {
+    SCOPED_TRACE(hook);
+    auto config = newConfig("http_skipped_hooks", std::to_string(hook));
+    EXPECT_EQ(hook == envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody,
+              config->on_http_filter_request_body_ == nullptr);
+    EXPECT_EQ(hook == envoy_dynamic_module_type_http_filter_skippable_hook_RequestTrailers,
+              config->on_http_filter_request_trailers_ == nullptr);
+    EXPECT_EQ(hook == envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders,
+              config->on_http_filter_response_headers_ == nullptr);
+    EXPECT_EQ(hook == envoy_dynamic_module_type_http_filter_skippable_hook_ResponseBody,
+              config->on_http_filter_response_body_ == nullptr);
+    EXPECT_EQ(hook == envoy_dynamic_module_type_http_filter_skippable_hook_ResponseTrailers,
+              config->on_http_filter_response_trailers_ == nullptr);
+    EXPECT_EQ(hook == envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete,
+              config->on_http_filter_stream_complete_ == nullptr);
+    EXPECT_EQ(5U, skippableCallsOfStream(config));
+  }
+}
+
+TEST_F(DynamicModuleHttpSkippedHooksTest, UndefinedBitSkipsNothing) {
+  // A set that holds a bit this Envoy does not define skips nothing, even beside every defined bit,
+  // and says so when the configuration loads.
+  for (const uint64_t skipped_hooks :
+       {EverySkippableHook | (EverySkippableHook + 1), std::numeric_limits<uint64_t>::max()}) {
+    SCOPED_TRACE(skipped_hooks);
+    DynamicModuleHttpFilterConfigSharedPtr config;
+    EXPECT_LOG_CONTAINS("warn", "which hold a bit this Envoy does not define, so it skips none",
+                        config = newConfig("http_skipped_hooks", std::to_string(skipped_hooks)));
+    expectEveryHook(*config);
+    EXPECT_EQ(6U, skippableCallsOfStream(config));
+  }
+}
+
+TEST_F(DynamicModuleHttpSkippedHooksTest, ModuleWithoutTheHookKeepsEveryHook) {
+  for (const char* module_name : {"no_op", "no_op_no_optional_abi"}) {
+    SCOPED_TRACE(module_name);
+    expectEveryHook(*newConfig(module_name, std::to_string(EverySkippableHook)));
+  }
+}
+
+// The Rust SDK's export reaches Envoy, so a Rust module skips the hooks its configuration names,
+// and a value with an undefined bit, which the SDK passes on as is, skips nothing.
+TEST_F(DynamicModuleHttpSkippedHooksTest, RustModuleSkipsTheHooksItsConfigurationNames) {
+  auto skipping = newConfig("http_skipped_hooks", std::to_string(EverySkippableHook), "rust");
+  EXPECT_EQ(nullptr, skipping->on_http_filter_request_body_);
+  EXPECT_EQ(nullptr, skipping->on_http_filter_request_trailers_);
+  EXPECT_EQ(nullptr, skipping->on_http_filter_response_headers_);
+  EXPECT_EQ(nullptr, skipping->on_http_filter_response_body_);
+  EXPECT_EQ(nullptr, skipping->on_http_filter_response_trailers_);
+  EXPECT_EQ(nullptr, skipping->on_http_filter_stream_complete_);
+  EXPECT_EQ(0U, skippableCallsOfStream(skipping));
+
+  for (const uint64_t skipped_hooks : {uint64_t{0}, std::numeric_limits<uint64_t>::max()}) {
+    SCOPED_TRACE(skipped_hooks);
+    auto keeping = newConfig("http_skipped_hooks", std::to_string(skipped_hooks), "rust");
+    expectEveryHook(*keeping);
+    EXPECT_EQ(6U, skippableCallsOfStream(keeping));
+  }
+}
+
+// A skipped hook leaves its direction continued, as a hook that returned Continue does, so a later
+// continueDecoding() or continueEncoding() stays a no-op for that direction only.
+TEST_F(DynamicModuleHttpSkippedHooksTest, SkippedHookContinuesItsDirection) {
+  auto config = newConfig("http_skipped_hooks", std::to_string(EverySkippableHook));
+  {
+    auto filter = newFilter(config);
+    Buffer::OwnedImpl data;
+    EXPECT_EQ(FilterDataStatus::Continue, filter->decodeData(data, false));
+    EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+    EXPECT_CALL(encoder_callbacks_, continueEncoding());
+    filter->continueDecoding();
+    filter->continueEncoding();
+    filter->onDestroy();
+    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+    testing::Mock::VerifyAndClearExpectations(&encoder_callbacks_);
+  }
+  {
+    auto filter = newFilter(config);
+    TestRequestTrailerMapImpl trailers;
+    EXPECT_EQ(FilterTrailersStatus::Continue, filter->decodeTrailers(trailers));
+    EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+    filter->continueDecoding();
+    filter->onDestroy();
+    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+  }
+  {
+    auto filter = newFilter(config);
+    TestResponseHeaderMapImpl headers{{":status", "200"}};
+    EXPECT_EQ(FilterHeadersStatus::Continue, filter->encodeHeaders(headers, false));
+    EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
+    EXPECT_CALL(decoder_callbacks_, continueDecoding());
+    filter->continueEncoding();
+    filter->continueDecoding();
+    filter->onDestroy();
+    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+    testing::Mock::VerifyAndClearExpectations(&encoder_callbacks_);
+  }
+  {
+    auto filter = newFilter(config);
+    Buffer::OwnedImpl data;
+    EXPECT_EQ(FilterDataStatus::Continue, filter->encodeData(data, false));
+    EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
+    EXPECT_CALL(decoder_callbacks_, continueDecoding());
+    filter->continueEncoding();
+    filter->continueDecoding();
+    filter->onDestroy();
+    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+    testing::Mock::VerifyAndClearExpectations(&encoder_callbacks_);
+  }
+  {
+    auto filter = newFilter(config);
+    TestResponseTrailerMapImpl trailers;
+    EXPECT_EQ(FilterTrailersStatus::Continue, filter->encodeTrailers(trailers));
+    EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
+    filter->continueEncoding();
+    filter->onDestroy();
+  }
+}
+
+// A skipped stream complete hook still marks the stream completed, so a module call that would
+// send, reset or continue the stream afterwards, such as one from a callout that ends later, is
+// dropped as it is when the hook runs.
+TEST_F(DynamicModuleHttpSkippedHooksTest, SkippedStreamCompleteStillCompletesTheStream) {
+  for (const uint64_t skipped_hooks :
+       {uint64_t{0},
+        uint64_t{envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete}}) {
+    SCOPED_TRACE(skipped_hooks);
+    auto filter = newFilter(newConfig("http_skipped_hooks", std::to_string(skipped_hooks)));
+    EXPECT_FALSE(filter->streamControlBlocked("reset"));
+    filter->onStreamComplete();
+    EXPECT_TRUE(filter->streamControlBlocked("reset"));
+    filter->onDestroy();
+  }
+}
+
+// The scope that releases the getter scratch wraps only a call into the module, so a skipped hook
+// does no scope work, and a called hook still releases what a getter left outside a hook.
+TEST_F(DynamicModuleHttpSkippedHooksTest, HookScopeWrapsOnlyTheCall) {
+  for (const uint64_t skipped_hooks : {uint64_t{0}, EverySkippableHook}) {
+    SCOPED_TRACE(skipped_hooks);
+    auto filter = newFilter(newConfig("http_skipped_hooks", std::to_string(skipped_hooks)));
+    Buffer::OwnedImpl data;
+    TestRequestTrailerMapImpl request_trailers;
+    TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+    TestResponseTrailerMapImpl response_trailers;
+    const std::vector<std::function<void()>> hooks = {
+        [&] { filter->decodeData(data, false); },
+        [&] { filter->decodeTrailers(request_trailers); },
+        [&] { filter->encodeHeaders(response_headers, false); },
+        [&] { filter->encodeData(data, false); },
+        [&] { filter->encodeTrailers(response_trailers); },
+        [&] { filter->onStreamComplete(); },
+    };
+    for (size_t i = 0; i < hooks.size(); ++i) {
+      SCOPED_TRACE(i);
+      filter->filter_state_scratch_.clear();
+      filter->filter_state_scratch_.push_back("left by a getter outside a hook");
+      hooks[i]();
+      EXPECT_EQ(skipped_hooks == 0 ? 0U : 1U, filter->filterStateScratchSizeForTest());
+    }
+    filter->onDestroy();
+  }
+}
+
+// A filter whose module failed to create it still fails the request closed, and the response of a
+// local reply the module sent still passes through without continuing the encode direction.
+TEST_F(DynamicModuleHttpSkippedHooksTest, EarlierGuardsWinOverSkippedHooks) {
+  auto config = newConfig("http_skipped_hooks", std::to_string(EverySkippableHook));
+  {
+    auto filter = std::make_shared<DynamicModuleHttpFilter>(config, stats_store_.symbolTable(), 0);
+    filter->setDecoderFilterCallbacks(decoder_callbacks_);
+    Buffer::OwnedImpl data;
+    EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter->decodeData(data, false));
+    TestRequestTrailerMapImpl trailers;
+    EXPECT_EQ(FilterTrailersStatus::StopIteration, filter->decodeTrailers(trailers));
+    filter->onDestroy();
+  }
+  {
+    // A configuration that skips nothing still never calls a hook of a filter the module failed to
+    // create.
+    auto keeping_config = newConfig("http_skipped_hooks", "0");
+    const uint64_t before = skippable_calls_();
+    auto filter =
+        std::make_shared<DynamicModuleHttpFilter>(keeping_config, stats_store_.symbolTable(), 0);
+    filter->setDecoderFilterCallbacks(decoder_callbacks_);
+    Buffer::OwnedImpl data;
+    EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter->decodeData(data, false));
+    TestRequestTrailerMapImpl request_trailers;
+    EXPECT_EQ(FilterTrailersStatus::StopIteration, filter->decodeTrailers(request_trailers));
+    TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+    EXPECT_EQ(FilterHeadersStatus::Continue, filter->encodeHeaders(response_headers, false));
+    EXPECT_EQ(FilterDataStatus::Continue, filter->encodeData(data, false));
+    TestResponseTrailerMapImpl response_trailers;
+    EXPECT_EQ(FilterTrailersStatus::Continue, filter->encodeTrailers(response_trailers));
+    filter->onStreamComplete();
+    EXPECT_EQ(before, skippable_calls_());
+    filter->onDestroy();
+  }
+  {
+    auto filter = newFilter(config);
+    filter->sendLocalReply(Code::Forbidden, "", nullptr, std::nullopt, "denied");
+    TestResponseHeaderMapImpl headers{{":status", "403"}};
+    EXPECT_EQ(FilterHeadersStatus::Continue, filter->encodeHeaders(headers, false));
+    Buffer::OwnedImpl data;
+    EXPECT_EQ(FilterDataStatus::Continue, filter->encodeData(data, false));
+    TestResponseTrailerMapImpl trailers;
+    EXPECT_EQ(FilterTrailersStatus::Continue, filter->encodeTrailers(trailers));
+    EXPECT_CALL(encoder_callbacks_, continueEncoding());
+    filter->continueEncoding();
+    filter->onDestroy();
+  }
 }
 
 #ifndef __SANITIZE_ADDRESS__
