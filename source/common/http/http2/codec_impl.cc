@@ -951,7 +951,9 @@ MetadataDecoder& ConnectionImpl::StreamImpl::getMetadataDecoder() {
 }
 
 void ConnectionImpl::StreamImpl::onMetadataDecoded(MetadataMapPtr&& metadata_map_ptr) {
-  if (parent_.resetIfGlitchClosePending(*this)) {
+  // The metadata is dropped without a reset, since a reset here could close the connection while
+  // the codec library keeps decoding, and the close resets the stream anyway.
+  if (parent_.glitch_close_pending_) {
     return;
   }
   // Empty metadata maps should not be decoded.
@@ -1148,21 +1150,21 @@ Http::Status ConnectionImpl::dispatch(Buffer::Instance& data) {
     current_stream_id_.reset();
 
     if (glitch_close_pending_) {
-      // A stream reset of this slice can make the connection manager close the connection, such
-      // as for premature resets, before or while the resets are sent. That close is not counted
-      // as a glitch flood.
-      if (connection_.state() == Network::Connection::State::Open) {
-        // Submit the GOAWAY after the resets this slice submitted, so they reach the peer before
-        // it. A reset deferred behind unsent response data is dropped, as on the other flood
-        // closes. The error code of the GOAWAY makes onFrameSend() fail the send once the GOAWAY
-        // is written, so the error is expected and dropped.
-        submitGoAway(std::min(glitch_close_last_stream_id_, goaway_last_stream_id_),
-                     http2::adapter::Http2ErrorCode::ENHANCE_YOUR_CALM);
-        (void)sendPendingFrames();
+      // Submit the GOAWAY after the resets this slice submitted, so they reach the peer before it.
+      // A reset deferred behind unsent response data is dropped, as on the other flood closes. The
+      // error code of the GOAWAY makes onFrameSend() fail the send once the GOAWAY is written, so
+      // the error is expected and dropped.
+      submitGoAway(std::min(glitch_close_last_stream_id_, goaway_last_stream_id_),
+                   http2::adapter::Http2ErrorCode::ENHANCE_YOUR_CALM);
+      (void)sendPendingFrames();
+      // Sending the resets closes their streams, which can make the connection manager close the
+      // connection, such as for premature resets. That close is reported as any other close while
+      // dispatching, and not as a glitch flood.
+      if (connection_.state() != Network::Connection::State::Open) {
+        (void)setAndCheckCodecCallbackStatus(okStatus());
+        return codec_callback_status_;
       }
-      if (connection_.state() == Network::Connection::State::Open) {
-        stats_.glitch_flood_.inc();
-      }
+      stats_.glitch_flood_.inc();
       return bufferFloodError("Too many glitches");
     }
   }

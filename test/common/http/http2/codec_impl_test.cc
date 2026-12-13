@@ -5949,6 +5949,10 @@ TEST_P(Http2CodecGlitchScoreTest, CloseStopsMetadataOfOpenStream) {
        Http2Frame::makeMetadataFrameFromMetadataMap(Http2Frame::makeClientStreamId(0), metadata,
                                                     Http2Frame::MetadataFlags::EndMetadata)})));
   EXPECT_EQ(1, drains);
+  // The metadata is dropped without a reset, which the connection close makes instead.
+  for (const auto& reset : serverResets()) {
+    EXPECT_NE(Http2Frame::makeClientStreamId(0), reset.first);
+  }
 }
 
 // After the threshold, connection-level metadata from the same input is dropped.
@@ -6198,7 +6202,7 @@ TEST_P(Http2CodecGlitchScoreTest, CloseOvertakenByFloodIsNotCounted) {
 }
 
 // A close that the connection manager makes while the glitch close sends its resets, such as the
-// premature reset check's, is not counted as a glitch flood.
+// premature reset check's, is neither counted nor reported as a glitch flood.
 TEST_P(Http2CodecGlitchScoreTest, ConnectionClosedWhileGlitchCloseSendsIsNotCounted) {
   expect_buffered_data_on_teardown_ = true;
   stream_error_on_invalid_http_messaging_ = true;
@@ -6211,9 +6215,12 @@ TEST_P(Http2CodecGlitchScoreTest, ConnectionClosedWhileGlitchCloseSendsIsNotCoun
   EXPECT_CALL(server_stream_callbacks_, onResetStream(_, _)).WillOnce([&]() {
     server_connection_.close(Network::ConnectionCloseType::Abort);
   });
+  // The close is reported as any other close while dispatching, so the connection manager keeps
+  // the cause of its own close.
   const Status status = dispatchToServer({invalidRequest(0)});
-  EXPECT_TRUE(isBufferFloodError(status));
-  EXPECT_THAT(status, HasStatusMessage("Too many glitches"));
+  EXPECT_FALSE(isBufferFloodError(status));
+  EXPECT_THAT(status, HasStatusMessage("Connection was closed while dispatching frames"));
+  EXPECT_EQ(1, serverGlitchScore());
   EXPECT_EQ(Network::Connection::State::Closed, server_connection_.state());
   EXPECT_EQ(0, server_stats_store_.counter("http2.glitch_flood").value());
 }
@@ -6236,6 +6243,7 @@ TEST_P(Http2CodecGlitchScoreTest, CloseDecodesNoLaterSlice) {
   ASSERT_EQ(2, data.getRawSlices().size());
   EXPECT_TRUE(isBufferFloodError(static_cast<ConnectionImpl*>(server_.get())->dispatch(data)));
   EXPECT_EQ(1, server_stats_store_.counter("http2.glitch_flood").value());
+  EXPECT_THAT(serverResets(), Contains(testing::Pair(Http2Frame::makeClientStreamId(0), _)));
   // The stream of the second slice is neither created nor refused.
   for (const auto& reset : serverResets()) {
     EXPECT_NE(Http2Frame::makeClientStreamId(1), reset.first);

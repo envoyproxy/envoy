@@ -792,12 +792,12 @@ protected:
   ProtocolConstraints protocol_constraints_;
   // Set once the glitch score reaches its threshold. Every gate that reads it:
   // - ServerConnectionImpl::onBeginHeaders() refuses each new stream;
-  // - onHeaders(), onBeginData() and StreamImpl::onMetadataDecoded() call
-  //   resetIfGlitchClosePending(), which resets the stream once and decodes nothing;
-  // - ConnectionImpl::onMetadataDecoded() drops connection-level metadata;
+  // - onHeaders() and onBeginData() call resetIfGlitchClosePending(), which resets the stream
+  //   once and decodes nothing;
+  // - StreamImpl::onMetadataDecoded() and ConnectionImpl::onMetadataDecoded() drop metadata;
   // - dispatch() sends a GOAWAY whose last stream ID is `glitch_close_last_stream_id_`, or that of
   //   an earlier GOAWAY if lower, once the codec library returns from the current input slice,
-  //   unless the connection is already closed, and closes the connection.
+  //   and returns the error that makes the caller close the connection.
   bool glitch_close_pending_ = false;
   int32_t glitch_close_last_stream_id_ = 0;
   // The lowest last stream ID that submitGoAway() has submitted. RFC 9113, sec. 6.8, forbids a
@@ -923,12 +923,10 @@ private:
   int onHeader(int32_t stream_id, HeaderString&& name, HeaderString&& value) override;
   // A client connection keeps no glitch score, since only ServerConnectionImpl passes a threshold,
   // so nothing asks it to drain.
-  // LCOV_EXCL_START
   bool requestDrain() override {
-    IS_ENVOY_BUG("a client connection keeps no glitch score");
-    return false;
+    IS_ENVOY_BUG("a client connection keeps no glitch score"); // LCOV_EXCL_LINE
+    return false;                                              // LCOV_EXCL_LINE
   }
-  // LCOV_EXCL_STOP
   void dumpStreams(std::ostream& os, int indent_level) const override;
   StreamResetReason getMessagingErrorResetReason() const override;
   Http::ConnectionCallbacks& callbacks_;

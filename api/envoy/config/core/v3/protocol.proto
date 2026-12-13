@@ -866,8 +866,9 @@ message Http2ProtocolOptions {
   // * a stream reset for an invalid HTTP message, when an invalid message resets only its stream,
   //   as :ref:`override_stream_error_on_invalid_http_message
   //   <envoy_v3_api_field_config.core.v3.Http2ProtocolOptions.override_stream_error_on_invalid_http_message>`
-  //   and the settings it overrides decide. Otherwise an invalid message closes the connection
-  //   and is not counted;
+  //   and the settings it overrides decide. Otherwise an invalid message is not counted. It closes
+  //   the connection, though with ``oghttp2`` some, such as a request whose ``HEADERS`` frame ends
+  //   the stream short of its ``content-length``, reset only their stream;
   // * a stream reset because its headers exceed :ref:`max_request_headers_kb
   //   <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.max_request_headers_kb>`
   //   or :ref:`max_headers_count
@@ -887,8 +888,8 @@ message Http2ProtocolOptions {
   // streams the connection manager created, so either one can close the connection first. With
   // ``oghttp2``, the codec library resets some invalid streams itself and they are not counted,
   // such as a stream whose header field or header list exceeds ``max_request_headers_kb`` or whose
-  // ``DATA`` overruns its flow control window or its ``content-length``, and neither are the
-  // ``CONTINUATION`` frames of a stream it already reset. In builds with the universal header
+  // ``DATA`` overruns its flow control window or its ``content-length``, and neither is a header
+  // block whose stream it resets before the block ends. In builds with the universal header
   // validator, the connection manager answers the requests that validator rejects, the underscore
   // check included, and they are not counted.
   //
@@ -905,14 +906,14 @@ message Http2ProtocolOptions {
   // is incremented when this starts a drain, and not when the connection is already draining.
   //
   // When the score reaches the threshold, the data plane resets every stream that would receive
-  // more headers, data, trailers or metadata, and refuses every new stream, until it has decoded
-  // the chunk of input it is processing. It then sends a ``GOAWAY`` frame with the
+  // more headers, data or trailers, drops metadata and refuses every new stream, until it has
+  // decoded the chunk of input it is processing. It then sends a ``GOAWAY`` frame with the
   // ``ENHANCE_YOUR_CALM`` error code of `RFC 9113, sec. 7
   // <https://www.rfc-editor.org/rfc/rfc9113.html#section-7>`_, closes the connection without
   // decoding the rest of the input and increments the ``http2.glitch_flood`` counter. When another
-  // check closes the connection before the data plane finishes that chunk, that check's close and
-  // counter apply instead. An anomaly that takes the score to the threshold closes the connection
-  // without a drain, even when it also passes the drain score.
+  // check closes the connection before the data plane finishes that chunk, the counter is not
+  // incremented. An anomaly that takes the score to the threshold closes the connection without a
+  // drain, even when it also passes the drain score.
   //
   // A connection that carries the streams of many clients, such as one from another proxy, sums
   // the anomalies of all of them, so leave this unset or set it high on such connections.
