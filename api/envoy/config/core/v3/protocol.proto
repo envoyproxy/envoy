@@ -885,12 +885,12 @@ message Http2ProtocolOptions {
   // Some resets are not counted. A stream reset by the client is counted by the connection
   // manager's premature reset check instead. That check also counts the resets above on the
   // streams the connection manager created, so either one can close the connection first. With
-  // ``oghttp2``, some invalid streams are reset without being counted: a stream whose header field
-  // or header list exceeds ``max_request_headers_kb``, whose ``DATA`` breaks its
-  // ``content-length``, overruns its flow control window or follows its end of stream, or that
-  // receives a zero ``WINDOW_UPDATE``. Neither are the ``CONTINUATION`` frames of a stream already
-  // reset. In builds with the universal header validator, the connection manager answers the
-  // requests that validator rejects, the underscore check included, and they are not counted.
+  // ``oghttp2``, the codec library resets some invalid streams itself and they are not counted,
+  // such as a stream whose header field or header list exceeds ``max_request_headers_kb`` or whose
+  // ``DATA`` overruns its flow control window or its ``content-length``, and neither are the
+  // ``CONTINUATION`` frames of a stream it already reset. In builds with the universal header
+  // validator, the connection manager answers the requests that validator rejects, the underscore
+  // check included, and they are not counted.
   //
   // The score never decays: it sums every counted anomaly over the life of the connection.
   //
@@ -910,9 +910,9 @@ message Http2ProtocolOptions {
   // ``ENHANCE_YOUR_CALM`` error code of `RFC 9113, sec. 7
   // <https://www.rfc-editor.org/rfc/rfc9113.html#section-7>`_, closes the connection without
   // decoding the rest of the input and increments the ``http2.glitch_flood`` counter. When another
-  // check closes the connection in the same chunk first, that check's close and counter apply
-  // instead. An anomaly that takes the score to the threshold closes the connection without a
-  // drain, even when it also passes the drain score.
+  // check closes the connection before the data plane finishes that chunk, that check's close and
+  // counter apply instead. An anomaly that takes the score to the threshold closes the connection
+  // without a drain, even when it also passes the drain score.
   //
   // A connection that carries the streams of many clients, such as one from another proxy, sums
   // the anomalies of all of them, so leave this unset or set it high on such connections.

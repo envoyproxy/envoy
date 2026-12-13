@@ -6191,9 +6191,55 @@ TEST_P(Http2CodecGlitchScoreTest, CloseOvertakenByFloodIsNotCounted) {
     frames.push_back(Http2Frame::makePriorityFrame(Http2Frame::makeClientStreamId(2), 0));
   }
   EXPECT_TRUE(isBufferFloodError(dispatchToServer(frames)));
+  EXPECT_EQ(1, serverGlitchScore());
   EXPECT_EQ(1, server_stats_store_.counter("http2.inbound_priority_frames_flood").value());
   EXPECT_EQ(0, server_stats_store_.counter("http2.glitch_flood").value());
   EXPECT_THAT(serverGoAwayErrorCodes(), Not(Contains(EnhanceYourCalm)));
+}
+
+// A close that the connection manager makes while the glitch close sends its resets, such as the
+// premature reset check's, is not counted as a glitch flood.
+TEST_P(Http2CodecGlitchScoreTest, ConnectionClosedWhileGlitchCloseSendsIsNotCounted) {
+  expect_buffered_data_on_teardown_ = true;
+  stream_error_on_invalid_http_messaging_ = true;
+  glitch_threshold_ = 1;
+  initialize();
+  driveToCompletion();
+
+  EXPECT_CALL(server_codec_event_callbacks_, onCodecLowLevelReset()).Times(AnyNumber());
+  // The invalid stream closes once its reset is sent, after the input is decoded.
+  EXPECT_CALL(server_stream_callbacks_, onResetStream(_, _)).WillOnce([&]() {
+    server_connection_.close(Network::ConnectionCloseType::Abort);
+  });
+  const Status status = dispatchToServer({invalidRequest(0)});
+  EXPECT_TRUE(isBufferFloodError(status));
+  EXPECT_THAT(status, HasStatusMessage("Too many glitches"));
+  EXPECT_EQ(Network::Connection::State::Closed, server_connection_.state());
+  EXPECT_EQ(0, server_stats_store_.counter("http2.glitch_flood").value());
+}
+
+// The close happens at the end of the input slice that reaches the threshold, and the slices after
+// it are not decoded.
+TEST_P(Http2CodecGlitchScoreTest, CloseDecodesNoLaterSlice) {
+  expect_buffered_data_on_teardown_ = true;
+  stream_error_on_invalid_http_messaging_ = true;
+  glitch_threshold_ = 1;
+  initialize();
+  driveToCompletion();
+
+  expectAnyResets();
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, _)).Times(0);
+  Buffer::OwnedImpl data;
+  data.appendSliceForTest(std::string(invalidRequest(0)));
+  data.appendSliceForTest(
+      std::string(Http2Frame::makeRequest(Http2Frame::makeClientStreamId(1), "example.com", "/")));
+  ASSERT_EQ(2, data.getRawSlices().size());
+  EXPECT_TRUE(isBufferFloodError(static_cast<ConnectionImpl*>(server_.get())->dispatch(data)));
+  EXPECT_EQ(1, server_stats_store_.counter("http2.glitch_flood").value());
+  // The stream of the second slice is neither created nor refused.
+  for (const auto& reset : serverResets()) {
+    EXPECT_NE(Http2Frame::makeClientStreamId(1), reset.first);
+  }
 }
 
 // A stream opened after the close is refused on the wire, and its body reaches no decoder.
