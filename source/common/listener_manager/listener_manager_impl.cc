@@ -1317,8 +1317,9 @@ void ListenerManagerImpl::drainGroup(
     }
   }
 
-  // After the drain time, or at once when it has no filter chains or addresses to drain, the
-  // previous version is removed from every worker, and released once all of them have removed it.
+  // After the drain time, or at once when the group has nothing to drain, every worker removes
+  // the filter chains the group still drains and its stopped addresses, and the group, with any
+  // previous listener version it holds, is released once all of them have done so.
   const bool nothing_to_drain =
       draining_group->numDrainingFilterChains() == 0 && draining_group->numDrainingAddresses() == 0;
   draining_group->startDrainSequence(
