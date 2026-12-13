@@ -373,6 +373,9 @@ public:
   static bool getReusePortOrDefault(Server::Instance& server,
                                     const envoy::config::listener::v3::Listener& config,
                                     Network::Socket::Type socket_type);
+  // The IPV6_V6ONLY mode of a socket bound to the IPv6 address. Linux sets the mode of a socket
+  // bound to an address other than `::` or an IPv4-mapped address, whatever ipv4_compat says.
+  static bool boundSocketV6only(const Network::Address::Ip& ip);
 
   // Check whether a new listener can share sockets with this listener.
   bool hasCompatibleAddress(const ListenerImpl& other) const;

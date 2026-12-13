@@ -23,6 +23,7 @@
 #include "source/common/common/hash.h"
 #include "source/common/common/thread.h"
 #include "source/common/config/utility.h"
+#include "source/common/network/address_impl.h"
 #include "source/common/network/filter_matcher.h"
 #include "source/common/network/io_socket_handle_impl.h"
 #include "source/common/network/listen_socket_impl.h"
@@ -325,7 +326,7 @@ absl::StatusOr<Network::SocketSharedPtr> ProdListenerComponentFactory::createLis
     if (bind_type != BindType::NoBind && address->type() == Network::Address::Type::Ip &&
         &address->socketInterface() == &Network::SocketInterfaceSingleton::get()) {
       Network::SocketSharedPtr parent_socket =
-          duplicateParentListenSocket(address, socket_type, options, worker_index);
+          duplicateParentListenSocket(address, socket_type, options, bind_type, worker_index);
       if (parent_socket != nullptr) {
         return parent_socket;
       }
@@ -360,9 +361,43 @@ absl::StatusOr<Network::SocketSharedPtr> ProdListenerComponentFactory::createLis
                                     worker_index, /*try_parent_socket=*/true);
 }
 
+namespace {
+
+// Whether a socket of the hot restart parent has the IPV6_V6ONLY mode of the address. The kernel
+// accepts the option only before a socket binds, so an IPv6 listener whose ipv4_compat changed
+// across the restart cannot use the parent's socket. The parent finds the socket by the address
+// string, which does not carry the mode.
+bool parentSocketModeMatches(Network::IoHandle& io_handle,
+                             const Network::Address::Instance& address) {
+  if (address.ip() == nullptr || address.ip()->ipv6() == nullptr || Network::Address::forceV6() ||
+      !Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.listener_socket_reuse_compares_v6only")) {
+    return true;
+  }
+  int v6only = 0;
+  socklen_t size = sizeof(v6only);
+  if (SOCKET_FAILURE(
+          io_handle.getOption(IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &size).return_value_)) {
+    return true;
+  }
+  return (v6only != 0) == ListenerImpl::boundSocketV6only(*address.ip());
+}
+
+// Whether a new reuse port socket can bind beside the parent's socket, which the kernel allows only
+// when the parent's socket set SO_REUSEPORT too.
+bool parentSocketReusesPort(Network::IoHandle& io_handle) {
+  int reuse_port = 0;
+  socklen_t size = sizeof(reuse_port);
+  return !SOCKET_FAILURE(
+             io_handle.getOption(SOL_SOCKET, SO_REUSEPORT, &reuse_port, &size).return_value_) &&
+         reuse_port != 0;
+}
+
+} // namespace
+
 Network::SocketSharedPtr ProdListenerComponentFactory::duplicateParentListenSocket(
     const Network::Address::InstanceConstSharedPtr& address, Network::Socket::Type socket_type,
-    const Network::Socket::OptionsSharedPtr& options, uint32_t worker_index) {
+    const Network::Socket::OptionsSharedPtr& options, BindType bind_type, uint32_t worker_index) {
   const std::string scheme = (socket_type == Network::Socket::Type::Stream)
                                  ? std::string(Network::Utility::TCP_SCHEME)
                                  : std::string(Network::Utility::UDP_SCHEME);
@@ -372,8 +407,28 @@ Network::SocketSharedPtr ProdListenerComponentFactory::duplicateParentListenSock
   if (fd == -1) {
     return nullptr;
   }
-  ENVOY_LOG(debug, "obtained socket for address {} from parent", addr);
   Network::IoHandlePtr io_handle = std::make_unique<Network::IoSocketHandleImpl>(fd);
+  // A UDP listener keeps the parent's sockets, which keep receiving through the parent's drain.
+  if (socket_type == Network::Socket::Type::Stream &&
+      !parentSocketModeMatches(*io_handle, *address)) {
+    // Unless both sockets use reuse port a new socket cannot bind while the parent's socket
+    // listens, so the listener keeps the parent's socket and its mode rather than fail.
+    if (bind_type != BindType::ReusePort || !parentSocketReusesPort(*io_handle)) {
+      ENVOY_LOG(warn,
+                "using the socket for address {} from parent, whose IPV6_V6ONLY mode differs from "
+                "the ipv4_compat of the listener, since without reuse port a new socket cannot "
+                "bind beside it",
+                addr);
+    } else {
+      ENVOY_LOG(info,
+                "not using the socket for address {} from parent, whose IPV6_V6ONLY mode differs "
+                "from the ipv4_compat of the listener",
+                addr);
+      io_handle->close();
+      return nullptr;
+    }
+  }
+  ENVOY_LOG(debug, "obtained socket for address {} from parent", addr);
   if (socket_type == Network::Socket::Type::Stream) {
     return std::make_shared<Network::TcpListenSocket>(std::move(io_handle), address, options);
   }
@@ -433,7 +488,7 @@ absl::StatusOr<Network::SocketSharedPtr> ProdListenerComponentFactory::createLis
 
   if (bind_type != BindType::NoBind && try_parent_socket) {
     Network::SocketSharedPtr parent_socket =
-        duplicateParentListenSocket(address, socket_type, options, worker_index);
+        duplicateParentListenSocket(address, socket_type, options, bind_type, worker_index);
     if (parent_socket != nullptr) {
       return parent_socket;
     }
