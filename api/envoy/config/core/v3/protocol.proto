@@ -911,9 +911,9 @@ message Http2ProtocolOptions {
   // ``ENHANCE_YOUR_CALM`` error code of `RFC 9113, sec. 7
   // <https://www.rfc-editor.org/rfc/rfc9113.html#section-7>`_, closes the connection without
   // decoding the rest of the input and increments the ``http2.glitch_flood`` counter. When another
-  // check closes the connection before the data plane finishes that chunk, the counter is not
-  // incremented. An anomaly that takes the score to the threshold closes the connection without a
-  // drain, even when it also passes the drain score.
+  // check closes the connection before the data plane sends that ``GOAWAY`` frame, the counter is
+  // not incremented. An anomaly that takes the score to the threshold closes the connection
+  // without a drain, even when it also passes the drain score.
   //
   // A connection that carries the streams of many clients, such as one from another proxy, sums
   // the anomalies of all of them, so leave this unset or set it high on such connections.

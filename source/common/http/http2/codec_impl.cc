@@ -1158,11 +1158,11 @@ Http::Status ConnectionImpl::dispatch(Buffer::Instance& data) {
                    http2::adapter::Http2ErrorCode::ENHANCE_YOUR_CALM);
       (void)sendPendingFrames();
       // Sending the resets closes their streams, which can make the connection manager close the
-      // connection, such as for premature resets. That close is reported as any other close while
-      // dispatching, and not as a glitch flood.
+      // connection, such as for premature resets. That close is reported as a close while
+      // dispatching, and not as a glitch flood. A status the callbacks latched while sending, such
+      // as the graceful close after a peer GOAWAY, is not one the connection manager closes on.
       if (connection_.state() != Network::Connection::State::Open) {
-        (void)setAndCheckCodecCallbackStatus(okStatus());
-        return codec_callback_status_;
+        return codecProtocolError("Connection was closed while dispatching frames");
       }
       stats_.glitch_flood_.inc();
       return bufferFloodError("Too many glitches");
@@ -1607,7 +1607,7 @@ void ConnectionImpl::onGlitchAction(ProtocolConstraints::GlitchAction action,
     }
     ENVOY_CONN_LOG(debug, "glitch score {} of threshold {} after a {}: drain {}", connection_,
                    protocol_constraints_.glitchScore(), protocol_constraints_.glitchThreshold(),
-                   site, started ? "started" : "already under way");
+                   site, started ? "started" : "not started");
     return;
   }
   case ProtocolConstraints::GlitchAction::Close:

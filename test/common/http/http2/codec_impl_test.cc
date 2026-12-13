@@ -5950,7 +5950,9 @@ TEST_P(Http2CodecGlitchScoreTest, CloseStopsMetadataOfOpenStream) {
                                                     Http2Frame::MetadataFlags::EndMetadata)})));
   EXPECT_EQ(1, drains);
   // The metadata is dropped without a reset, which the connection close makes instead.
-  for (const auto& reset : serverResets()) {
+  const auto resets = serverResets();
+  EXPECT_THAT(resets, Contains(testing::Pair(Http2Frame::makeClientStreamId(1), _)));
+  for (const auto& reset : resets) {
     EXPECT_NE(Http2Frame::makeClientStreamId(0), reset.first);
   }
 }
@@ -6215,8 +6217,7 @@ TEST_P(Http2CodecGlitchScoreTest, ConnectionClosedWhileGlitchCloseSendsIsNotCoun
   EXPECT_CALL(server_stream_callbacks_, onResetStream(_, _)).WillOnce([&]() {
     server_connection_.close(Network::ConnectionCloseType::Abort);
   });
-  // The close is reported as any other close while dispatching, so the connection manager keeps
-  // the cause of its own close.
+  // The close is reported as a close while dispatching, and not as a glitch flood.
   const Status status = dispatchToServer({invalidRequest(0)});
   EXPECT_FALSE(isBufferFloodError(status));
   EXPECT_THAT(status, HasStatusMessage("Connection was closed while dispatching frames"));

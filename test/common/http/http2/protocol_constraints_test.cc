@@ -400,7 +400,7 @@ protected:
 };
 
 // A header block weighs one glitch per 16 CONTINUATION frames, rounded up, when it has more than
-// four of them and their average payload is under 1 KiB.
+// four of them and its payload, the HEADERS frame included, is under 1 KiB per CONTINUATION frame.
 TEST_F(ProtocolConstraintsHeaderBlockTest, ContinuationWeight) {
   ProtocolConstraints constraints(http2CodecStats(), options_, true, 8);
   // The drain score is (3 * 8 + 1) / 4 = 6.
@@ -420,14 +420,15 @@ TEST_F(ProtocolConstraintsHeaderBlockTest, ContinuationWeight) {
   EXPECT_EQ(ProtocolConstraints::GlitchAction::Close, trackHeaderBlock(constraints, 17, 10));
 }
 
-// A header block of more than four CONTINUATION frames that average at least 1 KiB does not count.
+// A header block of more than four CONTINUATION frames does not count when its payload, the HEADERS
+// frame included, is at least 1 KiB per CONTINUATION frame.
 TEST_F(ProtocolConstraintsHeaderBlockTest, LargeContinuationFramesDoNotCount) {
   ProtocolConstraints constraints(http2CodecStats(), options_, true, 1);
   for (uint32_t continuations = 5; continuations <= 64; ++continuations) {
     EXPECT_EQ(ProtocolConstraints::GlitchAction::None,
               trackHeaderBlock(constraints, continuations, 1024));
   }
-  // Frames of 1008 bytes bring the average under 1 KiB.
+  // Frames of 1008 bytes bring the payload under 1 KiB per CONTINUATION frame.
   EXPECT_EQ(ProtocolConstraints::GlitchAction::Close, trackHeaderBlock(constraints, 64, 1008));
 }
 
