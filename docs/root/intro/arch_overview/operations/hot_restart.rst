@@ -45,9 +45,9 @@ independently.
 
  Currently, updating a listener's :ref:`socket_options <envoy_v3_api_field_config.listener.v3.Listener.socket_options>` during a hot restart isn't supported.
  The old process socket options will be used. A bound socket also keeps its ``IPV6_V6ONLY`` mode, so for an IPv6 TCP
- listener on ``::`` whose :ref:`ipv4_compat <envoy_v3_api_field_config.core.v3.SocketAddress.ipv4_compat>` changed, when
- both the listener and the parent's socket use reuse port, the new process opens its own sockets, and connections still
- queued on the parent's sockets when it closes them are reset. Otherwise it uses the
+ listener on ``::`` whose :ref:`ipv4_compat <envoy_v3_api_field_config.core.v3.SocketAddress.ipv4_compat>` differs from
+ the mode of the parent's socket, when both the listener and the parent's socket use reuse port, the new process opens its
+ own sockets, and connections still queued on the parent's sockets when it closes them are reset. Otherwise it uses the
  parent's sockets and logs a warning, and the mode changes only once Envoy opens new sockets for the address.
  Setting the runtime guard ``envoy.reloadable_features.listener_socket_reuse_compares_v6only`` to ``false`` keeps the
  parent's sockets as before.
