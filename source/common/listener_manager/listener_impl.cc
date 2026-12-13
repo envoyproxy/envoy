@@ -1610,7 +1610,8 @@ bool ListenerImpl::hasCompatibleAddress(const ListenerImpl& other) const {
   auto other_addresses = other.addresses();
   for (uint32_t i = 0; i < addresses_.size(); i++) {
     const Network::Address::InstanceConstSharedPtr& addr = addresses_[i];
-    // Equal socket options, which the third check requires, set the same mode on both sockets.
+    // Equal socket options, which the third check requires in address order, set the same mode on
+    // both sockets.
     const bool compares_address_modes = compares_modes && !socketOptionsSetV6only(i);
     auto iter = std::find_if(other_addresses.begin(), other_addresses.end(),
                              [this, &other, compares_address_modes,

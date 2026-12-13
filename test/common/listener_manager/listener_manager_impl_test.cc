@@ -8270,9 +8270,14 @@ filter_chains: {{}}
   };
   EXPECT_TRUE(create_with_option(true)->hasCompatibleAddress(*create_with_option(false)));
 
-  // An option for another socket type or IP version does not apply to the socket.
-  for (const absl::string_view scope :
-       {"type: { datagram: {} }", "ip_version: SOCKET_IP_VERSION_IPV4"}) {
+  // An option for another socket type or IP version does not apply to the socket, while one for
+  // stream sockets or IPv6 does.
+  for (const auto& [scope, applies] : std::vector<std::pair<absl::string_view, bool>>{
+           {"type: { datagram: {} }", false},
+           {"ip_version: SOCKET_IP_VERSION_IPV4", false},
+           {"type: { stream: {} }", true},
+           {"type: { stream: {}, datagram: {} }", true},
+           {"ip_version: SOCKET_IP_VERSION_IPV6", true}}) {
     auto create_with_scoped_option = [this, scope](bool ipv4_compat) {
       envoy::config::listener::v3::Listener config =
           TestUtility::parseYaml<envoy::config::listener::v3::Listener>(
@@ -8291,8 +8296,8 @@ filter_chains: {{}}
       EXPECT_OK(listener);
       return std::move(listener.value());
     };
-    EXPECT_FALSE(
-        create_with_scoped_option(true)->hasCompatibleAddress(*create_with_scoped_option(false)))
+    EXPECT_EQ(applies, create_with_scoped_option(true)->hasCompatibleAddress(
+                           *create_with_scoped_option(false)))
         << scope;
   }
 
@@ -8323,6 +8328,36 @@ filter_chains: {{}}
                   ->hasCompatibleAddress(*create_with_additional_option(false, false)));
   EXPECT_FALSE(create_with_additional_option(true, false)
                    ->hasCompatibleAddress(*create_with_additional_option(false, false)));
+
+  // An additional address without socket_options of its own takes those of the listener, and one
+  // with an empty list of its own takes none.
+  auto create_with_listener_option = [this](bool additional_ipv4_compat, bool own_options) {
+    envoy::config::listener::v3::Listener config =
+        TestUtility::parseYaml<envoy::config::listener::v3::Listener>(fmt::format(
+            R"EOF(
+name: listener_0
+address:
+  socket_address: {{ address: "::", port_value: 10001 }}
+additional_addresses:
+- address:
+    socket_address: {{ address: "::", port_value: 10002, ipv4_compat: {} }}
+  {}
+socket_options:
+- {{ level: {}, name: {}, int_value: 0 }}
+enable_reuse_port: true
+filter_chains: {{}}
+)EOF",
+            additional_ipv4_compat, own_options ? "socket_options: {}" : "",
+            static_cast<int>(IPPROTO_IPV6), IPV6_V6ONLY));
+    auto listener = ListenerImpl::create(config, "", *manager_, config.name(), false, false,
+                                         MessageUtil::hash(config), /*serialized_hash=*/0);
+    EXPECT_OK(listener);
+    return std::move(listener.value());
+  };
+  EXPECT_TRUE(create_with_listener_option(true, false)
+                  ->hasCompatibleAddress(*create_with_listener_option(false, false)));
+  EXPECT_FALSE(create_with_listener_option(true, true)
+                   ->hasCompatibleAddress(*create_with_listener_option(false, true)));
 
   // A socket bound to an IPv4-mapped address accepts only that address whatever its mode.
   EXPECT_TRUE(create("::ffff:10.0.0.1", true, true)
@@ -8491,6 +8526,48 @@ filter_chains:
   EXPECT_LOG_NOT_CONTAINS("warn", "IPV6_V6ONLY mode differs",
                           EXPECT_TRUE(addOrUpdateListener(parseListenerFromV3Yaml(fmt::format(
                               listener_yaml, 2048, static_cast<int>(IPPROTO_IPV6), IPV6_V6ONLY)))));
+  worker_->callAddCompletion();
+
+  EXPECT_CALL(*listener_origin_handle, onDestroy());
+  EXPECT_CALL(*listener_updated_handle, onDestroy());
+}
+
+// With the runtime guard off an update keeps a socket of another mode and warns nothing, as before.
+TEST_P(ListenerManagerImplTest, UpdateListenerWithIpv4CompatChangeWhenGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.listener_socket_reuse_compares_v6only", "false"}});
+  constexpr absl::string_view listener_yaml = R"EOF(
+name: foo
+address:
+  socket_address:
+    address: "::"
+    port_value: 1234
+    ipv4_compat: {}
+filter_chains:
+- filters: []
+  )EOF";
+
+  InSequence s;
+  EXPECT_CALL(*worker_, start(_, _, _));
+  ASSERT_OK(manager_->startWorkers(guard_dog_, callback_.AsStdFunction()));
+
+  setSocketModes(*listener_factory_.socket_, /*v6only=*/true, /*reuse_port=*/true);
+  ListenerHandle* listener_origin_handle = expectListenerCreate(false, true);
+  EXPECT_CALL(listener_factory_, createListenSocket(_, _, _, default_bind_type, _, 0));
+  EXPECT_CALL(*worker_, addListener(_, _, _, _, _));
+  EXPECT_TRUE(addOrUpdateListener(parseListenerFromV3Yaml(fmt::format(listener_yaml, false))));
+  worker_->callAddCompletion();
+
+  ListenerHandle* listener_updated_handle = expectListenerCreate(false, true);
+  EXPECT_CALL(*listener_factory_.socket_, duplicate());
+  EXPECT_CALL(*worker_, addListener(_, _, _, _, _));
+  EXPECT_CALL(*worker_, stopListener(_, _, _));
+  EXPECT_CALL(*listener_origin_handle->drain_manager_,
+              startDrainSequence(Network::DrainDirection::All, _));
+  EXPECT_LOG_NOT_CONTAINS(
+      "warn", "IPV6_V6ONLY mode differs",
+      EXPECT_TRUE(addOrUpdateListener(parseListenerFromV3Yaml(fmt::format(listener_yaml, true)))));
   worker_->callAddCompletion();
 
   EXPECT_CALL(*listener_origin_handle, onDestroy());
