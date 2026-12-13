@@ -635,8 +635,7 @@ TEST_P(LeastRequestLoadBalancerTest, SlowStartWindowEndRebuildsOnPeek) {
   EXPECT_EQ(0, EdfLoadBalancerBasePeer::edfSchedulerCount(lb_2));
 }
 
-// Hosts whose weights differ still have an EDF schedule after the window ends, rebuilt with their
-// full weights.
+// Hosts whose weights differ still have an EDF schedule after the window ends.
 TEST_P(LeastRequestLoadBalancerTest, SlowStartWindowEndKeepsWeightedSchedule) {
   envoy::extensions::load_balancing_policies::least_request::v3::LeastRequest lr_lb_config;
   lr_lb_config.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
