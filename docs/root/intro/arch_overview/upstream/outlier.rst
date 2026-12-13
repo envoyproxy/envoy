@@ -59,15 +59,16 @@ close resets report no error for the reset. Those that had already received thei
 are still reported with their response code. When ``split_external_local_origin_errors`` is false,
 a lost connection adds one to the consecutive 5xx and gateway failure counts instead of one per
 request, and no detector sees the other requests the close reset before their response headers.
-When it is true, each of those requests already reported a successful connect when it got its
-upstream stream, so the locally originated success rate and failure percentage
-detectors count them as successes, and the connect success of any later request to the host resets
-the consecutive count, so
+When ``split_external_local_origin_errors`` is true, each of those requests already reported a
+successful connect when it got its upstream stream, so the locally originated success rate and
+failure percentage detectors count them as successes, and the connect success of any later request
+to the host resets the consecutive count, so
 :ref:`outlier_detection.consecutive_local_origin_failure<envoy_v3_api_field_config.cluster.v3.OutlierDetection.consecutive_local_origin_failure>`
 reaches a threshold above 1 from lost connections only when several connections to the host close
 before another request gets an upstream stream. On HTTP/2 a close after a protocol error that Envoy
-detects still reports one error per request, and the requests that the upstream refuses after a
-GOAWAY are reset as refused streams and still report one error each.
+detects still reports one error per request, while on HTTP/3 only a close after an HTTP/3 frame error
+does. On HTTP/2 the requests that the upstream refuses after a GOAWAY are reset as refused streams
+and still report one error each.
 
 It is important to understand that a cluster may be shared among several filter chains. If one filter chain
 ejects a host based on its outlier detection type, other filter chains will be also affected even though their
