@@ -1606,9 +1606,16 @@ TEST_P(ListenerIntegrationTest, Ipv4CompatChangeOpensDualStackSockets) {
   const bool has_both_loopbacks =
       version_ == Network::Address::IpVersion::v6 &&
       TestEnvironment::shouldRunTestForIpVersion(Network::Address::IpVersion::v4);
+  // A reuse port socket on the IPv4 loopback holds a fixed port, so that no other process takes the
+  // IPv4 side of the port and the new socket of the update binds beside the old one on that port.
+  auto [held_address, held_socket] = Network::Test::bindFreeLoopbackPort(
+      Network::Address::IpVersion::v4, Network::Socket::Type::Stream, true);
+  const uint32_t port = held_address->ip()->port();
   on_server_init_function_ = [&]() {
     if (has_both_loopbacks) {
-      listener_config_.mutable_address()->mutable_socket_address()->set_address("::");
+      auto* socket_address = listener_config_.mutable_address()->mutable_socket_address();
+      socket_address->set_address("::");
+      socket_address->set_port_value(port);
       listener_config_.mutable_enable_reuse_port()->set_value(true);
     }
     createLdsStream();
@@ -1654,10 +1661,20 @@ TEST_P(ListenerIntegrationTest, Ipv4CompatChangeOpensDualStackSockets) {
   test_server_->waitForCounter("listener_manager.listener_create_success", Ge(2));
   registerTestServerPorts({listener_name_});
 
-  codec_client_ = ipv4_connection(lookupPort(listener_name_));
+  EXPECT_EQ(port, lookupPort(listener_name_));
+  codec_client_ = ipv4_connection(port);
   ASSERT_TRUE(codec_client_->connected());
   auto response = sendRequestAndWaitForResponse(default_request_headers_, 0,
                                                 default_response_headers_, 0, /*cluster_0*/ 0);
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  codec_client_->close();
+
+  // Once the old socket closes the new one also serves IPv6.
+  test_server_->waitForGauge("listener_manager.total_listeners_draining", Eq(0));
+  codec_client_ = makeHttpConnection(port);
+  response = sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_,
+                                           0, /*cluster_0*/ 0);
   EXPECT_TRUE(response->complete());
   EXPECT_EQ("200", response->headers().getStatusValue());
 }

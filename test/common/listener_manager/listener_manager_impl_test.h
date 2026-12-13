@@ -410,6 +410,8 @@ protected:
     ASSERT_OK(manager_->startWorkers(guard_dog_, callback_.AsStdFunction()));
 
     auto socket = std::make_shared<testing::NiceMock<Network::MockListenSocket>>();
+    setSocketFlag(*socket, SOL_SOCKET, SO_REUSEPORT,
+                  default_bind_type == ListenerComponentFactory::BindType::ReusePort);
 
     ListenerHandle* listener_origin = expectListenerCreate(true, true);
     if (multiple_addresses) {
@@ -480,14 +482,20 @@ protected:
     EXPECT_CALL(*listener_origin, onDestroy());
   }
 
-  // Makes the socket report the IPV6_V6ONLY mode it bound with.
-  static void setSocketV6only(Network::MockListenSocket& socket, bool v6only) {
-    ON_CALL(*socket.io_handle_, getOption(IPPROTO_IPV6, IPV6_V6ONLY, _, _))
-        .WillByDefault([v6only](int, int, void* optval, socklen_t* optlen) {
-          *static_cast<int*>(optval) = v6only ? 1 : 0;
+  // Makes the socket report a flag option it set.
+  static void setSocketFlag(Network::MockListenSocket& socket, int level, int optname, bool value) {
+    ON_CALL(*socket.io_handle_, getOption(level, optname, _, _))
+        .WillByDefault([value](int, int, void* optval, socklen_t* optlen) {
+          *static_cast<int*>(optval) = value ? 1 : 0;
           *optlen = sizeof(int);
           return Api::SysCallIntResult{0, 0};
         });
+  }
+
+  // Makes the socket report the IPV6_V6ONLY mode it bound with and whether it set SO_REUSEPORT.
+  static void setSocketModes(Network::MockListenSocket& socket, bool v6only, bool reuse_port) {
+    setSocketFlag(socket, IPPROTO_IPV6, IPV6_V6ONLY, v6only);
+    setSocketFlag(socket, SOL_SOCKET, SO_REUSEPORT, reuse_port);
   }
 
   // Adds a listener on `::`, removes it while the workers keep its sockets open, and adds it back
@@ -512,7 +520,7 @@ filter_chains:
     EXPECT_CALL(*worker_, start(_, _, _));
     ASSERT_OK(manager_->startWorkers(guard_dog_, callback_.AsStdFunction()));
 
-    setSocketV6only(*listener_factory_.socket_, true);
+    setSocketModes(*listener_factory_.socket_, /*v6only=*/true, reuse_port);
     ListenerHandle* listener_foo = expectListenerCreate(false, true);
     EXPECT_CALL(listener_factory_, createListenSocket(_, _, _, bind_type, _, 0));
     EXPECT_CALL(*worker_, addListener(_, _, _, _, _));

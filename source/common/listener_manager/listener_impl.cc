@@ -121,7 +121,7 @@ bool containsAddress(const std::vector<Network::Address::InstanceConstSharedPtr>
 // keeps them through the drain and they would keep receiving the IPv6 datagrams.
 bool socketModesDiffer(Network::Socket::Type socket_type, const Network::Address::Instance& address,
                        const Network::Address::Instance& other) {
-  return socket_type == Network::Socket::Type::Stream && ListenerImpl::socketModeMatters(address) &&
+  return socket_type == Network::Socket::Type::Stream && ListenerImpl::comparesV6only(address) &&
          other.ip() != nullptr && other.ip()->ipv6() != nullptr &&
          address.ip()->ipv6()->v6only() != other.ip()->ipv6()->v6only();
 }
@@ -1534,7 +1534,7 @@ bool ListenerImpl::getReusePortOrDefault(Server::Instance& server,
   return initial_reuse_port_value;
 }
 
-bool ListenerImpl::socketModeMatters(const Network::Address::Instance& address) {
+bool ListenerImpl::comparesV6only(const Network::Address::Instance& address) {
   // A socket that forceV6() makes never sets IPV6_V6ONLY, so its mode does not follow the address.
   return address.ip() != nullptr && address.ip()->ipv6() != nullptr &&
          address.ip()->isAnyAddress() && !Network::Address::forceV6() &&
@@ -1542,14 +1542,25 @@ bool ListenerImpl::socketModeMatters(const Network::Address::Instance& address) 
              "envoy.reloadable_features.listener_socket_reuse_compares_v6only");
 }
 
-std::optional<bool> ListenerImpl::socketV6only(Network::IoHandle& io_handle) {
-  int v6only = 0;
-  socklen_t size = sizeof(v6only);
-  if (SOCKET_FAILURE(
-          io_handle.getOption(IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &size).return_value_)) {
+std::optional<bool> ListenerImpl::socketFlag(Network::IoHandle& io_handle, int level, int optname) {
+  int value = 0;
+  socklen_t size = sizeof(value);
+  if (SOCKET_FAILURE(io_handle.getOption(level, optname, &value, &size).return_value_)) {
     return std::nullopt;
   }
-  return v6only != 0;
+  return value != 0;
+}
+
+bool ListenerImpl::socketsReusePort() const {
+  // A socket cloned from a listener without reuse port does not have SO_REUSEPORT, and the socket
+  // of a listener that does not bind has no handle.
+  return std::all_of(
+      socket_factories_.begin(), socket_factories_.end(),
+      [](const Network::ListenSocketFactoryPtr& socket_factory) {
+        const Network::SocketSharedPtr socket = socket_factory->getListenSocket(0);
+        return socket->isOpen() &&
+               socketFlag(socket->ioHandle(), SOL_SOCKET, SO_REUSEPORT).value_or(false);
+      });
 }
 
 bool ListenerImpl::hasCompatibleAddress(const ListenerImpl& other) const {
@@ -1558,26 +1569,30 @@ bool ListenerImpl::hasCompatibleAddress(const ListenerImpl& other) const {
     return false;
   }
 
-  // Second, check if the listener has the same addresses (including network namespaces if Linux)
-  // and the same IPV6_V6ONLY mode of each IPv6 address, which a bound socket cannot change. A new
-  // socket of the other mode binds beside the old one only when both listeners use reuse port, so
-  // otherwise the listener keeps the old socket and its mode, and cloneSocketFactoryFrom() warns.
-  // The modes compared are those of the configs, which the sockets that an update opened have.
+  // Second, check if the listener has the same addresses (including network namespaces if Linux).
   // The listener support listening on the zero port address for test. Multiple zero
   // port addresses are also supported. For comparing two listeners with multiple
   // zero port addresses, only need to ensure there are the same number of zero
   // port addresses. So create a copy of other's addresses here, remove it for any
   // finding to avoid matching same zero port address to the same one.
-  // A listener that does not bind holds no socket of either mode.
+  //
+  // A bound socket keeps its IPV6_V6ONLY mode, so an address of the other mode needs a new socket.
+  // It binds beside the old one only when both set SO_REUSEPORT, so otherwise the listener keeps
+  // the old socket, and cloneSocketFactoryFrom() warns. The modes compared are those of the
+  // configs, so a socket kept with another mode stays until an update changes ipv4_compat. A
+  // listener that does not bind holds no socket, and one that holds no socket yet opens them with
+  // the reuse port of its config.
   const bool compares_modes = bindToPort() && reuse_port_ && other.reuse_port_;
   auto other_addresses = other.addresses();
   for (auto& addr : addresses()) {
-    auto iter = std::find_if(
-        other_addresses.begin(), other_addresses.end(),
-        [this, compares_modes, &addr](const Network::Address::InstanceConstSharedPtr& other_addr) {
-          return *addr == *other_addr &&
-                 !(compares_modes && socketModesDiffer(socket_type_, *addr, *other_addr));
-        });
+    auto iter = std::find_if(other_addresses.begin(), other_addresses.end(),
+                             [this, &other, compares_modes,
+                              &addr](const Network::Address::InstanceConstSharedPtr& other_addr) {
+                               return *addr == *other_addr &&
+                                      !(compares_modes &&
+                                        socketModesDiffer(socket_type_, *addr, *other_addr) &&
+                                        socketsReusePort() && other.socketsReusePort());
+                             });
     if (iter == other_addresses.end()) {
       return false;
     }
@@ -1636,22 +1651,24 @@ absl::Status ListenerImpl::cloneSocketFactoryFrom(const ListenerImpl& other) {
     // cause a full socket drain/recreate when changed.
     RETURN_IF_NOT_OK(addSocketFactory(socket_factory->clone(tcp_backlog_size_)));
   }
-  // hasCompatibleAddress() keeps a socket of another IPV6_V6ONLY mode unless both listeners use
-  // reuse port. The mode is read from the cloned socket, which an earlier listener or the hot
-  // restart parent bound.
+  // hasCompatibleAddress() keeps a socket of another IPV6_V6ONLY mode unless both sockets use reuse
+  // port. The mode is read from the cloned socket, which an earlier listener or the hot restart
+  // parent bound.
   if (bindToPort() && socket_type_ == Network::Socket::Type::Stream) {
     for (const auto& address : addresses_) {
       Network::ListenSocketFactory* socket_factory = other.listenSocketFactory(*address);
-      if (socket_factory == nullptr || !socketModeMatters(*address)) {
+      // A listener that did not bind, which an update to bind_to_port clones, has no handle.
+      if (socket_factory == nullptr || !comparesV6only(*address) ||
+          !socket_factory->getListenSocket(0)->isOpen()) {
         continue;
       }
       const std::optional<bool> v6only =
-          socketV6only(socket_factory->getListenSocket(0)->ioHandle());
+          socketFlag(socket_factory->getListenSocket(0)->ioHandle(), IPPROTO_IPV6, IPV6_V6ONLY);
       if (v6only.has_value() && *v6only != address->ip()->ipv6()->v6only()) {
         ENVOY_LOG(warn,
                   "listener '{}' keeps the socket for address {}, whose IPV6_V6ONLY mode differs "
                   "from the ipv4_compat of the listener, since a new socket binds beside it only "
-                  "when both listeners use reuse port",
+                  "when both sockets use reuse port",
                   name_, address->asStringView());
       }
     }

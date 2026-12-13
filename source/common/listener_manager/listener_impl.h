@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 
 #include "envoy/access_log/access_log.h"
 #include "envoy/config/core/v3/base.pb.h"
@@ -9,6 +10,7 @@
 #include "envoy/filter/config_provider_manager.h"
 #include "envoy/network/drain_decision.h"
 #include "envoy/network/filter.h"
+#include "envoy/network/io_handle.h"
 #include "envoy/network/listener.h"
 #include "envoy/server/drain_manager.h"
 #include "envoy/server/filter_config.h"
@@ -373,17 +375,21 @@ public:
   static bool getReusePortOrDefault(Server::Instance& server,
                                     const envoy::config::listener::v3::Listener& config,
                                     Network::Socket::Type socket_type);
-  // Whether a socket bound to the address keeps the IPV6_V6ONLY mode of the address, which decides
-  // whether it accepts IPv4 connections. The kernel accepts the option only before a socket binds.
-  // A socket bound to an IPv6 address other than `::` accepts only that address whatever its mode,
-  // and Linux sets the mode of such a socket at bind while other platforms do not. A socket binds
-  // to an IPv4-mapped address only without the option.
-  static bool socketModeMatters(const Network::Address::Instance& address);
-  // The IPV6_V6ONLY mode of a socket, or nullopt when it cannot be read.
-  static std::optional<bool> socketV6only(Network::IoHandle& io_handle);
+  // Whether a listener compares the IPV6_V6ONLY mode of a socket bound to the address with the
+  // ipv4_compat of the address, since the kernel accepts the option only before a socket binds and
+  // the mode decides whether a socket on `::` accepts IPv4 connections. A socket bound to another
+  // IPv6 address accepts only that address whatever its mode, and Linux sets the mode of such a
+  // socket at bind while other platforms do not. A socket binds to an IPv4-mapped address only
+  // without the option, and a socket that forceV6() makes never sets it. The runtime guard
+  // envoy.reloadable_features.listener_socket_reuse_compares_v6only turns the comparison off.
+  static bool comparesV6only(const Network::Address::Instance& address);
+  // The value of a socket option that holds a flag, or nullopt when it cannot be read.
+  static std::optional<bool> socketFlag(Network::IoHandle& io_handle, int level, int optname);
 
   // Check whether a new listener can share sockets with this listener.
   bool hasCompatibleAddress(const ListenerImpl& other) const;
+  // Whether every socket of the listener set SO_REUSEPORT.
+  bool socketsReusePort() const;
   // Check whether a new listener has duplicated listening address this listener.
   bool hasDuplicatedAddress(const ListenerImpl& other) const;
 
