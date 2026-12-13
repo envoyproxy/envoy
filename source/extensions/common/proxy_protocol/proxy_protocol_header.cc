@@ -1,5 +1,7 @@
 #include "source/extensions/common/proxy_protocol/proxy_protocol_header.h"
 
+#include <array>
+#include <cstring>
 #include <sstream>
 
 #include "envoy/buffer/buffer.h"
@@ -43,21 +45,42 @@ void generateV1Header(const Network::Address::Ip& source_address,
 }
 
 namespace {
-uint32_t v2AddrStructLen(Network::Address::IpVersion ip_version) {
-  switch (ip_version) {
-  case Network::Address::IpVersion::v4:
-    return PROXY_PROTO_V2_ADDR_LEN_INET;
-  case Network::Address::IpVersion::v6:
-    return PROXY_PROTO_V2_ADDR_LEN_INET6;
-  }
-  PANIC_DUE_TO_CORRUPT_ENUM;
+// The v2 header carries a single address family for both endpoints. If either endpoint is
+// IPv6, the header uses AF_INET6 and an IPv4 endpoint is written in IPv4-mapped form
+// (::ffff:a.b.c.d), so mixed-version pairs always produce a valid header.
+bool v2UseIpv6(const Network::Address::Ip& src, const Network::Address::Ip& dst) {
+  return src.version() == Network::Address::IpVersion::v6 ||
+         dst.version() == Network::Address::IpVersion::v6;
 }
-} // namespace
 
-void generateV2Header(const std::string& src_addr, const std::string& dst_addr, uint32_t src_port,
-                      uint32_t dst_port, Network::Address::IpVersion ip_version,
-                      uint16_t extension_length, Buffer::Instance& out) {
-  const uint32_t addr_struct_len = v2AddrStructLen(ip_version);
+uint32_t v2AddrStructLen(const Network::Address::Ip& src, const Network::Address::Ip& dst) {
+  return v2UseIpv6(src, dst) ? PROXY_PROTO_V2_ADDR_LEN_INET6 : PROXY_PROTO_V2_ADDR_LEN_INET;
+}
+
+// Writes the address bytes straight from the Ip object. Formatting the address to a string
+// and re-parsing it must be avoided: a scoped IPv6 address stringifies with its zone id
+// (e.g. "fe80::1%1"), which the parser rejects by throwing.
+void addV2Address(const Network::Address::Ip& address, bool as_ipv6, Buffer::Instance& out) {
+  if (!as_ipv6) {
+    const uint32_t net_addr = address.ipv4()->address();
+    out.add(&net_addr, 4);
+  } else if (address.version() == Network::Address::IpVersion::v6) {
+    const absl::uint128 net_addr = address.ipv6()->address();
+    out.add(&net_addr, 16);
+  } else {
+    std::array<uint8_t, 16> mapped{};
+    mapped[10] = 0xff;
+    mapped[11] = 0xff;
+    const uint32_t net_addr = address.ipv4()->address();
+    memcpy(&mapped[12], &net_addr, 4);
+    out.add(mapped.data(), mapped.size());
+  }
+}
+
+void generateV2HeaderInternal(const Network::Address::Ip& src, const Network::Address::Ip& dst,
+                              uint16_t extension_length, Buffer::Instance& out) {
+  const bool as_ipv6 = v2UseIpv6(src, dst);
+  const uint32_t addr_struct_len = v2AddrStructLen(src, dst);
   const uint32_t addr_length = addr_struct_len + static_cast<uint32_t>(extension_length);
   if (Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.proxy_protocol_remove_too_long_tlvs") &&
@@ -86,46 +109,36 @@ void generateV2Header(const std::string& src_addr, const std::string& dst_addr, 
   const uint8_t version_and_command = PROXY_PROTO_V2_VERSION << 4 | PROXY_PROTO_V2_ONBEHALF_OF;
   out.add(&version_and_command, 1);
 
-  uint8_t address_family_and_protocol;
-  switch (ip_version) {
-  case Network::Address::IpVersion::v4:
-    address_family_and_protocol = PROXY_PROTO_V2_AF_INET << 4;
-    break;
-  case Network::Address::IpVersion::v6:
-    address_family_and_protocol = PROXY_PROTO_V2_AF_INET6 << 4;
-    break;
-  }
+  uint8_t address_family_and_protocol =
+      (as_ipv6 ? PROXY_PROTO_V2_AF_INET6 : PROXY_PROTO_V2_AF_INET) << 4;
   address_family_and_protocol |= PROXY_PROTO_V2_TRANSPORT_STREAM;
   out.add(&address_family_and_protocol, 1);
 
   const uint16_t addr_length_n = htons(static_cast<uint16_t>(addr_length));
   out.add(&addr_length_n, 2);
 
-  switch (ip_version) {
-  case Network::Address::IpVersion::v4: {
-    const uint32_t net_src_addr =
-        Network::Address::Ipv4Instance(src_addr, src_port).ip()->ipv4()->address();
-    const uint32_t net_dst_addr =
-        Network::Address::Ipv4Instance(dst_addr, dst_port).ip()->ipv4()->address();
-    out.add(&net_src_addr, 4);
-    out.add(&net_dst_addr, 4);
-    break;
-  }
-  case Network::Address::IpVersion::v6: {
-    const absl::uint128 net_src_addr =
-        Network::Address::Ipv6Instance(src_addr, src_port).ip()->ipv6()->address();
-    const absl::uint128 net_dst_addr =
-        Network::Address::Ipv6Instance(dst_addr, dst_port).ip()->ipv6()->address();
-    out.add(&net_src_addr, 16);
-    out.add(&net_dst_addr, 16);
-    break;
-  }
-  }
+  addV2Address(src, as_ipv6, out);
+  addV2Address(dst, as_ipv6, out);
 
-  const uint16_t net_src_port = htons(static_cast<uint16_t>(src_port));
-  const uint16_t net_dst_port = htons(static_cast<uint16_t>(dst_port));
+  const uint16_t net_src_port = htons(static_cast<uint16_t>(src.port()));
+  const uint16_t net_dst_port = htons(static_cast<uint16_t>(dst.port()));
   out.add(&net_src_port, 2);
   out.add(&net_dst_port, 2);
+}
+} // namespace
+
+void generateV2Header(const std::string& src_addr, const std::string& dst_addr, uint32_t src_port,
+                      uint32_t dst_port, Network::Address::IpVersion ip_version,
+                      uint16_t extension_length, Buffer::Instance& out) {
+  if (ip_version == Network::Address::IpVersion::v4) {
+    const Network::Address::Ipv4Instance src(src_addr, src_port);
+    const Network::Address::Ipv4Instance dst(dst_addr, dst_port);
+    generateV2HeaderInternal(*src.ip(), *dst.ip(), extension_length, out);
+  } else {
+    const Network::Address::Ipv6Instance src(src_addr, src_port);
+    const Network::Address::Ipv6Instance dst(dst_addr, dst_port);
+    generateV2HeaderInternal(*src.ip(), *dst.ip(), extension_length, out);
+  }
 }
 
 void generateV2Header(const std::string& src_addr, const std::string& dst_addr, uint32_t src_port,
@@ -136,8 +149,7 @@ void generateV2Header(const std::string& src_addr, const std::string& dst_addr, 
 
 void generateV2Header(const Network::Address::Ip& source_address,
                       const Network::Address::Ip& dest_address, Buffer::Instance& out) {
-  generateV2Header(source_address.addressAsString(), dest_address.addressAsString(),
-                   source_address.port(), dest_address.port(), source_address.version(), 0, out);
+  generateV2HeaderInternal(source_address, dest_address, 0, out);
 }
 
 bool generateV2Header(const Network::ProxyProtocolData& proxy_proto_data, Buffer::Instance& out,
@@ -157,7 +169,7 @@ bool generateV2Header(const Network::ProxyProtocolData& proxy_proto_data, Buffer
 
   // The wire `len` field covers the address struct (addresses + ports) plus the TLVs,
   // and must fit in uint16_t. Reserve room for the address struct when capping TLVs.
-  const uint32_t addr_struct_len = v2AddrStructLen(src.version());
+  const uint32_t addr_struct_len = v2AddrStructLen(src, dst);
   const bool remove_too_long_tlvs = Runtime::runtimeFeatureEnabled(
       "envoy.reloadable_features.proxy_protocol_remove_too_long_tlvs");
   const uint64_t max_extension_length =
@@ -199,8 +211,7 @@ bool generateV2Header(const Network::ProxyProtocolData& proxy_proto_data, Buffer
     final_tlvs.push_back(tlv);
   }
 
-  generateV2Header(src.addressAsString(), dst.addressAsString(), src.port(), dst.port(),
-                   src.version(), static_cast<uint16_t>(extension_length), out);
+  generateV2HeaderInternal(src, dst, static_cast<uint16_t>(extension_length), out);
 
   const std::vector<Envoy::Network::ProxyProtocolTLV>& really_final_tlvs =
       remove_too_long_tlvs ? final_tlvs : combined_tlv_vector;

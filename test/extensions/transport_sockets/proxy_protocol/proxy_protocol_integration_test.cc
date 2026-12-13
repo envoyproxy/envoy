@@ -1134,5 +1134,34 @@ TEST_P(ProxyProtocolTLVsIntegrationTest, TestV2TLVProxyProtocolConfigFormatStrin
   ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
 }
 
+// A v1 PROXY line carrying a scoped IPv6 source address (zone id) must be forwarded
+// upstream as a valid v2 header. Previously, generating the v2 header formatted the
+// address to a string including the zone id and re-parsed it, which threw and
+// terminated the process.
+TEST_P(ProxyProtocolTLVsIntegrationTest, TestV1ScopedIPv6SourceForwardedAsV2) {
+  setup(false, {}, {}, {}, {}, false);
+  initialize();
+
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
+  ASSERT_TRUE(tcp_client->write("PROXY TCP6 fe80::1%1 2001:db8::1 4242 443\r\nhello"));
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection_));
+  std::string observed_data;
+  ASSERT_TRUE(fake_upstream_connection_->waitForData(57, &observed_data));
+
+  const char ExpectedHeader[] = {
+      0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a, 0x21, 0x21, 0x00,
+      0x24, static_cast<char>(0xfe), static_cast<char>(0x80), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x20, 0x01, 0x0d, static_cast<char>(0xb8),
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x10,
+      static_cast<char>(0x92), 0x01, static_cast<char>(0xbb)};
+  absl::string_view expected_header(ExpectedHeader, sizeof(ExpectedHeader));
+  EXPECT_THAT(observed_data, testing::StartsWith(expected_header));
+  EXPECT_THAT(observed_data, testing::EndsWith("hello"));
+
+  tcp_client->close();
+  ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
+}
+
 } // namespace
 } // namespace Envoy
