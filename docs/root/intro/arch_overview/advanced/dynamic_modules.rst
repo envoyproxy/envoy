@@ -181,6 +181,15 @@ stream complete and callout callbacks, so a module that releases a resource in o
 rely on it after a panic. A panic in a notification callback, such as a watermark or the local
 reply callback, is only logged, and the filter keeps running.
 
+With the wrapper, a panic in an HTTP filter's callout stream complete or reset callback, or in a
+downstream watermark callback, resets the stream, unlike the guard alone, which only logs a panic
+in a watermark callback. The wrapper schedules the reset rather than resetting from inside the
+callback, since a watermark callback runs inside the codec's write of the stream, and a callout
+stream complete or reset callback runs before the module's send or reset of the callout returns,
+which a watermark callback can make. The next scheduled event of the filter carries it out, so the
+wrapper must be the filter that Envoy calls. A status-returning callback that runs a nested
+callback that resets the stream or schedules a reset ends the stream itself.
+
 Getting started
 --------------------------
 
