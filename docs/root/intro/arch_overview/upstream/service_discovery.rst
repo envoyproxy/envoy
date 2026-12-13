@@ -52,8 +52,8 @@ will be used as the cluster's DNS refresh rate. :ref:`dns_refresh_rate <envoy_v3
 defaults to 5000ms if not specified. The :ref:`dns_failure_refresh_rate <envoy_v3_api_field_config.cluster.v3.Cluster.dns_failure_refresh_rate>`
 controls the refresh frequency during failures, and, if not configured, the DNS refresh rate will be used.
 
-DNS resolving emits :ref:`cluster statistics <config_cluster_manager_cluster_stats>` fields *update_attempt*, *update_success* and *update_failure*,
-and *update_empty* for a resolution with no addresses that
+DNS resolving emits :ref:`cluster statistics <config_cluster_manager_cluster_stats>` fields *update_attempt*, *update_success* and *update_failure*.
+It also emits *update_empty* for a resolution with no addresses that
 :ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
 holds.
 
@@ -68,7 +68,7 @@ strictly taking the results of the DNS query and assuming that they comprise the
 cluster, a logical DNS cluster only uses the first IP address returned *when a new connection needs
 to be initiated*. Thus, a single logical connection pool may contain physical connections to a
 variety of different upstream hosts. Connections are never drained,
-including on a successful DNS resolution that returns 0 hosts, unless the DNS cluster extension's
+including on a DNS resolution that completes with no addresses, unless the DNS cluster extension's
 :ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
 is set, in which case the first such resolution after the hold removes the host and drains its
 connections.
@@ -90,8 +90,8 @@ will be used as the cluster's DNS refresh rate. :ref:`dns_refresh_rate <envoy_v3
 defaults to 5000ms if not specified. The :ref:`dns_failure_refresh_rate <envoy_v3_api_field_config.cluster.v3.Cluster.dns_failure_refresh_rate>`
 controls the refresh frequency during failures, and, if not configured, the DNS refresh rate will be used.
 
-DNS resolving emits :ref:`cluster statistics <config_cluster_manager_cluster_stats>` fields *update_attempt*, *update_success* and *update_failure*,
-and *update_empty* for a resolution with no addresses that
+DNS resolving emits :ref:`cluster statistics <config_cluster_manager_cluster_stats>` fields *update_attempt*, *update_success* and *update_failure*.
+It also emits *update_empty* for a resolution with no addresses that
 :ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
 holds.
 
