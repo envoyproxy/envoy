@@ -379,7 +379,7 @@ public:
   // ipv4_compat of the address, since the kernel accepts the option only before a socket binds and
   // the mode decides whether a socket on `::` accepts IPv4 connections. A socket bound to another
   // IPv6 address accepts only that address whatever its mode, and Linux sets the mode of such a
-  // socket at bind while other platforms do not. A socket binds to an IPv4-mapped address only
+  // socket at bind while other platforms may not. A socket binds to an IPv4-mapped address only
   // without the option, and a socket that forceV6() or a socket interface other than the process
   // default makes may not set it. The runtime guard
   // envoy.reloadable_features.listener_socket_reuse_compares_v6only turns the comparison off.

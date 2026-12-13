@@ -365,9 +365,9 @@ namespace {
 // Whether a socket of the hot restart parent has the IPV6_V6ONLY mode of the address. The kernel
 // accepts the option only before a socket binds, so an IPv6 listener whose ipv4_compat changed
 // across the restart cannot use the parent's socket. The parent finds the socket by the address
-// string, which does not carry the mode. Socket options that set IPV6_V6ONLY are not read here,
-// since they fail on the bound socket of the parent, so such a listener does not inherit it and
-// opens its own where reuse port allows.
+// string, which does not carry the mode. Socket options that set IPV6_V6ONLY are not read here.
+// They fail on the bound socket of the parent, so such a listener still fails to inherit it, as
+// before, unless its ipv4_compat differs from the parent's mode and both sockets use reuse port.
 bool parentSocketModeMatches(Network::IoHandle& io_handle,
                              const Network::Address::Instance& address) {
   if (!ListenerImpl::comparesV6only(address)) {

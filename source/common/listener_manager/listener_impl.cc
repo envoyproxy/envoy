@@ -491,6 +491,7 @@ ListenerImpl::ListenerImpl(const envoy::config::listener::v3::Listener& config,
           POOL_COUNTER(listener_factory_context_->listenerScope()))}) {
   std::vector<Network::Socket::OptionsSharedPtr> address_opts_list;
   SET_AND_RETURN_IF_NOT_OK(buildAddresses(config, address_opts_list), creation_status);
+  ASSERT(v6only_set_by_socket_options_.size() == addresses_.size());
 
   const Runtime::Snapshot::ConstStringOptRef runtime_val =
       listener_factory_context_->serverFactoryContext().runtime().snapshot().get(
@@ -601,6 +602,7 @@ ListenerImpl::ListenerImpl(ListenerImpl& origin,
     v6only_set_by_socket_options_.clear();
     std::vector<Network::Socket::OptionsSharedPtr> address_opts_list;
     SET_AND_RETURN_IF_NOT_OK(buildAddresses(config, address_opts_list), creation_status);
+    ASSERT(v6only_set_by_socket_options_.size() == addresses_.size());
     buildListenSocketOptions(config, address_opts_list);
     // Drop the connection balancers of the removed addresses, so that they do not pile up over the
     // updates.

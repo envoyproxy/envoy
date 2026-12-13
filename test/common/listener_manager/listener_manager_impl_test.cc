@@ -1240,8 +1240,8 @@ TEST_P(ListenerManagerImplTest,
 }
 
 // A socket bound to an IPv6 address other than `::` accepts only that address, so the parent's
-// socket serves the listener whatever IPV6_V6ONLY mode it reads, which Linux sets at bind and the
-// BSDs do not.
+// socket serves the listener whatever IPV6_V6ONLY mode it reads, which Linux sets at bind and other
+// platforms may not.
 TEST_P(ListenerManagerImplTest, InheritParentListenSocketOfSpecificAddressWhateverItsV6only) {
   for (const bool parent_v6only : {false, true}) {
     for (const bool listener_v6only : {false, true}) {
@@ -1295,6 +1295,21 @@ TEST_P(ListenerManagerImplTest, ParentListenSocketWithOtherV6onlyIsNotInheritedF
           Network::Socket::Type::Stream, /*parent_reuse_port=*/true, /*worker_index=*/1));
   ASSERT_OK(socket);
   EXPECT_EQ(1001, (*socket)->ioHandle().fdDoNotUse());
+}
+
+// Each worker keeps its own socket from the parent, and only the first logs it.
+TEST_P(ListenerManagerImplTest, InheritParentListenSocketWithOtherV6onlyForLaterWorker) {
+  EXPECT_CALL(os_sys_calls_, close(1000)).Times(0);
+  absl::StatusOr<Network::SocketSharedPtr> socket;
+  EXPECT_LOG_NOT_CONTAINS(
+      "warn", "keeps the socket for address",
+      socket = createListenSocketWithParentSocket(
+          server_, server_.hot_restart_, os_sys_calls_, /*parent_v6only=*/true,
+          /*listener_v6only=*/false, "::", ListenerComponentFactory::BindType::ReusePort,
+          Network::Socket::Type::Stream, /*parent_reuse_port=*/false, /*worker_index=*/1));
+  ASSERT_OK(socket);
+  EXPECT_EQ(1000, (*socket)->ioHandle().fdDoNotUse());
+  verifyAndAllowClose(os_sys_calls_);
 }
 
 // A parent socket whose reuse port cannot be read is kept, since a new socket may not bind beside
@@ -8254,6 +8269,32 @@ filter_chains: {{}}
     return std::move(listener.value());
   };
   EXPECT_TRUE(create_with_option(true)->hasCompatibleAddress(*create_with_option(false)));
+
+  // An option for another socket type or IP version does not apply to the socket.
+  for (const absl::string_view scope :
+       {"type: { datagram: {} }", "ip_version: SOCKET_IP_VERSION_IPV4"}) {
+    auto create_with_scoped_option = [this, scope](bool ipv4_compat) {
+      envoy::config::listener::v3::Listener config =
+          TestUtility::parseYaml<envoy::config::listener::v3::Listener>(
+              fmt::format(R"EOF(
+name: listener_0
+address:
+  socket_address: {{ address: "::", port_value: 10001, ipv4_compat: {} }}
+enable_reuse_port: true
+socket_options:
+- {{ level: {}, name: {}, int_value: 0, {} }}
+filter_chains: {{}}
+)EOF",
+                          ipv4_compat, static_cast<int>(IPPROTO_IPV6), IPV6_V6ONLY, scope));
+      auto listener = ListenerImpl::create(config, "", *manager_, config.name(), false, false,
+                                           MessageUtil::hash(config), /*serialized_hash=*/0);
+      EXPECT_OK(listener);
+      return std::move(listener.value());
+    };
+    EXPECT_FALSE(
+        create_with_scoped_option(true)->hasCompatibleAddress(*create_with_scoped_option(false)))
+        << scope;
+  }
 
   // The socket_options of an additional address decide the mode of its sockets alone.
   auto create_with_additional_option = [this](bool ipv4_compat, bool additional_ipv4_compat) {
