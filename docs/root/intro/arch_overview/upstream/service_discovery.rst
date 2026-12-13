@@ -32,7 +32,7 @@ host in the upstream cluster. This means that if the query returns three IP addr
 assume the cluster has three hosts, and all three should be load balanced to. If a host is removed
 from the result Envoy assumes it no longer exists and will drain traffic from any existing
 connection pools. Consequently, if a successful DNS resolution returns 0 hosts, Envoy will assume
-that the cluster does not have any hosts, unless
+that the cluster does not have any hosts, unless the DNS cluster extension's
 :ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
 keeps the hosts of the last resolution that returned addresses for a bounded time. Note that Envoy
 never synchronously resolves DNS in the forwarding path. At the expense of eventual consistency,
@@ -68,7 +68,7 @@ strictly taking the results of the DNS query and assuming that they comprise the
 cluster, a logical DNS cluster only uses the first IP address returned *when a new connection needs
 to be initiated*. Thus, a single logical connection pool may contain physical connections to a
 variety of different upstream hosts. Connections are never drained,
-including on a successful DNS resolution that returns 0 hosts, unless
+including on a successful DNS resolution that returns 0 hosts, unless the DNS cluster extension's
 :ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
 is set, in which case the first such resolution after the hold removes the host and drains its
 connections.

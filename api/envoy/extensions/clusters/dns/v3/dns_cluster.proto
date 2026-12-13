@@ -130,10 +130,11 @@ message DnsCluster {
   // :ref:`respect_dns_ttl <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.respect_dns_ttl>`
   // is set, no shorter than
   // :ref:`dns_min_refresh_rate <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.dns_min_refresh_rate>`,
-  // or the failure refresh rate after a failed resolution, plus any jitter. A held response counts as ``update_empty``. Strict DNS removes hosts
-  // after the hold as it removes any host that leaves DNS, so with active health checking a host
-  // that still passes its checks stays until it fails them and the next resolution completes,
-  // unless :ref:`ignore_health_on_host_removal <envoy_v3_api_field_config.cluster.v3.Cluster.ignore_health_on_host_removal>`
+  // plus any jitter, and a failed resolution in between only lengthens it. A held response counts
+  // as ``update_success`` and ``update_empty``. Strict DNS removes hosts after the hold as it
+  // removes any host that leaves DNS, so with active health checking a host that still passes its
+  // checks stays until it fails them and the next resolution completes, unless
+  // :ref:`ignore_health_on_host_removal <envoy_v3_api_field_config.cluster.v3.Cluster.ignore_health_on_host_removal>`
   // is set. Logical DNS removes its host at once. The hold lives with the cluster, so a cluster
   // update that rebuilds the cluster starts without it. The field is ignored, with a warning at
   // load, when ``envoy.reloadable_features.enable_new_dns_implementation`` is false. It must be at
