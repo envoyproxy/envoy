@@ -4144,6 +4144,16 @@ bool envoy_dynamic_module_callback_http_span_get_span_id(
     envoy_dynamic_module_type_span_envoy_ptr span, envoy_dynamic_module_type_envoy_buffer* result);
 
 /**
+ * envoy_dynamic_module_callback_http_span_is_sampled returns whether the span is sampled.
+ *
+ * @param span is the pointer to the span (either active span or child span).
+ * @return true if the span is sampled, false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_http_span_is_sampled(
+    envoy_dynamic_module_type_span_envoy_ptr span);
+
+/**
  * envoy_dynamic_module_callback_http_span_spawn_child creates a child span with the given
  * operation name. The child span is owned by the module and must be finished by calling
  * envoy_dynamic_module_callback_http_child_span_finish.
@@ -14004,7 +14014,8 @@ bool envoy_dynamic_module_callback_cluster_lb_context_get_downstream_connection_
  * @return true if the operation is successful, false otherwise.
  *
  * Note that the buffer pointed by the pointer stored in result is owned by Envoy, and
- * is guaranteed to be valid for the duration of the current host-selection callback.
+ * is guaranteed to be valid until the end of the current host-selection callback unless the module
+ * sets the same key again.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
@@ -15877,7 +15888,7 @@ void envoy_dynamic_module_callback_cert_validator_set_error_details(
  * @param key is the key string owned by the module.
  * @param value is the value string owned by the module.
  * @return true if the operation was successful, false otherwise (e.g. no connection context
- * available or the key already exists and is read-only).
+ * available).
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cert_validator_set_filter_state(
@@ -15891,7 +15902,8 @@ bool envoy_dynamic_module_callback_cert_validator_set_filter_state(
  *
  * @param config_envoy_ptr is the verification call pointer provided to do_verify_cert_chain.
  * @param key is the key string owned by the module.
- * @param value_out is the output buffer where the value owned by Envoy will be stored.
+ * @param value_out is the output buffer where the value owned by Envoy will be stored. The value
+ * is valid until the module sets the same key again or the hook returns.
  * @return true if the value was found, false otherwise.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT

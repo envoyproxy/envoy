@@ -159,10 +159,8 @@ typed_config:
                               const std::string& request_method = "GET",
                               const std::string& validation_config = "",
                               uint32_t max_connections_per_node = 0) {
-    // The per-node cap now lives on the bootstrap upstream socket interface extension; the filter
-    // only opts into enforcement via enable_connection_limit. A non-zero cap therefore enables
-    // enable_connection_limit on the filter (at request_path indentation) and sets the limit on
-    // the extension below.
+    // A non-zero cap sets enable_connection_limit on the filter (at request_path indentation) and
+    // the bootstrap extension's cap below, which applies when the filter sets no cap of its own.
     const std::string connection_limit_config =
         max_connections_per_node == 0 ? "" : "\n          enable_connection_limit: true";
 
@@ -1647,6 +1645,10 @@ TEST_P(ReverseTunnelDrainIntegrationTest, HotRestartParentDrainPreservesIdleTunn
         return stopped != nullptr && stopped->value() == 1;
       },
       "listener stop"));
+  // The worker arms the HCM drain timer from the drain event, which it handles after it stops the
+  // listener. Let it finish before moving simulated time: a jump that lands while the timer is
+  // being armed pushes its deadline out by the size of the jump, past the time advanced below.
+  test_server_->waitForWorkerThreads();
   // If draining closes every idle tunnel, the stopped worker can exit. Keep these checks bounded
   // instead of waiting for that worker to acknowledge a simulated-time update.
   timeSystem().advanceTimeAndRun(std::chrono::seconds(1), *dispatcher_,
@@ -3156,6 +3158,32 @@ TEST_P(ReverseTunnelFilterIntegrationTest, ConnectionLimitRejectsBeyondCap) {
 
   client1->close();
   client3->close();
+}
+
+// A filter's own max_connections_per_node caps the node with no bootstrap cap set.
+TEST_P(ReverseTunnelFilterIntegrationTest, ConnectionLimitPerFilterCapRejectsBeyondCap) {
+  const std::string filter_cap_config = R"(
+          enable_connection_limit: true
+          max_connections_per_node: 1)";
+  addReverseTunnelFilter(false, "/reverse_connections/request", "GET", filter_cap_config);
+  initialize();
+
+  std::string req1 = createHttpRequestWithRtHeaders("GET", "/reverse_connections/request",
+                                                    "capped-node", "test-cluster", "test-tenant");
+  IntegrationTcpClientPtr client1 = makeTcpConnection(lookupPort("listener_0"));
+  ASSERT_TRUE(client1->write(req1));
+  client1->waitForData("HTTP/1.1 200 OK");
+  test_server_->waitForCounter("reverse_tunnel.handshake.accepted", Ge(1));
+
+  std::string req2 = createHttpRequestWithRtHeaders("GET", "/reverse_connections/request",
+                                                    "capped-node", "test-cluster", "test-tenant");
+  IntegrationTcpClientPtr client2 = makeTcpConnection(lookupPort("listener_0"));
+  (void)client2->write(req2);
+  client2->waitForData("HTTP/1.1 429 Too Many Requests");
+  client2->waitForDisconnect();
+  test_server_->waitForCounter("reverse_tunnel.handshake.rejected", Ge(1));
+
+  client1->close();
 }
 
 // Connections at or below the per-node cap are all accepted.

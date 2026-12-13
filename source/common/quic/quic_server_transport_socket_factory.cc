@@ -49,7 +49,7 @@ QuicServerTransportSocketConfigFactory::createTransportSocketFactory(
   // data therefore default to off on filter chains that validate a client certificate. Operators
   // can still opt into resumption explicitly.
   const bool default_resumption =
-      !(server_config->certificateValidationContext() != nullptr &&
+      !(server_config->validationContextConfigured() &&
         Runtime::runtimeFeatureEnabled(
             "envoy.reloadable_features.quic_mtls_resumption_disabled_by_default"));
   const bool enable_early_data =
@@ -215,10 +215,10 @@ void QuicServerTransportSocketFactory::initialize() {
   }
 }
 
-std::pair<quiche::QuicheReferenceCountedPointer<quic::ProofSource::Chain>,
-          std::shared_ptr<quic::CertificatePrivateKey>>
+QuicServerTransportSocketFactory::CertificateAndKey
 QuicServerTransportSocketFactory::getTlsCertificateAndKey(absl::string_view sni,
-                                                          bool* cert_matched_sni) const {
+                                                          bool* cert_matched_sni,
+                                                          bool count_selection) const {
   // onSecretUpdated() could be invoked in the middle of checking the existence of , and using,
   // ssl_ctx. Capture ssl_ctx_ into a local variable so that we check and use the same ssl_ctx.
   Envoy::Ssl::ServerContextSharedPtr ssl_ctx;
@@ -241,6 +241,10 @@ QuicServerTransportSocketFactory::getTlsCertificateAndKey(absl::string_view sni,
           : Ssl::CurveNIDVector{NID_X9_62_prime256v1};
   auto [tls_context, ocsp_staple_action] =
       ctx->findTlsContext(sni, supported_curves, false /* TODO: ocsp_capable */, cert_matched_sni);
+  // The counter is in the certificate stats scope of the context, which ``ssl_ctx`` keeps alive.
+  if (count_selection && tls_context.selected_counter_ != nullptr) {
+    tls_context.selected_counter_->inc();
+  }
 
   // Thread safety note: accessing the tls_context requires holding a shared_ptr to the ``ssl_ctx``.
   // Both of these members are themselves reference counted, so it is safe to use them after

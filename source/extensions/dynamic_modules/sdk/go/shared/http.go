@@ -163,6 +163,9 @@ type Span interface {
 	// need to keep it past the current callback.
 	GetSpanID() (UnsafeEnvoyBuffer, bool)
 
+	// IsSampled returns whether the span is sampled.
+	IsSampled() bool
+
 	// SpawnChild creates a child span with the given operation name. The returned ChildSpan must
 	// be finished by calling its Finish method when the module is done with it. Returns nil if
 	// the child span could not be created.

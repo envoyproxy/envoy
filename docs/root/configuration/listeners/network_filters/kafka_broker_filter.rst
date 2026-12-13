@@ -40,38 +40,8 @@ The Kafka Broker filter can run without rewriting any requests / responses.
 
 The filter should be chained with the TCP proxy filter as shown in the snippet below:
 
-.. code-block:: yaml
-
-  listeners:
-  - address:
-      socket_address:
-        address: 127.0.0.1 # Host that Kafka clients should connect to (i.e. bootstrap.servers).
-        port_value: 19092  # Port that Kafka clients should connect to (i.e. bootstrap.servers).
-    filter_chains:
-    - filters:
-      - name: envoy.filters.network.kafka_broker
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.network.kafka_broker.v3.KafkaBroker
-          stat_prefix: exampleprefix
-      - name: envoy.filters.network.tcp_proxy
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-          stat_prefix: tcp
-          cluster: localkafka
-  clusters:
-  - name: localkafka
-    connect_timeout: 0.25s
-    type: strict_dns
-    lb_policy: round_robin
-    load_assignment:
-      cluster_name: some_service
-      endpoints:
-        - lb_endpoints:
-          - endpoint:
-              address:
-                socket_address:
-                  address: 127.0.0.1 # Kafka broker's host.
-                  port_value: 9092   # Kafka broker's port.
+.. yamlinclude:: _include/kafka-broker-filter.yaml
+    :path: static_resources
 
 The Kafka broker then needs to advertise the Envoy listener port instead of its own -
 this makes the downstream clients make any new connections to Envoy only.
@@ -97,76 +67,8 @@ of Kafka clusters.
 The below example shows a configuration for an Envoy instance that attempts to proxy brokers
 in 2-node cluster:
 
-.. code-block:: yaml
-
-  listeners:
-  - address: # This listener proxies broker 1.
-      socket_address:
-        address: envoy.example.org # Host that Kafka clients should connect to (i.e. bootstrap.servers).
-        port_value: 19092          # Port that Kafka clients should connect to (i.e. bootstrap.servers).
-    filter_chains:
-    - filters:
-      - name: envoy.filters.network.kafka_broker
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.network.kafka_broker.v3.KafkaBroker
-          stat_prefix: exampleprefix1
-          id_based_broker_address_rewrite_spec: &kafka_rewrite_spec
-            rules:
-            - id: 1
-              host: envoy.example.org
-              port: 19092
-            - id: 2
-              host: envoy.example.org
-              port: 19093
-      - name: envoy.filters.network.tcp_proxy
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-          stat_prefix: tcp
-          cluster: broker1cluster
-  - address: # This listener proxies broker 2.
-      socket_address:
-        address: envoy.example.org # Host that Kafka clients should connect to (i.e. bootstrap.servers).
-        port_value: 19093          # Port that Kafka clients should connect to (i.e. bootstrap.servers).
-    filter_chains:
-    - filters:
-      - name: envoy.filters.network.kafka_broker
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.network.kafka_broker.v3.KafkaBroker
-          stat_prefix: exampleprefix2
-          id_based_broker_address_rewrite_spec: *kafka_rewrite_spec
-      - name: envoy.filters.network.tcp_proxy
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-          stat_prefix: tcp
-          cluster: broker2cluster
-
-  clusters:
-  - name: broker1cluster
-    connect_timeout: 0.25s
-    type: strict_dns
-    lb_policy: round_robin
-    load_assignment:
-      cluster_name: some_service
-      endpoints:
-        - lb_endpoints:
-          - endpoint:
-              address:
-                socket_address:
-                  address: broker1.example.org # Kafka broker's host for broker 1.
-                  port_value: 9092             # Kafka broker's port for broker 1.
-  - name: broker2cluster
-    connect_timeout: 0.25s
-    type: strict_dns
-    lb_policy: round_robin
-    load_assignment:
-      cluster_name: some_service
-      endpoints:
-        - lb_endpoints:
-          - endpoint:
-              address:
-                socket_address:
-                  address: broker2.example.org # Kafka broker's host for broker 2.
-                  port_value: 9092             # Kafka broker's port for broker 2.
+.. yamlinclude:: _include/kafka-broker-filter-mutation.yaml
+    :path: static_resources
 
 The address rewrite rules should cover all brokers present in the cluster - YAML blocks can be
 used to avoid repetition.
@@ -187,27 +89,19 @@ Both allowlist and denylist are possible.
 
 For example to allow only basic producer acces we can limit the access to the related requests:
 
-.. code-block:: yaml
-
-  - name: envoy.filters.network.kafka_broker
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.network.kafka_broker.v3.KafkaBroker
-      stat_prefix: prefix
-      api_keys_allowed:
-      - 0 # Produce
-      - 3 # Metadata
-      - 18 # API versions
+.. yamlinclude:: _include/kafka-broker-filter-api-keys.yaml
+    :path:
+       static_resources.listeners[name=producer_only]
+       filter_chains[0]
+       filters[name=envoy.filters.network.kafka_broker]
 
 To disable consumers' read capability, we can just disable Fetch requests:
 
-.. code-block:: yaml
-
-  - name: envoy.filters.network.kafka_broker
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.network.kafka_broker.v3.KafkaBroker
-      stat_prefix: prefix
-      api_keys_denied:
-      - 1 # Fetch
+.. yamlinclude:: _include/kafka-broker-filter-api-keys.yaml
+    :path:
+       static_resources.listeners[name=no_fetch]
+       filter_chains[0]
+       filters[name=envoy.filters.network.kafka_broker]
 
 Debugging
 ---------

@@ -6969,13 +6969,14 @@ TEST_P(ListenerManagerImplWithRealFiltersTest, OriginalDstFilter) {
 
 class OriginalDstTestFilter : public Extensions::ListenerFilters::OriginalDst::OriginalDstFilter {
 public:
-  OriginalDstTestFilter(const envoy::config::core::v3::TrafficDirection& traffic_direction)
-      : Extensions::ListenerFilters::OriginalDst::OriginalDstFilter(traffic_direction) {}
+  OriginalDstTestFilter(
+      const Extensions::ListenerFilters::OriginalDst::FilterConfigSharedPtr& config,
+      const envoy::config::core::v3::TrafficDirection& traffic_direction)
+      : Extensions::ListenerFilters::OriginalDst::OriginalDstFilter(config, traffic_direction) {}
 
 private:
-  Network::Address::InstanceConstSharedPtr getOriginalDst(Network::Socket&) override {
-    return Network::Address::InstanceConstSharedPtr{
-        new Network::Address::Ipv4Instance("127.0.0.2", 2345)};
+  Network::Utility::OriginalDstLookup lookupOriginalDst(Network::Socket&) override {
+    return {std::make_shared<Network::Address::Ipv4Instance>("127.0.0.2", 2345)};
   }
 };
 
@@ -6986,10 +6987,12 @@ public:
   createListenerFilterFactoryFromProto(const Protobuf::Message&,
                                        const Network::ListenerFilterMatcherSharedPtr&,
                                        Configuration::ListenerFactoryContext& context) override {
-    return [traffic_direction = context.listenerInfo().direction()](
+    return [config = std::make_shared<Extensions::ListenerFilters::OriginalDst::FilterConfig>(
+                context.listenerScope()),
+            traffic_direction = context.listenerInfo().direction()](
                Network::ListenerFilterManager& filter_manager) -> void {
-      filter_manager.addAcceptFilter(nullptr,
-                                     std::make_unique<OriginalDstTestFilter>(traffic_direction));
+      filter_manager.addAcceptFilter(
+          nullptr, std::make_unique<OriginalDstTestFilter>(config, traffic_direction));
     };
   }
 
@@ -7165,13 +7168,14 @@ TEST_P(ListenerManagerImplWithRealFiltersTest, OriginalDstTestFilterInbound) {
 class OriginalDstTestFilterIPv6
     : public Extensions::ListenerFilters::OriginalDst::OriginalDstFilter {
 public:
-  OriginalDstTestFilterIPv6(const envoy::config::core::v3::TrafficDirection& traffic_direction)
-      : Extensions::ListenerFilters::OriginalDst::OriginalDstFilter(traffic_direction) {}
+  OriginalDstTestFilterIPv6(
+      const Extensions::ListenerFilters::OriginalDst::FilterConfigSharedPtr& config,
+      const envoy::config::core::v3::TrafficDirection& traffic_direction)
+      : Extensions::ListenerFilters::OriginalDst::OriginalDstFilter(config, traffic_direction) {}
 
 private:
-  Network::Address::InstanceConstSharedPtr getOriginalDst(Network::Socket&) override {
-    return Network::Address::InstanceConstSharedPtr{
-        new Network::Address::Ipv6Instance("1::2", 2345)};
+  Network::Utility::OriginalDstLookup lookupOriginalDst(Network::Socket&) override {
+    return {std::make_shared<Network::Address::Ipv6Instance>("1::2", 2345)};
   }
 };
 
@@ -7183,10 +7187,12 @@ TEST_P(ListenerManagerImplWithRealFiltersTest, OriginalDstTestFilterIPv6) {
     createListenerFilterFactoryFromProto(const Protobuf::Message&,
                                          const Network::ListenerFilterMatcherSharedPtr&,
                                          Configuration::ListenerFactoryContext& context) override {
-      return [traffic_direction = context.listenerInfo().direction()](
+      return [config = std::make_shared<Extensions::ListenerFilters::OriginalDst::FilterConfig>(
+                  context.listenerScope()),
+              traffic_direction = context.listenerInfo().direction()](
                  Network::ListenerFilterManager& filter_manager) -> void {
         filter_manager.addAcceptFilter(
-            nullptr, std::make_unique<OriginalDstTestFilterIPv6>(traffic_direction));
+            nullptr, std::make_unique<OriginalDstTestFilterIPv6>(config, traffic_direction));
       };
     }
 
@@ -10966,6 +10972,46 @@ TEST_P(ListenerManagerImplFcdsInPlaceUpdateTest, InPlaceUpdateDropsRemovedFcdsFi
   EXPECT_CALL(*worker_, removeFilterChains(_, IsEmpty(), _));
   drain_timer->invokeCallback();
   worker_->callDrainFilterChainsComplete();
+  EXPECT_EQ(0, filterChainsDraining());
+
+  EXPECT_CALL(*listener_foo, onDestroy());
+}
+
+// While an in place update that keeps both FCDS filter chains drains the previous listener version,
+// a replaced and a removed filter chain each drain once, not once per listener version.
+TEST_P(ListenerManagerImplFcdsInPlaceUpdateTest, FcdsFilterChainDrainsOncePerListenerTag) {
+  startWorkers();
+  ListenerHandle* listener_foo = addActiveFcdsListener();
+  auto* drain_timer = updateInPlace(fcdsListenerProto("dynamic_2", "dynamic_1"));
+  EXPECT_EQ(0, filterChainsDraining());
+
+  // dynamic_1 comes back with a changed body.
+  auto* replace_drain_timer = new Event::MockTimer(&server_.dispatcher_);
+  EXPECT_CALL(*replace_drain_timer, enableTimer(_, _));
+  EXPECT_CALL(listener_factory_, createNetworkFilterFactoryList(_, _))
+      .WillOnce(Return(Filter::NetworkFilterFactoriesList{}));
+  envoy::config::listener::v3::FilterChain changed;
+  changed.set_name("dynamic_1");
+  changed.mutable_transport_socket_connect_timeout()->set_seconds(5);
+  const auto decoded_resources = TestUtility::decodeResources({changed});
+  EXPECT_OK(fcds_callbacks_.at("dynamic_1")
+                ->onConfigUpdate(decoded_resources.refvec_,
+                                 Protobuf::RepeatedPtrField<std::string>(), "2"));
+  fcds_tls_update_cb_->invokeCallback();
+  EXPECT_EQ(1, filterChainsDraining());
+
+  auto* remove_drain_timer = new Event::MockTimer(&server_.dispatcher_);
+  EXPECT_CALL(*remove_drain_timer, enableTimer(_, _));
+  Protobuf::RepeatedPtrField<std::string> removed_resources;
+  removed_resources.Add(std::string("dynamic_2"));
+  EXPECT_OK(fcds_callbacks_.at("dynamic_2")->onConfigUpdate({}, removed_resources, "2"));
+  EXPECT_EQ(2, filterChainsDraining());
+
+  for (Event::MockTimer* timer : {replace_drain_timer, remove_drain_timer, drain_timer}) {
+    EXPECT_CALL(*worker_, removeFilterChains(_, _, _));
+    timer->invokeCallback();
+    worker_->callDrainFilterChainsComplete();
+  }
   EXPECT_EQ(0, filterChainsDraining());
 
   EXPECT_CALL(*listener_foo, onDestroy());
