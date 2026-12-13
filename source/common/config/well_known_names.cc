@@ -9,6 +9,10 @@ namespace {
 
 const absl::string_view TAG_VALUE_REGEX = R"([^\.]+)";
 
+// Counters created by Grpc::GoogleAsyncClientImpl in the client scope.
+constexpr absl::string_view GOOGLE_GRPC_STAT_REGEX =
+    R"((?:google_grpc_client_creation|streams_(?:total|closed_[0-9]+)))";
+
 // To allow for more readable regular expressions to be declared below, and to
 // reduce duplication, define a few common pattern substitutions for regex
 // segments.
@@ -23,6 +27,10 @@ std::string expandRegex(const std::string& regex) {
               {"<TLS_VERSION>", R"(TLSv\d\.\d)"},
               // A generic name can contain any character except dots.
               {"<TAG_VALUE>", TAG_VALUE_REGEX},
+              {"<GOOGLE_GRPC_STAT>", GOOGLE_GRPC_STAT_REGEX},
+              // Both the resource and client names may contain ".grpc.". If a second delimiter
+              // could also introduce a client, the first alternative leaves the capture empty.
+              {"<RESOURCE_GRPC_CLIENT>", R"(.+?\.grpc\.(?:(?:.*\.)?grpc\..+\.|((.+)\.)))"},
               // Route names may contain dots and slashes in addition to
               // alphanumerics, underscores, and dashes.
               {"<ROUTE_CONFIG_NAME>", R"([\w-\./]+)"},
@@ -117,10 +125,18 @@ TagNameValues::TagNameValues() {
   addRe2(SSL_CURVE, R"(^<LISTENER_OR_CLUSTER_WITH_NAME>\.ssl\.curves(\.(<CIPHER>))$)",
          ".ssl.curves.");
 
+  // listener.[<address>.]ssl.hello_retry_requests.(<curve>)
+  addRe2(SSL_CURVE, R"(^<LISTENER_OR_CLUSTER_WITH_NAME>\.ssl\.hello_retry_requests(\.(<CIPHER>))$)",
+         ".ssl.hello_retry_requests.");
+
   // Signing algorithms and ciphers have the same pattern so they use the same regex.
   // listener.[<address>.]ssl.sigalgs.(<algorithm>)
   addRe2(SSL_SIGALG, R"(^<LISTENER_OR_CLUSTER_WITH_NAME>\.ssl\.sigalgs(\.(<CIPHER>))$)",
          ".ssl.sigalgs.");
+
+  // listener.[<address>.]ssl.local_sigalgs.(<algorithm>)
+  addRe2(SSL_SIGALG, R"(^<LISTENER_OR_CLUSTER_WITH_NAME>\.ssl\.local_sigalgs(\.(<CIPHER>))$)",
+         ".ssl.local_sigalgs.");
 
   // listener.[<address>.]ssl.versions.(<version>)
   addRe2(SSL_VERSION, R"(^<LISTENER_OR_CLUSTER_WITH_NAME>\.ssl\.versions(\.(<TLS_VERSION>))$)",
@@ -257,6 +273,13 @@ TagNameValues::TagNameValues() {
 
   // grpc.(<stat_prefix>).**
   addTokenized(GOOGLE_GRPC_CLIENT_PREFIX, "grpc.$.**");
+  // Capture the full client prefix before the counter in a subscription scope.
+  addRe2(GOOGLE_GRPC_CLIENT_PREFIX, R"(^listener_manager\.lds\.grpc\.((.+)\.)<GOOGLE_GRPC_STAT>$)",
+         ".grpc.");
+  addRe2(GOOGLE_GRPC_CLIENT_PREFIX, R"(^sds\.<RESOURCE_GRPC_CLIENT><GOOGLE_GRPC_STAT>$)", ".grpc.");
+  addRe2(GOOGLE_GRPC_CLIENT_PREFIX,
+         R"(^extension_config_discovery\.<TAG_VALUE>\.<RESOURCE_GRPC_CLIENT><GOOGLE_GRPC_STAT>$)",
+         ".grpc.");
 
   // listener.[<address>.]ssl.certificate.(<cert_name>).<metric_name> or
   // cluster.[<cluster_name>.]ssl.certificate.(<cert_name>).<metric_name>

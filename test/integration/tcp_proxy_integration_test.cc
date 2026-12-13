@@ -887,7 +887,7 @@ TEST_P(TcpProxyIntegrationTest, PeriodicAccessLog) {
     envoy::extensions::access_loggers::file::v3::FileAccessLog access_log_config;
     access_log_config.set_path(access_log_path);
     access_log_config.mutable_log_format()->mutable_text_format_source()->set_inline_string(
-        "ACCESS_LOG_TYPE=%ACCESS_LOG_TYPE%");
+        "ACCESS_LOG_TYPE=%ACCESS_LOG_TYPE%\n");
     std::ignore = access_log->mutable_typed_config()->PackFrom(access_log_config);
     std::ignore = config_blob->PackFrom(tcp_proxy_config);
   });
@@ -898,7 +898,9 @@ TEST_P(TcpProxyIntegrationTest, PeriodicAccessLog) {
   FakeRawConnectionPtr fake_upstream_connection;
 
   ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
-  auto log_result = waitForAccessLog(access_log_path);
+  // The log is flushed every 0.1s, so there may be more than one entry by the time it is read:
+  // the entries are a line each, and only the first is checked.
+  auto log_result = waitForAccessLog(access_log_path, 0, true);
   EXPECT_EQ(
       absl::StrCat("ACCESS_LOG_TYPE=", AccessLogType_Name(AccessLog::AccessLogType::TcpPeriodic)),
       log_result);

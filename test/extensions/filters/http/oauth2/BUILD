@@ -35,8 +35,11 @@ envoy_extension_cc_test(
     srcs = ["config_test.cc"],
     extension_names = ["envoy.filters.http.oauth2"],
     rbe_pool = {
-        "build": "linux_x64_small",
-        "link": "linux_x64_small",
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
     },
     deps = [
         "//source/extensions/filters/http/oauth2:config",
@@ -57,11 +60,10 @@ envoy_extension_cc_test(
     srcs = ["oauth_integration_test.cc"],
     extension_names = ["envoy.filters.http.oauth2"],
     rbe_pool = {
-        "tsan": {
-            "build": "linux_x64_small",
-            "link": "linux_x64_small",
-        },
         "gcc": {"build": "linux_x64_small"},
+        "openssl": {"link": "linux_x64_small"},
+        "coverage": {"link": "linux_x64_large"},
+        "tsan": {"link": "linux_x64_small"},
     },
     deps = [
         "//source/common/common:base64_lib",
@@ -84,11 +86,10 @@ envoy_extension_cc_test(
     srcs = ["oauth_route_integration_test.cc"],
     extension_names = ["envoy.filters.http.oauth2"],
     rbe_pool = {
-        "tsan": {
-            "build": "linux_x64_small",
-            "link": "linux_x64_small",
-        },
         "gcc": {"build": "linux_x64_small"},
+        "openssl": {"link": "linux_x64_small"},
+        "coverage": {"link": "linux_x64_large"},
+        "tsan": {"link": "linux_x64_small"},
     },
     deps = [
         "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
@@ -111,13 +112,20 @@ envoy_extension_cc_test(
     srcs = ["filter_test.cc"],
     extension_names = ["envoy.filters.http.oauth2"],
     rbe_pool = {
-        "default": {
+        "default": {"build": "linux_x64_small"},
+        "openssl": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+        "coverage": {
             "build": "linux_x64_small",
             "link": "linux_x64_large",
         },
-        "asan": "linux_x64_small",
         "tsan": "linux_x64_small",
-        "gcc": {"build": "linux_x64_large"},
+        "asan": {
+            "build": "linux_x64_small",
+            "test": "linux_x64_small",
+        },
     },
     deps = [
         "//source/common/common:base64_lib",
@@ -145,8 +153,20 @@ envoy_extension_cc_test(
     srcs = ["oauth_test.cc"],
     extension_names = ["envoy.filters.http.oauth2"],
     rbe_pool = {
-        "build": "linux_x64_small",
-        "link": "linux_x64_large",
+        "default": {"build": "linux_x64_small"},
+        "gcc": {"build": "linux_x64_large"},
+        "openssl": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_large",
+        },
+        "tsan": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
     },
     deps = [
         "//source/common/stream_info:stream_id_provider_lib",
@@ -155,6 +175,7 @@ envoy_extension_cc_test(
         "//test/mocks/server:server_mocks",
         "//test/mocks/upstream:upstream_mocks",
         "//test/test_common:logging_lib",
+        "//test/test_common:test_runtime_lib",
         # The filter builds %REQ%/%RESP%-style formatters (e.g. redirect_uri) at config load time,
         # so it needs the built-in HTTP command parsers registered.
         "//source/common/formatter:http_speicific_formatter_extension_lib",

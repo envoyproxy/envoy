@@ -218,7 +218,10 @@ fn new_http_filter_config_fn<EC: EnvoyHttpFilterConfig, EHF: EnvoyHttpFilter>(
   }
 }
 
-fn new_http_filter_per_route_config_fn(name: &str, config: &[u8]) -> Option<Box<dyn Any>> {
+fn new_http_filter_per_route_config_fn(
+  name: &str,
+  config: &[u8],
+) -> Option<Box<dyn Any + Send + Sync>> {
   match name {
     "per_route_config" => Some(Box::new(PerRoutePerRouteFilterConfig {
       value: String::from_utf8(config.to_owned()).unwrap(),
@@ -923,7 +926,7 @@ impl<EHF: EnvoyHttpFilter> HttpFilterConfig<EHF> for PerRouteFilterConfig {
 }
 struct PerRouteFilter {
   value: String,
-  per_route_config: RefCell<Option<std::sync::Arc<dyn Any>>>,
+  per_route_config: RefCell<Option<std::sync::Arc<dyn Any + Send + Sync>>>,
 }
 
 struct PerRoutePerRouteFilterConfig {

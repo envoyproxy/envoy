@@ -18,8 +18,11 @@ envoy_extension_cc_test(
     srcs = ["mcp_filter_test.cc"],
     extension_names = ["envoy.filters.http.mcp"],
     rbe_pool = {
-        "build": "linux_x64_small",
-        "link": "linux_x64_small",
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
     },
     deps = [
         "//source/extensions/filters/common/mcp:filter_state_lib",
@@ -33,8 +36,9 @@ envoy_extension_cc_test(
     name = "mcp_json_parser_test",
     srcs = ["mcp_json_parser_test.cc"],
     extension_names = ["envoy.filters.http.mcp"],
-    rbe_pool = {"gcc": {"build": "linux_x64_small"}},
+    rbe_pool = {"coverage": {"link": "linux_x64_small"}},
     deps = [
+        "//source/common/protobuf:utility_lib",
         "//source/extensions/filters/http/mcp:mcp_json_parser_lib",
         "//test/mocks/http:http_mocks",
         "//test/mocks/server:factory_context_mocks",
@@ -47,19 +51,30 @@ envoy_extension_cc_test(
     srcs = ["mcp_filter_integration_test.cc"],
     extension_names = ["envoy.filters.http.mcp"],
     rbe_pool = {
-        "tsan": {
-            "build": "linux_x64_small",
-            "link": "linux_x64_small",
-        },
         "gcc": {"build": "linux_x64_small"},
+        "openssl": {"link": "linux_x64_small"},
+        "coverage": {"link": "linux_x64_large"},
+        "tsan": {"link": "linux_x64_small"},
     },
     deps = [
+        "//envoy/tracing:trace_driver_interface",
+        "//source/common/common:assert_lib",
+        "//source/common/common:macros",
         "//source/common/protobuf:utility_lib",
         "//source/extensions/filters/http/mcp:config",
+        "//source/extensions/tracers/opentelemetry:config",
+        "//source/extensions/tracers/opentelemetry:opentelemetry_tracer_lib",
         "//test/integration:fake_access_log_lib",
+        "//test/integration:fake_upstream_lib",
         "//test/integration:http_integration_lib",
         "//test/test_common:registry_lib",
+        "//test/test_common:status_utility_lib",
         "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/base:nullability",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@envoy_api//envoy/config/trace/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/filters/http/mcp/v3:pkg_cc_proto",
     ],
 )
@@ -69,8 +84,15 @@ envoy_extension_cc_test(
     srcs = ["config_test.cc"],
     extension_names = ["envoy.filters.http.mcp"],
     rbe_pool = {
-        "build": "linux_x64_small",
-        "link": "linux_x64_small",
+        "default": {
+            "build": "linux_x64_small",
+            "test": "linux_x64_medium",
+        },
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+            "test": "linux_x64_medium",
+        },
     },
     deps = [
         "//source/extensions/filters/http/mcp:config",
@@ -105,7 +127,10 @@ envoy_extension_cc_fuzz_test(
     srcs = ["mcp_filter_fuzz_test.cc"],
     corpus = "mcp_filter_corpus",
     extension_names = ["envoy.filters.http.mcp"],
-    rbe_pool = {"gcc": {"build": "linux_x64_small"}},
+    rbe_pool = {
+        "gcc": {"build": "linux_x64_small"},
+        "fuzz_coverage": {"link": "linux_x64_small"},
+    },
     deps = [
         ":mcp_filter_fuzz_proto_cc_proto",
         "//source/common/common:base64_lib",

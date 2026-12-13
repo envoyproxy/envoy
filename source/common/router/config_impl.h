@@ -350,7 +350,6 @@ private:
 };
 using CorsPolicyImpl = CorsPolicyImplBase<envoy::config::route::v3::CorsPolicy>;
 
-using RetryPolicyConstOptRef = const OptRef<const envoy::config::route::v3::RetryPolicy>;
 using HedgePolicyConstOptRef = const OptRef<const envoy::config::route::v3::HedgePolicy>;
 
 class ConfigImpl;
@@ -576,6 +575,8 @@ public:
   const Http::HeaderEvaluator& headerEvaluator() const override;
   absl::string_view hostRewriteLiteral() const override { return host_rewrite_literal_; }
   const ShadowPolicyStatsSharedPtr& stats() const override { return stats_; }
+  const RetryPolicyConstSharedPtr& retryPolicy() const override { return retry_policy_; }
+  std::optional<std::chrono::milliseconds> timeout() const override { return timeout_; }
 
 private:
   struct ShadowPolicyStatsHolder {
@@ -598,6 +599,8 @@ private:
   const std::string host_rewrite_literal_;
   HeaderMutationsPtr request_headers_mutations_;
   ShadowPolicyStatsSharedPtr stats_;
+  RetryPolicyConstSharedPtr retry_policy_;
+  std::optional<std::chrono::milliseconds> timeout_;
 };
 
 /**

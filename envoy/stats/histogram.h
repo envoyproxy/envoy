@@ -99,6 +99,22 @@ public:
   virtual double sampleSum() const PURE;
 
   /**
+   * Returns a lower bound of the minimum value during the period: the lower bound of the lowest
+   * non-empty bin of the histogram. It is never greater than the actual minimum, it is exact for
+   * values below 100 and it is otherwise at most one bin width (about 10% of the value) below it.
+   * Returns 0 if there are no values.
+   */
+  virtual double sampleMin() const PURE;
+
+  /**
+   * Returns an upper bound of the maximum value during the period: the largest integer the highest
+   * non-empty bin of the histogram can hold. It is never less than the actual maximum, it is exact
+   * for values below 100 and it is otherwise at most one bin width (about 10% of the value) above
+   * it. Returns 0 if there are no values.
+   */
+  virtual double sampleMax() const PURE;
+
+  /**
    * Returns the count of values which are out of the boundaries of the histogram bins.
    * I.e., the count of values in the (bound_of_last_bucket, +inf) bucket.
    */

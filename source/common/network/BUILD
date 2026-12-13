@@ -121,6 +121,7 @@ envoy_cc_library(
         "//source/common/network:socket_option_factory_lib",
         "//source/common/runtime:runtime_features_lib",
         "//source/common/stream_info:stream_info_lib",
+        "@abseil-cpp//absl/cleanup",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
     ],
 )
@@ -145,6 +146,7 @@ envoy_cc_library(
     deps = [
         ":connection_base_lib",
         ":connection_lib",
+        "//source/common/runtime:runtime_features_lib",
     ],
 )
 
@@ -187,6 +189,7 @@ envoy_cc_library(
         "//source/common/common:assert_lib",
         "//source/common/common:linked_object",
         "//source/common/runtime:runtime_lib",
+        "@abseil-cpp//absl/cleanup",
     ],
 )
 
