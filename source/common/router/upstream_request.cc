@@ -758,7 +758,8 @@ void UpstreamRequest::onPoolFailure(ConnectionPool::PoolFailureReason reason,
     // A long wait in the pool's queue says the pool lacked capacity, not that the host failed. The
     // retry state still learns the host, so a retry can avoid it, but upstream_host_ stays unset,
     // which keeps the reset out of outlier detection and the host's error stats, as for a pending
-    // request that the route timeout ends.
+    // request that the route timeout ends. The TCP proxy's upstream HTTP filters mode reads that
+    // unset host to tell this reset from a connect timeout.
     parent_.onUpstreamHostSelected(host, false);
   } else {
     onUpstreamHostSelected(host, false);

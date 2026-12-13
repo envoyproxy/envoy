@@ -290,7 +290,7 @@ void UpstreamRequest::onUpstreamHostSelected(Upstream::HostDescriptionConstShare
   upstream_host_ = host;
 }
 
-static std::optional<Upstream::Outlier::Result>
+static Upstream::Outlier::Result
 poolFailureReasonToResult(ConnectionPool::PoolFailureReason reason) {
   switch (reason) {
   case ConnectionPool::PoolFailureReason::LocalConnectionFailure:
@@ -302,8 +302,10 @@ poolFailureReasonToResult(ConnectionPool::PoolFailureReason reason) {
   case ConnectionPool::PoolFailureReason::Timeout:
     return Upstream::Outlier::Result::LocalOriginTimeout;
   case ConnectionPool::PoolFailureReason::PendingTimeout:
-    // A pending timeout says the pool lacked capacity, not that the host failed.
-    return std::nullopt;
+    // onResetStream() replies locally to a pending timeout and never reports it to outlier
+    // detection.
+    IS_ENVOY_BUG("unexpected pending timeout");
+    return Upstream::Outlier::Result::LocalOriginConnectFailed;
   }
   PANIC_DUE_TO_CORRUPT_ENUM;
 }
@@ -329,9 +331,7 @@ bool UpstreamRequest::onResetStream(ConnectionPool::PoolFailureReason reason) {
   case ConnectionPool::PoolFailureReason::RemoteConnectionFailure:
     FALLTHRU;
   case ConnectionPool::PoolFailureReason::Timeout:
-    if (const auto result = poolFailureReasonToResult(reason); result.has_value()) {
-      upstream_host_->outlierDetector().putResult(*result);
-    }
+    upstream_host_->outlierDetector().putResult(poolFailureReasonToResult(reason));
 
     // Error occurred after an underflow response, propagate the reset to the downstream.
     if (response_underflow_) {

@@ -594,6 +594,10 @@ TEST_F(RouterTest, PoolFailureDueToPendingTimeout) {
   EXPECT_TRUE(verifyHostUpstreamStats(0, 0));
   EXPECT_EQ(callbacks_.details(),
             "upstream_reset_before_response_started{connection_timeout|pending_request_timeout}");
+  // The access log still names the host whose pool timed the request out.
+  ASSERT_NE(nullptr, callbacks_.stream_info_.upstreamInfo());
+  EXPECT_EQ(cm_.thread_local_cluster_.conn_pool_.host_,
+            callbacks_.stream_info_.upstreamInfo()->upstreamHost());
 }
 
 TEST_F(RouterTest, Http1Upstream) {

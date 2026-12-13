@@ -180,14 +180,15 @@ struct ActiveTestRequest {
     uint64_t active_rq_observed =
         parent_.cluster_->resourceManager(Upstream::ResourcePriority::Default).requests().count();
     uint64_t current_rq_total = parent_.cluster_->traffic_stats_->upstream_rq_total_.value();
-    if (expect_pending_timer) {
-      // The pool arms the request's timer after it creates a connection, so this timer is set up
-      // before the connect timer, whose newer expectation the first createTimer() call takes.
-      pending_timer_ = new NiceMock<Event::MockTimer>(&parent.dispatcher_);
-      pending_timer_->timer_destroyed_ = &pending_timer_destroyed_;
-    }
     if (type == Type::CreateConnection) {
       parent.conn_pool_->expectClientCreate();
+    }
+    if (expect_pending_timer) {
+      // The pool arms the request's timer as it queues the request, before it creates a
+      // connection, so this timer is set up after the connect timer and its newer expectation
+      // takes the first createTimer() call.
+      pending_timer_ = new NiceMock<Event::MockTimer>(&parent.dispatcher_);
+      pending_timer_->timer_destroyed_ = &pending_timer_destroyed_;
     }
 
     if (type == Type::Immediate) {

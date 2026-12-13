@@ -1249,6 +1249,18 @@ TEST_P(TcpProxyTest, UpstreamConnectTimeout) {
   EXPECT_EQ(access_log_data_, "UF,URX");
 }
 
+// A pending request timeout on the last attempt ends the connection without the upstream
+// connection failure flag that a connect timeout sets.
+TEST_P(TcpProxyTest, UpstreamPendingTimeout) {
+  setup(1, accessLogConfig("%RESPONSE_FLAGS%"));
+
+  EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::NoFlush, _));
+  raiseEventUpstreamConnectFailed(0, ConnectionPool::PoolFailureReason::PendingTimeout);
+
+  filter_.reset();
+  EXPECT_EQ(access_log_data_, "URX");
+}
+
 TEST_P(TcpProxyTest, UpstreamClusterNotFound) {
   setup(0, accessLogConfig("%RESPONSE_FLAGS%"));
 

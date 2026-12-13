@@ -135,6 +135,7 @@ envoy_cc_test(
         "//test/mocks/stream_info:stream_info_mocks",
         "//test/mocks/tcp:tcp_mocks",
         "//test/mocks/upstream:cluster_manager_mocks",
+        "//test/mocks/upstream:host_mocks",
         "//test/mocks/upstream:load_balancer_context_mock",
         "//test/test_common:registry_lib",
         "//test/test_common:test_runtime_lib",

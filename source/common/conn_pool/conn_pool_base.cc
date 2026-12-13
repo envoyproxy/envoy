@@ -489,15 +489,6 @@ ConnectionPool::Cancellable* ConnPoolImplBase::newStreamImpl(AttachContext& cont
                   context);
     return nullptr;
   }
-  // Arm the pending request timeout only once the stream stays queued. Every pool queues its
-  // streams through addPendingStream(), which returns the PendingStream itself.
-  if (pending_rq_timeout_.has_value()) {
-    ASSERT(dynamic_cast<PendingStream*>(pending) != nullptr);
-    PendingStream& stream = *static_cast<PendingStream*>(pending);
-    stream.timeout_timer_ =
-        dispatcher_.createTimer([this, &stream]() { onPendingStreamTimeout(stream); });
-    stream.timeout_timer_->enableTimer(*pending_rq_timeout_);
-  }
   return pending;
 }
 
@@ -803,6 +794,13 @@ void ConnPoolImplBase::onConnectionEvent(ActiveClient& client, absl::string_view
     if (client.readyForStream()) {
       onUpstreamReady();
     }
+    // A connection that connected without serving a stream past its deadline fails it, unless the
+    // pool replaced that connection's client with one that connects next.
+    if (std::exchange(connected_client_replaced_, false)) {
+      // The replacing client's own Connected event serves or fails the streams.
+    } else if (pending_streams_past_deadline_ > 0) {
+      failPendingStreamsPastDeadline();
+    }
     checkForIdleAndCloseIdleConnsIfDraining();
     break;
   }
@@ -892,21 +890,72 @@ void ConnPoolImplBase::onPendingStreamCancel(PendingStream& stream,
   checkForIdleAndCloseIdleConnsIfDraining();
 }
 
+bool ConnPoolImplBase::hasEstablishedConnection() const {
+  for (const auto* list : {&ready_clients_, &busy_clients_}) {
+    for (const ActiveClientPtr& client : *list) {
+      // A draining connection takes no new stream, so it cannot serve a queued one.
+      if (client->has_handshake_completed_ && client->state() != ActiveClient::State::Draining) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool ConnPoolImplBase::isEstablishingConnection() const {
+  if (!connecting_clients_.empty() || !early_data_clients_.empty()) {
+    return true;
+  }
+  for (const ActiveClientPtr& client : busy_clients_) {
+    // A draining client takes no new stream, so its handshake serves no queued one.
+    if (!client->has_handshake_completed_ && client->state() != ActiveClient::State::Draining) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void ConnPoolImplBase::onPendingStreamTimeout(PendingStream& stream) {
+  if (!hasEstablishedConnection() && isEstablishingConnection()) {
+    // No connection to the host that can take a stream is established yet, so the stream waits for
+    // one to connect or fail, which the connect timeout bounds. A connect failure then reaches its
+    // caller, which a host that never accepts a connection must still report, and a connection
+    // established without serving the stream fails it then.
+    stream.deadline_passed_ = true;
+    ++pending_streams_past_deadline_;
+    return;
+  }
+  failPendingStreamPastDeadline(stream);
+}
+
+void ConnPoolImplBase::failPendingStreamsPastDeadline() {
+  // A failure callback may queue or cancel other streams, so look for the next one each time.
+  while (pending_streams_past_deadline_ > 0) {
+    auto it = std::find_if(pending_streams_.begin(), pending_streams_.end(),
+                           [](const PendingStreamPtr& stream) { return stream->deadline_passed_; });
+    if (it == pending_streams_.end()) {
+      // The rest are out of the queue, held by a caller up the stack that destroys them.
+      return;
+    }
+    failPendingStreamPastDeadline(**it);
+  }
+}
+
+void ConnPoolImplBase::failPendingStreamPastDeadline(PendingStream& stream) {
   ENVOY_LOG(debug, "pending stream timed out after {} ms", pending_rq_timeout_->count());
   host_->cluster().trafficStats()->upstream_rq_pending_timeout_.inc();
   {
-    // The stream is still queued: every path that takes it out of the queue destroys it, and its
-    // timer with it, without returning to the event loop.
+    // The stream is still queued, since every path that takes it out of the queue destroys it, and
+    // its timer with it, without returning to the event loop.
     PendingStreamPtr pending_stream = removePendingStream(stream);
     cluster_connectivity_state_.decrPendingStreams(1);
     updateQueueOverloadedGauge();
     onPoolFailure(host_, "pending request timeout",
                   ConnectionPool::PoolFailureReason::PendingTimeout, pending_stream->context());
   }
-  // Keep any connection still being established, as a CancelPolicy::Default cancel does: it can
-  // serve the next queued or retried stream, and its connect timeout still reports a host that
-  // never accepts.
+  // Keep any connection still being established, as a CancelPolicy::Default cancel does, unless the
+  // pool is being drained for removal and no other stream is queued. It can serve the next queued
+  // or retried stream, and its connect timeout still fails the streams then queued for it.
   checkForIdleAndCloseIdleConnsIfDraining();
 }
 

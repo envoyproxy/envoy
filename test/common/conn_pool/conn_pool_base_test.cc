@@ -1201,9 +1201,9 @@ public:
 
 // Tests of the cluster's pending request timeout. The pool reads the timeout when it is built, so
 // each test builds its pool with initialize(). A real dispatcher on simulated time fires the
-// pending stream timers. As the cluster config requires, the connect timeout stays below the
-// pending request timeout, so a stream times out in the queue only when it waits for a connection
-// it did not start.
+// pending stream timers. A stream times out in the queue as soon as the pool has an established
+// connection that can take a stream, or none being established, so most tests start with one busy
+// connection.
 class ConnPoolImplPendingTimeoutTest : public testing::Test {
 public:
   ConnPoolImplPendingTimeoutTest()
@@ -1236,7 +1236,7 @@ public:
     ON_CALL(*pool_, instantiateActiveClient).WillByDefault([this]() -> ActiveClientPtr {
       auto ret = std::make_unique<NiceMock<TestActiveClient>>(*pool_, lifetime_stream_limit_,
                                                               /*concurrent_stream_limit=*/1,
-                                                              /*supports_early_data=*/false);
+                                                              supports_early_data_);
       clients_.push_back(ret.get());
       ret->real_host_description_ = descr_;
       return ret;
@@ -1292,6 +1292,7 @@ public:
   Upstream::HostSharedPtr host_;
   std::unique_ptr<NiceMock<TestConnPoolImplBase>> pool_;
   uint32_t lifetime_stream_limit_{100};
+  bool supports_early_data_{false};
   AttachContext busy_context_;
   AttachContext context_;
   std::vector<TestActiveClient*> clients_;
@@ -1338,32 +1339,31 @@ TEST_F(ConnPoolImplPendingTimeoutTest, QueuedStreamFailsAndConnectionServesNextS
   closeStream(*clients_.back());
 }
 
-// At the smallest bound the cluster config accepts, one millisecond above the connect timeout, a
-// host that never accepts reaches its connect timeout while the stream that started the
-// connection is still queued, so the stream fails as a connect timeout and the host is charged.
-TEST_F(ConnPoolImplPendingTimeoutTest, NeverAcceptingHostFailsAsConnectTimeout) {
-  initialize(std::chrono::milliseconds(51), std::chrono::milliseconds(50));
+// With no established connection, a stream waits out the timeout for the connection it started, so
+// a host that never accepts still fails the stream as a connect timeout that its caller can charge,
+// even with the timeout below the connect timeout.
+TEST_F(ConnPoolImplPendingTimeoutTest, StreamWaitsForFirstConnectionOutcome) {
+  initialize(std::chrono::milliseconds(50), std::chrono::milliseconds(100));
   pool_->newStreamImpl(context_, /*can_send_early_data=*/false);
   ASSERT_EQ(1, clients_.size());
 
+  EXPECT_CALL(*pool_, onPoolFailure(_, _, _, _)).Times(0);
+  advanceTimeAndRun(99);
+  testing::Mock::VerifyAndClearExpectations(pool_.get());
+  EXPECT_EQ(1U, state_.pending_streams_);
+
   EXPECT_CALL(*pool_, onPoolFailure(_, _, ConnectionPool::PoolFailureReason::Timeout,
                                     testing::Ref(context_)));
-  advanceTimeAndRun(50);
+  advanceTimeAndRun(1);
+  EXPECT_EQ(0U, pendingTimeouts());
   EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_connect_timeout_.value());
-  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_connect_fail_.value());
   EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_rq_pending_failure_eject_.value());
   EXPECT_EQ(0U, state_.pending_streams_);
-  testing::Mock::VerifyAndClearExpectations(pool_.get());
-
-  EXPECT_CALL(*pool_, onPoolFailure(_, _, _, _)).Times(0);
-  advanceTimeAndRun(10);
-  EXPECT_EQ(0U, pendingTimeouts());
 }
 
-// A stream queued at the connections breaker can outlive the connection the pool starts for it
-// later. It times out in the queue, the connection stays, and its connect timeout still counts a
-// connect failure for a host that never accepts.
-TEST_F(ConnPoolImplPendingTimeoutTest, LaterConnectionKeepsItsConnectTimeout) {
+// Once the only established connection closes, a queued stream waits for the connection that
+// replaces it, so a host that never accepts it still fails the stream as a connect timeout.
+TEST_F(ConnPoolImplPendingTimeoutTest, StreamWaitsForReplacementConnectionOutcome) {
   // The busy connection drains after its one stream, so the pool replaces it for the queued one.
   lifetime_stream_limit_ = 1;
   initialize(std::chrono::milliseconds(100), std::chrono::milliseconds(50));
@@ -1378,41 +1378,291 @@ TEST_F(ConnPoolImplPendingTimeoutTest, LaterConnectionKeepsItsConnectTimeout) {
   ASSERT_EQ(2, clients_.size());
   EXPECT_EQ(ActiveClient::State::Connecting, clients_.back()->state());
 
-  EXPECT_CALL(*pool_, onPoolFailure(_, _, ConnectionPool::PoolFailureReason::PendingTimeout,
-                                    testing::Ref(context_)));
+  // The timeout passes at 110 ms with no established connection, so the stream keeps waiting.
+  EXPECT_CALL(*pool_, onPoolFailure(_, _, _, _)).Times(0);
   advanceTimeAndRun(30);
   testing::Mock::VerifyAndClearExpectations(pool_.get());
-  EXPECT_EQ(1U, pendingTimeouts());
-  EXPECT_EQ(ActiveClient::State::Connecting, clients_.back()->state());
-  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_cx_connect_timeout_.value());
+  EXPECT_EQ(1U, state_.pending_streams_);
 
-  EXPECT_CALL(*pool_, onPoolFailure(_, _, _, _)).Times(0);
+  EXPECT_CALL(*pool_, onPoolFailure(_, _, ConnectionPool::PoolFailureReason::Timeout,
+                                    testing::Ref(context_)));
   advanceTimeAndRun(20);
+  EXPECT_EQ(0U, pendingTimeouts());
   EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_connect_timeout_.value());
-  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_connect_fail_.value());
   EXPECT_TRUE(pool_->isIdleImpl());
 }
 
-// In a pool draining for deletion, the pending timeout of the last queued stream closes the
-// connection that stayed up only for it.
-TEST_F(ConnPoolImplPendingTimeoutTest, DrainingPoolClosesIdleConnectionOnTimeout) {
+// A stream whose timeout passed while the pool established its first connection fails as soon as
+// that connection connects without serving it, while the stream it serves is attached.
+TEST_F(ConnPoolImplPendingTimeoutTest, DeadlinePassedDuringConnectFailsOnceConnected) {
+  initialize(std::chrono::milliseconds(50), std::chrono::milliseconds(100));
+  pool_->newStreamImpl(busy_context_, /*can_send_early_data=*/false);
+  pool_->newStreamImpl(context_, /*can_send_early_data=*/false);
+  ASSERT_EQ(1, clients_.size());
+  EXPECT_EQ(2U, state_.pending_streams_);
+
+  EXPECT_CALL(*pool_, onPoolFailure(_, _, _, _)).Times(0);
+  advanceTimeAndRun(60);
+  testing::Mock::VerifyAndClearExpectations(pool_.get());
+  EXPECT_EQ(2U, state_.pending_streams_);
+  EXPECT_EQ(0U, pendingTimeouts());
+
+  EXPECT_CALL(*pool_, onPoolReady(_, testing::Ref(busy_context_)))
+      .WillOnce([](ActiveClient& client, AttachContext&) {
+        TestActiveClient::incrementActiveStreams(client);
+      });
+  EXPECT_CALL(*pool_, onPoolFailure(_, _, ConnectionPool::PoolFailureReason::PendingTimeout,
+                                    testing::Ref(context_)));
+  clients_.back()->onEvent(Network::ConnectionEvent::Connected);
+  testing::Mock::VerifyAndClearExpectations(pool_.get());
+  EXPECT_EQ(1U, pendingTimeouts());
+  EXPECT_EQ(0U, state_.pending_streams_);
+  closeBusyConnectionStreams();
+}
+
+// A connection that connected for early data has not completed its handshake, so a stream that
+// cannot use early data waits for it past its timeout and fails as a connect timeout when the
+// handshake never completes.
+TEST_F(ConnPoolImplPendingTimeoutTest, EarlyDataConnectionIsStillBeingEstablished) {
+  supports_early_data_ = true;
+  initialize(std::chrono::milliseconds(50), std::chrono::milliseconds(100));
+  pool_->newStreamImpl(context_, /*can_send_early_data=*/false);
+  ASSERT_EQ(1, clients_.size());
+  clients_.back()->onEvent(Network::ConnectionEvent::ConnectedZeroRtt);
+  EXPECT_EQ(ActiveClient::State::ReadyForEarlyData, clients_.back()->state());
+
+  EXPECT_CALL(*pool_, onPoolFailure(_, _, _, _)).Times(0);
+  advanceTimeAndRun(60);
+  testing::Mock::VerifyAndClearExpectations(pool_.get());
+  EXPECT_EQ(1U, state_.pending_streams_);
+
+  EXPECT_CALL(*pool_, onPoolFailure(_, _, ConnectionPool::PoolFailureReason::Timeout,
+                                    testing::Ref(context_)));
+  advanceTimeAndRun(40);
+  EXPECT_EQ(0U, pendingTimeouts());
+  EXPECT_EQ(0U, state_.pending_streams_);
+}
+
+// When a connection is established, a failure callback for one stream past its deadline may cancel
+// another one, which then gets no callback.
+TEST_F(ConnPoolImplPendingTimeoutTest, FailureCallbackOnConnectCancelsPassedStream) {
+  initialize(std::chrono::milliseconds(50), std::chrono::milliseconds(100));
+  pool_->newStreamImpl(busy_context_, /*can_send_early_data=*/false);
+  pool_->newStreamImpl(context_, /*can_send_early_data=*/false);
+  AttachContext cancelled_context;
+  Cancellable* cancelled = pool_->newStreamImpl(cancelled_context, /*can_send_early_data=*/false);
+  ASSERT_NE(nullptr, cancelled);
+  ASSERT_EQ(1, clients_.size());
+  advanceTimeAndRun(60);
+  EXPECT_EQ(3U, state_.pending_streams_);
+
+  EXPECT_CALL(*pool_, onPoolReady(_, testing::Ref(busy_context_)))
+      .WillOnce([](ActiveClient& client, AttachContext&) {
+        TestActiveClient::incrementActiveStreams(client);
+      });
+  EXPECT_CALL(*pool_, onPoolFailure(_, _, ConnectionPool::PoolFailureReason::PendingTimeout,
+                                    testing::Ref(context_)))
+      .WillOnce([&](const Upstream::HostDescriptionConstSharedPtr&, absl::string_view,
+                    ConnectionPool::PoolFailureReason,
+                    AttachContext&) { cancelled->cancel(ConnectionPool::CancelPolicy::Default); });
+  EXPECT_CALL(*pool_, onPoolFailure(_, _, _, testing::Ref(cancelled_context))).Times(0);
+  clients_.back()->onEvent(Network::ConnectionEvent::Connected);
+  testing::Mock::VerifyAndClearExpectations(pool_.get());
+  EXPECT_EQ(1U, pendingTimeouts());
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_rq_cancelled_.value());
+  EXPECT_EQ(0U, state_.pending_streams_);
+  closeBusyConnectionStreams();
+}
+
+// A connection that connects without serving a stream past its deadline fails it, even while
+// another connection is being established, so the queue policy's order cannot hold it back.
+TEST_F(ConnPoolImplPendingTimeoutTest, PassedStreamFailsWhenConnectionDrainsOnAttach) {
+  lifetime_stream_limit_ = 1;
+  initialize(std::chrono::milliseconds(50), std::chrono::milliseconds(100),
+             /*max_connections=*/2);
+  pool_->newStreamImpl(busy_context_, /*can_send_early_data=*/false);
+  pool_->newStreamImpl(context_, /*can_send_early_data=*/false);
+  ASSERT_EQ(2, clients_.size());
+  advanceTimeAndRun(60);
+
+  EXPECT_CALL(*pool_, onPoolReady(_, testing::Ref(busy_context_)))
+      .WillOnce([](ActiveClient& client, AttachContext&) {
+        TestActiveClient::incrementActiveStreams(client);
+      });
+  EXPECT_CALL(*pool_, onPoolFailure(_, _, ConnectionPool::PoolFailureReason::PendingTimeout,
+                                    testing::Ref(context_)));
+  clients_.front()->onEvent(Network::ConnectionEvent::Connected);
+  testing::Mock::VerifyAndClearExpectations(pool_.get());
+  EXPECT_EQ(ActiveClient::State::Draining, clients_.front()->state());
+  EXPECT_EQ(0U, state_.pending_streams_);
+  EXPECT_EQ(1U, pendingTimeouts());
+  closeStream(*clients_.front());
+}
+
+// The adaptive LIFO policy serves the newest stream on each connection, so a stream past its
+// deadline is failed by the first connection that does not serve it.
+TEST_F(ConnPoolImplPendingTimeoutTest, PassedStreamFailsWhenNewestFirstQueueServesAnother) {
+  lifetime_stream_limit_ = 1;
+  initialize(std::chrono::milliseconds(50), std::chrono::milliseconds(100),
+             /*max_connections=*/3, /*newest_first_queue=*/true);
+  AttachContext newest_context;
+  pool_->newStreamImpl(context_, /*can_send_early_data=*/false);
+  pool_->newStreamImpl(busy_context_, /*can_send_early_data=*/false);
+  advanceTimeAndRun(60);
+  pool_->newStreamImpl(newest_context, /*can_send_early_data=*/false);
+  ASSERT_EQ(3, clients_.size());
+
+  EXPECT_CALL(*pool_, onPoolReady(_, testing::Ref(newest_context)))
+      .WillOnce([](ActiveClient& client, AttachContext&) {
+        TestActiveClient::incrementActiveStreams(client);
+      });
+  EXPECT_CALL(*pool_, onPoolFailure(_, _, ConnectionPool::PoolFailureReason::PendingTimeout,
+                                    testing::Ref(context_)));
+  EXPECT_CALL(*pool_, onPoolFailure(_, _, ConnectionPool::PoolFailureReason::PendingTimeout,
+                                    testing::Ref(busy_context_)));
+  clients_.front()->onEvent(Network::ConnectionEvent::Connected);
+  testing::Mock::VerifyAndClearExpectations(pool_.get());
+  EXPECT_EQ(2U, pendingTimeouts());
+  EXPECT_EQ(0U, state_.pending_streams_);
+  closeStream(*clients_.front());
+}
+
+// With no further connection being established, a stream whose deadline passed fails once the
+// connection that drains as it takes its one stream connects.
+TEST_F(ConnPoolImplPendingTimeoutTest, PassedStreamFailsWhenOnlyConnectionDrainsOnAttach) {
+  lifetime_stream_limit_ = 1;
+  initialize(std::chrono::milliseconds(50), std::chrono::milliseconds(100));
+  pool_->newStreamImpl(busy_context_, /*can_send_early_data=*/false);
+  pool_->newStreamImpl(context_, /*can_send_early_data=*/false);
+  ASSERT_EQ(1, clients_.size());
+  advanceTimeAndRun(60);
+
+  EXPECT_CALL(*pool_, onPoolReady(_, testing::Ref(busy_context_)))
+      .WillOnce([](ActiveClient& client, AttachContext&) {
+        TestActiveClient::incrementActiveStreams(client);
+      });
+  EXPECT_CALL(*pool_, onPoolFailure(_, _, ConnectionPool::PoolFailureReason::PendingTimeout,
+                                    testing::Ref(context_)));
+  clients_.front()->onEvent(Network::ConnectionEvent::Connected);
+  testing::Mock::VerifyAndClearExpectations(pool_.get());
+  EXPECT_EQ(ActiveClient::State::Draining, clients_.front()->state());
+  EXPECT_EQ(0U, state_.pending_streams_);
+  EXPECT_EQ(1U, pendingTimeouts());
+  closeStream(*clients_.front());
+}
+
+// A connection that drains before completing its handshake can serve no queued stream, so a
+// stream that cannot use early data fails at its timeout rather than waiting for it.
+TEST_F(ConnPoolImplPendingTimeoutTest, DrainingEarlyDataConnectionIsNotBeingEstablished) {
+  supports_early_data_ = true;
+  lifetime_stream_limit_ = 1;
+  initialize(std::chrono::milliseconds(50), std::chrono::milliseconds(100));
+  pool_->newStreamImpl(context_, /*can_send_early_data=*/false);
+  ASSERT_EQ(1, clients_.size());
+  clients_.back()->onEvent(Network::ConnectionEvent::ConnectedZeroRtt);
+  // An early data stream takes the connection's only stream, so it drains before its handshake.
+  EXPECT_EQ(nullptr, pool_->newStreamImpl(busy_context_, /*can_send_early_data=*/true));
+  EXPECT_EQ(ActiveClient::State::Draining, clients_.back()->state());
+
+  EXPECT_CALL(*pool_, onPoolFailure(_, _, ConnectionPool::PoolFailureReason::PendingTimeout,
+                                    testing::Ref(context_)));
+  advanceTimeAndRun(50);
+  EXPECT_EQ(1U, pendingTimeouts());
+  EXPECT_EQ(0U, state_.pending_streams_);
+  closeStream(*clients_.back());
+}
+
+// A stream whose timeout passes after the only established connection closed, with no connection
+// able to replace it, fails then rather than waiting for a connection that never starts.
+TEST_F(ConnPoolImplPendingTimeoutTest, NoConnectionBeingEstablishedFailsAtDeadline) {
   lifetime_stream_limit_ = 1;
   initialize(std::chrono::milliseconds(100), std::chrono::milliseconds(50));
   startBusyConnection();
-  advanceTimeAndRun(10);
-  pool_->newStreamImpl(context_, /*can_send_early_data=*/false);
-  advanceTimeAndRun(70);
+  EXPECT_NE(nullptr, pool_->newStreamImpl(context_, /*can_send_early_data=*/false));
+
+  // The busy connection closes after its stream, and no replacement can be created.
+  ON_CALL(*pool_, instantiateActiveClient).WillByDefault([]() -> ActiveClientPtr {
+    return nullptr;
+  });
   closeStream(*clients_.front());
+  EXPECT_EQ(1U, state_.pending_streams_);
+
+  EXPECT_CALL(*pool_, onPoolFailure(_, _, ConnectionPool::PoolFailureReason::PendingTimeout,
+                                    testing::Ref(context_)));
+  advanceTimeAndRun(100);
+  EXPECT_EQ(1U, pendingTimeouts());
+  EXPECT_EQ(0U, state_.pending_streams_);
+}
+
+// A stream that times out while another connection is established keeps the connection being
+// established for it, whose connect timeout then counts a connect failure that no stream reports.
+TEST_F(ConnPoolImplPendingTimeoutTest, ConnectingConnectionOutlivesTimeout) {
+  initialize(std::chrono::milliseconds(100), std::chrono::milliseconds(200),
+             /*max_connections=*/2);
+  startBusyConnection();
+  pool_->newStreamImpl(context_, /*can_send_early_data=*/false);
   ASSERT_EQ(2, clients_.size());
+
+  EXPECT_CALL(*pool_, onPoolFailure(_, _, ConnectionPool::PoolFailureReason::PendingTimeout,
+                                    testing::Ref(context_)));
+  advanceTimeAndRun(100);
+  testing::Mock::VerifyAndClearExpectations(pool_.get());
+  EXPECT_EQ(1U, pendingTimeouts());
+  EXPECT_EQ(ActiveClient::State::Connecting, clients_.back()->state());
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_cx_destroy_.value());
+
+  EXPECT_CALL(*pool_, onPoolFailure(_, _, _, _)).Times(0);
+  advanceTimeAndRun(100);
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_connect_timeout_.value());
+  closeBusyConnectionStreams();
+}
+
+// In a pool draining for deletion, the pending timeout of the last queued stream closes the
+// connection being established only for it, while the established one keeps its stream.
+TEST_F(ConnPoolImplPendingTimeoutTest, DrainingPoolClosesConnectingConnectionOnTimeout) {
+  initialize(std::chrono::milliseconds(100), std::chrono::milliseconds(200),
+             /*max_connections=*/2);
+  startBusyConnection();
+  pool_->newStreamImpl(context_, /*can_send_early_data=*/false);
+  ASSERT_EQ(2, clients_.size());
+  EXPECT_EQ(ActiveClient::State::Connecting, clients_.back()->state());
   pool_->drainConnectionsImpl(Envoy::ConnectionPool::DrainBehavior::DrainAndDelete);
   EXPECT_FALSE(pool_->isIdleImpl());
 
   EXPECT_CALL(*pool_, onPoolFailure(_, _, ConnectionPool::PoolFailureReason::PendingTimeout,
                                     testing::Ref(context_)));
-  advanceTimeAndRun(30);
-  EXPECT_EQ(2U, cluster_->traffic_stats_->upstream_cx_destroy_.value());
+  advanceTimeAndRun(100);
+  testing::Mock::VerifyAndClearExpectations(pool_.get());
+  EXPECT_EQ(1U, pendingTimeouts());
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_destroy_.value());
   EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_cx_connect_timeout_.value());
-  EXPECT_TRUE(pool_->isIdleImpl());
+  closeBusyConnectionStreams();
+}
+
+// A draining connection takes no new stream, so with only a draining connection established a
+// queued stream waits for the connection being established for it and gets its connect timeout.
+TEST_F(ConnPoolImplPendingTimeoutTest, DrainingConnectionDoesNotCountAsEstablished) {
+  // The busy connection drains as soon as it takes its one stream.
+  lifetime_stream_limit_ = 1;
+  initialize(std::chrono::milliseconds(100), std::chrono::milliseconds(200),
+             /*max_connections=*/2);
+  startBusyConnection();
+  EXPECT_EQ(ActiveClient::State::Draining, clients_.front()->state());
+  pool_->newStreamImpl(context_, /*can_send_early_data=*/false);
+  ASSERT_EQ(2, clients_.size());
+  EXPECT_EQ(ActiveClient::State::Connecting, clients_.back()->state());
+
+  EXPECT_CALL(*pool_, onPoolFailure(_, _, _, _)).Times(0);
+  advanceTimeAndRun(100);
+  testing::Mock::VerifyAndClearExpectations(pool_.get());
+  EXPECT_EQ(1U, state_.pending_streams_);
+
+  EXPECT_CALL(*pool_, onPoolFailure(_, _, ConnectionPool::PoolFailureReason::Timeout,
+                                    testing::Ref(context_)));
+  advanceTimeAndRun(100);
+  EXPECT_EQ(0U, pendingTimeouts());
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_connect_timeout_.value());
+  closeBusyConnectionStreams();
 }
 
 // A failure callback may open a new stream and cancel another queued one. The new stream gets its
@@ -1517,6 +1767,22 @@ TEST_F(ConnPoolImplPendingTimeoutTest, NoTimeoutConfigured) {
   closeBusyConnectionStreams();
 }
 
+// The pool arms the timer as a stream enters its queue, so a stream that a pool type queues
+// through newPendingStream() times out without passing through newStreamImpl().
+TEST_F(ConnPoolImplPendingTimeoutTest, StreamQueuedByNewPendingStreamTimesOut) {
+  initialize(std::chrono::milliseconds(100), std::chrono::milliseconds(50));
+  startBusyConnection();
+  ASSERT_NE(nullptr, pool_->newPendingStream(context_, /*can_send_early_data=*/false));
+  EXPECT_EQ(1U, state_.pending_streams_);
+
+  EXPECT_CALL(*pool_, onPoolFailure(_, _, ConnectionPool::PoolFailureReason::PendingTimeout,
+                                    testing::Ref(context_)));
+  advanceTimeAndRun(100);
+  EXPECT_EQ(1U, pendingTimeouts());
+  EXPECT_EQ(0U, state_.pending_streams_);
+  closeBusyConnectionStreams();
+}
+
 // The adaptive LIFO policy dispatches the newest stream first once two streams wait, but each
 // stream still times out on its own deadline, oldest first.
 TEST_F(ConnPoolImplPendingTimeoutTest, AdaptiveLifoQueueTimesEachStreamOnItsOwnDeadline) {
@@ -1548,9 +1814,9 @@ TEST_F(ConnPoolImplPendingTimeoutTest, AdaptiveLifoQueueTimesEachStreamOnItsOwnD
   closeBusyConnectionStreams();
 }
 
-// A new stream whose connection cannot be created, or is load shed, fails at once and arms no
-// pending request timer.
-TEST(ConnPoolImplPendingTimeoutArmTest, FailedOrLoadShedNewStreamArmsNoTimer) {
+// A new stream whose connection cannot be created, or is load shed, fails at once, and the timer
+// armed as it entered the queue goes with it.
+TEST(ConnPoolImplPendingTimeoutArmTest, FailedOrLoadShedNewStreamLeavesNoTimer) {
   auto cluster = std::make_shared<NiceMock<Upstream::MockClusterInfo>>();
   cluster->resetResourceManager(1024, 1024, 1024, 1, 1);
   ON_CALL(*cluster, pendingRqTimeout()).WillByDefault(Return(std::chrono::milliseconds(100)));
@@ -1567,10 +1833,13 @@ TEST(ConnPoolImplPendingTimeoutArmTest, FailedOrLoadShedNewStreamArmsNoTimer) {
     ON_CALL(pool, instantiateActiveClient).WillByDefault([]() -> ActiveClientPtr {
       return nullptr;
     });
-    EXPECT_CALL(dispatcher, createTimer_(_)).Times(0);
+    bool timer_destroyed = false;
+    auto* timer = new NiceMock<Event::MockTimer>(&dispatcher);
+    timer->timer_destroyed_ = &timer_destroyed;
     EXPECT_CALL(pool, onPoolFailure(_, _, ConnectionPool::PoolFailureReason::LocalConnectionFailure,
                                     testing::Ref(context)));
     EXPECT_EQ(nullptr, pool.newStreamImpl(context, /*can_send_early_data=*/false));
+    EXPECT_TRUE(timer_destroyed);
   }
   {
     NiceMock<Event::MockDispatcher> dispatcher;
@@ -1581,10 +1850,13 @@ TEST(ConnPoolImplPendingTimeoutArmTest, FailedOrLoadShedNewStreamArmsNoTimer) {
     ON_CALL(load_shed_point, shouldShedLoad()).WillByDefault(Return(true));
     NiceMock<TestConnPoolImplBase> pool(host, Upstream::ResourcePriority::Default, dispatcher,
                                         nullptr, nullptr, state, overload_manager);
-    EXPECT_CALL(dispatcher, createTimer_(_)).Times(0);
+    bool timer_destroyed = false;
+    auto* timer = new NiceMock<Event::MockTimer>(&dispatcher);
+    timer->timer_destroyed_ = &timer_destroyed;
     EXPECT_CALL(pool, onPoolFailure(_, _, ConnectionPool::PoolFailureReason::Overflow,
                                     testing::Ref(context)));
     EXPECT_EQ(nullptr, pool.newStreamImpl(context, /*can_send_early_data=*/false));
+    EXPECT_TRUE(timer_destroyed);
   }
   EXPECT_EQ(0U, cluster->traffic_stats_->upstream_rq_pending_timeout_.value());
 }

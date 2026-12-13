@@ -227,6 +227,11 @@ public:
   // Removes the PendingStream from the list of streams. Called when the PendingStream is
   // cancelled, e.g. when the stream is reset before a connection has been established.
   void onPendingStreamCancel(PendingStream& stream, Envoy::ConnectionPool::CancelPolicy policy);
+  // Called as a stream whose timeout passed while a connection was being established is destroyed.
+  void onPendingStreamPastDeadlineDestroyed() {
+    ASSERT(pending_streams_past_deadline_ > 0);
+    --pending_streams_past_deadline_;
+  }
 
   // Fails all pending streams, calling onPoolFailure on the associated callbacks.
   void purgePendingStreams(const Upstream::HostDescriptionConstSharedPtr& host_description,
@@ -344,6 +349,12 @@ protected:
   ConnectionPool::Cancellable*
   addPendingStream(Envoy::ConnectionPool::PendingStreamPtr&& pending_stream) {
     PendingStream& stream = *pending_stream;
+    if (pending_rq_timeout_.has_value()) {
+      // The stream owns its timer, and every path that takes it out of the queue destroys it.
+      stream.timeout_timer_ =
+          dispatcher_.createTimer([this, &stream]() { onPendingStreamTimeout(stream); });
+      stream.timeout_timer_->enableTimer(*pending_rq_timeout_);
+    }
     LinkedList::moveIntoListBack(std::move(pending_stream), pending_streams_);
     pending_stream_queue_->add(stream, {dispatcher_.timeSource().monotonicTime()});
     ASSERT(pending_stream_queue_->size() == pending_streams_.size());
@@ -353,6 +364,10 @@ protected:
   }
 
   bool hasActiveStreams() const { return num_active_streams_ > 0; }
+
+  // Set by a pool whose onConnected() replaces the client that connected with another one that
+  // connects next, so the streams past their deadline wait for that one.
+  bool connected_client_replaced_{false};
 
   const Upstream::HostConstSharedPtr host_;
   const Upstream::ResourcePriority priority_;
@@ -394,8 +409,16 @@ private:
   // Prerequisite: the given clients shouldn't be idle.
   void drainClients(std::list<ActiveClientPtr>& clients);
 
-  // Fails a stream that waited in the pending queue for the cluster's pending request timeout.
+  // Fails a stream that waited in the pending queue for the cluster's pending request timeout,
+  // unless no connection that can take a stream is established and one is still being established.
   void onPendingStreamTimeout(PendingStream& stream);
+  // Fails each queued stream whose timeout passed while the pool established a connection.
+  void failPendingStreamsPastDeadline();
+  void failPendingStreamPastDeadline(PendingStream& stream);
+  // Whether a connection to the host that is not draining has completed its handshake.
+  bool hasEstablishedConnection() const;
+  // Whether a connection to the host that is not draining is still completing its handshake.
+  bool isEstablishingConnection() const;
 
   void assertCapacityCountsAreCorrect();
   // Instantiates a client and adds it and its stream capacity to the pool. Returns false if the
@@ -415,6 +438,8 @@ private:
   PendingStreamQueuePtr pending_stream_queue_;
   // The cluster's bound on how long a stream may wait in the pending queue, if any.
   const std::optional<std::chrono::milliseconds> pending_rq_timeout_;
+  // The number of live streams whose timeout passed while a connection was being established.
+  uint32_t pending_streams_past_deadline_{0};
   bool queue_overloaded_{false};
 
   // The number of streams that can be immediately dispatched from the current

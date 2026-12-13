@@ -7950,9 +7950,9 @@ TEST_F(ClusterInfoImplTest, PendingRqTimeout) {
   EXPECT_EQ(std::chrono::milliseconds(250), cluster->info()->pendingRqTimeout());
 }
 
-// A pending request timeout at or below the connect timeout would fail the stream that started a
-// connection before that connection's connect timeout reports the host, so it is rejected.
-TEST_F(ClusterInfoImplTest, PendingRqTimeoutMustExceedConnectTimeout) {
+// A pending request timeout may be at or below the connect timeout, so that it can bound the wait
+// for a stream on an established connection well below the time a new connection may take.
+TEST_F(ClusterInfoImplTest, PendingRqTimeoutAtOrBelowConnectTimeout) {
   const std::string yaml = R"EOF(
   name: cluster1
   type: STRICT_DNS
@@ -7961,30 +7961,10 @@ TEST_F(ClusterInfoImplTest, PendingRqTimeoutMustExceedConnectTimeout) {
   queuing_policies:
     pending_rq_timeout: )EOF";
 
-  EXPECT_THROW_WITH_MESSAGE(makeCluster(yaml + "0.25s"), EnvoyException,
-                            "cluster cluster1: queuing_policies.pending_rq_timeout (250 ms) must "
-                            "be greater than connect_timeout (250 ms)");
-  EXPECT_THROW_WITH_MESSAGE(makeCluster(yaml + "0.1s"), EnvoyException,
-                            "cluster cluster1: queuing_policies.pending_rq_timeout (100 ms) must "
-                            "be greater than connect_timeout (250 ms)");
-  EXPECT_EQ(std::chrono::milliseconds(251),
-            makeCluster(yaml + "0.251s")->info()->pendingRqTimeout());
-}
-
-// Without a connect_timeout, the bound is the 5 s default.
-TEST_F(ClusterInfoImplTest, PendingRqTimeoutMustExceedDefaultConnectTimeout) {
-  const std::string yaml = R"EOF(
-  name: cluster1
-  type: STRICT_DNS
-  lb_policy: ROUND_ROBIN
-  queuing_policies:
-    pending_rq_timeout: )EOF";
-
-  EXPECT_THROW_WITH_MESSAGE(makeCluster(yaml + "5s"), EnvoyException,
-                            "cluster cluster1: queuing_policies.pending_rq_timeout (5000 ms) must "
-                            "be greater than connect_timeout (5000 ms)");
-  EXPECT_EQ(std::chrono::milliseconds(5001),
-            makeCluster(yaml + "5.001s")->info()->pendingRqTimeout());
+  EXPECT_EQ(std::chrono::milliseconds(250),
+            makeCluster(yaml + "0.25s")->info()->pendingRqTimeout());
+  EXPECT_EQ(std::chrono::milliseconds(100), makeCluster(yaml + "0.1s")->info()->pendingRqTimeout());
+  EXPECT_EQ(std::chrono::milliseconds(1), makeCluster(yaml + "0.001s")->info()->pendingRqTimeout());
 }
 
 // The pending request timeout must be at least one millisecond.

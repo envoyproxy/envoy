@@ -30,9 +30,13 @@ public:
   ConnPoolImplBase& parent_;
   // The request can be sent as early data.
   bool can_send_early_data_;
-  // Fails the stream once it has waited the cluster's pending request timeout. Set only when the
+  // Fires once the stream has waited the cluster's pending request timeout. Set only when the
   // cluster configures one. Owned here so that the stream leaving the queue disarms it.
   Event::TimerPtr timeout_timer_;
+  // True once the timeout passed while the pool was still establishing a connection to the host.
+  // The stream is then failed once a connection connects without serving it. The pool counts such
+  // streams.
+  bool deadline_passed_{false};
 };
 
 using PendingStreamPtr = std::unique_ptr<PendingStream>;

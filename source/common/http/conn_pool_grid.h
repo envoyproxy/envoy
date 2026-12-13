@@ -167,8 +167,18 @@ public:
     bool has_tried_http3_alternate_address_ = false;
     // True if the HTTP/3 attempt failed.
     bool http3_attempt_failed_{};
+    // True if an HTTP/3 attempt ended with a pending timeout. A pool applies that timeout while it
+    // has an established connection, or has none and cannot start one, so it is no evidence that
+    // HTTP/3 fails to connect, and no HTTP/3 connect failure of this request marks it broken.
+    bool http3_attempt_pending_timeout_{};
+    // True if any attempt ended with a pending timeout, which shows that its protocol has or had an
+    // established connection to the host, and that attempt's failure details.
+    bool attempt_pending_timeout_{};
+    std::string pending_timeout_details_;
     // True if the TCP attempt succeeded.
     bool tcp_attempt_succeeded_{};
+    // True if the TCP attempt ended with a pending timeout.
+    bool tcp_attempt_pending_timeout_{};
     // Latch the passed-in stream options.
     const Instance::StreamOptions stream_options_{};
     std::optional<ConnectionPool::PoolFailureReason> prev_pool_failure_reason_;

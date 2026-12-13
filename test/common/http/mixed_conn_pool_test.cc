@@ -123,6 +123,76 @@ void MixedConnPoolImplTest::testAlpnHandshake(std::optional<Protocol> protocol) 
 
 TEST_F(MixedConnPoolImplTest, BasicNoAlpnHandshakeNew) { testAlpnHandshake({}); }
 
+// A request whose pending request timeout passed while its connection was still being established
+// is served by the HTTP client that replaces the TCP one once the connection connects.
+TEST_F(MixedConnPoolImplTest, DeadlinePassedDuringConnectIsServedOnceConnected) {
+  ON_CALL(*cluster_, pendingRqTimeout()).WillByDefault(Return(std::chrono::milliseconds(100)));
+  // Rebuild the pool, which reads the timeout when it is built.
+  upstream_ready_cb_ = new NiceMock<Event::MockSchedulableCallback>(&dispatcher_);
+  conn_pool_ = std::make_unique<ConnPoolImplForTest>(dispatcher_, state_, random_, cluster_,
+                                                     origin_, cache_, overload_manager_);
+  NiceMock<ConnPoolCallbacks> callbacks;
+  // The pool arms the request's timer as it queues the request, before it creates the connection.
+  EXPECT_CALL(dispatcher_, createTimer_(_)).Times(testing::AnyNumber());
+  auto* pending_timer = new NiceMock<Event::MockTimer>(&dispatcher_);
+  auto* connection = new NiceMock<Network::MockClientConnection>();
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).WillOnce(Return(connection));
+  NiceMock<MockResponseDecoder> decoder;
+  EXPECT_NE(nullptr, conn_pool_->newStream(decoder, callbacks, {false, true}));
+
+  EXPECT_CALL(callbacks.pool_failure_, ready()).Times(0);
+  pending_timer->invokeCallback();
+  EXPECT_EQ(1U, state_.pending_streams_);
+
+  EXPECT_CALL(*connection, nextProtocol()).WillOnce(Return(Http::Utility::AlpnNames::get().Http11));
+  EXPECT_CALL(callbacks.pool_ready_, ready());
+  connection->raiseEvent(Network::ConnectionEvent::Connected);
+  EXPECT_EQ(0U, state_.pending_streams_);
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_rq_pending_timeout_.value());
+
+  conn_pool_->drainConnections(Envoy::ConnectionPool::DrainBehavior::DrainExistingConnections);
+  connection->raiseEvent(Network::ConnectionEvent::RemoteClose);
+  dispatcher_.clearDeferredDeleteList();
+  conn_pool_.reset();
+}
+
+// The HTTP client's own Connected event fails a stream past its deadline that it cannot serve, so
+// the deferral for the replaced TCP client applies to that one event only.
+TEST_F(MixedConnPoolImplTest, DeadlinePassedStreamNotServedByHttpClientFails) {
+  ON_CALL(*cluster_, pendingRqTimeout()).WillByDefault(Return(std::chrono::milliseconds(100)));
+  upstream_ready_cb_ = new NiceMock<Event::MockSchedulableCallback>(&dispatcher_);
+  conn_pool_ = std::make_unique<ConnPoolImplForTest>(dispatcher_, state_, random_, cluster_,
+                                                     origin_, cache_, overload_manager_);
+  EXPECT_CALL(dispatcher_, createTimer_(_)).Times(testing::AnyNumber());
+  auto* connection = new NiceMock<Network::MockClientConnection>();
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).WillOnce(Return(connection));
+  NiceMock<ConnPoolCallbacks> first;
+  NiceMock<ConnPoolCallbacks> second;
+  NiceMock<MockResponseDecoder> decoder;
+  // Each request's timer is created as it queues, and the newest expectation takes that call.
+  auto* first_timer = new NiceMock<Event::MockTimer>(&dispatcher_);
+  EXPECT_NE(nullptr, conn_pool_->newStream(decoder, first, {false, true}));
+  auto* second_timer = new NiceMock<Event::MockTimer>(&dispatcher_);
+  EXPECT_NE(nullptr, conn_pool_->newStream(decoder, second, {false, true}));
+  first_timer->invokeCallback();
+  second_timer->invokeCallback();
+  EXPECT_EQ(2U, state_.pending_streams_);
+
+  // HTTP/1 serves one stream per connection, so the HTTP client serves only the first.
+  EXPECT_CALL(*connection, nextProtocol()).WillOnce(Return(Http::Utility::AlpnNames::get().Http11));
+  EXPECT_CALL(first.pool_ready_, ready());
+  EXPECT_CALL(second.pool_failure_, ready());
+  connection->raiseEvent(Network::ConnectionEvent::Connected);
+  EXPECT_EQ(ConnectionPool::PoolFailureReason::PendingTimeout, second.reason_);
+  EXPECT_EQ(0U, state_.pending_streams_);
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_rq_pending_timeout_.value());
+
+  conn_pool_->drainConnections(Envoy::ConnectionPool::DrainBehavior::DrainExistingConnections);
+  connection->raiseEvent(Network::ConnectionEvent::RemoteClose);
+  dispatcher_.clearDeferredDeleteList();
+  conn_pool_.reset();
+}
+
 TEST_F(MixedConnPoolImplTest, HandshakeWithCachedLimit) {
   expected_capacity_ = 5;
   EXPECT_CALL(mock_cache_, getConcurrentStreams(_)).WillOnce(Return(5));
