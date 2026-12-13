@@ -1599,6 +1599,70 @@ TEST_P(ListenerIntegrationTest, ChangeListenerAddress) {
   EXPECT_EQ(request_size, upstream_request_->bodyLength());
 }
 
+#ifdef __linux__
+// A listener on `::` whose ipv4_compat changes takes new sockets of the new IPV6_V6ONLY mode, so it
+// starts accepting IPv4 connections without a restart.
+TEST_P(ListenerIntegrationTest, Ipv4CompatChangeOpensDualStackSockets) {
+  const bool has_both_loopbacks =
+      version_ == Network::Address::IpVersion::v6 &&
+      TestEnvironment::shouldRunTestForIpVersion(Network::Address::IpVersion::v4);
+  on_server_init_function_ = [&]() {
+    if (has_both_loopbacks) {
+      listener_config_.mutable_address()->mutable_socket_address()->set_address("::");
+      listener_config_.mutable_enable_reuse_port()->set_value(true);
+    }
+    createLdsStream();
+    sendLdsResponse({MessageUtil::getYamlStringFromMessage(listener_config_)}, "1");
+    createRdsStream(route_table_name_);
+  };
+  initialize();
+  // The fixture closes the xDS streams at teardown, so the test skips after it opens them.
+  if (!has_both_loopbacks) {
+    GTEST_SKIP() << "The test needs both IPv4 and IPv6 loopback.";
+  }
+  test_server_->waitForCounter("listener_manager.lds.update_success", Ge(1));
+
+  constexpr absl::string_view route_config_tmpl = R"EOF(
+      name: {}
+      virtual_hosts:
+      - name: integration
+        domains: ["*"]
+        routes:
+        - match: {{ prefix: "/" }}
+          route: {{ cluster: {} }}
+)EOF";
+  sendRdsResponse(fmt::format(route_config_tmpl, route_table_name_, "cluster_0"), "1");
+  test_server_->waitUntilListenersReady();
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(1));
+  registerTestServerPorts({listener_name_});
+
+  auto ipv4_connection = [this](uint32_t port) {
+    return makeRawHttpConnection(
+        dispatcher_->createClientConnection(
+            *Network::Utility::resolveUrl(fmt::format("tcp://127.0.0.1:{}", port)), nullptr,
+            Network::Test::createRawBufferSocket(), nullptr, nullptr),
+        std::nullopt);
+  };
+  // The listener without ipv4_compat refuses IPv4 connections.
+  codec_client_ = ipv4_connection(lookupPort(listener_name_));
+  EXPECT_FALSE(codec_client_->connected());
+  codec_client_->close();
+
+  listener_config_.mutable_address()->mutable_socket_address()->set_ipv4_compat(true);
+  sendLdsResponse({MessageUtil::getYamlStringFromMessage(listener_config_)}, "2");
+  sendRdsResponse(fmt::format(route_config_tmpl, route_table_name_, "cluster_0"), "2");
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(2));
+  registerTestServerPorts({listener_name_});
+
+  codec_client_ = ipv4_connection(lookupPort(listener_name_));
+  ASSERT_TRUE(codec_client_->connected());
+  auto response = sendRequestAndWaitForResponse(default_request_headers_, 0,
+                                                default_response_headers_, 0, /*cluster_0*/ 0);
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+}
+#endif
+
 struct PerConnection {
   std::string response_;
   std::unique_ptr<RawConnectionDriver> client_conn_;

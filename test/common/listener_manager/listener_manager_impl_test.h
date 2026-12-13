@@ -480,6 +480,16 @@ protected:
     EXPECT_CALL(*listener_origin, onDestroy());
   }
 
+  // Makes the socket report the IPV6_V6ONLY mode it bound with.
+  static void setSocketV6only(Network::MockListenSocket& socket, bool v6only) {
+    ON_CALL(*socket.io_handle_, getOption(IPPROTO_IPV6, IPV6_V6ONLY, _, _))
+        .WillByDefault([v6only](int, int, void* optval, socklen_t* optlen) {
+          *static_cast<int*>(optval) = v6only ? 1 : 0;
+          *optlen = sizeof(int);
+          return Api::SysCallIntResult{0, 0};
+        });
+  }
+
   // Adds a listener on `::`, removes it while the workers keep its sockets open, and adds it back
   // with ipv4_compat. Only with reuse port does the new listener open new sockets.
   void testAddDrainingListenerWithIpv4CompatChange(bool reuse_port) {
@@ -502,6 +512,7 @@ filter_chains:
     EXPECT_CALL(*worker_, start(_, _, _));
     ASSERT_OK(manager_->startWorkers(guard_dog_, callback_.AsStdFunction()));
 
+    setSocketV6only(*listener_factory_.socket_, true);
     ListenerHandle* listener_foo = expectListenerCreate(false, true);
     EXPECT_CALL(listener_factory_, createListenSocket(_, _, _, bind_type, _, 0));
     EXPECT_CALL(*worker_, addListener(_, _, _, _, _));

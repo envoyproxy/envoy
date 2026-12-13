@@ -23,7 +23,6 @@
 #include "source/common/common/hash.h"
 #include "source/common/common/thread.h"
 #include "source/common/config/utility.h"
-#include "source/common/network/address_impl.h"
 #include "source/common/network/filter_matcher.h"
 #include "source/common/network/io_socket_handle_impl.h"
 #include "source/common/network/listen_socket_impl.h"
@@ -372,13 +371,9 @@ bool parentSocketModeMatches(Network::IoHandle& io_handle,
   if (!ListenerImpl::socketModeMatters(address)) {
     return true;
   }
-  int v6only = 0;
-  socklen_t size = sizeof(v6only);
-  if (SOCKET_FAILURE(
-          io_handle.getOption(IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &size).return_value_)) {
-    return true;
-  }
-  return (v6only != 0) == address.ip()->ipv6()->v6only();
+  // A parent socket whose mode cannot be read is inherited, as before.
+  const std::optional<bool> v6only = ListenerImpl::socketV6only(io_handle);
+  return !v6only.has_value() || *v6only == address.ip()->ipv6()->v6only();
 }
 
 // Whether a new reuse port socket can bind beside the parent's socket, which the kernel allows only
@@ -413,15 +408,16 @@ Network::SocketSharedPtr ProdListenerComponentFactory::duplicateParentListenSock
     // listens, so the listener keeps the parent's socket and its mode rather than fail.
     if (bind_type != BindType::ReusePort || !parentSocketReusesPort(*io_handle)) {
       ENVOY_LOG(warn,
-                "using the socket for address {} from parent, whose IPV6_V6ONLY mode differs from "
-                "the ipv4_compat of the listener, since without reuse port a new socket cannot "
-                "bind beside it",
-                addr);
+                "listener keeps the socket for address {} from the hot restart parent, whose "
+                "IPV6_V6ONLY mode differs from the ipv4_compat of the listener, since a new socket "
+                "binds beside it only when both sockets use reuse port",
+                address->asStringView());
     } else {
       ENVOY_LOG(info,
-                "not using the socket for address {} from parent, whose IPV6_V6ONLY mode differs "
-                "from the ipv4_compat of the listener",
-                addr);
+                "listener opens a new socket for address {} rather than use the socket from the "
+                "hot restart parent, whose IPV6_V6ONLY mode differs from the ipv4_compat of the "
+                "listener",
+                address->asStringView());
       io_handle->close();
       return nullptr;
     }

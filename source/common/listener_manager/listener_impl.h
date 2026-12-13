@@ -376,8 +376,11 @@ public:
   // Whether a socket bound to the address keeps the IPV6_V6ONLY mode of the address, which decides
   // whether it accepts IPv4 connections. The kernel accepts the option only before a socket binds.
   // A socket bound to an IPv6 address other than `::` accepts only that address whatever its mode,
-  // and Linux sets the mode of such a socket at bind while other platforms do not.
+  // and Linux sets the mode of such a socket at bind while other platforms do not. A socket binds
+  // to an IPv4-mapped address only without the option.
   static bool socketModeMatters(const Network::Address::Instance& address);
+  // The IPV6_V6ONLY mode of a socket, or nullopt when it cannot be read.
+  static std::optional<bool> socketV6only(Network::IoHandle& io_handle);
 
   // Check whether a new listener can share sockets with this listener.
   bool hasCompatibleAddress(const ListenerImpl& other) const;

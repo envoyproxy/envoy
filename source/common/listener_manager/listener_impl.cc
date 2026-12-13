@@ -1542,6 +1542,16 @@ bool ListenerImpl::socketModeMatters(const Network::Address::Instance& address) 
              "envoy.reloadable_features.listener_socket_reuse_compares_v6only");
 }
 
+std::optional<bool> ListenerImpl::socketV6only(Network::IoHandle& io_handle) {
+  int v6only = 0;
+  socklen_t size = sizeof(v6only);
+  if (SOCKET_FAILURE(
+          io_handle.getOption(IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &size).return_value_)) {
+    return std::nullopt;
+  }
+  return v6only != 0;
+}
+
 bool ListenerImpl::hasCompatibleAddress(const ListenerImpl& other) const {
   // First, check if the listener has the same socket type and the same number of addresses.
   if (socket_type_ != other.socket_type_ || addresses_.size() != other.addresses().size()) {
@@ -1552,6 +1562,7 @@ bool ListenerImpl::hasCompatibleAddress(const ListenerImpl& other) const {
   // and the same IPV6_V6ONLY mode of each IPv6 address, which a bound socket cannot change. A new
   // socket of the other mode binds beside the old one only when both listeners use reuse port, so
   // otherwise the listener keeps the old socket and its mode, and cloneSocketFactoryFrom() warns.
+  // The modes compared are those of the configs, which the sockets that an update opened have.
   // The listener support listening on the zero port address for test. Multiple zero
   // port addresses are also supported. For comparing two listeners with multiple
   // zero port addresses, only need to ensure there are the same number of zero
@@ -1609,20 +1620,6 @@ void ListenerImpl::registerInitTargetIfWorkersNotStarted() {
 
 absl::Status ListenerImpl::cloneSocketFactoryFrom(const ListenerImpl& other) {
   has_unapplied_config_change_ = has_unapplied_config_change_ || other.has_unapplied_config_change_;
-  if (bindToPort()) {
-    for (const auto& address : addresses_) {
-      for (const auto& other_address : other.addresses()) {
-        if (*address == *other_address &&
-            socketModesDiffer(socket_type_, *address, *other_address)) {
-          ENVOY_LOG(warn,
-                    "listener '{}' keeps the socket for address {}, whose IPV6_V6ONLY mode differs "
-                    "from the ipv4_compat of the listener, since without reuse port on both "
-                    "listeners a new socket cannot bind beside it",
-                    name_, address->asStringView());
-        }
-      }
-    }
-  }
   for (auto& socket_factory : other.getSocketFactories()) {
     // Clone the existing socket factory but override tcp_backlog_size with the new listener's
     // configured value. Prior to clone() taking tcp_backlog_size as a parameter, the plain
@@ -1638,6 +1635,26 @@ absl::Status ListenerImpl::cloneSocketFactoryFrom(const ListenerImpl& other) {
     // socket_options, tcp_fast_open_queue_length) are already covered by socketOptionsEqual() and
     // cause a full socket drain/recreate when changed.
     RETURN_IF_NOT_OK(addSocketFactory(socket_factory->clone(tcp_backlog_size_)));
+  }
+  // hasCompatibleAddress() keeps a socket of another IPV6_V6ONLY mode unless both listeners use
+  // reuse port. The mode is read from the cloned socket, which an earlier listener or the hot
+  // restart parent bound.
+  if (bindToPort() && socket_type_ == Network::Socket::Type::Stream) {
+    for (const auto& address : addresses_) {
+      Network::ListenSocketFactory* socket_factory = other.listenSocketFactory(*address);
+      if (socket_factory == nullptr || !socketModeMatters(*address)) {
+        continue;
+      }
+      const std::optional<bool> v6only =
+          socketV6only(socket_factory->getListenSocket(0)->ioHandle());
+      if (v6only.has_value() && *v6only != address->ip()->ipv6()->v6only()) {
+        ENVOY_LOG(warn,
+                  "listener '{}' keeps the socket for address {}, whose IPV6_V6ONLY mode differs "
+                  "from the ipv4_compat of the listener, since a new socket binds beside it only "
+                  "when both listeners use reuse port",
+                  name_, address->asStringView());
+      }
+    }
   }
   return absl::OkStatus();
 }
