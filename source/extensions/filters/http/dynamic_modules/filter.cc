@@ -63,9 +63,9 @@ bool DynamicModuleHttpFilter::streamControlBlocked(absl::string_view operation) 
 
 void DynamicModuleHttpFilter::onStreamComplete() {
   // The stream is already complete, so nothing the module sends or resets from here on reaches it,
-  // whether or not the configuration skips the hook.
+  // whether or not the configuration disables the hook.
   stream_completed_ = true;
-  // The hook is null when the configuration skips it.
+  // The hook is null when the configuration disables it.
   const auto on_stream_complete = config_->on_http_filter_stream_complete_;
   if (in_module_filter_ == nullptr || on_stream_complete == nullptr) {
     return;
@@ -167,7 +167,7 @@ FilterDataStatus DynamicModuleHttpFilter::decodeData(Buffer::Instance& chunk, bo
   }
   const auto on_request_body = config_->on_http_filter_request_body_;
   if (on_request_body == nullptr) {
-    // The configuration skips this hook, so go on as if it returned Continue.
+    // The configuration disables this hook, so go on as if it returned Continue.
     decode_in_continue_ = true;
     return FilterDataStatus::Continue;
   }
@@ -187,7 +187,7 @@ FilterTrailersStatus DynamicModuleHttpFilter::decodeTrailers(RequestTrailerMap&)
   }
   const auto on_request_trailers = config_->on_http_filter_request_trailers_;
   if (on_request_trailers == nullptr) {
-    // The configuration skips this hook, so go on as if it returned Continue.
+    // The configuration disables this hook, so go on as if it returned Continue.
     decode_in_continue_ = true;
     return FilterTrailersStatus::Continue;
   }
@@ -217,7 +217,7 @@ FilterHeadersStatus DynamicModuleHttpFilter::encodeHeaders(ResponseHeaderMap&, b
   }
   const auto on_response_headers = config_->on_http_filter_response_headers_;
   if (on_response_headers == nullptr) {
-    // The configuration skips this hook, so go on as if it returned Continue.
+    // The configuration disables this hook, so go on as if it returned Continue.
     encode_in_continue_ = true;
     return FilterHeadersStatus::Continue;
   }
@@ -235,7 +235,7 @@ FilterDataStatus DynamicModuleHttpFilter::encodeData(Buffer::Instance& chunk, bo
   }
   const auto on_response_body = config_->on_http_filter_response_body_;
   if (on_response_body == nullptr) {
-    // The configuration skips this hook, so go on as if it returned Continue.
+    // The configuration disables this hook, so go on as if it returned Continue.
     encode_in_continue_ = true;
     return FilterDataStatus::Continue;
   }
@@ -255,7 +255,7 @@ FilterTrailersStatus DynamicModuleHttpFilter::encodeTrailers(ResponseTrailerMap&
   }
   const auto on_response_trailers = config_->on_http_filter_response_trailers_;
   if (on_response_trailers == nullptr) {
-    // The configuration skips this hook, so go on as if it returned Continue.
+    // The configuration disables this hook, so go on as if it returned Continue.
     encode_in_continue_ = true;
     return FilterTrailersStatus::Continue;
   }

@@ -2257,13 +2257,16 @@ envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
  * A call at any other time disables nothing and returns false. A call whose hooks hold a bit that
  * this Envoy's envoy_dynamic_module_type_http_filter_skippable_hook does not define also disables
  * nothing and returns false, and Envoy logs it, so a module built against a newer header learns
- * that an older Envoy keeps calling those hooks.
+ * that this Envoy keeps calling those hooks. A module that calls this needs an Envoy that defines
+ * it, as with every callback.
  *
  * @param filter_config_envoy_ptr is the pointer to the DynamicModuleHttpFilterConfig object that
  * envoy_dynamic_module_on_http_filter_config_new received.
  * @param hooks is the bitwise OR of the envoy_dynamic_module_type_http_filter_skippable_hook values
  * of the hooks to disable.
- * @return true if Envoy disabled the hooks, false if it disabled none of them.
+ * @return false if Envoy refused the call and disabled none of the hooks, because
+ * envoy_dynamic_module_on_http_filter_config_new had returned, the call was made off the main
+ * thread or hooks holds a bit this Envoy does not define, and true otherwise, including for 0.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_filter_config_disable_hooks(

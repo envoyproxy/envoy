@@ -113,7 +113,13 @@ size_t DynamicModuleHttpFilterConfig::subscribeGenericSecret(absl::string_view n
 }
 
 bool DynamicModuleHttpFilterConfig::disableHooks(uint64_t hooks) {
-  ASSERT_IS_MAIN_OR_TEST_THREAD();
+  // The factory reads the hooks once on the main thread, so a call from another thread would race
+  // it.
+  if (!Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_http_filter_config_disable_hooks must be called on "
+                 "the main thread");
+    return false;
+  }
   // Acquire-load pairs with the release-store in ``newDynamicModuleHttpFilterConfig``. See
   // filter_config.h for the memory-order contract.
   if (hook_disabling_frozen_.load(std::memory_order_acquire)) {

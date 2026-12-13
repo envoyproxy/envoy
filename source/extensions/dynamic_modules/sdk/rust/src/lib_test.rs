@@ -368,24 +368,23 @@ fn test_assert_disabled_hooks_are_no_ops() {
     Hook::ResponseTrailers,
     Hook::StreamComplete,
   ];
+  let every_hook = HOOKS.iter().fold(0, |hooks, hook| hooks | *hook as u64);
 
   // A filter that keeps every default may disable every hook.
   struct DefaultFilter;
   impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for DefaultFilter {}
-  assert_disabled_hooks_are_no_ops(
-    HOOKS.iter().fold(0, |hooks, hook| hooks | *hook as u64),
-    &DefaultFilter,
-  );
+  assert_disabled_hooks_are_no_ops(every_hook, &DefaultFilter);
 
-  // Each hook of this filter stops iteration at the end of the stream or reads from Envoy.
-  struct ImplementedFilter;
-  impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for ImplementedFilter {
+  // A filter that does work in one hook only, which stops iteration at the end of the stream or
+  // reads from Envoy, and keeps the default of every other hook.
+  struct OneHookFilter(Hook);
+  impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for OneHookFilter {
     fn on_request_body(
       &self,
       _envoy_filter: &mut EHF,
       end_of_stream: bool,
     ) -> abi::envoy_dynamic_module_type_on_http_filter_request_body_status {
-      if end_of_stream {
+      if self.0 == Hook::RequestBody && end_of_stream {
         abi::envoy_dynamic_module_type_on_http_filter_request_body_status::StopIterationAndBuffer
       } else {
         abi::envoy_dynamic_module_type_on_http_filter_request_body_status::Continue
@@ -395,7 +394,9 @@ fn test_assert_disabled_hooks_are_no_ops() {
       &self,
       envoy_filter: &mut EHF,
     ) -> abi::envoy_dynamic_module_type_on_http_filter_request_trailers_status {
-      let _ = envoy_filter.get_request_trailer_value("checksum");
+      if self.0 == Hook::RequestTrailers {
+        let _ = envoy_filter.get_request_trailer_value("checksum");
+      }
       abi::envoy_dynamic_module_type_on_http_filter_request_trailers_status::Continue
     }
     fn on_response_headers(
@@ -403,7 +404,7 @@ fn test_assert_disabled_hooks_are_no_ops() {
       _envoy_filter: &mut EHF,
       end_of_stream: bool,
     ) -> abi::envoy_dynamic_module_type_on_http_filter_response_headers_status {
-      if end_of_stream {
+      if self.0 == Hook::ResponseHeaders && end_of_stream {
         abi::envoy_dynamic_module_type_on_http_filter_response_headers_status::StopIteration
       } else {
         abi::envoy_dynamic_module_type_on_http_filter_response_headers_status::Continue
@@ -414,7 +415,7 @@ fn test_assert_disabled_hooks_are_no_ops() {
       _envoy_filter: &mut EHF,
       end_of_stream: bool,
     ) -> abi::envoy_dynamic_module_type_on_http_filter_response_body_status {
-      if end_of_stream {
+      if self.0 == Hook::ResponseBody && end_of_stream {
         abi::envoy_dynamic_module_type_on_http_filter_response_body_status::StopIterationAndBuffer
       } else {
         abi::envoy_dynamic_module_type_on_http_filter_response_body_status::Continue
@@ -424,24 +425,39 @@ fn test_assert_disabled_hooks_are_no_ops() {
       &self,
       envoy_filter: &mut EHF,
     ) -> abi::envoy_dynamic_module_type_on_http_filter_response_trailers_status {
-      let _ = envoy_filter.get_response_trailer_value("checksum");
+      if self.0 == Hook::ResponseTrailers {
+        let _ = envoy_filter.get_response_trailer_value("checksum");
+      }
       abi::envoy_dynamic_module_type_on_http_filter_response_trailers_status::Continue
     }
     fn on_stream_complete(&self, envoy_filter: &mut EHF) {
-      let _ = envoy_filter.get_response_trailer_value("checksum");
+      if self.0 == Hook::StreamComplete {
+        let _ = envoy_filter.get_response_trailer_value("checksum");
+      }
     }
   }
   for hook in HOOKS {
+    // Disabling the one hook that does work fails the check, so each bit checks its own hook.
     let result = std::panic::catch_unwind(|| {
-      assert_disabled_hooks_are_no_ops(hook as u64, &ImplementedFilter);
+      assert_disabled_hooks_are_no_ops(hook as u64, &OneHookFilter(hook));
     });
     assert!(
       result.is_err(),
-      "{hook:?} is implemented, so disabling it must fail the check"
+      "{hook:?} does work, so disabling it must fail the check"
     );
+    // Disabling every other hook passes.
+    assert_disabled_hooks_are_no_ops(every_hook & !(hook as u64), &OneHookFilter(hook));
   }
-  // The hooks a configuration does not disable may do anything.
-  assert_disabled_hooks_are_no_ops(0, &ImplementedFilter);
+
+  // A bit the helper does not know fails the check, so a hook added to the enum but not to the
+  // helper is never disabled unchecked.
+  let result = std::panic::catch_unwind(|| {
+    assert_disabled_hooks_are_no_ops(every_hook + 1, &DefaultFilter);
+  });
+  assert!(
+    result.is_err(),
+    "a bit the helper does not check must fail the check"
+  );
 }
 
 #[test]

@@ -330,7 +330,9 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
   /// This is called when the stream is complete.
   /// The `envoy_filter` can be used to interact with the underlying Envoy filter object.
   ///
-  /// This is called before this [`HttpFilter`] object is dropped and access logs are flushed.
+  /// This is called before this [`HttpFilter`] object is dropped and access logs are flushed,
+  /// unless the configuration disabled it with [`EnvoyHttpFilterConfig::disable_hooks`], in which
+  /// case the filter learns that the stream ended only when it is dropped.
   ///
   /// The stream is already complete, so Envoy drops a call to send a response, reset or recreate
   /// the stream, send an immediate go away, continue the filter chain or append to a buffered body
@@ -471,14 +473,15 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
 ///
 /// It calls each hook that `disabled_hooks` names on `filter`, the response headers and body hooks
 /// once with `end_of_stream` false and once with it true, through a [`MockEnvoyHttpFilter`] that
-/// expects no call. It panics when a named hook returns anything but `Continue` or calls into
-/// Envoy, which covers a filter that changes the response headers or reads, buffers or rewrites a
-/// body or trailers. It cannot see a hook that only changes the filter's own state, or one whose
-/// answer depends on state that another hook sets, such as a body hook that keeps the request
-/// stopped while a callout its `on_request_headers` started is pending, so keep a hook's default
-/// when in doubt. Pass the filter itself, not a [`crate::CatchUnwind`] wrapper of it, since the
-/// wrapper catches the panic of an unexpected call into the mock, and its `on_stream_complete`
-/// returns nothing the check could read.
+/// expects no call. It panics when `disabled_hooks` holds a bit it does not check, and when a named
+/// hook returns anything but `Continue` or calls into Envoy, which covers a filter that changes the
+/// response headers or reads, buffers or rewrites a body or trailers. It cannot see a hook that
+/// only changes the filter's own state, or one whose answer depends on state that another hook
+/// sets, such as a body hook that keeps the request stopped while a callout its
+/// `on_request_headers` started is pending, so keep a hook's default when in doubt. Pass the filter
+/// itself, not a [`crate::CatchUnwind`] wrapper of it, since the wrapper catches the panic of an
+/// unexpected call into the mock, and its `on_stream_complete` returns nothing the check could
+/// read.
 #[cfg(any(test, feature = "mock"))]
 pub fn assert_disabled_hooks_are_no_ops(
   disabled_hooks: u64,
@@ -486,6 +489,21 @@ pub fn assert_disabled_hooks_are_no_ops(
 ) {
   use abi::envoy_dynamic_module_type_http_filter_skippable_hook as Hook;
   let disabled = |hook: Hook| (disabled_hooks & hook as u64) != 0;
+  let checked_hooks = [
+    Hook::RequestBody,
+    Hook::RequestTrailers,
+    Hook::ResponseHeaders,
+    Hook::ResponseBody,
+    Hook::ResponseTrailers,
+    Hook::StreamComplete,
+  ]
+  .iter()
+  .fold(0, |hooks, hook| hooks | *hook as u64);
+  assert_eq!(
+    disabled_hooks & !checked_hooks,
+    0,
+    "disabled_hooks holds a bit this check does not know"
+  );
   let mut envoy_filter = MockEnvoyHttpFilter::default();
   for end_of_stream in [false, true] {
     if disabled(Hook::ResponseHeaders) {
@@ -603,6 +621,10 @@ pub trait EnvoyHttpFilterConfig {
   /// saves a call into the module for the response headers, each body chunk, each set of trailers
   /// and each stream end. A call adds its hooks to those that earlier calls disabled.
   ///
+  /// Disabling the response headers, body or trailers hooks also drops the end of stream they
+  /// report, and a filter whose configuration disables `on_stream_complete` learns that the stream
+  /// ended only when it is dropped.
+  ///
   /// The SDK cannot see which [`HttpFilter`] methods a filter overrides, so it disables nothing on
   /// its own. Disable a hook only when every filter this configuration creates answers it with
   /// `Continue` and does nothing else, as the trait's default method does. A filter wrapped in
@@ -615,8 +637,10 @@ pub trait EnvoyHttpFilterConfig {
   /// inside a [`crate::CatchUnwind`] for a wrapped filter, against a set of hooks.
   ///
   /// This can only be called while the filter config is being created, i.e. from
-  /// [`HttpFilterConfig`]'s constructor. Returns `false` and disables nothing when called at any
-  /// other time, or when `hooks` holds a bit that the Envoy running the module does not define.
+  /// [`HttpFilterConfig`]'s constructor, and only on that thread. Returns `false` and disables
+  /// nothing when called at any other time, or when `hooks` holds a bit that the Envoy running the
+  /// module does not define, and `true` otherwise, including for `0`. A module that calls this
+  /// needs an Envoy that defines the callback.
   fn disable_hooks(&mut self, hooks: u64) -> bool;
 
   /// Get the current value of a previously subscribed generic secret from the config context.

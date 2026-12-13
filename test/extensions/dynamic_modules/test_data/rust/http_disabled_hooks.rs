@@ -5,7 +5,7 @@
 //! fails to load.
 
 use envoy_proxy_dynamic_modules_rust_sdk::*;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 declare_init_functions!(init, new_http_filter_config_fn);
 
@@ -25,6 +25,14 @@ pub extern "C" fn http_disabled_hooks_skippable_calls() -> u64 {
 #[no_mangle]
 pub extern "C" fn http_disabled_hooks_stream_calls() -> u64 {
   STREAM_HOOK_CALLS.load(Ordering::Relaxed)
+}
+
+// What `disable_hooks` returned to the last configuration this module created.
+static LAST_DISABLE_RESULT: AtomicBool = AtomicBool::new(false);
+
+#[no_mangle]
+pub extern "C" fn http_disabled_hooks_last_disable_result() -> bool {
+  LAST_DISABLE_RESULT.load(Ordering::Relaxed)
 }
 
 // Envoy calls the hooks of one filter on its worker thread, and the tests and the speed test run
@@ -53,8 +61,8 @@ fn new_http_filter_config_fn<EC: EnvoyHttpFilterConfig, EHF: EnvoyHttpFilter>(
   config: &[u8],
 ) -> Option<Box<dyn HttpFilterConfig<EHF>>> {
   let hooks = std::str::from_utf8(config).ok()?.parse().ok()?;
-  // A set Envoy refuses keeps every hook, which the tests read from the configuration.
-  let _ = envoy_filter_config.disable_hooks(hooks);
+  // A set Envoy refuses keeps every hook, and the tests read what the call returned.
+  LAST_DISABLE_RESULT.store(envoy_filter_config.disable_hooks(hooks), Ordering::Relaxed);
   Some(Box::new(DisabledHooksFilterConfig))
 }
 

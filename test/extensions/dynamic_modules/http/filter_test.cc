@@ -1,6 +1,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <thread>
 #include <vector>
 
 #include "envoy/extensions/transport_sockets/tls/v3/secret.pb.h"
@@ -283,13 +284,10 @@ public:
           "http_disabled_hooks_skippable_calls");
       RELEASE_ASSERT(skippable_calls.ok(), std::string(skippable_calls.status().message()));
       skippable_calls_ = skippable_calls.value();
-      if (language == "c") {
-        auto last_disable_result = dynamic_module.value()->getFunctionPointer<bool (*)()>(
-            "http_disabled_hooks_last_disable_result");
-        RELEASE_ASSERT(last_disable_result.ok(),
-                       std::string(last_disable_result.status().message()));
-        last_disable_result_ = last_disable_result.value();
-      }
+      auto last_disable_result = dynamic_module.value()->getFunctionPointer<bool (*)()>(
+          "http_disabled_hooks_last_disable_result");
+      RELEASE_ASSERT(last_disable_result.ok(), std::string(last_disable_result.status().message()));
+      last_disable_result_ = last_disable_result.value();
     }
     auto config = newDynamicModuleHttpFilterConfig(
         "disabled_hooks", filter_config, DefaultMetricsNamespace, false,
@@ -356,8 +354,10 @@ TEST_F(DynamicModuleHttpDisabledHooksTest, DisabledHooksAreNotCalled) {
       config = newConfig("http_disabled_hooks", std::to_string(EverySkippableHook)));
   EXPECT_TRUE(last_disable_result_());
   EXPECT_EQ(0U, skippableCallsOfStream(config));
-  // The same module keeps every hook for a configuration that disables none of them.
-  config = newConfig("http_disabled_hooks", "0");
+  // The same module keeps every hook for a configuration that disables none of them, and says
+  // nothing about it.
+  EXPECT_LOG_NOT_CONTAINS("info", "disables the hooks",
+                          config = newConfig("http_disabled_hooks", "0"));
   EXPECT_TRUE(last_disable_result_());
   expectEveryHook(*config);
   EXPECT_EQ(6U, skippableCallsOfStream(config));
@@ -381,6 +381,36 @@ TEST_F(DynamicModuleHttpDisabledHooksTest, CallsAddUp) {
   EXPECT_NE(nullptr, config->on_http_filter_response_trailers_);
   EXPECT_NE(nullptr, config->on_http_filter_stream_complete_);
   EXPECT_EQ(5U, skippableCallsOfStream(config));
+}
+
+// A call off the main thread disables nothing, even while the configuration is created, so a
+// thread of the module cannot race the factory that applies the hooks.
+TEST_F(DynamicModuleHttpDisabledHooksTest, CallOffTheMainThreadDisablesNothing) {
+  auto config = newConfig("http_disabled_hooks", "0");
+  // Reopen the window that envoy_dynamic_module_on_http_filter_config_new holds open.
+  config->hook_disabling_frozen_.store(false);
+  EXPECT_ENVOY_BUG(
+      {
+        std::thread thread([&] {
+          EXPECT_FALSE(envoy_dynamic_module_callback_http_filter_config_disable_hooks(
+              config.get(), EverySkippableHook));
+        });
+        thread.join();
+      },
+      "envoy_dynamic_module_callback_http_filter_config_disable_hooks must be called on the main "
+      "thread");
+  EXPECT_EQ(0U, config->disabled_hooks_);
+}
+
+// Each configuration of one module disables its own hooks, so two live configurations keep apart.
+TEST_F(DynamicModuleHttpDisabledHooksTest, ConfigurationsOfOneModuleKeepTheirOwnHooks) {
+  auto disabling = newConfig("http_disabled_hooks", std::to_string(EverySkippableHook));
+  auto keeping = newConfig("http_disabled_hooks", "0");
+  for (int i = 0; i < 2; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(0U, skippableCallsOfStream(disabling));
+    EXPECT_EQ(6U, skippableCallsOfStream(keeping));
+  }
 }
 
 // Once the configuration is created, a call disables nothing, so no worker sees its hooks change.
@@ -449,6 +479,7 @@ TEST_F(DynamicModuleHttpDisabledHooksTest, ModuleThatDoesNotCallKeepsEveryHook) 
 // passes on as is, disables nothing.
 TEST_F(DynamicModuleHttpDisabledHooksTest, RustModuleDisablesTheHooksItsConfigurationNames) {
   auto disabling = newConfig("http_disabled_hooks", std::to_string(EverySkippableHook), "rust");
+  EXPECT_TRUE(last_disable_result_());
   EXPECT_EQ(nullptr, disabling->on_http_filter_request_body_);
   EXPECT_EQ(nullptr, disabling->on_http_filter_request_trailers_);
   EXPECT_EQ(nullptr, disabling->on_http_filter_response_headers_);
@@ -460,6 +491,7 @@ TEST_F(DynamicModuleHttpDisabledHooksTest, RustModuleDisablesTheHooksItsConfigur
   for (const uint64_t hooks : {uint64_t{0}, std::numeric_limits<uint64_t>::max()}) {
     SCOPED_TRACE(hooks);
     auto keeping = newConfig("http_disabled_hooks", std::to_string(hooks), "rust");
+    EXPECT_EQ(hooks == 0, last_disable_result_());
     expectEveryHook(*keeping);
     EXPECT_EQ(6U, skippableCallsOfStream(keeping));
   }

@@ -176,8 +176,8 @@ public:
 
   // Set by the factory once ``envoy_dynamic_module_on_http_filter_config_new`` has returned, after
   // which ``disableHooks`` refuses to disable more hooks. Uses the same release/acquire contract as
-  // ``stat_creation_frozen_`` above, since the factory clears the hook pointers that workers call
-  // right after it sets this.
+  // ``stat_creation_frozen_`` above. The factory then reads ``disabled_hooks_`` once and clears the
+  // hooks it names, before the configuration reaches any worker.
   std::atomic<bool> hook_disabling_frozen_{false};
 
   // The hooks that ``disableHooks`` disabled, as a set of
