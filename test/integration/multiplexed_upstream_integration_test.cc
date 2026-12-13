@@ -594,8 +594,8 @@ TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseCountsEveryStr
 }
 
 // In split mode each stream's connect success at pool ready clears the local origin failure count,
-// so with one failure per lost connection, two connections that each close with streams in flight
-// never reach a threshold of two.
+// so with one failure per lost connection, two connections that close one after the other, each
+// after its streams got an upstream stream, do not reach a threshold of two.
 TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseInSplitModeCountsOneFailureEach) {
   countConnectionTerminationOnce();
   configureSplitModeEjectionOnLocalOriginFailures(2);
@@ -609,8 +609,8 @@ TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseInSplitModeCou
 }
 
 // In split mode with a threshold of one, the first close ejects the host, so the lost connection
-// counts once rather than not at all. With the threshold of two above, it counts no more than once.
-TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseInSplitModeCountsOnce) {
+// counts at least once. With the threshold of two above, it counts no more than once.
+TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseInSplitModeCountsAtLeastOnce) {
   countConnectionTerminationOnce();
   configureSplitModeEjectionOnLocalOriginFailures(1);
   initialize();

@@ -75,15 +75,17 @@ constexpr absl::string_view ConnectionTerminationCountedFilterStateName =
 class ConnectionTerminationCounted : public StreamInfo::FilterState::Object {};
 
 // Returns true if outlier detection has already counted the termination of the upstream connection
-// the request ran on, and marks that connection as counted otherwise. A generic connection pool
-// hands onPoolReady the stream info of the upstream connection, so every stream on that connection
-// shares its filter state, and of the streams that one close resets only the first counts. This
-// relies on ConnectionTermination being raised only when the connection closes, since a marked
-// connection counts no later termination.
+// the request ran on, and marks that connection as counted otherwise. Every upstream that raises
+// ConnectionTermination hands onPoolReady the stream info of its upstream connection, so every
+// stream on that connection shares its filter state, and of the streams that one close resets only
+// the first counts. This relies on ConnectionTermination being raised only when the connection
+// closes, since a marked connection counts no later termination. On HTTP/3 the per-stream mapping
+// of QUIC_STREAM_CONNECTION_ERROR keeps to that, since QUIC decodes no peer reset code to it.
 bool checkAndMarkConnectionTerminationCounted(UpstreamRequest& upstream_request) {
   const StreamInfo::FilterStateSharedPtr filter_state =
       upstream_request.streamInfo().upstreamInfo()->upstreamFilterState();
-  // Defensive. A reset before onPoolReady finds no upstream filter state and counts as before.
+  // Defensive. Every upstream raises ConnectionTermination after onPoolReady, which sets the
+  // upstream filter state, so a null one would only count as before.
   if (filter_state == nullptr) {
     return false;
   }
