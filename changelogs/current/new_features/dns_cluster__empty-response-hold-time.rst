@@ -5,5 +5,5 @@ NXDOMAIN or a NODATA answer from a resolver that reports it as completed, as c-a
 hosts of the last resolution that returned addresses until the hold has passed since that
 resolution, and the first such resolution after the hold removes them. When the field is unset,
 logical DNS keeps its host through such resolutions and counts each as a failure. When it is set,
-logical DNS removes its host after the hold, and counts each such resolution as a success that
+logical DNS removes its host after the hold and counts each such resolution as a success that
 schedules the next one at the refresh rate.

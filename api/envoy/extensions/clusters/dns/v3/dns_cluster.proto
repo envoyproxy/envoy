@@ -112,11 +112,12 @@ message DnsCluster {
   google.protobuf.BoolValue skip_draining_on_resolution = 11;
 
   // If set, a DNS resolution of an endpoint that completes with no addresses keeps the endpoint's
-  // hosts until this much time has passed since its last resolution that returned addresses, and
-  // the first resolution with no addresses that completes after the hold removes them. A resolver
-  // that reports an NXDOMAIN or a NODATA answer as completed, as c-ares does, gives such a
-  // resolution, while one that reports it as a failure, as getaddrinfo does, keeps the hosts
-  // without the hold. This applies to strict and logical DNS alike.
+  // hosts until this much time has passed since the endpoint's last resolution that returned
+  // addresses, and the first resolution with no addresses that completes after the hold removes
+  // them. A resolver that reports an NXDOMAIN or a NODATA answer as completed, as c-ares does,
+  // gives such a resolution. With one that reports it as a failure, as getaddrinfo does, the
+  // resolution fails and the hosts stay with no time limit. This applies to strict and logical DNS
+  // alike.
   //
   // When this field is not set, strict DNS removes the hosts on the first resolution with no
   // addresses, and logical DNS keeps its host and counts such a resolution as ``update_failure``.
