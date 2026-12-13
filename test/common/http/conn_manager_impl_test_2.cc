@@ -643,6 +643,31 @@ TEST_F(HttpConnectionManagerImplTest, MaxRequests) {
   conn_manager_->onEvent(Network::ConnectionEvent::RemoteClose);
 }
 
+// A codec's drain request starts the drain sequence once, and the idle connection closes at the
+// drain timeout.
+TEST_F(HttpConnectionManagerImplTest, CodecDrainRequestStartsDrainOnce) {
+  codec_->protocol_ = Protocol::Http2;
+  setup();
+
+  Event::MockTimer* drain_timer = setUpTimer();
+  EXPECT_CALL(*drain_timer, enableTimer(_, _));
+  EXPECT_CALL(*codec_, shutdownNotice());
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
+    EXPECT_TRUE(conn_manager_->onDrainRequested());
+    // The connection is already draining.
+    EXPECT_FALSE(conn_manager_->onDrainRequested());
+    return Http::okStatus();
+  });
+  Buffer::OwnedImpl fake_input("hello");
+  conn_manager_->onData(fake_input, false);
+
+  EXPECT_CALL(*codec_, goAway());
+  EXPECT_CALL(filter_callbacks_.connection_,
+              close(Network::ConnectionCloseType::FlushWriteAndDelay, _));
+  EXPECT_CALL(*drain_timer, disableTimer());
+  drain_timer->invokeCallback();
+}
+
 // max_requests_per_connection is met first then the drain timer fires. Drain timer should be
 // ignored.
 TEST_F(HttpConnectionManagerImplTest, DrainConnectionUponCompletionVsOnDrainTimeoutHttp11) {

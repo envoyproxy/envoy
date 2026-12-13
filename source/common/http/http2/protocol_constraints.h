@@ -39,14 +39,27 @@ enum FrameType {
 //  1. detection of control frame (i.e. PING) initiated floods.
 //  2. detection of outbound DATA or HEADER frame floods.
 //  4. zero length, PRIORITY and WINDOW_UPDATE floods.
+//  5. a glitch score, which sums anomalies that reset a stream but leave the connection open.
 
 class ProtocolConstraints : public ScopeTrackedObject {
 public:
   using ReleasorProc = std::function<void()>;
 
-  explicit ProtocolConstraints(CodecStats& stats,
-                               const envoy::config::core::v3::Http2ProtocolOptions& http2_options,
-                               bool use_active_streams_for_limits);
+  // What the connection does after a glitch.
+  enum class GlitchAction {
+    None,
+    // The score reached three quarters of the threshold for the first time, so the connection
+    // should drain.
+    Drain,
+    // The score reached the threshold, so the connection must close. The `glitch_flood` stat
+    // counts it.
+    Close,
+  };
+
+  // A `glitch_threshold` of 0 keeps no glitch score.
+  ProtocolConstraints(CodecStats& stats,
+                      const envoy::config::core::v3::Http2ProtocolOptions& http2_options,
+                      bool use_active_streams_for_limits, uint32_t glitch_threshold = 0);
 
   // Return ok status if no protocol constraints were violated.
   // Return error status of the first detected violation. Subsequent violations of constraints
@@ -93,6 +106,17 @@ public:
   }
 
   Status checkOutboundFrameLimits();
+
+  bool glitchScoreEnabled() const { return glitch_threshold_ != 0; }
+  uint64_t glitchScore() const { return glitch_score_; }
+  uint32_t glitchThreshold() const { return glitch_threshold_; }
+  // Add `weight` to the glitch score, and return each action once. Only call this when
+  // `glitchScoreEnabled()` is true.
+  GlitchAction trackGlitch(uint32_t weight);
+  // Track a HEADERS or CONTINUATION frame, and add to the glitch score when a header block ends
+  // after more than four CONTINUATION frames whose average payload is under 1 KiB. Only call this
+  // when `glitchScoreEnabled()` is true.
+  GlitchAction trackHeaderBlockFrame(uint8_t type, size_t length, bool end_headers);
 
   // ScopeTrackedObject
   void dumpState(std::ostream& os, int indent_level) const override;
@@ -165,6 +189,16 @@ private:
   const uint32_t max_inbound_window_update_frames_per_data_frame_sent_;
 
   const bool use_active_streams_for_limits_;
+
+  // The glitch score, and the scores at which the connection drains and closes. A threshold of 0
+  // keeps no score.
+  uint64_t glitch_score_ = 0;
+  const uint32_t glitch_threshold_;
+  const uint64_t glitch_drain_score_;
+  bool glitch_drain_sent_ = false;
+  // The CONTINUATION frames and the payload bytes of the header block being received.
+  uint32_t header_block_continuation_frames_ = 0;
+  uint64_t header_block_length_ = 0;
 };
 
 } // namespace Http2

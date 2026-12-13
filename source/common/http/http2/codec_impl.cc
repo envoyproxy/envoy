@@ -145,6 +145,8 @@ public:
   const absl::string_view outbound_frame_flood = "http2.outbound_frames_flood";
   // Envoy detected an inbound HTTP/2 frame flood.
   const absl::string_view inbound_empty_frame_flood = "http2.inbound_empty_frames_flood";
+  // The connection's glitch score reached its threshold.
+  const absl::string_view too_many_glitches = "http2.too_many_glitches";
   // Envoy was configured to drop requests with header keys beginning with underscores.
   const absl::string_view invalid_underscore = "http2.unexpected_underscore";
   // The peer refused the stream.
@@ -223,9 +225,9 @@ enum Settings {
 
 enum Flags {
   // FLAG_NONE = 0,
-  FLAG_END_STREAM = 0x01, // NOLINT(readability-identifier-naming)
-  // FLAG_END_HEADERS = 0x04,
-  FLAG_ACK = 0x01, // NOLINT(readability-identifier-naming)
+  FLAG_END_STREAM = 0x01,  // NOLINT(readability-identifier-naming)
+  FLAG_END_HEADERS = 0x04, // NOLINT(readability-identifier-naming)
+  FLAG_ACK = 0x01,         // NOLINT(readability-identifier-naming)
   // FLAG_PADDED = 0x08,
   // FLAG_PRIORITY = 0x20
 };
@@ -949,6 +951,9 @@ MetadataDecoder& ConnectionImpl::StreamImpl::getMetadataDecoder() {
 }
 
 void ConnectionImpl::StreamImpl::onMetadataDecoded(MetadataMapPtr&& metadata_map_ptr) {
+  if (parent_.resetIfGlitchClosePending(*this)) {
+    return;
+  }
   // Empty metadata maps should not be decoded.
   if (metadata_map_ptr->empty()) {
     ENVOY_CONN_LOG(debug, "decode metadata called with empty map, skipping", parent_.connection_);
@@ -971,7 +976,7 @@ ConnectionImpl::ConnectionImpl(Network::Connection& connection, CodecStats& stat
                                Random::RandomGenerator& random_generator,
                                const envoy::config::core::v3::Http2ProtocolOptions& http2_options,
                                const uint32_t max_headers_kb, const uint32_t max_headers_count,
-                               OptRef<Runtime::Loader> runtime)
+                               OptRef<Runtime::Loader> runtime, uint32_t glitch_threshold)
     : stats_(stats), connection_(connection), max_headers_kb_(max_headers_kb),
       max_headers_count_(max_headers_count),
       per_stream_buffer_limit_(http2_options.initial_stream_window_size().value()),
@@ -994,7 +999,8 @@ ConnectionImpl::ConnectionImpl(Network::Connection& connection, CodecStats& stat
           "envoy.reloadable_features.http2_reject_pseudo_header_after_regular_header")),
       protocol_constraints_(stats, http2_options,
                             Runtime::runtimeFeatureEnabled(
-                                "envoy.reloadable_features.http2_flood_protection_active_streams")),
+                                "envoy.reloadable_features.http2_flood_protection_active_streams"),
+                            glitch_threshold),
       dispatching_(false), raised_goaway_(false), random_(random_generator),
       last_received_data_time_(connection_.dispatcher().timeSource().monotonicTime()) {
   if (http2_options.has_use_oghttp2_codec()) {
@@ -1140,6 +1146,15 @@ Http::Status ConnectionImpl::dispatch(Buffer::Instance& data) {
     current_slice_ = nullptr;
     dispatching_ = false;
     current_stream_id_.reset();
+
+    if (glitch_close_pending_) {
+      // Submit the GOAWAY after the resets of this input, so they reach the peer before it. Its
+      // error code makes onFrameSend() fail the send once the GOAWAY is written, so the error is
+      // expected and dropped.
+      submitGoAway(glitch_close_last_stream_id_, http2::adapter::Http2ErrorCode::ENHANCE_YOUR_CALM);
+      (void)sendPendingFrames();
+      return bufferFloodError("Too many glitches");
+    }
   }
 
   ENVOY_CONN_LOG(trace, "dispatched {} bytes", connection_, data.length());
@@ -1185,10 +1200,15 @@ int ConnectionImpl::onData(int32_t stream_id, const uint8_t* data, size_t len) {
   return 0;
 }
 
-void ConnectionImpl::goAway() {
-  adapter_->SubmitGoAway(adapter_->GetHighestReceivedStreamId(),
-                         http2::adapter::Http2ErrorCode::HTTP2_NO_ERROR, "");
+void ConnectionImpl::submitGoAway(int32_t last_stream_id,
+                                  http2::adapter::Http2ErrorCode error_code) {
+  adapter_->SubmitGoAway(last_stream_id, error_code, "");
   stats_.goaway_sent_.inc();
+}
+
+void ConnectionImpl::goAway() {
+  submitGoAway(adapter_->GetHighestReceivedStreamId(),
+               http2::adapter::Http2ErrorCode::HTTP2_NO_ERROR);
   if (sendPendingFramesAndHandleError()) {
     // Intended to check through coverage that this error case is tested
     return;
@@ -1239,6 +1259,13 @@ Status ConnectionImpl::onBeforeFrameReceived(int32_t stream_id, size_t length, u
     status = trackInboundFrames(stream_id, length, type, flags, 0);
   }
 
+  if (protocol_constraints_.glitchScoreEnabled() && status.ok() &&
+      (type == OGHTTP2_HEADERS_FRAME_TYPE || type == OGHTTP2_CONTINUATION_FRAME_TYPE)) {
+    onGlitchAction(
+        protocol_constraints_.trackHeaderBlockFrame(type, length, (flags & FLAG_END_HEADERS) != 0),
+        "split header block");
+  }
+
   return status;
 }
 
@@ -1277,6 +1304,10 @@ Status ConnectionImpl::onBeginData(int32_t stream_id, size_t length, uint8_t fla
   // Track bytes received.
   stream->bytes_meter_->addWireBytesReceived(length + H2_FRAME_HEADER_SIZE);
 
+  if (resetIfGlitchClosePending(*stream)) {
+    return okStatus();
+  }
+
   if (reject_frames_after_end_stream_ && stream->remote_end_stream_) {
     return codecProtocolError("Received DATA frame on a half-closed (remote) stream");
   }
@@ -1306,6 +1337,10 @@ Status ConnectionImpl::onHeaders(int32_t stream_id, size_t length, uint8_t flags
   // Track bytes received.
   stream->bytes_meter_->addWireBytesReceived(length + H2_FRAME_HEADER_SIZE);
   stream->bytes_meter_->addHeaderBytesReceived(length + H2_FRAME_HEADER_SIZE);
+
+  if (resetIfGlitchClosePending(*stream)) {
+    return okStatus();
+  }
 
   // RFC 9113 Section 5.1: a peer that receives any frame other than PRIORITY, WINDOW_UPDATE or
   // RST_STREAM for a stream in the "half-closed (remote)" state must treat it as an error. This is
@@ -1456,6 +1491,7 @@ int ConnectionImpl::onInvalidFrame(int32_t stream_id, int error_code) {
   case ERR_REFUSED_STREAM:
 
     stats_.stream_refused_errors_.inc();
+    trackGlitch(1, "refused stream");
     return 0;
 
   case ERR_HTTP_HEADER:
@@ -1468,6 +1504,7 @@ int ConnectionImpl::onInvalidFrame(int32_t stream_id, int error_code) {
         // See comment below in onStreamClose() for why we do this.
         stream->reset_due_to_messaging_error_ = true;
       }
+      trackGlitch(1, "invalid message");
       return 0;
     }
     break;
@@ -1537,6 +1574,51 @@ Status ConnectionImpl::trackInboundFrames(int32_t stream_id, size_t length, uint
     }
   }
   return result;
+}
+
+void ConnectionImpl::trackGlitch(uint32_t weight, absl::string_view site) {
+  if (protocol_constraints_.glitchScoreEnabled()) {
+    onGlitchAction(protocol_constraints_.trackGlitch(weight), site);
+  }
+}
+
+void ConnectionImpl::onGlitchAction(ProtocolConstraints::GlitchAction action,
+                                    absl::string_view site) {
+  switch (action) {
+  case ProtocolConstraints::GlitchAction::None:
+    return;
+  case ProtocolConstraints::GlitchAction::Drain: {
+    const bool started = requestDrain();
+    if (started) {
+      stats_.glitch_drain_.inc();
+    }
+    ENVOY_CONN_LOG(debug, "glitch score {} of threshold {} after a {}: drain {}", connection_,
+                   protocol_constraints_.glitchScore(), protocol_constraints_.glitchThreshold(),
+                   site, started ? "started" : "already under way");
+    return;
+  }
+  case ProtocolConstraints::GlitchAction::Close:
+    ENVOY_CONN_LOG(debug, "glitch score {} of threshold {} after a {}: closing", connection_,
+                   protocol_constraints_.glitchScore(), protocol_constraints_.glitchThreshold(),
+                   site);
+    // A callback failure would stop the codec library at once, but oghttp2 then replaces any
+    // queued GOAWAY with its own. Let the library finish the current input instead, with new
+    // streams refused and open streams reset, and close in dispatch().
+    glitch_close_pending_ = true;
+    glitch_close_last_stream_id_ = adapter_->GetHighestReceivedStreamId();
+    return;
+  }
+}
+
+bool ConnectionImpl::resetIfGlitchClosePending(StreamImpl& stream) {
+  if (!glitch_close_pending_) {
+    return false;
+  }
+  if (!stream.reset_reason_.has_value()) {
+    stream.setDetails(Http2ResponseCodeDetails::get().too_many_glitches);
+    stream.resetStream(StreamResetReason::LocalReset);
+  }
+  return true;
 }
 
 ssize_t ConnectionImpl::onSend(const uint8_t* data, size_t length) {
@@ -2070,6 +2152,7 @@ OnHeaderResult ConnectionImpl::Http2Visitor::OnHeaderForStream(Http2StreamId str
   case 0:
     return OnHeaderResult::HEADER_OK;
   case ERR_TEMPORAL_CALLBACK_FAILURE:
+    connection_->trackGlitch(1, "rejected header");
     return OnHeaderResult::HEADER_RST_STREAM;
   default:
     return OnHeaderResult::HEADER_CONNECTION_ERROR;
@@ -2343,7 +2426,9 @@ void ConnectionImpl::dumpState(std::ostream& os, int indent_level) const {
      << DUMP_MEMBER(max_headers_count_) << DUMP_MEMBER(per_stream_buffer_limit_)
      << DUMP_MEMBER(allow_metadata_) << DUMP_MEMBER(stream_error_on_invalid_http_messaging_)
      << DUMP_MEMBER(is_outbound_flood_monitored_control_frame_) << DUMP_MEMBER(dispatching_)
-     << DUMP_MEMBER(raised_goaway_) << DUMP_MEMBER(pending_deferred_reset_streams_.size()) << '\n';
+     << DUMP_MEMBER(raised_goaway_) << DUMP_MEMBER(glitch_close_pending_)
+     << DUMP_MEMBER(glitch_close_last_stream_id_)
+     << DUMP_MEMBER(pending_deferred_reset_streams_.size()) << '\n';
 
   // Dump the protocol constraints
   DUMP_DETAILS(&protocol_constraints_);
@@ -2522,6 +2607,9 @@ StreamResetReason ClientConnectionImpl::getMessagingErrorResetReason() const {
 }
 
 void ConnectionImpl::onMetadataDecoded(MetadataMapPtr&& metadata_map_ptr) {
+  if (glitch_close_pending_) {
+    return;
+  }
   if (metadata_map_ptr->empty()) {
     ENVOY_CONN_LOG(debug, "decode metadata called with empty map, skipping", connection_);
     return stats_.metadata_empty_frames_.inc();
@@ -2555,7 +2643,8 @@ ServerConnectionImpl::ServerConnectionImpl(
         headers_with_underscores_action,
     Server::OverloadManager& overload_manager, OptRef<Runtime::Loader> runtime)
     : ConnectionImpl(connection, stats, random_generator, http2_options, max_request_headers_kb,
-                     max_request_headers_count, runtime),
+                     max_request_headers_count, runtime,
+                     PROTOBUF_GET_WRAPPED_OR_DEFAULT(http2_options, glitch_threshold, 0)),
       callbacks_(callbacks), headers_with_underscores_action_(headers_with_underscores_action),
       http2_discard_host_header_(
           Runtime::runtimeFeatureEnabled("envoy.reloadable_features.http2_discard_host_header")),
@@ -2611,6 +2700,10 @@ Status ServerConnectionImpl::onBeginHeaders(int32_t stream_id) {
   StreamImpl* stream_ptr = getStreamUnchecked(stream_id);
   if (stream_ptr != nullptr) {
     return stream_ptr->onBeginHeaders();
+  }
+  if (glitch_close_pending_) {
+    adapter_->SubmitRst(stream_id, http2::adapter::Http2ErrorCode::REFUSED_STREAM);
+    return okStatus();
   }
   if (should_reset_stream_on_begin_headers_ != nullptr &&
       should_reset_stream_on_begin_headers_->shouldShedLoad()) {

@@ -486,6 +486,13 @@ TEST_F(DrainAwareServerConnectionCallbacksTest, OnMaxStreamsChangedDelegates) {
   wrapper.onMaxStreamsChanged(7);
 }
 
+// onDrainRequested passes through to the inner callbacks unchanged.
+TEST_F(DrainAwareServerConnectionCallbacksTest, OnDrainRequestedDelegates) {
+  DrainAwareServerConnectionCallbacks wrapper(inner_callbacks_, nullptr);
+  EXPECT_CALL(inner_callbacks_, onDrainRequested()).WillOnce(Return(true));
+  EXPECT_TRUE(wrapper.onDrainRequested());
+}
+
 // Matching drain metadata triggers the peer-drain closure once, erases the drain key, and forwards
 // any remaining metadata entries to the inner callbacks.
 TEST_F(DrainAwareServerConnectionCallbacksTest, OnMetadataMatchingKeyFiresOnceErasesAndForwards) {

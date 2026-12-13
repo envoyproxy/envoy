@@ -16,6 +16,8 @@ namespace Http2 {
 #define ALL_HTTP2_CODEC_STATS(COUNTER, GAUGE, HISTOGRAM)                                           \
   COUNTER(cookies_total_bytes_too_large)                                                           \
   COUNTER(dropped_headers_with_underscores)                                                        \
+  COUNTER(glitch_drain)                                                                            \
+  COUNTER(glitch_flood)                                                                            \
   COUNTER(goaway_sent)                                                                             \
   COUNTER(header_overflow)                                                                         \
   COUNTER(header_list_size_too_large)                                                              \

@@ -9,7 +9,7 @@ namespace Http2 {
 
 ProtocolConstraints::ProtocolConstraints(
     CodecStats& stats, const envoy::config::core::v3::Http2ProtocolOptions& http2_options,
-    bool use_active_streams_for_limits)
+    bool use_active_streams_for_limits, uint32_t glitch_threshold)
     : stats_(stats), max_outbound_frames_(http2_options.max_outbound_frames().value()),
       frame_buffer_releasor_([this]() { releaseOutboundFrame(); }),
       max_outbound_control_frames_(http2_options.max_outbound_control_frames().value()),
@@ -20,7 +20,9 @@ ProtocolConstraints::ProtocolConstraints(
           http2_options.max_inbound_priority_frames_per_stream().value()),
       max_inbound_window_update_frames_per_data_frame_sent_(
           http2_options.max_inbound_window_update_frames_per_data_frame_sent().value()),
-      use_active_streams_for_limits_(use_active_streams_for_limits) {}
+      use_active_streams_for_limits_(use_active_streams_for_limits),
+      glitch_threshold_(glitch_threshold),
+      glitch_drain_score_((3 * static_cast<uint64_t>(glitch_threshold) + 1) / 4) {}
 
 ProtocolConstraints::ReleasorProc
 ProtocolConstraints::incrementOutboundFrameCount(bool is_outbound_flood_monitored_control_frame) {
@@ -119,6 +121,47 @@ Status ProtocolConstraints::checkInboundFrameLimits() {
   return okStatus();
 }
 
+ProtocolConstraints::GlitchAction ProtocolConstraints::trackGlitch(uint32_t weight) {
+  ASSERT(glitchScoreEnabled());
+  // The connection is already closing.
+  if (glitch_score_ >= glitch_threshold_) {
+    return GlitchAction::None;
+  }
+  glitch_score_ += weight;
+  if (glitch_score_ >= glitch_threshold_) {
+    stats_.glitch_flood_.inc();
+    return GlitchAction::Close;
+  }
+  if (!glitch_drain_sent_ && glitch_score_ >= glitch_drain_score_) {
+    glitch_drain_sent_ = true;
+    return GlitchAction::Drain;
+  }
+  return GlitchAction::None;
+}
+
+ProtocolConstraints::GlitchAction
+ProtocolConstraints::trackHeaderBlockFrame(uint8_t type, size_t length, bool end_headers) {
+  ASSERT(type == OGHTTP2_HEADERS_FRAME_TYPE || type == OGHTTP2_CONTINUATION_FRAME_TYPE);
+  if (type == OGHTTP2_HEADERS_FRAME_TYPE) {
+    header_block_continuation_frames_ = 0;
+    header_block_length_ = 0;
+  } else {
+    ++header_block_continuation_frames_;
+  }
+  header_block_length_ += length;
+  if (!end_headers) {
+    return GlitchAction::None;
+  }
+  // A client splits a large header block into frames of nearly the maximum frame size, so many
+  // small frames point to a peer that spends the codec's per-frame work on purpose. Weigh one
+  // glitch per 16 CONTINUATION frames, as HAProxy does.
+  const uint64_t fragments = header_block_continuation_frames_;
+  if (fragments <= 4 || fragments <= header_block_length_ / 1024) {
+    return GlitchAction::None;
+  }
+  return trackGlitch(static_cast<uint32_t>((fragments + 15) / 16));
+}
+
 void ProtocolConstraints::dumpState(std::ostream& os, int indent_level) const {
   const char* spaces = spacesForLevel(indent_level);
 
@@ -131,7 +174,10 @@ void ProtocolConstraints::dumpState(std::ostream& os, int indent_level) const {
      << DUMP_MEMBER(inbound_priority_frames_)
      << DUMP_MEMBER(max_inbound_priority_frames_per_stream_)
      << DUMP_MEMBER(inbound_window_update_frames_) << DUMP_MEMBER(outbound_data_frames_)
-     << DUMP_MEMBER(max_inbound_window_update_frames_per_data_frame_sent_) << '\n';
+     << DUMP_MEMBER(max_inbound_window_update_frames_per_data_frame_sent_)
+     << DUMP_MEMBER(glitch_score_) << DUMP_MEMBER(glitch_threshold_)
+     << DUMP_MEMBER(glitch_drain_score_) << DUMP_MEMBER(glitch_drain_sent_)
+     << DUMP_MEMBER(header_block_continuation_frames_) << DUMP_MEMBER(header_block_length_) << '\n';
 }
 
 } // namespace Http2
