@@ -91,9 +91,9 @@ public:
     envoy::config::core::v3::DataSource source;
     // Split subcommand on ':' to extract filename and optional watch directory.
     // Format: /path/to/file or /path/to/file:/path/to/watch
+#ifdef WIN32
     auto find_delimiter = [subcommand](size_t start) -> size_t {
       size_t pos = start;
-#ifdef WIN32
       // Preserve Windows drive prefixes such as "C:\" or "C:/".
       if (pos + 2 < subcommand.size()) {
         const char drive = subcommand[pos];
@@ -104,7 +104,6 @@ public:
           pos += 2;
         }
       }
-#endif
       return subcommand.find(':', pos);
     };
 
@@ -125,6 +124,17 @@ public:
       source.set_filename(subcommand.substr(0, first_colon));
       source.mutable_watched_directory()->set_path(watch_dir);
     }
+#else
+    const auto parts = StringUtil::splitToken(subcommand, ":", /*keep_empty_string=*/false);
+    if (parts.empty() || parts.size() > 2) {
+      throw EnvoyException(fmt::format(
+          "FILE_CONTENT: expected format 'path' or 'path:watch_directory', got '{}'", subcommand));
+    }
+    source.set_filename(parts[0]);
+    if (parts.size() == 2) {
+      source.mutable_watched_directory()->set_path(parts[1]);
+    }
+#endif
     const Config::DataSource::ProviderOptions options{.allow_empty = true, .modify_watch = true};
 
     auto provider = THROW_OR_RETURN_VALUE(

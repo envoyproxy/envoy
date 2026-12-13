@@ -276,18 +276,22 @@ TEST_F(FileContentFormatterTest, WindowsDrivePrefixesAndColonValidation) {
   expect_parsed("c:/dir/file.txt:d:/watch", "c:/dir/file.txt", "d:/watch", "win-fs");
   expect_parsed(R"(C:\dir\only.txt)", R"(C:\dir\only.txt)", "", "win-single");
 
-  for (absl::string_view invalid : {R"(C:\dir\file.txt:)", R"(C:\dir\file.txt:D:\watch:extra)",
-                                    R"(C:relative:D:\watch)", R"(C:\dir\file.txt:D:relative)"}) {
+  for (absl::string_view invalid :
+       {R"(C:\dir\file.txt:)", R"(C:\dir\file.txt:D:\watch:extra)", R"(C:relative:D:\watch)",
+        R"(C:\dir\file.txt:D:relative)", ":/watch", "/path:", "/a::/b"}) {
     EXPECT_THROW_WITH_REGEX(parser->parse("FILE_CONTENT", invalid, std::nullopt).value(),
                             EnvoyException, "FILE_CONTENT: expected format");
   }
 #else
-  // On non-Windows platforms, a single-letter relative filename with an absolute watch directory
-  // must still split on ':' rather than being treated as a Windows drive prefix.
+  // On non-Windows platforms, keep legacy StringUtil::splitToken behavior unchanged (a
+  // single-letter filename splits on ':', and empty colon segments are dropped).
   expect_parsed("a:/watch", "a", "/watch", "posix-rel");
+  expect_parsed("/path:", "/path", "", "posix-trailing-colon");
+  expect_parsed(":/watch", "/watch", "", "posix-leading-colon");
+  expect_parsed("/a::/b", "/a", "/b", "posix-empty-middle");
 #endif
 
-  for (absl::string_view invalid : {":/watch", "/path:", "/a:/b:/c", "/a::/b"}) {
+  for (absl::string_view invalid : {"", "/a:/b:/c"}) {
     EXPECT_THROW_WITH_REGEX(parser->parse("FILE_CONTENT", invalid, std::nullopt).value(),
                             EnvoyException, "FILE_CONTENT: expected format");
   }
