@@ -6226,6 +6226,28 @@ TEST_P(Http2CodecGlitchScoreTest, ConnectionClosedWhileGlitchCloseSendsIsNotCoun
   EXPECT_EQ(0, server_stats_store_.counter("http2.glitch_flood").value());
 }
 
+// After a peer GOAWAY, a close that the connection manager makes while the glitch close sends the
+// reset of the last stream is still reported as a protocol error, which the connection manager
+// closes on, and not as the graceful close the codec reports for a GOAWAY with no streams left.
+TEST_P(Http2CodecGlitchScoreTest, ConnectionClosedAfterPeerGoAwayIsProtocolError) {
+  expect_buffered_data_on_teardown_ = true;
+  stream_error_on_invalid_http_messaging_ = true;
+  glitch_threshold_ = 1;
+  initialize();
+  driveToCompletion();
+
+  EXPECT_CALL(server_callbacks_, onGoAway(_));
+  EXPECT_CALL(server_codec_event_callbacks_, onCodecLowLevelReset()).Times(AnyNumber());
+  EXPECT_CALL(server_stream_callbacks_, onResetStream(_, _)).WillOnce([&]() {
+    server_connection_.close(Network::ConnectionCloseType::Abort);
+  });
+  const Status status = dispatchToServer(
+      {invalidRequest(0), Http2Frame::makeEmptyGoAwayFrame(0, Http2Frame::ErrorCode::NoError)});
+  EXPECT_TRUE(isCodecProtocolError(status));
+  EXPECT_EQ(1, serverGlitchScore());
+  EXPECT_EQ(0, server_stats_store_.counter("http2.glitch_flood").value());
+}
+
 // The close happens at the end of the input slice that reaches the threshold, and the slices after
 // it are not decoded.
 TEST_P(Http2CodecGlitchScoreTest, CloseDecodesNoLaterSlice) {

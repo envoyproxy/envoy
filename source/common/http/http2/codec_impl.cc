@@ -1159,8 +1159,9 @@ Http::Status ConnectionImpl::dispatch(Buffer::Instance& data) {
       (void)sendPendingFrames();
       // Sending the resets closes their streams, which can make the connection manager close the
       // connection, such as for premature resets. That close is reported as a close while
-      // dispatching, and not as a glitch flood. A status the callbacks latched while sending, such
-      // as the graceful close after a peer GOAWAY, is not one the connection manager closes on.
+      // dispatching, and not as a glitch flood. A status the callbacks latched while sending can be
+      // one the connection manager does not close on, such as the graceful close after a peer
+      // GOAWAY.
       if (connection_.state() != Network::Connection::State::Open) {
         return codecProtocolError("Connection was closed while dispatching frames");
       }
