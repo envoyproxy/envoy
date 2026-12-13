@@ -55,11 +55,12 @@ connection can, the close resets every request and the :ref:`http router <config
 reports one locally originated error per request. With the runtime guard
 ``envoy.reloadable_features.outlier_detection_count_connection_termination_once``, which is disabled
 by default, the router reports one error for the lost connection instead, and the other requests the
-close resets report no error for the reset. A request that had already received its response
-headers was reported with its status code either way. When
-``split_external_local_origin_errors`` is false, no detector sees a request the close reset
-before its response headers. When it is true, each of them already reported a successful connect
-when it got its upstream stream, so the locally originated success rate and failure percentage
+close resets report no error for the reset. Those that had already received their response headers
+are still reported with their response code. When ``split_external_local_origin_errors`` is false,
+a lost connection adds one to the consecutive 5xx and gateway failure counts instead of one per
+request, and no detector sees the other requests the close reset before their response headers.
+When it is true, each of those requests already reported a successful connect when it got its
+upstream stream, so the locally originated success rate and failure percentage
 detectors count them as successes, and the connect success of any later request to the host resets
 the consecutive count, so
 :ref:`outlier_detection.consecutive_local_origin_failure<envoy_v3_api_field_config.cluster.v3.OutlierDetection.consecutive_local_origin_failure>`

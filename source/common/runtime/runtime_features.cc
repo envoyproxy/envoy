@@ -217,7 +217,7 @@ RUNTIME_GUARD(envoy_reloadable_features_orca_weight_manager_use_named_metrics_fi
 // success of any later stream to the host resets the consecutive count.
 // TODO(agrawroh): flip to true, or replace with an OutlierDetection field, once outlier detection
 // can account for every stream a lost connection resets and keep a later connect success from
-// clearing its failure in split mode.
+// resetting the consecutive count in split mode.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_outlier_detection_count_connection_termination_once);
 RUNTIME_GUARD(envoy_reloadable_features_p384_default_ecdh_curves);
 RUNTIME_GUARD(envoy_reloadable_features_pqc_default_ecdh_curves);
