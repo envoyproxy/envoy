@@ -23,12 +23,9 @@ modify different aspects of the server:
   :ref:`allow_paths <envoy_v3_api_field_config.bootstrap.v3.Admin.allow_paths>`.
   This can be accomplished with a configuration like the following:
 
-  .. literalinclude:: /_configs/repo/admin-interface.yaml
-    :language: yaml
-    :start-at: admin:
-    :end-before: static_resources:
-    :emphasize-lines: 7-9
-    :caption: :download:`admin-interface.yaml </_configs/repo/admin-interface.yaml>`
+  .. yamlinclude:: /_configs/repo/admin-interface.yaml
+    :path: admin
+    :emphasize: allow_paths
 
   All mutations must be sent as HTTP POST operations. When a mutation is requested via GET,
   the request has no effect, and an HTTP 400 (Invalid Request) response is returned.
@@ -943,6 +940,8 @@ modify different aspects of the server:
   more information on how these values are configured and utilized. The output include the list of
   the active runtime override layers and the stack of layer values for each key. Empty strings
   indicate no value, and the final active value from the stack also is included in a separate key.
+  Ignored :ref:`restart feature <arch_overview_runtime_restart_features>` values are overridden by
+  a final ``frozen_restart_features`` layer holding the values in use.
   Example output:
 
 .. code-block:: json
@@ -979,7 +978,9 @@ modify different aspects of the server:
 
   Adds or modifies runtime values as passed in query parameters. To delete a previously added key,
   use an empty string as the value. Note that deletion only applies to overrides added via this
-  endpoint; values loaded from disk can be modified via override but not deleted.
+  endpoint; values loaded from disk can be modified via override but not deleted. Requests that set
+  or delete :ref:`restart features <arch_overview_runtime_restart_features>` are rejected with
+  ``400 Bad Request``.
 
 .. attention::
 

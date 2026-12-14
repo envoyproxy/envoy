@@ -120,12 +120,22 @@ public:
  */
 class LoadMetricStatsImpl : public LoadMetricStats {
 public:
+  LoadMetricStatsImpl() = default;
+  /**
+   * @param host_load_updates the host load updates of the host's cluster, which are marked after
+   *        every add() if envoy.restart_features.lrs_skip_idle_clusters is enabled, see
+   *        HostLoadUpdates.
+   */
+  explicit LoadMetricStatsImpl(HostLoadUpdates& host_load_updates)
+      : host_load_updates_(host_load_updates.enabled() ? &host_load_updates : nullptr) {}
+
   void add(const absl::string_view key, double value) override;
   StatMapPtr latch() override;
 
 private:
   absl::Mutex mu_;
   StatMapPtr map_ ABSL_GUARDED_BY(mu_);
+  HostLoadUpdates* const host_load_updates_{nullptr};
 };
 
 /**
@@ -889,6 +899,7 @@ public:
                    std::optional<bool> weighted_priority_health = std::nullopt,
                    std::optional<uint32_t> overprovisioning_factor = std::nullopt,
                    HostLookupMapConstSharedPtr cross_priority_host_map = nullptr) override;
+  void batchHostUpdate(BatchUpdateCb& callback) override;
   HostLookupMapConstSharedPtr crossPriorityHostMap() const override;
 
   /**
@@ -911,6 +922,10 @@ private:
   // Persistent backing of the cross priority host map, used after
   // usePersistentCrossPriorityHostMap() is called. A snapshot is published on every update.
   PersistentHostMap persistent_cross_priority_host_map_;
+  // Hosts added during an active batch update whose address was still owned by another priority at
+  // the time of the add. Promoted into the map if that priority removes its host later in the
+  // batch.
+  HostMap pending_cross_priority_hosts_added_;
   bool use_persistent_cross_priority_host_map_{false};
 };
 
@@ -1002,7 +1017,7 @@ public:
     return *http_protocol_options_;
   }
   absl::Status configureLbPolicies(const envoy::config::cluster::v3::Cluster& config,
-                                   Server::Configuration::ServerFactoryContext& context);
+                                   Server::Configuration::UpstreamFactoryContext& context);
   ProtocolOptionsConfigConstSharedPtr
   extensionProtocolOptions(const std::string& name) const override;
   OptRef<const Http::ClientCodecFactory> upstreamHttpClientCodecFactory() const override {
@@ -1054,6 +1069,8 @@ public:
   }
 
   ClusterLoadReportStats& loadReportStats() const override { return load_report_stats_; }
+
+  HostLoadUpdates& hostLoadUpdates() const override { return host_load_updates_; }
 
   ClusterTimeoutBudgetStatsOptRef timeoutBudgetStats() const override {
     if (optional_cluster_stats_ == nullptr ||
@@ -1218,6 +1235,7 @@ private:
   mutable ClusterEndpointStats endpoint_stats_;
   Stats::IsolatedStoreImpl load_report_stats_store_;
   mutable ClusterLoadReportStats load_report_stats_;
+  mutable HostLoadUpdates host_load_updates_;
   const std::unique_ptr<OptionalClusterStats> optional_cluster_stats_;
   const uint64_t features_;
   mutable ResourceManagers resource_managers_;
@@ -1404,6 +1422,7 @@ private:
 
   void finishInitialization();
   void reloadHealthyHosts(const HostSharedPtr& host);
+  void updateMembershipStats();
 
   std::function<absl::Status()> initialization_complete_callback_;
   uint64_t pending_initialize_health_checks_{};

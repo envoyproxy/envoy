@@ -439,12 +439,29 @@ absl::StatusOr<Network::SocketSharedPtr> ProdListenerComponentFactory::createLis
     }
   }
 
+  if (bind_type != BindType::NoBind) {
+    // Create the socket here rather than in the listen socket constructor, which cannot report a
+    // failure, so that socket(2) failing (e.g. with EMFILE) fails the listener instead of crashing.
+    Network::IoHandlePtr io_handle =
+        Network::ioHandleForAddr(socket_type, address, creation_options);
+    if (io_handle == nullptr || !io_handle->isOpen()) {
+      return absl::UnavailableError(
+          fmt::format("failed to create listen socket for address {}", address->asString()));
+    }
+    if (socket_type == Network::Socket::Type::Stream) {
+      return std::make_shared<Network::TcpListenSocket>(std::move(io_handle), address, options,
+                                                        std::nullopt, /*bind_to_port=*/true);
+    }
+    return std::make_shared<Network::UdpListenSocket>(std::move(io_handle), address, options,
+                                                      std::nullopt, /*bind_to_port=*/true);
+  }
+
   if (socket_type == Network::Socket::Type::Stream) {
-    return std::make_shared<Network::TcpListenSocket>(
-        address, options, bind_type != BindType::NoBind, creation_options);
+    return std::make_shared<Network::TcpListenSocket>(address, options, /*bind_to_port=*/false,
+                                                      creation_options);
   } else {
-    return std::make_shared<Network::UdpListenSocket>(
-        address, options, bind_type != BindType::NoBind, creation_options);
+    return std::make_shared<Network::UdpListenSocket>(address, options, /*bind_to_port=*/false,
+                                                      creation_options);
   }
 }
 
@@ -1300,10 +1317,14 @@ void ListenerManagerImpl::drainGroup(
     }
   }
 
-  // Start the drain sequence which completes when the listener's drain manager has completed
-  // draining at whatever the server configured drain times are.
+  // After the drain time, or at once when the group has nothing to drain, every worker removes
+  // the filter chains the group still drains and its stopped addresses, and the group, with any
+  // previous listener version it holds, is released once all of them have done so.
+  const bool nothing_to_drain =
+      draining_group->numDrainingFilterChains() == 0 && draining_group->numDrainingAddresses() == 0;
   draining_group->startDrainSequence(
-      server_.options().drainTime(), server_.dispatcher(), [this, draining_group]() -> void {
+      nothing_to_drain ? std::chrono::seconds(0) : server_.options().drainTime(),
+      server_.dispatcher(), [this, draining_group]() -> void {
         if (auto listener = draining_group->getDrainingListener(); listener) {
           listener->debugLog(
               absl::StrCat("removing draining filter chains from listener ", listener->name()));

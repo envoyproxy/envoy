@@ -14,6 +14,7 @@
 #include "source/common/network/utility.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/common/upstream/host_utility.h"
 
 #include "absl/container/flat_hash_map.h"
 
@@ -46,9 +47,9 @@ void latchClusterLoadStats(const Cluster& cluster) {
   ClusterLoadReportStats& load_report_stats = cluster.info()->loadReportStats();
   for (const HostSetPtr& host_set : cluster.prioritySet().hostSetsPerPriority()) {
     for (const HostSharedPtr& host : host_set->hosts()) {
-      host->stats().rq_success_.latch();
-      host->stats().rq_error_.latch();
-      host->stats().rq_total_.latch();
+      HostUtility::latchRequestIssued(*host);
+      HostUtility::latchRequestSuccess(*host);
+      HostUtility::latchRequestError(*host);
     }
   }
   load_report_stats.upstream_rq_dropped_.latch();
@@ -168,7 +169,17 @@ void LoadStatsReporterImpl::addClusterStats(
     cluster_stats->set_cluster_service_name(name);
   }
   ClusterLoadReportStats& load_report_stats = cluster_info->loadReportStats();
-  addLocalityStats(*cluster_stats, cluster, report_load_for_non_zero_stats);
+  // Take the host load updates before visiting the hosts. Writers update the host stats before
+  // marking them, so any update that this visit does not observe is found by the next take():
+  // skipping a cluster never loses an update, it is at most reported one period later. Both
+  // marking and skipping read host_load_updates.enabled(), keeping them consistent per cluster.
+  HostLoadUpdates& host_load_updates = cluster_info->hostLoadUpdates();
+  const bool hosts_updated =
+      !host_load_updates.enabled() || host_load_updates.take(reporter_slot_.bit());
+  if (hosts_updated || state.requests_in_progress) {
+    state.requests_in_progress =
+        addLocalityStats(*cluster_stats, cluster, report_load_for_non_zero_stats);
+  }
   cluster_stats->set_total_dropped_requests(load_report_stats.upstream_rq_dropped_.latch());
   const uint64_t drop_overload_count = load_report_stats.upstream_rq_drop_overload_.latch();
   if (drop_overload_count > 0) {
@@ -185,9 +196,10 @@ void LoadStatsReporterImpl::addClusterStats(
   state.interval_start = now;
 }
 
-void LoadStatsReporterImpl::addLocalityStats(
+bool LoadStatsReporterImpl::addLocalityStats(
     envoy::config::endpoint::v3::ClusterStats& cluster_stats, const Cluster& cluster,
     bool report_load_for_non_zero_stats) {
+  bool requests_in_progress = false;
   for (const HostSetPtr& host_set : cluster.prioritySet().hostSetsPerPriority()) {
     ENVOY_LOG(trace, "Load report locality count {}", host_set->hostsPerLocality().get().size());
     for (const HostVector& hosts : host_set->hostsPerLocality().get()) {
@@ -206,10 +218,10 @@ void LoadStatsReporterImpl::addLocalityStats(
       locality_stats->set_priority(host_set->priority());
 
       for (const HostSharedPtr& host : hosts) {
-        uint64_t host_rq_success = host->stats().rq_success_.latch();
-        uint64_t host_rq_error = host->stats().rq_error_.latch();
+        uint64_t host_rq_success = HostUtility::latchRequestSuccess(*host);
+        uint64_t host_rq_error = HostUtility::latchRequestError(*host);
         uint64_t host_rq_active = host->stats().rq_active_.value();
-        uint64_t host_rq_issued = host->stats().rq_total_.latch();
+        uint64_t host_rq_issued = HostUtility::latchRequestIssued(*host);
 
         // Check if the host has any load stats updates. If the host has no load stats updates, we
         // skip it.
@@ -271,6 +283,11 @@ void LoadStatsReporterImpl::addLocalityStats(
         }
       }
 
+      // Every host with requests in progress has updates, so this is the sum over all hosts.
+      if (rq_active != 0) {
+        requests_in_progress = true;
+      }
+
       // Upstream locality stats
 
       bool should_send_locality_stats = false;
@@ -312,6 +329,7 @@ void LoadStatsReporterImpl::addLocalityStats(
       }
     }
   }
+  return requests_in_progress;
 }
 
 void LoadStatsReporterImpl::handleFailure() {

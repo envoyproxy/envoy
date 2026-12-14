@@ -4,6 +4,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "envoy/common/hashable.h"
@@ -3060,6 +3061,15 @@ virtual_hosts:
 
   {
     Http::TestRequestHeaderMapImpl headers = genHeaders("www.lyft.com", "/", "GET");
+    headers.addCopy("test_header_multiple1", "test1");
+    headers.addCopy("test_header_multiple1", "another-test1");
+    headers.addCopy("test_header_multiple2", "test2");
+    EXPECT_EQ("local_service_with_multiple_headers",
+              config.route(headers, 0)->routeEntry()->clusterName());
+  }
+
+  {
+    Http::TestRequestHeaderMapImpl headers = genHeaders("www.lyft.com", "/", "GET");
     headers.addCopy("non_existent_header", "foo");
     EXPECT_EQ("local_service_without_headers",
               config.route(headers, 0)->routeEntry()->clusterName());
@@ -4583,6 +4593,88 @@ virtual_hosts:
       config.route(genHeaders("www.lyft.com", "/foo", "GET"), 43)->routeEntry()->clusterName());
 }
 
+// Prefix, exact path and path separated prefix routes compare the path before their other
+// matchers, so a route whose path misses never reads its runtime fraction, and a route whose path
+// matches still lets the fraction decide.
+TEST_F(RouteMatcherTest, PathMatchRunsBeforeOtherMatchers) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+  - name: "www2"
+    domains: ["www.lyft.com"]
+    routes:
+      - match:
+          prefix: "/prefix"
+          runtime_fraction:
+            default_value:
+              numerator: 50
+              denominator: MILLION
+            runtime_key: "prefix_key"
+        route:
+          cluster: "prefix"
+      - match:
+          path: "/exact"
+          runtime_fraction:
+            default_value:
+              numerator: 50
+              denominator: MILLION
+            runtime_key: "path_key"
+        route:
+          cluster: "path"
+      - match:
+          path_separated_prefix: "/separated"
+          runtime_fraction:
+            default_value:
+              numerator: 50
+              denominator: MILLION
+            runtime_key: "separated_key"
+        route:
+          cluster: "separated"
+      - match:
+          prefix: "/"
+        route:
+          cluster: "default"
+  )EOF";
+
+  Runtime::MockSnapshot snapshot;
+  ON_CALL(factory_context_.runtime_loader_, snapshot()).WillByDefault(ReturnRef(snapshot));
+
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, false,
+                        creation_status_);
+
+  const auto fraction = testing::Matcher<const envoy::type::v3::FractionalPercent&>(_);
+  const auto route_keys = testing::AnyOf("prefix_key", "path_key", "separated_key");
+
+  // No route's path matches, so no route reads its fraction.
+  EXPECT_CALL(snapshot, featureEnabled(route_keys, fraction, _)).Times(0);
+  for (const std::string path : {"/other", "/exactly", "/separatedness", "/pre"}) {
+    EXPECT_EQ(
+        "default",
+        config.route(genHeaders("www.lyft.com", path, "GET"), 41)->routeEntry()->clusterName())
+        << path;
+  }
+  testing::Mock::VerifyAndClearExpectations(&snapshot);
+
+  // Only the route whose path matches reads its fraction, once per request, and the fraction
+  // still picks between that route and the fallback.
+  const std::vector<std::tuple<std::string, std::string, std::string>> cases = {
+      {"/prefix/foo", "prefix_key", "prefix"},
+      {"/exact", "path_key", "path"},
+      {"/separated/foo", "separated_key", "separated"},
+  };
+  for (const auto& [path, key, cluster] : cases) {
+    EXPECT_CALL(snapshot, featureEnabled(route_keys, fraction, _)).Times(0);
+    EXPECT_CALL(snapshot, featureEnabled(key, fraction, 41)).WillOnce(Return(true));
+    EXPECT_EQ(
+        cluster,
+        config.route(genHeaders("www.lyft.com", path, "GET"), 41)->routeEntry()->clusterName());
+    EXPECT_CALL(snapshot, featureEnabled(key, fraction, 43)).WillOnce(Return(false));
+    EXPECT_EQ(
+        "default",
+        config.route(genHeaders("www.lyft.com", path, "GET"), 43)->routeEntry()->clusterName());
+    testing::Mock::VerifyAndClearExpectations(&snapshot);
+  }
+}
+
 TEST_F(RouteMatcherTest, ClusterNotFound) {
   const std::string yaml = R"EOF(
 virtual_hosts:
@@ -5052,6 +5144,139 @@ virtual_hosts:
     EXPECT_EQ(1U, factory_context_.store_.counterFromString("mirror.foo_mirror." + name).value())
         << name;
   }
+}
+
+TEST_F(RouteMatcherTest, RequestMirrorPoliciesRetryPolicyAndTimeout) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+- name: www2
+  domains:
+  - www.lyft.com
+  retry_policy:
+    retry_on: connect-failure
+    num_retries: 7
+  routes:
+  - match:
+      prefix: "/foo"
+    route:
+      retry_policy:
+        retry_on: gateway-error
+        num_retries: 5
+      request_mirror_policies:
+        - cluster: some_cluster
+          retry_policy:
+            retry_on: 5xx,reset
+            num_retries: 3
+            per_try_timeout: 0.2s
+          timeout: 2s
+        - cluster: some_cluster
+          timeout: 0s
+        - cluster: some_cluster
+      cluster: www2
+  )EOF";
+
+  factory_context_.cluster_manager_.initializeClusters({"www2", "some_cluster"}, {});
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                        creation_status_);
+  ASSERT_TRUE(creation_status_.ok());
+  const auto& shadow_policies =
+      config.route(genHeaders("www.lyft.com", "/foo", "GET"), 0)->routeEntry()->shadowPolicies();
+  ASSERT_EQ(3, shadow_policies.size());
+
+  const RetryPolicyConstSharedPtr& retry_policy = shadow_policies[0]->retryPolicy();
+  ASSERT_NE(nullptr, retry_policy);
+  EXPECT_EQ(3U, retry_policy->numRetries());
+  EXPECT_EQ(RetryPolicy::RETRY_ON_5XX | RetryPolicy::RETRY_ON_RESET, retry_policy->retryOn());
+  EXPECT_EQ(std::chrono::milliseconds(200), retry_policy->perTryTimeout());
+  EXPECT_EQ(std::chrono::milliseconds(2000), shadow_policies[0]->timeout());
+
+  // The route and virtual host retry policies do not apply to mirrors.
+  EXPECT_EQ(nullptr, shadow_policies[1]->retryPolicy());
+  EXPECT_EQ(std::chrono::milliseconds(0), shadow_policies[1]->timeout());
+
+  EXPECT_EQ(nullptr, shadow_policies[2]->retryPolicy());
+  EXPECT_EQ(std::nullopt, shadow_policies[2]->timeout());
+}
+
+TEST_F(RouteMatcherTest, RequestMirrorPoliciesInvalidRetryPolicy) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+- name: www2
+  domains:
+  - www.lyft.com
+  routes:
+  - match:
+      prefix: "/foo"
+    route:
+      request_mirror_policies:
+        - cluster: some_cluster
+          retry_policy:
+            retry_on: 5xx
+            retry_back_off:
+              base_interval: 1s
+              max_interval: 0.5s
+      cluster: www2
+  )EOF";
+
+  factory_context_.cluster_manager_.initializeClusters({"www2", "some_cluster"}, {});
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                        creation_status_);
+  EXPECT_EQ(creation_status_.message(),
+            "retry_policy.max_interval must greater than or equal to the base_interval");
+}
+
+// The mirror retry policy is subject to the same proto constraints as route retry policies.
+TEST_F(RouteMatcherTest, RequestMirrorPoliciesRetryPolicyProtoValidation) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+- name: www2
+  domains:
+  - www.lyft.com
+  routes:
+  - match:
+      prefix: "/foo"
+    route:
+      request_mirror_policies:
+        - cluster: some_cluster
+          retry_policy:
+            retry_on: 5xx
+            retry_back_off:
+              base_interval: 0s
+      cluster: www2
+  )EOF";
+
+  EXPECT_THROW_WITH_REGEX(TestConfigImpl(parseRouteConfigurationFromYaml(yaml), factory_context_,
+                                         true, creation_status_),
+                          EnvoyException, "Proto constraint validation failed.*");
+}
+
+// A negative timeout is rejected by the config validation, and by the mirror policy itself if the
+// config was not validated.
+TEST_F(RouteMatcherTest, RequestMirrorPoliciesNegativeTimeout) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+- name: www2
+  domains:
+  - www.lyft.com
+  routes:
+  - match:
+      prefix: "/foo"
+    route:
+      request_mirror_policies:
+        - cluster: some_cluster
+          timeout: -1s
+      cluster: www2
+  )EOF";
+
+  EXPECT_THROW_WITH_REGEX(parseRouteConfigurationFromYaml(yaml), EnvoyException,
+                          "Invalid duration: Expected positive duration");
+
+  envoy::config::route::v3::RouteConfiguration route_config;
+  TestUtility::loadFromYaml(yaml, route_config);
+  factory_context_.cluster_manager_.initializeClusters({"www2", "some_cluster"}, {});
+  TestConfigImpl config(route_config, factory_context_, true, creation_status_);
+  EXPECT_THAT(creation_status_.message(),
+              testing::HasSubstr("Invalid duration: Expected positive duration"));
 }
 
 // Test for request mirror policies with headers - verifies header mutations are applied correctly.

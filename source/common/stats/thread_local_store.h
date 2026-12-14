@@ -194,6 +194,7 @@ public:
   void forEachScope(SizeFn f_size, StatFn<const Scope> f_stat) const override;
 
   void evictUnused() override;
+  uint64_t evictionGeneration() const override;
 
   // Stats::StoreRoot
   void addSink(Sink& sink) override { timer_sinks_.push_back(sink); }
@@ -244,7 +245,7 @@ public:
   void extractAndAppendTags(StatName name, StatNamePool& pool, StatNameTagVector& tags) override;
   void extractAndAppendTags(absl::string_view name, StatNamePool& pool,
                             StatNameTagVector& tags) override;
-  const TagVector& fixedTags() override { return tag_producer_->fixedTags(); };
+  const TagVector& fixedTags() const override { return tag_producer_->fixedTags(); }
 
   void ensureOverflowStats(const ScopeStatsLimitSettings& limits);
 
@@ -435,11 +436,10 @@ private:
      * allocator, or creating it. Without explicit tags, extraction and make_stat are skipped
      * when the allocator already has the full name.
      *
-     * @param full_stat_name the full name of the stat with appended tags.
-     * @param name_no_tags the full name without appended tags, used for extraction when needed
-     *     or as the tag-extracted name when explicit tags are supplied.
-     * @param stat_name_tags optional explicit tags. A present but empty span is explicit;
-     *     extraction occurs only when absent and the allocator lacks the full name.
+     * @param joiner the joined names of the stat. Its full name with appended tags is the cache
+     *     key; its tag-extracted name and optional explicit tags are read only to create the stat.
+     *     A present but empty tag span is explicit; extraction occurs only when the tags are
+     *     absent and the allocator lacks the full name.
      * @param central_cache_map a map from name to the desired object in the central cache.
      * @param make_stat a function to obtain the stat on a cache miss when tags are explicit
      *     or the allocator lookup misses.
@@ -447,8 +447,7 @@ private:
      *     used if non-empty, or filled in if empty (and non-null).
      */
     template <class StatType>
-    StatType& safeMakeStat(StatName full_stat_name, StatName name_no_tags,
-                           std::optional<StatNameTagSpan> stat_name_tags,
+    StatType& safeMakeStat(const TagUtility::TagStatNameJoiner& joiner,
                            StatNameHashMap<RefcountPtr<StatType>>& central_cache_map,
                            StatsMatcher::FastResult fast_reject_result,
                            StatNameStorageSet& central_rejected_stats,
@@ -538,6 +537,8 @@ private:
   };
 
   struct TlsCache : public ThreadLocal::ThreadLocalObject {
+    uint64_t eviction_generation_{0};
+
     TlsCacheEntry& insertScope(uint64_t scope_id);
     void eraseScopes(const std::vector<uint64_t>& scope_ids);
     void eraseHistograms(const std::vector<uint64_t>& histograms);

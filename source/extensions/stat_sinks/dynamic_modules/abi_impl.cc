@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <string>
+#include <vector>
 
 #include "envoy/stats/histogram.h"
 #include "envoy/stats/stats.h"
@@ -13,6 +15,7 @@
 #include "source/extensions/stat_sinks/dynamic_modules/flush_context.h"
 #include "source/extensions/stat_sinks/dynamic_modules/sink_config.h"
 
+#include "absl/container/inlined_vector.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 
@@ -73,24 +76,52 @@ bool getTagExtractedName(const MetricRefs& metrics, size_t index, char* name_buf
   return true;
 }
 
-// Fills the flush context tag cache for the metric if it is not already cached and returns the
-// cached tags. A module reads a metric's tags in order, so caching the last metric collapses the
-// repeated per-index tag walks from O(T^2) to O(T) for a full read.
-const std::vector<Envoy::Stats::StatNameTag>&
-cachedTags(DynamicModuleStatsSinkFlushContext& context, const Envoy::Stats::Metric& metric) {
+// Fills the flush context tag cache for the metric if it is not already cached. The metric's tags
+// are the fixed tags whose names it does not already use, followed by its own tags. A module reads
+// a metric's tags in order, so caching the last metric collapses the repeated per-index tag walks
+// from O(T^2) to O(T) for a full read. Returns the total number of tags.
+size_t cacheTags(DynamicModuleStatsSinkFlushContext& context, const Envoy::Stats::Metric& metric) {
   if (context.cached_metric_ != &metric) {
     // Invalidate before refilling so a failure partway through cannot leave a stale metric matched
     // to a partial tag list.
     context.cached_metric_ = nullptr;
     context.cached_tags_.clear();
+    context.cached_fixed_tags_.clear();
     metric.iterateTagStatNames(
         [&context](Envoy::Stats::StatName name, Envoy::Stats::StatName value) {
           context.cached_tags_.emplace_back(name, value);
           return true;
         });
+    if (!context.fixed_tags_.empty()) {
+      // The own tag names are only decoded when there are fixed tags to deduplicate against, and
+      // then only the first time each name is seen in the snapshot.
+      const Envoy::Stats::SymbolTable& symbol_table = metric.constSymbolTable();
+      absl::InlinedVector<bool, 8> overridden(context.fixed_tags_.size(), false);
+      for (const auto& tag : context.cached_tags_) {
+        auto [it, inserted] = context.tag_name_to_fixed_index_.try_emplace(
+            tag.first, DynamicModuleStatsSinkFlushContext::kNoFixedTagMatch);
+        if (inserted) {
+          const std::string name = symbol_table.toString(tag.first);
+          for (size_t i = 0; i < context.fixed_tags_.size(); ++i) {
+            if (context.fixed_tags_[i].name_ == name) {
+              it->second = i;
+              break;
+            }
+          }
+        }
+        if (it->second != DynamicModuleStatsSinkFlushContext::kNoFixedTagMatch) {
+          overridden[it->second] = true;
+        }
+      }
+      for (size_t i = 0; i < context.fixed_tags_.size(); ++i) {
+        if (!overridden[i]) {
+          context.cached_fixed_tags_.push_back(&context.fixed_tags_[i]);
+        }
+      }
+    }
     context.cached_metric_ = &metric;
   }
-  return context.cached_tags_;
+  return context.cached_tags_.size() + context.cached_fixed_tags_.size();
 }
 
 // Reports the number of tags on the metric at index. Uses the flush context tag cache so a full
@@ -102,7 +133,7 @@ bool getTagCount(DynamicModuleStatsSinkFlushContext& context, const MetricRefs& 
   if (metric == nullptr) {
     return false;
   }
-  *tag_count = cachedTags(context, *metric).size();
+  *tag_count = cacheTags(context, *metric);
   return true;
 }
 
@@ -117,15 +148,20 @@ bool getTag(DynamicModuleStatsSinkFlushContext& context, const MetricRefs& metri
   if (metric == nullptr) {
     return false;
   }
-  const std::vector<Envoy::Stats::StatNameTag>& tags = cachedTags(context, *metric);
-  if (tag_index >= tags.size()) {
+  if (tag_index >= cacheTags(context, *metric)) {
     return false;
   }
+  const size_t num_fixed_tags = context.cached_fixed_tags_.size();
+  if (tag_index < num_fixed_tags) {
+    const Envoy::Stats::Tag& fixed_tag = *context.cached_fixed_tags_[tag_index];
+    copyToModuleBuffer(fixed_tag.name_, name_buffer, name_buffer_capacity, name_size);
+    copyToModuleBuffer(fixed_tag.value_, value_buffer, value_buffer_capacity, value_size);
+    return true;
+  }
+  const Envoy::Stats::StatNameTag& tag = context.cached_tags_[tag_index - num_fixed_tags];
   const Envoy::Stats::SymbolTable& symbol_table = metric->constSymbolTable();
-  *name_size =
-      symbol_table.serializeToBuffer(tags[tag_index].first, name_buffer, name_buffer_capacity);
-  *value_size =
-      symbol_table.serializeToBuffer(tags[tag_index].second, value_buffer, value_buffer_capacity);
+  *name_size = symbol_table.serializeToBuffer(tag.first, name_buffer, name_buffer_capacity);
+  *value_size = symbol_table.serializeToBuffer(tag.second, value_buffer, value_buffer_capacity);
   return true;
 }
 
@@ -177,7 +213,8 @@ namespace DynamicModules {
 
 DynamicModuleStatsSinkRetainedSnapshot::DynamicModuleStatsSinkRetainedSnapshot(
     DynamicModuleStatsSinkFlushContext& source)
-    : snapshot_time_(source.snapshot_.snapshotTime()) {
+    : snapshot_time_(source.snapshot_.snapshotTime()),
+      fixed_tags_(source.fixed_tags_.begin(), source.fixed_tags_.end()) {
   // The flush hook's handle reads live stats, and its histogram statistics are only stable on the
   // main thread. A retained source only exposes its frozen values and stats it already references,
   // so adding references to them is a lock-free increment from a count of at least one, which is

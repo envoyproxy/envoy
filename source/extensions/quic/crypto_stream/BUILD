@@ -26,6 +26,7 @@ envoy_cc_library(
     ],
     deps = envoy_select_enable_http3([
         "//envoy/registry",
+        "//source/common/common:assert_lib",
         "//source/common/quic:envoy_quic_server_crypto_stream_factory_lib",
         "//source/common/quic:envoy_tls_server_handshaker",
         "//source/common/quic:quic_server_transport_socket_factory_lib",

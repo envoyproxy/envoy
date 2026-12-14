@@ -18,7 +18,6 @@
 #include "absl/strings/match.h"
 #include "udpa/annotations/sensitive.pb.h"
 #include "udpa/annotations/status.pb.h"
-#include "utf8_validity.h"
 #include "validate/validate.h"
 #include "xds/annotations/v3/status.pb.h"
 #include "yaml-cpp/yaml.h"
@@ -365,33 +364,6 @@ Protobuf::Value ValueUtil::loadFromYaml(const std::string& yaml) {
     // the Envoy Exception text.
     throw EnvoyException(fmt::format("Unexpected YAML exception: {}", +e.what()));
   }
-}
-
-namespace {
-
-// This is a modified copy of the UTF8CoerceToStructurallyValid from the protobuf code.
-// A copy was needed after if was removed from the protobuf.
-std::string utf8CoerceToStructurallyValid(absl::string_view str, const char replace_char) {
-  std::string result(str);
-  auto replace_pos = result.begin();
-  while (!str.empty()) {
-    size_t n_valid_bytes = utf8_range::SpanStructurallyValid(str);
-    if (n_valid_bytes == str.size()) {
-      break;
-    }
-    replace_pos += n_valid_bytes;
-    *replace_pos++ = replace_char; // replace one bad byte
-    str.remove_prefix(n_valid_bytes + 1);
-  }
-  return result;
-}
-
-} // namespace
-
-std::string MessageUtil::sanitizeUtf8String(absl::string_view input) {
-  // The choice of '!' is somewhat arbitrary, but we wanted to avoid any character that has
-  // special semantic meaning in URLs or similar.
-  return utf8CoerceToStructurallyValid(input, '!');
 }
 
 } // namespace Envoy
