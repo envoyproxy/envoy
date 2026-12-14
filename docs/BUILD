@@ -126,6 +126,8 @@ filegroup(
             "root/configuration/listeners/network_filters/_include/rbac-filter-tcp-proxy.yaml",
             "root/configuration/operations/overload_manager/_include/container_cpu_utilization_monitor_overload.yaml",
             "root/configuration/operations/overload_manager/_include/cpu_utilization_monitor_overload.yaml",
+            # Validating a dynamic module filter loads its module, which the docs do not ship.
+            "root/configuration/operations/overload_manager/_include/overload-manager-dynamic-module-load-shed-point.yaml",
             "root/intro/arch_overview/security/_include/rbac-condition.yaml",
         ],
     ) + select({

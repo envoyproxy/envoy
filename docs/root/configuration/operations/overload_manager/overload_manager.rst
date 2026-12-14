@@ -164,26 +164,15 @@ pressure once per ``refresh_interval``, so leave room between the two for both. 
 trigger sheds every new request at once, while a ``scaled`` trigger sheds a growing share of them
 as the memory fills, which is smoother:
 
-.. code-block:: yaml
+.. yamlinclude:: _include/overload-manager-dynamic-module-load-shed-point.yaml
+    :path: overload_manager.loadshed_points
 
-  loadshed_points:
-  - name: "my_module.memory"
-    triggers:
-    - name: "my_module_memory"
-      scaled:
-        scaling_threshold: 0.8
-        saturation_threshold: 0.9
-
-.. code-block:: yaml
-
-  http_filters:
-  - name: envoy.filters.http.dynamic_modules
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
-      dynamic_module_config:
-        name: "my_module"
-      filter_name: "my_filter"
-      load_shed_point: "my_module.memory"
+.. yamlinclude:: _include/overload-manager-dynamic-module-load-shed-point.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
 
 .. _config_overload_manager_triggers:
 
