@@ -1,12 +1,12 @@
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_shared_library")
 
 # This declares a cc_library target that is used to build a shared library.
-# name + ".cc" is the source file that is compiled to create the shared library unless srcs is set.
-def test_program(name, srcs = None, deps = []):
+# name + ".c" is the source file that is compiled to create the shared library.
+def test_program(name, deps = []):
     _name = "_" + name
     cc_library(
         name = _name,
-        srcs = srcs if srcs else [name + ".cc"],
+        srcs = [name + ".cc"],
         deps = [
             "//source/extensions/dynamic_modules/sdk/cpp:sdk_abi",
         ] + deps,

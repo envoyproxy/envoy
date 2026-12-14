@@ -25,12 +25,6 @@ constexpr char MemoryRefusedAllocationsStat[] =
     "dynamic_modules.memory.refused_allocations.module_name.memory_tracking_integration_test";
 constexpr char MemoryLimitBytesStat[] =
     "dynamic_modules.memory.limit_bytes.module_name.memory_tracking_integration_test";
-constexpr char CppLimitModuleReservedBytesStat[] =
-    "dynamic_modules.memory.reserved_bytes.module_name.memory_limit_integration_test";
-constexpr char CppLimitModuleRefusedAllocationsStat[] =
-    "dynamic_modules.memory.refused_allocations.module_name.memory_limit_integration_test";
-constexpr char CppLimitModuleLimitBytesStat[] =
-    "dynamic_modules.memory.limit_bytes.module_name.memory_limit_integration_test";
 
 class DynamicModuleResourceMonitorIntegrationTest
     : public testing::TestWithParam<Network::Address::IpVersion>,
@@ -277,33 +271,37 @@ TEST_P(DynamicModuleResourceMonitorIntegrationTest, RefusesMemoryBeyondHardLimit
 
 // The address sanitizer cannot handle the vptr casts across the shared libraries of a C++ module.
 #ifndef __SANITIZE_ADDRESS__
-TEST_P(DynamicModuleResourceMonitorIntegrationTest, ReportsMemoryRetainedByCppFilters) {
-  initializeCppMemoryFilter("memory_tracking_integration_test");
-
-  expectReply("x-retain-bytes", "786432", "200");
-  test_server_->waitForGauge(MemoryReservedBytesStat, Ge(786432));
-
-  expectReply("x-release", "true", "200");
-  // The gauge also counts the credit that the threads of the module hold, which is far less than
-  // the memory released.
-  test_server_->waitForGauge(MemoryReservedBytesStat, Lt(786432));
-}
-
 TEST_P(DynamicModuleResourceMonitorIntegrationTest, RefusesCppMemoryBeyondLimit) {
-  initializeCppMemoryFilter("memory_limit_integration_test", "2097152");
-  test_server_->waitForGauge(CppLimitModuleLimitBytesStat, Eq(2097152));
+  initializeCppMemoryFilter("memory_tracking_integration_test", "2097152");
+  test_server_->waitForGauge(MemoryLimitBytesStat, Eq(2097152));
 
   expectReply("x-retain-bytes", "1048576", "200");
-  test_server_->waitForGauge(CppLimitModuleReservedBytesStat, Ge(1048576));
+  test_server_->waitForGauge(MemoryReservedBytesStat, Ge(1048576));
 
   // The module stays loaded between the tests of this binary, and the counter counts only the
   // refusals since this server loaded it.
   expectReply("x-retain-bytes", "1572864", "507");
-  test_server_->waitForCounter(CppLimitModuleRefusedAllocationsStat, Eq(1));
+  test_server_->waitForCounter(MemoryRefusedAllocationsStat, Eq(1));
 
   // Envoy and the module keep serving after the refusal.
   expectReply("x-release", "true", "200");
-  test_server_->waitForGauge(CppLimitModuleReservedBytesStat, Lt(1048576));
+  test_server_->waitForGauge(MemoryReservedBytesStat, Lt(1048576));
+}
+
+TEST_P(DynamicModuleResourceMonitorIntegrationTest, ReportsMemoryRetainedByCppFilters) {
+  initializeCppMemoryFilter("memory_tracking_integration_test");
+  // The module stays loaded between the tests of this binary, and Envoy removed the limit that the
+  // test above set when that server released its configurations, so the module retains more than
+  // that limit.
+  test_server_->waitForGauge(MemoryLimitBytesStat, Eq(0));
+
+  expectReply("x-retain-bytes", "3145728", "200");
+  test_server_->waitForGauge(MemoryReservedBytesStat, Ge(3145728));
+
+  expectReply("x-release", "true", "200");
+  // The gauge also counts the credit that the threads of the module hold, which is far less than
+  // the memory released.
+  test_server_->waitForGauge(MemoryReservedBytesStat, Lt(3145728));
 }
 #endif
 

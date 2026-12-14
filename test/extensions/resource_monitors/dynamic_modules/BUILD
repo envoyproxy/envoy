@@ -68,7 +68,6 @@ envoy_extension_cc_dyn_module_test(
     ] + select({
         "//bazel:asan_build": [],
         "//conditions:default": [
-            "//test/extensions/dynamic_modules/test_data/cpp:memory_limit_integration_test",
             "//test/extensions/dynamic_modules/test_data/cpp:memory_tracking_integration_test",
         ],
     }),

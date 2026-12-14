@@ -292,7 +292,8 @@ before the module reaches its limit.
 A module built with the C++ SDK reports these statistics and enforces the limit when it links
 ``//source/extensions/dynamic_modules/sdk/cpp:memory_tracking``. The library replaces the global
 ``operator new`` and ``operator delete`` of the module and implements both event hooks, and a module
-that does not link it implements neither. It counts the usable size of every allocation made through
+that does not link it implements neither. It always accepts a looser limit and the removal of the
+limit. It counts the usable size of every allocation made through
 ``operator new``, and ``reserved_bytes`` also counts the credit that the threads of the module hold
 in reserve, at most two batches of up to 64 KiB per thread, since the limit is checked against that
 sum. It does not count memory that C libraries allocate with ``malloc``, memory that the module maps
