@@ -4,7 +4,8 @@
 //! allocates through it, and can refuse the allocations beyond a memory limit. A
 //! [`MemoryResourceMonitor`] reports these bytes to the overload manager through the dynamic module
 //! resource monitor, so that overload actions and load shed points can act when the module exceeds
-//! its budget.
+//! its budget. A module that passes its allocator to [`report_memory_usage`] also reports its
+//! memory and its refused allocations in the `dynamic_modules.memory` statistics of Envoy.
 //!
 //! Only a module built as a shared object of its own can use the allocator, since all the Rust
 //! code linked into Envoy has a single global allocator.
@@ -12,10 +13,12 @@
 //! # Example
 //!
 //! The following module reports its heap memory against the budget in bytes that the
-//! configuration of its resource monitor holds.
+//! configuration of its resource monitor holds, and in the statistics of Envoy.
 //!
 //! ```
-//! use envoy_proxy_dynamic_modules_rust_sdk::memory::{MemoryResourceMonitor, TrackingAllocator};
+//! use envoy_proxy_dynamic_modules_rust_sdk::memory::{
+//!   report_memory_usage, MemoryResourceMonitor, TrackingAllocator,
+//! };
 //! use envoy_proxy_dynamic_modules_rust_sdk::resource_monitor::{
 //!   EnvoyResourceMonitorConfig, ResourceMonitor,
 //! };
@@ -27,6 +30,7 @@
 //! declare_all_init_functions!(my_program_init, resource_monitor: my_new_resource_monitor_fn);
 //!
 //! fn my_program_init() -> bool {
+//!   report_memory_usage(&ALLOCATOR);
 //!   true
 //! }
 //!
@@ -44,12 +48,13 @@
 //! ```
 
 use crate::resource_monitor::{ResourceMonitor, ResourceMonitorUpdate};
+use crate::{abi, ffi_export};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::fmt::Write;
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// The largest allocation that the allocator forwards, which keeps the arithmetic of the counters
 /// within `i64`. No allocator can provide this much memory.
@@ -80,6 +85,11 @@ impl Counter {
 /// A lock on a cache line of its own, so that the refusals that take it do not slow down counting.
 #[repr(align(128))]
 struct LimitUpdateLock(Mutex<()>);
+
+/// The number of refused allocations, on a cache line of its own, so that the refusals that count
+/// in it do not slow down counting.
+#[repr(align(128))]
+struct RefusalCounter(AtomicU64);
 
 static SLOT_IN_USE: [AtomicBool; THREAD_SLOTS] = [const { AtomicBool::new(false) }; THREAD_SLOTS];
 
@@ -157,7 +167,8 @@ fn credit_batch(limit_bytes: i64) -> i64 {
 /// memory. A refused allocation behaves like running out of memory, which aborts the process unless
 /// the module allocates with a fallible API such as `Vec::try_reserve`. On Unix, the first
 /// allocation that a limit refuses is reported on the standard error, once in the life of the
-/// allocator.
+/// allocator. The allocator counts every allocation that a limit refuses, which
+/// [`report_memory_usage`] reports to Envoy.
 ///
 /// Only the allocations made through this allocator are counted, by the size that they request.
 /// Memory that the module allocates directly from the C allocator, for example in a library written
@@ -179,6 +190,8 @@ pub struct TrackingAllocator<A: GlobalAlloc = System> {
   limit: AtomicI64,
   batch: AtomicI64,
   limit_reached: AtomicBool,
+  /// The allocations that a limit refused.
+  refused_allocations: RefusalCounter,
   /// Serializes the changes of the limit, which a refusal waits for.
   limit_update_lock: LimitUpdateLock,
 }
@@ -194,6 +207,7 @@ impl<A: GlobalAlloc> TrackingAllocator<A> {
       limit: AtomicI64::new(MAX_LIMIT_BYTES as i64),
       batch: AtomicI64::new(CREDIT_BATCH),
       limit_reached: AtomicBool::new(false),
+      refused_allocations: RefusalCounter(AtomicU64::new(0)),
       limit_update_lock: LimitUpdateLock(Mutex::new(())),
     }
   }
@@ -323,14 +337,24 @@ impl<A: GlobalAlloc> TrackingAllocator<A> {
     Ok(())
   }
 
+  /// Counts an allocation of `bytes` that `limit` refused, and reports the first one.
+  #[cold]
+  #[inline(never)]
+  fn refuse(&self, bytes: i64, limit: i64) {
+    // Without a limit, only an allocation larger than any limit is refused.
+    if limit == MAX_LIMIT_BYTES as i64 {
+      return;
+    }
+    self.refused_allocations.0.fetch_add(1, Ordering::Relaxed);
+    self.report_limit_reached(bytes, limit);
+  }
+
   /// Writes the first allocation refused under a limit to the standard error, without allocating,
   /// and returns whether it reported this one.
   #[cold]
   #[inline(never)]
   fn report_limit_reached(&self, bytes: i64, limit: i64) -> bool {
-    // Without a limit, only an allocation larger than any limit is refused.
     if self.limit_reached.load(Ordering::Relaxed)
-      || limit == MAX_LIMIT_BYTES as i64
       || self.limit_reached.swap(true, Ordering::Relaxed)
     {
       return false;
@@ -349,7 +373,7 @@ impl<A: GlobalAlloc> TrackingAllocator<A> {
     let slot = thread_slot();
     if slot >= THREAD_SLOTS {
       if let Err(limit) = self.reserve(bytes, 0) {
-        self.report_limit_reached(bytes, limit);
+        self.refuse(bytes, limit);
         return false;
       }
       return true;
@@ -367,7 +391,7 @@ impl<A: GlobalAlloc> TrackingAllocator<A> {
         true
       },
       Err(limit) => {
-        self.report_limit_reached(bytes, limit);
+        self.refuse(bytes, limit);
         false
       },
     }
@@ -536,6 +560,61 @@ impl<A: GlobalAlloc + Sync + 'static> ResourceMonitor for MemoryResourceMonitor<
   }
 }
 
+/// The memory usage of an allocator, as the memory usage event hook reports it.
+trait MemoryUsageSource: Sync {
+  fn memory_usage(&self) -> abi::envoy_dynamic_module_type_memory_usage;
+}
+
+impl<A: GlobalAlloc + Sync + 'static> MemoryUsageSource for TrackingAllocator<A> {
+  fn memory_usage(&self) -> abi::envoy_dynamic_module_type_memory_usage {
+    abi::envoy_dynamic_module_type_memory_usage {
+      // The bytes that the limit is checked against, which reach the limit when refusals start.
+      allocated_bytes: self.reserved.0.load(Ordering::Relaxed).max(0) as u64,
+      refused_allocations: self.refused_allocations.0.load(Ordering::Relaxed),
+    }
+  }
+}
+
+static REPORTED_ALLOCATOR: OnceLock<&'static dyn MemoryUsageSource> = OnceLock::new();
+
+/// Reports the memory of `allocator` to Envoy, which sets the
+/// `dynamic_modules.memory.allocated_bytes` gauge and adds to the
+/// `dynamic_modules.memory.refused_allocations` counter of the module at each stats flush.
+///
+/// The SDK exports the `envoy_dynamic_module_on_program_get_memory_usage` event hook for every
+/// module, and it returns false until the module calls this, so Envoy reports nothing for a module
+/// that does not. Only the first call takes effect, so a module calls this once, for example from
+/// its program init function, with the allocator that it declares as its global allocator.
+///
+/// The event hook reports the bytes that the allocator checks against its limit, which include the
+/// credit that its threads hold beyond [`TrackingAllocator::allocated_bytes`] and reach the limit
+/// when the allocator starts to refuse allocations, and the number of allocations that a limit
+/// refused since the module was loaded. Envoy may call the event hook from any thread,
+/// concurrently, and it reads two atomic counters without blocking, allocating or calling back into
+/// Envoy.
+pub fn report_memory_usage<A: GlobalAlloc + Sync + 'static>(
+  allocator: &'static TrackingAllocator<A>,
+) {
+  let _ = REPORTED_ALLOCATOR.set(allocator);
+}
+
+ffi_export! {
+  /// # Safety
+  ///
+  /// This is an FFI function called by Envoy. `usage` must be valid as guaranteed by the Envoy
+  /// dynamic module ABI.
+  unsafe fn envoy_dynamic_module_on_program_get_memory_usage(
+    usage: *mut abi::envoy_dynamic_module_type_memory_usage,
+  ) -> bool {
+    let Some(allocator) = REPORTED_ALLOCATOR.get() else {
+      return false;
+    };
+    *usage = allocator.memory_usage();
+    true
+  }
+  on_panic = false
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -617,6 +696,7 @@ mod tests {
       assert!(allocator.realloc(memory, layout(8), 4).is_null());
     }
     assert_eq!(allocator.allocated_bytes(), 0);
+    assert_eq!(allocator.refused_allocations.0.load(Ordering::Relaxed), 0);
   }
 
   #[test]
@@ -1124,5 +1204,75 @@ mod tests {
       monitor.update_resource_usage(),
       ResourceMonitorUpdate::Pressure(0.0)
     );
+  }
+
+  #[test]
+  fn refused_allocations_are_counted() {
+    let _serialized = serialize_slot_tests();
+    let allocator = TrackingAllocator::new(System);
+    let refused = || allocator.refused_allocations.0.load(Ordering::Relaxed);
+    unsafe {
+      // Without a limit, only an allocation larger than any limit is refused, which is not counted.
+      assert!(allocator.alloc(layout(MAX_ALLOCATION_BYTES)).is_null());
+      assert_eq!(refused(), 0);
+      assert!(allocator.set_limit(limit(1 << 20)));
+      let half = allocator.alloc(layout(512 << 10));
+      assert!(!half.is_null());
+      assert!(allocator.alloc(layout(1 << 20)).is_null());
+      assert!(allocator.alloc_zeroed(layout(1 << 20)).is_null());
+      assert!(allocator
+        .realloc(half, layout(512 << 10), 2 << 20)
+        .is_null());
+      assert_eq!(refused(), 3);
+      allocator.dealloc(half, layout(512 << 10));
+    }
+    std::thread::scope(|scope| {
+      scope.spawn(|| unsafe {
+        THREAD_SLOT.with(|slot| slot.set(NO_SLOT));
+        assert!(allocator.alloc(layout(2 << 20)).is_null());
+      });
+    });
+    assert_eq!(refused(), 4);
+    assert_eq!(allocator.memory_usage().refused_allocations, 4);
+  }
+
+  #[test]
+  fn memory_usage_hook_reports_the_registered_allocator() {
+    static ALLOCATOR: TrackingAllocator = TrackingAllocator::new(System);
+    static OTHER_ALLOCATOR: TrackingAllocator = TrackingAllocator::new(System);
+    let _serialized = serialize_slot_tests();
+    let untouched = abi::envoy_dynamic_module_type_memory_usage {
+      allocated_bytes: 7,
+      refused_allocations: 7,
+    };
+    let mut usage = untouched;
+    // No other test registers an allocator.
+    assert!(!unsafe { envoy_dynamic_module_on_program_get_memory_usage(&mut usage) });
+    assert_eq!(usage, untouched);
+
+    report_memory_usage(&ALLOCATOR);
+    // Only the first registration takes effect.
+    report_memory_usage(&OTHER_ALLOCATOR);
+    assert!(ALLOCATOR.set_limit(limit(1 << 20)));
+    assert!(OTHER_ALLOCATOR.set_limit(limit(4096)));
+    unsafe {
+      let full = ALLOCATOR.alloc(layout(1 << 20));
+      assert!(!full.is_null());
+      assert!(ALLOCATOR.alloc(layout(1)).is_null());
+      assert!(OTHER_ALLOCATOR.alloc(layout(8192)).is_null());
+      assert!(OTHER_ALLOCATOR.alloc(layout(8192)).is_null());
+      assert!(envoy_dynamic_module_on_program_get_memory_usage(&mut usage));
+      // The reported bytes reach the limit when the allocator starts to refuse allocations.
+      assert_eq!(
+        usage,
+        abi::envoy_dynamic_module_type_memory_usage {
+          allocated_bytes: 1 << 20,
+          refused_allocations: 1,
+        }
+      );
+      ALLOCATOR.dealloc(full, layout(1 << 20));
+    }
+    ALLOCATOR.remove_limit();
+    OTHER_ALLOCATOR.remove_limit();
   }
 }
