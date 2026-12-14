@@ -121,8 +121,8 @@ public:
    * While enabled, debug builds assert that stats from this allocator are destroyed on the main
    * thread, so main-thread code such as stats sinks and admin handlers can hold stats by
    * reference without racing their deletion. Release builds compile the check out.
-   * `ThreadLocalStoreImpl` enables this while stats threading is active. Allocators used without
-   * stats threading, such as by `IsolatedStoreImpl`, leave it disabled.
+   * `ThreadLocalStoreImpl` enables this while stats threading is active. An allocator used without
+   * stats threading, such as the one owned by `IsolatedStoreImpl`, leaves it disabled.
    */
   void setRequireMainThreadDeletion(bool require) {
     require_main_thread_deletion_.store(require, std::memory_order_relaxed);
