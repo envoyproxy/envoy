@@ -12,6 +12,7 @@
 #include "envoy/stats/scope.h"
 
 #include "source/extensions/common/wasm/remote_async_datasource.h"
+#include "source/extensions/dynamic_modules/dynamic_module_stats.h"
 #include "source/extensions/dynamic_modules/module_registry.h"
 
 #include "absl/status/statusor.h"
@@ -59,8 +60,8 @@ public:
    * the thread that loads the module, at most once per holder.
    * @param limit_bytes the requested memory limit in bytes.
    * @return FailedPrecondition if the program init of the module did not succeed, and
-   * InvalidArgument if the limit is 0, the module does not export the hook or it rejects a limit
-   * stricter than the one it enforces.
+   * InvalidArgument if the limit is 0 or above MaxMemoryLimitBytes, the module does not export the
+   * hook or it rejects a limit stricter than the one it enforces.
    */
   absl::Status setMemoryLimit(uint64_t limit_bytes);
 
@@ -73,6 +74,11 @@ public:
    * module does not export the hook or does not report its memory.
    */
   std::optional<MemoryUsage> memoryUsage() const;
+
+  /**
+   * @return whether the module exports envoy_dynamic_module_on_program_get_memory_usage.
+   */
+  bool hasMemoryUsageHook() const { return on_program_get_memory_usage_ != nullptr; }
 
   /**
    * Get a function pointer from the dynamic module with a specific type.
@@ -315,6 +321,10 @@ newDynamicModuleByConfig(const ProtoDynamicModuleConfig& config, absl::string_vi
                          OptRef<Init::Manager> init_manager = {},
                          std::function<void(DynamicModulePtr)> on_loaded = nullptr);
 
+// The largest memory limit that a configuration can request, which ``memory_limit_bytes`` also
+// bounds.
+constexpr uint64_t MaxMemoryLimitBytes = uint64_t{1} << 62;
+
 /**
  * Applies the ``memory_limit_bytes`` of the configuration to a module that it loaded, if it sets
  * one, and increments ``dynamic_modules.memory_limit_error`` when the module does not accept it.
@@ -324,12 +334,15 @@ newDynamicModuleByConfig(const ProtoDynamicModuleConfig& config, absl::string_vi
  * @param module the loaded module.
  * @param context the factory context whose scope the error counter is created on. May be absent.
  * @param stat_name the configured name of the extension instance using the module.
+ * @param load_failure_stat the leaf that counts a module whose program init did not succeed, which
+ * is a load failure rather than a refused limit, or empty to count nothing for it.
  * @return an error if the configuration sets a limit that the module does not accept.
  */
 absl::Status applyConfiguredMemoryLimit(const ProtoDynamicModuleConfig& config,
                                         DynamicModule& module,
                                         OptRef<Server::Configuration::CommonFactoryContext> context,
-                                        absl::string_view stat_name);
+                                        absl::string_view stat_name,
+                                        absl::string_view load_failure_stat = ModuleLoadErrorStat);
 
 /**
  * @return a copy of the configuration without ``memory_limit_bytes``. An extension that loads its

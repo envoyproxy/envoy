@@ -20,10 +20,16 @@ bool envoy_dynamic_module_on_program_get_memory_usage(
   return true;
 }
 
+// Stopping only clears tracks, and a report stores the counts before it sets tracks, so a
+// concurrent reader that sees tracks set also sees counts that were reported.
 void set_memory_usage(bool tracks, uint64_t reserved, uint64_t refused) {
-  atomic_store(&tracks_memory, tracks);
+  if (!tracks) {
+    atomic_store(&tracks_memory, false);
+    return;
+  }
   atomic_store(&reserved_bytes, reserved);
   atomic_store(&refused_allocations, refused);
+  atomic_store(&tracks_memory, true);
 }
 
 void add_refused_allocations(uint64_t refused) { atomic_fetch_add(&refused_allocations, refused); }

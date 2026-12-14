@@ -118,17 +118,18 @@ resource_monitors:
   void initializeMemoryMonitor(const std::string& module_name,
                                const std::string& resource_monitor_config,
                                const std::string& memory_limit_bytes = "") {
-    config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
-      bootstrap.mutable_stats_flush_interval()->set_nanos(100 * 1000 * 1000);
-    });
     addMemoryFilter(module_name, "");
     initializeOverloadManager(module_name, "memory", resource_monitor_config, "",
                               memory_limit_bytes);
   }
 
   // Adds the HTTP filter of the given module that retains memory, which checks the load shed point
-  // with the given name before it retains memory, unless the name is empty.
+  // with the given name before it retains memory, unless the name is empty. The
+  // dynamic_modules.memory statistics refresh at the stats flush interval of 100 ms.
   void addMemoryFilter(const std::string& module_name, const std::string& load_shed_point_name) {
+    config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      bootstrap.mutable_stats_flush_interval()->set_nanos(100 * 1000 * 1000);
+    });
     config_helper_.prependFilter(fmt::format(R"EOF(
 name: envoy.extensions.filters.http.dynamic_modules
 typed_config:
@@ -144,12 +145,13 @@ typed_config:
   }
 
   // Monitors the memory that the given module reports, relative to the given memory limit, which
-  // the monitor sets on the module, and adds the given overload manager fields.
+  // the monitor sets on the module, and adds the given overload manager fields. The refresh
+  // interval of 60 s leaves the load shed points as the only readers of the monitor during a test.
   void initializeMemoryUsageMonitor(const std::string& module_name,
                                     const std::string& memory_limit_bytes,
                                     const std::string& overload_manager_fields) {
     initializeWithOverloadManager(absl::StrCat(R"EOF(
-refresh_interval: 0.01s
+refresh_interval: 60s
 resource_monitors:
 - name: dynamic_module_monitor
   typed_config:
@@ -251,9 +253,6 @@ loadshed_points:
 
 TEST_P(DynamicModuleResourceMonitorIntegrationTest, ReportsMemoryRetainedByFilters) {
   initializeMemoryMonitor("memory_tracking_integration_test", "1048576");
-  // The module stays loaded between the tests of this binary, and Envoy removed the limit that an
-  // earlier test set when that server released its configurations.
-  test_server_->waitForGauge(MemoryLimitBytesStat, Eq(0));
 
   expectReply("x-retain-bytes", "786432", "200");
   test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Ge(75));
@@ -283,6 +282,17 @@ TEST_P(DynamicModuleResourceMonitorIntegrationTest, RefusesMemoryBeyondHardLimit
   test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Lt(10));
 }
 
+// Runs after RefusesMemoryBeyondHardLimit in the order of this file. The module stays loaded
+// between the tests of this binary, and Envoy removed the hard limit of that test when its server
+// released the configurations that requested it, so the module retains more than that limit.
+TEST_P(DynamicModuleResourceMonitorIntegrationTest, RemovesTheHardLimitWithItsConfigurations) {
+  initializeMemoryMonitor("memory_tracking_integration_test", "1048576");
+  test_server_->waitForGauge(MemoryLimitBytesStat, Eq(0));
+
+  expectReply("x-retain-bytes", "3145728", "200");
+  expectReply("x-release", "true", "200");
+}
+
 TEST_P(DynamicModuleResourceMonitorIntegrationTest, ShedsLoadOnModuleMemoryUsage) {
   // The monitor needs no resource monitor in the module. Its pressure is the memory of the module
   // over the 4 MiB limit that it sets, and the filter of the same module checks a load shed point
@@ -297,20 +307,22 @@ loadshed_points:
       scaling_threshold: 0.5
       saturation_threshold: 0.7
 )EOF");
+  test_server_->waitForGauge(MemoryLimitBytesStat, Eq(4194304));
 
+  // No refresh runs during the test, so each decision below reads the memory of the module on the
+  // shed path itself.
   expectReply("x-retain-bytes", "3145728", "200");
-  test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Ge(75));
+  EXPECT_EQ(0, test_server_->counter("overload.memory_tracking.retain.shed_load_count")->value());
 
-  // The load shed point reads the memory when it decides, so it sheds the next retention.
+  // The memory is above 70% of the limit, so the load shed point sheds the next retention.
   expectReply("x-retain-bytes", "1024", "503");
   test_server_->waitForCounter("overload.memory_tracking.retain.shed_load_count", Eq(1));
 
-  // A release is never shed, and the next retention reads the lower pressure right away.
+  // A release is never shed, and the next retention reads the lower memory right away.
   expectReply("x-release", "true", "200");
   expectReply("x-retain-bytes", "1024", "200");
   EXPECT_EQ(1, test_server_->counter("overload.memory_tracking.retain.shed_load_count")->value());
   expectReply("x-release", "true", "200");
-  test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Lt(10));
 }
 
 } // namespace

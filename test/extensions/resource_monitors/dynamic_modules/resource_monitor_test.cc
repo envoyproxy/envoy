@@ -9,6 +9,7 @@
 
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/mocks/event/mocks.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
 
@@ -461,13 +462,20 @@ TEST_F(DynamicModuleMemoryResourceMonitorTest, FailsUpdateWhenModuleDoesNotRepor
   monitor_->updateResourceUsage(callbacks_);
 }
 
-TEST_F(DynamicModuleMemoryResourceMonitorTest, KeepsLastPressureWhenModuleDoesNotReport) {
-  // Before the module reports, a load shed point reads no pressure.
+TEST_F(DynamicModuleMemoryResourceMonitorTest, KeepsLastRefreshedPressureWhenModuleDoesNotReport) {
+  // Before the first successful refresh, a load shed point reads no pressure.
   stopReporting();
   EXPECT_EQ(Server::ResourceUsage{0}, monitor_->getResourceUsage());
 
   reportReservedBytes(2048);
+  EXPECT_CALL(callbacks_, onSuccess(Server::ResourceUsage{0.5}));
+  monitor_->updateResourceUsage(callbacks_);
+  stopReporting();
   EXPECT_EQ(Server::ResourceUsage{0.5}, monitor_->getResourceUsage());
+
+  // A read on the shed path does not record its pressure, so only a refresh moves the fallback.
+  reportReservedBytes(3072);
+  EXPECT_EQ(Server::ResourceUsage{0.75}, monitor_->getResourceUsage());
   stopReporting();
   EXPECT_EQ(Server::ResourceUsage{0.5}, monitor_->getResourceUsage());
 
@@ -477,10 +485,33 @@ TEST_F(DynamicModuleMemoryResourceMonitorTest, KeepsLastPressureWhenModuleDoesNo
   EXPECT_EQ(Server::ResourceUsage{0.5}, monitor_->getResourceUsage());
 }
 
+TEST_F(DynamicModuleMemoryResourceMonitorTest, WarnsOnceWhenModuleDoesNotReport) {
+  reportReservedBytes(1024);
+  EXPECT_CALL(callbacks_, onSuccess(_));
+  EXPECT_LOG_NOT_CONTAINS("warn", "does not report its memory usage",
+                          monitor_->updateResourceUsage(callbacks_));
+
+  stopReporting();
+  EXPECT_CALL(callbacks_, onFailure(_)).Times(2);
+  EXPECT_LOG_CONTAINS("warn",
+                      "The dynamic module of a memory resource monitor does not report its memory "
+                      "usage, so the monitor reports no pressure and sheds no load until it does. "
+                      "Either the module never registered a memory usage source, such as with "
+                      "memory::report_memory_usage in the Rust SDK, or it has not allocated "
+                      "memory yet",
+                      monitor_->updateResourceUsage(callbacks_));
+  EXPECT_LOG_NOT_CONTAINS("warn", "does not report its memory usage",
+                          monitor_->updateResourceUsage(callbacks_));
+}
+
 TEST_F(DynamicModuleMemoryResourceMonitorTest, ConcurrentReadsSeeReportedPressures) {
   // Workers read the pressure while the module alternates between two reports and no report, so
-  // every read is one of the two reported pressures.
+  // every read is one of the two reported pressures. It also gives TSan concurrent reads of the
+  // hook and of the last pressure. A refresh first records a reported pressure as the last one, so
+  // a read while the module does not report never sees the initial 0.
   reportReservedBytes(1024);
+  EXPECT_CALL(callbacks_, onSuccess(Server::ResourceUsage{0.25}));
+  monitor_->updateResourceUsage(callbacks_);
   std::vector<std::thread> workers;
   std::atomic<int> unexpected_reads{0};
   for (int worker = 0; worker < 4; ++worker) {

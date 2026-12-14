@@ -17,6 +17,7 @@ envoy_extension_cc_dyn_module_test(
     data = [
         "//test/extensions/dynamic_modules/test_data/c:program_memory_limit",
         "//test/extensions/dynamic_modules/test_data/c:program_memory_usage",
+        "//test/extensions/dynamic_modules/test_data/c:resource_monitor_memory_usage",
         "//test/extensions/dynamic_modules/test_data/c:resource_monitor_missing_config_destroy",
         "//test/extensions/dynamic_modules/test_data/c:resource_monitor_missing_config_new",
         "//test/extensions/dynamic_modules/test_data/c:resource_monitor_missing_update_resource_usage",
@@ -36,6 +37,7 @@ envoy_extension_cc_dyn_module_test(
         "//test/mocks/event:event_mocks",
         "//test/mocks/runtime:runtime_mocks",
         "//test/mocks/server:options_mocks",
+        "//test/test_common:logging_lib",
         "//test/test_common:status_utility_lib",
         "//test/test_common:utility_lib",
         "@envoy_api//envoy/extensions/resource_monitors/dynamic_modules/v3:pkg_cc_proto",
@@ -56,6 +58,7 @@ envoy_extension_cc_dyn_module_test(
         "//source/extensions/resource_monitors/dynamic_modules:resource_monitor_lib",
         "//test/extensions/dynamic_modules:util",
         "//test/mocks/event:event_mocks",
+        "//test/test_common:logging_lib",
         "//test/test_common:status_utility_lib",
         "//test/test_common:utility_lib",
     ],

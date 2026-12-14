@@ -181,7 +181,8 @@ private:
 /**
  * Resource monitor that reports the memory of a dynamic module, which the module reports through
  * envoy_dynamic_module_on_program_get_memory_usage, relative to a heap size. It calls none of the
- * resource monitor event hooks of the module.
+ * resource monitor event hooks of the module. Logs a warning on the first refresh that the module
+ * does not report.
  */
 class DynamicModuleMemoryResourceMonitor : public Server::SynchronousFeedbackResourceMonitor {
 public:
@@ -194,14 +195,18 @@ public:
   void updateResourceUsage(Server::ResourceUpdateCallbacks& callbacks) override;
 
 private:
-  // Returns the pressure that the module reports now and keeps it as the last pressure, or nullopt
-  // if the module does not report its memory.
-  std::optional<double> readResourcePressure();
+  // Returns the pressure that the module reports now, or nullopt if the module does not report its
+  // memory.
+  std::optional<double> readResourcePressure() const;
 
   const Extensions::DynamicModules::DynamicModulePtr dynamic_module_;
   const uint64_t max_heap_size_bytes_;
-  // A load shed point cannot fail its check, so it reads this when the module does not report.
+  // The pressure of the last successful refresh, which a load shed point reads when the module does
+  // not report, since it cannot fail its check. Only the main thread writes it, so the workers that
+  // read it at each decision never write its cache line.
   std::atomic<double> last_resource_pressure_{0};
+  // Only the main thread refreshes the resource.
+  bool warned_module_does_not_report_{false};
 };
 
 /**
