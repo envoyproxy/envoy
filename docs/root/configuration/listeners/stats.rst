@@ -50,6 +50,15 @@ TLS and CA certificate statistics are rooted in the ``listener.<address>.ssl.cer
 
 .. include:: ../../_include/cert_stats.rst
 
+The certificates that a listener presents, but not its CA certificates, also have the following
+statistics:
+
+.. csv-table::
+   :header: Name, Type, Description
+   :widths: 1, 1, 2
+
+   ``selected``, Counter, "Total times the listener selected the certificate for a connection, including QUIC (HTTP/3) connections. Session resumptions, which present no certificate, and handshakes that fail after the selection are also counted."
+
 .. _config_listener_stats_tcp:
 
 TCP statistics

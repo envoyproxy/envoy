@@ -56,6 +56,7 @@ DefaultCertValidator::DefaultCertValidator(
     allow_untrusted_certificate_ = config_->trustChainVerification() ==
                                    envoy::extensions::transport_sockets::tls::v3::
                                        CertificateValidationContext::ACCEPT_UNTRUSTED;
+    ca_cert_name_ = config_->caCertName();
   }
 };
 
@@ -617,9 +618,11 @@ std::vector<Envoy::Ssl::CertificateDetailsPtr> DefaultCertValidator::getCaCertIn
   if (shared_ca_certs_ == nullptr) {
     return ca_details;
   }
+  // The CA certificates are loaded from config_, which names them.
   for (const auto& cert : shared_ca_certs_->certs) {
     ca_details.push_back(
         Utility::certificateDetails(cert.get(), getCaFileName(), context_.timeSource()));
+    ca_details.back()->set_name(ca_cert_name_);
   }
   return ca_details;
 }
@@ -636,7 +639,7 @@ void DefaultCertValidator::initializeCertExpirationStats(Stats::Scope& scope) {
           std::min(earliest_expiration, Utility::getExpirationUnixTime(cert.get()));
     }
   }
-  Stats::Gauge& expiration_gauge = createCertificateExpirationGauge(scope, config_->caCertName());
+  Stats::Gauge& expiration_gauge = createCertificateExpirationGauge(scope, ca_cert_name_);
   expiration_gauge.set(earliest_expiration.count());
 }
 

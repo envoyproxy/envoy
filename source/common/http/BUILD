@@ -76,6 +76,9 @@ envoy_cc_library(
     hdrs = ["sidestream_watermark.h"],
     deps = [
         "//envoy/http:async_client_interface",
+        "//source/common/common:assert_lib",
+        "//source/common/runtime:runtime_features_lib",
+        "@abseil-cpp//absl/container:inlined_vector",
     ],
 )
 
@@ -591,6 +594,7 @@ envoy_cc_library(
         "//envoy/http:filter_interface",
         "//envoy/http:header_map_interface",
         "//envoy/http:query_params_interface",
+        "//envoy/network:connection_interface",
         "//envoy/stream_info:stream_info_interface",
         "//source/common/buffer:buffer_lib",
         "//source/common/common:assert_lib",

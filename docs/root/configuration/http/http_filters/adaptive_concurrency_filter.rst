@@ -123,26 +123,12 @@ Example Configuration
 An example filter configuration can be found below. Not all fields are required and many of the
 fields can be overridden via runtime settings.
 
-.. code-block:: yaml
-
-  name: envoy.filters.http.adaptive_concurrency
-  typed_config:
-    "@type": type.googleapis.com/envoy.extensions.filters.http.adaptive_concurrency.v3.AdaptiveConcurrency
-    gradient_controller_config:
-      sample_aggregate_percentile:
-        value: 90
-      concurrency_limit_params:
-        concurrency_update_interval: 0.1s
-        min_concurrency_limit: 25
-      min_rtt_calc_params:
-        min_concurrency: 50
-        jitter:
-          value: 10
-        interval: 60s
-        request_count: 50
-    enabled:
-      default_value: true
-      runtime_key: "adaptive_concurrency.enabled"
+.. yamlinclude:: _include/adaptive-concurrency-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.adaptive_concurrency]
 
 The above configuration can be understood as follows:
 

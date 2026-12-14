@@ -74,6 +74,7 @@
 
 #include "absl/container/node_hash_set.h"
 #include "absl/strings/str_cat.h"
+#include "absl/synchronization/mutex.h"
 
 namespace Envoy {
 namespace Upstream {
@@ -602,13 +603,19 @@ generateStatsScope(const envoy::config::cluster::v3::Cluster& config,
 // a single copy of the stat name into a thread-local key->index map so that the lock can be avoided
 // and using the index as the key to the stat map instead.
 void LoadMetricStatsImpl::add(const absl::string_view key, double value) {
-  absl::MutexLock lock(mu_);
-  if (map_ == nullptr) {
-    map_ = std::make_unique<StatMap>();
+  {
+    absl::MutexLock lock(mu_);
+    if (map_ == nullptr) {
+      map_ = std::make_unique<StatMap>();
+    }
+    Stat& stat = (*map_)[key];
+    ++stat.num_requests_with_metric;
+    stat.total_metric_value += value;
   }
-  Stat& stat = (*map_)[key];
-  ++stat.num_requests_with_metric;
-  stat.total_metric_value += value;
+  // Must happen after the host-level update, see HostLoadUpdates.
+  if (host_load_updates_ != nullptr) {
+    host_load_updates_->mark();
+  }
 }
 
 LoadMetricStats::StatMapPtr LoadMetricStatsImpl::latch() {
@@ -664,7 +671,7 @@ HostDescriptionImplBase::HostDescriptionImplBase(
       endpoint_metadata_(endpoint_metadata), locality_metadata_(locality_metadata),
       locality_(std::move(locality)),
       locality_zone_stat_name_(locality_->zone(), cluster->statsScope().symbolTable()),
-      priority_(priority),
+      load_metric_stats_(cluster->hostLoadUpdates()), priority_(priority),
       // TODO(wbpcode): This should be resolved.
       // NOLINTNEXTLINE(clang-analyzer-optin.cplusplus.VirtualCall)
       socket_factory_(resolveTransportSocketFactory(dest_address, endpoint_metadata_.get())) {
@@ -860,6 +867,23 @@ Host::CreateConnectionData HostImplBase::createConnection(
   std::optional<Network::Address::InstanceConstSharedPtr> proxy_address =
       maybeGetProxyRedirectAddress(transport_socket_options, host, socket_factory);
 
+  Network::TransportSocketOptionsConstSharedPtr connection_transport_socket_options =
+      transport_socket_options;
+  if (proxy_address.has_value() &&
+      (!transport_socket_options || !transport_socket_options->http11ProxyInfo()) &&
+      socket_factory.defaultHttp11ProxyInfo().has_value() &&
+      *proxy_address.value() == *socket_factory.defaultHttp11ProxyInfo()->proxy_address) {
+    const std::string hostname =
+        host->hostname().empty()
+            ? host->address()->asString()
+            : absl::StrCat(host->hostname(), ":", host->address()->ip()->port());
+    connection_transport_socket_options =
+        std::make_shared<Network::Http11ProxyDecoratingTransportSocketOptions>(
+            Network::TransportSocketOptions::Http11ProxyInfo(
+                hostname, socket_factory.defaultHttp11ProxyInfo()->proxy_address),
+            transport_socket_options);
+  }
+
   Network::ClientConnectionPtr connection;
   // If the transport socket options or endpoint/locality metadata indicate the connection should
   // be redirected to a proxy, create the TCP connection to the proxy's address not the host's
@@ -873,8 +897,8 @@ Host::CreateConnectionData HostImplBase::createConnection(
     // the transport socket's peer stays the host's address rather than `address` or the proxy.
     connection = dispatcher.createClientConnection(
         proxy_address.value(), upstream_local_address.address_,
-        socket_factory.createTransportSocket(transport_socket_options, host),
-        upstream_local_address.socket_options_, transport_socket_options);
+        socket_factory.createTransportSocket(connection_transport_socket_options, host),
+        upstream_local_address.socket_options_, connection_transport_socket_options);
   } else if (sorted_address_list != nullptr && sorted_address_list->size() > 1) {
     ENVOY_LOG(debug, "Upstream using happy eyeballs config.");
     connection = std::make_unique<Network::HappyEyeballsConnectionImpl>(
@@ -914,7 +938,7 @@ Host::CreateConnectionData HostImplBase::createConnection(
     upstream_info->setUpstreamHost(host);
   }
   cluster.createNetworkFilterChain(*connection);
-  return {std::move(connection), std::move(host)};
+  return {std::move(connection), std::move(host), std::move(connection_transport_socket_options)};
 }
 
 void HostImplBase::weight(uint32_t new_weight) { weight_ = std::max(1U, new_weight); }
@@ -1454,6 +1478,8 @@ ClusterInfoImpl::ClusterInfoImpl(
       load_report_stats_(generateLoadReportStats(
           *load_report_stats_store_.rootScope(),
           factory_context.serverFactoryContext().clusterManager().clusterLoadReportStatNames())),
+      host_load_updates_(
+          Runtime::runtimeFeatureEnabled("envoy.restart_features.lrs_skip_idle_clusters")),
       optional_cluster_stats_(
           (config.has_track_cluster_stats() || config.track_timeout_budgets())
               ? std::make_unique<OptionalClusterStats>(
@@ -1993,22 +2019,7 @@ ClusterImplBase::ClusterImplBase(const envoy::config::cluster::v3::Cluster& clus
         if (!hosts_added.empty() || !hosts_removed.empty()) {
           info_->endpointStats().membership_change_.inc();
         }
-
-        uint32_t healthy_hosts = 0;
-        uint32_t degraded_hosts = 0;
-        uint32_t excluded_hosts = 0;
-        uint32_t hosts = 0;
-        for (const auto& host_set : prioritySet().hostSetsPerPriority()) {
-          const HostCounts counts = host_set->hostCounts();
-          hosts += counts.hosts;
-          healthy_hosts += counts.healthy;
-          degraded_hosts += counts.degraded;
-          excluded_hosts += counts.excluded;
-        }
-        info_->endpointStats().membership_total_.set(hosts);
-        info_->endpointStats().membership_healthy_.set(healthy_hosts);
-        info_->endpointStats().membership_degraded_.set(degraded_hosts);
-        info_->endpointStats().membership_excluded_.set(excluded_hosts);
+        updateMembershipStats();
       });
   // Drop overload configuration parsing.
   SET_AND_RETURN_IF_NOT_OK(parseDropOverloadConfig(cluster.load_assignment()), creation_status);
@@ -2148,9 +2159,33 @@ void ClusterImplBase::finishInitialization() {
     reloadHealthyHosts(nullptr);
   }
 
+  // The membership gauges are shared with any earlier cluster of the same name and are only
+  // written when the host set changes. A replacement cluster whose host set never changed while
+  // warming (for example, still empty after a failed first DNS lookup) would otherwise keep
+  // reporting the old cluster's values. Write them now, right before this cluster goes active.
+  updateMembershipStats();
+
   if (snapped_callback != nullptr) {
     THROW_IF_NOT_OK(snapped_callback());
   }
+}
+
+void ClusterImplBase::updateMembershipStats() {
+  uint32_t healthy_hosts = 0;
+  uint32_t degraded_hosts = 0;
+  uint32_t excluded_hosts = 0;
+  uint32_t hosts = 0;
+  for (const auto& host_set : prioritySet().hostSetsPerPriority()) {
+    const HostCounts counts = host_set->hostCounts();
+    hosts += counts.hosts;
+    healthy_hosts += counts.healthy;
+    degraded_hosts += counts.degraded;
+    excluded_hosts += counts.excluded;
+  }
+  info_->endpointStats().membership_total_.set(hosts);
+  info_->endpointStats().membership_healthy_.set(healthy_hosts);
+  info_->endpointStats().membership_degraded_.set(degraded_hosts);
+  info_->endpointStats().membership_excluded_.set(excluded_hosts);
 }
 
 absl::Status ClusterImplBase::parseDropOverloadConfig(

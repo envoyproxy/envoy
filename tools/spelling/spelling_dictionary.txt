@@ -211,6 +211,7 @@ ECDHE
 ECDS
 ECDSA
 sigalgs
+ECONNABORTED
 ECONNREFUSED
 ECONNRESET
 EDESTRUCTION
@@ -286,6 +287,8 @@ HDS
 HEXPIRE
 HEXPIREAT
 HEXPIRETIME
+HGETDEL
+HGETEX
 HMAC
 HOL
 HPACK
@@ -294,6 +297,7 @@ HPEXPIRE
 HPEXPIREAT
 HPEXPIRETIME
 HPTTL
+HSETEX
 HTAB
 HTML
 HTTL
@@ -1866,6 +1870,17 @@ MLKEM
 PQC
 quantum
 X25519MLKEM768
+JIT
+checkint
+checkinteger
+checklstring
+checknumber
+checkstring
+checktype
+checkudata
+coercible
+optlstring
+optstring
 cpaths
 SynchronousFeedbackResourceMonitor
 bernoulli
@@ -1874,3 +1889,5 @@ reparent
 reparents
 reparenting
 EMFILE
+lookahead
+linearizing
