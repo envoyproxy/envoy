@@ -253,6 +253,21 @@ public:
                                                             uint32_t port);
 
   /**
+   * The original destination of an accepted socket and how the lookup found it.
+   */
+  struct OriginalDstLookup {
+    // The original destination, or nullptr if not available.
+    Address::InstanceConstSharedPtr address;
+    // The errno of the failed SO_ORIGINAL_DST lookup, or 0 if the lookup succeeded, did not run or
+    // returned an address that could not be read. A build without `SOL_IP`, such as on macOS,
+    // reports `ENOPROTOOPT`.
+    int lookup_errno{0};
+    // Whether the address is the local address of a transparent socket, which stands in for a
+    // failed SO_ORIGINAL_DST lookup.
+    bool transparent{false};
+  };
+
+  /**
    * Retrieve the original destination address from an accepted socket.
    * The address (IP and port) may be not local and the port may differ from
    * the listener port if the packets were redirected using iptables
@@ -260,6 +275,15 @@ public:
    * @return the original destination or nullptr if not available.
    */
   static Address::InstanceConstSharedPtr getOriginalDst(Socket& sock);
+
+  /**
+   * Retrieve the original destination address from an accepted socket, as getOriginalDst() does,
+   * with the errno of a failed SO_ORIGINAL_DST lookup and whether a transparent socket's local
+   * address stands in for it.
+   * @param sock is accepted socket
+   * @return the original destination and how the lookup found it.
+   */
+  static OriginalDstLookup lookupOriginalDst(Socket& sock);
 
   /**
    * Converts IPv6 absl::uint128 in network byte order to host byte order.

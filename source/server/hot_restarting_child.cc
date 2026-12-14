@@ -136,7 +136,8 @@ void HotRestartingChild::onForwardedUdpPacket(uint32_t worker_index,
     auto [addr, listener_config] = *addr_and_listener;
     // The parent may run a different number of workers, or route connection IDs differently, so its
     // worker index is only a fallback. A connection must start on the worker that this instance
-    // routes its packets to, as that is where they arrive once the parent is gone.
+    // routes its packets to, as that is where they arrive once the parent is gone. The router maps
+    // a fallback index that this instance does not have onto index % concurrency.
     const uint32_t dest_worker_index =
         listener_config->listenerFactory().selectForwardedPacketWorker(*data.buffer_, worker_index);
     listener_config->listenerWorkerRouter(*addr).deliver(dest_worker_index, std::move(data));
