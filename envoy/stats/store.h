@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -114,6 +115,21 @@ public:
    * Delete unused metrics from all the evictable scope caches, and mark the rest as unused.
    */
   virtual void evictUnused() PURE;
+
+  /**
+   * Returns the calling thread's eviction generation. It advances after that thread's scope
+   * caches have been cleared by an eviction pass, before the pass releases its metrics on the
+   * main thread. Passes that evict no metrics do not advance the generation.
+   *
+   * Thread-local consumers can compare this value before using cached metric pointers and discard
+   * their cache when it changes. References held across dispatcher callbacks still require owning
+   * pointers. Generations are local to each thread and must not be compared across threads.
+   *
+   * @return uint64_t the generation, or zero for stores without eviction notifications and before
+   * threading is initialized. After threading shuts down it returns the maximum uint64_t value, so
+   * a thread's generation never decreases and caches filled before shutdown are discarded.
+   */
+  virtual uint64_t evictionGeneration() const { return 0; }
 
   /**
    * @return a null counter that will ignore increments and always return 0.

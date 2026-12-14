@@ -56,7 +56,7 @@ public:
    */
   void addConnectionSocket(const std::string& node_id, const std::string& cluster_id,
                            Network::ConnectionSocketPtr socket,
-                           const std::chrono::seconds& ping_interval, bool rebalanced = true,
+                           const std::chrono::milliseconds& ping_interval, bool rebalanced = true,
                            absl::string_view tenant_id = {},
                            absl::string_view initiator_worker_id = {},
                            absl::string_view initiator_connection_id = {},
@@ -67,9 +67,12 @@ public:
    * when tenant isolation is enabled.
    * @param node_id the node ID to check.
    * @param tenant_id the tenant ID to check.
+   * @param max_connections_override the accepting filter's cap, used when non-zero in place of
+   *        this worker's bootstrap cap.
    * @return true if a new reverse connection can be accepted, false otherwise.
    */
-  bool canAcceptConnection(absl::string_view node_id, absl::string_view tenant_id) const;
+  bool canAcceptConnection(absl::string_view node_id, absl::string_view tenant_id,
+                           uint32_t max_connections_override = 0) const;
 
   /**
    * Hand off a socket to this socket manager's dispatcher.
@@ -85,9 +88,11 @@ public:
    */
   void handoffSocketToWorker(const std::string& node_id, const std::string& cluster_id,
                              Network::ConnectionSocketPtr socket,
-                             const std::chrono::seconds& ping_interval, absl::string_view tenant_id,
-                             absl::string_view initiator_worker_id,
-                             absl::string_view initiator_connection_id, bool skip_detailed_stats);
+                             const std::chrono::milliseconds& ping_interval,
+                             absl::string_view tenant_id = {},
+                             absl::string_view initiator_worker_id = {},
+                             absl::string_view initiator_connection_id = {},
+                             bool skip_detailed_stats = false);
 
   /**
    * Get an available reverse connection socket.
@@ -218,13 +223,15 @@ private:
 
   /**
    * Compute the ping interval in milliseconds with 15% jitter applied.
+   * @param ping_interval the base ping interval for the connection.
    * @return jittered interval in milliseconds.
    */
-  uint64_t pingIntervalWithJitterMs();
+  uint64_t pingIntervalWithJitterMs(std::chrono::milliseconds ping_interval);
 
   /**
    * Re-arm the per-connection ping send timer for the given fd with jitter.
-   * No-op if the fd has no entry in fd_to_ping_send_timer_map_.
+   * No-op if the fd has no entry in fd_to_ping_send_timer_map_; if it has no entry in
+   * fd_to_ping_interval_map_, raises a bug and marks the socket dead.
    * @param fd the file descriptor whose send timer to re-arm.
    */
   void rearmPingSendTimer(int fd);
@@ -313,7 +320,8 @@ private:
   static constexpr uint32_t kDefaultMissThreshold = 3;
   uint32_t miss_threshold_{kDefaultMissThreshold};
 
-  std::chrono::seconds ping_interval_{0};
+  // Per-connection ping keepalive interval for idle sockets.
+  absl::flat_hash_map<int, std::chrono::milliseconds> fd_to_ping_interval_map_;
 
   // Per node counter for total active FDs.
   absl::flat_hash_map<std::string, uint32_t> node_to_active_fd_count_;

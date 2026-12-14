@@ -34,14 +34,8 @@ See :repo:`eds.proto
 <api/envoy/service/endpoint/v3/eds.proto>`
 for the service definition. This is used by Envoy as a client when
 
-.. code-block:: yaml
-
-    eds_config:
-      api_config_source:
-        api_type: GRPC
-        grpc_services:
-        - envoy_grpc:
-            cluster_name: some_xds_cluster
+.. yamlinclude:: _include/xds_api/grpc-config-sources.yaml
+    :path: static_resources.clusters[name=service].eds_cluster_config.eds_config
 
 is set in the :ref:`eds_cluster_config
 <envoy_v3_api_field_config.cluster.v3.Cluster.eds_cluster_config>` field of the :ref:`Cluster
@@ -66,15 +60,12 @@ See :repo:`rds.proto
 <api/envoy/service/route/v3/rds.proto>`
 for the service definition. This is used by Envoy as a client when
 
-.. code-block:: yaml
-
-    route_config_name: some_route_name
-    config_source:
-      api_config_source:
-        api_type: GRPC
-        grpc_services:
-        - envoy_grpc:
-            cluster_name: some_xds_cluster
+.. yamlinclude:: _include/xds_api/grpc-config-sources.yaml
+    :path:
+       static_resources.listeners[name=listener_rds]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.rds
 
 is set in the :ref:`rds
 <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.rds>` field
@@ -87,16 +78,15 @@ See :repo:`srds.proto
 <api/envoy/service/route/v3/srds.proto>`
 for the service definition. This is used by Envoy as a client when
 
-.. code-block:: yaml
-
-    name: some_scoped_route_name
-    scoped_rds:
-      config_source:
-        api_config_source:
-          api_type: GRPC
-          grpc_services:
-          - envoy_grpc:
-              cluster_name: some_xds_cluster
+.. yamlinclude:: _include/xds_api/grpc-config-sources.yaml
+    :path:
+       static_resources.listeners[name=listener_scoped_rds]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.scoped_routes
+    :emphasize:
+       name
+       scoped_rds
 
 is set in the :ref:`scoped_routes
 <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.scoped_routes>`
@@ -126,15 +116,8 @@ See :repo:`rtds.proto
 <api/envoy/service/runtime/v3/rtds.proto>`
 for the service definition. This is used by Envoy as a client when
 
-.. code-block:: yaml
-
-    name: some_runtime_layer_name
-    config_source:
-      api_config_source:
-        api_type: GRPC
-        grpc_services:
-        - envoy_grpc:
-            cluster_name: some_xds_cluster
+.. yamlinclude:: _include/xds_api/grpc-config-sources.yaml
+    :path: layered_runtime.layers[name=rtds].rtds_layer
 
 is set inside the :ref:`rtds_layer <envoy_v3_api_field_config.bootstrap.v3.RuntimeLayer.rtds_layer>`
 field.
@@ -149,12 +132,8 @@ See :repo:`cds.proto
 <api/envoy/service/cluster/v3/cds.proto>`
 for the service definition. This is used by Envoy as a client when
 
-.. code-block:: yaml
-
-    cds_config:
-      api_config_source:
-        api_type: REST
-        cluster_names: [some_xds_cluster]
+.. yamlinclude:: _include/xds_api/rest-config-sources.yaml
+    :path: dynamic_resources.cds_config
 
 is set in the :ref:`dynamic_resources
 <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.dynamic_resources>` of the :ref:`Bootstrap
@@ -166,12 +145,8 @@ See :repo:`eds.proto
 <api/envoy/service/endpoint/v3/eds.proto>`
 for the service definition. This is used by Envoy as a client when
 
-.. code-block:: yaml
-
-    eds_config:
-      api_config_source:
-        api_type: REST
-        cluster_names: [some_xds_cluster]
+.. yamlinclude:: _include/xds_api/rest-config-sources.yaml
+    :path: static_resources.clusters[name=service].eds_cluster_config.eds_config
 
 is set in the :ref:`eds_cluster_config
 <envoy_v3_api_field_config.cluster.v3.Cluster.eds_cluster_config>` field of the :ref:`Cluster
@@ -183,12 +158,8 @@ See :repo:`lds.proto
 <api/envoy/service/listener/v3/lds.proto>`
 for the service definition. This is used by Envoy as a client when
 
-.. code-block:: yaml
-
-    lds_config:
-      api_config_source:
-        api_type: REST
-        cluster_names: [some_xds_cluster]
+.. yamlinclude:: _include/xds_api/rest-config-sources.yaml
+    :path: dynamic_resources.lds_config
 
 is set in the :ref:`dynamic_resources
 <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.dynamic_resources>` of the :ref:`Bootstrap
@@ -200,13 +171,12 @@ See :repo:`rds.proto
 <api/envoy/service/route/v3/rds.proto>`
 for the service definition. This is used by Envoy as a client when
 
-.. code-block:: yaml
-
-    route_config_name: some_route_name
-    config_source:
-      api_config_source:
-        api_type: REST
-        cluster_names: [some_xds_cluster]
+.. yamlinclude:: _include/xds_api/rest-config-sources.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.rds
 
 is set in the :ref:`rds
 <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.rds>` field of the :ref:`HttpConnectionManager
@@ -265,18 +235,13 @@ is set in the :ref:`dynamic_resources
 When this is set, any of the configuration sources :ref:`above <v3_grpc_streaming_endpoints>` can
 be set to use the ADS channel. For example, a LDS config could be changed from
 
-.. code-block:: yaml
-
-    lds_config:
-      api_config_source:
-        api_type: REST
-        cluster_names: [some_xds_cluster]
+.. yamlinclude:: _include/xds_api/rest-config-sources.yaml
+    :path: dynamic_resources.lds_config
 
 to
 
-.. code-block:: yaml
-
-    lds_config: {ads: {}}
+.. yamlinclude:: _include/xds_api/ads-lds-config.yaml
+    :path: dynamic_resources.lds_config
 
 with the effect that the LDS stream will be directed to *some_ads_cluster* over
 the shared ADS channel.

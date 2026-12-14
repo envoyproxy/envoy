@@ -244,6 +244,7 @@ envoy_cc_test(
         },
     },
     deps = [
+        "//envoy/config:worker_config_update_notifier_interface",
         "//source/common/config:utility_lib",
         "//source/common/http:rds_lib",
         "//source/common/json:json_loader_lib",
@@ -325,6 +326,7 @@ envoy_cc_test(
     },
     deps = [
         "//envoy/config:subscription_interface",
+        "//envoy/config:worker_config_update_notifier_interface",
         "//envoy/init:manager_interface",
         "//source/common/config:api_version_lib",
         "//source/common/config:null_grpc_mux_lib",
@@ -800,6 +802,7 @@ envoy_cc_test(
         },
     },
     deps = [
+        "//source/common/network:address_lib",
         "//source/common/router:router_lib",
         "//test/common/http:common_lib",
         "//test/common/memory:memory_test_utility_lib",
