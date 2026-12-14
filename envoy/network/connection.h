@@ -487,12 +487,13 @@ public:
   virtual std::optional<uint64_t> congestionWindowInBytes() const PURE;
 
   /**
-   * @return the number of bytes written to this connection that it has not yet handed to the
-   * transport socket. Zero means everything written so far has reached the transport socket; the
-   * kernel's send buffer is not included. Unset if the connection does not buffer writes itself,
-   * or once it has closed, since closing discards whatever was left unwritten.
+   * @return the number of bytes in this connection's own write buffer: bytes that have passed the
+   * write filters but that the connection has not yet handed to the transport socket. Bytes a write
+   * filter is still holding, and the kernel's send buffer, are not counted. Unset if the connection
+   * does not buffer writes itself, such as a QUIC connection, or once it has closed, since closing
+   * discards whatever was left unwritten.
    */
-  virtual std::optional<uint64_t> writeBufferLength() const PURE;
+  virtual std::optional<uint64_t> writeBufferLength() const { return {}; }
 };
 
 using ConnectionPtr = std::unique_ptr<Connection>;

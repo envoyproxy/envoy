@@ -297,11 +297,12 @@ public:
   virtual bool aboveHighWatermark() = 0;
 
   /**
-   * Returns the number of bytes the connection still has to hand to its transport socket. Unlike
-   * the buffer NetworkFilter::onWrite sees, this is the connection's own write buffer. Zero means
-   * everything written so far has reached the transport socket; the kernel's send buffer is not
-   * included. Returns std::nullopt if the connection doesn't report it, such as a QUIC connection,
-   * or once it has closed, which discards whatever was unwritten.
+   * Returns the number of bytes in the connection's own write buffer: bytes that have passed the
+   * write filters but that the connection has not yet handed to its transport socket. Unlike the
+   * buffer NetworkFilter::onWrite sees, this is the connection's buffer. Bytes a write filter is
+   * still holding, and the kernel's send buffer, are not counted. Returns std::nullopt if the
+   * connection doesn't report it, such as a QUIC connection, or once it has closed, which discards
+   * whatever was unwritten.
    */
   virtual std::optional<uint64_t> getConnectionWriteBufferLength() = 0;
 
@@ -309,7 +310,8 @@ public:
    * Asks Envoy to call NetworkFilter::onWriteBufferDrained after writes to the transport socket
    * leave the connection's write buffer empty. Calling it again has no further effect. A buffer
    * that is already empty raises no event, so check getConnectionWriteBufferLength after enabling.
-   * Returns false if the connection doesn't report its write buffer.
+   * Returns false if the connection doesn't report its write buffer, such as a QUIC connection, or
+   * has closed.
    */
   virtual bool enableWriteBufferDrainedEvents() = 0;
 
@@ -395,8 +397,9 @@ public:
   virtual void onBelowWriteBufferLowWatermark() {}
 
   /**
-   * Called after a write to the transport socket leaves the connection's write buffer empty, once
-   * NetworkFilterHandle::enableWriteBufferDrainedEvents has been called.
+   * Called after a write to the transport socket leaves the connection's own write buffer empty,
+   * once NetworkFilterHandle::enableWriteBufferDrainedEvents has been called. Bytes a write filter
+   * is still holding are not in that buffer.
    *
    * Envoy delivers it on the worker thread from its event loop, after the write and any callback it
    * ran inside have returned, so it never runs inside another callback of this filter. Writes that

@@ -3532,40 +3532,36 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, WriteBufferDrainedEventsFollow
   std::optional<uint64_t> buffered = 0;
   ON_CALL(connection_, writeBufferLength()).WillByDefault(testing::ReturnPointee(&buffered));
   Network::Connection::BytesSentCb bytes_sent;
-  // Enabling twice registers one callback.
+  // Enabling twice registers one bytes-sent callback and creates one delivery callback.
+  auto* drained_cb = new NiceMock<Event::MockSchedulableCallback>(&worker_thread_dispatcher_);
   EXPECT_CALL(connection_, addBytesSentCallback(testing::_))
       .WillOnce(testing::SaveArg<0>(&bytes_sent));
   EXPECT_TRUE(
       envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(filterPtr()));
   EXPECT_TRUE(
       envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(filterPtr()));
-  std::vector<Event::PostCb> posted;
-  EXPECT_CALL(worker_thread_dispatcher_, post(testing::_)).WillRepeatedly([&](Event::PostCb cb) {
-    posted.push_back(std::move(cb));
-  });
+  EXPECT_CALL(worker_thread_dispatcher_, post(testing::_)).Times(0);
 
-  // A write that leaves bytes behind posts nothing.
+  // A write that leaves bytes behind schedules nothing.
   buffered = 5;
+  EXPECT_CALL(*drained_cb, scheduleCallbackCurrentIteration()).Times(0);
   EXPECT_TRUE(bytes_sent(10));
-  EXPECT_TRUE(posted.empty());
-  // Writes that empty the buffer share one post, and the event waits for it to run.
+  testing::Mock::VerifyAndClearExpectations(drained_cb);
+  // Writes that empty the buffer schedule the delivery, and the event waits for it to run.
   buffered = 0;
   EXPECT_TRUE(bytes_sent(5));
   EXPECT_TRUE(bytes_sent(1));
-  ASSERT_EQ(1u, posted.size());
   EXPECT_EQ(0u, g_write_buffer_drained_calls);
-  posted[0]();
+  drained_cb->invokeCallback();
   EXPECT_EQ(1u, g_write_buffer_drained_calls);
-  // The next write that empties the buffer posts again.
+  // The next write that empties the buffer schedules it again.
   EXPECT_TRUE(bytes_sent(2));
-  ASSERT_EQ(2u, posted.size());
-  posted[1]();
+  drained_cb->invokeCallback();
   EXPECT_EQ(2u, g_write_buffer_drained_calls);
 
-  // Once the filter is gone, the callback unregisters itself without posting.
+  // Once the filter is gone, the bytes-sent callback unregisters itself.
   filter_.reset();
   EXPECT_FALSE(bytes_sent(5));
-  EXPECT_EQ(2u, posted.size());
   EXPECT_EQ(2u, g_write_buffer_drained_calls);
 }
 
@@ -3580,27 +3576,24 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest,
   ON_CALL(connection_, writeBufferLength())
       .WillByDefault(testing::Return(std::optional<uint64_t>(0)));
   Network::Connection::BytesSentCb bytes_sent;
+  auto* drained_cb = new NiceMock<Event::MockSchedulableCallback>(&worker_thread_dispatcher_);
   EXPECT_CALL(connection_, addBytesSentCallback(testing::_))
       .WillOnce(testing::SaveArg<0>(&bytes_sent));
   ASSERT_TRUE(
       envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(filterPtr()));
   g_bytes_sent_during_read = &bytes_sent;
-  Event::PostCb posted;
-  EXPECT_CALL(worker_thread_dispatcher_, post(testing::_)).WillOnce([&](Event::PostCb cb) {
-    posted = std::move(cb);
-  });
 
   Buffer::OwnedImpl data("query");
   EXPECT_EQ(Network::FilterStatus::Continue, filter_->onData(data, false));
   g_bytes_sent_during_read = nullptr;
   EXPECT_EQ(0u, g_write_buffer_drained_calls_during_read);
   EXPECT_EQ(0u, g_write_buffer_drained_calls);
-  ASSERT_NE(nullptr, posted);
-  posted();
+  ASSERT_TRUE(drained_cb->enabled_);
+  drained_cb->invokeCallback();
   EXPECT_EQ(1u, g_write_buffer_drained_calls);
 }
 
-// The posted delivery checks the connection again, since it can change before the post runs.
+// The scheduled delivery checks the connection again, since it can change before it runs.
 TEST_F(DynamicModuleNetworkFilterAbiCallbackTest,
        WriteBufferDrainedEventRechecksTheConnectionWhenDelivered) {
   filter_config_->on_network_filter_write_buffer_drained_ = testOnWriteBufferDrained;
@@ -3608,22 +3601,19 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest,
   std::optional<uint64_t> buffered = 0;
   ON_CALL(connection_, writeBufferLength()).WillByDefault(testing::ReturnPointee(&buffered));
   Network::Connection::BytesSentCb bytes_sent;
+  auto* drained_cb = new NiceMock<Event::MockSchedulableCallback>(&worker_thread_dispatcher_);
   EXPECT_CALL(connection_, addBytesSentCallback(testing::_))
       .WillOnce(testing::SaveArg<0>(&bytes_sent));
   ASSERT_TRUE(
       envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(filterPtr()));
-  std::vector<Event::PostCb> posted;
-  EXPECT_CALL(worker_thread_dispatcher_, post(testing::_)).WillRepeatedly([&](Event::PostCb cb) {
-    posted.push_back(std::move(cb));
-  });
-  // Empties the buffer, then changes the connection before the posted delivery runs.
+  // Empties the buffer, then changes the connection before the scheduled delivery runs. The mock
+  // connection raises no close event, so only the check at delivery holds the event back.
   const auto deliver_after = [&](const std::function<void()>& change) {
-    const size_t before = posted.size();
     buffered = 0;
     EXPECT_TRUE(bytes_sent(1));
-    ASSERT_EQ(before + 1, posted.size());
+    ASSERT_TRUE(drained_cb->enabled_);
     change();
-    posted.back()();
+    drained_cb->invokeCallback();
   };
 
   deliver_after([&] { buffered = 4; });
@@ -3653,19 +3643,43 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, WriteBufferDrainedEventDropped
   ON_CALL(connection_, writeBufferLength())
       .WillByDefault(testing::Return(std::optional<uint64_t>(0)));
   Network::Connection::BytesSentCb bytes_sent;
+  testing::MockFunction<void()> drained_cb_destroyed;
+  auto* drained_cb = new NiceMock<Event::MockSchedulableCallback>(&worker_thread_dispatcher_,
+                                                                  &drained_cb_destroyed);
   EXPECT_CALL(connection_, addBytesSentCallback(testing::_))
       .WillOnce(testing::SaveArg<0>(&bytes_sent));
   ASSERT_TRUE(
       envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(filterPtr()));
-  Event::PostCb posted;
-  EXPECT_CALL(worker_thread_dispatcher_, post(testing::_)).WillOnce([&](Event::PostCb cb) {
-    posted = std::move(cb);
-  });
   EXPECT_TRUE(bytes_sent(1));
-  ASSERT_NE(nullptr, posted);
+  ASSERT_TRUE(drained_cb->enabled_);
 
+  // The filter owns the scheduled delivery, so it goes with the filter.
+  EXPECT_CALL(drained_cb_destroyed, Call());
   filter_.reset();
-  posted();
+  EXPECT_EQ(0u, g_write_buffer_drained_calls);
+}
+
+// Closing the connection cancels a scheduled delivery, and later writes schedule nothing.
+TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, WriteBufferDrainedEventCancelledOnClose) {
+  filter_config_->on_network_filter_write_buffer_drained_ = testOnWriteBufferDrained;
+  g_write_buffer_drained_calls = 0;
+  ON_CALL(connection_, writeBufferLength())
+      .WillByDefault(testing::Return(std::optional<uint64_t>(0)));
+  Network::Connection::BytesSentCb bytes_sent;
+  testing::MockFunction<void()> drained_cb_destroyed;
+  auto* drained_cb = new NiceMock<Event::MockSchedulableCallback>(&worker_thread_dispatcher_,
+                                                                  &drained_cb_destroyed);
+  EXPECT_CALL(connection_, addBytesSentCallback(testing::_))
+      .WillOnce(testing::SaveArg<0>(&bytes_sent));
+  ASSERT_TRUE(
+      envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(filterPtr()));
+  EXPECT_TRUE(bytes_sent(1));
+  ASSERT_TRUE(drained_cb->enabled_);
+
+  EXPECT_CALL(drained_cb_destroyed, Call());
+  filter_->onEvent(Network::ConnectionEvent::RemoteClose);
+  testing::Mock::VerifyAndClearExpectations(&drained_cb_destroyed);
+  EXPECT_TRUE(bytes_sent(1));
   EXPECT_EQ(0u, g_write_buffer_drained_calls);
 }
 

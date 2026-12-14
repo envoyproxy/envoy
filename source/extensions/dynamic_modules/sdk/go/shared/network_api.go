@@ -43,7 +43,8 @@ type NetworkFilter interface {
 	OnBelowWriteBufferLowWatermark()
 
 	// OnWriteBufferDrained is called after a write to the transport socket leaves the connection's
-	// write buffer empty, once NetworkFilterHandle.EnableWriteBufferDrainedEvents has been called.
+	// own write buffer empty, once NetworkFilterHandle.EnableWriteBufferDrainedEvents has been
+	// called. Bytes a write filter is still holding are not in that buffer.
 	//
 	// Envoy delivers it on the worker thread from its event loop, after the write and any callback
 	// it ran inside have returned, so it never runs inside another callback of this filter. Writes

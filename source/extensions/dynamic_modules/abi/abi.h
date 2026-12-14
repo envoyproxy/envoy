@@ -4836,8 +4836,9 @@ void envoy_dynamic_module_on_network_filter_below_write_buffer_low_watermark(
 
 /**
  * envoy_dynamic_module_on_network_filter_write_buffer_drained is called after a write to the
- * transport socket leaves the connection's write buffer empty, once the module has called
- * envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events.
+ * transport socket leaves the connection's own write buffer empty, once the module has called
+ * envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events. Bytes a write
+ * filter is still holding are not in that buffer, so they don't hold the event back.
  *
  * It is delivered on the connection's worker thread from the dispatcher, after the write and the
  * callbacks it ran inside have returned, so it never runs inside another event hook of the same
@@ -6301,11 +6302,11 @@ bool envoy_dynamic_module_callback_network_filter_above_high_watermark(
 
 /**
  * envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length is called by the
- * module to get the number of bytes the connection still has to hand to its transport socket.
- * Unlike envoy_dynamic_module_callback_network_filter_get_write_buffer_size, which is the data
- * passing through this filter's write callback, this is the connection's own buffer. Zero means
- * everything written so far has reached the transport socket; the kernel's send buffer is not
- * included.
+ * module to get the number of bytes in the connection's own write buffer: bytes that have passed
+ * the write filters but that the connection has not yet handed to its transport socket. Unlike
+ * envoy_dynamic_module_callback_network_filter_get_write_buffer_size, which is the data passing
+ * through this filter's write callback, this is the connection's buffer. Bytes a write filter is
+ * still holding, and the kernel's send buffer, are not counted.
  *
  * Call it on the connection's worker thread, from within a network filter callback.
  *

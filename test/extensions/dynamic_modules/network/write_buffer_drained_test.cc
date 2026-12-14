@@ -2,7 +2,6 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <vector>
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/buffer/watermark_buffer.h"
@@ -68,8 +67,7 @@ void onDrainedThatWrites(envoy_dynamic_module_type_network_filter_envoy_ptr filt
 
 // A dynamic module network filter on a real ConnectionImpl. The transport socket and the
 // dispatcher are mocks, as in MockTransportConnectionImplTest, so each test drives the writes,
-// reads and closes itself, and the dispatcher queues the posted deliveries until the test runs
-// them.
+// reads and closes itself, and the scheduled delivery runs only when the test runs it.
 class WriteBufferDrainedConnectionTest : public Event::TestUsingSimulatedTime,
                                          public testing::Test {
 public:
@@ -115,24 +113,27 @@ public:
         Network::TransportSocketPtr(transport_socket_), stream_info_, true);
     EXPECT_CALL(dispatcher_, pushTrackedObject(_)).Times(AnyNumber());
     EXPECT_CALL(dispatcher_, popTrackedObject(_)).Times(AnyNumber());
-    EXPECT_CALL(dispatcher_, post(_)).WillRepeatedly([this](Event::PostCb cb) {
-      posted_.push_back(std::move(cb));
-    });
+    // The filter schedules its delivery on a callback of its own rather than posting it.
+    EXPECT_CALL(dispatcher_, post(_)).Times(0);
 
     filter_ = std::make_shared<DynamicModuleNetworkFilter>(config_);
     connection_->addFilter(filter_);
     connection_->initializeReadFilters();
+    // Enabling the event creates the filter's delivery callback, which the filter owns. Closing the
+    // connection destroys it.
+    drained_cb_ =
+        new NiceMock<Event::MockSchedulableCallback>(&dispatcher_, &drained_cb_destroyed_);
+    EXPECT_CALL(drained_cb_destroyed_, Call()).WillOnce([this]() { drained_cb_ = nullptr; });
     ASSERT_TRUE(envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(
         filter_.get()));
   }
 
-  // Runs the posted deliveries, as the dispatcher does once the current call stack has returned.
-  void runPosted() {
-    std::vector<Event::PostCb> posted = std::move(posted_);
-    posted_.clear();
-    for (Event::PostCb& callback : posted) {
-      callback();
-    }
+  bool deliveryScheduled() const { return drained_cb_ != nullptr && drained_cb_->enabled_; }
+
+  // Runs the scheduled delivery, as the dispatcher does once the current call stack has returned.
+  void runDelivery() {
+    ASSERT_TRUE(deliveryScheduled());
+    drained_cb_->invokeCallback();
   }
 
   // Writes data that the transport socket takes in full on the next write event, and runs it.
@@ -161,19 +162,21 @@ public:
   Event::MockDispatcher dispatcher_{"worker_0"};
   StreamInfo::StreamInfoImpl stream_info_;
   DynamicModuleNetworkFilterConfigSharedPtr config_;
+  // Declared before the filter, which owns the delivery callback that calls it when destroyed.
+  testing::MockFunction<void()> drained_cb_destroyed_;
+  // The filter's delivery callback, or null once it has been destroyed.
+  Event::MockSchedulableCallback* drained_cb_{};
   std::shared_ptr<DynamicModuleNetworkFilter> filter_;
   std::unique_ptr<Network::ConnectionImpl> connection_;
   Network::MockTransportSocket* transport_socket_{};
   Event::MockFileEvent* file_event_{};
   Event::FileReadyCb file_ready_cb_;
-  std::vector<Event::PostCb> posted_;
 };
 
 TEST_F(WriteBufferDrainedConnectionTest, DeliveredAfterTheWriteThatEmptiesTheBuffer) {
   writeAndFlush("abc");
   EXPECT_EQ(0u, g_drained_events);
-  ASSERT_EQ(1u, posted_.size());
-  runPosted();
+  runDelivery();
   EXPECT_EQ(1u, g_drained_events);
 }
 
@@ -193,47 +196,43 @@ TEST_F(WriteBufferDrainedConnectionTest, AFlushInsideTheReadHookIsDeliveredAfter
 
   EXPECT_EQ(0u, g_drained_events_seen_in_read);
   EXPECT_EQ(0u, g_drained_events);
-  ASSERT_EQ(1u, posted_.size());
-  runPosted();
+  runDelivery();
   EXPECT_EQ(1u, g_drained_events);
 }
 
-// The event's own write is flushed at once, inside the event. The delivery that is running no
-// longer counts as pending, so that drain posts the next event.
-TEST_F(WriteBufferDrainedConnectionTest, ADrainInsideTheEventPostsTheNextOne) {
+// The event's own write is flushed at once, inside the event. The delivery that is running is no
+// longer scheduled, so that drain schedules the next event.
+TEST_F(WriteBufferDrainedConnectionTest, ADrainInsideTheEventSchedulesTheNextOne) {
   config_->on_network_filter_write_buffer_drained_ = onDrainedThatWrites;
   writeAndFlush("abc");
-  ASSERT_EQ(1u, posted_.size());
   EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write))
       .WillOnce(Invoke(file_ready_cb_))
       .WillRepeatedly(Return());
   EXPECT_CALL(*transport_socket_, doWrite(_, _)).WillOnce(Invoke(simulateSuccessfulWrite));
-  runPosted();
+  runDelivery();
   EXPECT_EQ(1u, g_drained_events);
-  ASSERT_EQ(1u, posted_.size());
-  runPosted();
+  runDelivery();
   EXPECT_EQ(2u, g_drained_events);
 }
 
 TEST_F(WriteBufferDrainedConnectionTest, WritesBeforeTheDeliveryShareOneEvent) {
   writeAndFlush("abc");
   writeAndFlush("def");
-  ASSERT_EQ(1u, posted_.size());
-  runPosted();
+  runDelivery();
   EXPECT_EQ(1u, g_drained_events);
+  EXPECT_FALSE(deliveryScheduled());
 }
 
 TEST_F(WriteBufferDrainedConnectionTest, BytesWrittenBeforeTheDeliveryHoldItBack) {
   writeAndFlush("abc");
   writeWithoutFlush("def");
-  runPosted();
+  runDelivery();
   EXPECT_EQ(0u, g_drained_events);
 
-  // The write that empties the buffer again posts a new delivery.
+  // The write that empties the buffer schedules the delivery again.
   EXPECT_CALL(*transport_socket_, doWrite(_, _)).WillOnce(Invoke(simulateSuccessfulWrite));
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
-  ASSERT_EQ(1u, posted_.size());
-  runPosted();
+  runDelivery();
   EXPECT_EQ(1u, g_drained_events);
 }
 
@@ -242,26 +241,28 @@ TEST_F(WriteBufferDrainedConnectionTest, NotDeliveredDuringOrAfterAFlushWriteClo
   writeWithoutFlush("def");
   connection_->close(Network::ConnectionCloseType::FlushWrite);
   EXPECT_EQ(Network::Connection::State::Closing, connection_->state());
-  runPosted();
+  runDelivery();
   EXPECT_EQ(0u, g_drained_events);
 
-  // The flush that empties the buffer closes the connection and posts nothing.
+  // The flush that empties the buffer closes the connection, which destroys the callback.
   EXPECT_CALL(*transport_socket_, doWrite(_, _)).WillOnce(Invoke(simulateSuccessfulWrite));
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
   EXPECT_EQ(Network::Connection::State::Closed, connection_->state());
-  EXPECT_TRUE(posted_.empty());
+  EXPECT_EQ(nullptr, drained_cb_);
   EXPECT_EQ(0u, g_drained_events);
 }
 
 TEST_F(WriteBufferDrainedConnectionTest, NotDeliveredWhileAFlushWriteAndDelayCloseWaits) {
   connection_->setDelayedCloseTimeout(std::chrono::milliseconds(100));
   writeAndFlush("abc");
+  // Nothing was left to write, so the close arms the delayed close timer and the connection waits
+  // out the delay with an empty buffer.
+  auto* delayed_close_timer = new NiceMock<Event::MockTimer>(&dispatcher_);
+  EXPECT_CALL(*delayed_close_timer, enableTimer(std::chrono::milliseconds(100), _));
   connection_->close(Network::ConnectionCloseType::FlushWriteAndDelay);
-  // Nothing was left to write, so the connection waits out the delay with an empty buffer.
   EXPECT_EQ(Network::Connection::State::Closing, connection_->state());
   EXPECT_EQ(std::optional<uint64_t>(0), connection_->writeBufferLength());
-  ASSERT_EQ(1u, posted_.size());
-  runPosted();
+  runDelivery();
   EXPECT_EQ(0u, g_drained_events);
 }
 
@@ -272,8 +273,10 @@ TEST_F(WriteBufferDrainedConnectionTest, NotDeliveredAfterANoFlushClose) {
   EXPECT_CALL(*transport_socket_, doWrite(_, true)).WillOnce(Invoke(simulateSuccessfulWrite));
   connection_->close(Network::ConnectionCloseType::NoFlush);
   EXPECT_EQ(Network::Connection::State::Closed, connection_->state());
-  ASSERT_EQ(1u, posted_.size());
-  runPosted();
+  // The close destroyed the scheduled delivery, and the event can't be enabled again.
+  EXPECT_EQ(nullptr, drained_cb_);
+  EXPECT_FALSE(envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(
+      filter_.get()));
   EXPECT_EQ(0u, g_drained_events);
 }
 
@@ -288,8 +291,7 @@ TEST_F(WriteBufferDrainedConnectionTest, NotDeliveredAfterThePeerResets) {
       });
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
   EXPECT_EQ(Network::Connection::State::Closed, connection_->state());
-  ASSERT_EQ(1u, posted_.size());
-  runPosted();
+  EXPECT_EQ(nullptr, drained_cb_);
   EXPECT_EQ(0u, g_drained_events);
 }
 
@@ -303,8 +305,7 @@ TEST_F(WriteBufferDrainedConnectionTest, NotDeliveredAfterTheTransportSocketClos
   });
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
   EXPECT_EQ(Network::Connection::State::Closed, connection_->state());
-  ASSERT_EQ(1u, posted_.size());
-  runPosted();
+  EXPECT_EQ(nullptr, drained_cb_);
   EXPECT_EQ(0u, g_drained_events);
 }
 
@@ -320,8 +321,7 @@ TEST_F(WriteBufferDrainedConnectionTest, NotDeliveredOnceBothSidesHalfClose) {
   connection_->write(end_of_stream, true);
   EXPECT_EQ(Network::Connection::State::Open, connection_->state());
   EXPECT_EQ(std::optional<uint64_t>(0), connection_->writeBufferLength());
-  ASSERT_EQ(1u, posted_.size());
-  runPosted();
+  runDelivery();
   EXPECT_EQ(0u, g_drained_events);
 }
 

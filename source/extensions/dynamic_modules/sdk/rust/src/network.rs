@@ -222,8 +222,9 @@ pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
   /// A typical implementation would call `envoy_filter.read_disable(false)` to resume reading
   /// from the downstream connection.
   fn on_below_write_buffer_low_watermark(&mut self, _envoy_filter: &mut ENF) {}
-  /// This is called after a write to the transport socket leaves the connection's write buffer
-  /// empty, once [`EnvoyNetworkFilter::enable_write_buffer_drained_events`] has been called.
+  /// This is called after a write to the transport socket leaves the connection's own write
+  /// buffer empty, once [`EnvoyNetworkFilter::enable_write_buffer_drained_events`] has been called.
+  /// Bytes a write filter is still holding are not in that buffer.
   ///
   /// Envoy delivers it on the worker thread from its event loop, after the write and any callback
   /// it ran inside have returned, so it never runs inside another callback of this filter. A
@@ -757,17 +758,18 @@ pub trait EnvoyNetworkFilter {
 
   /// Check if the connection is currently above the high watermark.
   fn above_high_watermark(&self) -> bool;
-  /// Get the number of bytes the connection still has to hand to its transport socket. Unlike
-  /// the write buffer this filter sees in [`NetworkFilter::on_write`], this is the connection's
-  /// own buffer. Zero means everything written so far has reached the transport socket; the
-  /// kernel's send buffer is not included. None if the connection doesn't report it, such as a
-  /// QUIC connection, or once it has closed, which discards whatever was unwritten.
+  /// Get the number of bytes in the connection's own write buffer: bytes that have passed the
+  /// write filters but that the connection has not yet handed to its transport socket. Unlike the
+  /// write buffer this filter sees in [`NetworkFilter::on_write`], this is the connection's
+  /// buffer. Bytes a write filter is still holding, and the kernel's send buffer, are not counted.
+  /// None if the connection doesn't report it, such as a QUIC connection, or once it has closed,
+  /// which discards whatever was unwritten.
   fn get_connection_write_buffer_length(&self) -> Option<u64>;
   /// Ask Envoy to call [`NetworkFilter::on_write_buffer_drained`] after writes to the transport
   /// socket leave the connection's write buffer empty. Calling it again has no further
   /// effect. A buffer that is already empty raises no event, so check
   /// [`EnvoyNetworkFilter::get_connection_write_buffer_length`] after enabling. Returns false if
-  /// the connection doesn't report its write buffer.
+  /// the connection doesn't report its write buffer, such as a QUIC connection, or has closed.
   fn enable_write_buffer_drained_events(&mut self) -> bool;
 
   /// Create a new implementation of the [`EnvoyNetworkFilterScheduler`] trait.
@@ -2459,8 +2461,8 @@ ffi_export! {
     filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
   ) {
     let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
-    // Envoy posts this event to the worker's dispatcher instead of raising it from the write path,
-    // so no other callback of this filter is running and this is the only reference to it.
+    // Envoy delivers this event from the worker's dispatcher instead of raising it from the write
+    // path, so no other callback of this filter is running when it starts.
     let filter = unsafe { &mut *filter };
     filter.on_write_buffer_drained(&mut EnvoyNetworkFilterImpl::new(envoy_ptr));
   }

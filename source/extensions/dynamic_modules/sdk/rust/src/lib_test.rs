@@ -7684,10 +7684,12 @@ fn test_catch_unwind_network_write_buffer_drained() {
   NetworkFilter::on_write_buffer_drained(&mut wrapper, &mut envoy_filter);
   assert_eq!(DRAINED_CALLS.with(std::cell::Cell::get), 2);
 
-  // A panic in the event is caught, and the filter isn't called again.
+  // A panic in the event is caught and closes the connection, and the filter isn't called again.
   DRAINED_CALLS.with(|calls| calls.set(0));
+  NETWORK_CLOSE_CALLED.store(false, std::sync::atomic::Ordering::SeqCst);
   let mut wrapper = CatchUnwind::new(DrainedFilter { panic: true });
   NetworkFilter::on_write_buffer_drained(&mut wrapper, &mut envoy_filter);
+  assert!(NETWORK_CLOSE_CALLED.load(std::sync::atomic::Ordering::SeqCst));
   NetworkFilter::on_write_buffer_drained(&mut wrapper, &mut envoy_filter);
   assert_eq!(DRAINED_CALLS.with(std::cell::Cell::get), 1);
 }

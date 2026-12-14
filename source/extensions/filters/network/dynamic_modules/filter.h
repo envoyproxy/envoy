@@ -5,6 +5,7 @@
 #include <string>
 
 #include "envoy/access_log/access_log.h"
+#include "envoy/event/schedulable_cb.h"
 #include "envoy/event/timer.h"
 #include "envoy/http/async_client.h"
 #include "envoy/network/connection.h"
@@ -52,9 +53,10 @@ public:
 
   /**
    * Starts calling the module's write buffer drained event after writes to the transport socket
-   * that leave the connection's write buffer empty. The event is posted to the worker's dispatcher
-   * rather than raised from the write, so it never runs inside another of this filter's hooks.
-   * @return false if the connection does not report its write buffer.
+   * that leave the connection's write buffer empty. The event is scheduled on the worker's
+   * dispatcher rather than raised from the write, so it never runs inside another of this filter's
+   * hooks.
+   * @return false if the connection does not report its write buffer, or has closed.
    */
   bool enableWriteBufferDrainedEvents();
 
@@ -260,10 +262,10 @@ private:
   void destroy();
 
   /**
-   * Called from a bytes-sent callback. Posts one write buffer drained delivery to the dispatcher if
-   * the write left the connection's write buffer empty and none is pending yet.
+   * Called from a bytes-sent callback. Schedules the write buffer drained delivery if the write
+   * left the connection's write buffer empty.
    */
-  void postWriteBufferDrained();
+  void scheduleWriteBufferDrained();
 
   /**
    * Runs from the dispatcher. Calls the module's write buffer drained event only if the connection
@@ -287,8 +289,6 @@ private:
 
   bool destroyed_ = false;
   bool write_buffer_drained_events_enabled_ = false;
-  // A write buffer drained delivery is posted and hasn't run yet.
-  bool write_buffer_drained_posted_ = false;
   // The end of stream this filter has seen in each direction. A connection whose two directions
   // have both ended can still be Open until it closes, so no write buffer drained event is
   // delivered once both are set. A read filter ahead of this one that stops iteration on the last
@@ -303,6 +303,11 @@ private:
   bool new_connection_passed_to_module_ = false;
 
   Event::TimerPtr access_log_flush_timer_;
+
+  // Delivers the write buffer drained event. Created when the module enables the event and reset
+  // when the connection closes. Scheduling it again before it runs has no further effect, so the
+  // writes before one delivery share it.
+  Event::SchedulableCallbackPtr write_buffer_drained_callback_;
 
   // Worker dispatcher published at callback-init, cleared on destroy. Read via `dispatcher()`.
   std::atomic<Event::Dispatcher*> cached_dispatcher_{nullptr};
