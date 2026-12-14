@@ -1962,6 +1962,7 @@ typed_config:
 // The overload manager of a running Envoy has no point with the name, so the listener and with it
 // Envoy fail to start.
 TEST_P(DynamicModulesLoadShedPointIntegrationTest, UnknownFilterLoadShedPointFailsTheListener) {
+  DISABLE_IF_ADMIN_DISABLED;
   setUpLoadShedPoints(/*bypass_overload_manager=*/false);
   nameFilterLoadShedPoint("test.unknown_load_shed_point");
   EXPECT_DEATH(initializeFilter("load_shed_point", "test.dynamic_module_load_shed_point"),

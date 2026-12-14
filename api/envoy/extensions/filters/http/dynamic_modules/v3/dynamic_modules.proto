@@ -84,7 +84,7 @@ message DynamicModuleFilter {
   // :ref:`load shed point <config_overload_manager_load_shed_points>` at which the client sheds the
   // streams of this filter before it calls into the module for them.
   //
-  // The point can be any name in :ref:`loadshed_points
+  // The point can be any name in the :ref:`load shed points
   // <envoy_v3_api_field_config.overload.v3.OverloadManager.loadshed_points>`, such as a point of
   // its own with a trigger on a :ref:`dynamic module resource monitor
   // <envoy_v3_api_msg_extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor>`
