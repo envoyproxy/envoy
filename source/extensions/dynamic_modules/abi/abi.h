@@ -719,9 +719,10 @@ typedef void* envoy_dynamic_module_type_load_shed_point_envoy_ptr;
  */
 typedef struct envoy_dynamic_module_type_memory_usage {
   // The bytes that the module has reserved for its allocations, which its memory limit caps. This
-  // can exceed its live allocations by the memory that its allocator holds in reserve. A module
-  // without a memory limit, or one that does not reserve memory for its allocations, reports its
-  // best count of the heap bytes that it holds.
+  // can exceed its live allocations by the memory that its allocator holds in reserve, such as the
+  // idle credit of each thread in the Rust SDK's TrackingAllocator, up to two batches of 64 KiB per
+  // active thread without a limit. A module without a memory limit, or one that does not reserve
+  // memory for its allocations, reports its best count of the heap bytes that it holds.
   uint64_t reserved_bytes;
   // The allocations that the module refused under its memory limit since it was loaded.
   uint64_t refused_allocations;
@@ -777,23 +778,33 @@ bool envoy_dynamic_module_on_program_get_memory_usage(
     envoy_dynamic_module_type_memory_usage* usage);
 
 /**
- * envoy_dynamic_module_on_program_set_memory_limit is called by Envoy to set the memory limit that
- * the module enforces, which the memory_limit_bytes field of DynamicModuleConfig configures.
+ * envoy_dynamic_module_on_program_set_memory_limit is called by Envoy to set or remove the memory
+ * limit that the module enforces, which the memory_limit_bytes field of DynamicModuleConfig
+ * configures.
  *
- * Optional. Envoy calls it only after envoy_dynamic_module_on_program_init succeeded, on every load
- * whose configuration sets a limit, including a load of a module that is already loaded, and
- * before it creates any extension configuration of that load. It calls it on the thread that loads
- * the module, while other threads of the module may allocate and free memory. Envoy calls it while
- * it holds a process-wide lock that loading and unloading any module waits on, so it must return
- * promptly and must not call back into Envoy. The last limit that the module accepts applies, and
- * a load whose configuration sets no limit does not call it. A load whose configuration sets a
- * limit fails when the module does not export this function or this function returns false.
+ * Each configuration that loads the module requests the limit that its memory_limit_bytes holds,
+ * for as long as Envoy keeps that configuration, and the module enforces the strictest limit that
+ * the configurations Envoy keeps request. Envoy calls this function when that limit changes: with a
+ * stricter limit when it loads a configuration that requests one, before it creates any extension
+ * configuration of that load, with a looser limit when it releases the configuration that
+ * requested the strictest one, and with 0 when it releases the last configuration that requests a
+ * limit. Envoy passes 0 only after the module accepted a limit from it, so it never removes a limit
+ * that the module set by itself.
  *
- * @param limit_bytes is the memory limit in bytes, greater than 0. The module refuses any
- * allocation that would make the bytes it counts against the limit exceed it.
- * @return true if the module enforces the limit, false if it does not support memory limits or
- * rejects this one, for example because it already holds more memory than the limit. A module that
- * returns false keeps the limit it enforced before.
+ * Optional. Envoy calls it only after envoy_dynamic_module_on_program_init succeeded, from the
+ * thread that loads or releases a configuration of the module, which can be any thread, while
+ * other threads of the module may allocate and free memory. Envoy calls it while it holds a
+ * process-wide lock that loading and unloading any module waits on, so it must return promptly and
+ * must not call back into Envoy. A load whose configuration requests a stricter limit fails when
+ * the module does not export this function or this function returns false.
+ *
+ * @param limit_bytes is the memory limit in bytes, or 0 to remove the limit that Envoy set. Under a
+ * limit, the module refuses any allocation that would make the bytes it counts against the limit
+ * exceed it.
+ * @return true if the module enforces the limit or removed it, false if it does not support memory
+ * limits or rejects this one, for example because it already holds more memory than the limit. A
+ * module that returns false keeps the limit it enforced before. Envoy logs a looser limit or a
+ * removal that the module refuses and keeps treating the previous limit as applied.
  */
 bool envoy_dynamic_module_on_program_set_memory_limit(uint64_t limit_bytes);
 

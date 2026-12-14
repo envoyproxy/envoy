@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -36,7 +37,7 @@ struct LoadedModule {
   uint32_t references;
   // What the module reported when the snapshot was taken.
   std::optional<MemoryUsage> memory_usage;
-  // The last memory limit that the module accepted, or 0 if it has none.
+  // The memory limit that Envoy applied to the module, or 0 if Envoy applied none.
   uint64_t memory_limit_bytes;
 };
 
@@ -50,10 +51,10 @@ struct ModuleMemoryReport {
   std::optional<uint64_t> reserved_bytes;
   // The allocations that the objects of this name refused since the previous call to
   // takeModuleMemoryReports(), including those of objects released meanwhile.
-  uint64_t new_refused_allocations;
-  // The memory limits of the objects of this name that report their memory, combined with
-  // combineMemoryLimits().
-  uint64_t memory_limit_bytes;
+  uint64_t new_refused_allocations{};
+  // The memory limits that Envoy applied to the objects of this name that report their memory,
+  // combined with combineMemoryLimits().
+  uint64_t memory_limit_bytes{};
 };
 
 /**
@@ -67,16 +68,22 @@ callOnProgramGetMemoryUsage(OnProgramGetMemoryUsageType on_program_get_memory_us
 
 /**
  * @return the memory limit of two groups of loaded objects together, which is the sum of their
- * limits, or 0 if either of them has no limit.
+ * limits saturated at the largest uint64_t, or 0 if either of them has no limit.
  */
 inline uint64_t combineMemoryLimits(uint64_t first, uint64_t second) {
-  return first == 0 || second == 0 ? 0 : first + second;
+  if (first == 0 || second == 0) {
+    return 0;
+  }
+  return first > std::numeric_limits<uint64_t>::max() - second
+             ? std::numeric_limits<uint64_t>::max()
+             : first + second;
 }
 
 /**
  * Records in the process-wide registry of loaded modules that one more DynamicModule holds the
  * loaded object. The first registration of an object records its name and memory usage hook, and
- * reads the hook once so that only the refusals after it count as new. A later registration only
+ * reads the hook once so that only the refusals after it count as new. When the hook reports
+ * nothing then, the first count that it reports later is the baseline. A later registration only
  * counts the reference.
  * @param handle the handle of the loaded object, nullptr for a statically linked module.
  * @param static_module_name the name of a statically linked module, empty otherwise.
@@ -98,29 +105,33 @@ void registerLoadedModule(const void* handle, absl::string_view static_module_na
 void unregisterLoadedModule(const void* handle, absl::string_view static_module_name);
 
 /**
- * Passes a memory limit to a loaded object through its
- * envoy_dynamic_module_on_program_set_memory_limit, and records the limit when the module accepts
- * it. The record outlives the registration of the object, since a module that stays loaded keeps
- * enforcing its limit, until forgetLoadedModuleMemoryLimit() is called for its handle. The registry
- * stays locked while the module runs the hook, so that the recorded limit is the one the module
- * accepted last.
+ * Records that one holder of a registered object requests a memory limit. The object enforces the
+ * strictest limit that its live holders request, so Envoy calls the memory limit hook of the module
+ * only when the request is stricter than the limit that it applied, or when it applied none. A
+ * request that the module rejects is not recorded. The registry stays locked while the module runs
+ * the hook, so that the applied limit is always the one the module accepted last.
  * @param handle the handle of the loaded object, nullptr for a statically linked module.
  * @param static_module_name the name of a statically linked module, empty otherwise.
  * @param on_program_set_memory_limit the memory limit hook of the module.
- * @param limit_bytes the memory limit in bytes.
- * @return whether the module accepted the limit.
+ * @param limit_bytes the requested memory limit in bytes, greater than 0.
+ * @return whether the request is recorded.
  */
-bool setLoadedModuleMemoryLimit(const void* handle, absl::string_view static_module_name,
-                                OnProgramSetMemoryLimitType on_program_set_memory_limit,
-                                uint64_t limit_bytes);
+bool requestLoadedModuleMemoryLimit(const void* handle, absl::string_view static_module_name,
+                                    OnProgramSetMemoryLimitType on_program_set_memory_limit,
+                                    uint64_t limit_bytes);
 
 /**
- * Forgets the memory limit recorded for a handle. The loader calls it when it opens a shared
- * object that was not loaded, since a handle can be reused for another object after the object
- * that had it is unloaded.
- * @param handle the handle of the newly opened object.
+ * Drops a request that requestLoadedModuleMemoryLimit() recorded, when its holder releases the
+ * object. When the strictest remaining request is looser than the limit that Envoy applied, Envoy
+ * raises the limit to it through the memory limit hook, and when no request remains, removes the
+ * limit by passing 0. A module that refuses keeps the limit that Envoy applied before, which is
+ * logged. Can be called from any thread, and must be called before the holder unregisters.
+ * @param handle the handle of the loaded object, nullptr for a statically linked module.
+ * @param static_module_name the name of a statically linked module, empty otherwise.
+ * @param limit_bytes the memory limit that the holder requested.
  */
-void forgetLoadedModuleMemoryLimit(const void* handle);
+void releaseLoadedModuleMemoryLimit(const void* handle, absl::string_view static_module_name,
+                                    uint64_t limit_bytes);
 
 /**
  * @return a snapshot of every object in the registry of loaded modules, with the memory usage that
@@ -131,7 +142,9 @@ std::vector<LoadedModule> loadedModules();
 
 /**
  * @return the memory of the loaded modules, one report per name that has memory or new refusals to
- * report. Each call counts a refusal once, so a process has one caller.
+ * report. Each call counts a refusal once, so it has one consumer per process, the
+ * MemoryStatsReporter of the server, which also calls it when it is destroyed to drop the refusals
+ * that it did not report.
  */
 std::vector<ModuleMemoryReport> takeModuleMemoryReports();
 
