@@ -564,9 +564,11 @@ impl<A: GlobalAlloc + Sync + 'static> ResourceMonitor for MemoryResourceMonitor<
 /// The memory that a module reports to Envoy through [`report_memory_usage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryUsage {
-  /// The bytes that the module has reserved for its allocations, which its memory limit caps. A
-  /// module without a memory limit, or one that does not reserve memory for its allocations,
-  /// reports its best count of the heap bytes that it holds.
+  /// The bytes that the module has reserved for its allocations, which its memory limit caps. This
+  /// can exceed its live allocations by the memory that its allocator holds in reserve, such as
+  /// the idle credit of each thread in a [`TrackingAllocator`], up to two batches of 64 KiB per
+  /// active thread without a limit. A module without a memory limit, or one that does not
+  /// reserve memory for its allocations, reports its best count of the heap bytes that it holds.
   pub reserved_bytes: u64,
   /// The allocations that the module refused under its memory limit since it was loaded.
   pub refused_allocations: u64,
@@ -604,9 +606,11 @@ impl<A: GlobalAlloc + Sync> MemoryUsageSource for TrackingAllocator<A> {
 
 static REPORTED_SOURCE: OnceLock<&'static dyn MemoryUsageSource> = OnceLock::new();
 
-/// Reports the memory of `source` to Envoy, such as the [`TrackingAllocator`] that the module
-/// declares as its global allocator. Envoy sets the `dynamic_modules.memory.reserved_bytes` gauge
-/// and adds to the `dynamic_modules.memory.refused_allocations` counter of the module from it.
+/// Reports the memory of `source` to Envoy, which can be any [`MemoryUsageSource`], such as the
+/// [`TrackingAllocator`] that the module declares as its global allocator, which reports after its
+/// first allocation. Envoy sets the `dynamic_modules.memory.reserved_bytes` gauge and adds to the
+/// `dynamic_modules.memory.refused_allocations` counter of the module from it, also for a module
+/// that only a resource monitor loads.
 ///
 /// The SDK exports the `envoy_dynamic_module_on_program_get_memory_usage` event hook for every
 /// module, and it returns false until the module calls this, so Envoy reports nothing for a module

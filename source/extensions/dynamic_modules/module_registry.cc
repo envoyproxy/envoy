@@ -20,8 +20,9 @@ struct RegisteredModule {
   std::string name;
   uint32_t references;
   OnProgramGetMemoryUsageType on_program_get_memory_usage;
-  // The refusals that the module reported when they were last counted.
-  uint64_t counted_refused_allocations;
+  // The refusals that the module reported when they were last counted, or nullopt until the module
+  // first reports, whose count then becomes the baseline.
+  std::optional<uint64_t> counted_refused_allocations;
 };
 
 // Loads and releases can run on any thread, since the last holder of a module can release it on
@@ -50,9 +51,11 @@ callOnProgramGetMemoryUsage(OnProgramGetMemoryUsageType on_program_get_memory_us
 
 // Returns the refusals that the module reported since they were last counted, and counts them.
 uint64_t takeNewRefusedAllocations(RegisteredModule& module, const MemoryUsage& usage) {
-  const uint64_t counted = module.counted_refused_allocations;
+  const std::optional<uint64_t> counted = module.counted_refused_allocations;
   module.counted_refused_allocations = usage.refused_allocations;
-  return usage.refused_allocations > counted ? usage.refused_allocations - counted : 0;
+  return counted.has_value() && usage.refused_allocations > *counted
+             ? usage.refused_allocations - *counted
+             : 0;
 }
 
 } // namespace
@@ -69,8 +72,9 @@ void registerLoadedModule(const void* handle, absl::string_view static_module_na
     // counted then.
     const std::optional<MemoryUsage> usage =
         callOnProgramGetMemoryUsage(on_program_get_memory_usage);
-    it->second = RegisteredModule{std::string(name), 0, on_program_get_memory_usage,
-                                  usage.has_value() ? usage->refused_allocations : 0};
+    it->second = RegisteredModule{
+        std::string(name), 0, on_program_get_memory_usage,
+        usage.has_value() ? std::optional<uint64_t>(usage->refused_allocations) : std::nullopt};
   }
   ++it->second.references;
 }
@@ -107,6 +111,7 @@ std::vector<LoadedModule> loadedModules() {
   return modules;
 }
 
+// The reports count each refusal once, so the process has one consumer of them.
 std::vector<ModuleMemoryReport> takeModuleMemoryReports() {
   ModuleRegistry& registry = moduleRegistry();
   absl::MutexLock lock(registry.mutex);
