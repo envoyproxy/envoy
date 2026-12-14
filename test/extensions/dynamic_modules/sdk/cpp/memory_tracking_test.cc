@@ -400,6 +400,18 @@ TEST_F(MemoryTrackingTest, RefusesAllocationsBeyondLimit) {
   EXPECT_EQ(nullptr, memory_for_new_handler);
   EXPECT_EQ(nullptr, std::get_new_handler());
 
+  // The forms that do not throw run the new handler too.
+  retried.reset();
+  memory_for_new_handler.reset(new char[4 << 20]);
+  std::set_new_handler([] {
+    memory_for_new_handler.reset();
+    std::set_new_handler(nullptr);
+  });
+  std::unique_ptr<char[]> retried_without_throwing(new (std::nothrow) char[6 << 20]);
+  sink = retried_without_throwing.get();
+  EXPECT_NE(nullptr, retried_without_throwing);
+  EXPECT_EQ(nullptr, memory_for_new_handler);
+
   // The forms that do not throw return null when the new handler throws.
   std::set_new_handler([] { throw std::bad_alloc(); });
   EXPECT_EQ(nullptr, new (std::nothrow) char[16 << 20]);

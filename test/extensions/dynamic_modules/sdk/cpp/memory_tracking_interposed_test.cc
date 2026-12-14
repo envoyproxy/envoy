@@ -11,10 +11,10 @@
 // The messages that the module logged.
 std::string logged_messages;
 
-extern "C" void envoy_dynamic_module_callback_log_v2(envoy_dynamic_module_type_log_level,
-                                                     envoy_dynamic_module_type_module_buffer message,
-                                                     envoy_dynamic_module_type_module_buffer,
-                                                     uint32_t) {
+extern "C" void
+envoy_dynamic_module_callback_log_v2(envoy_dynamic_module_type_log_level,
+                                     envoy_dynamic_module_type_module_buffer message,
+                                     envoy_dynamic_module_type_module_buffer, uint32_t) {
   logged_messages.append(message.ptr, message.length);
 }
 

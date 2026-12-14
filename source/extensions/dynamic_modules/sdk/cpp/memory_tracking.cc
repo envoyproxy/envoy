@@ -29,22 +29,22 @@
 // envoy_dynamic_module_on_program_set_memory_limit. A module that does not link it exports neither,
 // so Envoy reports no memory for it and fails every load whose configuration requests a limit.
 //
-// The module must reach this operator new, and Envoy may export its own. The library therefore links
-// the module with -Wl,-Bsymbolic-functions, and a module that resolves operator new elsewhere
+// The module must reach this operator new, and Envoy may export its own. The library therefore
+// links the module with -Wl,-Bsymbolic-functions, and a module that resolves operator new elsewhere
 // reports no memory and rejects every limit, since nothing would enforce it. The module must also
 // link the C++ standard library statically and must not be loaded globally, so that exactly its own
-// allocations go through this operator new. The library works only on Linux, and it keeps the module
-// loaded as if do_not_close were set, since exiting threads run its code.
+// allocations go through this operator new. The library works only on Linux, and it keeps the
+// module loaded as if do_not_close were set, since exiting threads run its code.
 //
 // Every thread reserves credit for its allocations from a shared pool in batches and spends it in a
 // slot that only it writes, with a plain load and store, so counting costs no atomic
 // read-modify-write in the common case. A batch is 1/8192 of the limit, between 1 KiB and 64 KiB. A
 // slot holds at most two batches of credit, which keeps the credit idle in the slots small when
 // memory is freed by another thread than the one that allocated it. Credit is only reserved within
-// the limit, so the bytes allocated never exceed it, but the credit that other threads hold can make
-// an allocation be refused before the limit, by up to two batches per slot. A thread that exits
-// hands its slot over to the next thread, and a thread that finds every slot taken counts every
-// allocation in the pool.
+// the limit, so the bytes allocated never exceed it, but the credit that other threads hold can
+// make an allocation be refused before the limit, by up to two batches per slot. A thread that
+// exits hands its slot over to the next thread, and a thread that finds every slot taken counts
+// every allocation in the pool.
 //
 // The get hook reports as reserved_bytes the usable size of the live allocations made through
 // operator new plus the idle credit of the slots, which is the number that the limit is checked
@@ -62,23 +62,23 @@
 // hook from the thread that loads or releases a configuration, which can be any thread, while the
 // threads of the module allocate, and while it holds a process-wide lock that loading and unloading
 // any module waits on, so the hook never calls back into Envoy. A limit at or above the current one
-// is always accepted, and 0 removes the limit and returns true. A stricter limit is rejected when the
-// module reserves more than it once the idle credit of the calling thread and of exited threads
+// is always accepted, and 0 removes the limit and returns true. A stricter limit is rejected when
+// the module reserves more than it once the idle credit of the calling thread and of exited threads
 // returns to the pool, and the module then keeps its previous limit and Envoy fails the load. While
 // a stricter limit lands, a reservation made under the previous limit can hold the reserved bytes
 // above it for a moment, which can refuse an allocation that fits.
 //
 // A refused allocation runs the new handler as the default operator new does, and then throws
-// std::bad_alloc, or returns nullptr from a std::nothrow form. An event hook that lets the exception
-// escape fails as it does on any other exception. The SDK logs the exception at error level and
-// returns the result of the hook on failure, so a request headers hook stops iteration without a
-// reply and the stream waits for a timeout. A refused allocation in a destructor, in a noexcept
-// function or on a thread that the module owns terminates the process, so such code allocates with
-// the std::nothrow forms. The first refusal under each accepted limit is logged.
+// std::bad_alloc, or returns nullptr from a std::nothrow form. An event hook that lets the
+// exception escape fails as it does on any other exception. The SDK logs the exception at error
+// level and returns the result of the hook on failure, so a request headers hook stops iteration
+// without a reply and the stream waits for a timeout. A refused allocation in a destructor, in a
+// noexcept function or on a thread that the module owns terminates the process, so such code
+// allocates with the std::nothrow forms. The first refusal under each accepted limit is logged.
 //
 // The usable size of every allocation is counted, since a delete is not always given the size.
-// Memory that C libraries allocate with malloc, memory mapped with mmap, and memory that Envoy holds
-// for the module are not counted.
+// Memory that C libraries allocate with malloc, memory mapped with mmap, and memory that Envoy
+// holds for the module are not counted.
 
 namespace Envoy {
 namespace DynamicModules {
@@ -441,8 +441,13 @@ inline void* allocateOrThrow(size_t size, size_t alignment) {
 }
 
 void* allocateOrNull(size_t size, size_t alignment) noexcept {
+  void* memory = allocate(size, alignment);
+  // Without a new handler a refusal is final, so it returns null without throwing.
+  if (memory != nullptr || std::get_new_handler() == nullptr) {
+    return memory;
+  }
   try {
-    return allocateOrThrow(size, alignment);
+    return allocateWithNewHandler(size, alignment);
   } catch (...) {
     return nullptr;
   }

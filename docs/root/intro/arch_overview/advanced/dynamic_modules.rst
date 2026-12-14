@@ -309,7 +309,8 @@ exiting threads run its code.
 
 The library counts the usable size of every allocation made through ``operator new``, and
 ``reserved_bytes`` also counts the credit that the threads of the module hold in reserve, at most two
-batches of up to 64 KiB per thread, since the limit is checked against that sum. It does not count
+batches of up to 64 KiB per thread slot, including the slots of exited threads until a limit is
+next set, since the limit is checked against that sum. It does not count
 memory that C libraries allocate with ``malloc``, memory that the module maps with ``mmap``, or
 memory that Envoy holds for the module. It accepts a limit at or above the current one and the
 removal of the limit. While a stricter limit takes effect, an allocation made under the previous one
