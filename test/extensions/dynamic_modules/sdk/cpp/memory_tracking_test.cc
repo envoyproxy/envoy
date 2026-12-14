@@ -237,10 +237,10 @@ TEST_F(MemoryTrackingTest, CountsEveryOperator) {
   auto* nothrow_aligned_array = new (std::nothrow) Aligned[2];
   sink = nothrow_aligned_array;
   const uint64_t allocated = allocatedBytes();
-  for (const void* memory : {static_cast<const void*>(aligned),
-                             static_cast<const void*>(aligned_array),
-                             static_cast<const void*>(nothrow_aligned),
-                             static_cast<const void*>(nothrow_aligned_array)}) {
+  for (const void* memory :
+       {static_cast<const void*>(aligned), static_cast<const void*>(aligned_array),
+        static_cast<const void*>(nothrow_aligned),
+        static_cast<const void*>(nothrow_aligned_array)}) {
     EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(memory) % alignof(Aligned));
   }
 

@@ -69,12 +69,12 @@
 // above it for a moment, which can refuse an allocation that fits.
 //
 // A refused allocation runs the new handler as the default operator new does, and then throws
-// std::bad_alloc, or returns nullptr from a std::nothrow form. An event hook that lets the
+// std::bad_alloc, or returns nullptr from a `std::nothrow` form. An event hook that lets the
 // exception escape fails as it does on any other exception. The SDK logs the exception at error
 // level and returns the result of the hook on failure, so a request headers hook stops iteration
 // without a reply and the stream waits for a timeout. A refused allocation in a destructor, in a
-// noexcept function or on a thread that the module owns terminates the process, so such code
-// allocates with the std::nothrow forms. The first refusal under each accepted limit is logged.
+// `noexcept` function or on a thread that the module owns terminates the process, so such code
+// allocates with the `std::nothrow` forms. The first refusal under each accepted limit is logged.
 //
 // The usable size of every allocation is counted, since a delete is not always given the size.
 // Memory that C libraries allocate with malloc, memory mapped with mmap, and memory that Envoy

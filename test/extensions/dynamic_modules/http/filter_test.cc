@@ -686,8 +686,8 @@ TEST(DynamicModuleCppHttpFilterTest, FreesFilterWhoseOnDestroyThrows) {
   auto dynamic_module =
       newDynamicModule(testSharedObjectPath("http_integration_test", "cpp"), false);
   ASSERT_TRUE(dynamic_module.ok());
-  auto freed_filters = dynamic_module.value()->getFunctionPointer<uint64_t (*)()>(
-      "throw_on_destroy_freed_filters");
+  auto freed_filters =
+      dynamic_module.value()->getFunctionPointer<uint64_t (*)()>("throw_on_destroy_freed_filters");
   ASSERT_TRUE(freed_filters.ok());
   Stats::IsolatedStoreImpl stats_store;
   NiceMock<Server::Configuration::MockServerFactoryContext> context;
