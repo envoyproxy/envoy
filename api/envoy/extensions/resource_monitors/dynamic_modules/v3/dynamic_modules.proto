@@ -28,9 +28,9 @@ message DynamicModuleResourceMonitor {
   // ``envoy_dynamic_module_on_program_get_memory_usage`` event hook as the pressure of the
   // resource.
   message MemoryUsage {
-    // The heap size in bytes that the pressure is relative to. The pressure is the bytes that the
-    // module has reserved for its allocations divided by this value, and a pressure above 1 is
-    // reported as 1.
+    // The heap size in bytes that the pressure is relative to, which must be greater than 0. The
+    // pressure is the bytes that the module has reserved for its allocations divided by this value,
+    // and a pressure above 1 is reported as 1.
     //
     // If not specified, defaults to the limit that this monitor requests with the
     // ``memory_limit_bytes`` of its own ``dynamic_module_config``, not the limit that the module
@@ -47,6 +47,11 @@ message DynamicModuleResourceMonitor {
   //
   // Only the ``name`` and ``module.local.filename`` sources are supported. Remote module sources
   // are not supported because resource monitors are created without a factory context.
+  //
+  // The client creates resource monitors before bootstrap extensions, listeners and clusters, so
+  // this configuration opens the module, and its ``do_not_close`` and ``load_globally`` govern the
+  // loaded module that later configurations naming the same module file share. Those later loads
+  // reuse the loaded module, and their own ``do_not_close`` and ``load_globally`` have no effect.
   envoy.extensions.dynamic_modules.v3.DynamicModuleConfig dynamic_module_config = 1
       [(validate.rules).message = {required: true}];
 
@@ -69,13 +74,20 @@ message DynamicModuleResourceMonitor {
   // Monitors the memory of the module, which needs no resource monitor implementation of its own.
   // When set, the client reads the pressure from the
   // ``envoy_dynamic_module_on_program_get_memory_usage`` event hook of the module, and calls none
-  // of its resource monitor event hooks. The configuration is rejected when the module does not
-  // export that event hook.
+  // of its resource monitor event hooks.
+  //
+  // The configuration is rejected when the module does not export that event hook. This check only
+  // catches a module that does not export it at all, which excludes every module built with the
+  // Rust SDK, since the SDK exports the hook from every module and the hook reports nothing until
+  // the module calls ``memory::report_memory_usage``. The client logs a warning when the module
+  // does not report its memory when the monitor is created, and a module that never reports never
+  // sheds load, since its pressure stays 0.
   //
   // The monitor gives synchronous feedback, so the load shed points with a trigger on the resource
   // read the memory of the module each time they decide whether to shed load. When the module does
-  // not report its memory, the periodic update of the resource fails, and a load shed point keeps
-  // the last pressure that the monitor read, which is 0 before the first one.
+  // not report its memory, the periodic update of the resource fails, which the
+  // ``failed_updates`` statistic of the resource counts, and a load shed point keeps the last
+  // pressure that the monitor read, which is 0 before the first one.
   //
   // The monitor loads the module from ``dynamic_module_config`` the same way that a filter does,
   // so a monitor and the filters that name the same module file share one loaded module, and the

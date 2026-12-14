@@ -887,9 +887,11 @@ unsafe extern "C" {
  envoy_dynamic_module_on_program_init succeeded, from any thread, and calls can overlap. Envoy
  calls it for the statistics while it holds a process-wide lock that loading and unloading any
  module waits on. A resource monitor that monitors the memory of the module calls it without that
- lock, on the thread that decides whether to shed load at a load shed point, each time it decides.
- So it must return promptly, must be safe to run on several threads at once, and must not call
- back into Envoy.
+ lock, on the main thread at each refresh of the resource, and on any thread that decides whether
+ to shed load at a load shed point, each time it decides. So it can also run while
+ envoy_dynamic_module_on_program_set_memory_limit runs, which Envoy calls under that lock. It must
+ return promptly, must be safe to run on several threads at once and alongside
+ envoy_dynamic_module_on_program_set_memory_limit, and must not call back into Envoy.
 
  @param usage is where the module writes its memory usage. Envoy owns it, and it is only valid
  until this function returns.

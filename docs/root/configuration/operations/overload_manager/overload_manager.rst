@@ -169,6 +169,13 @@ which defaults to the limit that the monitor itself requests with the :ref:`memo
 does not export the event hook. A module built with the Rust SDK reports its memory once it passes
 its ``TrackingAllocator`` to ``memory::report_memory_usage``.
 
+The check for the event hook only catches a module that does not export it at all. The Rust SDK
+exports the hook from every module, and the hook reports nothing until the module calls
+``memory::report_memory_usage``, so Envoy accepts a Rust module that never reports. Envoy logs a
+warning when the module does not report its memory when the monitor is created. A module that never
+reports never sheds load, since its pressure stays 0, and only the ``failed_updates`` statistic of
+the resource grows.
+
 The module enforces the strictest limit that the configurations Envoy keeps request, and the
 monitor's request lasts as long as the monitor, so the module's limit is never looser than that
 default. When a filter configuration of the same module requests a stricter limit, the module
@@ -185,12 +192,19 @@ a monitor and the filters that name the same module file, by the same ``name`` o
 share one loaded module and its memory. A monitor that names another file monitors another instance
 of the module, with its own memory.
 
+Envoy creates resource monitors before bootstrap extensions, listeners and clusters, so the
+monitor's ``dynamic_module_config`` opens the module, and its ``do_not_close`` and ``load_globally``
+govern the module that the filters share. The filters reuse the loaded module, and their own
+``do_not_close`` and ``load_globally`` have no effect, so set them on the monitor.
+
 For example, a module's HTTP filter can check a load shed point of its own before it starts work
 that allocates, which it looks up with
 ``envoy_dynamic_module_callback_http_filter_config_get_load_shed_point``, or
 ``EnvoyHttpFilterConfig::get_load_shed_point`` in the Rust SDK. The following configuration
-requests a memory limit of 1 GiB for the module, sheds a growing share of that work from 75% of the limit and
-all of it from 90%, so that the module sheds work before its allocator refuses allocations.
+requests a memory limit of 1 GiB for the module, sheds a growing share of that work from 75% of the
+limit and all of it from 90%, so that the module sheds work before its allocator refuses
+allocations. It sets ``do_not_close`` on the monitor for a module that must stay loaded, since the
+filters of the module cannot set it.
 
 .. code-block:: yaml
 
@@ -200,6 +214,7 @@ all of it from 90%, so that the module sheds work before its allocator refuses a
       "@type": type.googleapis.com/envoy.extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor
       dynamic_module_config:
         name: "my_module"
+        do_not_close: true
         memory_limit_bytes: 1073741824
       memory_usage: {}
   loadshed_points:
