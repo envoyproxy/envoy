@@ -269,9 +269,9 @@ file is named after it. A module built with the Rust SDK reports these statistic
 
 The :ref:`/dynamic_modules <operations_admin_interface_dynamic_modules>` admin endpoint lists each
 dynamic module that Envoy holds loaded on its own, with the path it was loaded from, its ABI
-version, its load options and the number of loads that hold it, and for a module that reports its
-memory, its memory and refusals at the time of the request and the limit that it last accepted from
-Envoy.
+version, its load options and the number of loads that hold it, for a module that reports its
+memory, its memory and refusals at the time of the request, and the limit that the module last
+accepted from Envoy.
 
 The :ref:`memory_limit_bytes
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` field

@@ -1858,6 +1858,32 @@ TEST(LoadedModulesAdmin, ListingLeavesRefusalsToTheMemoryStatistics) {
   EXPECT_EQ(3U, memoryRefusedAllocations(*store.rootScope(), "listed_refusals"));
 }
 
+// A module that reports no memory lists the limit that Envoy applied to it, including one that it
+// refused to remove when its last holder released it, which its next registration keeps.
+TEST(LoadedModulesAdmin, ListsTheLimitOfAModuleWithoutMemoryUsage) {
+  static const int fake_object = 0;
+  const void* handle = &fake_object;
+  FakeMemoryLimitHook& hook = fake_memory_limit_hook;
+  hook = FakeMemoryLimitHook{};
+  registerLoadedModule(handle, "", {"listed_limit_only", "", "v-test", false, false}, nullptr);
+  ASSERT_TRUE(requestLoadedModuleMemoryLimit(handle, "", fakeSetMemoryLimit, 1 << 20));
+  const std::string entry =
+      absl::StrCat(loadedModuleEntry("listed_limit_only", "", false, 1, "v-test", false, false),
+                   R"(,"memory":{"limit_bytes":1048576}})");
+  EXPECT_THAT(LoadedModulesAdminServer().response(), testing::HasSubstr(entry));
+
+  hook.refuses_to_loosen = true;
+  EXPECT_LOG_CONTAINS("warn",
+                      "Dynamic module listed_limit_only refused to remove its memory limit of "
+                      "1048576 bytes",
+                      releaseLoadedModuleMemoryLimit(handle, "", 1 << 20));
+  unregisterLoadedModule(handle, "");
+  registerLoadedModule(handle, "", {"listed_limit_only", "", "v-test", false, false}, nullptr);
+  EXPECT_THAT(LoadedModulesAdminServer().response(), testing::HasSubstr(entry));
+  unregisterLoadedModule(handle, "");
+  forgetRetainedMemoryLimit(handle);
+}
+
 // A statically linked module and a shared object loaded under its name share the statistics of the
 // name.
 TEST(MemoryStatsReporter, ReportsTheMemoryLimitOfEachModuleName) {

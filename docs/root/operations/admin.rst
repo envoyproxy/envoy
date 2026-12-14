@@ -1074,15 +1074,21 @@ modify different aspects of the server:
     ``load_globally`` has no effect on Windows. Both are false for a module linked statically into
     Envoy, and for a module that something other than Envoy's loader opened first.
   * ``memory``: only for a module that reports its memory through the optional
-    ``envoy_dynamic_module_on_program_get_memory_usage`` event hook. ``reserved_bytes`` and
-    ``refused_allocations`` are what the module reports at the time of the request.
-    ``refused_allocations`` is the module's own count of the allocations that it refused since its
-    copy was loaded into the process, which starts again when the module is unloaded and loaded
-    again, unlike the ``dynamic_modules.memory.refused_allocations`` counter. ``limit_bytes`` is the
-    memory limit that the module last accepted from Envoy through :ref:`memory_limit_bytes
+    ``envoy_dynamic_module_on_program_get_memory_usage`` event hook or that has a memory limit from
+    Envoy, like the ``dynamic_modules.memory.limit_bytes`` gauge. ``reserved_bytes`` and
+    ``refused_allocations`` are present only when the module reports its memory, and are what it
+    reports at the time of the request. ``refused_allocations`` is the module's own count of the
+    allocations that it refused since its copy was loaded into the process, which starts again when
+    the module is unloaded and loaded again, unlike the
+    ``dynamic_modules.memory.refused_allocations`` counter. ``limit_bytes`` is the memory limit that
+    the module last accepted from Envoy through
+    :ref:`memory_limit_bytes
     <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>`, or 0
     when Envoy applied none. It can stay stricter than every live request after the module refused
-    to raise or remove its limit, and a limit that the module sets by itself is not reflected.
+    to raise or remove its limit, and a limit that a module refused to remove when its last holder
+    released it stays listed when a later load holds the module again while it stayed loaded, even
+    with no configuration requesting a limit. A limit that the module sets by itself is not
+    reflected.
 
   Example response, formatted here for reading:
 

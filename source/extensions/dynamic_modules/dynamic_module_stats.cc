@@ -100,12 +100,14 @@ Http::Code handlerLoadedModules(Http::ResponseHeaderMap& response_headers,
                        {"abi_version", module.description.abi_version},
                        {"do_not_close", module.description.do_not_close},
                        {"load_globally", module.description.load_globally}});
-    if (module.memory_usage.has_value()) {
+    if (module.memory_usage.has_value() || module.memory_limit_bytes != 0) {
       entry->addKey("memory");
-      entry->addMap()->addEntries(
-          {{"reserved_bytes", module.memory_usage->reserved_bytes},
-           {"refused_allocations", module.memory_usage->refused_allocations},
-           {"limit_bytes", module.memory_limit_bytes}});
+      Json::BufferStreamer::MapPtr memory = entry->addMap();
+      if (module.memory_usage.has_value()) {
+        memory->addEntries({{"reserved_bytes", module.memory_usage->reserved_bytes},
+                            {"refused_allocations", module.memory_usage->refused_allocations}});
+      }
+      memory->addEntries({{"limit_bytes", module.memory_limit_bytes}});
     }
   }
   return Http::Code::OK;
