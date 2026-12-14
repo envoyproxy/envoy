@@ -72,8 +72,8 @@ MATCHER_P(JwtOutputFailedOrIgnore, jwt_header, "") {
   return !arg.has(payload_header);
 }
 
-// Returns true if the `<jwt_header>-claim-sub` header (populated from the JWT's `sub` claim via
-// claim_to_headers) is present.
+// Returns true if the `<jwt_header>-claim-sub` header (populated from the `sub` claim of the JWT
+// via claim_to_headers) is present.
 MATCHER_P(JwtClaimForwarded, jwt_header, "") {
   auto claim_header = absl::StrCat(jwt_header, "-claim-sub");
   return arg.has(claim_header);
@@ -790,8 +790,8 @@ TEST_F(ExtractOnlyWithoutValidationInSingleRequirementTest, ForwardsClaimsOnUnve
   EXPECT_EQ(headers.get_("x-jwt-signature-verified"), "false");
 }
 
-// With the runtime guard disabled, extract-only reverts to the old behavior: an unverifiable JWT's
-// claims are NOT forwarded (extraction happened only on the verification-success path).
+// With the runtime guard disabled, extract-only reverts to the old behavior: the claims of an
+// unverifiable JWT are NOT forwarded (extraction happened only on the verification-success path).
 TEST_F(ExtractOnlyWithoutValidationInSingleRequirementTest, GuardDisabledDropsUnverifiableJwt) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
@@ -860,8 +860,7 @@ TEST_F(ExtractOnlyWithoutValidationInSingleRequirementTest, ForwardsClaimsOnUnsu
 
 // With the guard disabled the old behavior returns: the unsupported `alg` is rejected while
 // parsing, so nothing is forwarded.
-TEST_F(ExtractOnlyWithoutValidationInSingleRequirementTest,
-       GuardDisabledDropsUnsupportedAlgJwt) {
+TEST_F(ExtractOnlyWithoutValidationInSingleRequirementTest, GuardDisabledDropsUnsupportedAlgJwt) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.jwt_authn_extract_only_forwards_unverified_claims", "false"}});
@@ -873,7 +872,7 @@ TEST_F(ExtractOnlyWithoutValidationInSingleRequirementTest,
   EXPECT_THAT(headers, JwtOutputFailedOrIgnore(kExampleHeader));
 }
 
-// A malformed token (not three dot-separated sections) is still not decodable: nothing is
+// A malformed token (not three dot-separated sections) cannot be decoded: nothing is
 // forwarded, the request is not rejected, and the token is left in place.
 TEST_F(ExtractOnlyWithoutValidationInSingleRequirementTest, MalformedJwtIsNotForwarded) {
   EXPECT_CALL(mock_cb_, onComplete(Status::Ok));

@@ -162,7 +162,7 @@ TEST_F(AuthenticatorTest, TestLifetimeConstraint) {
   }
 }
 
-// In extract-only mode, an expired JWT's claims are decoded and forwarded WITHOUT any
+// In extract-only mode, the claims of an expired JWT are decoded and forwarded WITHOUT any
 // validation and without ever fetching a JWKS. provider_ is nullopt, so the unverified token
 // is never inserted into the JWT cache.
 TEST_F(AuthenticatorTest, TestExtractOnlyWithoutValidationForwardsUnverifiedClaims) {
