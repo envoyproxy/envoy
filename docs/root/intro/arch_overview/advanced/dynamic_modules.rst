@@ -278,6 +278,132 @@ memory. A module built with the Rust SDK enforces the limit once it passes its `
 to ``memory::report_memory_usage``, and a refused allocation then aborts the process unless the
 module allocates with a fallible API such as ``Vec::try_reserve``.
 
+.. _arch_overview_dynamic_modules_memory:
+
+Memory accounting and limits
+----------------------------
+
+A module shares the address space of Envoy, so Envoy cannot measure the memory of a module by
+itself. The module counts its own allocations, reports them to Envoy, and enforces the limit that
+its configuration requests with :ref:`memory_limit_bytes
+<envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>`. Envoy
+turns the reports into the :ref:`memory statistics <arch_overview_dynamic_modules_stats>` and into
+the pressure of a :ref:`dynamic module resource monitor <config_overload_manager_dynamic_modules>`,
+which load shed points act on.
+
+What each SDK counts
+^^^^^^^^^^^^^^^^^^^^
+
+* The Rust SDK's ``TrackingAllocator`` counts every allocation made through the module's global
+  allocator, by the size that it requests, plus the credit that each thread has reserved for its
+  next allocations. It misses memory that a linked C library takes with ``malloc``, memory that
+  the module maps directly with ``mmap``, and the overhead of the allocator underneath it.
+* The C++ SDK's memory tracking library replaces the module's global ``operator new`` and
+  ``operator delete``, counts the usable size of each allocation with the same per-thread credit,
+  and also misses direct ``malloc`` and ``mmap`` calls.
+* The Go SDK's ``memory`` package reports the memory that the Go runtime of the module holds, its
+  total minus what it has released to the operating system, and enforces no limit, so a
+  configuration that requests one for a Go module is rejected.
+
+Envoy never counts the memory that it holds on behalf of a module toward that module, such as
+buffered request and response bodies, headers and filter state. The :ref:`fixed heap monitor
+<envoy_v3_api_msg_extensions.resource_monitors.fixed_heap.v3.FixedHeapConfig>`, which measures the
+heap of the whole process, covers that memory.
+
+The ``TrackingAllocator`` gives each thread credit in batches. A batch is 1/8192 of the limit,
+between 1 KiB and 64 KiB, or 64 KiB without a limit. Each active thread holds at most two batches,
+so ``reserved_bytes`` exceeds the bytes that the module holds by at most two batches per active
+thread. The limit applies to the reserved bytes, so the allocator can refuse an allocation while
+the bytes the module holds are below the limit by the same amount. For example, under a 1 GiB limit
+the batch is 64 KiB, so 17 threads that allocate in the module hold at most 2.125 MiB of idle
+credit. Up to 256 threads hold credit of their own, and any further thread counts straight in the
+shared pool, which adds no error.
+
+Limits from several configurations
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Each configuration that loads a module can request a limit, and the module's limit is the strictest
+limit that a live configuration requests. A configuration that Envoy rejects or removes takes its
+request with it, so a rejected update never changes the limit. When no live configuration requests
+a limit, Envoy removes the limit that it set. A module can still set a limit of its own, which
+``dynamic_modules.memory.limit_bytes`` does not show, since that gauge reports only the limit that
+Envoy applied.
+
+Sizing the soft threshold and the hard limit
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Shed load at a soft threshold, and keep the hard limit as a backstop.
+
+* Monitor the module with a dynamic module resource monitor that sets :ref:`memory_usage
+  <envoy_v3_api_field_extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor.memory_usage>`.
+  Its pressure is the module's reserved bytes divided by its heap size, which defaults to the limit
+  that the monitor's own configuration requests. The allocator compares the same reserved bytes
+  with the limit, so the module starts to refuse allocations as the pressure nears 1. When another
+  configuration requests a stricter limit, set the monitor's :ref:`max_heap_size_bytes
+  <envoy_v3_api_field_extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor.MemoryUsage.max_heap_size_bytes>`
+  to that limit.
+* Add a :ref:`load shed point <config_overload_manager_load_shed_points>` with a trigger on the
+  monitor at the soft threshold. A custom point that the module's filter looks up by name and checks
+  before it starts work that allocates sheds only that module's work. A :ref:`scaled trigger
+  <envoy_v3_api_msg_config.overload.v3.ScaledTrigger>` sheds a growing share of the work between its
+  two thresholds, which is smoother than a threshold trigger that sheds all of it at once.
+* Keep the hard limit above the saturation threshold, with headroom for the work that Envoy already
+  admitted, which keeps allocating after shedding starts, and for the idle credit of every thread.
+* A Rust module that allocates with an infallible API, such as ``Vec::push`` or ``Box::new``,
+  aborts Envoy when the hard limit refuses an allocation. Only an allocation through a fallible
+  API, such as ``Vec::try_reserve``, survives a refusal. The hard limit bounds a leak or a runaway
+  request. It is not the mechanism that sheds load.
+
+The following configuration requests a 1 GiB limit from both the HTTP filter and the monitor of
+``my_module``. The module's filter checks the ``my_module.start_work`` load shed point, which sheds a growing
+share of new work from 70% of the limit and all of it from 85%, and leaves about 150 MiB for the
+work in flight.
+
+.. code-block:: yaml
+
+  overload_manager:
+    resource_monitors:
+    - name: "my_module_memory"
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor
+        dynamic_module_config:
+          name: "my_module"
+          memory_limit_bytes: 1073741824
+        memory_usage: {}
+    loadshed_points:
+    - name: "my_module.start_work"
+      triggers:
+      - name: "my_module_memory"
+        scaled:
+          scaling_threshold: 0.7
+          saturation_threshold: 0.85
+
+  # In the HTTP filter chain of a listener.
+  http_filters:
+  - name: "envoy.filters.http.dynamic_modules"
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
+      dynamic_module_config:
+        name: "my_module"
+        memory_limit_bytes: 1073741824
+      filter_name: "my_filter"
+
+What to monitor
+^^^^^^^^^^^^^^^
+
+* Graph ``dynamic_modules.memory.reserved_bytes`` against ``dynamic_modules.memory.limit_bytes``
+  for each ``module_name``. Envoy refreshes both at the stats flush interval.
+* Graph the monitor's ``overload.<resource>.pressure``, here ``overload.my_module_memory.pressure``,
+  which is a percentage of the heap size.
+* Graph the load shed point's ``overload.<name>.shed_load_count``, here
+  ``overload.my_module.start_work.shed_load_count``, and alert when it keeps growing, since the
+  module is then shedding work.
+* Alert on any increase of ``dynamic_modules.memory.refused_allocations``, which means that the
+  soft threshold did not act in time. A Rust module that aborts Envoy on a refusal never shows it,
+  so also look for the message that the Rust SDK writes to the standard error on the first refusal.
+* Alert on ``dynamic_modules.memory_limit_error``, which counts the loads that failed because the
+  module does not support or accept the requested limit.
+
 Logging
 ---------------------------
 
