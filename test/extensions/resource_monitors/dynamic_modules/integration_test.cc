@@ -23,8 +23,8 @@ constexpr char MemoryReservedBytesStat[] =
     "dynamic_modules.memory.reserved_bytes.module_name.memory_tracking_integration_test";
 constexpr char MemoryRefusedAllocationsStat[] =
     "dynamic_modules.memory.refused_allocations.module_name.memory_tracking_integration_test";
-constexpr char GoMemoryAllocatedBytesStat[] =
-    "dynamic_modules.memory.allocated_bytes.module_name.memory_usage_integration_test";
+constexpr char GoMemoryReservedBytesStat[] =
+    "dynamic_modules.memory.reserved_bytes.module_name.memory_usage_integration_test";
 
 class DynamicModuleResourceMonitorIntegrationTest
     : public testing::TestWithParam<Network::Address::IpVersion>,
@@ -252,10 +252,10 @@ TEST_P(DynamicModuleResourceMonitorIntegrationTest, ReportsGoHeapOfModule) {
   initialize();
 
   expectReply("x-retain-bytes", "8388608", "200");
-  test_server_->waitForGauge(GoMemoryAllocatedBytesStat, Ge(8388608));
+  test_server_->waitForGauge(GoMemoryReservedBytesStat, Ge(8388608));
 
   expectReply("x-release", "true", "200");
-  test_server_->waitForGauge(GoMemoryAllocatedBytesStat, Lt(8388608));
+  test_server_->waitForGauge(GoMemoryReservedBytesStat, Lt(8388608));
 }
 
 } // namespace

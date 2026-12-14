@@ -10,31 +10,31 @@ const retainedBytes = 64 << 20
 
 var retained []byte
 
-func TestReadAllocatedBytesTracksRetainedHeap(t *testing.T) {
+func TestReadHeapBytesTracksRetainedHeap(t *testing.T) {
 	retained = make([]byte, retainedBytes)
-	if got := readAllocatedBytes(); got < retainedBytes {
+	if got := readHeapBytes(); got < retainedBytes {
 		t.Fatalf("read %d bytes while retaining %d", got, retainedBytes)
 	}
 	retained = nil
 	runtime.GC()
-	if got := readAllocatedBytes(); got >= retainedBytes {
+	if got := readHeapBytes(); got >= retainedBytes {
 		t.Fatalf("read %d bytes after releasing %d", got, retainedBytes)
 	}
 }
 
-func TestReadAllocatedBytesDoesNotAllocate(t *testing.T) {
-	if allocations := testing.AllocsPerRun(100, func() { readAllocatedBytes() }); allocations != 0 {
-		t.Fatalf("readAllocatedBytes allocated %v times per call", allocations)
+func TestReadHeapBytesDoesNotAllocate(t *testing.T) {
+	if allocations := testing.AllocsPerRun(100, func() { readHeapBytes() }); allocations != 0 {
+		t.Fatalf("readHeapBytes allocated %v times per call", allocations)
 	}
 }
 
-func TestReadAllocatedBytesReturnsLastReadWhileAnotherCallReads(t *testing.T) {
-	last := readAllocatedBytes()
+func TestReadHeapBytesReturnsLastReadWhileAnotherCallReads(t *testing.T) {
+	last := readHeapBytes()
 	reading.Store(true)
 	defer reading.Store(false)
 	retained = make([]byte, retainedBytes)
 	defer func() { retained = nil }()
-	if got := readAllocatedBytes(); got != last {
+	if got := readHeapBytes(); got != last {
 		t.Fatalf("read %d bytes while another call reads, want the last read %d", got, last)
 	}
 }
@@ -46,7 +46,7 @@ func TestConcurrentReadsReportTheHeap(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 100 {
-				if readAllocatedBytes() == 0 {
+				if readHeapBytes() == 0 {
 					t.Error("read 0 bytes")
 					return
 				}
