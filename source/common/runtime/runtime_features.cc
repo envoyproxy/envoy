@@ -75,6 +75,10 @@ RUNTIME_GUARD(envoy_reloadable_features_dynamic_modules_rerun_failed_program_ini
 // references a symbol the main program does not provide then fails to load rather than crashing
 // later when the symbol is first reached. Disable to restore the previous RTLD_LAZY behavior.
 RUNTIME_GUARD(envoy_reloadable_features_dynamic_modules_rtld_now);
+// When enabled, which is the default, an HTTP dynamic module's append of no data to a buffered body
+// changes nothing, so it never turns a header-only request or response into one with an empty body.
+// Disable to restore the previous behavior, in which such an append created an empty buffered body.
+RUNTIME_GUARD(envoy_reloadable_features_dynamic_modules_skip_empty_buffered_append);
 // When enabled, the filter factory of an ECDS HTTP filter uses the stats prefix of its parent
 // (e.g. "http.<stat_prefix>.") rather than "extension_config_discovery.<type>.<name>.".
 RUNTIME_GUARD(envoy_reloadable_features_ecds_filter_use_parent_stats_prefix);
