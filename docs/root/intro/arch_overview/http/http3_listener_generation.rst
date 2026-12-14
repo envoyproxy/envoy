@@ -93,6 +93,26 @@ New connections move to a new generation, on all workers at once, at these point
 * Start while no generation of the address has open sockets: immediately. The connections wait in
   the sockets until the listener is warmed and the workers start.
 
+Pinned files
+------------
+
+Envoy doesn't remove an address's directory when it stops serving the address. Each
+``generation_<N>`` and ``generations`` takes about 2 KiB of kernel memory, ``routing`` and
+``cid_key`` less than 1 KiB each, and ``prog`` its JIT-compiled image, shown by
+``bpftool prog show``. Generation numbers wrap around after 255, and a
+closed generation's pin stays until its number is claimed again, so an address accumulates up to
+256 of them, about 512 KiB.
+
+While no instance serves the address, delete its directory to:
+
+* Rotate the connection ID key, which is otherwise kept across full restarts.
+* Free the memory of addresses, base IDs and network namespaces that are no longer served.
+* Remove ``<address>_tmp_<pid>`` and ``<address>_unpin_<pid>`` directories left by an instance that
+  exited while pinning or unpinning.
+
+Deleting it while an instance serves the address makes the next listener attach a new routing
+program to the address's sockets, which misroutes the running instances' connections.
+
 Connection IDs
 --------------
 
