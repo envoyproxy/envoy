@@ -1047,36 +1047,42 @@ modify different aspects of the server:
 .. http:get:: /dynamic_modules
 
   Lists every :ref:`dynamic module <arch_overview_dynamic_modules>` that Envoy holds loaded, as
-  JSON. Envoy registers the endpoint once the server runs, after it first loads a module on its main
-  thread, and it lists the modules of every extension. A module whose
-  ``envoy_dynamic_module_on_program_init`` failed is not listed. Each entry of ``modules``, sorted
-  by ``name`` and then ``path``, has these fields:
+  JSON, for the modules of every extension. The endpoint exists once Envoy has loaded a dynamic
+  module with a server context, so a 404 means that it has loaded none. A module that no extension
+  holds anymore is not listed, even when ``do_not_close`` keeps it mapped, and neither is a module
+  whose ``envoy_dynamic_module_on_program_init`` failed. Each entry of ``modules``, sorted by
+  ``name`` and then ``path``, has these fields:
 
   * ``name``: the configured :ref:`name
     <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.name>` of the module, or
-    else its file name without the ``lib`` prefix and the extension, as the first load of the module
-    set it.
-  * ``path``: the file that Envoy loaded the module from, or empty for a module linked statically
-    into Envoy. A remote module is loaded from a cached file named after its SHA-256.
+    else its file name without the ``lib`` prefix and the extension, as the first load since Envoy
+    last held no reference to the module set it.
+  * ``path``: the path that the loading configuration gave the loader, or empty for a module linked
+    statically into Envoy. It is not resolved, so a module that the dynamic linker found on its
+    search path shows the bare ``lib<name>.so``, and the file at the path can differ from the
+    loaded module after the file was replaced or its symbolic link retargeted while the module
+    stayed loaded. A remote module is loaded from a cached file named after its SHA-256.
   * ``static``: whether the module is linked statically into Envoy.
   * ``references``: the number of loads that still hold the module.
   * ``abi_version``: the ABI version that the ``envoy_dynamic_module_on_program_init`` of the module
-    returned.
+    returned when the load that opened the module ran it.
   * ``do_not_close`` and ``load_globally``: the :ref:`do_not_close
     <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.do_not_close>` and
     :ref:`load_globally
     <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.load_globally>` of the load
     that opened the module, since a later load of a module that is still loaded reuses it as it is.
-    Both are false for a module linked statically into Envoy.
+    ``load_globally`` has no effect on Windows. Both are false for a module linked statically into
+    Envoy, and for a module that something other than Envoy's loader opened first.
   * ``memory``: only for a module that reports its memory through the optional
     ``envoy_dynamic_module_on_program_get_memory_usage`` event hook. ``reserved_bytes`` and
-    ``refused_allocations`` are what the module reports at the time of the request, where
-    ``refused_allocations`` counts the allocations that the module refused since the process first
-    loaded it. ``limit_bytes`` is the memory limit that Envoy applied to the module from
-    :ref:`memory_limit_bytes
-    <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>`, the
-    strictest that the configurations holding the module request, or 0 when Envoy applied none. A
-    limit that the module sets by itself is not reflected.
+    ``refused_allocations`` are what the module reports at the time of the request.
+    ``refused_allocations`` is the module's own count of the allocations that it refused since its
+    copy was loaded into the process, which starts again when the module is unloaded and loaded
+    again, unlike the ``dynamic_modules.memory.refused_allocations`` counter. ``limit_bytes`` is the
+    memory limit that the module last accepted from Envoy through :ref:`memory_limit_bytes
+    <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>`, or 0
+    when Envoy applied none. It can stay stricter than every live request after the module refused
+    to raise or remove its limit, and a limit that the module sets by itself is not reflected.
 
   Example response, formatted here for reading:
 

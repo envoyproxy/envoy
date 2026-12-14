@@ -268,9 +268,10 @@ file is named after it. A module built with the Rust SDK reports these statistic
   limit_bytes, Gauge, "The memory limit that Envoy applied to the module from :ref:`memory_limit_bytes <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>`, or 0 when Envoy applied none. A limit that the module sets by itself is not reflected. Modules whose names give the same tag report the sum of their limits, or 0 when any of them has none. Like ``reserved_bytes``, it is only reported for a module that reports its memory."
 
 The :ref:`/dynamic_modules <operations_admin_interface_dynamic_modules>` admin endpoint lists each
-loaded module on its own, with its file, ABI version, load options and the number of loads that hold
-it, and for a module that reports its memory, its memory and refusals at the time of the request
-and the limit that Envoy applied to it.
+dynamic module that Envoy holds loaded on its own, with the path it was loaded from, its ABI
+version, its load options and the number of loads that hold it, and for a module that reports its
+memory, its memory and refusals at the time of the request and the limit that it last accepted from
+Envoy.
 
 The :ref:`memory_limit_bytes
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` field

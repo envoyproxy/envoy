@@ -33,7 +33,8 @@ using OnProgramSetMemoryLimitType = bool (*)(uint64_t);
 struct LoadedModuleDescription {
   // The configured name of the module, else moduleNameFromPath() of its file.
   std::string name;
-  // The path that the loader opened the object from, empty for a statically linked module.
+  // The path that the loader was given for the object, unresolved, empty for a statically linked
+  // module.
   std::string path;
   // The ABI version that the envoy_dynamic_module_on_program_init of the module returned.
   std::string abi_version;
