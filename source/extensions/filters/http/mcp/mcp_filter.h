@@ -225,12 +225,13 @@ private:
     Mismatch,
   };
   ProtocolVersionValidationResult validateProtocolVersion() const;
-  Http::FilterDataStatus completeParsing(Buffer::Instance& data);
+  Http::FilterDataStatus completeParsing(Buffer::Instance& data, bool end_stream);
   void setDynamicMetadataStatus(Protobuf::Struct metadata);
   void populateMetadataFromHeaders();
   bool shouldUseNewSpecSemantics() const;
   void maybeReparentActiveSpan(const Protobuf::Map<std::string, Protobuf::Value>& meta_fields,
-                               Http::RequestHeaderMap& headers, Buffer::Instance& data);
+                               Http::RequestHeaderMap& headers, Buffer::Instance& data,
+                               bool end_stream);
 
   McpFilterConfigSharedPtr config_;
   Http::StreamDecoderFilterCallbacks* decoder_callbacks_{};

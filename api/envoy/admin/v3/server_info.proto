@@ -62,7 +62,7 @@ message ServerInfo {
   bool hot_restart_initializing = 8;
 }
 
-// [#next-free-field: 44]
+// [#next-free-field: 45]
 message CommandLineOptions {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.admin.v2alpha.CommandLineOptions";
@@ -166,6 +166,10 @@ message CommandLineOptions {
 
   // See :option:`--file-flush-min-size-kb` for details.
   uint32 file_flush_min_size = 42;
+
+  // See :option:`--file-buffer-max-size-kb` for details. Zero means unlimited, otherwise it is
+  // greater than ``file_flush_min_size``.
+  uint64 file_buffer_max_size = 44;
 
   // See :option:`--drain-time-s` for details.
   google.protobuf.Duration drain_time = 17;

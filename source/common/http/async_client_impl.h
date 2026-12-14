@@ -262,6 +262,7 @@ private:
 
   void addSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks&) override {}
   void removeSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks&) override {}
+  bool downstreamAboveHighWatermark() const override { return false; }
   void addUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks&) override {}
   void removeUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks&) override {}
   void sendGoAwayAndClose(bool graceful [[maybe_unused]] = false) override {}
