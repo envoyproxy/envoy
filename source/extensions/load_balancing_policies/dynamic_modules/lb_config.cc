@@ -120,12 +120,21 @@ void DynamicModuleLbConfig::disableTimer() {
   main_thread_state_->disableTimer();
 }
 
-bool DynamicModuleLbConfig::scheduleOnServerInitialized() {
+bool DynamicModuleLbConfig::scheduleOnServerInitialized(
+    envoy_dynamic_module_type_lb_config_init_mode mode) {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
   if (main_thread_state_ == nullptr) {
     return false;
   }
-  return main_thread_state_->scheduleOnServerInitialized();
+  return main_thread_state_->scheduleOnServerInitialized(mode);
+}
+
+bool DynamicModuleLbConfig::signalInitComplete() {
+  ASSERT_IS_MAIN_OR_TEST_THREAD();
+  if (main_thread_state_ == nullptr) {
+    return false;
+  }
+  return main_thread_state_->signalInitComplete();
 }
 
 // =================================================================================================
@@ -134,12 +143,13 @@ bool DynamicModuleLbConfig::scheduleOnServerInitialized() {
 
 absl::StatusOr<std::unique_ptr<TypedDynamicModuleLbConfig>>
 TypedDynamicModuleLbConfig::create(DynamicModuleLbConfigSharedPtr config,
-                                   Server::Configuration::ServerFactoryContext& server_context) {
+                                   Server::Configuration::ServerFactoryContext& server_context,
+                                   Init::Manager& init_manager) {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
   auto typed_config = std::unique_ptr<TypedDynamicModuleLbConfig>(
       new TypedDynamicModuleLbConfig(std::move(config), server_context));
   RETURN_IF_NOT_OK(typed_config->config_->initializeInModuleConfig());
-  typed_config->armServerInitializedHook();
+  typed_config->armServerInitializedHook(init_manager);
   return typed_config;
 }
 
@@ -151,37 +161,89 @@ TypedDynamicModuleLbConfig::TypedDynamicModuleLbConfig(
   config_->setMainThreadState(this);
 }
 
-bool TypedDynamicModuleLbConfig::scheduleOnServerInitialized() {
+bool TypedDynamicModuleLbConfig::scheduleOnServerInitialized(
+    envoy_dynamic_module_type_lb_config_init_mode mode) {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
   if (server_initialized_armed_ || config_->on_server_initialized_ == nullptr) {
     return false;
   }
-  server_initialized_requested_ = true;
+  switch (mode) {
+  case envoy_dynamic_module_type_lb_config_init_mode_Inline:
+  case envoy_dynamic_module_type_lb_config_init_mode_AsyncPending:
+    break;
+  default:
+    return false;
+  }
+  init_mode_ = mode;
   return true;
 }
 
-void TypedDynamicModuleLbConfig::armServerInitializedHook() {
+// Early signal: Uninitialized -> Initialized (ready is posted when target later runs).
+// Normal signal: Initializing -> Initialized (posts ready immediately).
+bool TypedDynamicModuleLbConfig::signalInitComplete() {
+  ASSERT_IS_MAIN_OR_TEST_THREAD();
+  if (init_mode_ != envoy_dynamic_module_type_lb_config_init_mode_AsyncPending) {
+    return false;
+  }
+  if (init_state_ == InitState::Initializing) {
+    init_state_ = InitState::Initialized;
+    postInitTargetReady();
+    return true;
+  }
+  if (init_state_ == InitState::Uninitialized) {
+    init_state_ = InitState::Initialized;
+    return true;
+  }
+  return false;
+}
+
+void TypedDynamicModuleLbConfig::postInitTargetReady() {
+  dispatcher_.post([alive = alive_, this]() {
+    if (*alive && init_target_) {
+      init_target_->ready();
+      ENVOY_LOG(debug, "dynamic module lb config: cluster init target ready, warming unblocked");
+    }
+  });
+}
+
+void TypedDynamicModuleLbConfig::armServerInitializedHook(Init::Manager& init_manager) {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
   server_initialized_armed_ = true;
-  if (!server_initialized_requested_) {
+  if (!init_mode_.has_value()) {
     return;
   }
 
-  // Register an init target during server startup, or invoke the hook directly if already
-  // initialized.
+  // Static clusters at server startup must not block listener binding on network I/O.
   if (server_context_.initManager().state() == Init::Manager::State::Uninitialized) {
     init_target_ = std::make_unique<Init::TargetImpl>("dynamic_modules_lb_config", [this]() {
       config_->on_server_initialized_(config_.get(), config_->in_module_config_);
+      init_state_ = InitState::Initialized;
       init_target_->ready();
     });
     server_context_.initManager().add(*init_target_);
+  } else if (init_manager.state() == Init::Manager::State::Uninitialized) {
+    // Dynamic clusters: hold warming in AsyncPending mode until signalInitComplete() runs,
+    // or unblock warming immediately in Inline mode.
+    init_target_ = std::make_unique<Init::TargetImpl>("dynamic_modules_lb_config", [this]() {
+      config_->on_server_initialized_(config_.get(), config_->in_module_config_);
+      if (init_mode_ == envoy_dynamic_module_type_lb_config_init_mode_Inline ||
+          init_state_ == InitState::Initialized) {
+        init_state_ = InitState::Initialized;
+        postInitTargetReady();
+      } else {
+        init_state_ = InitState::Initializing;
+      }
+    });
+    init_manager.add(*init_target_);
   } else {
+    init_state_ = InitState::Initialized;
     config_->on_server_initialized_(config_.get(), config_->in_module_config_);
   }
 }
 
 TypedDynamicModuleLbConfig::~TypedDynamicModuleLbConfig() {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
+  *alive_ = false;
   // Keep the callback alive across cancel() because it still accesses it during cleanup.
   while (!http_callouts_.empty()) {
     auto it = http_callouts_.begin();

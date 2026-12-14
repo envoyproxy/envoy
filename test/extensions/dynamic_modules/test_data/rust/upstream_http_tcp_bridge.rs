@@ -13,6 +13,7 @@ fn new_bridge_config(_name: &str, config: &[u8]) -> Option<Box<dyn UpstreamHttpT
     "request_response" => BridgeMode::RequestResponse,
     "request_response_reuse" => BridgeMode::RequestResponseReuse,
     "fire_and_forget" => BridgeMode::FireAndForget,
+    "retriable" => BridgeMode::Retriable,
     _ => BridgeMode::Streaming,
   };
   Some(Box::new(TestBridgeConfig { mode }))
@@ -36,6 +37,7 @@ enum BridgeMode {
   // Sends a large request, ends its upstream data and replies at once without waiting for the
   // upstream to read it, as a fire-and-forget protocol does.
   FireAndForget,
+  Retriable,
 }
 
 struct TestBridgeConfig {
@@ -66,7 +68,10 @@ impl UpstreamHttpTcpBridge for TestBridge {
     _end_of_stream: bool,
   ) {
     match self.mode {
-      BridgeMode::Streaming | BridgeMode::RequestResponse | BridgeMode::RequestResponseReuse => {
+      BridgeMode::Streaming
+      | BridgeMode::RequestResponse
+      | BridgeMode::RequestResponseReuse
+      | BridgeMode::Retriable => {
         if let (Some(method), _) = envoy_bridge.get_request_header_value(":method", 0) {
           let method_str = std::str::from_utf8(&method).unwrap_or("?");
           let prefix = format!("METHOD={method_str} ");
@@ -97,6 +102,13 @@ impl UpstreamHttpTcpBridge for TestBridge {
     envoy_bridge: &dyn EnvoyUpstreamHttpTcpBridge,
     end_of_stream: bool,
   ) {
+    if let BridgeMode::Retriable = self.mode {
+      // Non terminal 503 headers that a retrying route answers by resetting this bridge, then the
+      // rest of the response, which Envoy drops once the bridge is gone.
+      envoy_bridge.send_response_headers(503, &[], false);
+      envoy_bridge.send_response_data(b"unavailable", true);
+      return;
+    }
     if !self.response_headers_sent {
       envoy_bridge.send_response_headers(200, &[("x-bridge-mode", b"dynamic_module")], false);
       self.response_headers_sent = true;

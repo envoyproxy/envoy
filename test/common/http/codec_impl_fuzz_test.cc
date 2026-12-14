@@ -62,6 +62,7 @@ Http1Settings fromHttp1Settings(const test::common::http::Http1ServerSettings& s
   h1_settings.allow_absolute_url_ = settings.allow_absolute_url();
   h1_settings.accept_http_10_ = settings.accept_http_10();
   h1_settings.default_host_for_http_10_ = settings.default_host_for_http_10();
+  h1_settings.reject_obsolete_line_folding_ = settings.reject_obsolete_line_folding();
 
   // If the server accepts a HTTP/1.0 then the default host must be valid.
   if (h1_settings.accept_http_10_ &&

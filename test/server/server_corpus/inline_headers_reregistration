@@ -1,0 +1,12 @@
+static_resources {
+  listeners {
+    tcp_backlog_size {
+      value: 2147483648
+    }
+  }
+}
+enable_dispatcher_stats: true
+node_context_params: "$$"
+inline_headers {
+  inline_header_name: "2"
+}

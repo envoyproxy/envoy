@@ -126,11 +126,10 @@ CompositeClusterLoadBalancer::selectHostWithFailover(Upstream::LoadBalancerConte
       ENVOY_LOG(debug, "selecting cluster '{}' (index {}) for attempt {} in composite cluster '{}'",
                 cluster->info()->name(), cluster_index, attempt_count, parent_info_->name());
 
-      // Create wrapped context with cluster information.
-      CompositeLoadBalancerContext composite_context(context, cluster_index);
-
-      // Delegate to selected cluster's load balancer.
-      response = cluster->loadBalancer().chooseHost(&composite_context);
+      // Delegate to the selected cluster's load balancer with the request's own context. A
+      // sub-cluster that selects its host asynchronously keeps this context until the selection
+      // completes, and the caller owns it for that long.
+      response = cluster->loadBalancer().chooseHost(context);
 
       // Either a host was selected, or asynchronous host selection is in flight and owns the
       // remainder of the selection process, so no other cluster may be tried.
@@ -183,8 +182,7 @@ CompositeClusterLoadBalancer::peekAnotherHost(Upstream::LoadBalancerContext* con
     return nullptr;
   }
 
-  CompositeLoadBalancerContext composite_context(context, cluster_index);
-  return cluster->loadBalancer().peekAnotherHost(&composite_context);
+  return cluster->loadBalancer().peekAnotherHost(context);
 }
 
 std::optional<Upstream::SelectedPoolAndConnection>
@@ -203,8 +201,7 @@ CompositeClusterLoadBalancer::selectExistingConnection(Upstream::LoadBalancerCon
     return std::nullopt;
   }
 
-  CompositeLoadBalancerContext composite_context(context, cluster_index);
-  return cluster->loadBalancer().selectExistingConnection(&composite_context, host, hash_key);
+  return cluster->loadBalancer().selectExistingConnection(context, host, hash_key);
 }
 
 OptRef<Envoy::Http::ConnectionPool::ConnectionLifetimeCallbacks>

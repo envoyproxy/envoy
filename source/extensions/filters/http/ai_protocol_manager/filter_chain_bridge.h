@@ -43,16 +43,21 @@ public:
     virtual void onIngestPaused() PURE;
   };
 
-  // `buffer_limit` is the chain's ingest high watermark (the configured decoder/encoder buffer
-  // limit); 0 disables ingest flow control.
-  explicit FilterChainBridge(uint32_t buffer_limit)
+  // `buffer_limit` is the chain's ingest high watermark; 0 disables ingest flow control.
+  explicit FilterChainBridge(uint64_t buffer_limit)
       : high_watermark_(buffer_limit), low_watermark_(buffer_limit / 2) {}
 
   virtual ~FilterChainBridge();
 
   // Registers/unregisters an ingest client adapter on this path so detachFromFilterChain() can
   // detach all active stores on stream teardown.
-  void registerClient(Client& client) { registered_clients_.insert(&client); }
+  void registerClient(Client& client) {
+    if (detached_) {
+      client.onBridgeDetached();
+      return;
+    }
+    registered_clients_.insert(&client);
+  }
 
   void unregisterClient(Client& client) { registered_clients_.erase(&client); }
 
@@ -63,8 +68,16 @@ public:
   // concern.
   virtual void injectData(Buffer::Instance& data) PURE;
 
-  // Fails the stream after an unrecoverable external-buffer error.
-  virtual void onUnrecoverableError() PURE;
+  // Reports an unrecoverable external-buffer error to the bridge at most once per stream.
+  void notifyUnrecoverableError() {
+    if (!detached_ && !unrecoverable_error_reported_) {
+      unrecoverable_error_reported_ = true;
+      onUnrecoverableError();
+    }
+  }
+
+  // True once notifyUnrecoverableError() has fired for this path.
+  bool hasUnrecoverableError() const { return unrecoverable_error_reported_; }
 
   // Reports bytes an ingest client has accepted but not yet made durable. The bridge sums them
   // across clients and pauses the data source once the total reaches high_watermark_.
@@ -138,6 +151,9 @@ protected:
   void onBelowWriteWatermark();
 
 private:
+  // Fails the stream after an unrecoverable external-buffer error.
+  virtual void onUnrecoverableError() PURE;
+
   // Pushes ingest back-pressure toward the data source (the filter's own write-buffer high/low
   // watermark on this path).
   virtual void pauseSource() PURE;
@@ -157,11 +173,12 @@ private:
 
   // Bytes accepted by any store on this path that are not yet durable.
   uint64_t unacked_{0};
-  const uint32_t high_watermark_;
-  const uint32_t low_watermark_;
+  const uint64_t high_watermark_;
+  const uint64_t low_watermark_;
   // Tracked so each crossing pauses or resumes the source exactly once.
   bool source_paused_{false};
   bool detached_{false};
+  bool unrecoverable_error_reported_{false};
 
   // Depth of unmatched write high-watermark callbacks. The connection manager may raise the
   // watermark more than once (stream and connection), so injection resumes only when this returns
@@ -188,7 +205,11 @@ public:
   // current high-watermark depth to every new subscriber, so re-subscribing double-counts.
   DecoderFilterChainBridge(Http::StreamDecoderFilterCallbacks& callbacks,
                            AiProtocolManagerStats& stats)
-      : FilterChainBridge(callbacks.decoderBufferLimit()), callbacks_(callbacks), stats_(stats) {
+      : DecoderFilterChainBridge(callbacks, stats, callbacks.decoderBufferLimit()) {}
+
+  DecoderFilterChainBridge(Http::StreamDecoderFilterCallbacks& callbacks,
+                           AiProtocolManagerStats& stats, uint64_t buffer_limit)
+      : FilterChainBridge(buffer_limit), callbacks_(callbacks), stats_(stats) {
     callbacks_.addUpstreamWatermarkCallbacks(*this);
   }
 
@@ -199,7 +220,6 @@ public:
   void injectData(Buffer::Instance& data) override {
     callbacks_.injectDecodedDataToFilterChain(data, /*end_stream=*/false);
   }
-  void onUnrecoverableError() override;
 
   // Http::UpstreamWatermarkCallbacks (write side: upstream back-pressure).
   void onAboveWriteBufferHighWatermark() override { onAboveWriteWatermark(); }
@@ -207,6 +227,7 @@ public:
 
 private:
   // FilterChainBridge
+  void onUnrecoverableError() override;
   void pauseSource() override { callbacks_.onDecoderFilterAboveWriteBufferHighWatermark(); }
   void resumeSource() override { callbacks_.onDecoderFilterBelowWriteBufferLowWatermark(); }
   void unsubscribeWriteWatermarks() override { callbacks_.removeUpstreamWatermarkCallbacks(*this); }
@@ -237,7 +258,6 @@ public:
   void injectData(Buffer::Instance& data) override {
     encoder_callbacks_.injectEncodedDataToFilterChain(data, /*end_stream=*/false);
   }
-  void onUnrecoverableError() override;
 
   // Http::DownstreamWatermarkCallbacks (write side: downstream back-pressure).
   void onAboveWriteBufferHighWatermark() override { onAboveWriteWatermark(); }
@@ -245,6 +265,7 @@ public:
 
 private:
   // FilterChainBridge
+  void onUnrecoverableError() override;
   void pauseSource() override { encoder_callbacks_.onEncoderFilterAboveWriteBufferHighWatermark(); }
   void resumeSource() override { encoder_callbacks_.onEncoderFilterBelowWriteBufferLowWatermark(); }
   void unsubscribeWriteWatermarks() override {
