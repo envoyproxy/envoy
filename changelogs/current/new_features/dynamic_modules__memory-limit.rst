@@ -5,5 +5,6 @@ dynamic module configuration, a memory limit that Envoy passes to the module thr
 sets it, where the last accepted limit wins. A load fails and counts
 ``dynamic_modules.memory_limit_error`` when the module does not implement the hook or rejects the
 limit, and ``dynamic_modules.memory.limit_bytes`` reports the limit of each module. In the Rust SDK,
-a module that passes its ``TrackingAllocator`` to ``memory::report_memory_usage`` enforces the limit
-through ``TrackingAllocator::set_limit``.
+the hook calls ``MemoryUsageSource::set_limit`` on the source that the module passed to
+``memory::report_memory_usage``, which ``TrackingAllocator`` implements with
+``TrackingAllocator::set_limit``.
