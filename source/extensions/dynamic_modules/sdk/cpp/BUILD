@@ -65,11 +65,12 @@ cc_library(
 # -Bsymbolic-functions makes the module reach its own operator new when Envoy or an object loaded
 # before the module exports one, without which the library tracks nothing and rejects every limit.
 # -z nodelete keeps the module loaded, since the threads that allocated through it run its code when
-# they exit.
+# they exit. The library keeps per-thread state in pthread keys.
 MEMORY_TRACKING_LINKOPTS = [
     "-Wl,-Bsymbolic-functions",
     "-Wl,-z,nodelete",
     "-ldl",
+    "-pthread",
 ]
 
 # Replaces the global operator new and delete of the module to report its heap memory to Envoy and
