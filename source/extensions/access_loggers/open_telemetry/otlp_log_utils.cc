@@ -1,6 +1,9 @@
 #include "source/extensions/access_loggers/open_telemetry/otlp_log_utils.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <optional>
 #include <string>
 
 #include "envoy/data/accesslog/v3/accesslog.pb.h"
@@ -84,12 +87,35 @@ const envoy::config::core::v3::GrpcService& getGrpcService(
   return config.common_config().grpc_service();
 }
 
+std::optional<std::chrono::milliseconds> getGrpcRequestTimeout(
+    const envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig&
+        config) {
+  const auto& grpc_service = getGrpcService(config);
+  if (!grpc_service.has_timeout()) {
+    return std::nullopt;
+  }
+  const auto& timeout = grpc_service.timeout();
+  // An explicit timeout of 0 means no timeout.
+  if (timeout.seconds() == 0 && timeout.nanos() == 0) {
+    return std::nullopt;
+  }
+  const uint64_t timeout_ms = DurationUtil::durationToMilliseconds(timeout);
+  // Positive sub-millisecond timeouts round up to 1ms rather than disabling the timeout.
+  return std::chrono::milliseconds(std::max<uint64_t>(1, timeout_ms));
+}
+
 std::chrono::milliseconds getBufferFlushInterval(
     const envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig&
         config) {
+  // Prefer top-level buffer_flush_interval, fall back to common_config.buffer_flush_interval
+  // (deprecated) for gRPC configs.
   if (config.has_buffer_flush_interval()) {
     return std::chrono::milliseconds(
         DurationUtil::durationToMilliseconds(config.buffer_flush_interval()));
+  }
+  if (!config.has_http_service() && config.common_config().has_buffer_flush_interval()) {
+    return std::chrono::milliseconds(
+        DurationUtil::durationToMilliseconds(config.common_config().buffer_flush_interval()));
   }
   return DefaultBufferFlushInterval;
 }
@@ -97,8 +123,13 @@ std::chrono::milliseconds getBufferFlushInterval(
 uint64_t getBufferSizeBytes(
     const envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig&
         config) {
+  // Prefer top-level buffer_size_bytes, fall back to common_config.buffer_size_bytes
+  // (deprecated) for gRPC configs.
   if (config.has_buffer_size_bytes()) {
     return config.buffer_size_bytes().value();
+  }
+  if (!config.has_http_service() && config.common_config().has_buffer_size_bytes()) {
+    return config.common_config().buffer_size_bytes().value();
   }
   return DefaultMaxBufferSizeBytes;
 }

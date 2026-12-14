@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+#include <cstdint>
 #include <memory>
 #include <optional>
 
@@ -109,13 +111,21 @@ public:
       Event::Dispatcher& dispatcher, Stats::Scope& scope,
       std::optional<std::string> access_log_prefix,
       std::unique_ptr<GrpcAccessLogClient<LogRequest, LogResponse>> client)
-      : client_(std::move(client)), buffer_flush_interval_msec_(PROTOBUF_GET_MS_OR_DEFAULT(
-                                        config, buffer_flush_interval, 1000)),
+      : GrpcAccessLogger(std::chrono::milliseconds(
+                             PROTOBUF_GET_MS_OR_DEFAULT(config, buffer_flush_interval, 1000)),
+                         PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, buffer_size_bytes, 16384),
+                         dispatcher, scope, std::move(access_log_prefix), std::move(client)) {}
+
+  GrpcAccessLogger(std::chrono::milliseconds buffer_flush_interval, uint64_t max_buffer_size_bytes,
+                   Event::Dispatcher& dispatcher, Stats::Scope& scope,
+                   std::optional<std::string> access_log_prefix,
+                   std::unique_ptr<GrpcAccessLogClient<LogRequest, LogResponse>> client)
+      : client_(std::move(client)), buffer_flush_interval_msec_(buffer_flush_interval),
         flush_timer_(dispatcher.createTimer([this]() {
           flush();
           flush_timer_->enableTimer(buffer_flush_interval_msec_);
         })),
-        max_buffer_size_bytes_(PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, buffer_size_bytes, 16384)) {
+        max_buffer_size_bytes_(max_buffer_size_bytes) {
     flush_timer_->enableTimer(buffer_flush_interval_msec_);
     if (access_log_prefix.has_value()) {
       stats_ = std::make_unique<GrpcAccessLoggerStats>(GrpcAccessLoggerStats{
