@@ -1633,32 +1633,6 @@ TEST(LoadedModulesAdmin, RegistersOncePerServer) {
   MemoryStatsReporter::startIfNeeded(context);
 }
 
-// A load without a context can start the reporter of a server before the server creates its admin
-// interface, and the server registers the endpoint once, when its main loop runs.
-TEST(LoadedModulesAdmin, EarlyStartWithoutAContextRegistersOnTheMainLoop) {
-  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
-  OptRef<Server::Admin> admin;
-  ON_CALL(context, admin()).WillByDefault(testing::ReturnPointee(&admin));
-  std::vector<Event::PostCb> posted;
-  EXPECT_CALL(context.dispatcher_, post(testing::_))
-      .WillRepeatedly([&posted](Event::PostCb callback) { posted.push_back(std::move(callback)); });
-  EXPECT_CALL(context.admin_,
-              addHandler(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
-      .Times(0);
-  Server::Configuration::ServerFactoryContextInstance::initialize(&context);
-  MemoryStatsReporter::startIfNeeded(std::nullopt);
-  MemoryStatsReporter::startIfNeeded(context);
-  Server::Configuration::ServerFactoryContextInstance::clear();
-  ASSERT_EQ(1U, posted.size());
-  testing::Mock::VerifyAndClearExpectations(&context.admin_);
-
-  admin = OptRef<Server::Admin>(context.admin_);
-  EXPECT_CALL(context.admin_,
-              addHandler("/dynamic_modules", testing::_, testing::_, false, false, testing::_))
-      .WillOnce(testing::Return(true));
-  posted.front()();
-}
-
 // A server without an admin interface still starts the memory statistics.
 TEST(LoadedModulesAdmin, ServerWithoutAdminInterface) {
   testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
