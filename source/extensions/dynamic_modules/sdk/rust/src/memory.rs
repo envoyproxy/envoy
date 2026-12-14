@@ -590,8 +590,8 @@ pub struct MemoryUsage {
 /// monitor that monitors the memory of the module calls it without that lock, on the main thread
 /// at each refresh of the resource, and on any thread that decides whether to shed load at a load
 /// shed point, each time it decides. So it can also run while [`MemoryUsageSource::set_limit`] or
-/// [`MemoryUsageSource::remove_limit`] runs. It must return promptly, must be safe to run on several
-/// threads at once and alongside those, and must not call back into Envoy. Envoy calls
+/// [`MemoryUsageSource::remove_limit`] runs. It must return promptly, must be safe to run on
+/// several threads at once and alongside those, and must not call back into Envoy. Envoy calls
 /// [`MemoryUsageSource::set_limit`] and [`MemoryUsageSource::remove_limit`] while it holds the
 /// process-wide lock, so they must also return promptly and must not call back into Envoy.
 pub trait MemoryUsageSource: Sync {
