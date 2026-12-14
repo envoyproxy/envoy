@@ -361,6 +361,7 @@ void DnsCacheImpl::forceRefreshHosts() {
   // transition and parameters may have changed.
   resolver_->resetNetworking();
 
+  const MonotonicTime now = main_thread_dispatcher_.timeSource().monotonicTime();
   absl::ReaderMutexLock reader_lock{primary_hosts_lock_};
   for (auto& primary_host : primary_hosts_) {
     // Avoid holding the lock for longer than necessary by just triggering the refresh timer for
@@ -378,6 +379,9 @@ void DnsCacheImpl::forceRefreshHosts() {
     if (timeout_interval_.count() > 0) {
       ASSERT(!primary_host.second->timeout_timer_->enabled());
     }
+    // The addresses predate the refresh, so they are marked expired; if stop() interrupts the
+    // refresh, restart() then re-resolves right away instead of waiting out the old TTL.
+    primary_host.second->host_info_->updateStale(now, std::chrono::seconds(0));
     primary_host.second->refresh_timer_->enableTimer(std::chrono::milliseconds(0), nullptr);
     ENVOY_LOG_EVENT(debug, "force_refresh_host", "force refreshing host='{}'", primary_host.first);
   }
@@ -418,6 +422,7 @@ void DnsCacheImpl::stop() {
 }
 
 void DnsCacheImpl::restart() {
+  ASSERT(main_thread_dispatcher_.isThreadSafe());
   if (!dns_refresh_stopped_) {
     return;
   }
@@ -431,8 +436,9 @@ void DnsCacheImpl::restart() {
     if (primary_host.second->active_query_ != nullptr) {
       continue;
     }
-    // When disable_dns_refresh_on_failure is set, failed hosts resolve on demand and never had
-    // a refresh timer running.
+    // When disable_dns_refresh_on_failure is set, failed hosts with no cached address resolve on
+    // demand and never had a refresh timer running. A host which keeps a cached address after a
+    // failed refresh is not marked failed and is re-armed below.
     if (config_.disable_dns_refresh_on_failure() &&
         primary_host.second->host_info_->firstResolveComplete() &&
         primary_host.second->host_info_->resolutionStatus() ==

@@ -455,7 +455,14 @@ void InternalEngine::onDefaultNetworkAvailable() {
   // Only resumes what onDefaultNetworkUnavailable() stopped. Whether the network also changed
   // is for the network change callbacks to decide.
   main_dispatcher_->post([this]() -> void {
+    if (!Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.mobile_restart_dns_cache_on_network_available")) {
+      return;
+    }
     if (auto dns_cache = connectivity_manager_->dnsCache()) {
+      // restart() can start lookups before the network change callback runs, so the DNS cache is
+      // told now whether to remove IPv6 addresses.
+      setDnsCacheIpVersionToRemove(probeAndGetLocalAddr(AF_INET6) != nullptr);
       dns_cache->restart();
     }
   });
@@ -523,7 +530,7 @@ void InternalEngine::purgeActiveNetworkListAndroid(const std::vector<int64_t>& a
 
 void InternalEngine::onDefaultNetworkUnavailable() {
   ENVOY_LOG_MISC(trace, "Calling the default network unavailable callback");
-  main_dispatcher_->post([&]() -> void {
+  main_dispatcher_->post([this]() -> void {
     if (auto dns_cache = connectivity_manager_->dnsCache()) {
       dns_cache->stop();
     }
@@ -541,18 +548,22 @@ void InternalEngine::handleNetworkChange(const int network_type, const bool has_
   }
 }
 
-void InternalEngine::resetHttpPropertiesAndDrainHosts(bool has_ipv6_connectivity) {
+void InternalEngine::setDnsCacheIpVersionToRemove(bool has_ipv6_connectivity) {
   if (Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.dns_cache_set_ip_version_to_remove")) {
-    // The IP version to remove flag must be set first before refreshing the DNS cache so that
-    // the DNS cache will be updated with whether or not the IPv6 addresses will need to be
-    // removed.
     if (!has_ipv6_connectivity) {
       connectivity_manager_->dnsCache()->setIpVersionToRemove({Network::Address::IpVersion::v6});
     } else {
       connectivity_manager_->dnsCache()->setIpVersionToRemove(std::nullopt);
     }
   }
+}
+
+void InternalEngine::resetHttpPropertiesAndDrainHosts(bool has_ipv6_connectivity) {
+  // The IP version to remove flag must be set first before refreshing the DNS cache so that
+  // the DNS cache will be updated with whether or not the IPv6 addresses will need to be
+  // removed.
+  setDnsCacheIpVersionToRemove(has_ipv6_connectivity);
   Http::HttpServerPropertiesCacheManager& cache_manager =
       server_->httpServerPropertiesCacheManager();
   if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.quic_no_tcp_delay")) {

@@ -120,7 +120,8 @@ public:
 
   /**
    * This function is called when the default network is available. Restarts the DNS cache if it
-   * was stopped when the network became unavailable.
+   * was stopped when the network became unavailable. Can be disabled with the
+   * `envoy.reloadable_features.mobile_restart_dns_cache_on_network_available` runtime guard.
    */
   void onDefaultNetworkAvailable();
 
@@ -241,6 +242,10 @@ private:
 
   // Called when it's been determined that the default network has changed.
   void resetHttpPropertiesAndDrainHosts(bool has_ipv6_connectivity);
+
+  // Tells the DNS cache whether to remove IPv6 addresses from host entries. No-op unless
+  // `envoy.reloadable_features.dns_cache_set_ip_version_to_remove` is enabled.
+  void setDnsCacheIpVersionToRemove(bool has_ipv6_connectivity);
 
   void removeActiveStream(envoy_stream_t stream);
 
