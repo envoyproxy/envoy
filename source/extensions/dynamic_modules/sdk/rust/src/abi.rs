@@ -836,7 +836,7 @@ pub type envoy_dynamic_module_type_load_shed_point_envoy_ptr = *mut ::std::os::r
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct envoy_dynamic_module_type_memory_usage {
-    pub allocated_bytes: u64,
+    pub reserved_bytes: u64,
     pub refused_allocations: u64,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
@@ -848,8 +848,8 @@ const _: () = {
         "Alignment of envoy_dynamic_module_type_memory_usage",
     ][::std::mem::align_of::<envoy_dynamic_module_type_memory_usage>() - 8usize];
     [
-        "Offset of field: envoy_dynamic_module_type_memory_usage::allocated_bytes",
-    ][::std::mem::offset_of!(envoy_dynamic_module_type_memory_usage, allocated_bytes)
+        "Offset of field: envoy_dynamic_module_type_memory_usage::reserved_bytes",
+    ][::std::mem::offset_of!(envoy_dynamic_module_type_memory_usage, reserved_bytes)
         - 0usize];
     [
         "Offset of field: envoy_dynamic_module_type_memory_usage::refused_allocations",
@@ -882,8 +882,10 @@ unsafe extern "C" {
     /** envoy_dynamic_module_on_program_get_memory_usage is called by Envoy to get the memory that the
  module uses, which Envoy reports in the dynamic_modules.memory statistics.
 
- Optional. Returns false when the module does not track its memory. Envoy may call it from any
- thread, concurrently. It must not block, allocate or call back into Envoy.
+ Optional. Returns false when the module does not track its memory. Envoy calls it only after
+ envoy_dynamic_module_on_program_init succeeded, from any thread. Envoy calls it while it holds a
+ process-wide lock that loading and unloading any module waits on, so it must return promptly and
+ must not call back into Envoy.
 
  @param usage is where the module writes its memory usage. Envoy owns it, and it is only valid
  until this function returns.

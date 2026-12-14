@@ -1,13 +1,16 @@
 #include "source/extensions/dynamic_modules/dynamic_module_stats.h"
 
-#include <algorithm>
+#include <optional>
 #include <utility>
 
 #include "envoy/singleton/manager.h"
 
 #include "source/common/common/thread.h"
+#include "source/common/protobuf/utility.h"
 #include "source/common/stats/utility.h"
 #include "source/extensions/dynamic_modules/module_registry.h"
+
+#include "absl/container/flat_hash_map.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -37,26 +40,26 @@ namespace {
 // The ``dynamic_modules.memory.<leaf>`` name and the ``module_name`` tag of a module's memory
 // statistic. The pool must outlive the use of the tags.
 struct MemoryStatName {
-  MemoryStatName(Stats::Scope& scope, absl::string_view leaf, absl::string_view module_name)
+  MemoryStatName(Stats::Scope& scope, absl::string_view leaf, absl::string_view stat_module_name)
       : pool(scope.symbolTable()),
         elements{Stats::DynamicName(DynamicModulesStatRoot), Stats::DynamicName(MemoryStatPrefix),
                  Stats::DynamicName(leaf)},
-        tags{{pool.add("module_name"), pool.add(Stats::Utility::sanitizeStatsName(module_name))}} {}
+        tags{{pool.add("module_name"), pool.add(stat_module_name)}} {}
 
   Stats::StatNameDynamicPool pool;
   const Stats::ElementVec elements;
   const Stats::StatNameTagVector tags;
 };
 
-Stats::Gauge& allocatedBytesGauge(Stats::Scope& scope, absl::string_view module_name) {
-  const MemoryStatName stat_name(scope, MemoryAllocatedBytesStat, module_name);
+Stats::Gauge& reservedBytesGauge(Stats::Scope& scope, absl::string_view stat_module_name) {
+  const MemoryStatName stat_name(scope, MemoryReservedBytesStat, stat_module_name);
   // The memory belongs to the modules of this process, so a hot restart does not add the parent's.
   return Stats::Utility::gaugeFromElements(scope, stat_name.elements,
                                            Stats::Gauge::ImportMode::NeverImport, stat_name.tags);
 }
 
-Stats::Counter& refusedAllocationsCounter(Stats::Scope& scope, absl::string_view module_name) {
-  const MemoryStatName stat_name(scope, MemoryRefusedAllocationsStat, module_name);
+Stats::Counter& refusedAllocationsCounter(Stats::Scope& scope, absl::string_view stat_module_name) {
+  const MemoryStatName stat_name(scope, MemoryRefusedAllocationsStat, stat_module_name);
   return Stats::Utility::counterFromElements(scope, stat_name.elements, stat_name.tags);
 }
 
@@ -65,13 +68,6 @@ Stats::Gauge& limitBytesGauge(Stats::Scope& scope, absl::string_view module_name
   return Stats::Utility::gaugeFromElements(scope, stat_name.elements,
                                            Stats::Gauge::ImportMode::NeverImport, stat_name.tags);
 }
-
-// What the objects that share a name report together.
-struct NameTotals {
-  MemoryUsage usage{};
-  uint64_t limit_bytes{};
-  bool every_object_has_a_limit{true};
-};
 
 } // namespace
 
@@ -85,64 +81,50 @@ MemoryStatsReporter::MemoryStatsReporter(Event::Dispatcher& main_thread_dispatch
 }
 
 void MemoryStatsReporter::startIfNeeded(
-    OptRef<Server::Configuration::CommonFactoryContext> context) {
+    OptRef<Server::Configuration::ServerFactoryContext> context) {
   if (!context.has_value()) {
     return;
   }
-  auto* server_context = dynamic_cast<Server::Configuration::ServerFactoryContext*>(&*context);
-  if (server_context == nullptr) {
-    return;
-  }
-  server_context->singletonManager().getTyped<MemoryStatsReporter>(
+  context->singletonManager().getTyped<MemoryStatsReporter>(
       SINGLETON_MANAGER_REGISTERED_NAME(dynamic_module_memory_stats_reporter),
-      [server_context] {
-        return std::make_shared<MemoryStatsReporter>(server_context->mainThreadDispatcher(),
-                                                     server_context->serverScope(),
-                                                     server_context->statsConfig().flushInterval());
+      [&server_context = *context] {
+        return std::make_shared<MemoryStatsReporter>(
+            server_context.mainThreadDispatcher(), server_context.serverScope(),
+            std::chrono::milliseconds(PROTOBUF_GET_MS_OR_DEFAULT(server_context.bootstrap(),
+                                                                 stats_flush_interval, 5000)));
       },
       /*pin=*/true);
 }
 
 void MemoryStatsReporter::report() {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
-  absl::flat_hash_map<std::string, NameTotals> totals_by_name;
-  absl::flat_hash_map<uint64_t, uint64_t> refused_allocations;
-  for (const LoadedModule& module : loadedModules()) {
-    const auto previous = refused_allocations_.find(module.id);
-    if (!module.memory_usage.has_value()) {
-      // Keeps the last count of a module that stops reporting for a while, so that its refusals
-      // are not counted again when it reports again.
-      if (previous != refused_allocations_.end()) {
-        refused_allocations.emplace(module.id, previous->second);
-      }
-      continue;
+  struct NameUsage {
+    std::optional<uint64_t> reserved_bytes;
+    uint64_t new_refused_allocations{};
+  };
+  absl::flat_hash_map<std::string, NameUsage> usage_by_stat_name;
+  for (const ModuleMemoryReport& module_report : takeModuleMemoryReports()) {
+    NameUsage& usage = usage_by_stat_name[Stats::Utility::sanitizeStatsName(module_report.name)];
+    if (module_report.reserved_bytes.has_value()) {
+      usage.reserved_bytes = usage.reserved_bytes.value_or(0) + *module_report.reserved_bytes;
     }
-    const uint64_t refused = module.memory_usage->refused_allocations;
-    const uint64_t previous_refused =
-        previous == refused_allocations_.end() ? 0 : std::min(previous->second, refused);
-    NameTotals& totals = totals_by_name[module.info.name];
-    totals.usage.allocated_bytes += module.memory_usage->allocated_bytes;
-    totals.usage.refused_allocations += refused - previous_refused;
-    totals.limit_bytes += module.memory_limit_bytes;
-    totals.every_object_has_a_limit =
-        totals.every_object_has_a_limit && module.memory_limit_bytes > 0;
-    refused_allocations.emplace(module.id, refused);
+    usage.new_refused_allocations += module_report.new_refused_allocations;
   }
-  refused_allocations_ = std::move(refused_allocations);
 
-  for (const std::string& name : reported_names_) {
-    if (!totals_by_name.contains(name)) {
-      allocatedBytesGauge(scope_, name).set(0);
-      limitBytesGauge(scope_, name).set(0);
+  absl::flat_hash_set<std::string> reported_names;
+  for (const auto& [stat_name, usage] : usage_by_stat_name) {
+    refusedAllocationsCounter(scope_, stat_name).add(usage.new_refused_allocations);
+    if (usage.reserved_bytes.has_value()) {
+      reservedBytesGauge(scope_, stat_name).set(*usage.reserved_bytes);
+      reported_names.insert(stat_name);
     }
   }
-  reported_names_.clear();
-  for (const auto& [name, totals] : totals_by_name) {
-    refusedAllocationsCounter(scope_, name).add(totals.usage.refused_allocations);
-    allocatedBytesGauge(scope_, name).set(totals.usage.allocated_bytes);
-    limitBytesGauge(scope_, name).set(totals.every_object_has_a_limit ? totals.limit_bytes : 0);
-    reported_names_.insert(name);
+  for (const std::string& stat_name : reported_names_) {
+    if (!reported_names.contains(stat_name)) {
+      reservedBytesGauge(scope_, stat_name).set(0);
+    }
   }
+  reported_names_ = std::move(reported_names);
 }
 
 } // namespace DynamicModules

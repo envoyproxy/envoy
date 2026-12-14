@@ -211,6 +211,8 @@ Getting started
 We have a dedicated repository for the dynamic module examples to help you get started.
 The repository is available at `envoyproxy/dynamic-modules-examples <https://github.com/envoyproxy/dynamic-modules-examples>`_
 
+.. _arch_overview_dynamic_modules_stats:
+
 Statistics
 ---------------------------
 
@@ -241,20 +243,26 @@ type receives a factory context. These are emitted under the configurable :ref:`
 
 A module that reports its memory through the optional
 ``envoy_dynamic_module_on_program_get_memory_usage`` event hook also emits the following statistics
-in the ``dynamic_modules.memory.`` namespace. Envoy refreshes them at each :ref:`stats flush interval
-<envoy_v3_api_field_config.bootstrap.v3.Bootstrap.stats_flush_interval>` once an extension that
-receives a factory context has loaded a module, and then reports every loaded module. Each one is
-tagged with ``module_name``, set to the configured :ref:`name
-<envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.name>` of the module, or else
-to the path of its file, and sums the loaded modules that share that name. A module built with the
-Rust SDK reports them once it passes its ``TrackingAllocator`` to ``memory::report_memory_usage``.
+in the ``dynamic_modules.memory.`` namespace. They start with the first module load attempt of an
+extension that receives a server factory context. From then on, Envoy polls every loaded module on
+a timer of its own at the :ref:`stats_flush_interval
+<envoy_v3_api_field_config.bootstrap.v3.Bootstrap.stats_flush_interval>` of the bootstrap
+configuration, 5 seconds by default, also when stats are flushed on admin requests.
+
+Each statistic is tagged with ``module_name``, which the first load of a module sets to its
+configured :ref:`name <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.name>`,
+or else to its file name without the ``lib`` prefix and the ``.so`` extension, and sums the loaded
+modules whose names give the same tag. Setting ``name`` keeps the series stable when the module
+file changes. A remote module without a ``name`` gets a series for each SHA-256, since its cached
+file is named after it. A module built with the Rust SDK reports these statistics once it passes its
+``TrackingAllocator`` to ``memory::report_memory_usage``.
 
 .. csv-table::
   :header: Name, Type, Description
   :widths: 1, 1, 2
 
-  allocated_bytes, Gauge, "Bytes that the module counts against its memory limit, including the memory that its allocator holds in reserve. It returns to 0 when the module is unloaded."
-  refused_allocations, Counter, "Total allocations that the module refused under its memory limit."
+  reserved_bytes, Gauge, "Bytes that the module has reserved for its allocations, which its memory limit caps. It returns to 0 when the module is unloaded."
+  refused_allocations, Counter, "Total allocations that the module refused under its memory limit since this server first loaded it."
   limit_bytes, Gauge, "The memory limit that Envoy last set on the module through :ref:`memory_limit_bytes <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>`, or 0 when the module has none. Modules that share a name report the sum of their limits, or 0 when any of them has none."
 
 The :ref:`memory_limit_bytes
@@ -266,10 +274,9 @@ extension configuration of that load. The last limit that the module accepts app
 configuration update can raise or lower it, and a load without the field leaves the current limit.
 A load fails, its configuration is rejected and ``memory_limit_error`` above counts it when the
 module does not implement the hook or rejects the limit, for example because it already holds more
-memory. A module
-built with the Rust SDK enforces the limit once it passes its ``TrackingAllocator`` to
-``memory::report_memory_usage``, and a refused allocation then aborts the process unless the module
-allocates with a fallible API such as ``Vec::try_reserve``.
+memory. A module built with the Rust SDK enforces the limit once it passes its ``TrackingAllocator``
+to ``memory::report_memory_usage``, and a refused allocation then aborts the process unless the
+module allocates with a fallible API such as ``Vec::try_reserve``.
 
 Logging
 ---------------------------
