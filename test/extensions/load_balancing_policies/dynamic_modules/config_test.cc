@@ -1714,6 +1714,75 @@ TEST_F(DynamicModulesLoadBalancerTest, PerHostDataSetAndGet) {
   EXPECT_FALSE(envoy_dynamic_module_callback_lb_get_host_data(lb_ptr, 0, 0, nullptr));
 }
 
+// A value set on a host stays with that host when a membership update moves it to another index,
+// and a membership update that removes the host drops its value.
+TEST_F(DynamicModulesLoadBalancerTest, PerHostDataFollowsHostAcrossMembershipUpdates) {
+  envoy::extensions::load_balancing_policies::dynamic_modules::v3::DynamicModulesLoadBalancerConfig
+      config;
+  config.mutable_dynamic_module_config()->set_name("lb_round_robin");
+  config.set_lb_policy_name("test_lb");
+
+  Factory factory;
+  auto lb_config_or_error = factory.loadConfig(factory_context_, config);
+  ASSERT_OK(lb_config_or_error);
+
+  auto thread_aware_lb =
+      factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
+                     cluster_info_, priority_set_, runtime_, random_, time_source_);
+  ASSERT_NE(thread_aware_lb, nullptr);
+  ASSERT_OK(thread_aware_lb->initialize());
+
+  Upstream::LoadBalancerParams params{priority_set_, nullptr};
+  auto lb = thread_aware_lb->factory()->create(params);
+  ASSERT_NE(lb, nullptr);
+  auto* lb_ptr = static_cast<DynamicModuleLoadBalancer*>(lb.get());
+
+  // host1_ is at index 0, host2_ at index 1 and host3_ at index 2.
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_set_host_data(lb_ptr, 0, 0, 7));
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_set_host_data(lb_ptr, 0, 1, 42));
+
+  // Removing host1_ moves host2_ to index 0 and host3_ to index 1.
+  auto* mock_host_set = priority_set_.getMockHostSet(0);
+  mock_host_set->hosts_ = {host2_, host3_};
+  mock_host_set->healthy_hosts_ = {host2_};
+  priority_set_.runUpdateCallbacks(0, {}, {host1_});
+
+  uintptr_t data = 99;
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_get_host_data(lb_ptr, 0, 0, &data));
+  EXPECT_EQ(data, 42);
+  data = 99;
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_get_host_data(lb_ptr, 0, 1, &data));
+  EXPECT_EQ(data, 0);
+
+  // The removal dropped host1_'s value, so a read through a host list that still names host1_
+  // finds none, where a store that kept the value would show it.
+  mock_host_set->hosts_ = {host2_, host3_, host1_};
+  data = 99;
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_get_host_data(lb_ptr, 0, 2, &data));
+  EXPECT_EQ(data, 0);
+
+  // An update that only reorders the hosts moves host2_'s value with it to index 1.
+  mock_host_set->hosts_ = {host3_, host2_};
+  priority_set_.runUpdateCallbacks(0, {}, {});
+  data = 99;
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_get_host_data(lb_ptr, 0, 1, &data));
+  EXPECT_EQ(data, 42);
+  data = 99;
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_get_host_data(lb_ptr, 0, 0, &data));
+  EXPECT_EQ(data, 0);
+
+  // host1_ comes back at index 2 without the value its removal dropped.
+  mock_host_set->hosts_ = {host3_, host2_, host1_};
+  mock_host_set->healthy_hosts_ = {host2_, host1_};
+  priority_set_.runUpdateCallbacks(0, {host1_}, {});
+  data = 99;
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_get_host_data(lb_ptr, 0, 2, &data));
+  EXPECT_EQ(data, 0);
+  data = 99;
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_get_host_data(lb_ptr, 0, 1, &data));
+  EXPECT_EQ(data, 42);
+}
+
 // =============================================================================
 // Host Metadata Tests
 // =============================================================================

@@ -862,6 +862,9 @@ pub trait EnvoyClusterLoadBalancer: Send {
   /// Stores an opaque value on a host identified by priority and index. This data is stored per
   /// load balancer instance (per worker thread) and can be used for per-host state such as moving
   /// averages or request tracking. Use 0 to clear the data.
+  ///
+  /// The value follows its host when a membership update moves the host to another index, and a
+  /// membership update that removes the host drops it without freeing what it points to.
   fn set_host_data(&self, priority: u32, index: usize, data: usize) -> bool;
 
   /// Retrieves a previously stored opaque value for a host. Returns `None` if the host was not
