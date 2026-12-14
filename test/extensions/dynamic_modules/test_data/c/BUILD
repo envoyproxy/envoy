@@ -466,6 +466,8 @@ test_program(name = "resource_monitor_synchronous_feedback_missing_get_resource_
 
 test_program(name = "resource_monitor_synchronous_feedback_missing_load_accepted")
 
+test_program(name = "resource_monitor_memory_usage")
+
 test_program(name = "socket_interface_test")
 
 test_program(name = "socket_interface_creation_only")

@@ -118,17 +118,18 @@ resource_monitors:
   void initializeMemoryMonitor(const std::string& module_name,
                                const std::string& resource_monitor_config,
                                const std::string& memory_limit_bytes = "") {
-    config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
-      bootstrap.mutable_stats_flush_interval()->set_nanos(100 * 1000 * 1000);
-    });
     addMemoryFilter(module_name, "");
     initializeOverloadManager(module_name, "memory", resource_monitor_config, "",
                               memory_limit_bytes);
   }
 
   // Adds the HTTP filter of the given module that retains memory, which checks the load shed point
-  // with the given name before it retains memory, unless the name is empty.
+  // with the given name before it retains memory, unless the name is empty. The
+  // dynamic_modules.memory statistics refresh at the stats flush interval of 100 ms.
   void addMemoryFilter(const std::string& module_name, const std::string& load_shed_point_name) {
+    config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      bootstrap.mutable_stats_flush_interval()->set_nanos(100 * 1000 * 1000);
+    });
     config_helper_.prependFilter(fmt::format(R"EOF(
 name: envoy.extensions.filters.http.dynamic_modules
 typed_config:
@@ -297,6 +298,7 @@ loadshed_points:
       scaling_threshold: 0.5
       saturation_threshold: 0.7
 )EOF");
+  test_server_->waitForGauge(MemoryLimitBytesStat, Eq(4194304));
 
   expectReply("x-retain-bytes", "3145728", "200");
   test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Ge(75));

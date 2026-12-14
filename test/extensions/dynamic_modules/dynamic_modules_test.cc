@@ -161,20 +161,33 @@ TEST_P(RerunFailedProgramInitTest, NextLoadAfterAFailedProgramInit) {
 }
 
 // Without the runtime guard, a load of a module whose program init failed returns the module
-// without running it again, and Envoy sets a memory limit only after a program init succeeded.
-TEST(DynamicModuleTestGeneral, MemoryLimitNeedsASuccessfulProgramInit) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.dynamic_modules_rerun_failed_program_init", "false"}});
-  // A copy of its own, since do_not_close keeps the module loaded after its program init fails.
+// without running it again.
+class FailedProgramInitWithoutRerunTest : public testing::Test {
+protected:
+  FailedProgramInitWithoutRerunTest() {
+    scoped_runtime_.mergeValues(
+        {{"envoy.reloadable_features.dynamic_modules_rerun_failed_program_init", "false"}});
+  }
+
+  // Copies program_init_fail_once to the given path, since do_not_close keeps the module loaded
+  // after its program init fails, and loads it once so that its program init fails.
+  static void copyWithFailedProgramInit(const std::filesystem::path& path) {
+    std::filesystem::remove(path);
+    std::filesystem::copy_file(testSharedObjectPath("program_init_fail_once", "c"), path);
+    EXPECT_LOG_CONTAINS("error", "envoy_dynamic_module_on_program_init returned null", {
+      EXPECT_THAT(newDynamicModule(path, /*do_not_close=*/true),
+                  HasStatusCode(absl::StatusCode::kInvalidArgument));
+    });
+  }
+
+  TestScopedRuntime scoped_runtime_;
+};
+
+// Envoy sets a memory limit only after a program init succeeded.
+TEST_F(FailedProgramInitWithoutRerunTest, MemoryLimitNeedsASuccessfulProgramInit) {
   const std::filesystem::path path =
       TestEnvironment::temporaryPath("program_init_fail_once_memory_limit.so");
-  std::filesystem::remove(path);
-  std::filesystem::copy_file(testSharedObjectPath("program_init_fail_once", "c"), path);
-  EXPECT_LOG_CONTAINS("error", "envoy_dynamic_module_on_program_init returned null", {
-    EXPECT_THAT(newDynamicModule(path, /*do_not_close=*/true),
-                HasStatusCode(absl::StatusCode::kInvalidArgument));
-  });
+  copyWithFailedProgramInit(path);
 
   ProtoDynamicModuleConfig config = memoryLimitConfig(path.string(), "init_failed", 1 << 20);
   config.set_do_not_close(true);
@@ -187,22 +200,11 @@ TEST(DynamicModuleTestGeneral, MemoryLimitNeedsASuccessfulProgramInit) {
   EXPECT_EQ(0U, failureCounter(context.scope(), MemoryLimitErrorStat, "test_module"));
 }
 
-// Without the runtime guard, a load of a module whose program init failed returns the module
-// without running it again, and Envoy reads the memory of a module only after a program init
-// succeeded.
-TEST(DynamicModuleTestGeneral, MemoryUsageNeedsASuccessfulProgramInit) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.dynamic_modules_rerun_failed_program_init", "false"}});
-  // A copy of its own, since do_not_close keeps the module loaded after its program init fails.
+// Envoy reads the memory of a module only after a program init succeeded.
+TEST_F(FailedProgramInitWithoutRerunTest, MemoryUsageNeedsASuccessfulProgramInit) {
   const std::filesystem::path path =
       TestEnvironment::temporaryPath("program_init_fail_once_memory_usage.so");
-  std::filesystem::remove(path);
-  std::filesystem::copy_file(testSharedObjectPath("program_init_fail_once", "c"), path);
-  EXPECT_LOG_CONTAINS("error", "envoy_dynamic_module_on_program_init returned null", {
-    EXPECT_THAT(newDynamicModule(path, /*do_not_close=*/true),
-                HasStatusCode(absl::StatusCode::kInvalidArgument));
-  });
+  copyWithFailedProgramInit(path);
 
   absl::StatusOr<DynamicModulePtr> module = newDynamicModule(path, /*do_not_close=*/true);
   ASSERT_OK(module);

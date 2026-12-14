@@ -75,6 +75,11 @@ public:
   std::optional<MemoryUsage> memoryUsage() const;
 
   /**
+   * @return whether the module exports envoy_dynamic_module_on_program_get_memory_usage.
+   */
+  bool hasMemoryUsageHook() const { return on_program_get_memory_usage_ != nullptr; }
+
+  /**
    * Get a function pointer from the dynamic module with a specific type.
    * @param T the function pointer type to cast the symbol to.
    * @param symbol_ref the symbol to look up.

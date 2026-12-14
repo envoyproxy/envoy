@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "source/common/common/assert.h"
+#include "source/common/common/logger.h"
 #include "source/common/common/thread.h"
 
 #include "absl/status/status.h"
@@ -166,10 +167,19 @@ absl::StatusOr<Server::ResourceMonitorPtr>
 newDynamicModuleMemoryResourceMonitor(Extensions::DynamicModules::DynamicModulePtr dynamic_module,
                                       uint64_t max_heap_size_bytes) {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
-  const auto on_program_get_memory_usage =
-      dynamic_module->getFunctionPointer<Extensions::DynamicModules::OnProgramGetMemoryUsageType>(
-          "envoy_dynamic_module_on_program_get_memory_usage");
-  RETURN_IF_NOT_OK_REF(on_program_get_memory_usage.status());
+  if (!dynamic_module->hasMemoryUsageHook()) {
+    return absl::InvalidArgumentError(
+        "Failed to create the memory resource monitor: the dynamic module does not export "
+        "envoy_dynamic_module_on_program_get_memory_usage, so it does not report its memory usage");
+  }
+  // A Rust module exports the hook whether or not it reports, and its allocator reports only after
+  // its first allocation, so a module that does not report yet is not rejected.
+  if (!dynamic_module->memoryUsage().has_value()) {
+    ENVOY_LOG_TO_LOGGER(
+        Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), warn,
+        "The dynamic module does not report its memory usage yet, so its memory resource monitor "
+        "reports no pressure and sheds no load until it does");
+  }
   return std::make_unique<DynamicModuleMemoryResourceMonitor>(std::move(dynamic_module),
                                                               max_heap_size_bytes);
 }

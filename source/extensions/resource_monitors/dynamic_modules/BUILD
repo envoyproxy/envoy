@@ -17,6 +17,7 @@ envoy_cc_library(
         "//envoy/event:dispatcher_interface",
         "//envoy/server:resource_monitor_interface",
         "//source/common/common:assert_lib",
+        "//source/common/common:logger_lib",
         "//source/common/common:thread_lib",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",
         "//source/extensions/dynamic_modules/abi",

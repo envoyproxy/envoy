@@ -210,7 +210,8 @@ private:
  * @param dynamic_module the loaded dynamic module.
  * @param max_heap_size_bytes the heap size that the pressure is relative to, greater than 0.
  * @return the resource monitor, or an error if the module does not export
- * envoy_dynamic_module_on_program_get_memory_usage.
+ * envoy_dynamic_module_on_program_get_memory_usage. Logs a warning when the module does not report
+ * its memory usage yet.
  */
 absl::StatusOr<Server::ResourceMonitorPtr>
 newDynamicModuleMemoryResourceMonitor(Extensions::DynamicModules::DynamicModulePtr dynamic_module,
