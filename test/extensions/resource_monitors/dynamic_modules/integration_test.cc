@@ -296,7 +296,8 @@ TEST_P(DynamicModuleResourceMonitorIntegrationTest, RemovesTheHardLimitWithItsCo
 TEST_P(DynamicModuleResourceMonitorIntegrationTest, ShedsLoadOnModuleMemoryUsage) {
   // The monitor needs no resource monitor in the module. Its pressure is the memory of the module
   // over the 4 MiB limit that it sets, and the filter of the same module checks a load shed point
-  // on it before it retains memory, which sheds all retentions from 70% of the limit.
+  // on it before it retains memory, which sheds every request that would retain memory from 70% of
+  // the limit.
   addMemoryFilter("memory_tracking_integration_test", "memory_tracking.retain");
   initializeMemoryUsageMonitor("memory_tracking_integration_test", "4194304", R"EOF(
 loadshed_points:
