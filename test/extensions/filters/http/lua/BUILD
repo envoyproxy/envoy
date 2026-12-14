@@ -95,7 +95,7 @@ envoy_extension_cc_test(
         "coverage": {"link": "linux_x64_large"},
         "tsan": {"link": "linux_x64_small"},
     },
-    shard_count = 4,
+    shard_count = 8,
     deps = [
         ":lua_test_filter_proto_cc_proto",
         "//source/common/protobuf:utility_lib",

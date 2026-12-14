@@ -57,7 +57,7 @@ public:
   }
 
   // Closes all stage queues and drains any buffered items so owned resources (such as per-frame
-  // BufferManagers) are released immediately.
+  // PayloadReaders) are released immediately.
   void closeAndDrain() {
     closed_ = true;
     for (auto& stage : stages_) {

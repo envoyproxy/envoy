@@ -18,8 +18,7 @@ backend without requiring a custom Envoy build.
 .. attention::
 
    Dynamic modules run in-process with the same privileges as Envoy. Only
-   load modules you trust. This extension is currently under active
-   development. Capabilities and ABI are expected to evolve.
+   load modules you trust.
 
 Configuration example
 ---------------------

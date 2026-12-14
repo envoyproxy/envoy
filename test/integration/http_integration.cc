@@ -389,7 +389,7 @@ void HttpIntegrationTest::initialize() {
   // Needs to be instantiated before base class calls initialize() which starts a QUIC listener
   // according to the config.
   quic_transport_socket_factory_ = IntegrationUtil::createQuicUpstreamTransportSocketFactory(
-      *api_, stats_store_, context_manager_, thread_local_, san_to_match_);
+      *api_, clientTlsStatsStore(), context_manager_, thread_local_, san_to_match_);
 
   BaseIntegrationTest::initialize();
   registerTestServerPorts({"http"}, test_server_);
@@ -813,10 +813,9 @@ void HttpIntegrationTest::testRouterVirtualClusters() {
       });
 
   // Exercise both stats modes without doubling the test matrix: the two IP versions run the
-  // server in different modes. The mode is read during server initialization, before the runtime
-  // loader exists, so it has to be set directly rather than with addRuntimeOverride().
-  Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.enable_stats_explicit_tags",
-                                useExplicitStatsTags());
+  // server in different modes.
+  config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                    useExplicitStatsTags() ? "true" : "false");
   initialize();
 
   // Sanity check that the parameterized mode really took effect; otherwise both IP versions
@@ -879,10 +878,9 @@ void HttpIntegrationTest::testRouteStats() {
       });
 
   // Exercise both stats modes without doubling the test matrix: the two IP versions run the
-  // server in different modes. The mode is read during server initialization, before the runtime
-  // loader exists, so it has to be set directly rather than with addRuntimeOverride().
-  Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.enable_stats_explicit_tags",
-                                useExplicitStatsTags());
+  // server in different modes.
+  config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                    useExplicitStatsTags() ? "true" : "false");
   initialize();
 
   // Sanity check that the parameterized mode really took effect; otherwise both IP versions

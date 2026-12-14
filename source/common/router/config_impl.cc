@@ -422,6 +422,19 @@ ShadowPolicyImpl::ShadowPolicyImpl(const RequestMirrorPolicy& config,
     // Share ownership with the holder so that the scope outlives in-flight mirror requests.
     stats_ = ShadowPolicyStatsSharedPtr(holder, &holder->stats_);
   }
+
+  if (config.has_retry_policy()) {
+    auto policy_or_error = RetryPolicyImpl::create(
+        config.retry_policy(), factory_context.messageValidationVisitor(), factory_context);
+    SET_AND_RETURN_IF_NOT_OK(policy_or_error.status(), creation_status);
+    retry_policy_ = std::move(policy_or_error.value());
+  }
+
+  if (config.has_timeout()) {
+    auto timeout_or_error = DurationUtil::durationToMillisecondsNoThrow(config.timeout());
+    SET_AND_RETURN_IF_NOT_OK(timeout_or_error.status(), creation_status);
+    timeout_ = std::chrono::milliseconds(timeout_or_error.value());
+  }
 }
 
 ShadowPolicyImpl::ShadowPolicyStatsHolder::ShadowPolicyStatsHolder(Stats::ScopeSharedPtr scope)
@@ -1524,11 +1537,9 @@ PrefixRouteEntryImpl::currentUrlPathAfterRewrite(const Http::RequestHeaderMap& h
 bool PrefixRouteEntryImpl::matches(const RouteMatchContext& route_match_context,
                                    const StreamInfo::StreamInfo& stream_info,
                                    uint64_t random_value) const {
-  if (RouteEntryImplBase::matchRoute(route_match_context, stream_info, random_value) &&
-      path_matcher_->matchPathWithoutQuery(route_match_context.sanitizedPathWithoutQuery())) {
-    return true;
-  }
-  return false;
+  // Compare the path first, since it is cheaper than the other matchers and every check must pass.
+  return path_matcher_->matchPathWithoutQuery(route_match_context.sanitizedPathWithoutQuery()) &&
+         RouteEntryImplBase::matchRoute(route_match_context, stream_info, random_value);
 }
 
 PathRouteEntryImpl::PathRouteEntryImpl(const CommonVirtualHostSharedPtr& vhost,
@@ -1558,12 +1569,9 @@ PathRouteEntryImpl::currentUrlPathAfterRewrite(const Http::RequestHeaderMap& hea
 bool PathRouteEntryImpl::matches(const RouteMatchContext& route_match_context,
                                  const StreamInfo::StreamInfo& stream_info,
                                  uint64_t random_value) const {
-  if (RouteEntryImplBase::matchRoute(route_match_context, stream_info, random_value) &&
-      path_matcher_->matchPathWithoutQuery(route_match_context.sanitizedPathWithoutQuery())) {
-    return true;
-  }
-
-  return false;
+  // Compare the path first, since it is cheaper than the other matchers and every check must pass.
+  return path_matcher_->matchPathWithoutQuery(route_match_context.sanitizedPathWithoutQuery()) &&
+         RouteEntryImplBase::matchRoute(route_match_context, stream_info, random_value);
 }
 
 RegexRouteEntryImpl::RegexRouteEntryImpl(
@@ -1667,17 +1675,13 @@ std::string PathSeparatedPrefixRouteEntryImpl::currentUrlPathAfterRewrite(
 bool PathSeparatedPrefixRouteEntryImpl::matches(const RouteMatchContext& route_match_context,
                                                 const StreamInfo::StreamInfo& stream_info,
                                                 uint64_t random_value) const {
-  if (!RouteEntryImplBase::matchRoute(route_match_context, stream_info, random_value)) {
-    return false;
-  }
+  // Compare the path first, since it is cheaper than the other matchers and every check must pass.
   const absl::string_view sanitized_path = route_match_context.sanitizedPathWithoutQuery();
   const size_t sanitized_size = sanitized_path.size();
   const size_t matcher_size = matcher().size();
-  if (sanitized_size >= matcher_size && path_matcher_->matchPathWithoutQuery(sanitized_path) &&
-      (sanitized_size == matcher_size || sanitized_path[matcher_size] == '/')) {
-    return true;
-  }
-  return false;
+  return sanitized_size >= matcher_size && path_matcher_->matchPathWithoutQuery(sanitized_path) &&
+         (sanitized_size == matcher_size || sanitized_path[matcher_size] == '/') &&
+         RouteEntryImplBase::matchRoute(route_match_context, stream_info, random_value);
 }
 
 CommonVirtualHostImpl::CommonVirtualHostImpl(

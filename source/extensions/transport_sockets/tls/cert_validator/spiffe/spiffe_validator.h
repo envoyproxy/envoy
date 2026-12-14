@@ -8,6 +8,7 @@
 
 #include "envoy/common/optref.h"
 #include "envoy/common/pure.h"
+#include "envoy/extensions/transport_sockets/tls/v3/tls_spiffe_validator_config.pb.h"
 #include "envoy/network/transport_socket.h"
 #include "envoy/ssl/context.h"
 #include "envoy/ssl/context_config.h"
@@ -58,9 +59,11 @@ public:
   SPIFFEValidator(SslStats& stats, Server::Configuration::CommonFactoryContext& context)
       : spiffe_data_(std::make_shared<SpiffeData>()), stats_(stats),
         time_source_(context.timeSource()) {};
-  SPIFFEValidator(const Envoy::Ssl::CertificateValidationContextConfig* config, SslStats& stats,
-                  Server::Configuration::CommonFactoryContext& context, Stats::Scope& scope,
-                  absl::Status& creation_status);
+  SPIFFEValidator(
+      const Envoy::Ssl::CertificateValidationContextConfig* config,
+      const envoy::extensions::transport_sockets::tls::v3::SPIFFECertValidatorConfig& message,
+      SslStats& stats, Server::Configuration::CommonFactoryContext& context, Stats::Scope& scope,
+      absl::Status& creation_status);
 
   ~SPIFFEValidator() override = default;
 
@@ -104,12 +107,19 @@ private:
                                             std::string& error_details,
                                             std::vector<bssl::UniquePtr<X509>>& validated_chain);
 
-  void initializeCertExpirationStats(Stats::Scope& scope, const std::string& cert_name);
+  void initializeCertExpirationStats(Stats::Scope& scope);
+  // The name of the CA certificate at index idx of the trust bundles, in its expiration gauge and
+  // in the /certs admin output.
+  std::string caCertName(size_t idx) const;
 
+  bool allow_optional_client_certificate_{false};
+  bool require_client_certificate_{true};
   bool allow_expired_certificate_{false};
   bool suppress_client_ca_list_{false};
 
   std::string ca_file_name_;
+  // The name of the validation context, which the names of the CA certificates start with.
+  std::string ca_cert_name_;
   std::shared_ptr<SpiffeData> spiffe_data_;
   std::vector<SanMatcherPtr> subject_alt_name_matchers_;
   SslStats& stats_;

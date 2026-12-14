@@ -54,10 +54,13 @@ public:
   // namespace. If empty, the default key "tunnel_request_id" is used.
   virtual const std::string& requestIDMetadataKey() const PURE;
 
-  // Save HTTP response headers to the downstream filter state.
-  virtual void
-  propagateResponseHeaders(Http::ResponseHeaderMapPtr&& headers,
-                           const StreamInfo::FilterStateSharedPtr& filter_state) const PURE;
+  // When the tunneling config enables it, save HTTP response headers to the downstream filter
+  // state and, when tunnel_established is true, also to the tunnel state of an internal connection.
+  // tunnel_established indicates whether these headers accepted a tunnel that remains open for
+  // application traffic.
+  virtual void propagateResponseHeaders(Http::ResponseHeaderMapPtr&& headers,
+                                        const StreamInfo::FilterStateSharedPtr& filter_state,
+                                        bool tunnel_established) const PURE;
 
   // Save HTTP response trailers to the downstream filter state.
   virtual void
@@ -161,6 +164,9 @@ public:
 
   /* Called to convert underlying transport socket from non-secure mode
    * to secure mode. Implemented only by start_tls transport socket.
+   * A TCP upstream calls Network::Connection::startSecureTransport() on the upstream connection,
+   * and returns its result. Before the first switch, writing buffered clear-text bytes can run
+   * connection callbacks and close the connection.
    */
   virtual bool startUpstreamSecureTransport() PURE;
 

@@ -44,8 +44,12 @@ string ``huge fault``, a 10s latency is injected while if the header contains ``
 latency is injected. If the header is absent or contains a different value, no filter is
 instantiated.
 
-.. literalinclude:: _include/composite.yaml
-    :language: yaml
+.. yamlinclude:: _include/composite.yaml
+    :path:
+       static_resources.listeners[name=listener1]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=composite]
 
 Filter Chain Delegation
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -61,52 +65,12 @@ For example, you might want to apply header manipulation, rate limiting, and aut
 The following example shows a composite filter configured with a filter chain that includes both
 header manipulation and fault injection filters:
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: composite
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.common.matching.v3.ExtensionWithMatcher
-      extension_config:
-        name: composite
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.http.composite.v3.Composite
-      xds_matcher:
-        matcher_tree:
-          input:
-            name: request-headers
-            typed_config:
-              "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
-              header_name: x-api-version
-          exact_match_map:
-            map:
-              "v2":
-                action:
-                  name: composite-action
-                  typed_config:
-                    "@type": type.googleapis.com/envoy.extensions.filters.http.composite.v3.ExecuteFilterAction
-                    filter_chain:
-                      typed_config:
-                      - name: envoy.filters.http.header_to_metadata
-                        typed_config:
-                          "@type": type.googleapis.com/envoy.extensions.filters.http.header_to_metadata.v3.Config
-                          request_rules:
-                          - header: x-user-id
-                            on_header_present:
-                              metadata_namespace: envoy.lb
-                              key: user
-                              type: STRING
-                      - name: envoy.filters.http.fault
-                        typed_config:
-                          "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
-                          delay:
-                            fixed_delay: 1s
-                            percentage:
-                              numerator: 50
-                              denominator: HUNDRED
-  - name: envoy.filters.http.router
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+.. yamlinclude:: _include/composite-filter-chain.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
 
 .. note::
 

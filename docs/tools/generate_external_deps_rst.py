@@ -6,7 +6,6 @@ import json
 import os
 import pathlib
 import sys
-import tarfile
 import urllib.parse
 from collections import defaultdict, namedtuple
 
@@ -104,12 +103,6 @@ def csv_row(dep):
     return [dep.name, dep.version, dep.release_date, dep.cpe, dep.license]
 
 
-def filter_output(tarinfo):
-    return (
-        None if (lambda n: n == "external" or n.startswith("external/") or n.startswith("tools"))(
-            tarinfo.name.lstrip("./")) else tarinfo)
-
-
 # These have metadata to satisfy workspace
 EXCLUDED_DEPS = (
     "antlr4-cpp-runtime",
@@ -125,8 +118,7 @@ EXCLUDED_DEPS = (
 
 def main():
     repository_locations = json.loads(pathlib.Path(sys.argv[1]).read_text())
-    output_filename = sys.argv[2]
-    generated_rst_dir = os.path.dirname(output_filename)
+    generated_rst_dir = sys.argv[2]
     security_rst_root = os.path.join(generated_rst_dir, "intro/arch_overview/security")
 
     pathlib.Path(security_rst_root).mkdir(parents=True, exist_ok=True)
@@ -175,10 +167,6 @@ def main():
                                  [2, 1, 1, 2, 1],
                                  [csv_row(dep) for dep in sorted(deps, key=lambda d: d.sort_name)])
         output_path.write_text(content)
-
-    with tarfile.open(output_filename, "w:gz") as tar:
-
-        tar.add(generated_rst_dir, arcname=".", filter=filter_output)
 
 
 if __name__ == '__main__':

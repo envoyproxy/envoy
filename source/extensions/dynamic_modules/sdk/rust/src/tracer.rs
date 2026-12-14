@@ -634,11 +634,7 @@ ffi_export! {
   unsafe fn envoy_dynamic_module_on_tracer_config_destroy(
     config_module_ptr: abi::envoy_dynamic_module_type_tracer_config_module_ptr,
   ) {
-    let config = config_module_ptr as *mut *mut dyn TracerConfig;
-    unsafe {
-      let _outer = Box::from_raw(config);
-      let _inner = Box::from_raw(*config);
-    }
+    crate::drop_wrapped_c_void_ptr!(config_module_ptr, TracerConfig);
   }
 }
 
@@ -973,6 +969,35 @@ macro_rules! declare_tracer_init_functions {
 mod tests {
   use super::*;
   use std::collections::HashSet;
+  use std::sync::atomic::{AtomicBool, Ordering};
+
+  #[test]
+  fn config_destroy_drops_inner_config() {
+    static DROPPED: AtomicBool = AtomicBool::new(false);
+
+    struct DroppingConfig;
+    impl Drop for DroppingConfig {
+      fn drop(&mut self) {
+        DROPPED.store(true, Ordering::SeqCst);
+      }
+    }
+    impl TracerConfig for DroppingConfig {
+      fn start_span(
+        &self,
+        _envoy_span: &dyn EnvoyTracerSpan,
+        _operation_name: &str,
+        _traced: bool,
+        _reason: TraceReason,
+      ) -> Option<Box<dyn TracerSpan>> {
+        None
+      }
+    }
+
+    let config: Box<dyn TracerConfig> = Box::new(DroppingConfig);
+    let config_ptr = wrap_into_c_void_ptr!(config);
+    unsafe { envoy_dynamic_module_on_tracer_config_destroy(config_ptr) };
+    assert!(DROPPED.load(Ordering::SeqCst));
+  }
 
   #[test]
   fn metric_handles_are_comparable_and_hashable() {
