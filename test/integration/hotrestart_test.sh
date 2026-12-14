@@ -291,16 +291,20 @@ run_testsuite "${HOT_RESTART_JSON_V4}" "${SOCKET_DIR}/envoy_domain_socket" "600"
 # A drained parent must exit long before --parent-shutdown-time-s once the child runs with
 # --terminate-drained-parent.
 function check_terminate_drained_parent() {
-  local BASE_ID BASE_ID_PATH SERVER_0_PID SERVER_1_PID
+  local ADMIN_ADDRESS_PATH BASE_ID BASE_ID_PATH SERVER_0_PID SERVER_1_PID wait_status
   BASE_ID_PATH=$(mktemp 'envoy_test_base_id.XXXXXX')
+  ADMIN_ADDRESS_PATH=$(mktemp 'envoy_test_admin.XXXXXX')
   run_in_background_saving_pid "${ENVOY_BIN}" -c "$1" --restart-epoch 0 --use-dynamic-base-id \
-      --base-id-path "${BASE_ID_PATH}" --service-cluster cluster --service-node node
+      --base-id-path "${BASE_ID_PATH}" --service-cluster cluster --service-node node \
+      --admin-address-path "${ADMIN_ADDRESS_PATH}"
   SERVER_0_PID=$BACKGROUND_PID
-  BASE_ID=$(cat "${BASE_ID_PATH}")
-  while [ -z "${BASE_ID}" ]; do
+  while [ ! -s "${ADMIN_ADDRESS_PATH}" ]; do
     sleep 0.5
-    BASE_ID=$(cat "${BASE_ID_PATH}")
   done
+  # A child can only start once the parent has finished initializing (server.state LIVE).
+  wait_status=$(wait_for_stat "$(cat "${ADMIN_ADDRESS_PATH}")" "server.state" -eq 0 30)
+  [[ "$wait_status" == success* ]] || handle_failure timeout
+  BASE_ID=$(cat "${BASE_ID_PATH}")
 
   run_in_background_saving_pid "${ENVOY_BIN}" -c "$1" --restart-epoch 1 --base-id "${BASE_ID}" \
       --service-cluster cluster --service-node node --parent-shutdown-time-s 600 \
@@ -313,7 +317,7 @@ function check_terminate_drained_parent() {
     sleep 1
   done
   check_not grep -qs '^State:\s*[^Z]' "/proc/${SERVER_0_PID}/status"
-  wait "${SERVER_0_PID}"
+  check wait "${SERVER_0_PID}"
   kill "${SERVER_1_PID}"
   wait "${SERVER_1_PID}"
 }
@@ -350,6 +354,9 @@ static_resources:
         - endpoint:
             address:
               socket_address: {address: 127.0.0.1, port_value: 9}
+admin:
+  address:
+    socket_address: {address: 127.0.0.1, port_value: 0}
 EOF
 check_terminate_drained_parent "${HOT_RESTART_UDP_JSON}"
 

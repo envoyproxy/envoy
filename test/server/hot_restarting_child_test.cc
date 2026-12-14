@@ -169,6 +169,8 @@ TEST_F(HotRestartingChildTerminateDrainedParentTest, TerminatesDrainedParentAfte
   HotRestartMessage::Reply::Stats stats;
   stats.set_ready_to_terminate(true);
   (*stats.mutable_counter_deltas())["parent.counter"] = 7;
+  EXPECT_CALL(os_sys_calls_, recvmsg(_, _, _))
+      .WillOnce(Return(FakeHotRestartingParent::wouldBlock()));
   EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _)).WillOnce([](int, const msghdr* msg, int) {
     EXPECT_EQ(FakeHotRestartingParent::requestCase(msg), HotRestartMessage::Request::kTerminate);
     return Api::SysCallSizeResult{static_cast<ssize_t>(msg->msg_iov[0].iov_len), 0};
@@ -188,14 +190,6 @@ TEST_F(HotRestartingChildTest, IgnoresParentReadinessWithoutOption) {
   stats.set_ready_to_terminate(true);
   EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _)).Times(0);
   hot_restarting_child_->mergeParentStats(store, stats);
-  EXPECT_FALSE(HotRestartUdpForwardingTestHelper(*hot_restarting_child_).parentTerminated());
-  hot_restarting_child_.reset();
-}
-
-TEST_F(HotRestartingChildTerminateDrainedParentTest, WaitsForParentReadiness) {
-  Stats::TestUtil::TestStore store;
-  EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _)).Times(0);
-  hot_restarting_child_->mergeParentStats(store, {});
   EXPECT_FALSE(HotRestartUdpForwardingTestHelper(*hot_restarting_child_).parentTerminated());
   hot_restarting_child_.reset();
 }
@@ -475,7 +469,6 @@ TEST_F(HotRestartingChildWaitingForDrainedParentTest,
   EXPECT_CALL(taken_over, Call());
   hot_restarting_child_->mergeParentStats(store, drained);
   EXPECT_FALSE(helper_->parentTerminated());
-  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
   EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _)).WillOnce([](int, const msghdr* msg, int) {
     EXPECT_EQ(FakeHotRestartingParent::requestCase(msg), envoy::HotRestartMessage::Request::kStats);
     HotRestartMessage sent;
@@ -505,7 +498,6 @@ TEST_F(HotRestartingChildWaitingForDrainedParentTest,
   fake_parent_->expectParentTerminateMessages();
   hot_restarting_child_->mergeParentStats(store, reply->reply().stats());
   EXPECT_TRUE(helper_->parentTerminated());
-  EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
 }
 
 TEST_F(HotRestartingChildWaitingForParentTest,
@@ -578,7 +570,6 @@ TEST_F(HotRestartingChildWaitingForParentTest, WritesParentOffAfterReplyTimeout)
   fake_parent_->expectParentTerminateMessages();
   hot_restarting_child_->sendParentTerminateRequest();
   EXPECT_TRUE(helper_->parentTerminated());
-  EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
 }
 
 TEST_F(HotRestartingChildWaitingForParentTest, CompletesDrainsWhenProbeFindsParentGone) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <list>
 #include <memory>
@@ -61,8 +62,9 @@ protected:
   UdpListenerStats udp_stats_;
   Network::UdpListenerWorkerRouter& udp_listener_worker_router_;
   std::optional<Network::HotRestartDrainTracker> hot_restart_drain_tracker_{std::in_place};
-  // Set once the hot restart parent starts checking this listener for drain.
-  bool check_hot_restart_drain_{false};
+  // Set once the hot restart parent starts checking this listener for drain. Other workers read it
+  // in post().
+  std::atomic<bool> check_hot_restart_drain_{false};
 };
 
 /**
@@ -109,7 +111,9 @@ public:
     if (options.non_dispatched_udp_packet_handler_) {
       // Keep the listener alive during hot restart drain. Early termination requires forwarding
       // unknown sessions to the child; otherwise honor the handoff guard.
-      check_hot_restart_drain_ |= options.check_hot_restart_drain_;
+      if (options.check_hot_restart_drain_) {
+        check_hot_restart_drain_ = true;
+      }
       if (check_hot_restart_drain_ ||
           Runtime::runtimeFeatureEnabled(
               "envoy.reloadable_features.udp_hot_restart_session_handoff")) {
@@ -129,6 +133,8 @@ public:
     // after deletion.
     read_filters_.clear();
     udp_listener_.reset();
+    // Without a listener, later drain checks cannot reach this one.
+    hot_restart_drain_tracker_.reset();
   }
   // These two are unreachable because a config will be rejected if it configures both this listener
   // and any L4 filter chain.

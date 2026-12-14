@@ -280,7 +280,9 @@ absl::Status ApiListenerManagerImpl::startWorkers(OptRef<GuardDog> guard_dog,
 
 void ApiListenerManagerImpl::stopListeners(StopListenersType,
                                            const Network::ExtraShutdownListenerOptions&,
-                                           std::function<void()>) {
+                                           std::function<void()> completion) {
+  // Only hot restart waits for completion, and Envoy Mobile does not hot restart.
+  ASSERT(completion == nullptr);
   if (worker_) {
     worker_->stopListener();
   } else {
