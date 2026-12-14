@@ -5524,7 +5524,7 @@ TEST_F(McpFilterTest, PassThroughRejectDuplicateKeysMcpCandidateVsNonMcpIsolatio
   }
 
   // 2. Non-MCP JSON (no top-level jsonrpc/method) preserves
-  // is_mcp_request=false so downstream consumers do not misclassify REST
+  // is_mcp_request=false so downstream consumers do not treat REST
   // traffic as failed MCP decodes.
   const std::vector<std::string> non_mcp_bodies = {
       R"({"id":1,"id":2,"other":"val"})",
