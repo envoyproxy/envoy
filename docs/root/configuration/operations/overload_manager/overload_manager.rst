@@ -180,9 +180,10 @@ the resource grows.
 
 The module enforces the strictest limit that the configurations Envoy keeps request, and the
 monitor's request lasts as long as the monitor, so the module's limit is never looser than that
-default. When a filter configuration of the same module requests a stricter limit, the module
-refuses allocations before the pressure reaches 1, so request the same limit in every configuration
-of the module, or set ``max_heap_size_bytes`` to the strictest one.
+default. When a filter configuration of the same module requests a stricter limit, or the module
+kept a stricter limit that it refused to remove, the module refuses allocations before the pressure
+reaches 1, so request the same limit in every configuration of the module, or set
+``max_heap_size_bytes`` to the strictest one.
 
 This monitor gives synchronous feedback, so a load shed point with a trigger on it reads the memory
 of the module each time it decides whether to shed load. When the module does not report its

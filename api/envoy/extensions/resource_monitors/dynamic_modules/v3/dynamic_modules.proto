@@ -37,9 +37,10 @@ message DynamicModuleResourceMonitor {
     // enforces. The module enforces the strictest limit that the configurations the client keeps
     // request, and the request of this monitor lasts as long as the monitor, so the limit of the
     // module is never looser than this default. When another configuration requests a stricter
-    // limit, the module refuses allocations before the pressure reaches 1, so request the same
-    // limit in every configuration of the module or set this field. If neither this field nor
-    // ``memory_limit_bytes`` is set, the configuration is rejected.
+    // limit, or the module kept a stricter limit that it refused to remove, the module refuses
+    // allocations before the pressure reaches 1, so request the same limit in every configuration
+    // of the module or set this field. If neither this field nor ``memory_limit_bytes`` is set, the
+    // configuration is rejected.
     google.protobuf.UInt64Value max_heap_size_bytes = 1 [(validate.rules).uint64 = {gt: 0}];
   }
 
