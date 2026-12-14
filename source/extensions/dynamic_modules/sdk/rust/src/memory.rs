@@ -986,7 +986,7 @@ mod tests {
     unsafe {
       let memory = allocator.alloc(layout(64));
       // Without a limit, only an allocation larger than any limit is refused.
-      assert!(allocator.alloc(layout(MAX_ALLOCATION_BYTES)).is_null());
+      assert!(allocator.alloc(layout(MAX_ALLOCATION_BYTES + 1)).is_null());
       assert!(!allocator.limit_reached.load(Ordering::Relaxed));
       allocator.dealloc(memory, layout(64));
     }
@@ -1306,7 +1306,7 @@ mod tests {
     let refused = || allocator.refused_allocations.0.load(Ordering::Relaxed);
     unsafe {
       // Without a limit, only an allocation larger than any limit is refused, which is not counted.
-      assert!(allocator.alloc(layout(MAX_ALLOCATION_BYTES)).is_null());
+      assert!(allocator.alloc(layout(MAX_ALLOCATION_BYTES + 1)).is_null());
       assert_eq!(refused(), 0);
       assert!(allocator.set_limit(limit(1 << 20)));
       let half = allocator.alloc(layout(512 << 10));
