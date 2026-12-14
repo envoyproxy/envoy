@@ -2323,6 +2323,66 @@ actions:
   EXPECT_TRUE(descriptors_.empty());
 }
 
+class TestResponseConsumer : public Envoy::RateLimit::ResponseConsumer {
+public:
+  Envoy::RateLimit::ResponseConsumerResult
+  consume(Envoy::RateLimit::OverallStatus overall_status,
+          absl::Span<const Envoy::RateLimit::Descriptor> descriptors,
+          absl::Span<const Envoy::RateLimit::DescriptorStatus> statuses, Http::RequestHeaderMap&,
+          StreamInfo::StreamInfo&) const override {
+    EXPECT_TRUE(statuses.empty() || statuses.size() == descriptors.size());
+    if (overall_status == Envoy::RateLimit::OverallStatus::OverLimit) {
+      return {Envoy::RateLimit::ResponseDecision::Allow, /*clear_route_cache=*/true};
+    }
+    return {};
+  }
+};
+
+class TestResponseConsumerFactory : public Envoy::RateLimit::ResponseConsumerFactory {
+public:
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::Struct>();
+  }
+  std::string name() const override { return "test.response_consumer"; }
+  absl::StatusOr<Envoy::RateLimit::ResponseConsumerPtr>
+  createResponseConsumerFromProto(const Protobuf::Message&,
+                                  Server::Configuration::CommonFactoryContext&) override {
+    return std::make_unique<TestResponseConsumer>();
+  }
+};
+
+TEST_F(RateLimitPolicyTest, ResponseConsumerFactoryInterface) {
+  TestResponseConsumerFactory factory;
+  EXPECT_EQ("envoy.rate_limit_response_consumers", factory.category());
+  auto consumer_or =
+      factory.createResponseConsumerFromProto(*factory.createEmptyConfigProto(), factory_context_);
+  ASSERT_TRUE(consumer_or.ok());
+
+  Envoy::RateLimit::DescriptorStatus status;
+  EXPECT_EQ(Envoy::RateLimit::DescriptorStatus::Code::Unknown, status.code);
+  EXPECT_FALSE(status.shadow_over_limit);
+  EXPECT_FALSE(status.current_limit.has_value());
+  EXPECT_FALSE(status.limit_remaining.has_value());
+  EXPECT_FALSE(status.duration_until_reset.has_value());
+
+  status.code = Envoy::RateLimit::DescriptorStatus::Code::OverLimit;
+  status.limit_remaining = 0;
+  status.duration_until_reset = std::chrono::milliseconds(500);
+
+  descriptors_.push_back({{{"ai_target", "haiku"}}});
+  const auto result = (*consumer_or)
+                          ->consume(Envoy::RateLimit::OverallStatus::OverLimit, descriptors_,
+                                    absl::MakeConstSpan(&status, 1), headers_, stream_info_);
+  EXPECT_EQ(Envoy::RateLimit::ResponseDecision::Allow, result.decision);
+  EXPECT_TRUE(result.clear_route_cache);
+
+  const auto error_result = (*consumer_or)
+                                ->consume(Envoy::RateLimit::OverallStatus::Error, descriptors_, {},
+                                          headers_, stream_info_);
+  EXPECT_EQ(Envoy::RateLimit::ResponseDecision::Default, error_result.decision);
+  EXPECT_FALSE(error_result.clear_route_cache);
+}
+
 } // namespace
 } // namespace RateLimit
 } // namespace Common
