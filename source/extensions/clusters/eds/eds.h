@@ -128,6 +128,9 @@ private:
   Config::SubscriptionPtr subscription_;
   const LocalInfo::LocalInfo& local_info_;
   std::vector<LocalityWeightsMap> locality_weights_map_;
+  // Tracks whether each priority's HostSet currently holds proportionally scaled locality weights
+  // (while locality_weights_map_ keeps the unscaled weights to restore once retained hosts drop).
+  std::vector<bool> locality_weights_scaled_;
   Event::TimerPtr assignment_timeout_;
   Event::Dispatcher& main_thread_dispatcher_;
   // Created on first use by scheduleGracefulHostRemoval().
@@ -135,6 +138,8 @@ private:
   // Whether a reload of the healthy hosts was deferred to graceful_host_removal_timer_ because it
   // was requested during a batch update.
   bool graceful_host_removal_reload_pending_{};
+  // Whether any priority currently holds hosts retained with PENDING_DYNAMIC_REMOVAL.
+  bool has_retained_hosts_{};
   uint32_t default_healthy_panic_percent_{50};
   InitializePhase initialize_phase_;
   using LedsConfigSet = absl::flat_hash_set<envoy::config::endpoint::v3::LedsClusterLocalityConfig,

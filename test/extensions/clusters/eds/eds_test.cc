@@ -2939,14 +2939,110 @@ TEST_F(EdsGracefulHostRemovalTest, RetainedLocalityWeightsScaledWhenSumExceedsUi
   EXPECT_EQ(loc_a_weight, loc_b_weight);
   EXPECT_GT(loc_b_weight, loc_c_weight);
 
-  // Once 81 passes HC (1/2 = 50%), 80 is dropped and loc_a is pruned.
+  // Once 81 passes HC (1/2 = 50%), 80 is dropped, loc_a is pruned, and surviving localities
+  // restore their exact unscaled configured weights.
   Event::MockTimer* timer = expectGracefulHostRemovalTimer();
   passActiveHealthCheck(findHost("1.2.3.4:81"));
   timer->invokeCallback();
   EXPECT_THAT(retainedHostAddresses(0), testing::IsEmpty());
   ASSERT_EQ(2UL, hostSet(0).hostsPerLocality().get().size());
   ASSERT_NE(nullptr, hostSet(0).localityWeights());
-  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(loc_b_weight, loc_c_weight));
+  for (size_t i = 0; i < hostSet(0).hostsPerLocality().get().size(); ++i) {
+    const std::string& region = hostSet(0).hostsPerLocality().get()[i][0]->locality().region();
+    if (region == "loc_b") {
+      EXPECT_EQ(3000000000U, (*hostSet(0).localityWeights())[i]);
+    } else {
+      EXPECT_EQ("loc_c", region);
+      EXPECT_EQ(1000000000U, (*hostSet(0).localityWeights())[i]);
+    }
+  }
+
+  // A subsequent identical update does not rebuild the cluster.
+  const uint64_t update_no_rebuild = updateNoRebuildCount();
+  updateEndpoints();
+  EXPECT_EQ(update_no_rebuild + 1, updateNoRebuildCount());
+}
+
+// Validate that when one retained high-weight locality drops while another retained locality still
+// pushes the unscaled sum over UINT32_MAX, surviving localities are re-scaled cleanly and then
+// restored to their exact unscaled configured weights once all retained hosts are dropped.
+TEST_F(EdsGracefulHostRemovalTest, RetainedLocalityWeightsRescaledOnPartialDropThenRestored) {
+  initializeCluster();
+  addEndpoint(80, 0, 0, "loc_a", 2000000000U);
+  addEndpoint(81, 0, 0, "loc_b", 2000000000U);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Replace loc_a and loc_b with two warming hosts in loc_c (weight 3e9). Combined unscaled sum is
+  // 2e9 + 2e9 + 3e9 = 7e9 > UINT32_MAX.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(82, 0, 0, "loc_c", 3000000000U);
+  addEndpoint(83, 0, 0, "loc_c", 3000000000U);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81"));
+  ASSERT_EQ(3UL, hostSet(0).hostsPerLocality().get().size());
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+
+  uint32_t initial_loc_b_weight = 0;
+  uint32_t initial_loc_c_weight = 0;
+  uint64_t total_weight = 0;
+  for (size_t i = 0; i < hostSet(0).hostsPerLocality().get().size(); ++i) {
+    const std::string& region = hostSet(0).hostsPerLocality().get()[i][0]->locality().region();
+    const uint32_t weight = (*hostSet(0).localityWeights())[i];
+    total_weight += weight;
+    if (region == "loc_b") {
+      initial_loc_b_weight = weight;
+    } else if (region == "loc_c") {
+      initial_loc_c_weight = weight;
+    }
+  }
+  EXPECT_LE(total_weight, std::numeric_limits<uint32_t>::max());
+  EXPECT_GT(initial_loc_c_weight, initial_loc_b_weight);
+
+  // Retained host 80 in loc_a fails active HC and drops while 81 in loc_b stays retained.
+  // Remaining unscaled sum is 2e9 + 3e9 = 5e9 > UINT32_MAX, so loc_b and loc_c re-scale upward
+  // while staying <= UINT32_MAX.
+  Event::MockTimer* timer = expectGracefulHostRemovalTimer();
+  const HostSharedPtr retained_80 = findHost("1.2.3.4:80");
+  retained_80->healthFlagSet(Host::HealthFlag::FAILED_ACTIVE_HC);
+  health_checker_->runCallbacks(retained_80, HealthTransition::Changed, HealthState::Unhealthy);
+  timer->invokeCallback();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:81"));
+  ASSERT_EQ(2UL, hostSet(0).hostsPerLocality().get().size());
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+
+  uint32_t rescaled_loc_b_weight = 0;
+  uint32_t rescaled_loc_c_weight = 0;
+  total_weight = 0;
+  for (size_t i = 0; i < hostSet(0).hostsPerLocality().get().size(); ++i) {
+    const std::string& region = hostSet(0).hostsPerLocality().get()[i][0]->locality().region();
+    const uint32_t weight = (*hostSet(0).localityWeights())[i];
+    total_weight += weight;
+    if (region == "loc_b") {
+      rescaled_loc_b_weight = weight;
+    } else {
+      EXPECT_EQ("loc_c", region);
+      rescaled_loc_c_weight = weight;
+    }
+  }
+  EXPECT_LE(total_weight, std::numeric_limits<uint32_t>::max());
+  EXPECT_GT(rescaled_loc_b_weight, initial_loc_b_weight);
+  EXPECT_GT(rescaled_loc_c_weight, initial_loc_c_weight);
+  EXPECT_GT(rescaled_loc_c_weight, rescaled_loc_b_weight);
+
+  // Once 82 passes HC (1/2 = 50%), 81 drops, loc_b is pruned, and loc_c restores its exact
+  // unscaled configured weight (3e9).
+  passActiveHealthCheck(findHost("1.2.3.4:82"));
+  timer->invokeCallback();
+  EXPECT_THAT(retainedHostAddresses(0), testing::IsEmpty());
+  ASSERT_EQ(1UL, hostSet(0).hostsPerLocality().get().size());
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(3000000000U));
+
+  // A subsequent identical update does not rebuild the cluster.
+  const uint64_t update_no_rebuild = updateNoRebuildCount();
+  updateEndpoints();
+  EXPECT_EQ(update_no_rebuild + 1, updateNoRebuildCount());
 }
 
 // Verifies that if an endpoint is moved to a new priority, the active hc status is preserved.
