@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "source/common/common/cleanup.h"
 #include "source/common/config/utility.h"
 #include "source/extensions/config_subscription/grpc/xds_source_id.h"
 
@@ -13,11 +14,12 @@ SotwSubscriptionState::SotwSubscriptionState(
     std::string type_url, UntypedConfigUpdateCallbacks& callbacks, Event::Dispatcher& dispatcher,
     OpaqueResourceDecoderSharedPtr resource_decoder, XdsConfigTrackerOptRef xds_config_tracker,
     XdsResourcesDelegateOptRef xds_resources_delegate, const std::string& target_xds_authority,
-    bool explicit_wildcard_interest)
+    bool explicit_wildcard_interest, const DecodedResourceCacheStats* decode_cache_stats)
     : BaseSubscriptionState(std::move(type_url), callbacks, dispatcher, xds_config_tracker,
                             xds_resources_delegate, target_xds_authority),
-      resource_decoder_(resource_decoder), explicit_wildcard_interest_(explicit_wildcard_interest) {
-}
+      resource_decoder_(resource_decoder),
+      reuse_unchanged_resources_(decode_cache_stats != nullptr), decode_cache_(decode_cache_stats),
+      explicit_wildcard_interest_(explicit_wildcard_interest) {}
 
 SotwSubscriptionState::~SotwSubscriptionState() = default;
 
@@ -77,6 +79,13 @@ void SotwSubscriptionState::handleGoodResponse(
     envoy::service::discovery::v3::DiscoveryResponse& message) {
   Protobuf::Arena batch_arena(resource_decoder_->arenaOptions());
   std::vector<DecodedResourcePtr> non_heartbeat_resources;
+  // A rejected response must not become the cache's reference.
+  bool decoded_all = false;
+  Cleanup abort_cache_update([this, &decoded_all]() {
+    if (reuse_unchanged_resources_ && !decoded_all) {
+      decode_cache_.abortUpdate();
+    }
+  });
 
   {
     const auto scoped_update = ttl_.scopedTtlUpdate();
@@ -89,10 +98,17 @@ void SotwSubscriptionState::handleGoodResponse(
                         any.type_url(), message.type_url(), message.DebugString()));
       }
 
-      auto decoded_resource =
-          THROW_OR_RETURN_VALUE(DecodedResourceImpl::fromResource(
-                                    *resource_decoder_, any, message.version_info(), batch_arena),
-                                DecodedResourceImplPtr);
+      DecodedResourcePtr decoded_resource;
+      if (reuse_unchanged_resources_) {
+        decoded_resource = THROW_OR_RETURN_VALUE(
+            decode_cache_.decode(resource_decoder_, any, message.version_info(), batch_arena),
+            DecodedResourcePtr);
+      } else {
+        decoded_resource =
+            THROW_OR_RETURN_VALUE(DecodedResourceImpl::fromResource(
+                                      *resource_decoder_, any, message.version_info(), batch_arena),
+                                  DecodedResourceImplPtr);
+      }
       setResourceTtl(*decoded_resource);
       if (isHeartbeatResource(*decoded_resource, message.version_info())) {
         continue;
@@ -104,6 +120,11 @@ void SotwSubscriptionState::handleGoodResponse(
   // TODO (dmitri-d) to eliminate decoding of resources twice consider expanding the interface to
   // support passing of decoded resources. This would also avoid a resource copy above.
   callbacks().onConfigUpdate(non_heartbeat_resources, message.version_info());
+  if (reuse_unchanged_resources_) {
+    // The response was accepted: it is the cache's reference from now on.
+    decode_cache_.endUpdate();
+    decoded_all = true;
+  }
   // Now that we're passed onConfigUpdate() without an exception thrown, we know we're good.
   last_good_version_info_ = message.version_info();
   last_good_nonce_ = message.nonce();
@@ -219,7 +240,7 @@ void SotwSubscriptionState::ttlExpiryCallback(const std::vector<std::string>& ex
   callbacks().onConfigUpdate({}, removed_resources, "");
 }
 
-void SotwSubscriptionState::setResourceTtl(const DecodedResourceImpl& decoded_resource) {
+void SotwSubscriptionState::setResourceTtl(const DecodedResource& decoded_resource) {
   if (decoded_resource.ttl()) {
     ttl_.add(std::chrono::milliseconds(*decoded_resource.ttl()), decoded_resource.name());
   } else {

@@ -32,6 +32,7 @@ The file access log has statistics rooted at the *filesystem.* namespace.
   write_buffered, Counter, Total number of times file data is moved to Envoy's internal flush buffer
   write_completed, Counter, Total number of times a file was successfully written
   write_failed, Counter, Total number of times an error occurred during a file write operation
+  write_dropped, Counter, "Total number of times file data was dropped because the internal buffer for the file reached the limit configured by :option:`--file-buffer-max-size-kb`"
   flushed_by_timer, Counter, Total number of times internal flush buffers are written to a file due to flush timeout
   reopen_failed, Counter, Total number of times a file was failed to be opened
   write_total_buffered, Gauge, Current total size of internal flush buffer in bytes

@@ -713,6 +713,7 @@ envoy_cc_test(
         "//source/common/http:utility_lib",
         "//source/common/network:address_lib",
         "//test/mocks/http:http_mocks",
+        "//test/mocks/network:network_mocks",
         "//test/mocks/server:server_factory_context_mocks",
         "//test/mocks/upstream:upstream_mocks",
         "//test/test_common:registry_lib",
@@ -740,6 +741,16 @@ envoy_cc_test(
         "//source/common/http:path_utility_lib",
         "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
+    ],
+)
+
+envoy_cc_test(
+    name = "sidestream_watermark_test",
+    srcs = ["sidestream_watermark_test.cc"],
+    deps = [
+        "//source/common/http:sidestream_watermark_lib",
+        "//test/mocks/http:http_mocks",
+        "//test/test_common:test_runtime_lib",
     ],
 )
 

@@ -94,7 +94,8 @@ public:
    * @param contexts the store context
    * @param handshaker_provides_certificates whether or not a handshaker implementation provides
    * certificates itself.
-   * @param scope the stats scope.
+   * @param scope the scope of the stats of the validator's CA certificates, the same as the one
+   * given to CertValidatorFactory::createCertValidator().
    * @return the ssl verification mode flag or an error if initialization failed.
    */
   virtual absl::StatusOr<int> initializeSslContexts(std::vector<SSL_CTX*> contexts,

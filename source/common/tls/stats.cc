@@ -67,7 +67,14 @@ getTlsBuiltinStatNames(Server::Configuration::CommonFactoryContext& factory_cont
       });
 }
 
-Stats::Gauge& createCertificateExpirationGauge(Stats::Scope& scope, const std::string& cert_name) {
+namespace {
+
+// Creates the stat ssl.certificate.<cert_name>.<metric_name> with create(base_name, tags,
+// flat_name). The certificate name is the tag of the stat and leaves the tag-extracted name
+// ssl.certificate.<metric_name>.
+template <class CreateFn>
+decltype(auto) createCertificateStat(Stats::Scope& scope, const std::string& cert_name,
+                                     absl::string_view metric_name, CreateFn create) {
   // The constant names are interned in the scope's own symbol table rather than taken from the
   // shared TlsBuiltinStatNames: a StatName is only valid in the symbol table that encoded it, and
   // the caller's scope is not guaranteed to share a symbol table with the factory context that
@@ -76,19 +83,37 @@ Stats::Gauge& createCertificateExpirationGauge(Stats::Scope& scope, const std::s
   Stats::SymbolTable& symbol_table = scope.symbolTable();
   Stats::StatNamePool pool(symbol_table);
   const Stats::StatName ssl_certificate = pool.add("ssl.certificate");
-  const Stats::StatName expiration_unix_time_seconds = pool.add("expiration_unix_time_seconds");
+  const Stats::StatName metric = pool.add(metric_name);
   const Stats::StatNameDynamicStorage cert_stat_name(cert_name, symbol_table);
 
-  // ssl.certificate.(<cert_name>.)expiration_unix_time_seconds: the certificate name is the tag
-  // of the stat and leaves the tag-extracted name.
-  const Stats::StatNameJoiner base_name({ssl_certificate, expiration_unix_time_seconds},
+  const Stats::StatNameJoiner base_name({ssl_certificate, metric}, symbol_table);
+  const Stats::StatNameJoiner flat_name({ssl_certificate, cert_stat_name.statName(), metric},
                                         symbol_table);
-  const Stats::StatNameJoiner flat_name(
-      {ssl_certificate, cert_stat_name.statName(), expiration_unix_time_seconds}, symbol_table);
   const Stats::StatNameTagVec tags{
       {pool.add(Envoy::Config::TagNames::get().TLS_CERTIFICATE), cert_stat_name.statName()}};
-  return scope.gaugeFromTaggedName(base_name.statName(), tags, flat_name.statName(),
-                                   Stats::Gauge::ImportMode::NeverImport);
+  return create(base_name.statName(), tags, flat_name.statName());
+}
+
+} // namespace
+
+Stats::Gauge& createCertificateExpirationGauge(Stats::Scope& scope, const std::string& cert_name) {
+  return createCertificateStat(
+      scope, cert_name, "expiration_unix_time_seconds",
+      [&scope](Stats::StatName base_name, const Stats::StatNameTagVec& tags,
+               Stats::StatName flat_name) -> Stats::Gauge& {
+        return scope.gaugeFromTaggedName(base_name, tags, flat_name,
+                                         Stats::Gauge::ImportMode::NeverImport);
+      });
+}
+
+Stats::Counter& createCertificateSelectedCounter(Stats::Scope& scope,
+                                                 const std::string& cert_name) {
+  return createCertificateStat(scope, cert_name, "selected",
+                               [&scope](Stats::StatName base_name,
+                                        const Stats::StatNameTagVec& tags,
+                                        Stats::StatName flat_name) -> Stats::Counter& {
+                                 return scope.counterFromTaggedName(base_name, tags, flat_name);
+                               });
 }
 
 } // namespace Tls

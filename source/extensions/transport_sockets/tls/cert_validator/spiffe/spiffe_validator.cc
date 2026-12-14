@@ -142,19 +142,15 @@ parseTrustBundles(absl::string_view trust_bundle_mapping_str) {
 SINGLETON_MANAGER_REGISTRATION(spiffe_trust_bundles);
 
 SPIFFEValidator::SPIFFEValidator(const Envoy::Ssl::CertificateValidationContextConfig* config,
-                                 SslStats& stats,
+                                 const SPIFFEConfig& message, SslStats& stats,
                                  Server::Configuration::CommonFactoryContext& context,
                                  Stats::Scope& scope, absl::Status& creation_status)
-    : stats_(stats), time_source_(context.timeSource()) {
+    : allow_optional_client_certificate_(message.allow_optional_client_certificate()),
+      stats_(stats), time_source_(context.timeSource()) {
   ASSERT(config != nullptr);
+  ca_cert_name_ = config->caCertName();
   allow_expired_certificate_ = config->allowExpiredCertificate();
   suppress_client_ca_list_ = config->suppressClientCaList();
-
-  SPIFFEConfig message;
-  SET_AND_RETURN_IF_NOT_OK(Config::Utility::translateOpaqueConfig(
-                               config->customValidatorConfig().value().typed_config(),
-                               ProtobufMessage::getStrictValidationVisitor(), message),
-                           creation_status);
 
   if (!config->subjectAltNameMatchers().empty()) {
     for (const auto& matcher : config->subjectAltNameMatchers()) {
@@ -184,7 +180,7 @@ SPIFFEValidator::SPIFFEValidator(const Envoy::Ssl::CertificateValidationContextC
     auto provider_status = bundle_map_->getOrCreate(message.trust_bundles());
     SET_AND_RETURN_IF_NOT_OK(provider_status.status(), creation_status);
     bundle_provider_ = *std::move(provider_status);
-    initializeCertExpirationStats(scope, config->caCertName());
+    initializeCertExpirationStats(scope);
     return;
   }
 
@@ -290,10 +286,15 @@ SPIFFEValidator::SPIFFEValidator(const Envoy::Ssl::CertificateValidationContextC
         std::move(store);
   }
 
-  initializeCertExpirationStats(scope, config->caCertName());
+  initializeCertExpirationStats(scope);
 }
 
-absl::Status SPIFFEValidator::addClientValidationContext(SSL_CTX* ctx, bool) {
+absl::Status SPIFFEValidator::addClientValidationContext(SSL_CTX* ctx, bool require_client_cert) {
+  require_client_certificate_ = !allow_optional_client_certificate_ || require_client_cert;
+  if (!require_client_certificate_) {
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+  }
+
   // When suppressed, CAs are still used for validation (loaded via the trust bundle
   // in initializeSslContexts) but their names are not advertised in the TLS
   // CertificateRequest. Skip building the name stack entirely — this is the common
@@ -343,6 +344,16 @@ void SPIFFEValidator::updateDigestForSessionId(bssl::ScopedEVP_MD_CTX& md,
   if (suppress_client_ca_list_) {
     bool suppress = true;
     rc = EVP_DigestUpdate(md.get(), &suppress, sizeof(suppress));
+    RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+  }
+  // Hash the effective requirement so anonymous sessions cannot resume where certificates are
+  // required. Keep the digest unchanged for existing deployments that have not opted in.
+  if (allow_optional_client_certificate_) {
+    constexpr absl::string_view option = "allow_optional_client_certificate";
+    rc = EVP_DigestUpdate(md.get(), option.data(), option.size());
+    RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+    rc = EVP_DigestUpdate(md.get(), &require_client_certificate_,
+                          sizeof(require_client_certificate_));
     RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
   }
 }
@@ -549,21 +560,22 @@ std::string SPIFFEValidator::extractTrustDomain(const std::string& san) {
   return "";
 }
 
-void SPIFFEValidator::initializeCertExpirationStats(Stats::Scope& scope,
-                                                    const std::string& cert_name) {
+std::string SPIFFEValidator::caCertName(size_t idx) const {
+  // The underscore between the name and the index avoids collisions.
+  return absl::StrCat(ca_cert_name_, "_", idx);
+}
+
+void SPIFFEValidator::initializeCertExpirationStats(Stats::Scope& scope) {
   // TODO(peterl328): Due to current interface, we only receive one cert name.
   // Since we may have multiple certificates here, we will use the provided cert name and append
   // an index to it. Assumes the order in the ca_certs_ vector doesn't change.
-  int idx = 0;
+  size_t idx = 0;
   OptRef<SpiffeData> spiffe_data = getSpiffeData();
   if (!spiffe_data) {
     return;
   }
   for (bssl::UniquePtr<X509>& cert : spiffe_data->ca_certs_) {
-    // Add underscore between cert name and index to avoid collisions
-    std::string cert_name_with_idx = absl::StrCat(cert_name, "_", idx);
-
-    Stats::Gauge& expiration_gauge = createCertificateExpirationGauge(scope, cert_name_with_idx);
+    Stats::Gauge& expiration_gauge = createCertificateExpirationGauge(scope, caCertName(idx));
     expiration_gauge.set(Utility::getExpirationUnixTime(cert.get()).count());
 
     idx++;
@@ -592,6 +604,7 @@ std::vector<Envoy::Ssl::CertificateDetailsPtr> SPIFFEValidator::getCaCertInforma
   std::vector<Envoy::Ssl::CertificateDetailsPtr> ca_details;
   for (const auto& cert : spiffe_data->ca_certs_) {
     ca_details.push_back(Utility::certificateDetails(cert.get(), getCaFileName(), time_source_));
+    ca_details.back()->set_name(caCertName(ca_details.size() - 1));
   }
   return ca_details;
 };
@@ -602,9 +615,14 @@ public:
   createCertValidator(const Envoy::Ssl::CertificateValidationContextConfig* config, SslStats& stats,
                       Server::Configuration::CommonFactoryContext& context,
                       Stats::Scope& scope) override {
+    ASSERT(config != nullptr);
+    SPIFFEConfig message;
+    RETURN_IF_NOT_OK(Config::Utility::translateOpaqueConfig(
+        config->customValidatorConfig().value().typed_config(),
+        ProtobufMessage::getStrictValidationVisitor(), message));
     absl::Status creation_status = absl::OkStatus();
     auto validator =
-        std::make_unique<SPIFFEValidator>(config, stats, context, scope, creation_status);
+        std::make_unique<SPIFFEValidator>(config, message, stats, context, scope, creation_status);
     RETURN_IF_NOT_OK(creation_status);
     return validator;
   }

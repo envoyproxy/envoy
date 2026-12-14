@@ -304,6 +304,14 @@ TEST_F(ConnectivityGridTest, NoServerNameOverride) {
   EXPECT_EQ(host_impl_hostname_, grid_->getOriginHostname());
 }
 
+// The grid refuses to open an idle connection and creates no pool.
+TEST_F(ConnectivityGridTest, OpenIdleConnectionNotSupported) {
+  initialize();
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::NotSupported, grid_->openIdleConnection());
+  EXPECT_EQ(grid_->http3Pool(), nullptr);
+  EXPECT_EQ(grid_->http2Pool(), nullptr);
+}
+
 // Test the first pool successfully connecting.
 TEST_F(ConnectivityGridTest, Success) {
   initialize();
