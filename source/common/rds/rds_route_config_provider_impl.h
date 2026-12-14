@@ -33,6 +33,7 @@ public:
   const std::optional<ConfigInfo>& configInfo() const override;
   SystemTime lastUpdated() const override { return config_update_info_->lastUpdated(); }
   absl::Status onConfigUpdate() override;
+  void onConfigUpdateComplete(const std::function<void()>& complete) override;
 
 private:
   struct ThreadLocalConfig : public ThreadLocal::ThreadLocalObject {

@@ -205,8 +205,11 @@ TEST_P(DownstreamSSLPostgresIntegrationTest, RequireSSL) {
   ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
 
   // Send the non SSL message.
+  // The filter replies with an error and closes the connection as soon as it has the message,
+  // which can be before the write returns: so the write is not verified, as a disconnect by then
+  // would fail it.
   createInitialPostgresRequest(data);
-  ASSERT_TRUE(tcp_client->write(data.toString()));
+  ASSERT_TRUE(tcp_client->write(data.toString(), false, false));
   data.drain(data.length());
 
   // Message will be processed by Postgres filter which

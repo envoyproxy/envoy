@@ -23,12 +23,9 @@ modify different aspects of the server:
   :ref:`allow_paths <envoy_v3_api_field_config.bootstrap.v3.Admin.allow_paths>`.
   This can be accomplished with a configuration like the following:
 
-  .. literalinclude:: /_configs/repo/admin-interface.yaml
-    :language: yaml
-    :start-at: admin:
-    :end-before: static_resources:
-    :emphasize-lines: 7-9
-    :caption: :download:`admin-interface.yaml </_configs/repo/admin-interface.yaml>`
+  .. yamlinclude:: /_configs/repo/admin-interface.yaml
+    :path: admin
+    :emphasize: allow_paths
 
   All mutations must be sent as HTTP POST operations. When a mutation is requested via GET,
   the request has no effect, and an HTTP 400 (Invalid Request) response is returned.

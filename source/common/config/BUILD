@@ -76,6 +76,7 @@ envoy_cc_library(
         "//source/common/common:empty_string",
         "//source/common/init:target_lib",
         "//source/common/protobuf:utility_lib",
+        "@abseil-cpp//absl/strings:string_view",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
     ],
 )
@@ -88,6 +89,22 @@ envoy_cc_library(
         "//source/common/protobuf:utility_lib",
         "@envoy_api//envoy/service/discovery/v3:pkg_cc_proto",
         "@xds//xds/core/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_cc_library(
+    name = "decoded_resource_cache_lib",
+    srcs = ["decoded_resource_cache.cc"],
+    hdrs = ["decoded_resource_cache.h"],
+    deps = [
+        ":decoded_resource_lib",
+        "//envoy/config:subscription_interface",
+        "//envoy/stats:stats_interface",
+        "//envoy/stats:stats_macros",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/strings",
+        "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+        "@envoy_api//envoy/service/discovery/v3:pkg_cc_proto",
     ],
 )
 
@@ -387,5 +404,34 @@ envoy_cc_library(
         "//source/common/upstream:load_stats_reporter_lib",
         "@abseil-cpp//absl/functional:function_ref",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_cc_library(
+    name = "worker_config_update_notifier_lib",
+    srcs = ["worker_config_update_notifier_impl.cc"],
+    hdrs = ["worker_config_update_notifier_impl.h"],
+    deps = [
+        "//envoy/config:worker_config_update_notifier_interface",
+        "//envoy/singleton:instance_interface",
+        "//envoy/singleton:manager_interface",
+        "//source/common/common:assert_lib",
+        "//source/common/common:cleanup_lib",
+        "@abseil-cpp//absl/base:core_headers",
+    ],
+)
+
+envoy_cc_library(
+    name = "worker_config_update_tracker_lib",
+    srcs = ["worker_config_update_tracker.cc"],
+    hdrs = ["worker_config_update_tracker.h"],
+    deps = [
+        ":worker_config_update_notifier_lib",
+        "//envoy/common:callback",
+        "//envoy/singleton:manager_interface",
+        "//source/common/common:assert_lib",
+        "//source/common/common:minimal_logger_lib",
+        "//source/common/protobuf",
+        "@abseil-cpp//absl/strings",
     ],
 )
