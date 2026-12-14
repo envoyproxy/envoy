@@ -25,6 +25,12 @@ constexpr char MemoryRefusedAllocationsStat[] =
     "dynamic_modules.memory.refused_allocations.module_name.memory_tracking_integration_test";
 constexpr char MemoryLimitBytesStat[] =
     "dynamic_modules.memory.limit_bytes.module_name.memory_tracking_integration_test";
+constexpr char CppLimitModuleReservedBytesStat[] =
+    "dynamic_modules.memory.reserved_bytes.module_name.memory_limit_integration_test";
+constexpr char CppLimitModuleRefusedAllocationsStat[] =
+    "dynamic_modules.memory.refused_allocations.module_name.memory_limit_integration_test";
+constexpr char CppLimitModuleLimitBytesStat[] =
+    "dynamic_modules.memory.limit_bytes.module_name.memory_limit_integration_test";
 
 class DynamicModuleResourceMonitorIntegrationTest
     : public testing::TestWithParam<Network::Address::IpVersion>,
@@ -106,28 +112,49 @@ resource_monitors:
     codec_client_->close();
   }
 
-  // Monitors the memory of the given module with the given configuration of its memory monitor,
-  // and loads the module of the monitor with the given memory_limit_bytes, unless it is empty. The
-  // HTTP filter of the same module answers every request, so that the filters and the resource
-  // monitor share the module and its allocator. The dynamic_modules.memory statistics refresh at
-  // the stats flush interval of 100 ms.
-  void initializeMemoryMonitor(const std::string& module_name,
-                               const std::string& resource_monitor_config,
-                               const std::string& memory_limit_bytes = "") {
+  // Adds the HTTP filter of the given module, which answers every request, and loads the module of
+  // the filter with the given memory_limit_bytes, unless it is empty. The dynamic_modules.memory
+  // statistics refresh at the stats flush interval of 100 ms.
+  void addMemoryFilter(const std::string& module_name, const std::string& memory_limit_bytes = "") {
     config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
       bootstrap.mutable_stats_flush_interval()->set_nanos(100 * 1000 * 1000);
     });
-    config_helper_.prependFilter(fmt::format(R"EOF(
+    config_helper_.prependFilter(fmt::format(
+        R"EOF(
 name: envoy.extensions.filters.http.dynamic_modules
 typed_config:
   "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
   dynamic_module_config:
-    name: {}
+    name: {}{}
   filter_name: memory
 )EOF",
-                                             module_name));
+        module_name,
+        memory_limit_bytes.empty() ? "" : "\n    memory_limit_bytes: " + memory_limit_bytes));
+  }
+
+  // Monitors the memory of the given module with the given configuration of its memory monitor,
+  // and loads the module of the monitor with the given memory_limit_bytes, unless it is empty. The
+  // HTTP filter of the same module answers every request, so that the filters and the resource
+  // monitor share the module and its allocator.
+  void initializeMemoryMonitor(const std::string& module_name,
+                               const std::string& resource_monitor_config,
+                               const std::string& memory_limit_bytes = "") {
+    addMemoryFilter(module_name);
     initializeOverloadManager(module_name, "memory", resource_monitor_config, "",
                               memory_limit_bytes);
+  }
+
+  // Answers every request with the HTTP filter of the given module built with the C++ SDK, loaded
+  // with the given memory_limit_bytes, unless it is empty.
+  void initializeCppMemoryFilter(const std::string& module_name,
+                                 const std::string& memory_limit_bytes = "") {
+    TestEnvironment::setEnvVar(
+        "ENVOY_DYNAMIC_MODULES_SEARCH_PATH",
+        TestEnvironment::substitute(
+            "{{ test_rundir }}/test/extensions/dynamic_modules/test_data/cpp"),
+        1);
+    addMemoryFilter(module_name, memory_limit_bytes);
+    initialize();
   }
 
   // Sends a request with the given header to the HTTP filter of the module and expects the reply to
@@ -244,6 +271,38 @@ TEST_P(DynamicModuleResourceMonitorIntegrationTest, RefusesMemoryBeyondHardLimit
   expectReply("x-release", "true", "200");
   test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Lt(10));
 }
+
+// The address sanitizer cannot handle the vptr casts across the shared libraries of a C++ module.
+#ifndef __SANITIZE_ADDRESS__
+TEST_P(DynamicModuleResourceMonitorIntegrationTest, ReportsMemoryRetainedByCppFilters) {
+  initializeCppMemoryFilter("memory_tracking_integration_test");
+
+  expectReply("x-retain-bytes", "786432", "200");
+  test_server_->waitForGauge(MemoryReservedBytesStat, Ge(786432));
+
+  expectReply("x-release", "true", "200");
+  // The gauge also counts the credit that the threads of the module hold, which is far less than
+  // the memory released.
+  test_server_->waitForGauge(MemoryReservedBytesStat, Lt(786432));
+}
+
+TEST_P(DynamicModuleResourceMonitorIntegrationTest, RefusesCppMemoryBeyondLimit) {
+  initializeCppMemoryFilter("memory_limit_integration_test", "2097152");
+  test_server_->waitForGauge(CppLimitModuleLimitBytesStat, Eq(2097152));
+
+  expectReply("x-retain-bytes", "1048576", "200");
+  test_server_->waitForGauge(CppLimitModuleReservedBytesStat, Ge(1048576));
+
+  // The module stays loaded between the tests of this binary, and the counter counts only the
+  // refusals since this server loaded it.
+  expectReply("x-retain-bytes", "1572864", "507");
+  test_server_->waitForCounter(CppLimitModuleRefusedAllocationsStat, Eq(1));
+
+  // Envoy and the module keep serving after the refusal.
+  expectReply("x-release", "true", "200");
+  test_server_->waitForGauge(CppLimitModuleReservedBytesStat, Lt(1048576));
+}
+#endif
 
 } // namespace
 } // namespace Envoy

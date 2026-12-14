@@ -278,6 +278,23 @@ memory. A module built with the Rust SDK enforces the limit once it passes its `
 to ``memory::report_memory_usage``, and a refused allocation then aborts the process unless the
 module allocates with a fallible API such as ``Vec::try_reserve``.
 
+A module built with the C++ SDK reports these statistics and enforces the limit when it links
+``//source/extensions/dynamic_modules/sdk/cpp:memory_tracking``. The library replaces the global
+``operator new`` and ``operator delete`` of the module and implements both event hooks, and a module
+that does not link it implements neither. It counts the usable size of every allocation made through
+``operator new``, and ``reserved_bytes`` also counts the credit that the threads of the module hold
+in reserve, at most two batches of up to 64 KiB per thread, since the limit is checked against that
+sum. It does not count memory that C libraries allocate with ``malloc``, memory that the module maps
+with ``mmap``, or memory that Envoy holds for the module. A refused allocation throws
+``std::bad_alloc``, or returns null from a ``std::nothrow`` form, and an event hook that does not
+catch it fails the way it fails on any other exception, so the process does not abort. The library
+works only on Linux, keeps the module loaded as if :ref:`do_not_close
+<envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.do_not_close>` were set, since
+exiting threads run its code, and needs the module to link the C++ standard library statically and
+not to be :ref:`loaded globally
+<envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.load_globally>`, so that only
+the allocations of the module go through it.
+
 Logging
 ---------------------------
 

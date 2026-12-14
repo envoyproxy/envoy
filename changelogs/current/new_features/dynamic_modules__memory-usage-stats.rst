@@ -6,3 +6,5 @@ reports them for every loaded module in the ``dynamic_modules.memory.reserved_by
 configured ``name`` of the module or else its file name, and refreshed at the bootstrap
 ``stats_flush_interval``. In the Rust SDK, a module passes its ``TrackingAllocator``, or another
 ``MemoryUsageSource``, to ``memory::report_memory_usage``.
+In the C++ SDK, a module that links the ``memory_tracking`` library, which replaces its global
+``operator new`` and ``operator delete``, implements the hook.

@@ -71,6 +71,33 @@ envoy_cc_test(
 )
 
 cc_test(
+    name = "memory_tracking_test",
+    srcs = ["memory_tracking_test.cc"],
+    tags = [
+        "no_san",
+        "nocoverage",
+    ],
+    deps = [
+        "//source/extensions/dynamic_modules/sdk/cpp:memory_tracking",
+        "//source/extensions/dynamic_modules/sdk/cpp:sdk_internal_common",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "memory_tracking_first_allocation_test",
+    srcs = ["memory_tracking_first_allocation_test.cc"],
+    tags = [
+        "no_san",
+        "nocoverage",
+    ],
+    deps = [
+        "//source/extensions/dynamic_modules/abi",
+        "//source/extensions/dynamic_modules/sdk/cpp:memory_tracking",
+    ],
+)
+
+cc_test(
     name = "sdk_barrier_test",
     srcs = ["sdk_barrier_test.cc"],
     tags = [

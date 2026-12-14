@@ -8,3 +8,6 @@ limit, and ``dynamic_modules.memory.limit_bytes`` reports the limit of each modu
 the hook calls ``MemoryUsageSource::set_limit`` on the source that the module passed to
 ``memory::report_memory_usage``, which ``TrackingAllocator`` implements with
 ``TrackingAllocator::set_limit``.
+In the C++ SDK, a module that links the ``memory_tracking`` library implements the hook, and a
+refused allocation throws ``std::bad_alloc``, which fails the event hook that allocated instead of
+aborting the process.
