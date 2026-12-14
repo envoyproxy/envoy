@@ -1581,26 +1581,36 @@ TEST(MemoryStatsReporter, StartsOncePerServer) {
 
 namespace {
 
-// Returns the response body of the /dynamic_modules handler that a server registers when its first
-// module load starts the memory statistics.
-std::string loadedModulesAdminResponse() {
-  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
-  Server::Admin::HandlerCb handler;
-  EXPECT_CALL(context.admin_, addHandler(std::string(LoadedModulesAdminPath), testing::_,
-                                         testing::_, false, false, testing::_))
-      .WillOnce(testing::DoAll(testing::SaveArg<2>(&handler), testing::Return(true)));
-  MemoryStatsReporter::startIfNeeded(context);
-  EXPECT_TRUE(handler);
-  if (!handler) {
-    return "";
+// A server whose first module load started the memory statistics, which registered the
+// /dynamic_modules handler. The server keeps its reporter, whose destructor counts the pending
+// refusals, until this is destroyed.
+class LoadedModulesAdminServer {
+public:
+  LoadedModulesAdminServer() {
+    EXPECT_CALL(context_.admin_, addHandler(std::string(LoadedModulesAdminPath), testing::_,
+                                            testing::_, false, false, testing::_))
+        .WillOnce(testing::DoAll(testing::SaveArg<2>(&handler_), testing::Return(true)));
+    MemoryStatsReporter::startIfNeeded(context_);
   }
-  Http::TestResponseHeaderMapImpl response_headers;
-  Buffer::OwnedImpl response;
-  testing::NiceMock<Server::MockAdminStream> admin_stream;
-  EXPECT_EQ(Http::Code::OK, handler(response_headers, response, admin_stream));
-  EXPECT_EQ(Http::Headers::get().ContentTypeValues.Json, response_headers.getContentTypeValue());
-  return response.toString();
-}
+
+  // Returns the response body of a /dynamic_modules request.
+  std::string response() {
+    EXPECT_TRUE(handler_);
+    if (!handler_) {
+      return "";
+    }
+    Http::TestResponseHeaderMapImpl response_headers;
+    Buffer::OwnedImpl response;
+    testing::NiceMock<Server::MockAdminStream> admin_stream;
+    EXPECT_EQ(Http::Code::OK, handler_(response_headers, response, admin_stream));
+    EXPECT_EQ(Http::Headers::get().ContentTypeValues.Json, response_headers.getContentTypeValue());
+    return response.toString();
+  }
+
+private:
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context_;
+  Server::Admin::HandlerCb handler_;
+};
 
 // Returns the JSON entry of a module that does not report its memory.
 std::string loadedModuleEntry(absl::string_view name, absl::string_view path, bool is_static,
@@ -1621,6 +1631,32 @@ TEST(LoadedModulesAdmin, RegistersOncePerServer) {
       .WillOnce(testing::Return(true));
   MemoryStatsReporter::startIfNeeded(context);
   MemoryStatsReporter::startIfNeeded(context);
+}
+
+// A load without a context can start the reporter of a server before the server creates its admin
+// interface, and the server registers the endpoint once, when its main loop runs.
+TEST(LoadedModulesAdmin, EarlyStartWithoutAContextRegistersOnTheMainLoop) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  OptRef<Server::Admin> admin;
+  ON_CALL(context, admin()).WillByDefault(testing::ReturnPointee(&admin));
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(context.dispatcher_, post(testing::_))
+      .WillRepeatedly([&posted](Event::PostCb callback) { posted.push_back(std::move(callback)); });
+  EXPECT_CALL(context.admin_,
+              addHandler(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
+      .Times(0);
+  Server::Configuration::ServerFactoryContextInstance::initialize(&context);
+  MemoryStatsReporter::startIfNeeded(std::nullopt);
+  MemoryStatsReporter::startIfNeeded(context);
+  Server::Configuration::ServerFactoryContextInstance::clear();
+  ASSERT_EQ(1U, posted.size());
+  testing::Mock::VerifyAndClearExpectations(&context.admin_);
+
+  admin = OptRef<Server::Admin>(context.admin_);
+  EXPECT_CALL(context.admin_,
+              addHandler("/dynamic_modules", testing::_, testing::_, false, false, testing::_))
+      .WillOnce(testing::Return(true));
+  posted.front()();
 }
 
 // A server without an admin interface still starts the memory statistics.
@@ -1668,7 +1704,7 @@ TEST(LoadedModulesAdmin, ListsStaticAndSharedModules) {
       newDynamicModule(global_path, /*do_not_close=*/false, /*load_globally=*/true, "listed_c");
   ASSERT_OK(global);
 
-  const std::string body = loadedModulesAdminResponse();
+  const std::string body = LoadedModulesAdminServer().response();
   EXPECT_THAT(body, testing::StartsWith(R"({"modules":[)"));
   EXPECT_THAT(body, testing::HasSubstr(absl::StrCat(
                         loadedModuleEntry("program_memory_usage_static", "", true, 2,
@@ -1727,7 +1763,7 @@ TEST(LoadedModulesAdmin, ResidentModuleKeepsTheValuesOfItsFirstOpen) {
   });
   ASSERT_OK(module);
   EXPECT_THAT(
-      loadedModulesAdminResponse(),
+      LoadedModulesAdminServer().response(),
       testing::HasSubstr(absl::StrCat(loadedModuleEntry("resident_abi", path.string(), false, 1,
                                                         "invalid-version-hash", true, false),
                                       "}")));
@@ -1745,7 +1781,8 @@ TEST(LoadedModulesAdmin, ListingLeavesRefusalsToTheMemoryStatistics) {
   testing::NiceMock<Event::MockDispatcher> dispatcher;
   auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
   MemoryStatsReporter reporter(dispatcher, *store.rootScope(), std::chrono::milliseconds(5000));
-  EXPECT_THAT(loadedModulesAdminResponse(),
+  LoadedModulesAdminServer server;
+  EXPECT_THAT(server.response(),
               testing::HasSubstr(R"("memory":{"reserved_bytes":1000,"refused_allocations":8,)"));
   timer->invokeCallback();
   // The registry counts only the refusals after the load, here 3.

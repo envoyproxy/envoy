@@ -157,7 +157,10 @@ void MemoryStatsReporter::startIfNeeded(
   server_context->singletonManager().getTyped<MemoryStatsReporter>(
       SINGLETON_MANAGER_REGISTERED_NAME(dynamic_module_memory_stats_reporter),
       [server_context] {
-        registerLoadedModulesAdminHandler(server_context->admin());
+        // A load can start the reporter before the server creates its admin interface, which
+        // exists once the server runs its main loop. The server context outlives that loop.
+        server_context->mainThreadDispatcher().post(
+            [server_context] { registerLoadedModulesAdminHandler(server_context->admin()); });
         return std::make_shared<MemoryStatsReporter>(
             server_context->mainThreadDispatcher(), server_context->serverScope(),
             std::chrono::milliseconds(PROTOBUF_GET_MS_OR_DEFAULT(server_context->bootstrap(),
