@@ -238,6 +238,23 @@ type receives a factory context. These are emitted under the configurable :ref:`
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.metrics_namespace>`
 (``dynamicmodulescustom`` by default), separately from the ``dynamic_modules.`` namespace above.
 
+A module that reports its memory through the optional
+``envoy_dynamic_module_on_program_get_memory_usage`` event hook also emits the following statistics
+in the ``dynamic_modules.memory.`` namespace. Envoy refreshes them at each :ref:`stats flush interval
+<envoy_v3_api_field_config.bootstrap.v3.Bootstrap.stats_flush_interval>` once an extension that
+receives a factory context has loaded a module, and then reports every loaded module. Each one is
+tagged with ``module_name``, set to the configured :ref:`name
+<envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.name>` of the module, or else
+to the path of its file, and sums the loaded modules that share that name. A module built with the
+Rust SDK reports them once it passes its ``TrackingAllocator`` to ``memory::report_memory_usage``.
+
+.. csv-table::
+  :header: Name, Type, Description
+  :widths: 1, 1, 2
+
+  allocated_bytes, Gauge, "Bytes that the module counts against its memory limit, including the memory that its allocator holds in reserve. It returns to 0 when the module is unloaded."
+  refused_allocations, Counter, "Total allocations that the module refused under its memory limit."
+
 Logging
 ---------------------------
 

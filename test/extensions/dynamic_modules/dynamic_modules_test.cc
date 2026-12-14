@@ -14,6 +14,7 @@
 #include "source/extensions/dynamic_modules/module_registry.h"
 
 #include "test/extensions/dynamic_modules/util.h"
+#include "test/mocks/event/mocks.h"
 #include "test/mocks/init/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/test_common/environment.h"
@@ -562,6 +563,16 @@ TEST(CreateDynamicModulesByName, RegistryRecordsTheModuleName) {
   TestEnvironment::unsetEnvVar("ENVOY_DYNAMIC_MODULES_SEARCH_PATH");
 }
 
+TEST(CreateDynamicModulesByName, LoadWithContextStartsMemoryStatsReporter) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&context.dispatcher_);
+  EXPECT_CALL(*timer, enableTimer(testing::_, testing::_));
+  EXPECT_LOG_CONTAINS("error", "Unable to load dynamic module", {
+    EXPECT_THAT(newDynamicModuleByName("no_op", false, false, context, "my-bridge"),
+                HasStatusCode(absl::StatusCode::kInvalidArgument));
+  });
+}
+
 TEST(NewDynamicModuleFromBytes, Success) {
   std::filesystem::path test_lib = testSharedObjectPath("no_op", "c");
   std::ifstream input(test_lib, std::ios::binary);
@@ -832,6 +843,20 @@ TEST_F(NewDynamicModuleByConfigTest, LocalFileRecordsTheConfiguredName) {
   EXPECT_EQ(path, loaded->info.path);
 }
 
+// A load with a server factory context starts the memory statistics at the stats flush interval.
+TEST_F(NewDynamicModuleByConfigTest, LoadWithContextStartsMemoryStatsReporter) {
+  ON_CALL(context_.stats_config_, flushInterval())
+      .WillByDefault(testing::Return(std::chrono::milliseconds(2000)));
+  auto* timer = new NiceMock<Event::MockTimer>(&context_.dispatcher_);
+  EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(2000), testing::_));
+  ProtoDynamicModuleConfig config;
+  config.mutable_module()->mutable_local()->set_filename(testSharedObjectPath("no_op", "c"));
+  ASSERT_OK(newDynamicModuleByConfig(config, "test_module", context_));
+  // The server keeps one reporter.
+  EXPECT_CALL(context_.dispatcher_, createTimer_(testing::_)).Times(0);
+  ASSERT_OK(newDynamicModuleByConfig(config, "test_module", context_));
+}
+
 // Local-file loading of a missing path reports a load error.
 TEST_F(NewDynamicModuleByConfigTest, LocalFileFailure) {
   ProtoDynamicModuleConfig config;
@@ -975,6 +1000,94 @@ TEST_F(NewDynamicModuleByConfigTest, RemoteAsyncReturnsAsyncState) {
 }
 
 } // namespace
+
+TEST(MemoryStatsReporter, ReportsTheMemoryOfEachModuleName) {
+  constexpr char gauge_name[] = "dynamic_modules.memory.allocated_bytes.module_name.memory_module";
+  constexpr char counter_name[] =
+      "dynamic_modules.memory.refused_allocations.module_name.memory_module";
+  const std::string path = testSharedObjectPath("program_memory_usage", "c");
+  absl::StatusOr<DynamicModulePtr> module = newDynamicModule(path, false, false, "memory_module");
+  ASSERT_OK(module);
+  setMemoryUsage(**module, true, 1000, 3);
+  absl::StatusOr<DynamicModulePtr> no_hook =
+      newDynamicModule(testSharedObjectPath("no_op", "c"), false, false, "no_hook_module");
+  ASSERT_OK(no_hook);
+
+  Stats::IsolatedStoreImpl store;
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
+  const std::chrono::milliseconds interval(5000);
+  // Once when the reporter starts, and again after each of the six reports below.
+  EXPECT_CALL(*timer, enableTimer(interval, testing::_)).Times(7);
+  MemoryStatsReporter reporter(dispatcher, *store.rootScope(), interval);
+  EXPECT_EQ(nullptr, TestUtility::findGauge(store, gauge_name));
+
+  timer->invokeCallback();
+  Stats::GaugeSharedPtr gauge = TestUtility::findGauge(store, gauge_name);
+  ASSERT_NE(nullptr, gauge);
+  EXPECT_EQ(1000U, gauge->value());
+  EXPECT_EQ("dynamic_modules.memory.allocated_bytes", gauge->tagExtractedName());
+  EXPECT_THAT(gauge->tags(), testing::ElementsAre(Stats::Tag{"module_name", "memory_module"}));
+  // The first report counts every refusal since the module was loaded.
+  Stats::CounterSharedPtr counter = TestUtility::findCounter(store, counter_name);
+  ASSERT_NE(nullptr, counter);
+  EXPECT_EQ(3U, counter->value());
+  // A module without the hook has no statistics.
+  EXPECT_EQ(nullptr,
+            TestUtility::findGauge(
+                store, "dynamic_modules.memory.allocated_bytes.module_name.no_hook_module"));
+
+  // A later report adds only the new refusals.
+  setMemoryUsage(**module, true, 1500, 7);
+  timer->invokeCallback();
+  EXPECT_EQ(1500U, gauge->value());
+  EXPECT_EQ(7U, counter->value());
+
+  // Another object with the same name adds its memory and refusals. A copy of the file is another
+  // object with its own state.
+  const std::filesystem::path copy_path =
+      TestEnvironment::temporaryPath("program_memory_usage_copy.so");
+  std::filesystem::remove(copy_path);
+  std::filesystem::copy_file(path, copy_path);
+  absl::StatusOr<DynamicModulePtr> copy =
+      newDynamicModule(copy_path, false, false, "memory_module");
+  ASSERT_OK(copy);
+  setMemoryUsage(**copy, true, 500, 2);
+  timer->invokeCallback();
+  EXPECT_EQ(2000U, gauge->value());
+  EXPECT_EQ(9U, counter->value());
+
+  // A module that stops reporting for a while does not count its refusals again.
+  setMemoryUsage(**module, false, 0, 0);
+  timer->invokeCallback();
+  EXPECT_EQ(500U, gauge->value());
+  EXPECT_EQ(9U, counter->value());
+  setMemoryUsage(**module, true, 1500, 8);
+  timer->invokeCallback();
+  EXPECT_EQ(2000U, gauge->value());
+  EXPECT_EQ(10U, counter->value());
+
+  // The gauge of a name whose objects are all unloaded goes back to 0.
+  module->reset();
+  copy->reset();
+  timer->invokeCallback();
+  EXPECT_EQ(0U, gauge->value());
+  EXPECT_EQ(10U, counter->value());
+  std::filesystem::remove(copy_path);
+}
+
+TEST(MemoryStatsReporter, StartsOncePerServer) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  ON_CALL(context.stats_config_, flushInterval())
+      .WillByDefault(testing::Return(std::chrono::milliseconds(2000)));
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&context.dispatcher_);
+  EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(2000), testing::_));
+  MemoryStatsReporter::startIfNeeded(context);
+  EXPECT_CALL(context.dispatcher_, createTimer_(testing::_)).Times(0);
+  MemoryStatsReporter::startIfNeeded(context);
+  // A load without a factory context starts nothing.
+  MemoryStatsReporter::startIfNeeded(std::nullopt);
+}
 
 TEST(DynamicModuleStats, IncrementConfigLoadFailure) {
   Stats::IsolatedStoreImpl store;

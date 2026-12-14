@@ -195,6 +195,7 @@ absl::StatusOr<DynamicModulePtr> newDynamicModuleByNameImpl(const absl::string_v
 absl::StatusOr<DynamicModulePtr> newDynamicModuleByName(
     const absl::string_view module_name, const bool do_not_close, const bool load_globally,
     OptRef<Server::Configuration::CommonFactoryContext> context, absl::string_view stat_name) {
+  MemoryStatsReporter::startIfNeeded(context);
   absl::StatusOr<DynamicModulePtr> result =
       newDynamicModuleByNameImpl(module_name, do_not_close, load_globally);
   if (!result.ok()) {
@@ -380,6 +381,7 @@ newDynamicModuleByConfig(const ProtoDynamicModuleConfig& config, absl::string_vi
                          OptRef<Server::Configuration::CommonFactoryContext> context,
                          OptRef<Init::Manager> init_manager,
                          std::function<void(DynamicModulePtr)> on_loaded) {
+  MemoryStatsReporter::startIfNeeded(context);
 
   if (!config.has_module()) {
     // Name-based dynamic module loading: look up the module by name under the search path.

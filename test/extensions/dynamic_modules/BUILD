@@ -61,6 +61,7 @@ envoy_cc_dyn_module_test(
         "//test/extensions/dynamic_modules/test_data/c:program_memory_usage_static",
         "//test/extensions/dynamic_modules/test_data/rust:listener_no_op_static",
         "//test/extensions/dynamic_modules/test_data/rust:no_op_static",
+        "//test/mocks/event:event_mocks",
         "//test/mocks/init:init_mocks",
         "//test/mocks/server:server_factory_context_mocks",
         "//test/test_common:environment_lib",

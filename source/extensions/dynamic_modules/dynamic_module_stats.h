@@ -1,7 +1,18 @@
 #pragma once
 
-#include "envoy/server/factory_context.h"
+#include <chrono>
+#include <cstdint>
+#include <string>
 
+#include "envoy/common/optref.h"
+#include "envoy/event/dispatcher.h"
+#include "envoy/event/timer.h"
+#include "envoy/server/factory_context.h"
+#include "envoy/singleton/instance.h"
+#include "envoy/stats/scope.h"
+
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/strings/string_view.h"
 
 namespace Envoy {
@@ -39,6 +50,44 @@ constexpr absl::string_view PerRouteConfigErrorStat = "per_route_config_error";
  */
 void incrementLoadFailure(OptRef<Server::Configuration::CommonFactoryContext> context,
                           absl::string_view config_name, absl::string_view leaf);
+
+// Stat names for the memory that loaded modules report, under ``dynamic_modules.memory.``.
+constexpr absl::string_view MemoryStatPrefix = "memory";
+// The bytes that the modules of a name count against their memory limits.
+constexpr absl::string_view MemoryAllocatedBytesStat = "allocated_bytes";
+// The allocations that the modules of a name refused under their memory limits.
+constexpr absl::string_view MemoryRefusedAllocationsStat = "refused_allocations";
+
+/**
+ * Sets the ``dynamic_modules.memory.`` statistics from the memory that each loaded module reports
+ * through envoy_dynamic_module_on_program_get_memory_usage, on a main thread timer at the stats
+ * flush interval. Each statistic is tagged with ``module_name``, the name in the registry of loaded
+ * modules, and sums the objects that share that name. A server has one reporter, which polls every
+ * loaded module of the process.
+ */
+class MemoryStatsReporter : public Singleton::Instance {
+public:
+  MemoryStatsReporter(Event::Dispatcher& main_thread_dispatcher, Stats::Scope& scope,
+                      std::chrono::milliseconds interval);
+
+  /**
+   * Creates the reporter of the server on the first call with a server factory context, which has
+   * the stats flush interval, and does nothing otherwise. Must be called on the main thread.
+   * @param context the factory context of the load.
+   */
+  static void startIfNeeded(OptRef<Server::Configuration::CommonFactoryContext> context);
+
+private:
+  void report();
+
+  Stats::Scope& scope_;
+  const std::chrono::milliseconds interval_;
+  // The refusals that each object in the registry reported last, by its id.
+  absl::flat_hash_map<uint64_t, uint64_t> refused_allocations_;
+  // The names whose gauge the last report set.
+  absl::flat_hash_set<std::string> reported_names_;
+  const Event::TimerPtr timer_;
+};
 
 } // namespace DynamicModules
 } // namespace Extensions
