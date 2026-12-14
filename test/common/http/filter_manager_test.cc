@@ -489,6 +489,68 @@ TEST_F(FilterManagerTest, SidestreamWatermarkExcludesResponseBufferWatermarkPerF
   runSidestreamWatermarkResponseBufferTest(true);
 }
 
+TEST_F(FilterManagerTest, SidestreamWatermarkReentrantLowDoesNotInvertOrder) {
+  initialize();
+  auto decoder_filter = std::make_shared<NiceMock<MockStreamDecoderFilter>>();
+  EXPECT_CALL(filter_factory_, createFilterChain(_))
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+        callbacks.setFilterConfigName("");
+        createDecoderFilterFactoryCb(decoder_filter)(callbacks);
+        return true;
+      });
+  filter_manager_->createDownstreamFilterChain();
+
+  StrictMock<MockDownstreamWatermarkCallbacks> downstream_cb;
+  StrictMock<MockDownstreamWatermarkCallbacks> sidestream_cb1;
+  StrictMock<MockDownstreamWatermarkCallbacks> sidestream_cb2;
+  decoder_filter->callbacks_->addDownstreamWatermarkCallbacks(downstream_cb);
+  decoder_filter->callbacks_->addSidestreamWatermarkCallbacks(sidestream_cb1);
+  decoder_filter->callbacks_->addSidestreamWatermarkCallbacks(sidestream_cb2);
+
+  // Case 1: Reentrant callLowWatermarkCallbacks() inside a main watermark callback cancels the
+  // high before sidestream fanout runs, so sidestream subscribers never see low before high.
+  {
+    InSequence s;
+    EXPECT_CALL(downstream_cb, onAboveWriteBufferHighWatermark()).WillOnce([&]() {
+      filter_manager_->callLowWatermarkCallbacks();
+    });
+    EXPECT_CALL(downstream_cb, onBelowWriteBufferLowWatermark());
+  }
+  filter_manager_->callHighWatermarkCallbacks();
+  EXPECT_FALSE(filter_manager_->aboveHighWatermark());
+  EXPECT_FALSE(filter_manager_->downstreamAboveHighWatermark());
+
+  // Case 2: Reentrant callLowWatermarkCallbacks() inside the first sidestream subscriber unwinds
+  // the main subscriber and the first sidestream subscriber without notifying the second.
+  {
+    InSequence s;
+    EXPECT_CALL(downstream_cb, onAboveWriteBufferHighWatermark());
+    EXPECT_CALL(sidestream_cb1, onAboveWriteBufferHighWatermark()).WillOnce([&]() {
+      filter_manager_->callLowWatermarkCallbacks();
+    });
+    EXPECT_CALL(downstream_cb, onBelowWriteBufferLowWatermark());
+    EXPECT_CALL(sidestream_cb1, onBelowWriteBufferLowWatermark());
+  }
+  filter_manager_->callHighWatermarkCallbacks();
+  EXPECT_FALSE(filter_manager_->aboveHighWatermark());
+  EXPECT_FALSE(filter_manager_->downstreamAboveHighWatermark());
+
+  // Subsequent high/low cycle delivers cleanly to all subscribers.
+  EXPECT_CALL(downstream_cb, onAboveWriteBufferHighWatermark());
+  EXPECT_CALL(sidestream_cb1, onAboveWriteBufferHighWatermark());
+  EXPECT_CALL(sidestream_cb2, onAboveWriteBufferHighWatermark());
+  filter_manager_->callHighWatermarkCallbacks();
+  EXPECT_CALL(downstream_cb, onBelowWriteBufferLowWatermark());
+  EXPECT_CALL(sidestream_cb1, onBelowWriteBufferLowWatermark());
+  EXPECT_CALL(sidestream_cb2, onBelowWriteBufferLowWatermark());
+  filter_manager_->callLowWatermarkCallbacks();
+
+  decoder_filter->callbacks_->removeDownstreamWatermarkCallbacks(downstream_cb);
+  decoder_filter->callbacks_->removeSidestreamWatermarkCallbacks(sidestream_cb1);
+  decoder_filter->callbacks_->removeSidestreamWatermarkCallbacks(sidestream_cb2);
+  filter_manager_->destroyFilters();
+}
+
 TEST_F(FilterManagerTest, RequestHeadersOrResponseHeadersAccess) {
   initialize();
 

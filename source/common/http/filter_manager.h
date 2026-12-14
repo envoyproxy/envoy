@@ -953,7 +953,7 @@ public:
    * @return bool whether any above high watermark triggers are currently active
    */
   bool aboveHighWatermark() const { return watermark_callbacks_.depth() != 0; }
-  bool downstreamAboveHighWatermark() const { return downstream_high_watermark_count_ > 0; }
+  bool downstreamAboveHighWatermark() const { return sidestream_watermark_callbacks_.depth() != 0; }
 
   // Pass on downstream watermark callbacks to watermark subscribers (e.g. the router filter and
   // side-streams on the downstream filter manager, or UpstreamCodecFilter and subscribed upstream
@@ -1473,8 +1473,18 @@ private:
   public:
     uint32_t depth() const { return depth_; }
 
+    void incrementDepth() { ++depth_; }
+
+    void decrementDepth() {
+      if (depth_ == 0) [[unlikely]] {
+        IS_ENVOY_BUG("HTTP filter manager watermark callback underflow");
+        return;
+      }
+      --depth_;
+    }
+
     void onHighWatermark() {
-      ++depth_;
+      incrementDepth();
       sync();
     }
 
@@ -1515,21 +1525,6 @@ private:
       } else {
         callbacks_.erase(it);
       }
-    }
-
-  private:
-    struct Entry {
-      // Null once cleared by remove() during an active sync(); compacted when sync() exits.
-      Callback* cb;
-      // Net high-watermark callbacks delivered to cb (highs minus lows). Starts at 0 on add() and
-      // converges toward depth_ in sync(), so cb never receives a low before a matching high even
-      // if another subscriber lowers depth_ mid-fanout.
-      uint32_t delivered_depth;
-    };
-
-    auto find(Callback& cb) {
-      return std::find_if(callbacks_.begin(), callbacks_.end(),
-                          [&cb](const Entry& e) { return e.cb == &cb; });
     }
 
     // Converges every live subscriber's delivered_depth to depth_; i.e. at the end of this
@@ -1581,6 +1576,21 @@ private:
       syncing_ = false;
     }
 
+  private:
+    struct Entry {
+      // Null once cleared by remove() during an active sync(); compacted when sync() exits.
+      Callback* cb;
+      // Net high-watermark callbacks delivered to cb (highs minus lows). Starts at 0 on add() and
+      // converges toward depth_ in sync(), so cb never receives a low before a matching high even
+      // if another subscriber lowers depth_ mid-fanout.
+      uint32_t delivered_depth;
+    };
+
+    auto find(Callback& cb) {
+      return std::find_if(callbacks_.begin(), callbacks_.end(),
+                          [&cb](const Entry& e) { return e.cb == &cb; });
+    }
+
     absl::InlinedVector<Entry, 2> callbacks_;
     // Current outstanding high-watermark count for this direction.
     uint32_t depth_{0};
@@ -1589,10 +1599,9 @@ private:
     bool syncing_{false};
   };
 
-  uint32_t downstream_high_watermark_count_{0};
   uint32_t encoder_filter_high_watermark_count_{0};
   WatermarkCallbackList<DownstreamWatermarkCallbacks> watermark_callbacks_;
-  std::list<DownstreamWatermarkCallbacks*> sidestream_watermark_callbacks_;
+  WatermarkCallbackList<DownstreamWatermarkCallbacks> sidestream_watermark_callbacks_;
   // Upstream-request watermark subscribers and the outstanding high-watermark depth, so a filter
   // subscribing mid-stream is brought up to the current back-pressure state.
   WatermarkCallbackList<UpstreamWatermarkCallbacks> upstream_watermark_callbacks_;

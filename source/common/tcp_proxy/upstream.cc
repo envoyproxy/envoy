@@ -619,6 +619,10 @@ void CombinedUpstream::onResetEncoder(Network::ConnectionEvent event, bool infor
 void CombinedUpstream::onUpstreamHeaders([[maybe_unused]] uint64_t response_code,
                                          Http::ResponseHeaderMapPtr&& headers,
                                          UpstreamRequest& upstream_request, bool end_stream) {
+  // TODO(paul-r-gall): CombinedUpstream::downstreamResponseStarted() currently always returns
+  // false, so downstream high watermarks arriving after response headers only increment
+  // deferred_read_disabling_count_ and are never flushed. Track response start so post-header
+  // backpressure also propagates when upstream HTTP filters are configured.
   if (upstream_request.propagateWatermarksThroughFilterManager() && !end_stream) {
     upstream_request.maybeHandleDeferredReadDisable();
     if (upstream_request.cleanedUp()) {

@@ -267,8 +267,8 @@ RUNTIME_GUARD(envoy_reloadable_features_upstream_bind_config_fix_port_exhaustion
 RUNTIME_GUARD(envoy_reloadable_features_upstream_filter_local_reply_via_upstream_filter_chain);
 // When enabled, downstream and upstream watermarks propagate through UpstreamFilterManager to
 // subscribed upstream HTTP filters, deferred downstream high watermarks flush after response
-// selection in the router (and CombinedUpstream), and UpstreamCodecFilter exclusively owns upstream
-// readDisable() calls and paused/resumed reading counters.
+// selection in the router, and UpstreamCodecFilter exclusively owns upstream readDisable() calls
+// and paused/resumed reading counters.
 RUNTIME_GUARD(envoy_reloadable_features_upstream_filter_manager_watermark_propagation);
 RUNTIME_GUARD(envoy_reloadable_features_upstream_http_filters_correct_stats_prefix);
 RUNTIME_GUARD(envoy_reloadable_features_upstream_wasm_filter_uses_root_scope);

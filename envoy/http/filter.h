@@ -926,8 +926,13 @@ public:
    * encoder filter buffer fills up, because the encoder filter may be waiting on the side-stream
    * response to drain its buffer (which would cause a deadlock).
    *
-   * Immediately after subscribing, the side-stream will get a high watermark callback for each
-   * outstanding backed up downstream stream or connection buffer.
+   * Immediately after subscribing (or after the active callback returns if called from inside a
+   * watermark callback), the side-stream will get a high watermark callback for each outstanding
+   * backed up downstream stream or connection buffer.
+   *
+   * Nested high/low watermark updates triggered from inside a watermark callback are delivered
+   * after the outer callback returns rather than inline, so subscribers must not assume
+   * synchronous self-echo delivery when already executing under a watermark callback stack.
    */
   virtual void addSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) PURE;
 
