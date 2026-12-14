@@ -2,6 +2,7 @@
 
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/overload/v3/overload.pb.h"
+#include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
 
 #include "test/integration/http_integration.h"
 #include "test/integration/utility.h"
@@ -277,9 +278,13 @@ TEST_P(DynamicModuleResourceMonitorIntegrationTest, RemovesTheHardLimitWithItsCo
   expectReply("x-release", "true", "200");
 }
 
-// The address sanitizer cannot handle the vptr casts across the shared libraries of a C++ module.
-#ifndef __SANITIZE_ADDRESS__
+// The memory tracking library of the C++ SDK works only on Linux, and the address sanitizer cannot
+// handle the vptr casts across the shared libraries of a C++ module.
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__)
 TEST_P(DynamicModuleResourceMonitorIntegrationTest, RefusesCppMemoryBeyondLimit) {
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) { hcm.mutable_request_timeout()->set_nanos(500 * 1000 * 1000); });
   initializeCppMemoryFilter("memory_tracking_integration_test", "2097152");
   test_server_->waitForGauge(MemoryLimitBytesStat, Eq(2097152));
 
@@ -291,7 +296,19 @@ TEST_P(DynamicModuleResourceMonitorIntegrationTest, RefusesCppMemoryBeyondLimit)
   expectReply("x-retain-bytes", "1572864", "507");
   test_server_->waitForCounter(MemoryRefusedAllocationsStat, Eq(1));
 
-  // Envoy and the module keep serving after the refusal.
+  // A refusal that throws fails the request headers hook, which stops iteration without a reply,
+  // so the request times out.
+  Http::TestRequestHeaderMapImpl headers = default_request_headers_;
+  headers.addCopy("x-retain-bytes-throwing", "1572864");
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(headers);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("504", response->headers().getStatusValue());
+  EXPECT_EQ("request timeout", response->body());
+  codec_client_->close();
+  test_server_->waitForCounter(MemoryRefusedAllocationsStat, Eq(2));
+
+  // Envoy and the module keep serving after the refusals.
   expectReply("x-release", "true", "200");
   test_server_->waitForGauge(MemoryReservedBytesStat, Lt(1048576));
 }

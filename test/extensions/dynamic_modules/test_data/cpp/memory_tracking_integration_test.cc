@@ -19,7 +19,8 @@ std::vector<std::unique_ptr<char[]>> retained;
 
 // Retains the number of bytes in the x-retain-bytes request header, releases all the retained
 // memory when the x-release request header is present, and replies without an upstream. A
-// retention that the memory limit refuses is replied to with a 507.
+// retention that the memory limit refuses is replied to with a 507. The x-retain-bytes-throwing
+// request header retains with the throwing operator new, so a refusal fails the hook instead.
 class MemoryFilter : public HttpFilter {
 public:
   explicit MemoryFilter(HttpFilterHandle& handle) : handle_(handle) {}
@@ -33,6 +34,13 @@ public:
         handle_.sendLocalResponse(507, {}, "", "");
         return HeadersStatus::Stop;
       }
+      std::memset(memory.get(), 1, bytes);
+      retained.push_back(std::move(memory));
+    }
+    const auto throwing_retain_bytes = headers.getOne("x-retain-bytes-throwing");
+    if (!throwing_retain_bytes.empty()) {
+      const size_t bytes = std::stoull(std::string(throwing_retain_bytes));
+      std::unique_ptr<char[]> memory(new char[bytes]);
       std::memset(memory.get(), 1, bytes);
       retained.push_back(std::move(memory));
     }

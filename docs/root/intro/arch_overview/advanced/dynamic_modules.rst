@@ -297,20 +297,30 @@ before the module reaches its limit.
 A module built with the C++ SDK reports these statistics and enforces the limit when it links
 ``//source/extensions/dynamic_modules/sdk/cpp:memory_tracking``. The library replaces the global
 ``operator new`` and ``operator delete`` of the module and implements both event hooks, and a module
-that does not link it implements neither. It always accepts a looser limit and the removal of the
-limit. It counts the usable size of every allocation made through
-``operator new``, and ``reserved_bytes`` also counts the credit that the threads of the module hold
-in reserve, at most two batches of up to 64 KiB per thread, since the limit is checked against that
-sum. It does not count memory that C libraries allocate with ``malloc``, memory that the module maps
-with ``mmap``, or memory that Envoy holds for the module. A refused allocation throws
-``std::bad_alloc``, or returns null from a ``std::nothrow`` form, and an event hook that does not
-catch it fails the way it fails on any other exception, so the process does not abort. The library
-works only on Linux, keeps the module loaded as if :ref:`do_not_close
+that does not link it implements neither. The module must reach that ``operator new`` even when
+Envoy exports its own, so the library links the module with ``-Wl,-Bsymbolic-functions``. A module
+that reaches another ``operator new`` reports no memory and rejects every limit, since nothing would
+enforce it. The library also needs the module to link the C++ standard library statically and not to
+be :ref:`loaded globally
+<envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.load_globally>`, works only on
+Linux, and keeps the module loaded as if :ref:`do_not_close
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.do_not_close>` were set, since
-exiting threads run its code, and needs the module to link the C++ standard library statically and
-not to be :ref:`loaded globally
-<envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.load_globally>`, so that only
-the allocations of the module go through it.
+exiting threads run its code.
+
+The library counts the usable size of every allocation made through ``operator new``, and
+``reserved_bytes`` also counts the credit that the threads of the module hold in reserve, at most two
+batches of up to 64 KiB per thread, since the limit is checked against that sum. It does not count
+memory that C libraries allocate with ``malloc``, memory that the module maps with ``mmap``, or
+memory that Envoy holds for the module. It accepts a limit at or above the current one and the
+removal of the limit. While a stricter limit takes effect, an allocation made under the previous one
+can hold the reserved bytes above it for a moment, which can refuse an allocation that fits.
+
+A refused allocation throws ``std::bad_alloc``, or returns null from a ``std::nothrow`` form. An
+event hook that does not catch the exception fails as it does on any other exception, and the SDK
+logs it. A request headers hook that fails stops iteration without a reply, so the stream waits for
+a timeout. A refused allocation in a destructor, in a ``noexcept`` function or on a thread that the
+module owns terminates the process, so such code allocates with the ``std::nothrow`` forms. The
+library logs the first refusal under each limit.
 
 Logging
 ---------------------------

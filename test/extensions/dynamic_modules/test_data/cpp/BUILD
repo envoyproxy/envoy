@@ -17,4 +17,14 @@ test_program(
     deps = ["//source/extensions/dynamic_modules/sdk/cpp:memory_tracking"],
 )
 
+# The memory tracking module where it builds, which is only on Linux.
+filegroup(
+    name = "memory_tracking_integration_test_on_linux",
+    srcs = select({
+        "@platforms//os:linux": [":memory_tracking_integration_test"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
+)
+
 test_program(name = "network_integration_test")

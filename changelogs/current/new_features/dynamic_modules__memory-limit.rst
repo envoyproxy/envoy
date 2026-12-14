@@ -10,5 +10,7 @@ Rust SDK, the hook calls ``MemoryUsageSource::set_limit`` and ``MemoryUsageSourc
 the source that the module passed to ``memory::report_memory_usage``, which ``TrackingAllocator``
 implements with ``TrackingAllocator::set_limit`` and ``TrackingAllocator::remove_limit``.
 In the C++ SDK, a module that links the ``memory_tracking`` library implements the hook, and a
-refused allocation throws ``std::bad_alloc``, which fails the event hook that allocated instead of
-aborting the process.
+refused allocation throws ``std::bad_alloc``. An event hook that does not catch it fails, and a
+failed request headers hook stops iteration without a reply, so the stream waits for a timeout. A
+refusal in a destructor, a ``noexcept`` function or a thread that the module owns terminates the
+process, so such code allocates with the ``std::nothrow`` forms.
