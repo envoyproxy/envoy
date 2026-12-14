@@ -39,22 +39,14 @@ If ``response_headers_to_add`` sets a ``Retry-After`` header, the filter does no
 The header is not emitted for an upstream-generated 429 response, when rate limiting is not
 enforced, or when a custom status other than 429 is configured. The option is disabled by default.
 
-.. code-block:: yaml
-
-  stat_prefix: local_rate_limiter
-  token_bucket:
-    max_tokens: 100
-    tokens_per_fill: 100
-    fill_interval: 60s
-  filter_enabled:
-    default_value:
-      numerator: 100
-      denominator: HUNDRED
-  filter_enforced:
-    default_value:
-      numerator: 100
-      denominator: HUNDRED
-  enable_retry_after_header: true
+.. yamlinclude:: _include/local-rate-limit-retry-after.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.local_ratelimit]
+       typed_config
+    :emphasize: enable_retry_after_header
 
 Sharing across a local cluster
 ------------------------------
@@ -168,20 +160,13 @@ The local rate limit filter ignores ``apply_on_stream_done`` on route and virtua
 
 Example using embedded ``rate_limits``:
 
-.. code-block:: yaml
-
-  rate_limits:
-  - actions:
-    - generic_key:
-        descriptor_key: usage
-        descriptor_value: service
-  - actions:
-    - generic_key:
-        descriptor_key: usage
-        descriptor_value: service
-    apply_on_stream_done: true
-    hits_addend:
-      format: "%RESP(x-usage)%"
+.. yamlinclude:: _include/local-rate-limit-stream-done.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.local_ratelimit]
+       typed_config.rate_limits
 
 The first action enforces the budget and consumes one token on the request path. The second
 charges additional usage reported in the ``x-usage`` response header when the stream completes.

@@ -16,6 +16,7 @@ namespace Http1 {
 #define ALL_HTTP1_CODEC_STATS(COUNTER)                                                             \
   COUNTER(dropped_headers_with_underscores)                                                        \
   COUNTER(metadata_not_supported_error)                                                            \
+  COUNTER(obsolete_line_folding)                                                                   \
   COUNTER(requests_rejected_with_underscores_in_headers)                                           \
   COUNTER(response_flood)
 

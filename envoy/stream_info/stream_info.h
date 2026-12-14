@@ -259,7 +259,10 @@ struct ResponseCodeDetailValues {
 using ResponseCodeDetails = ConstSingleton<ResponseCodeDetailValues>;
 
 /**
- * Type of connection close which is detected from the socket.
+ * Type of connection close which is detected from the socket. RemoteReset also covers the host's
+ * abort of the socket while the runtime guard
+ * ``envoy.reloadable_features.report_connection_aborted_as_reset`` is on, and on a TLS socket only
+ * while ``envoy.reloadable_features.ssl_socket_report_connection_reset`` is also on.
  */
 enum class DetectedCloseType {
   Normal,      // The normal socket close from Envoy's connection perspective.
@@ -1223,16 +1226,6 @@ public:
    * @param id the codec level stream ID for the associated stream.
    */
   virtual void setCodecStreamId(std::optional<uint32_t> id) PURE;
-
-  /**
-   * @return the workerId that the request is executing on.
-   */
-  virtual std::optional<uint32_t> workerId() const PURE;
-
-  /**
-   * @param id the worker ID for the associated stream.
-   */
-  virtual void setWorkerId(std::optional<uint32_t> id) PURE;
 };
 
 // An enum representation of the Proxy-Status error space.

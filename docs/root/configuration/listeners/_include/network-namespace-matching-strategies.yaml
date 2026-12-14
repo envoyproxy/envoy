@@ -1,0 +1,228 @@
+static_resources:
+  listeners:
+  - name: exact_match_listener
+    address:
+      socket_address:
+        address: 127.0.0.1
+        port_value: 10000
+        network_namespace_filepath: "/var/run/netns/production"
+    additional_addresses:
+    - address:
+        socket_address:
+          address: 127.0.0.1
+          port_value: 10000
+          network_namespace_filepath: "/var/run/netns/staging"
+    filter_chain_matcher:
+      matcher_tree:
+        input:
+          name: envoy.matching.inputs.network_namespace
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.NetworkNamespaceInput
+        exact_match_map:
+          map:
+            "/var/run/netns/production":
+              action:
+                name: prod_chain
+                typed_config:
+                  "@type": type.googleapis.com/google.protobuf.StringValue
+                  value: prod_chain
+            "/var/run/netns/staging":
+              action:
+                name: staging_chain
+                typed_config:
+                  "@type": type.googleapis.com/google.protobuf.StringValue
+                  value: staging_chain
+    filter_chains:
+    - name: prod_chain
+      filters: &filters
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: tcp
+          cluster: service
+    - name: staging_chain
+      filters: *filters
+  - name: prefix_match_listener
+    address:
+      socket_address:
+        address: 127.0.0.1
+        port_value: 10001
+        network_namespace_filepath: "/var/run/netns/prod-us"
+    additional_addresses:
+    - address:
+        socket_address:
+          address: 127.0.0.1
+          port_value: 10001
+          network_namespace_filepath: "/var/run/netns/prod-eu"
+    - address:
+        socket_address:
+          address: 127.0.0.1
+          port_value: 10001
+          network_namespace_filepath: "/var/run/netns/dev-alice"
+    filter_chain_matcher:
+      matcher_tree:
+        input:
+          name: envoy.matching.inputs.network_namespace
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.NetworkNamespaceInput
+        prefix_match_map:
+          map:
+            "/var/run/netns/prod":
+              action:
+                name: production_chain
+                typed_config:
+                  "@type": type.googleapis.com/google.protobuf.StringValue
+                  value: production_chain
+            "/var/run/netns/dev":
+              action:
+                name: development_chain
+                typed_config:
+                  "@type": type.googleapis.com/google.protobuf.StringValue
+                  value: development_chain
+    filter_chains:
+    - name: production_chain
+      filters: *filters
+    - name: development_chain
+      filters: *filters
+  - name: complex_match_listener
+    address:
+      socket_address:
+        address: 127.0.0.1
+        port_value: 8080
+        network_namespace_filepath: "/var/run/netns/production"
+    additional_addresses:
+    - address:
+        socket_address:
+          address: 127.0.0.1
+          port_value: 8443
+          network_namespace_filepath: "/var/run/netns/production"
+    filter_chain_matcher:
+      matcher_tree:
+        input:
+          name: envoy.matching.inputs.network_namespace
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.NetworkNamespaceInput
+        exact_match_map:
+          map:
+            "/var/run/netns/production":
+              matcher:
+                matcher_tree:
+                  input:
+                    name: envoy.matching.inputs.destination_port
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DestinationPortInput
+                  exact_match_map:
+                    map:
+                      "8080":
+                        action:
+                          name: prod_http_chain
+                          typed_config:
+                            "@type": type.googleapis.com/google.protobuf.StringValue
+                            value: prod_http_chain
+                      "8443":
+                        action:
+                          name: prod_https_chain
+                          typed_config:
+                            "@type": type.googleapis.com/google.protobuf.StringValue
+                            value: prod_https_chain
+    filter_chains:
+    - name: prod_http_chain
+      filters: *filters
+    - name: prod_https_chain
+      filters: *filters
+  - name: multi_tenant_listener
+    address:
+      socket_address:
+        address: 127.0.0.1
+        port_value: 10002
+        network_namespace_filepath: "/var/run/netns/tenant_a"
+    additional_addresses:
+    - address:
+        socket_address:
+          address: 127.0.0.1
+          port_value: 10002
+          network_namespace_filepath: "/var/run/netns/tenant_b"
+    filter_chain_matcher:
+      matcher_tree:
+        input:
+          name: envoy.matching.inputs.network_namespace
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.NetworkNamespaceInput
+        exact_match_map:
+          map:
+            "/var/run/netns/tenant_a":
+              action:
+                name: tenant_a_chain
+                typed_config:
+                  "@type": type.googleapis.com/google.protobuf.StringValue
+                  value: tenant_a_chain
+            "/var/run/netns/tenant_b":
+              action:
+                name: tenant_b_chain
+                typed_config:
+                  "@type": type.googleapis.com/google.protobuf.StringValue
+                  value: tenant_b_chain
+    filter_chains:
+    - name: tenant_a_chain
+      filters: *filters
+    - name: tenant_b_chain
+      filters: *filters
+  - name: service_mesh_listener
+    address:
+      socket_address:
+        address: 127.0.0.1
+        port_value: 10003
+        network_namespace_filepath: "/var/run/netns/service-frontend"
+    additional_addresses:
+    - address:
+        socket_address:
+          address: 127.0.0.1
+          port_value: 10003
+          network_namespace_filepath: "/var/run/netns/service-backend"
+    filter_chain_matcher:
+      matcher_tree:
+        input:
+          name: envoy.matching.inputs.network_namespace
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.NetworkNamespaceInput
+        prefix_match_map:
+          map:
+            "/var/run/netns/service-":
+              matcher:
+                # Further routing based on service name extracted from namespace
+                matcher_tree:
+                  input:
+                    name: envoy.matching.inputs.network_namespace
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.NetworkNamespaceInput
+                  exact_match_map:
+                    map:
+                      "/var/run/netns/service-frontend":
+                        action:
+                          name: frontend_chain
+                          typed_config:
+                            "@type": type.googleapis.com/google.protobuf.StringValue
+                            value: frontend_chain
+                      "/var/run/netns/service-backend":
+                        action:
+                          name: backend_chain
+                          typed_config:
+                            "@type": type.googleapis.com/google.protobuf.StringValue
+                            value: backend_chain
+    filter_chains:
+    - name: frontend_chain
+      filters: *filters
+    - name: backend_chain
+      filters: *filters
+  clusters:
+  - name: service
+    type: STATIC
+    load_assignment:
+      cluster_name: service
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 10010

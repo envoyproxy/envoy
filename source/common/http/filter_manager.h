@@ -49,6 +49,8 @@ public:
   LocalReplyOwnerObject(absl::string_view filter_config_name)
       : filter_config_name_(filter_config_name) {}
 
+  absl::string_view filterConfigName() const { return filter_config_name_; }
+
   ProtobufTypes::MessagePtr serializeAsProto() const override {
     auto message = std::make_unique<Protobuf::StringValue>();
     message->set_value(filter_config_name_);
@@ -391,6 +393,10 @@ struct ActiveStreamDecoderFilter : public ActiveStreamFilterBase,
   void addDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks& watermark_callbacks) override;
   void
   removeDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks& watermark_callbacks) override;
+  void addSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& watermark_callbacks) override;
+  void
+  removeSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& watermark_callbacks) override;
+  bool downstreamAboveHighWatermark() const override;
   void addUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks& watermark_callbacks) override;
   void removeUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks& watermark_callbacks) override;
   bool recreateStream(const Http::ResponseHeaderMap* original_response_headers) override;
@@ -811,6 +817,8 @@ public:
             [this]() -> void { responseDataDrained(); }),
         forward_held_trailers_(Runtime::runtimeFeatureEnabled(
             "envoy.reloadable_features.filter_manager_forward_held_trailers")),
+        grpc_local_reply_requires_post_(Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.grpc_local_reply_requires_post")),
         buffer_limit_(buffer_limit) {}
 
   ~FilterManager() override {
@@ -944,12 +952,20 @@ public:
   /**
    * @return bool whether any above high watermark triggers are currently active
    */
-  bool aboveHighWatermark() { return high_watermark_count_ != 0; }
+  bool aboveHighWatermark() const {
+    return downstream_high_watermark_count_ > 0 || encoder_filter_high_watermark_count_ > 0;
+  }
+  bool downstreamAboveHighWatermark() const { return downstream_high_watermark_count_ > 0; }
 
   // Pass on watermark callbacks to watermark subscribers. This boils down to passing watermark
-  // events for this stream and the downstream connection to the router filter.
+  // events for this stream and the downstream connection to the router filter and side-streams.
   void callHighWatermarkCallbacks();
   void callLowWatermarkCallbacks();
+
+  // Pass on encoder filter watermark callbacks to downstream watermark subscribers (excluding
+  // side-streams).
+  void callEncoderFilterHighWatermarkCallbacks();
+  void callEncoderFilterLowWatermarkCallbacks();
 
   // Pass on upstream-request watermark callbacks to subscribers. These are driven by the aggregate
   // back-pressure raised toward the request source via onDecoderFilterAboveWriteBufferHighWatermark
@@ -959,12 +975,16 @@ public:
   void callUpstreamLowWatermarkCallbacks();
 
   void requestHeadersInitialized() {
-    if (Http::Headers::get().MethodValues.Head ==
-        filter_manager_callbacks_.requestHeaders()->getMethodValue()) {
+    const RequestHeaderMap& headers = filter_manager_callbacks_.requestHeaders().ref();
+    if (Http::Headers::get().MethodValues.Head == headers.getMethodValue()) {
       state_.is_head_request_ = true;
     }
-    state_.is_grpc_request_ =
-        Grpc::Common::isGrpcRequestHeaders(filter_manager_callbacks_.requestHeaders().ref());
+    // Only a POST request can be a gRPC request. A GET or HEAD request that carries a gRPC
+    // content type gets an ordinary HTTP local reply instead of a trailers-only 200 that an HTTP
+    // cache could store (https://github.com/envoyproxy/envoy/issues/48070).
+    state_.is_grpc_request_ = grpc_local_reply_requires_post_
+                                  ? Grpc::Common::isGrpcPostRequestHeaders(headers)
+                                  : Grpc::Common::isGrpcRequestHeaders(headers);
   }
 
   /**
@@ -1421,6 +1441,9 @@ private:
   // Runtime flag latched when the filter manager is created, so the trailers handling stays
   // consistent for the lifetime of the stream.
   const bool forward_held_trailers_;
+  // Runtime flag latched when the filter manager is created: whether a request must use the POST
+  // method to be treated as gRPC when formatting local replies.
+  const bool grpc_local_reply_requires_post_;
 
   StreamDecoderFilters decoder_filters_;
   StreamEncoderFilters encoder_filters_;
@@ -1448,8 +1471,10 @@ private:
   Buffer::InstancePtr buffered_response_data_;
   Buffer::InstancePtr buffered_request_data_;
   uint64_t buffer_limit_{0};
-  uint32_t high_watermark_count_{0};
+  uint32_t downstream_high_watermark_count_{0};
+  uint32_t encoder_filter_high_watermark_count_{0};
   std::list<DownstreamWatermarkCallbacks*> watermark_callbacks_;
+  std::list<DownstreamWatermarkCallbacks*> sidestream_watermark_callbacks_;
   // Upstream-request watermark subscribers and the count of outstanding high watermarks, so a
   // filter subscribing mid-stream is brought up to the current back-pressure state.
   uint32_t upstream_high_watermark_count_{0};

@@ -12,3 +12,6 @@ context configured inline without a name are named ``unnamed_ca_cert_`` followed
    :widths: 1, 1, 2
 
    ``expiration_unix_time_seconds``, Gauge, Number of seconds since UNIX epoch of the expiration date of the certificate.
+
+The statistics of a certificate are removed when no TLS context has a certificate with its name
+anymore, for example after an update removes the filter chain that has it.

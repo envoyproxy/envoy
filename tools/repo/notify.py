@@ -12,6 +12,7 @@ import html
 import json
 import os
 import pathlib
+import re
 import sys
 from datetime import datetime as dt
 from functools import cached_property
@@ -94,6 +95,65 @@ def rotation_problems(rotation):
     return problems
 
 
+# The sections of OWNERS.md of the maintainers, who are maintainers in reviewers.yaml, and in the
+# on-call rotation, and of those who are maintainers only of /mobile, who are mobile maintainers
+# in reviewers.yaml, and not in the rotation.
+MAINTAINER_SECTIONS = ("Senior maintainers", "Maintainers")
+MOBILE_SECTION = "Envoy mobile maintainers"
+
+
+def owners_of(owners):
+    """The GitHub logins of each section of OWNERS.md, by its title."""
+    sections = {}
+    title = None
+    for line in owners.splitlines():
+        if line.startswith("# "):
+            title = line[2:].strip()
+            sections.setdefault(title, [])
+        elif title and (login := re.match(r"\* .*?\(\[([^\]]+)\]\(https://github\.com/", line)):
+            sections[title].append(login.group(1))
+    return sections
+
+
+def owners_problems(owners, reviewers, rotation):
+    """Where reviewers.yaml, or the on-call rotation, is not as OWNERS.md says: its maintainers
+    are maintainers, and in the rotation, and those only of /mobile are mobile maintainers."""
+    sections = owners_of(owners)
+    problems = [
+        f"OWNERS.md has no {title!r} section"
+        for title in (*MAINTAINER_SECTIONS, MOBILE_SECTION) if not sections.get(title)]
+    if problems:
+        return problems
+    maintainers = {
+        login.lower(): login for title in MAINTAINER_SECTIONS for login in sections[title]}
+    mobile = {
+        login.lower(): login for login in sections[MOBILE_SECTION]
+        if login.lower() not in maintainers}
+
+    def marked(key):
+        return {
+            login.lower(): login
+            for login, reviewer in reviewers.items() if (reviewer or {}).get(key)}
+
+    rotating = {str(login).lower(): login for login in rotation.get("rotation") or []}
+    for key, expected, said in (("maintainer", maintainers, "a maintainer"),
+                                ("mobile-maintainer", mobile, "a mobile maintainer only")):
+        found = marked(key)
+        problems += [
+            f"{login} is {said} in OWNERS.md, but not {key} in reviewers.yaml"
+            for name, login in sorted(expected.items()) if name not in found]
+        problems += [
+            f"{login} is {key} in reviewers.yaml, but not {said} in OWNERS.md"
+            for name, login in sorted(found.items()) if name not in expected]
+    problems += [
+        f"{login} is a maintainer in OWNERS.md, but not in the on-call rotation"
+        for name, login in sorted(maintainers.items()) if name not in rotating]
+    problems += [
+        f"{login} is in the on-call rotation, but not a maintainer in OWNERS.md"
+        for name, login in sorted(rotating.items()) if name not in maintainers]
+    return problems
+
+
 ISSUE_LINK = "https://github.com/envoyproxy/envoy/issues?q=is%3Aissue+is%3Aopen+label%3Atriage"
 SLACK_EXPORT_URL = "https://api.slack.com/apps/A023NPQQ33K/oauth?"
 CI_TRIAGE_LINK = "https://docs.google.com/document/d/1alWWsy6o_IR9iLAyIxtrrSK7Yoy_er3zHU1w98dPdII/edit#heading=h.e8mas09g7s19"
@@ -132,7 +192,18 @@ class RepoNotifier(runner.Runner):
 
     @cached_property
     def maintainers(self):
-        return {k: v["slack"] for k, v in self.reviewers.items() if v.get("maintainer")}
+        # One without a Slack id is said to be by `rotation_problems`, rather than failing here.
+        return {k: v.get("slack") for k, v in self.reviewers.items() if v.get("maintainer")}
+
+    @cached_property
+    def mobile_maintainers(self):
+        """Mobile maintainers, by their Slack ids, if they have them: a pull request assigned to
+        one has a maintainer, but only those with a Slack id are notified."""
+        return {k: v.get("slack") for k, v in self.reviewers.items() if v.get("mobile-maintainer")}
+
+    @cached_property
+    def owners(self):
+        return pathlib.Path(self.args.owners).read_text()
 
     @async_property
     async def pulls(self):
@@ -207,6 +278,7 @@ class RepoNotifier(runner.Runner):
         oncalls += [override.get("oncall") for override in self.rotation.get("overrides") or []]
         return [
             *(f"{self.args.rotation}: {problem}" for problem in rotation_problems(self.rotation)),
+            *owners_problems(self.owners, self.reviewers, self.rotation),
             *(
                 f"{oncall} is on-call in {self.args.rotation}, but is not a maintainer with a Slack "
                 f"id in {self.args.reviewers}" for oncall in dict.fromkeys(oncalls)
@@ -242,9 +314,10 @@ class RepoNotifier(runner.Runner):
                 stalled_prs.append(message)
 
             has_maintainer = False
-            assignees = self.get_assignees(pull, {**self.maintainers, **self.first_pass_reviewers})
+            assignees = self.get_assignees(
+                pull, {**self.maintainers, **self.mobile_maintainers, **self.first_pass_reviewers})
             for assignee in assignees:
-                if self.maintainers.get(assignee["login"]):
+                if assignee["login"] in {**self.maintainers, **self.mobile_maintainers}:
                     has_maintainer = True
                 maintainers_and_prs[assignee["login"]] = maintainers_and_prs.get(
                     assignee["login"], [])
@@ -267,6 +340,8 @@ class RepoNotifier(runner.Runner):
         super().add_arguments(parser)
         parser.add_argument('reviewers', help="YAML reviewer config")
         parser.add_argument('rotation', help="YAML on-call rotation")
+        parser.add_argument(
+            'owners', help="OWNERS.md, which reviewers.yaml and the rotation follow")
         parser.add_argument(
             '--dry_run',
             action="store_true",
@@ -307,6 +382,7 @@ class RepoNotifier(runner.Runner):
     async def post_to_assignees(self):
         review_notifications = ((self.api_reviewers, await self.shepherd_notifications),
                                 (self.maintainers, await self.maintainer_notifications),
+                                (self.mobile_maintainers, await self.maintainer_notifications),
                                 (self.first_pass_reviewers, await self.maintainer_notifications))
         for assignees, messages in review_notifications:
             await self._post_to_assignees(assignees, messages)

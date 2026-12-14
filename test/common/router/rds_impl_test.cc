@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <string>
@@ -5,6 +6,7 @@
 #include "envoy/admin/v3/config_dump_shared.pb.h"
 #include "envoy/admin/v3/config_dump_shared.pb.validate.h"
 #include "envoy/config/route/v3/route.pb.h"
+#include "envoy/config/worker_config_update_notifier.h"
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
 #include "envoy/service/discovery/v3/discovery.pb.h"
 #include "envoy/stats/scope.h"
@@ -861,6 +863,19 @@ TEST_F(RdsImplTest, VHDSAddedByALaterRDSUpdate) {
 TEST_F(RdsImplTest, VhdsUpdatePublishesWithoutRecreatingTheVhdsSubscription) {
   setup();
 
+  // The route configurations that every worker has installed, which include the virtual hosts
+  // that VHDS delivered.
+  std::vector<envoy::config::route::v3::RouteConfiguration> installed;
+  auto handle = server_factory_context_.workerConfigUpdateNotifier()
+                    .addCallback<envoy::config::route::v3::RouteConfiguration>(
+                        "foo_route_config",
+                        [&](const auto& resource, const auto&) { installed.push_back(resource); });
+  const auto has_virtual_host = [](const envoy::config::route::v3::RouteConfiguration& config,
+                                   absl::string_view name) {
+    return std::any_of(config.virtual_hosts().begin(), config.virtual_hosts().end(),
+                       [name](const auto& virtual_host) { return virtual_host.name() == name; });
+  };
+
   auto rds_response = TestUtility::parseYaml<envoy::service::discovery::v3::DiscoveryResponse>(
       vhdsRdsConfigJson("1"));
   const auto decoded_rds_resources =
@@ -900,6 +915,25 @@ TEST_F(RdsImplTest, VhdsUpdatePublishesWithoutRecreatingTheVhdsSubscription) {
   // The RDS publishing path ran for each VHDS update, which is what propagates the rebuilt route
   // configuration to the update callbacks.
   EXPECT_EQ(2UL, scope_.counter("foo.rds.foo_route_config.config_reload").value());
+  // Each VHDS update is notified with the route configuration that it installed.
+  ASSERT_EQ(2, installed.size());
+  EXPECT_TRUE(has_virtual_host(installed[0], "bar"));
+  EXPECT_TRUE(has_virtual_host(installed[1], "baz"));
+
+  // Pushing the same RDS response again changes nothing, so nothing is installed or notified.
+  EXPECT_OK(rds_callbacks_->onConfigUpdate(decoded_rds_resources.refvec_, "4"));
+  EXPECT_EQ(2UL, scope_.counter("foo.rds.foo_route_config.config_reload").value());
+  EXPECT_EQ(2, installed.size());
+
+  // A changed RDS response is notified with the change, and keeps the VHDS virtual hosts.
+  auto changed_rds = TestUtility::anyConvert<envoy::config::route::v3::RouteConfiguration>(
+      rds_response.resources(0));
+  changed_rds.set_ignore_port_in_host_matching(true);
+  const auto changed_resources = TestUtility::decodeResources({changed_rds});
+  EXPECT_OK(rds_callbacks_->onConfigUpdate(changed_resources.refvec_, "5"));
+  ASSERT_EQ(3, installed.size());
+  EXPECT_TRUE(installed[2].ignore_port_in_host_matching());
+  EXPECT_TRUE(has_virtual_host(installed[2], "baz"));
 
   EXPECT_EQ("foo", route(Http::TestRequestHeaderMapImpl{{":authority", "bar"}, {":path", "/"}})
                        ->routeEntry()
