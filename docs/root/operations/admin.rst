@@ -1076,7 +1076,7 @@ modify different aspects of the server:
     <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.load_globally>` of the load
     that opened the module, since a later load of a module that is still loaded reuses it as it is.
     ``load_globally`` has no effect on Windows. Both are false for a module linked statically into
-    Envoy, and for a module that something other than Envoy's loader opened first.
+    Envoy, and are not reliable for a module that something other than Envoy's loader opened first.
   * ``memory``: only for a module that reports its memory through the optional
     ``envoy_dynamic_module_on_program_get_memory_usage`` event hook or that has a memory limit from
     Envoy, like the ``dynamic_modules.memory.limit_bytes`` gauge. ``reserved_bytes`` and
