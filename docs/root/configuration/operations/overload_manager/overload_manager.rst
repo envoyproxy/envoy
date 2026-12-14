@@ -137,8 +137,10 @@ A module built with the Rust SDK can report the memory that its Rust code alloca
   module's configuration, which needs the module to pass its allocator to
   ``memory::report_memory_usage``. A refused allocation aborts Envoy, unless the module uses a
   fallible API such as ``Vec::try_reserve``, so leave room above the resource monitor's budget for
-  the overload manager to act first. A module that also sets a limit on its allocator by itself
-  conflicts with ``memory_limit_bytes``, since each overrides the other.
+  the overload manager to act first. The idle credit of each thread counts against the limit, so set
+  it with headroom above the memory that the module uses. The allocator keeps one limit, so a module
+  that also sets a limit on it by itself has that limit overwritten and cleared by Envoy, and does
+  not set its own limit when its configurations set ``memory_limit_bytes``.
 
 For example, for a module whose ``memory`` resource monitor takes its budget in bytes, here 1 GiB,
 with its pressure in the ``overload.my_module_memory.pressure`` gauge:
