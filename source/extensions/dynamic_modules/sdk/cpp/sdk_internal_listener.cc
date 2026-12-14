@@ -548,14 +548,15 @@ envoy_dynamic_module_on_listener_filter_config_new(
 void envoy_dynamic_module_on_listener_filter_config_destroy(
     envoy_dynamic_module_type_listener_filter_config_module_ptr filter_config_ptr) {
   failClosedVoid("envoy_dynamic_module_on_listener_filter_config_destroy", [&]() {
-    auto* factory_wrapper = unwrapPointer<ListenerFilterFactoryWrapper>(filter_config_ptr);
+    // Owned before the module runs, so that the wrapper is freed even if onDestroy throws.
+    std::unique_ptr<ListenerFilterFactoryWrapper> factory_wrapper(
+        unwrapPointer<ListenerFilterFactoryWrapper>(filter_config_ptr));
     if (factory_wrapper == nullptr) {
       return;
     }
     if (factory_wrapper->factory_) {
       factory_wrapper->factory_->onDestroy();
     }
-    delete factory_wrapper;
   });
 }
 
@@ -644,12 +645,13 @@ size_t envoy_dynamic_module_on_listener_filter_get_max_read_bytes(
 void envoy_dynamic_module_on_listener_filter_destroy(
     envoy_dynamic_module_type_listener_filter_module_ptr filter_module_ptr) {
   failClosedVoid("envoy_dynamic_module_on_listener_filter_destroy", [&]() {
-    auto* plugin_handle = unwrapPointer<ListenerFilterHandleImpl>(filter_module_ptr);
+    // Owned before the module runs, so that the handle is freed even if onDestroy throws.
+    std::unique_ptr<ListenerFilterHandleImpl> plugin_handle(
+        unwrapPointer<ListenerFilterHandleImpl>(filter_module_ptr));
     if (!plugin_handle) {
       return;
     }
     plugin_handle->plugin_->onDestroy();
-    delete plugin_handle;
   });
 }
 

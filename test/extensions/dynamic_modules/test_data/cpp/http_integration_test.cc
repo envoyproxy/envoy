@@ -192,6 +192,45 @@ public:
 
 REGISTER_HTTP_FILTER_CONFIG_FACTORY(ThrowOnNewConfigFactory, "throw_on_filter_new");
 
+// The filters of throw_on_destroy that the SDK freed although their onDestroy threw.
+std::atomic<uint64_t> freed_throw_on_destroy_filters{0};
+
+extern "C" uint64_t throw_on_destroy_freed_filters() {
+  return freed_throw_on_destroy_filters.load();
+}
+
+// A filter whose onDestroy throws, such as on a refused allocation, so that the destroy hook of the
+// SDK can be checked to free it anyway.
+class ThrowOnDestroyFilter : public HttpFilter {
+public:
+  ~ThrowOnDestroyFilter() override { freed_throw_on_destroy_filters.fetch_add(1); }
+
+  HeadersStatus onRequestHeaders(HeaderMap&, bool) override { return HeadersStatus::Continue; }
+  BodyStatus onRequestBody(BodyBuffer&, bool) override { return BodyStatus::Continue; }
+  TrailersStatus onRequestTrailers(HeaderMap&) override { return TrailersStatus::Continue; }
+  HeadersStatus onResponseHeaders(HeaderMap&, bool) override { return HeadersStatus::Continue; }
+  BodyStatus onResponseBody(BodyBuffer&, bool) override { return BodyStatus::Continue; }
+  TrailersStatus onResponseTrailers(HeaderMap&) override { return TrailersStatus::Continue; }
+  void onStreamComplete() override {}
+  void onDestroy() override { throw std::runtime_error("onDestroy failed on purpose"); }
+};
+
+class ThrowOnDestroyFactory : public HttpFilterFactory {
+public:
+  std::unique_ptr<HttpFilter> create(HttpFilterHandle&) override {
+    return std::make_unique<ThrowOnDestroyFilter>();
+  }
+};
+
+class ThrowOnDestroyConfigFactory : public HttpFilterConfigFactory {
+public:
+  std::unique_ptr<HttpFilterFactory> create(HttpFilterConfigHandle&, std::string_view) override {
+    return std::make_unique<ThrowOnDestroyFactory>();
+  }
+};
+
+REGISTER_HTTP_FILTER_CONFIG_FACTORY(ThrowOnDestroyConfigFactory, "throw_on_destroy");
+
 // Only records that its response-headers callback ran. Used to check that the callback still fires
 // when the response is a local reply the module did not send, such as a `direct_response` route.
 class LocalReplyResponseHeadersFilter : public HttpFilter {

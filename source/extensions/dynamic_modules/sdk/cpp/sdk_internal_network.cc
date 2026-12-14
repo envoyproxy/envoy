@@ -679,14 +679,15 @@ envoy_dynamic_module_on_network_filter_config_new(
 void envoy_dynamic_module_on_network_filter_config_destroy(
     envoy_dynamic_module_type_network_filter_config_module_ptr filter_config_ptr) {
   failClosedVoid("envoy_dynamic_module_on_network_filter_config_destroy", [&]() {
-    auto* factory_wrapper = unwrapPointer<NetworkFilterFactoryWrapper>(filter_config_ptr);
+    // Owned before the module runs, so that the wrapper is freed even if onDestroy throws.
+    std::unique_ptr<NetworkFilterFactoryWrapper> factory_wrapper(
+        unwrapPointer<NetworkFilterFactoryWrapper>(filter_config_ptr));
     if (factory_wrapper == nullptr) {
       return;
     }
     if (factory_wrapper->factory_) {
       factory_wrapper->factory_->onDestroy();
     }
-    delete factory_wrapper;
   });
 }
 
@@ -783,12 +784,13 @@ void envoy_dynamic_module_on_network_filter_event(
 void envoy_dynamic_module_on_network_filter_destroy(
     envoy_dynamic_module_type_network_filter_module_ptr filter_module_ptr) {
   failClosedVoid("envoy_dynamic_module_on_network_filter_destroy", [&]() {
-    auto* plugin_handle = unwrapPointer<NetworkFilterHandleImpl>(filter_module_ptr);
+    // Owned before the module runs, so that the handle is freed even if onDestroy throws.
+    std::unique_ptr<NetworkFilterHandleImpl> plugin_handle(
+        unwrapPointer<NetworkFilterHandleImpl>(filter_module_ptr));
     if (plugin_handle == nullptr) {
       return;
     }
     plugin_handle->plugin_->onDestroy();
-    delete plugin_handle;
   });
 }
 

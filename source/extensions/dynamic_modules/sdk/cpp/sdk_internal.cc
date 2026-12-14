@@ -1456,12 +1456,13 @@ envoy_dynamic_module_type_http_filter_module_ptr envoy_dynamic_module_on_http_fi
 void envoy_dynamic_module_on_http_filter_destroy(
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr) {
   failClosedVoid("envoy_dynamic_module_on_http_filter_destroy", [&]() {
-    auto* plugin_handle = unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr);
+    // Owned before the module runs, so that the handle is freed even if onDestroy throws.
+    std::unique_ptr<HttpFilterHandleImpl> plugin_handle(
+        unwrapPointer<HttpFilterHandleImpl>(filter_module_ptr));
     if (plugin_handle == nullptr) {
       return;
     }
     plugin_handle->plugin_->onDestroy();
-    delete plugin_handle;
   });
 }
 

@@ -679,6 +679,36 @@ TEST_P(DynamicModuleHttpLanguageTests, ConfigInitializationFailure) {
               HasStatusMessage(HasSubstr("Failed to initialize dynamic module")));
 }
 
+#ifndef __SANITIZE_ADDRESS__
+// A filter of the C++ SDK whose onDestroy throws, such as on an allocation that the memory limit of
+// the module refuses, is freed anyway.
+TEST(DynamicModuleCppHttpFilterTest, FreesFilterWhoseOnDestroyThrows) {
+  auto dynamic_module =
+      newDynamicModule(testSharedObjectPath("http_integration_test", "cpp"), false);
+  ASSERT_TRUE(dynamic_module.ok());
+  auto freed_filters = dynamic_module.value()->getFunctionPointer<uint64_t (*)()>(
+      "throw_on_destroy_freed_filters");
+  ASSERT_TRUE(freed_filters.ok());
+  Stats::IsolatedStoreImpl stats_store;
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  auto filter_config_or_status = newDynamicModuleHttpFilterConfig(
+      "throw_on_destroy", "", DefaultMetricsNamespace, false, std::move(dynamic_module.value()),
+      *stats_store.createScope(""), context);
+  ASSERT_TRUE(filter_config_or_status.ok());
+  auto filter = std::make_shared<DynamicModuleHttpFilter>(filter_config_or_status.value(),
+                                                          stats_store.symbolTable(), 0);
+  // Without decoder callbacks the filter has no dispatcher, so onDestroy runs the destroy hook of
+  // the module at once.
+  NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks;
+  filter->setEncoderFilterCallbacks(encoder_callbacks);
+  filter->initializeInModuleFilter();
+
+  const uint64_t freed_before = freed_filters.value()();
+  filter->onDestroy();
+  EXPECT_EQ(freed_before + 1, freed_filters.value()());
+}
+#endif
+
 // Creating an SDS subscription reaches for the dispatcher's time source, so the simulated time
 // system has to be established before the mocks that expect one (``MockStreamInfo``, reached via
 // the filter callbacks below).
