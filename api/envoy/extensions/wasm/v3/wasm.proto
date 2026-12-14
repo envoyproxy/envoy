@@ -238,7 +238,7 @@ message PluginConfig {
   //
   // A plugin reads its secrets through the ``get_generic_secret`` foreign function, whose argument
   // is the map key, optionally followed by a NUL byte and the name of an entry of a multi-entry
-  // secret. Map keys must therefore not contain a NUL byte. The function returns:
+  // secret, so map keys must not contain a NUL byte. The function returns:
   //
   // * ``Ok`` with the current value. There is no data in any of these cases, which the plugin
   //   cannot tell apart:
@@ -256,7 +256,7 @@ message PluginConfig {
   // Secrets can be rotated at any time, so the plugin should read a secret every time it needs it
   // instead of caching it.
   map<string, transport_sockets.tls.v3.SdsSecretConfig> generic_secrets = 10
-      [(validate.rules).map = {keys {string {min_len: 1}}}];
+      [(validate.rules).map = {keys {string {min_len: 1 pattern: "^[^\\x00]+$"}}}];
 }
 
 // WasmService is configured as a built-in ``envoy.wasm_service`` :ref:`WasmService

@@ -1,6 +1,7 @@
 #include "envoy/config/core/v3/config_source.pb.h"
 #include "envoy/extensions/transport_sockets/tls/v3/secret.pb.h"
 #include "envoy/extensions/wasm/v3/wasm.pb.h"
+#include "envoy/extensions/wasm/v3/wasm.pb.validate.h"
 
 #include "source/common/init/manager_impl.h"
 #include "source/common/init/watcher_impl.h"
@@ -169,15 +170,16 @@ generic_secrets:
               testing::HasSubstr("ENVOY_WASM_GENERIC_SECRETS_TEST_UNDEFINED"));
 }
 
+// get_generic_secret splits its argument at the first NUL byte, so a name containing one could
+// never be read.
 TEST_F(GenericSecretsTest, NameWithNulIsRejected) {
   envoy::extensions::wasm::v3::PluginConfig config;
-  (*config.mutable_generic_secrets())[std::string("api\0key", 7)].set_name("api-key");
+  (*config.mutable_generic_secrets())["api-key"].set_name("api-key");
+  TestUtility::validate(config);
 
-  auto secrets = GenericSecrets::create(config, context_, std::nullopt);
-  EXPECT_FALSE(secrets.ok());
-  EXPECT_EQ(absl::StatusCode::kInvalidArgument, secrets.status().code());
-  EXPECT_EQ("generic secret name 'api\\000key' must not contain a NUL byte",
-            secrets.status().message());
+  (*config.mutable_generic_secrets())[std::string("api\0key", 7)].set_name("api-key");
+  EXPECT_THROW_WITH_REGEX(TestUtility::validate(config), ProtoValidationException,
+                          "PluginConfigValidationError.GenericSecrets");
 }
 
 TEST_F(GenericSecretsTest, SdsSecretJoinsInitManagerAndIsUpdatedInPlace) {

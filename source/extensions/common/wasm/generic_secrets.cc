@@ -3,9 +3,6 @@
 #include "source/common/common/assert.h"
 #include "source/common/common/fmt.h"
 
-#include "absl/strings/escaping.h"
-#include "absl/strings/match.h"
-
 namespace Envoy {
 namespace Extensions {
 namespace Common {
@@ -21,15 +18,9 @@ GenericSecrets::create(const envoy::extensions::wasm::v3::PluginConfig& config,
   // The secret manager and the thread local slot allocator are main thread only.
   ASSERT_IS_MAIN_OR_TEST_THREAD();
 
-  // The proto constraints reject empty map keys and secret names.
+  // The proto constraints reject secret names and map keys that are empty or contain a NUL byte.
   auto secrets = std::make_shared<GenericSecrets>();
   for (const auto& [name, sds_secret_config] : config.generic_secrets()) {
-    // get_generic_secret splits its argument at the first NUL byte, so a name containing one could
-    // never be read.
-    if (absl::StrContains(name, '\0')) {
-      return absl::InvalidArgumentError(
-          fmt::format("generic secret name '{}' must not contain a NUL byte", absl::CEscape(name)));
-    }
     Secret::GenericSecretConfigProviderSharedPtr provider;
     if (sds_secret_config.has_sds_config()) {
       // Only a provider that joins an init manager may warm. Without one the secret manager starts
