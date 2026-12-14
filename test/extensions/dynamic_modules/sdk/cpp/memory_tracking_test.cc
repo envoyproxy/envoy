@@ -151,7 +151,6 @@ TEST_F(MemoryTrackingTest, RefusesImpossibleAllocations) {
 }
 
 TEST_F(MemoryTrackingTest, RejectsInvalidLimits) {
-  EXPECT_FALSE(setMemoryLimit(0));
   EXPECT_FALSE(setMemoryLimit(MaxLimitBytes + 1));
   EXPECT_FALSE(setMemoryLimit(allocatedBytes() - 1));
   EXPECT_TRUE(setMemoryLimit(allocatedBytes()));
@@ -163,6 +162,27 @@ TEST_F(MemoryTrackingTest, RejectedLimitKeepsAcceptedLimit) {
   // Neither the rejected limit nor no limit applies, only the accepted one.
   ::operator delete(::operator new(1 << 20));
   EXPECT_EQ(nullptr, ::operator new(16 << 20, std::nothrow));
+}
+
+TEST_F(MemoryTrackingTest, RemovedLimitRefusesNothing) {
+  ASSERT_TRUE(setMemoryLimit(allocatedBytes() + (8 << 20)));
+  EXPECT_EQ(nullptr, ::operator new(16 << 20, std::nothrow));
+  EXPECT_TRUE(setMemoryLimit(0));
+  void* memory = ::operator new(16 << 20, std::nothrow);
+  EXPECT_NE(nullptr, memory);
+  ::operator delete(memory);
+}
+
+TEST_F(MemoryTrackingTest, LooserLimitReplacesStricterLimit) {
+  const uint64_t before = allocatedBytes();
+  ASSERT_TRUE(setMemoryLimit(before + (8 << 20)));
+  EXPECT_EQ(nullptr, ::operator new(16 << 20, std::nothrow));
+  EXPECT_TRUE(setMemoryLimit(before + (32 << 20)));
+  void* memory = ::operator new(16 << 20, std::nothrow);
+  EXPECT_NE(nullptr, memory);
+  ::operator delete(memory);
+  // The looser limit applies, not no limit.
+  EXPECT_EQ(nullptr, ::operator new(64 << 20, std::nothrow));
 }
 
 TEST_F(MemoryTrackingTest, RejectedLimitRefusesNothing) {

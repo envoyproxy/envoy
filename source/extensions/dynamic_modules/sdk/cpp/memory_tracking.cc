@@ -159,8 +159,12 @@ void reclaimIdleCredit() {
   }
 }
 
+// Sets the limit, or removes it when limit_bytes is 0. A removal is never rejected, since the
+// reserved bytes never exceed MaxLimitBytes.
 bool setLimit(uint64_t limit_bytes) {
-  if (limit_bytes == 0 || limit_bytes > static_cast<uint64_t>(MaxLimitBytes)) {
+  if (limit_bytes == 0) {
+    limit_bytes = static_cast<uint64_t>(MaxLimitBytes);
+  } else if (limit_bytes > static_cast<uint64_t>(MaxLimitBytes)) {
     return false;
   }
   const auto new_limit = static_cast<int64_t>(limit_bytes);

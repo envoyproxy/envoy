@@ -485,24 +485,29 @@ public:
  * The library replaces the global operator new and operator delete of the module and exports
  * envoy_dynamic_module_on_program_get_memory_usage and
  * envoy_dynamic_module_on_program_set_memory_limit. A module that does not link it exports neither,
- * so Envoy reports no memory for it and fails every load whose configuration sets a limit.
+ * so Envoy reports no memory for it and fails every load whose configuration requests a limit.
  *
  * envoy_dynamic_module_on_program_get_memory_usage reports as reserved_bytes the usable size of the
- * live allocations made through operator new plus the credit that the threads of the module hold in
- * reserve, which is the number that the limit is checked against, and as refused_allocations the
- * allocations that the limit refused since the module was loaded. It returns false until the
- * module first allocates through operator new. Envoy calls it only after program init succeeded,
- * from any thread, while it holds a process-wide lock that loading and unloading any module waits
- * on, and the library answers with two atomic loads without blocking, allocating or calling back
- * into Envoy.
+ * live allocations made through operator new plus the idle credit that each thread of the module
+ * holds in reserve, up to two batches of 64 KiB per thread without a limit, which is the number
+ * that the limit is checked against, and as refused_allocations the allocations that the limit
+ * refused since the module was loaded. It returns false until the module first allocates through
+ * operator new. Envoy calls it only after program init succeeded, from any thread, while it holds a
+ * process-wide lock that loading and unloading any module waits on, and the library answers with
+ * two atomic loads without blocking, allocating or calling back into Envoy.
  *
- * Envoy calls envoy_dynamic_module_on_program_set_memory_limit only after program init succeeded,
- * on the thread that loads the module, on every load whose configuration sets a limit, including a
- * load of a module that is already loaded, and before it creates any extension configuration of
- * that load. The threads of the module may allocate meanwhile. The library rejects a limit above
- * 2^62 bytes or below the bytes that the module reserves once the idle credit of the calling thread
- * and of exited threads returns to the pool, and then keeps the limit it enforced before, and Envoy
- * fails the load. The last limit that the library accepts applies.
+ * The module enforces the strictest limit that the configurations Envoy keeps request. Envoy calls
+ * envoy_dynamic_module_on_program_set_memory_limit only after program init succeeded, when that
+ * limit changes. It passes a stricter limit when it loads a configuration that requests one, before
+ * it creates any extension configuration of that load, a looser limit when it releases the
+ * configuration that requested the strictest one, and 0 when it releases the last configuration
+ * that requests a limit. Envoy calls it from the thread that loads or releases a configuration,
+ * which can be any thread, while the threads of the module allocate, and while it holds the same
+ * process-wide lock, so the library never calls back into Envoy from it. The library rejects a
+ * limit above 2^62 bytes or below the bytes that the module reserves once the idle credit of the
+ * calling thread and of exited threads returns to the pool, and then keeps the limit it enforced
+ * before, and Envoy fails the load. It removes the limit and returns true when given 0, and it
+ * accepts a looser limit, since the module already fits the stricter one.
  *
  * A refused allocation runs the new handler as the default operator new does, and then throws
  * std::bad_alloc, or returns nullptr from a `std::nothrow` form. An event hook that lets the
