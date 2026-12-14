@@ -35,9 +35,9 @@ The main thread reads the resource monitors and works out the states. When the s
 changes, it sends it to each worker thread, which acts on its own copy. The state of a load shed
 point is shared: a worker reads it each time it decides whether to shed load.
 
-There are exceptions. Some actions, such as shrinking the heap, run on the main thread. Workers
-check the limit on :ref:`downstream connections <config_overload_manager_limiting_connections>`
-themselves, for each new connection. Load shed points can also ask a :ref:`dynamic module
+There are exceptions. One action, shrinking the heap, runs on the main thread. Workers check the
+limit on :ref:`downstream connections <config_overload_manager_limiting_connections>` themselves,
+for each new connection. Load shed points can also ask a :ref:`dynamic module
 <config_overload_manager_dynamic_modules>` for the pressure each time, rather than at an interval.
 
 See the :ref:`configuration <config_overload_manager>` for the resource monitors, triggers,
