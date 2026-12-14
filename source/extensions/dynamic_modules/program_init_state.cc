@@ -2,7 +2,7 @@
 
 #include "source/common/common/macros.h"
 
-#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/synchronization/mutex.h"
 
 namespace Envoy {
@@ -13,8 +13,7 @@ namespace {
 
 struct ProgramInitState {
   absl::Mutex mutex;
-  // The ABI version that the init function of each shared object returned when it succeeded.
-  absl::flat_hash_map<const void*, std::string> succeeded ABSL_GUARDED_BY(mutex);
+  absl::flat_hash_set<const void*> succeeded ABSL_GUARDED_BY(mutex);
 };
 
 ProgramInitState& programInitState() { MUTABLE_CONSTRUCT_ON_FIRST_USE(ProgramInitState); }
@@ -27,18 +26,11 @@ bool programInitSucceeded(const void* handle) {
   return state.succeeded.contains(handle);
 }
 
-std::string programInitAbiVersion(const void* handle) {
-  ProgramInitState& state = programInitState();
-  absl::MutexLock lock(state.mutex);
-  auto it = state.succeeded.find(handle);
-  return it == state.succeeded.end() ? std::string() : it->second;
-}
-
-void setProgramInitSucceeded(const void* handle, bool succeeded, absl::string_view abi_version) {
+void setProgramInitSucceeded(const void* handle, bool succeeded) {
   ProgramInitState& state = programInitState();
   absl::MutexLock lock(state.mutex);
   if (succeeded) {
-    state.succeeded.insert_or_assign(handle, std::string(abi_version));
+    state.succeeded.insert(handle);
   } else {
     state.succeeded.erase(handle);
   }

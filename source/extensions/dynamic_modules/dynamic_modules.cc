@@ -1,9 +1,8 @@
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
 
-#include <utility>
-
-#include "source/common/common/assert.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
+
+#include "absl/strings/strip.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -15,9 +14,11 @@ OnProgramGetMemoryUsageType DynamicModule::resolveOnProgramGetMemoryUsage() cons
       .value_or(nullptr);
 }
 
-void DynamicModule::registerLoaded(LoadedModuleInfo info) {
-  ASSERT(!registered_);
-  registerLoadedModule(handle_, static_module_name_, std::move(info), on_program_get_memory_usage_);
+void DynamicModule::registerLoaded(absl::string_view name) {
+  if (registered_) {
+    return;
+  }
+  registerLoadedModule(handle_, static_module_name_, name, on_program_get_memory_usage_);
   registered_ = true;
 }
 
@@ -25,6 +26,11 @@ void DynamicModule::unregisterLoaded() {
   if (registered_) {
     unregisterLoadedModule(handle_, static_module_name_);
   }
+}
+
+std::string moduleNameFromPath(const std::filesystem::path& object_file_path) {
+  const std::string stem = object_file_path.stem().string();
+  return std::string(absl::StripPrefix(stem, "lib"));
 }
 
 } // namespace DynamicModules

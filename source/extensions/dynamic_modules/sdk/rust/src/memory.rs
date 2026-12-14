@@ -569,7 +569,7 @@ impl<A: GlobalAlloc + Sync + 'static> MemoryUsageSource for TrackingAllocator<A>
   fn memory_usage(&self) -> abi::envoy_dynamic_module_type_memory_usage {
     abi::envoy_dynamic_module_type_memory_usage {
       // The bytes that the limit is checked against, which reach the limit when refusals start.
-      allocated_bytes: self.reserved.0.load(Ordering::Relaxed).max(0) as u64,
+      reserved_bytes: self.reserved.0.load(Ordering::Relaxed).max(0) as u64,
       refused_allocations: self.refused_allocations.0.load(Ordering::Relaxed),
     }
   }
@@ -578,7 +578,7 @@ impl<A: GlobalAlloc + Sync + 'static> MemoryUsageSource for TrackingAllocator<A>
 static REPORTED_ALLOCATOR: OnceLock<&'static dyn MemoryUsageSource> = OnceLock::new();
 
 /// Reports the memory of `allocator` to Envoy, which sets the
-/// `dynamic_modules.memory.allocated_bytes` gauge and adds to the
+/// `dynamic_modules.memory.reserved_bytes` gauge and adds to the
 /// `dynamic_modules.memory.refused_allocations` counter of the module at each stats flush.
 ///
 /// The SDK exports the `envoy_dynamic_module_on_program_get_memory_usage` event hook for every
@@ -1242,7 +1242,7 @@ mod tests {
     static OTHER_ALLOCATOR: TrackingAllocator = TrackingAllocator::new(System);
     let _serialized = serialize_slot_tests();
     let untouched = abi::envoy_dynamic_module_type_memory_usage {
-      allocated_bytes: 7,
+      reserved_bytes: 7,
       refused_allocations: 7,
     };
     let mut usage = untouched;
@@ -1266,7 +1266,7 @@ mod tests {
       assert_eq!(
         usage,
         abi::envoy_dynamic_module_type_memory_usage {
-          allocated_bytes: 1 << 20,
+          reserved_bytes: 1 << 20,
           refused_allocations: 1,
         }
       );
