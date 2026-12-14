@@ -246,10 +246,8 @@ Config::Config(const envoy::extensions::filters::network::tcp_proxy::v3::TcpProx
                              ? Network::DrainDirection::InboundOnly
                              : Network::DrainDirection::All),
       check_drain_close_(PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, check_drain_close, false)),
-      upstream_reset_drain_timeout_(config.has_tunneling_config()
-                                        ? std::chrono::milliseconds::zero()
-                                        : std::chrono::milliseconds(PROTOBUF_GET_MS_OR_DEFAULT(
-                                              config, upstream_reset_drain_timeout, 0))) {
+      upstream_reset_drain_timeout_(
+          PROTOBUF_GET_MS_OR_DEFAULT(config, upstream_reset_drain_timeout, 0)) {
   upstream_drain_manager_slot_->set([](Event::Dispatcher&) {
     ThreadLocal::ThreadLocalObjectSharedPtr drain_manager =
         std::make_shared<UpstreamDrainManager>();
@@ -1319,6 +1317,14 @@ void Filter::onDownstreamEvent(Network::ConnectionEvent event) {
   if (event == Network::ConnectionEvent::LocalClose ||
       event == Network::ConnectionEvent::RemoteClose) {
     downstream_closed_ = true;
+    if (downstream_reset_draining_) {
+      downstream_reset_draining_ = false;
+      config_->stats().downstream_cx_reset_drain_active_.dec();
+      if (read_callbacks_->connection().localCloseReason() ==
+          StreamInfo::LocalCloseReasons::get().ResetDrainTimeout) {
+        config_->stats().downstream_cx_reset_drain_timeout_.inc();
+      }
+    }
     // Record the downstream connection end time point for COMMON_DURATION access logging.
     getStreamInfo().downstreamTiming().onDownstreamConnectionEnd(
         read_callbacks_->connection().dispatcher().timeSource());
@@ -1411,6 +1417,10 @@ void Filter::onUpstreamEvent(Network::ConnectionEvent event) {
     // Capture upstream detected close type before upstream is moved/reset.
     const auto upstream_detected_close_type =
         upstream_ ? upstream_->detectedCloseType() : StreamInfo::DetectedCloseType::Normal;
+    const auto reset_drain_timeout = config_->upstreamResetDrainTimeout();
+    const bool drain_before_reset =
+        upstream_detected_close_type == StreamInfo::DetectedCloseType::RemoteReset &&
+        reset_drain_timeout.count() > 0 && upstream_->isTcpConnection();
     if (Runtime::runtimeFeatureEnabled(
             "envoy.restart_features.upstream_http_filters_with_tcp_proxy")) {
       read_callbacks_->connection().dispatcher().deferredDelete(std::move(upstream_));
@@ -1440,22 +1450,25 @@ void Filter::onUpstreamEvent(Network::ConnectionEvent event) {
         enableRetryTimer();
       }
     } else {
-      if (read_callbacks_->connection().state() == Network::Connection::State::Open) {
+      auto& downstream = read_callbacks_->connection();
+      const auto state = downstream.state();
+      if (state == Network::Connection::State::Open ||
+          (drain_before_reset && state == Network::Connection::State::Closing)) {
         // Propagate upstream RST to downstream.
         if (upstream_detected_close_type == StreamInfo::DetectedCloseType::RemoteReset) {
           ENVOY_CONN_LOG(trace, "TCP:onUpstreamEvent(): propagating upstream RST to downstream",
-                         read_callbacks_->connection());
+                         downstream);
           getStreamInfo().setResponseFlag(StreamInfo::CoreResponseFlag::UpstreamRemoteReset);
-          auto& downstream = read_callbacks_->connection();
-          const auto timeout = config_->upstreamResetDrainTimeout();
-          if (timeout.count() > 0) {
-            downstream.setDelayedCloseTimeout(timeout);
-            downstream.close(Network::ConnectionCloseType::FlushWriteThenReset);
+          if (drain_before_reset) {
+            ASSERT(!downstream_reset_draining_);
+            downstream_reset_draining_ = true;
+            config_->stats().downstream_cx_reset_drain_active_.inc();
+            downstream.closeWithFlushThenReset(reset_drain_timeout);
           } else {
             downstream.close(Network::ConnectionCloseType::AbortReset);
           }
         } else {
-          read_callbacks_->connection().close(Network::ConnectionCloseType::FlushWrite);
+          downstream.close(Network::ConnectionCloseType::FlushWrite);
         }
       }
     }

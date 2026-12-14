@@ -566,21 +566,69 @@ TEST_P(TcpProxyTest, UpstreamRemoteResetDrainsWhenConfigured) {
 
   testing::InSequence sequence;
   EXPECT_CALL(filter_callbacks_.connection_,
-              setDelayedCloseTimeout(std::chrono::milliseconds(250)));
-  EXPECT_CALL(filter_callbacks_.connection_,
-              close(Network::ConnectionCloseType::FlushWriteThenReset));
+              closeWithFlushThenReset(std::chrono::milliseconds(250)));
   upstream_callbacks_->onEvent(Network::ConnectionEvent::RemoteClose);
 
   EXPECT_TRUE(
       filter_->getStreamInfo().hasResponseFlag(StreamInfo::CoreResponseFlag::UpstreamRemoteReset));
+  EXPECT_EQ(1U, config_->stats().downstream_cx_reset_drain_active_.value());
+  EXPECT_CALL(filter_callbacks_.connection_, localCloseReason())
+      .WillOnce(Return(StreamInfo::LocalCloseReasons::get().ResetDrainTimeout));
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::LocalClose);
+  EXPECT_EQ(0U, config_->stats().downstream_cx_reset_drain_active_.value());
+  EXPECT_EQ(1U, config_->stats().downstream_cx_reset_drain_timeout_.value());
 }
 
-TEST_P(TcpProxyTest, UpstreamResetDrainTimeoutDoesNotApplyToHttpTunneling) {
+TEST_P(TcpProxyTest, UpstreamResetDrainsDirectConnectionWhenTunnelingIsBypassed) {
   auto config = defaultConfig();
   config.mutable_tunneling_config()->set_hostname("example.com");
   config.mutable_upstream_reset_drain_timeout()->set_seconds(1);
-  configure(config);
-  EXPECT_EQ(config_->upstreamResetDrainTimeout(), std::chrono::milliseconds::zero());
+  filter_callbacks_.connection().streamInfo().filterState()->setData(
+      TcpProxy::DisableTunnelingFilterStateKey,
+      std::make_unique<StreamInfo::BoolAccessorImpl>(true),
+      StreamInfo::FilterState::LifeSpan::Connection);
+  setup(1, config);
+  raiseEventUpstreamConnected(0);
+
+  auto upstream_info = upstream_connections_.at(0)->stream_info_.upstreamInfo();
+  EXPECT_CALL(*dynamic_cast<StreamInfo::MockUpstreamInfo*>(upstream_info.get()),
+              upstreamDetectedCloseType())
+      .WillRepeatedly(Return(StreamInfo::DetectedCloseType::RemoteReset));
+
+  filter_callbacks_.connection_.state_ = Network::Connection::State::Closing;
+  EXPECT_CALL(filter_callbacks_.connection_,
+              closeWithFlushThenReset(std::chrono::milliseconds(1000)));
+  upstream_callbacks_->onEvent(Network::ConnectionEvent::RemoteClose);
+  EXPECT_EQ(1U, config_->stats().downstream_cx_reset_drain_active_.value());
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::LocalClose);
+  EXPECT_EQ(0U, config_->stats().downstream_cx_reset_drain_active_.value());
+  EXPECT_EQ(0U, config_->stats().downstream_cx_reset_drain_timeout_.value());
+}
+
+TEST_P(TcpProxyTest, UpstreamHttpStreamResetDoesNotDrain) {
+  auto config = defaultConfig();
+  config.mutable_tunneling_config()->set_hostname("example.com");
+  config.mutable_upstream_reset_drain_timeout()->set_seconds(1);
+  // Use a TCP pool to set up the fixture, then deliver an HTTP upstream L4 tunnel.
+  filter_callbacks_.connection().streamInfo().filterState()->setData(
+      TcpProxy::DisableTunnelingFilterStateKey,
+      std::make_unique<StreamInfo::BoolAccessorImpl>(true),
+      StreamInfo::FilterState::LifeSpan::Connection);
+  setup(1, config);
+
+  Filter::UpstreamCallbacks callbacks(filter_.get());
+  auto tunnel = std::make_unique<HttpUpstream>(callbacks, *config_->tunnelingConfigHelper(),
+                                               filter_->getStreamInfo(), Http::CodecType::HTTP2);
+  tunnel->onResetStream(Http::StreamResetReason::RemoteReset, "");
+  Upstream::HostDescriptionConstSharedPtr host = upstream_hosts_.at(0);
+  EXPECT_CALL(filter_callbacks_.connection_, readDisable(false));
+  filter_->onGenericPoolReady(nullptr, std::move(tunnel), host,
+                              upstream_connections_.at(0)->connectionInfoProvider(), nullptr);
+
+  EXPECT_CALL(filter_callbacks_.connection_, closeWithFlushThenReset(_)).Times(0);
+  EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::AbortReset));
+  callbacks.onEvent(Network::ConnectionEvent::RemoteClose);
+  EXPECT_EQ(0U, config_->stats().downstream_cx_reset_drain_active_.value());
 }
 
 // Test that upstream LocalClose still uses FlushWrite (FIN).

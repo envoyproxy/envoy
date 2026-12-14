@@ -1,3 +1,7 @@
+#ifdef __linux__
+#include <linux/sockios.h>
+#endif
+
 #include "source/common/common/utility.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/network/io_socket_error_impl.h"
@@ -22,21 +26,24 @@ namespace Envoy {
 namespace Network {
 namespace {
 
-#if ENVOY_PLATFORM_ENABLE_SEND_RST && defined(TIOCOUTQ)
+#ifdef __linux__
 TEST(IoSocketHandleImpl, TcpSendQueueSize) {
-  class MockQueueHandle : public IoSocketHandleImpl {
+  class MockQueueSysCalls : public Api::MockOsSysCalls {
   public:
     MOCK_METHOD(Api::SysCallIntResult, ioctl,
-                (unsigned long, void*, unsigned long, void*, unsigned long, unsigned long*),
+                (os_fd_t, unsigned long, void*, unsigned long, void*, unsigned long,
+                 unsigned long*),
                 (override));
   };
-  testing::StrictMock<MockQueueHandle> handle;
-  EXPECT_CALL(handle, ioctl(TIOCOUTQ, _, sizeof(int), nullptr, 0, nullptr))
-      .WillOnce(
-          [](unsigned long, void* pending, unsigned long, void*, unsigned long, unsigned long*) {
-            *static_cast<int*>(pending) = 123;
-            return Api::SysCallIntResult{0, 0};
-          })
+  testing::StrictMock<MockQueueSysCalls> syscalls;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> inject_syscalls(&syscalls);
+  const IoSocketHandleImpl handle;
+  EXPECT_CALL(syscalls, ioctl(INVALID_SOCKET, SIOCOUTQ, _, sizeof(int), nullptr, 0, nullptr))
+      .WillOnce([](os_fd_t, unsigned long, void* pending, unsigned long, void*, unsigned long,
+                   unsigned long*) {
+        *static_cast<int*>(pending) = 123;
+        return Api::SysCallIntResult{0, 0};
+      })
       .WillOnce(Return(Api::SysCallIntResult{-1, ENOTTY}));
   EXPECT_EQ(handle.tcpSendQueueSize(), 123);
   EXPECT_EQ(handle.tcpSendQueueSize(), std::nullopt);

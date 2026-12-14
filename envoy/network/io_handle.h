@@ -412,7 +412,7 @@ public:
    * std::nullopt if the send queue cannot be queried. Handles that queue writes outside the
    * kernel TCP send queue must account for those writes or return std::nullopt.
    */
-  virtual std::optional<uint64_t> tcpSendQueueSize() { return std::nullopt; }
+  virtual std::optional<uint64_t> tcpSendQueueSize() const { return std::nullopt; }
 
   /**
    * @return the interface name for the socket, if the OS supports it. Otherwise, std::nullopt.

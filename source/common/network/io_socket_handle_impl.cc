@@ -3,6 +3,10 @@
 #include <memory>
 #include <optional>
 
+#ifdef __linux__
+#include <linux/sockios.h>
+#endif
+
 #include "envoy/buffer/buffer.h"
 
 #include "source/common/api/os_sys_calls_impl.h"
@@ -578,10 +582,12 @@ Api::IoCallUint64Result IoSocketHandleImpl::recv(void* buffer, size_t length, in
   return sysCallResultToIoCallResult(result);
 }
 
-std::optional<uint64_t> IoSocketHandleImpl::tcpSendQueueSize() {
-#if ENVOY_PLATFORM_ENABLE_SEND_RST && defined(TIOCOUTQ)
+std::optional<uint64_t> IoSocketHandleImpl::tcpSendQueueSize() const {
+#ifdef __linux__
   int pending = 0;
-  if (ioctl(TIOCOUTQ, &pending, sizeof(pending), nullptr, 0, nullptr).return_value_ == 0) {
+  const auto result = Api::OsSysCallsSingleton::get().ioctl(fd_, SIOCOUTQ, &pending,
+                                                            sizeof(pending), nullptr, 0, nullptr);
+  if (result.return_value_ == 0) {
     return pending;
   }
 #endif

@@ -285,6 +285,7 @@ struct LocalCloseReasonValues {
   const std::string Http2ConnectionProtocolViolation = "http2_connection_protocol_violation";
   const std::string TransportSocketTimeout = "transport_socket_timeout";
   const std::string TriggeredDelayedCloseTimeout = "triggered_delayed_close_timeout";
+  const std::string ResetDrainTimeout = "reset_drain_timeout";
   const std::string TcpProxyInitializationFailure = "tcp_initializion_failure:";
   const std::string TcpProxyDrainClose = "tcp_proxy_drain_close";
   // Downstream half-closed with no data while tcp_proxy had not yet established (and will not

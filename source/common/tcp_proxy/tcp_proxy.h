@@ -65,6 +65,7 @@ constexpr absl::string_view ReceiveBeforeConnectKey = "envoy.tcp_proxy.receive_b
   COUNTER(downstream_cx_closed_without_data)                                                       \
   COUNTER(downstream_cx_no_route)                                                                  \
   COUNTER(downstream_cx_overload_close)                                                            \
+  COUNTER(downstream_cx_reset_drain_timeout)                                                       \
   COUNTER(downstream_cx_rx_bytes_total)                                                            \
   COUNTER(downstream_cx_total)                                                                     \
   COUNTER(downstream_cx_tx_bytes_total)                                                            \
@@ -75,6 +76,7 @@ constexpr absl::string_view ReceiveBeforeConnectKey = "envoy.tcp_proxy.receive_b
   COUNTER(max_downstream_connection_duration)                                                      \
   COUNTER(upstream_flush_total)                                                                    \
   COUNTER(route_delayed_total)                                                                     \
+  GAUGE(downstream_cx_reset_drain_active, Accumulate)                                              \
   GAUGE(downstream_cx_rx_bytes_buffered, Accumulate)                                               \
   GAUGE(downstream_cx_tx_bytes_buffered, Accumulate)                                               \
   GAUGE(upstream_flush_active, Accumulate)
@@ -799,6 +801,7 @@ protected:
   uint32_t connect_attempts_{};
   bool connecting_{};
   bool downstream_closed_{};
+  bool downstream_reset_draining_{false};
   // Stores the ReceiveBeforeConnect filter state value which can be set by preceding
   // filters in the filter chain. When the filter state is set, TCP_PROXY doesn't disable
   // downstream read during initialization. This feature can hence be used by preceding filters

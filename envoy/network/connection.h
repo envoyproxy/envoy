@@ -91,9 +91,6 @@ enum class ConnectionCloseType {
   Abort, // Do not write/flush any pending data and immediately raise ConnectionEvent::LocalClose
   AbortReset, // Do not write/flush any pending data and immediately raise
               // ConnectionEvent::LocalClose. Envoy will try to close the connection with RST flag.
-  FlushWriteThenReset, // Discard incoming data and reset after flushing pending writes and waiting
-                       // for TCP acknowledgments, or when the delayed close timeout expires.
-                       // Reset immediately if the timeout or TCP send queue is unavailable.
 };
 
 /**
@@ -409,6 +406,16 @@ public:
    * @param timeout The timeout value in milliseconds
    */
   virtual void setDelayedCloseTimeout(std::chrono::milliseconds timeout) PURE;
+
+  /**
+   * Discard incoming data, flush pending writes and wait for their TCP acknowledgments, then
+   * reset the connection. Only ConnectionImpl on sockets with TCP send queue inspection can
+   * wait for acknowledgments. Other implementations use AbortReset immediately.
+   * @param timeout maximum time to wait before resetting, including time spent in write filters
+   */
+  virtual void closeWithFlushThenReset(std::chrono::milliseconds) {
+    close(ConnectionCloseType::AbortReset);
+  }
 
   /**
    * @return absl::string_view the failure reason of the underlying transport socket, if no failure

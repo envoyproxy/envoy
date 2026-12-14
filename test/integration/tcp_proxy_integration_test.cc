@@ -788,12 +788,14 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, TcpProxyResetDrainIntegrationTest,
 
 TEST_P(TcpProxyResetDrainIntegrationTest, FlushesBufferedResponseBeforeReset) {
   ASSERT_NO_FATAL_FAILURE(sendResponseAndReset(std::chrono::seconds(30)));
+  test_server_->waitForGauge("tcp.tcpproxy_stats.downstream_cx_reset_drain_active", Eq(1));
   ASSERT_EQ(test_server_->gauge("tcp.tcpproxy_stats.downstream_cx_tx_bytes_buffered")->value(),
             response_.size());
   write_matcher_->setResumeWrites();
   ASSERT_TRUE(tcp_client_->waitForData(response_.size()));
   expectDownstreamReset();
   EXPECT_EQ(tcp_client_->data(), response_);
+  test_server_->waitForGauge("tcp.tcpproxy_stats.downstream_cx_reset_drain_active", Eq(0));
 }
 
 TEST_P(TcpProxyResetDrainIntegrationTest, ResetsWhenDrainTimesOut) {
@@ -801,7 +803,8 @@ TEST_P(TcpProxyResetDrainIntegrationTest, ResetsWhenDrainTimesOut) {
   ASSERT_NO_FATAL_FAILURE(sendResponseAndReset(std::chrono::milliseconds(250)));
   expectDownstreamReset();
   EXPECT_TRUE(tcp_client_->data().empty());
-  EXPECT_EQ(waitForAccessLog(listener_access_log_name_), "triggered_delayed_close_timeout");
+  EXPECT_EQ(waitForAccessLog(listener_access_log_name_), "reset_drain_timeout");
+  test_server_->waitForCounter("tcp.tcpproxy_stats.downstream_cx_reset_drain_timeout", Eq(1));
 }
 
 TEST_P(TcpProxyResetDrainIntegrationTest, DiscardsBufferedResponseByDefault) {

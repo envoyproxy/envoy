@@ -183,6 +183,9 @@ public:
    */
   virtual StreamInfo::DetectedCloseType detectedCloseType() const PURE;
 
+  /** Whether the upstream carries traffic directly over a TCP connection. */
+  virtual bool isTcpConnection() const { return false; }
+
   /**
    * @return the failure reason of the local close.
    */

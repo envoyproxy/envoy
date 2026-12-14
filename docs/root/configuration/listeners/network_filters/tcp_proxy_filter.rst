@@ -224,8 +224,15 @@ downstream connection. The timeout starts when the proxy detects the upstream re
 drain, the proxy discards new downstream input. If the timeout expires, the proxy resets the
 downstream connection even if some data remains pending.
 
-This option requires a Linux downstream TCP socket whose send queue Envoy can inspect. It does
-not apply to ``io_uring`` sockets or TCP proxy configurations with HTTP tunneling enabled.
+This option requires a Linux downstream TCP socket whose send queue Envoy can inspect.
+Downstream ``io_uring`` sockets fall back to an immediate reset. The option applies to direct
+upstream TCP connections, including connections that opt out of HTTP tunneling through
+``envoy.tcp_proxy.disable_tunneling``. Reset draining waits for bytes held by downstream write
+filters only when ``envoy.reloadable_features.connection_close_through_filter_manager`` is enabled.
+That runtime flag is disabled by default.
+The drain can track transport socket output only while the corresponding bytes remain in Envoy's
+write buffer or the kernel's TCP send queue. An expired drain reports ``reset_drain_timeout`` as
+the downstream local close reason.
 
 .. _config_network_filters_tcp_proxy_stats:
 
@@ -245,6 +252,8 @@ The downstream statistics are rooted at *tcp.<stat_prefix>.* with the following 
   downstream_cx_total, Counter, Total number of connections handled by the filter
   downstream_cx_no_route, Counter, Number of connections for which no matching route was found or the cluster for the route was not found
   downstream_cx_drain_close, Counter, Total number of connections closed due to drain close
+  downstream_cx_reset_drain_active, Gauge, Number of downstream connections draining after an upstream TCP reset
+  downstream_cx_reset_drain_timeout, Counter, Number of downstream reset drains whose deadline expired
   downstream_cx_closed_without_data, Counter, "Total number of connections closed because the downstream half-closed without sending any data in ``ON_DOWNSTREAM_DATA`` mode before any upstream connection was attempted"
   downstream_cx_overload_close, Counter, Total number of connections closed due to overload manager load shedding
   downstream_cx_tx_bytes_total, Counter, Total bytes written to the downstream connection
