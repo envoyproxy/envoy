@@ -274,6 +274,7 @@ TEST_P(DynamicModulesBootstrapIntegrationTest, BasicC) {
 // A bootstrap extension loads its module before the server creates its cluster manager, and the
 // admin interface lists the module.
 TEST_P(DynamicModulesBootstrapIntegrationTest, AdminListsTheBootstrapModule) {
+  DISABLE_IF_ADMIN_DISABLED;
   initializeWithBootstrapExtension(testDataDir("c"), "bootstrap_no_op");
   BufferingStreamDecoderPtr response = IntegrationUtil::makeSingleRequest(
       lookupPort("admin"), "GET", "/dynamic_modules", "", Http::CodecType::HTTP1, version_);

@@ -249,6 +249,7 @@ TEST_P(DynamicModulesIntegrationTest, PassThrough) {
 }
 
 TEST_P(DynamicModulesIntegrationTest, AdminListsTheLoadedModule) {
+  DISABLE_IF_ADMIN_DISABLED;
   initializeFilter("passthrough");
 
   BufferingStreamDecoderPtr response = IntegrationUtil::makeSingleRequest(
