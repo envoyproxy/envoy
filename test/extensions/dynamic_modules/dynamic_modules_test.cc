@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <fstream>
 #include <optional>
 #include <vector>
@@ -7,6 +8,8 @@
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/hex.h"
 #include "source/common/crypto/utility.h"
+#include "source/common/http/headers.h"
+#include "source/common/json/json_loader.h"
 #include "source/common/stats/isolated_store_impl.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/dynamic_modules/dynamic_module_stats.h"
@@ -16,6 +19,7 @@
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/init/mocks.h"
+#include "test/mocks/server/admin_stream.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/test_common/environment.h"
 #include "test/test_common/logging.h"
@@ -43,7 +47,7 @@ namespace {
 std::optional<LoadedModule> findLoadedModule(absl::string_view name) {
   std::optional<LoadedModule> found;
   for (LoadedModule& module : loadedModules()) {
-    if (module.name == name) {
+    if (module.description.name == name) {
       EXPECT_FALSE(found.has_value()) << "more than one loaded object is named " << name;
       found = std::move(module);
     }
@@ -385,7 +389,7 @@ TEST(LoadedModuleRegistry, RegisteringAgainDoesNothing) {
   absl::StatusOr<DynamicModulePtr> module =
       newDynamicModule(testSharedObjectPath("program_memory_usage", "c"), false);
   ASSERT_OK(module);
-  (*module)->registerLoaded("another_name");
+  (*module)->registerLoaded({"another_name", "", "", false, false});
   std::optional<LoadedModule> loaded = findLoadedModule("program_memory_usage");
   ASSERT_TRUE(loaded.has_value());
   EXPECT_EQ(1U, loaded->references);
@@ -1312,6 +1316,179 @@ TEST(MemoryStatsReporter, StartsOncePerServer) {
   MemoryStatsReporter::startIfNeeded(context);
   // A load without a factory context starts nothing.
   MemoryStatsReporter::startIfNeeded(std::nullopt);
+}
+
+namespace {
+
+// Returns the response body of the /dynamic_modules handler that a server registers when its first
+// module load starts the memory statistics.
+std::string loadedModulesAdminResponse() {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Server::Admin::HandlerCb handler;
+  EXPECT_CALL(context.admin_, addHandler(std::string(LoadedModulesAdminPath), testing::_,
+                                         testing::_, false, false, testing::_))
+      .WillOnce(testing::DoAll(testing::SaveArg<2>(&handler), testing::Return(true)));
+  MemoryStatsReporter::startIfNeeded(context);
+  EXPECT_TRUE(handler);
+  if (!handler) {
+    return "";
+  }
+  Http::TestResponseHeaderMapImpl response_headers;
+  Buffer::OwnedImpl response;
+  testing::NiceMock<Server::MockAdminStream> admin_stream;
+  EXPECT_EQ(Http::Code::OK, handler(response_headers, response, admin_stream));
+  EXPECT_EQ(Http::Headers::get().ContentTypeValues.Json, response_headers.getContentTypeValue());
+  return response.toString();
+}
+
+// Returns the JSON entry of a module that does not report its memory.
+std::string loadedModuleEntry(absl::string_view name, absl::string_view path, bool is_static,
+                              uint32_t references, absl::string_view abi_version, bool do_not_close,
+                              bool load_globally) {
+  return absl::StrCat(
+      R"({"name":")", name, R"(","path":")", path, R"(","static":)", is_static ? "true" : "false",
+      R"(,"references":)", references, R"(,"abi_version":")", abi_version, R"(","do_not_close":)",
+      do_not_close ? "true" : "false", R"(,"load_globally":)", load_globally ? "true" : "false");
+}
+
+} // namespace
+
+TEST(LoadedModulesAdmin, RegistersOncePerServer) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  EXPECT_CALL(context.admin_, addHandler("/dynamic_modules", "list the loaded dynamic modules",
+                                         testing::_, false, false, testing::_))
+      .WillOnce(testing::Return(true));
+  MemoryStatsReporter::startIfNeeded(context);
+  MemoryStatsReporter::startIfNeeded(context);
+}
+
+// A server without an admin interface still starts the memory statistics.
+TEST(LoadedModulesAdmin, ServerWithoutAdminInterface) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  ON_CALL(context, admin()).WillByDefault(testing::Return(OptRef<Server::Admin>{}));
+  EXPECT_CALL(context.admin_,
+              addHandler(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
+      .Times(0);
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&context.dispatcher_);
+  EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(5000), testing::_));
+  MemoryStatsReporter::startIfNeeded(context);
+}
+
+// A bootstrap extension module can take the path first, and the memory statistics still start.
+TEST(LoadedModulesAdmin, PathTakenByAnotherHandler) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  EXPECT_CALL(context.admin_,
+              addHandler("/dynamic_modules", testing::_, testing::_, false, false, testing::_))
+      .WillOnce(testing::Return(false));
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&context.dispatcher_);
+  EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(5000), testing::_));
+  EXPECT_LOG_CONTAINS("warn",
+                      "Did not register the /dynamic_modules admin endpoint, since its path is "
+                      "taken.",
+                      MemoryStatsReporter::startIfNeeded(context));
+}
+
+TEST(LoadedModulesAdmin, ListsStaticAndSharedModules) {
+  absl::StatusOr<DynamicModulePtr> static_module = newStaticModule("program_memory_usage_static");
+  ASSERT_OK(static_module);
+  absl::StatusOr<DynamicModulePtr> static_module_again =
+      newStaticModule("program_memory_usage_static");
+  ASSERT_OK(static_module_again);
+  const std::string no_hook_path = testSharedObjectPath("no_op", "c");
+  absl::StatusOr<DynamicModulePtr> no_hook =
+      newDynamicModule(no_hook_path, /*do_not_close=*/false, /*load_globally=*/false, "listed_a");
+  ASSERT_OK(no_hook);
+  const std::string limited_path = testSharedObjectPath("program_memory_limit", "c");
+  auto limited =
+      newDynamicModuleByConfig(memoryLimitConfig(limited_path, "listed_b", 1 << 20), "test_module");
+  ASSERT_OK(limited);
+  const std::string global_path = testSharedObjectPath("program_global", "c");
+  absl::StatusOr<DynamicModulePtr> global =
+      newDynamicModule(global_path, /*do_not_close=*/false, /*load_globally=*/true, "listed_c");
+  ASSERT_OK(global);
+
+  const std::string body = loadedModulesAdminResponse();
+  EXPECT_THAT(body, testing::StartsWith(R"({"modules":[)"));
+  EXPECT_THAT(body, testing::HasSubstr(absl::StrCat(
+                        loadedModuleEntry("program_memory_usage_static", "", true, 2,
+                                          ENVOY_DYNAMIC_MODULES_ABI_VERSION, false, false),
+                        R"(,"memory":{"reserved_bytes":1234,"refused_allocations":5,)",
+                        R"("limit_bytes":0}})")));
+  // A module without the memory usage hook has no memory.
+  EXPECT_THAT(body, testing::HasSubstr(absl::StrCat(
+                        loadedModuleEntry("listed_a", no_hook_path, false, 1,
+                                          ENVOY_DYNAMIC_MODULES_ABI_VERSION, false, false),
+                        "}")));
+  EXPECT_THAT(body, testing::HasSubstr(absl::StrCat(
+                        loadedModuleEntry("listed_b", limited_path, false, 1,
+                                          ENVOY_DYNAMIC_MODULES_ABI_VERSION, false, false),
+                        R"(,"memory":{"reserved_bytes":4096,"refused_allocations":0,)",
+                        R"("limit_bytes":1048576}})")));
+  EXPECT_THAT(body, testing::HasSubstr(absl::StrCat(
+                        loadedModuleEntry("listed_c", global_path, false, 1,
+                                          ENVOY_DYNAMIC_MODULES_ABI_VERSION, false, true),
+                        "}")));
+
+  // The entries are sorted by name.
+  absl::StatusOr<Json::ObjectSharedPtr> json = Json::Factory::loadFromString(body);
+  ASSERT_OK(json);
+  absl::StatusOr<std::vector<Json::ObjectSharedPtr>> entries = (*json)->getObjectArray("modules");
+  ASSERT_OK(entries);
+  std::vector<std::string> names;
+  for (const Json::ObjectSharedPtr& entry : *entries) {
+    absl::StatusOr<std::string> name = entry->getString("name");
+    ASSERT_OK(name);
+    names.push_back(*name);
+  }
+  EXPECT_TRUE(std::is_sorted(names.begin(), names.end()));
+  EXPECT_THAT(names, testing::IsSupersetOf(
+                         {"listed_a", "listed_b", "listed_c", "program_memory_usage_static"}));
+}
+
+// A module that stays loaded after its last holder releases it keeps the ABI version and the open
+// flags of the load that opened it, although a later load reuses it without its program init.
+TEST(LoadedModulesAdmin, ResidentModuleKeepsTheValuesOfItsFirstOpen) {
+  // A copy of its own, since do_not_close keeps the module loaded for the rest of the process.
+  const std::filesystem::path path =
+      TestEnvironment::temporaryPath("abi_version_mismatch_resident.so");
+  std::filesystem::remove(path);
+  std::filesystem::copy_file(testSharedObjectPath("abi_version_mismatch", "c"), path);
+  absl::StatusOr<DynamicModulePtr> module;
+  EXPECT_LOG_CONTAINS("warn", "invalid-version-hash is deprecated", {
+    module = newDynamicModule(path, /*do_not_close=*/true, /*load_globally=*/false, "resident_abi");
+  });
+  ASSERT_OK(module);
+  module->reset();
+  EXPECT_FALSE(findLoadedModule("resident_abi").has_value());
+
+  EXPECT_LOG_NOT_CONTAINS("warn", "invalid-version-hash is deprecated", {
+    module = newDynamicModule(path, /*do_not_close=*/false, /*load_globally=*/true, "resident_abi");
+  });
+  ASSERT_OK(module);
+  EXPECT_THAT(
+      loadedModulesAdminResponse(),
+      testing::HasSubstr(absl::StrCat(loadedModuleEntry("resident_abi", path.string(), false, 1,
+                                                        "invalid-version-hash", true, false),
+                                      "}")));
+}
+
+// Listing the modules reads their memory without counting their refusals, which the memory
+// statistics count.
+TEST(LoadedModulesAdmin, ListingLeavesRefusalsToTheMemoryStatistics) {
+  absl::StatusOr<DynamicModulePtr> module = newDynamicModule(
+      testSharedObjectPath("program_memory_usage", "c"), false, false, "listed_refusals");
+  ASSERT_OK(module);
+  setMemoryUsage(**module, true, 1000, 8);
+
+  Stats::IsolatedStoreImpl store;
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
+  MemoryStatsReporter reporter(dispatcher, *store.rootScope(), std::chrono::milliseconds(5000));
+  EXPECT_THAT(loadedModulesAdminResponse(),
+              testing::HasSubstr(R"("memory":{"reserved_bytes":1000,"refused_allocations":8,)"));
+  timer->invokeCallback();
+  // The registry counts only the refusals after the load, here 3.
+  EXPECT_EQ(3U, memoryRefusedAllocations(*store.rootScope(), "listed_refusals"));
 }
 
 // A statically linked module and a shared object loaded under its name share the statistics of the

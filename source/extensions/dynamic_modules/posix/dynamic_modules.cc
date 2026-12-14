@@ -49,6 +49,7 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
                  const bool load_globally, absl::string_view name) {
   const std::string registry_name =
       name.empty() ? moduleNameFromPath(object_file_absolute_path) : std::string(name);
+  const std::string path_string = object_file_absolute_path.string();
   // Exactly one of RTLD_LAZY or RTLD_NOW must be present. By default the loader binds now
   // (RTLD_NOW), resolving every referenced symbol at load so a missing symbol fails the load
   // instead of crashing later on first use. The runtime guard reverts to RTLD_LAZY, which resolves
@@ -69,14 +70,15 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
   if (handle != nullptr) {
     // This means the module is already loaded, and the return value is the handle of the already
     // loaded module. We don't need to call the init function again, unless it failed.
-    const bool program_init_succeeded = programInitSucceeded(handle);
-    if (program_init_succeeded ||
+    const std::optional<InitializedSharedObject> initialized = initializedSharedObject(handle);
+    if (initialized.has_value() ||
         !Runtime::runtimeFeatureEnabled(
             "envoy.reloadable_features.dynamic_modules_rerun_failed_program_init")) {
       DynamicModulePtr dynamic_module = std::make_unique<DynamicModule>(handle);
       // A module whose program init failed is not polled for its memory.
-      if (program_init_succeeded) {
-        dynamic_module->registerLoaded(registry_name);
+      if (initialized.has_value()) {
+        dynamic_module->registerLoaded({registry_name, path_string, initialized->abi_version,
+                                        initialized->do_not_close, initialized->load_globally});
       }
       return dynamic_module;
     }
@@ -101,7 +103,7 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
       return absl::InvalidArgumentError(absl::StrCat(
           "Failed to load dynamic module: ", object_file_absolute_path.c_str(), " : ", reason));
     }
-    setProgramInitSucceeded(handle, false);
+    recordSharedObjectOpened(handle, do_not_close, load_globally);
     forgetLoadedModuleMemoryLimit(handle);
   }
 
@@ -123,10 +125,11 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
     return absl::InvalidArgumentError(
         absl::StrCat("Failed to initialize dynamic module: ", object_file_absolute_path.c_str()));
   }
-  setProgramInitSucceeded(handle, true);
   // Copy the version out of module memory right away, since the returned pointer is only
   // guaranteed valid immediately after on_program_init returns.
   const std::string module_abi_version(abi_version);
+  const InitializedSharedObject initialized =
+      recordProgramInitSucceeded(handle, module_abi_version);
   // We log a warning if the ABI version does not match exactly.
   if (module_abi_version != ENVOY_DYNAMIC_MODULES_ABI_VERSION) {
     ENVOY_LOG_TO_LOGGER(
@@ -138,7 +141,8 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
     ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), info,
                         "Dynamic module ABI version {} matched.", module_abi_version);
   }
-  dynamic_module->registerLoaded(registry_name);
+  dynamic_module->registerLoaded({registry_name, path_string, initialized.abi_version,
+                                  initialized.do_not_close, initialized.load_globally});
   return dynamic_module;
 }
 
@@ -371,7 +375,8 @@ absl::StatusOr<DynamicModulePtr> newStaticModule(const absl::string_view module_
     ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), info,
                         "Static module ABI version {} matched.", abi_version);
   }
-  dynamic_module->registerLoaded(module_name);
+  dynamic_module->registerLoaded({std::string(module_name), "", std::string(abi_version),
+                                  /*do_not_close=*/false, /*load_globally=*/false});
   return dynamic_module;
 }
 

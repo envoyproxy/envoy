@@ -61,6 +61,9 @@ constexpr absl::string_view MemoryRefusedAllocationsStat = "refused_allocations"
 // The memory limits of the modules of a name, or 0 if any of them has none.
 constexpr absl::string_view MemoryLimitBytesStat = "limit_bytes";
 
+// The admin endpoint that lists the loaded modules.
+constexpr absl::string_view LoadedModulesAdminPath = "/dynamic_modules";
+
 /**
  * Sets the ``dynamic_modules.memory.`` statistics from the memory that each loaded module reports
  * through envoy_dynamic_module_on_program_get_memory_usage, and the memory limit that the registry
@@ -78,7 +81,9 @@ public:
    * Creates the reporter of the server on the first call with a server factory context, and does
    * nothing without one. The reporter reports at the ``stats_flush_interval`` of the bootstrap
    * configuration, read from the proto, since a load can run before the server creates its stats
-   * configuration. Must be called on the main thread.
+   * configuration. The first call also registers the ``/dynamic_modules`` admin endpoint when the
+   * server has an admin interface, which the server creates before its bootstrap extensions. Must
+   * be called on the main thread.
    * @param context the server factory context of the load.
    */
   static void startIfNeeded(OptRef<Server::Configuration::ServerFactoryContext> context);

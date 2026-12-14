@@ -265,6 +265,11 @@ file is named after it. A module built with the Rust SDK reports these statistic
   refused_allocations, Counter, "Total allocations that the module refused under its memory limit since this server first loaded it."
   limit_bytes, Gauge, "The memory limit that Envoy last set on the module through :ref:`memory_limit_bytes <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>`, or 0 when the module has none. Modules whose names give the same tag report the sum of their limits, or 0 when any of them has none."
 
+The :ref:`/dynamic_modules <operations_admin_interface_dynamic_modules>` admin endpoint lists each
+loaded module on its own, with its file, ABI version, load options and the number of loads that hold
+it, and for a module that reports its memory, the memory, refusals and limit that it has at the time
+of the request.
+
 The :ref:`memory_limit_bytes
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` field
 sets a memory limit that the allocator of the module enforces. Envoy passes it to the module through

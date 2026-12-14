@@ -1,11 +1,18 @@
 #include "source/extensions/dynamic_modules/dynamic_module_stats.h"
 
+#include <algorithm>
 #include <optional>
+#include <tuple>
 #include <utility>
+#include <vector>
 
+#include "envoy/server/admin.h"
 #include "envoy/singleton/manager.h"
 
+#include "source/common/common/logger.h"
 #include "source/common/common/thread.h"
+#include "source/common/http/headers.h"
+#include "source/common/json/json_streamer.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/stats/utility.h"
 #include "source/extensions/dynamic_modules/module_registry.h"
@@ -69,6 +76,56 @@ Stats::Gauge& limitBytesGauge(Stats::Scope& scope, absl::string_view stat_module
                                            Stats::Gauge::ImportMode::NeverImport, stat_name.tags);
 }
 
+// The response is a documented interface, in docs/root/operations/admin.rst, so its field names and
+// its order stay stable.
+Http::Code handlerLoadedModules(Http::ResponseHeaderMap& response_headers,
+                                Buffer::Instance& response, Server::AdminStream&) {
+  std::vector<LoadedModule> modules = loadedModules();
+  std::sort(modules.begin(), modules.end(), [](const LoadedModule& a, const LoadedModule& b) {
+    return std::tie(a.description.name, a.description.path) <
+           std::tie(b.description.name, b.description.path);
+  });
+
+  response_headers.setReferenceContentType(Http::Headers::get().ContentTypeValues.Json);
+  Json::BufferStreamer streamer(response);
+  Json::BufferStreamer::MapPtr root = streamer.makeRootMap();
+  root->addKey("modules");
+  Json::BufferStreamer::ArrayPtr entries = root->addArray();
+  for (const LoadedModule& module : modules) {
+    Json::BufferStreamer::MapPtr entry = entries->addMap();
+    entry->addEntries({{"name", module.description.name},
+                       {"path", module.description.path},
+                       {"static", module.is_static},
+                       {"references", static_cast<uint64_t>(module.references)},
+                       {"abi_version", module.description.abi_version},
+                       {"do_not_close", module.description.do_not_close},
+                       {"load_globally", module.description.load_globally}});
+    if (module.memory_usage.has_value()) {
+      entry->addKey("memory");
+      entry->addMap()->addEntries(
+          {{"reserved_bytes", module.memory_usage->reserved_bytes},
+           {"refused_allocations", module.memory_usage->refused_allocations},
+           {"limit_bytes", module.memory_limit_bytes}});
+    }
+  }
+  return Http::Code::OK;
+}
+
+// The handler must capture nothing, since the admin interface can outlive the reporter.
+void registerLoadedModulesAdminHandler(OptRef<Server::Admin> admin) {
+  if (!admin.has_value()) {
+    return;
+  }
+  // A bootstrap extension module can register an admin handler on the same path first.
+  if (!admin->addHandler(std::string(LoadedModulesAdminPath), "list the loaded dynamic modules",
+                         handlerLoadedModules, /*removable=*/false,
+                         /*mutates_server_state=*/false)) {
+    ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), warn,
+                        "Did not register the {} admin endpoint, since its path is taken.",
+                        LoadedModulesAdminPath);
+  }
+}
+
 } // namespace
 
 MemoryStatsReporter::MemoryStatsReporter(Event::Dispatcher& main_thread_dispatcher,
@@ -88,6 +145,7 @@ void MemoryStatsReporter::startIfNeeded(
   context->singletonManager().getTyped<MemoryStatsReporter>(
       SINGLETON_MANAGER_REGISTERED_NAME(dynamic_module_memory_stats_reporter),
       [&server_context = *context] {
+        registerLoadedModulesAdminHandler(server_context.admin());
         return std::make_shared<MemoryStatsReporter>(
             server_context.mainThreadDispatcher(), server_context.serverScope(),
             std::chrono::milliseconds(PROTOBUF_GET_MS_OR_DEFAULT(server_context.bootstrap(),

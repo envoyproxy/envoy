@@ -47,10 +47,10 @@ public:
   /**
    * Records this object in the process-wide registry of loaded modules until it is destroyed. The
    * loader calls it once the program init of the module succeeded. A later call does nothing.
-   * @param name the name that the registry records, if this is the first record of the loaded
+   * @param description what the registry records, if this is the first record of the loaded
    * object.
    */
-  void registerLoaded(absl::string_view name);
+  void registerLoaded(LoadedModuleDescription description);
 
   /**
    * Passes a memory limit to the module through envoy_dynamic_module_on_program_set_memory_limit,

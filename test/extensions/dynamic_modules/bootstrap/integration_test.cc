@@ -271,6 +271,18 @@ TEST_P(DynamicModulesBootstrapIntegrationTest, BasicC) {
   initializeWithBootstrapExtension(testDataDir("c"), "bootstrap_no_op");
 }
 
+// A bootstrap extension loads its module before the server creates its cluster manager, and the
+// admin interface lists the module.
+TEST_P(DynamicModulesBootstrapIntegrationTest, AdminListsTheBootstrapModule) {
+  initializeWithBootstrapExtension(testDataDir("c"), "bootstrap_no_op");
+  BufferingStreamDecoderPtr response = IntegrationUtil::makeSingleRequest(
+      lookupPort("admin"), "GET", "/dynamic_modules", "", Http::CodecType::HTTP1, version_);
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_THAT(response->body(), testing::HasSubstr(R"({"name":"bootstrap_no_op","path":")"));
+  EXPECT_THAT(response->body(),
+              testing::HasSubstr(R"(/c/libbootstrap_no_op.so","static":false,"references":1,)"));
+}
+
 // This test verifies that the Rust bootstrap extension can use the common logging callbacks.
 // The integration test module logs messages during on_server_initialized,
 // on_worker_thread_initialized, and on_shutdown hooks.

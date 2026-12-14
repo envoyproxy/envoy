@@ -27,11 +27,28 @@ using OnProgramGetMemoryUsageType = bool (*)(envoy_dynamic_module_type_memory_us
 using OnProgramSetMemoryLimitType = bool (*)(uint64_t);
 
 /**
+ * What the registry of loaded modules records of a loaded object on its first registration.
+ */
+struct LoadedModuleDescription {
+  // The configured name of the module, else moduleNameFromPath() of its file.
+  std::string name;
+  // The path that the loader opened the object from, empty for a statically linked module.
+  std::string path;
+  // The ABI version that the envoy_dynamic_module_on_program_init of the module returned.
+  std::string abi_version;
+  // The do_not_close and load_globally of the load that opened the object, false for a statically
+  // linked module.
+  bool do_not_close;
+  bool load_globally;
+};
+
+/**
  * A snapshot of one loaded object in the registry of loaded modules.
  */
 struct LoadedModule {
-  // The name that the first load of the object gave it.
-  std::string name;
+  LoadedModuleDescription description;
+  // Whether the module is statically linked into the Envoy binary.
+  bool is_static;
   // The number of DynamicModule objects that hold the object.
   uint32_t references;
   // What the module reported when the snapshot was taken.
@@ -66,16 +83,16 @@ inline uint64_t combineMemoryLimits(uint64_t first, uint64_t second) {
 
 /**
  * Records in the process-wide registry of loaded modules that one more DynamicModule holds the
- * loaded object. The first registration of an object records its name and memory usage hook, and
- * reads the hook once so that only the refusals after it count as new. A later registration only
- * counts the reference.
+ * loaded object. The first registration of an object records its description and memory usage
+ * hook, and reads the hook once so that only the refusals after it count as new. A later
+ * registration only counts the reference.
  * @param handle the handle of the loaded object, nullptr for a statically linked module.
  * @param static_module_name the name of a statically linked module, empty otherwise.
- * @param name the name to record for the object.
+ * @param description what to record for the object.
  * @param on_program_get_memory_usage the memory usage hook of the module, or nullptr.
  */
 void registerLoadedModule(const void* handle, absl::string_view static_module_name,
-                          absl::string_view name,
+                          LoadedModuleDescription description,
                           OnProgramGetMemoryUsageType on_program_get_memory_usage);
 
 /**
@@ -116,7 +133,8 @@ void forgetLoadedModuleMemoryLimit(const void* handle);
 /**
  * @return a snapshot of every object in the registry of loaded modules, with the memory usage that
  * each module reports now. The registry stays locked while the modules report, so that none of
- * them is unloaded meanwhile.
+ * them is unloaded meanwhile. It counts no refusal, so it does not change what
+ * takeModuleMemoryReports() returns.
  */
 std::vector<LoadedModule> loadedModules();
 

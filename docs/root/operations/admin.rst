@@ -1042,3 +1042,69 @@ modify different aspects of the server:
   ``text/plain``, with one ``<node>:<cluster>:<tenant>: <count>`` line per source identifier,
   where ``<count>`` is the number of active tunnels for that identifier.
 
+.. _operations_admin_interface_dynamic_modules:
+
+.. http:get:: /dynamic_modules
+
+  Lists every :ref:`dynamic module <arch_overview_dynamic_modules>` that Envoy holds loaded, as
+  JSON. Envoy registers the endpoint on the first module load of an extension that receives a server
+  factory context, and it lists the modules of every extension. A module whose
+  ``envoy_dynamic_module_on_program_init`` failed is not listed. Each entry of ``modules``, sorted
+  by ``name`` and then ``path``, has these fields:
+
+  * ``name``: the configured :ref:`name
+    <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.name>` of the module, or
+    else its file name without the ``lib`` prefix and the extension, as the first load of the module
+    set it.
+  * ``path``: the file that Envoy loaded the module from, or empty for a module linked statically
+    into Envoy. A remote module is loaded from a cached file named after its SHA-256.
+  * ``static``: whether the module is linked statically into Envoy.
+  * ``references``: the number of loads that still hold the module.
+  * ``abi_version``: the ABI version that the ``envoy_dynamic_module_on_program_init`` of the module
+    returned.
+  * ``do_not_close`` and ``load_globally``: the :ref:`do_not_close
+    <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.do_not_close>` and
+    :ref:`load_globally
+    <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.load_globally>` of the load
+    that opened the module, since a later load of a module that is still loaded reuses it as it is.
+    Both are false for a module linked statically into Envoy.
+  * ``memory``: only for a module that reports its memory through the optional
+    ``envoy_dynamic_module_on_program_get_memory_usage`` event hook. ``reserved_bytes`` and
+    ``refused_allocations`` are what the module reports at the time of the request, where
+    ``refused_allocations`` counts the allocations that the module refused since it was loaded, and
+    ``limit_bytes`` is the :ref:`memory_limit_bytes
+    <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` that
+    the module accepted last, or 0 when it has none.
+
+  Example response, formatted here for reading:
+
+  .. code-block:: json
+
+    {
+      "modules": [
+        {
+          "name": "my_filter",
+          "path": "/usr/lib/envoy/libmy_filter.so",
+          "static": false,
+          "references": 2,
+          "abi_version": "v0.2.0",
+          "do_not_close": false,
+          "load_globally": false,
+          "memory": {
+            "reserved_bytes": 1048576,
+            "refused_allocations": 0,
+            "limit_bytes": 67108864
+          }
+        },
+        {
+          "name": "my_static_module",
+          "path": "",
+          "static": true,
+          "references": 1,
+          "abi_version": "v0.2.0",
+          "do_not_close": false,
+          "load_globally": false
+        }
+      ]
+    }
+

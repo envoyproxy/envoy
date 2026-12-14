@@ -17,7 +17,7 @@ namespace DynamicModules {
 namespace {
 
 struct RegisteredModule {
-  std::string name;
+  LoadedModuleDescription description;
   uint32_t references;
   OnProgramGetMemoryUsageType on_program_get_memory_usage;
   // The refusals that the module reported when they were last counted.
@@ -69,7 +69,7 @@ uint64_t takeNewRefusedAllocations(RegisteredModule& module, const MemoryUsage& 
 } // namespace
 
 void registerLoadedModule(const void* handle, absl::string_view static_module_name,
-                          absl::string_view name,
+                          LoadedModuleDescription description,
                           OnProgramGetMemoryUsageType on_program_get_memory_usage) {
   ModuleRegistry& registry = moduleRegistry();
   absl::MutexLock lock(registry.mutex);
@@ -80,7 +80,7 @@ void registerLoadedModule(const void* handle, absl::string_view static_module_na
     // counted then.
     const std::optional<MemoryUsage> usage =
         callOnProgramGetMemoryUsage(on_program_get_memory_usage);
-    it->second = RegisteredModule{std::string(name), 0, on_program_get_memory_usage,
+    it->second = RegisteredModule{std::move(description), 0, on_program_get_memory_usage,
                                   usage.has_value() ? usage->refused_allocations : 0};
   }
   ++it->second.references;
@@ -100,7 +100,7 @@ void unregisterLoadedModule(const void* handle, absl::string_view static_module_
   if (usage.has_value()) {
     const uint64_t refused = takeNewRefusedAllocations(module, *usage);
     if (refused > 0) {
-      registry.released_refused_allocations[module.name] += refused;
+      registry.released_refused_allocations[module.description.name] += refused;
     }
   }
   registry.modules.erase(it);
@@ -131,7 +131,7 @@ std::vector<LoadedModule> loadedModules() {
   std::vector<LoadedModule> modules;
   modules.reserve(registry.modules.size());
   for (const auto& [key, module] : registry.modules) {
-    modules.push_back({module.name, module.references,
+    modules.push_back({module.description, !key.second.empty(), module.references,
                        callOnProgramGetMemoryUsage(module.on_program_get_memory_usage),
                        memoryLimitOf(registry.memory_limits, key)});
   }
@@ -148,7 +148,7 @@ std::vector<ModuleMemoryReport> takeModuleMemoryReports() {
     if (!usage.has_value()) {
       continue;
     }
-    ModuleMemoryReport& report = reports[module.name];
+    ModuleMemoryReport& report = reports[module.description.name];
     const uint64_t limit = memoryLimitOf(registry.memory_limits, key);
     report.memory_limit_bytes = report.reserved_bytes.has_value()
                                     ? combineMemoryLimits(report.memory_limit_bytes, limit)
