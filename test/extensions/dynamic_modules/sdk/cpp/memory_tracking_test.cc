@@ -5,9 +5,11 @@
 #include <array>
 #include <atomic>
 #include <barrier>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <latch>
+#include <limits>
 #include <memory>
 #include <new>
 #include <random>
@@ -129,10 +131,17 @@ void pauseRacingThread(MemoryTrackingTestHookPoint point) {
   }
 }
 
-void waitForPause(int pause) {
+// Returns whether the racing thread reached the given pause within a deadline, so that a race the
+// library no longer takes fails the test instead of hanging it.
+[[nodiscard]] bool waitForPause(int pause) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
   while (pauses.load() < pause) {
+    if (std::chrono::steady_clock::now() > deadline) {
+      return false;
+    }
     std::this_thread::yield();
   }
+  return true;
 }
 
 // Ends the given pause, after which the racing thread pauses at next_point.
@@ -171,6 +180,11 @@ protected:
   }
 
   void TearDown() override {
+    // A test that failed early leaves the racing thread waiting, so release and join it here.
+    pause_point.store(NoPause);
+    resumes.store(std::numeric_limits<int>::max());
+    racing_start.store(true);
+    joinRacingThread();
     race_handler.store(nullptr);
     ::operator delete(racing_result.load());
     MemoryTrackingTest::TearDown();
@@ -178,9 +192,9 @@ protected:
 
   // Starts a thread that allocates the given bytes once racing_start is set, and returns once the
   // thread is ready, so that creating it does not change the reserved bytes during the race.
-  std::thread startRacingAllocation(size_t bytes) {
+  void startRacingAllocation(size_t bytes) {
     std::atomic<bool> ready{false};
-    std::thread thread([&ready, bytes] {
+    racing_allocation_thread_ = std::thread([&ready, bytes] {
       racing_thread.store(pthread_self());
       ready.store(true);
       spinUntil(racing_start);
@@ -188,8 +202,16 @@ protected:
       racing_done.store(true);
     });
     spinUntil(ready);
-    return thread;
   }
+
+  void joinRacingThread() {
+    if (racing_allocation_thread_.joinable()) {
+      racing_allocation_thread_.join();
+    }
+  }
+
+private:
+  std::thread racing_allocation_thread_;
 };
 
 struct alignas(64) Aligned {
@@ -582,59 +604,62 @@ TEST_F(MemoryTrackingTest, BarrierLogsLongMessage) {
   EXPECT_EQ("test: caught exception at the ABI boundary: " + what, barrier_message);
 }
 
-TEST_F(MemoryTrackingTest, BarrierTruncatesMessageThatItCannotAllocate) {
+TEST_F(MemoryTrackingTest, BarrierLogsLongMessageAtTheLimitWithoutRefusals) {
   // Copying the exception shares its message, so throwing it allocates nothing.
   const std::runtime_error error(std::string(600, 'x'));
   ASSERT_TRUE(setMemoryLimit(allocatedBytes()));
   ASSERT_EQ(nullptr, ::operator new(1, std::nothrow));
+  const uint64_t refused_before = refusedAllocations();
   failClosed("test", 0, [&]() -> int { throw error; });
+  const uint64_t refused_after = refusedAllocations();
   // A failed expectation allocates.
   ASSERT_TRUE(setMemoryLimit(MaxLimitBytes));
-  EXPECT_EQ(("test: caught exception at the ABI boundary: " + std::string(600, 'x')).substr(0, 511),
+  EXPECT_EQ(refused_before, refused_after);
+  EXPECT_EQ("test: caught exception at the ABI boundary: " + std::string(600, 'x'),
             barrier_message);
 }
 
 TEST_F(MemoryTrackingRaceTest, ReservationRechecksLimitLoweredMeanwhile) {
   race_handler.store(pauseRacingThread);
-  std::thread thread = startRacingAllocation(16 << 20);
+  startRacingAllocation(16 << 20);
   const uint64_t before = allocatedBytes();
   pause_point.store(static_cast<int>(MemoryTrackingTestHookPoint::BeforeReservation));
   racing_start.store(true);
   // The racing thread computed its room without a limit.
-  waitForPause(1);
+  ASSERT_TRUE(waitForPause(1));
   ASSERT_TRUE(setMemoryLimit(before + (8 << 20)));
   resume(1);
-  thread.join();
+  joinRacingThread();
   EXPECT_EQ(nullptr, racing_result.load());
   EXPECT_LE(reservedBytes(), before + (8 << 20));
 }
 
 TEST_F(MemoryTrackingRaceTest, SetterStoresLimitBeforeChecking) {
   race_handler.store(allocateWhileLimitIsUnchecked);
-  std::thread thread = startRacingAllocation(16 << 20);
+  startRacingAllocation(16 << 20);
   const uint64_t before = allocatedBytes();
   // The racing thread allocates while the stricter limit is stored and not yet checked.
   ASSERT_TRUE(setMemoryLimit(before + (8 << 20)));
-  thread.join();
+  joinRacingThread();
   EXPECT_EQ(nullptr, racing_result.load());
   EXPECT_LE(reservedBytes(), before + (8 << 20));
 }
 
 TEST_F(MemoryTrackingRaceTest, LooserLimitIgnoresReservationBeingGivenBack) {
   race_handler.store(pauseRacingThread);
-  std::thread thread = startRacingAllocation(16 << 20);
+  startRacingAllocation(16 << 20);
   const uint64_t before = allocatedBytes();
   pause_point.store(static_cast<int>(MemoryTrackingTestHookPoint::BeforeReservation));
   racing_start.store(true);
-  waitForPause(1);
+  ASSERT_TRUE(waitForPause(1));
   ASSERT_TRUE(setMemoryLimit(before + (8 << 20)));
   resume(1, static_cast<int>(MemoryTrackingTestHookPoint::AfterReservation));
   // The racing thread claimed 16 MiB under no limit and has not given them back yet.
-  waitForPause(2);
+  ASSERT_TRUE(waitForPause(2));
   EXPECT_GT(reservedBytes(), before + (12 << 20));
   EXPECT_TRUE(setMemoryLimit(before + (12 << 20)));
   resume(2);
-  thread.join();
+  joinRacingThread();
   EXPECT_EQ(nullptr, racing_result.load());
 }
 

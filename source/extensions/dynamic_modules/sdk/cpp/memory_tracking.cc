@@ -50,9 +50,9 @@
 // operator new plus the idle credit of the slots, which is the number that the limit is checked
 // against, and as refused_allocations the allocations that a limit refused since the module was
 // loaded. It returns false until the module first allocates through this operator new. Envoy calls
-// it only after program init succeeded, from any thread, concurrently with itself and with the set
-// hook, and some callers do not hold the process-wide lock of Envoy. It answers with three atomic
-// loads, without blocking, allocating or calling back into Envoy.
+// it only after program init succeeded, from any thread, while it holds the process-wide lock that
+// the set hook also runs under. It answers with three atomic loads, without blocking, allocating or
+// calling back into Envoy.
 //
 // The module enforces the strictest limit that the configurations Envoy keeps request. Envoy calls
 // the set hook only after program init succeeded, when that limit changes. It passes a stricter
@@ -191,6 +191,16 @@ bool operator_new_is_own = false;
       dladdr(reinterpret_cast<void*>(static_cast<void* (*)(size_t)>(&::operator new)), &used) !=
           0 &&
       own.dli_fbase == used.dli_fbase;
+  if (!operator_new_is_own) {
+    static constexpr char Message[] =
+        "dynamic module memory tracking is off: the module reaches an operator new outside the "
+        "memory tracking library, so it reports no memory usage and rejects every memory limit. "
+        "Link the module with -Wl,-Bsymbolic-functions.";
+    envoy_dynamic_module_callback_log_v2(
+        envoy_dynamic_module_type_log_level_Error,
+        envoy_dynamic_module_type_module_buffer{Message, sizeof(Message) - 1},
+        envoy_dynamic_module_type_module_buffer{nullptr, 0}, 0);
+  }
 }
 
 bool readMemoryUsage(envoy_dynamic_module_type_memory_usage& usage) {

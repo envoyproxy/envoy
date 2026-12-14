@@ -2,15 +2,21 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <string>
 
 #include "source/extensions/dynamic_modules/abi/abi.h"
 
 #include "gtest/gtest.h"
 
+// The messages that the module logged.
+std::string logged_messages;
+
 extern "C" void envoy_dynamic_module_callback_log_v2(envoy_dynamic_module_type_log_level,
+                                                     envoy_dynamic_module_type_module_buffer message,
                                                      envoy_dynamic_module_type_module_buffer,
-                                                     envoy_dynamic_module_type_module_buffer,
-                                                     uint32_t) {}
+                                                     uint32_t) {
+  logged_messages.append(message.ptr, message.length);
+}
 
 namespace Envoy {
 namespace DynamicModules {
@@ -24,6 +30,8 @@ TEST(MemoryTrackingInterposedTest, FailsClosedWhenModuleUsesAnotherOperatorNew) 
   ASSERT_NE(nullptr, path);
   void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
   ASSERT_NE(nullptr, handle) << dlerror();
+  // The module says why it tracks nothing when it loads.
+  EXPECT_NE(std::string::npos, logged_messages.find("-Wl,-Bsymbolic-functions"));
   auto* set_memory_limit = reinterpret_cast<bool (*)(uint64_t)>(
       dlsym(handle, "envoy_dynamic_module_on_program_set_memory_limit"));
   auto* get_memory_usage = reinterpret_cast<bool (*)(envoy_dynamic_module_type_memory_usage*)>(

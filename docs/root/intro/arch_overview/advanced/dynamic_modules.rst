@@ -300,7 +300,7 @@ A module built with the C++ SDK reports these statistics and enforces the limit 
 that does not link it implements neither. The module must reach that ``operator new`` even when
 Envoy exports its own, so the library links the module with ``-Wl,-Bsymbolic-functions``. A module
 that reaches another ``operator new`` reports no memory and rejects every limit, since nothing would
-enforce it. The library also needs the module to link the C++ standard library statically and not to
+enforce it, and logs an error saying so when it loads. The library also needs the module to link the C++ standard library statically and not to
 be :ref:`loaded globally
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.load_globally>`, works only on
 Linux, and keeps the module loaded as if :ref:`do_not_close

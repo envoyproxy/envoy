@@ -97,7 +97,7 @@ cc_library(
     linkopts = MEMORY_TRACKING_LINKOPTS,
     local_defines = ["ENVOY_DYNAMIC_MODULES_MEMORY_TRACKING_TEST_HOOKS"],
     target_compatible_with = ["@platforms//os:linux"],
-    visibility = ["//visibility:public"],
+    visibility = ["//test/extensions/dynamic_modules/sdk/cpp:__pkg__"],
     deps = ["//source/extensions/dynamic_modules/abi"],
     alwayslink = True,
 )
@@ -108,12 +108,9 @@ cc_library(
     name = "memory_tracking_without_symbolic_functions",
     testonly = True,
     srcs = ["memory_tracking.cc"],
-    linkopts = [
-        "-Wl,-z,nodelete",
-        "-ldl",
-    ],
+    linkopts = [opt for opt in MEMORY_TRACKING_LINKOPTS if opt != "-Wl,-Bsymbolic-functions"],
     target_compatible_with = ["@platforms//os:linux"],
-    visibility = ["//visibility:public"],
+    visibility = ["//test/extensions/dynamic_modules/sdk/cpp:__pkg__"],
     deps = ["//source/extensions/dynamic_modules/abi"],
     alwayslink = True,
 )
