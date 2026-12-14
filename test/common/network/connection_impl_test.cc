@@ -4100,6 +4100,42 @@ TEST_F(MockTransportConnectionImplTest, WriteEndStreamStopIteration) {
   connection_->write(buffer, true);
 }
 
+// writeBufferLength() counts the written bytes that the transport socket hasn't taken yet, and
+// bytes-sent callbacks see the length the write left.
+TEST_F(MockTransportConnectionImplTest, WriteBufferLengthCountsBytesNotYetWritten) {
+  initializeConnection();
+  EXPECT_EQ(connection_->writeBufferLength(), std::optional<uint64_t>(0));
+  std::vector<std::optional<uint64_t>> seen_after_writes;
+  connection_->addBytesSentCallback([&](uint64_t) {
+    seen_after_writes.push_back(connection_->writeBufferLength());
+    return true;
+  });
+
+  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write));
+  Buffer::OwnedImpl data("0123456789");
+  connection_->write(data, false);
+  EXPECT_EQ(connection_->writeBufferLength(), std::optional<uint64_t>(10));
+
+  // The transport socket takes part of the buffer.
+  EXPECT_CALL(*transport_socket_, doWrite(_, _))
+      .WillOnce(Invoke([](Buffer::Instance& buffer, bool) -> IoResult {
+        buffer.drain(4);
+        return {PostIoAction::KeepOpen, 4, false};
+      }));
+  EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
+  EXPECT_EQ(connection_->writeBufferLength(), std::optional<uint64_t>(6));
+
+  EXPECT_CALL(*transport_socket_, doWrite(_, _)).WillOnce(Invoke(simulateSuccessfulWrite));
+  EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
+  EXPECT_EQ(connection_->writeBufferLength(), std::optional<uint64_t>(0));
+  EXPECT_THAT(seen_after_writes,
+              testing::ElementsAre(std::optional<uint64_t>(6), std::optional<uint64_t>(0)));
+
+  // Closing discards anything unwritten, so a closed connection reports nothing.
+  connection_->close(ConnectionCloseType::NoFlush);
+  EXPECT_FALSE(connection_->writeBufferLength().has_value());
+}
+
 // Validate that when the transport signals ConnectionEvent::Connected, that we
 // check for pending write buffer content.
 TEST_F(MockTransportConnectionImplTest, WriteReadyOnConnected) {

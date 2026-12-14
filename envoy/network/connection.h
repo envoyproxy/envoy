@@ -485,6 +485,14 @@ public:
    * return value is cwnd(in packets) times the connection's MSS.
    */
   virtual std::optional<uint64_t> congestionWindowInBytes() const PURE;
+
+  /**
+   * @return the number of bytes written to this connection that it has not yet handed to the
+   * transport socket. Zero means everything written so far has reached the transport socket; the
+   * kernel's send buffer is not included. Unset if the connection does not buffer writes itself,
+   * or once it has closed, since closing discards whatever was left unwritten.
+   */
+  virtual std::optional<uint64_t> writeBufferLength() const PURE;
 };
 
 using ConnectionPtr = std::unique_ptr<Connection>;

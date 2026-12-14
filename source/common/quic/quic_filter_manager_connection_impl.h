@@ -148,6 +148,8 @@ public:
   void configureInitialCongestionWindow(uint64_t bandwidth_bits_per_sec,
                                         std::chrono::microseconds rtt) override;
   std::optional<uint64_t> congestionWindowInBytes() const override;
+  // QUIC buffers writes per stream, so the connection has no single write buffer to report.
+  std::optional<uint64_t> writeBufferLength() const override { return {}; }
   const Network::ConnectionSocketPtr& getSocket() const override { PANIC("not implemented"); }
 
   // Network::FilterManagerConnection

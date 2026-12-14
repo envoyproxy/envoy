@@ -191,6 +191,7 @@ protected:
       std::optional<std::chrono::milliseconds> lastRoundTripTime() const override { return {}; }
       void configureInitialCongestionWindow(uint64_t, std::chrono::microseconds) override {}
       std::optional<uint64_t> congestionWindowInBytes() const override { return {}; }
+      std::optional<uint64_t> writeBufferLength() const override { return {}; }
       // ScopeTrackedObject
       void dumpState(std::ostream& os, int) const override { os << "SyntheticConnection"; }
 

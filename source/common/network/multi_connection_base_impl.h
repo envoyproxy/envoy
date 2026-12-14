@@ -100,6 +100,7 @@ public:
   std::optional<std::chrono::milliseconds> lastRoundTripTime() const override;
   void configureInitialCongestionWindow(uint64_t, std::chrono::microseconds) override {}
   std::optional<uint64_t> congestionWindowInBytes() const override;
+  std::optional<uint64_t> writeBufferLength() const override;
 
   // Simple getters which always delegate to the first connection in connections_.
   bool isHalfCloseEnabled() const override;
