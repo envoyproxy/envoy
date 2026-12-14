@@ -6,7 +6,8 @@
 //! resource monitor, so that overload actions and load shed points can act when the module exceeds
 //! its budget. A module that passes its allocator, or another [`MemoryUsageSource`], to
 //! [`report_memory_usage`] also reports its memory and its refused allocations in the
-//! `dynamic_modules.memory` statistics of Envoy.
+//! `dynamic_modules.memory` statistics of Envoy, and enforces the `memory_limit_bytes` that its
+//! Envoy configuration sets when the source supports limits, as the allocator does.
 //!
 //! Only a module built as a shared object of its own can use the allocator, since all the Rust
 //! code linked into Envoy has a single global allocator.
@@ -579,11 +580,28 @@ pub struct MemoryUsage {
 /// `envoy_dynamic_module_on_program_get_memory_usage` event hook only after the program init of
 /// the module succeeded, from any thread. It calls it while it holds a process-wide lock that
 /// loading and unloading any module waits on, so it must return promptly and must not call back
-/// into Envoy.
+/// into Envoy. The same rules hold for [`MemoryUsageSource::set_limit`].
 pub trait MemoryUsageSource: Sync {
   /// Returns the memory of the module, or `None` when it has none to report, so that Envoy reports
   /// nothing for the module.
   fn memory_usage(&self) -> Option<MemoryUsage>;
+
+  /// Sets the memory limit of the module, which the `memory_limit_bytes` of its Envoy
+  /// configuration holds, and returns whether the source enforces it. Returns false and keeps the
+  /// current limit for a limit that the source rejects, which fails the load whose configuration
+  /// sets it.
+  ///
+  /// Envoy calls it through the `envoy_dynamic_module_on_program_set_memory_limit` event hook only
+  /// after the program init of the module succeeded, on every load whose configuration sets
+  /// `memory_limit_bytes`, including a load of a module that is already loaded, before it creates
+  /// any extension configuration of that load. It calls it on the thread that loads the module,
+  /// while other threads of the module may allocate, and the last limit that the source accepts
+  /// applies. A load without `memory_limit_bytes` does not call it.
+  ///
+  /// The default returns false, for a source that does not enforce memory limits.
+  fn set_limit(&self, _limit_bytes: NonZeroU64) -> bool {
+    false
+  }
 }
 
 impl<A: GlobalAlloc + Sync> MemoryUsageSource for TrackingAllocator<A> {
@@ -602,6 +620,8 @@ impl<A: GlobalAlloc + Sync> MemoryUsageSource for TrackingAllocator<A> {
     })
   }
 
+  /// Calls [`TrackingAllocator::set_limit`]. A refused allocation aborts the process unless the
+  /// module allocates with a fallible API such as `Vec::try_reserve`.
   fn set_limit(&self, limit_bytes: NonZeroU64) -> bool {
     TrackingAllocator::set_limit(self, limit_bytes)
   }
@@ -611,13 +631,16 @@ static REPORTED_SOURCE: OnceLock<&'static dyn MemoryUsageSource> = OnceLock::new
 
 /// Reports the memory of `source` to Envoy, such as the [`TrackingAllocator`] that the module
 /// declares as its global allocator. Envoy sets the `dynamic_modules.memory.reserved_bytes` gauge
-/// and adds to the `dynamic_modules.memory.refused_allocations` counter of the module from it.
+/// and adds to the `dynamic_modules.memory.refused_allocations` counter of the module from it, and
+/// sets the memory limit of `source` from the `memory_limit_bytes` of the module's configuration.
 ///
-/// The SDK exports the `envoy_dynamic_module_on_program_get_memory_usage` event hook for every
-/// module, and it returns false until the module calls this, so Envoy reports nothing for a module
-/// that does not. Only the first call takes effect, and a later one returns false, so a module
-/// calls this once, for example from its program init function. See [`MemoryUsageSource`] for when
-/// and how Envoy reads the source.
+/// The SDK exports the `envoy_dynamic_module_on_program_get_memory_usage` and
+/// `envoy_dynamic_module_on_program_set_memory_limit` event hooks for every module, and both return
+/// false until the module calls this, so Envoy reports nothing for a module that does not, and
+/// fails every load of it whose configuration sets a memory limit. Only the first call takes
+/// effect, and a later one returns false, so a module calls this once, from its program init
+/// function, which runs before Envoy sets a limit. See [`MemoryUsageSource`] for when and how
+/// Envoy reads and limits the source.
 pub fn report_memory_usage(source: &'static dyn MemoryUsageSource) -> bool {
   REPORTED_SOURCE.set(source).is_ok()
 }
@@ -645,12 +668,11 @@ ffi_export! {
 ffi_export! {
   /// This is an FFI function called by Envoy.
   fn envoy_dynamic_module_on_program_set_memory_limit(limit_bytes: u64) -> bool {
-    let (Some(allocator), Some(limit_bytes)) =
-      (REPORTED_ALLOCATOR.get(), NonZeroU64::new(limit_bytes))
+    let (Some(source), Some(limit_bytes)) = (REPORTED_SOURCE.get(), NonZeroU64::new(limit_bytes))
     else {
       return false;
     };
-    allocator.set_limit(limit_bytes)
+    source.set_limit(limit_bytes)
   }
   on_panic = false
 }
@@ -1299,7 +1321,7 @@ mod tests {
     assert!(!unsafe { envoy_dynamic_module_on_program_get_memory_usage(&mut usage) });
     assert_eq!(usage, untouched);
 
-    assert!(ALLOCATOR.set_limit(limit(1 << 20)));
+    assert!(envoy_dynamic_module_on_program_set_memory_limit(1 << 20));
     assert!(OTHER_ALLOCATOR.set_limit(limit(4096)));
     unsafe {
       let full = ALLOCATOR.alloc(layout(1 << 20));
@@ -1335,5 +1357,19 @@ mod tests {
     }
     ALLOCATOR.remove_limit();
     OTHER_ALLOCATOR.remove_limit();
+  }
+
+  #[test]
+  fn source_without_limits_rejects_every_limit() {
+    struct FixedSource;
+    impl MemoryUsageSource for FixedSource {
+      fn memory_usage(&self) -> Option<MemoryUsage> {
+        Some(MemoryUsage {
+          reserved_bytes: 1,
+          refused_allocations: 0,
+        })
+      }
+    }
+    assert!(!FixedSource.set_limit(limit(1 << 20)));
   }
 }
