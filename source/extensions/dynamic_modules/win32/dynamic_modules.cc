@@ -81,7 +81,6 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
   // Windows has no equivalent of RTLD_GLOBAL: every DLL resolves its imports against the modules
   // named in its import table, so load_globally has no effect. Likewise, the loader always binds
   // imports at load time, so the RTLD_NOW / RTLD_LAZY runtime guard does not apply.
-  UNREFERENCED_PARAMETER(load_globally);
 
   const std::wstring wide_path = object_file_absolute_path.wstring();
   const std::string path_string = object_file_absolute_path.string();

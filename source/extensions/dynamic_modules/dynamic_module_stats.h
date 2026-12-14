@@ -84,8 +84,8 @@ public:
    * nothing without one. The reporter reports at the ``stats_flush_interval`` of the bootstrap
    * configuration, read from the proto, since a load can run before the server creates its stats
    * configuration. The first call also registers the ``/dynamic_modules`` admin endpoint when the
-   * server has an admin interface, which the server creates before any extension that loads a
-   * module. A call with a context must be on the main thread.
+   * server has an admin interface, which a serving server creates before any extension that loads
+   * a module. A call with a context must be on the main thread.
    * @param context the server factory context of the load, if it has one.
    */
   static void startIfNeeded(OptRef<Server::Configuration::ServerFactoryContext> context);
