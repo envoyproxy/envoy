@@ -256,6 +256,15 @@ public:
    */
   static std::size_t hash(const Protobuf::Message& message);
 
+  /**
+   * Serializes a message deterministically. Equal bytes mean equal messages within a binary, but
+   * some equal messages give different bytes, such as ones whose google.protobuf.Any payloads were
+   * serialized differently.
+   * @param message the message to serialize.
+   * @return std::string the serialized message.
+   */
+  static std::string serializeDeterministically(const Protobuf::Message& message);
+
 #ifdef ENVOY_ENABLE_YAML
   static void loadFromJson(absl::string_view json, Protobuf::Message& message,
                            ProtobufMessage::ValidationVisitor& validation_visitor);
@@ -441,7 +450,8 @@ public:
 
   /**
    * Convert from google.protobuf.Any to bytes as std::string, with additional support for
-   * google.protobuf.Struct and xds.type.v3.TypedStruct which are serialized to JSON.
+   * google.protobuf.Struct, xds.type.v3.TypedStruct and udpa.type.v1.TypedStruct, which are
+   * serialized to JSON.
    * @param any source google.protobuf.Any message.
    *
    * @return std::string consists of bytes (StringValue/BytesValue), JSON (Struct/TypedStruct), or
@@ -614,10 +624,28 @@ public:
   static void redact(Protobuf::Message& message);
 
   /**
+   * Returns true if `str` contains only structurally valid UTF-8.
+   */
+  static bool isValidUtf8(absl::string_view str);
+
+  /**
    * Sanitizes a string to contain only valid UTF-8. Invalid UTF-8 characters will be replaced. If
    * the input string is valid UTF-8, it will be returned unmodified.
    */
   static std::string sanitizeUtf8String(absl::string_view str);
+
+  /**
+   * Sanitizes a string in-place to contain only valid UTF-8. Invalid UTF-8 bytes are replaced
+   * with '!'. If the input string is already valid UTF-8, it is left unmodified.
+   */
+  static void sanitizeUtf8StringInPlace(std::string& str);
+
+  /**
+   * Sanitizes a string in-place to contain only valid UTF-8 and truncates it to at most
+   * `max_bytes` bytes without splitting a multi-byte UTF-8 codepoint. Invalid UTF-8 bytes within
+   * the kept prefix are replaced with '!'.
+   */
+  static void sanitizeAndTruncateUtf8String(std::string& str, size_t max_bytes);
 
   /**
    * Return text proto representation of the `message`.

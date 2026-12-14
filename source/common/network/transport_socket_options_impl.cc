@@ -63,7 +63,8 @@ TransportSocketOptionsUtility::fromFilterState(const StreamInfo::FilterState& fi
   std::unique_ptr<const TransportSocketOptions::Http11ProxyInfo> proxy_info;
 
   bool needs_transport_socket_options = false;
-  if (auto typed_data = filter_state.getDataReadOnly<UpstreamServerName>(UpstreamServerName::key());
+  if (auto typed_data =
+          filter_state.getIndexedDataReadOnly<StreamInfo::FilterStateIndex::UpstreamServerName>();
       typed_data != nullptr) {
     server_name = typed_data->value();
     needs_transport_socket_options = true;
@@ -77,7 +78,8 @@ TransportSocketOptionsUtility::fromFilterState(const StreamInfo::FilterState& fi
   }
 
   if (auto typed_data =
-          filter_state.getDataReadOnly<UpstreamSubjectAltNames>(UpstreamSubjectAltNames::key());
+          filter_state
+              .getIndexedDataReadOnly<StreamInfo::FilterStateIndex::UpstreamSubjectAltNames>();
       typed_data != nullptr) {
     subject_alt_names = typed_data->value();
     needs_transport_socket_options = true;

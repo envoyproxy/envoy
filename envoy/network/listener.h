@@ -69,8 +69,13 @@ public:
 
   /**
    * Clone this socket factory so it can be used by a new listener (e.g., if the address is shared).
+   * @param tcp_backlog_size supplies the tcp_backlog_size of the new listener. This is passed
+   *        explicitly (rather than read off the existing factory) because it is the one listener
+   *        option that can be re-applied to an already-listening socket via a second listen()
+   *        call, so a change to it does not by itself force full socket recreation; the cloned
+   *        factory must carry the new listener's value rather than the one it is cloned from.
    */
-  virtual ListenSocketFactoryPtr clone() const PURE;
+  virtual ListenSocketFactoryPtr clone(uint32_t tcp_backlog_size) const PURE;
 
   /**
    * Close all sockets. This is used during draining scenarios.
@@ -510,6 +515,14 @@ public:
   virtual void enable() PURE;
 
   /**
+   * Notify a running stream listener on its worker thread that the whole listener started draining.
+   * Called once, before accepted connections are notified, and not once the listener has stopped.
+   * Other listener types do not receive this notification. It does not apply to temporary disabling
+   * or draining individual filter chains, which may continue to use the listener.
+   */
+  virtual void onDrain() {}
+
+  /**
    * Set the fraction of incoming connections that will be closed immediately
    * after being opened.
    */
@@ -595,7 +608,10 @@ public:
 
   /**
    * Deliver ``data`` to the correct worker by calling ``onDataWorker()``
-   * or ``post()`` on one of the registered workers.
+   * or ``post()`` on one of the registered workers. A ``dest_worker_index`` that is
+   * not one of this instance's workers (a hot restart parent's worker index, when the
+   * parent ran more workers) is delivered to ``dest_worker_index`` modulo the number
+   * of workers.
    */
   virtual void deliver(uint32_t dest_worker_index, UdpRecvData&& data) PURE;
 };

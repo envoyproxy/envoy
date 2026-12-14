@@ -39,7 +39,6 @@ using ::testing::_;
 using ::testing::AssertionFailure;
 using ::testing::AssertionResult;
 using ::testing::AssertionSuccess;
-using ::testing::Invoke;
 using ::testing::IsSubstring;
 using ::testing::NiceMock;
 using ::testing::ReturnRef;
@@ -74,12 +73,11 @@ BaseIntegrationTest::BaseIntegrationTest(const InstanceConstSharedPtrFn& upstrea
   // necessary right now.
   timeSystem().realSleepDoNotUseWithoutScrutiny(std::chrono::milliseconds(10));
   ON_CALL(*mock_buffer_factory_, createBuffer_(_, _, _))
-      .WillByDefault(
-          Invoke([](absl::AnyInvocable<void()> below_low, absl::AnyInvocable<void()> above_high,
-                    absl::AnyInvocable<void()> above_overflow) -> Buffer::Instance* {
-            return new Buffer::WatermarkBuffer(std::move(below_low), std::move(above_high),
-                                               std::move(above_overflow));
-          }));
+      .WillByDefault([](absl::AnyInvocable<void()> below_low, absl::AnyInvocable<void()> above_high,
+                        absl::AnyInvocable<void()> above_overflow) -> Buffer::Instance* {
+        return new Buffer::WatermarkBuffer(std::move(below_low), std::move(above_high),
+                                           std::move(above_overflow));
+      });
   ON_CALL(factory_context_storage_->server_context_, api()).WillByDefault(ReturnRef(*api_));
   ON_CALL(*factory_context_storage_, statsScope())
       .WillByDefault(ReturnRef(*stats_store_.rootScope()));
@@ -145,6 +143,22 @@ void BaseIntegrationTest::initialize() {
 #endif
 }
 
+Stats::Scope& BaseIntegrationTest::upstreamStatsScope() {
+  if (upstream_stats_store_ == nullptr) {
+    upstream_stats_store_ = std::make_unique<Stats::TestIsolatedStoreImpl>(
+        server_factory_context_.serverScope().symbolTable());
+  }
+  return *upstream_stats_store_->rootScope();
+}
+
+Stats::Store& BaseIntegrationTest::clientTlsStatsStore() {
+  if (client_tls_stats_store_ == nullptr) {
+    client_tls_stats_store_ = std::make_unique<Stats::TestIsolatedStoreImpl>(
+        server_factory_context_.serverScope().symbolTable());
+  }
+  return *client_tls_stats_store_;
+}
+
 Network::DownstreamTransportSocketFactoryPtr
 BaseIntegrationTest::createUpstreamTlsContext(const FakeUpstreamConfig& upstream_config) {
   envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
@@ -168,7 +182,7 @@ BaseIntegrationTest::createUpstreamTlsContext(const FakeUpstreamConfig& upstream
     auto cfg = *Extensions::TransportSockets::Tls::ServerContextConfigImpl::create(
         tls_context, factory_context_, {}, false);
     return *Extensions::TransportSockets::Tls::ServerSslSocketFactory::create(
-        std::move(cfg), context_manager_, server_factory_context_.serverScope());
+        std::move(cfg), context_manager_, upstreamStatsScope());
   } else {
     envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport quic_config;
     quic_config.mutable_downstream_tls_context()->MergeFrom(tls_context);
@@ -176,12 +190,22 @@ BaseIntegrationTest::createUpstreamTlsContext(const FakeUpstreamConfig& upstream
     // resumption and early data off. Enable them so upstream 0-RTT tests still exercise early data.
     quic_config.mutable_enable_resumption()->set_value(true);
     quic_config.mutable_enable_early_data()->set_value(true);
-
-    auto& config_factory = Config::Utility::getAndCheckFactoryByName<
-        Server::Configuration::DownstreamTransportSocketConfigFactory>(
-        "envoy.transport_sockets.quic");
-    return *config_factory.createTransportSocketFactory(quic_config, factory_context_, {});
+    return createQuicUpstreamTlsContext(quic_config);
   }
+}
+
+Network::DownstreamTransportSocketFactoryPtr BaseIntegrationTest::createQuicUpstreamTlsContext(
+    const envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport& quic_config) {
+  auto& config_factory = Config::Utility::getAndCheckFactoryByName<
+      Server::Configuration::DownstreamTransportSocketConfigFactory>(
+      "envoy.transport_sockets.quic");
+  // Like a TCP fake upstream, record the TLS stats in upstreamStatsScope(). The QUIC factory takes
+  // its scope from the factory context and keeps it.
+  ON_CALL(*factory_context_storage_, statsScope()).WillByDefault(ReturnRef(upstreamStatsScope()));
+  auto factory = *config_factory.createTransportSocketFactory(quic_config, factory_context_, {});
+  ON_CALL(*factory_context_storage_, statsScope())
+      .WillByDefault(ReturnRef(*stats_store_.rootScope()));
+  return factory;
 }
 
 void BaseIntegrationTest::createUpstreams() {
@@ -463,6 +487,7 @@ void BaseIntegrationTest::registerTestServerPorts(const std::vector<std::string>
 }
 
 std::string getListenerDetails(Envoy::Server::Instance& server) {
+#ifdef ENVOY_ADMIN_FUNCTIONALITY
   const auto& cbs_maps = server.admin()->getConfigTracker().getCallbacksMap();
   ProtobufTypes::MessagePtr details = cbs_maps.at("listeners")(Matchers::UniversalStringMatcher());
   auto listener_info =
@@ -471,6 +496,10 @@ std::string getListenerDetails(Envoy::Server::Instance& server) {
   return MessageUtil::getYamlStringFromMessage(listener_info.dynamic_listeners(0).error_state());
 #else
   return listener_info.dynamic_listeners(0).error_state().DebugString();
+#endif
+#else
+  UNREFERENCED_PARAMETER(server);
+  return "(listener details unavailable: admin functionality disabled)";
 #endif
 }
 
@@ -489,7 +518,8 @@ void BaseIntegrationTest::createGeneratedApiTestServer(
       bootstrap_path, version_, on_server_ready_function_, on_server_init_function_, random_config_,
       timeSystem(), *api_, defer_listener_finalization_, process_object_, validator_config,
       concurrency_, drain_time_, drain_strategy_, proxy_buffer_factory_, use_real_stats_,
-      use_bootstrap_node_metadata_);
+      use_bootstrap_node_metadata_, /*config_proto=*/nullptr, /*use_admin_server=*/true,
+      hot_restart_, cli_stats_tags_);
   if (config_helper_.bootstrap().static_resources().listeners_size() > 0 &&
       !defer_listener_finalization_) {
 
@@ -571,9 +601,16 @@ BaseIntegrationTest::waitForAccessLogEntries(const std::string& filename,
   std::string contents;
   std::vector<std::string> entries;
   const int num_iterations = TIMEOUT_FACTOR * 1000;
+  // not every access logger adds a newline, so we
+  // make sure not to break those
+  bool discarded_once = false;
   for (int i = 0; i < num_iterations; ++i) {
     contents = TestEnvironment::readFileToStringForTest(filename);
     entries = absl::StrSplit(contents, '\n', absl::SkipEmpty());
+    if (!discarded_once && !entries.empty() && contents.back() != '\n') {
+      discarded_once = true;
+      entries.pop_back();
+    }
     if (min_entries.has_value() && entries.size() >= min_entries.value()) {
       return entries;
     }
@@ -631,10 +668,8 @@ void BaseIntegrationTest::createXdsUpstream() {
     auto cfg = *Extensions::TransportSockets::Tls::ServerContextConfigImpl::create(
         tls_context, factory_context_, {}, false);
 
-    upstream_stats_store_ = std::make_unique<Stats::TestIsolatedStoreImpl>(
-        server_factory_context_.serverScope().symbolTable());
     auto context = *Extensions::TransportSockets::Tls::ServerSslSocketFactory::create(
-        std::move(cfg), context_manager_, *upstream_stats_store_->rootScope());
+        std::move(cfg), context_manager_, upstreamStatsScope());
     addFakeUpstream(std::move(context), Http::CodecType::HTTP2, /*autonomous_upstream=*/false);
   }
   xds_upstream_ = fake_upstreams_.back().get();

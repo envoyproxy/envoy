@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -17,9 +18,12 @@ namespace Rds {
 class RouteConfigProvider {
 public:
   struct ConfigInfo {
-    // A reference to the currently loaded route configuration. Do not hold this reference beyond
-    // the caller of configInfo()'s scope.
-    const Protobuf::Message& config_;
+    // The route configuration as a Protobuf::Any. Do not hold this reference beyond the caller of
+    // configInfo()'s scope.
+    const Protobuf::Any& config_;
+
+    // The name of the route configuration.
+    const std::string name_;
 
     // The discovery version that supplied this route. This will be set to "" in the case of
     // static clusters.
@@ -58,6 +62,17 @@ public:
    * failure is only logged as a warning.
    */
   virtual absl::Status onConfigUpdate() PURE;
+
+  /**
+   * Invokes complete on the main thread once every worker has run everything that was posted to it
+   * before this call, i.e. the update that onConfigUpdate() installed and anything that the
+   * subscription's hooks posted after it. Called on the main thread by the subscription after each
+   * successful onConfigUpdate(). A provider that an RdsRouteConfigSubscription holds must override
+   * this, since the default never invokes complete, so the update is never notified to
+   * Config::WorkerConfigUpdateNotifier subscribers.
+   * @param complete supplies the callback to invoke once every worker is done.
+   */
+  virtual void onConfigUpdateComplete(const std::function<void()>& /*complete*/) {}
 };
 
 using RouteConfigProviderPtr = std::unique_ptr<RouteConfigProvider>;

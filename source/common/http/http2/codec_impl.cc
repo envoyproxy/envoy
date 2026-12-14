@@ -757,6 +757,7 @@ void ConnectionImpl::StreamImpl::submitTrailers(const HeaderMap& trailers) {
   }
 
   std::vector<http2::adapter::Header> final_headers = buildHeaders(trailers);
+  trailers_submitted_ = true;
   parent_.adapter_->SubmitTrailer(stream_id_, final_headers);
 }
 
@@ -767,6 +768,7 @@ void ConnectionImpl::ClientStreamImpl::submitHeaders(const HeaderMap& headers, b
 }
 
 Status ConnectionImpl::ClientStreamImpl::onBeginHeaders() {
+  regular_header_received_ = false;
   if (headers_state_ == HeadersState::Headers) {
     allocTrailers();
   }
@@ -786,6 +788,7 @@ void ConnectionImpl::ServerStreamImpl::submitHeaders(const HeaderMap& headers, b
 }
 
 Status ConnectionImpl::ServerStreamImpl::onBeginHeaders() {
+  regular_header_received_ = false;
   if (headers_state_ != HeadersState::Request) {
     parent_.stats_.trailers_.inc();
     ASSERT(headers_state_ == HeadersState::Headers);
@@ -859,11 +862,16 @@ void ConnectionImpl::ServerStreamImpl::resetStream(StreamResetReason reason) {
   StreamImpl::resetStream(reason);
 }
 
+absl::string_view
+ConnectionImpl::ClientStreamImpl::resetTransportFailureReason(StreamResetReason reason) const {
+  return Http::Utility::connectionResetDetails(parent_.connection_, reason);
+}
+
 void ConnectionImpl::StreamImpl::resetStream(StreamResetReason reason) {
   reset_reason_ = reason;
 
   // Higher layers expect calling resetStream() to immediately raise reset callbacks.
-  runResetCallbacks(reason, absl::string_view());
+  runResetCallbacks(reason, resetTransportFailureReason(reason));
 
   // If we've bufferedOnStreamClose for this stream, we shouldn't propagate this
   // reset as nghttp2 will have forgotten about the stream.
@@ -980,6 +988,10 @@ ConnectionImpl::ConnectionImpl(Network::Connection& connection, CodecStats& stat
           "envoy.reloadable_features.http2_include_cookies_in_limits")),
       reject_frames_after_end_stream_(Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.http2_reject_frames_after_end_stream")),
+      trailers_after_exhausted_window_(Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.http2_trailers_after_exhausted_window")),
+      reject_pseudo_header_after_regular_header_(Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.http2_reject_pseudo_header_after_regular_header")),
       protocol_constraints_(stats, http2_options,
                             Runtime::runtimeFeatureEnabled(
                                 "envoy.reloadable_features.http2_flood_protection_active_streams")),
@@ -1041,7 +1053,8 @@ void ConnectionImpl::sendKeepalive() {
 void ConnectionImpl::encodeMetadata(const MetadataMapVector& metadata_map_vector,
                                     int32_t stream_id) {
   if (!allow_metadata_) {
-    ENVOY_BUG(false, "metadata not allowed on this connection");
+    stats_.metadata_dropped_.inc();
+    ENVOY_CONN_LOG(debug, "metadata not allowed on this connection, dropping", connection_);
     return;
   }
   NewMetadataEncoder& metadata_encoder = getMetadataEncoder();
@@ -1946,7 +1959,10 @@ ConnectionImpl::Http2Visitor::OnReadyToSendDataForStream(Http2StreamId stream_id
     if (stream->pending_trailers_to_encode_) {
       stream->submitTrailers(*stream->pending_trailers_to_encode_);
       stream->pending_trailers_to_encode_.reset();
-    } else {
+    } else if (!stream->trailers_submitted_ || !connection_->trailers_after_exhausted_window_) {
+      // The adapter may already hold trailers submitted while the body was drained but still
+      // open, e.g. when the last DATA frame exactly exhausted the flow-control window. Ending
+      // the stream here would make the adapter drop those trailers.
       end_stream = true;
     }
   }
@@ -2014,6 +2030,22 @@ bool ConnectionImpl::Http2Visitor::OnBeginHeadersForStream(Http2StreamId stream_
 OnHeaderResult ConnectionImpl::Http2Visitor::OnHeaderForStream(Http2StreamId stream_id,
                                                                absl::string_view name_view,
                                                                absl::string_view value_view) {
+  StreamImpl* stream = connection_->getStreamUnchecked(stream_id);
+  if (stream == nullptr) {
+    return OnHeaderResult::HEADER_RST_STREAM;
+  }
+  // oghttp2 does not check that pseudo-header fields precede regular fields (RFC 9113 section
+  // 8.3), and the header map does not preserve that order for later validation. nghttp2 rejects
+  // such header blocks before calling the visitor.
+  if (connection_->reject_pseudo_header_after_regular_header_) {
+    if (!HeaderUtility::isPseudoHeader(name_view)) {
+      stream->regular_header_received_ = true;
+    } else if (stream->regular_header_received_) {
+      ENVOY_CONN_LOG(debug, "pseudo-header {} after a regular header on stream {}",
+                     connection_->connection_, name_view, stream_id);
+      return OnHeaderResult::HEADER_FIELD_INVALID;
+    }
+  }
   // We use reference counting to avoid copying well-known header names.
   // For common HTTP/2 headers (e.g., :method, :path, :status), we reference Envoy's
   // static LowerCaseString objects instead of allocating and copying the name string.
@@ -2190,6 +2222,11 @@ ConnectionImpl::Http2Options::Http2Options(
       !PROTOBUF_GET_WRAPPED_OR_DEFAULT(http2_options, disallow_obs_text, false);
   if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.http2_include_cookies_in_limits")) {
     og_options_.enforce_max_header_list_bytes = true;
+  }
+  if (Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.http2_oghttp2_cap_data_frame_payload")) {
+    // Use the same value as nghttp2 to avoid window update frame flooding.
+    og_options_.max_outbound_data_frame_payload = 16u * 1024u;
   }
   if (!PROTOBUF_GET_WRAPPED_OR_DEFAULT(http2_options, enable_huffman_encoding, true)) {
     if (http2_options.has_hpack_table_size() && http2_options.hpack_table_size().value() == 0) {
@@ -2525,13 +2562,19 @@ ServerConnectionImpl::ServerConnectionImpl(
       should_send_go_away_on_dispatch_(overload_manager.getLoadShedPoint(
           Server::LoadShedPointName::get().H2ServerGoAwayOnDispatch)),
       should_send_go_away_and_close_on_dispatch_(overload_manager.getLoadShedPoint(
-          Server::LoadShedPointName::get().H2ServerGoAwayAndCloseOnDispatch)) {
+          Server::LoadShedPointName::get().H2ServerGoAwayAndCloseOnDispatch)),
+      should_reset_stream_on_begin_headers_(overload_manager.getLoadShedPoint(
+          Server::LoadShedPointName::get().H2ServerResetStreamOnBeginHeaders)) {
   ENVOY_LOG_ONCE_IF(trace, should_send_go_away_on_dispatch_ == nullptr,
                     "LoadShedPoint envoy.load_shed_points.http2_server_go_away_on_dispatch is not "
                     "found. Is it configured?");
   ENVOY_LOG_ONCE_IF(
       trace, should_send_go_away_and_close_on_dispatch_ == nullptr,
       "LoadShedPoint envoy.load_shed_points.http2_server_go_away_and_close_on_dispatch is not "
+      "found. Is it configured?");
+  ENVOY_LOG_ONCE_IF(
+      trace, should_reset_stream_on_begin_headers_ == nullptr,
+      "LoadShedPoint envoy.load_shed_points.http2_server_reset_stream_on_begin_headers is not "
       "found. Is it configured?");
   Http2Options h2_options(http2_options, max_request_headers_kb);
 
@@ -2565,9 +2608,15 @@ ServerConnectionImpl::ServerConnectionImpl(
 Status ServerConnectionImpl::onBeginHeaders(int32_t stream_id) {
   ASSERT(connection_.state() == Network::Connection::State::Open);
 
-  StreamImpl* stream_ptr = getStream(stream_id);
+  StreamImpl* stream_ptr = getStreamUnchecked(stream_id);
   if (stream_ptr != nullptr) {
     return stream_ptr->onBeginHeaders();
+  }
+  if (should_reset_stream_on_begin_headers_ != nullptr &&
+      should_reset_stream_on_begin_headers_->shouldShedLoad()) {
+    stats_.stream_refused_errors_.inc();
+    adapter_->SubmitRst(stream_id, http2::adapter::Http2ErrorCode::REFUSED_STREAM);
+    return okStatus();
   }
   ServerStreamImplPtr stream(new ServerStreamImpl(*this, per_stream_buffer_limit_));
   if (connection_.aboveHighWatermark()) {

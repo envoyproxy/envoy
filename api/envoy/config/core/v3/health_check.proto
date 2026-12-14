@@ -83,7 +83,7 @@ message HealthCheck {
     }
   }
 
-  // [#next-free-field: 15]
+  // [#next-free-field: 17]
   message HttpHealthCheck {
     option (udpa.annotations.versioning).previous_message_type =
         "envoy.api.v2.core.HealthCheck.HttpHealthCheck";
@@ -134,6 +134,21 @@ message HealthCheck {
       items {string {well_known_regex: HTTP_HEADER_NAME strict: false}}
     }];
 
+    // Specifies a list of HTTP response headers whose values are attached to the host after each
+    // complete health check response, and reported to the management server by HDS as string
+    // entries of :ref:`health_metadata
+    // <envoy_v3_api_field_service.health.v3.EndpointHealth.health_metadata>` keyed by the
+    // lower-cased header name. A header missing from the response has no entry, and the values of
+    // a header that appears more than once are joined with ``,``. The entries are replaced on
+    // every complete response, whatever its status, and removed when the health check fails
+    // without a complete response, such as on a connection failure or a timeout.
+    //
+    // The ``http_status_code`` name is reserved for the response status code that HDS reports
+    // and is rejected.
+    repeated string response_headers_to_metadata = 16 [(validate.rules).repeated = {
+      items {string {min_len: 1 well_known_regex: HTTP_HEADER_NAME strict: false}}
+    }];
+
     // Specifies a list of HTTP response statuses considered healthy. If provided, replaces default
     // 200-only policy - 200 must be included explicitly as needed. Ranges follow half-open
     // semantics of :ref:`Int64Range <envoy_v3_api_msg_type.v3.Int64Range>`. The start and end of each
@@ -152,8 +167,23 @@ message HealthCheck {
     // non-200 response will result in the host being marked unhealthy.
     repeated type.v3.Int64Range retriable_statuses = 12;
 
-    // Use specified application protocol for health checks.
+    // Use specified application protocol for health checks. With :ref:`use_alpn_protocol
+    // <envoy_v3_api_field_config.core.v3.HealthCheck.HttpHealthCheck.use_alpn_protocol>` this is
+    // the codec used when ALPN settles on neither ``h2`` nor ``http/1.1``.
     type.v3.CodecClientType codec_client_type = 10 [(validate.rules).enum = {defined_only: true}];
+
+    // Select the codec from the protocol negotiated by ALPN on the health check connection: HTTP/2
+    // when ``h2`` is negotiated, HTTP/1.1 when ``http/1.1`` is negotiated, and otherwise
+    // ``codec_client_type``, including when nothing is negotiated. With ``codec_client_type`` at
+    // its default this is the same mapping as the cluster's :ref:`auto_config
+    // <envoy_v3_api_field_extensions.upstreams.http.v3.HttpProtocolOptions.auto_config>`. Like
+    // ``auto_config``, it requires a transport socket that supports ALPN such as TLS and is
+    // rejected on a cluster whose transport sockets do not, unless the
+    // ``config.do_not_validate_alpn_support`` runtime key is set, as for ``auto_config``. It
+    // cannot be combined with ``codec_client_type`` ``HTTP3``. See :ref:`tls_options
+    // <envoy_v3_api_field_config.core.v3.HealthCheck.tls_options>` for what the connection
+    // advertises.
+    bool use_alpn_protocol = 15;
 
     // An optional service name parameter which is used to validate the identity of
     // the health checked cluster using a :ref:`StringMatcher
@@ -260,7 +290,10 @@ message HealthCheck {
     // Specifies the ALPN protocols for health check connections. This is useful if the
     // corresponding upstream is using ALPN-based :ref:`FilterChainMatch
     // <envoy_v3_api_msg_config.listener.v3.FilterChainMatch>` along with different protocols for health checks
-    // versus data connections. If empty, no ALPN protocols will be set on health check connections.
+    // versus data connections. If empty, health check connections advertise the ALPN protocols of
+    // the cluster's TLS context, if any. With :ref:`use_alpn_protocol
+    // <envoy_v3_api_field_config.core.v3.HealthCheck.HttpHealthCheck.use_alpn_protocol>`,
+    // the negotiated protocol selects the health check codec.
     repeated string alpn_protocols = 1;
   }
 

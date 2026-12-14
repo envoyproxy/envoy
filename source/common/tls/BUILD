@@ -137,6 +137,7 @@ envoy_cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":ssl_handshaker_lib",
+        ":utility_lib",
         "//envoy/secret:secret_callbacks_interface",
         "//envoy/secret:secret_provider_interface",
         "//envoy/server:transport_socket_config_interface",
@@ -152,6 +153,7 @@ envoy_cc_library(
         "//source/common/ssl:certificate_validation_context_config_impl_lib",
         "//source/common/ssl:ssl_lib",
         "//source/common/ssl:tls_certificate_config_impl_lib",
+        "@abseil-cpp//absl/strings",
         "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",
     ],
 )
@@ -188,8 +190,6 @@ envoy_cc_library(
         ":cert_compression_lib",
         ":stats_lib",
         ":utility_lib",
-        "//envoy/singleton:instance_interface",
-        "//envoy/singleton:manager_interface",
         "//envoy/ssl:context_config_interface",
         "//envoy/ssl:context_interface",
         "//envoy/ssl:context_manager_interface",
@@ -210,6 +210,7 @@ envoy_cc_library(
         "//source/common/tls/cert_validator:cert_validator_lib",
         "//source/common/tls/private_key:private_key_manager_lib",
         "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:inlined_vector",
         "@abseil-cpp//absl/container:node_hash_set",
         "@abseil-cpp//absl/strings:string_view",
         "@abseil-cpp//absl/synchronization",
@@ -236,7 +237,10 @@ envoy_cc_library(
     ],
     deps = [
         ":context_lib",
+        "//source/common/common:byte_order_lib",
+        "//source/common/runtime:runtime_features_lib",
         "//source/common/tls/ocsp:ocsp_lib",
+        "@abseil-cpp//absl/algorithm:container",
         "@abseil-cpp//absl/types:span",
         "@envoy_api//envoy/admin/v3:pkg_cc_proto",
         "@envoy_api//envoy/type/matcher/v3:pkg_cc_proto",
@@ -250,10 +254,41 @@ envoy_cc_library(
     hdrs = ["stats.h"],
     external_deps = ["ssl"],
     deps = [
+        "//envoy/server:factory_context_interface",
+        "//envoy/singleton:instance_interface",
+        "//envoy/singleton:manager_interface",
         "//envoy/stats:stats_interface",
         "//envoy/stats:stats_macros",
+        "//source/common/config:well_known_names",
         "//source/common/stats:symbol_table_lib",
         "//source/common/stats:utility_lib",
+    ],
+)
+
+envoy_cc_library(
+    name = "ja3_fingerprint_lib",
+    srcs = ["ja3_fingerprint.cc"],
+    hdrs = ["ja3_fingerprint.h"],
+    external_deps = ["ssl"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":ja4_fingerprint_lib",
+        "//source/common/common:hex_lib",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+envoy_cc_library(
+    name = "ja4_fingerprint_lib",
+    srcs = ["ja4_fingerprint.cc"],
+    hdrs = ["ja4_fingerprint.h"],
+    external_deps = ["ssl"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//source/common/common:hex_lib",
+        "//source/common/runtime:runtime_features_lib",
     ],
 )
 
@@ -265,17 +300,25 @@ envoy_cc_library(
     ],
     external_deps = ["ssl"],
     deps = [
+        "//envoy/singleton:instance_interface",
+        "//envoy/singleton:manager_interface",
         "//envoy/ssl:tls_certificate_config_interface",
         "//source/common/common:assert_lib",
         "//source/common/common:empty_string",
         "//source/common/common:fmt_lib",
         "//source/common/common:hex_lib",
+        "//source/common/common:minimal_logger_lib",
         "//source/common/common:safe_memcpy_lib",
+        "//source/common/common:thread_lib",
         "//source/common/common:utility_lib",
+        "//source/common/crypto:utility_lib",
         "//source/common/network:address_lib",
         "//source/common/ssl:ssl_lib",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/functional:function_ref",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/synchronization",
         "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",
     ],
 )

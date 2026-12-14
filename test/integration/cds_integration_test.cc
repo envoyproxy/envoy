@@ -472,6 +472,55 @@ TEST_P(CdsIntegrationTest, CdsClusterWithThreadAwareLbCycleUpDownUp) {
   cleanupUpstreamAndDownstream();
 }
 
+// Only the unified SotW mux reuses unchanged decodes.
+class CdsUnifiedSotwIntegrationTest : public CdsIntegrationTest {};
+
+INSTANTIATE_TEST_SUITE_P(
+    IpVersionsClientTypeUnifiedSotwDeferredCluster, CdsUnifiedSotwIntegrationTest,
+    testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                     testing::ValuesIn(TestEnvironment::getsGrpcVersionsForTest()),
+                     testing::Values(Grpc::SotwOrDelta::UnifiedSotw), testing::Values(true, false)),
+    Grpc::DeltaSotwDeferredClustersIntegrationParamTest::protocolTestParamsToString);
+
+// With reuse_unchanged_resources set, re-sending a byte-identical resource set reuses its decode
+// and keeps the clusters serving, and a later update that adds a cluster next to the unchanged one
+// is applied.
+TEST_P(CdsUnifiedSotwIntegrationTest, ReuseUnchangedResourcesIdenticalResendThenAddCluster) {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    bootstrap.mutable_dynamic_resources()
+        ->mutable_cds_config()
+        ->mutable_api_config_source()
+        ->set_reuse_unchanged_resources(true);
+  });
+  testRouterHeaderOnlyRequestAndResponse(nullptr, UpstreamIndex1, "/cluster1");
+  cleanupUpstreamAndDownstream();
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+
+  const uint64_t added = test_server_->counter("cluster_manager.cluster_added")->value();
+  const uint64_t modified = test_server_->counter("cluster_manager.cluster_modified")->value();
+  const uint64_t updates = test_server_->counter("cluster_manager.cds.update_success")->value();
+  const std::string reuse_hits = "cluster_manager.cds.control_plane.resource_reuse_hit";
+  const uint64_t hits = test_server_->counter(reuse_hits)->value();
+
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "55", {}, {}, {}));
+  sendClusterDiscoveryResponse({cluster1_}, {cluster1_}, {}, "56");
+  test_server_->waitForCounter("cluster_manager.cds.update_success", Ge(updates + 1));
+  EXPECT_EQ(added, test_server_->counter("cluster_manager.cluster_added")->value());
+  EXPECT_EQ(modified, test_server_->counter("cluster_manager.cluster_modified")->value());
+  EXPECT_EQ(hits + 1, test_server_->counter(reuse_hits)->value());
+
+  testRouterHeaderOnlyRequestAndResponse(nullptr, UpstreamIndex1, "/cluster1");
+  cleanupUpstreamAndDownstream();
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "56", {}, {}, {}));
+  sendClusterDiscoveryResponse({cluster1_, cluster2_}, {cluster2_}, {}, "57");
+  test_server_->waitForGauge("cluster_manager.active_clusters", Ge(3));
+
+  testRouterHeaderOnlyRequestAndResponse(nullptr, UpstreamIndex2, "/cluster2");
+  cleanupUpstreamAndDownstream();
+}
+
 // Tests adding a cluster, adding another, then removing the first.
 TEST_P(CdsIntegrationTest, TwoClusters) {
   // Calls our initialize(), which includes establishing a listener, route, and cluster.

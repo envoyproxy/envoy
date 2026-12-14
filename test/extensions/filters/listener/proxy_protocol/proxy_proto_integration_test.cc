@@ -6,6 +6,8 @@
 #include "envoy/extensions/filters/network/tcp_proxy/v3/tcp_proxy.pb.h"
 
 #include "source/common/buffer/buffer_impl.h"
+#include "source/common/runtime/runtime_features.h"
+#include "source/common/stats/thread_local_store.h"
 
 #include "test/test_common/network_utility.h"
 #include "test/test_common/printers.h"
@@ -38,6 +40,15 @@ insertProxyProtocolFilterConfigModifier(envoy::config::bootstrap::v3::Bootstrap&
 ProxyProtoIntegrationTest::ProxyProtoIntegrationTest()
     : HttpIntegrationTest(Http::CodecType::HTTP1, GetParam()) {
   config_helper_.addConfigModifier(insertProxyProtocolFilterConfigModifier);
+}
+
+void ProxyProtoIntegrationTest::initialize() {
+  config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                    explicitTags() ? "true" : "false");
+  HttpIntegrationTest::initialize();
+  auto* store = dynamic_cast<Stats::ThreadLocalStoreImpl*>(&test_server_->statStore());
+  ASSERT_NE(store, nullptr);
+  EXPECT_EQ(store->useExplicitTags(), explicitTags());
 }
 
 INSTANTIATE_TEST_SUITE_P(IpVersions, ProxyProtoIntegrationTest,
@@ -209,6 +220,15 @@ ProxyProtoTcpIntegrationTest::ProxyProtoTcpIntegrationTest()
     : BaseIntegrationTest(GetParam(), ConfigHelper::tcpProxyConfig()) {
   config_helper_.addConfigModifier(insertProxyProtocolFilterConfigModifier);
   config_helper_.renameListener("tcp_proxy");
+}
+
+void ProxyProtoTcpIntegrationTest::initialize() {
+  config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                    explicitTags() ? "true" : "false");
+  BaseIntegrationTest::initialize();
+  auto* store = dynamic_cast<Stats::ThreadLocalStoreImpl*>(&test_server_->statStore());
+  ASSERT_NE(store, nullptr);
+  EXPECT_EQ(store->useExplicitTags(), explicitTags());
 }
 
 INSTANTIATE_TEST_SUITE_P(IpVersions, ProxyProtoTcpIntegrationTest,

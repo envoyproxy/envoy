@@ -3,6 +3,8 @@
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
 #include "envoy/extensions/request_id/uuid/v3/uuid.pb.h"
 
+#include "source/common/stream_info/filter_state_impl.h"
+#include "source/common/stream_info/internal_connection_tunnel_state.h"
 #include "source/common/tcp_proxy/tcp_proxy.h"
 #include "source/common/tcp_proxy/upstream.h"
 
@@ -47,6 +49,15 @@ public:
     }
     EXPECT_CALL(stream_encoder_options_, enableHalfClose()).Times(AnyNumber());
     tcp_proxy_.mutable_tunneling_config()->set_hostname("default.host.com:443");
+  }
+
+  std::shared_ptr<StreamInfo::InternalConnectionTunnelState> enableResponsePublication() {
+    tcp_proxy_.mutable_tunneling_config()->set_propagate_response_headers(true);
+    auto state = std::make_shared<StreamInfo::InternalConnectionTunnelState>();
+    downstream_stream_info_.filterState()->setData(
+        StreamInfo::InternalConnectionTunnelState::serverKey(), state,
+        StreamInfo::FilterState::Connection);
+    return state;
   }
 
   void setupUpstream() {
@@ -100,17 +111,121 @@ TEST_P(HttpUpstreamTest, WriteDownstream) {
 }
 
 TEST_P(HttpUpstreamTest, InvalidUpgradeWithEarlyFin) {
+  auto tunnel_state = enableResponsePublication();
   this->setupUpstream();
   EXPECT_CALL(this->callbacks_, onEvent(_));
   Http::ResponseHeaderMapPtr headers{new Http::TestResponseHeaderMapImpl{{":status", "200"}}};
   this->upstream_->responseDecoder().decodeHeaders(std::move(headers), true);
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(tunnel_state->getField(":status")));
+  EXPECT_EQ(nullptr, tunnel_state->serializeAsProto());
 }
 
 TEST_P(HttpUpstreamTest, InvalidUpgradeWithNon200) {
+  auto tunnel_state = enableResponsePublication();
   this->setupUpstream();
   EXPECT_CALL(this->callbacks_, onEvent(_));
   Http::ResponseHeaderMapPtr headers{new Http::TestResponseHeaderMapImpl{{":status", "301"}}};
   this->upstream_->responseDecoder().decodeHeaders(std::move(headers), false);
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(tunnel_state->getField(":status")));
+  EXPECT_EQ(nullptr, tunnel_state->serializeAsProto());
+}
+
+// The outer request uses the client side of an internal connection. Only a successful,
+// still-open tunnel may publish information to that connection's access logs.
+TEST_P(HttpUpstreamTest, PublishesEstablishedTunnelHeaders) {
+  auto tunnel_state = enableResponsePublication();
+  setupUpstream();
+  Http::ResponseHeaderMapPtr headers{
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-destination-ip", "192.0.2.1"}}};
+  upstream_->responseDecoder().decodeHeaders(std::move(headers), false);
+  // Readers reach the headers through the shared tunnel state, which holds the same header map as
+  // the existing propagate_response_headers object.
+  EXPECT_TRUE(tunnel_state->hasFieldSupport());
+  const absl::string_view ip =
+      absl::get<absl::string_view>(tunnel_state->getField("X-Destination-IP"));
+  EXPECT_EQ("192.0.2.1", ip);
+  EXPECT_NE(nullptr, tunnel_state->serializeAsProto());
+  const auto* response =
+      downstream_stream_info_.filterState()->getDataReadOnly<TunnelResponseHeaders>(
+          TunnelResponseHeaders::key());
+  ASSERT_NE(nullptr, response);
+  const auto values = response->value().get(Http::LowerCaseString("x-destination-ip"));
+  ASSERT_EQ(1, values.size());
+  EXPECT_EQ(ip.data(), values[0]->value().getStringView().data());
+}
+
+TEST_P(HttpUpstreamTest, DoesNotPublishTunnelHeadersByDefault) {
+  auto tunnel_state = std::make_shared<StreamInfo::InternalConnectionTunnelState>();
+  downstream_stream_info_.filterState()->setData(
+      StreamInfo::InternalConnectionTunnelState::serverKey(), tunnel_state,
+      StreamInfo::FilterState::LifeSpan::Connection);
+  setupUpstream();
+  Http::ResponseHeaderMapPtr headers{new Http::TestResponseHeaderMapImpl{{":status", "200"}}};
+  upstream_->responseDecoder().decodeHeaders(std::move(headers), false);
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(tunnel_state->getField(":status")));
+  EXPECT_EQ(nullptr, tunnel_state->serializeAsProto());
+  EXPECT_FALSE(
+      downstream_stream_info_.filterState()->hasDataWithName(TunnelResponseHeaders::key()));
+}
+
+TEST(InternalConnectionTunnelStateTest, MissingAndRepeatedFieldsAreAbsent) {
+  Http::ResponseHeaderMapPtr headers{new Http::TestResponseHeaderMapImpl{
+      {":status", "200"}, {"x-ip", "192.0.2.1"}, {"x-ip", "192.0.2.2"}, {"x-empty", ""}}};
+  StreamInfo::InternalConnectionTunnelState state;
+  state.setResponseHeaders(std::make_shared<TunnelResponseHeaders>(std::move(headers)));
+  EXPECT_TRUE(state.hasFieldSupport());
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(state.getField("missing")));
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(state.getField("x-ip")));
+  EXPECT_EQ("", absl::get<absl::string_view>(state.getField("x-empty")));
+}
+
+// The downstream propagate_response_headers object keeps its existing behavior: no field access.
+TEST(TunnelResponseHeadersTest, HasNoFieldSupport) {
+  TunnelResponseHeaders response(Http::ResponseHeaderMapPtr{
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-ip", "192.0.2.1"}}});
+  EXPECT_FALSE(response.hasFieldSupport());
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(response.getField("x-ip")));
+}
+
+TEST(TunnelingConfigHelperImplTest, SharesTheHeaderObjectAndPreservesFailureDiagnostics) {
+  NiceMock<Server::Configuration::MockFactoryContext> context;
+  NiceMock<Stats::MockStore> store;
+  TcpProxy config;
+  auto* tunneling = config.mutable_tunneling_config();
+  tunneling->set_hostname("example.com:443");
+  tunneling->set_propagate_response_headers(true);
+  TunnelingConfigHelperImpl helper(store.mockScope(), config, context);
+  auto server = std::make_shared<StreamInfo::FilterStateImpl>(StreamInfo::FilterState::Connection);
+
+  // The option is harmless on a normal TCP listener, which has no shared tunnel state.
+  Http::ResponseHeaderMapPtr ordinary{new Http::TestResponseHeaderMapImpl{{":status", "200"}}};
+  helper.propagateResponseHeaders(std::move(ordinary), server, true);
+  EXPECT_TRUE(server->hasDataWithName(TunnelResponseHeaders::key()));
+  auto tunnel_state = std::make_shared<StreamInfo::InternalConnectionTunnelState>();
+  server->setData(StreamInfo::InternalConnectionTunnelState::serverKey(), tunnel_state,
+                  StreamInfo::FilterState::Connection);
+  Http::ResponseHeaderMapPtr failed{new Http::TestResponseHeaderMapImpl{{":status", "503"}}};
+  helper.propagateResponseHeaders(std::move(failed), server, false);
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(tunnel_state->getField(":status")));
+  EXPECT_EQ(std::nullopt, tunnel_state->serializeAsString());
+  EXPECT_EQ(nullptr, tunnel_state->serializeAsProto());
+  EXPECT_EQ("503", server->getDataReadOnly<TunnelResponseHeaders>(TunnelResponseHeaders::key())
+                       ->value()
+                       .get(Http::Headers::get().Status)[0]
+                       ->value()
+                       .getStringView());
+  Http::ResponseHeaderMapPtr accepted{new Http::TestResponseHeaderMapImpl{{":status", "200"}}};
+  helper.propagateResponseHeaders(std::move(accepted), server, true);
+  // Both readers see the same header map, without a copy.
+  const absl::string_view status = absl::get<absl::string_view>(tunnel_state->getField(":status"));
+  EXPECT_EQ("200", status);
+  EXPECT_EQ(status.data(),
+            server->getDataReadOnly<TunnelResponseHeaders>(TunnelResponseHeaders::key())
+                ->value()
+                .get(Http::Headers::get().Status)[0]
+                ->value()
+                .getStringView()
+                .data());
 }
 
 TEST_P(HttpUpstreamTest, ReadDisable) {
@@ -147,7 +262,7 @@ TEST_P(HttpUpstreamTest, UpstreamReset) {
   EXPECT_EQ(this->upstream_->detectedCloseType(), StreamInfo::DetectedCloseType::Normal);
 }
 
-// Remote-originated reset reasons should produce RemoteClose (default behavior).
+// Remote-originated reset reasons should produce RemoteClose.
 TEST_P(HttpUpstreamTest, UpstreamRemoteResetProducesRemoteClose) {
   this->setupUpstream();
   testing::Mock::VerifyAndClearExpectations(&this->encoder_);
@@ -160,6 +275,7 @@ TEST_P(HttpUpstreamTest, UpstreamRemoteResetProducesRemoteClose) {
       Http::StreamResetReason::RemoteReset,
       Http::StreamResetReason::RemoteRefusedStreamReset,
       Http::StreamResetReason::RemoteConnectionFailure,
+      Http::StreamResetReason::RemoteResetNoError,
   };
 
   for (const auto reason : remote_reasons) {
@@ -202,19 +318,6 @@ TEST_P(HttpUpstreamTest, UpstreamLocalResetProducesLocalClose) {
   }
 }
 
-// When the runtime guard is disabled, all reset reasons (including remote) should produce
-// LocalClose with Normal close type.
-TEST_P(HttpUpstreamTest, UpstreamResetWithGuardDisabled) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.map_http_stream_reset_to_tcp_rst", "false"}});
-  this->setupUpstream();
-  EXPECT_CALL(this->encoder_.stream_, resetStream(_)).Times(0);
-  EXPECT_CALL(this->callbacks_, onEvent(Network::ConnectionEvent::LocalClose));
-  this->upstream_->onResetStream(Http::StreamResetReason::RemoteReset, "");
-  EXPECT_EQ(this->upstream_->detectedCloseType(), StreamInfo::DetectedCloseType::Normal);
-}
-
 TEST_P(HttpUpstreamTest, UpstreamRemoteResetAfterStreamCompleteProducesLocalClose) {
   this->setupUpstream();
   testing::Mock::VerifyAndClearExpectations(&this->encoder_);
@@ -223,15 +326,22 @@ TEST_P(HttpUpstreamTest, UpstreamRemoteResetAfterStreamCompleteProducesLocalClos
   EXPECT_CALL(this->encoder_, http1StreamEncoderOptions()).Times(AnyNumber());
   EXPECT_CALL(this->encoder_, enableTcpTunneling()).Times(AnyNumber());
 
-  // Simulate stream already completed normally via half-close path.
   EXPECT_CALL(this->callbacks_, onEvent(_)).Times(AnyNumber());
-  this->upstream_->doneReading();
 
-  // Remote reset after completion should NOT produce RST.
-  EXPECT_CALL(this->encoder_.stream_, resetStream(_)).Times(0);
-  EXPECT_CALL(this->callbacks_, onEvent(Network::ConnectionEvent::LocalClose));
-  this->upstream_->onResetStream(Http::StreamResetReason::RemoteReset, "");
-  EXPECT_EQ(this->upstream_->detectedCloseType(), StreamInfo::DetectedCloseType::Normal);
+  const Http::StreamResetReason remote_reasons[] = {
+      Http::StreamResetReason::RemoteReset,
+      Http::StreamResetReason::RemoteRefusedStreamReset,
+      Http::StreamResetReason::RemoteConnectionFailure,
+      Http::StreamResetReason::RemoteResetNoError,
+  };
+  for (const auto reason : remote_reasons) {
+    this->setupUpstream();
+    this->upstream_->doneReading();
+    EXPECT_CALL(this->encoder_.stream_, resetStream(_)).Times(0);
+    EXPECT_CALL(this->callbacks_, onEvent(Network::ConnectionEvent::LocalClose));
+    this->upstream_->onResetStream(reason, "");
+    EXPECT_EQ(this->upstream_->detectedCloseType(), StreamInfo::DetectedCloseType::Normal);
+  }
 }
 
 TEST_P(HttpUpstreamTest, UpstreamRemoteResetBeforeStreamCompleteProducesRemoteClose) {
@@ -480,14 +590,14 @@ TEST_P(HttpUpstreamRequestEncoderTest, RequestIdGeneratedWhenEnabled) {
   this->setupUpstream();
 
   EXPECT_CALL(this->encoder_, encodeHeaders(_, false))
-      .WillOnce(Invoke([&](const Http::RequestHeaderMap& headers, bool) {
+      .WillOnce([&](const Http::RequestHeaderMap& headers, bool) {
         const auto* rid = headers.RequestId();
         EXPECT_NE(rid, nullptr);
         if (rid != nullptr) {
           EXPECT_FALSE(rid->value().empty());
         }
         return Http::okStatus();
-      }));
+      });
 
   this->upstream_->setRequestEncoder(this->encoder_, false);
 }
@@ -522,22 +632,22 @@ TEST_P(HttpUpstreamRequestEncoderTest, RequestIdHeaderOverrideAndMetadataKeyOver
   this->setupUpstream();
 
   EXPECT_CALL(this->encoder_, encodeHeaders(_, false))
-      .WillOnce(Invoke([&](const Http::RequestHeaderMap& headers, bool) {
+      .WillOnce([&](const Http::RequestHeaderMap& headers, bool) {
         // The default x-request-id should be removed if a custom header is configured.
         EXPECT_EQ(nullptr, headers.RequestId());
         const auto custom = headers.get(Http::LowerCaseString("x-rid"));
         EXPECT_EQ(1, custom.size());
         EXPECT_FALSE(custom[0]->value().empty());
         return Http::okStatus();
-      }));
+      });
 
   EXPECT_CALL(this->downstream_stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(Invoke([](absl::string_view ns, const Protobuf::Struct& st) {
+      .WillOnce([](absl::string_view ns, const Protobuf::Struct& st) {
         EXPECT_EQ(ns, "envoy.filters.network.tcp_proxy");
         const auto& fields = st.fields();
         auto it = fields.find("rid");
         EXPECT_TRUE(it != fields.end());
-      }));
+      });
 
   this->upstream_->setRequestEncoder(this->encoder_, false);
 }
@@ -743,6 +853,15 @@ public:
     tcp_proxy_.mutable_tunneling_config()->set_hostname("default.host.com:443");
   }
 
+  std::shared_ptr<StreamInfo::InternalConnectionTunnelState> enableResponsePublication() {
+    tcp_proxy_.mutable_tunneling_config()->set_propagate_response_headers(true);
+    auto state = std::make_shared<StreamInfo::InternalConnectionTunnelState>();
+    downstream_stream_info_.filterState()->setData(
+        StreamInfo::InternalConnectionTunnelState::serverKey(), state,
+        StreamInfo::FilterState::Connection);
+    return state;
+  }
+
   void setup() {
     tunnel_config_ = std::make_unique<TunnelingConfigHelperImpl>(scope_, tcp_proxy_, context_);
     conn_pool_ = std::make_unique<HttpConnPool>(nullptr, cluster_, &lb_context_, *tunnel_config_,
@@ -804,6 +923,7 @@ TEST_F(CombinedUpstreamTest, RouterFilterInterface) {
   EXPECT_EQ(this->upstream_->downstreamResponseStarted(), false);
   EXPECT_EQ(this->upstream_->downstreamEndStream(), false);
   EXPECT_EQ(this->upstream_->attemptCount(), 0);
+  EXPECT_FALSE(this->upstream_->routeUpstreamLocalReplyThroughFilterChain());
 }
 
 TEST_F(CombinedUpstreamTest, WriteUpstream) {
@@ -851,17 +971,45 @@ TEST_F(CombinedUpstreamTest, WriteDownstream) {
 }
 
 TEST_F(CombinedUpstreamTest, InvalidUpgradeWithEarlyFin) {
+  auto tunnel_state = enableResponsePublication();
   this->setup();
   EXPECT_CALL(this->callbacks_, onEvent(_));
   Http::ResponseHeaderMapPtr headers{new Http::TestResponseHeaderMapImpl{{":status", "200"}}};
   this->upstream_->responseDecoder().decodeHeaders(std::move(headers), true);
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(tunnel_state->getField(":status")));
+  EXPECT_EQ(nullptr, tunnel_state->serializeAsProto());
 }
 
 TEST_F(CombinedUpstreamTest, InvalidUpgradeWithNon200) {
+  auto tunnel_state = enableResponsePublication();
   this->setup();
   EXPECT_CALL(this->callbacks_, onEvent(_));
   Http::ResponseHeaderMapPtr headers{new Http::TestResponseHeaderMapImpl{{":status", "301"}}};
   this->upstream_->responseDecoder().decodeHeaders(std::move(headers), false);
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(tunnel_state->getField(":status")));
+  EXPECT_EQ(nullptr, tunnel_state->serializeAsProto());
+}
+
+TEST_F(CombinedUpstreamTest, PublishesEstablishedTunnelHeaders) {
+  auto tunnel_state = enableResponsePublication();
+  setup();
+  Http::ResponseHeaderMapPtr headers{
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-destination-ip", "192.0.2.1"}}};
+  upstream_->responseDecoder().decodeHeaders(std::move(headers), false);
+  // Readers reach the headers through the shared tunnel state, which holds the same header map as
+  // the existing propagate_response_headers object.
+  EXPECT_TRUE(tunnel_state->hasFieldSupport());
+  const absl::string_view ip =
+      absl::get<absl::string_view>(tunnel_state->getField("X-Destination-IP"));
+  EXPECT_EQ("192.0.2.1", ip);
+  EXPECT_NE(nullptr, tunnel_state->serializeAsProto());
+  const auto* response =
+      downstream_stream_info_.filterState()->getDataReadOnly<TunnelResponseHeaders>(
+          TunnelResponseHeaders::key());
+  ASSERT_NE(nullptr, response);
+  const auto values = response->value().get(Http::LowerCaseString("x-destination-ip"));
+  ASSERT_EQ(1, values.size());
+  EXPECT_EQ(ip.data(), values[0]->value().getStringView().data());
 }
 
 TEST_F(CombinedUpstreamTest, ReadDisable) {
@@ -951,6 +1099,70 @@ TEST_F(CombinedUpstreamTest, UpstreamTrailersMarksDoneReading) {
   this->upstream_->doneWriting();
   Http::ResponseTrailerMapPtr trailers{new Http::TestResponseTrailerMapImpl{{"key", "value"}}};
   this->upstream_->responseDecoder().decodeTrailers(std::move(trailers));
+}
+
+// TCP tunneling opts out of routing upstream HTTP filter local replies through the upstream filter
+// chain. The local reply goes to the decoder filter callbacks of the TCP proxy filter and does not
+// reach CombinedUpstream as a tunnel response.
+TEST_F(CombinedUpstreamTest, UpstreamFilterLocalReplyGoesToDecoderFilterCallbacks) {
+  class HostRejectingFilter : public Http::StreamDecoderFilter, public Http::UpstreamCallbacks {
+  public:
+    // Http::StreamDecoderFilter
+    void onDestroy() override {}
+    Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap&, bool) override {
+      return Http::FilterHeadersStatus::Continue;
+    }
+    Http::FilterDataStatus decodeData(Buffer::Instance&, bool) override {
+      return Http::FilterDataStatus::Continue;
+    }
+    Http::FilterTrailersStatus decodeTrailers(Http::RequestTrailerMap&) override {
+      return Http::FilterTrailersStatus::Continue;
+    }
+    void setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) override {
+      callbacks_ = &callbacks;
+      callbacks_->upstreamCallbacks()->addUpstreamCallbacks(*this);
+    }
+
+    // Http::UpstreamCallbacks
+    void onHostSelected(const Upstream::HostDescriptionConstSharedPtr&) override {
+      callbacks_->sendLocalReply(Http::Code::Forbidden, "rejected", nullptr, std::nullopt,
+                                 "host_rejected");
+    }
+    void onUpstreamConnectionEstablished() override {}
+
+    Http::StreamDecoderFilterCallbacks* callbacks_{};
+  };
+
+  auto rejecting_filter = std::make_shared<HostRejectingFilter>();
+  EXPECT_CALL(*decoder_callbacks_.cluster_info_, createFilterChain(_))
+      .WillOnce([rejecting_filter](Http::FilterChainFactoryCallbacks& callbacks) {
+        callbacks.setFilterConfigName("rejecting_filter");
+        callbacks.addStreamDecoderFilter(rejecting_filter);
+        return false;
+      });
+
+  tunnel_config_ = std::make_unique<TunnelingConfigHelperImpl>(scope_, tcp_proxy_, context_);
+  conn_pool_ = std::make_unique<HttpConnPool>(nullptr, cluster_, &lb_context_, *tunnel_config_,
+                                              callbacks_, decoder_callbacks_,
+                                              Http::CodecType::HTTP2, downstream_stream_info_);
+  upstream_ = std::make_unique<CombinedUpstream>(*conn_pool_, callbacks_, decoder_callbacks_,
+                                                 *tunnel_config_, downstream_stream_info_);
+  auto mock_conn_pool = std::make_unique<NiceMock<Router::MockGenericConnPool>>();
+  auto* mock_conn_pool_raw = mock_conn_pool.get();
+  config_ = std::make_shared<Config>(tcp_proxy_, factory_context_);
+  filter_ =
+      std::make_unique<Filter>(config_, factory_context_.serverFactoryContext().clusterManager());
+  filter_->initializeReadFilterCallbacks(filter_callbacks_);
+  upstream_->setRouterUpstreamRequest(std::make_unique<Router::UpstreamRequest>(
+      *upstream_, std::move(mock_conn_pool), false, true, true));
+
+  EXPECT_CALL(*mock_conn_pool_raw, newStream(_)).Times(0);
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::Forbidden, _, _, _, testing::Eq("host_rejected")))
+      .WillOnce([] {});
+  EXPECT_CALL(callbacks_, onEvent(_)).Times(0);
+  EXPECT_CALL(callbacks_, onUpstreamData(_, _)).Times(0);
+  upstream_->newStream(*filter_);
 }
 
 } // namespace

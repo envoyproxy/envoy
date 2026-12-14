@@ -253,6 +253,21 @@ public:
                                                             uint32_t port);
 
   /**
+   * The original destination of an accepted socket and how the lookup found it.
+   */
+  struct OriginalDstLookup {
+    // The original destination, or nullptr if not available.
+    Address::InstanceConstSharedPtr address;
+    // The errno of the failed SO_ORIGINAL_DST lookup, or 0 if the lookup succeeded, did not run or
+    // returned an address that could not be read. A build without `SOL_IP`, such as on macOS,
+    // reports `ENOPROTOOPT`.
+    int lookup_errno{0};
+    // Whether the address is the local address of a transparent socket, which stands in for a
+    // failed SO_ORIGINAL_DST lookup.
+    bool transparent{false};
+  };
+
+  /**
    * Retrieve the original destination address from an accepted socket.
    * The address (IP and port) may be not local and the port may differ from
    * the listener port if the packets were redirected using iptables
@@ -260,6 +275,15 @@ public:
    * @return the original destination or nullptr if not available.
    */
   static Address::InstanceConstSharedPtr getOriginalDst(Socket& sock);
+
+  /**
+   * Retrieve the original destination address from an accepted socket, as getOriginalDst() does,
+   * with the errno of a failed SO_ORIGINAL_DST lookup and whether a transparent socket's local
+   * address stands in for it.
+   * @param sock is accepted socket
+   * @return the original destination and how the lookup found it.
+   */
+  static OriginalDstLookup lookupOriginalDst(Socket& sock);
 
   /**
    * Converts IPv6 absl::uint128 in network byte order to host byte order.
@@ -368,7 +392,7 @@ public:
   /**
    * Changes the calling thread's network namespace to the one referenced by the file at `netns`,
    * calls the function `f`, and returns its result after switching back to the original network
-   * namespace.
+   * namespace. It also switches back if `f` throws.
    *
    * @param f the function to execute in the specified network namespace.
    * @param netns filepath referencing the network namespace in which `f` is executed.
@@ -391,16 +415,17 @@ public:
       return absl::InternalError(fmt::format("failed to open netns file {}: {}", curr_netns_file,
                                              errorDetails(og_netns_fd_result.errno_)));
     }
-    Cleanup cleanup_og_fd([&og_netns_fd, &posix]() { posix.close(og_netns_fd); });
+    Cleanup cleanup_og_fd([og_netns_fd, &posix]() { posix.close(og_netns_fd); });
 
     // Open the fd for the network namespace we want the socket in.
     auto netns_fd_result = posix.open(netns, O_RDONLY);
     const int netns_fd = netns_fd_result.return_value_;
-    if (netns_fd <= 0) {
+    // 0 is a valid file descriptor, e.g. when stdin is closed.
+    if (netns_fd < 0) {
       return absl::InternalError(fmt::format("failed to open netns file {}: {}", netns,
                                              errorDetails(netns_fd_result.errno_)));
     }
-    Cleanup cleanup_netns_fd([&posix, &netns_fd]() { posix.close(netns_fd); });
+    Cleanup cleanup_netns_fd([&posix, netns_fd]() { posix.close(netns_fd); });
 
     // Change the network namespace of this thread.
     auto setns_result = Api::LinuxOsSysCallsSingleton().get().setns(netns_fd, CLONE_NEWNET);
@@ -409,18 +434,21 @@ public:
                                              netns_fd, errorDetails(errno)));
     }
 
+    // Restore the original network namespace even if `f` throws.
+    Cleanup restore_og_netns([og_netns_fd, netns_fd]() {
+      const auto restore_result =
+          Api::LinuxOsSysCallsSingleton().get().setns(og_netns_fd, CLONE_NEWNET);
+
+      // If we cannot jump back into the original network namespace, this is an unrecoverable
+      // error. It would leave the current thread in another network namespace indefinitely, so we
+      // cannot continue running in that state.
+      RELEASE_ASSERT(restore_result.return_value_ == 0,
+                     fmt::format("failed to restore original netns (fd={}): {}", netns_fd,
+                                 errorDetails(errno)));
+    });
+
     // Calling function from the specified network namespace.
     auto result = std::forward<Func>(f)();
-
-    // Restore the original network namespace before returning the function result.
-    setns_result = Api::LinuxOsSysCallsSingleton().get().setns(og_netns_fd, CLONE_NEWNET);
-
-    // If we cannot jump back into the original network namespace, this is an unrecoverable error.
-    // It would leave the current thread in another network namespace indefinitely, so we cannot
-    // continue running in that state.
-    RELEASE_ASSERT(
-        setns_result.return_value_ == 0,
-        fmt::format("failed to restore original netns (fd={}): {}", netns_fd, errorDetails(errno)));
 
     return result;
   }

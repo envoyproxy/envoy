@@ -12,6 +12,8 @@
 #include "source/extensions/common/dynamic_forward_proxy/cluster_store.h"
 #include "source/extensions/common/dynamic_forward_proxy/dns_cache.h"
 
+#include "absl/container/flat_hash_set.h"
+
 namespace Envoy {
 namespace Extensions {
 namespace Clusters {
@@ -180,16 +182,15 @@ private:
 
     void
     onLoadDnsCacheComplete(const Common::DynamicForwardProxy::DnsHostInfoSharedPtr& info) override {
-      Upstream::HostConstSharedPtr host;
-      if (auto cluster = cluster_.lock()) {
-        host = cluster->findHostByName(hostname_);
-      }
-      std::string details = info->details();
+      auto cluster = cluster_.lock();
+      auto result =
+          cluster ? cluster->selectHostFromResolvedEntry(hostname_, info)
+                  : Upstream::HostSelectionResponse{nullptr, info ? info->details() : "no_host"};
       if (pending_host_selection_handles_.has_value()) {
         pending_host_selection_handles_->erase(this);
         pending_host_selection_handles_.reset();
       }
-      context_->onAsyncHostSelection(std::move(host), std::move(details));
+      context_->onAsyncHostSelection(std::move(result.host), std::move(result.details));
     }
 
     void setHandle(Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryHandlePtr&& handle) {
@@ -236,15 +237,26 @@ private:
     std::weak_ptr<const Cluster> cluster_;
   };
 
+  Upstream::HostSelectionResponse selectHostFromResolvedEntry(
+      const std::string& host,
+      const Common::DynamicForwardProxy::DnsHostInfoSharedPtr& host_info) const;
+
   absl::Status
   addOrUpdateHost(absl::string_view host,
                   const Extensions::Common::DynamicForwardProxy::DnsHostInfoSharedPtr& host_info,
-                  std::unique_ptr<Upstream::HostVector>& hosts_added)
+                  Upstream::HostVector& hosts_added, Upstream::HostVector& hosts_removed)
       ABSL_LOCKS_EXCLUDED(host_map_lock_);
 
   void updatePriorityState(const Upstream::HostVector& hosts_added,
                            const Upstream::HostVector& hosts_removed)
       ABSL_LOCKS_EXCLUDED(host_map_lock_);
+  // True if host-set changes are queued and published together at the end of the main-loop pass
+  // instead of once per DNS result (dfp_cluster_coalesce_host_updates). Never true with outlier
+  // detection or health checking. Creates the flush callback on first use.
+  bool coalesceHostUpdates();
+  void queueHostUpdate(const Upstream::HostVector& hosts_added,
+                       const Upstream::HostVector& hosts_removed);
+  void flushHostUpdates() ABSL_LOCKS_EXCLUDED(host_map_lock_);
 
   const Extensions::Common::DynamicForwardProxy::DnsCacheManagerSharedPtr dns_cache_manager_;
   const Extensions::Common::DynamicForwardProxy::DnsCacheSharedPtr dns_cache_;
@@ -260,9 +272,16 @@ private:
 
   // True if H2 and H3 connections may be reused across different origins.
   const bool allow_coalesced_connections_;
+  // True if a host address change is applied in place rather than by replacing the host.
+  const bool skip_draining_on_resolution_;
 
   mutable absl::Mutex host_map_lock_;
   HostInfoMap host_map_ ABSL_GUARDED_BY(host_map_lock_);
+
+  // Main thread only. Created lazily by coalesceHostUpdates().
+  Event::SchedulableCallbackPtr host_update_flush_;
+  absl::flat_hash_set<Upstream::HostSharedPtr> pending_hosts_added_;
+  Upstream::HostVector pending_hosts_removed_;
 
   mutable absl::Mutex cluster_map_lock_;
   ClusterInfoMap cluster_map_ ABSL_GUARDED_BY(cluster_map_lock_);

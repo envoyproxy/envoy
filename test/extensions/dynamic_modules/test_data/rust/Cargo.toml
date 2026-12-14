@@ -48,18 +48,6 @@ crate-type = ["cdylib"]
 test = true
 
 [[example]]
-name = "memory_integration_test"
-path = "memory_integration_test.rs"
-crate-type = ["cdylib"]
-test = true
-
-[[example]]
-name = "memory_tracking_integration_test"
-path = "memory_tracking_integration_test.rs"
-crate-type = ["cdylib"]
-test = true
-
-[[example]]
 name = "network_no_op"
 path = "network_no_op.rs"
 crate-type = ["cdylib"]
@@ -74,6 +62,12 @@ test = true
 [[example]]
 name = "bootstrap_function_registry_test"
 path = "bootstrap_function_registry_test.rs"
+crate-type = ["cdylib"]
+test = true
+
+[[example]]
+name = "bootstrap_config_snapshot_test"
+path = "bootstrap_config_snapshot_test.rs"
 crate-type = ["cdylib"]
 test = true
 

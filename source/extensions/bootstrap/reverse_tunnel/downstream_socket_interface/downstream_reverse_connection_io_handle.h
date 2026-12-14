@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <string>
 
 #include "envoy/buffer/buffer.h"
@@ -16,7 +17,8 @@ namespace Extensions {
 namespace Bootstrap {
 namespace ReverseConnection {
 
-// Forward declaration.
+// Forward declarations.
+class DownstreamSocketThreadLocal;
 class ReverseConnectionIOHandle;
 
 /**
@@ -66,10 +68,23 @@ public:
   const std::string& connectionKey() const { return connection_key_; }
 
   /**
+   * Remember that the parent listener stopped accepting during teardown. A drain on a running
+   * listener only stops tunnel initiation and does not set this flag.
+   */
+  void onListenerStopped() { listener_stopped_ = true; }
+  bool listenerStopped() const { return listener_stopped_; }
+
+  // Whether the parent can still dial a replacement, including during an in-place update.
+  bool canInitiateConnections() const;
+
+  /**
    * Called by the parent ReverseConnectionIOHandle when it is destroyed, so a surviving tunnel
    * clears its back-pointer instead of retaining a dangling parent pointer.
    */
-  void detachParent() { parent_ = nullptr; }
+  void detachParent() {
+    onListenerStopped();
+    parent_ = nullptr;
+  }
 
   /**
    * Notify the parent that this tunnel has begun draining so it can drop the key from tracking
@@ -79,11 +94,18 @@ public:
    */
   void markTunnelDrainingAndDialReplacement();
 
+  /**
+   * @return the parent's source identifiers cached at construction, used as the
+   * /reverse_tunnel/tunnels admin key. Safe to call after detachParent().
+   */
+  std::string connectionInfo() const;
+
 private:
   // The socket that this IOHandle owns and manages lifetime for.
   Network::ConnectionSocketPtr owned_socket_;
   // Pointer to parent ReverseConnectionIOHandle for connection lifecycle management.
   ReverseConnectionIOHandle* parent_;
+  bool listener_stopped_{false};
   // Connection key for tracking this specific connection.
   std::string connection_key_;
   // The initiator's per-connection identifier, reported to the parent on close.
@@ -91,6 +113,11 @@ private:
   // Bytes the responder coalesced with the handshake response, served before the socket. Null once
   // nothing is left to replay.
   Buffer::InstancePtr residual_bytes_;
+  // Cached parent source identifiers ("<node>:<cluster>:<tenant>"), safe after detachParent().
+  std::string connection_info_;
+  // Weak reference to the worker-local registry where this handle registered at construction,
+  // ensuring unregistration in the destructor even if detachParent() cleared parent_.
+  std::weak_ptr<DownstreamSocketThreadLocal> local_registry_;
 };
 
 } // namespace ReverseConnection

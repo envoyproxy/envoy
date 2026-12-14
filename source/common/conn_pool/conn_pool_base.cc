@@ -9,6 +9,7 @@
 #include "source/common/queue_policy/fifo_queue_policy.h"
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/timespan_impl.h"
+#include "source/common/upstream/host_utility.h"
 #include "source/common/upstream/upstream_impl.h"
 
 namespace Envoy {
@@ -95,8 +96,7 @@ size_t ConnPoolImplBase::pendingStreamCount() const { return pending_streams_.si
 
 PendingStreamPtr ConnPoolImplBase::popPendingStream() {
   ASSERT(!pending_streams_.empty());
-  PendingStream& stream = pending_stream_queue_->peek();
-  pending_stream_queue_->pop();
+  PendingStream& stream = pending_stream_queue_->pop();
   PendingStreamPtr pending_stream = stream.removeFromList(pending_streams_);
   ASSERT(pending_streams_.size() == pending_stream_queue_->size());
   return pending_stream;
@@ -116,6 +116,8 @@ void ConnPoolImplBase::updateQueueOverloadedGauge() {
   }
 
   queue_overloaded_ = queue_overloaded;
+  // TODO(nezdolik): Count transitions into the overloaded state. Short-lived overloads between
+  // stats scrapes are not visible through the gauge alone.
   if (queue_overloaded_) {
     host_->cluster().trafficStats()->upstream_queue_overloaded_.inc();
   } else {
@@ -275,26 +277,53 @@ ConnPoolImplBase::tryCreateNewConnection(float global_preconnect_ratio) {
   if (can_create_connection || (ready_clients_.empty() && busy_clients_.empty() &&
                                 connecting_clients_.empty() && early_data_clients_.empty())) {
     ENVOY_LOG(debug, "creating a new connection (connecting={})", connecting_clients_.size());
-    ActiveClientPtr client = instantiateActiveClient();
-    if (client.get() == nullptr) {
-      ENVOY_LOG(trace, "connection creation failed");
+    if (!createNewClient()) {
       return ConnectionResult::FailedToCreateConnection;
     }
-    ASSERT(client->state() == ActiveClient::State::Connecting, dumpState());
-    ENVOY_BUG(std::numeric_limits<uint64_t>::max() - connecting_stream_capacity_ >=
-                  client->currentUnusedCapacity(),
-              dumpState());
-    ASSERT(client->real_host_description_);
-    // Increase the connecting capacity to reflect the streams this connection can serve.
-    incrConnectingAndConnectedStreamCapacity(client->currentUnusedCapacity(), *client);
-    LinkedList::moveIntoList(std::move(client), owningList(client->state()));
-    assertCapacityCountsAreCorrect();
     return can_create_connection ? ConnectionResult::CreatedNewConnection
                                  : ConnectionResult::CreatedButRateLimited;
   } else {
     ENVOY_LOG(trace, "not creating a new connection: connection constrained");
     return ConnectionResult::NoConnectionRateLimited;
   }
+}
+
+bool ConnPoolImplBase::createNewClient() {
+  ActiveClientPtr client = instantiateActiveClient();
+  if (client.get() == nullptr) {
+    ENVOY_LOG(trace, "connection creation failed");
+    return false;
+  }
+  ASSERT(client->state() == ActiveClient::State::Connecting, dumpState());
+  ENVOY_BUG(std::numeric_limits<uint64_t>::max() - connecting_stream_capacity_ >=
+                client->currentUnusedCapacity(),
+            dumpState());
+  ASSERT(client->real_host_description_);
+  // Increase the connecting capacity to reflect the streams this connection can serve.
+  incrConnectingAndConnectedStreamCapacity(client->currentUnusedCapacity(), *client);
+  LinkedList::moveIntoList(std::move(client), owningList(client->state()));
+  assertCapacityCountsAreCorrect();
+  return true;
+}
+
+OpenIdleConnectionResult ConnPoolImplBase::openIdleConnectionImpl() {
+  if (is_draining_for_deletion_ || deferred_deleting_) {
+    return OpenIdleConnectionResult::Draining;
+  }
+  // Unlike tryCreateNewConnection(), an empty pool gets no exception from the connection circuit
+  // breakers, since no pending stream waits on this connection. A refusal counts no overflow, so
+  // the caller counts it. The breakers come before the load shed point, since shouldShedLoad()
+  // counts a shed and reports an accepted load to its feedback triggers.
+  if (!host_->canCreateConnection(priority_)) {
+    return OpenIdleConnectionResult::Overflow;
+  }
+  if (create_new_connection_load_shed_ != nullptr &&
+      create_new_connection_load_shed_->shouldShedLoad()) {
+    return OpenIdleConnectionResult::LoadShed;
+  }
+  ENVOY_LOG(debug, "creating an idle connection (connecting={})", connecting_clients_.size());
+  return createNewClient() ? OpenIdleConnectionResult::Opened
+                           : OpenIdleConnectionResult::ConnectionFailure;
 }
 
 void ConnPoolImplBase::attachStreamToClient(Envoy::ConnectionPool::ActiveClient& client,
@@ -338,8 +367,7 @@ void ConnPoolImplBase::attachStreamToClient(Envoy::ConnectionPool::ActiveClient&
   // Track the new active stream.
   cluster_connectivity_state_.incrActiveStreams(1);
   num_active_streams_++;
-  host_->stats().rq_total_.inc();
-  host_->stats().rq_active_.inc();
+  Upstream::HostUtility::chargeRequestIssued(*host_);
   traffic_stats.upstream_rq_total_.inc();
   traffic_stats.upstream_rq_active_.inc();
   host_->cluster().resourceManager(priority_).requests().inc();
@@ -447,10 +475,11 @@ ConnectionPool::Cancellable* ConnPoolImplBase::newStreamImpl(AttachContext& cont
                  result == ConnectionResult::LoadShed),
             fmt::format("Failed to create expected connection: {}", *this));
   if (result == ConnectionResult::FailedToCreateConnection) {
-    // This currently only happens for HTTP/3 if secrets aren't yet loaded.
+    // This can happen when instantiateActiveClient() returns nullptr (e.g. HTTP/3 secrets aren't
+    // yet loaded, or createConnection() fails such as on network namespace bind failures).
     // Trigger connection failure.
     pending->cancel(Envoy::ConnectionPool::CancelPolicy::CloseExcess);
-    onPoolFailure(nullptr, absl::string_view(),
+    onPoolFailure(host_, absl::string_view(),
                   ConnectionPool::PoolFailureReason::LocalConnectionFailure, context);
     return nullptr;
   } else if (result == ConnectionResult::LoadShed) {
@@ -473,16 +502,15 @@ void ConnPoolImplBase::scheduleOnUpstreamReady() {
 
 void ConnPoolImplBase::onUpstreamReady() {
   while (hasPendingStreams() && !ready_clients_.empty()) {
-    PendingStream& stream = pending_stream_queue_->peek();
     ActiveClientPtr& client = ready_clients_.front();
     ENVOY_CONN_LOG(debug, "attaching to next stream", *client);
-    // FIFO pending streams are pulled from the front, where the oldest stream is stored.
     if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.conn_pool_fix_reentrancy")) {
       PendingStreamPtr pending_stream = popPendingStream();
       cluster_connectivity_state_.decrPendingStreams(1);
       updateQueueOverloadedGauge();
       attachStreamToClient(*client, pending_stream->context());
     } else {
+      PendingStream& stream = pending_stream_queue_->peek();
       attachStreamToClient(*client, stream.context());
       cluster_connectivity_state_.decrPendingStreams(1);
       removePendingStream(stream);

@@ -1,32 +1,26 @@
-#include <dlfcn.h>
-
 #include <fstream>
-#include <thread>
 
 #include "envoy/extensions/dynamic_modules/v3/dynamic_modules.pb.h"
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/hex.h"
 #include "source/common/crypto/utility.h"
-#include "source/common/http/message_impl.h"
-#include "source/common/init/manager_impl.h"
 #include "source/common/stats/isolated_store_impl.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/dynamic_modules/dynamic_module_stats.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
-#include "source/extensions/dynamic_modules/worker_index.h"
 
 #include "test/extensions/dynamic_modules/util.h"
-#include "test/mocks/http/mocks.h"
 #include "test/mocks/init/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
+#include "test/test_common/environment.h"
 #include "test/test_common/logging.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "absl/strings/ascii.h"
-#include "absl/time/clock.h"
+#include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -65,6 +59,55 @@ TEST(DynamicModuleTestGeneral, TruncatedSharedObject) {
                 HasStatusCode(absl::StatusCode::kInvalidArgument));
   });
   std::filesystem::remove(truncated);
+}
+
+// The parameter is the value of the dynamic_modules_rerun_failed_program_init runtime guard.
+class RerunFailedProgramInitTest : public testing::TestWithParam<bool> {
+protected:
+  RerunFailedProgramInitTest() {
+    scoped_runtime_.mergeValues(
+        {{"envoy.reloadable_features.dynamic_modules_rerun_failed_program_init",
+          GetParam() ? "true" : "false"}});
+  }
+
+  TestScopedRuntime scoped_runtime_;
+};
+
+INSTANTIATE_TEST_SUITE_P(RuntimeGuard, RerunFailedProgramInitTest, testing::Bool(),
+                         testing::PrintToStringParamName());
+
+TEST_P(RerunFailedProgramInitTest, NextLoadAfterAFailedProgramInit) {
+  // Every run loads a copy of its own, since do_not_close keeps the module loaded after its program
+  // init function fails.
+  static int runs = 0;
+  const std::filesystem::path path =
+      TestEnvironment::temporaryPath(absl::StrCat("program_init_fail_once_", ++runs, ".so"));
+  // A copy that an earlier process left behind is read-only, like the shared object that it copies.
+  std::filesystem::remove(path);
+  std::filesystem::copy_file(testSharedObjectPath("program_init_fail_once", "c"), path);
+  EXPECT_LOG_CONTAINS("error", "envoy_dynamic_module_on_program_init returned null", {
+    EXPECT_THAT(newDynamicModule(path, /*do_not_close=*/true),
+                HasStatusCode(absl::StatusCode::kInvalidArgument));
+  });
+  absl::StatusOr<DynamicModulePtr> module = newDynamicModule(path, /*do_not_close=*/true);
+  ASSERT_OK(module);
+  const auto get_init_calls = (*module)->getFunctionPointer<int (*)()>("get_init_calls");
+  ASSERT_OK(get_init_calls);
+  // Without the runtime guard, the next load uses the module without its program init function.
+  EXPECT_EQ(GetParam() ? 2 : 1, (*get_init_calls)());
+}
+
+TEST(DynamicModuleTestGeneral, ProgramInitRunsAgainAfterTheModuleIsUnloaded) {
+  for (int load = 0; load < 2; ++load) {
+    SCOPED_TRACE(load);
+    absl::StatusOr<DynamicModulePtr> module =
+        newDynamicModule(testSharedObjectPath("program_init_count", "c"), /*do_not_close=*/false);
+    ASSERT_OK(module);
+    const auto get_init_calls = (*module)->getFunctionPointer<int (*)()>("get_init_calls");
+    ASSERT_OK(get_init_calls);
+    // The previous load unloaded its copy, so every load initializes a fresh one.
+    EXPECT_EQ(1, (*get_init_calls)());
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(LanguageTests, DynamicModuleTestLanguages, testing::Values("c", "rust"),
@@ -213,6 +256,10 @@ TEST(CreateDynamicModulesByName, EnvoyDynamicModulesSearchPathNotSetFallbackToCw
   std::filesystem::copy(test_lib, staged_lib);
   absl::StatusOr<DynamicModulePtr> module = newDynamicModuleByName("foo", false);
   EXPECT_OK(module) << "Failed to load module";
+  // Unload the module first, since Windows cannot delete a loaded DLL.
+  if (module.ok()) {
+    module->reset();
+  }
   std::filesystem::remove(staged_lib);
 }
 
@@ -224,10 +271,14 @@ TEST(CreateDynamicModulesByName, DlopenDefaultSearchPath) {
       TestEnvironment::substitute("{{ test_rundir }}/libwhatever.so");
   std::filesystem::copy(test_lib, staged_lib);
   absl::StatusOr<DynamicModulePtr> module = newDynamicModuleByName("whatever", false);
+  EXPECT_OK(module) << "Failed to load module";
+
   TestEnvironment::unsetEnvVar("ENVOY_DYNAMIC_MODULES_SEARCH_PATH");
+  // Unload the module first, since Windows cannot delete a loaded DLL.
+  if (module.ok()) {
+    module->reset();
+  }
   std::filesystem::remove(staged_lib);
-  ASSERT_OK(module) << "Failed to load module";
-  EXPECT_EQ("whatever", (*module)->name());
 }
 
 TEST(StaticModule, LoadSuccess) {
@@ -257,91 +308,6 @@ TEST(StaticModule, ProgramInitFail) {
                       });
 }
 
-TEST(StaticModule, NameAndNoCodeRanges) {
-  absl::StatusOr<DynamicModulePtr> module = newStaticModule("matcher_no_op_static");
-  ASSERT_OK(module);
-  EXPECT_EQ("matcher_no_op_static", (*module)->name());
-  EXPECT_TRUE((*module)->codeRanges().empty());
-}
-
-TEST(DynamicModuleTestGeneral, ConcurrentLoadWaitsForProgramInit) {
-  const std::filesystem::path path = testSharedObjectPath("blocking_program_init", "c");
-  absl::StatusOr<DynamicModulePtr> first;
-  std::thread first_load([&path, &first] { first = newDynamicModule(path, false); });
-  // The shared object is opened before its init runs, so the test can reach its functions.
-  void* handle = nullptr;
-  while ((handle = dlopen(path.c_str(), RTLD_NOLOAD | RTLD_NOW)) == nullptr) {
-    std::this_thread::yield();
-  }
-  const auto get_init_entered = reinterpret_cast<bool (*)()>(dlsym(handle, "get_init_entered"));
-  while (!get_init_entered()) {
-    std::this_thread::yield();
-  }
-  bool init_finished_when_loaded_again = false;
-  std::thread second_load([&path, &handle, &init_finished_when_loaded_again] {
-    const absl::StatusOr<DynamicModulePtr> second = newDynamicModule(path, false);
-    init_finished_when_loaded_again =
-        second.ok() && reinterpret_cast<bool (*)()>(dlsym(handle, "get_init_finished"))();
-  });
-  // Gives a load that does not wait for the init time to return.
-  absl::SleepFor(absl::Milliseconds(100));
-  reinterpret_cast<void (*)()>(dlsym(handle, "release_init"))();
-  second_load.join();
-  first_load.join();
-  dlclose(handle);
-  ASSERT_OK(first);
-  EXPECT_TRUE(init_finished_when_loaded_again);
-}
-
-#if defined(__linux__)
-TEST(DynamicModuleTestGeneral, CodeRangesContainModuleCode) {
-  absl::StatusOr<DynamicModulePtr> module =
-      newDynamicModule(testSharedObjectPath("no_op", "c"), false);
-  ASSERT_OK(module);
-  const auto init_function =
-      (*module)->getFunctionPointer<decltype(&envoy_dynamic_module_on_program_init)>(
-          "envoy_dynamic_module_on_program_init");
-  ASSERT_OK(init_function);
-  const std::vector<AddressRange>& ranges = (*module)->codeRanges();
-  const auto in_ranges = [&ranges](const void* address) {
-    const uintptr_t value = reinterpret_cast<uintptr_t>(address);
-    return std::any_of(ranges.begin(), ranges.end(), [value](const AddressRange& range) {
-      return value >= range.begin && value < range.end;
-    });
-  };
-  EXPECT_TRUE(in_ranges(reinterpret_cast<const void*>(*init_function)));
-  EXPECT_FALSE(in_ranges(reinterpret_cast<const void*>(&testSharedObjectPath)));
-}
-#endif
-
-TEST(LoadedModules, VisitsEachModuleOncePerName) {
-  const auto visits = [](absl::string_view name) {
-    int count = 0;
-    forEachLoadedModule([&](const DynamicModule& module) { count += module.name() == name; });
-    return count;
-  };
-  const std::string path = testSharedObjectPath("no_op", "c");
-  absl::StatusOr<DynamicModulePtr> first = newDynamicModule(path, false, false, "first");
-  absl::StatusOr<DynamicModulePtr> first_again = newDynamicModule(path, false, false, "first");
-  absl::StatusOr<DynamicModulePtr> second = newDynamicModule(path, false, false, "second");
-  absl::StatusOr<DynamicModulePtr> static_module = newStaticModule("matcher_no_op_static");
-  ASSERT_OK(first);
-  ASSERT_OK(first_again);
-  ASSERT_OK(second);
-  ASSERT_OK(static_module);
-  EXPECT_EQ(1, visits("first"));
-  EXPECT_EQ(1, visits("second"));
-  EXPECT_EQ(1, visits("matcher_no_op_static"));
-
-  first->reset();
-  EXPECT_EQ(1, visits("first"));
-  first_again->reset();
-  static_module->reset();
-  EXPECT_EQ(0, visits("first"));
-  EXPECT_EQ(1, visits("second"));
-  EXPECT_EQ(0, visits("matcher_no_op_static"));
-}
-
 TEST(StaticModule, MultipleLoads) {
   absl::StatusOr<DynamicModulePtr> c_module =
       newDynamicModuleByName("matcher_no_op_static", /*do_not_close=*/false);
@@ -350,6 +316,49 @@ TEST(StaticModule, MultipleLoads) {
   absl::StatusOr<DynamicModulePtr> c_module_2 =
       newDynamicModuleByName("matcher_no_op_static", /*do_not_close=*/false);
   EXPECT_OK(c_module_2);
+}
+
+TEST(StaticModule, MultipleRustModules) {
+  auto http_module = newDynamicModuleByName("no_op_static", /*do_not_close=*/true);
+  ASSERT_OK(http_module);
+  auto listener_module = newDynamicModuleByName("listener_no_op_static", /*do_not_close=*/true);
+  ASSERT_OK(listener_module);
+
+  // These hooks live in the SDK, not in the module crates. Each module must have
+  // its own SDK hooks and factory state, while sharing the Rust runtime.
+  using NewHttpConfig = decltype(&envoy_dynamic_module_on_http_filter_config_new);
+  const auto http_config_new = http_module.value()->getFunctionPointer<NewHttpConfig>(
+      "envoy_dynamic_module_on_http_filter_config_new");
+  ASSERT_OK(http_config_new);
+  const auto other_http_config_new = listener_module.value()->getFunctionPointer<NewHttpConfig>(
+      "envoy_dynamic_module_on_http_filter_config_new");
+  ASSERT_OK(other_http_config_new);
+  EXPECT_NE(http_config_new.value(), other_http_config_new.value());
+
+  const envoy_dynamic_module_type_envoy_buffer name = {"foo", 3};
+  const envoy_dynamic_module_type_envoy_buffer config = {"bar", 3};
+  auto http_config = http_config_new.value()(nullptr, name, config);
+  ASSERT_NE(http_config, nullptr);
+  const auto http_config_destroy =
+      http_module.value()
+          ->getFunctionPointer<decltype(&envoy_dynamic_module_on_http_filter_config_destroy)>(
+              "envoy_dynamic_module_on_http_filter_config_destroy");
+  ASSERT_OK(http_config_destroy);
+  http_config_destroy.value()(http_config);
+
+  const auto listener_config_new =
+      listener_module.value()
+          ->getFunctionPointer<decltype(&envoy_dynamic_module_on_listener_filter_config_new)>(
+              "envoy_dynamic_module_on_listener_filter_config_new");
+  ASSERT_OK(listener_config_new);
+  auto listener_config = listener_config_new.value()(nullptr, name, config);
+  ASSERT_NE(listener_config, nullptr);
+  const auto listener_config_destroy =
+      listener_module.value()
+          ->getFunctionPointer<decltype(&envoy_dynamic_module_on_listener_filter_config_destroy)>(
+              "envoy_dynamic_module_on_listener_filter_config_destroy");
+  ASSERT_OK(listener_config_destroy);
+  listener_config_destroy.value()(listener_config);
 }
 
 TEST(CreateDynamicModulesByName, ModuleNotFound) {
@@ -390,9 +399,8 @@ TEST(NewDynamicModuleFromBytes, Success) {
   std::filesystem::remove(temp_path);
 
   absl::StatusOr<DynamicModulePtr> module =
-      newDynamicModuleFromBytes(module_bytes, sha256, false, false, "from_bytes");
-  ASSERT_OK(module) << "Failed to load module from bytes";
-  EXPECT_EQ("from_bytes", (*module)->name());
+      newDynamicModuleFromBytes(module_bytes, sha256, false, false);
+  EXPECT_OK(module) << "Failed to load module from bytes";
   EXPECT_TRUE(std::filesystem::exists(temp_path));
 
   // Cleanup.
@@ -520,16 +528,24 @@ TEST(NewDynamicModuleFromBytes, RepeatedLoadReusesDlopenHandle) {
       std::filesystem::temp_directory_path() / fmt::format("envoy_dynamic_module_{}.so", sha256);
   std::filesystem::remove(temp_path);
 
+#ifdef WIN32
+  // Windows cannot delete a loaded DLL, so let the module unload once both handles are released
+  // instead of pinning it for the rest of the process.
+  constexpr bool do_not_close = false;
+#else
+  constexpr bool do_not_close = true;
+#endif
+
   // First load writes and loads the module.
   absl::StatusOr<DynamicModulePtr> module1 =
-      newDynamicModuleFromBytes(module_bytes, sha256, true, false);
+      newDynamicModuleFromBytes(module_bytes, sha256, do_not_close, false);
   ASSERT_OK(module1);
   ASSERT_TRUE(std::filesystem::exists(temp_path));
 
   // Second load with the same sha256 — writes again but the RTLD_NOLOAD check in
   // newDynamicModule returns the existing handle, so the init function is not called twice.
   absl::StatusOr<DynamicModulePtr> module2 =
-      newDynamicModuleFromBytes(module_bytes, sha256, true, false);
+      newDynamicModuleFromBytes(module_bytes, sha256, do_not_close, false);
   ASSERT_OK(module2);
 
   // Cleanup.
@@ -597,8 +613,7 @@ TEST_F(NewDynamicModuleByConfigTest, ByNameSuccess) {
   config.set_name("no_op");
   auto result = newDynamicModuleByConfig(config, "test_module");
   ASSERT_OK(result);
-  ASSERT_NE(result->loaded, nullptr);
-  EXPECT_EQ("no_op", result->loaded->name());
+  EXPECT_NE(result->loaded, nullptr);
   EXPECT_EQ(result->async, nullptr);
 }
 
@@ -619,20 +634,8 @@ TEST_F(NewDynamicModuleByConfigTest, LocalFileSuccess) {
   config.mutable_module()->mutable_local()->set_filename(testSharedObjectPath("no_op", "c"));
   auto result = newDynamicModuleByConfig(config, "test_module");
   ASSERT_OK(result);
-  ASSERT_NE(result->loaded, nullptr);
-  EXPECT_EQ("", result->loaded->name());
+  EXPECT_NE(result->loaded, nullptr);
   EXPECT_EQ(result->async, nullptr);
-}
-
-// A module loaded from a local file takes the name of its configuration.
-TEST_F(NewDynamicModuleByConfigTest, LocalFileWithName) {
-  ProtoDynamicModuleConfig config;
-  config.set_name("local_module");
-  config.mutable_module()->mutable_local()->set_filename(testSharedObjectPath("no_op", "c"));
-  auto result = newDynamicModuleByConfig(config, "test_module");
-  ASSERT_OK(result);
-  ASSERT_NE(result->loaded, nullptr);
-  EXPECT_EQ("local_module", result->loaded->name());
 }
 
 // Local-file loading of a missing path reports a load error.
@@ -667,15 +670,18 @@ TEST_F(NewDynamicModuleByConfigTest, RemoteCacheHitLoads) {
   std::filesystem::create_directories(cached.parent_path());
   std::filesystem::copy_file(module_path, cached,
                              std::filesystem::copy_options::overwrite_existing);
+  // The copy keeps the read-only attribute of the Bazel output on Windows, which would prevent
+  // removing or overwriting the cached file later.
+  std::filesystem::permissions(cached, std::filesystem::perms::owner_write,
+                               std::filesystem::perm_options::add);
 
-  ProtoDynamicModuleConfig config = makeRemoteConfig(sha);
-  config.set_name("remote_module");
-  auto result = newDynamicModuleByConfig(config, "test_module", context_);
+  auto result = newDynamicModuleByConfig(makeRemoteConfig(sha), "test_module", context_);
   ASSERT_OK(result);
-  ASSERT_NE(result->loaded, nullptr);
-  EXPECT_EQ("remote_module", result->loaded->name());
+  EXPECT_NE(result->loaded, nullptr);
   EXPECT_EQ(result->async, nullptr);
 
+  // Unload the module first, since Windows cannot delete a loaded DLL.
+  result->loaded.reset();
   std::filesystem::remove(cached);
 }
 
@@ -771,45 +777,6 @@ TEST_F(NewDynamicModuleByConfigTest, RemoteAsyncReturnsAsyncState) {
   EXPECT_FALSE(on_loaded_called);
 }
 
-// A module fetched asynchronously takes the name of its configuration.
-TEST_F(NewDynamicModuleByConfigTest, RemoteAsyncLoadsWithName) {
-  const std::string module_bytes = readModuleBytes(testSharedObjectPath("no_op", "c"));
-  const std::string sha = sha256Hex(module_bytes);
-  std::filesystem::remove(moduleTempPath(sha));
-  context_.cluster_manager_.initializeThreadLocalClusters({"cluster_1"});
-  Http::MockAsyncClient& async_client =
-      context_.cluster_manager_.thread_local_cluster_.async_client_;
-  NiceMock<Http::MockAsyncClientRequest> request(&async_client);
-  EXPECT_CALL(async_client, send_(testing::_, testing::_, testing::_))
-      .WillOnce(testing::Invoke(
-          [&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
-              const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            Http::ResponseMessagePtr response(
-                new Http::ResponseMessageImpl(Http::ResponseHeaderMapPtr{
-                    new Http::TestResponseHeaderMapImpl{{":status", "200"}}}));
-            response->body().add(module_bytes);
-            callbacks.onSuccess(request, std::move(response));
-            return nullptr;
-          }));
-
-  ProtoDynamicModuleConfig config = makeRemoteConfig(sha);
-  config.set_name("remote_module");
-  Init::ManagerImpl init_manager("test");
-  DynamicModulePtr loaded;
-  auto result =
-      newDynamicModuleByConfig(config, "test_module", context_, init_manager,
-                               [&loaded](DynamicModulePtr module) { loaded = std::move(module); });
-  ASSERT_OK(result);
-  Init::ExpectableWatcherImpl watcher;
-  EXPECT_CALL(watcher, ready());
-  init_manager.initialize(watcher);
-  ASSERT_NE(nullptr, loaded);
-  EXPECT_EQ("remote_module", loaded->name());
-
-  loaded.reset();
-  std::filesystem::remove(moduleTempPath(sha));
-}
-
 } // namespace
 
 TEST(DynamicModuleStats, IncrementConfigLoadFailure) {
@@ -834,31 +801,6 @@ TEST(DynamicModuleStats, IncrementConfigLoadFailure) {
   // An absent context is a no-op (the context-less caller path).
   incrementLoadFailure(std::nullopt, "my-filter", ModuleLoadErrorStat);
   EXPECT_EQ(2U, failureCounter(scope, ModuleLoadErrorStat, "my-filter"));
-}
-
-// A well-formed `worker_{index}` dispatcher name yields its index.
-TEST(ParseWorkerIndexFromDispatcherName, WellFormedName) {
-  EXPECT_EQ(0U, parseWorkerIndexFromDispatcherName("worker_0"));
-  EXPECT_EQ(7U, parseWorkerIndexFromDispatcherName("worker_7"));
-  EXPECT_EQ(42U, parseWorkerIndexFromDispatcherName("worker_42"));
-}
-
-// A name whose index cannot be parsed falls back to zero.
-TEST(ParseWorkerIndexFromDispatcherName, UnparsableIndexFallsBackToZero) {
-  EXPECT_ENVOY_BUG(EXPECT_EQ(0U, parseWorkerIndexFromDispatcherName("worker_notanumber")),
-                   "failed to parse worker index from name");
-}
-
-// An index that overflows `uint32_t` falls back to zero.
-TEST(ParseWorkerIndexFromDispatcherName, OverflowingIndexFallsBackToZero) {
-  EXPECT_ENVOY_BUG(EXPECT_EQ(0U, parseWorkerIndexFromDispatcherName("worker_4294967296")),
-                   "failed to parse worker index from name");
-}
-
-// A name with no separator trips the format check and falls back to zero.
-TEST(ParseWorkerIndexFromDispatcherName, NameWithoutSeparatorFallsBackToZero) {
-  EXPECT_ENVOY_BUG(EXPECT_EQ(0U, parseWorkerIndexFromDispatcherName("noseparator")),
-                   "worker name is not in expected format");
 }
 
 } // namespace DynamicModules

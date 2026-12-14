@@ -17,6 +17,11 @@ fn test_header_callbacks_filter_on_request_headers() {
     .once();
 
   envoy_filter
+    .expect_drain_connection_upon_completion()
+    .return_const(())
+    .once();
+
+  envoy_filter
     .expect_get_request_header_value()
     .withf(|name| name == "single")
     .returning(|_| Some(EnvoyBuffer::new(b"value")))
@@ -727,6 +732,9 @@ impl envoy_proxy_dynamic_modules_rust_sdk::EnvoySpan for FakeSpan {
   fn get_span_id(&self) -> Option<String> {
     None
   }
+  fn is_sampled(&self) -> bool {
+    false
+  }
   fn spawn_child(
     &self,
     _operation_name: &str,
@@ -749,6 +757,11 @@ fn test_span_callbacks_filter_calls_set_tags() {
   envoy_filter
     .expect_set_request_header()
     .withf(|name, _| name == "x-span-callbacks")
+    .return_const(true)
+    .once();
+  envoy_filter
+    .expect_set_request_header()
+    .withf(|name, value| name == "x-span-sampled" && value == b"false")
     .return_const(true)
     .once();
 
@@ -809,6 +822,23 @@ fn test_filter_state_callbacks_on_request_headers() {
     .expect_get_filter_state_bytes()
     .withf(|key| key == b"req_header_key")
     .returning(|_| Some(EnvoyBuffer::new(b"req_header_value")))
+    .once();
+  envoy_filter
+    .expect_set_filter_state_value()
+    .withf(|key, value, life_span, stream_sharing| {
+      use abi::envoy_dynamic_module_type_filter_state_stream_sharing::SharedWithUpstreamConnection;
+
+      key == b"shared_filter_state_key"
+        && value == b"shared_filter_state_value"
+        && *life_span == abi::envoy_dynamic_module_type_filter_state_life_span::Connection
+        && *stream_sharing == SharedWithUpstreamConnection
+    })
+    .return_const(true)
+    .once();
+  envoy_filter
+    .expect_get_filter_state_bytes()
+    .withf(|key| key == b"shared_filter_state_key")
+    .returning(|_| Some(EnvoyBuffer::new(b"shared_filter_state_value")))
     .once();
   envoy_filter
     .expect_get_filter_state_bytes()

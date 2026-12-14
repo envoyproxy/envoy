@@ -14,7 +14,6 @@ namespace Mcp {
 namespace McpConstants {
 // Metadata namespace constants
 constexpr absl::string_view McpfilterNamespace = "envoy.filters.http.mcp";
-constexpr absl::string_view LegacyMetadataNamespace = "mcp_proxy";
 
 // JSON-RPC constants
 constexpr absl::string_view JSONRPC_VERSION = "2.0";
@@ -52,6 +51,8 @@ constexpr absl::string_view MCP_VERSION_2025_11_25 = "2025-11-25";
 constexpr absl::string_view MCP_VERSION_2026_07_28 = "2026-07-28";
 constexpr absl::string_view PROTOCOL_VERSION_FIELD = "protocolVersion";
 constexpr absl::string_view META_FIELD = "_meta";
+constexpr absl::string_view TRACEPARENT_FIELD = "traceparent";
+constexpr absl::string_view TRACESTATE_FIELD = "tracestate";
 constexpr absl::string_view MCP_META_PROTOCOL_VERSION_FIELD =
     "io.modelcontextprotocol/protocolVersion";
 constexpr absl::string_view MCP_META_SERVER_INFO_FIELD = "io.modelcontextprotocol/serverInfo";
@@ -91,6 +92,7 @@ constexpr absl::string_view MCP_SESSION_ID_HEADER = "mcp-session-id";
 constexpr absl::string_view MCP_PROTOCOL_VERSION_HEADER = "mcp-protocol-version";
 constexpr absl::string_view MCP_METHOD_HEADER = "mcp-method";
 constexpr absl::string_view MCP_NAME_HEADER = "mcp-name";
+constexpr absl::string_view MCP_PARAM_HEADER_PREFIX = "mcp-param-";
 
 // Delimiters for encoded header values.
 constexpr absl::string_view MCP_BASE64_PREFIX = "=?base64?";

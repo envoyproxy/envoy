@@ -1,9 +1,12 @@
+#include <algorithm>
 #include <regex>
 #include <string>
 
 #include "source/common/common/regex.h"
 #include "source/common/stats/custom_stat_namespaces_impl.h"
+#include "source/common/stats/tag_producer_impl.h"
 #include "source/common/stats/thread_local_store.h"
+#include "source/server/admin/prometheus_stats.h"
 #include "source/server/admin/stats_handler.h"
 #include "source/server/admin/stats_request.h"
 
@@ -14,8 +17,12 @@
 #include "test/test_common/logging.h"
 #include "test/test_common/real_threads_test_helper.h"
 #include "test/test_common/stats_utility.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/str_split.h"
+
+using testing::_;
 using testing::Combine;
 using testing::HasSubstr;
 using testing::InSequence;
@@ -83,7 +90,7 @@ public:
    * @param url the admin endpoint to query.
    * @return the Http Code and the response body as a string.
    */
-  CodeResponse handlerStats(absl::string_view url) {
+  CodeResponse handlerStats(absl::string_view url, bool prometheus_endpoint = false) {
     NiceMock<MockInstance> instance;
     EXPECT_CALL(admin_stream_, getRequestHeaders()).WillRepeatedly(ReturnRef(request_headers_));
     EXPECT_CALL(instance, statsConfig()).WillRepeatedly(ReturnRef(stats_config_));
@@ -94,7 +101,8 @@ public:
     EXPECT_CALL(api_, customStatNamespaces()).WillRepeatedly(ReturnRef(custom_namespaces_));
     StatsHandler handler(instance);
     request_headers_.setPath(url);
-    Admin::RequestPtr request = handler.makeRequest(admin_stream_);
+    Admin::RequestPtr request = prometheus_endpoint ? handler.makePrometheusRequest(admin_stream_)
+                                                    : handler.makeRequest(admin_stream_);
     Http::TestResponseHeaderMapImpl response_headers;
     Http::Code code = request->start(response_headers);
     Buffer::OwnedImpl data;
@@ -186,10 +194,10 @@ TEST_F(AdminStatsTest, HandlerStatsPlainText) {
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
   Stats::Histogram& h2 = store_->histogramFromString("h2", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200, _));
   h1.recordValue(200);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 100, _));
   h2.recordValue(100);
 
   store_->mergeHistograms([]() -> void {});
@@ -248,6 +256,42 @@ TEST_F(AdminStatsTest, HandlerStatsHtml) {
   test("&usedonly", {"foo.c0: 0", "foo.c1: 1"},      // expected
        {"scope1.scope2.unset"});                     // not expected
 }
+
+// Stat names may contain downstream-controlled bytes, so every place a stat name
+// is written into the HTML stats page must be escaped.
+TEST_F(AdminStatsTest, HandlerStatsHtmlSanitizesNames) {
+  const std::string payload = "</script><script>alert(1)</script>";
+  const std::string html_escaped = "&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt;";
+
+  store_->counterFromString(absl::StrCat("counter", payload)).add(1);
+  store_->gaugeFromString(absl::StrCat("gauge", payload), Stats::Gauge::ImportMode::Accumulate)
+      .set(2);
+  store_->textReadoutFromString(absl::StrCat("text", payload)).set(payload);
+  endpoints_helper_.makeCluster(absl::StrCat("cluster", payload), 1);
+  Stats::Histogram& h = store_->histogramFromString(absl::StrCat("histogram", payload),
+                                                    Stats::Histogram::Unit::Unspecified);
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h), 200, _));
+  h.recordValue(200);
+  store_->mergeHistograms([]() -> void {});
+
+  const std::vector<std::string> expected_names = {
+      absl::StrCat("counter", html_escaped, ": 1"),
+      absl::StrCat("gauge", html_escaped, ": 2"),
+      absl::StrCat("text", html_escaped, ": \"", html_escaped, "\""),
+      absl::StrCat("cluster.cluster", html_escaped, ".endpoint.127.0.0.1_80.c1: 11"),
+      absl::StrCat("histogram", html_escaped),
+  };
+  for (absl::string_view buckets :
+       {"", "&histogram_buckets=summary", "&histogram_buckets=cumulative",
+        "&histogram_buckets=disjoint", "&histogram_buckets=detailed"}) {
+    CodeResponse code_response = handlerStats(absl::StrCat("/stats?format=html", buckets));
+    EXPECT_EQ(Http::Code::OK, code_response.first);
+    EXPECT_THAT(code_response.second, Not(HasSubstr(payload))) << buckets;
+    for (const std::string& expected : expected_names) {
+      EXPECT_THAT(code_response.second, HasSubstr(expected)) << buckets;
+    }
+  }
+}
 #endif
 
 TEST_F(AdminStatsTest, HandlerStatsPlainTextHistogramBucketsCumulative) {
@@ -255,7 +299,7 @@ TEST_F(AdminStatsTest, HandlerStatsPlainTextHistogramBucketsCumulative) {
 
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300, _));
   h1.recordValue(300);
 
   store_->mergeHistograms([]() -> void {});
@@ -278,15 +322,15 @@ TEST_F(AdminStatsFilterTest, HandlerStatsPlainTextHistogramBucketsDisjoint) {
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
   Stats::Histogram& h2 = store_->histogramFromString("h2", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200, _));
   h1.recordValue(200);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300, _));
   h1.recordValue(300);
 
   store_->mergeHistograms([]() -> void {});
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300, _));
   h1.recordValue(300);
 
   store_->mergeHistograms([]() -> void {});
@@ -305,7 +349,7 @@ TEST_F(AdminStatsFilterTest, HandlerStatsPlainTextHistogramBucketsDisjoint) {
             "B300000(0,0) B600000(0,0) B1.8e+06(0,0) B3.6e+06(0,0)\n",
             code_response.second);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 300));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 300, _));
   h2.recordValue(300);
 
   store_->mergeHistograms([]() -> void {});
@@ -383,15 +427,15 @@ TEST_F(AdminStatsFilterTest, HandlerStatsJsonHistogramBucketsCumulative) {
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
   store_->histogramFromString("h2", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1, _));
   h1.recordValue(1);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 2));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 2, _));
   h1.recordValue(2);
 
   store_->mergeHistograms([]() -> void {});
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 2));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 2, _));
   h1.recordValue(2);
 
   store_->mergeHistograms([]() -> void {});
@@ -539,15 +583,15 @@ TEST_F(AdminStatsFilterTest, HandlerStatsJsonHistogramBucketsDisjoint) {
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
   store_->histogramFromString("h2", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1, _));
   h1.recordValue(1);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 2));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 2, _));
   h1.recordValue(2);
 
   store_->mergeHistograms([]() -> void {});
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 2));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 2, _));
   h1.recordValue(2);
 
   store_->mergeHistograms([]() -> void {});
@@ -643,7 +687,7 @@ TEST_F(AdminStatsTest, HandlerStatsJson) {
 
   Stats::Histogram& h = store_->histogramFromString("h", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h), 200, _));
   h.recordValue(200);
 
   store_->mergeHistograms([]() -> void {});
@@ -760,17 +804,17 @@ TEST_F(AdminStatsTest, StatsAsJson) {
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
   Stats::Histogram& h2 = store_->histogramFromString("h2", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200, _));
   h1.recordValue(200);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 100, _));
   h2.recordValue(100);
 
   store_->mergeHistograms([]() -> void {});
 
   // Again record a new value in h1 so that it has both interval and cumulative values.
   // h2 should only have cumulative values.
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100, _));
   h1.recordValue(100);
 
   store_->mergeHistograms([]() -> void {});
@@ -901,14 +945,14 @@ TEST_F(AdminStatsTest, UsedOnlyStatsAsJson) {
   EXPECT_EQ("h1", h1.name());
   EXPECT_EQ("h2", h2.name());
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200, _));
   h1.recordValue(200);
 
   store_->mergeHistograms([]() -> void {});
 
   // Again record a new value in h1 so that it has both interval and cumulative values.
   // h2 should only have cumulative values.
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100, _));
   h1.recordValue(100);
 
   store_->mergeHistograms([]() -> void {});
@@ -992,17 +1036,17 @@ TEST_F(AdminStatsFilterTest, StatsAsJsonFilterString) {
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
   Stats::Histogram& h2 = store_->histogramFromString("h2", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200, _));
   h1.recordValue(200);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 100, _));
   h2.recordValue(100);
 
   store_->mergeHistograms([]() -> void {});
 
   // Again record a new value in h1 so that it has both interval and cumulative values.
   // h2 should only have cumulative values.
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100, _));
   h1.recordValue(100);
 
   store_->mergeHistograms([]() -> void {});
@@ -1095,18 +1139,18 @@ TEST_F(AdminStatsFilterTest, UsedOnlyStatsAsJsonFilterString) {
   EXPECT_EQ("h2_matches", h2.name());
   EXPECT_EQ("h3_not", h3.name());
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200, _));
   h1.recordValue(200);
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h3), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h3), 200, _));
   h3.recordValue(200);
 
   store_->mergeHistograms([]() -> void {});
 
   // Again record a new value in h1 and h3 so that they have both interval and cumulative values.
   // h2 should only have cumulative values.
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100, _));
   h1.recordValue(100);
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h3), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h3), 100, _));
   h3.recordValue(100);
 
   store_->mergeHistograms([]() -> void {});
@@ -1440,6 +1484,13 @@ public:
         makeStat("control_plane.identifier"), Stats::StatNameTagSpan(c1Tags), {});
     t1.set("cp-1");
   }
+
+  // Unsorted output can come in any order, so compare the sorted lines.
+  static std::vector<std::string> sortedLines(absl::string_view output) {
+    std::vector<std::string> lines = absl::StrSplit(output, '\n');
+    std::sort(lines.begin(), lines.end());
+    return lines;
+  }
 };
 
 class StatsHandlerPrometheusDefaultTest : public StatsHandlerPrometheusTest, public testing::Test {
@@ -1461,7 +1512,28 @@ envoy_cluster_upstream_cx_active{cluster="c2"} 12
 
   const CodeResponse code_response = handlerStats(url);
   EXPECT_EQ(Http::Code::OK, code_response.first);
-  EXPECT_EQ(expected_response, code_response.second);
+  EXPECT_EQ(sortedLines(expected_response), sortedLines(code_response.second));
+}
+
+TEST_F(StatsHandlerPrometheusDefaultTest, StatsHandlerPrometheusWithFixedTags) {
+  store_->setTagProducer(
+      Stats::TagProducerImpl::createTagProducer(envoy::config::metrics::v3::StatsConfig(),
+                                                {{"cluster", "fixed"}, {"zone", "a"}})
+          .value());
+  createTestStats();
+
+  // The metric's own cluster tag wins over the fixed tag with the same name.
+  const std::string expected_response = R"EOF(# TYPE envoy_cluster_upstream_cx_total counter
+envoy_cluster_upstream_cx_total{zone="a",cluster="c1"} 10
+envoy_cluster_upstream_cx_total{zone="a",cluster="c2"} 20
+# TYPE envoy_cluster_upstream_cx_active gauge
+envoy_cluster_upstream_cx_active{zone="a",cluster="c1"} 11
+envoy_cluster_upstream_cx_active{zone="a",cluster="c2"} 12
+)EOF";
+
+  const CodeResponse code_response = handlerStats("/stats?format=prometheus");
+  EXPECT_EQ(Http::Code::OK, code_response.first);
+  EXPECT_EQ(sortedLines(expected_response), sortedLines(code_response.second));
 }
 
 TEST_F(StatsHandlerPrometheusDefaultTest, StatsHandlerPrometheusInvalidRegex) {
@@ -1479,7 +1551,7 @@ TEST_F(StatsHandlerPrometheusDefaultTest, HandlerStatsPrometheusDefaultHistogram
 
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300, _));
   h1.recordValue(300);
 
   store_->mergeHistograms([]() -> void {});
@@ -1519,7 +1591,7 @@ TEST_F(StatsHandlerPrometheusDefaultTest, HandlerStatsPrometheusExplicitHistogra
 
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300, _));
   h1.recordValue(300);
 
   store_->mergeHistograms([]() -> void {});
@@ -1559,7 +1631,7 @@ TEST_F(StatsHandlerPrometheusDefaultTest, HandlerStatsPrometheusSummaryEmission)
 
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300, _));
   h1.recordValue(300);
 
   store_->mergeHistograms([]() -> void {});
@@ -1589,7 +1661,7 @@ TEST_F(StatsHandlerPrometheusDefaultTest, HandlerStatsPrometheusUnsupportedBucke
 
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300, _));
   h1.recordValue(300);
 
   store_->mergeHistograms([]() -> void {});
@@ -1628,7 +1700,203 @@ envoy_control_plane_identifier{cluster="c1",text_value="cp-1"} 0
 
   const CodeResponse code_response = handlerStats(url);
   EXPECT_EQ(Http::Code::OK, code_response.first);
-  EXPECT_THAT(expected_response, code_response.second);
+  EXPECT_EQ(sortedLines(expected_response), sortedLines(code_response.second));
+}
+
+TEST_F(StatsHandlerPrometheusDefaultTest, StatsHandlerPrometheusSortedWhenGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.prometheus_stats_unsorted", "false"}});
+  createTestStats();
+
+  // Exact match: families and series are sorted by name.
+  const std::string expected_response = R"EOF(# TYPE envoy_cluster_upstream_cx_total counter
+envoy_cluster_upstream_cx_total{cluster="c1"} 10
+envoy_cluster_upstream_cx_total{cluster="c2"} 20
+# TYPE envoy_cluster_upstream_cx_active gauge
+envoy_cluster_upstream_cx_active{cluster="c1"} 11
+envoy_cluster_upstream_cx_active{cluster="c2"} 12
+# TYPE envoy_control_plane_identifier gauge
+envoy_control_plane_identifier{cluster="c1",text_value="cp-1"} 0
+)EOF";
+
+  const CodeResponse code_response = handlerStats("/stats?format=prometheus&text_readouts");
+  EXPECT_EQ(Http::Code::OK, code_response.first);
+  EXPECT_EQ(expected_response, code_response.second);
+}
+
+TEST_F(StatsHandlerPrometheusDefaultTest, PrometheusEndpoint) {
+  createTestStats();
+  const CodeResponse code_response = handlerStats("/stats/prometheus?text_readouts", true);
+  EXPECT_EQ(Http::Code::OK, code_response.first);
+  const std::string expected_response = R"EOF(# TYPE envoy_cluster_upstream_cx_total counter
+envoy_cluster_upstream_cx_total{cluster="c1"} 10
+envoy_cluster_upstream_cx_total{cluster="c2"} 20
+# TYPE envoy_cluster_upstream_cx_active gauge
+envoy_cluster_upstream_cx_active{cluster="c1"} 11
+envoy_cluster_upstream_cx_active{cluster="c2"} 12
+# TYPE envoy_control_plane_identifier gauge
+envoy_control_plane_identifier{cluster="c1",text_value="cp-1"} 0
+)EOF";
+  // The output is not sorted by default.
+  EXPECT_EQ(sortedLines(expected_response), sortedLines(code_response.second));
+}
+
+TEST_F(StatsHandlerPrometheusDefaultTest, PrometheusEndpointInvalidRegex) {
+  const CodeResponse code_response = handlerStats("/stats/prometheus?filter=(+invalid)", true);
+  EXPECT_EQ(Http::Code::BadRequest, code_response.first);
+  EXPECT_THAT(code_response.second, HasSubstr("Invalid re2 regex"));
+}
+
+TEST_F(StatsHandlerPrometheusDefaultTest, PrometheusEndpointUnsupportedBucketMode) {
+  const CodeResponse code_response =
+      handlerStats("/stats/prometheus?histogram_buckets=disjoint", true);
+  EXPECT_EQ(Http::Code::BadRequest, code_response.first);
+  EXPECT_EQ("unsupported prometheus histogram bucket mode", code_response.second);
+}
+
+TEST_F(StatsHandlerPrometheusDefaultTest, FamiliesFromManyScopesAreNotSplitAcrossChunks) {
+  // Default tag extractors turn cluster.<name>.<stat> into cluster.<stat>.
+  store_->setTagProducer(Stats::TagProducerImpl::createTagProducer({}, {}).value());
+
+  // Interleave the scopes so that rendering scope by scope would split each family.
+  Stats::ScopeSharedPtr c2 = store_->createScope("cluster.c2");
+  c2->counterFromString("upstream_rq_total").add(21);
+  c2->counterFromString("upstream_cx_total").add(20);
+  c2->gaugeFromString("upstream_cx_active", Stats::Gauge::ImportMode::Accumulate).set(22);
+  Stats::ScopeSharedPtr empty = store_->createScope("");
+  empty->counterFromString("cluster.c3.upstream_cx_total").add(30);
+  empty->gaugeFromString("cluster.c3.upstream_cx_active", Stats::Gauge::ImportMode::Accumulate)
+      .set(32);
+  Stats::ScopeSharedPtr c1 = store_->createScope("cluster.c1");
+  c1->counterFromString("upstream_cx_total").add(10);
+  c1->counterFromString("upstream_rq_total").add(11);
+  Stats::ScopeSharedPtr c4 = store_->createScope("cluster")->createScope("c4");
+  c4->counterFromString("upstream_cx_total").add(40);
+  store_->rootScope()->counterFromString("cluster.c5.upstream_cx_total").add(50);
+
+  Http::TestRequestHeaderMapImpl request_headers;
+  Http::TestResponseHeaderMapImpl response_headers;
+  const StatsParams params;
+  std::unique_ptr<PrometheusStatsFormatter::OutputFormat> output_format =
+      PrometheusStatsFormatter::makeOutputFormat(params, request_headers, response_headers);
+  const std::vector<Stats::CounterSharedPtr> counters = store_->counters();
+  const std::vector<Stats::GaugeSharedPtr> gauges = store_->gauges();
+  const std::vector<Stats::ParentHistogramSharedPtr> histograms = store_->histograms();
+  const std::vector<Stats::TextReadoutSharedPtr> text_readouts;
+  PrometheusStatsFormatter::ChunkedRenderer renderer(counters, gauges, histograms, text_readouts,
+                                                     endpoints_helper_.cm_, params,
+                                                     custom_namespaces_, *output_format, {});
+
+  std::vector<std::string> chunks;
+  bool more_data;
+  do {
+    Buffer::OwnedImpl chunk;
+    more_data = renderer.nextChunk(chunk, 1);
+    chunks.push_back(chunk.toString());
+  } while (more_data);
+
+  // One chunk per family, each holding every scope's series.
+  ASSERT_EQ(3, chunks.size());
+  EXPECT_EQ(R"EOF(# TYPE envoy_cluster_upstream_cx_total counter
+envoy_cluster_upstream_cx_total{envoy_cluster_name="c1"} 10
+envoy_cluster_upstream_cx_total{envoy_cluster_name="c2"} 20
+envoy_cluster_upstream_cx_total{envoy_cluster_name="c3"} 30
+envoy_cluster_upstream_cx_total{envoy_cluster_name="c4"} 40
+envoy_cluster_upstream_cx_total{envoy_cluster_name="c5"} 50
+)EOF",
+            chunks[0]);
+  EXPECT_EQ(R"EOF(# TYPE envoy_cluster_upstream_rq_total counter
+envoy_cluster_upstream_rq_total{envoy_cluster_name="c1"} 11
+envoy_cluster_upstream_rq_total{envoy_cluster_name="c2"} 21
+)EOF",
+            chunks[1]);
+  EXPECT_EQ(R"EOF(# TYPE envoy_cluster_upstream_cx_active gauge
+envoy_cluster_upstream_cx_active{envoy_cluster_name="c2"} 22
+envoy_cluster_upstream_cx_active{envoy_cluster_name="c3"} 32
+)EOF",
+            chunks[2]);
+  EXPECT_EQ(3, renderer.metricNameCount());
+}
+
+TEST_F(StatsHandlerPrometheusDefaultTest, ScopeFreedBetweenChunks) {
+  // Default tag extractors turn cluster.<name>.<stat> into cluster.<stat>.
+  store_->setTagProducer(Stats::TagProducerImpl::createTagProducer({}, {}).value());
+
+  store_->rootScope()->counterFromString("cluster.c1.bind_errors").add(1);
+  store_->rootScope()->counterFromString("cluster.c1.upstream_cx_total").add(10);
+  // These stats are only referenced by this scope.
+  Stats::ScopeSharedPtr scope = store_->createScope("cluster.c2");
+  Stats::Counter& counter = scope->counterFromString("upstream_cx_total");
+  counter.add(20);
+  Stats::Gauge& gauge =
+      scope->gaugeFromString("upstream_cx_active", Stats::Gauge::ImportMode::Accumulate);
+  gauge.set(22);
+  Stats::TextReadout& text_readout = scope->textReadoutFromString("version");
+  text_readout.set("v2");
+  Stats::Histogram& histogram =
+      scope->histogramFromString("upstream_rq_time", Stats::Histogram::Unit::Unspecified);
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 300, _));
+  histogram.recordValue(300);
+  store_->mergeHistograms([]() -> void {});
+
+  // Snapshot the stats like PrometheusRequest::start() does.
+  Http::TestRequestHeaderMapImpl request_headers;
+  Http::TestResponseHeaderMapImpl response_headers;
+  const StatsParams params;
+  std::unique_ptr<PrometheusStatsFormatter::OutputFormat> output_format =
+      PrometheusStatsFormatter::makeOutputFormat(params, request_headers, response_headers);
+  const std::vector<Stats::CounterSharedPtr> counters = store_->counters();
+  const std::vector<Stats::GaugeSharedPtr> gauges = store_->gauges();
+  const std::vector<Stats::ParentHistogramSharedPtr> histograms = store_->histograms();
+  const std::vector<Stats::TextReadoutSharedPtr> text_readouts = store_->textReadouts();
+  PrometheusStatsFormatter::ChunkedRenderer renderer(counters, gauges, histograms, text_readouts,
+                                                     endpoints_helper_.cm_, params,
+                                                     custom_namespaces_, *output_format, {});
+
+  // The first family only holds a root scope stat.
+  Buffer::OwnedImpl first_chunk;
+  ASSERT_TRUE(renderer.nextChunk(first_chunk, 1));
+  EXPECT_EQ(R"EOF(# TYPE envoy_cluster_bind_errors counter
+envoy_cluster_bind_errors{envoy_cluster_name="c1"} 1
+)EOF",
+            first_chunk.toString());
+
+  scope.reset();
+  // The snapshots now hold the only references.
+  EXPECT_EQ(1, counter.use_count());
+  EXPECT_EQ(1, gauge.use_count());
+  EXPECT_EQ(1, text_readout.use_count());
+  EXPECT_EQ(1, histogram.use_count());
+
+  std::vector<std::string> chunks;
+  bool more_data;
+  do {
+    Buffer::OwnedImpl chunk;
+    more_data = renderer.nextChunk(chunk, 1);
+    chunks.push_back(chunk.toString());
+  } while (more_data);
+
+  ASSERT_EQ(4, chunks.size());
+  EXPECT_EQ(R"EOF(# TYPE envoy_cluster_upstream_cx_total counter
+envoy_cluster_upstream_cx_total{envoy_cluster_name="c1"} 10
+envoy_cluster_upstream_cx_total{envoy_cluster_name="c2"} 20
+)EOF",
+            chunks[0]);
+  EXPECT_EQ(R"EOF(# TYPE envoy_cluster_upstream_cx_active gauge
+envoy_cluster_upstream_cx_active{envoy_cluster_name="c2"} 22
+)EOF",
+            chunks[1]);
+  EXPECT_EQ(R"EOF(# TYPE envoy_cluster_version gauge
+envoy_cluster_version{envoy_cluster_name="c2",text_value="v2"} 0
+)EOF",
+            chunks[2]);
+  EXPECT_THAT(chunks[3], testing::StartsWith("# TYPE envoy_cluster_upstream_rq_time histogram\n"));
+  EXPECT_THAT(chunks[3],
+              HasSubstr("envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name=\"c2\","
+                        "le=\"500\"} 1\n"));
+  EXPECT_THAT(chunks[3],
+              HasSubstr("envoy_cluster_upstream_rq_time_count{envoy_cluster_name=\"c2\"} 1\n"));
+  EXPECT_EQ(5, renderer.metricNameCount());
 }
 
 } // namespace Server
