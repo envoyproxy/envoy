@@ -479,8 +479,11 @@ TEST_F(DynamicModuleMemoryResourceMonitorTest, KeepsLastPressureWhenModuleDoesNo
 
 TEST_F(DynamicModuleMemoryResourceMonitorTest, ConcurrentReadsSeeReportedPressures) {
   // Workers read the pressure while the module alternates between two reports and no report, so
-  // every read is one of the two reported pressures.
+  // every read is one of the two reported pressures. It also gives TSan concurrent reads of the
+  // hook and of the last pressure. The first read keeps a reported pressure as the last one, so a
+  // read while the module does not report never sees the initial 0.
   reportReservedBytes(1024);
+  ASSERT_EQ(Server::ResourceUsage{0.25}, monitor_->getResourceUsage());
   std::vector<std::thread> workers;
   std::atomic<int> unexpected_reads{0};
   for (int worker = 0; worker < 4; ++worker) {
