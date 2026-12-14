@@ -116,6 +116,7 @@ envoy_cc_test_library(
 envoy_cc_test(
     name = "http_client_test",
     srcs = ["http_client_test.cc"],
+    rbe_pool = {"gcc": {"build": "linux_x64_small"}},
     deps = [
         ":http_client_test_common_lib",
         "//source/common/buffer:buffer_lib",
@@ -138,6 +139,7 @@ envoy_cc_test(
 envoy_cc_test(
     name = "http_client_utility_test",
     srcs = ["http_client_utility_test.cc"],
+    rbe_pool = {"gcc": {"build": "linux_x64_small"}},
     deps = [
         ":http_client_test_common_lib",
         "//source/common/buffer:buffer_lib",
