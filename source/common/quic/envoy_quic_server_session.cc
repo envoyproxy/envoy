@@ -142,7 +142,8 @@ quic::QuicSpdyStream* EnvoyQuicServerSession::CreateIncomingStream(quic::QuicStr
     }
   }
   if (!zero_rtt_event_raised_ && !connection()->IsHandshakeComplete() &&
-      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.network_rbac_enforce_on_quic")) {
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.quic_network_filter_handshake_events")) {
     // A request stream before the handshake completes carries early data. Let network filters
     // act on the connection before the first early request reaches HCM.
     zero_rtt_event_raised_ = true;
@@ -245,7 +246,8 @@ void EnvoyQuicServerSession::OnTlsHandshakeComplete() {
     quic_ssl_info_->cachePeerCertificateChain();
   }
   streamInfo().downstreamTiming().onDownstreamHandshakeComplete(dispatcher_.timeSource());
-  if (!Runtime::runtimeFeatureEnabled("envoy.reloadable_features.network_rbac_enforce_on_quic")) {
+  if (!Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.quic_network_filter_handshake_events")) {
     raiseConnectionEvent(Network::ConnectionEvent::Connected);
     return;
   }

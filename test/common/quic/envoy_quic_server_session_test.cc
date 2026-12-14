@@ -430,7 +430,8 @@ TEST_F(EnvoyQuicServerSessionTest, EarlyDataStreamsRaiseConnectedZeroRttOnce) {
 
 TEST_F(EnvoyQuicServerSessionTest, EarlyDataStreamNoConnectedZeroRttWithRuntimeGuardDisabled) {
   TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues({{"envoy.reloadable_features.network_rbac_enforce_on_quic", "false"}});
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.quic_network_filter_handshake_events", "false"}});
   installReadFilter();
 
   EXPECT_CALL(network_connection_callbacks_, onEvent(Network::ConnectionEvent::ConnectedZeroRtt))
@@ -1136,7 +1137,8 @@ TEST_F(EnvoyQuicServerSessionTest, CloseOnConnectedIsDeferred) {
 
 TEST_F(EnvoyQuicServerSessionTest, CloseOnConnectedWithRuntimeGuardDisabled) {
   TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues({{"envoy.reloadable_features.network_rbac_enforce_on_quic", "false"}});
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.quic_network_filter_handshake_events", "false"}});
   installReadFilter();
   EXPECT_CALL(network_connection_callbacks_, onEvent(Network::ConnectionEvent::Connected))
       .WillOnce([this](Network::ConnectionEvent) {

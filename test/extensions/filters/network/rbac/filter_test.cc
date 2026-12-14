@@ -14,7 +14,6 @@
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
-#include "test/test_common/test_runtime.h"
 
 #include "xds/type/matcher/v3/matcher.pb.h"
 
@@ -81,8 +80,7 @@ public:
     }
 
     config_ = std::make_shared<RoleBasedAccessControlFilterConfig>(
-        config, *store_.rootScope(), context_, ProtobufMessage::getStrictValidationVisitor(),
-        is_quic_);
+        config, *store_.rootScope(), context_, ProtobufMessage::getStrictValidationVisitor());
     initFilter();
   }
 
@@ -183,8 +181,7 @@ on_no_match:
     }
 
     config_ = std::make_shared<RoleBasedAccessControlFilterConfig>(
-        config, *store_.rootScope(), context_, ProtobufMessage::getStrictValidationVisitor(),
-        is_quic_);
+        config, *store_.rootScope(), context_, ProtobufMessage::getStrictValidationVisitor());
     initFilter();
   }
 
@@ -262,7 +259,6 @@ on_no_match:
   std::unique_ptr<RoleBasedAccessControlFilter> filter_;
   Network::Address::InstanceConstSharedPtr address_;
   std::string requested_server_name_;
-  bool is_quic_{false};
 };
 
 TEST_F(RoleBasedAccessControlNetworkFilterTest, AllowedWithOneTimeEnforcement) {
@@ -397,125 +393,6 @@ TEST_F(RoleBasedAccessControlNetworkFilterTest, DelayDenied) {
   EXPECT_EQ(1U, config_->stats().denied_.value());
 
   delay_timer->invokeCallback();
-}
-
-// A TCP connection is checked on data only; connection events don't trigger a check.
-TEST_F(RoleBasedAccessControlNetworkFilterTest, TcpIgnoresConnectedEvents) {
-  setupPolicy();
-  setDestinationPort(456);
-
-  EXPECT_CALL(callbacks_.connection_, close(_, _)).Times(0);
-  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
-  filter_->onEvent(Network::ConnectionEvent::Connected);
-  filter_->onEvent(Network::ConnectionEvent::ConnectedZeroRtt);
-  EXPECT_EQ(0U, config_->stats().allowed_.value());
-  EXPECT_EQ(0U, config_->stats().denied_.value());
-  EXPECT_EQ(0U, config_->stats().shadow_allowed_.value());
-  EXPECT_EQ(0U, config_->stats().shadow_denied_.value());
-}
-
-TEST_F(RoleBasedAccessControlNetworkFilterTest, QuicDeniedOnHandshakeComplete) {
-  is_quic_ = true;
-  setupPolicy();
-  setDestinationPort(456);
-  setMetadata();
-
-  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
-  EXPECT_EQ(0U, config_->stats().denied_.value());
-
-  EXPECT_CALL(stream_info_,
-              setConnectionTerminationDetails("rbac_access_denied_matched_policy[none]"));
-  EXPECT_CALL(callbacks_.connection_, close(Network::ConnectionCloseType::NoFlush, _));
-  filter_->onEvent(Network::ConnectionEvent::Connected);
-  EXPECT_EQ(0U, config_->stats().allowed_.value());
-  EXPECT_EQ(1U, config_->stats().denied_.value());
-  EXPECT_EQ(1U, config_->stats().shadow_allowed_.value());
-  EXPECT_EQ(0U, config_->stats().shadow_denied_.value());
-  EXPECT_THAT(
-      stream_info_.dynamicMetadata().filter_metadata(),
-      Contains(Pair(NetworkFilterNames::get().Rbac,
-                    HasStructFields(UnorderedElementsAre(
-                        IsStructString("shadow_rules_prefix_shadow_effective_policy_id", "bar"),
-                        IsStructString("shadow_rules_prefix_shadow_engine_result", "allowed"))))));
-}
-
-TEST_F(RoleBasedAccessControlNetworkFilterTest, QuicAllowedOnHandshakeComplete) {
-  is_quic_ = true;
-  setupPolicy();
-  setDestinationPort(123);
-
-  EXPECT_CALL(callbacks_.connection_, close(_, _)).Times(0);
-  filter_->onEvent(Network::ConnectionEvent::Connected);
-  EXPECT_EQ(1U, config_->stats().allowed_.value());
-  EXPECT_EQ(0U, config_->stats().denied_.value());
-  EXPECT_EQ(0U, config_->stats().shadow_allowed_.value());
-  EXPECT_EQ(1U, config_->stats().shadow_denied_.value());
-}
-
-TEST_F(RoleBasedAccessControlNetworkFilterTest, QuicDeniedOnEarlyData) {
-  is_quic_ = true;
-  setupPolicy();
-  setDestinationPort(456);
-
-  EXPECT_CALL(callbacks_.connection_, close(Network::ConnectionCloseType::NoFlush, _));
-  filter_->onEvent(Network::ConnectionEvent::ConnectedZeroRtt);
-  EXPECT_EQ(0U, config_->stats().allowed_.value());
-  EXPECT_EQ(1U, config_->stats().denied_.value());
-}
-
-// The handshake check is authoritative: a one-time allow at early data is checked again with what
-// the handshake adds.
-TEST_F(RoleBasedAccessControlNetworkFilterTest, QuicOneTimeChecksAgainOnHandshake) {
-  is_quic_ = true;
-  setupPolicy();
-  setDestinationPort(123);
-
-  filter_->onEvent(Network::ConnectionEvent::ConnectedZeroRtt);
-  EXPECT_EQ(1U, config_->stats().allowed_.value());
-
-  setDestinationPort(456);
-  EXPECT_CALL(callbacks_.connection_, close(Network::ConnectionCloseType::NoFlush, _));
-  filter_->onEvent(Network::ConnectionEvent::Connected);
-  EXPECT_EQ(1U, config_->stats().allowed_.value());
-  EXPECT_EQ(1U, config_->stats().denied_.value());
-}
-
-TEST_F(RoleBasedAccessControlNetworkFilterTest, QuicContinuousChecksOnEachEvent) {
-  is_quic_ = true;
-  setupPolicy(true, true /* continuous enforcement */);
-  setDestinationPort(123);
-
-  filter_->onEvent(Network::ConnectionEvent::ConnectedZeroRtt);
-  filter_->onEvent(Network::ConnectionEvent::Connected);
-  EXPECT_EQ(2U, config_->stats().allowed_.value());
-  EXPECT_EQ(2U, config_->stats().shadow_denied_.value());
-}
-
-TEST_F(RoleBasedAccessControlNetworkFilterTest, QuicDelayDenyClosesAtOnce) {
-  is_quic_ = true;
-  setupPolicy(true, false, envoy::config::rbac::v3::RBAC::ALLOW, 500);
-  setDestinationPort(789);
-
-  EXPECT_CALL(callbacks_.connection_, readDisable(_)).Times(0);
-  EXPECT_CALL(callbacks_.connection_.dispatcher_, createTimer_(_)).Times(0);
-  EXPECT_CALL(callbacks_.connection_, close(Network::ConnectionCloseType::NoFlush, _));
-  filter_->onEvent(Network::ConnectionEvent::Connected);
-  EXPECT_EQ(1U, config_->stats().denied_.value());
-}
-
-TEST_F(RoleBasedAccessControlNetworkFilterTest, QuicRuntimeGuardDisabled) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues({{"envoy.reloadable_features.network_rbac_enforce_on_quic", "false"}});
-  is_quic_ = true;
-  setupPolicy();
-  setDestinationPort(456);
-
-  EXPECT_CALL(callbacks_.connection_, close(_, _)).Times(0);
-  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
-  filter_->onEvent(Network::ConnectionEvent::ConnectedZeroRtt);
-  filter_->onEvent(Network::ConnectionEvent::Connected);
-  EXPECT_EQ(0U, config_->stats().allowed_.value());
-  EXPECT_EQ(0U, config_->stats().denied_.value());
 }
 
 TEST_F(RoleBasedAccessControlNetworkFilterTest, MatcherAllowedWithOneTimeEnforcement) {
@@ -667,8 +544,7 @@ on_no_match:
   *config.mutable_matcher() = matcher;
 
   config_ = std::make_shared<RoleBasedAccessControlFilterConfig>(
-      config, *store_.rootScope(), context_, ProtobufMessage::getStrictValidationVisitor(),
-      is_quic_);
+      config, *store_.rootScope(), context_, ProtobufMessage::getStrictValidationVisitor());
   initFilter();
 
   setLocalAddressWithNetworkNamespace("/var/run/netns/ns1", 123);
@@ -718,8 +594,7 @@ on_no_match:
   *config.mutable_matcher() = matcher;
 
   config_ = std::make_shared<RoleBasedAccessControlFilterConfig>(
-      config, *store_.rootScope(), context_, ProtobufMessage::getStrictValidationVisitor(),
-      is_quic_);
+      config, *store_.rootScope(), context_, ProtobufMessage::getStrictValidationVisitor());
   initFilter();
 
   setLocalAddressWithNetworkNamespace("/var/run/netns/other", 123);
