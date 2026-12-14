@@ -11,6 +11,7 @@
 #include "source/extensions/http/ai_filters/common/sync_filter.h"
 
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -41,9 +42,9 @@ struct RouteSelectorFilterStats {
 // Shared configuration and statistics for the RouteSelector AI filter.
 class RouteSelectorFilterConfig {
 public:
-  RouteSelectorFilterConfig(
-      const envoy::extensions::http::ai_filters::route_selector::v3::RouteSelector& proto,
-      Stats::Scope& scope);
+  static absl::StatusOr<std::shared_ptr<const RouteSelectorFilterConfig>>
+  create(const envoy::extensions::http::ai_filters::route_selector::v3::RouteSelector& proto,
+         Stats::Scope& scope);
 
   const RouteSelectorFilterStats& stats() const { return stats_; }
   const std::string& quotaMetadataNamespace() const { return quota_metadata_namespace_; }
@@ -52,6 +53,9 @@ public:
   }
 
 private:
+  RouteSelectorFilterConfig(std::string quota_metadata_namespace,
+                            std::string selected_route_metadata_namespace, Stats::Scope& scope);
+
   const RouteSelectorFilterStats stats_;
   const std::string quota_metadata_namespace_;
   const std::string selected_route_metadata_namespace_;

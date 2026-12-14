@@ -54,17 +54,30 @@ using HttpFilters::AiProtocolManager::LlmProtocolFilterState;
 using HttpFilters::AiProtocolManager::LlmRoute;
 using HttpFilters::AiProtocolManager::LlmRoutesFilterStateObject;
 
-RouteSelectorFilterConfig::RouteSelectorFilterConfig(
+absl::StatusOr<RouteSelectorFilterConfigSharedPtr> RouteSelectorFilterConfig::create(
     const envoy::extensions::http::ai_filters::route_selector::v3::RouteSelector& proto,
-    Stats::Scope& scope)
+    Stats::Scope& scope) {
+  std::string quota_ns = proto.quota_metadata_namespace().empty()
+                             ? std::string(DefaultQuotaMetadataNamespace)
+                             : proto.quota_metadata_namespace();
+  std::string selected_ns = proto.selected_route_metadata_namespace().empty()
+                                ? std::string(DefaultSelectedRouteMetadataNamespace)
+                                : proto.selected_route_metadata_namespace();
+  if (quota_ns == selected_ns) {
+    return absl::InvalidArgumentError(
+        "quota_metadata_namespace and selected_route_metadata_namespace must be distinct");
+  }
+  return RouteSelectorFilterConfigSharedPtr(
+      new RouteSelectorFilterConfig(std::move(quota_ns), std::move(selected_ns), scope));
+}
+
+RouteSelectorFilterConfig::RouteSelectorFilterConfig(std::string quota_metadata_namespace,
+                                                     std::string selected_route_metadata_namespace,
+                                                     Stats::Scope& scope)
     : stats_(RouteSelectorFilterStats{ALL_ROUTE_SELECTOR_FILTER_STATS(
           POOL_COUNTER_PREFIX(scope, "ai_protocol_manager.route_selector."))}),
-      quota_metadata_namespace_(proto.quota_metadata_namespace().empty()
-                                    ? std::string(DefaultQuotaMetadataNamespace)
-                                    : proto.quota_metadata_namespace()),
-      selected_route_metadata_namespace_(proto.selected_route_metadata_namespace().empty()
-                                             ? std::string(DefaultSelectedRouteMetadataNamespace)
-                                             : proto.selected_route_metadata_namespace()) {}
+      quota_metadata_namespace_(std::move(quota_metadata_namespace)),
+      selected_route_metadata_namespace_(std::move(selected_route_metadata_namespace)) {}
 
 RouteSelectorFilter::RouteSelectorFilter(
     RouteSelectorFilterConfigSharedPtr config,
@@ -76,38 +89,42 @@ RouteSelectorFilter::decodeSync(HttpFilters::AiProtocolManager::AiRequest&,
                                 HttpFilters::AiProtocolManager::LocalReplier reply_locally) {
   const StreamInfo::FilterStateSharedPtr& filter_state = context_.stream_info.filterState();
 
+  auto reject = [&](Http::Code code, absl::string_view details, Stats::Counter& counter) {
+    // Clear per-attempt outputs before replying so a local rejection never leaves stale state on
+    // the shared downstream StreamInfo. FilterState has no erase method, so setData(key, nullptr)
+    // leaves the key in place (hasDataWithName() stays true); current readers check presence via
+    // getDataReadOnly() / getDataReadOnlyGeneric().
+    filter_state->setData(FilterStateKeys::LlmProtocolResponse, nullptr,
+                          StreamInfo::FilterState::LifeSpan::FilterChain);
+    filter_state->setData(FilterStateKeys::ModelResolved, nullptr,
+                          StreamInfo::FilterState::LifeSpan::FilterChain);
+    filter_state->setData(FilterStateKeys::BindingResponse, nullptr,
+                          StreamInfo::FilterState::LifeSpan::FilterChain);
+    context_.stream_info.dynamicMetadata().mutable_typed_filter_metadata()->erase(
+        config_->selectedRouteMetadataNamespace());
+    counter.inc();
+    std::move(reply_locally)(code, std::string(details));
+    return absl::OkStatus();
+  };
+
   auto routes =
       filter_state->getDataReadOnly<LlmRoutesFilterStateObject>(FilterStateKeys::ResolvedRoutes);
 
   if (!routes) {
-    std::move(reply_locally)(Http::Code::InternalServerError, "LLM routes not found");
-    config_->stats().invalid_route_data_.inc();
-    return absl::OkStatus();
+    return reject(Http::Code::InternalServerError, "LLM routes not found",
+                  config_->stats().invalid_route_data_);
   }
 
   if (routes->routes().empty()) {
-    std::move(reply_locally)(Http::Code::InternalServerError, "Invalid LLM request attempt");
-    config_->stats().invalid_route_data_.inc();
-    return absl::OkStatus();
+    return reject(Http::Code::InternalServerError, "Invalid LLM request attempt",
+                  config_->stats().invalid_route_data_);
   }
 
   std::optional<uint32_t> attempt = context_.stream_info.attemptCount();
   if (!attempt || *attempt == 0) {
-    std::move(reply_locally)(Http::Code::InternalServerError, "Invalid LLM request attempt");
-    config_->stats().invalid_route_data_.inc();
-    return absl::OkStatus();
+    return reject(Http::Code::InternalServerError, "Invalid LLM request attempt",
+                  config_->stats().invalid_route_data_);
   }
-
-  // Clear per-attempt outputs from any earlier attempt so a local rejection or a route with empty
-  // optional fields never leaves stale values on the shared downstream StreamInfo.
-  filter_state->setData(FilterStateKeys::LlmProtocolResponse, nullptr,
-                        StreamInfo::FilterState::LifeSpan::FilterChain);
-  filter_state->setData(FilterStateKeys::ModelResolved, nullptr,
-                        StreamInfo::FilterState::LifeSpan::FilterChain);
-  filter_state->setData(FilterStateKeys::BindingResponse, nullptr,
-                        StreamInfo::FilterState::LifeSpan::FilterChain);
-  context_.stream_info.dynamicMetadata().mutable_typed_filter_metadata()->erase(
-      config_->selectedRouteMetadataNamespace());
 
   // Snapshot eligible candidates on the first upstream attempt of this filter chain so
   // mid-request mutations to RouteQuotaStatus cannot shift positional indexing across retries.
@@ -156,23 +173,21 @@ RouteSelectorFilter::decodeSync(HttpFilters::AiProtocolManager::AiRequest&,
   const size_t target_eligible_index = *attempt - 1;
   if (target_eligible_index >= snapshot->eligibleIndices().size()) {
     if (snapshot->eligibleIndices().empty() && snapshot->skippedAny()) {
-      std::move(reply_locally)(Http::Code::TooManyRequests, "All candidate models are over quota");
-      config_->stats().over_quota_rejected_.inc();
+      return reject(Http::Code::TooManyRequests, "All candidate models are over quota",
+                    config_->stats().over_quota_rejected_);
     } else if (snapshot->skippedAny()) {
-      std::move(reply_locally)(Http::Code::ServiceUnavailable, "All eligible models exhausted");
-      config_->stats().eligible_exhausted_.inc();
+      return reject(Http::Code::ServiceUnavailable, "All eligible models exhausted",
+                    config_->stats().eligible_exhausted_);
     } else {
-      std::move(reply_locally)(Http::Code::InternalServerError, "Invalid LLM request attempt");
-      config_->stats().invalid_route_data_.inc();
+      return reject(Http::Code::InternalServerError, "Invalid LLM request attempt",
+                    config_->stats().invalid_route_data_);
     }
-    return absl::OkStatus();
   }
 
   const LlmRoute& route = routes->routes()[snapshot->eligibleIndices()[target_eligible_index]];
   if (route.llm_protocol == LLMProtocol::Unspecified) {
-    std::move(reply_locally)(Http::Code::InternalServerError, "Invalid LLM protocol");
-    config_->stats().invalid_route_data_.inc();
-    return absl::OkStatus();
+    return reject(Http::Code::InternalServerError, "Invalid LLM protocol",
+                  config_->stats().invalid_route_data_);
   }
 
   // Cleanup headers we manage in this filter.
@@ -203,11 +218,12 @@ RouteSelectorFilter::decodeSync(HttpFilters::AiProtocolManager::AiRequest&,
                         std::make_shared<Router::StringAccessorImpl>(route.model),
                         StreamInfo::FilterState::LifeSpan::FilterChain);
 
-  if (route.binding != nullptr) {
-    filter_state->setData(FilterStateKeys::BindingResponse,
-                          std::make_shared<LlmBindingObject>(route.binding),
-                          StreamInfo::FilterState::LifeSpan::FilterChain);
-  }
+  // Overwrite with nullptr when absent (leaves the key present; see reject above) so a retry
+  // without a binding clears an earlier attempt's binding.
+  filter_state->setData(FilterStateKeys::BindingResponse,
+                        route.binding != nullptr ? std::make_shared<LlmBindingObject>(route.binding)
+                                                 : nullptr,
+                        StreamInfo::FilterState::LifeSpan::FilterChain);
 
   envoy::data::ai::v3::SelectedRoute selected_route;
   selected_route.set_target_name(route.target_name);

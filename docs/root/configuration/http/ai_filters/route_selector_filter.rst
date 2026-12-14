@@ -45,6 +45,13 @@ reuses that snapshot across retries. Writers should lower
 retries do not overshoot the eligible list. If no candidates are eligible, a
 writer can either send a local ``429`` reply immediately or set
 ``x-envoy-max-retries`` to ``0`` and let the route selector reject the request.
+With ``envoy.reloadable_features.upstream_filter_local_reply_via_upstream_filter_chain``
+enabled (the default), local ``429`` and ``503`` replies from the route selector
+pass through the route's retry policy. If the policy retries those status codes
+(such as ``retriable_status_codes: [429]`` or ``retry_on: 5xx`` in the example
+below) and a writer leaves ``x-envoy-max-retries`` unreduced, Envoy performs
+backoff retries against the same snapshot and increments ``over_quota_rejected``
+or ``eligible_exhausted`` on each attempt.
 
 Configuration
 -------------

@@ -29,6 +29,7 @@ envoy_cc_library(
         "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:status_macros",
+        "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/types:span",
         "@envoy_api//envoy/data/ai/v3:pkg_cc_proto",
@@ -46,6 +47,7 @@ envoy_cc_extension(
         "//envoy/registry",
         "//source/common/protobuf:utility_lib",
         "//source/extensions/filters/http/ai_protocol_manager:ai_filter_lib",
+        "@abseil-cpp//absl/status:status_macros",
         "@envoy_api//envoy/extensions/http/ai_filters/route_selector/v3:pkg_cc_proto",
     ],
 )
