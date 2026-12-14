@@ -27,6 +27,8 @@ createMemoryResourceMonitor(const DynamicModuleResourceMonitorProto& config) {
   if (config.memory_usage().has_max_heap_size_bytes()) {
     max_heap_size_bytes = config.memory_usage().max_heap_size_bytes().value();
   } else if (config.dynamic_module_config().has_memory_limit_bytes()) {
+    // The monitor holds the module and with it the request for this limit, so the limit that the
+    // module enforces is never looser.
     max_heap_size_bytes = config.dynamic_module_config().memory_limit_bytes().value();
   } else {
     return absl::InvalidArgumentError("memory_usage requires max_heap_size_bytes or the "
