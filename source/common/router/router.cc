@@ -92,8 +92,8 @@ bool checkAndMarkConnectionTerminationCounted(UpstreamRequest& upstream_request)
     return false;
   }
   if (filter_state->hasDataWithName(ConnectionTerminationCountedFilterStateName)) {
-    // An object of another type under this name, which only config can set, leaves the
-    // connection unmarked, so each of its terminations counts.
+    // An object of another type under this name, which only config or a loaded extension can
+    // set, leaves the connection unmarked, so each of its terminations counts.
     return filter_state->getDataReadOnly<ConnectionTerminationCounted>(
                ConnectionTerminationCountedFilterStateName) != nullptr;
   }
