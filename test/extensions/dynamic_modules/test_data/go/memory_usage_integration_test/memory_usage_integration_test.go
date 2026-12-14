@@ -1,7 +1,7 @@
 package main
 
 import (
-	"runtime"
+	"runtime/debug"
 	"strconv"
 	"sync"
 
@@ -60,8 +60,9 @@ func (p *memoryFilter) OnRequestHeaders(headers shared.HeaderMap,
 		retainedMutex.Lock()
 		retained = nil
 		retainedMutex.Unlock()
-		// The released memory leaves the reported heap only after a garbage collection.
-		runtime.GC()
+		// The released memory leaves the reported bytes only once the runtime returns it to the
+		// operating system.
+		debug.FreeOSMemory()
 	}
 	p.handle.SendLocalResponse(200, nil, nil, "")
 	return shared.HeadersStatusStop

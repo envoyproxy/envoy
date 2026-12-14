@@ -25,6 +25,8 @@ constexpr char MemoryRefusedAllocationsStat[] =
     "dynamic_modules.memory.refused_allocations.module_name.memory_tracking_integration_test";
 constexpr char GoMemoryReservedBytesStat[] =
     "dynamic_modules.memory.reserved_bytes.module_name.memory_usage_integration_test";
+constexpr char GoMemoryRefusedAllocationsStat[] =
+    "dynamic_modules.memory.refused_allocations.module_name.memory_usage_integration_test";
 
 class DynamicModuleResourceMonitorIntegrationTest
     : public testing::TestWithParam<Network::Address::IpVersion>,
@@ -102,7 +104,7 @@ resource_monitors:
   }
 
   // Answers every request with the HTTP filter of the given module. The dynamic_modules.memory
-  // statistics refresh at the stats flush interval of 100 ms. A Go module cannot be closed.
+  // statistics refresh at the stats flush interval of 100 ms.
   void addMemoryFilter(const std::string& module_name) {
     config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
       bootstrap.mutable_stats_flush_interval()->set_nanos(100 * 1000 * 1000);
@@ -113,7 +115,6 @@ typed_config:
   "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
   dynamic_module_config:
     name: {}
-    do_not_close: true
   filter_name: memory
 )EOF",
                                              module_name));
@@ -242,20 +243,36 @@ TEST_P(DynamicModuleResourceMonitorIntegrationTest, RefusesMemoryBeyondHardLimit
   test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Lt(10));
 }
 
-// The Go SDK implements no resource monitor, so only the HTTP filter loads the Go module.
-TEST_P(DynamicModuleResourceMonitorIntegrationTest, ReportsGoHeapOfModule) {
+// The Go SDK implements no resource monitor, so only HTTP filters load the Go modules. The http
+// module does not import the memory package of the SDK, so it reports no memory. Its filter follows
+// the one that replies, so it is only loaded.
+TEST_P(DynamicModuleResourceMonitorIntegrationTest, ReportsMemoryHeldByGoRuntime) {
   TestEnvironment::setEnvVar(
       "ENVOY_DYNAMIC_MODULES_SEARCH_PATH",
       TestEnvironment::substitute("{{ test_rundir }}/test/extensions/dynamic_modules/test_data/go"),
       1);
+  config_helper_.prependFilter(R"EOF(
+name: envoy.extensions.filters.http.dynamic_modules
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
+  dynamic_module_config:
+    name: http
+  filter_name: downstream_direct_remote_address
+)EOF");
   addMemoryFilter("memory_usage_integration_test");
   initialize();
 
-  expectReply("x-retain-bytes", "8388608", "200");
-  test_server_->waitForGauge(GoMemoryReservedBytesStat, Ge(8388608));
+  expectReply("x-retain-bytes", "67108864", "200");
+  test_server_->waitForGauge(GoMemoryReservedBytesStat, Ge(67108864));
+  Stats::CounterSharedPtr refused = test_server_->counter(GoMemoryRefusedAllocationsStat);
+  ASSERT_NE(nullptr, refused);
+  EXPECT_EQ(0U, refused->value());
+  EXPECT_EQ(nullptr, test_server_->gauge("dynamic_modules.memory.reserved_bytes.module_name.http"));
+  EXPECT_EQ(nullptr,
+            test_server_->counter("dynamic_modules.memory.refused_allocations.module_name.http"));
 
   expectReply("x-release", "true", "200");
-  test_server_->waitForGauge(GoMemoryReservedBytesStat, Lt(8388608));
+  test_server_->waitForGauge(GoMemoryReservedBytesStat, Lt(67108864));
 }
 
 } // namespace
