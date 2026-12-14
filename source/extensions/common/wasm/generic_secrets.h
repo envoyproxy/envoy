@@ -47,11 +47,14 @@ public:
          Server::Configuration::ServerFactoryContext& context, OptRef<Init::Manager> init_manager);
 
   /**
-   * Reads a secret. Safe to call from any thread.
+   * Reads a secret from the calling thread's copy. Can be called on the main thread or on a
+   * worker.
    * @param name the key of the secret in ``PluginConfig.generic_secrets``.
    * @param entry the name of an entry of a multi-entry secret, or empty for a single-value secret.
    * @return nullptr when the name is not declared. Otherwise the current value, which is empty
-   * while the secret has not been delivered or when the entry does not exist.
+   * while the secret has not been delivered or when the entry does not exist. The value points into
+   * the thread local copy, which the next secret update replaces, so callers must use or copy it
+   * right away and not retain the pointer.
    */
   const std::string* get(absl::string_view name, absl::string_view entry) const;
 

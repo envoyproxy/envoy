@@ -218,17 +218,36 @@ message PluginConfig {
   // <envoy_v3_api_field_extensions.transport_sockets.tls.v3.Secret.generic_secret>`. When
   // ``sds_config`` is not set, the name refers to a static secret defined in the bootstrap.
   // Otherwise the secret is fetched through SDS, and new versions are applied in place without
-  // updating the plugin configuration. When the plugin is created while its listener or the server
-  // is initializing, that initialization waits until the SDS secrets are delivered.
+  // updating the plugin configuration.
+  //
+  // When the plugin is created while its listener, its cluster or the server is initializing, that
+  // initialization waits until the SDS secrets are delivered, so no traffic reaches the plugin
+  // before then. The Wasm VM itself is created without waiting: ``on_vm_start`` and
+  // ``on_configure``, including the canary that validates a new configuration, may run before an
+  // SDS secret is delivered and read no value. Plugins should read secrets when they need them,
+  // e.g. while processing a request, rather than only when they are configured.
+  //
+  // An upstream Wasm filter joins the init manager of its cluster. If it declares an SDS secret
+  // that is served through that same cluster, the cluster cannot initialize until the
+  // :ref:`initial fetch timeout <envoy_v3_api_field_config.core.v3.ConfigSource.initial_fetch_timeout>`
+  // expires.
   //
   // A plugin can only read the secrets declared in its own configuration. It reads them through
   // the ``get_generic_secret`` foreign function, whose argument is the map key, optionally followed
   // by a NUL byte and the name of an entry of a multi-entry secret. The function returns:
   //
-  // * ``Ok`` with the current value. There is no data while an SDS secret has not been delivered
-  //   yet, or when the requested entry does not exist.
+  // * ``Ok`` with the current value. There is no data in any of these cases, which the plugin
+  //   cannot tell apart:
+  //
+  //   * an SDS secret has not been delivered yet.
+  //   * the value is empty.
+  //   * the requested entry does not exist in a multi-entry secret.
+  //   * a multi-entry secret is read without an entry name. Its entries can only be read by name.
+  //   * a single-value secret is read with an entry name.
+  //
   // * ``NotFound`` when the name is not declared here.
   // * ``BadArgument`` when the name is empty or the function is called outside of a plugin.
+  // * ``InternalFailure`` when the value cannot be copied to the plugin memory.
   //
   // Secrets can be rotated at any time, so the plugin should read a secret every time it needs it
   // instead of caching it.

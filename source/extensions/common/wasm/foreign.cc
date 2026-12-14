@@ -228,8 +228,10 @@ RegisterForeignFunction registerClearRouteCacheForeignFunction(
 
 // Reads a secret declared in PluginConfig.generic_secrets. The argument is the secret name,
 // optionally followed by a NUL byte and the name of an entry of a multi-entry secret. Returns Ok
-// with the current value, which has no data while the secret has not been delivered yet. Empty is
-// deliberately never returned, because proxy-wasm SDKs such as the Rust one do not expect it.
+// with the current value, which has no data while the secret has not been delivered yet, when the
+// value is empty, or when the requested entry does not exist: the thread local copy of the secret
+// does not tell these cases apart. Empty is deliberately never returned, because proxy-wasm SDKs
+// such as the Rust one do not expect it.
 RegisterForeignFunction registerGetGenericSecretForeignFunction(
     "get_generic_secret",
     [](WasmBase&, std::string_view arguments,
