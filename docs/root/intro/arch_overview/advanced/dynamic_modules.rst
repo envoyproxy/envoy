@@ -254,7 +254,9 @@ or else to its file name without the ``lib`` prefix and the ``.so`` extension, a
 modules whose names give the same tag. Setting ``name`` keeps the series stable when the module
 file changes. A remote module without a ``name`` gets a series for each SHA-256, since its cached
 file is named after it. A module built with the Rust SDK reports these statistics once it passes its
-``TrackingAllocator`` to ``memory::report_memory_usage``.
+``TrackingAllocator`` to ``memory::report_memory_usage``. A module built with the Go SDK reports
+them once it imports the ``memory`` package of the SDK, which reports the objects on its Go heap and
+its goroutine stacks as its reserved bytes, and no refused allocations.
 
 .. csv-table::
   :header: Name, Type, Description
