@@ -76,6 +76,12 @@ public:
         alloc_(alloc) {}
 
   ~StatsSharedImpl() override {
+#ifndef NDEBUG
+    if (alloc_.requireMainThreadDeletion()) {
+      ASSERT_IS_MAIN_OR_TEST_THREAD();
+    }
+#endif
+
     // MetricImpl must be explicitly cleared() before destruction, otherwise it
     // will not be able to access the SymbolTable& to free the symbols. An RAII
     // alternative would be to store the SymbolTable reference in the

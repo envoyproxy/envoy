@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <vector>
 
 #include "envoy/stats/sink.h"
@@ -116,6 +117,20 @@ public:
   void markGaugeForDeletion(const GaugeSharedPtr& gauge);
   void markTextReadoutForDeletion(const TextReadoutSharedPtr& text_readout);
 
+  /**
+   * While enabled, debug builds assert that stats from this allocator are destroyed on the main
+   * thread, so main-thread code such as stats sinks and admin handlers can hold stats by
+   * reference without racing their deletion. Release builds compile the check out.
+   * `ThreadLocalStoreImpl` enables this while stats threading is active. Allocators used without
+   * stats threading, such as by `IsolatedStoreImpl`, leave it disabled.
+   */
+  void setRequireMainThreadDeletion(bool require) {
+    require_main_thread_deletion_.store(require, std::memory_order_relaxed);
+  }
+  bool requireMainThreadDeletion() const {
+    return require_main_thread_deletion_.load(std::memory_order_relaxed);
+  }
+
 protected:
   virtual Counter* makeCounterInternal(StatName name, StatName tag_extracted_name,
                                        StatNameTagSpan stat_name_tags);
@@ -147,6 +162,9 @@ private:
   SymbolTable& symbol_table_;
 
   Thread::ThreadSynchronizer sync_;
+
+  // Atomic because the main thread sets it while other threads may be destroying stats.
+  std::atomic<bool> require_main_thread_deletion_{false};
 
   // Retain storage for deleted stats; these are no longer in maps because
   // the matcher-pattern was established after they were created. Since the

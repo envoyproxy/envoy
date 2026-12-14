@@ -5,6 +5,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <thread>
 
 #include "envoy/config/metrics/v3/stats.pb.h"
 #include "envoy/stats/histogram.h"
@@ -33,6 +34,7 @@
 #include "test/test_common/utility.h"
 
 #include "absl/strings/str_split.h"
+#include "absl/synchronization/notification.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -3886,6 +3888,109 @@ TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingConcurrentHistogramRelease) {
   store_->shutdownThreading();
   worker->join();
   tls_.shutdownThread();
+}
+
+TEST_F(StatsThreadLocalStoreTest, RequireMainThreadDeletionWhileThreading) {
+  EXPECT_FALSE(store_->requireMainThreadDeletion());
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+  EXPECT_TRUE(store_->requireMainThreadDeletion());
+  tls_.shutdownGlobalThreading();
+  store_->shutdownThreading();
+  EXPECT_FALSE(store_->requireMainThreadDeletion());
+  tls_.shutdownThread();
+}
+
+// Checks that stats are destroyed on the main thread, which here is the test thread, in all build
+// modes: release builds compile out the assertions in the stat destructors, so the allocator
+// records the thread that destroys each counter. The mock TLS emulates
+// `ThreadLocal::InstanceImpl::runOnAllThreads()`, where the worker that finishes last posts a copy
+// of the completion callback to the main thread and then destroys its own copy, possibly after the
+// main thread has already run and destroyed the posted one.
+class StatsThreadLocalStoreMainThreadDeletionTest : public testing::Test {
+protected:
+  StatsThreadLocalStoreMainThreadDeletionTest()
+      : alloc_(symbol_table_, [this]() { counter_destroyed_on_ = std::this_thread::get_id(); }),
+        store_(std::make_unique<ThreadLocalStoreImpl>(alloc_)) {
+    ON_CALL(tls_, runOnAllThreads(_, _))
+        .WillByDefault([this](std::function<void()> cb, std::function<void()> complete) {
+          cb();
+          complete();
+          worker_complete_copy_ = std::move(complete);
+        });
+    store_->initializeThreading(main_thread_dispatcher_, tls_);
+  }
+
+  ~StatsThreadLocalStoreMainThreadDeletionTest() override {
+    tls_.shutdownGlobalThreading();
+    store_->shutdownThreading();
+    tls_.shutdownThread();
+  }
+
+  // Destroys the retained copy of the completion callback on another thread, as the worker that
+  // finishes last would.
+  void destroyWorkerCompleteCopy() {
+    Thread::ThreadPtr worker =
+        Thread::threadFactoryForTest().createThread([this]() { worker_complete_copy_ = nullptr; });
+    worker->join();
+  }
+
+  const std::thread::id main_thread_id_{std::this_thread::get_id()};
+  std::thread::id counter_destroyed_on_;
+  SymbolTableImpl symbol_table_;
+  NiceMock<Event::MockDispatcher> main_thread_dispatcher_;
+  NiceMock<ThreadLocal::MockInstance> tls_;
+  TestUtil::HookedCounterAllocator alloc_;
+  ThreadLocalStoreImplPtr store_;
+  std::function<void()> worker_complete_copy_;
+};
+
+// The stats of a released scope must be destroyed by the completion callback of the TLS cache
+// cleanup, on the main thread, not by whichever copy of that callback is destroyed last.
+TEST_F(StatsThreadLocalStoreMainThreadDeletionTest, ScopeRelease) {
+  {
+    ScopeSharedPtr scope = store_->createScope("scope.");
+    scope->counterFromString("c");
+    scope->histogramFromString("h", Histogram::Unit::Unspecified);
+  }
+  EXPECT_EQ(nullptr, TestUtility::findHistogram(*store_, "scope.h"));
+  destroyWorkerCompleteCopy();
+  EXPECT_EQ(main_thread_id_, counter_destroyed_on_);
+}
+
+// Likewise for the stats evicted from an evictable scope.
+TEST_F(StatsThreadLocalStoreMainThreadDeletionTest, Eviction) {
+  ScopeSharedPtr scope = store_->createScope("scope.", true);
+  scope->counterFromString("c");
+  scope->histogramFromString("h", Histogram::Unit::Unspecified);
+  store_->evictUnused();
+  EXPECT_EQ(nullptr, TestUtility::findHistogram(*store_, "scope.h"));
+  destroyWorkerCompleteCopy();
+  EXPECT_EQ(main_thread_id_, counter_destroyed_on_);
+}
+
+// Unlike the main thread and the workers, a thread that is not registered for thread-local storage
+// may still be destroying a scope it released when the cleanup on the main thread completes. The
+// scope's stats must be destroyed by that cleanup, not by the releasing thread.
+TEST_F(StatsThreadLocalStoreMainThreadDeletionTest, ScopeReleasedOnUnregisteredThread) {
+  ScopeSharedPtr scope = store_->createScope("scope.");
+  scope->counterFromString("c");
+
+  // Keep the releasing thread in `post()` until the test thread has run the posted cleanup.
+  Event::PostCb cleanup;
+  absl::Notification posted;
+  absl::Notification cleaned_up;
+  ON_CALL(main_thread_dispatcher_, post(_)).WillByDefault([&](Event::PostCb cb) {
+    cleanup = std::move(cb);
+    posted.Notify();
+    cleaned_up.WaitForNotification();
+  });
+  Thread::ThreadPtr thread =
+      Thread::threadFactoryForTest().createThread([&scope]() { scope.reset(); });
+  posted.WaitForNotification();
+  cleanup();
+  cleaned_up.Notify();
+  thread->join();
+  EXPECT_EQ(main_thread_id_, counter_destroyed_on_);
 }
 
 } // namespace Stats

@@ -241,6 +241,9 @@ public:
 
   bool decHistogramRefCount(ParentHistogramImpl& histogram, std::atomic<uint32_t>& ref_count);
   void releaseHistogramCrossThread(uint64_t histogram_id);
+  // Whether debug builds assert that stats are destroyed on the main thread; see
+  // `Allocator::setRequireMainThreadDeletion()`.
+  bool requireMainThreadDeletion() const { return alloc_.requireMainThreadDeletion(); }
 
   const TagProducer& tagProducer() const { return *tag_producer_; }
   void extractAndAppendTags(StatName name, StatNamePool& pool, StatNameTagVector& tags) override;
@@ -488,6 +491,12 @@ private:
     const CentralCacheEntrySharedPtr& centralCacheLockHeld() const
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(parent_.lock_) {
       return central_cache_;
+    }
+
+    // Moves the central cache out of this scope, which is being destroyed.
+    CentralCacheEntrySharedPtr releaseCentralCacheLockHeld()
+        ABSL_EXCLUSIVE_LOCKS_REQUIRED(parent_.lock_) {
+      return std::move(central_cache_);
     }
 
     CentralCacheEntrySharedPtr&

@@ -278,6 +278,10 @@ void ThreadLocalStoreImpl::initializeThreading(Event::Dispatcher& main_thread_di
                                                ThreadLocal::Instance& tls) {
   threading_ever_initialized_ = true;
   main_thread_dispatcher_ = &main_thread_dispatcher;
+  // From here until `shutdownThreading()`, stats must be destroyed on the main thread. Releasing a
+  // scope or evicting stats clears the TLS caches on the workers, and then releases the stats from
+  // a completion callback on the main thread.
+  alloc_.setRequireMainThreadDeletion(true);
   tls_cache_ = ThreadLocal::TypedSlot<TlsCache>::makeUnique(tls);
   tls_cache_->set(
       [](Event::Dispatcher&) -> std::shared_ptr<TlsCache> { return std::make_shared<TlsCache>(); });
@@ -285,6 +289,9 @@ void ThreadLocalStoreImpl::initializeThreading(Event::Dispatcher& main_thread_di
 }
 
 void ThreadLocalStoreImpl::shutdownThreading() {
+  // Worker threads may still release stats from here on, because `InstanceBase::terminate()`
+  // shuts down stats threading before it stops the workers.
+  alloc_.setRequireMainThreadDeletion(false);
   ASSERT(!tls_.has_value() || tls_->isShutdown());
   sync_.syncPoint(ShutdownThreadingSync);
 
@@ -366,10 +373,13 @@ void ThreadLocalStoreImpl::releaseScopeCrossThread(ScopeImpl* scope) {
   //   1. destroy all the TLS caches
   //   2. destroy the central cache.
   //
-  // Since this is called from ScopeImpl's destructor, we must bump the
-  // ref-count of the central-cache by copying to a local scoped pointer, and
-  // keep that reference alive until all the TLS caches are clear. This is done by keeping a
-  // separate vector of shared_ptrs which will be destructed once all threads have completed.
+  // Since this is called from ScopeImpl's destructor, we move the scope's
+  // reference to the central cache into a separate vector of shared_ptrs, which
+  // keeps the central cache alive until all the TLS caches are clear, and then
+  // releases it on the main thread. Moving rather than copying the reference
+  // ensures that the main thread releases the last reference, even if this
+  // thread, which may not be registered for thread-local storage, has not yet
+  // finished destroying the scope.
 
   // This can happen from any thread. We post() back to the main thread which will initiate the
   // cache flush operation.
@@ -383,7 +393,7 @@ void ThreadLocalStoreImpl::releaseScopeCrossThread(ScopeImpl* scope) {
     bool need_post = scopes_to_cleanup_.empty();
     scopes_to_cleanup_.push_back(scope->scope_id_);
     assertLocked(*scope);
-    central_cache_entries_to_cleanup_.push_back(scope->centralCacheLockHeld());
+    central_cache_entries_to_cleanup_.push_back(scope->releaseCentralCacheLockHeld());
     lock.release();
 
     if (need_post) {
@@ -442,6 +452,7 @@ void ThreadLocalStoreImpl::clearScopesFromCaches() {
   // If we are shutting down we no longer perform cache flushes as workers may be shutting down
   // at the same time.
   if (!shutting_down_) {
+    ASSERT_IS_MAIN_OR_TEST_THREAD();
     // Perform a cache flush on all threads.
 
     // Capture all the pending scope ids in a local, clearing the list held in
@@ -461,7 +472,13 @@ void ThreadLocalStoreImpl::clearScopesFromCaches() {
 
     tls_cache_->runOnAllThreads(
         [scope_ids](OptRef<TlsCache> tls_cache) { tls_cache->eraseScopes(*scope_ids); },
-        [central_caches]() { /* Holds onto central_caches until all tls caches are clear */ });
+        [central_caches]() {
+          // Release the central caches, and with them the scopes' stats, here on the main
+          // thread, once all TLS caches are clear. Leaving that to whichever copy of this
+          // callback is destroyed last would not suffice: the worker that finishes last may
+          // destroy its copy after the main thread has run and destroyed this one.
+          central_caches->clear();
+        });
   }
 }
 
@@ -1166,6 +1183,11 @@ ParentHistogramImpl::ParentHistogramImpl(StatName name, Histogram::Unit unit,
       cumulative_statistics_(cumulative_histogram_, unit, supported_buckets), id_(id) {}
 
 ParentHistogramImpl::~ParentHistogramImpl() {
+#ifndef NDEBUG
+  if (thread_local_store_.requireMainThreadDeletion()) {
+    ASSERT_IS_MAIN_OR_TEST_THREAD();
+  }
+#endif
   thread_local_store_.releaseHistogramCrossThread(id_);
   ASSERT(ref_count_ == 0);
   MetricImpl::clear(thread_local_store_.symbolTable());
@@ -1501,6 +1523,9 @@ void ThreadLocalStoreImpl::evictUnused() {
                     "deleted stale {} counters, {} gauges, {} text readouts, {} histograms from "
                     "{} scopes",
                     counters, gauges, readouts, histograms, scopes);
+          // Delete them here rather than when the last copy of this callback, or of the worker
+          // callback above, is destroyed, which can happen on the worker that finishes last.
+          evicted_metrics->clear();
         });
   }
 }

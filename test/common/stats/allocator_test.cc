@@ -265,6 +265,26 @@ TEST_F(AllocatorTest, RefCountCrossThreadFinalRelease) {
   }
 }
 
+// While main-thread deletion is required, debug builds assert when the last reference to a stat
+// is released on another thread.
+TEST_F(AllocatorTest, RequireMainThreadDeletion) {
+  const StatName counter_name = makeStat("counter.name");
+  Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
+  EXPECT_FALSE(alloc_.requireMainThreadDeletion());
+  alloc_.setRequireMainThreadDeletion(true);
+  EXPECT_TRUE(alloc_.requireMainThreadDeletion());
+
+  CounterSharedPtr counter = alloc_.makeCounter(counter_name, StatName(), {});
+  EXPECT_DEBUG_DEATH(thread_factory.createThread([&counter]() { counter.reset(); })->join(),
+                     "isMainThread");
+  counter.reset(); // Releasing the stat on the main or test thread is allowed.
+
+  alloc_.setRequireMainThreadDeletion(false);
+  counter = alloc_.makeCounter(counter_name, StatName(), {});
+  thread_factory.createThread([&counter]() { counter.reset(); })->join();
+  EXPECT_EQ(nullptr, alloc_.findCounter(counter_name));
+}
+
 TEST_F(AllocatorTest, HiddenGauge) {
   GaugeSharedPtr uninitialized_gauge =
       alloc_.makeGauge(makeStat("uninitialized"), StatName(), {}, Gauge::ImportMode::Uninitialized);

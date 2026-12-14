@@ -44,6 +44,10 @@ This implementation is complicated so here is a rough overview of the threading 
  * Scopes are entirely owned by the caller. The store only keeps weak pointers.
  * When a scope is destroyed, a cache flush operation is posted on all threads to flush any
    cached data owned by the destroyed scope.
+ * While threading is active, stats are destroyed on the main thread. The stats of a destroyed
+   scope are released by the completion callback of its cache flush, which runs on the main thread
+   once every thread has flushed its cache. Debug builds assert this in the stat destructors.
+   Stores that never initialize threading, such as `IsolatedStoreImpl`, are exempt.
  * Scopes use a unique incrementing ID for the cache key. This ensures that if a new scope is
    created at the same address as a recently deleted scope, cache references will not accidentally
    reference the old scope which may be about to be cache flushed.
