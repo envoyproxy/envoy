@@ -589,19 +589,18 @@ public:
     static_cast<Network::MockListenSocket*>(listener_.socket_.get())->socket_is_open_ = false;
   }
 
-  HotRestartMessage::Reply::Stats exportStats(bool stop_udp_listeners = false) {
-    HotRestartMessage::Request::Stats request;
-    request.set_terminate_when_drained(true);
+  HotRestartMessage::Reply::DrainStatus drainStatus(bool stop_udp_listeners = false) {
+    HotRestartMessage::Request::DrainStatus request;
     request.set_stop_udp_listeners(stop_udp_listeners);
-    HotRestartMessage::Reply::Stats stats;
-    hot_restarting_parent_.exportStatsToChild(&stats, request);
-    return stats;
+    HotRestartMessage::Reply::DrainStatus status;
+    hot_restarting_parent_.exportDrainStatusToChild(&status, request);
+    return status;
   }
 
-  // Readiness must hold for two consecutive stats exchanges.
+  // Readiness must hold for two consecutive checks.
   bool readyToTerminate() {
-    exportStats();
-    return exportStats().ready_to_terminate();
+    drainStatus();
+    return drainStatus().ready_to_terminate();
   }
 
   NiceMock<Network::MockListenerConfig> listener_;
@@ -622,7 +621,7 @@ TEST_F(HotRestartingParentReadinessTest, WaitsForDrainAndConnections) {
   EXPECT_TRUE(readyToTerminate());
 }
 
-TEST_F(HotRestartingParentReadinessTest, RequiresChildRequest) {
+TEST_F(HotRestartingParentReadinessTest, StatsExportLeavesListenersAlone) {
   hot_restarting_parent_.drainListeners();
   NiceMock<Network::MockUdpListenerConfig> udp_config;
   ON_CALL(listener_, udpListenerConfig())
@@ -630,20 +629,17 @@ TEST_F(HotRestartingParentReadinessTest, RequiresChildRequest) {
   EXPECT_CALL(server_.listener_manager_, stopListeners(_, _, _)).Times(0);
   HotRestartMessage::Reply::Stats stats;
   hot_restarting_parent_.exportStatsToChild(&stats);
-  hot_restarting_parent_.exportStatsToChild(&stats);
-  EXPECT_FALSE(stats.ready_to_terminate());
-  EXPECT_FALSE(stats.udp_listeners_drained());
 }
 
-TEST_F(HotRestartingParentReadinessTest, WaitsForSecondReadyExchange) {
+TEST_F(HotRestartingParentReadinessTest, WaitsForSecondReadyCheck) {
   hot_restarting_parent_.drainListeners();
-  EXPECT_FALSE(exportStats().ready_to_terminate());
-  EXPECT_TRUE(exportStats().ready_to_terminate());
+  EXPECT_FALSE(drainStatus().ready_to_terminate());
+  EXPECT_TRUE(drainStatus().ready_to_terminate());
   ON_CALL(server_.listener_manager_, numConnections()).WillByDefault(Return(1));
-  EXPECT_FALSE(exportStats().ready_to_terminate());
+  EXPECT_FALSE(drainStatus().ready_to_terminate());
   ON_CALL(server_.listener_manager_, numConnections()).WillByDefault(Return(0));
-  EXPECT_FALSE(exportStats().ready_to_terminate());
-  EXPECT_TRUE(exportStats().ready_to_terminate());
+  EXPECT_FALSE(drainStatus().ready_to_terminate());
+  EXPECT_TRUE(drainStatus().ready_to_terminate());
 }
 
 TEST_F(HotRestartingParentReadinessTest, WaitsForAllUpstreamFlushes) {
@@ -681,10 +677,10 @@ TEST_F(HotRestartingParentReadinessTest, WaitsForUdpHandoffAndWorkerStops) {
         EXPECT_TRUE(options.check_hot_restart_drain_);
       })
       .WillOnce([&](auto, auto&, auto) { worker.reset(); });
-  EXPECT_FALSE(exportStats().udp_listeners_drained());
-  HotRestartMessage::Reply::Stats stats = exportStats();
-  EXPECT_TRUE(stats.udp_listeners_drained());
-  EXPECT_FALSE(stats.ready_to_terminate());
+  EXPECT_FALSE(drainStatus().udp_listeners_drained());
+  HotRestartMessage::Reply::DrainStatus status = drainStatus();
+  EXPECT_TRUE(status.udp_listeners_drained());
+  EXPECT_FALSE(status.ready_to_terminate());
 
   std::function<void()> workers_stopped;
   EXPECT_CALL(server_.listener_manager_,
@@ -694,16 +690,16 @@ TEST_F(HotRestartingParentReadinessTest, WaitsForUdpHandoffAndWorkerStops) {
         EXPECT_TRUE(options.stop_udp_reading_);
         workers_stopped = std::move(completion);
       });
-  EXPECT_FALSE(exportStats(true).ready_to_terminate());
-  EXPECT_FALSE(exportStats(true).ready_to_terminate());
+  EXPECT_FALSE(drainStatus(true).ready_to_terminate());
+  EXPECT_FALSE(drainStatus(true).ready_to_terminate());
   EXPECT_CALL(*static_cast<Network::MockListenSocketFactory*>(listener_.socket_factories_[0].get()),
               closeAllSockets());
   workers_stopped();
   workers_stopped = nullptr;
-  EXPECT_FALSE(exportStats(true).ready_to_terminate());
-  stats = exportStats(true);
-  EXPECT_TRUE(stats.ready_to_terminate());
-  EXPECT_FALSE(stats.udp_listeners_drained());
+  EXPECT_FALSE(drainStatus(true).ready_to_terminate());
+  status = drainStatus(true);
+  EXPECT_TRUE(status.ready_to_terminate());
+  EXPECT_FALSE(status.udp_listeners_drained());
 }
 
 TEST_F(HotRestartingParentReadinessTest, KeepsRestoredDestinationHandoffOnShutdownTimeout) {

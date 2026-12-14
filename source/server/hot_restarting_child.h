@@ -57,8 +57,8 @@ public:
   };
 
   HotRestartingChild(int base_id, int restart_epoch, const std::string& socket_path,
-                     mode_t socket_mode, bool skip_hot_restart_on_no_parent, bool skip_parent_stats,
-                     bool terminate_drained_parent = false);
+                     mode_t socket_mode, bool skip_hot_restart_on_no_parent,
+                     bool skip_parent_stats);
   ~HotRestartingChild() override = default;
 
   void initialize(Event::Dispatcher& dispatcher);
@@ -76,6 +76,7 @@ public:
   bool parentStopAcceptingRequested() const { return parent_stop_accepting_requested_.load(); }
   std::optional<HotRestart::AdminShutdownResponse> sendParentAdminShutdownRequest();
   void sendParentTerminateRequest();
+  bool parentReadyToTerminate();
   void mergeParentStats(Stats::Store& stats_store,
                         const envoy::HotRestartMessage::Reply::Stats& stats_proto);
 
@@ -119,6 +120,8 @@ private:
   bool parent_terminated_;
   // Set once the parent failed to answer a request in time; see onParentUnreachable().
   bool parent_unresponsive_{false};
+  // Set once the parent did not recognize a drain status request, as parents that predate it do.
+  bool parent_lacks_drain_status_{false};
   std::chrono::milliseconds parent_reply_timeout_{PARENT_REPLY_TIMEOUT};
   std::chrono::milliseconds parent_probe_interval_{PARENT_PROBE_INTERVAL};
   // The main dispatcher's time source, set by initialize(); waitForParentReply() measures with it.
@@ -126,7 +129,6 @@ private:
   bool parent_drained_ ABSL_GUARDED_BY(registry_mu_);
   const bool skip_hot_restart_on_no_parent_;
   const bool skip_parent_stats_;
-  const bool terminate_drained_parent_;
   sockaddr_un parent_address_;
   sockaddr_un parent_address_udp_forwarding_;
   std::unique_ptr<Stats::StatMerger> stat_merger_;

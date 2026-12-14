@@ -311,7 +311,7 @@ function check_terminate_drained_parent() {
       --terminate-drained-parent
   SERVER_1_PID=$BACKGROUND_PID
 
-  # Termination takes a few stats exchanges at the default 5s flush interval.
+  # Termination takes a few drain status checks at the default 5s stats flush interval.
   for _ in $(seq 60); do
     grep -qs '^State:\s*[^Z]' "/proc/${SERVER_0_PID}/status" || break
     sleep 1

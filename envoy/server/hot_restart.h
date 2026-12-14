@@ -122,6 +122,13 @@ public:
   virtual void sendParentTerminateRequest() PURE;
 
   /**
+   * Ask our parent process whether it has drained and can be terminated early. While the parent
+   * drains, this also hands its UDP listeners over to us.
+   * @return true if the parent can be terminated now.
+   */
+  virtual bool parentReadyToTerminate() PURE;
+
+  /**
    * Retrieve stats from our parent process and merges them into stats_store, taking into account
    * the stats values we've already seen transferred.
    * Skips all of the above and returns 0s if there is not currently a parent.
