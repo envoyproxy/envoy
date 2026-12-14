@@ -67,8 +67,8 @@ pub trait SynchronousFeedbackResourceMonitor: Send + Sync {
   /// Returns the pressure of the resource, which is the ratio of its usage to its limit. Envoy
   /// treats a negative or NaN pressure as 0, and a pressure above 1 as 1.
   ///
-  /// When this method panics, Envoy gets the pressure that it last returned, or 0 when it has not
-  /// returned yet.
+  /// When this method panics, Envoy gets the pressure that a call to this method most recently
+  /// returned, or 0 when no call has returned yet.
   fn resource_usage(&self) -> f64;
 
   /// Called when a load shed point with a trigger on the resource decides not to shed load, with
@@ -323,14 +323,20 @@ ffi_export! {
         last_resource_pressure_bits,
       } => {
         let resource_pressure = monitor.resource_usage();
-        last_resource_pressure_bits.store(resource_pressure.to_bits(), Ordering::Relaxed);
+        // Every worker calls this on each load shed decision, so the shared value is only written
+        // when it changes.
+        let resource_pressure_bits = resource_pressure.to_bits();
+        if last_resource_pressure_bits.load(Ordering::Relaxed) != resource_pressure_bits {
+          last_resource_pressure_bits.store(resource_pressure_bits, Ordering::Relaxed);
+        }
         resource_pressure
       },
       ModuleResourceMonitor::Refresh(_) => 0.0,
     }
   }
-  // Envoy reads 0 as no pressure, which would stop every load shed point on the resource from
-  // shedding, so a panic keeps the last pressure as a failed refresh does.
+  // Envoy reads 0 as no pressure, which would stop the trigger on the resource from shedding, so a
+  // panic keeps the last pressure, as a failed refresh does, though Envoy cannot count it as a
+  // failed update.
   on_panic = match &*(config_ptr as *const ModuleResourceMonitor) {
     ModuleResourceMonitor::SynchronousFeedback {
       last_resource_pressure_bits,
