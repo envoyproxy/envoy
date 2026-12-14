@@ -1,6 +1,6 @@
 """End to end tests of the listener_generation QUIC connection ID generator.
 
-Need CAP_BPF and a writable directory on a bpffs, $LISTENER_GENERATION_TEST_BPFFS (default
+Need CAP_BPF and a writable directory on a bpffs, $ENVOY_TEST_BPFFS (default
 /sys/fs/bpf). Without them the tests are skipped.
 """
 
@@ -406,11 +406,13 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.bpffs = pathlib.Path(os.environ.get("LISTENER_GENERATION_TEST_BPFFS", "/sys/fs/bpf"))
+        cls.bpffs = pathlib.Path(os.environ.get("ENVOY_TEST_BPFFS", "/sys/fs/bpf"))
+        # The BPF CI job sets ENVOY_BPF_REQUIRED, so that a broken setup fails instead of skipping.
+        unavailable = unittest.SkipTest if "ENVOY_BPF_REQUIRED" not in os.environ else RuntimeError
         if not _has_cap_bpf():
-            raise unittest.SkipTest("needs CAP_BPF")
+            raise unavailable("needs CAP_BPF")
         if not os.access(cls.bpffs, os.W_OK):
-            raise unittest.SkipTest(f"needs write access to the bpffs directory {cls.bpffs}")
+            raise unavailable(f"needs write access to the bpffs directory {cls.bpffs}")
 
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()

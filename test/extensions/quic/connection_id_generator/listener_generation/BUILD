@@ -91,6 +91,7 @@ envoy_extension_cc_test(
     data = ["//source/extensions/quic/connection_id_generator/listener_generation:route_bpf_obj"],
     extension_names = ["envoy.quic.connection_id_generator.listener_generation"],
     tags = [
+        "manual",
         "no-sandbox",
         "skip_on_windows",
     ],
@@ -135,6 +136,7 @@ envoy_extension_cc_benchmark_binary(
     external_deps = ["ssl"],
     rbe_pool = {"build": "linux_x64_small"},
     tags = [
+        "manual",
         "no-sandbox",
         "skip_on_windows",
     ],
@@ -158,6 +160,7 @@ envoy_extension_benchmark_test(
     benchmark_binary = "route_bpf_speed_test",
     extension_names = ["envoy.quic.connection_id_generator.listener_generation"],
     tags = [
+        "manual",
         "no-sandbox",
         "skip_on_windows",
     ],
@@ -168,6 +171,7 @@ envoy_cc_test_binary(
     name = "envoy_main",
     srcs = ["envoy_main.cc"],
     rbe_pool = "linux_x64_small",
+    tags = ["manual"],
     deps = [
         "//source/exe:envoy_main_common_with_core_extensions_lib",
         "//source/exe:platform_impl_lib",
@@ -181,7 +185,6 @@ envoy_cc_test_binary(
 
 envoy_py_test(
     name = "listener_generation_e2e_test",
-    size = "large",
     srcs = ["listener_generation_e2e_test.py"],
     args = [
         "--envoy-binary=$(location :envoy_main)",
@@ -195,6 +198,7 @@ envoy_py_test(
     ],
     main = "listener_generation_e2e_test.py",
     tags = [
+        "manual",
         "no-sandbox",
         "nocoverage",
         "skip_on_windows",

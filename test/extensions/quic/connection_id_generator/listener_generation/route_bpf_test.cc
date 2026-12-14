@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <string>
@@ -91,7 +92,7 @@ protected:
     // Probes the privileges with the cheapest BPF object.
     const absl::StatusOr<ScopedFd> probe =
         bpf_.createReuseportSockArray(1, sizeof(uint64_t), "probe");
-    if (absl::IsPermissionDenied(probe.status())) {
+    if (absl::IsPermissionDenied(probe.status()) && std::getenv("ENVOY_BPF_REQUIRED") == nullptr) {
       GTEST_SKIP() << "loading BPF programs needs CAP_BPF: " << probe.status();
     }
     ASSERT_OK(probe.status());
