@@ -305,21 +305,23 @@ Memory accounting and limits
 A module shares the address space of Envoy, so Envoy cannot measure the memory of a module by
 itself. A module counts its own memory and reports it through the optional
 ``envoy_dynamic_module_on_program_get_memory_usage`` event hook, which feeds the :ref:`memory
-statistics <arch_overview_dynamic_modules_stats>` and the :ref:`memory monitor
-<config_overload_manager_dynamic_modules>`. The memory monitor's section also shows how to shed
-load below the limit that :ref:`memory_limit_bytes
+statistics <arch_overview_dynamic_modules_stats>` and the :ref:`dynamic module resource monitor
+<config_overload_manager_dynamic_modules>` with ``memory_usage`` set, called the memory monitor
+below. That section also shows how to shed load below the limit that :ref:`memory_limit_bytes
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` requests.
+A module whose SDK does not implement the event hook reports nothing and cannot take a limit.
 
 Envoy never counts toward a module the memory that Envoy holds for it, such as buffered request and
 response bodies, headers and filter state. The :ref:`fixed heap monitor
-<envoy_v3_api_msg_extensions.resource_monitors.fixed_heap.v3.FixedHeapConfig>` covers that memory,
-and on a tcmalloc build also the memory that a module takes with ``malloc``.
+<envoy_v3_api_msg_extensions.resource_monitors.fixed_heap.v3.FixedHeapConfig>` covers that memory
+and the memory that a module takes with ``malloc`` on a build with tcmalloc, gperftools or jemalloc,
+and nothing on other builds.
 
 The Rust SDK's ``TrackingAllocator`` counts each allocation made through the module's global
 allocator by the size that it requests, plus the credit that its threads have reserved for their
 next allocations. It misses memory that a linked C library takes with ``malloc``, memory that the
-module maps directly with ``mmap``, and the overhead of the allocator underneath it. Other SDKs
-describe what they report in their own documentation.
+module maps directly with ``mmap``, the stacks of threads that the module starts, and the
+overhead of the allocator underneath it.
 
 The reserved bytes of a ``TrackingAllocator`` exceed the bytes that the module holds by the idle
 credit of its thread slots, at most two batches for each slot that a thread has ever used, including
@@ -328,11 +330,13 @@ without a limit the excess is at most 32 MiB. Under a limit, the batches shrink 
 the SDK's documentation of ``TrackingAllocator`` describes. The limit applies to the reserved bytes,
 so the allocator can refuse an allocation while the module holds less than the limit by up to the
 same amount. Just after the limit changes, the threads other than the one that changed it keep their
-old credit until they next free memory.
+old credit until they next free memory. The same idle credit counts when a limit is set, so a
+small limit can fail to apply while the module holds little.
 
 Envoy calls the event hook from the timer of the memory statistics, while it holds the process-wide
 lock that loading and unloading any module wait on, from each refresh of a memory monitor on the
-main thread, and at each load shed decision on the thread that makes it, so calls overlap. A
+main thread, at each load shed decision on the thread that makes it, and, under the same lock,
+when a module is first loaded or last released, so calls overlap. A
 ``TrackingAllocator`` answers with a few atomic loads.
 
 Graph and alert on these statistics:
@@ -353,8 +357,8 @@ Graph and alert on these statistics:
   standard error on its first refusal, once per allocator.
 * Alert on ``dynamic_modules.memory_limit_error``, tagged with ``config_name``, which counts the
   loads that failed because of the limit that their configuration requests. Resource monitors and
-  other extensions without a factory context do not count it. A static configuration that fails
-  this way stops Envoy from starting.
+  other extensions without a factory context do not count it. A static configuration that loads
+  its module synchronously and fails this way stops Envoy from starting.
 
 Secrets
 ---------------------------
