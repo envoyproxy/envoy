@@ -1,7 +1,5 @@
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
 
-#include "source/common/common/assert.h"
-#include "source/common/common/thread.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/dynamic_modules/dynamic_module_stats.h"
 
@@ -33,8 +31,12 @@ void DynamicModule::unregisterLoaded() {
 }
 
 absl::Status DynamicModule::setMemoryLimit(uint64_t limit_bytes) {
-  ASSERT_IS_MAIN_OR_TEST_THREAD();
-  ASSERT(registered_);
+  // The loader registers a module only once its program init succeeded.
+  if (!registered_) {
+    return absl::FailedPreconditionError(
+        absl::StrCat("Failed to set the memory limit of ", limit_bytes,
+                     " bytes: the program init of the dynamic module did not succeed"));
+  }
   const auto on_program_set_memory_limit =
       getFunctionPointer<decltype(&envoy_dynamic_module_on_program_set_memory_limit)>(
           "envoy_dynamic_module_on_program_set_memory_limit");

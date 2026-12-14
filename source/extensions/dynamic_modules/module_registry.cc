@@ -52,6 +52,13 @@ callOnProgramGetMemoryUsage(OnProgramGetMemoryUsageType on_program_get_memory_us
   return MemoryUsage{usage.reserved_bytes, usage.refused_allocations};
 }
 
+// Returns the last memory limit that the object accepted, or 0 if it has none.
+uint64_t memoryLimitOf(const absl::flat_hash_map<ModuleKey, uint64_t>& memory_limits,
+                       const ModuleKey& key) {
+  const auto limit = memory_limits.find(key);
+  return limit == memory_limits.end() ? 0 : limit->second;
+}
+
 // Returns the refusals that the module reported since they were last counted, and counts them.
 uint64_t takeNewRefusedAllocations(RegisteredModule& module, const MemoryUsage& usage) {
   const uint64_t counted = module.counted_refused_allocations;
@@ -124,10 +131,9 @@ std::vector<LoadedModule> loadedModules() {
   std::vector<LoadedModule> modules;
   modules.reserve(registry.modules.size());
   for (const auto& [key, module] : registry.modules) {
-    const auto limit = registry.memory_limits.find(key);
     modules.push_back({module.name, module.references,
                        callOnProgramGetMemoryUsage(module.on_program_get_memory_usage),
-                       limit == registry.memory_limits.end() ? 0 : limit->second});
+                       memoryLimitOf(registry.memory_limits, key)});
   }
   return modules;
 }
@@ -143,6 +149,10 @@ std::vector<ModuleMemoryReport> takeModuleMemoryReports() {
       continue;
     }
     ModuleMemoryReport& report = reports[module.name];
+    const uint64_t limit = memoryLimitOf(registry.memory_limits, key);
+    report.memory_limit_bytes = report.reserved_bytes.has_value()
+                                    ? combineMemoryLimits(report.memory_limit_bytes, limit)
+                                    : limit;
     report.reserved_bytes = report.reserved_bytes.value_or(0) + usage->reserved_bytes;
     report.new_refused_allocations += takeNewRefusedAllocations(module, *usage);
   }

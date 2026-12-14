@@ -63,8 +63,8 @@ Stats::Counter& refusedAllocationsCounter(Stats::Scope& scope, absl::string_view
   return Stats::Utility::counterFromElements(scope, stat_name.elements, stat_name.tags);
 }
 
-Stats::Gauge& limitBytesGauge(Stats::Scope& scope, absl::string_view module_name) {
-  const MemoryStatName stat_name(scope, MemoryLimitBytesStat, module_name);
+Stats::Gauge& limitBytesGauge(Stats::Scope& scope, absl::string_view stat_module_name) {
+  const MemoryStatName stat_name(scope, MemoryLimitBytesStat, stat_module_name);
   return Stats::Utility::gaugeFromElements(scope, stat_name.elements,
                                            Stats::Gauge::ImportMode::NeverImport, stat_name.tags);
 }
@@ -101,11 +101,16 @@ void MemoryStatsReporter::report() {
   struct NameUsage {
     std::optional<uint64_t> reserved_bytes;
     uint64_t new_refused_allocations{};
+    uint64_t memory_limit_bytes{};
   };
   absl::flat_hash_map<std::string, NameUsage> usage_by_stat_name;
   for (const ModuleMemoryReport& module_report : takeModuleMemoryReports()) {
     NameUsage& usage = usage_by_stat_name[Stats::Utility::sanitizeStatsName(module_report.name)];
     if (module_report.reserved_bytes.has_value()) {
+      usage.memory_limit_bytes =
+          usage.reserved_bytes.has_value()
+              ? combineMemoryLimits(usage.memory_limit_bytes, module_report.memory_limit_bytes)
+              : module_report.memory_limit_bytes;
       usage.reserved_bytes = usage.reserved_bytes.value_or(0) + *module_report.reserved_bytes;
     }
     usage.new_refused_allocations += module_report.new_refused_allocations;
@@ -116,12 +121,14 @@ void MemoryStatsReporter::report() {
     refusedAllocationsCounter(scope_, stat_name).add(usage.new_refused_allocations);
     if (usage.reserved_bytes.has_value()) {
       reservedBytesGauge(scope_, stat_name).set(*usage.reserved_bytes);
+      limitBytesGauge(scope_, stat_name).set(usage.memory_limit_bytes);
       reported_names.insert(stat_name);
     }
   }
   for (const std::string& stat_name : reported_names_) {
     if (!reported_names.contains(stat_name)) {
       reservedBytesGauge(scope_, stat_name).set(0);
+      limitBytesGauge(scope_, stat_name).set(0);
     }
   }
   reported_names_ = std::move(reported_names);

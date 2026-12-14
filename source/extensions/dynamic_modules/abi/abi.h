@@ -778,12 +778,14 @@ bool envoy_dynamic_module_on_program_get_memory_usage(
  * envoy_dynamic_module_on_program_set_memory_limit is called by Envoy to set the memory limit that
  * the module enforces, which the memory_limit_bytes field of DynamicModuleConfig configures.
  *
- * Optional. Envoy calls it on the main thread, after envoy_dynamic_module_on_program_init, on
- * every load whose configuration sets a limit, including a load of a module that is already
- * loaded, and before it creates any extension configuration of that load. Other threads of the
- * module may allocate and free memory meanwhile. The last limit that the module accepts applies,
- * and a load whose configuration sets no limit does not call it. A load whose configuration sets
- * a limit fails when the module does not export this function or this function returns false.
+ * Optional. Envoy calls it only after envoy_dynamic_module_on_program_init succeeded, on every load
+ * whose configuration sets a limit, including a load of a module that is already loaded, and
+ * before it creates any extension configuration of that load. It calls it on the thread that loads
+ * the module, while other threads of the module may allocate and free memory. Envoy calls it while
+ * it holds a process-wide lock that loading and unloading any module waits on, so it must return
+ * promptly and must not call back into Envoy. The last limit that the module accepts applies, and
+ * a load whose configuration sets no limit does not call it. A load whose configuration sets a
+ * limit fails when the module does not export this function or this function returns false.
  *
  * @param limit_bytes is the memory limit in bytes, greater than 0. The module refuses any
  * allocation that would make the bytes it counts against the limit exceed it.

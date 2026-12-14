@@ -51,7 +51,18 @@ struct ModuleMemoryReport {
   // The allocations that the objects of this name refused since the previous call to
   // takeModuleMemoryReports(), including those of objects released meanwhile.
   uint64_t new_refused_allocations;
+  // The memory limits of the objects of this name that report their memory, combined with
+  // combineMemoryLimits().
+  uint64_t memory_limit_bytes;
 };
+
+/**
+ * @return the memory limit of two groups of loaded objects together, which is the sum of their
+ * limits, or 0 if either of them has no limit.
+ */
+inline uint64_t combineMemoryLimits(uint64_t first, uint64_t second) {
+  return first == 0 || second == 0 ? 0 : first + second;
+}
 
 /**
  * Records in the process-wide registry of loaded modules that one more DynamicModule holds the

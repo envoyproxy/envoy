@@ -63,10 +63,11 @@ constexpr absl::string_view MemoryLimitBytesStat = "limit_bytes";
 
 /**
  * Sets the ``dynamic_modules.memory.`` statistics from the memory that each loaded module reports
- * through envoy_dynamic_module_on_program_get_memory_usage, on a main thread timer of its own. Each
- * statistic is tagged with ``module_name``, the sanitized name in the registry of loaded modules,
- * and sums the objects whose names sanitize alike. A server has one reporter, which polls every
- * loaded module of the process.
+ * through envoy_dynamic_module_on_program_get_memory_usage, and the memory limit that the registry
+ * of loaded modules records for it, on a main thread timer of its own. Each statistic is tagged
+ * with ``module_name``, the sanitized name in the registry of loaded modules, and sums the objects
+ * whose names sanitize alike. A server has one reporter, which polls every loaded module of the
+ * process.
  */
 class MemoryStatsReporter : public Singleton::Instance {
 public:

@@ -54,10 +54,11 @@ public:
 
   /**
    * Passes a memory limit to the module through envoy_dynamic_module_on_program_set_memory_limit,
-   * and records it in the registry of loaded modules when the module accepts it. Must be called on
-   * the main thread, after registerLoaded().
+   * and records it in the registry of loaded modules when the module accepts it. Can be called from
+   * any thread.
    * @param limit_bytes the memory limit in bytes, greater than 0.
-   * @return an error if the module does not export the hook or rejects the limit.
+   * @return an error if the program init of the module did not succeed, or the module does not
+   * export the hook or rejects the limit.
    */
   absl::Status setMemoryLimit(uint64_t limit_bytes);
 
