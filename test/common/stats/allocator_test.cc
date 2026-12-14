@@ -768,69 +768,6 @@ TEST_F(AllocatorTest, ForEachSinkedTextReadout) {
   EXPECT_EQ(num_iterations, 0);
 }
 
-// Wrapper `Counter` subclass mirroring `NotifyingCounter` in test/integration/server.h,
-// verifying that deferred deletion destroys the outer wrapper pointer rather than
-// the inner `CounterImpl`, and recording which thread ran the destructor.
-class TrackingCounter : public Counter {
-public:
-  TrackingCounter(Counter* inner, std::atomic<uint32_t>& destroyed_count,
-                  std::atomic<std::thread::id>& destroyed_thread)
-      : inner_(inner), destroyed_count_(destroyed_count), destroyed_thread_(destroyed_thread) {}
-  ~TrackingCounter() override {
-    destroyed_thread_.store(std::this_thread::get_id());
-    destroyed_count_.fetch_add(1);
-  }
-
-  std::string name() const override { return inner_->name(); }
-  StatName statName() const override { return inner_->statName(); }
-  TagVector tags() const override { return inner_->tags(); }
-  std::string tagExtractedName() const override { return inner_->tagExtractedName(); }
-  StatName tagExtractedStatName() const override { return inner_->tagExtractedStatName(); }
-  void iterateTagStatNames(const TagStatNameIterFn& fn) const override {
-    inner_->iterateTagStatNames(fn);
-  }
-  bool used() const override { return inner_->used(); }
-  void markUnused() override { inner_->markUnused(); }
-  bool hidden() const override { return inner_->hidden(); }
-  bool noTagExtraction() const override { return inner_->noTagExtraction(); }
-  void markAsNoTagExtraction() override { inner_->markAsNoTagExtraction(); }
-  SymbolTable& symbolTable() override { return inner_->symbolTable(); }
-  const SymbolTable& constSymbolTable() const override { return inner_->constSymbolTable(); }
-  void incRefCount() override { inner_->incRefCount(); }
-  bool decRefCount() override { return inner_->decRefCount(); }
-  uint32_t use_count() const override { return inner_->use_count(); }
-  void add(uint64_t amount) override { inner_->add(amount); }
-  void inc() override { inner_->inc(); }
-  uint64_t latch() override { return inner_->latch(); }
-  void reset() override { inner_->reset(); }
-  uint64_t value() const override { return inner_->value(); }
-
-private:
-  std::unique_ptr<Counter> inner_;
-  std::atomic<uint32_t>& destroyed_count_;
-  std::atomic<std::thread::id>& destroyed_thread_;
-};
-
-class TrackingAllocator : public Allocator {
-public:
-  TrackingAllocator(SymbolTable& symbol_table, std::atomic<uint32_t>& destroyed_count,
-                    std::atomic<std::thread::id>& destroyed_thread)
-      : Allocator(symbol_table), destroyed_count_(destroyed_count),
-        destroyed_thread_(destroyed_thread) {}
-
-protected:
-  Counter* makeCounterInternal(StatName name, StatName tag_extracted_name,
-                               StatNameTagSpan stat_name_tags) override {
-    return new TrackingCounter(
-        Allocator::makeCounterInternal(name, tag_extracted_name, stat_name_tags), destroyed_count_,
-        destroyed_thread_);
-  }
-
-private:
-  std::atomic<uint32_t>& destroyed_count_;
-  std::atomic<std::thread::id>& destroyed_thread_;
-};
-
 TEST_F(AllocatorTest, DeferredDeleteBasicAndSameNameRecreation) {
   Api::ApiPtr api = Api::createApiForTest();
   Event::DispatcherPtr main_dispatcher = api->allocateDispatcher("test_main");
@@ -928,9 +865,14 @@ TEST_F(AllocatorTest, DeferredDeleteRunsOnMainThreadAndKeepsRawPtrValid) {
   Event::DispatcherPtr main_dispatcher = api->allocateDispatcher("test_main");
   const std::thread::id main_thread_id = std::this_thread::get_id();
 
+  // The allocator's sets hold `HookedCounter` wrappers, so the hook also checks that deferred
+  // deletion destroys the wrapper rather than the inner counter.
   std::atomic<uint32_t> destroyed_count{0};
   std::atomic<std::thread::id> destroyed_thread{};
-  TrackingAllocator tracking_alloc(symbol_table_, destroyed_count, destroyed_thread);
+  TestUtil::HookedCounterAllocator tracking_alloc(symbol_table_, [&]() {
+    destroyed_thread.store(std::this_thread::get_id());
+    destroyed_count.fetch_add(1);
+  });
   tracking_alloc.initializeThreading(*main_dispatcher);
 
   StatName name = makeStat("cross_thread.counter");

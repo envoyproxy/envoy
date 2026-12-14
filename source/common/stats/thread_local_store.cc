@@ -321,21 +321,6 @@ void ThreadLocalStoreImpl::shutdownThreading() {
     histograms_to_cleanup_.clear();
   }
 
-  {
-    Thread::LockGuard lock(hist_mutex_);
-    // Set `shutting_down_` and mark/clear `histogram_set_` together under `hist_mutex_`
-    // so a worker releasing the final reference to a `ParentHistogramImpl` cannot
-    // observe `shutting_down_ == true`, skip erasing from `histogram_set_`, and free
-    // the histogram before the loop below marks it as shutting down.
-    shutting_down_ = true;
-    for (ParentHistogramImpl* histogram : histogram_set_) {
-      histogram->setShuttingDown(true);
-    }
-    histogram_set_.clear();
-    sinked_histograms_.clear();
-    histograms_to_cleanup_.clear();
-  }
-
   alloc_.shutdownThreading();
 
   // We can't call runOnAllThreads here as global threading has already been shutdown. It is okay

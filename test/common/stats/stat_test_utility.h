@@ -1,7 +1,11 @@
 #pragma once
 
+#include <functional>
+#include <memory>
+
 #include "envoy/stats/store.h"
 
+#include "source/common/stats/allocator.h"
 #include "source/common/stats/isolated_store_impl.h"
 
 #include "test/common/memory/memory_test_utility.h"
@@ -197,6 +201,73 @@ public:
 
 private:
   StatNameHashSet sinked_stat_names_;
+};
+
+// A `Counter` that forwards every call to `inner`, which it owns, and runs `on_destroy` from its
+// destructor, so tests can observe when, and on which thread, a counter is deleted.
+class HookedCounter : public Counter {
+public:
+  HookedCounter(Counter* inner, std::function<void()> on_destroy)
+      : inner_(inner), on_destroy_(std::move(on_destroy)) {}
+  ~HookedCounter() override {
+    if (on_destroy_) {
+      on_destroy_();
+    }
+  }
+
+  // Metric
+  std::string name() const override { return inner_->name(); }
+  StatName statName() const override { return inner_->statName(); }
+  TagVector tags() const override { return inner_->tags(); }
+  std::string tagExtractedName() const override { return inner_->tagExtractedName(); }
+  StatName tagExtractedStatName() const override { return inner_->tagExtractedStatName(); }
+  void iterateTagStatNames(const TagStatNameIterFn& fn) const override {
+    inner_->iterateTagStatNames(fn);
+  }
+  bool used() const override { return inner_->used(); }
+  void markUnused() override { inner_->markUnused(); }
+  bool hidden() const override { return inner_->hidden(); }
+  bool noTagExtraction() const override { return inner_->noTagExtraction(); }
+  void markAsNoTagExtraction() override { inner_->markAsNoTagExtraction(); }
+  SymbolTable& symbolTable() override { return inner_->symbolTable(); }
+  const SymbolTable& constSymbolTable() const override { return inner_->constSymbolTable(); }
+
+  // RefcountInterface
+  void incRefCount() override { inner_->incRefCount(); }
+  bool decRefCount() override { return inner_->decRefCount(); }
+  uint32_t use_count() const override { return inner_->use_count(); }
+
+  // Counter
+  void add(uint64_t amount) override { inner_->add(amount); }
+  void inc() override { inner_->inc(); }
+  uint64_t latch() override { return inner_->latch(); }
+  void reset() override { inner_->reset(); }
+  uint64_t value() const override { return inner_->value(); }
+
+private:
+  std::unique_ptr<Counter> inner_;
+  const std::function<void()> on_destroy_;
+};
+
+// An `Allocator` that wraps each counter it creates in a `HookedCounter` running
+// `on_counter_destroy`. Like `NotifyingAllocator` in test/integration/server.h, its stat sets
+// then hold the wrappers, so tests can also check that deleting a released counter destroys the
+// wrapper rather than the inner counter.
+class HookedCounterAllocator : public Allocator {
+public:
+  HookedCounterAllocator(SymbolTable& symbol_table, std::function<void()> on_counter_destroy)
+      : Allocator(symbol_table), on_counter_destroy_(std::move(on_counter_destroy)) {}
+
+protected:
+  Counter* makeCounterInternal(StatName name, StatName tag_extracted_name,
+                               StatNameTagSpan stat_name_tags) override {
+    return new HookedCounter(
+        Allocator::makeCounterInternal(name, tag_extracted_name, stat_name_tags),
+        on_counter_destroy_);
+  }
+
+private:
+  const std::function<void()> on_counter_destroy_;
 };
 
 } // namespace TestUtil
