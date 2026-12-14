@@ -102,7 +102,6 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
           "Failed to load dynamic module: ", object_file_absolute_path.c_str(), " : ", reason));
     }
     setProgramInitSucceeded(handle, false);
-    forgetLoadedModuleMemoryLimit(handle);
   }
 
   DynamicModulePtr dynamic_module = std::make_unique<DynamicModule>(handle);
