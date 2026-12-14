@@ -1047,8 +1047,12 @@ modify different aspects of the server:
 .. http:get:: /dynamic_modules
 
   Lists every :ref:`dynamic module <arch_overview_dynamic_modules>` that Envoy holds loaded, as
-  JSON, for the modules of every extension. The endpoint exists once Envoy has loaded a dynamic
-  module with a server context, so a 404 means that it has loaded none. A module that no extension
+  JSON, for the modules of every extension. Envoy registers the endpoint the first time that it
+  tries to load a dynamic module on its main thread, whether or not the load succeeds, so a 404
+  means that no such attempt has happened on the main thread. A module that only a worker loads
+  without a factory context, such as the Hickory DNS resolver's, registers nothing. Envoy reserves
+  the path, so another extension that registers an admin handler on it after that gets no handler,
+  and when another extension took the path first, Envoy logs a warning. A module that no extension
   holds anymore is not listed, even when ``do_not_close`` keeps it mapped, and neither is a module
   whose ``envoy_dynamic_module_on_program_init`` failed. Each entry of ``modules``, sorted by
   ``name`` and then ``path``, has these fields:
@@ -1065,7 +1069,7 @@ modify different aspects of the server:
   * ``static``: whether the module is linked statically into Envoy.
   * ``references``: the number of loads that still hold the module.
   * ``abi_version``: the ABI version that the ``envoy_dynamic_module_on_program_init`` of the module
-    returned when the load that opened the module ran it.
+    returned when it last succeeded.
   * ``do_not_close`` and ``load_globally``: the :ref:`do_not_close
     <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.do_not_close>` and
     :ref:`load_globally
