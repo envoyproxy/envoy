@@ -107,21 +107,8 @@ Envoy treats a negative or NaN pressure as 0, and a pressure above 1 as 1.
 
 For example, to shed new requests once the module's ``latency`` resource reaches 0.9:
 
-.. code-block:: yaml
-
-  resource_monitors:
-  - name: "queue_latency"
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor
-      dynamic_module_config:
-        name: "my_module"
-      resource_monitor_name: "latency"
-  loadshed_points:
-  - name: "envoy.load_shed_points.http_connection_manager_decode_headers"
-    triggers:
-    - name: "queue_latency"
-      threshold:
-        value: 0.9
+.. yamlinclude:: _include/overload-manager-dynamic-module.yaml
+    :path: overload_manager
 
 A module built with the Rust SDK can report the memory that its Rust code allocates, with the
 ``TrackingAllocator`` and ``MemoryResourceMonitor`` of the SDK's ``memory`` module:
@@ -145,18 +132,8 @@ A module built with the Rust SDK can report the memory that its Rust code alloca
 For example, for a module whose ``memory`` resource monitor takes its budget in bytes, here 1 GiB,
 with its pressure in the ``overload.my_module_memory.pressure`` gauge:
 
-.. code-block:: yaml
-
-  resource_monitors:
-  - name: "my_module_memory"
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor
-      dynamic_module_config:
-        name: "my_module"
-      resource_monitor_name: "memory"
-      resource_monitor_config:
-        "@type": type.googleapis.com/google.protobuf.StringValue
-        value: "1073741824"
+.. yamlinclude:: _include/overload-manager-dynamic-module-memory.yaml
+    :path: overload_manager
 
 With :ref:`memory_usage
 <envoy_v3_api_field_extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor.memory_usage>`,
@@ -217,24 +194,8 @@ limit and all of it from 90%, so that the module sheds work before its allocator
 allocations. It sets ``do_not_close`` on the monitor for a module that must stay loaded, since the
 setting on a later load of the module has no effect.
 
-.. code-block:: yaml
-
-  resource_monitors:
-  - name: "my_module_memory"
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor
-      dynamic_module_config:
-        name: "my_module"
-        do_not_close: true
-        memory_limit_bytes: 1073741824
-      memory_usage: {}
-  loadshed_points:
-  - name: "my_module.start_work"
-    triggers:
-    - name: "my_module_memory"
-      scaled:
-        scaling_threshold: 0.75
-        saturation_threshold: 0.9
+.. yamlinclude:: _include/overload-manager-dynamic-module-memory-usage.yaml
+    :path: overload_manager
 
 .. _config_overload_manager_triggers:
 
