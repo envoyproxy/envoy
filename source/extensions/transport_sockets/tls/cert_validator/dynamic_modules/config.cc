@@ -317,8 +317,16 @@ absl::StatusOr<CertValidatorPtr> DynamicModuleCertValidatorFactory::createCertVa
   const auto& module_config = proto_config.dynamic_module_config();
   // Cert validators do not support remote module sources, so no server factory context, init
   // manager or async callback is passed; only the synchronous local-file and by-name paths can
-  // succeed here, and the load failure is counted on the common context. The memory limit is
-  // applied after the load, so that a module that does not accept it counts memory_limit_error.
+  // succeed here, and the load failure is counted on the common context.
+  if (module_config.has_module() && module_config.module().has_remote()) {
+    Envoy::Extensions::DynamicModules::incrementLoadFailure(
+        context, proto_config.validator_name(),
+        Envoy::Extensions::DynamicModules::RemoteFetchErrorStat);
+    return absl::InvalidArgumentError(
+        "Dynamic module cert validator does not support remote module sources");
+  }
+  // The memory limit is applied after the load, so that a module that does not accept it counts
+  // memory_limit_error.
   Envoy::Extensions::DynamicModules::ProtoDynamicModuleConfig load_config = module_config;
   load_config.clear_memory_limit_bytes();
   auto load_result = Envoy::Extensions::DynamicModules::newDynamicModuleByConfig(

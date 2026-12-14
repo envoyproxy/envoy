@@ -493,6 +493,8 @@ typed_config:
   auto result = factory.createCertValidator(&validation_config, stats_, factory_context_,
                                             *store_.rootScope());
   EXPECT_THAT(result, Not(IsOk()));
+  EXPECT_EQ(1U, failureCounter(factory_context_.serverScope(), "remote_fetch_error", "test"));
+  EXPECT_EQ(0U, failureCounter(factory_context_.serverScope(), "module_load_error", "test"));
 }
 
 TEST_F(DynamicModuleCertValidatorTest, FactoryCreateCertValidatorWithValidatorConfig) {

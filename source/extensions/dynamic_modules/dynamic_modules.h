@@ -137,7 +137,8 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
 /**
  * @return the name that the registry of loaded modules gives a module loaded from the given file
  * without a configured name, which is the file name without a ``lib`` prefix and without its
- * extension, such as ``foo`` for ``/path/libfoo.so``.
+ * extension, such as ``foo`` for ``/path/libfoo.so``, or the whole file name when that leaves
+ * nothing, such as ``lib.so``.
  * @param object_file_path the path of the object file.
  */
 std::string moduleNameFromPath(const std::filesystem::path& object_file_path);

@@ -354,6 +354,8 @@ TEST(LoadedModuleRegistry, ModuleNameFromPath) {
   EXPECT_EQ("foo", moduleNameFromPath("foo.so"));
   EXPECT_EQ("library", moduleNameFromPath("liblibrary.so"));
   EXPECT_EQ("envoy_dynamic_module_abc", moduleNameFromPath("/tmp/envoy_dynamic_module_abc.so"));
+  // A name that the prefix and the extension leave empty keeps the whole file name.
+  EXPECT_EQ("lib.so", moduleNameFromPath("/path/to/lib.so"));
 }
 
 TEST(LoadedModuleRegistry, RecordsEachLoadedObjectOnce) {
@@ -1298,6 +1300,119 @@ TEST(MemoryStatsReporter, ResidentModuleCountsOnlyNewRefusals) {
   setMemoryUsage(**module, true, 100, 12);
   timer->invokeCallback();
   EXPECT_EQ(7U, memoryRefusedAllocations(scope, "resident_module"));
+}
+
+// A module that stops reporting before a later load reuses it gets its baseline from its first
+// report after that load, so the refusals that it made earlier are not counted again.
+TEST(MemoryStatsReporter, BaselineOfAModuleThatReportsNothingAtItsLoadIsItsFirstReport) {
+  // A copy of its own, since do_not_close keeps the module loaded for the rest of the process.
+  const std::filesystem::path path =
+      TestEnvironment::temporaryPath("program_memory_usage_resident_untracked.so");
+  // A copy that an earlier process left behind is read-only, like the shared object that it copies.
+  std::filesystem::remove(path);
+  std::filesystem::copy_file(testSharedObjectPath("program_memory_usage", "c"), path);
+  absl::StatusOr<DynamicModulePtr> module =
+      newDynamicModule(path, /*do_not_close=*/true, false, "untracked_module");
+  ASSERT_OK(module);
+  setMemoryUsage(**module, true, 100, 10);
+
+  Stats::IsolatedStoreImpl store;
+  Stats::Scope& scope = *store.rootScope();
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
+  MemoryStatsReporter reporter(dispatcher, scope, std::chrono::milliseconds(5000));
+  timer->invokeCallback();
+  EXPECT_EQ(5U, memoryRefusedAllocations(scope, "untracked_module"));
+
+  // The module reports nothing when the next load reuses it.
+  setMemoryUsage(**module, false, 100, 10);
+  module->reset();
+  module = newDynamicModule(path, /*do_not_close=*/true, false, "untracked_module");
+  ASSERT_OK(module);
+  setMemoryUsage(**module, true, 100, 12);
+  timer->invokeCallback();
+  EXPECT_EQ(5U, memoryRefusedAllocations(scope, "untracked_module"));
+
+  setMemoryUsage(**module, true, 100, 14);
+  timer->invokeCallback();
+  EXPECT_EQ(7U, memoryRefusedAllocations(scope, "untracked_module"));
+}
+
+// The refusals that a server did not report do not reach the next server of the process.
+TEST(MemoryStatsReporter, DestroyedReporterDropsTheRefusalsThatItDidNotReport) {
+  absl::StatusOr<DynamicModulePtr> module = newDynamicModule(
+      testSharedObjectPath("program_memory_usage", "c"), false, false, "dropped_module");
+  ASSERT_OK(module);
+  {
+    Stats::IsolatedStoreImpl store;
+    testing::NiceMock<Event::MockDispatcher> dispatcher;
+    new testing::NiceMock<Event::MockTimer>(&dispatcher);
+    MemoryStatsReporter reporter(dispatcher, *store.rootScope(), std::chrono::milliseconds(5000));
+    setMemoryUsage(**module, true, 100, 8);
+    module->reset();
+  }
+
+  Stats::IsolatedStoreImpl store;
+  Stats::Scope& scope = *store.rootScope();
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
+  MemoryStatsReporter reporter(dispatcher, scope, std::chrono::milliseconds(5000));
+  timer->invokeCallback();
+  EXPECT_EQ(0U, memoryRefusedAllocations(scope, "dropped_module"));
+}
+
+// Reports on the main thread while holders refuse allocations and release the module on other
+// threads count every refusal exactly once.
+TEST(MemoryStatsReporter, ReportsWhileHoldersReleaseOnOtherThreads) {
+  const std::string path = testSharedObjectPath("program_memory_usage", "c");
+  constexpr uint64_t holders = 8;
+  constexpr uint64_t refusals_per_holder = 10;
+  std::vector<DynamicModulePtr> modules;
+  for (uint64_t i = 0; i < holders; ++i) {
+    absl::StatusOr<DynamicModulePtr> module =
+        newDynamicModule(path, false, false, "concurrent_module");
+    ASSERT_OK(module);
+    modules.push_back(std::move(*module));
+  }
+  const auto add_refused_allocations =
+      modules[0]->getFunctionPointer<void (*)(uint64_t)>("add_refused_allocations");
+  ASSERT_OK(add_refused_allocations);
+
+  Stats::IsolatedStoreImpl store;
+  Stats::Scope& scope = *store.rootScope();
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
+  MemoryStatsReporter reporter(dispatcher, scope, std::chrono::milliseconds(5000));
+
+  std::vector<Thread::ThreadPtr> threads;
+  for (size_t i = 0; i < modules.size(); ++i) {
+    threads.push_back(
+        Thread::threadFactoryForTest().createThread([&modules, &add_refused_allocations, i] {
+          (*add_refused_allocations)(refusals_per_holder);
+          modules[i].reset();
+        }));
+  }
+  for (int report = 0; report < 100; ++report) {
+    timer->invokeCallback();
+  }
+  for (Thread::ThreadPtr& thread : threads) {
+    thread->join();
+  }
+  timer->invokeCallback();
+  EXPECT_FALSE(findLoadedModule("concurrent_module").has_value());
+  EXPECT_EQ(holders * refusals_per_holder, memoryRefusedAllocations(scope, "concurrent_module"));
+}
+
+// A load without a server factory context starts the reporter from the server context of the
+// process, as the loads of a resource monitor do.
+TEST(MemoryStatsReporter, LoadWithoutContextStartsFromTheServerContextOfTheProcess) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  ScopedThreadLocalServerContextSetter server_context_setter(context);
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&context.dispatcher_);
+  EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(5000), testing::_));
+  ProtoDynamicModuleConfig config;
+  config.mutable_module()->mutable_local()->set_filename(testSharedObjectPath("no_op", "c"));
+  ASSERT_OK(newDynamicModuleByConfig(config, "resource_monitor"));
 }
 
 // A load can start the reporter before the server creates its stats configuration.

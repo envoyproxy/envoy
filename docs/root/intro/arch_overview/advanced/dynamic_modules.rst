@@ -243,26 +243,28 @@ type receives a factory context. These are emitted under the configurable :ref:`
 
 A module that reports its memory through the optional
 ``envoy_dynamic_module_on_program_get_memory_usage`` event hook also emits the following statistics
-in the ``dynamic_modules.memory.`` namespace. They start with the first module load attempt of an
-extension that receives a server factory context. From then on, Envoy polls every loaded module on
-a timer of its own at the :ref:`stats_flush_interval
+in the ``dynamic_modules.memory.`` namespace, whichever extension loads the module, including one
+created without a factory context, such as a resource monitor. They start with the first module load
+attempt of the server. From then on, Envoy polls every loaded module on a timer of its own at the
+:ref:`stats_flush_interval
 <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.stats_flush_interval>` of the bootstrap
 configuration, 5 seconds by default, also when stats are flushed on admin requests.
 
 Each statistic is tagged with ``module_name``, which the first load of a module sets to its
 configured :ref:`name <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.name>`,
-or else to its file name without the ``lib`` prefix and the ``.so`` extension, and sums the loaded
+or else to its file name without the ``lib`` prefix and its extension, and sums the loaded
 modules whose names give the same tag. Setting ``name`` keeps the series stable when the module
 file changes. A remote module without a ``name`` gets a series for each SHA-256, since its cached
-file is named after it. A module built with the Rust SDK reports these statistics once it passes its
-``TrackingAllocator`` to ``memory::report_memory_usage``.
+file is named after it. A module built with the Rust SDK reports these statistics once it passes a
+``MemoryUsageSource``, such as its ``TrackingAllocator``, to ``memory::report_memory_usage``. A
+``TrackingAllocator`` reports after its first allocation.
 
 .. csv-table::
   :header: Name, Type, Description
   :widths: 1, 1, 2
 
-  reserved_bytes, Gauge, "Bytes that the module has reserved for its allocations, which its memory limit caps. It returns to 0 when the module is unloaded."
-  refused_allocations, Counter, "Total allocations that the module refused under its memory limit since this server first loaded it."
+  reserved_bytes, Gauge, "Bytes that the module has reserved for its allocations, which its memory limit caps. This includes the memory that its allocator holds in reserve, such as the idle credit of each thread in the Rust SDK's ``TrackingAllocator``, up to two batches of 64 KiB per active thread without a limit. It returns to 0 when no loaded object holds the module, even if the module stays resident."
+  refused_allocations, Counter, "Total allocations that the module refused under its memory limit since the process first loaded it."
   limit_bytes, Gauge, "The memory limit that Envoy last set on the module through :ref:`memory_limit_bytes <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>`, or 0 when the module has none. Modules whose names give the same tag report the sum of their limits, or 0 when any of them has none."
 
 The :ref:`memory_limit_bytes

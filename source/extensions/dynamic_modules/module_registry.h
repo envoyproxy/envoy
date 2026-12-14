@@ -50,10 +50,10 @@ struct ModuleMemoryReport {
   std::optional<uint64_t> reserved_bytes;
   // The allocations that the objects of this name refused since the previous call to
   // takeModuleMemoryReports(), including those of objects released meanwhile.
-  uint64_t new_refused_allocations;
+  uint64_t new_refused_allocations{};
   // The memory limits of the objects of this name that report their memory, combined with
   // combineMemoryLimits().
-  uint64_t memory_limit_bytes;
+  uint64_t memory_limit_bytes{};
 };
 
 /**
@@ -67,7 +67,8 @@ inline uint64_t combineMemoryLimits(uint64_t first, uint64_t second) {
 /**
  * Records in the process-wide registry of loaded modules that one more DynamicModule holds the
  * loaded object. The first registration of an object records its name and memory usage hook, and
- * reads the hook once so that only the refusals after it count as new. A later registration only
+ * reads the hook once so that only the refusals after it count as new. When the hook reports
+ * nothing then, the first count that it reports later is the baseline. A later registration only
  * counts the reference.
  * @param handle the handle of the loaded object, nullptr for a statically linked module.
  * @param static_module_name the name of a statically linked module, empty otherwise.
@@ -122,7 +123,9 @@ std::vector<LoadedModule> loadedModules();
 
 /**
  * @return the memory of the loaded modules, one report per name that has memory or new refusals to
- * report. Each call counts a refusal once, so a process has one caller.
+ * report. Each call counts a refusal once, so it has one consumer per process, the
+ * MemoryStatsReporter of the server, which also calls it when it is destroyed to drop the refusals
+ * that it did not report.
  */
 std::vector<ModuleMemoryReport> takeModuleMemoryReports();
 

@@ -71,7 +71,8 @@ absl::Status applyConfiguredMemoryLimit(const ProtoDynamicModuleConfig& config,
 
 std::string moduleNameFromPath(const std::filesystem::path& object_file_path) {
   const std::string stem = object_file_path.stem().string();
-  return std::string(absl::StripPrefix(stem, "lib"));
+  const absl::string_view name = absl::StripPrefix(stem, "lib");
+  return name.empty() ? object_file_path.filename().string() : std::string(name);
 }
 
 } // namespace DynamicModules
