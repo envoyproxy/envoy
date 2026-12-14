@@ -251,8 +251,9 @@ RegisterForeignFunction registerGetGenericSecretForeignFunction(
       }
 
       const GenericSecrets* secrets = context->plugin()->genericSecrets();
-      const std::string* value = secrets != nullptr ? secrets->get(name, entry) : nullptr;
-      if (value == nullptr) {
+      const OptRef<const std::string> value =
+          secrets != nullptr ? secrets->get(name, entry) : absl::nullopt;
+      if (!value.has_value()) {
         return WasmResult::NotFound;
       }
       if (!value->empty()) {

@@ -47,12 +47,13 @@ GenericSecrets::create(const envoy::extensions::wasm::v3::PluginConfig& config,
   return secrets;
 }
 
-const std::string* GenericSecrets::get(absl::string_view name, absl::string_view entry) const {
+OptRef<const std::string> GenericSecrets::get(absl::string_view name,
+                                              absl::string_view entry) const {
   const auto it = secrets_.find(name);
   if (it == secrets_.end()) {
-    return nullptr;
+    return absl::nullopt;
   }
-  return entry.empty() ? &it->second->secret() : &it->second->secret(entry);
+  return entry.empty() ? it->second->secret() : it->second->secret(entry);
 }
 
 } // namespace Wasm

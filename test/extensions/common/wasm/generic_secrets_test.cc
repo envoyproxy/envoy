@@ -98,12 +98,12 @@ generic_secrets:
   ASSERT_OK(secrets);
   ASSERT_NE(nullptr, secrets.value());
 
-  const std::string* value = secrets.value()->get("key", "");
-  ASSERT_NE(nullptr, value);
+  const OptRef<const std::string> value = secrets.value()->get("key", "");
+  ASSERT_TRUE(value.has_value());
   EXPECT_EQ("s3cr3t", *value);
   // Declared aliases are looked up by alias, never by the underlying secret name.
-  EXPECT_EQ(nullptr, secrets.value()->get("api-key", ""));
-  EXPECT_EQ(nullptr, secrets.value()->get("other", ""));
+  EXPECT_FALSE(secrets.value()->get("api-key", "").has_value());
+  EXPECT_FALSE(secrets.value()->get("other", "").has_value());
 }
 
 TEST_F(GenericSecretsTest, StaticMultiEntrySecret) {
@@ -180,7 +180,7 @@ TEST_F(GenericSecretsTest, SdsSecretJoinsInitManagerAndIsUpdatedInPlace) {
   ASSERT_OK(secrets);
 
   // Declared but not delivered yet.
-  ASSERT_NE(nullptr, secrets.value()->get("key", ""));
+  ASSERT_TRUE(secrets.value()->get("key", "").has_value());
   EXPECT_EQ("", *secrets.value()->get("key", ""));
 
   current.mutable_secret()->set_inline_string("v1");
