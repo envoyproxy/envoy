@@ -77,7 +77,7 @@ absl::Status RdsRouteConfigSubscription::beforeProviderUpdate(
 absl::Status RdsRouteConfigSubscription::afterProviderUpdate() {
   // RDS update removed VHDS configuration
   if (!config_update_info_->protobufConfigurationCast().has_vhds()) {
-    vhds_subscription_.release();
+    vhds_subscription_.reset();
   }
 
   return update_callback_manager_.runCallbacks();
