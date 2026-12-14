@@ -35,6 +35,7 @@ public:
   void setUseDynamicBaseId(bool use_dynamic_base_id) { use_dynamic_base_id_ = use_dynamic_base_id; }
   void setSkipHotRestartOnNoParent(bool skip) { skip_hot_restart_on_no_parent_ = skip; }
   void setSkipHotRestartParentStats(bool skip) { skip_hot_restart_parent_stats_ = skip; }
+  void setTerminateDrainedParent(bool terminate) { terminate_drained_parent_ = terminate; }
   void setBaseIdPath(const std::string& base_id_path) { base_id_path_ = base_id_path; }
   void setConcurrency(uint32_t concurrency) { concurrency_ = concurrency; }
   void setConfigPath(const std::string& config_path) { config_path_ = config_path; }
@@ -120,6 +121,7 @@ public:
   bool useDynamicBaseId() const override { return use_dynamic_base_id_; }
   bool skipHotRestartOnNoParent() const override { return skip_hot_restart_on_no_parent_; }
   bool skipHotRestartParentStats() const override { return skip_hot_restart_parent_stats_; }
+  bool terminateDrainedParent() const override { return terminate_drained_parent_; }
   const std::string& baseIdPath() const override { return base_id_path_; }
   uint32_t concurrency() const override { return concurrency_; }
   const std::string& configPath() const override { return config_path_; }
@@ -197,6 +199,7 @@ private:
   bool use_dynamic_base_id_{false};
   bool skip_hot_restart_on_no_parent_{false};
   bool skip_hot_restart_parent_stats_{false};
+  bool terminate_drained_parent_{false};
   std::string base_id_path_;
   uint32_t concurrency_{1};
   std::string config_path_;

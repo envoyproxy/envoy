@@ -61,6 +61,8 @@ protected:
   UdpListenerStats udp_stats_;
   Network::UdpListenerWorkerRouter& udp_listener_worker_router_;
   std::optional<Network::HotRestartDrainTracker> hot_restart_drain_tracker_{std::in_place};
+  // Set once the hot restart parent starts checking this listener for drain.
+  bool check_hot_restart_drain_{false};
 };
 
 /**
@@ -107,13 +109,12 @@ public:
     if (options.non_dispatched_udp_packet_handler_) {
       // Keep the listener alive during hot restart drain. Early termination requires forwarding
       // unknown sessions to the child; otherwise honor the handoff guard.
-      const bool terminate_drained_parent = Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.hot_restart_terminate_drained_parent");
-      if (terminate_drained_parent ||
+      check_hot_restart_drain_ |= options.check_hot_restart_drain_;
+      if (check_hot_restart_drain_ ||
           Runtime::runtimeFeatureEnabled(
               "envoy.reloadable_features.udp_hot_restart_session_handoff")) {
         non_dispatched_udp_packet_handler_ = options.non_dispatched_udp_packet_handler_;
-        if (terminate_drained_parent && active_sessions_.empty() &&
+        if (check_hot_restart_drain_ && active_sessions_.empty() &&
             std::all_of(read_filters_.begin(), read_filters_.end(),
                         [](const auto& filter) { return filter->isDrained(); }) &&
             udp_packet_writer_->flush().ok()) {

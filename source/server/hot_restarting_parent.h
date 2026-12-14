@@ -49,7 +49,7 @@ public:
     getListenSocketsForChild(const envoy::HotRestartMessage::Request& request);
     // 'stats' is a field in the reply protobuf to be sent to the child, which we should populate.
     void exportStatsToChild(envoy::HotRestartMessage::Reply::Stats* stats,
-                            bool stop_udp_listeners = false);
+                            const envoy::HotRestartMessage::Request::Stats& request = {});
     void recordDynamics(envoy::HotRestartMessage::Reply::Stats* stats, const std::string& name,
                         Stats::StatName stat_name);
     void drainListeners();
@@ -63,6 +63,7 @@ public:
     HotRestartMessageSender& udp_sender_;
     bool draining_{false};
     bool udp_stop_requested_{false};
+    bool ready_at_last_check_{false};
   };
 
 private:

@@ -15,6 +15,8 @@ message HotRestartMessage {
     message Stats {
       // The child has enabled its inherited UDP sockets.
       bool stop_udp_listeners = 1;
+      // The child terminates the parent once the parent reports ready_to_terminate.
+      bool terminate_when_drained = 2;
     }
     message DrainListeners {
     }

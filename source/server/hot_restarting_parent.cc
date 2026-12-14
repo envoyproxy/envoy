@@ -163,7 +163,7 @@ void HotRestartingParent::onSocketEvent() {
     case HotRestartMessage::Request::kStats: {
       HotRestartMessage wrapped_reply;
       internal_->exportStatsToChild(wrapped_reply.mutable_reply()->mutable_stats(),
-                                    wrapped_request->request().stats().stop_udp_listeners());
+                                    wrapped_request->request().stats());
       main_rpc_stream_.sendHotRestartMessage(child_address_, wrapped_reply);
       break;
     }
@@ -257,8 +257,8 @@ HotRestartingParent::Internal::getListenSocketsForChild(const HotRestartMessage:
 // implementation can negate the benefit of symbolized stat names by periodically reaching the
 // magnitude of memory usage that they are meant to avoid, since this map holds full-string
 // names. The problem can be solved by splitting the export up over many chunks.
-void HotRestartingParent::Internal::exportStatsToChild(HotRestartMessage::Reply::Stats* stats,
-                                                       bool stop_udp_listeners) {
+void HotRestartingParent::Internal::exportStatsToChild(
+    HotRestartMessage::Reply::Stats* stats, const HotRestartMessage::Request::Stats& request) {
   server_->stats().forEachSinkedGauge(nullptr, [this, stats](Stats::Gauge& gauge) mutable {
     if (gauge.used()) {
       const std::string name = gauge.name();
@@ -283,9 +283,8 @@ void HotRestartingParent::Internal::exportStatsToChild(HotRestartMessage::Reply:
   });
   stats->set_memory_allocated(Memory::Stats::totalCurrentlyAllocated());
   stats->set_num_connections(server_->listenerManager().numConnections());
-  stats->set_ready_to_terminate(false);
-  stats->set_udp_listeners_drained(false);
-  if (!draining_ || stats->num_connections() != 0 ||
+  const bool was_ready = std::exchange(ready_at_last_check_, false);
+  if (!request.terminate_when_drained() || !draining_ || stats->num_connections() != 0 ||
       !server_->listenerManager().listeners(ListenerManager::ListenerState::WARMING).empty()) {
     return;
   }
@@ -315,17 +314,26 @@ void HotRestartingParent::Internal::exportStatsToChild(HotRestartMessage::Reply:
   }
   if (has_udp_listener && !udp_stop_requested_) {
     Network::ExtraShutdownListenerOptions options;
-    if (stop_udp_listeners) {
+    std::function<void()> completion;
+    if (request.stop_udp_listeners()) {
       udp_stop_requested_ = true;
-      options.udp_listener_stop_tracker_ = std::make_shared<Network::HotRestartDrainTracker>();
+      options.stop_udp_reading_ = true;
+      // Pending until every worker has stopped reading.
+      completion = [stopping = std::make_shared<Network::HotRestartDrainTracker>()]() mutable {
+        stopping.reset();
+      };
     } else {
       options.non_dispatched_udp_packet_handler_ = *this;
+      options.check_hot_restart_drain_ = true;
     }
-    server_->listenerManager().stopListeners(ListenerManager::StopListenersType::All, options);
+    server_->listenerManager().stopListeners(ListenerManager::StopListenersType::All, options,
+                                             std::move(completion));
   }
   if (!Network::HotRestartDrainTracker::hasPendingWork()) {
     stats->set_udp_listeners_drained(has_udp_listener && !udp_stop_requested_);
-    stats->set_ready_to_terminate(!has_udp_listener || udp_stop_requested_);
+    ready_at_last_check_ = !has_udp_listener || udp_stop_requested_;
+    // Wait one more stats exchange for async work that outlives connections, e.g. access logs.
+    stats->set_ready_to_terminate(was_ready && ready_at_last_check_);
   }
 }
 
