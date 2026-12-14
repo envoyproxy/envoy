@@ -227,10 +227,9 @@ class H3Client(QuicConnectionProtocol):
 
     async def rebind(self) -> None:
         """Moves the connection to a new local port, like a NAT rebinding."""
-        sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        sock.bind(("::", 0, 0, 0))
         old = self._transport
+        sock = socket.socket(old.get_extra_info("socket").family, socket.SOCK_DGRAM)
+        sock.bind((old.get_extra_info("sockname")[0], 0))
         await self._loop.create_datagram_endpoint(lambda: self, sock=sock)
         old.close()
         self._quic.send_ping(0)
