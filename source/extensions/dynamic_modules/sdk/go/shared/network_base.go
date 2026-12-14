@@ -295,6 +295,21 @@ type NetworkFilterHandle interface {
 	// AboveHighWatermark reports whether the write buffer is currently above the high watermark.
 	AboveHighWatermark() bool
 
+	// GetConnectionWriteBufferLength returns the number of bytes the connection still has to hand
+	// to its transport socket. Unlike the buffer NetworkFilter.OnWrite sees, this is the
+	// connection's own write buffer. Zero means everything written so far has reached the transport
+	// socket; the kernel's send buffer is not included. The bool is false if the connection doesn't
+	// report it, such as a QUIC connection, or once it has closed, which discards whatever was
+	// unwritten.
+	GetConnectionWriteBufferLength() (uint64, bool)
+
+	// EnableWriteBufferDrainedEvents asks Envoy to call NetworkFilter.OnWriteBufferDrained after
+	// writes to the transport socket leave the connection's write buffer empty. Calling it again
+	// has no further effect. A buffer that is already empty raises no event, so check
+	// GetConnectionWriteBufferLength after enabling. It returns false if the connection doesn't
+	// report its write buffer.
+	EnableWriteBufferDrainedEvents() bool
+
 	// GetScheduler retrieves the scheduler related to this network filter for asynchronous
 	// operations.
 	//

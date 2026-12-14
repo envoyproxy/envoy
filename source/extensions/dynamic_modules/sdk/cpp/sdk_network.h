@@ -297,6 +297,23 @@ public:
   virtual bool aboveHighWatermark() = 0;
 
   /**
+   * Returns the number of bytes the connection still has to hand to its transport socket. Unlike
+   * the buffer NetworkFilter::onWrite sees, this is the connection's own write buffer. Zero means
+   * everything written so far has reached the transport socket; the kernel's send buffer is not
+   * included. Returns std::nullopt if the connection doesn't report it, such as a QUIC connection,
+   * or once it has closed, which discards whatever was unwritten.
+   */
+  virtual std::optional<uint64_t> getConnectionWriteBufferLength() = 0;
+
+  /**
+   * Asks Envoy to call NetworkFilter::onWriteBufferDrained after writes to the transport socket
+   * leave the connection's write buffer empty. Calling it again has no further effect. A buffer
+   * that is already empty raises no event, so check getConnectionWriteBufferLength after enabling.
+   * Returns false if the connection doesn't report its write buffer.
+   */
+  virtual bool enableWriteBufferDrainedEvents() = 0;
+
+  /**
    * Returns a scheduler tied to this filter's worker thread.
    * The scheduler must be acquired during a filter callback and may be used later from other
    * threads.
@@ -376,6 +393,18 @@ public:
   /** Called when the write buffer drops below the low watermark after being above high watermark.
    */
   virtual void onBelowWriteBufferLowWatermark() {}
+
+  /**
+   * Called after a write to the transport socket leaves the connection's write buffer empty, once
+   * NetworkFilterHandle::enableWriteBufferDrainedEvents has been called.
+   *
+   * Envoy delivers it on the worker thread from its event loop, after the write and any callback it
+   * ran inside have returned, so it never runs inside another callback of this filter. Writes that
+   * empty the buffer before it runs raise it once. It is called only if, when it runs, the buffer
+   * is still empty and the connection is still open, and not once both directions have ended, as
+   * far as this filter has seen.
+   */
+  virtual void onWriteBufferDrained() {}
 };
 
 class NetworkFilterFactory {
