@@ -922,8 +922,10 @@ unsafe extern "C" {
  thread that loads or releases a configuration of the module, which can be any thread, while
  other threads of the module may allocate and free memory. Envoy calls it while it holds a
  process-wide lock that loading and unloading any module waits on, so it must return promptly and
- must not call back into Envoy. A load whose configuration requests a stricter limit fails when
- the module does not export this function or this function returns false.
+ must not call back into Envoy. A memory resource monitor can run
+ envoy_dynamic_module_on_program_get_memory_usage on other threads at the same time, since it does
+ not take that lock. A load whose configuration requests a stricter limit fails when the module
+ does not export this function or this function returns false.
 
  @param limit_bytes is the memory limit in bytes, or 0 to remove the limit that Envoy set. Under a
  limit, the module refuses any allocation that would make the bytes it counts against the limit

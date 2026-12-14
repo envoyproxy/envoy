@@ -171,34 +171,42 @@ which defaults to the limit that the monitor itself requests with the :ref:`memo
 does not export the event hook. A module built with the Rust SDK reports its memory once it passes
 its ``TrackingAllocator`` to ``memory::report_memory_usage``.
 
+Prefer this mode to the Rust SDK's ``MemoryResourceMonitor`` for a module built with any SDK that
+reports its memory, to keep resource monitor code out of the module, or to have load shed points
+read the memory at each decision through synchronous feedback. Its pressure counts the bytes that
+the module has reserved for its allocations, which include the idle credit of each thread and are
+what the memory limit checks, while the SDK's ``MemoryResourceMonitor`` counts the bytes of live
+allocations.
+
 The check for the event hook only catches a module that does not export it at all. The Rust SDK
 exports the hook from every module, and the hook reports nothing until the module calls
 ``memory::report_memory_usage``, so Envoy accepts a Rust module that never reports. Envoy logs a
-warning when the module does not report its memory when the monitor is created. A module that never
-reports never sheds load, since its pressure stays 0, and only the ``failed_updates`` statistic of
-the resource grows.
+warning once, on the first refresh at which the module does not report, since the module either
+never registered its memory or has not allocated yet. A module that never reports never sheds load,
+since its pressure stays 0, while each refresh fails, which the ``failed_updates`` statistic of the
+resource counts and the overload manager logs at ``info`` level.
 
 The module enforces the strictest limit that the configurations Envoy keeps request, and the
 monitor's request lasts as long as the monitor, so the module's limit is never looser than that
 default. When a filter configuration of the same module requests a stricter limit, or the module
-kept a stricter limit that it refused to remove, the module refuses allocations before the pressure
-reaches 1, so request the same limit in every configuration of the module, or set
+kept a stricter limit that it refused to loosen or remove, the module refuses allocations before the
+pressure reaches 1, so request the same limit in every configuration of the module, or set
 ``max_heap_size_bytes`` to the strictest one.
 
 This monitor gives synchronous feedback, so a load shed point with a trigger on it reads the memory
 of the module each time it decides whether to shed load. When the module does not report its
-memory, the update at each refresh fails, and a load shed point keeps the last pressure that the
-monitor read.
+memory, the update at each refresh fails, and a load shed point keeps the pressure of the last
+successful refresh, or 0 before one.
 
 The monitor loads its module the same way that a filter does, and Envoy loads a module file once, so
 a monitor and the filters that name the same module file, by the same ``name`` or local file name,
 share one loaded module and its memory. A monitor that names another file monitors another instance
 of the module, with its own memory.
 
-Envoy creates resource monitors before bootstrap extensions, listeners and clusters, so the
-monitor's ``dynamic_module_config`` opens the module, and its ``do_not_close`` and ``load_globally``
-govern the module that the filters share. The filters reuse the loaded module, and their own
-``do_not_close`` and ``load_globally`` have no effect, so set them on the monitor.
+The first configuration that loads a module file sets its ``do_not_close`` and ``load_globally``,
+and a later load reuses the loaded module, so its own settings have no effect. When Envoy serves,
+resource monitors load before bootstrap extensions, listeners and clusters, so the monitor usually
+sets them, and they belong on the monitor's ``dynamic_module_config``.
 
 For example, a module's HTTP filter can check a load shed point of its own before it starts work
 that allocates, which it looks up with
@@ -207,7 +215,7 @@ that allocates, which it looks up with
 requests a memory limit of 1 GiB for the module, sheds a growing share of that work from 75% of the
 limit and all of it from 90%, so that the module sheds work before its allocator refuses
 allocations. It sets ``do_not_close`` on the monitor for a module that must stay loaded, since the
-filters of the module cannot set it.
+setting on a later load of the module has no effect.
 
 .. code-block:: yaml
 
