@@ -50,6 +50,19 @@ public:
   void onAboveWriteBufferHighWatermark() override;
   void onBelowWriteBufferLowWatermark() override;
 
+  /**
+   * Starts calling the module's write buffer drained event after writes to the transport socket
+   * that leave the connection's write buffer empty. The event is posted to the worker's dispatcher
+   * rather than raised from the write, so it never runs inside another of this filter's hooks.
+   * @return false if the connection does not report its write buffer.
+   */
+  bool enableWriteBufferDrainedEvents();
+
+  /**
+   * Calls the module's write buffer drained event, if it implements one.
+   */
+  void onWriteBufferDrained();
+
   // ---------- AccessLog::Instance ----------
   void log(const Formatter::Context& log_context,
            const StreamInfo::StreamInfo& stream_info) override;
@@ -246,6 +259,18 @@ private:
    */
   void destroy();
 
+  /**
+   * Called from a bytes-sent callback. Posts one write buffer drained delivery to the dispatcher if
+   * the write left the connection's write buffer empty and none is pending yet.
+   */
+  void postWriteBufferDrained();
+
+  /**
+   * Runs from the dispatcher. Calls the module's write buffer drained event only if the connection
+   * is still open, hasn't ended in both directions and still has nothing left to write.
+   */
+  void deliverWriteBufferDrained();
+
   const DynamicModuleNetworkFilterConfigSharedPtr config_;
   envoy_dynamic_module_type_network_filter_module_ptr in_module_filter_ = nullptr;
 
@@ -261,6 +286,15 @@ private:
   Buffer::Instance* current_write_buffer_ = nullptr;
 
   bool destroyed_ = false;
+  bool write_buffer_drained_events_enabled_ = false;
+  // A write buffer drained delivery is posted and hasn't run yet.
+  bool write_buffer_drained_posted_ = false;
+  // The end of stream this filter has seen in each direction. A connection whose two directions
+  // have both ended can still be Open until it closes, so no write buffer drained event is
+  // delivered once both are set. A read filter ahead of this one that stops iteration on the last
+  // read hides that read's end of stream.
+  bool read_end_stream_seen_ = false;
+  bool write_end_stream_seen_ = false;
 
   // The reports and access log flushes of the module have no effect until the filter passes the new
   // connection to it. A TCP proxy later in the chain replaces the upstream info and sets its

@@ -588,6 +588,12 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
       f.on_below_write_buffer_low_watermark(envoy_filter)
     });
   }
+
+  fn on_write_buffer_drained(&mut self, envoy_filter: &mut ENF) {
+    let _ = self.catch_or_skip("on_write_buffer_drained", |f| {
+      f.on_write_buffer_drained(envoy_filter)
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------

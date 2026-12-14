@@ -156,6 +156,20 @@ TEST_F(DynamicModuleNetworkFilterTest, WatermarkCallbacks) {
   filter->onBelowWriteBufferLowWatermark();
 }
 
+// The Rust SDK exports the optional drained hook from the modules it builds, so the loader finds it
+// in this test module. A wrong symbol name in the loader would leave the pointer null.
+TEST_F(DynamicModuleNetworkFilterTest, LoaderFindsTheRustSdkWriteBufferDrainedHook) {
+  auto dynamic_module =
+      newDynamicModule(testSharedObjectPath("network_integration_test", "rust"), false);
+  ASSERT_TRUE(dynamic_module.ok());
+  // flow_control needs no filter config.
+  auto config = newDynamicModuleNetworkFilterConfig(
+      "flow_control", "", DefaultMetricsNamespace, std::move(dynamic_module.value()),
+      cluster_manager_, *stats_.rootScope(), main_thread_dispatcher_);
+  ASSERT_TRUE(config.ok());
+  EXPECT_NE(nullptr, config.value()->on_network_filter_write_buffer_drained_);
+}
+
 TEST_F(DynamicModuleNetworkFilterTest, FilterDestroyWithIsDestroyedCheck) {
   auto filter = std::make_shared<DynamicModuleNetworkFilter>(filter_config_);
   filter->initializeReadFilterCallbacks(read_callbacks_);
