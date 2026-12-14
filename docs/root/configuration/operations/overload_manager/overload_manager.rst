@@ -132,10 +132,13 @@ A module built with the Rust SDK can report the memory that its Rust code alloca
 * A module whose global allocator is another one reports failed updates (the ``failed_updates``
   statistic).
 * On Linux, a module that uses the allocator stays loaded, so a new build of it needs a new path.
-* The module can give its allocator a hard limit, such as from its resource monitor's
-  configuration. A refused allocation aborts Envoy, unless the module uses a fallible API such as
-  ``Vec::try_reserve``, so leave room above the resource monitor's budget for the overload manager
-  to act first.
+* Give the allocator a hard limit with the :ref:`memory_limit_bytes
+  <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` of the
+  module's configuration, which needs the module to pass its allocator to
+  ``memory::report_memory_usage``. A refused allocation aborts Envoy, unless the module uses a
+  fallible API such as ``Vec::try_reserve``, so leave room above the resource monitor's budget for
+  the overload manager to act first. A module that also sets a limit on its allocator by itself
+  conflicts with ``memory_limit_bytes``, since each overrides the other.
 
 For example, for a module whose ``memory`` resource monitor takes its budget in bytes, here 1 GiB,
 with its pressure in the ``overload.my_module_memory.pressure`` gauge:
