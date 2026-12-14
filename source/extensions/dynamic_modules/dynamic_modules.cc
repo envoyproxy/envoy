@@ -44,8 +44,10 @@ absl::Status DynamicModule::setMemoryLimit(uint64_t limit_bytes) {
                      " bytes: the program init of the dynamic module did not succeed"));
   }
   ASSERT(requested_memory_limit_bytes_ == 0);
-  if (limit_bytes == 0) {
-    return absl::InvalidArgumentError("Failed to set the memory limit: it must be greater than 0");
+  if (limit_bytes == 0 || limit_bytes > MaxMemoryLimitBytes) {
+    return absl::InvalidArgumentError(absl::StrCat("Failed to set the memory limit of ",
+                                                   limit_bytes, " bytes: it must be between 1 and ",
+                                                   MaxMemoryLimitBytes, " bytes"));
   }
   const auto on_program_set_memory_limit =
       getFunctionPointer<decltype(&envoy_dynamic_module_on_program_set_memory_limit)>(
@@ -69,16 +71,20 @@ absl::Status DynamicModule::setMemoryLimit(uint64_t limit_bytes) {
 absl::Status applyConfiguredMemoryLimit(const ProtoDynamicModuleConfig& config,
                                         DynamicModule& module,
                                         OptRef<Server::Configuration::CommonFactoryContext> context,
-                                        absl::string_view stat_name) {
+                                        absl::string_view stat_name,
+                                        absl::string_view load_failure_stat) {
   if (!config.has_memory_limit_bytes()) {
     return absl::OkStatus();
   }
   absl::Status status = module.setMemoryLimit(config.memory_limit_bytes().value());
-  if (!status.ok()) {
-    // A module whose program init failed is a load failure, not a limit that it refused.
-    incrementLoadFailure(context, stat_name,
-                         absl::IsFailedPrecondition(status) ? ModuleLoadErrorStat
-                                                            : MemoryLimitErrorStat);
+  if (status.ok()) {
+    return status;
+  }
+  // A module whose program init failed is a load failure, not a limit that it refused.
+  if (!absl::IsFailedPrecondition(status)) {
+    incrementLoadFailure(context, stat_name, MemoryLimitErrorStat);
+  } else if (!load_failure_stat.empty()) {
+    incrementLoadFailure(context, stat_name, load_failure_stat);
   }
   return status;
 }
