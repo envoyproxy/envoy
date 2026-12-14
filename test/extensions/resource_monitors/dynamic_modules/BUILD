@@ -58,6 +58,7 @@ envoy_extension_cc_dyn_module_test(
         "//source/extensions/resource_monitors/dynamic_modules:resource_monitor_lib",
         "//test/extensions/dynamic_modules:util",
         "//test/mocks/event:event_mocks",
+        "//test/test_common:logging_lib",
         "//test/test_common:status_utility_lib",
         "//test/test_common:utility_lib",
     ],

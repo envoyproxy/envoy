@@ -145,12 +145,13 @@ typed_config:
   }
 
   // Monitors the memory that the given module reports, relative to the given memory limit, which
-  // the monitor sets on the module, and adds the given overload manager fields.
+  // the monitor sets on the module, and adds the given overload manager fields. The refresh
+  // interval of 60 s leaves the load shed points as the only readers of the monitor during a test.
   void initializeMemoryUsageMonitor(const std::string& module_name,
                                     const std::string& memory_limit_bytes,
                                     const std::string& overload_manager_fields) {
     initializeWithOverloadManager(absl::StrCat(R"EOF(
-refresh_interval: 0.01s
+refresh_interval: 60s
 resource_monitors:
 - name: dynamic_module_monitor
   typed_config:
@@ -308,19 +309,20 @@ loadshed_points:
 )EOF");
   test_server_->waitForGauge(MemoryLimitBytesStat, Eq(4194304));
 
+  // No refresh runs during the test, so each decision below reads the memory of the module on the
+  // shed path itself.
   expectReply("x-retain-bytes", "3145728", "200");
-  test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Ge(75));
+  EXPECT_EQ(0, test_server_->counter("overload.memory_tracking.retain.shed_load_count")->value());
 
-  // The load shed point reads the memory when it decides, so it sheds the next retention.
+  // The memory is above 70% of the limit, so the load shed point sheds the next retention.
   expectReply("x-retain-bytes", "1024", "503");
   test_server_->waitForCounter("overload.memory_tracking.retain.shed_load_count", Eq(1));
 
-  // A release is never shed, and the next retention reads the lower pressure right away.
+  // A release is never shed, and the next retention reads the lower memory right away.
   expectReply("x-release", "true", "200");
   expectReply("x-retain-bytes", "1024", "200");
   EXPECT_EQ(1, test_server_->counter("overload.memory_tracking.retain.shed_load_count")->value());
   expectReply("x-release", "true", "200");
-  test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Lt(10));
 }
 
 } // namespace

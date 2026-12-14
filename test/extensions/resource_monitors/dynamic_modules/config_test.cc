@@ -263,9 +263,7 @@ TEST_F(DynamicModuleResourceMonitorFactoryTest, CreatesMemoryMonitor) {
   setReservedBytes(1024);
   auto proto_config = makeMemoryProto("program_memory_usage");
   proto_config.mutable_memory_usage()->mutable_max_heap_size_bytes()->set_value(8192);
-  absl::StatusOr<Server::ResourceMonitorPtr> monitor;
-  EXPECT_LOG_NOT_CONTAINS("warn", "does not report its memory usage yet",
-                          monitor = createMonitor(proto_config));
+  auto monitor = createMonitor(proto_config);
   ASSERT_OK(monitor.status());
   auto* synchronous_feedback_monitor =
       dynamic_cast<Server::SynchronousFeedbackResourceMonitor*>(monitor->get());
@@ -275,7 +273,8 @@ TEST_F(DynamicModuleResourceMonitorFactoryTest, CreatesMemoryMonitor) {
   EXPECT_EQ(Server::ResourceUsage{0.25}, synchronous_feedback_monitor->getResourceUsage());
   testing::StrictMock<MockResourceUpdateCallbacks> callbacks;
   EXPECT_CALL(callbacks, onSuccess(Server::ResourceUsage{0.25}));
-  synchronous_feedback_monitor->updateResourceUsage(callbacks);
+  EXPECT_LOG_NOT_CONTAINS("warn", "does not report its memory usage",
+                          synchronous_feedback_monitor->updateResourceUsage(callbacks));
 }
 
 TEST_F(DynamicModuleResourceMonitorFactoryTest, MemoryMonitorDefaultsHeapSizeToMemoryLimit) {
@@ -434,17 +433,19 @@ TEST_F(DynamicModuleResourceMonitorFactoryTest, MemoryMonitorWarnsWhenModuleDoes
       Extensions::DynamicModules::testSharedObjectPath("resource_monitor_test", "rust"));
   proto_config.mutable_dynamic_module_config()->set_do_not_close(true);
   proto_config.mutable_memory_usage()->mutable_max_heap_size_bytes()->set_value(8192);
-  absl::StatusOr<Server::ResourceMonitorPtr> monitor;
-  EXPECT_LOG_CONTAINS("warn",
-                      "The dynamic module does not report its memory usage yet, so its memory "
-                      "resource monitor reports no pressure and sheds no load until it does",
-                      monitor = createMonitor(proto_config));
+  auto monitor = createMonitor(proto_config);
   ASSERT_OK(monitor.status());
 
   testing::StrictMock<MockResourceUpdateCallbacks> callbacks;
   EXPECT_CALL(callbacks, onFailure(HasStatus(absl::StatusCode::kInternal,
-                                             "the module does not report its memory usage")));
-  monitor.value()->updateResourceUsage(callbacks);
+                                             "the module does not report its memory usage")))
+      .Times(2);
+  EXPECT_LOG_CONTAINS("warn",
+                      "The dynamic module of a memory resource monitor does not report its memory "
+                      "usage",
+                      monitor.value()->updateResourceUsage(callbacks));
+  EXPECT_LOG_NOT_CONTAINS("warn", "does not report its memory usage",
+                          monitor.value()->updateResourceUsage(callbacks));
 }
 
 TEST_F(DynamicModuleResourceMonitorFactoryTest, MissingDynamicModuleConfig) {
