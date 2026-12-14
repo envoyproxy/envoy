@@ -1054,6 +1054,12 @@ bool envoy_dynamic_module_callback_http_filter_config_get_generic_secret(
   return secretToModuleBuffer(filter_config->getGenericSecretById(id), result);
 }
 
+bool envoy_dynamic_module_callback_http_filter_config_disable_hooks(
+    envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
+    uint64_t hooks) {
+  return static_cast<DynamicModuleHttpFilterConfig*>(filter_config_envoy_ptr)->disableHooks(hooks);
+}
+
 envoy_dynamic_module_type_load_shed_point_envoy_ptr
 envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,

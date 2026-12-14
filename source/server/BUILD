@@ -457,6 +457,7 @@ envoy_cc_library(
         "//source/common/common:utility_lib",
         "//source/common/config:dependent_type_urls_lib",
         "//source/common/config:utility_lib",
+        "//source/common/config:worker_config_update_notifier_lib",
         "//source/common/config:xds_manager_lib",
         "//source/common/config:xds_resource_lib",
         "//source/common/grpc:async_client_manager_lib",
