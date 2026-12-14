@@ -295,6 +295,33 @@ TEST_F(DynamicModuleResourceMonitorFactoryTest, MemoryMonitorDefaultsHeapSizeToM
   EXPECT_EQ(Server::ResourceUsage{0.5}, synchronous_feedback_monitor->getResourceUsage());
 }
 
+TEST_F(DynamicModuleResourceMonitorFactoryTest, MemoryMonitorKeepsItsOwnLimitUnderStricterRequest) {
+  auto proto_config = makeMemoryProto("program_memory_limit");
+  proto_config.mutable_dynamic_module_config()->mutable_memory_limit_bytes()->set_value(16384);
+  auto monitor = createMonitor(proto_config);
+  ASSERT_OK(monitor.status());
+  auto* synchronous_feedback_monitor =
+      dynamic_cast<Server::SynchronousFeedbackResourceMonitor*>(monitor->get());
+  ASSERT_NE(nullptr, synchronous_feedback_monitor);
+
+  // Another configuration of the module requests a stricter limit, which the module enforces while
+  // the pressure stays relative to the limit that the monitor requests.
+  Extensions::DynamicModules::ProtoDynamicModuleConfig stricter_config =
+      proto_config.dynamic_module_config();
+  stricter_config.mutable_memory_limit_bytes()->set_value(8192);
+  auto stricter = Extensions::DynamicModules::newDynamicModuleByConfig(stricter_config, "filter");
+  ASSERT_OK(stricter.status());
+  const auto get_limit =
+      stricter->loaded->getFunctionPointer<uint64_t (*)()>("program_memory_limit_get_limit");
+  ASSERT_OK(get_limit.status());
+  EXPECT_EQ(8192U, get_limit.value()());
+  EXPECT_EQ(Server::ResourceUsage{0.25}, synchronous_feedback_monitor->getResourceUsage());
+
+  // Releasing the stricter configuration returns the module to the limit of the monitor.
+  stricter->loaded.reset();
+  EXPECT_EQ(16384U, get_limit.value()());
+}
+
 TEST_F(DynamicModuleResourceMonitorFactoryTest, MemoryMonitorRequiresHeapSizeOrMemoryLimit) {
   EXPECT_THAT(createMonitor(makeMemoryProto("program_memory_usage")).status(),
               HasStatus(absl::StatusCode::kInvalidArgument,

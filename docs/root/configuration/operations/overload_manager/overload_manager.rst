@@ -132,10 +132,13 @@ A module built with the Rust SDK can report the memory that its Rust code alloca
 * A module whose global allocator is another one reports failed updates (the ``failed_updates``
   statistic).
 * On Linux, a module that uses the allocator stays loaded, so a new build of it needs a new path.
-* The module can give its allocator a hard limit, such as from its resource monitor's
-  configuration. A refused allocation aborts Envoy, unless the module uses a fallible API such as
-  ``Vec::try_reserve``, so leave room above the resource monitor's budget for the overload manager
-  to act first.
+* Give the allocator a hard limit with the :ref:`memory_limit_bytes
+  <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` of the
+  module's configuration, which needs the module to pass its allocator to
+  ``memory::report_memory_usage``. A refused allocation aborts Envoy, unless the module uses a
+  fallible API such as ``Vec::try_reserve``, so leave room above the resource monitor's budget for
+  the overload manager to act first. A module that also sets a limit on its allocator by itself
+  conflicts with ``memory_limit_bytes``, since each overrides the other.
 
 For example, for a module whose ``memory`` resource monitor takes its budget in bytes, here 1 GiB,
 with its pressure in the ``overload.my_module_memory.pressure`` gauge:
@@ -160,11 +163,17 @@ through the optional ``envoy_dynamic_module_on_program_get_memory_usage`` event 
 of the module's resource monitor event hooks. The pressure is the bytes that the module has reserved
 for its allocations divided by :ref:`max_heap_size_bytes
 <envoy_v3_api_field_extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor.MemoryUsage.max_heap_size_bytes>`,
-which defaults to the :ref:`memory_limit_bytes
-<envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` of the
-monitor's ``dynamic_module_config``. Envoy rejects the configuration when it sets neither, or when
-the module does not export the event hook. A module built with the Rust SDK reports its memory once
-it passes its ``TrackingAllocator`` to ``memory::report_memory_usage``.
+which defaults to the limit that the monitor itself requests with the :ref:`memory_limit_bytes
+<envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` of its
+``dynamic_module_config``. Envoy rejects the configuration when it sets neither, or when the module
+does not export the event hook. A module built with the Rust SDK reports its memory once it passes
+its ``TrackingAllocator`` to ``memory::report_memory_usage``.
+
+The module enforces the strictest limit that the configurations Envoy keeps request, and the
+monitor's request lasts as long as the monitor, so the module's limit is never looser than that
+default. When a filter configuration of the same module requests a stricter limit, the module
+refuses allocations before the pressure reaches 1, so request the same limit in every configuration
+of the module, or set ``max_heap_size_bytes`` to the strictest one.
 
 This monitor gives synchronous feedback, so a load shed point with a trigger on it reads the memory
 of the module each time it decides whether to shed load. When the module does not report its
@@ -179,8 +188,8 @@ of the module, with its own memory.
 For example, a module's HTTP filter can check a load shed point of its own before it starts work
 that allocates, which it looks up with
 ``envoy_dynamic_module_callback_http_filter_config_get_load_shed_point``, or
-``EnvoyHttpFilterConfig::get_load_shed_point`` in the Rust SDK. The following configuration sets a
-memory limit of 1 GiB on the module, sheds a growing share of that work from 75% of the limit and
+``EnvoyHttpFilterConfig::get_load_shed_point`` in the Rust SDK. The following configuration
+requests a memory limit of 1 GiB for the module, sheds a growing share of that work from 75% of the limit and
 all of it from 90%, so that the module sheds work before its allocator refuses allocations.
 
 .. code-block:: yaml

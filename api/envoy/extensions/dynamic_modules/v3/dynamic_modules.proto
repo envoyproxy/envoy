@@ -52,7 +52,7 @@ message DynamicModuleConfig {
   // The name also tags the :ref:`memory statistics <arch_overview_dynamic_modules_stats>` of the
   // module, also when ``module`` is set, so setting it keeps those series stable. The first load of
   // a module sets its tag. If not specified, the tag is the file name of the module without the
-  // ``lib`` prefix and the ``.so`` extension.
+  // ``lib`` prefix and its extension.
   //
   // .. note::
   //   There is some remaining work to make the search path configurable via command line options.
@@ -121,21 +121,36 @@ message DynamicModuleConfig {
   // Defaults to ``false``.
   bool nack_on_cache_miss = 7;
 
-  // The memory limit in bytes that the allocator of the module enforces. The client passes it to
-  // the module through the ``envoy_dynamic_module_on_program_set_memory_limit`` event hook of the
-  // module, after the module is loaded and before any extension of this configuration uses it. A
-  // module that reaches the limit refuses the allocations that would exceed it.
+  // The memory limit in bytes that this configuration requests for the module, which the allocator
+  // of the module enforces. The client passes limits to the module through the
+  // ``envoy_dynamic_module_on_program_set_memory_limit`` event hook of the module. A module that
+  // reaches its limit refuses the allocations that would exceed it.
   //
-  // Every configuration that loads the same module shares one limit. The client applies the limit
-  // on every load whose configuration sets it, including a load of a module that is already
-  // loaded, and the last applied limit wins, so a configuration update can raise or lower it. A
-  // load whose configuration does not set it leaves the current limit of the module unchanged.
+  // Every configuration that loads the same module requests its own limit for as long as the client
+  // keeps that configuration, and the module enforces the strictest limit that these
+  // configurations request. A configuration that requests a stricter limit applies it before any
+  // extension of that configuration uses the module, so a valid update that lowers the limit takes
+  // effect while the configuration it replaces drains. When the client releases a configuration,
+  // including one that it rejected, the limit returns to the strictest limit that the remaining
+  // configurations request, or the module has no limit when none of them requests one.
   //
-  // The load fails, and the configuration is rejected, when the module does not support memory
+  // A configuration that requests a stricter limit fails when the module does not support memory
   // limits or rejects the value, for example because it already holds more memory than the limit.
-  // For a module that is fetched from ``module.remote``, the limit is applied once the module is
-  // fetched, and a failure leaves the extension uninstalled like a failed fetch.
+  // The memory that a module counts against its limit can exceed its live allocations, for
+  // example by the memory that its allocator reserves for each thread, so set the limit with
+  // headroom above the memory that the module uses. The Rust SDK rejects values above 2^62. When a
+  // configuration that loads the module synchronously, including from a cached ``module.remote``,
+  // fails this way, the client rejects it. When a module is fetched asynchronously from
+  // ``module.remote``, the client applies the limit once the module is fetched, and a failure
+  // leaves the extension uninstalled like a failed fetch.
   //
-  // If not specified, the client sets no memory limit on the module.
+  // .. attention::
+  //   A module built with the Rust SDK aborts Envoy when its limit refuses an allocation that the
+  //   module makes with an infallible API. Leave headroom between the memory the module needs and
+  //   this limit, and shed load earlier, for example with a load shed point on the memory of the
+  //   module.
+  //
+  // If not set, this configuration requests no limit. The limit of the module is the strictest
+  // limit that a configuration the client keeps requests, or none.
   google.protobuf.UInt64Value memory_limit_bytes = 8 [(validate.rules).uint64 = {gt: 0}];
 }

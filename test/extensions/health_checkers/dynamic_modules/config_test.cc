@@ -111,10 +111,22 @@ TEST_F(DynamicModuleHealthCheckerFactoryTest, InvalidModule) {
   EXPECT_EQ(1U, failureCounter(context.server_context_.serverScope(), "module_load_error", "test"));
 }
 
-TEST_F(DynamicModuleHealthCheckerFactoryTest, MemoryLimitOfModuleWithoutTheHook) {
+TEST_F(DynamicModuleHealthCheckerFactoryTest, MemoryLimitAccepted) {
   NiceMock<Server::Configuration::MockHealthCheckerFactoryContext> context;
   const std::string yaml = absl::StrReplaceAll(
       healthCheckYaml("health_checker_no_op", "test", /*with_config=*/false),
+      {{"do_not_close: true", "do_not_close: true\n          memory_limit_bytes: 1048576"}});
+  EXPECT_NE(nullptr, factory_.createCustomHealthChecker(Upstream::parseHealthCheckFromV3Yaml(yaml),
+                                                        context));
+  EXPECT_EQ(0U,
+            failureCounter(context.server_context_.serverScope(), "memory_limit_error", "test"));
+}
+
+// The memory limit is applied before the health checker symbols are resolved.
+TEST_F(DynamicModuleHealthCheckerFactoryTest, MemoryLimitOfModuleWithoutTheHook) {
+  NiceMock<Server::Configuration::MockHealthCheckerFactoryContext> context;
+  const std::string yaml = absl::StrReplaceAll(
+      healthCheckYaml("health_checker_missing_session_destroy", "test", /*with_config=*/false),
       {{"do_not_close: true", "do_not_close: true\n          memory_limit_bytes: 1048576"}});
   EXPECT_THROW_WITH_REGEX(
       factory_.createCustomHealthChecker(Upstream::parseHealthCheckFromV3Yaml(yaml), context),

@@ -11,6 +11,7 @@
 #include "source/common/stats/utility.h"
 #include "source/extensions/dynamic_modules/background_fetch_manager.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
+#include "source/extensions/dynamic_modules/module_registry.h"
 #include "source/extensions/filters/http/dynamic_modules/factory.h"
 #include "source/extensions/filters/http/dynamic_modules/filter.h"
 
@@ -341,6 +342,109 @@ TEST_F(DynamicModuleFilterConfigTest, RemoteSourceFetchSuccess) {
   EXPECT_EQ(static_cast<Server::LoadShedPointProvider*>(
                 &context_.server_factory_context_.overload_manager_),
             dynamic_module_filter->getFilterConfig().load_shed_point_provider_.ptr());
+}
+
+// A filter config that fails after its module accepted its memory limit does not keep the limit, so
+// the configs that Envoy keeps run under their own.
+TEST_F(DynamicModuleFilterConfigTest, RejectedConfigRestoresThePreviousMemoryLimit) {
+  const std::string path =
+      Extensions::DynamicModules::testSharedObjectPath("program_memory_limit", "c");
+  envoy::extensions::dynamic_modules::v3::DynamicModuleConfig kept_config;
+  kept_config.mutable_module()->mutable_local()->set_filename(path);
+  kept_config.mutable_memory_limit_bytes()->set_value(2 << 20);
+  auto kept = Extensions::DynamicModules::newDynamicModuleByConfig(kept_config, "kept");
+  ASSERT_OK(kept);
+  const auto get_limit =
+      kept->loaded->getFunctionPointer<uint64_t (*)()>("program_memory_limit_get_limit");
+  ASSERT_OK(get_limit);
+
+  // The module accepts the stricter limit, but has no HTTP filter, so the config fails.
+  const std::string yaml = absl::StrCat(R"EOF(
+  dynamic_module_config:
+    module:
+      local:
+        filename: ")EOF",
+                                        path, R"EOF("
+    memory_limit_bytes: 1048576
+  filter_name: "test_filter"
+  )EOF");
+  envoy::extensions::filters::http::dynamic_modules::v3::DynamicModuleFilter proto_config;
+  TestUtility::loadFromYamlAndValidate(yaml, proto_config);
+  DynamicModuleConfigFactory factory;
+  EXPECT_THAT(factory.createFilterFactoryFromProto(proto_config, "stats", context_),
+              HasStatusMessage(testing::HasSubstr("Failed to create filter config")));
+  EXPECT_EQ(2U << 20, (*get_limit)());
+  EXPECT_EQ(0U, failureCounter(context_.server_factory_context_.scope(), "memory_limit_error",
+                               "test_filter"));
+}
+
+// A fetched module that accepts the configured memory limit installs the filter under it.
+TEST_F(DynamicModuleFilterConfigTest, RemoteSourceFetchSuccessAppliesMemoryLimit) {
+  const std::string module_path =
+      Extensions::DynamicModules::testSharedObjectPath("memory_tracking_integration_test", "rust");
+  std::ifstream input(module_path, std::ios::binary);
+  ASSERT_TRUE(input.good());
+  const std::string module_bytes((std::istreambuf_iterator<char>(input)),
+                                 std::istreambuf_iterator<char>());
+  Buffer::OwnedImpl hash_buffer(module_bytes);
+  const std::string sha256 =
+      Hex::encode(Common::Crypto::UtilitySingleton::get().getSha256Digest(hash_buffer));
+  std::filesystem::remove(Extensions::DynamicModules::moduleTempPath(sha256));
+
+  const std::string yaml = absl::StrCat(R"EOF(
+  dynamic_module_config:
+    name: remote_memory
+    module:
+      remote:
+        http_uri:
+          uri: https://example.com/module.so
+          cluster: cluster_1
+          timeout: 5s
+        sha256: ")EOF",
+                                        sha256, R"EOF("
+    do_not_close: true
+    memory_limit_bytes: 67108864
+  filter_name: "memory"
+  )EOF");
+  envoy::extensions::filters::http::dynamic_modules::v3::DynamicModuleFilter proto_config;
+  TestUtility::loadFromYamlAndValidate(yaml, proto_config);
+
+  auto& cm = context_.server_factory_context_.cluster_manager_;
+  cm.initializeThreadLocalClusters({"cluster_1"});
+  NiceMock<Http::MockAsyncClientRequest> request(&cm.thread_local_cluster_.async_client_);
+  EXPECT_CALL(cm.thread_local_cluster_.async_client_, send_(testing::_, testing::_, testing::_))
+      .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
+                    const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        Http::ResponseMessagePtr response(new Http::ResponseMessageImpl(
+            Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "200"}}}));
+        response->body().add(module_bytes);
+        callbacks.onSuccess(request, std::move(response));
+        return nullptr;
+      });
+
+  DynamicModuleConfigFactory factory;
+  auto cb_or_error = factory.createFilterFactoryFromProto(proto_config, "stats", context_);
+  ASSERT_OK(cb_or_error);
+  EXPECT_CALL(init_watcher_, ready());
+  context_.initManager().initialize(init_watcher_);
+
+  NiceMock<Http::MockFilterChainFactoryCallbacks> filter_callbacks;
+  NiceMock<Event::MockDispatcher> worker_dispatcher{"worker_0"};
+  ON_CALL(filter_callbacks, dispatcher()).WillByDefault(ReturnRef(worker_dispatcher));
+  EXPECT_CALL(filter_callbacks, addStreamFilter(testing::_));
+  cb_or_error.value()(filter_callbacks);
+  EXPECT_EQ(
+      0U, failureCounter(context_.server_factory_context_.scope(), "memory_limit_error", "memory"));
+  bool found = false;
+  for (const Extensions::DynamicModules::LoadedModule& module :
+       Extensions::DynamicModules::loadedModules()) {
+    if (module.name == "remote_memory") {
+      found = true;
+      EXPECT_EQ(64U << 20, module.memory_limit_bytes);
+    }
+  }
+  EXPECT_TRUE(found);
+  std::filesystem::remove(Extensions::DynamicModules::moduleTempPath(sha256));
 }
 
 // A fetched module that does not support the configured memory limit is not installed, like a
