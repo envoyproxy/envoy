@@ -477,49 +477,6 @@ public:
   virtual bool shouldShedLoad() = 0;
 };
 
-/**
- * Memory tracking.
- *
- * A module reports its heap memory to Envoy and enforces the memory_limit_bytes of its
- * DynamicModuleConfig when it links //source/extensions/dynamic_modules/sdk/cpp:memory_tracking.
- * The library replaces the global operator new and operator delete of the module and exports
- * envoy_dynamic_module_on_program_get_memory_usage and
- * envoy_dynamic_module_on_program_set_memory_limit. A module that does not link it exports neither,
- * so Envoy reports no memory for it and fails every load whose configuration requests a limit.
- *
- * envoy_dynamic_module_on_program_get_memory_usage reports as reserved_bytes the usable size of the
- * live allocations made through operator new plus the idle credit that each thread of the module
- * holds in reserve, up to two batches of 64 KiB per thread without a limit, which is the number
- * that the limit is checked against, and as refused_allocations the allocations that the limit
- * refused since the module was loaded. It returns false until the module first allocates through
- * operator new. Envoy calls it only after program init succeeded, from any thread, while it holds a
- * process-wide lock that loading and unloading any module waits on, and the library answers with
- * two atomic loads without blocking, allocating or calling back into Envoy.
- *
- * The module enforces the strictest limit that the configurations Envoy keeps request. Envoy calls
- * envoy_dynamic_module_on_program_set_memory_limit only after program init succeeded, when that
- * limit changes. It passes a stricter limit when it loads a configuration that requests one, before
- * it creates any extension configuration of that load, a looser limit when it releases the
- * configuration that requested the strictest one, and 0 when it releases the last configuration
- * that requests a limit. Envoy calls it from the thread that loads or releases a configuration,
- * which can be any thread, while the threads of the module allocate, and while it holds the same
- * process-wide lock, so the library never calls back into Envoy from it. The library rejects a
- * limit above 2^62 bytes or below the bytes that the module reserves once the idle credit of the
- * calling thread and of exited threads returns to the pool, and then keeps the limit it enforced
- * before, and Envoy fails the load. It removes the limit and returns true when given 0, and it
- * accepts a looser limit, since the module already fits the stricter one.
- *
- * A refused allocation runs the new handler as the default operator new does, and then throws
- * std::bad_alloc, or returns nullptr from a `std::nothrow` form. An event hook that lets the
- * exception escape fails as it does on any other exception. The SDK logs the exception at error
- * level without allocating and returns the result the hook returns on failure, so the process does
- * not abort.
- *
- * Memory that C libraries allocate with malloc, memory mapped with mmap, and memory that Envoy
- * holds for the module are not counted. The library works only on Linux, and it keeps the module
- * loaded as if do_not_close were set, since exiting threads run its code.
- */
-
 class DownstreamWatermarkCallbacks {
 public:
   virtual ~DownstreamWatermarkCallbacks();

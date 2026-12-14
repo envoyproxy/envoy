@@ -1,3 +1,4 @@
+#include <dlfcn.h>
 #include <malloc.h>
 #include <pthread.h>
 
@@ -15,22 +16,69 @@
 
 #include "source/extensions/dynamic_modules/abi/abi.h"
 
-// Replaces the global operator new and delete of the module to count the heap memory that the
-// module allocates, report it to Envoy, and refuse an allocation that would exceed the memory limit
-// that Envoy sets.
+#ifdef ENVOY_DYNAMIC_MODULES_MEMORY_TRACKING_TEST_HOOKS
+#include "source/extensions/dynamic_modules/sdk/cpp/memory_tracking_test_hooks.h"
+#define MEMORY_TRACKING_TEST_HOOK(point) memoryTrackingTestHook(MemoryTrackingTestHookPoint::point)
+#else
+#define MEMORY_TRACKING_TEST_HOOK(point)
+#endif
+
+// Replaces the global operator new and delete of a module to count the heap memory that the module
+// allocates, report it to Envoy, and enforce the memory limit that Envoy sets. A module that links
+// this library exports envoy_dynamic_module_on_program_get_memory_usage and
+// envoy_dynamic_module_on_program_set_memory_limit. A module that does not link it exports neither,
+// so Envoy reports no memory for it and fails every load whose configuration requests a limit.
+//
+// The module must reach this operator new, and Envoy may export its own. The library therefore links
+// the module with -Wl,-Bsymbolic-functions, and a module that resolves operator new elsewhere
+// reports no memory and rejects every limit, since nothing would enforce it. The module must also
+// link the C++ standard library statically and must not be loaded globally, so that exactly its own
+// allocations go through this operator new. The library works only on Linux, and it keeps the module
+// loaded as if do_not_close were set, since exiting threads run its code.
 //
 // Every thread reserves credit for its allocations from a shared pool in batches and spends it in a
 // slot that only it writes, with a plain load and store, so counting costs no atomic
-// read-modify-write in the common case. A slot holds at most two batches of credit, which keeps the
-// credit idle in the slots small when memory is freed by another thread than the one that allocated
-// it. Credit is only reserved within the limit, so the bytes allocated never exceed it, but the
-// credit that other threads hold can make an allocation be refused before the limit, by up to two
-// batches per slot. The reserved bytes that the module reports include that credit, so they reach
-// the limit exactly when allocations start to be refused. A thread that exits hands its slot over
-// to the next thread, and a thread that finds every slot taken counts every allocation in the pool.
+// read-modify-write in the common case. A batch is 1/8192 of the limit, between 1 KiB and 64 KiB. A
+// slot holds at most two batches of credit, which keeps the credit idle in the slots small when
+// memory is freed by another thread than the one that allocated it. Credit is only reserved within
+// the limit, so the bytes allocated never exceed it, but the credit that other threads hold can make
+// an allocation be refused before the limit, by up to two batches per slot. A thread that exits
+// hands its slot over to the next thread, and a thread that finds every slot taken counts every
+// allocation in the pool.
+//
+// The get hook reports as reserved_bytes the usable size of the live allocations made through
+// operator new plus the idle credit of the slots, which is the number that the limit is checked
+// against, and as refused_allocations the allocations that a limit refused since the module was
+// loaded. It returns false until the module first allocates through this operator new. Envoy calls
+// it only after program init succeeded, from any thread, concurrently with itself and with the set
+// hook, and some callers do not hold the process-wide lock of Envoy. It answers with three atomic
+// loads, without blocking, allocating or calling back into Envoy.
+//
+// The module enforces the strictest limit that the configurations Envoy keeps request. Envoy calls
+// the set hook only after program init succeeded, when that limit changes. It passes a stricter
+// limit when it loads a configuration that requests one, before it creates any extension
+// configuration of that load, a looser limit when it releases the configuration that requested the
+// strictest one, and 0 when it releases the last configuration that requests a limit. It calls the
+// hook from the thread that loads or releases a configuration, which can be any thread, while the
+// threads of the module allocate, and while it holds a process-wide lock that loading and unloading
+// any module waits on, so the hook never calls back into Envoy. A limit at or above the current one
+// is always accepted, and 0 removes the limit and returns true. A stricter limit is rejected when the
+// module reserves more than it once the idle credit of the calling thread and of exited threads
+// returns to the pool, and the module then keeps its previous limit and Envoy fails the load. While
+// a stricter limit lands, a reservation made under the previous limit can hold the reserved bytes
+// above it for a moment, which can refuse an allocation that fits.
+//
+// A refused allocation runs the new handler as the default operator new does, and then throws
+// std::bad_alloc, or returns nullptr from a std::nothrow form. An event hook that lets the exception
+// escape fails as it does on any other exception. The SDK logs the exception at error level and
+// returns the result of the hook on failure, so a request headers hook stops iteration without a
+// reply and the stream waits for a timeout. A refused allocation in a destructor, in a noexcept
+// function or on a thread that the module owns terminates the process, so such code allocates with
+// the std::nothrow forms. The first refusal under each accepted limit is logged.
 //
 // The usable size of every allocation is counted, since a delete is not always given the size.
-// Memory that the module allocates directly from the C allocator is not counted.
+// Memory that C libraries allocate with malloc, memory mapped with mmap, and memory that Envoy holds
+// for the module are not counted.
 
 namespace Envoy {
 namespace DynamicModules {
@@ -54,6 +102,7 @@ struct alignas(128) Counter {
 
 // The bytes allocated plus the credit held by the slots, which reservations keep within the limit.
 constinit Counter reserved;
+// Written only under limit_update_mutex.
 constinit std::atomic<int64_t> limit{MaxLimitBytes};
 constinit std::atomic<int64_t> batch{CreditBatch};
 // The credit of each slot, reserved but not yet allocated.
@@ -128,8 +177,24 @@ int64_t creditBatch(int64_t limit_bytes) {
 
 // Writes the bytes that the limit is checked against and the refused allocations to usage, or
 // returns false if no allocation was counted yet.
+bool readMemoryUsage(envoy_dynamic_module_type_memory_usage& usage);
+
+// Whether the module reaches the operator new of this library. Written once while the module loads,
+// before Envoy calls any hook.
+bool operator_new_is_own = false;
+
+[[gnu::constructor]] void findOperatorNew() {
+  Dl_info own;
+  Dl_info used;
+  operator_new_is_own =
+      dladdr(reinterpret_cast<void*>(&readMemoryUsage), &own) != 0 &&
+      dladdr(reinterpret_cast<void*>(static_cast<void* (*)(size_t)>(&::operator new)), &used) !=
+          0 &&
+      own.dli_fbase == used.dli_fbase;
+}
+
 bool readMemoryUsage(envoy_dynamic_module_type_memory_usage& usage) {
-  if (!counted_allocation.load(std::memory_order_relaxed)) {
+  if (!operator_new_is_own || !counted_allocation.load(std::memory_order_relaxed)) {
     return false;
   }
   usage.reserved_bytes =
@@ -159,42 +224,53 @@ void reclaimIdleCredit() {
   }
 }
 
-// Sets the limit, or removes it when limit_bytes is 0. A removal is never rejected, since the
-// reserved bytes never exceed MaxLimitBytes.
+// Applies an accepted limit. Called under limit_update_mutex.
+void acceptLimit(int64_t new_limit) {
+  batch.store(creditBatch(new_limit), std::memory_order_relaxed);
+  // The first refusal under the new limit is logged.
+  limit_reached.store(false, std::memory_order_relaxed);
+}
+
+// Sets the limit, or removes it when limit_bytes is 0.
 bool setLimit(uint64_t limit_bytes) {
-  if (limit_bytes == 0) {
-    limit_bytes = static_cast<uint64_t>(MaxLimitBytes);
-  } else if (limit_bytes > static_cast<uint64_t>(MaxLimitBytes)) {
+  if (limit_bytes > static_cast<uint64_t>(MaxLimitBytes)) {
     return false;
   }
-  const auto new_limit = static_cast<int64_t>(limit_bytes);
+  const int64_t new_limit = limit_bytes == 0 ? MaxLimitBytes : static_cast<int64_t>(limit_bytes);
   std::lock_guard<std::mutex> lock(limit_update_mutex.value);
+  if (!operator_new_is_own) {
+    return false;
+  }
   reclaimIdleCredit();
+  // The reserved bytes stay within the current limit, apart from reservations that are given back,
+  // so a limit at least as high needs no check.
+  if (new_limit >= limit.load(std::memory_order_relaxed)) {
+    limit.store(new_limit, std::memory_order_seq_cst);
+    acceptLimit(new_limit);
+    return true;
+  }
   // The limit is stored before the reserved bytes are checked, so that a reservation made meanwhile
   // either sees the new limit or is seen by the check.
   const int64_t previous_limit = limit.exchange(new_limit, std::memory_order_seq_cst);
+  MEMORY_TRACKING_TEST_HOOK(LimitStored);
   if (reserved.value.load(std::memory_order_seq_cst) > new_limit) {
     limit.store(previous_limit, std::memory_order_seq_cst);
     return false;
   }
-  batch.store(creditBatch(new_limit), std::memory_order_relaxed);
+  acceptLimit(new_limit);
   return true;
 }
 
-// Counts an allocation that the limit refused and logs the first one, without allocating.
-[[gnu::cold, gnu::noinline]] void recordRefusal(size_t bytes) {
-  refused_allocations.value.fetch_add(1, std::memory_order_relaxed);
-  if (limit_reached.load(std::memory_order_relaxed)) {
+// Counts an allocation of the given bytes that the given limit refused and logs the first one under
+// that limit, without allocating.
+[[gnu::cold, gnu::noinline]] void recordRefusal(size_t bytes, int64_t limit_bytes) {
+  // Without a limit, only an allocation larger than any limit is refused.
+  if (limit_bytes == MaxLimitBytes) {
     return;
   }
-  int64_t limit_bytes;
-  {
-    // A limit being set is stored before it is checked, so only the lock gives an accepted one.
-    std::lock_guard<std::mutex> lock(limit_update_mutex.value);
-    limit_bytes = limit.load(std::memory_order_relaxed);
-  }
-  // Without a limit, only an allocation larger than any limit is refused.
-  if (limit_bytes == MaxLimitBytes || limit_reached.exchange(true, std::memory_order_relaxed)) {
+  refused_allocations.value.fetch_add(1, std::memory_order_relaxed);
+  if (limit_reached.load(std::memory_order_relaxed) ||
+      limit_reached.exchange(true, std::memory_order_relaxed)) {
     return;
   }
   char message[160];
@@ -209,18 +285,24 @@ bool setLimit(uint64_t limit_bytes) {
       envoy_dynamic_module_type_module_buffer{nullptr, 0}, 0);
 }
 
-std::optional<int64_t> tryReserve(int64_t needed, int64_t extra) {
+// Reserves the needed bytes and up to extra more within the limit and returns the bytes reserved,
+// or returns nullopt and sets refusing_limit to the limit that refused them.
+std::optional<int64_t> tryReserve(int64_t needed, int64_t extra, int64_t& refusing_limit) {
   int64_t current = reserved.value.load(std::memory_order_relaxed);
   while (true) {
-    const int64_t room = limit.load(std::memory_order_relaxed) - current;
+    const int64_t limit_bytes = limit.load(std::memory_order_relaxed);
+    const int64_t room = limit_bytes - current;
     if (room < needed) {
+      refusing_limit = limit_bytes;
       return std::nullopt;
     }
     const int64_t take = std::min(needed + extra, room);
+    MEMORY_TRACKING_TEST_HOOK(BeforeReservation);
     if (!reserved.value.compare_exchange_weak(current, current + take, std::memory_order_seq_cst,
                                               std::memory_order_relaxed)) {
       continue;
     }
+    MEMORY_TRACKING_TEST_HOOK(AfterReservation);
     // A limit lowered while the reservation was made applies to it as well.
     if (current + take > limit.load(std::memory_order_seq_cst)) {
       current = reserved.value.fetch_sub(take, std::memory_order_relaxed) - take;
@@ -230,14 +312,17 @@ std::optional<int64_t> tryReserve(int64_t needed, int64_t extra) {
   }
 }
 
-// Reserves the needed bytes and up to extra more within the limit, and returns the bytes reserved.
-[[gnu::cold, gnu::noinline]] std::optional<int64_t> reserve(int64_t needed, int64_t extra) {
-  std::optional<int64_t> take = tryReserve(needed, extra);
+// Reserves the needed bytes and up to extra more within the limit and returns the bytes reserved,
+// or returns nullopt and sets refusing_limit to the accepted limit that refused them.
+[[gnu::cold, gnu::noinline]] std::optional<int64_t> reserve(int64_t needed, int64_t extra,
+                                                            int64_t& refusing_limit) {
+  std::optional<int64_t> take = tryReserve(needed, extra, refusing_limit);
   if (!take.has_value()) {
+    MEMORY_TRACKING_TEST_HOOK(BeforeLockedRetry);
     // A limit being set is stored before it is checked and can still be rejected, so a refusal is
     // only final once no limit is being set.
     std::lock_guard<std::mutex> lock(limit_update_mutex.value);
-    take = tryReserve(needed, extra);
+    take = tryReserve(needed, extra, refusing_limit);
   }
   if (take.has_value() && !counted_allocation.load(std::memory_order_relaxed)) {
     counted_allocation.store(true, std::memory_order_relaxed);
@@ -245,9 +330,9 @@ std::optional<int64_t> tryReserve(int64_t needed, int64_t extra) {
   return take;
 }
 
-inline bool charge(size_t slot, int64_t bytes) {
+inline bool charge(size_t slot, int64_t bytes, int64_t& refusing_limit) {
   if (slot >= ThreadSlots) {
-    return reserve(bytes, 0).has_value();
+    return reserve(bytes, 0, refusing_limit).has_value();
   }
   // Only the owning thread writes its credit, so the load and the store cannot lose an update.
   std::atomic<int64_t>& credit = credits[slot].value;
@@ -257,7 +342,7 @@ inline bool charge(size_t slot, int64_t bytes) {
     return true;
   }
   const std::optional<int64_t> reserved_bytes =
-      reserve(bytes - available, batch.load(std::memory_order_relaxed));
+      reserve(bytes - available, batch.load(std::memory_order_relaxed), refusing_limit);
   if (!reserved_bytes.has_value()) {
     return false;
   }
@@ -288,8 +373,9 @@ inline void* allocate(size_t size, size_t alignment) {
     return nullptr;
   }
   const size_t slot = threadSlot();
-  if (!charge(slot, static_cast<int64_t>(size))) {
-    recordRefusal(size);
+  int64_t refusing_limit = 0;
+  if (!charge(slot, static_cast<int64_t>(size), refusing_limit)) {
+    recordRefusal(size, refusing_limit);
     return nullptr;
   }
   const size_t allocation_size = std::max<size_t>(size, 1);
@@ -307,10 +393,10 @@ inline void* allocate(size_t size, size_t alignment) {
   }
   // The allocator rounds the size up, and the rounded size is what the module holds.
   const auto rounding = static_cast<int64_t>(malloc_usable_size(memory) - size);
-  if (rounding > 0 && !charge(slot, rounding)) {
+  if (rounding > 0 && !charge(slot, rounding, refusing_limit)) {
     std::free(memory);
     uncharge(slot, static_cast<int64_t>(size));
-    recordRefusal(size);
+    recordRefusal(size, refusing_limit);
     return nullptr;
   }
   return memory;

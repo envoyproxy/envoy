@@ -1,4 +1,4 @@
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 load("//bazel:envoy_build_system.bzl", "envoy_cc_test", "envoy_package")
 
 licenses(["notice"])  # Apache 2
@@ -73,12 +73,13 @@ envoy_cc_test(
 cc_test(
     name = "memory_tracking_test",
     srcs = ["memory_tracking_test.cc"],
+    linkstatic = True,
     tags = [
         "no_san",
         "nocoverage",
     ],
     deps = [
-        "//source/extensions/dynamic_modules/sdk/cpp:memory_tracking",
+        "//source/extensions/dynamic_modules/sdk/cpp:memory_tracking_with_test_hooks",
         "//source/extensions/dynamic_modules/sdk/cpp:sdk_internal_common",
         "@googletest//:gtest_main",
     ],
@@ -87,6 +88,7 @@ cc_test(
 cc_test(
     name = "memory_tracking_first_allocation_test",
     srcs = ["memory_tracking_first_allocation_test.cc"],
+    linkstatic = True,
     tags = [
         "no_san",
         "nocoverage",
@@ -94,6 +96,34 @@ cc_test(
     deps = [
         "//source/extensions/dynamic_modules/abi",
         "//source/extensions/dynamic_modules/sdk/cpp:memory_tracking",
+    ],
+)
+
+cc_binary(
+    name = "libmemory_tracking_interposed.so",
+    testonly = True,
+    linkshared = True,
+    deps = ["//source/extensions/dynamic_modules/sdk/cpp:memory_tracking_without_symbolic_functions"],
+)
+
+cc_test(
+    name = "memory_tracking_interposed_test",
+    srcs = ["memory_tracking_interposed_test.cc"],
+    data = [":libmemory_tracking_interposed.so"],
+    env = {"MEMORY_TRACKING_INTERPOSED_MODULE": "$(rootpath :libmemory_tracking_interposed.so)"},
+    # Exports the operator new of the test, which the module then reaches.
+    linkopts = [
+        "-rdynamic",
+        "-ldl",
+    ],
+    linkstatic = True,
+    tags = [
+        "no_san",
+        "nocoverage",
+    ],
+    deps = [
+        "//source/extensions/dynamic_modules/abi",
+        "@googletest//:gtest_main",
     ],
 )
 

@@ -35,9 +35,20 @@ static_assert(__is_layout_compatible(HeaderView, envoy_dynamic_module_type_modul
 #endif
 
 // Logs an exception caught at the ABI boundary at error level so a failure inside a module hook
-// stays visible. The message is formatted on the stack, since the exception can be a refused
-// allocation.
+// stays visible. The exception can be a refused allocation, so a message that cannot be allocated
+// is formatted on the stack and truncated.
 inline void logAbiException(const char* function_name, const char* what) {
+  try {
+    std::string message(function_name);
+    message += ": caught exception at the ABI boundary: ";
+    message += what;
+    envoy_dynamic_module_callback_log_v2(
+        envoy_dynamic_module_type_log_level_Error,
+        envoy_dynamic_module_type_module_buffer{message.data(), message.size()},
+        envoy_dynamic_module_type_module_buffer{nullptr, 0}, 0);
+    return;
+  } catch (...) {
+  }
   char message[512];
   const int length =
       std::snprintf(message, sizeof(message), "%s: caught exception at the ABI boundary: %s",

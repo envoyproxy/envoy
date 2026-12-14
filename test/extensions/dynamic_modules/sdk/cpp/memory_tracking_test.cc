@@ -11,14 +11,15 @@
 #include <memory>
 #include <new>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "source/extensions/dynamic_modules/abi/abi.h"
+#include "source/extensions/dynamic_modules/sdk/cpp/memory_tracking_test_hooks.h"
 #include "source/extensions/dynamic_modules/sdk/cpp/sdk_internal_common.h"
 
-#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
 namespace {
@@ -43,6 +44,19 @@ envoy_dynamic_module_callback_log_v2(envoy_dynamic_module_type_log_level,
 
 namespace Envoy {
 namespace DynamicModules {
+namespace {
+
+// Runs at each race point of the library while a race test sets it.
+std::atomic<void (*)(MemoryTrackingTestHookPoint)> race_handler{nullptr};
+
+} // namespace
+
+void memoryTrackingTestHook(MemoryTrackingTestHookPoint point) {
+  if (void (*handler)(MemoryTrackingTestHookPoint) = race_handler.load(); handler != nullptr) {
+    handler(point);
+  }
+}
+
 namespace {
 
 constexpr uint64_t MaxLimitBytes = uint64_t{1} << 62;
@@ -79,6 +93,105 @@ protected:
   void TearDown() override { EXPECT_TRUE(setMemoryLimit(MaxLimitBytes)); }
 };
 
+// Spins without allocating, since the race points run inside operator new.
+void spinUntil(const std::atomic<bool>& flag) {
+  while (!flag.load()) {
+    std::this_thread::yield();
+  }
+}
+
+constexpr int NoPause = -1;
+
+// The thread that a race test pauses and the thread that sets the limit in it.
+std::atomic<pthread_t> racing_thread;
+std::atomic<pthread_t> setting_thread;
+// The point where the racing thread pauses next, and the pauses so far and those the test ended.
+std::atomic<int> pause_point{NoPause};
+std::atomic<int> pauses{0};
+std::atomic<int> resumes{0};
+// The racing thread allocates once racing_start is set, and sets racing_waiting when its refused
+// reservation waits for the setter and racing_done when it has its result.
+std::atomic<bool> racing_start{false};
+std::atomic<bool> racing_waiting{false};
+std::atomic<bool> racing_done{false};
+std::atomic<void*> racing_result{nullptr};
+
+// Pauses the racing thread once at pause_point until the test resumes it.
+void pauseRacingThread(MemoryTrackingTestHookPoint point) {
+  if (!pthread_equal(pthread_self(), racing_thread.load()) ||
+      static_cast<int>(point) != pause_point.load()) {
+    return;
+  }
+  pause_point.store(NoPause);
+  const int pause = pauses.fetch_add(1) + 1;
+  while (resumes.load() < pause) {
+    std::this_thread::yield();
+  }
+}
+
+void waitForPause(int pause) {
+  while (pauses.load() < pause) {
+    std::this_thread::yield();
+  }
+}
+
+// Ends the given pause, after which the racing thread pauses at next_point.
+void resume(int pause, int next_point = NoPause) {
+  pause_point.store(next_point);
+  resumes.store(pause);
+}
+
+// Lets the racing thread allocate while the setting thread holds a stricter limit that it has not
+// checked yet, until the allocation waits for the setter or has its result.
+void allocateWhileLimitIsUnchecked(MemoryTrackingTestHookPoint point) {
+  if (point == MemoryTrackingTestHookPoint::LimitStored &&
+      pthread_equal(pthread_self(), setting_thread.load())) {
+    racing_start.store(true);
+    while (!racing_waiting.load() && !racing_done.load()) {
+      std::this_thread::yield();
+    }
+  } else if (point == MemoryTrackingTestHookPoint::BeforeLockedRetry &&
+             pthread_equal(pthread_self(), racing_thread.load())) {
+    racing_waiting.store(true);
+  }
+}
+
+// Orders the threads of a race through the race points of the library.
+class MemoryTrackingRaceTest : public MemoryTrackingTest {
+protected:
+  void SetUp() override {
+    setting_thread.store(pthread_self());
+    pause_point.store(NoPause);
+    pauses.store(0);
+    resumes.store(0);
+    racing_start.store(false);
+    racing_waiting.store(false);
+    racing_done.store(false);
+    racing_result.store(nullptr);
+  }
+
+  void TearDown() override {
+    race_handler.store(nullptr);
+    ::operator delete(racing_result.load());
+    MemoryTrackingTest::TearDown();
+  }
+
+  // Starts a thread that allocates the given bytes once racing_start is set, and returns once the
+  // thread is ready, so that creating it does not change the reserved bytes during the race.
+  std::thread startRacingAllocation(size_t bytes) {
+    std::atomic<bool> ready{false};
+    std::thread thread([&ready, bytes] {
+      racing_thread.store(pthread_self());
+      ready.store(true);
+      spinUntil(racing_start);
+      racing_result.store(::operator new(bytes, std::nothrow));
+      racing_done.store(true);
+    });
+    spinUntil(ready);
+    return thread;
+  }
+};
+
 struct alignas(64) Aligned {
   std::array<char, 5000> bytes;
 };
@@ -102,6 +215,12 @@ TEST_F(MemoryTrackingTest, CountsEveryOperator) {
   auto* nothrow_aligned_array = new (std::nothrow) Aligned[2];
   sink = nothrow_aligned_array;
   const uint64_t allocated = allocatedBytes();
+  for (const void* memory : {static_cast<const void*>(aligned),
+                             static_cast<const void*>(aligned_array),
+                             static_cast<const void*>(nothrow_aligned),
+                             static_cast<const void*>(nothrow_aligned_array)}) {
+    EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(memory) % alignof(Aligned));
+  }
 
   delete single;
   delete[] array;
@@ -128,6 +247,22 @@ TEST_F(MemoryTrackingTest, CountsEveryOperator) {
   EXPECT_EQ(before, freed);
 }
 
+TEST_F(MemoryTrackingTest, AlignsOverAlignedForms) {
+  constexpr size_t Alignment = 4096;
+  const std::align_val_t alignment{Alignment};
+  void* single = ::operator new(100, alignment);
+  void* array = ::operator new[](100, alignment);
+  void* nothrow_single = ::operator new(100, alignment, std::nothrow);
+  void* nothrow_array = ::operator new[](100, alignment, std::nothrow);
+  for (void* memory : {single, array, nothrow_single, nothrow_array}) {
+    EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(memory) % Alignment);
+  }
+  ::operator delete(single, alignment);
+  ::operator delete[](array, alignment);
+  ::operator delete(nothrow_single, alignment);
+  ::operator delete[](nothrow_array, alignment);
+}
+
 TEST_F(MemoryTrackingTest, ReportsIdleCreditAsReserved) {
   const uint64_t before = allocatedBytes();
   void* memory = ::operator new(16);
@@ -145,8 +280,9 @@ TEST_F(MemoryTrackingTest, RefusesImpossibleAllocations) {
   EXPECT_EQ(nullptr, ::operator new(SIZE_MAX, std::nothrow));
   EXPECT_EQ(nullptr, ::operator new(size_t{1} << 61, std::nothrow));
   EXPECT_EQ(nullptr, ::operator new(size_t{1} << 61, std::align_val_t{64}, std::nothrow));
+  // Only an allocation larger than any limit can be refused without a limit, and it is not counted.
+  EXPECT_EQ(nullptr, ::operator new(size_t{1} << 62, std::nothrow));
   EXPECT_EQ(before, allocatedBytes());
-  // No limit refused them.
   EXPECT_EQ(refused_before, refusedAllocations());
 }
 
@@ -230,9 +366,6 @@ TEST_F(MemoryTrackingTest, RefusesAllocationsBeyondLimit) {
   EXPECT_EQ(nullptr, ::operator new(16 << 20, std::align_val_t{64}, std::nothrow));
   EXPECT_EQ(refused_before + 4, refusedAllocations());
   EXPECT_LE(reservedBytes(), limit_bytes);
-  EXPECT_THAT(refusal_message,
-              testing::MatchesRegex("dynamic module reached its memory limit of [0-9]+ bytes and "
-                                    "refused to allocate [0-9]+ bytes"));
 
   // A refused allocation runs the new handler, which can free memory for the allocation to retry.
   memory_for_new_handler.reset(new char[4 << 20]);
@@ -249,6 +382,65 @@ TEST_F(MemoryTrackingTest, RefusesAllocationsBeyondLimit) {
   std::set_new_handler([] { throw std::bad_alloc(); });
   EXPECT_EQ(nullptr, new (std::nothrow) char[16 << 20]);
   std::set_new_handler(nullptr);
+}
+
+std::string refusalMessage(uint64_t limit_bytes, size_t bytes) {
+  return "dynamic module reached its memory limit of " + std::to_string(limit_bytes) +
+         " bytes and refused to allocate " + std::to_string(bytes) + " bytes";
+}
+
+TEST_F(MemoryTrackingTest, LogsFirstRefusalUnderEachLimit) {
+  const uint64_t limit_bytes = allocatedBytes() + (8 << 20);
+  ASSERT_TRUE(setMemoryLimit(limit_bytes));
+  refusal_message[0] = '\0';
+  EXPECT_EQ(nullptr, ::operator new(16 << 20, std::nothrow));
+  EXPECT_EQ(refusalMessage(limit_bytes, 16 << 20), refusal_message);
+
+  refusal_message[0] = '\0';
+  EXPECT_EQ(nullptr, ::operator new(32 << 20, std::nothrow));
+  EXPECT_STREQ("", refusal_message);
+
+  const uint64_t next_limit_bytes = limit_bytes + (1 << 20);
+  ASSERT_TRUE(setMemoryLimit(next_limit_bytes));
+  EXPECT_EQ(nullptr, ::operator new(32 << 20, std::nothrow));
+  EXPECT_EQ(refusalMessage(next_limit_bytes, 32 << 20), refusal_message);
+}
+
+TEST_F(MemoryTrackingTest, BatchScalesWithLimit) {
+  const uint64_t limit_bytes = allocatedBytes() + (16 << 20);
+  ASSERT_TRUE(setMemoryLimit(limit_bytes));
+  const uint64_t before = reservedBytes();
+  void* memory = ::operator new(16);
+  sink = memory;
+  EXPECT_EQ(before + 16 + std::clamp<uint64_t>(limit_bytes / 8192, 1 << 10, CreditBatch),
+            reservedBytes());
+  ::operator delete(memory);
+}
+
+TEST_F(MemoryTrackingTest, CreditStaysBoundedWhenAnotherThreadFrees) {
+  std::vector<void*> blocks(256);
+  std::atomic<bool> allocated{false};
+  std::atomic<bool> freed{false};
+  std::atomic<bool> measured{false};
+  std::thread freeing_thread([&] {
+    spinUntil(allocated);
+    for (void* block : blocks) {
+      ::operator delete(block);
+    }
+    freed.store(true);
+    // Keeps the slot, whose credit lifting the limit cannot return to the pool.
+    spinUntil(measured);
+  });
+  const uint64_t before = allocatedBytes();
+  for (void*& block : blocks) {
+    block = ::operator new(64 << 10);
+  }
+  allocated.store(true);
+  spinUntil(freed);
+  // The freeing thread freed 16 MiB but keeps at most two batches of it as credit.
+  EXPECT_LE(allocatedBytes(), before + 2 * CreditBatch);
+  measured.store(true);
+  freeing_thread.join();
 }
 
 TEST_F(MemoryTrackingTest, RefusesRoundingBeyondLimit) {
@@ -382,6 +574,68 @@ TEST_F(MemoryTrackingTest, ReleasesSlotsFirstUsedAtThreadExit) {
   }
   ASSERT_EQ(0, pthread_key_delete(delete_at_exit_key));
   EXPECT_EQ(before, allocatedBytes());
+}
+
+TEST_F(MemoryTrackingTest, BarrierLogsLongMessage) {
+  const std::string what(600, 'x');
+  failClosed("test", 0, [&]() -> int { throw std::runtime_error(what); });
+  EXPECT_EQ("test: caught exception at the ABI boundary: " + what, barrier_message);
+}
+
+TEST_F(MemoryTrackingTest, BarrierTruncatesMessageThatItCannotAllocate) {
+  // Copying the exception shares its message, so throwing it allocates nothing.
+  const std::runtime_error error(std::string(600, 'x'));
+  ASSERT_TRUE(setMemoryLimit(allocatedBytes()));
+  ASSERT_EQ(nullptr, ::operator new(1, std::nothrow));
+  failClosed("test", 0, [&]() -> int { throw error; });
+  // A failed expectation allocates.
+  ASSERT_TRUE(setMemoryLimit(MaxLimitBytes));
+  EXPECT_EQ(("test: caught exception at the ABI boundary: " + std::string(600, 'x')).substr(0, 511),
+            barrier_message);
+}
+
+TEST_F(MemoryTrackingRaceTest, ReservationRechecksLimitLoweredMeanwhile) {
+  race_handler.store(pauseRacingThread);
+  std::thread thread = startRacingAllocation(16 << 20);
+  const uint64_t before = allocatedBytes();
+  pause_point.store(static_cast<int>(MemoryTrackingTestHookPoint::BeforeReservation));
+  racing_start.store(true);
+  // The racing thread computed its room without a limit.
+  waitForPause(1);
+  ASSERT_TRUE(setMemoryLimit(before + (8 << 20)));
+  resume(1);
+  thread.join();
+  EXPECT_EQ(nullptr, racing_result.load());
+  EXPECT_LE(reservedBytes(), before + (8 << 20));
+}
+
+TEST_F(MemoryTrackingRaceTest, SetterStoresLimitBeforeChecking) {
+  race_handler.store(allocateWhileLimitIsUnchecked);
+  std::thread thread = startRacingAllocation(16 << 20);
+  const uint64_t before = allocatedBytes();
+  // The racing thread allocates while the stricter limit is stored and not yet checked.
+  ASSERT_TRUE(setMemoryLimit(before + (8 << 20)));
+  thread.join();
+  EXPECT_EQ(nullptr, racing_result.load());
+  EXPECT_LE(reservedBytes(), before + (8 << 20));
+}
+
+TEST_F(MemoryTrackingRaceTest, LooserLimitIgnoresReservationBeingGivenBack) {
+  race_handler.store(pauseRacingThread);
+  std::thread thread = startRacingAllocation(16 << 20);
+  const uint64_t before = allocatedBytes();
+  pause_point.store(static_cast<int>(MemoryTrackingTestHookPoint::BeforeReservation));
+  racing_start.store(true);
+  waitForPause(1);
+  ASSERT_TRUE(setMemoryLimit(before + (8 << 20)));
+  resume(1, static_cast<int>(MemoryTrackingTestHookPoint::AfterReservation));
+  // The racing thread claimed 16 MiB under no limit and has not given them back yet.
+  waitForPause(2);
+  EXPECT_GT(reservedBytes(), before + (12 << 20));
+  EXPECT_TRUE(setMemoryLimit(before + (12 << 20)));
+  resume(2);
+  thread.join();
+  EXPECT_EQ(nullptr, racing_result.load());
 }
 
 TEST_F(MemoryTrackingTest, BarrierSurvivesRefusedAllocation) {

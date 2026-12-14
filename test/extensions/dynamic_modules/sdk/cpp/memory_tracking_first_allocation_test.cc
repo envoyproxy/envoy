@@ -1,3 +1,4 @@
+// NOLINT(namespace-envoy)
 #include <cstdint>
 #include <cstdio>
 #include <new>

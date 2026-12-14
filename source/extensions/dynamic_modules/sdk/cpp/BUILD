@@ -62,6 +62,16 @@ cc_library(
     alwayslink = True,
 )
 
+# -Bsymbolic-functions makes the module reach its own operator new when Envoy or an object loaded
+# before the module exports one, without which the library tracks nothing and rejects every limit.
+# -z nodelete keeps the module loaded, since the threads that allocated through it run its code when
+# they exit.
+MEMORY_TRACKING_LINKOPTS = [
+    "-Wl,-Bsymbolic-functions",
+    "-Wl,-z,nodelete",
+    "-ldl",
+]
+
 # Replaces the global operator new and delete of the module to report its heap memory to Envoy and
 # enforce the memory limit that Envoy sets, and exports
 # envoy_dynamic_module_on_program_get_memory_usage and
@@ -71,11 +81,36 @@ cc_library(
 cc_library(
     name = "memory_tracking",
     srcs = ["memory_tracking.cc"],
-    # The module reaches its own operator new even if another module provides one globally, and is
-    # never unloaded, since the threads that allocated through it run its code when they exit.
+    linkopts = MEMORY_TRACKING_LINKOPTS,
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:public"],
+    deps = ["//source/extensions/dynamic_modules/abi"],
+    alwayslink = True,
+)
+
+# The memory tracking library with the race points that its tests use to order threads.
+cc_library(
+    name = "memory_tracking_with_test_hooks",
+    testonly = True,
+    srcs = ["memory_tracking.cc"],
+    hdrs = ["memory_tracking_test_hooks.h"],
+    linkopts = MEMORY_TRACKING_LINKOPTS,
+    local_defines = ["ENVOY_DYNAMIC_MODULES_MEMORY_TRACKING_TEST_HOOKS"],
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:public"],
+    deps = ["//source/extensions/dynamic_modules/abi"],
+    alwayslink = True,
+)
+
+# The memory tracking library without -Bsymbolic-functions, for the test of a module that reaches
+# another operator new.
+cc_library(
+    name = "memory_tracking_without_symbolic_functions",
+    testonly = True,
+    srcs = ["memory_tracking.cc"],
     linkopts = [
-        "-Wl,-Bsymbolic-functions",
         "-Wl,-z,nodelete",
+        "-ldl",
     ],
     target_compatible_with = ["@platforms//os:linux"],
     visibility = ["//visibility:public"],
