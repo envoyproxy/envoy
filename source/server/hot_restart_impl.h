@@ -98,8 +98,7 @@ private:
 class HotRestartImpl : public HotRestart {
 public:
   HotRestartImpl(uint32_t base_id, uint32_t restart_epoch, const std::string& socket_path,
-                 mode_t socket_mode, bool skip_hot_restart_on_no_parent, bool skip_parent_stats,
-                 bool terminate_drained_parent = false);
+                 mode_t socket_mode, bool skip_hot_restart_on_no_parent, bool skip_parent_stats);
 
   // Server::HotRestart
   void drainParentListeners() override;
@@ -113,6 +112,7 @@ public:
   void initialize(Event::Dispatcher& dispatcher, Server::Instance& server) override;
   std::optional<AdminShutdownResponse> sendParentAdminShutdownRequest() override;
   void sendParentTerminateRequest() override;
+  bool parentReadyToTerminate() override { return as_child_.parentReadyToTerminate(); }
   ServerStatsFromParent mergeParentStatsIfAny(Stats::StoreRoot& stats_store) override;
   void shutdown() override;
   uint32_t baseId() override;

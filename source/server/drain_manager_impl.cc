@@ -225,10 +225,27 @@ void DrainManagerImpl::startParentShutdownSequence() {
     // Shut down the parent now. It should have already been draining.
     ENVOY_LOG(info, "shutting down parent after drain");
     server_.hotRestart().sendParentTerminateRequest();
+    parent_drain_status_timer_.reset();
   });
 
   parent_shutdown_timer_->enableTimer(std::chrono::duration_cast<std::chrono::milliseconds>(
       server_.options().parentShutdownTime()));
+
+  if (!server_.options().terminateDrainedParent()) {
+    return;
+  }
+  parent_drain_status_timer_ = server_.dispatcher().createTimer([this]() -> void {
+    if (!server_.hotRestart().parentReadyToTerminate()) {
+      parent_drain_status_timer_->enableTimer(server_.statsConfig().flushInterval());
+      return;
+    }
+    ENVOY_LOG(info, "shutting down drained parent");
+    // Merge and sink the parent's final stats before it exits.
+    server_.flushStats();
+    server_.hotRestart().sendParentTerminateRequest();
+    parent_shutdown_timer_->disableTimer();
+  });
+  parent_drain_status_timer_->enableTimer(server_.statsConfig().flushInterval());
 }
 
 } // namespace Server

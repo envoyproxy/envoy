@@ -76,13 +76,11 @@ HotRestartingChild::UdpForwardingContext::getListenerForDestination(
 // drained and terminated.
 HotRestartingChild::HotRestartingChild(int base_id, int restart_epoch,
                                        const std::string& socket_path, mode_t socket_mode,
-                                       bool skip_hot_restart_on_no_parent, bool skip_parent_stats,
-                                       bool terminate_drained_parent)
+                                       bool skip_hot_restart_on_no_parent, bool skip_parent_stats)
     : HotRestartingBase(base_id), restart_epoch_(restart_epoch),
       parent_terminated_(restart_epoch == 0), parent_drained_(restart_epoch == 0),
       skip_hot_restart_on_no_parent_(skip_hot_restart_on_no_parent),
-      skip_parent_stats_(skip_parent_stats), terminate_drained_parent_(terminate_drained_parent),
-      parent_stop_accepting_requested_(restart_epoch == 0) {
+      skip_parent_stats_(skip_parent_stats), parent_stop_accepting_requested_(restart_epoch == 0) {
   main_rpc_stream_.initDomainSocketAddress(&parent_address_);
   std::string socket_path_udp = socket_path + "_udp";
   udp_forwarding_rpc_stream_.initDomainSocketAddress(&parent_address_udp_forwarding_);
@@ -259,12 +257,7 @@ std::unique_ptr<HotRestartMessage> HotRestartingChild::getParentStats() {
   }
 
   HotRestartMessage wrapped_request;
-  auto* stats_request = wrapped_request.mutable_request()->mutable_stats();
-  if (terminate_drained_parent_) {
-    stats_request->set_terminate_when_drained(true);
-    absl::MutexLock lock(registry_mu_);
-    stats_request->set_stop_udp_listeners(parent_drained_);
-  }
+  wrapped_request.mutable_request()->mutable_stats();
   if (!main_rpc_stream_.sendHotRestartMessage(parent_address_, wrapped_request)) {
     onParentUnreachable("the stats request could not be sent");
     return nullptr;
@@ -348,6 +341,41 @@ HotRestartingChild::sendParentAdminShutdownRequest() {
       wrapped_reply->reply().shutdown_admin().enable_reuse_port_default()};
 }
 
+bool HotRestartingChild::parentReadyToTerminate() {
+  if (parent_terminated_ || parent_unresponsive_ || parent_lacks_drain_status_) {
+    return false;
+  }
+
+  HotRestartMessage wrapped_request;
+  {
+    absl::MutexLock lock(registry_mu_);
+    wrapped_request.mutable_request()->mutable_drain_status()->set_stop_udp_listeners(
+        parent_drained_);
+  }
+  if (!main_rpc_stream_.sendHotRestartMessage(parent_address_, wrapped_request)) {
+    onParentUnreachable("the drain status request could not be sent");
+    return false;
+  }
+
+  std::unique_ptr<HotRestartMessage> wrapped_reply = waitForParentReply();
+  if (wrapped_reply == nullptr) {
+    return false;
+  }
+  if (!main_rpc_stream_.replyIsExpectedType(wrapped_reply.get(),
+                                            HotRestartMessage::Reply::kDrainStatus)) {
+    ENVOY_LOG(warn,
+              "hot restart parent does not report drain status; waiting for its shutdown time");
+    parent_lacks_drain_status_ = true;
+    return false;
+  }
+  const HotRestartMessage::Reply::DrainStatus& status = wrapped_reply->reply().drain_status();
+  if (status.udp_listeners_drained()) {
+    allDrainsImplicitlyComplete();
+  }
+  // Deliver the packets the parent forwarded before it replied.
+  return status.ready_to_terminate() && onSocketEventUdpForwarding().ok();
+}
+
 void HotRestartingChild::sendParentTerminateRequest() {
   if (parent_terminated_) {
     return;
@@ -422,15 +450,6 @@ void HotRestartingChild::mergeParentStats(Stats::Store& stats_store,
 
   stat_merger_->mergeStats(stats_proto.counter_deltas(), stats_proto.gauges(), dynamics,
                            counter_tags, gauge_tags);
-  if (terminate_drained_parent_) {
-    if (stats_proto.udp_listeners_drained()) {
-      allDrainsImplicitlyComplete();
-    }
-    // The parent's final forwarding flush precedes its readiness reply.
-    if (stats_proto.ready_to_terminate() && onSocketEventUdpForwarding().ok()) {
-      sendParentTerminateRequest();
-    }
-  }
 }
 
 absl::Status HotRestartingChild::onSocketEventUdpForwarding() {
