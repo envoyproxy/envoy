@@ -26,7 +26,7 @@ common --noincompatible_disallow_ctx_resolve_tools
 common --legacy_external_runfiles
 
 common --registry=https://bcr.bazel.build/
-common --registry=https://raw.githubusercontent.com/envoyproxy/bazel-registry/c30a91a064da754f65bd7290371f08ab7198fc52
+common --registry=https://raw.githubusercontent.com/envoyproxy/bazel-registry/33217d72afb3f8993ff3207945060c7b42abafea
 # common --registry=file:///bazel-registry
 # this can be useful for dev
 # common --lockfile_mode=off

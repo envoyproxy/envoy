@@ -39,6 +39,13 @@ round-trip is flow-controlled in both directions: ingest honors the buffer
 limit, and replay is paced against filter-chain back-pressure, so the resident
 footprint stays bounded regardless of payload size.
 
+Payloads up to the in-memory spill threshold are held in memory and replayed
+without creating an external buffer. By default this threshold matches the
+stream's decoder buffer limit. Set :ref:`max_in_memory_bytes
+<envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.RequestParsingLimits.max_in_memory_bytes>`
+to spill earlier (for example on HTTP/2 or HTTP/3 listeners with large stream
+windows); setting it to ``0`` offloads from the first byte.
+
 While such a body is being offloaded, the request headers are held at this filter
 and released to the subsequent filters only once replay begins, so they never act
 on the headers before the payload they depend on is available.

@@ -132,6 +132,13 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_filter_manager_per_filter_buffer);
 RUNTIME_GUARD(envoy_reloadable_features_fix_http3_early_data_timing);
 RUNTIME_GUARD(envoy_reloadable_features_flush_clear_text_before_secure_transport);
 RUNTIME_GUARD(envoy_reloadable_features_geoip_sanitize_geo_headers);
+// When enabled, a request is only treated as gRPC for the purpose of local replies if it uses the
+// POST method, as the gRPC over HTTP/2 protocol requires. A GET or HEAD request that carries a gRPC
+// content type then gets an ordinary HTTP local reply (e.g. 503) instead of a trailers-only 200.
+// The gRPC HTTP/1.1 reverse bridge applies the same rule and does not bridge such requests.
+// The value is latched when an HTTP connection manager is created.
+// See https://github.com/envoyproxy/envoy/issues/48070.
+RUNTIME_GUARD(envoy_reloadable_features_grpc_local_reply_requires_post);
 RUNTIME_GUARD(envoy_reloadable_features_grpc_side_stream_flow_control);
 RUNTIME_GUARD(envoy_reloadable_features_happy_eyeballs_sort_non_ip_addresses);
 RUNTIME_GUARD(envoy_reloadable_features_header_mutation_url_encode_query_params);
@@ -159,6 +166,10 @@ RUNTIME_GUARD(envoy_reloadable_features_http_preserve_rst_no_error);
 // Delay deprecation and decommission until UHV is enabled.
 RUNTIME_GUARD(envoy_reloadable_features_http_reject_path_with_fragment);
 RUNTIME_GUARD(envoy_reloadable_features_incremental_health_transition);
+// When an internal listener closes a connection, propagate its local close reason and upstream
+// transport failure reason to the client side connection and surface them through HTTP/1 and
+// HTTP/2 client codecs and the router on connection resets.
+RUNTIME_GUARD(envoy_reloadable_features_internal_listener_propagate_close_details);
 RUNTIME_GUARD(envoy_reloadable_features_ja4_alpn_hex_conversion_fix);
 RUNTIME_GUARD(envoy_reloadable_features_ja4_filter_grease_signature_algorithms);
 RUNTIME_GUARD(envoy_reloadable_features_json_formatter_omit_empty_values);
@@ -173,6 +184,7 @@ RUNTIME_GUARD(envoy_reloadable_features_lds_sotw_track_resources);
 RUNTIME_GUARD(envoy_reloadable_features_limit_json_parser_nesting_depth);
 RUNTIME_GUARD(envoy_reloadable_features_listener_filter_reentrant_continue_guard);
 RUNTIME_GUARD(envoy_reloadable_features_listener_in_place_address_update);
+RUNTIME_GUARD(envoy_reloadable_features_listener_socket_reuse_compares_v6only);
 RUNTIME_GUARD(envoy_reloadable_features_local_ratelimit_local_cluster_preserve_one_request);
 RUNTIME_GUARD(envoy_reloadable_features_local_ratelimit_shadow_mode_no_short_circuit);
 RUNTIME_GUARD(envoy_reloadable_features_local_ratelimit_zero_cost_probe);
@@ -194,6 +206,7 @@ RUNTIME_GUARD(envoy_reloadable_features_oauth2_client_retries_respect_user_retry
 // false once their cookie TTL has elapsed and no legacy cookies remain in circulation.
 // TODO: flip the default to false and remove the flag once the migration window has elapsed.
 RUNTIME_GUARD(envoy_reloadable_features_oauth2_legacy_cbc_decrypt_compat);
+RUNTIME_GUARD(envoy_reloadable_features_oauth2_use_scheme_from_token_endpoint_uri);
 RUNTIME_GUARD(envoy_reloadable_features_on_demand_vhds_no_recreate_stream);
 RUNTIME_GUARD(envoy_reloadable_features_on_demand_vhds_require_route_match);
 RUNTIME_GUARD(envoy_reloadable_features_orca_accept_unpadded_base64);
@@ -223,6 +236,9 @@ RUNTIME_GUARD(envoy_reloadable_features_quic_upstream_reads_fixed_number_packets
 RUNTIME_GUARD(envoy_reloadable_features_quic_validate_headers_only_content_length);
 RUNTIME_GUARD(envoy_reloadable_features_rbac_respect_ignore_path_parameters);
 RUNTIME_GUARD(envoy_reloadable_features_re2_use_latin1_mode);
+// Reports ECONNABORTED as a connection reset. On TLS sockets this takes effect only while
+// ssl_socket_report_connection_reset is also true.
+RUNTIME_GUARD(envoy_reloadable_features_report_connection_aborted_as_reset);
 RUNTIME_GUARD(envoy_reloadable_features_report_load_for_non_zero_stats);
 RUNTIME_GUARD(envoy_reloadable_features_response_headers_to_remove_on_1xx);
 // On a cluster update, reuse the previous version's transport socket factory for each named
@@ -237,6 +253,8 @@ RUNTIME_GUARD(envoy_reloadable_features_skip_partition_original_dst_hosts);
 RUNTIME_GUARD(envoy_reloadable_features_skip_pending_overflow_count_on_active_rq);
 RUNTIME_GUARD(envoy_reloadable_features_spiffe_validator_reject_empty_trust_bundle);
 RUNTIME_GUARD(envoy_reloadable_features_spiffe_validator_use_upstream_subject_alt_names);
+// Among its effects, reports a lone queued ECONNRESET on a TLS socket as a connection reset, and
+// a lone queued ECONNABORTED the same way while report_connection_aborted_as_reset is also true.
 RUNTIME_GUARD(envoy_reloadable_features_ssl_socket_report_connection_reset);
 RUNTIME_GUARD(envoy_reloadable_features_strip_dotdot_segments_with_parameters);
 RUNTIME_GUARD(envoy_reloadable_features_strip_path_parameters_per_segment);
@@ -460,6 +478,11 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_tls_certificate_compression_brotli
 // TODO(wbpcode): flip to true after deployments have had a few releases to adopt the behavior
 // change.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_odcds_missing_cluster_cache);
+
+// Selects TLS certificates by the type and size of their keys.
+// TODO(ggreenway): flip to true once the order of key preference is configurable and QUIC passes
+// the ClientHello to certificate selection. See https://github.com/envoyproxy/envoy/issues/49895.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_tls_certificate_key_preference);
 
 // Block of non-boolean flags. Use of int flags is deprecated. Do not add more.
 ABSL_FLAG(uint64_t, re2_max_program_size_error_level, 100, ""); // NOLINT

@@ -930,6 +930,11 @@ public:
   virtual void removeSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) PURE;
 
   /**
+   * Check whether any downstream stream/connection high watermark events are currently active.
+   */
+  virtual bool downstreamAboveHighWatermark() const PURE;
+
+  /**
    * This routine can be called by a filter to subscribe to watermark events on the upstream request
    * path, i.e. the aggregate back-pressure raised toward the request source via
    * onDecoderFilterAboveWriteBufferHighWatermark() (notably by the router's UpstreamRequest when
