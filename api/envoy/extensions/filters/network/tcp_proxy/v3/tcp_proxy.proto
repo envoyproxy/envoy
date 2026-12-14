@@ -408,12 +408,14 @@ message TcpProxy {
   // Maximum time to drain the downstream connection after an established upstream TCP connection
   // is reset. The proxy discards downstream input and waits for the downstream peer to acknowledge
   // buffered output before sending a TCP reset. If the timeout expires, the proxy resets the
-  // downstream connection even if data is still pending.
+  // downstream connection even if data is still pending. The connection and its buffered data
+  // can remain allocated for up to this duration.
   //
   // If unset, the proxy resets the downstream connection immediately. The minimum duration is
-  // 1 millisecond. This option requires a Linux downstream TCP socket with send queue inspection
-  // and applies only to direct upstream TCP connections, including connections that bypass HTTP
-  // tunneling through filter state.
+  // 1 millisecond. This option applies only to direct upstream TCP connections, including
+  // connections that bypass HTTP tunneling through filter state. If the downstream socket cannot
+  // report its TCP send queue, the proxy resets immediately unless a graceful close is already
+  // pending.
   google.protobuf.Duration upstream_reset_drain_timeout = 25
       [(validate.rules).duration = {gte {nanos: 1000000}}];
 }

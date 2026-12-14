@@ -1460,10 +1460,11 @@ void Filter::onUpstreamEvent(Network::ConnectionEvent event) {
                          downstream);
           getStreamInfo().setResponseFlag(StreamInfo::CoreResponseFlag::UpstreamRemoteReset);
           if (drain_before_reset) {
-            ASSERT(!downstream_reset_draining_);
-            downstream_reset_draining_ = true;
-            config_->stats().downstream_cx_reset_drain_active_.inc();
-            downstream.closeWithFlushThenReset(reset_drain_timeout);
+            if (downstream.closeWithFlushThenReset(reset_drain_timeout)) {
+              ASSERT(!downstream_reset_draining_);
+              downstream_reset_draining_ = true;
+              config_->stats().downstream_cx_reset_drain_active_.inc();
+            }
           } else {
             downstream.close(Network::ConnectionCloseType::AbortReset);
           }

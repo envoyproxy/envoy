@@ -410,11 +410,16 @@ public:
   /**
    * Discard incoming data, flush pending writes and wait for their TCP acknowledgments, then
    * reset the connection. Only ConnectionImpl on sockets with TCP send queue inspection can
-   * wait for acknowledgments. Other implementations use AbortReset immediately.
+   * wait for acknowledgments. If draining is unavailable, preserve any graceful close in progress
+   * or use AbortReset on an open connection.
    * @param timeout maximum time to wait before resetting, including time spent in write filters
+   * @return whether this call started an asynchronous reset drain
    */
-  virtual void closeWithFlushThenReset(std::chrono::milliseconds) {
-    close(ConnectionCloseType::AbortReset);
+  virtual bool closeWithFlushThenReset(std::chrono::milliseconds) {
+    if (state() == State::Open) {
+      close(ConnectionCloseType::AbortReset);
+    }
+    return false;
   }
 
   /**

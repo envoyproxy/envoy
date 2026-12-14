@@ -791,8 +791,12 @@ TEST_P(TcpProxyResetDrainIntegrationTest, FlushesBufferedResponseBeforeReset) {
   test_server_->waitForGauge("tcp.tcpproxy_stats.downstream_cx_reset_drain_active", Eq(1));
   ASSERT_EQ(test_server_->gauge("tcp.tcpproxy_stats.downstream_cx_tx_bytes_buffered")->value(),
             response_.size());
+  write_matcher_->setTcpSendQueueSizeOverride(1);
   write_matcher_->setResumeWrites();
   ASSERT_TRUE(tcp_client_->waitForData(response_.size()));
+  ASSERT_TRUE(write_matcher_->waitForTcpSendQueueChecks(2, std::chrono::seconds(5)));
+  EXPECT_TRUE(tcp_client_->connected());
+  write_matcher_->setTcpSendQueueSizeOverride(0);
   expectDownstreamReset();
   EXPECT_EQ(tcp_client_->data(), response_);
   test_server_->waitForGauge("tcp.tcpproxy_stats.downstream_cx_reset_drain_active", Eq(0));

@@ -566,7 +566,8 @@ TEST_P(TcpProxyTest, UpstreamRemoteResetDrainsWhenConfigured) {
 
   testing::InSequence sequence;
   EXPECT_CALL(filter_callbacks_.connection_,
-              closeWithFlushThenReset(std::chrono::milliseconds(250)));
+              closeWithFlushThenReset(std::chrono::milliseconds(250)))
+      .WillOnce(Return(true));
   upstream_callbacks_->onEvent(Network::ConnectionEvent::RemoteClose);
 
   EXPECT_TRUE(
@@ -597,12 +598,31 @@ TEST_P(TcpProxyTest, UpstreamResetDrainsDirectConnectionWhenTunnelingIsBypassed)
 
   filter_callbacks_.connection_.state_ = Network::Connection::State::Closing;
   EXPECT_CALL(filter_callbacks_.connection_,
-              closeWithFlushThenReset(std::chrono::milliseconds(1000)));
+              closeWithFlushThenReset(std::chrono::milliseconds(1000)))
+      .WillOnce(Return(true));
   upstream_callbacks_->onEvent(Network::ConnectionEvent::RemoteClose);
   EXPECT_EQ(1U, config_->stats().downstream_cx_reset_drain_active_.value());
   filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::LocalClose);
   EXPECT_EQ(0U, config_->stats().downstream_cx_reset_drain_active_.value());
   EXPECT_EQ(0U, config_->stats().downstream_cx_reset_drain_timeout_.value());
+}
+
+TEST_P(TcpProxyTest, UnavailableResetDrainKeepsGracefulCloseOutOfDrainStats) {
+  auto config = defaultConfig();
+  config.mutable_upstream_reset_drain_timeout()->set_seconds(1);
+  setup(1, config);
+  raiseEventUpstreamConnected(0);
+
+  auto upstream_info = upstream_connections_.at(0)->stream_info_.upstreamInfo();
+  EXPECT_CALL(*dynamic_cast<StreamInfo::MockUpstreamInfo*>(upstream_info.get()),
+              upstreamDetectedCloseType())
+      .WillRepeatedly(Return(StreamInfo::DetectedCloseType::RemoteReset));
+  filter_callbacks_.connection_.state_ = Network::Connection::State::Closing;
+  EXPECT_CALL(filter_callbacks_.connection_, closeWithFlushThenReset(_)).WillOnce(Return(false));
+  EXPECT_CALL(filter_callbacks_.connection_, close(_)).Times(0);
+  upstream_callbacks_->onEvent(Network::ConnectionEvent::RemoteClose);
+
+  EXPECT_EQ(0U, config_->stats().downstream_cx_reset_drain_active_.value());
 }
 
 TEST_P(TcpProxyTest, UpstreamHttpStreamResetDoesNotDrain) {

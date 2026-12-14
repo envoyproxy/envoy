@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+
 #include "source/common/network/socket_interface.h"
 
 #include "test/integration/filters/test_socket_interface.h"
@@ -113,12 +115,19 @@ public:
 
     void setResumeWrites();
 
+    // Applies to the socket identified by an overridden write.
+    void setTcpSendQueueSizeOverride(uint64_t size);
+    std::optional<uint64_t> tcpSendQueueSizeOverride(const Network::TestIoSocketHandle& io_handle);
+    bool waitForTcpSendQueueChecks(uint32_t count, std::chrono::milliseconds timeout);
+
   private:
     mutable absl::Mutex mutex_;
     uint32_t src_port_ ABSL_GUARDED_BY(mutex_) = 0;
     uint32_t dst_port_ ABSL_GUARDED_BY(mutex_) = 0;
     Api::IoErrorPtr error_ ABSL_GUARDED_BY(mutex_) = Api::IoError::none();
     Network::TestIoSocketHandle* matched_iohandle_{};
+    std::optional<uint64_t> tcp_send_queue_size_override_ ABSL_GUARDED_BY(mutex_);
+    uint32_t tcp_send_queue_checks_ ABSL_GUARDED_BY(mutex_){0};
     Network::Socket::Type socket_type_;
     bool block_connect_ ABSL_GUARDED_BY(mutex_) = false;
     Network::Address::InstanceConstSharedPtr orig_dnat_address_ ABSL_GUARDED_BY(mutex_);

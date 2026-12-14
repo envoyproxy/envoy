@@ -718,6 +718,7 @@ TEST_F(DynamicModuleSocketInterfaceTest, HandsOverConnectionsOnReportedReadiness
   EXPECT_EQ(AF_INET, remote_addr.ss_family);
 
   // The accepted connection delegates its I/O.
+  EXPECT_EQ(std::nullopt, accepted->tcpSendQueueSize());
   const int peer_fd = moduleCounter("getSocketInterfaceTestPeerFd");
   ASSERT_EQ(3, ::send(peer_fd, "abc", 3, 0));
   char buf[4] = {0};
@@ -953,6 +954,9 @@ TEST_F(DynamicModuleSocketInterfaceTest, HandedOverConnectionWithoutFlagsUsesThe
   socklen_t remote_len = sizeof(remote_addr);
   auto accepted = listen_handle->accept(reinterpret_cast<sockaddr*>(&remote_addr), &remote_len);
   ASSERT_NE(nullptr, dynamic_cast<DynamicModuleIoHandle*>(accepted.get()));
+#ifdef __linux__
+  EXPECT_EQ(0, accepted->tcpSendQueueSize());
+#endif
   const int peer_fd = moduleCounter("getSocketInterfaceTestPeerFd");
 
   // The kernel signals the connection's readiness and moves its bytes, even with the module

@@ -69,7 +69,7 @@ public:
   void enableHalfClose(bool enabled) override;
   bool isHalfCloseEnabled() const override { return enable_half_close_; }
   void close(ConnectionCloseType type) final;
-  void closeWithFlushThenReset(std::chrono::milliseconds timeout) final;
+  bool closeWithFlushThenReset(std::chrono::milliseconds timeout) final;
   void close(ConnectionCloseType type, absl::string_view details) override {
     if (!details.empty()) {
       setLocalCloseReason(details);
@@ -242,6 +242,7 @@ private:
   bool resetDrainRequested() const { return resetWaitingForFilters() || drainingForReset(); }
   void checkResetDrain();
   void scheduleResetDrainPoll();
+  void onResetDrainTimeout();
   void discardResetDrainInput();
   void updateResetDrainFileEvents();
   bool drainingForReset() const {

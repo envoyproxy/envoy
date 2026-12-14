@@ -222,11 +222,15 @@ buffered response data. On Linux, set
 to give the proxy time to flush that data and wait for TCP acknowledgments before resetting the
 downstream connection. The timeout starts when the proxy detects the upstream reset. During the
 drain, the proxy discards new downstream input. If the timeout expires, the proxy resets the
-downstream connection even if some data remains pending.
+downstream connection even if some data remains pending. The connection and its buffered data
+can remain allocated for up to the configured timeout. A configured buffer high watermark
+timeout can end the drain sooner while a buffer remains above its high watermark.
 
 This option requires a Linux downstream TCP socket whose send queue Envoy can inspect.
-Downstream ``io_uring`` sockets fall back to an immediate reset. The option applies to direct
-upstream TCP connections, including connections that opt out of HTTP tunneling through
+When the send queue is unavailable, as with downstream ``io_uring`` sockets or sockets with
+I/O delegated to a dynamic module, Envoy keeps any graceful close already in progress and
+resets other connections immediately. The option applies to direct upstream TCP connections,
+including connections that opt out of HTTP tunneling through
 ``envoy.tcp_proxy.disable_tunneling``. Reset draining waits for bytes held by downstream write
 filters only when ``envoy.reloadable_features.connection_close_through_filter_manager`` is enabled.
 That runtime flag is disabled by default.
