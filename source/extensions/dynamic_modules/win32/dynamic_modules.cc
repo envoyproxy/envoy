@@ -141,6 +141,7 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
       }
     }
     setProgramInitSucceeded(handle, false);
+    forgetRetainedMemoryLimit(handle);
   }
 
   DynamicModulePtr dynamic_module = std::make_unique<DynamicModule>(handle);

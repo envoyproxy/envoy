@@ -378,10 +378,12 @@ TEST_F(DynamicModuleFilterConfigTest, RejectedConfigRestoresThePreviousMemoryLim
                                "test_filter"));
 }
 
-// A fetched module that accepts the configured memory limit installs the filter under it.
+// A fetched module that accepts the configured memory limit is limited once it is fetched. The
+// module has no HTTP filter, so its config then fails like any config, and the module stays loaded
+// without the limit, which its count of limit calls shows.
 TEST_F(DynamicModuleFilterConfigTest, RemoteSourceFetchSuccessAppliesMemoryLimit) {
   const std::string module_path =
-      Extensions::DynamicModules::testSharedObjectPath("memory_tracking_integration_test", "rust");
+      Extensions::DynamicModules::testSharedObjectPath("program_memory_limit", "c");
   std::ifstream input(module_path, std::ios::binary);
   ASSERT_TRUE(input.good());
   const std::string module_bytes((std::istreambuf_iterator<char>(input)),
@@ -389,7 +391,8 @@ TEST_F(DynamicModuleFilterConfigTest, RemoteSourceFetchSuccessAppliesMemoryLimit
   Buffer::OwnedImpl hash_buffer(module_bytes);
   const std::string sha256 =
       Hex::encode(Common::Crypto::UtilitySingleton::get().getSha256Digest(hash_buffer));
-  std::filesystem::remove(Extensions::DynamicModules::moduleTempPath(sha256));
+  const std::filesystem::path cached = Extensions::DynamicModules::moduleTempPath(sha256);
+  std::filesystem::remove(cached);
 
   const std::string yaml = absl::StrCat(R"EOF(
   dynamic_module_config:
@@ -403,8 +406,8 @@ TEST_F(DynamicModuleFilterConfigTest, RemoteSourceFetchSuccessAppliesMemoryLimit
         sha256: ")EOF",
                                         sha256, R"EOF("
     do_not_close: true
-    memory_limit_bytes: 67108864
-  filter_name: "memory"
+    memory_limit_bytes: 1048576
+  filter_name: "test_filter"
   )EOF");
   envoy::extensions::filters::http::dynamic_modules::v3::DynamicModuleFilter proto_config;
   TestUtility::loadFromYamlAndValidate(yaml, proto_config);
@@ -427,24 +430,25 @@ TEST_F(DynamicModuleFilterConfigTest, RemoteSourceFetchSuccessAppliesMemoryLimit
   ASSERT_OK(cb_or_error);
   EXPECT_CALL(init_watcher_, ready());
   context_.initManager().initialize(init_watcher_);
+  EXPECT_EQ(0U, failureCounter(context_.server_factory_context_.scope(), "memory_limit_error",
+                               "test_filter"));
+  EXPECT_EQ(0U, failureCounter(context_.server_factory_context_.scope(), "remote_fetch_error",
+                               "test_filter"));
 
-  NiceMock<Http::MockFilterChainFactoryCallbacks> filter_callbacks;
-  NiceMock<Event::MockDispatcher> worker_dispatcher{"worker_0"};
-  ON_CALL(filter_callbacks, dispatcher()).WillByDefault(ReturnRef(worker_dispatcher));
-  EXPECT_CALL(filter_callbacks, addStreamFilter(testing::_));
-  cb_or_error.value()(filter_callbacks);
-  EXPECT_EQ(
-      0U, failureCounter(context_.server_factory_context_.scope(), "memory_limit_error", "memory"));
-  bool found = false;
-  for (const Extensions::DynamicModules::LoadedModule& module :
-       Extensions::DynamicModules::loadedModules()) {
-    if (module.name == "remote_memory") {
-      found = true;
-      EXPECT_EQ(64U << 20, module.memory_limit_bytes);
-    }
-  }
-  EXPECT_TRUE(found);
-  std::filesystem::remove(Extensions::DynamicModules::moduleTempPath(sha256));
+  // The fetched module stays loaded, so this load reuses it.
+  auto resident = Extensions::DynamicModules::newDynamicModule(cached, /*do_not_close=*/true);
+  ASSERT_OK(resident);
+  const auto get_limit =
+      (*resident)->getFunctionPointer<uint64_t (*)()>("program_memory_limit_get_limit");
+  const auto get_calls =
+      (*resident)->getFunctionPointer<uint64_t (*)()>("program_memory_limit_get_calls");
+  ASSERT_OK(get_limit);
+  ASSERT_OK(get_calls);
+  // One call that set the limit and one that removed it with the failed config.
+  EXPECT_EQ(2U, (*get_calls)());
+  EXPECT_EQ(0U, (*get_limit)());
+  resident->reset();
+  std::filesystem::remove(cached);
 }
 
 // A fetched module that does not support the configured memory limit is not installed, like a

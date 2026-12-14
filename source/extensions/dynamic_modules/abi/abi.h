@@ -792,8 +792,10 @@ bool envoy_dynamic_module_on_program_get_memory_usage(
  * stricter limit when it loads a configuration that requests one, before it creates any extension
  * configuration of that load, with a looser limit when it releases the configuration that
  * requested the strictest one, and with 0 when it releases the last configuration that requests a
- * limit. Envoy passes 0 only after the module accepted a limit from it, so it never removes a limit
- * that the module set by itself.
+ * limit. Envoy passes 0 only after the module accepted a limit from it. A module that also sets a
+ * limit of its own on the same allocator has it overwritten when Envoy sets one and cleared when
+ * Envoy removes it, so a module does not set its own limit when its configurations set
+ * memory_limit_bytes.
  *
  * Optional. Envoy calls it only after envoy_dynamic_module_on_program_init succeeded, from the
  * thread that loads or releases a configuration of the module, which can be any thread, while
@@ -808,7 +810,8 @@ bool envoy_dynamic_module_on_program_get_memory_usage(
  * @return true if the module enforces the limit or removed it, false if it does not support memory
  * limits or rejects this one, for example because it already holds more memory than the limit. A
  * module that returns false keeps the limit it enforced before. Envoy logs a looser limit or a
- * removal that the module refuses and keeps treating the previous limit as applied.
+ * removal that the module refuses and keeps treating the previous limit as applied, also for the
+ * next load of a module that stays loaded after Envoy released its last configuration.
  */
 bool envoy_dynamic_module_on_program_set_memory_limit(uint64_t limit_bytes);
 

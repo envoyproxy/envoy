@@ -252,9 +252,6 @@ loadshed_points:
 
 TEST_P(DynamicModuleResourceMonitorIntegrationTest, ReportsMemoryRetainedByFilters) {
   initializeMemoryMonitor("memory_tracking_integration_test", "1048576");
-  // The module stays loaded between the tests of this binary, and Envoy removed the limit that an
-  // earlier test set when that server released its configurations.
-  test_server_->waitForGauge(MemoryLimitBytesStat, Eq(0));
 
   expectReply("x-retain-bytes", "786432", "200");
   test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Ge(75));
@@ -282,6 +279,17 @@ TEST_P(DynamicModuleResourceMonitorIntegrationTest, RefusesMemoryBeyondHardLimit
   test_server_->waitForCounter(MemoryRefusedAllocationsStat, Eq(1));
   expectReply("x-release", "true", "200");
   test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Lt(10));
+}
+
+// Runs after RefusesMemoryBeyondHardLimit in the order of this file. The module stays loaded
+// between the tests of this binary, and Envoy removed the hard limit of that test when its server
+// released the configurations that requested it, so the module retains more than that limit.
+TEST_P(DynamicModuleResourceMonitorIntegrationTest, RemovesTheHardLimitWithItsConfigurations) {
+  initializeMemoryMonitor("memory_tracking_integration_test", "1048576");
+  test_server_->waitForGauge(MemoryLimitBytesStat, Eq(0));
+
+  expectReply("x-retain-bytes", "3145728", "200");
+  expectReply("x-release", "true", "200");
 }
 
 TEST_P(DynamicModuleResourceMonitorIntegrationTest, ShedsLoadOnModuleMemoryUsage) {
