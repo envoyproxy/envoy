@@ -82,6 +82,10 @@ on:
       diskspace-hack-paths:
         type: string
         default:
+      # Run in a container with `CAP_BPF` and a bpffs.
+      docker-bpf:
+        type: boolean
+        default: false
       docker-cpus:
         type: number
         default: 0
@@ -463,6 +467,7 @@ jobs:
         CI_TARGET_BRANCH: ${{ fromJSON(inputs.request).request.target-branch }}
         ENVOY_SIGNING_KEY_PATH: ${{ inputs.signing && '/build/signing/signing-key.asc' || '' }}
         ENVOY_SIGNING_PASSPHRASE_PATH: ${{ inputs.signing && '/build/signing/passphrase' || '' }}
+        ENVOY_DOCKER_BPF: ${{ inputs.docker-bpf && 'true' || '' }}
         ENVOY_DOCKER_CPUS: ${{ inputs.docker-cpus }}
         ENVOY_DOCKER_DEVTOOLS: ${{ inputs.devtools && 'true' || '' }}
         ENVOY_COMMIT: ${{ fromJSON(inputs.request).request.sha }}
