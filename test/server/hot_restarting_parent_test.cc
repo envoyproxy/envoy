@@ -586,8 +586,7 @@ public:
         *static_cast<Network::MockListenSocketFactory*>(listener_.socket_factories_[0].get()),
         getListenSocket(_))
         .WillRepeatedly(Return(listener_.socket_));
-    ON_CALL(*static_cast<Network::MockListenSocket*>(listener_.socket_.get())->io_handle_, isOpen())
-        .WillByDefault(Return(false));
+    static_cast<Network::MockListenSocket*>(listener_.socket_.get())->socket_is_open_ = false;
   }
 
   HotRestartMessage::Reply::Stats exportStats(bool stop_udp_listeners = false) {
@@ -697,6 +696,8 @@ TEST_F(HotRestartingParentReadinessTest, WaitsForUdpHandoffAndWorkerStops) {
       });
   EXPECT_FALSE(exportStats(true).ready_to_terminate());
   EXPECT_FALSE(exportStats(true).ready_to_terminate());
+  EXPECT_CALL(*static_cast<Network::MockListenSocketFactory*>(listener_.socket_factories_[0].get()),
+              closeAllSockets());
   workers_stopped();
   workers_stopped = nullptr;
   EXPECT_FALSE(exportStats(true).ready_to_terminate());
@@ -718,14 +719,12 @@ TEST_F(HotRestartingParentReadinessTest, WaitsForEveryWorkerAcceptorToClose) {
   EXPECT_CALL(*static_cast<Network::MockListenSocketFactory*>(listener_.socket_factories_[0].get()),
               getListenSocket(1))
       .WillRepeatedly(Return(second_socket));
-  auto& first_io_handle =
-      *static_cast<Network::MockListenSocket*>(listener_.socket_.get())->io_handle_;
-  ON_CALL(first_io_handle, isOpen()).WillByDefault(Return(true));
+  auto& first_socket = *static_cast<Network::MockListenSocket*>(listener_.socket_.get());
+  first_socket.socket_is_open_ = true;
   EXPECT_FALSE(readyToTerminate());
-  ON_CALL(first_io_handle, isOpen()).WillByDefault(Return(false));
-  ON_CALL(*second_socket->io_handle_, isOpen()).WillByDefault(Return(true));
+  first_socket.socket_is_open_ = false;
   EXPECT_FALSE(readyToTerminate());
-  ON_CALL(*second_socket->io_handle_, isOpen()).WillByDefault(Return(false));
+  second_socket->socket_is_open_ = false;
   EXPECT_TRUE(readyToTerminate());
 }
 

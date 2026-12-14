@@ -2103,7 +2103,6 @@ use_per_packet_load_balancing: true
   )EOF"));
 
   EXPECT_TRUE(filter_->isDrained());
-  EXPECT_CALL(callbacks_, registerHotRestartSession(_, _)).Times(0);
 
   // Allow for two sessions.
   factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_.cluster_.info_

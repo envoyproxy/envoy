@@ -265,7 +265,9 @@ void ActiveQuicListener::shutdownListener(const Network::ExtraShutdownListenerOp
   // Same as pauseListening() because all we want is to stop accepting new
   // connections.
   quic_dispatcher_->StopAcceptingNewConnections();
-  check_hot_restart_drain_ |= options.check_hot_restart_drain_;
+  if (options.check_hot_restart_drain_) {
+    check_hot_restart_drain_ = true;
+  }
   if (options.check_hot_restart_drain_ && quic_dispatcher_->flushWriter() &&
       quic_dispatcher_->isDrained()) {
     hot_restart_drain_tracker_.reset();

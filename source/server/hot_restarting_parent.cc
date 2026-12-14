@@ -302,7 +302,7 @@ void HotRestartingParent::Internal::exportStatsToChild(
     }
     for (auto& factory : listener.listenSocketFactories()) {
       for (uint32_t worker = 0; worker < server_->options().concurrency(); ++worker) {
-        if (factory->getListenSocket(worker)->ioHandle().isOpen()) {
+        if (factory->getListenSocket(worker)->isOpen()) {
           return;
         }
       }
@@ -318,8 +318,18 @@ void HotRestartingParent::Internal::exportStatsToChild(
     if (request.stop_udp_listeners()) {
       udp_stop_requested_ = true;
       options.stop_udp_reading_ = true;
-      // Pending until every worker has stopped reading.
-      completion = [stopping = std::make_shared<Network::HotRestartDrainTracker>()]() mutable {
+      // Pending until every worker has stopped reading. Then close the sockets so that sockets the
+      // child did not inherit leave the SO_REUSEPORT group instead of queueing unread datagrams.
+      completion = [this,
+                    stopping = std::make_shared<Network::HotRestartDrainTracker>()]() mutable {
+        for (Network::ListenerConfig& listener :
+             server_->listenerManager().listeners(ListenerManager::ListenerState::ALL)) {
+          if (listener.udpListenerConfig().has_value()) {
+            for (auto& factory : listener.listenSocketFactories()) {
+              factory->closeAllSockets();
+            }
+          }
+        }
         stopping.reset();
       };
     } else {

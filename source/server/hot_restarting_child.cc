@@ -240,7 +240,6 @@ void HotRestartingChild::onParentUnreachable(absl::string_view reason) {
 }
 
 void HotRestartingChild::onParentGone(absl::string_view reason) {
-  parent_udp_forwarding_.reset();
   ENVOY_LOG(error, "hot restart parent is gone ({}); completing the drain from it", reason);
   onParentUnreachable(reason);
   if (parent_terminated_) {
@@ -300,9 +299,6 @@ void HotRestartingChild::registerUdpForwardingListener(
     Network::Address::InstanceConstSharedPtr address,
     std::shared_ptr<Network::UdpListenerConfig> listener_config) {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
-  if (!parent_terminated_ && !parent_udp_forwarding_) {
-    parent_udp_forwarding_.emplace();
-  }
   udp_forwarding_context_.registerListener(address, listener_config);
 }
 
@@ -363,7 +359,6 @@ void HotRestartingChild::sendParentTerminateRequest() {
   // A parent that is already gone cannot be told, and one that is wedged will not listen.
   main_rpc_stream_.sendHotRestartMessage(parent_address_, wrapped_request,
                                          /*allow_failure=*/true);
-  parent_udp_forwarding_.reset();
   parent_terminated_ = true;
 
   // Note that the 'generation' counter needs to retain the contribution from
@@ -432,8 +427,7 @@ void HotRestartingChild::mergeParentStats(Stats::Store& stats_store,
       allDrainsImplicitlyComplete();
     }
     // The parent's final forwarding flush precedes its readiness reply.
-    if (stats_proto.ready_to_terminate() &&
-        (!parent_udp_forwarding_ || onSocketEventUdpForwarding().ok())) {
+    if (stats_proto.ready_to_terminate() && onSocketEventUdpForwarding().ok()) {
       sendParentTerminateRequest();
     }
   }

@@ -255,6 +255,13 @@ TEST_P(ActiveUdpListenerTest, HotRestartShutdownGuardDisabledServesLocally) {
 
 // The parent's drain check forwards unknown sessions even with session handoff disabled, and keeps
 // packets queued by other workers in drain accounting, also after this worker stops reading.
+TEST_P(ActiveUdpListenerTest, ShutdownReleasesHotRestartDrainTracker) {
+  setup();
+  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
+  active_listener_->shutdownListener({});
+  EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
+}
+
 TEST_P(ActiveUdpListenerTest, HotRestartDrainCheck) {
   TestScopedRuntime runtime;
   runtime.mergeValues({{"envoy.reloadable_features.udp_hot_restart_session_handoff", "false"}});
