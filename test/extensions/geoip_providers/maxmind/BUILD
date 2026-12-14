@@ -42,7 +42,7 @@ envoy_extension_cc_test(
 
 envoy_extension_cc_test(
     name = "geoip_provider_test",
-    size = "small",
+    size = "medium",
     srcs = select({
         "//bazel:linux": ["geoip_provider_test.cc"],
         "//bazel:darwin_any": ["geoip_provider_test.cc"],
