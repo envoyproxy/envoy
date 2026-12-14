@@ -16,4 +16,5 @@ whether to shed load, and tell it about the load they accept. The Rust SDK expos
 ``synchronous_feedback_resource_monitor:`` arm of ``declare_all_init_functions!``,
 ``SynchronousFeedbackResourceMonitor::resource_usage`` and
 ``SynchronousFeedbackResourceMonitor::on_load_accepted``. When ``resource_usage`` panics, the Rust
-SDK reports the pressure that it most recently returned, or 0 before it returns one.
+SDK reports the pressure that the most recent call on the main thread returned, or 0 before one
+returns.

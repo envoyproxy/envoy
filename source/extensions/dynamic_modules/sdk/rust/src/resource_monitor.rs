@@ -15,9 +15,16 @@ use crate::{
 };
 #[cfg(any(test, feature = "mock"))]
 use mockall::*;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+thread_local! {
+  // Set on the thread that creates the monitors, which is Envoy's main thread. Has no destructor,
+  // so that reading it never registers one.
+  static ON_MONITOR_CONFIG_THREAD: Cell<bool> = const { Cell::new(false) };
+}
 
 /// The outcome of [`ResourceMonitor::update_resource_usage`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -67,8 +74,9 @@ pub trait SynchronousFeedbackResourceMonitor: Send + Sync {
   /// Returns the pressure of the resource, which is the ratio of its usage to its limit. Envoy
   /// treats a negative or NaN pressure as 0, and a pressure above 1 as 1.
   ///
-  /// When this method panics, Envoy gets the pressure that a call to this method most recently
-  /// returned, or 0 when no call has returned yet.
+  /// When this method panics, Envoy gets the pressure that the most recent call on Envoy's main
+  /// thread returned, which Envoy makes at each refresh of the overload manager, or 0 before such
+  /// a call returns. That pressure stays in effect until a call returns again.
   fn resource_usage(&self) -> f64;
 
   /// Called when a load shed point with a trigger on the resource decides not to shed load, with
@@ -81,7 +89,8 @@ pub(crate) enum ModuleResourceMonitor {
   Refresh(Box<dyn ResourceMonitor>),
   SynchronousFeedback {
     monitor: Box<dyn SynchronousFeedbackResourceMonitor>,
-    /// The bits of the `f64` pressure that `monitor` last returned, which a panic reports again.
+    /// The bits of the `f64` pressure that `monitor` last returned on the main thread, which a
+    /// panic reports again.
     last_resource_pressure_bits: AtomicU64,
   },
 }
@@ -90,6 +99,7 @@ impl ModuleResourceMonitor {
   pub(crate) fn new_synchronous_feedback(
     monitor: Box<dyn SynchronousFeedbackResourceMonitor>,
   ) -> Self {
+    ON_MONITOR_CONFIG_THREAD.with(|on_config_thread| on_config_thread.set(true));
     Self::SynchronousFeedback {
       monitor,
       last_resource_pressure_bits: AtomicU64::new(0.0f64.to_bits()),
@@ -323,20 +333,19 @@ ffi_export! {
         last_resource_pressure_bits,
       } => {
         let resource_pressure = monitor.resource_usage();
-        // Every worker calls this on each load shed decision, so the shared value is only written
-        // when it changes.
-        let resource_pressure_bits = resource_pressure.to_bits();
-        if last_resource_pressure_bits.load(Ordering::Relaxed) != resource_pressure_bits {
-          last_resource_pressure_bits.store(resource_pressure_bits, Ordering::Relaxed);
+        // Every worker calls this on each load shed decision, so only the main thread, which calls
+        // it at each refresh, writes the shared value.
+        if ON_MONITOR_CONFIG_THREAD.with(Cell::get) {
+          last_resource_pressure_bits.store(resource_pressure.to_bits(), Ordering::Relaxed);
         }
         resource_pressure
       },
       ModuleResourceMonitor::Refresh(_) => 0.0,
     }
   }
-  // Envoy reads 0 as no pressure, which would stop the trigger on the resource from shedding, so a
-  // panic keeps the last pressure, as a failed refresh does, though Envoy cannot count it as a
-  // failed update.
+  // Envoy reads 0 as no pressure, which would release every trigger and overload action on the
+  // resource, so a panic keeps the last pressure, as a failed refresh does, though Envoy cannot
+  // count it as a failed update.
   on_panic = match &*(config_ptr as *const ModuleResourceMonitor) {
     ModuleResourceMonitor::SynchronousFeedback {
       last_resource_pressure_bits,
