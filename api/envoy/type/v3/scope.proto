@@ -42,8 +42,9 @@ message Scope {
   // filter chain that owns it is drained after a listener update), its counters are not deleted
   // immediately. They are kept until an eviction sweep finds them unused, so a scope created later
   // (for example, by the replacement filter chain) that uses the same stat names continues from the
-  // existing values. Until then, these counters are still reported by the admin interface and the
-  // stats sinks. Without eviction configured, they are deleted when the scope is destroyed. Gauges,
+  // existing values. Until then, these counters are still flushed to the stats sinks (the admin
+  // ``/stats`` listing only enumerates live scopes and does not include them). Without eviction
+  // configured, they are deleted when the scope is destroyed. Gauges,
   // histograms and text readouts are not retained.
   bool enable_eviction = 4;
 

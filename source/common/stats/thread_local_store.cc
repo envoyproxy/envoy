@@ -67,6 +67,23 @@ ThreadLocalStoreImpl::~ThreadLocalStoreImpl() {
   retained_counters_.clear();
 }
 
+void ThreadLocalStoreImpl::setEvictionEnabled(bool eviction_enabled) {
+  ASSERT_IS_MAIN_OR_TEST_THREAD();
+  eviction_enabled_ = eviction_enabled;
+  if (eviction_enabled) {
+    return;
+  }
+  // Eviction is disabled, so nothing would release the retained counters anymore. Scope
+  // destruction reads eviction_enabled_ under lock_, so once the lock is taken below no new
+  // counters are retained. The counters are destroyed outside of the lock.
+  std::vector<CounterSharedPtr> released_counters;
+  {
+    Thread::LockGuard lock(lock_);
+    released_counters.swap(retained_counters_);
+  }
+  released_counters.clear();
+}
+
 void ThreadLocalStoreImpl::setHistogramSettings(HistogramSettingsConstPtr&& histogram_settings) {
   iterateScopes([this](const ScopeImplSharedPtr& scope)
                     ABSL_EXCLUSIVE_LOCKS_REQUIRED(lock_) -> bool {
@@ -315,7 +332,9 @@ void ThreadLocalStoreImpl::shutdownThreading() {
     Thread::LockGuard lock(lock_);
     scopes_to_cleanup_.clear();
     central_cache_entries_to_cleanup_.clear();
-    retained_counters_.clear();
+    // retained_counters_ is intentionally kept: the final stats flush of the server runs after
+    // shutdownThreading() and must still see counters that were not flushed yet. The retained
+    // counters are released by the destructor.
   }
 }
 
@@ -1432,6 +1451,8 @@ void ThreadLocalStoreImpl::evictUnused() {
   }
 
   auto evicted_metrics = std::make_shared<std::vector<MetricBag>>();
+  // Retained counters that are released by this pass. They are destroyed outside of the lock.
+  std::vector<CounterSharedPtr> released_counters;
   {
     Thread::LockGuard lock(lock_);
     iterateScopesLockHeld([evicted_metrics](const ScopeImplSharedPtr& scope) -> bool {
@@ -1467,17 +1488,16 @@ void ThreadLocalStoreImpl::evictUnused() {
       }
       return true;
     });
-  }
 
-  // Release the retained counters of destroyed scopes that have not been used for a whole eviction
-  // interval. This must run after the scope loop above: that loop marks as unused the counters that
-  // a live scope still references, so they are released from here but stay alive through the scope.
-  // The counters are destroyed outside of the lock. Any counter that a live scope looked up in the
-  // meantime is still referenced by that scope's central cache, so correctness does not depend on
-  // the reference count of the counter.
-  std::vector<CounterSharedPtr> released_counters;
-  {
-    Thread::LockGuard lock(lock_);
+    // Release the retained counters of destroyed scopes that have not been used for a whole
+    // eviction interval. This runs under the same lock acquisition as the scope loop above: that
+    // loop marks as unused the counters that a live scope still references, so they are released
+    // from here but stay alive through the scope. Holding the lock throughout also guarantees that
+    // a scope destroyed concurrently is either fully visited by the loop above or has its counters
+    // added to retained_counters_ only after this sweep, so a newly retained counter always
+    // survives at least one full eviction interval. Any counter that a live scope looked up in the
+    // meantime is still referenced by that scope's central cache, so correctness does not depend
+    // on the reference count of the counter.
     std::erase_if(retained_counters_, [&released_counters](const CounterSharedPtr& counter) {
       if (counter->used()) {
         counter->markUnused();

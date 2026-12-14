@@ -979,7 +979,7 @@ public:
   }
 
   // Returns the value of the counter if it is present in the store (and therefore visible to
-  // sinks and the admin interface), or std::nullopt.
+  // the stats sinks), or std::nullopt.
   std::optional<uint64_t> counterValue(const std::string& name) {
     CounterSharedPtr counter = TestUtility::findCounter(*store_, name);
     return counter == nullptr ? std::nullopt : std::optional<uint64_t>(counter->value());
@@ -1094,7 +1094,9 @@ TEST_F(StatsThreadLocalStoreRetentionTest, NothingRetainedWhenRuntimeGuardIsDisa
   EXPECT_EQ(std::nullopt, counterValue("scope.c1"));
 }
 
-TEST_F(StatsThreadLocalStoreRetentionTest, ShutdownReleasesRetainedCounters) {
+// The server runs its final stats flush after shutdownThreading(), so an unflushed retained counter
+// must still be visible to it. It is released when the store is destroyed.
+TEST_F(StatsThreadLocalStoreRetentionTest, ShutdownKeepsRetainedCountersForFinalFlush) {
   ScopeSharedPtr scope = store_->createScope("scope.", true);
   scope->counterFromString("c1").add(5);
   scope.reset();
@@ -1102,8 +1104,25 @@ TEST_F(StatsThreadLocalStoreRetentionTest, ShutdownReleasesRetainedCounters) {
 
   tls_.shutdownGlobalThreading();
   store_->shutdownThreading();
-  EXPECT_EQ(0UL, store_->counters().size());
+  EXPECT_EQ(5UL, counterValue("scope.c1"));
   tls_.shutdownThread();
+}
+
+TEST_F(StatsThreadLocalStoreRetentionTest, DisablingEvictionReleasesRetainedCounters) {
+  ScopeSharedPtr scope = store_->createScope("scope.", true);
+  scope->counterFromString("c1").add(5);
+  scope.reset();
+  EXPECT_EQ(5UL, counterValue("scope.c1"));
+
+  store_->setEvictionEnabled(false);
+  EXPECT_EQ(std::nullopt, counterValue("scope.c1"));
+  EXPECT_EQ(0UL, store_->counters().size());
+
+  // Nothing is retained after eviction is disabled.
+  ScopeSharedPtr another_scope = store_->createScope("other.", true);
+  another_scope->counterFromString("c2").add(1);
+  another_scope.reset();
+  EXPECT_EQ(std::nullopt, counterValue("other.c2"));
 }
 
 TEST_F(StatsThreadLocalStoreRetentionTest, DestroyStoreWithRetainedCounters) {
