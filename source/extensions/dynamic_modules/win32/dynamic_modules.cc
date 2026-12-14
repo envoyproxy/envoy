@@ -142,7 +142,6 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
       }
     }
     recordSharedObjectOpened(handle, do_not_close, load_globally);
-    forgetLoadedModuleMemoryLimit(handle);
   }
 
   DynamicModulePtr dynamic_module = std::make_unique<DynamicModule>(handle);

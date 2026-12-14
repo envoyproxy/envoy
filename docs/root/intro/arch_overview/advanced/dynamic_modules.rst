@@ -234,7 +234,7 @@ load-balancing policy, ``tracer_name`` for the tracer or ``cluster_name`` for th
   config_init_error, Counter, "Total configurations that failed to initialize after the module loaded successfully (the module rejected or failed to parse the supplied configuration)."
   remote_fetch_error, Counter, "Total failures fetching or loading a remote module source, including rejected cache misses when ``nack_on_cache_miss`` is set. Only the HTTP filter supports remote module sources."
   per_route_config_error, Counter, "Total per-route configurations that failed to load or initialize. Only emitted by the HTTP filter."
-  memory_limit_error, Counter, "Total loads that failed because the module does not support the configured :ref:`memory_limit_bytes <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` or rejected it."
+  memory_limit_error, Counter, "Total loads that failed because the module does not support the memory limit that the :ref:`memory_limit_bytes <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` of their configuration requests, or rejected it. Extensions without a factory context, such as config validators, resource monitors, TLS handshakers and data inputs, do not count it."
 
 In addition to the counters above, a module can define its own custom metrics when its extension
 type receives a factory context. These are emitted under the configurable :ref:`metrics_namespace
@@ -243,27 +243,29 @@ type receives a factory context. These are emitted under the configurable :ref:`
 
 A module that reports its memory through the optional
 ``envoy_dynamic_module_on_program_get_memory_usage`` event hook also emits the following statistics
-in the ``dynamic_modules.memory.`` namespace. They start with the first module load attempt of an
-extension that receives a server factory context. From then on, Envoy polls every loaded module on
-a timer of its own at the :ref:`stats_flush_interval
+in the ``dynamic_modules.memory.`` namespace, whichever extension loads the module, including one
+created without a factory context, such as a resource monitor. They start with the first module load
+attempt of the server. From then on, Envoy polls every loaded module on a timer of its own at the
+:ref:`stats_flush_interval
 <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.stats_flush_interval>` of the bootstrap
 configuration, 5 seconds by default, also when stats are flushed on admin requests.
 
 Each statistic is tagged with ``module_name``, which the first load of a module sets to its
 configured :ref:`name <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.name>`,
-or else to its file name without the ``lib`` prefix and the ``.so`` extension, and sums the loaded
+or else to its file name without the ``lib`` prefix and its extension, and sums the loaded
 modules whose names give the same tag. Setting ``name`` keeps the series stable when the module
 file changes. A remote module without a ``name`` gets a series for each SHA-256, since its cached
-file is named after it. A module built with the Rust SDK reports these statistics once it passes its
-``TrackingAllocator`` to ``memory::report_memory_usage``.
+file is named after it. A module built with the Rust SDK reports these statistics once it passes a
+``MemoryUsageSource``, such as its ``TrackingAllocator``, to ``memory::report_memory_usage``. A
+``TrackingAllocator`` reports after its first allocation.
 
 .. csv-table::
   :header: Name, Type, Description
   :widths: 1, 1, 2
 
-  reserved_bytes, Gauge, "Bytes that the module has reserved for its allocations, which its memory limit caps. It returns to 0 when the module is unloaded."
-  refused_allocations, Counter, "Total allocations that the module refused under its memory limit since this server first loaded it."
-  limit_bytes, Gauge, "The memory limit that Envoy last set on the module through :ref:`memory_limit_bytes <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>`, or 0 when the module has none. Modules whose names give the same tag report the sum of their limits, or 0 when any of them has none."
+  reserved_bytes, Gauge, "Bytes that the module has reserved for its allocations, which its memory limit caps. This includes the memory that its allocator holds in reserve, such as the idle credit of each thread in the Rust SDK's ``TrackingAllocator``, up to two batches of 64 KiB per active thread without a limit. It returns to 0 when no loaded object holds the module, even if the module stays resident."
+  refused_allocations, Counter, "Total allocations that the module refused under its memory limit since the process first loaded it."
+  limit_bytes, Gauge, "The memory limit that Envoy applied to the module from :ref:`memory_limit_bytes <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>`, or 0 when Envoy applied none. A limit that the module sets by itself is not reflected. Modules whose names give the same tag report the sum of their limits, or 0 when any of them has none. Like ``reserved_bytes``, it is only reported for a module that reports its memory."
 
 The :ref:`/dynamic_modules <operations_admin_interface_dynamic_modules>` admin endpoint lists each
 loaded module on its own, with its file, ABI version, load options and the number of loads that hold
@@ -272,16 +274,25 @@ of the request.
 
 The :ref:`memory_limit_bytes
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` field
-sets a memory limit that the allocator of the module enforces. Envoy passes it to the module through
-the optional ``envoy_dynamic_module_on_program_set_memory_limit`` event hook on every load whose
-configuration sets it, including a load of a module that is already loaded, before it creates any
-extension configuration of that load. The last limit that the module accepts applies, so a
-configuration update can raise or lower it, and a load without the field leaves the current limit.
-A load fails, its configuration is rejected and ``memory_limit_error`` above counts it when the
-module does not implement the hook or rejects the limit, for example because it already holds more
-memory. A module built with the Rust SDK enforces the limit once it passes its ``TrackingAllocator``
-to ``memory::report_memory_usage``, and a refused allocation then aborts the process unless the
-module allocates with a fallible API such as ``Vec::try_reserve``.
+requests a memory limit that the allocator of the module enforces. Each configuration that loads a
+module requests its own limit for as long as Envoy keeps it, and the module enforces the strictest
+limit that these configurations request, which Envoy passes through the optional
+``envoy_dynamic_module_on_program_set_memory_limit`` event hook whenever it changes. A configuration
+that requests a stricter limit applies it before its extension uses the module, so a valid update
+that lowers the limit takes effect while the old configuration drains. A configuration that Envoy
+rejects or removes takes its request with it, so the limit returns to the strictest remaining
+request, and Envoy removes the limit when no configuration requests one. Envoy never removes a limit
+that the module set by itself.
+
+A load whose configuration requests a stricter limit fails, and ``memory_limit_error`` above counts
+it, when the module does not implement the hook or rejects the limit, for example because it already
+holds more memory. A synchronous load, including from a cached remote module, then rejects the
+configuration, while a module fetched asynchronously leaves its extension uninstalled like a failed
+fetch. A module built with the Rust SDK enforces the limit once it passes its ``TrackingAllocator``
+to ``memory::report_memory_usage``. The idle credit of its threads counts against the limit, so set
+the limit with headroom above the memory that the module uses. A refused allocation aborts the
+process unless the module allocates with a fallible API such as ``Vec::try_reserve``, so shed load
+before the module reaches its limit.
 
 Logging
 ---------------------------

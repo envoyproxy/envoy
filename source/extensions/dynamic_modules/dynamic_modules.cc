@@ -1,8 +1,10 @@
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
 
+#include "source/common/common/assert.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/dynamic_modules/dynamic_module_stats.h"
 
+#include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/strip.h"
 
@@ -26,9 +28,13 @@ void DynamicModule::registerLoaded(LoadedModuleDescription description) {
 }
 
 void DynamicModule::unregisterLoaded() {
-  if (registered_) {
-    unregisterLoadedModule(handle_, static_module_name_);
+  if (!registered_) {
+    return;
   }
+  if (requested_memory_limit_bytes_ != 0) {
+    releaseLoadedModuleMemoryLimit(handle_, static_module_name_, requested_memory_limit_bytes_);
+  }
+  unregisterLoadedModule(handle_, static_module_name_);
 }
 
 absl::Status DynamicModule::setMemoryLimit(uint64_t limit_bytes) {
@@ -37,6 +43,10 @@ absl::Status DynamicModule::setMemoryLimit(uint64_t limit_bytes) {
     return absl::FailedPreconditionError(
         absl::StrCat("Failed to set the memory limit of ", limit_bytes,
                      " bytes: the program init of the dynamic module did not succeed"));
+  }
+  ASSERT(requested_memory_limit_bytes_ == 0);
+  if (limit_bytes == 0) {
+    return absl::InvalidArgumentError("Failed to set the memory limit: it must be greater than 0");
   }
   const auto on_program_set_memory_limit =
       getFunctionPointer<decltype(&envoy_dynamic_module_on_program_set_memory_limit)>(
@@ -47,12 +57,13 @@ absl::Status DynamicModule::setMemoryLimit(uint64_t limit_bytes) {
         " bytes: the dynamic module does not export "
         "envoy_dynamic_module_on_program_set_memory_limit, so it does not support memory limits"));
   }
-  if (!setLoadedModuleMemoryLimit(handle_, static_module_name_, *on_program_set_memory_limit,
-                                  limit_bytes)) {
+  if (!requestLoadedModuleMemoryLimit(handle_, static_module_name_, *on_program_set_memory_limit,
+                                      limit_bytes)) {
     return absl::InvalidArgumentError(
         absl::StrCat("Failed to set the memory limit of ", limit_bytes,
                      " bytes: the dynamic module does not support memory limits or rejected it"));
   }
+  requested_memory_limit_bytes_ = limit_bytes;
   return absl::OkStatus();
 }
 
@@ -65,14 +76,24 @@ absl::Status applyConfiguredMemoryLimit(const ProtoDynamicModuleConfig& config,
   }
   absl::Status status = module.setMemoryLimit(config.memory_limit_bytes().value());
   if (!status.ok()) {
-    incrementLoadFailure(context, stat_name, MemoryLimitErrorStat);
+    // A module whose program init failed is a load failure, not a limit that it refused.
+    incrementLoadFailure(context, stat_name,
+                         absl::IsFailedPrecondition(status) ? ModuleLoadErrorStat
+                                                            : MemoryLimitErrorStat);
   }
   return status;
 }
 
+ProtoDynamicModuleConfig configWithoutMemoryLimit(const ProtoDynamicModuleConfig& config) {
+  ProtoDynamicModuleConfig copy = config;
+  copy.clear_memory_limit_bytes();
+  return copy;
+}
+
 std::string moduleNameFromPath(const std::filesystem::path& object_file_path) {
   const std::string stem = object_file_path.stem().string();
-  return std::string(absl::StripPrefix(stem, "lib"));
+  const absl::string_view name = absl::StripPrefix(stem, "lib");
+  return name.empty() ? object_file_path.filename().string() : std::string(name);
 }
 
 } // namespace DynamicModules

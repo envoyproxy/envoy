@@ -53,12 +53,14 @@ public:
   void registerLoaded(LoadedModuleDescription description);
 
   /**
-   * Passes a memory limit to the module through envoy_dynamic_module_on_program_set_memory_limit,
-   * and records it in the registry of loaded modules when the module accepts it. Can be called from
-   * any thread.
-   * @param limit_bytes the memory limit in bytes, greater than 0.
-   * @return an error if the program init of the module did not succeed, or the module does not
-   * export the hook or rejects the limit.
+   * Requests a memory limit for the loaded object on behalf of this holder until it is destroyed.
+   * The object enforces the strictest limit that its live holders request, which Envoy passes to
+   * the module through envoy_dynamic_module_on_program_set_memory_limit when it changes. Called on
+   * the thread that loads the module, at most once per holder.
+   * @param limit_bytes the requested memory limit in bytes.
+   * @return FailedPrecondition if the program init of the module did not succeed, and
+   * InvalidArgument if the limit is 0, the module does not export the hook or it rejects a limit
+   * stricter than the one it enforces.
    */
   absl::Status setMemoryLimit(uint64_t limit_bytes);
 
@@ -90,8 +92,8 @@ private:
 
   OnProgramGetMemoryUsageType resolveOnProgramGetMemoryUsage() const;
 
-  // Removes this object from the registry of loaded modules if it registered. The destructor calls
-  // it before it closes the handle.
+  // Drops the memory limit request of this object and removes it from the registry of loaded
+  // modules if it registered. The destructor calls it before it closes the handle.
   void unregisterLoaded();
 
   // The raw dlopen handle that can be used to look up symbols. nullptr for static modules.
@@ -102,6 +104,8 @@ private:
   // nullptr when the module does not export envoy_dynamic_module_on_program_get_memory_usage.
   const OnProgramGetMemoryUsageType on_program_get_memory_usage_;
   bool registered_{false};
+  // The memory limit that this holder requested, or 0 if it requested none.
+  uint64_t requested_memory_limit_bytes_{0};
 };
 
 using DynamicModulePtr = std::unique_ptr<DynamicModule>;
@@ -137,7 +141,8 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
 /**
  * @return the name that the registry of loaded modules gives a module loaded from the given file
  * without a configured name, which is the file name without a ``lib`` prefix and without its
- * extension, such as ``foo`` for ``/path/libfoo.so``.
+ * extension, such as ``foo`` for ``/path/libfoo.so``, or the whole file name when that leaves
+ * nothing, such as ``lib.so``.
  * @param object_file_path the path of the object file.
  */
 std::string moduleNameFromPath(const std::filesystem::path& object_file_path);
@@ -315,6 +320,16 @@ absl::Status applyConfiguredMemoryLimit(const ProtoDynamicModuleConfig& config,
                                         DynamicModule& module,
                                         OptRef<Server::Configuration::CommonFactoryContext> context,
                                         absl::string_view stat_name);
+
+/**
+ * @return a copy of the configuration without ``memory_limit_bytes``. An extension that loads its
+ * module through newDynamicModuleByConfig() without a server factory context loads this copy, and
+ * then applies the limit of the original with applyConfiguredMemoryLimit() on a context of its own,
+ * so that a refused limit counts as ``dynamic_modules.memory_limit_error`` rather than as the load
+ * failure that the extension counts itself.
+ * @param config the configuration of the extension.
+ */
+ProtoDynamicModuleConfig configWithoutMemoryLimit(const ProtoDynamicModuleConfig& config);
 
 } // namespace DynamicModules
 } // namespace Extensions
