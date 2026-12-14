@@ -645,17 +645,18 @@ typed_config:
     HttpIntegrationTest::initialize();
   }
 
-  void runHttp1ConnectionCloseOverConnectTunnel(const std::string& payload = "world") {
+  void sendHttp1ResponseOverConnectTunnel(const std::string& payload,
+                                          IntegrationStreamDecoderPtr& response) {
     codec_client_ = makeHttpConnection(lookupPort("http"));
     auto encoder_decoder = codec_client_->startRequest(
         Http::TestRequestHeaderMapImpl{{":method", "CONNECT"}, {":authority", "foo.lyft.com:80"}});
     request_encoder_ = &encoder_decoder.first;
-    IntegrationStreamDecoderPtr response = std::move(encoder_decoder.second);
+    response = std::move(encoder_decoder.second);
     response->waitForHeaders();
     EXPECT_EQ("200", response->headers().getStatusValue());
 
-    // Send HTTP/1.1 request with Connection: close inside the open HTTP/2 CONNECT stream
-    // (end_stream=false on the CONNECT stream itself).
+    // Send an HTTP/1.1 request with Connection: close inside the tunnel while keeping
+    // the CONNECT request open (end_stream=false).
     codec_client_->sendData(*request_encoder_,
                             "GET / HTTP/1.1\r\nHost: foo.lyft.com\r\nConnection: close\r\n\r\n",
                             /*end_stream=*/false);
@@ -669,26 +670,27 @@ typed_config:
                                         {"content-length", std::to_string(payload.size())}},
         false);
     upstream_request_->encodeData(payload, true);
+  }
 
-    // Must deliver full HTTP/1.1 payload WITH end_stream=true (not truncated by INTERNAL_ERROR).
-    if (downstream_protocol_ == Http::CodecType::HTTP1) {
-      ASSERT_TRUE(codec_client_->waitForDisconnect());
-    } else {
-      ASSERT_TRUE(response->waitForEndStream());
-    }
+  void runHttp1ConnectionCloseOverHttp2ConnectTunnel(const std::string& payload = "world") {
+    IntegrationStreamDecoderPtr response;
+    sendHttp1ResponseOverConnectTunnel(payload, response);
+
+    ASSERT_TRUE(response->waitForEndStream());
     EXPECT_THAT(response->body(), testing::HasSubstr(absl::StrCat("\r\n\r\n", payload)));
 
     // Because the client request half is still open, RFC 9113 section 8.1 closes the stream via
     // RST_STREAM(NO_ERROR) (RemoteResetNoError), not INTERNAL_ERROR (RemoteReset).
-    if (downstream_protocol_ != Http::CodecType::HTTP1) {
-      Event::TestTimeSystem::RealTimeBound bound(TestUtility::DefaultTimeout);
-      while (!response->reset() && bound.withinBound()) {
-        dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
-      }
-      ASSERT_TRUE(response->reset());
-      EXPECT_EQ(Http::StreamResetReason::RemoteResetNoError, response->resetReason());
+    Event::TestTimeSystem::RealTimeBound bound(TestUtility::DefaultTimeout);
+    while (!response->reset() && bound.withinBound()) {
+      dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
     }
+    ASSERT_TRUE(response->reset());
+    EXPECT_EQ(Http::StreamResetReason::RemoteResetNoError, response->resetReason());
+    expectTunnelConnectionsClosed();
+  }
 
+  void expectTunnelConnectionsClosed() {
     EXPECT_THAT(waitForAccessLog(access_log_name_), Eq("200 - Normal"));
     test_server_->waitForGauge("listener.envoy_internal_internal_listener.downstream_cx_active",
                                Eq(0));
@@ -708,50 +710,98 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, InternalListenerConnectTerminationIntegrati
 TEST_P(InternalListenerConnectTerminationIntegrationTest,
        InternalHttp1ConnectionCloseDeliversEndStreamAndNoErrorReset) {
   initialize();
-  runHttp1ConnectionCloseOverConnectTunnel();
+  runHttp1ConnectionCloseOverHttp2ConnectTunnel();
 }
 
 TEST_P(InternalListenerConnectTerminationIntegrationTest,
        InternalHttp1ConnectionCloseWithBandwidthFilter) {
   bandwidth_limit_kbps_ = 1024;
   initialize();
-  runHttp1ConnectionCloseOverConnectTunnel();
+  runHttp1ConnectionCloseOverHttp2ConnectTunnel();
 }
 
 TEST_P(InternalListenerConnectTerminationIntegrationTest,
        InternalHttp1ConnectionCloseWithThrottledResponse) {
   bandwidth_limit_kbps_ = 1;
   initialize();
-  runHttp1ConnectionCloseOverConnectTunnel(std::string(2048, 'a'));
+  runHttp1ConnectionCloseOverHttp2ConnectTunnel(std::string(2048, 'a'));
 }
 
 TEST_P(InternalListenerConnectTerminationIntegrationTest,
-       Http1ConnectConnectionCloseWithBandwidthFilter) {
+       Http1ConnectDeliversFullBufferedResponseBeforeDisconnectWithDeferralDisabled) {
   // HTTP/1 must preserve the response even without clean-reset deferral.
   config_helper_.addRuntimeOverride("envoy.reloadable_features.filter_manager_defer_no_error_reset",
                                     "false");
   setDownstreamProtocol(Http::CodecType::HTTP1);
   bandwidth_limit_kbps_ = 1024;
   initialize();
-  runHttp1ConnectionCloseOverConnectTunnel();
+
+  const std::string payload = "world";
+  IntegrationStreamDecoderPtr response;
+  sendHttp1ResponseOverConnectTunnel(payload, response);
+
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+  EXPECT_THAT(response->body(), testing::EndsWith(absl::StrCat("\r\n\r\n", payload)));
+  expectTunnelConnectionsClosed();
 }
 
 TEST_P(InternalListenerConnectTerminationIntegrationTest,
-       Http1ConnectConnectionCloseWithThrottledResponse) {
+       Http1ConnectDeliversFullThrottledResponseBeforeDisconnectWithDeferralDisabled) {
   // HTTP/1 must preserve the response even without clean-reset deferral.
   config_helper_.addRuntimeOverride("envoy.reloadable_features.filter_manager_defer_no_error_reset",
                                     "false");
   setDownstreamProtocol(Http::CodecType::HTTP1);
   bandwidth_limit_kbps_ = 1;
   initialize();
-  runHttp1ConnectionCloseOverConnectTunnel(std::string(2048, 'a'));
+
+  const std::string payload = std::string(2048, 'a');
+  IntegrationStreamDecoderPtr response;
+  sendHttp1ResponseOverConnectTunnel(payload, response);
+
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+  EXPECT_THAT(response->body(), testing::EndsWith(absl::StrCat("\r\n\r\n", payload)));
+  expectTunnelConnectionsClosed();
+}
+
+TEST_P(InternalListenerConnectTerminationIntegrationTest,
+       Http1ConnectDeliversFullBufferedResponseBeforeDisconnectWithDeferralEnabled) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.filter_manager_defer_no_error_reset",
+                                    "true");
+  setDownstreamProtocol(Http::CodecType::HTTP1);
+  bandwidth_limit_kbps_ = 1024;
+  initialize();
+
+  const std::string payload = "world";
+  IntegrationStreamDecoderPtr response;
+  sendHttp1ResponseOverConnectTunnel(payload, response);
+
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+  EXPECT_THAT(response->body(), testing::EndsWith(absl::StrCat("\r\n\r\n", payload)));
+  expectTunnelConnectionsClosed();
+}
+
+TEST_P(InternalListenerConnectTerminationIntegrationTest,
+       Http1ConnectDeliversFullThrottledResponseBeforeDisconnectWithDeferralEnabled) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.filter_manager_defer_no_error_reset",
+                                    "true");
+  setDownstreamProtocol(Http::CodecType::HTTP1);
+  bandwidth_limit_kbps_ = 1;
+  initialize();
+
+  const std::string payload = std::string(2048, 'a');
+  IntegrationStreamDecoderPtr response;
+  sendHttp1ResponseOverConnectTunnel(payload, response);
+
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+  EXPECT_THAT(response->body(), testing::EndsWith(absl::StrCat("\r\n\r\n", payload)));
+  expectTunnelConnectionsClosed();
 }
 
 TEST_P(InternalListenerConnectTerminationIntegrationTest,
        InternalHttp1ConnectionCloseOverTlsDeliversEndStreamAndNoErrorReset) {
   enable_internal_tls_ = true;
   initialize();
-  runHttp1ConnectionCloseOverConnectTunnel();
+  runHttp1ConnectionCloseOverHttp2ConnectTunnel();
   EXPECT_EQ(0, test_server_->counter("cluster.cluster_internal.ssl.connection_error")->value());
   EXPECT_EQ(0,
             test_server_->counter("listener.envoy_internal_internal_listener.ssl.connection_error")
@@ -763,7 +813,7 @@ TEST_P(InternalListenerConnectTerminationIntegrationTest,
   config_helper_.addRuntimeOverride(
       "envoy.reloadable_features.tcp_tunnel_allow_upstream_half_close", "false");
   initialize();
-  runHttp1ConnectionCloseOverConnectTunnel();
+  runHttp1ConnectionCloseOverHttp2ConnectTunnel();
 }
 
 TEST_P(InternalListenerConnectTerminationIntegrationTest,

@@ -3,6 +3,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 
 #include "envoy/config/common/mutation_rules/v3/mutation_rules.pb.h"
@@ -35,6 +36,7 @@
 #include "source/common/router/context_impl.h"
 #include "source/common/router/debug_config.h"
 #include "source/common/router/router.h"
+#include "source/common/router/upstream_codec_filter.h"
 #include "source/common/stream_info/uint32_accessor_impl.h"
 #include "source/common/stream_info/utility.h"
 #include "source/common/tracing/http_tracer_impl.h"
@@ -9084,6 +9086,100 @@ TEST_F(RouterTest, RemoteResetNoErrorBeforeResponseStarted) {
                    "RemoteResetNoError should not be raised unless the entire "
                    "response was received already.");
 
+  router_->onDestroy();
+}
+
+enum class BufferedResponseEnd { Headers, Data, Trailers };
+
+class RouterDeferredResetTest
+    : public RouterTest,
+      public testing::WithParamInterface<std::tuple<BufferedResponseEnd, bool>> {};
+
+INSTANTIATE_TEST_SUITE_P(ResponseEnd, RouterDeferredResetTest,
+                         testing::Combine(testing::Values(BufferedResponseEnd::Headers,
+                                                          BufferedResponseEnd::Data,
+                                                          BufferedResponseEnd::Trailers),
+                                          testing::Bool()));
+
+// Completing the upstream response removes the request and synchronously destroys its filters.
+// Returning from the encoder callback must not deliver the deferred reset and remove it again.
+TEST_P(RouterDeferredResetTest, BufferedUpstreamResponseDoesNotRemoveRequestTwice) {
+  TestScopedRuntime runtime;
+  runtime.mergeValues({{"envoy.reloadable_features.filter_manager_defer_no_error_reset", "true"},
+                       {"envoy.reloadable_features.filter_manager_per_filter_buffer",
+                        std::get<1>(GetParam()) ? "true" : "false"}});
+  const auto response_end = std::get<0>(GetParam());
+  auto filter = std::make_shared<testing::StrictMock<Http::MockStreamEncoderFilter>>();
+  EXPECT_CALL(*filter, setEncoderFilterCallbacks(_));
+  EXPECT_CALL(*filter, encodeComplete());
+  bool filters_destroyed = false;
+  EXPECT_CALL(*filter, onDestroy()).WillOnce([&] { filters_destroyed = true; });
+  EXPECT_CALL(*cm_.thread_local_cluster_.cluster_.info_, createFilterChain(_))
+      .WillOnce([&](Http::FilterChainFactoryCallbacks& callbacks) {
+        callbacks.addStreamEncoderFilter(filter);
+        callbacks.addStreamDecoderFilter(std::make_shared<UpstreamCodecFilter>());
+        return true;
+      });
+
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http2);
+  EXPECT_CALL(callbacks_, addDownstreamWatermarkCallbacks(_));
+  EXPECT_CALL(callbacks_, removeDownstreamWatermarkCallbacks(_));
+  EXPECT_CALL(callbacks_, resetStream(_, _)).Times(0);
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
+                        std::optional<uint64_t>(std::nullopt)));
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+  ASSERT_EQ(1, router_->upstreamRequests().size());
+  auto* upstream_request = router_->upstreamRequests().front().get();
+  EXPECT_CALL(callbacks_.dispatcher_, deferredDelete_(upstream_request));
+
+  bool response_complete = false;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(_, std::optional<uint64_t>(200)));
+  if (response_end == BufferedResponseEnd::Headers) {
+    EXPECT_CALL(*filter, encodeHeaders(_, true))
+        .WillOnce(Return(Http::FilterHeadersStatus::StopIteration));
+    EXPECT_CALL(callbacks_, encodeHeaders_(_, true)).WillOnce([&] { response_complete = true; });
+  } else {
+    EXPECT_CALL(*filter, encodeHeaders(_, false))
+        .WillOnce(Return(Http::FilterHeadersStatus::Continue));
+    EXPECT_CALL(callbacks_, encodeHeaders_(_, false));
+  }
+  response_decoder->decodeHeaders(std::make_unique<Http::TestResponseHeaderMapImpl>(
+                                      Http::TestResponseHeaderMapImpl{{":status", "200"}}),
+                                  response_end == BufferedResponseEnd::Headers);
+
+  if (response_end == BufferedResponseEnd::Data) {
+    EXPECT_CALL(*filter, encodeData(_, true))
+        .WillOnce(Return(Http::FilterDataStatus::StopIterationAndBuffer));
+    EXPECT_CALL(callbacks_, encodeData(BufferString("buffered response"), true)).WillOnce([&] {
+      response_complete = true;
+    });
+    Buffer::OwnedImpl data("buffered response");
+    response_decoder->decodeData(data, true);
+  } else if (response_end == BufferedResponseEnd::Trailers) {
+    EXPECT_CALL(*filter, encodeTrailers(_))
+        .WillOnce(Return(Http::FilterTrailersStatus::StopIteration));
+    EXPECT_CALL(callbacks_, encodeTrailers_(ContainsHeader("trailer", "value"))).WillOnce([&] {
+      response_complete = true;
+    });
+    response_decoder->decodeTrailers(std::make_unique<Http::TestResponseTrailerMapImpl>(
+        Http::TestResponseTrailerMapImpl{{"trailer", "value"}}));
+  }
+
+  encoder.stream_.resetStream(Http::StreamResetReason::RemoteResetNoError);
+  EXPECT_FALSE(response_complete);
+  EXPECT_FALSE(filters_destroyed);
+  EXPECT_EQ(1, router_->upstreamRequests().size());
+
+  filter->callbacks_->continueEncoding();
+  EXPECT_TRUE(response_complete);
+  EXPECT_TRUE(filters_destroyed);
+  EXPECT_TRUE(router_->upstreamRequests().empty());
   router_->onDestroy();
 }
 
