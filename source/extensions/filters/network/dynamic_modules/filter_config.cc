@@ -15,8 +15,10 @@ DynamicModuleNetworkFilterConfig::DynamicModuleNetworkFilterConfig(
     const absl::string_view filter_name, const absl::string_view filter_config,
     const absl::string_view metrics_namespace, DynamicModulePtr dynamic_module,
     Envoy::Upstream::ClusterManager& cluster_manager, Stats::Scope& stats_scope,
-    Event::Dispatcher& main_thread_dispatcher)
+    Event::Dispatcher& main_thread_dispatcher,
+    OptRef<Server::LoadShedPointProvider> load_shed_point_provider)
     : cluster_manager_(cluster_manager), main_thread_dispatcher_(main_thread_dispatcher),
+      load_shed_point_provider_(load_shed_point_provider),
       stats_scope_(stats_scope.createScope(absl::StrCat(metrics_namespace, "."))),
       metrics_(*stats_scope_), filter_name_(filter_name), filter_config_(filter_config),
       dynamic_module_(std::move(dynamic_module)) {}
@@ -28,6 +30,9 @@ void DynamicModuleNetworkFilterConfig::onScheduled(uint64_t event_id) {
 }
 
 DynamicModuleNetworkFilterConfig::~DynamicModuleNetworkFilterConfig() {
+  // Stop the schedulers before the destroy hook, which may join a module thread that is committing
+  // an event.
+  scheduler_target_->clear();
   if (in_module_config_ != nullptr && on_network_filter_config_destroy_ != nullptr) {
     on_network_filter_config_destroy_(in_module_config_);
   }
@@ -37,7 +42,8 @@ absl::StatusOr<DynamicModuleNetworkFilterConfigSharedPtr> newDynamicModuleNetwor
     const absl::string_view filter_name, const absl::string_view filter_config,
     const absl::string_view metrics_namespace, DynamicModulePtr dynamic_module,
     Envoy::Upstream::ClusterManager& cluster_manager, Stats::Scope& stats_scope,
-    Event::Dispatcher& main_thread_dispatcher) {
+    Event::Dispatcher& main_thread_dispatcher,
+    OptRef<Server::LoadShedPointProvider> load_shed_point_provider) {
 
   // Resolve the symbols for the network filter using graceful error handling.
   auto on_config_new =
@@ -95,7 +101,8 @@ absl::StatusOr<DynamicModuleNetworkFilterConfigSharedPtr> newDynamicModuleNetwor
 
   auto config = std::make_shared<DynamicModuleNetworkFilterConfig>(
       filter_name, filter_config, metrics_namespace, std::move(dynamic_module), cluster_manager,
-      stats_scope, main_thread_dispatcher);
+      stats_scope, main_thread_dispatcher, load_shed_point_provider);
+  config->scheduler_target_->initialize(main_thread_dispatcher, config);
 
   // Store the resolved function pointers.
   config->on_network_filter_config_destroy_ = on_config_destroy.value();

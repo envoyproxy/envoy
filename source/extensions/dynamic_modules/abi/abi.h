@@ -25,6 +25,17 @@
 // can, which makes it impossible to enforce any security boundaries between Envoy and the modules
 // by nature. For example, we assume that modules will not try to pass invalid pointers to Envoy
 // intentionally.
+//
+// Likewise, Envoy does not check the header names and values that modules pass to it unless a
+// callback's documentation says it does. A name must be a non-empty HTTP token, optionally
+// prefixed with ':' for a pseudo-header, and a value must not hold a control character other than
+// horizontal tab. A CR, LF or NUL in a header map fails an assertion in debug builds. In release
+// builds, an upstream HTTP codec fails a request with one in a header with a 503, but on an HTTP/1
+// connection, response headers, trailers when HTTP/1 trailers are enabled, and the names a header
+// formatter returns are written as they are, and a CR or LF in them can end the header and start
+// another. The names a header formatter returns are not checked in debug builds either. A module
+// that builds a header from request data or other untrusted input should check it first; the SDKs
+// provide helpers for this.
 
 // =============================================================================
 // =========================== ABI Compatibility Policy ========================
@@ -132,6 +143,16 @@ const char* __attribute__((weak)) envoy_dynamic_modules_abi_version =
 #include <stdint.h>
 #endif
 
+// ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT should be attached to the callbacks that Envoy implements
+// and modules call. Their definitions must be at global scope (not within a namespace).
+#if !defined(_WIN32)
+// Exported functions are marked always visible so they can be found during load.
+#define ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT __attribute__((visibility("default")))
+#else
+// Windows exports are already handled by bazel/exported_symbols_windows.def.
+#define ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+#endif
+
 // =============================================================================
 // ==================================== Common =================================
 // =============================================================================
@@ -145,7 +166,7 @@ const char* __attribute__((weak)) envoy_dynamic_modules_abi_version =
  * contains the ABI version the dynamic module was built against. Envoy logs it and does not
  * otherwise act on it. It is a diagnostic marker, not a compatibility gate, and a value that
  * differs from Envoy's own does not prevent the module from loading. See the ABI compatibility
- * policy at the top of this file.
+ * policy at the top of abi.h.
  *
  * OWNERSHIP: Module owns the pointer. Envoy copies the string immediately after on_program_init
  * returns, so it only needs to remain valid until then. Returning a static string satisfies this.
@@ -189,7 +210,8 @@ typedef struct envoy_dynamic_module_type_module_buffer {
 
 /**
  * envoy_dynamic_module_type_module_http_header represents a key-value pair of an HTTP header owned
- * by the module.
+ * by the module. Envoy does not check the key or the value; see the note on header names and values
+ * at the top of abi.h.
  */
 typedef struct envoy_dynamic_module_type_module_http_header {
   envoy_dynamic_module_type_buffer_module_ptr key_ptr;
@@ -582,6 +604,115 @@ typedef enum envoy_dynamic_module_type_socket_direction {
   envoy_dynamic_module_type_socket_direction_Downstream = 1,
 } envoy_dynamic_module_type_socket_direction;
 
+/**
+ * envoy_dynamic_module_type_access_log_type represents the type of access log event.
+ * This corresponds to envoy::data::accesslog::v3::AccessLogType, except that modules see
+ * TcpConnectionStart as NotSet.
+ */
+typedef enum envoy_dynamic_module_type_access_log_type {
+  envoy_dynamic_module_type_access_log_type_NotSet = 0,
+  envoy_dynamic_module_type_access_log_type_TcpUpstreamConnected = 1,
+  envoy_dynamic_module_type_access_log_type_TcpPeriodic = 2,
+  envoy_dynamic_module_type_access_log_type_TcpConnectionEnd = 3,
+  envoy_dynamic_module_type_access_log_type_DownstreamStart = 4,
+  envoy_dynamic_module_type_access_log_type_DownstreamPeriodic = 5,
+  envoy_dynamic_module_type_access_log_type_DownstreamEnd = 6,
+  envoy_dynamic_module_type_access_log_type_UpstreamPoolReady = 7,
+  envoy_dynamic_module_type_access_log_type_UpstreamPeriodic = 8,
+  envoy_dynamic_module_type_access_log_type_UpstreamEnd = 9,
+  envoy_dynamic_module_type_access_log_type_DownstreamTunnelSuccessfullyEstablished = 10,
+  envoy_dynamic_module_type_access_log_type_UdpTunnelUpstreamConnected = 11,
+  envoy_dynamic_module_type_access_log_type_UdpPeriodic = 12,
+  envoy_dynamic_module_type_access_log_type_UdpSessionEnd = 13,
+} envoy_dynamic_module_type_access_log_type;
+
+/**
+ * envoy_dynamic_module_type_response_flag represents a response flag from StreamInfo.
+ * Values correspond to CoreResponseFlag enum.
+ */
+typedef enum envoy_dynamic_module_type_response_flag {
+  envoy_dynamic_module_type_response_flag_FailedLocalHealthCheck = 0,
+  envoy_dynamic_module_type_response_flag_NoHealthyUpstream = 1,
+  envoy_dynamic_module_type_response_flag_UpstreamRequestTimeout = 2,
+  envoy_dynamic_module_type_response_flag_LocalReset = 3,
+  envoy_dynamic_module_type_response_flag_UpstreamRemoteReset = 4,
+  envoy_dynamic_module_type_response_flag_UpstreamConnectionFailure = 5,
+  envoy_dynamic_module_type_response_flag_UpstreamConnectionTermination = 6,
+  envoy_dynamic_module_type_response_flag_UpstreamOverflow = 7,
+  envoy_dynamic_module_type_response_flag_NoRouteFound = 8,
+  envoy_dynamic_module_type_response_flag_DelayInjected = 9,
+  envoy_dynamic_module_type_response_flag_FaultInjected = 10,
+  envoy_dynamic_module_type_response_flag_RateLimited = 11,
+  envoy_dynamic_module_type_response_flag_UnauthorizedExternalService = 12,
+  envoy_dynamic_module_type_response_flag_RateLimitServiceError = 13,
+  envoy_dynamic_module_type_response_flag_DownstreamConnectionTermination = 14,
+  envoy_dynamic_module_type_response_flag_UpstreamRetryLimitExceeded = 15,
+  envoy_dynamic_module_type_response_flag_StreamIdleTimeout = 16,
+  envoy_dynamic_module_type_response_flag_InvalidEnvoyRequestHeaders = 17,
+  envoy_dynamic_module_type_response_flag_DownstreamProtocolError = 18,
+  envoy_dynamic_module_type_response_flag_UpstreamMaxStreamDurationReached = 19,
+  envoy_dynamic_module_type_response_flag_ResponseFromCacheFilter = 20,
+  envoy_dynamic_module_type_response_flag_NoFilterConfigFound = 21,
+  envoy_dynamic_module_type_response_flag_DurationTimeout = 22,
+  envoy_dynamic_module_type_response_flag_UpstreamProtocolError = 23,
+  envoy_dynamic_module_type_response_flag_NoClusterFound = 24,
+  envoy_dynamic_module_type_response_flag_OverloadManager = 25,
+  envoy_dynamic_module_type_response_flag_DnsResolutionFailed = 26,
+  envoy_dynamic_module_type_response_flag_DropOverLoad = 27,
+  envoy_dynamic_module_type_response_flag_DownstreamRemoteReset = 28,
+  envoy_dynamic_module_type_response_flag_UnconditionalDropOverload = 29,
+} envoy_dynamic_module_type_response_flag;
+
+/**
+ * envoy_dynamic_module_type_detected_close_type represents how a connection was closed.
+ * This corresponds to `StreamInfo::DetectedCloseType` in envoy/stream_info/stream_info.h.
+ */
+typedef enum envoy_dynamic_module_type_detected_close_type {
+  // The connection was closed normally.
+  envoy_dynamic_module_type_detected_close_type_Normal,
+  // The connection was reset locally.
+  envoy_dynamic_module_type_detected_close_type_LocalReset,
+  // The peer reset the connection.
+  envoy_dynamic_module_type_detected_close_type_RemoteReset,
+} envoy_dynamic_module_type_detected_close_type;
+
+/**
+ * envoy_dynamic_module_type_upstream_timing_event represents an event of a connection to the
+ * upstream. In their declared order, the events set the fields of `StreamInfo::UpstreamTiming` in
+ * envoy/stream_info/stream_info.h that the access log time points US_CX_BEG, US_CX_END, US_HS_END,
+ * US_TX_BEG, US_TX_END, US_RX_BEG and US_RX_END read.
+ */
+typedef enum envoy_dynamic_module_type_upstream_timing_event {
+  // The connection to the upstream started.
+  envoy_dynamic_module_type_upstream_timing_event_ConnectStart,
+  // The connection to the upstream was established.
+  envoy_dynamic_module_type_upstream_timing_event_ConnectComplete,
+  // The handshake with the upstream, such as a TLS handshake, completed.
+  envoy_dynamic_module_type_upstream_timing_event_HandshakeComplete,
+  // The first byte was sent to the upstream.
+  envoy_dynamic_module_type_upstream_timing_event_FirstByteSent,
+  // The last byte was sent to the upstream.
+  envoy_dynamic_module_type_upstream_timing_event_LastByteSent,
+  // The first byte was received from the upstream.
+  envoy_dynamic_module_type_upstream_timing_event_FirstByteReceived,
+  // The last byte was received from the upstream.
+  envoy_dynamic_module_type_upstream_timing_event_LastByteReceived,
+} envoy_dynamic_module_type_upstream_timing_event;
+
+/**
+ * envoy_dynamic_module_type_load_shed_point_envoy_ptr is a raw pointer to a load shed point of the
+ * overload manager in Envoy, which corresponds to Server::LoadShedPoint. It is returned by
+ * envoy_dynamic_module_callback_http_filter_config_get_load_shed_point and its network, listener
+ * and UDP listener filter counterparts, and checked with
+ * envoy_dynamic_module_callback_load_shed_point_should_shed_load.
+ *
+ * OWNERSHIP: Envoy owns the pointer. The module can use it in the event hooks of the filter
+ * configuration that returned it and of the filters of that configuration, but not in the destroy
+ * hook of the configuration or on threads of its own, since Envoy can destroy the overload manager
+ * before the configuration when it shuts down.
+ */
+typedef void* envoy_dynamic_module_type_load_shed_point_envoy_ptr;
+
 // =============================================================================
 // Common Event Hooks
 // =============================================================================
@@ -593,8 +724,8 @@ typedef enum envoy_dynamic_module_type_socket_direction {
 
 /**
  * envoy_dynamic_module_on_program_init is called by the main thread exactly when the module is
- * loaded. The function returns the ABI version of the dynamic module. If null is returned, the
- * module will be unloaded immediately.
+ * loaded. The function returns the ABI version of the dynamic module. If null is returned, the load
+ * fails, and the next load of the module calls this function again.
  *
  * For Envoy, the return value is recorded and logged for diagnostics only. Envoy does not
  * validate it against its own ABI version, so returning a version that differs from Envoy's does
@@ -608,7 +739,7 @@ typedef enum envoy_dynamic_module_type_socket_direction {
  * report an error to Envoy.
  *
  * @return envoy_dynamic_module_type_abi_version_module_ptr is the ABI version the dynamic module
- * was built against. Null means the error and the module will be unloaded immediately.
+ * was built against. Null means the error and the load fails.
  */
 envoy_dynamic_module_type_abi_version_module_ptr envoy_dynamic_module_on_program_init(void);
 
@@ -629,6 +760,7 @@ envoy_dynamic_module_type_abi_version_module_ptr envoy_dynamic_module_on_program
  * @param message is the log message to be logged. The buffer is only read during the call.
  *
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_log(envoy_dynamic_module_type_log_level level,
                                        envoy_dynamic_module_type_module_buffer message);
 
@@ -644,6 +776,7 @@ void envoy_dynamic_module_callback_log(envoy_dynamic_module_type_log_level level
  * @param source_line is the line number of the log statement within source_file.
  *
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_log_v2(envoy_dynamic_module_type_log_level level,
                                           envoy_dynamic_module_type_module_buffer message,
                                           envoy_dynamic_module_type_module_buffer source_file,
@@ -658,6 +791,7 @@ void envoy_dynamic_module_callback_log_v2(envoy_dynamic_module_type_log_level le
  * @param level is the log level to check.
  * @return true if the log level is enabled, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_log_enabled(envoy_dynamic_module_type_log_level level);
 
 /**
@@ -667,6 +801,7 @@ bool envoy_dynamic_module_callback_log_enabled(envoy_dynamic_module_type_log_lev
  *
  * @return the current effective log level as envoy_dynamic_module_type_log_level.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_log_level envoy_dynamic_module_callback_get_log_level();
 
 // --------------------------------- Threading -----------------------------------
@@ -678,6 +813,7 @@ envoy_dynamic_module_type_log_level envoy_dynamic_module_callback_get_log_level(
  *
  * @return number of worker threads (concurrency) that the server is configured to use.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint32_t envoy_dynamic_module_callback_get_concurrency();
 
 // ----------------------------- Server Mode -----------------------------------
@@ -691,6 +827,7 @@ uint32_t envoy_dynamic_module_callback_get_concurrency();
  *
  * @return true if the server is in validation mode, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_is_validation_mode();
 
 // ----------------------------- Runtime -----------------------------------
@@ -720,6 +857,7 @@ bool envoy_dynamic_module_callback_is_validation_mode();
  * boolean, or the runtime is not reachable from the calling thread.
  * @return the runtime value as a boolean, or default_value.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_get_runtime_bool(envoy_dynamic_module_type_module_buffer key,
                                                     bool default_value);
 
@@ -739,6 +877,7 @@ bool envoy_dynamic_module_callback_get_runtime_bool(envoy_dynamic_module_type_mo
  * an integer, or the runtime is not reachable from the calling thread.
  * @return the runtime value as an unsigned integer, or default_value.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint64_t envoy_dynamic_module_callback_get_runtime_int(envoy_dynamic_module_type_module_buffer key,
                                                        uint64_t default_value);
 
@@ -755,8 +894,30 @@ uint64_t envoy_dynamic_module_callback_get_runtime_int(envoy_dynamic_module_type
  * number, or the runtime is not reachable from the calling thread.
  * @return the runtime value as a double, or default_value.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 double envoy_dynamic_module_callback_get_runtime_number(envoy_dynamic_module_type_module_buffer key,
                                                         double default_value);
+
+/**
+ * envoy_dynamic_module_callback_get_runtime_string is called by the module to read a runtime value
+ * as a string, which is the text of the value in the topmost layer that sets the key. A number or a
+ * boolean has a text too, for example "80" or "true", so this reads a value of any type. Unlike the
+ * callbacks above it takes no default value: the result tells whether the key has a value.
+ *
+ * @param key is the runtime key to look up.
+ * @param result is the pointer to the buffer variable where the text of the value will be stored.
+ * It is left untouched when this returns false.
+ * @return true if the key has a value, false if the key does not exist or the runtime is not
+ * reachable from the calling thread.
+ *
+ * Note that the buffer stored in result is owned by Envoy, and it is guaranteed to be valid until
+ * the end of the current event hook. A module that needs the text for longer must copy it.
+ * As for the callbacks above, key must not name one of Envoy's own `envoy.reloadable_features.*`
+ * or `envoy.restart_features.*` guards.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_get_runtime_string(
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* result);
 
 // ----------------------------- Function Registry -----------------------------
 
@@ -781,6 +942,7 @@ double envoy_dynamic_module_callback_get_runtime_number(envoy_dynamic_module_typ
  * @return true if registered successfully, false if a function is already registered under key or
  *         function_ptr is nullptr.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_register_function(envoy_dynamic_module_type_module_buffer key,
                                                      void* function_ptr);
 
@@ -799,6 +961,7 @@ bool envoy_dynamic_module_callback_register_function(envoy_dynamic_module_type_m
  *                         This is only written to if the function returns true.
  * @return true if a function was found under the given key, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_get_function(envoy_dynamic_module_type_module_buffer key,
                                                 void** function_ptr_out);
 
@@ -826,6 +989,7 @@ bool envoy_dynamic_module_callback_get_function(envoy_dynamic_module_type_module
  * @param data_ptr is the data pointer to register. Must not be nullptr.
  * @return true if registered or updated successfully, false if data_ptr is nullptr.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_register_shared_data(envoy_dynamic_module_type_module_buffer key,
                                                         void* data_ptr);
 
@@ -844,8 +1008,32 @@ bool envoy_dynamic_module_callback_register_shared_data(envoy_dynamic_module_typ
  *                     This is only written to if the function returns true.
  * @return true if data was found under the given key, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_get_shared_data(envoy_dynamic_module_type_module_buffer key,
                                                    void** data_ptr_out);
+
+// ----------------------------- Load Shed Points ------------------------------
+
+/**
+ * envoy_dynamic_module_callback_load_shed_point_should_shed_load is called by the module to decide
+ * whether to shed load at a load shed point of the overload manager.
+ *
+ * Each call decides for one unit of load, such as one request. It returns true with the
+ * probability that the triggers of the load shed point give, and counts shed load in the
+ * shed_load_count statistic of the load shed point. It reads the pressure of the synchronous
+ * feedback resource monitors of the triggers and reports accepted load to them on the calling
+ * thread. Checking a load shed point that Envoy also checks counts the same load twice.
+ *
+ * This is thread-safe. See envoy_dynamic_module_type_load_shed_point_envoy_ptr for the hooks that
+ * can call it.
+ *
+ * @param load_shed_point_envoy_ptr is the load shed point to check. It can be nullptr, which never
+ * sheds load.
+ * @return true if the module should shed the load, false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_load_shed_point_should_shed_load(
+    envoy_dynamic_module_type_load_shed_point_envoy_ptr load_shed_point_envoy_ptr);
 
 // =============================================================================
 // ============================== HTTP Filter ==================================
@@ -1042,6 +1230,21 @@ typedef enum envoy_dynamic_module_type_http_filter_stream_reset_reason {
   envoy_dynamic_module_type_http_filter_stream_reset_reason_LocalRefusedStreamReset,
 } envoy_dynamic_module_type_http_filter_stream_reset_reason;
 
+/**
+ * envoy_dynamic_module_type_http_filter_skippable_hook names a per-stream HTTP filter event hook
+ * that an HTTP filter configuration can disable through
+ * envoy_dynamic_module_callback_http_filter_config_disable_hooks. Each value is one bit, so a set
+ * of hooks is the bitwise OR of their values. The request headers hook cannot be disabled.
+ */
+typedef enum envoy_dynamic_module_type_http_filter_skippable_hook {
+  envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody = 0x1,
+  envoy_dynamic_module_type_http_filter_skippable_hook_RequestTrailers = 0x2,
+  envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders = 0x4,
+  envoy_dynamic_module_type_http_filter_skippable_hook_ResponseBody = 0x8,
+  envoy_dynamic_module_type_http_filter_skippable_hook_ResponseTrailers = 0x10,
+  envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete = 0x20,
+} envoy_dynamic_module_type_http_filter_skippable_hook;
+
 // =============================================================================
 // HTTP Filter Event Hooks
 // =============================================================================
@@ -1135,7 +1338,8 @@ envoy_dynamic_module_on_http_filter_request_headers(
 
 /**
  * envoy_dynamic_module_on_http_filter_request_body is called when a new data frame of the HTTP
- * request body is received.
+ * request body is received. Envoy does not call it for a filter whose configuration disables it
+ * through envoy_dynamic_module_callback_http_filter_config_disable_hooks.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1151,7 +1355,8 @@ envoy_dynamic_module_on_http_filter_request_body(
 
 /**
  * envoy_dynamic_module_on_http_filter_request_trailers is called when the HTTP request trailers are
- * received.
+ * received. Envoy does not call it for a filter whose configuration disables it through
+ * envoy_dynamic_module_callback_http_filter_config_disable_hooks.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1167,7 +1372,8 @@ envoy_dynamic_module_on_http_filter_request_trailers(
 
 /**
  * envoy_dynamic_module_on_http_filter_response_headers is called when the HTTP response headers are
- * received.
+ * received. Envoy does not call it for a filter whose configuration disables it through
+ * envoy_dynamic_module_callback_http_filter_config_disable_hooks.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1184,7 +1390,8 @@ envoy_dynamic_module_on_http_filter_response_headers(
 
 /**
  * envoy_dynamic_module_on_http_filter_response_body is called when a new data frame of the HTTP
- * response body is received.
+ * response body is received. Envoy does not call it for a filter whose configuration disables it
+ * through envoy_dynamic_module_callback_http_filter_config_disable_hooks.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1201,7 +1408,8 @@ envoy_dynamic_module_on_http_filter_response_body(
 
 /**
  * envoy_dynamic_module_on_http_filter_response_trailers is called when the HTTP response trailers
- * are received.
+ * are received. Envoy does not call it for a filter whose configuration disables it through
+ * envoy_dynamic_module_callback_http_filter_config_disable_hooks.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1218,9 +1426,15 @@ envoy_dynamic_module_on_http_filter_response_trailers(
 /**
  * envoy_dynamic_module_on_http_filter_stream_complete is called when the HTTP stream is complete.
  * This is called before envoy_dynamic_module_on_http_filter_destroy and access logs are flushed.
+ * Envoy does not call it for a filter whose configuration disables it through
+ * envoy_dynamic_module_callback_http_filter_config_disable_hooks.
  *
  * Unlike envoy_dynamic_module_on_http_filter_destroy, this can run while another event hook of the
  * same filter is on the stack, because a hook that ends the stream completes it inline.
+ *
+ * The stream is already complete, so Envoy drops every call the module makes from here on to send a
+ * response, reset the stream, recreate the stream, send an immediate go away, continue the filter
+ * chain or append to a buffered body.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1251,7 +1465,8 @@ void envoy_dynamic_module_on_http_filter_destroy(
 
 /**
  * envoy_dynamic_module_on_http_filter_http_callout_done is called when the HTTP callout
- * response is received initiated by a HTTP filter.
+ * response is received initiated by a HTTP filter. Envoy reports a failure of a callout in flight
+ * from a later callback on the same thread.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1356,7 +1571,9 @@ void envoy_dynamic_module_on_http_filter_http_stream_complete(
 /**
  * envoy_dynamic_module_on_http_filter_http_stream_reset is called when a streamable HTTP callout
  * stream is reset or fails. This may be called instead of the complete callback if the stream
- * encounters an error.
+ * encounters an error. Envoy reports a reset that the module did not request from a later callback
+ * on the same thread. A reset requested with
+ * envoy_dynamic_module_callback_http_filter_reset_http_stream is reported before that call returns.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1405,7 +1622,8 @@ void envoy_dynamic_module_on_http_filter_config_scheduled(
 
 /**
  * envoy_dynamic_module_on_http_filter_config_http_callout_done is called when the HTTP callout
- * response is received for a callout initiated by an HTTP filter configuration.
+ * response is received for a callout initiated by an HTTP filter configuration. Envoy reports a
+ * failure of a callout in flight from a later callback on the same thread.
  *
  * @param filter_config_envoy_ptr is the pointer to the DynamicModuleHttpFilterConfig object.
  * @param filter_config_ptr is the pointer to the in-module HTTP filter configuration created by
@@ -1504,7 +1722,10 @@ void envoy_dynamic_module_on_http_filter_config_http_stream_complete(
 
 /**
  * envoy_dynamic_module_on_http_filter_config_http_stream_reset is called when a streamable HTTP
- * callout stream started from an HTTP filter configuration is reset or fails.
+ * callout stream started from an HTTP filter configuration is reset or fails. Envoy reports a reset
+ * that the module did not request from a later callback on the same thread. A reset requested with
+ * envoy_dynamic_module_callback_http_filter_config_reset_http_stream is reported before that call
+ * returns.
  *
  * @param filter_config_envoy_ptr is the pointer to the DynamicModuleHttpFilterConfig object.
  * @param filter_config_ptr is the pointer to the in-module HTTP filter configuration created by
@@ -1558,6 +1779,11 @@ void envoy_dynamic_module_on_http_filter_downstream_below_write_buffer_low_water
  * - Continue: Send the local reply as normal.
  * - ContinueAndResetStream: Reset the stream instead of sending the local reply.
  *
+ * A local reply is already in progress while this hook runs, so Envoy drops every call the module
+ * makes from inside it to send a response, reset the stream, recreate the stream, send an
+ * immediate go away, continue the filter chain or append to a buffered body. Return
+ * ContinueAndResetStream to reset the stream.
+ *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
  * @param filter_module_ptr is the pointer to the in-module HTTP filter created by
@@ -1599,6 +1825,7 @@ envoy_dynamic_module_on_http_filter_local_reply(
  * filter_config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_http_filter_config_define_counter(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
@@ -1621,6 +1848,7 @@ envoy_dynamic_module_callback_http_filter_config_define_counter(
  * @param value is the value to increment the counter by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_http_filter_increment_counter(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, size_t id,
@@ -1646,6 +1874,7 @@ envoy_dynamic_module_callback_http_filter_increment_counter(
  * together with filter_config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_http_filter_config_define_gauge(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
@@ -1668,6 +1897,7 @@ envoy_dynamic_module_callback_http_filter_config_define_gauge(
  * @param value is the value to increase the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_http_filter_increment_gauge(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, size_t id,
     envoy_dynamic_module_type_module_buffer* label_values, size_t label_values_length,
@@ -1688,6 +1918,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_http_filt
  * @param value is the value to decrease the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_http_filter_decrement_gauge(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, size_t id,
     envoy_dynamic_module_type_module_buffer* label_values, size_t label_values_length,
@@ -1708,6 +1939,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_http_filt
  * @param value is the value to set the gauge to.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_http_filter_set_gauge(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, size_t id,
     envoy_dynamic_module_type_module_buffer* label_values, size_t label_values_length,
@@ -1732,6 +1964,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_http_filt
  * filter_config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_http_filter_config_define_histogram(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
@@ -1753,6 +1986,7 @@ envoy_dynamic_module_callback_http_filter_config_define_histogram(
  * @param value is the value to record in the histogram.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_http_filter_record_histogram_value(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, size_t id,
@@ -1776,6 +2010,7 @@ envoy_dynamic_module_callback_http_filter_record_histogram_value(
  * @param value is the value to increment the counter by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_http_filter_config_increment_counter(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr, size_t id,
@@ -1799,6 +2034,7 @@ envoy_dynamic_module_callback_http_filter_config_increment_counter(
  * @param value is the value to increase the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_http_filter_config_increment_gauge(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr, size_t id,
@@ -1822,6 +2058,7 @@ envoy_dynamic_module_callback_http_filter_config_increment_gauge(
  * @param value is the value to decrease the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_http_filter_config_decrement_gauge(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr, size_t id,
@@ -1845,6 +2082,7 @@ envoy_dynamic_module_callback_http_filter_config_decrement_gauge(
  * @param value is the value to set the gauge to.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_http_filter_config_set_gauge(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr, size_t id,
     envoy_dynamic_module_type_module_buffer* label_values, size_t label_values_length,
@@ -1868,6 +2106,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_http_filt
  * @param value is the value to record in the histogram.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_http_filter_config_record_histogram_value(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr, size_t id,
@@ -1907,6 +2146,7 @@ envoy_dynamic_module_callback_http_filter_config_record_histogram_value(
  * filter_config_envoy_ptr. Returning 0 indicates a failure to subscribe, e.g. the name is empty,
  * the static secret does not exist, or sds_config_source is not a valid ConfigSource.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_http_filter_config_generic_secret_subscribe(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer name,
@@ -1931,6 +2171,7 @@ size_t envoy_dynamic_module_callback_http_filter_config_generic_secret_subscribe
  * current event hook, since a secret rotation replaces the value in between events. The module must
  * copy the value if it needs to retain it.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_filter_get_generic_secret(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, size_t id,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -1958,9 +2199,79 @@ bool envoy_dynamic_module_callback_http_filter_get_generic_secret(
  * current event hook, since a secret rotation replaces the value in between events. The module must
  * copy the value if it needs to retain it.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_filter_config_get_generic_secret(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr, size_t id,
     envoy_dynamic_module_type_envoy_buffer* result);
+
+// ------------------------ Load Shed Point callbacks --------------------------
+
+/**
+ * envoy_dynamic_module_callback_http_filter_config_get_load_shed_point is called by the module to
+ * get a load shed point of the overload manager by name. The module checks it with
+ * envoy_dynamic_module_callback_load_shed_point_should_shed_load to shed load at its own point of
+ * the request processing.
+ *
+ * See envoy_dynamic_module_type_load_shed_point_envoy_ptr for the hooks that can call this. A
+ * module typically gets the load shed points it uses once in
+ * envoy_dynamic_module_on_http_filter_config_new.
+ *
+ * @param filter_config_envoy_ptr is the pointer to the DynamicModuleHttpFilterConfig object.
+ * @param name is the name of the load shed point.
+ * @return the load shed point, or nullptr if the overload manager has no load shed point with the
+ * name, the filter is an upstream filter, or the listener of its filter chain bypasses the overload
+ * manager. Filters that the route configuration creates, such as those of a per-route filter chain,
+ * and filters of a filter chain that FCDS delivers do not see the bypass and get the load shed
+ * point.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+envoy_dynamic_module_type_load_shed_point_envoy_ptr
+envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
+    envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer name);
+
+// ------------------------- Disabling event hooks -----------------------------
+
+/**
+ * envoy_dynamic_module_callback_http_filter_config_disable_hooks is called by the module during
+ * envoy_dynamic_module_on_http_filter_config_new to tell Envoy not to call some per-stream event
+ * hooks for every HTTP filter created from that configuration. One module can serve many
+ * configurations, so each configuration disables its own hooks. A call adds its hooks to those
+ * that the configuration's earlier calls disabled.
+ *
+ * Envoy does not call a disabled hook. It goes on with the stream as if the hook had returned
+ * Continue, so a configuration may only disable a hook whose implementation always returns Continue
+ * and does nothing else. Disabling any other hook silently drops its work, such as changing the
+ * response headers, reading or buffering a body, or the end of stream that the response headers,
+ * request and response body and request and response trailers hooks report. A configuration that
+ * disables envoy_dynamic_module_on_http_filter_stream_complete learns that the stream ended only
+ * from envoy_dynamic_module_on_http_filter_destroy. The module still exports every hook it
+ * disables, since Envoy resolves them when it loads the configuration.
+ *
+ * A disabled hook continues its direction as a hook that returns Continue does, so a filter that
+ * can stop a direction, such as one whose request headers hook waits for a callout, must not
+ * disable that direction's later hooks. The hooks stay disabled for every filter of the
+ * configuration, whatever per-route configuration the filter resolves.
+ *
+ * This must be called on the main thread while envoy_dynamic_module_on_http_filter_config_new runs.
+ * A call at any other time disables nothing and returns false, and a call off the main thread also
+ * reports an Envoy bug. A call whose hooks hold a bit that this Envoy's
+ * envoy_dynamic_module_type_http_filter_skippable_hook does not define also disables nothing and
+ * returns false, and Envoy logs it, so a module built against a newer header learns that this
+ * Envoy keeps calling those hooks. A module that calls this needs an Envoy that defines it, as
+ * with every callback.
+ *
+ * @param filter_config_envoy_ptr is the pointer to the DynamicModuleHttpFilterConfig object that
+ * envoy_dynamic_module_on_http_filter_config_new received.
+ * @param hooks is the bitwise OR of the envoy_dynamic_module_type_http_filter_skippable_hook values
+ * of the hooks to disable.
+ * @return true if Envoy accepted the call, including for 0, and false if it refused the call and
+ * disabled none of the hooks, because envoy_dynamic_module_on_http_filter_config_new had returned,
+ * the call was made off the main thread or hooks holds a bit this Envoy does not define.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_http_filter_config_disable_hooks(
+    envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr, uint64_t hooks);
 
 // ---------------------- HTTP Header/Trailer callbacks ------------------------
 
@@ -1995,6 +2306,7 @@ bool envoy_dynamic_module_callback_http_filter_config_get_generic_secret(
  * guaranteed to be valid until the end of the current event hook unless the setter callback is
  * called.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_header(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_header_type header_type,
@@ -2025,6 +2337,7 @@ bool envoy_dynamic_module_callback_http_get_header(
  * guaranteed to be valid until the end of the current event hook unless the setter callback is
  * called.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_header_values(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_header_type header_type,
@@ -2042,6 +2355,7 @@ bool envoy_dynamic_module_callback_http_get_header_values(
  * headers/trailers).
  * @return the number of headers. 0 if there are no headers or headers could not be retrieved.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_http_get_headers_size(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_header_type header_type);
@@ -2065,23 +2379,24 @@ size_t envoy_dynamic_module_callback_http_get_headers_size(
  * guaranteed until the end of the current event hook unless the setter callback are called.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_headers(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_header_type header_type,
     envoy_dynamic_module_type_envoy_http_header* result_headers);
 
 /**
- * envoy_dynamic_module_callback_http_add_header is called by the module to add
- * the value of the header with the given key. If the header does not exist, it will be
- * created. If the header already exists, all existing values will be removed and the new value will
- * be set. When the given value is null, the header will be removed if the key exists.
+ * envoy_dynamic_module_callback_http_add_header is called by the module to add a value to the
+ * header with the given key, keeping any existing values. If the header does not exist, it will be
+ * created. Use envoy_dynamic_module_callback_http_set_header to replace or remove a header.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
  * @param header_type is the type of the header map to add the header to (request/response
  * headers/trailers).
- * @param key is the key of the header.
- * @param value is the pointer to the buffer of the value. It can be null to remove the header.
+ * @param key is the key of the header. It must be a valid header name; Envoy does not check it.
+ * @param value is the pointer to the buffer of the value. A null or empty value is rejected.
+ * Otherwise it must be a valid header value; Envoy does not check it.
  * @return true if the operation is successful, false otherwise.
  *
  * Note that this only adds the header to the underlying Envoy object. Whether or not the header is
@@ -2089,6 +2404,7 @@ bool envoy_dynamic_module_callback_http_get_headers(
  * filters. In other words, returning true from this function does not guarantee that the header
  * will be sent to the upstream.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_add_header(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_header_type header_type,
@@ -2098,14 +2414,15 @@ bool envoy_dynamic_module_callback_http_add_header(
  * envoy_dynamic_module_callback_http_set_header is called by the module to set
  * the value of the header with the given key. If the header does not exist, it will be
  * created. If the header already exists, all existing values will be removed and the new value will
- * be set. When the given value is null, the header will be removed if the key exists.
+ * be set. When the given value is null or empty, the header will be removed if the key exists.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
  * @param header_type is the type of the header map to set the header to (request/response
  * headers/trailers).
- * @param key is the key of the header.
- * @param value is the pointer to the buffer of the value. It can be null to remove the header.
+ * @param key is the key of the header. It must be a valid header name; Envoy does not check it.
+ * @param value is the pointer to the buffer of the value. A null or empty value removes the header.
+ * Otherwise it must be a valid header value; Envoy does not check it.
  * @return true if the operation is successful, false otherwise.
  *
  * Note that this only sets the header to the underlying Envoy object. Whether or not the header is
@@ -2113,6 +2430,7 @@ bool envoy_dynamic_module_callback_http_add_header(
  * filters. In other words, returning true from this function does not guarantee that the header
  * will be sent to the upstream.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_set_header(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_header_type header_type,
@@ -2136,6 +2454,7 @@ bool envoy_dynamic_module_callback_http_set_header(
  * why this response code was sent like "rate_limited". It is typically used for logging purposes.
  * This is optional and can be null.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_send_response(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, uint32_t status_code,
     envoy_dynamic_module_type_module_http_header* headers_vector, size_t headers_vector_size,
@@ -2153,6 +2472,7 @@ void envoy_dynamic_module_callback_http_send_response(
  * @param headers_vector_size is the size of the headers_vector.
  * @param end_stream is a boolean indicating whether to end the stream.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_send_response_headers(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_http_header* headers_vector, size_t headers_vector_size,
@@ -2167,6 +2487,7 @@ void envoy_dynamic_module_callback_http_send_response_headers(
  * @param data is the body data of the response.
  * @param end_stream is a boolean indicating whether to end the stream.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_send_response_data(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer data, bool end_stream);
@@ -2181,6 +2502,7 @@ void envoy_dynamic_module_callback_http_send_response_data(
  * the trailers of the response.
  * @param trailers_vector_size is the size of the trailers_vector.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_send_response_trailers(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_http_header* trailers_vector, size_t trailers_vector_size);
@@ -2203,6 +2525,12 @@ void envoy_dynamic_module_callback_http_send_response_trailers(
  * in the filter chain could modify the buffered body. That is say for a given filter X, filter X
  * can safely modify the buffered body if and only if the filters following filter X in the filter
  * chain have not yet accessed the body.
+ *
+ * NOTE: When the runtime guard ``envoy.reloadable_features.filter_manager_per_filter_buffer`` is
+ * enabled, each filter has its own buffer. The buffered body is then only the body held by this
+ * filter (what it buffered, or added), not the body buffered by other filters in the chain, and
+ * this filter can modify it whenever it holds it. The received_buffered_* callbacks then only
+ * return true when this filter is resumed with its own buffered body.
  */
 
 /**
@@ -2215,6 +2543,7 @@ void envoy_dynamic_module_callback_http_send_response_trailers(
  * received/buffered body).
  * @return the size of the body in bytes. 0 if the body is not available or empty.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_http_get_body_size(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_body_type body_type);
@@ -2238,6 +2567,7 @@ size_t envoy_dynamic_module_callback_http_get_body_size(
  * end of the current event hook unless the setter callback is called.
  * @return true if the body is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_body_chunks(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_body_type body_type,
@@ -2255,6 +2585,7 @@ bool envoy_dynamic_module_callback_http_get_body_chunks(
  * received/buffered body).
  * @return the number of buffers in the body. 0 if the body is not available or empty.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_http_get_body_chunks_size(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_body_type body_type);
@@ -2270,6 +2601,7 @@ size_t envoy_dynamic_module_callback_http_get_body_chunks_size(
  * @param data is the body data to be appended.
  * @return true if the body is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_append_body(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_body_type body_type,
@@ -2287,6 +2619,7 @@ bool envoy_dynamic_module_callback_http_append_body(
  * @param number_of_bytes is the number of bytes to drain.
  * @return true if the body is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_drain_body(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_body_type body_type, size_t number_of_bytes);
@@ -2305,6 +2638,7 @@ bool envoy_dynamic_module_callback_http_drain_body(
  * @return true if the latest received request body is the previously buffered request body, false
  * otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_received_buffered_request_body(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr);
 
@@ -2322,6 +2656,7 @@ bool envoy_dynamic_module_callback_http_received_buffered_request_body(
  * @return true if the latest received response body is the previously buffered response body, false
  * otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_received_buffered_response_body(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr);
 
@@ -2338,6 +2673,7 @@ bool envoy_dynamic_module_callback_http_received_buffered_response_body(
  * @param key is the key of the dynamic metadata.
  * @param value is the number value of the dynamic metadata to be set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_set_dynamic_metadata_number(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns, envoy_dynamic_module_type_module_buffer key,
@@ -2358,6 +2694,7 @@ void envoy_dynamic_module_callback_http_set_dynamic_metadata_number(
  * be stored.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_metadata_number(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_metadata_source metadata_source,
@@ -2375,6 +2712,7 @@ bool envoy_dynamic_module_callback_http_get_metadata_number(
  * @param key is the key of the dynamic metadata.
  * @param value is the string value of the dynamic metadata to be set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_set_dynamic_metadata_string(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns, envoy_dynamic_module_type_module_buffer key,
@@ -2384,9 +2722,11 @@ void envoy_dynamic_module_callback_http_set_dynamic_metadata_string(
  * envoy_dynamic_module_callback_http_set_dynamic_metadata_string_batch is called by the module to
  * set multiple string-valued dynamic metadata entries under a single namespace in one call. It is
  * equivalent to calling envoy_dynamic_module_callback_http_set_dynamic_metadata_string once per
- * entry but resolves the namespace and merges into the metadata struct only once. Existing entries
+ * entry but resolves the namespace once and writes each entry into it in order. Existing entries
  * with the same key are overwritten. Within a single call, a later entry overwrites an earlier
- * entry with the same key. An empty array is a no-op and does not create the namespace.
+ * entry with the same key. An empty array is a no-op and does not create the namespace. An entry's
+ * key and value must not point into this filter's dynamic metadata, such as a buffer a metadata
+ * getter returned, since writing an entry replaces the value under its key.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -2395,6 +2735,7 @@ void envoy_dynamic_module_callback_http_set_dynamic_metadata_string(
  * may be null only when entries_size is zero.
  * @param entries_size is the number of entries in the array.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_set_dynamic_metadata_string_batch(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns,
@@ -2411,6 +2752,7 @@ void envoy_dynamic_module_callback_http_set_dynamic_metadata_string_batch(
  * @param ns is the namespace of the dynamic metadata.
  * @param serialized_struct is the serialized google.protobuf.Struct value to set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_set_dynamic_metadata_struct(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns,
@@ -2427,6 +2769,7 @@ void envoy_dynamic_module_callback_http_set_dynamic_metadata_struct(
  * @param ns is the namespace of the dynamic metadata.
  * @param serialized_any is the serialized google.protobuf.Any value to set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_set_dynamic_typed_metadata(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns,
@@ -2446,6 +2789,7 @@ void envoy_dynamic_module_callback_http_set_dynamic_typed_metadata(
  * @param value receives the Any value, containing the serialized message payload.
  * @return true if typed metadata was found, false otherwise. Empty fields are valid results.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_typed_metadata(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_metadata_source metadata_source,
@@ -2471,6 +2815,7 @@ bool envoy_dynamic_module_callback_http_get_typed_metadata(
  * they are guaranteed to be valid until the end of the current event hook unless the setter
  * callback is called.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_metadata_string(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_metadata_source metadata_source,
@@ -2488,6 +2833,7 @@ bool envoy_dynamic_module_callback_http_get_metadata_string(
  * @param key is the key of the dynamic metadata.
  * @param value is the bool value of the dynamic metadata to be set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_set_dynamic_metadata_bool(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns, envoy_dynamic_module_type_module_buffer key,
@@ -2508,6 +2854,7 @@ void envoy_dynamic_module_callback_http_set_dynamic_metadata_bool(
  * be stored.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_metadata_bool(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_metadata_source metadata_source,
@@ -2525,6 +2872,7 @@ bool envoy_dynamic_module_callback_http_get_metadata_bool(
  * @param ns is the namespace of the dynamic metadata.
  * @return the number of keys in the metadata namespace.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_http_get_metadata_keys_count(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_metadata_source metadata_source,
@@ -2549,6 +2897,7 @@ size_t envoy_dynamic_module_callback_http_get_metadata_keys_count(
  * end of the current event hook unless the setter callback is called.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_metadata_keys(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_metadata_source metadata_source,
@@ -2564,6 +2913,7 @@ bool envoy_dynamic_module_callback_http_get_metadata_keys(
  * @param metadata_source is the source of the metadata.
  * @return the number of namespaces in the metadata.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_http_get_metadata_namespaces_count(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_metadata_source metadata_source);
@@ -2586,6 +2936,7 @@ size_t envoy_dynamic_module_callback_http_get_metadata_namespaces_count(
  * end of the current event hook unless the setter callback is called.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_metadata_namespaces(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_metadata_source metadata_source,
@@ -2604,6 +2955,7 @@ bool envoy_dynamic_module_callback_http_get_metadata_namespaces(
  * @param value is the number value to append to the list.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_add_dynamic_metadata_list_number(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns, envoy_dynamic_module_type_module_buffer key,
@@ -2622,6 +2974,7 @@ bool envoy_dynamic_module_callback_http_add_dynamic_metadata_list_number(
  * @param value is the string value to append to the list.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_add_dynamic_metadata_list_string(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns, envoy_dynamic_module_type_module_buffer key,
@@ -2640,6 +2993,7 @@ bool envoy_dynamic_module_callback_http_add_dynamic_metadata_list_string(
  * @param value is the bool value to append to the list.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_add_dynamic_metadata_list_bool(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns, envoy_dynamic_module_type_module_buffer key,
@@ -2659,6 +3013,7 @@ bool envoy_dynamic_module_callback_http_add_dynamic_metadata_list_bool(
  * @param result is the pointer to the variable where the number of elements will be stored.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_metadata_list_size(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_metadata_source metadata_source,
@@ -2681,6 +3036,7 @@ bool envoy_dynamic_module_callback_http_get_metadata_list_size(
  * @param result is the pointer to the variable where the number value will be stored.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_metadata_list_number(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_metadata_source metadata_source,
@@ -2705,6 +3061,7 @@ bool envoy_dynamic_module_callback_http_get_metadata_list_number(
  * callback is called.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_metadata_list_string(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_metadata_source metadata_source,
@@ -2727,11 +3084,140 @@ bool envoy_dynamic_module_callback_http_get_metadata_list_string(
  * @param result is the pointer to the variable where the bool value will be stored.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_metadata_list_bool(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_metadata_source metadata_source,
     envoy_dynamic_module_type_module_buffer ns, envoy_dynamic_module_type_module_buffer key,
     size_t index, bool* result);
+
+/**
+ * The kind of selector used by a metadata path component.
+ */
+typedef enum envoy_dynamic_module_type_metadata_path_component_kind {
+  envoy_dynamic_module_type_metadata_path_component_kind_Key,
+  envoy_dynamic_module_type_metadata_path_component_kind_Index,
+  // Reserved for ABI compatibility. Keeps the type 32 bits wide and lets older C++ consumers
+  // reject future kinds safely.
+  envoy_dynamic_module_type_metadata_path_component_kind_Sentinel = 0x7FFFFFFF,
+} envoy_dynamic_module_type_metadata_path_component_kind;
+
+/**
+ * A component of a metadata path. The kind selects either a literal struct key or a zero-based
+ * list index. The other field is ignored. A key of length zero selects an empty key and may have a
+ * null pointer. The callbacks reject unknown component kinds.
+ */
+typedef struct envoy_dynamic_module_type_module_metadata_path_component {
+  envoy_dynamic_module_type_metadata_path_component_kind kind;
+  envoy_dynamic_module_type_module_buffer key;
+  size_t index;
+} envoy_dynamic_module_type_module_metadata_path_component;
+
+/**
+ * envoy_dynamic_module_callback_http_get_metadata_nested_string gets the
+ * nested string metadata value.
+ *
+ * The path contains struct keys and list indices relative to the namespace, starting with a key.
+ * Keys are literal: dots and numeric strings are not interpreted. An empty path, unavailable
+ * metadata, missing key, out-of-range index, incompatible intermediate type, or wrong result type
+ * returns false.
+ *
+ * @param filter_envoy_ptr is the pointer to the corresponding HTTP filter.
+ * @param metadata_source is the source of the metadata.
+ * @param ns is the metadata namespace.
+ * @param path is an array of path components, borrowed for this call. May be null only when
+ * path_length is zero.
+ * @param path_length is the number of path components.
+ * @param result receives the value on success and is unchanged on failure.
+ * The returned buffer is owned by Envoy and valid until the end of the current event hook
+ * unless a metadata setter is called.
+ * @return true on success, false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_http_get_metadata_nested_string(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_metadata_source metadata_source,
+    envoy_dynamic_module_type_module_buffer ns,
+    const envoy_dynamic_module_type_module_metadata_path_component* path, size_t path_length,
+    envoy_dynamic_module_type_envoy_buffer* result);
+
+/**
+ * envoy_dynamic_module_callback_http_get_metadata_nested_number gets the
+ * nested number metadata value.
+ *
+ * The path contains struct keys and list indices relative to the namespace, starting with a key.
+ * Keys are literal: dots and numeric strings are not interpreted. An empty path, unavailable
+ * metadata, missing key, out-of-range index, incompatible intermediate type, or wrong result type
+ * returns false.
+ *
+ * @param filter_envoy_ptr is the pointer to the corresponding HTTP filter.
+ * @param metadata_source is the source of the metadata.
+ * @param ns is the metadata namespace.
+ * @param path is an array of path components, borrowed for this call. May be null only when
+ * path_length is zero.
+ * @param path_length is the number of path components.
+ * @param result receives the value on success and is unchanged on failure.
+ * @return true on success, false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_http_get_metadata_nested_number(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_metadata_source metadata_source,
+    envoy_dynamic_module_type_module_buffer ns,
+    const envoy_dynamic_module_type_module_metadata_path_component* path, size_t path_length,
+    double* result);
+
+/**
+ * envoy_dynamic_module_callback_http_get_metadata_nested_bool gets the
+ * nested bool metadata value.
+ *
+ * The path contains struct keys and list indices relative to the namespace, starting with a key.
+ * Keys are literal: dots and numeric strings are not interpreted. An empty path, unavailable
+ * metadata, missing key, out-of-range index, incompatible intermediate type, or wrong result type
+ * returns false.
+ *
+ * @param filter_envoy_ptr is the pointer to the corresponding HTTP filter.
+ * @param metadata_source is the source of the metadata.
+ * @param ns is the metadata namespace.
+ * @param path is an array of path components, borrowed for this call. May be null only when
+ * path_length is zero.
+ * @param path_length is the number of path components.
+ * @param result receives the value on success and is unchanged on failure.
+ * @return true on success, false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_http_get_metadata_nested_bool(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_metadata_source metadata_source,
+    envoy_dynamic_module_type_module_buffer ns,
+    const envoy_dynamic_module_type_module_metadata_path_component* path, size_t path_length,
+    bool* result);
+
+/**
+ * envoy_dynamic_module_callback_http_get_metadata_nested_list_size gets the
+ * number of elements in a nested metadata list.
+ *
+ * The path contains struct keys and list indices relative to the namespace, starting with a key.
+ * Keys are literal: dots and numeric strings are not interpreted. An empty path, unavailable
+ * metadata, missing key, out-of-range index, incompatible intermediate type, or wrong result type
+ * returns false.
+ *
+ * @param filter_envoy_ptr is the pointer to the corresponding HTTP filter.
+ * @param metadata_source is the source of the metadata.
+ * @param ns is the metadata namespace.
+ * @param path is an array of path components, borrowed for this call. May be null only when
+ * path_length is zero.
+ * @param path_length is the number of path components.
+ * @param result receives the value on success and is unchanged on failure.
+ * @return true on success, false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_http_get_metadata_nested_list_size(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_metadata_source metadata_source,
+    envoy_dynamic_module_type_module_buffer ns,
+    const envoy_dynamic_module_type_module_metadata_path_component* path, size_t path_length,
+    size_t* result);
 
 // -------------------------- Filter State Callbacks ---------------------------
 
@@ -2747,6 +3233,7 @@ bool envoy_dynamic_module_callback_http_get_metadata_list_bool(
  * @return true if the operation is successful, false otherwise. Different from setting metadata,
  * this could fail if the same key already exists and be marked as read-only.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_set_filter_state_bytes(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer value);
@@ -2767,6 +3254,7 @@ bool envoy_dynamic_module_callback_http_set_filter_state_bytes(
  * they are guaranteed to be valid until the end of the current event hook unless the setter
  * callback is called.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_filter_state_bytes(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* result);
@@ -2787,6 +3275,7 @@ bool envoy_dynamic_module_callback_http_get_filter_state_bytes(
  * ObjectFactory is registered for the key, the factory fails to create the object, or the key
  * already exists and is marked as read-only.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_set_filter_state_typed(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer value);
@@ -2808,6 +3297,7 @@ bool envoy_dynamic_module_callback_http_set_filter_state_typed(
  * they are guaranteed to be valid until the end of the current event hook unless the setter
  * callback is called.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_filter_state_typed(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* result);
@@ -2823,6 +3313,7 @@ bool envoy_dynamic_module_callback_http_get_filter_state_typed(
  * @return true if the key exists in the filter state, false if the stream info is not available or
  * the key does not exist.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_has_filter_state(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key);
@@ -2859,6 +3350,7 @@ typedef enum envoy_dynamic_module_type_filter_state_stream_sharing {
  * @return true if the operation is successful, false otherwise. Different from setting metadata,
  * this could fail if the same key already exists at a conflicting life_span.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_set_filter_state_value(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer value,
@@ -2898,6 +3390,7 @@ typedef void (*envoy_dynamic_module_type_filter_state_object_destructor)(
  * @return true if stored. Returns false, after running the destructor, if the stream info or filter
  * state is not available, or if the key already holds an entry at a different life_span.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_set_filter_state_object(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key,
@@ -2918,6 +3411,7 @@ bool envoy_dynamic_module_callback_http_set_filter_state_object(
  * or the entry was not stored via set_filter_state_object. Valid until the entry is destroyed or
  * overwritten.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_filter_state_object_module_ptr
 envoy_dynamic_module_callback_http_get_filter_state_object(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
@@ -2937,6 +3431,7 @@ envoy_dynamic_module_callback_http_get_filter_state_object(
  * characters (' ', '\t', '\f', '\v', '\n', '\r') and should be very short to indicate a noteworthy
  * event of this stream.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_add_custom_flag(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer flag);
@@ -2948,6 +3443,9 @@ void envoy_dynamic_module_callback_http_add_custom_flag(
  * HTTP filter scheduler. The scheduler is used to dispatch HTTP filter operations from any thread
  * including the ones managed by the module.
  *
+ * This must only be called on the worker thread that processes the request, i.e. from within the
+ * HTTP filter callbacks. Only the returned scheduler can be used from any thread.
+ *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
  * @return envoy_dynamic_module_type_http_filter_scheduler_module_ptr is the pointer to the
@@ -2957,6 +3455,7 @@ void envoy_dynamic_module_callback_http_add_custom_flag(
  * envoy_dynamic_module_callback_http_filter_scheduler_delete when it is no longer needed.
  * See the comment on envoy_dynamic_module_type_http_filter_scheduler_module_ptr.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_http_filter_scheduler_module_ptr
 envoy_dynamic_module_callback_http_filter_scheduler_new(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr);
@@ -2979,6 +3478,7 @@ envoy_dynamic_module_callback_http_filter_scheduler_new(
  * @param event_id is the ID of the event. This can be used to differentiate between multiple
  * events scheduled to the same filter. It can be any module-defined value.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_filter_scheduler_commit(
     envoy_dynamic_module_type_http_filter_scheduler_module_ptr scheduler_module_ptr,
     uint64_t event_id);
@@ -2990,6 +3490,7 @@ void envoy_dynamic_module_callback_http_filter_scheduler_commit(
  * @param scheduler_module_ptr is the pointer to the HTTP filter scheduler created by
  * envoy_dynamic_module_callback_http_filter_scheduler_new.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_filter_scheduler_delete(
     envoy_dynamic_module_type_http_filter_scheduler_module_ptr scheduler_module_ptr);
 
@@ -2999,6 +3500,9 @@ void envoy_dynamic_module_callback_http_filter_scheduler_delete(
  * configuration operations to the main thread from any thread including the ones managed by the
  * module.
  *
+ * This must only be called on the main thread, e.g. during the filter config creation or from the
+ * main thread hooks. Only the returned scheduler can be used from any thread.
+ *
  * @param filter_config_envoy_ptr is the pointer to the DynamicModuleHttpFilterConfig object.
  * @return envoy_dynamic_module_type_http_filter_config_scheduler_module_ptr is the pointer to the
  * created HTTP filter configuration scheduler.
@@ -3007,6 +3511,7 @@ void envoy_dynamic_module_callback_http_filter_scheduler_delete(
  * envoy_dynamic_module_callback_http_filter_config_scheduler_delete when it is no longer needed.
  * See the comment on envoy_dynamic_module_type_http_filter_config_scheduler_module_ptr.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_http_filter_config_scheduler_module_ptr
 envoy_dynamic_module_callback_http_filter_config_scheduler_new(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr);
@@ -3019,6 +3524,7 @@ envoy_dynamic_module_callback_http_filter_config_scheduler_new(
  * @param scheduler_module_ptr is the pointer to the HTTP filter configuration scheduler created by
  * envoy_dynamic_module_callback_http_filter_config_scheduler_new.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_filter_config_scheduler_delete(
     envoy_dynamic_module_type_http_filter_config_scheduler_module_ptr scheduler_module_ptr);
 
@@ -3036,6 +3542,7 @@ void envoy_dynamic_module_callback_http_filter_config_scheduler_delete(
  * @param event_id is the ID of the event. This can be used to differentiate between multiple
  * events scheduled to the same filter configuration. It can be any module-defined value.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_filter_config_scheduler_commit(
     envoy_dynamic_module_type_http_filter_config_scheduler_module_ptr scheduler_module_ptr,
     uint64_t event_id);
@@ -3047,6 +3554,7 @@ void envoy_dynamic_module_callback_http_filter_config_scheduler_commit(
  * cache for the HTTP filter. This is useful when the module wants to make their own routing
  * decision. This will be a no-op when it's called in the wrong phase.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_clear_route_cache(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr);
 
@@ -3064,6 +3572,7 @@ void envoy_dynamic_module_callback_http_clear_route_cache(
  *
  * Note: currently, not all attributes are implemented.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_filter_get_attribute_string(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id,
@@ -3083,6 +3592,7 @@ bool envoy_dynamic_module_callback_http_filter_get_attribute_string(
  *
  * Note: currently, not all attributes are implemented.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_filter_get_attribute_int(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id, uint64_t* result);
@@ -3101,6 +3611,7 @@ bool envoy_dynamic_module_callback_http_filter_get_attribute_int(
  *
  * Note: currently, not all attributes are implemented.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_filter_get_attribute_bool(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id, bool* result);
@@ -3114,6 +3625,7 @@ bool envoy_dynamic_module_callback_http_filter_get_attribute_bool(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object.
  * @param timing_out is the module-owned output parameter for timing information.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_get_timing_info(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_timing_info_v2* timing_out);
@@ -3134,6 +3646,7 @@ void envoy_dynamic_module_callback_http_get_timing_info(
  * @param timeout_milliseconds is the timeout for the callout in milliseconds.
  * @return envoy_dynamic_module_type_http_callout_init_result is the result of the callout.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_http_callout_init_result
 envoy_dynamic_module_callback_http_filter_http_callout(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, uint64_t* callout_id_out,
@@ -3175,6 +3688,7 @@ envoy_dynamic_module_callback_http_filter_http_callout(
  * @return envoy_dynamic_module_type_http_callout_init_result is the result of the stream
  * initialization.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_http_callout_init_result
 envoy_dynamic_module_callback_http_filter_start_http_stream(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, uint64_t* stream_id_out,
@@ -3194,6 +3708,7 @@ envoy_dynamic_module_callback_http_filter_start_http_stream(
  * corresponding HTTP filter.
  * @param stream_id is the handle to the HTTP stream to reset.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_filter_reset_http_stream(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, uint64_t stream_id);
 
@@ -3203,15 +3718,19 @@ void envoy_dynamic_module_callback_http_filter_reset_http_stream(
  * the request body in chunks.
  *
  * This must be called after the stream is started and headers have been sent. It can be called
- * multiple times until end_stream is set to true.
+ * multiple times until end_stream is set to true. When Envoy reset the stream and did not call the
+ * reset event hook yet, this drops the data and returns true, and the reset event hook follows
+ * unless the filter is destroyed first.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
  * @param stream_id is the handle to the HTTP stream.
  * @param data is the body data to send.
  * @param end_stream is true if this is the last data (no trailers will follow).
- * @return true if the operation is successful, false otherwise.
+ * @return false if the stream does not exist, and true otherwise, including when the data is
+ * dropped.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_stream_send_data(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, uint64_t stream_id,
     envoy_dynamic_module_type_module_buffer data, bool end_stream);
@@ -3221,15 +3740,19 @@ bool envoy_dynamic_module_callback_http_stream_send_data(
  * request trailers on an active streamable HTTP callout. This implicitly ends the stream.
  *
  * This must be called after the stream is started and all request data has been sent.
- * After calling this, no more data can be sent on the stream.
+ * After calling this, no more data can be sent on the stream. When Envoy reset the stream and did
+ * not call the reset event hook yet, this drops the trailers and returns true, and the reset event
+ * hook follows unless the filter is destroyed first.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
  * @param stream_id is the handle to the HTTP stream.
  * @param trailers is the trailers to send.
  * @param trailers_size is the size of the trailers.
- * @return true if the operation is successful, false otherwise.
+ * @return false if the stream does not exist, and true otherwise, including when the trailers are
+ * dropped.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_stream_send_trailers(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, uint64_t stream_id,
     envoy_dynamic_module_type_module_http_header* trailers, size_t trailers_size);
@@ -3251,6 +3774,7 @@ bool envoy_dynamic_module_callback_http_stream_send_trailers(
  * @param timeout_milliseconds is the timeout for the callout in milliseconds.
  * @return envoy_dynamic_module_type_http_callout_init_result is the result of the callout.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_http_callout_init_result
 envoy_dynamic_module_callback_http_filter_config_http_callout(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
@@ -3291,6 +3815,7 @@ envoy_dynamic_module_callback_http_filter_config_http_callout(
  * @return envoy_dynamic_module_type_http_callout_init_result is the result of the stream
  * initialization.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_http_callout_init_result
 envoy_dynamic_module_callback_http_filter_config_start_http_stream(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
@@ -3310,6 +3835,7 @@ envoy_dynamic_module_callback_http_filter_config_start_http_stream(
  * @param filter_config_envoy_ptr is the pointer to the DynamicModuleHttpFilterConfig object.
  * @param stream_id is the handle to the HTTP stream to reset.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_filter_config_reset_http_stream(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
     uint64_t stream_id);
@@ -3320,14 +3846,18 @@ void envoy_dynamic_module_callback_http_filter_config_reset_http_stream(
  * configuration context. This can be called multiple times to stream the request body in chunks.
  *
  * This must be called after the stream is started and headers have been sent. It can be called
- * multiple times until end_stream is set to true.
+ * multiple times until end_stream is set to true. When Envoy reset the stream and did not call the
+ * reset event hook yet, this drops the data and returns true, and the reset event hook follows
+ * unless the configuration is destroyed first.
  *
  * @param filter_config_envoy_ptr is the pointer to the DynamicModuleHttpFilterConfig object.
  * @param stream_id is the handle to the HTTP stream.
  * @param data is the body data to send.
  * @param end_stream is true if this is the last data (no trailers will follow).
- * @return true if the operation is successful, false otherwise.
+ * @return false if the stream does not exist, and true otherwise, including when the data is
+ * dropped.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_filter_config_stream_send_data(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
     uint64_t stream_id, envoy_dynamic_module_type_module_buffer data, bool end_stream);
@@ -3338,14 +3868,18 @@ bool envoy_dynamic_module_callback_http_filter_config_stream_send_data(
  * configuration context. This implicitly ends the stream.
  *
  * This must be called after the stream is started and all request data has been sent.
- * After calling this, no more data can be sent on the stream.
+ * After calling this, no more data can be sent on the stream. When Envoy reset the stream and did
+ * not call the reset event hook yet, this drops the trailers and returns true, and the reset event
+ * hook follows unless the configuration is destroyed first.
  *
  * @param filter_config_envoy_ptr is the pointer to the DynamicModuleHttpFilterConfig object.
  * @param stream_id is the handle to the HTTP stream.
  * @param trailers is the trailers to send.
  * @param trailers_size is the size of the trailers.
- * @return true if the operation is successful, false otherwise.
+ * @return false if the stream does not exist, and true otherwise, including when the trailers are
+ * dropped.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_filter_config_stream_send_trailers(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
     uint64_t stream_id, envoy_dynamic_module_type_module_http_header* trailers,
@@ -3358,6 +3892,7 @@ bool envoy_dynamic_module_callback_http_filter_config_stream_send_trailers(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_filter_continue_decoding(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr);
 
@@ -3368,6 +3903,7 @@ void envoy_dynamic_module_callback_http_filter_continue_decoding(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_filter_continue_encoding(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr);
 
@@ -3380,6 +3916,7 @@ void envoy_dynamic_module_callback_http_filter_continue_encoding(
  * @return null if no per-route config exist. Otherwise, a pointer to the per-route config is
  * returned.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_http_filter_per_route_config_module_ptr
 envoy_dynamic_module_callback_get_most_specific_route_config(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr);
@@ -3394,6 +3931,7 @@ envoy_dynamic_module_callback_get_most_specific_route_config(
  * corresponding HTTP filter.
  * @return the worker index assigned to the current HTTP filter.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint32_t envoy_dynamic_module_callback_http_filter_get_worker_index(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr);
 
@@ -3412,6 +3950,7 @@ uint32_t envoy_dynamic_module_callback_http_filter_get_worker_index(
  * @param value is the integer value for the socket option.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_set_socket_option_int(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, int64_t level, int64_t name,
     envoy_dynamic_module_type_socket_option_state state,
@@ -3430,6 +3969,7 @@ bool envoy_dynamic_module_callback_http_set_socket_option_int(
  * @param value is the byte buffer value for the socket option.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_set_socket_option_bytes(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, int64_t level, int64_t name,
     envoy_dynamic_module_type_socket_option_state state,
@@ -3448,6 +3988,7 @@ bool envoy_dynamic_module_callback_http_set_socket_option_bytes(
  * @param value_out is the pointer to store the retrieved integer value.
  * @return true if the option is found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_socket_option_int(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, int64_t level, int64_t name,
     envoy_dynamic_module_type_socket_option_state state,
@@ -3466,6 +4007,7 @@ bool envoy_dynamic_module_callback_http_get_socket_option_int(
  * valid until the filter is destroyed.
  * @return true if the option is found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_socket_option_bytes(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, int64_t level, int64_t name,
     envoy_dynamic_module_type_socket_option_state state,
@@ -3482,6 +4024,7 @@ bool envoy_dynamic_module_callback_http_get_socket_option_bytes(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object.
  * @return the current buffer limit in bytes.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint64_t envoy_dynamic_module_callback_http_get_buffer_limit(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr);
 
@@ -3497,6 +4040,7 @@ uint64_t envoy_dynamic_module_callback_http_get_buffer_limit(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object.
  * @param limit is the desired buffer limit in bytes.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_set_buffer_limit(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, uint64_t limit);
 
@@ -3529,6 +4073,7 @@ typedef void* envoy_dynamic_module_type_child_span_module_ptr;
  * @return the pointer to the active span. Returns nullptr if tracing is not enabled
  *         or no span is available for this stream.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_span_envoy_ptr envoy_dynamic_module_callback_http_get_active_span(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr);
 
@@ -3540,6 +4085,7 @@ envoy_dynamic_module_type_span_envoy_ptr envoy_dynamic_module_callback_http_get_
  * @param key is the tag key.
  * @param value is the tag value.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_span_set_tag(envoy_dynamic_module_type_span_envoy_ptr span,
                                                      envoy_dynamic_module_type_module_buffer key,
                                                      envoy_dynamic_module_type_module_buffer value);
@@ -3551,6 +4097,7 @@ void envoy_dynamic_module_callback_http_span_set_tag(envoy_dynamic_module_type_s
  * @param tags is the array of key-value pairs to set as tags.
  * @param tags_size is the number of entries in the tags array.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_span_set_tag_batch(
     envoy_dynamic_module_type_span_envoy_ptr span,
     const envoy_dynamic_module_type_module_key_value_pair* tags, size_t tags_size);
@@ -3561,6 +4108,7 @@ void envoy_dynamic_module_callback_http_span_set_tag_batch(
  * @param span is the pointer to the span (either active span or child span).
  * @param operation is the operation name to set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_span_set_operation(
     envoy_dynamic_module_type_span_envoy_ptr span,
     envoy_dynamic_module_type_module_buffer operation);
@@ -3573,6 +4121,7 @@ void envoy_dynamic_module_callback_http_span_set_operation(
  * @param span is the pointer to the span (either active span or child span).
  * @param event is the event message to log.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_span_log(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_span_envoy_ptr span, envoy_dynamic_module_type_module_buffer event);
@@ -3585,6 +4134,7 @@ void envoy_dynamic_module_callback_http_span_log(
  * @param span is the pointer to the span (either active span or child span).
  * @param sampled is true if the span should be sampled, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_span_set_sampled(
     envoy_dynamic_module_type_span_envoy_ptr span, bool sampled);
 
@@ -3598,6 +4148,7 @@ void envoy_dynamic_module_callback_http_span_set_sampled(
  *
  * @param span is the pointer to the span (either active span or child span).
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_span_disable_local_decision(
     envoy_dynamic_module_type_span_envoy_ptr span);
 
@@ -3612,6 +4163,7 @@ void envoy_dynamic_module_callback_http_span_disable_local_decision(
  *        the value if it needs to persist beyond immediate use.
  * @return true if the baggage key was found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_span_get_baggage(
     envoy_dynamic_module_type_span_envoy_ptr span, envoy_dynamic_module_type_module_buffer key,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -3624,6 +4176,7 @@ bool envoy_dynamic_module_callback_http_span_get_baggage(
  * @param key is the baggage key.
  * @param value is the baggage value.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_span_set_baggage(
     envoy_dynamic_module_type_span_envoy_ptr span, envoy_dynamic_module_type_module_buffer key,
     envoy_dynamic_module_type_module_buffer value);
@@ -3638,6 +4191,7 @@ void envoy_dynamic_module_callback_http_span_set_baggage(
  *        the value if it needs to persist beyond immediate use.
  * @return true if the trace ID was retrieved successfully, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_span_get_trace_id(
     envoy_dynamic_module_type_span_envoy_ptr span, envoy_dynamic_module_type_envoy_buffer* result);
 
@@ -3650,8 +4204,19 @@ bool envoy_dynamic_module_callback_http_span_get_trace_id(
  *        the value if it needs to persist beyond immediate use.
  * @return true if the span ID was retrieved successfully, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_span_get_span_id(
     envoy_dynamic_module_type_span_envoy_ptr span, envoy_dynamic_module_type_envoy_buffer* result);
+
+/**
+ * envoy_dynamic_module_callback_http_span_is_sampled returns whether the span is sampled.
+ *
+ * @param span is the pointer to the span (either active span or child span).
+ * @return true if the span is sampled, false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_http_span_is_sampled(
+    envoy_dynamic_module_type_span_envoy_ptr span);
 
 /**
  * envoy_dynamic_module_callback_http_span_spawn_child creates a child span with the given
@@ -3663,6 +4228,7 @@ bool envoy_dynamic_module_callback_http_span_get_span_id(
  * @param operation_name is the operation name for the child span.
  * @return the pointer to the child span. Returns nullptr if the span could not be created.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_child_span_module_ptr envoy_dynamic_module_callback_http_span_spawn_child(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_span_envoy_ptr span,
@@ -3674,6 +4240,7 @@ envoy_dynamic_module_type_child_span_module_ptr envoy_dynamic_module_callback_ht
  *
  * @param span is the pointer to the child span to finish.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_child_span_finish(
     envoy_dynamic_module_type_child_span_module_ptr span);
 
@@ -3689,6 +4256,7 @@ void envoy_dynamic_module_callback_http_child_span_finish(
  * @return true if the cluster name was retrieved successfully, false otherwise (e.g., no route
  * selected yet).
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_cluster_name(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -3708,6 +4276,7 @@ bool envoy_dynamic_module_callback_http_get_cluster_name(
  * @return true if the counts were retrieved successfully, false otherwise (e.g., no cluster
  * available).
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_cluster_host_count(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, uint32_t priority,
     size_t* total_count, size_t* healthy_count, size_t* degraded_count);
@@ -3724,6 +4293,7 @@ bool envoy_dynamic_module_callback_http_get_cluster_host_count(
  * normal load balancing will be used as a fallback.
  * @return true if the override host was set successfully, false if the host address is invalid.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_set_upstream_override_host(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer host, bool strict);
@@ -3734,6 +4304,7 @@ bool envoy_dynamic_module_callback_http_set_upstream_override_host(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object.
  * @return the upstream connection ID, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint64_t envoy_dynamic_module_callback_http_get_upstream_connection_id(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr);
 
@@ -3748,6 +4319,7 @@ uint64_t envoy_dynamic_module_callback_http_get_upstream_connection_id(
  * until the end of the current event hook.
  * @return true if the upstream remote address is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_upstream_remote_address(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -3760,6 +4332,7 @@ bool envoy_dynamic_module_callback_http_get_upstream_remote_address(
  * until the end of the current event hook.
  * @return true if the downstream direct remote address is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_downstream_direct_remote_address(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -3772,6 +4345,7 @@ bool envoy_dynamic_module_callback_http_get_downstream_direct_remote_address(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object.
  * @return the number of attempted host addresses, or 0 if upstream information is unavailable.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_http_get_upstream_hosts_attempted_size(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr);
 
@@ -3784,6 +4358,7 @@ size_t envoy_dynamic_module_callback_http_get_upstream_hosts_attempted_size(
  * buffers are valid until the end of the current event hook.
  * @return true if upstream information is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_upstream_hosts_attempted(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* hosts_out);
@@ -3794,6 +4369,7 @@ bool envoy_dynamic_module_callback_http_get_upstream_hosts_attempted(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object.
  * @return the number of attempted connection IDs, or 0 if upstream information is unavailable.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_http_get_upstream_connection_ids_attempted_size(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr);
 
@@ -3805,6 +4381,7 @@ size_t envoy_dynamic_module_callback_http_get_upstream_connection_ids_attempted_
  * @param connection_ids_out is a module-owned array where Envoy will copy the connection IDs.
  * @return true if upstream information is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_get_upstream_connection_ids_attempted(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, uint64_t* connection_ids_out);
 
@@ -3823,6 +4400,7 @@ bool envoy_dynamic_module_callback_http_get_upstream_connection_ids_attempted(
  * @param reason is the reason for resetting the stream.
  * @param details is an optional details string explaining the reset reason. Can be empty.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_filter_reset_stream(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_http_filter_stream_reset_reason reason,
@@ -3838,6 +4416,7 @@ void envoy_dynamic_module_callback_http_filter_reset_stream(
  * @param graceful if true, initiates a graceful drain sequence before closing. If false,
  * sends GOAWAY and closes immediately.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_filter_send_go_away_and_close(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, bool graceful);
 
@@ -3858,6 +4437,7 @@ void envoy_dynamic_module_callback_http_filter_send_go_away_and_close(
  * @return true if the stream recreation was initiated successfully, false otherwise (e.g., if
  * the request body has not been fully received yet or if the stream cannot be recreated).
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_filter_recreate_stream(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_http_header* headers, size_t headers_size);
@@ -3873,6 +4453,7 @@ bool envoy_dynamic_module_callback_http_filter_recreate_stream(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_clear_route_cluster_cache(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr);
 
@@ -3885,6 +4466,7 @@ void envoy_dynamic_module_callback_http_clear_route_cluster_cache(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_http_drain_connection_upon_completion(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr);
 
@@ -4174,7 +4756,8 @@ void envoy_dynamic_module_on_network_filter_destroy(
 
 /**
  * envoy_dynamic_module_on_network_filter_http_callout_done is called when the HTTP callout
- * response is received initiated by a network filter.
+ * response is received initiated by a network filter. Envoy reports a failure of a callout in
+ * flight from a later callback on the same thread.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object of the
  * corresponding network filter.
@@ -4267,6 +4850,7 @@ void envoy_dynamic_module_on_network_filter_below_write_buffer_low_watermark(
  * @param state is the socket state at which this option should be applied.
  * @param value is the integer value for the socket option.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_set_socket_option_int(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, int64_t level,
     int64_t name, envoy_dynamic_module_type_socket_option_state state, int64_t value);
@@ -4281,6 +4865,7 @@ void envoy_dynamic_module_callback_network_set_socket_option_int(
  * @param state is the socket state at which this option should be applied.
  * @param value is the byte buffer value for the socket option.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_set_socket_option_bytes(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, int64_t level,
     int64_t name, envoy_dynamic_module_type_socket_option_state state,
@@ -4297,6 +4882,7 @@ void envoy_dynamic_module_callback_network_set_socket_option_bytes(
  * @param value_out is the pointer to store the retrieved integer value.
  * @return true if the option is found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_get_socket_option_int(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, int64_t level,
     int64_t name, envoy_dynamic_module_type_socket_option_state state, int64_t* value_out);
@@ -4313,6 +4899,7 @@ bool envoy_dynamic_module_callback_network_get_socket_option_int(
  * valid until the filter is destroyed.
  * @return true if the option is found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_get_socket_option_bytes(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, int64_t level,
     int64_t name, envoy_dynamic_module_type_socket_option_state state,
@@ -4325,6 +4912,7 @@ bool envoy_dynamic_module_callback_network_get_socket_option_bytes(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @return the number of socket options.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_network_get_socket_options_size(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
@@ -4339,6 +4927,7 @@ size_t envoy_dynamic_module_callback_network_get_socket_options_size(
  * must be pre-allocated by the caller with size equal to the value returned by
  * envoy_dynamic_module_callback_network_get_socket_options_size.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_get_socket_options(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_socket_option* options_out);
@@ -4353,6 +4942,7 @@ void envoy_dynamic_module_callback_network_get_socket_options(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @return the number of chunks in the read buffer. 0 if the buffer is not available or empty.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks_size(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
@@ -4364,6 +4954,7 @@ size_t envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks_size(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @return the total size of the read buffer. 0 if the buffer is not available or empty.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_network_filter_get_read_buffer_size(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
@@ -4383,6 +4974,7 @@ size_t envoy_dynamic_module_callback_network_filter_get_read_buffer_size(
  * current callback.
  * @return true if the buffer is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result_buffer_vector);
@@ -4397,6 +4989,7 @@ bool envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @return the number of chunks in the write buffer. 0 if the buffer is not available or empty.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_network_filter_get_write_buffer_chunks_size(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
@@ -4408,6 +5001,7 @@ size_t envoy_dynamic_module_callback_network_filter_get_write_buffer_chunks_size
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @return the total size of the write buffer. 0 if the buffer is not available or empty.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_network_filter_get_write_buffer_size(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
@@ -4427,6 +5021,7 @@ size_t envoy_dynamic_module_callback_network_filter_get_write_buffer_size(
  * current callback.
  * @return true if the buffer is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_get_write_buffer_chunks(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result_buffer_vector);
@@ -4439,6 +5034,7 @@ bool envoy_dynamic_module_callback_network_filter_get_write_buffer_chunks(
  * @param length is the number of bytes to drain from the beginning of the buffer.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_drain_read_buffer(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, size_t length);
 
@@ -4450,6 +5046,7 @@ bool envoy_dynamic_module_callback_network_filter_drain_read_buffer(
  * @param length is the number of bytes to drain from the beginning of the buffer.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_drain_write_buffer(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, size_t length);
 
@@ -4461,6 +5058,7 @@ bool envoy_dynamic_module_callback_network_filter_drain_write_buffer(
  * @param data is the data to prepend owned by the module.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_prepend_read_buffer(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer data);
@@ -4473,6 +5071,7 @@ bool envoy_dynamic_module_callback_network_filter_prepend_read_buffer(
  * @param data is the data to append owned by the module.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_append_read_buffer(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer data);
@@ -4485,6 +5084,7 @@ bool envoy_dynamic_module_callback_network_filter_append_read_buffer(
  * @param data is the data to prepend owned by the module.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_prepend_write_buffer(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer data);
@@ -4497,6 +5097,7 @@ bool envoy_dynamic_module_callback_network_filter_prepend_write_buffer(
  * @param data is the data to append owned by the module.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_append_write_buffer(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer data);
@@ -4509,6 +5110,7 @@ bool envoy_dynamic_module_callback_network_filter_append_write_buffer(
  * @param data is the data to write owned by the module.
  * @param end_stream is true to half-close the connection after writing.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_filter_write(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer data, bool end_stream);
@@ -4521,6 +5123,7 @@ void envoy_dynamic_module_callback_network_filter_write(
  * @param data is the data to inject owned by the module.
  * @param end_stream is true if this is the last data.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_filter_inject_read_data(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer data, bool end_stream);
@@ -4535,6 +5138,7 @@ void envoy_dynamic_module_callback_network_filter_inject_read_data(
  * @param data is the data to inject owned by the module.
  * @param end_stream is true if this is the last data.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_filter_inject_write_data(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer data, bool end_stream);
@@ -4545,6 +5149,7 @@ void envoy_dynamic_module_callback_network_filter_inject_write_data(
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_filter_continue_reading(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
@@ -4555,6 +5160,7 @@ void envoy_dynamic_module_callback_network_filter_continue_reading(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @param close_type specifies how to close the connection.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_filter_close(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_network_connection_close_type close_type);
@@ -4566,6 +5172,7 @@ void envoy_dynamic_module_callback_network_filter_close(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @return the unique connection ID.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint64_t envoy_dynamic_module_callback_network_filter_get_connection_id(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
@@ -4578,6 +5185,7 @@ uint64_t envoy_dynamic_module_callback_network_filter_get_connection_id(
  * @param port_out is the output pointer to the port number.
  * @return true if the address is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_get_remote_address(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address_out, uint32_t* port_out);
@@ -4591,6 +5199,7 @@ bool envoy_dynamic_module_callback_network_filter_get_remote_address(
  * @param port_out is the output pointer to the port number.
  * @return true if the address is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_get_local_address(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address_out, uint32_t* port_out);
@@ -4602,6 +5211,7 @@ bool envoy_dynamic_module_callback_network_filter_get_local_address(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @return true if the connection uses SSL/TLS, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_is_ssl(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
@@ -4612,6 +5222,7 @@ bool envoy_dynamic_module_callback_network_filter_is_ssl(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @param disabled true to disable close handling, false to enable.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_filter_disable_close(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, bool disabled);
 
@@ -4623,6 +5234,7 @@ void envoy_dynamic_module_callback_network_filter_disable_close(
  * @param close_type specifies how to close the connection.
  * @param details is the close reason string owned by the module. Can be empty.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_filter_close_with_details(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_network_connection_close_type close_type,
@@ -4636,6 +5248,7 @@ void envoy_dynamic_module_callback_network_filter_close_with_details(
  * @param result_out is the output buffer where the SNI string owned by Envoy will be stored.
  * @return true if SNI is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_get_requested_server_name(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result_out);
@@ -4649,6 +5262,7 @@ bool envoy_dynamic_module_callback_network_filter_get_requested_server_name(
  * @param port_out is the output pointer to the port number.
  * @return true if the address was found and is an IP address, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_get_direct_remote_address(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address_out, uint32_t* port_out);
@@ -4660,6 +5274,7 @@ bool envoy_dynamic_module_callback_network_filter_get_direct_remote_address(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @return the count of URI SANs, or 0 if SSL is not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_network_filter_get_ssl_uri_sans_size(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
@@ -4673,6 +5288,7 @@ size_t envoy_dynamic_module_callback_network_filter_get_ssl_uri_sans_size(
  *   The module must allocate this array with at least the size returned by get_ssl_uri_sans_size.
  * @return true if the SANs were populated successfully, false if SSL is not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_get_ssl_uri_sans(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* sans_out);
@@ -4684,6 +5300,7 @@ bool envoy_dynamic_module_callback_network_filter_get_ssl_uri_sans(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @return the count of DNS SANs, or 0 if SSL is not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_network_filter_get_ssl_dns_sans_size(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
@@ -4697,6 +5314,7 @@ size_t envoy_dynamic_module_callback_network_filter_get_ssl_dns_sans_size(
  *   The module must allocate this array with at least the size returned by get_ssl_dns_sans_size.
  * @return true if the SANs were populated successfully, false if SSL is not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_get_ssl_dns_sans(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* sans_out);
@@ -4709,6 +5327,7 @@ bool envoy_dynamic_module_callback_network_filter_get_ssl_dns_sans(
  * @param result_out is the output buffer where the subject owned by Envoy will be stored.
  * @return true if SSL is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_get_ssl_subject(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result_out);
@@ -4725,6 +5344,7 @@ bool envoy_dynamic_module_callback_network_filter_get_ssl_subject(
  * @param value is the value owned by the module.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_set_filter_state_bytes(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer value);
@@ -4738,6 +5358,7 @@ bool envoy_dynamic_module_callback_network_set_filter_state_bytes(
  * @param value_out is the output buffer where the value owned by Envoy will be stored.
  * @return true if the key exists and is a bytes value, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_get_filter_state_bytes(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* value_out);
@@ -4757,6 +5378,7 @@ bool envoy_dynamic_module_callback_network_get_filter_state_bytes(
  * key, the factory fails to create the object, or the key already exists and is marked as
  * read-only.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_set_filter_state_typed(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer value);
@@ -4776,6 +5398,7 @@ bool envoy_dynamic_module_callback_network_set_filter_state_typed(
  * they are guaranteed to be valid until the end of the current event hook unless the setter
  * callback is called.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_get_filter_state_typed(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* value_out);
@@ -4792,6 +5415,7 @@ bool envoy_dynamic_module_callback_network_get_filter_state_typed(
  * @param key is the key owned by the module.
  * @param value is the string value owned by the module.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_set_dynamic_metadata_string(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_namespace,
@@ -4812,6 +5436,7 @@ void envoy_dynamic_module_callback_network_set_dynamic_metadata_string(
  * guaranteed to be valid until the end of the current event hook unless the setter callback is
  * called.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_get_dynamic_metadata_string(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_namespace,
@@ -4827,6 +5452,7 @@ bool envoy_dynamic_module_callback_network_get_dynamic_metadata_string(
  * @param key is the key owned by the module.
  * @param value is the number value of the dynamic metadata to be set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_set_dynamic_metadata_number(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_namespace,
@@ -4843,6 +5469,7 @@ void envoy_dynamic_module_callback_network_set_dynamic_metadata_number(
  * @param result is the output pointer to the number value of the dynamic metadata.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_get_dynamic_metadata_number(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_namespace,
@@ -4858,6 +5485,7 @@ bool envoy_dynamic_module_callback_network_get_dynamic_metadata_number(
  * @param key is the key owned by the module.
  * @param value is the bool value of the dynamic metadata to be set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_set_dynamic_metadata_bool(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_namespace,
@@ -4874,6 +5502,7 @@ void envoy_dynamic_module_callback_network_set_dynamic_metadata_bool(
  * @param result is the output pointer to the bool value of the dynamic metadata.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_get_dynamic_metadata_bool(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_namespace,
@@ -4893,6 +5522,7 @@ bool envoy_dynamic_module_callback_network_get_dynamic_metadata_bool(
  * may be null only when entries_size is zero.
  * @param entries_size is the number of entries in the array.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_set_dynamic_metadata_string_batch(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_namespace,
@@ -4910,6 +5540,7 @@ void envoy_dynamic_module_callback_network_set_dynamic_metadata_string_batch(
  * @return true if the struct was merged, false if the buffer does not parse as a
  * google.protobuf.Struct.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_set_dynamic_metadata_struct(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_namespace,
@@ -4927,6 +5558,7 @@ bool envoy_dynamic_module_callback_network_set_dynamic_metadata_struct(
  * @return true if the entry was set, false if the buffer does not parse as a google.protobuf.Any
  * with a type URL.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_set_dynamic_typed_metadata(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_namespace,
@@ -4951,6 +5583,7 @@ bool envoy_dynamic_module_callback_network_set_dynamic_typed_metadata(
  * @return envoy_dynamic_module_type_http_callout_init_result is the result of the callout
  * initialization.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_http_callout_init_result
 envoy_dynamic_module_callback_network_filter_http_callout(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, uint64_t* callout_id_out,
@@ -4972,6 +5605,7 @@ envoy_dynamic_module_callback_network_filter_http_callout(
  * filter_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_network_filter_config_define_counter(
     envoy_dynamic_module_type_network_filter_config_envoy_ptr config_envoy_ptr,
@@ -4986,6 +5620,7 @@ envoy_dynamic_module_callback_network_filter_config_define_counter(
  * @param value is the value to increment the counter by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_network_filter_increment_counter(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, size_t id, uint64_t value);
@@ -5000,6 +5635,7 @@ envoy_dynamic_module_callback_network_filter_increment_counter(
  * @param gauge_id_ptr where the opaque ID that represents a unique metric will be stored.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_network_filter_config_define_gauge(
     envoy_dynamic_module_type_network_filter_config_envoy_ptr config_envoy_ptr,
@@ -5014,6 +5650,7 @@ envoy_dynamic_module_callback_network_filter_config_define_gauge(
  * @param value is the value to set the gauge to.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_network_filter_set_gauge(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, size_t id, uint64_t value);
 
@@ -5026,6 +5663,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_network_f
  * @param value is the value to increase the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_network_filter_increment_gauge(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, size_t id, uint64_t value);
@@ -5039,6 +5677,7 @@ envoy_dynamic_module_callback_network_filter_increment_gauge(
  * @param value is the value to decrease the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_network_filter_decrement_gauge(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, size_t id, uint64_t value);
@@ -5053,6 +5692,7 @@ envoy_dynamic_module_callback_network_filter_decrement_gauge(
  * @param histogram_id_ptr where the opaque ID that represents a unique metric will be stored.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_network_filter_config_define_histogram(
     envoy_dynamic_module_type_network_filter_config_envoy_ptr config_envoy_ptr,
@@ -5067,6 +5707,7 @@ envoy_dynamic_module_callback_network_filter_config_define_histogram(
  * @param value is the value to record in the histogram.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_network_filter_record_histogram_value(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, size_t id, uint64_t value);
@@ -5084,6 +5725,7 @@ envoy_dynamic_module_callback_network_filter_record_histogram_value(
  * @param value is the value to increment the counter by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_network_filter_config_increment_counter(
     envoy_dynamic_module_type_network_filter_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -5102,6 +5744,7 @@ envoy_dynamic_module_callback_network_filter_config_increment_counter(
  * @param value is the value to increase the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_network_filter_config_increment_gauge(
     envoy_dynamic_module_type_network_filter_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -5120,6 +5763,7 @@ envoy_dynamic_module_callback_network_filter_config_increment_gauge(
  * @param value is the value to decrease the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_network_filter_config_decrement_gauge(
     envoy_dynamic_module_type_network_filter_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -5138,6 +5782,7 @@ envoy_dynamic_module_callback_network_filter_config_decrement_gauge(
  * @param value is the value to set the gauge to.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_network_filter_config_set_gauge(
     envoy_dynamic_module_type_network_filter_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -5156,6 +5801,7 @@ envoy_dynamic_module_callback_network_filter_config_set_gauge(
  * @param value is the value to record in the histogram.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_network_filter_config_record_histogram_value(
     envoy_dynamic_module_type_network_filter_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -5179,6 +5825,7 @@ envoy_dynamic_module_callback_network_filter_config_record_histogram_value(
  * @return true if the counts were retrieved successfully, false otherwise (e.g., cluster not
  * found).
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_get_cluster_host_count(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer cluster_name, uint32_t priority, size_t* total_count,
@@ -5193,6 +5840,7 @@ bool envoy_dynamic_module_callback_network_filter_get_cluster_host_count(
  * @param port_out is the output pointer to the port number.
  * @return true if the upstream host is set and has an IP address, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_get_upstream_host_address(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address_out, uint32_t* port_out);
@@ -5205,6 +5853,7 @@ bool envoy_dynamic_module_callback_network_filter_get_upstream_host_address(
  * @param hostname_out is the output buffer where the hostname string owned by Envoy will be stored.
  * @return true if the upstream host is set and has a hostname, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_get_upstream_host_hostname(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* hostname_out);
@@ -5218,6 +5867,7 @@ bool envoy_dynamic_module_callback_network_filter_get_upstream_host_hostname(
  * be stored.
  * @return true if the upstream host is set, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_get_upstream_host_cluster(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* cluster_name_out);
@@ -5229,6 +5879,7 @@ bool envoy_dynamic_module_callback_network_filter_get_upstream_host_cluster(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @return true if an upstream host is set, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_has_upstream_host(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
@@ -5238,8 +5889,223 @@ bool envoy_dynamic_module_callback_network_filter_has_upstream_host(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @return the upstream connection ID, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint64_t envoy_dynamic_module_callback_network_filter_get_upstream_connection_id(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
+
+// ---------------------- Stream Info Reporting Callbacks ----------------------
+//
+// A terminal network filter that reaches its upstream itself, rather than through an Envoy upstream
+// connection, reports that upstream and the outcome of the connection with these callbacks. They
+// set fields of the connection's stream info so that access logs show them as they do for the TCP
+// proxy. They cannot set the upstream TLS information. A filter ahead of a TCP proxy should not
+// report the upstream or the wire bytes, because the TCP proxy sets those fields itself. Envoy
+// writes the TcpConnectionEnd access log when it destroys the connection soon after the close
+// event, so the module reports by the time it handles that event. Calls made before
+// envoy_dynamic_module_on_network_filter_new_connection have no effect and return false.
+
+/**
+ * envoy_dynamic_module_callback_network_filter_set_upstream_host is called by the module to set
+ * the upstream host of the connection to the given address, as a host of the given cluster.
+ *
+ * Envoy sets the host on the read filter callbacks, which the upstream host getters read, and on
+ * the stream info together with the upstream remote address and the upstream cluster. It also adds
+ * the host to the upstream hosts attempted, so the module calls this once for each attempt. A host
+ * of the cluster with the same address is reused with its hostname and metadata. Otherwise Envoy
+ * creates a host without a hostname, which counts toward the transport socket match statistics of
+ * the cluster. The hosts of the cluster are not changed.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @param cluster_name is the name of the cluster. The buffer is owned by the module.
+ * @param address is the IP address of the host, without brackets for IPv6. The buffer is owned by
+ * the module.
+ * @param port is the port of the host.
+ * @return true if the upstream host was set, false if the cluster does not exist, the address is
+ * not a valid IP address or the port is above 65535.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_set_upstream_host(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer cluster_name,
+    envoy_dynamic_module_type_module_buffer address, uint32_t port);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_set_upstream_cluster is called by the module to set
+ * the upstream cluster of the connection, for example when no host of the cluster was available.
+ * envoy_dynamic_module_callback_network_filter_set_upstream_host sets it as well.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @param cluster_name is the name of the cluster. The buffer is owned by the module.
+ * @return true if the upstream cluster was set, false if the cluster does not exist.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_set_upstream_cluster(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer cluster_name);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_set_upstream_local_address is called by the module
+ * to set the local address of its connection to the upstream.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @param address is the local IP address, without brackets for IPv6. The buffer is owned by the
+ * module.
+ * @param port is the local port.
+ * @return true if the local address was set, false if the address is not a valid IP address or the
+ * port is above 65535.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_set_upstream_local_address(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer address, uint32_t port);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_set_upstream_transport_failure_reason is called by
+ * the module to set why its connection to the upstream failed, such as a failed TLS handshake.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @param reason is the reason owned by the module. Its pointer may be null only when its length is
+ * zero.
+ * @return true if the reason was set, false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_set_upstream_transport_failure_reason(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer reason);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_set_upstream_local_close_reason is called by the
+ * module to set why it closed its connection to the upstream.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @param reason is the reason owned by the module. Its pointer may be null only when its length is
+ * zero.
+ * @return true if the reason was set, false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_set_upstream_local_close_reason(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer reason);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_set_upstream_detected_close_type is called by the
+ * module to set how its connection to the upstream was closed.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @param close_type is how the connection was closed.
+ * @return true if the close type was set, false if it is not a known close type.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_set_upstream_detected_close_type(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_detected_close_type close_type);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_set_upstream_request_attempt_count is called by the
+ * module to set how many times it tried to connect to the upstream.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @param attempt_count is the number of attempts.
+ * @return true if the attempt count was set, false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_set_upstream_request_attempt_count(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, uint32_t attempt_count);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_record_upstream_timing is called by the module to
+ * record that an event of its connection to the upstream happened now. A later record of an event
+ * replaces the earlier one.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @param event is the event that happened.
+ * @return true if the event was recorded, false if it is not a known event.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_record_upstream_timing(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_upstream_timing_event event);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_add_upstream_wire_bytes is called by the module to
+ * add to the upstream wire bytes of the connection. The module reports the payload bytes without
+ * transport overhead such as TLS, as the TCP proxy counts them, and reports them as they move, so
+ * that periodic access logs see them.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @param bytes_received is the number of bytes received from the upstream.
+ * @param bytes_sent is the number of bytes sent to the upstream.
+ * @return true if the bytes were added, false if the connection has no upstream bytes meter.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_add_upstream_wire_bytes(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, uint64_t bytes_received,
+    uint64_t bytes_sent);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_add_downstream_wire_bytes is called by the module
+ * to add to the downstream wire bytes of the connection, and creates its downstream bytes meter if
+ * there is none. The module reports the bytes it reads from and writes to the downstream, as the
+ * TCP proxy counts them, and reports them as they move, so that periodic access logs see them.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @param bytes_received is the number of bytes received from the downstream.
+ * @param bytes_sent is the number of bytes sent to the downstream.
+ * @return true if the bytes were added, false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_add_downstream_wire_bytes(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, uint64_t bytes_received,
+    uint64_t bytes_sent);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_set_response_flag is called by the module to set a
+ * response flag of the connection, such as UpstreamConnectionFailure when it could not connect to
+ * the upstream.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @param flag is the response flag to set.
+ * @return true if the flag was set, false if it is not a known flag.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_set_response_flag(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_response_flag flag);
+
+/**
+ * envoy_dynamic_module_callback_network_filter_add_custom_flag is called by the module to add a
+ * custom flag that marks a noteworthy event of the connection. Multiple flags are joined with
+ * commas.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @param flag is the flag owned by the module. It must not be empty, contain whitespace or be the
+ * short name of a response flag.
+ * @return true if the flag was added, false if it is not a valid flag.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_add_custom_flag(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer flag);
+
+// ---------------------- Access Log Callbacks ---------------------------------
+
+/**
+ * envoy_dynamic_module_callback_network_filter_flush_access_log is called by the module to flush
+ * the access logs configured on the filter, using the given access log type, for example
+ * TcpUpstreamConnected once it has connected to the upstream. The access loggers run before this
+ * returns, including a dynamic module access logger configured on the filter. A TcpPeriodic flush
+ * also snapshots the bytes meters, like the flushes at access_log_flush_interval.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
+ * @param access_log_type is the access log type, TcpUpstreamConnected or TcpPeriodic.
+ * @return true if the type is TcpUpstreamConnected or TcpPeriodic, even when the filter has no
+ * access logs, false if the type is another one or the call is made before
+ * envoy_dynamic_module_on_network_filter_new_connection.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_network_filter_flush_access_log(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_access_log_type access_log_type);
 
 // ---------------------- StartTLS Support Callbacks ---------------------------
 
@@ -5251,10 +6117,15 @@ uint64_t envoy_dynamic_module_callback_network_filter_get_upstream_connection_id
  * downstream connection's transport socket is of startTLS type. At the moment it is the only
  * transport socket type which can be programmatically converted from non-secure to secure mode.
  *
+ * Before the first switch the connection writes the clear-text bytes it still buffers, so this
+ * call can run the module's connection event and write buffer watermark hooks, and close the
+ * connection before it returns. A false return means that no switch happened and is final when
+ * the connection was closed. See Network::Connection::startSecureTransport() for every case.
+ *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
- * @return true if the downstream transport was successfully converted to secure mode, false
- * otherwise.
+ * @return true if secure transport is active on the downstream connection when this call returns.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_start_downstream_secure_transport(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
@@ -5267,10 +6138,15 @@ bool envoy_dynamic_module_callback_network_filter_start_downstream_secure_transp
  * it is the only transport socket type which can be programmatically converted from non-secure
  * mode to secure mode.
  *
+ * Before the first switch the upstream connection writes the clear-text bytes it still buffers,
+ * so this call can run connection callbacks, which may reach the module's hooks, and close the
+ * upstream connection before it returns. A false return means that no switch happened and is final
+ * when the connection was closed. See Network::Connection::startSecureTransport() for every case.
+ *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
- * @return true if the upstream transport was successfully converted to secure mode, false
- * otherwise.
+ * @return true if secure transport is active on the upstream connection when this call returns.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_start_upstream_secure_transport(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
@@ -5283,6 +6159,7 @@ bool envoy_dynamic_module_callback_network_filter_start_upstream_secure_transpor
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @return the current connection state (Open, Closing, or Closed).
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_network_connection_state
 envoy_dynamic_module_callback_network_filter_get_connection_state(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
@@ -5305,6 +6182,7 @@ envoy_dynamic_module_callback_network_filter_get_connection_state(
  * @param disable is true to disable reading, false to enable reading.
  * @return the status indicating the outcome of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_network_read_disable_status
 envoy_dynamic_module_callback_network_filter_read_disable(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, bool disable);
@@ -5316,6 +6194,7 @@ envoy_dynamic_module_callback_network_filter_read_disable(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @return true if reading is enabled, false if reading is disabled.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_read_enabled(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
@@ -5328,6 +6207,7 @@ bool envoy_dynamic_module_callback_network_filter_read_enabled(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @return true if half-close semantics are enabled, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_is_half_close_enabled(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
@@ -5341,6 +6221,7 @@ bool envoy_dynamic_module_callback_network_filter_is_half_close_enabled(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @param enabled is true to enable half-close semantics, false to disable.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_filter_enable_half_close(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, bool enabled);
 
@@ -5351,6 +6232,7 @@ void envoy_dynamic_module_callback_network_filter_enable_half_close(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @return the current buffer limit in bytes.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint32_t envoy_dynamic_module_callback_network_filter_get_buffer_limit(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
@@ -5367,6 +6249,7 @@ uint32_t envoy_dynamic_module_callback_network_filter_get_buffer_limit(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @param limit is the buffer limit in bytes.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_filter_set_buffer_limits(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr, uint32_t limit);
 
@@ -5377,6 +6260,7 @@ void envoy_dynamic_module_callback_network_filter_set_buffer_limits(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @return true if the connection is above the high watermark, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_above_high_watermark(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
@@ -5387,6 +6271,9 @@ bool envoy_dynamic_module_callback_network_filter_above_high_watermark(
  * new network filter scheduler. The scheduler is used to dispatch network filter operations from
  * any thread including the ones managed by the module.
  *
+ * This must only be called on the worker thread that processes the connection, i.e. from within
+ * the network filter callbacks. Only the returned scheduler can be used from any thread.
+ *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object of the
  * corresponding network filter.
  * @return envoy_dynamic_module_type_network_filter_scheduler_module_ptr is the pointer to the
@@ -5396,6 +6283,7 @@ bool envoy_dynamic_module_callback_network_filter_above_high_watermark(
  * envoy_dynamic_module_callback_network_filter_scheduler_delete when it is no longer needed.
  * See the comment on envoy_dynamic_module_type_network_filter_scheduler_module_ptr.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_network_filter_scheduler_module_ptr
 envoy_dynamic_module_callback_network_filter_scheduler_new(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
@@ -5418,6 +6306,7 @@ envoy_dynamic_module_callback_network_filter_scheduler_new(
  * @param event_id is the ID of the event. This can be used to differentiate between multiple
  * events scheduled to the same filter. It can be any module-defined value.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_filter_scheduler_commit(
     envoy_dynamic_module_type_network_filter_scheduler_module_ptr scheduler_module_ptr,
     uint64_t event_id);
@@ -5430,6 +6319,7 @@ void envoy_dynamic_module_callback_network_filter_scheduler_commit(
  * @param scheduler_module_ptr is the pointer to the network filter scheduler created by
  * envoy_dynamic_module_callback_network_filter_scheduler_new.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_filter_scheduler_delete(
     envoy_dynamic_module_type_network_filter_scheduler_module_ptr scheduler_module_ptr);
 
@@ -5439,6 +6329,9 @@ void envoy_dynamic_module_callback_network_filter_scheduler_delete(
  * filter configuration operations to the main thread from any thread including the ones managed by
  * the module.
  *
+ * This must only be called on the main thread, e.g. during the filter config creation or from the
+ * main thread hooks. Only the returned scheduler can be used from any thread.
+ *
  * @param filter_config_envoy_ptr is the pointer to the DynamicModuleNetworkFilterConfig object.
  * @return envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr is the pointer to
  * the created network filter configuration scheduler.
@@ -5447,6 +6340,7 @@ void envoy_dynamic_module_callback_network_filter_scheduler_delete(
  * envoy_dynamic_module_callback_network_filter_config_scheduler_delete when it is no longer needed.
  * See the comment on envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr
 envoy_dynamic_module_callback_network_filter_config_scheduler_new(
     envoy_dynamic_module_type_network_filter_config_envoy_ptr filter_config_envoy_ptr);
@@ -5459,6 +6353,7 @@ envoy_dynamic_module_callback_network_filter_config_scheduler_new(
  * @param scheduler_module_ptr is the pointer to the network filter configuration scheduler created
  * by envoy_dynamic_module_callback_network_filter_config_scheduler_new.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_filter_config_scheduler_delete(
     envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr scheduler_module_ptr);
 
@@ -5476,9 +6371,34 @@ void envoy_dynamic_module_callback_network_filter_config_scheduler_delete(
  * @param event_id is the ID of the event. This can be used to differentiate between multiple
  * events scheduled to the same filter configuration. It can be any module-defined value.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_network_filter_config_scheduler_commit(
     envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr scheduler_module_ptr,
     uint64_t event_id);
+
+// --------------------- Network Filter Callbacks - Load Shed Points ---------------
+
+/**
+ * envoy_dynamic_module_callback_network_filter_config_get_load_shed_point is called by the module
+ * to get a load shed point of the overload manager by name. The module checks it with
+ * envoy_dynamic_module_callback_load_shed_point_should_shed_load to shed load at its own point of
+ * the connection processing.
+ *
+ * See envoy_dynamic_module_type_load_shed_point_envoy_ptr for the hooks that can call this. A
+ * module typically gets the load shed points it uses once in
+ * envoy_dynamic_module_on_network_filter_config_new.
+ *
+ * @param filter_config_envoy_ptr is the pointer to the DynamicModuleNetworkFilterConfig object.
+ * @param name is the name of the load shed point.
+ * @return the load shed point, or nullptr if the overload manager has no load shed point with the
+ * name or the listener of the filter bypasses the overload manager. Filters of a filter chain that
+ * FCDS delivers do not see the bypass and get the load shed point.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+envoy_dynamic_module_type_load_shed_point_envoy_ptr
+envoy_dynamic_module_callback_network_filter_config_get_load_shed_point(
+    envoy_dynamic_module_type_network_filter_config_envoy_ptr filter_config_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer name);
 
 // --------------------- Network Filter Callbacks - Misc ---------------
 
@@ -5490,6 +6410,7 @@ void envoy_dynamic_module_callback_network_filter_config_scheduler_commit(
  * corresponding network filter.
  * @return the worker index assigned to the current network filter.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint32_t envoy_dynamic_module_callback_network_filter_get_worker_index(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr);
 
@@ -5507,6 +6428,7 @@ uint32_t envoy_dynamic_module_callback_network_filter_get_worker_index(
  *
  * Note: currently, not all attributes are implemented.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_get_attribute_string(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id,
@@ -5526,6 +6448,7 @@ bool envoy_dynamic_module_callback_network_filter_get_attribute_string(
  *
  * Note: currently, not all attributes are implemented.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_get_attribute_int(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id, uint64_t* result);
@@ -5544,6 +6467,7 @@ bool envoy_dynamic_module_callback_network_filter_get_attribute_int(
  *
  * Note: currently, not all attributes are implemented.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_get_attribute_bool(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id, bool* result);
@@ -5789,7 +6713,8 @@ void envoy_dynamic_module_on_listener_filter_config_scheduled(
 
 /**
  * envoy_dynamic_module_on_listener_filter_http_callout_done is called when the HTTP callout
- * response is received initiated by a listener filter.
+ * response is received initiated by a listener filter. Envoy reports a failure of a callout in
+ * flight from a later callback on the same thread.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object of the
  * corresponding listener filter.
@@ -5833,6 +6758,7 @@ void envoy_dynamic_module_on_listener_filter_http_callout_done(
  *
  * The returned data is owned by Envoy and valid until the end of the callback.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_buffer_chunk(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* chunk_out);
@@ -5845,6 +6771,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_buffer_chunk(
  * @param length is the number of bytes to drain from the beginning of the buffer.
  * @return true if the drain was successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_drain_buffer(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr, size_t length);
 
@@ -5857,6 +6784,7 @@ bool envoy_dynamic_module_callback_listener_filter_drain_buffer(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object.
  * @param protocol is the protocol string owned by the module.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_listener_filter_set_detected_transport_protocol(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer protocol);
@@ -5868,6 +6796,7 @@ void envoy_dynamic_module_callback_listener_filter_set_detected_transport_protoc
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object.
  * @param name is the server name string owned by the module.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_listener_filter_set_requested_server_name(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer name);
@@ -5880,6 +6809,7 @@ void envoy_dynamic_module_callback_listener_filter_set_requested_server_name(
  * @param protocols is an array of protocol name buffers owned by the module.
  * @param protocols_count is the number of protocols.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_listener_filter_set_requested_application_protocols(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer* protocols, size_t protocols_count);
@@ -5891,6 +6821,7 @@ void envoy_dynamic_module_callback_listener_filter_set_requested_application_pro
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object.
  * @param hash is the hash string owned by the module.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_listener_filter_set_ja3_hash(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer hash);
@@ -5902,6 +6833,7 @@ void envoy_dynamic_module_callback_listener_filter_set_ja3_hash(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object.
  * @param hash is the hash string owned by the module.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_listener_filter_set_ja4_hash(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer hash);
@@ -5917,6 +6849,7 @@ void envoy_dynamic_module_callback_listener_filter_set_ja4_hash(
  * @param result_out is the output buffer where the SNI string owned by Envoy will be stored.
  * @return true if SNI is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_requested_server_name(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result_out);
@@ -5930,6 +6863,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_requested_server_name(
  * @param result_out is the output buffer where the protocol string owned by Envoy will be stored.
  * @return true if the transport protocol is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_detected_transport_protocol(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result_out);
@@ -5942,6 +6876,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_detected_transport_protoc
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object.
  * @return the count of application protocols, or 0 if none are available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_listener_filter_get_requested_application_protocols_size(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr);
 
@@ -5957,6 +6892,7 @@ size_t envoy_dynamic_module_callback_listener_filter_get_requested_application_p
  *   get_requested_application_protocols_size.
  * @return true if the protocols were populated successfully, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_requested_application_protocols(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* protocols_out);
@@ -5969,6 +6905,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_requested_application_pro
  * @param result_out is the output buffer where the `JA3` hash string owned by Envoy will be stored.
  * @return true if the `JA3` hash is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_ja3_hash(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result_out);
@@ -5981,6 +6918,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_ja3_hash(
  * @param result_out is the output buffer where the `JA4` hash string owned by Envoy will be stored.
  * @return true if the `JA4` hash is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_ja4_hash(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result_out);
@@ -5992,6 +6930,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_ja4_hash(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object.
  * @return true if SSL/TLS connection information is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_is_ssl(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr);
 
@@ -6002,6 +6941,7 @@ bool envoy_dynamic_module_callback_listener_filter_is_ssl(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object.
  * @return the count of URI SANs, or 0 if SSL is not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_listener_filter_get_ssl_uri_sans_size(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr);
 
@@ -6015,6 +6955,7 @@ size_t envoy_dynamic_module_callback_listener_filter_get_ssl_uri_sans_size(
  *   The module must allocate this array with at least the size returned by get_ssl_uri_sans_size.
  * @return true if the SANs were populated successfully, false if SSL is not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_ssl_uri_sans(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* sans_out);
@@ -6026,6 +6967,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_ssl_uri_sans(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object.
  * @return the count of DNS SANs, or 0 if SSL is not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_listener_filter_get_ssl_dns_sans_size(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr);
 
@@ -6039,6 +6981,7 @@ size_t envoy_dynamic_module_callback_listener_filter_get_ssl_dns_sans_size(
  *   The module must allocate this array with at least the size returned by get_ssl_dns_sans_size.
  * @return true if the SANs were populated successfully, false if SSL is not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_ssl_dns_sans(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* sans_out);
@@ -6051,6 +6994,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_ssl_dns_sans(
  * @param result_out is the output buffer where the subject owned by Envoy will be stored.
  * @return true if SSL is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_ssl_subject(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result_out);
@@ -6066,6 +7010,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_ssl_subject(
  * @param port_out is the output pointer to the port number.
  * @return true if the address was found and is an IP address, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_remote_address(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address_out, uint32_t* port_out);
@@ -6080,6 +7025,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_remote_address(
  * @param port_out is the output pointer to the port number.
  * @return true if the address was found and is an IP address, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_direct_remote_address(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address_out, uint32_t* port_out);
@@ -6093,6 +7039,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_direct_remote_address(
  * @param port_out is the output pointer to the port number.
  * @return true if the address was found and is an IP address, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_local_address(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address_out, uint32_t* port_out);
@@ -6106,6 +7053,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_local_address(
  * @param port_out is the output pointer to the port number.
  * @return true if the address was found and is an IP address, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_direct_local_address(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address_out, uint32_t* port_out);
@@ -6120,6 +7068,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_direct_local_address(
  * @param port_out is the output pointer to the port number.
  * @return true if the original destination address was found and is an IP address, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_original_dst(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address_out, uint32_t* port_out);
@@ -6131,6 +7080,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_original_dst(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object.
  * @return the address type for the current socket.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_address_type
 envoy_dynamic_module_callback_listener_filter_get_address_type(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr);
@@ -6143,6 +7093,7 @@ envoy_dynamic_module_callback_listener_filter_get_address_type(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object.
  * @return true if the local address has been restored, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_is_local_address_restored(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr);
 
@@ -6156,6 +7107,7 @@ bool envoy_dynamic_module_callback_listener_filter_is_local_address_restored(
  * @param is_ipv6 true if the address is IPv6, false for IPv4.
  * @return true if successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_set_remote_address(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer address, uint32_t port, bool is_ipv6);
@@ -6170,6 +7122,7 @@ bool envoy_dynamic_module_callback_listener_filter_set_remote_address(
  * @param is_ipv6 true if the address is IPv6, false for IPv4.
  * @return true if successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_restore_local_address(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer address, uint32_t port, bool is_ipv6);
@@ -6180,10 +7133,20 @@ bool envoy_dynamic_module_callback_listener_filter_restore_local_address(
  * envoy_dynamic_module_callback_listener_filter_continue_filter_chain is called by the module to
  * continue the filter chain after returning StopIteration.
  *
+ * A continue from inside envoy_dynamic_module_on_listener_filter_on_accept or _on_data takes effect
+ * after that hook returns, and the other callbacks keep working until then, while the runtime
+ * guard envoy.reloadable_features.listener_filter_reentrant_continue_guard is on. A continue from
+ * inside _on_close has no effect. A continue with success from any other hook, such as
+ * envoy_dynamic_module_on_listener_filter_scheduled or
+ * envoy_dynamic_module_on_listener_filter_http_callout_done, takes effect at once and may hand the
+ * socket over to the new connection, so from then on the callbacks that read or change the socket,
+ * the stream info, the filter state or the dynamic metadata return their failure value.
+ *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object.
  * @param success is true if the filter execution was successful, false if the connection should
  * be closed.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_listener_filter_continue_filter_chain(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr, bool success);
 
@@ -6194,6 +7157,7 @@ void envoy_dynamic_module_callback_listener_filter_continue_filter_chain(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object.
  * @param use_original_dst indicates whether to enable original destination handling.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_listener_filter_use_original_dst(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr, bool use_original_dst);
 
@@ -6205,6 +7169,7 @@ void envoy_dynamic_module_callback_listener_filter_use_original_dst(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object.
  * @param details is the optional termination reason string owned by the module. Can be empty.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_listener_filter_close_socket(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer details);
@@ -6218,6 +7183,7 @@ void envoy_dynamic_module_callback_listener_filter_close_socket(
  * @param data is the data to write owned by the module.
  * @return the number of bytes written, or -1 if the write failed or callbacks are not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 int64_t envoy_dynamic_module_callback_listener_filter_write_to_socket(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer data);
@@ -6231,6 +7197,7 @@ int64_t envoy_dynamic_module_callback_listener_filter_write_to_socket(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object.
  * @return the socket file descriptor, or -1 if the socket is not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 int64_t envoy_dynamic_module_callback_listener_filter_get_socket_fd(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr);
 
@@ -6244,6 +7211,7 @@ int64_t envoy_dynamic_module_callback_listener_filter_get_socket_fd(
  * @param value is the integer value for the socket option.
  * @return true if the socket option was set successfully, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_set_socket_option_int(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr, int64_t level,
     int64_t name, int64_t value);
@@ -6258,6 +7226,7 @@ bool envoy_dynamic_module_callback_listener_filter_set_socket_option_int(
  * @param value is the byte buffer value for the socket option.
  * @return true if the socket option was set successfully, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_set_socket_option_bytes(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr, int64_t level,
     int64_t name, envoy_dynamic_module_type_module_buffer value);
@@ -6273,6 +7242,7 @@ bool envoy_dynamic_module_callback_listener_filter_set_socket_option_bytes(
  * @param value_out is the pointer to store the retrieved integer value.
  * @return true if the option was retrieved successfully, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_socket_option_int(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr, int64_t level,
     int64_t name, int64_t* value_out);
@@ -6291,6 +7261,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_socket_option_int(
  * @param actual_size_out is the pointer to store the actual size of the option value.
  * @return true if the option was retrieved successfully, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_socket_option_bytes(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr, int64_t level,
     int64_t name, char* value_out, size_t value_size, size_t* actual_size_out);
@@ -6306,6 +7277,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_socket_option_bytes(
  * @param value is the value string owned by the module.
  * @return true if the operation was successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_set_filter_state(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer value);
@@ -6319,6 +7291,7 @@ bool envoy_dynamic_module_callback_listener_filter_set_filter_state(
  * @param value_out is the output buffer where the value owned by Envoy will be stored.
  * @return true if the value was found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_filter_state(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* value_out);
@@ -6338,6 +7311,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_filter_state(
  * @return true if the operation was successful, false if the filter state is not accessible, no
  * ObjectFactory is registered for the key, or the factory fails to create the object.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_set_filter_state_typed(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer value);
@@ -6354,6 +7328,7 @@ bool envoy_dynamic_module_callback_listener_filter_set_filter_state_typed(
  * @return true if the value was found and serialized, false if the key does not exist, the object
  * does not support serialization, or the filter state is not accessible.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_filter_state_typed(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* value_out);
@@ -6367,6 +7342,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_filter_state_typed(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object.
  * @param reason is the reason string owned by the module.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_listener_filter_set_downstream_transport_failure_reason(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer reason);
@@ -6378,6 +7354,7 @@ void envoy_dynamic_module_callback_listener_filter_set_downstream_transport_fail
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object.
  * @return the start time in milliseconds since Unix epoch.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint64_t envoy_dynamic_module_callback_listener_filter_get_connection_start_time_ms(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr);
 
@@ -6396,6 +7373,7 @@ uint64_t envoy_dynamic_module_callback_listener_filter_get_connection_start_time
  * guaranteed to be valid until the end of the current event hook unless the setter callback is
  * called.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_dynamic_metadata_string(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_namespace,
@@ -6411,6 +7389,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_dynamic_metadata_string(
  * @param key is the key of the metadata field.
  * @param value is the string value to set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_listener_filter_set_dynamic_metadata_string(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_namespace,
@@ -6426,6 +7405,7 @@ void envoy_dynamic_module_callback_listener_filter_set_dynamic_metadata_string(
  * @param result is the output pointer to the number value of the dynamic metadata.
  * @return true if the metadata was found and is a number type, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_dynamic_metadata_number(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_namespace,
@@ -6441,6 +7421,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_dynamic_metadata_number(
  * @param key is the key of the metadata field.
  * @param value is the number value to set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_listener_filter_set_dynamic_metadata_number(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_namespace,
@@ -6461,6 +7442,7 @@ void envoy_dynamic_module_callback_listener_filter_set_dynamic_metadata_number(
  * may be null only when entries_size is zero.
  * @param entries_size is the number of entries in the array.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_listener_filter_set_dynamic_metadata_string_batch(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_namespace,
@@ -6479,6 +7461,7 @@ void envoy_dynamic_module_callback_listener_filter_set_dynamic_metadata_string_b
  * @return true if the struct was merged, false if the dynamic metadata is not accessible or the
  * buffer does not parse as a google.protobuf.Struct.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_set_dynamic_metadata_struct(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_namespace,
@@ -6496,6 +7479,7 @@ bool envoy_dynamic_module_callback_listener_filter_set_dynamic_metadata_struct(
  * @return true if the entry was set, false if the dynamic metadata is not accessible or the buffer
  * does not parse as a google.protobuf.Any with a type URL.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_set_dynamic_typed_metadata(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_namespace,
@@ -6508,6 +7492,7 @@ bool envoy_dynamic_module_callback_listener_filter_set_dynamic_typed_metadata(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object.
  * @return the maximum number of bytes to read.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_listener_filter_max_read_bytes(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr);
 
@@ -6525,6 +7510,7 @@ size_t envoy_dynamic_module_callback_listener_filter_max_read_bytes(
  * filter_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_listener_filter_config_define_counter(
     envoy_dynamic_module_type_listener_filter_config_envoy_ptr config_envoy_ptr,
@@ -6539,6 +7525,7 @@ envoy_dynamic_module_callback_listener_filter_config_define_counter(
  * @param value is the value to increment the counter by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_listener_filter_increment_counter(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr, size_t id,
@@ -6554,6 +7541,7 @@ envoy_dynamic_module_callback_listener_filter_increment_counter(
  * @param gauge_id_ptr where the opaque ID that represents a unique metric will be stored.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_listener_filter_config_define_gauge(
     envoy_dynamic_module_type_listener_filter_config_envoy_ptr config_envoy_ptr,
@@ -6568,6 +7556,7 @@ envoy_dynamic_module_callback_listener_filter_config_define_gauge(
  * @param value is the value to set the gauge to.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_listener_filter_set_gauge(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr, size_t id,
     uint64_t value);
@@ -6581,6 +7570,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_listener_
  * @param value is the value to increase the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_listener_filter_increment_gauge(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr, size_t id,
@@ -6595,6 +7585,7 @@ envoy_dynamic_module_callback_listener_filter_increment_gauge(
  * @param value is the value to decrease the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_listener_filter_decrement_gauge(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr, size_t id,
@@ -6610,6 +7601,7 @@ envoy_dynamic_module_callback_listener_filter_decrement_gauge(
  * @param histogram_id_ptr where the opaque ID that represents a unique metric will be stored.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_listener_filter_config_define_histogram(
     envoy_dynamic_module_type_listener_filter_config_envoy_ptr config_envoy_ptr,
@@ -6624,6 +7616,7 @@ envoy_dynamic_module_callback_listener_filter_config_define_histogram(
  * @param value is the value to record in the histogram.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_listener_filter_record_histogram_value(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr, size_t id,
@@ -6642,6 +7635,7 @@ envoy_dynamic_module_callback_listener_filter_record_histogram_value(
  * @param value is the value to increment the counter by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_listener_filter_config_increment_counter(
     envoy_dynamic_module_type_listener_filter_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -6660,6 +7654,7 @@ envoy_dynamic_module_callback_listener_filter_config_increment_counter(
  * @param value is the value to increase the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_listener_filter_config_increment_gauge(
     envoy_dynamic_module_type_listener_filter_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -6678,6 +7673,7 @@ envoy_dynamic_module_callback_listener_filter_config_increment_gauge(
  * @param value is the value to decrease the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_listener_filter_config_decrement_gauge(
     envoy_dynamic_module_type_listener_filter_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -6696,6 +7692,7 @@ envoy_dynamic_module_callback_listener_filter_config_decrement_gauge(
  * @param value is the value to set the gauge to.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_listener_filter_config_set_gauge(
     envoy_dynamic_module_type_listener_filter_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -6714,6 +7711,7 @@ envoy_dynamic_module_callback_listener_filter_config_set_gauge(
  * @param value is the value to record in the histogram.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_listener_filter_config_record_histogram_value(
     envoy_dynamic_module_type_listener_filter_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -6738,6 +7736,7 @@ envoy_dynamic_module_callback_listener_filter_config_record_histogram_value(
  * @return envoy_dynamic_module_type_http_callout_init_result is the result of the callout
  * initialization.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_http_callout_init_result
 envoy_dynamic_module_callback_listener_filter_http_callout(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr, uint64_t* callout_id_out,
@@ -6752,6 +7751,9 @@ envoy_dynamic_module_callback_listener_filter_http_callout(
  * new listener filter scheduler. The scheduler is used to dispatch listener filter operations from
  * any thread including the ones managed by the module.
  *
+ * This must only be called on the worker thread that processes the connection, i.e. from within
+ * the listener filter callbacks. Only the returned scheduler can be used from any thread.
+ *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object of the
  * corresponding listener filter.
  * @return envoy_dynamic_module_type_listener_filter_scheduler_module_ptr is the pointer to the
@@ -6761,6 +7763,7 @@ envoy_dynamic_module_callback_listener_filter_http_callout(
  * envoy_dynamic_module_callback_listener_filter_scheduler_delete when it is no longer needed.
  * See the comment on envoy_dynamic_module_type_listener_filter_scheduler_module_ptr.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_listener_filter_scheduler_module_ptr
 envoy_dynamic_module_callback_listener_filter_scheduler_new(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr);
@@ -6783,6 +7786,7 @@ envoy_dynamic_module_callback_listener_filter_scheduler_new(
  * @param event_id is the ID of the event. This can be used to differentiate between multiple
  * events scheduled to the same filter. It can be any module-defined value.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_listener_filter_scheduler_commit(
     envoy_dynamic_module_type_listener_filter_scheduler_module_ptr scheduler_module_ptr,
     uint64_t event_id);
@@ -6795,6 +7799,7 @@ void envoy_dynamic_module_callback_listener_filter_scheduler_commit(
  * @param scheduler_module_ptr is the pointer to the listener filter scheduler created by
  * envoy_dynamic_module_callback_listener_filter_scheduler_new.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_listener_filter_scheduler_delete(
     envoy_dynamic_module_type_listener_filter_scheduler_module_ptr scheduler_module_ptr);
 
@@ -6804,6 +7809,9 @@ void envoy_dynamic_module_callback_listener_filter_scheduler_delete(
  * filter configuration operations to the main thread from any thread including the ones managed by
  * the module.
  *
+ * This must only be called on the main thread, e.g. during the filter config creation or from the
+ * main thread hooks. Only the returned scheduler can be used from any thread.
+ *
  * @param filter_config_envoy_ptr is the pointer to the DynamicModuleListenerFilterConfig object.
  * @return envoy_dynamic_module_type_listener_filter_config_scheduler_module_ptr is the pointer to
  * the created listener filter configuration scheduler.
@@ -6812,6 +7820,7 @@ void envoy_dynamic_module_callback_listener_filter_scheduler_delete(
  * envoy_dynamic_module_callback_listener_filter_config_scheduler_delete when it is no longer
  * needed. See the comment on envoy_dynamic_module_type_listener_filter_config_scheduler_module_ptr.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_listener_filter_config_scheduler_module_ptr
 envoy_dynamic_module_callback_listener_filter_config_scheduler_new(
     envoy_dynamic_module_type_listener_filter_config_envoy_ptr filter_config_envoy_ptr);
@@ -6824,6 +7833,7 @@ envoy_dynamic_module_callback_listener_filter_config_scheduler_new(
  * @param scheduler_module_ptr is the pointer to the listener filter configuration scheduler
  * created by envoy_dynamic_module_callback_listener_filter_config_scheduler_new.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_listener_filter_config_scheduler_delete(
     envoy_dynamic_module_type_listener_filter_config_scheduler_module_ptr scheduler_module_ptr);
 
@@ -6841,9 +7851,33 @@ void envoy_dynamic_module_callback_listener_filter_config_scheduler_delete(
  * @param event_id is the ID of the event. This can be used to differentiate between multiple
  * events scheduled to the same filter configuration. It can be any module-defined value.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_listener_filter_config_scheduler_commit(
     envoy_dynamic_module_type_listener_filter_config_scheduler_module_ptr scheduler_module_ptr,
     uint64_t event_id);
+
+// --------------------- Listener Filter Callbacks - Load Shed Points ---------------
+
+/**
+ * envoy_dynamic_module_callback_listener_filter_config_get_load_shed_point is called by the module
+ * to get a load shed point of the overload manager by name. The module checks it with
+ * envoy_dynamic_module_callback_load_shed_point_should_shed_load to shed load at its own point of
+ * the connection processing.
+ *
+ * See envoy_dynamic_module_type_load_shed_point_envoy_ptr for the hooks that can call this. A
+ * module typically gets the load shed points it uses once in
+ * envoy_dynamic_module_on_listener_filter_config_new.
+ *
+ * @param filter_config_envoy_ptr is the pointer to the DynamicModuleListenerFilterConfig object.
+ * @param name is the name of the load shed point.
+ * @return the load shed point, or nullptr if the overload manager has no load shed point with the
+ * name or the listener of the filter bypasses the overload manager.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+envoy_dynamic_module_type_load_shed_point_envoy_ptr
+envoy_dynamic_module_callback_listener_filter_config_get_load_shed_point(
+    envoy_dynamic_module_type_listener_filter_config_envoy_ptr filter_config_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer name);
 
 // --------------------- Listener Filter Callbacks - Misc ---------------
 
@@ -6855,6 +7889,7 @@ void envoy_dynamic_module_callback_listener_filter_config_scheduler_commit(
  * corresponding listener filter.
  * @return the worker index assigned to the current listener filter.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint32_t envoy_dynamic_module_callback_listener_filter_get_worker_index(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr);
 
@@ -6872,6 +7907,7 @@ uint32_t envoy_dynamic_module_callback_listener_filter_get_worker_index(
  *
  * Note: currently, not all attributes are implemented.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_attribute_string(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id,
@@ -6891,6 +7927,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_attribute_string(
  *
  * Note: currently, not all attributes are implemented.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_attribute_int(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id, uint64_t* result);
@@ -6909,6 +7946,7 @@ bool envoy_dynamic_module_callback_listener_filter_get_attribute_int(
  *
  * Note: currently, not all attributes are implemented.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_listener_filter_get_attribute_bool(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id, bool* result);
@@ -7020,6 +8058,7 @@ void envoy_dynamic_module_on_udp_listener_filter_destroy(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleUdpListenerFilter object.
  * @return the number of chunks in the datagram data.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_udp_listener_filter_get_datagram_data_chunks_size(
     envoy_dynamic_module_type_udp_listener_filter_envoy_ptr filter_envoy_ptr);
 
@@ -7034,6 +8073,7 @@ size_t envoy_dynamic_module_callback_udp_listener_filter_get_datagram_data_chunk
  * @param chunks_out is the output pointer to the array of buffer chunks owned by Envoy.
  * @return true if the datagram data is available and chunks_out is populated, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_udp_listener_filter_get_datagram_data_chunks(
     envoy_dynamic_module_type_udp_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* chunks_out);
@@ -7046,6 +8086,7 @@ bool envoy_dynamic_module_callback_udp_listener_filter_get_datagram_data_chunks(
  * @param filter_envoy_ptr is the pointer to the DynamicModuleUdpListenerFilter object.
  * @return the total length in bytes of the datagram data.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_udp_listener_filter_get_datagram_data_size(
     envoy_dynamic_module_type_udp_listener_filter_envoy_ptr filter_envoy_ptr);
 
@@ -7053,6 +8094,7 @@ size_t envoy_dynamic_module_callback_udp_listener_filter_get_datagram_data_size(
  * envoy_dynamic_module_callback_udp_listener_filter_set_datagram_data is called by the module to
  * set the current datagram data.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_udp_listener_filter_set_datagram_data(
     envoy_dynamic_module_type_udp_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer data);
@@ -7061,6 +8103,7 @@ bool envoy_dynamic_module_callback_udp_listener_filter_set_datagram_data(
  * envoy_dynamic_module_callback_udp_listener_filter_get_peer_address is called by the module to
  * get the peer address.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_udp_listener_filter_get_peer_address(
     envoy_dynamic_module_type_udp_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address_out, uint32_t* port_out);
@@ -7069,6 +8112,7 @@ bool envoy_dynamic_module_callback_udp_listener_filter_get_peer_address(
  * envoy_dynamic_module_callback_udp_listener_filter_get_local_address is called by the module to
  * get the local address.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_udp_listener_filter_get_local_address(
     envoy_dynamic_module_type_udp_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address_out, uint32_t* port_out);
@@ -7079,6 +8123,7 @@ bool envoy_dynamic_module_callback_udp_listener_filter_get_local_address(
  *
  * @return true if the datagram was sent, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_udp_listener_filter_send_datagram(
     envoy_dynamic_module_type_udp_listener_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_buffer data,
@@ -7098,6 +8143,7 @@ bool envoy_dynamic_module_callback_udp_listener_filter_send_datagram(
  * with filter_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_udp_listener_filter_config_define_counter(
     envoy_dynamic_module_type_udp_listener_filter_config_envoy_ptr config_envoy_ptr,
@@ -7112,6 +8158,7 @@ envoy_dynamic_module_callback_udp_listener_filter_config_define_counter(
  * @param value is the value to increment the counter by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_udp_listener_filter_increment_counter(
     envoy_dynamic_module_type_udp_listener_filter_envoy_ptr filter_envoy_ptr, size_t id,
@@ -7127,6 +8174,7 @@ envoy_dynamic_module_callback_udp_listener_filter_increment_counter(
  * @param gauge_id_ptr where the opaque ID that represents a unique metric will be stored.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_udp_listener_filter_config_define_gauge(
     envoy_dynamic_module_type_udp_listener_filter_config_envoy_ptr config_envoy_ptr,
@@ -7141,6 +8189,7 @@ envoy_dynamic_module_callback_udp_listener_filter_config_define_gauge(
  * @param value is the value to set the gauge to.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_udp_listener_filter_set_gauge(
     envoy_dynamic_module_type_udp_listener_filter_envoy_ptr filter_envoy_ptr, size_t id,
@@ -7155,6 +8204,7 @@ envoy_dynamic_module_callback_udp_listener_filter_set_gauge(
  * @param value is the value to increase the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_udp_listener_filter_increment_gauge(
     envoy_dynamic_module_type_udp_listener_filter_envoy_ptr filter_envoy_ptr, size_t id,
@@ -7169,6 +8219,7 @@ envoy_dynamic_module_callback_udp_listener_filter_increment_gauge(
  * @param value is the value to decrease the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_udp_listener_filter_decrement_gauge(
     envoy_dynamic_module_type_udp_listener_filter_envoy_ptr filter_envoy_ptr, size_t id,
@@ -7184,6 +8235,7 @@ envoy_dynamic_module_callback_udp_listener_filter_decrement_gauge(
  * @param histogram_id_ptr where the opaque ID that represents a unique metric will be stored.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_udp_listener_filter_config_define_histogram(
     envoy_dynamic_module_type_udp_listener_filter_config_envoy_ptr config_envoy_ptr,
@@ -7198,6 +8250,7 @@ envoy_dynamic_module_callback_udp_listener_filter_config_define_histogram(
  * @param value is the value to record in the histogram.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_udp_listener_filter_record_histogram_value(
     envoy_dynamic_module_type_udp_listener_filter_envoy_ptr filter_envoy_ptr, size_t id,
@@ -7216,6 +8269,7 @@ envoy_dynamic_module_callback_udp_listener_filter_record_histogram_value(
  * @param value is the value to increment the counter by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_udp_listener_filter_config_increment_counter(
     envoy_dynamic_module_type_udp_listener_filter_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -7234,6 +8288,7 @@ envoy_dynamic_module_callback_udp_listener_filter_config_increment_counter(
  * @param value is the value to increase the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_udp_listener_filter_config_increment_gauge(
     envoy_dynamic_module_type_udp_listener_filter_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -7252,6 +8307,7 @@ envoy_dynamic_module_callback_udp_listener_filter_config_increment_gauge(
  * @param value is the value to decrease the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_udp_listener_filter_config_decrement_gauge(
     envoy_dynamic_module_type_udp_listener_filter_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -7270,6 +8326,7 @@ envoy_dynamic_module_callback_udp_listener_filter_config_decrement_gauge(
  * @param value is the value to set the gauge to.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_udp_listener_filter_config_set_gauge(
     envoy_dynamic_module_type_udp_listener_filter_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -7288,10 +8345,34 @@ envoy_dynamic_module_callback_udp_listener_filter_config_set_gauge(
  * @param value is the value to record in the histogram.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_udp_listener_filter_config_record_histogram_value(
     envoy_dynamic_module_type_udp_listener_filter_config_envoy_ptr config_envoy_ptr, size_t id,
     uint64_t value);
+
+// --------------------- UDP Listener Filter Callbacks - Load Shed Points ---------------
+
+/**
+ * envoy_dynamic_module_callback_udp_listener_filter_config_get_load_shed_point is called by the
+ * module to get a load shed point of the overload manager by name. The module checks it with
+ * envoy_dynamic_module_callback_load_shed_point_should_shed_load to shed load at its own point of
+ * the datagram processing.
+ *
+ * See envoy_dynamic_module_type_load_shed_point_envoy_ptr for the hooks that can call this. A
+ * module typically gets the load shed points it uses once in
+ * envoy_dynamic_module_on_udp_listener_filter_config_new.
+ *
+ * @param config_envoy_ptr is the pointer to the DynamicModuleUdpListenerFilterConfig object.
+ * @param name is the name of the load shed point.
+ * @return the load shed point, or nullptr if the overload manager has no load shed point with the
+ * name or the listener of the filter bypasses the overload manager.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+envoy_dynamic_module_type_load_shed_point_envoy_ptr
+envoy_dynamic_module_callback_udp_listener_filter_config_get_load_shed_point(
+    envoy_dynamic_module_type_udp_listener_filter_config_envoy_ptr config_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer name);
 
 // --------------------- UDP Listener Filter Callbacks - Misc ---------------
 
@@ -7303,6 +8384,7 @@ envoy_dynamic_module_callback_udp_listener_filter_config_record_histogram_value(
  * corresponding UDP listener filter.
  * @return the worker index assigned to the current UDP listener filter.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint32_t envoy_dynamic_module_callback_udp_listener_filter_get_worker_index(
     envoy_dynamic_module_type_udp_listener_filter_envoy_ptr filter_envoy_ptr);
 
@@ -7345,64 +8427,6 @@ typedef void* envoy_dynamic_module_type_access_logger_envoy_ptr;
  * OWNERSHIP: The module is responsible for managing the lifetime of the pointer.
  */
 typedef const void* envoy_dynamic_module_type_access_logger_module_ptr;
-
-/**
- * envoy_dynamic_module_type_access_log_type represents the type of access log event.
- * This corresponds to envoy::data::accesslog::v3::AccessLogType.
- */
-typedef enum envoy_dynamic_module_type_access_log_type {
-  envoy_dynamic_module_type_access_log_type_NotSet = 0,
-  envoy_dynamic_module_type_access_log_type_TcpUpstreamConnected = 1,
-  envoy_dynamic_module_type_access_log_type_TcpPeriodic = 2,
-  envoy_dynamic_module_type_access_log_type_TcpConnectionEnd = 3,
-  envoy_dynamic_module_type_access_log_type_DownstreamStart = 4,
-  envoy_dynamic_module_type_access_log_type_DownstreamPeriodic = 5,
-  envoy_dynamic_module_type_access_log_type_DownstreamEnd = 6,
-  envoy_dynamic_module_type_access_log_type_UpstreamPoolReady = 7,
-  envoy_dynamic_module_type_access_log_type_UpstreamPeriodic = 8,
-  envoy_dynamic_module_type_access_log_type_UpstreamEnd = 9,
-  envoy_dynamic_module_type_access_log_type_DownstreamTunnelSuccessfullyEstablished = 10,
-  envoy_dynamic_module_type_access_log_type_UdpTunnelUpstreamConnected = 11,
-  envoy_dynamic_module_type_access_log_type_UdpPeriodic = 12,
-  envoy_dynamic_module_type_access_log_type_UdpSessionEnd = 13,
-} envoy_dynamic_module_type_access_log_type;
-
-/**
- * envoy_dynamic_module_type_response_flag represents a response flag from StreamInfo.
- * Values correspond to CoreResponseFlag enum.
- */
-typedef enum envoy_dynamic_module_type_response_flag {
-  envoy_dynamic_module_type_response_flag_FailedLocalHealthCheck = 0,
-  envoy_dynamic_module_type_response_flag_NoHealthyUpstream = 1,
-  envoy_dynamic_module_type_response_flag_UpstreamRequestTimeout = 2,
-  envoy_dynamic_module_type_response_flag_LocalReset = 3,
-  envoy_dynamic_module_type_response_flag_UpstreamRemoteReset = 4,
-  envoy_dynamic_module_type_response_flag_UpstreamConnectionFailure = 5,
-  envoy_dynamic_module_type_response_flag_UpstreamConnectionTermination = 6,
-  envoy_dynamic_module_type_response_flag_UpstreamOverflow = 7,
-  envoy_dynamic_module_type_response_flag_NoRouteFound = 8,
-  envoy_dynamic_module_type_response_flag_DelayInjected = 9,
-  envoy_dynamic_module_type_response_flag_FaultInjected = 10,
-  envoy_dynamic_module_type_response_flag_RateLimited = 11,
-  envoy_dynamic_module_type_response_flag_UnauthorizedExternalService = 12,
-  envoy_dynamic_module_type_response_flag_RateLimitServiceError = 13,
-  envoy_dynamic_module_type_response_flag_DownstreamConnectionTermination = 14,
-  envoy_dynamic_module_type_response_flag_UpstreamRetryLimitExceeded = 15,
-  envoy_dynamic_module_type_response_flag_StreamIdleTimeout = 16,
-  envoy_dynamic_module_type_response_flag_InvalidEnvoyRequestHeaders = 17,
-  envoy_dynamic_module_type_response_flag_DownstreamProtocolError = 18,
-  envoy_dynamic_module_type_response_flag_UpstreamMaxStreamDurationReached = 19,
-  envoy_dynamic_module_type_response_flag_ResponseFromCacheFilter = 20,
-  envoy_dynamic_module_type_response_flag_NoFilterConfigFound = 21,
-  envoy_dynamic_module_type_response_flag_DurationTimeout = 22,
-  envoy_dynamic_module_type_response_flag_UpstreamProtocolError = 23,
-  envoy_dynamic_module_type_response_flag_NoClusterFound = 24,
-  envoy_dynamic_module_type_response_flag_OverloadManager = 25,
-  envoy_dynamic_module_type_response_flag_DnsResolutionFailed = 26,
-  envoy_dynamic_module_type_response_flag_DropOverLoad = 27,
-  envoy_dynamic_module_type_response_flag_DownstreamRemoteReset = 28,
-  envoy_dynamic_module_type_response_flag_UnconditionalDropOverload = 29,
-} envoy_dynamic_module_type_response_flag;
 
 /**
  * envoy_dynamic_module_type_bytes_info contains byte count information.
@@ -7523,6 +8547,7 @@ void envoy_dynamic_module_on_access_logger_flush(
  *        ResponseHeader, and ResponseTrailer.
  * @return the number of headers, or 0 if the header map is not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_access_logger_get_headers_size(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_http_header_type header_type);
@@ -7536,6 +8561,7 @@ size_t envoy_dynamic_module_callback_access_logger_get_headers_size(
  * @param result_headers is the output array (must be pre-allocated with correct size).
  * @return true if successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_headers(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_http_header_type header_type,
@@ -7553,6 +8579,7 @@ bool envoy_dynamic_module_callback_access_logger_get_headers(
  * @param total_count_out is optional output for total number of values with this key.
  * @return true if the header exists, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_header_value(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_http_header_type header_type,
@@ -7570,6 +8597,7 @@ bool envoy_dynamic_module_callback_access_logger_get_header_value(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return the HTTP response code, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint32_t envoy_dynamic_module_callback_access_logger_get_response_code(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -7583,6 +8611,7 @@ uint32_t envoy_dynamic_module_callback_access_logger_get_response_code(
  * @param result is the output buffer.
  * @return true if details are available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_response_code_details(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -7594,6 +8623,7 @@ bool envoy_dynamic_module_callback_access_logger_get_response_code_details(
  * @param flag is the response flag to check.
  * @return true if the flag is set, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_has_response_flag(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_response_flag flag);
@@ -7604,6 +8634,7 @@ bool envoy_dynamic_module_callback_access_logger_has_response_flag(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return bitmask of response flags, or 0 if none are set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint64_t envoy_dynamic_module_callback_access_logger_get_response_flags(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -7617,6 +8648,7 @@ uint64_t envoy_dynamic_module_callback_access_logger_get_response_flags(
  * @param result is the output buffer for the protocol string.
  * @return true if protocol is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_protocol(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -7632,6 +8664,7 @@ bool envoy_dynamic_module_callback_access_logger_get_protocol(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @param timing_out is the output parameter for timing info.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_access_logger_get_timing_info(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_timing_info* timing_out);
@@ -7645,6 +8678,7 @@ void envoy_dynamic_module_callback_access_logger_get_timing_info(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @param timing_out is the output parameter for timing info.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_access_logger_get_timing_info_v2(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_timing_info_v2* timing_out);
@@ -7657,6 +8691,7 @@ void envoy_dynamic_module_callback_access_logger_get_timing_info_v2(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @param bytes_out is the output parameter for byte counts.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_access_logger_get_bytes_info(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_bytes_info* bytes_out);
@@ -7672,6 +8707,7 @@ void envoy_dynamic_module_callback_access_logger_get_bytes_info(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @param bytes_out is the output parameter for downstream wire byte counts.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_access_logger_get_downstream_wire_bytes(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_downstream_wire_bytes* bytes_out);
@@ -7685,6 +8721,7 @@ void envoy_dynamic_module_callback_access_logger_get_downstream_wire_bytes(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return true if this is a health check, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_is_health_check(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -7698,6 +8735,7 @@ bool envoy_dynamic_module_callback_access_logger_is_health_check(
  * @param result is the output buffer.
  * @return true if route name is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_route_name(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -7712,6 +8750,7 @@ bool envoy_dynamic_module_callback_access_logger_get_route_name(
  * @param result is the output buffer.
  * @return true if virtual cluster name is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_virtual_cluster_name(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -7725,6 +8764,7 @@ bool envoy_dynamic_module_callback_access_logger_get_virtual_cluster_name(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return the attempt count, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint32_t envoy_dynamic_module_callback_access_logger_get_attempt_count(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -7738,6 +8778,7 @@ uint32_t envoy_dynamic_module_callback_access_logger_get_attempt_count(
  * @param result is the output buffer.
  * @return true if termination details are available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_connection_termination_details(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -7752,6 +8793,7 @@ bool envoy_dynamic_module_callback_access_logger_get_connection_termination_deta
  * @param port_out is the output parameter for the port.
  * @return true if address is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_downstream_remote_address(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address_out, uint32_t* port_out);
@@ -7764,6 +8806,7 @@ bool envoy_dynamic_module_callback_access_logger_get_downstream_remote_address(
  * @param port_out is the output parameter for the port.
  * @return true if address is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_downstream_local_address(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address_out, uint32_t* port_out);
@@ -7776,6 +8819,7 @@ bool envoy_dynamic_module_callback_access_logger_get_downstream_local_address(
  * @param port_out is the output parameter for the port.
  * @return true if address is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_downstream_direct_remote_address(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address_out, uint32_t* port_out);
@@ -7788,6 +8832,7 @@ bool envoy_dynamic_module_callback_access_logger_get_downstream_direct_remote_ad
  * @param port_out is the output parameter for the port.
  * @return true if address is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_downstream_direct_local_address(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address_out, uint32_t* port_out);
@@ -7800,6 +8845,7 @@ bool envoy_dynamic_module_callback_access_logger_get_downstream_direct_local_add
  * @param port_out is the output parameter for the port.
  * @return true if address is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_upstream_remote_address(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address_out, uint32_t* port_out);
@@ -7812,6 +8858,7 @@ bool envoy_dynamic_module_callback_access_logger_get_upstream_remote_address(
  * @param port_out is the output parameter for the port.
  * @return true if address is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_upstream_local_address(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address_out, uint32_t* port_out);
@@ -7825,6 +8872,7 @@ bool envoy_dynamic_module_callback_access_logger_get_upstream_local_address(
  * @param result is the output buffer.
  * @return true if cluster name is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_upstream_cluster(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -7836,6 +8884,7 @@ bool envoy_dynamic_module_callback_access_logger_get_upstream_cluster(
  * @param result is the output buffer.
  * @return true if host address is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_upstream_host(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -7850,6 +8899,7 @@ bool envoy_dynamic_module_callback_access_logger_get_upstream_host(
  * @param result is the output buffer.
  * @return true if failure reason is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_upstream_transport_failure_reason(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -7860,6 +8910,7 @@ bool envoy_dynamic_module_callback_access_logger_get_upstream_transport_failure_
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return the upstream connection ID, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint64_t envoy_dynamic_module_callback_access_logger_get_upstream_connection_id(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -7871,6 +8922,7 @@ uint64_t envoy_dynamic_module_callback_access_logger_get_upstream_connection_id(
  * @param result is the output buffer.
  * @return true if cipher suite is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_upstream_tls_cipher(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -7882,6 +8934,7 @@ bool envoy_dynamic_module_callback_access_logger_get_upstream_tls_cipher(
  * @param result is the output buffer.
  * @return true if session ID is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_upstream_tls_session_id(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -7896,6 +8949,7 @@ bool envoy_dynamic_module_callback_access_logger_get_upstream_tls_session_id(
  * @param result is the output buffer.
  * @return true if TLS version is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_upstream_tls_version(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -7910,6 +8964,7 @@ bool envoy_dynamic_module_callback_access_logger_get_upstream_tls_version(
  * @param result is the output buffer.
  * @return true if subject is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_upstream_peer_subject(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -7921,6 +8976,7 @@ bool envoy_dynamic_module_callback_access_logger_get_upstream_peer_subject(
  * @param result is the output buffer.
  * @return true if issuer is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_upstream_peer_issuer(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -7935,6 +8991,7 @@ bool envoy_dynamic_module_callback_access_logger_get_upstream_peer_issuer(
  * @param result is the output buffer.
  * @return true if subject is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_upstream_local_subject(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -7949,6 +9006,7 @@ bool envoy_dynamic_module_callback_access_logger_get_upstream_local_subject(
  * @param result is the output buffer.
  * @return true if fingerprint is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_upstream_peer_cert_digest(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -7959,6 +9017,7 @@ bool envoy_dynamic_module_callback_access_logger_get_upstream_peer_cert_digest(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return epoch seconds of the certificate's notBefore field, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 int64_t envoy_dynamic_module_callback_access_logger_get_upstream_peer_cert_v_start(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -7968,6 +9027,7 @@ int64_t envoy_dynamic_module_callback_access_logger_get_upstream_peer_cert_v_sta
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return epoch seconds of the certificate's notAfter field, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 int64_t envoy_dynamic_module_callback_access_logger_get_upstream_peer_cert_v_end(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -7977,6 +9037,7 @@ int64_t envoy_dynamic_module_callback_access_logger_get_upstream_peer_cert_v_end
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return the count of URI SANs, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_access_logger_get_upstream_peer_uri_san_size(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -7988,6 +9049,7 @@ size_t envoy_dynamic_module_callback_access_logger_get_upstream_peer_uri_san_siz
  * @param sans_out is a pre-allocated array where Envoy will populate the SANs.
  * @return true if the SANs were populated successfully, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_upstream_peer_uri_san(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* sans_out);
@@ -7998,6 +9060,7 @@ bool envoy_dynamic_module_callback_access_logger_get_upstream_peer_uri_san(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return the count of URI SANs, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_access_logger_get_upstream_local_uri_san_size(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -8009,6 +9072,7 @@ size_t envoy_dynamic_module_callback_access_logger_get_upstream_local_uri_san_si
  * @param sans_out is a pre-allocated array where Envoy will populate the SANs.
  * @return true if the SANs were populated successfully, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_upstream_local_uri_san(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* sans_out);
@@ -8019,6 +9083,7 @@ bool envoy_dynamic_module_callback_access_logger_get_upstream_local_uri_san(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return the count of DNS SANs, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_access_logger_get_upstream_peer_dns_san_size(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -8030,6 +9095,7 @@ size_t envoy_dynamic_module_callback_access_logger_get_upstream_peer_dns_san_siz
  * @param sans_out is a pre-allocated array where Envoy will populate the SANs.
  * @return true if the SANs were populated successfully, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_upstream_peer_dns_san(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* sans_out);
@@ -8040,6 +9106,7 @@ bool envoy_dynamic_module_callback_access_logger_get_upstream_peer_dns_san(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return the count of DNS SANs, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_access_logger_get_upstream_local_dns_san_size(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -8051,6 +9118,7 @@ size_t envoy_dynamic_module_callback_access_logger_get_upstream_local_dns_san_si
  * @param sans_out is a pre-allocated array where Envoy will populate the SANs.
  * @return true if the SANs were populated successfully, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_upstream_local_dns_san(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* sans_out);
@@ -8066,6 +9134,7 @@ bool envoy_dynamic_module_callback_access_logger_get_upstream_local_dns_san(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return the connection ID, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint64_t envoy_dynamic_module_callback_access_logger_get_connection_id(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -8078,6 +9147,7 @@ uint64_t envoy_dynamic_module_callback_access_logger_get_connection_id(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return true if mTLS was used, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_is_mtls(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -8091,6 +9161,7 @@ bool envoy_dynamic_module_callback_access_logger_is_mtls(
  * @param result is the output buffer.
  * @return true if SNI is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_requested_server_name(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -8105,6 +9176,7 @@ bool envoy_dynamic_module_callback_access_logger_get_requested_server_name(
  * @param result is the output buffer.
  * @return true if TLS version is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_downstream_tls_version(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -8119,6 +9191,7 @@ bool envoy_dynamic_module_callback_access_logger_get_downstream_tls_version(
  * @param result is the output buffer.
  * @return true if subject is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_downstream_peer_subject(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -8133,6 +9206,7 @@ bool envoy_dynamic_module_callback_access_logger_get_downstream_peer_subject(
  * @param result is the output buffer.
  * @return true if fingerprint is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_downstream_peer_cert_digest(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -8145,6 +9219,7 @@ bool envoy_dynamic_module_callback_access_logger_get_downstream_peer_cert_digest
  * @param result is the output buffer.
  * @return true if cipher suite is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_downstream_tls_cipher(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -8156,6 +9231,7 @@ bool envoy_dynamic_module_callback_access_logger_get_downstream_tls_cipher(
  * @param result is the output buffer.
  * @return true if session ID is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_downstream_tls_session_id(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -8167,6 +9243,7 @@ bool envoy_dynamic_module_callback_access_logger_get_downstream_tls_session_id(
  * @param result is the output buffer.
  * @return true if issuer is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_downstream_peer_issuer(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -8178,6 +9255,7 @@ bool envoy_dynamic_module_callback_access_logger_get_downstream_peer_issuer(
  * @param result is the output buffer.
  * @return true if serial number is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_downstream_peer_serial(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -8189,6 +9267,7 @@ bool envoy_dynamic_module_callback_access_logger_get_downstream_peer_serial(
  * @param result is the output buffer.
  * @return true if fingerprint is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_downstream_peer_fingerprint_1(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -8203,6 +9282,7 @@ bool envoy_dynamic_module_callback_access_logger_get_downstream_peer_fingerprint
  * @param result is the output buffer.
  * @return true if subject is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_downstream_local_subject(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -8213,6 +9293,7 @@ bool envoy_dynamic_module_callback_access_logger_get_downstream_local_subject(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return true if a peer certificate was presented, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_downstream_peer_cert_presented(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -8222,6 +9303,7 @@ bool envoy_dynamic_module_callback_access_logger_get_downstream_peer_cert_presen
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return true if the peer certificate was validated, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_downstream_peer_cert_validated(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -8231,6 +9313,7 @@ bool envoy_dynamic_module_callback_access_logger_get_downstream_peer_cert_valida
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return epoch seconds of the certificate's notBefore field, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 int64_t envoy_dynamic_module_callback_access_logger_get_downstream_peer_cert_v_start(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -8240,6 +9323,7 @@ int64_t envoy_dynamic_module_callback_access_logger_get_downstream_peer_cert_v_s
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return epoch seconds of the certificate's notAfter field, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 int64_t envoy_dynamic_module_callback_access_logger_get_downstream_peer_cert_v_end(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -8249,6 +9333,7 @@ int64_t envoy_dynamic_module_callback_access_logger_get_downstream_peer_cert_v_e
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return the count of URI SANs, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_access_logger_get_downstream_peer_uri_san_size(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -8260,6 +9345,7 @@ size_t envoy_dynamic_module_callback_access_logger_get_downstream_peer_uri_san_s
  * @param sans_out is a pre-allocated array where Envoy will populate the SANs.
  * @return true if the SANs were populated successfully, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_downstream_peer_uri_san(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* sans_out);
@@ -8270,6 +9356,7 @@ bool envoy_dynamic_module_callback_access_logger_get_downstream_peer_uri_san(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return the count of URI SANs, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_access_logger_get_downstream_local_uri_san_size(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -8281,6 +9368,7 @@ size_t envoy_dynamic_module_callback_access_logger_get_downstream_local_uri_san_
  * @param sans_out is a pre-allocated array where Envoy will populate the SANs.
  * @return true if the SANs were populated successfully, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_downstream_local_uri_san(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* sans_out);
@@ -8291,6 +9379,7 @@ bool envoy_dynamic_module_callback_access_logger_get_downstream_local_uri_san(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return the count of DNS SANs, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_access_logger_get_downstream_peer_dns_san_size(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -8302,6 +9391,7 @@ size_t envoy_dynamic_module_callback_access_logger_get_downstream_peer_dns_san_s
  * @param sans_out is a pre-allocated array where Envoy will populate the SANs.
  * @return true if the SANs were populated successfully, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_downstream_peer_dns_san(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* sans_out);
@@ -8312,6 +9402,7 @@ bool envoy_dynamic_module_callback_access_logger_get_downstream_peer_dns_san(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return the count of DNS SANs, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_access_logger_get_downstream_local_dns_san_size(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -8323,6 +9414,7 @@ size_t envoy_dynamic_module_callback_access_logger_get_downstream_local_dns_san_
  * @param sans_out is a pre-allocated array where Envoy will populate the SANs.
  * @return true if the SANs were populated successfully, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_downstream_local_dns_san(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* sans_out);
@@ -8338,6 +9430,7 @@ bool envoy_dynamic_module_callback_access_logger_get_downstream_local_dns_san(
  * @param result receives the string value. Only string-typed metadata is returned.
  * @return true if a string value exists at the path, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_dynamic_metadata(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -8352,6 +9445,7 @@ bool envoy_dynamic_module_callback_access_logger_get_dynamic_metadata(
  * @param result receives the number value. Only number-typed metadata is returned.
  * @return true if a number value exists at the path, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_dynamic_metadata_number(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -8366,6 +9460,7 @@ bool envoy_dynamic_module_callback_access_logger_get_dynamic_metadata_number(
  * @param result receives the bool value. Only bool-typed metadata is returned.
  * @return true if a bool value exists at the path, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_dynamic_metadata_bool(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -8379,9 +9474,69 @@ bool envoy_dynamic_module_callback_access_logger_get_dynamic_metadata_bool(
  * @param result is the output buffer (serialized representation).
  * @return true if value exists, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_filter_state(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* result);
+
+/**
+ * envoy_dynamic_module_type_filter_state_source selects the filter state that the
+ * envoy_dynamic_module_callback_access_logger_get_filter_state_field_* functions read.
+ */
+typedef enum envoy_dynamic_module_type_filter_state_source {
+  // The filter state of the stream being logged. For a downstream access log, this is the
+  // downstream request's filter state. For a router upstream log, the logged stream is the upstream
+  // request, so this is that request's own filter state.
+  envoy_dynamic_module_type_filter_state_source_Stream = 0,
+  // The filter state of the connection used by the logged stream's selected upstream attempt. It is
+  // empty until that attempt's connection is ready, so an attempt that never reached that point
+  // reads nothing.
+  envoy_dynamic_module_type_filter_state_source_Upstream = 1,
+  // Not a source. Pins the type to a stable 32 bit size and widens its value range, so that a
+  // source a newer ABI defines can be held and rejected by an Envoy that does not know it without
+  // undefined behavior.
+  envoy_dynamic_module_type_filter_state_source_Sentinel = 0x7FFFFFFF,
+} envoy_dynamic_module_type_filter_state_source;
+
+/**
+ * Get a string field of a filter state object without serializing the object. The returned buffer
+ * is borrowed from the object and may only be used during the current log callback.
+ *
+ * @param logger_envoy_ptr is the pointer to the log context.
+ * @param source selects the filter state to read.
+ * @param key is the filter state object key.
+ * @param field is the field name understood by that object.
+ * @param result receives the borrowed string, or an empty buffer when this returns false.
+ * @return true if the field holds a string. False if the source is not one this Envoy knows, if the
+ * source has no filter state, which for the upstream source includes a stream without a selected
+ * upstream connection, if no object is stored under the key, if the object does not support field
+ * access, if the object has no value for the field, or if the field holds a number.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+    envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
+    envoy_dynamic_module_type_filter_state_source source,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    envoy_dynamic_module_type_envoy_buffer* result);
+
+/**
+ * Get an integer field of a filter state object without serializing the object.
+ *
+ * @param logger_envoy_ptr is the pointer to the log context.
+ * @param source selects the filter state to read.
+ * @param key is the filter state object key.
+ * @param field is the field name understood by that object.
+ * @param result receives the integer. It is left unchanged when this returns false.
+ * @return true if the field holds an integer. False in the same cases as
+ * envoy_dynamic_module_callback_access_logger_get_filter_state_field_string, except that a string
+ * field returns false and an integer field returns true.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+    envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
+    envoy_dynamic_module_type_filter_state_source source,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    int64_t* result);
 
 /**
  * @deprecated Use envoy_dynamic_module_callback_access_logger_get_attribute_string with
@@ -8393,6 +9548,7 @@ bool envoy_dynamic_module_callback_access_logger_get_filter_state(
  * @param result is the output buffer.
  * @return true if request ID is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_request_id(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -8404,6 +9560,7 @@ bool envoy_dynamic_module_callback_access_logger_get_request_id(
  * @param result is the output buffer.
  * @return true if local reply body exists, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_local_reply_body(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -8417,6 +9574,7 @@ bool envoy_dynamic_module_callback_access_logger_get_local_reply_body(
  * @param result is the output buffer.
  * @return true if trace ID is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_trace_id(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -8428,6 +9586,7 @@ bool envoy_dynamic_module_callback_access_logger_get_trace_id(
  * @param result is the output buffer.
  * @return true if span ID is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_span_id(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -8438,6 +9597,7 @@ bool envoy_dynamic_module_callback_access_logger_get_span_id(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return true if sampled, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_is_trace_sampled(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -8452,6 +9612,7 @@ bool envoy_dynamic_module_callback_access_logger_is_trace_sampled(
  * @param result is the output buffer where the `JA3` hash string owned by Envoy will be stored.
  * @return true if the `JA3` hash is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_ja3_hash(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -8463,6 +9624,7 @@ bool envoy_dynamic_module_callback_access_logger_get_ja3_hash(
  * @param result is the output buffer where the `JA4` hash string owned by Envoy will be stored.
  * @return true if the `JA4` hash is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_ja4_hash(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -8477,6 +9639,7 @@ bool envoy_dynamic_module_callback_access_logger_get_ja4_hash(
  * @param result is the output buffer where the failure reason string will be stored.
  * @return true if the failure reason is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_downstream_transport_failure_reason(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -8487,6 +9650,7 @@ bool envoy_dynamic_module_callback_access_logger_get_downstream_transport_failur
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return the byte size of request headers, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint64_t envoy_dynamic_module_callback_access_logger_get_request_headers_bytes(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -8496,6 +9660,7 @@ uint64_t envoy_dynamic_module_callback_access_logger_get_request_headers_bytes(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return the byte size of response headers, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint64_t envoy_dynamic_module_callback_access_logger_get_response_headers_bytes(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -8505,6 +9670,7 @@ uint64_t envoy_dynamic_module_callback_access_logger_get_response_headers_bytes(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return the byte size of response trailers, or 0 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint64_t envoy_dynamic_module_callback_access_logger_get_response_trailers_bytes(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -8515,6 +9681,7 @@ uint64_t envoy_dynamic_module_callback_access_logger_get_response_trailers_bytes
  * @param result is the output buffer where the protocol string will be stored.
  * @return true if the upstream protocol is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_upstream_protocol(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -8527,6 +9694,7 @@ bool envoy_dynamic_module_callback_access_logger_get_upstream_protocol(
  * @param logger_envoy_ptr is the pointer to the log context.
  * @return the duration in nanoseconds, or -1 if not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 int64_t envoy_dynamic_module_callback_access_logger_get_upstream_pool_ready_duration_ns(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr);
 
@@ -8547,6 +9715,7 @@ int64_t envoy_dynamic_module_callback_access_logger_get_upstream_pool_ready_dura
  * @param result is the pointer to the buffer where the string value will be stored.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_attribute_string(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id,
@@ -8562,6 +9731,7 @@ bool envoy_dynamic_module_callback_access_logger_get_attribute_string(
  * @param result is the pointer to the variable where the integer value will be stored.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_attribute_int(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id, uint64_t* result);
@@ -8576,6 +9746,7 @@ bool envoy_dynamic_module_callback_access_logger_get_attribute_int(
  * @param result is the pointer to the variable where the boolean value will be stored.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_attribute_bool(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id, bool* result);
@@ -8596,6 +9767,7 @@ bool envoy_dynamic_module_callback_access_logger_get_attribute_bool(
  * config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_access_logger_config_define_counter(
     envoy_dynamic_module_type_access_logger_config_envoy_ptr config_envoy_ptr,
@@ -8610,6 +9782,7 @@ envoy_dynamic_module_callback_access_logger_config_define_counter(
  * @param value is the value to increment the counter by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_access_logger_increment_counter(
     envoy_dynamic_module_type_access_logger_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -8625,6 +9798,7 @@ envoy_dynamic_module_callback_access_logger_increment_counter(
  * @param gauge_id_ptr where the opaque ID that represents a unique metric will be stored.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_access_logger_config_define_gauge(
     envoy_dynamic_module_type_access_logger_config_envoy_ptr config_envoy_ptr,
@@ -8639,6 +9813,7 @@ envoy_dynamic_module_callback_access_logger_config_define_gauge(
  * @param value is the value to set the gauge to.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_access_logger_set_gauge(
     envoy_dynamic_module_type_access_logger_config_envoy_ptr config_envoy_ptr, size_t id,
     uint64_t value);
@@ -8652,6 +9827,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_access_lo
  * @param value is the value to increase the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_access_logger_increment_gauge(
     envoy_dynamic_module_type_access_logger_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -8666,6 +9842,7 @@ envoy_dynamic_module_callback_access_logger_increment_gauge(
  * @param value is the value to decrease the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_access_logger_decrement_gauge(
     envoy_dynamic_module_type_access_logger_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -8681,6 +9858,7 @@ envoy_dynamic_module_callback_access_logger_decrement_gauge(
  * @param histogram_id_ptr where the opaque ID that represents a unique metric will be stored.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_access_logger_config_define_histogram(
     envoy_dynamic_module_type_access_logger_config_envoy_ptr config_envoy_ptr,
@@ -8695,6 +9873,7 @@ envoy_dynamic_module_callback_access_logger_config_define_histogram(
  * @param value is the value to record in the histogram.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_access_logger_record_histogram_value(
     envoy_dynamic_module_type_access_logger_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -8711,6 +9890,7 @@ envoy_dynamic_module_callback_access_logger_record_histogram_value(
  * @return the worker index assigned to the current access logger. For the main thread the index
  * will be equal to envoy_dynamic_module_callback_get_concurrency result.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint32_t envoy_dynamic_module_callback_access_logger_get_worker_index(
     envoy_dynamic_module_type_access_logger_envoy_ptr access_logger_envoy_ptr);
 
@@ -8855,6 +10035,7 @@ bool envoy_dynamic_module_on_formatter_format(
  *        ResponseHeader, and ResponseTrailer.
  * @return the number of headers, or 0 if the header map is not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_formatter_get_headers_size(
     envoy_dynamic_module_type_formatter_context_envoy_ptr formatter_context_envoy_ptr,
     envoy_dynamic_module_type_http_header_type header_type);
@@ -8868,6 +10049,7 @@ size_t envoy_dynamic_module_callback_formatter_get_headers_size(
  * @param result_headers is the output array (must be pre-allocated with correct size).
  * @return true if successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_formatter_get_headers(
     envoy_dynamic_module_type_formatter_context_envoy_ptr formatter_context_envoy_ptr,
     envoy_dynamic_module_type_http_header_type header_type,
@@ -8885,6 +10067,7 @@ bool envoy_dynamic_module_callback_formatter_get_headers(
  * @param total_count_out is optional output for total number of values with this key.
  * @return true if the header exists, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_formatter_get_header_value(
     envoy_dynamic_module_type_formatter_context_envoy_ptr formatter_context_envoy_ptr,
     envoy_dynamic_module_type_http_header_type header_type,
@@ -8905,6 +10088,7 @@ bool envoy_dynamic_module_callback_formatter_get_header_value(
  * @param result is the pointer to the buffer where the string value will be stored.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_formatter_get_attribute_string(
     envoy_dynamic_module_type_formatter_context_envoy_ptr formatter_context_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id,
@@ -8920,6 +10104,7 @@ bool envoy_dynamic_module_callback_formatter_get_attribute_string(
  * @param result is the pointer to the variable where the integer value will be stored.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_formatter_get_attribute_int(
     envoy_dynamic_module_type_formatter_context_envoy_ptr formatter_context_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id, uint64_t* result);
@@ -8934,6 +10119,7 @@ bool envoy_dynamic_module_callback_formatter_get_attribute_int(
  * @param result is the pointer to the variable where the boolean value will be stored.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_formatter_get_attribute_bool(
     envoy_dynamic_module_type_formatter_context_envoy_ptr formatter_context_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id, bool* result);
@@ -8949,6 +10135,7 @@ bool envoy_dynamic_module_callback_formatter_get_attribute_bool(
  * @param result receives the string value. Only string-typed metadata is returned.
  * @return true if a string value exists at the path, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_formatter_get_dynamic_metadata(
     envoy_dynamic_module_type_formatter_context_envoy_ptr formatter_context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -8961,6 +10148,7 @@ bool envoy_dynamic_module_callback_formatter_get_dynamic_metadata(
  * @param result is the output buffer.
  * @return true if local reply body exists, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_formatter_get_local_reply_body(
     envoy_dynamic_module_type_formatter_context_envoy_ptr formatter_context_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -8972,6 +10160,7 @@ bool envoy_dynamic_module_callback_formatter_get_local_reply_body(
  * @param formatter_context_envoy_ptr is the pointer to the formatting context.
  * @return the access log type of the formatting context.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_access_log_type
 envoy_dynamic_module_callback_formatter_get_access_log_type(
     envoy_dynamic_module_type_formatter_context_envoy_ptr formatter_context_envoy_ptr);
@@ -9053,6 +10242,16 @@ typedef enum envoy_dynamic_module_type_file_watcher_event {
 } envoy_dynamic_module_type_file_watcher_event;
 
 /**
+ * The outcome of an xDS response, or a client-initiated unsubscribe.
+ * New outcomes require a new hook to preserve compatibility with existing modules.
+ */
+typedef enum {
+  envoy_dynamic_module_type_bootstrap_xds_update_status_Accepted = 0,
+  envoy_dynamic_module_type_bootstrap_xds_update_status_Rejected = 1,
+  envoy_dynamic_module_type_bootstrap_xds_update_status_Unsubscribed = 2,
+} envoy_dynamic_module_type_bootstrap_xds_update_status;
+
+/**
  * envoy_dynamic_module_type_bootstrap_active_resource_kind selects which kind of active resource
  * envoy_dynamic_module_callback_bootstrap_extension_get_active_resource_names enumerates. New kinds
  * may be appended as new values without changing the enumeration function's signature.
@@ -9065,6 +10264,42 @@ typedef enum {
 } envoy_dynamic_module_type_bootstrap_active_resource_kind;
 
 /**
+ * A configuration snapshot owned by the module. Release it with
+ * envoy_dynamic_module_callback_bootstrap_extension_config_snapshot_delete before
+ * envoy_dynamic_module_on_bootstrap_extension_config_destroy returns for its owning config.
+ * It may move between threads, but must not be used concurrently.
+ */
+typedef void* envoy_dynamic_module_type_bootstrap_extension_config_snapshot_module_ptr;
+
+/**
+ * Receives JSON owned by Envoy and valid only during this invocation.
+ *
+ * @param json is the encoded snapshot. Its pointer is non-null.
+ * @param user_data is the opaque pointer supplied to the serialize callback and may be null.
+ */
+typedef void (*envoy_dynamic_module_type_bootstrap_extension_config_snapshot_json_fn)(
+    envoy_dynamic_module_type_envoy_buffer json, void* user_data);
+
+/**
+ * The result of envoy_dynamic_module_callback_bootstrap_extension_config_snapshot_new.
+ */
+typedef enum envoy_dynamic_module_type_bootstrap_config_snapshot_result {
+  // the snapshot was collected and redacted
+  envoy_dynamic_module_type_bootstrap_config_snapshot_result_Success = 0,
+  // called off the main thread, before
+  // envoy_dynamic_module_on_bootstrap_extension_server_initialized, during shutdown, from a
+  // cluster, listener or secret lifecycle hook, whatever triggered it, from another bootstrap hook
+  // Envoy runs inside an xDS update or a resource's destruction, or while another collection runs
+  envoy_dynamic_module_type_bootstrap_config_snapshot_result_NotAllowed = 1,
+  // the name regex is invalid or its RE2 program size exceeds re2.max_program_size.error_level
+  envoy_dynamic_module_type_bootstrap_config_snapshot_result_InvalidRegex = 2,
+  // admin support is unavailable
+  envoy_dynamic_module_type_bootstrap_config_snapshot_result_Unavailable = 3,
+  // collection failed for any other reason, such as a provider that throws or returns no message
+  envoy_dynamic_module_type_bootstrap_config_snapshot_result_CollectionFailed = 4,
+} envoy_dynamic_module_type_bootstrap_config_snapshot_result;
+
+/**
  * The callback type invoked once per active resource name during enumeration.
  *
  * @param name is the name of the resource. The buffer is owned by Envoy and is valid only for the
@@ -9074,9 +10309,206 @@ typedef enum {
 typedef void (*envoy_dynamic_module_type_bootstrap_active_resource_name_fn)(
     envoy_dynamic_module_type_envoy_buffer name, void* user_data);
 
+/**
+ * envoy_dynamic_module_type_bootstrap_cluster_writer_update_result is the result of
+ * envoy_dynamic_module_callback_bootstrap_extension_cluster_writer_add_or_update.
+ */
+typedef enum envoy_dynamic_module_type_bootstrap_cluster_writer_update_result {
+  // The write is queued. The done hook reports its outcome with the returned update ID.
+  envoy_dynamic_module_type_bootstrap_cluster_writer_update_result_Success = 0,
+  // The module has not called
+  // envoy_dynamic_module_callback_bootstrap_extension_enable_cluster_writer, or the call was made
+  // off the main thread, before envoy_dynamic_module_on_bootstrap_extension_server_initialized or
+  // after shutdown began. A call off the main thread also reports an Envoy bug.
+  envoy_dynamic_module_type_bootstrap_cluster_writer_update_result_NotAllowed = 1,
+} envoy_dynamic_module_type_bootstrap_cluster_writer_update_result;
+
+/**
+ * envoy_dynamic_module_type_bootstrap_cluster_writer_removal_result is the result of
+ * envoy_dynamic_module_callback_bootstrap_extension_cluster_writer_remove.
+ */
+typedef enum envoy_dynamic_module_type_bootstrap_cluster_writer_removal_result {
+  // The removal is queued. A queued write of the cluster completes as Removed, and the removal of a
+  // cluster that is only queued cancels its write.
+  envoy_dynamic_module_type_bootstrap_cluster_writer_removal_result_Success = 0,
+  // The call is not allowed for the same reasons as a write.
+  envoy_dynamic_module_type_bootstrap_cluster_writer_removal_result_NotAllowed = 1,
+  // The extension neither owns nor has queued a cluster with this name.
+  envoy_dynamic_module_type_bootstrap_cluster_writer_removal_result_NotFound = 2,
+} envoy_dynamic_module_type_bootstrap_cluster_writer_removal_result;
+
+/**
+ * envoy_dynamic_module_type_bootstrap_cluster_writer_update_status is the outcome of a write that
+ * envoy_dynamic_module_on_bootstrap_extension_cluster_writer_update_done reports.
+ */
+typedef enum envoy_dynamic_module_type_bootstrap_cluster_writer_update_status {
+  // The cluster finished warming with this configuration or an identical one, and Envoy serves it.
+  // Every worker applies the cluster before it runs any event that the module posts afterwards.
+  envoy_dynamic_module_type_bootstrap_cluster_writer_update_status_Active = 0,
+  // A later write of the cluster replaced this one before it became active.
+  envoy_dynamic_module_type_bootstrap_cluster_writer_update_status_Superseded = 1,
+  // A removal of the cluster ended this write before it became active. A warming write that
+  // finishes warming before Envoy applies the removal completes as Active instead.
+  envoy_dynamic_module_type_bootstrap_cluster_writer_update_status_Removed = 2,
+  // Envoy rejected the write. The cluster failed to parse or validate, its name differs from the
+  // name passed in, a cluster with this name exists that the extension does not own, or Envoy
+  // failed to create the cluster. The workers keep serving the previous configuration, if any.
+  envoy_dynamic_module_type_bootstrap_cluster_writer_update_status_Failed = 3,
+  // Another component removed the cluster before this write became active, so the extension no
+  // longer owns it.
+  envoy_dynamic_module_type_bootstrap_cluster_writer_update_status_OwnershipLost = 4,
+} envoy_dynamic_module_type_bootstrap_cluster_writer_update_status;
+
+/**
+ * envoy_dynamic_module_type_bootstrap_listener_writer_update_result is the result of
+ * envoy_dynamic_module_callback_bootstrap_extension_listener_writer_add_or_update.
+ */
+typedef enum envoy_dynamic_module_type_bootstrap_listener_writer_update_result {
+  // The write is queued. The done hook reports its outcome with the returned update ID.
+  envoy_dynamic_module_type_bootstrap_listener_writer_update_result_Success = 0,
+  // The module has not called
+  // envoy_dynamic_module_callback_bootstrap_extension_enable_listener_writer, or the call was made
+  // off the main thread, before envoy_dynamic_module_on_bootstrap_extension_server_initialized or
+  // after shutdown began. A call off the main thread also reports an Envoy bug.
+  envoy_dynamic_module_type_bootstrap_listener_writer_update_result_NotAllowed = 1,
+} envoy_dynamic_module_type_bootstrap_listener_writer_update_result;
+
+/**
+ * envoy_dynamic_module_type_bootstrap_listener_writer_removal_result is the result of
+ * envoy_dynamic_module_callback_bootstrap_extension_listener_writer_remove.
+ */
+typedef enum envoy_dynamic_module_type_bootstrap_listener_writer_removal_result {
+  // The removal is queued. A queued write of the listener completes as Removed, and the removal of
+  // a listener that is only queued cancels its write.
+  envoy_dynamic_module_type_bootstrap_listener_writer_removal_result_Success = 0,
+  // The call is not allowed for the same reasons as a write.
+  envoy_dynamic_module_type_bootstrap_listener_writer_removal_result_NotAllowed = 1,
+  // The extension neither owns nor has queued a listener with this name.
+  envoy_dynamic_module_type_bootstrap_listener_writer_removal_result_NotFound = 2,
+} envoy_dynamic_module_type_bootstrap_listener_writer_removal_result;
+
+/**
+ * envoy_dynamic_module_type_bootstrap_listener_writer_update_status is the outcome of a write that
+ * envoy_dynamic_module_on_bootstrap_extension_listener_writer_update_done reports.
+ */
+typedef enum envoy_dynamic_module_type_bootstrap_listener_writer_update_status {
+  // The listener finished warming with this configuration or an identical one. Every worker
+  // applies the listener before it runs any event that the module posts afterwards.
+  envoy_dynamic_module_type_bootstrap_listener_writer_update_status_Active = 0,
+  // A later write of the listener replaced this one before it became active.
+  envoy_dynamic_module_type_bootstrap_listener_writer_update_status_Superseded = 1,
+  // A removal of the listener ended this write before it became active. A write that becomes
+  // active before Envoy applies the removal completes as Active instead.
+  envoy_dynamic_module_type_bootstrap_listener_writer_update_status_Removed = 2,
+  // Envoy rejected the write. The listener failed to parse or validate, its name differs from the
+  // name passed in, it is an API listener, a listener with this name exists that the extension does
+  // not own, Envoy failed to create the listener, Envoy stopped the listeners of its traffic
+  // direction and the write changes the listener, or the listener failed to listen after it
+  // warmed. When it fails to listen on an address that the write adds in place, the workers keep
+  // serving the previous configuration. When it fails to listen otherwise, Envoy removes the
+  // listener and its previous configuration, and the extension no longer owns it. The error details
+  // of a listen failure say which of the two happened. In every other case the workers keep serving
+  // the previous configuration, if any.
+  envoy_dynamic_module_type_bootstrap_listener_writer_update_status_Failed = 3,
+  // Another component removed or replaced the listener before this write became active, so the
+  // extension no longer owns it.
+  envoy_dynamic_module_type_bootstrap_listener_writer_update_status_OwnershipLost = 4,
+} envoy_dynamic_module_type_bootstrap_listener_writer_update_status;
+
+/**
+ * envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_result is the result of
+ * envoy_dynamic_module_callback_bootstrap_extension_filter_chain_config_writer_add_or_update.
+ */
+typedef enum envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_result {
+  // The write is queued. The done hook reports its outcome with the returned update ID.
+  envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_result_Success = 0,
+  // The module has not called
+  // envoy_dynamic_module_callback_bootstrap_extension_enable_filter_chain_config_writer, or the
+  // call was made off the main thread, before
+  // envoy_dynamic_module_on_bootstrap_extension_server_initialized or after shutdown began. A call
+  // off the main thread also reports an Envoy bug.
+  envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_result_NotAllowed = 1,
+} envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_result;
+
+/**
+ * envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_removal_result is the result of
+ * envoy_dynamic_module_callback_bootstrap_extension_filter_chain_config_writer_remove.
+ */
+typedef enum envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_removal_result {
+  // The removal is queued. A queued write of the filter chain completes as Removed, and the removal
+  // of a filter chain that is only queued cancels its write.
+  envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_removal_result_Success = 0,
+  // The call is not allowed for the same reasons as a write.
+  envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_removal_result_NotAllowed = 1,
+  // The extension neither owns nor has queued a filter chain with this name.
+  envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_removal_result_NotFound = 2,
+} envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_removal_result;
+
+/**
+ * envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_status is the outcome of a
+ * write that envoy_dynamic_module_on_bootstrap_extension_filter_chain_config_writer_update_done
+ * reports. Unlike the cluster and listener writer statuses, it has no OwnershipLost, since Envoy
+ * does not notice when another extension writes or removes the same filter chain.
+ */
+typedef enum envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_status {
+  // The filter chain finished warming with this configuration or an identical one. Every worker
+  // applies the filter chain before it runs any event that the module posts afterwards.
+  envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_status_Active = 0,
+  // A later write of the filter chain replaced this one before it became active.
+  envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_status_Superseded = 1,
+  // A removal of the filter chain ended this write before it became active. A write that becomes
+  // active before Envoy applies the removal completes as Active instead.
+  envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_status_Removed = 2,
+  // Envoy rejected the write. The filter chain failed to parse or validate, its name differs from
+  // the name passed in, a listener requests the name through FCDS, or Envoy failed to build the
+  // filter chain. The listeners keep using the previous configuration, if any.
+  envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_status_Failed = 3,
+} envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_status;
+
+/**
+ * The encoding of an ECDS configuration payload delivered to a bootstrap extension.
+ */
+typedef enum {
+  // A protobuf message in its native wire format.
+  envoy_dynamic_module_type_bootstrap_ecds_config_encoding_Protobuf = 0,
+  // JSON from Struct or the inner value of TypedStruct.
+  envoy_dynamic_module_type_bootstrap_ecds_config_encoding_Json = 1,
+  // The unwrapped contents of StringValue or BytesValue.
+  envoy_dynamic_module_type_bootstrap_ecds_config_encoding_Bytes = 2,
+} envoy_dynamic_module_type_bootstrap_ecds_config_encoding;
+
 // =============================================================================
 // Bootstrap Extension Event Hooks
 // =============================================================================
+
+/**
+ * Called on the main thread when an ECDS resource changes or is removed, including TTL expiry.
+ * This hook must not block. Rejecting an update NACKs the response, which may contain other ECDS
+ * resources and may have been partly applied. A rejected removal is only logged and retains
+ * the previous configuration. Delta can report a missing resource as a removal before any config.
+ *
+ * A module that waits for its first configuration before completing initialization must set its
+ * own startup timeout. Initial fetch failures do not invoke this hook.
+ *
+ * @param config_envoy_ptr is the pointer to the bootstrap extension configuration.
+ * @param config_module_ptr is the pointer to the in-module bootstrap extension configuration.
+ * @param name is the resource name, with xDS-TP context parameters sorted.
+ * @param version is the SotW response version or Delta resource version. It is empty for removals
+ * and may be empty for filesystem updates without version_info.
+ * @param type_url is the payload type URL, using the inner type for TypedStruct, empty for
+ * removals.
+ * @param encoding describes the config bytes and is ignored for removals.
+ * @param has_config is false when the resource was removed.
+ * @param config is the payload. All buffers are owned by Envoy and valid only during this call.
+ * @return true if accepted, false if rejected without changing the module's current settings.
+ */
+bool envoy_dynamic_module_on_bootstrap_extension_ecds_update(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr config_envoy_ptr,
+    envoy_dynamic_module_type_bootstrap_extension_config_module_ptr config_module_ptr,
+    envoy_dynamic_module_type_envoy_buffer name, envoy_dynamic_module_type_envoy_buffer version,
+    envoy_dynamic_module_type_envoy_buffer type_url,
+    envoy_dynamic_module_type_bootstrap_ecds_config_encoding encoding, bool has_config,
+    envoy_dynamic_module_type_envoy_buffer config);
 
 /**
  * envoy_dynamic_module_on_bootstrap_extension_config_new is called by the main thread when the
@@ -9136,8 +10568,10 @@ void envoy_dynamic_module_on_bootstrap_extension_server_initialized(
     envoy_dynamic_module_type_bootstrap_extension_module_ptr extension_module_ptr);
 
 /**
- * envoy_dynamic_module_on_bootstrap_extension_worker_thread_initialized is called when a worker
- * thread is initialized. This is called once per worker thread.
+ * envoy_dynamic_module_on_bootstrap_extension_worker_thread_initialized is called once on the main
+ * thread after Envoy creates its workers and before it starts their threads. To run code on every
+ * worker thread, call envoy_dynamic_module_callback_bootstrap_extension_run_on_all_workers during
+ * or after envoy_dynamic_module_on_bootstrap_extension_server_initialized.
  *
  * @param extension_envoy_ptr is the pointer to the DynamicModuleBootstrapExtension object.
  * @param extension_module_ptr is the pointer to the in-module bootstrap extension.
@@ -9179,6 +10613,13 @@ typedef void (*envoy_dynamic_module_type_event_cb)(void* context);
  * cleanup. Envoy will wait for the callback before terminating. This is the appropriate place to
  * flush batched data, close connections, or signal external systems that this Envoy instance is
  * going away.
+ *
+ * Shutdown has begun when Envoy calls this, so
+ * envoy_dynamic_module_callback_bootstrap_extension_run_on_all_workers and the writer enable
+ * callbacks return false, the other cluster, listener and filter chain config writer callbacks
+ * return NotAllowed, and Envoy drops the done hooks of pending worker events and the pending writer
+ * outcomes. A worker can still run the worker event hook of an event posted before shutdown began,
+ * until the workers stop.
  *
  * @param extension_envoy_ptr is the pointer to the DynamicModuleBootstrapExtension object.
  * @param extension_module_ptr is the pointer to the in-module bootstrap extension.
@@ -9327,15 +10768,122 @@ void envoy_dynamic_module_on_bootstrap_extension_listener_removal(
     envoy_dynamic_module_type_bootstrap_extension_config_module_ptr extension_config_module_ptr,
     envoy_dynamic_module_type_envoy_buffer listener_name);
 
+/**
+ * envoy_dynamic_module_on_bootstrap_extension_secret_add_or_update is called each time a dynamic
+ * (SDS) TLS certificate provider stores a secret, on first delivery and on every rotation. Only TLS
+ * certificates fire; certificate validation contexts, session ticket keys and generic secrets do
+ * not, although envoy_dynamic_module_callback_bootstrap_extension_get_active_resource_names lists
+ * them. Secrets are independent xDS resources, so this fires even when no cluster or listener is
+ * re-pushed.
+ *
+ * A name can be held by several providers (one per config source and warming mode), so this can
+ * repeat for the same name, and a rotation that a TLS context rejects can repeat on later file
+ * events or polls. The event means the provider stored the secret; the TLS contexts may never
+ * serve it.
+ *
+ * Config snapshot collection returns NotAllowed during this hook, including the replay inside
+ * envoy_dynamic_module_callback_bootstrap_extension_enable_secret_lifecycle. Defer collection with
+ * the bootstrap config scheduler.
+ *
+ * This hook is optional. It is only called if the module has opted in to receiving secret lifecycle
+ * events via envoy_dynamic_module_callback_bootstrap_extension_enable_secret_lifecycle. The
+ * callback is registered on the main thread and invoked on the main thread.
+ *
+ * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
+ * object.
+ * @param extension_config_module_ptr is the pointer to the in-module bootstrap extension
+ * configuration created by envoy_dynamic_module_on_bootstrap_extension_config_new.
+ * @param secret_name is the name of the secret that became active or was updated. It is owned by
+ * Envoy and valid only during this call.
+ */
+void envoy_dynamic_module_on_bootstrap_extension_secret_add_or_update(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
+    envoy_dynamic_module_type_bootstrap_extension_config_module_ptr extension_config_module_ptr,
+    envoy_dynamic_module_type_envoy_buffer secret_name);
+
+/**
+ * envoy_dynamic_module_on_bootstrap_extension_secret_removal is called when the last dynamic (SDS)
+ * TLS certificate provider for a name is destroyed, such as when the last listener or cluster that
+ * references it is removed, or when an on-demand certificate selector drops it after a delta xDS
+ * removal. A delta xDS removal alone does not fire it while a listener or cluster still holds a
+ * provider for the name, and a name held only by a draining listener or filter chain fires when
+ * the drain ends. Likewise a name held only by a removed cluster fires once the connections and
+ * requests still using that cluster are done, so a long-lived stream can delay it well past the
+ * cluster's removal. It fires only for a name that delivered a secret, and the name can leave the
+ * active resource names before it fires.
+ *
+ * Config snapshot collection returns NotAllowed during this hook. Defer collection with the
+ * bootstrap config scheduler.
+ *
+ * This hook is optional. It is only called if the module has opted in to receiving secret lifecycle
+ * events via envoy_dynamic_module_callback_bootstrap_extension_enable_secret_lifecycle. The
+ * callback is registered on the main thread and invoked on the main thread.
+ *
+ * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
+ * object.
+ * @param extension_config_module_ptr is the pointer to the in-module bootstrap extension
+ * configuration created by envoy_dynamic_module_on_bootstrap_extension_config_new.
+ * @param secret_name is the name of the secret that was removed. It is owned by Envoy and valid
+ * only during this call.
+ */
+void envoy_dynamic_module_on_bootstrap_extension_secret_removal(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
+    envoy_dynamic_module_type_bootstrap_extension_config_module_ptr extension_config_module_ptr,
+    envoy_dynamic_module_type_envoy_buffer secret_name);
+
+/**
+ * Optional main-thread hook for gRPC xDS outcomes, enabled with
+ * envoy_dynamic_module_callback_bootstrap_extension_set_xds_notifications.
+ *
+ * Accepted is reported after successful response processing, before ACK; resources may still be
+ * warming. Rejected is reported before NACK and may follow partial application.
+ * Unsubscribed is posted to the main dispatcher once no watch on the stream still names the
+ * resource. It can arrive after later outcomes, such as the CDS Accepted that removed a cluster.
+ * Disabling notifications discards pending unsubscriptions, even if re-enabled before delivery.
+ *
+ * Config snapshot collection returns NotAllowed during Accepted and Rejected. Defer collection
+ * with the bootstrap config scheduler. Collection can succeed during the posted Unsubscribed
+ * callback.
+ *
+ * Implementations must not block. Resource payloads are not included.
+ * All buffers are borrowed for this call.
+ *
+ * @param config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig object.
+ * @param config_module_ptr is the pointer to the in-module bootstrap extension configuration.
+ * @param type_url is the resource type URL.
+ * @param status is the processing outcome or client-initiated unsubscription.
+ * @param error_details is the NACK message for Rejected, or empty otherwise. It may quote rejected
+ * configuration.
+ * @param version is version_info for SotW or system_version_info for Delta, or empty for
+ * Unsubscribed. A Delta system version is not a per-resource version.
+ * @param nonce is the response nonce for Accepted and Rejected, or empty for Unsubscribed.
+ * Nonces are scoped to an xDS stream and resource type.
+ * @param resource_name is the resource name for Unsubscribed, or empty otherwise.
+ */
+void envoy_dynamic_module_on_bootstrap_extension_xds_update(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr config_envoy_ptr,
+    envoy_dynamic_module_type_bootstrap_extension_config_module_ptr config_module_ptr,
+    envoy_dynamic_module_type_envoy_buffer type_url,
+    envoy_dynamic_module_type_bootstrap_xds_update_status status,
+    envoy_dynamic_module_type_envoy_buffer error_details,
+    envoy_dynamic_module_type_envoy_buffer version, envoy_dynamic_module_type_envoy_buffer nonce,
+    envoy_dynamic_module_type_envoy_buffer resource_name);
+
 // =============================================================================
 // Bootstrap Extension Callbacks
 // =============================================================================
+//
+// A callback that must be called on the main thread reports an Envoy bug and fails when a module
+// calls it from another thread, unless its documentation says otherwise.
 
 /**
  * envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_new is called by the module
  * to create a new bootstrap extension configuration scheduler. The scheduler is used to dispatch
  * bootstrap extension configuration operations to the main thread from any thread including the
  * ones managed by the module.
+ *
+ * This must only be called on the main thread, e.g. during the bootstrap extension config creation
+ * or from the main thread hooks. Only the returned scheduler can be used from any thread.
  *
  * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
  * object.
@@ -9347,6 +10895,7 @@ void envoy_dynamic_module_on_bootstrap_extension_listener_removal(
  * needed. See the comment on
  * envoy_dynamic_module_type_bootstrap_extension_config_scheduler_module_ptr.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_bootstrap_extension_config_scheduler_module_ptr
 envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_new(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr);
@@ -9359,6 +10908,7 @@ envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_new(
  * @param scheduler_module_ptr is the pointer to the bootstrap extension configuration scheduler
  * created by envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_new.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_delete(
     envoy_dynamic_module_type_bootstrap_extension_config_scheduler_module_ptr scheduler_module_ptr);
 
@@ -9376,6 +10926,7 @@ void envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_delete(
  * @param event_id is the ID of the event. This can be used to differentiate between multiple
  * events scheduled to the same configuration. It can be any module-defined value.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_commit(
     envoy_dynamic_module_type_bootstrap_extension_config_scheduler_module_ptr scheduler_module_ptr,
     uint64_t event_id);
@@ -9386,7 +10937,8 @@ void envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_commit(
 
 /**
  * envoy_dynamic_module_on_bootstrap_extension_http_callout_done is called when the HTTP callout
- * response is received initiated by a bootstrap extension.
+ * response is received initiated by a bootstrap extension. Envoy reports a failure of a callout in
+ * flight from a later callback on the main thread.
  *
  * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
  * object.
@@ -9416,7 +10968,10 @@ void envoy_dynamic_module_on_bootstrap_extension_http_callout_done(
  * is received in envoy_dynamic_module_on_bootstrap_extension_http_callout_done.
  *
  * This must be called on the main thread. To call from other threads, use the scheduler mechanism
- * to post an event to the main thread first.
+ * to post an event to the main thread first. Off the main thread this reports an Envoy bug and
+ * returns CannotCreateRequest. Before the server is initialized and once the extension is
+ * destroyed, it returns ClusterNotFound. A callout that completes before this returns is reported
+ * only by the return value.
  *
  * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
  * object.
@@ -9429,6 +10984,7 @@ void envoy_dynamic_module_on_bootstrap_extension_http_callout_done(
  * @param timeout_milliseconds is the timeout for the callout in milliseconds.
  * @return envoy_dynamic_module_type_http_callout_init_result is the result of the callout.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_http_callout_init_result
 envoy_dynamic_module_callback_bootstrap_extension_http_callout(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
@@ -9450,12 +11006,22 @@ envoy_dynamic_module_callback_bootstrap_extension_http_callout(
  * envoy_dynamic_module_on_bootstrap_extension_config_new to unblock Envoy. If the module does not
  * require asynchronous initialization, it should call this immediately during config creation.
  *
+ * When this completes the initialization of Envoy, it can run other hooks and start the workers
+ * before it returns, and it waits until every worker ran the worker events posted before it. The
+ * module must not hold a lock across this call that those hooks take. With the listener writer
+ * enabled, Envoy finishes initializing only once it applied the listener writes submitted before
+ * this call, or the module removed them. Writes can only be submitted during or after
+ * envoy_dynamic_module_on_bootstrap_extension_server_initialized, so a module whose listeners must
+ * serve from the first connection calls this only after it submitted their writes.
+ *
  * This must be called on the main thread. To call from other threads, use the scheduler mechanism
- * to post an event to the main thread first.
+ * to post an event to the main thread first. Off the main thread this reports an Envoy bug and
+ * signals from a later callback on the main thread.
  *
  * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
  * object.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_bootstrap_extension_config_signal_init_complete(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr);
 
@@ -9481,6 +11047,7 @@ typedef enum {
  * @param value_ptr is where the value will be stored if the counter is found.
  * @return true if the counter was found and value_ptr was populated, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_bootstrap_extension_get_counter_value(
     envoy_dynamic_module_type_bootstrap_extension_envoy_ptr extension_envoy_ptr,
     envoy_dynamic_module_type_module_buffer name, uint64_t* value_ptr);
@@ -9494,6 +11061,7 @@ bool envoy_dynamic_module_callback_bootstrap_extension_get_counter_value(
  * @param value_ptr is where the value will be stored if the gauge is found.
  * @return true if the gauge was found and value_ptr was populated, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_bootstrap_extension_get_gauge_value(
     envoy_dynamic_module_type_bootstrap_extension_envoy_ptr extension_envoy_ptr,
     envoy_dynamic_module_type_module_buffer name, uint64_t* value_ptr);
@@ -9509,6 +11077,7 @@ bool envoy_dynamic_module_callback_bootstrap_extension_get_gauge_value(
  * @param sample_sum_ptr is where the sample sum will be stored if the histogram is found.
  * @return true if the histogram was found and the output pointers were populated, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_bootstrap_extension_get_histogram_summary(
     envoy_dynamic_module_type_bootstrap_extension_envoy_ptr extension_envoy_ptr,
     envoy_dynamic_module_type_module_buffer name, uint64_t* sample_count_ptr,
@@ -9534,6 +11103,7 @@ typedef envoy_dynamic_module_type_stats_iteration_action (
  * @param iterator_fn is the callback function to call for each counter.
  * @param user_data is the user data to pass to the callback function.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
     envoy_dynamic_module_type_bootstrap_extension_envoy_ptr extension_envoy_ptr,
     envoy_dynamic_module_type_counter_iterator_fn iterator_fn, void* user_data);
@@ -9558,6 +11128,7 @@ typedef envoy_dynamic_module_type_stats_iteration_action (
  * @param iterator_fn is the callback function to call for each gauge.
  * @param user_data is the user data to pass to the callback function.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
     envoy_dynamic_module_type_bootstrap_extension_envoy_ptr extension_envoy_ptr,
     envoy_dynamic_module_type_gauge_iterator_fn iterator_fn, void* user_data);
@@ -9581,6 +11152,7 @@ void envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
  * together with config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_bootstrap_extension_config_define_counter(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr config_envoy_ptr,
@@ -9602,6 +11174,7 @@ envoy_dynamic_module_callback_bootstrap_extension_config_define_counter(
  * @param value is the value to increment the counter by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_bootstrap_extension_config_increment_counter(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -9625,6 +11198,7 @@ envoy_dynamic_module_callback_bootstrap_extension_config_increment_counter(
  * with config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_bootstrap_extension_config_define_gauge(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr config_envoy_ptr,
@@ -9646,6 +11220,7 @@ envoy_dynamic_module_callback_bootstrap_extension_config_define_gauge(
  * @param value is the value to set the gauge to.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_bootstrap_extension_config_set_gauge(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -9666,6 +11241,7 @@ envoy_dynamic_module_callback_bootstrap_extension_config_set_gauge(
  * @param value is the value to increase the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_bootstrap_extension_config_increment_gauge(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -9686,6 +11262,7 @@ envoy_dynamic_module_callback_bootstrap_extension_config_increment_gauge(
  * @param value is the value to decrease the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_bootstrap_extension_config_decrement_gauge(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -9707,6 +11284,7 @@ envoy_dynamic_module_callback_bootstrap_extension_config_decrement_gauge(
  * @param histogram_id_ptr where the opaque ID that represents a unique metric will be stored.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_bootstrap_extension_config_define_histogram(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr config_envoy_ptr,
@@ -9728,6 +11306,7 @@ envoy_dynamic_module_callback_bootstrap_extension_config_define_histogram(
  * @param value is the value to record in the histogram.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_bootstrap_extension_config_record_histogram_value(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -9744,7 +11323,8 @@ envoy_dynamic_module_callback_bootstrap_extension_config_record_histogram_value(
  * When the timer fires, envoy_dynamic_module_on_bootstrap_extension_timer_fired is called on the
  * main thread.
  *
- * This must be called on the main thread.
+ * This must be called on the main thread. Off the main thread this reports an Envoy bug and
+ * returns a timer whose operations do nothing, which the module must still delete.
  *
  * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
  * object.
@@ -9754,6 +11334,7 @@ envoy_dynamic_module_callback_bootstrap_extension_config_record_histogram_value(
  * NOTE: it is the caller's responsibility to delete the timer using
  * envoy_dynamic_module_callback_bootstrap_extension_timer_delete when it is no longer needed.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_bootstrap_extension_timer_module_ptr
 envoy_dynamic_module_callback_bootstrap_extension_timer_new(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr);
@@ -9768,6 +11349,7 @@ envoy_dynamic_module_callback_bootstrap_extension_timer_new(
  * envoy_dynamic_module_callback_bootstrap_extension_timer_new.
  * @param delay_milliseconds is the delay in milliseconds before the timer fires.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_bootstrap_extension_timer_enable(
     envoy_dynamic_module_type_bootstrap_extension_timer_module_ptr timer_ptr,
     uint64_t delay_milliseconds);
@@ -9782,6 +11364,7 @@ void envoy_dynamic_module_callback_bootstrap_extension_timer_enable(
  * @param timer_ptr is the pointer to the timer created by
  * envoy_dynamic_module_callback_bootstrap_extension_timer_new.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_bootstrap_extension_timer_disable(
     envoy_dynamic_module_type_bootstrap_extension_timer_module_ptr timer_ptr);
 
@@ -9795,6 +11378,7 @@ void envoy_dynamic_module_callback_bootstrap_extension_timer_disable(
  * envoy_dynamic_module_callback_bootstrap_extension_timer_new.
  * @return true if the timer is currently enabled, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_bootstrap_extension_timer_enabled(
     envoy_dynamic_module_type_bootstrap_extension_timer_module_ptr timer_ptr);
 
@@ -9813,6 +11397,7 @@ bool envoy_dynamic_module_callback_bootstrap_extension_timer_enabled(
  * @param timer_ptr is the pointer to the timer created by
  * envoy_dynamic_module_callback_bootstrap_extension_timer_new.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_bootstrap_extension_timer_delete(
     envoy_dynamic_module_type_bootstrap_extension_timer_module_ptr timer_ptr);
 
@@ -9835,6 +11420,7 @@ void envoy_dynamic_module_callback_bootstrap_extension_timer_delete(
  * @param events is the bitmask of events to watch for (MovedTo = 0x1, Modified = 0x2).
  * @return true if the watch was successfully added, false otherwise (e.g. file does not exist).
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_bootstrap_extension_file_watcher_add_watch(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer path, uint32_t events);
@@ -9878,6 +11464,7 @@ uint32_t envoy_dynamic_module_on_bootstrap_extension_admin_request(
  * object.
  * @param response_body is the response body owned by the module.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_bootstrap_extension_admin_set_response(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer response_body);
@@ -9899,8 +11486,10 @@ void envoy_dynamic_module_callback_bootstrap_extension_admin_set_response(
  * @param mutates_server_state if true, indicates the handler mutates server state (e.g. POST
  * endpoints).
  * @return true if the handler was successfully registered, false otherwise (e.g. if admin is
- * not available or the prefix is already taken).
+ * not available or the prefix is already taken). Admin is not available once the extension is
+ * destroyed.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_bootstrap_extension_register_admin_handler(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer path_prefix,
@@ -9916,11 +11505,100 @@ bool envoy_dynamic_module_callback_bootstrap_extension_register_admin_handler(
  * object.
  * @param path_prefix is the URL prefix of the handler to remove.
  * @return true if the handler was successfully removed, false otherwise (e.g. if the handler
- * was not found or is not removable).
+ * was not found or is not removable, or once the extension is destroyed).
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_bootstrap_extension_remove_admin_handler(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer path_prefix);
+
+// -------------------- Bootstrap Extension Callbacks - ECDS --------------------
+
+/**
+ * Subscribes to one named ECDS resource on the main thread until shutdown. Filesystem sources can
+ * invoke envoy_dynamic_module_on_bootstrap_extension_ecds_update before this call returns;
+ * do not hold a lock across this call that the hook takes.
+ *
+ * @param config_envoy_ptr is the pointer to the bootstrap extension configuration.
+ * @param name is the resource name. Wildcards are not supported. Another bootstrap extension
+ * cannot use the same ADS or xDS-TP name. Filter ECDS subscriptions conflict only on ADS.
+ * @param source_json is a JSON-encoded envoy.config.core.v3.ExtensionConfigSource. Its type_urls
+ * lists permitted payload types, using the inner type for TypedStruct. Default configurations
+ * are not supported. For types not linked into Envoy, use TypedStruct, or BytesValue for binary
+ * payloads; an accepted payload that Envoy cannot render fails the whole unfiltered config dump.
+ * Both input buffers are owned by the module and only need to last this call.
+ * @return true if started; false before server initialization, after shutdown, in init_only mode,
+ * without the ECDS update hook, if already subscribed, or if the name or source is invalid or in
+ * use.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_bootstrap_extension_subscribe_ecds(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr config_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer name,
+    envoy_dynamic_module_type_module_buffer source_json);
+
+// -------------------- Bootstrap Extension Callbacks - Configuration Snapshots --------------------
+
+/**
+ * Collects and redacts selected providers synchronously on the main thread. Missing providers are
+ * omitted, duplicates are collected once, and results are sorted by provider key. An empty
+ * selection collects nothing. Selecting "endpoint" includes active cluster endpoint assignments.
+ * The endpoint name filter and each assignment's cluster_name use the EDS service name, or the
+ * cluster name when no service name is set.
+ * Cost grows with the selected resources, so combine frequent notifications into one collection.
+ *
+ * Collection is refused in cluster, listener or secret lifecycle hooks, whatever triggered them,
+ * and in other bootstrap hooks Envoy runs inside an xDS update or a resource's destruction.
+ * Providers can contain partial changes under the previous version. Defer collection with the
+ * bootstrap config scheduler. Callout failures during cluster removal are already reported from a
+ * posted callback.
+ *
+ * Only protobuf fields annotated as sensitive are redacted. Metadata, opaque strings and module
+ * configuration may retain sensitive data. No admin listener is needed, and admin allow_paths does
+ * not restrict access.
+ *
+ * @param config_envoy_ptr is the non-null pointer to the bootstrap extension configuration.
+ * @param providers is an array of provider keys, borrowed for this call. May be null only when
+ * providers_count is zero. Each key's pointer must be non-null when its length is nonzero.
+ * @param providers_count is the number of entries in providers.
+ * @param name_regex is a full-match RE2 resource name filter, ignored by providers without name
+ * filtering. A null pointer or zero length disables filtering. The buffer is borrowed for this
+ * call.
+ * @param snapshot_out is a non-null output pointer. Receives the module-owned snapshot on success,
+ * or null on failure. Release it with the snapshot delete callback before its config is destroyed.
+ * @return the collection result. A call off the main thread also reports an Envoy bug.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+envoy_dynamic_module_type_bootstrap_config_snapshot_result
+envoy_dynamic_module_callback_bootstrap_extension_config_snapshot_new(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr config_envoy_ptr,
+    const envoy_dynamic_module_type_module_buffer* providers, size_t providers_count,
+    envoy_dynamic_module_type_module_buffer name_regex,
+    envoy_dynamic_module_type_bootstrap_extension_config_snapshot_module_ptr* snapshot_out);
+
+/**
+ * Encodes the snapshot as envoy.admin.v3.ConfigDump JSON on any thread without consuming it.
+ * Encoding can be expensive; use a module-owned thread to avoid blocking Envoy's main thread or
+ * workers.
+ *
+ * @param snapshot is a non-null snapshot handle. Must not be used concurrently.
+ * @param json_fn is a non-null callback invoked synchronously once on success, and not on failure.
+ * @param user_data is an opaque pointer passed to json_fn and may be null.
+ * @return true on success, false if encoding fails, including for unknown or unlinked Any types.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_bootstrap_extension_config_snapshot_serialize(
+    envoy_dynamic_module_type_bootstrap_extension_config_snapshot_module_ptr snapshot,
+    envoy_dynamic_module_type_bootstrap_extension_config_snapshot_json_fn json_fn, void* user_data);
+
+/**
+ * Deletes a snapshot on any thread.
+ *
+ * @param snapshot is the snapshot to release, or null. Must not be in use by another call.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+void envoy_dynamic_module_callback_bootstrap_extension_config_snapshot_delete(
+    envoy_dynamic_module_type_bootstrap_extension_config_snapshot_module_ptr snapshot);
 
 // -------------------- Bootstrap Extension Callbacks - Cluster Lifecycle --------------------
 
@@ -9934,12 +11612,14 @@ bool envoy_dynamic_module_callback_bootstrap_extension_remove_admin_handler(
  * envoy_dynamic_module_on_bootstrap_extension_server_initialized, since the ClusterManager is
  * not available until that point.
  *
- * This should be called at most once. Subsequent calls are no-ops and return false.
+ * This should be called at most once. Subsequent calls are no-ops and return false. This also
+ * returns false once the server began to shut down and when Envoy runs with --mode init_only.
  *
  * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
  * object.
  * @return true if the cluster lifecycle callbacks were successfully registered, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_bootstrap_extension_enable_cluster_lifecycle(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr);
 
@@ -9955,14 +11635,33 @@ bool envoy_dynamic_module_callback_bootstrap_extension_enable_cluster_lifecycle(
  * envoy_dynamic_module_on_bootstrap_extension_server_initialized, since the ListenerManager is
  * not available until that point.
  *
- * This should be called at most once. Subsequent calls are no-ops and return false.
+ * This should be called at most once. Subsequent calls are no-ops and return false. This also
+ * returns false once the server began to shut down and when Envoy runs with --mode init_only.
  *
  * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
  * object.
  * @return true if the listener lifecycle callbacks were successfully registered, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_bootstrap_extension_enable_listener_lifecycle(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr);
+
+// -------------------- Bootstrap Extension Callbacks - xDS Notifications --------------------
+
+/**
+ * Enables or disables envoy_dynamic_module_on_bootstrap_extension_xds_update notifications.
+ * Call on the main thread, typically during or after
+ * envoy_dynamic_module_on_bootstrap_extension_server_initialized. Calls are idempotent.
+ * Notifications stop when shutdown begins.
+ *
+ * @param config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig object.
+ * @param enabled is true to enable notifications, or false to unregister them.
+ * @return true on success. Enabling returns false before server initialization, after shutdown
+ * begins, in --mode init_only, or if the module does not export the hook.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_bootstrap_extension_set_xds_notifications(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr config_envoy_ptr, bool enabled);
 
 // -------------------- Bootstrap Extension Callbacks - Active Resource Names --------------------
 
@@ -9970,7 +11669,8 @@ bool envoy_dynamic_module_callback_bootstrap_extension_enable_listener_lifecycle
  * envoy_dynamic_module_callback_bootstrap_extension_get_active_resource_names is called by the
  * module to enumerate the names of the currently active resources of a single kind, invoking
  * name_fn once per name. Each name is reported at most once. To read several kinds, call once per
- * kind. A no-op before the server is initialized. Must be called on the main thread.
+ * kind. A no-op before the server is initialized and once the extension is destroyed. Must be
+ * called on the main thread.
  *
  * The kinds report:
  * - FilterChain: the named filter chains of the active listeners: inline chains, the default
@@ -9989,10 +11689,620 @@ bool envoy_dynamic_module_callback_bootstrap_extension_enable_listener_lifecycle
  * @param name_fn is the callback function to call for each resource name.
  * @param user_data is the user data to pass to the callback function.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_bootstrap_extension_get_active_resource_names(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
     envoy_dynamic_module_type_bootstrap_active_resource_kind kind,
     envoy_dynamic_module_type_bootstrap_active_resource_name_fn name_fn, void* user_data);
+
+// -------------------- Bootstrap Extension Callbacks - Secret Lifecycle --------------------
+
+/**
+ * envoy_dynamic_module_callback_bootstrap_extension_enable_secret_lifecycle is called by the
+ * module to opt in to receiving secret lifecycle events
+ * (envoy_dynamic_module_on_bootstrap_extension_secret_add_or_update and
+ * envoy_dynamic_module_on_bootstrap_extension_secret_removal).
+ *
+ * Before this returns, envoy_dynamic_module_on_bootstrap_extension_secret_add_or_update is invoked
+ * once for each name that has delivered a secret. A module must not hold a lock or borrow across
+ * this call that the hook also takes.
+ *
+ * This must be called on the main thread, during or after
+ * envoy_dynamic_module_on_bootstrap_extension_server_initialized. Calls before that return false;
+ * the validation server never reaches that point.
+ *
+ * This should be called at most once. Subsequent calls are no-ops and return false. This also
+ * returns false once the server began to shut down, when Envoy runs with --mode init_only, and when
+ * the module implements neither secret lifecycle hook.
+ *
+ * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
+ * object.
+ * @return true if the secret lifecycle callbacks were successfully registered, false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_bootstrap_extension_enable_secret_lifecycle(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr);
+
+// -------------------- Bootstrap Extension - Runtime Update --------------------
+
+// The runtime update hooks below report the changes of the runtime keys that a bootstrap extension
+// watches with envoy_dynamic_module_callback_bootstrap_extension_enable_runtime_update. They are
+// all optional. A watched key is reported through the hook of the type of its value, the way the
+// runtime getters read it:
+//  * A number that is a non-negative integer, so that envoy_dynamic_module_callback_get_runtime_int
+//    reads it exactly, is reported through
+//    envoy_dynamic_module_on_bootstrap_extension_runtime_int_update.
+//  * Any other number is reported through
+//    envoy_dynamic_module_on_bootstrap_extension_runtime_number_update. An integer is not reported
+//    as a boolean, though envoy_dynamic_module_callback_get_runtime_bool also reads it as one.
+//  * A boolean is reported through envoy_dynamic_module_on_bootstrap_extension_runtime_bool_update.
+//  * A non-empty string that reads as neither a number nor a boolean is reported through
+//    envoy_dynamic_module_on_bootstrap_extension_runtime_string_update. The text of a structured
+//    value that is not a fractional percent is unspecified.
+//  * Any other value, such as an empty string or null, counts as unset.
+//
+// Envoy loads a new runtime snapshot whenever a layer of the `layered_runtime` bootstrap option
+// changes, for example on an RTDS update, a disk layer update or a request to the admin
+// `/runtime_modify` endpoint. For every watched key, Envoy compares its value in the new snapshot,
+// that is the value of the topmost layer that sets the key, with its value at the previous update,
+// and calls one hook for every watched key whose type or value changed, in lexicographic order of
+// the keys. A snapshot that changes no watched value calls nothing. NaN is equal to itself. The
+// first comparison is against the value when the extension started watching the key, so that value
+// is not reported.
+//
+// When a key becomes unset, Envoy calls the hook of the type of its previous value with that value
+// and removed set to true. For a runtime guard such as "envoy.reloadable_features.some_flag", the
+// guard then returns to its value before any layer set it, normally its compiled default, while
+// envoy_dynamic_module_callback_get_runtime_bool returns the default given by the caller.
+//
+// When a hook is called, the runtime getters already return the new value on the main thread. The
+// worker threads observe the new snapshot shortly after. The hooks are called on the main thread,
+// never once the server began to shut down, and they cannot watch more keys. When the module does
+// not implement the hook of a type, the changes of that type are not reported.
+//
+// For all of them:
+//  * extension_envoy_ptr is the pointer to the DynamicModuleBootstrapExtension object.
+//  * extension_module_ptr is the pointer to the in-module bootstrap extension.
+//  * key is the watched runtime key whose value changed. It is owned by Envoy and valid only for
+//    the duration of the call.
+//  * value is the new value of the key, or its previous value when removed is true.
+//  * removed is true when the key became unset.
+
+/**
+ * envoy_dynamic_module_on_bootstrap_extension_runtime_bool_update is called when a watched runtime
+ * key gets a new boolean value, or becomes unset after having one.
+ */
+void envoy_dynamic_module_on_bootstrap_extension_runtime_bool_update(
+    envoy_dynamic_module_type_bootstrap_extension_envoy_ptr extension_envoy_ptr,
+    envoy_dynamic_module_type_bootstrap_extension_module_ptr extension_module_ptr,
+    envoy_dynamic_module_type_envoy_buffer key, bool value, bool removed);
+
+/**
+ * envoy_dynamic_module_on_bootstrap_extension_runtime_int_update is called when a watched runtime
+ * key gets a new non-negative integer value, or becomes unset after having one.
+ */
+void envoy_dynamic_module_on_bootstrap_extension_runtime_int_update(
+    envoy_dynamic_module_type_bootstrap_extension_envoy_ptr extension_envoy_ptr,
+    envoy_dynamic_module_type_bootstrap_extension_module_ptr extension_module_ptr,
+    envoy_dynamic_module_type_envoy_buffer key, uint64_t value, bool removed);
+
+/**
+ * envoy_dynamic_module_on_bootstrap_extension_runtime_number_update is called when a watched
+ * runtime key gets a new number that is not a non-negative integer, or becomes unset after having
+ * one.
+ */
+void envoy_dynamic_module_on_bootstrap_extension_runtime_number_update(
+    envoy_dynamic_module_type_bootstrap_extension_envoy_ptr extension_envoy_ptr,
+    envoy_dynamic_module_type_bootstrap_extension_module_ptr extension_module_ptr,
+    envoy_dynamic_module_type_envoy_buffer key, double value, bool removed);
+
+/**
+ * envoy_dynamic_module_on_bootstrap_extension_runtime_string_update is called when a watched
+ * runtime key gets a new string value, or becomes unset after having one. The value is owned by
+ * Envoy and valid only for the duration of the call.
+ */
+void envoy_dynamic_module_on_bootstrap_extension_runtime_string_update(
+    envoy_dynamic_module_type_bootstrap_extension_envoy_ptr extension_envoy_ptr,
+    envoy_dynamic_module_type_bootstrap_extension_module_ptr extension_module_ptr,
+    envoy_dynamic_module_type_envoy_buffer key, envoy_dynamic_module_type_envoy_buffer value,
+    bool removed);
+
+/**
+ * envoy_dynamic_module_callback_bootstrap_extension_enable_runtime_update is called by the module
+ * to watch a runtime key, so that the runtime update hooks above are called on the bootstrap
+ * extension when its value changes. Call it once for each key to watch. The key does not need to
+ * have a value yet.
+ *
+ * This can only be called during envoy_dynamic_module_on_bootstrap_extension_server_initialized.
+ * RTDS may or may not have delivered its layers by then, so the module should read the current
+ * value with the runtime getters such as envoy_dynamic_module_callback_get_runtime_bool when it
+ * starts watching the key, and then rely on the hooks for the later changes.
+ *
+ * @param extension_envoy_ptr is the pointer to the DynamicModuleBootstrapExtension object.
+ * @param key is the runtime key to watch, for example "envoy.reloadable_features.some_flag". It is
+ * only read during the call.
+ * @return true if the module now watches the key. Returns false when the key is empty or already
+ * watched, when the module implements none of the runtime update hooks, outside of
+ * envoy_dynamic_module_on_bootstrap_extension_server_initialized, once the server began to shut
+ * down, or when called off the main thread. A call off the main thread also reports an Envoy bug.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_bootstrap_extension_enable_runtime_update(
+    envoy_dynamic_module_type_bootstrap_extension_envoy_ptr extension_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer key);
+
+// -------------------- Bootstrap Extension - Run On All Workers --------------------
+
+/**
+ * envoy_dynamic_module_on_bootstrap_extension_worker_event is called on every worker thread for an
+ * event posted by envoy_dynamic_module_callback_bootstrap_extension_run_on_all_workers. The worker
+ * threads call it concurrently.
+ *
+ * This hook is optional. It may only update metrics and commit events to a scheduler, and it should
+ * return quickly since it runs on the event loop of the worker.
+ *
+ * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
+ * object.
+ * @param extension_config_module_ptr is the pointer to the in-module bootstrap extension
+ * configuration created by envoy_dynamic_module_on_bootstrap_extension_config_new.
+ * @param event_id is the ID passed to
+ * envoy_dynamic_module_callback_bootstrap_extension_run_on_all_workers.
+ */
+void envoy_dynamic_module_on_bootstrap_extension_worker_event(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
+    envoy_dynamic_module_type_bootstrap_extension_config_module_ptr extension_config_module_ptr,
+    uint64_t event_id);
+
+/**
+ * envoy_dynamic_module_on_bootstrap_extension_run_on_all_workers_done is called on the main thread
+ * once every worker thread ran the event posted by
+ * envoy_dynamic_module_callback_bootstrap_extension_run_on_all_workers. Events complete in the
+ * order they were posted, and none completes after shutdown began.
+ *
+ * This hook is optional.
+ *
+ * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
+ * object.
+ * @param extension_config_module_ptr is the pointer to the in-module bootstrap extension
+ * configuration created by envoy_dynamic_module_on_bootstrap_extension_config_new.
+ * @param event_id is the ID passed to
+ * envoy_dynamic_module_callback_bootstrap_extension_run_on_all_workers.
+ */
+void envoy_dynamic_module_on_bootstrap_extension_run_on_all_workers_done(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
+    envoy_dynamic_module_type_bootstrap_extension_config_module_ptr extension_config_module_ptr,
+    uint64_t event_id);
+
+/**
+ * envoy_dynamic_module_callback_bootstrap_extension_run_on_all_workers is called by the module to
+ * run envoy_dynamic_module_on_bootstrap_extension_worker_event on every worker thread, followed by
+ * envoy_dynamic_module_on_bootstrap_extension_run_on_all_workers_done on the main thread. The main
+ * thread does not run the worker event. The done hook follows even when the module does not
+ * implement the worker event hook.
+ *
+ * A worker runs the event after it applied every cluster addition, update and removal, every host
+ * addition and removal, every listener addition, update and stop, and every filter chain addition,
+ * update and removal, that Envoy posted to it before this call. Host health, weight and metadata
+ * changes merged by the update_merge_window of a cluster may reach the workers later.
+ *
+ * An event posted before the module calls
+ * envoy_dynamic_module_callback_bootstrap_extension_config_signal_init_complete runs on each worker
+ * before that worker serves its first connection. The workers start only after initialization
+ * completes, so the module must not wait for the done hook before it signals that its
+ * initialization is complete. That signal can wait for the workers to run these events, so the
+ * module must not hold a lock across it that the worker event hook takes.
+ *
+ * This must be called on the main thread.
+ *
+ * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
+ * object.
+ * @param event_id is the ID of the event. It can be any module-defined value.
+ * @return true if the event was posted. Returns false when called off the main thread, before
+ * envoy_dynamic_module_on_bootstrap_extension_server_initialized, or after shutdown began. A call
+ * off the main thread also reports an Envoy bug.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_bootstrap_extension_run_on_all_workers(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
+    uint64_t event_id);
+
+// -------------------- Bootstrap Extension - Cluster Writer --------------------
+
+/**
+ * envoy_dynamic_module_on_bootstrap_extension_cluster_writer_update_done is called on the main
+ * thread with the outcome of a write accepted by
+ * envoy_dynamic_module_callback_bootstrap_extension_cluster_writer_add_or_update.
+ *
+ * This hook is optional. Without it, Envoy still applies the writes.
+ *
+ * Envoy calls this at most once per update ID, and never from inside a callback that the module
+ * called. It is called exactly once unless shutdown began first, the cluster never finishes
+ * warming, or Envoy never finishes initializing its clusters. To end a write that stays warming,
+ * write the cluster again or remove it, which completes the write as Superseded or Removed.
+ * Outcomes can arrive out of update ID order. When Envoy fails to create the cluster of a
+ * write, the status is Failed, Envoy logs the error at most once every 10 seconds, and the
+ * extension keeps owning the cluster if it exists.
+ *
+ * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
+ * object.
+ * @param extension_config_module_ptr is the pointer to the in-module bootstrap extension
+ * configuration created by envoy_dynamic_module_on_bootstrap_extension_config_new.
+ * @param update_id is the ID returned by
+ * envoy_dynamic_module_callback_bootstrap_extension_cluster_writer_add_or_update.
+ * @param cluster_name is the name of the cluster. It is owned by Envoy and valid only during this
+ * call.
+ * @param status is the outcome of the write.
+ * @param error_details describes the problem when the status is Failed or OwnershipLost, and is
+ * empty otherwise. It is owned by Envoy and valid only during this call.
+ */
+void envoy_dynamic_module_on_bootstrap_extension_cluster_writer_update_done(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
+    envoy_dynamic_module_type_bootstrap_extension_config_module_ptr extension_config_module_ptr,
+    uint64_t update_id, envoy_dynamic_module_type_envoy_buffer cluster_name,
+    envoy_dynamic_module_type_bootstrap_cluster_writer_update_status status,
+    envoy_dynamic_module_type_envoy_buffer error_details);
+
+/**
+ * envoy_dynamic_module_callback_bootstrap_extension_enable_cluster_writer is called by the module
+ * to opt in to adding, updating and removing clusters. Until it is called,
+ * envoy_dynamic_module_callback_bootstrap_extension_cluster_writer_add_or_update and
+ * envoy_dynamic_module_callback_bootstrap_extension_cluster_writer_remove return NotAllowed.
+ *
+ * This must be called on the main thread. It can be called before
+ * envoy_dynamic_module_on_bootstrap_extension_server_initialized, for example from
+ * envoy_dynamic_module_on_bootstrap_extension_config_new.
+ *
+ * This should be called at most once. Subsequent calls are no-ops and return false. This also
+ * returns false once shutdown began.
+ *
+ * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
+ * object.
+ * @return true if the cluster writer was enabled, false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_bootstrap_extension_enable_cluster_writer(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr);
+
+/**
+ * envoy_dynamic_module_callback_bootstrap_extension_cluster_writer_add_or_update is called by the
+ * module to add or update a cluster in the cluster manager. Envoy queues the write, applies it
+ * asynchronously on the main thread, and reports the outcome through
+ * envoy_dynamic_module_on_bootstrap_extension_cluster_writer_update_done.
+ *
+ * The extension owns the clusters it writes, and CDS does not remove them. When another component,
+ * for example CDS, replaces an active cluster that the extension owns, the extension no longer owns
+ * it and later writes of the cluster complete as Failed. Envoy does not notice a replacement of a
+ * cluster that is still warming, so the module should only write clusters that no other component
+ * writes. Writes submitted before Envoy finishes initializing its static and CDS clusters are
+ * applied once it has. Envoy does not wait for written clusters before it finishes initializing, so
+ * to serve them from the first request, call
+ * envoy_dynamic_module_callback_bootstrap_extension_config_signal_init_complete only after their
+ * writes completed as Active. When the module writes a cluster again before its previous write is
+ * applied, Envoy applies only the latest write and the previous one completes as Superseded.
+ *
+ * A written cluster has the same authority as a cluster delivered by CDS, so build clusters from a
+ * schema that the module owns. On the ADS stream and the xDS-TP authority streams, a written
+ * cluster holds back the CDS requests while it warms, as a cluster delivered by CDS does, unless
+ * its wait_for_warm_on_init is false. While Envoy applies a burst of writes, it holds back the EDS,
+ * LEDS and SDS requests on those streams, including their ACKs, for about one second, as it does
+ * while it applies a CDS update. A burst of the listener writer extends this hold.
+ *
+ * A write that changes a cluster rebuilds it and drains its connection pools on every worker, so
+ * endpoint changes should not go through the writer. Use a dynamic module cluster and its host
+ * callbacks instead.
+ *
+ * This must be called on the main thread, during or after
+ * envoy_dynamic_module_on_bootstrap_extension_server_initialized. The buffers are owned by the
+ * module and only need to be valid during this call. A buffer pointer may be null only when its
+ * length is zero.
+ *
+ * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
+ * object.
+ * @param cluster_name is the name of the cluster.
+ * @param cluster is the serialized envoy.config.cluster.v3.Cluster. Its name must equal
+ * cluster_name.
+ * @param version_info is the version that Envoy stores with the cluster when the write changes it,
+ * and shows in the config dump.
+ * @param update_id_out receives a nonzero ID that increases with every accepted write, or 0 when
+ * the write is rejected. It must not be null.
+ * @return envoy_dynamic_module_type_bootstrap_cluster_writer_update_result is Success when the
+ * write is queued.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+envoy_dynamic_module_type_bootstrap_cluster_writer_update_result
+envoy_dynamic_module_callback_bootstrap_extension_cluster_writer_add_or_update(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer cluster_name,
+    envoy_dynamic_module_type_module_buffer cluster,
+    envoy_dynamic_module_type_module_buffer version_info, uint64_t* update_id_out);
+
+/**
+ * envoy_dynamic_module_callback_bootstrap_extension_cluster_writer_remove is called by the module
+ * to remove a cluster that it owns. Envoy queues the removal and applies it asynchronously on the
+ * main thread. A removal has no outcome of its own, and the workers can use the cluster until Envoy
+ * applies it and each worker processes the removal. With cluster lifecycle enabled,
+ * envoy_dynamic_module_on_bootstrap_extension_cluster_removal reports the removal of an active
+ * cluster.
+ *
+ * This must be called on the main thread, during or after
+ * envoy_dynamic_module_on_bootstrap_extension_server_initialized.
+ *
+ * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
+ * object.
+ * @param cluster_name is the name of the cluster. The buffer is owned by the module and only needs
+ * to be valid during this call.
+ * @return envoy_dynamic_module_type_bootstrap_cluster_writer_removal_result is Success when the
+ * removal is queued.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+envoy_dynamic_module_type_bootstrap_cluster_writer_removal_result
+envoy_dynamic_module_callback_bootstrap_extension_cluster_writer_remove(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer cluster_name);
+
+// -------------------- Bootstrap Extension - Listener Writer --------------------
+
+/**
+ * envoy_dynamic_module_on_bootstrap_extension_listener_writer_update_done is called on the main
+ * thread with the outcome of a write accepted by
+ * envoy_dynamic_module_callback_bootstrap_extension_listener_writer_add_or_update.
+ *
+ * This hook is optional. Without it, Envoy still applies the writes.
+ *
+ * Envoy calls this at most once per update ID, and never from inside a callback that the module
+ * called. It is called exactly once unless shutdown began first, the listener never finishes
+ * warming, or the workers never start. To end a write that stays warming, write the listener again
+ * or remove it, which completes the write as Superseded or Removed. Once Envoy stopped the
+ * listeners, only a removal ends the warming. Outcomes can arrive out of update ID order. When
+ * Envoy fails to create the listener of a write, the status is Failed, Envoy logs the error at most
+ * once every 10 seconds, and the extension keeps owning the listener if it exists.
+ *
+ * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
+ * object.
+ * @param extension_config_module_ptr is the pointer to the in-module bootstrap extension
+ * configuration created by envoy_dynamic_module_on_bootstrap_extension_config_new.
+ * @param update_id is the ID returned by
+ * envoy_dynamic_module_callback_bootstrap_extension_listener_writer_add_or_update.
+ * @param listener_name is the name of the listener. It is owned by Envoy and valid only during
+ * this call.
+ * @param status is the outcome of the write.
+ * @param error_details describes the problem when the status is Failed or OwnershipLost, and is
+ * empty otherwise. It is owned by Envoy and valid only during this call.
+ */
+void envoy_dynamic_module_on_bootstrap_extension_listener_writer_update_done(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
+    envoy_dynamic_module_type_bootstrap_extension_config_module_ptr extension_config_module_ptr,
+    uint64_t update_id, envoy_dynamic_module_type_envoy_buffer listener_name,
+    envoy_dynamic_module_type_bootstrap_listener_writer_update_status status,
+    envoy_dynamic_module_type_envoy_buffer error_details);
+
+/**
+ * envoy_dynamic_module_callback_bootstrap_extension_enable_listener_writer is called by the module
+ * to opt in to adding, updating and removing listeners. Until it is called,
+ * envoy_dynamic_module_callback_bootstrap_extension_listener_writer_add_or_update and
+ * envoy_dynamic_module_callback_bootstrap_extension_listener_writer_remove return NotAllowed.
+ *
+ * This must be called on the main thread. It can be called before
+ * envoy_dynamic_module_on_bootstrap_extension_server_initialized, for example from
+ * envoy_dynamic_module_on_bootstrap_extension_config_new.
+ *
+ * This should be called at most once. Subsequent calls are no-ops and return false. This also
+ * returns false once shutdown began.
+ *
+ * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
+ * object.
+ * @return true if the listener writer was enabled, false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_bootstrap_extension_enable_listener_writer(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr);
+
+/**
+ * envoy_dynamic_module_callback_bootstrap_extension_listener_writer_add_or_update is called by the
+ * module to add or update a listener in the listener manager. Envoy queues the write, applies it
+ * asynchronously on the main thread, and reports the outcome through
+ * envoy_dynamic_module_on_bootstrap_extension_listener_writer_update_done.
+ *
+ * The extension owns the listeners it writes, and a State-of-the-World LDS update that leaves them
+ * out does not remove them. When another component, for example LDS, replaces an active listener
+ * that the extension owns, the extension no longer owns it and later writes of the listener
+ * complete as Failed. Envoy does not notice a replacement of a listener that is still warming, so
+ * the module should only write listeners that no other component writes. Writes submitted before
+ * Envoy finishes initializing its static and CDS clusters are applied once it has. When the module
+ * writes a listener again before its previous write is applied, Envoy applies only the latest write
+ * and the previous one completes as Superseded. The cluster and listener writers apply their writes
+ * independently, so write a listener whose inline routes name a written cluster only after that
+ * cluster write completed as Active. A listener can be written before the filter chains that it
+ * finds by name.
+ *
+ * Writes submitted before the module calls
+ * envoy_dynamic_module_callback_bootstrap_extension_config_signal_init_complete are applied before
+ * Envoy finishes initializing, and Envoy starts its workers once their listeners warmed, so they
+ * serve from the first connection. Their writes complete as Active once the workers started, so the
+ * module must not wait for them before it signals that its initialization is complete.
+ *
+ * A written listener has the same authority as a listener delivered by LDS, so build listeners from
+ * a schema that the module owns. While Envoy applies a burst of writes, it holds back the RDS,
+ * SRDS, VHDS, FCDS and SDS requests on the ADS stream and the xDS-TP authority streams, including
+ * their ACKs, for about one second, as it does while it applies an LDS update. A burst of the
+ * cluster writer extends this hold.
+ *
+ * This must be called on the main thread, during or after
+ * envoy_dynamic_module_on_bootstrap_extension_server_initialized. The buffers are owned by the
+ * module and only need to be valid during this call. A buffer pointer may be null only when its
+ * length is zero.
+ *
+ * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
+ * object.
+ * @param listener_name is the name of the listener. It must not be empty.
+ * @param listener is the serialized envoy.config.listener.v3.Listener. Its name must equal
+ * listener_name.
+ * @param version_info is the version that Envoy stores with the listener when the write changes it,
+ * and shows in the config dump. A change of only the filter chains of an active listener can keep
+ * the previous version.
+ * @param update_id_out receives a nonzero ID that increases with every accepted write, or 0 when
+ * the write is rejected. It must not be null.
+ * @return envoy_dynamic_module_type_bootstrap_listener_writer_update_result is Success when the
+ * write is queued.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+envoy_dynamic_module_type_bootstrap_listener_writer_update_result
+envoy_dynamic_module_callback_bootstrap_extension_listener_writer_add_or_update(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer listener_name,
+    envoy_dynamic_module_type_module_buffer listener,
+    envoy_dynamic_module_type_module_buffer version_info, uint64_t* update_id_out);
+
+/**
+ * envoy_dynamic_module_callback_bootstrap_extension_listener_writer_remove is called by the module
+ * to remove a listener that it owns. Envoy queues the removal and applies it asynchronously on the
+ * main thread. A removal has no outcome of its own. Once Envoy applies it, the workers stop
+ * accepting connections on the listener and drain its connections. With listener lifecycle
+ * enabled, envoy_dynamic_module_on_bootstrap_extension_listener_removal reports the removal.
+ *
+ * This must be called on the main thread, during or after
+ * envoy_dynamic_module_on_bootstrap_extension_server_initialized.
+ *
+ * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
+ * object.
+ * @param listener_name is the name of the listener. The buffer is owned by the module and only
+ * needs to be valid during this call.
+ * @return envoy_dynamic_module_type_bootstrap_listener_writer_removal_result is Success when the
+ * removal is queued.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+envoy_dynamic_module_type_bootstrap_listener_writer_removal_result
+envoy_dynamic_module_callback_bootstrap_extension_listener_writer_remove(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer listener_name);
+
+// -------------------- Bootstrap Extension - Filter Chain Config Writer --------------------
+
+/**
+ * envoy_dynamic_module_on_bootstrap_extension_filter_chain_config_writer_update_done is called on
+ * the main thread with the outcome of a write accepted by
+ * envoy_dynamic_module_callback_bootstrap_extension_filter_chain_config_writer_add_or_update.
+ *
+ * This hook is optional. Without it, Envoy still applies the writes.
+ *
+ * Envoy calls this at most once per update ID, and never from inside a callback that the module
+ * called. It is called exactly once unless shutdown began first, the filter chain never finishes
+ * warming, or Envoy never finishes initializing its clusters. To end a write that stays warming,
+ * write the filter chain again or remove it, which completes the write as Superseded or Removed.
+ * Outcomes can arrive out of update ID order. When Envoy fails to build the filter chain of a
+ * write, the status is Failed, Envoy logs the error at most once every 10 seconds, and the
+ * extension keeps owning the filter chain if it exists.
+ *
+ * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
+ * object.
+ * @param extension_config_module_ptr is the pointer to the in-module bootstrap extension
+ * configuration created by envoy_dynamic_module_on_bootstrap_extension_config_new.
+ * @param update_id is the ID returned by
+ * envoy_dynamic_module_callback_bootstrap_extension_filter_chain_config_writer_add_or_update.
+ * @param filter_chain_name is the name of the filter chain. It is owned by Envoy and valid only
+ * during this call.
+ * @param status is the outcome of the write.
+ * @param error_details describes the problem when the status is Failed, and is empty otherwise. It
+ * is owned by Envoy and valid only during this call.
+ */
+void envoy_dynamic_module_on_bootstrap_extension_filter_chain_config_writer_update_done(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
+    envoy_dynamic_module_type_bootstrap_extension_config_module_ptr extension_config_module_ptr,
+    uint64_t update_id, envoy_dynamic_module_type_envoy_buffer filter_chain_name,
+    envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_status status,
+    envoy_dynamic_module_type_envoy_buffer error_details);
+
+/**
+ * envoy_dynamic_module_callback_bootstrap_extension_enable_filter_chain_config_writer is called by
+ * the module to opt in to adding, updating and removing filter chains. Until it is called,
+ * envoy_dynamic_module_callback_bootstrap_extension_filter_chain_config_writer_add_or_update and
+ * envoy_dynamic_module_callback_bootstrap_extension_filter_chain_config_writer_remove return
+ * NotAllowed.
+ *
+ * This must be called on the main thread. It can be called before
+ * envoy_dynamic_module_on_bootstrap_extension_server_initialized, for example from
+ * envoy_dynamic_module_on_bootstrap_extension_config_new.
+ *
+ * This should be called at most once. Subsequent calls are no-ops and return false. This also
+ * returns false once shutdown began.
+ *
+ * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
+ * object.
+ * @return true if the filter chain config writer was enabled, false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_bootstrap_extension_enable_filter_chain_config_writer(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr);
+
+/**
+ * envoy_dynamic_module_callback_bootstrap_extension_filter_chain_config_writer_add_or_update is
+ * called by the module to add or update a filter chain that the listeners with fcds_config find by
+ * name, as FCDS would deliver it. Envoy queues the write, applies it asynchronously on the main
+ * thread, and reports the outcome through
+ * envoy_dynamic_module_on_bootstrap_extension_filter_chain_config_writer_update_done.
+ *
+ * The extension owns the filter chains it writes. A listener whose fcds_config has no config_source
+ * waits, without a timeout, until the filter chains that it finds by name are written and finished
+ * warming, so such a listener that Envoy creates before it starts its workers holds back the
+ * initialization of Envoy until then. A name is either discovered through FCDS or written by an
+ * extension. Envoy rejects a listener that requests a name of the other kind, and a write of a name
+ * that a listener requests through FCDS completes as Failed. A listener keeps its names until it is
+ * removed and has finished draining. Envoy does not notice when another extension writes or removes
+ * the same filter chain, so the module must only write filter chains that no other extension
+ * writes. Writes submitted before Envoy finishes initializing its static and CDS clusters are
+ * applied once it has. When the module writes a filter chain again before its previous write is
+ * applied, Envoy applies only the latest write and the previous one completes as Superseded. The
+ * cluster and filter chain config writers apply their writes independently, so write a filter chain
+ * whose inline routes name a written cluster only after that cluster write completed as Active.
+ *
+ * A written filter chain has the same authority as a filter chain delivered by FCDS, so build
+ * filter chains from a schema that the module owns. A write that changes a filter chain drains the
+ * connections of its previous version on the listeners that use it.
+ *
+ * This must be called on the main thread, during or after
+ * envoy_dynamic_module_on_bootstrap_extension_server_initialized. The buffers are owned by the
+ * module and only need to be valid during this call. A buffer pointer may be null only when its
+ * length is zero.
+ *
+ * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
+ * object.
+ * @param filter_chain_name is the name of the filter chain. It must not be empty.
+ * @param filter_chain is the serialized envoy.config.listener.v3.FilterChain. Its name must equal
+ * filter_chain_name.
+ * @param update_id_out receives a nonzero ID that increases with every accepted write, or 0 when
+ * the write is rejected. It must not be null.
+ * @return envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_result is Success
+ * when the write is queued.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_result
+envoy_dynamic_module_callback_bootstrap_extension_filter_chain_config_writer_add_or_update(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer filter_chain_name,
+    envoy_dynamic_module_type_module_buffer filter_chain, uint64_t* update_id_out);
+
+/**
+ * envoy_dynamic_module_callback_bootstrap_extension_filter_chain_config_writer_remove is called by
+ * the module to remove a filter chain that it owns. Envoy queues the removal and applies it
+ * asynchronously on the main thread. A removal has no outcome of its own. Once Envoy applies it,
+ * the listeners that use the filter chain drain its connections, and the listeners that wait for it
+ * stop waiting and can become active without it.
+ *
+ * This must be called on the main thread, during or after
+ * envoy_dynamic_module_on_bootstrap_extension_server_initialized.
+ *
+ * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
+ * object.
+ * @param filter_chain_name is the name of the filter chain. The buffer is owned by the module and
+ * only needs to be valid during this call.
+ * @return envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_removal_result is Success
+ * when the removal is queued.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_removal_result
+envoy_dynamic_module_callback_bootstrap_extension_filter_chain_config_writer_remove(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer filter_chain_name);
 
 // =============================================================================
 // Common Host Types (shared by cluster and standalone load balancer extensions)
@@ -10162,7 +12472,10 @@ typedef void* envoy_dynamic_module_type_cluster_host_envoy_ptr;
  * OWNERSHIP: Envoy owns the pointer. The pointer is valid only during the
  * envoy_dynamic_module_on_cluster_lb_choose_host call, unless async host selection is used. When
  * async host selection is used, the context remains valid until the async completion callback is
- * called or the selection is canceled.
+ * called or the selection is canceled. Envoy tells a module of a cancellation only when it calls
+ * envoy_dynamic_module_on_cluster_lb_cancel_host_selection, so a module that completes from another
+ * thread copies what it needs from the context inside
+ * envoy_dynamic_module_on_cluster_lb_choose_host.
  */
 typedef void* envoy_dynamic_module_type_cluster_lb_context_envoy_ptr;
 
@@ -10187,10 +12500,12 @@ typedef void* envoy_dynamic_module_type_cluster_scheduler_module_ptr;
  * envoy_dynamic_module_on_cluster_lb_choose_host when the module needs to perform asynchronous
  * work (e.g., DNS resolution) before selecting a host.
  *
- * OWNERSHIP: The module owns the pointer. The module must keep it valid until either
- * envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete is called or
- * envoy_dynamic_module_on_cluster_lb_cancel_host_selection is called. After either event, the
- * module may release the handle.
+ * OWNERSHIP: The module owns the pointer. The module must keep it valid until Envoy calls
+ * envoy_dynamic_module_on_cluster_lb_cancel_host_selection for it. Envoy calls that hook once for
+ * every handle, after it has delivered the result the module passed to
+ * envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete as well as when the
+ * request gives the selection up first, so the module releases the handle in that hook and not
+ * when it calls the completion callback.
  */
 typedef void* envoy_dynamic_module_type_cluster_lb_async_handle_module_ptr;
 
@@ -10241,7 +12556,9 @@ envoy_dynamic_module_type_cluster_config_module_ptr envoy_dynamic_module_on_clus
 
 /**
  * envoy_dynamic_module_on_cluster_config_destroy is called when the cluster configuration is
- * destroyed. The module should release any resources associated with the configuration.
+ * destroyed. The module should release any resources associated with the configuration. Envoy
+ * calls this on the main thread, once nothing that uses the configuration remains, which can be
+ * after the cluster when a worker slot payload or a pending async host selection outlives it.
  *
  * @param config_module_ptr is the pointer to the in-module cluster configuration.
  */
@@ -10274,8 +12591,14 @@ void envoy_dynamic_module_on_cluster_init(
     envoy_dynamic_module_type_cluster_module_ptr cluster_module_ptr);
 
 /**
- * envoy_dynamic_module_on_cluster_destroy is called when the cluster is destroyed. The module
- * should release any resources associated with the cluster.
+ * envoy_dynamic_module_on_cluster_destroy is called on the main thread when the cluster is
+ * destroyed. The module should release any resources associated with the cluster, for example by
+ * deleting its schedulers. Envoy can call this hook while it removes the cluster from the cluster
+ * manager and at exit after it stopped its workers, so callbacks that read or update clusters, such
+ * as host updates or envoy_dynamic_module_callback_bootstrap_extension_get_active_resource_names,
+ * are not safe from this hook. Scheduler commits and deletes stay safe. After this hook, Envoy
+ * cancels the HTTP callouts of the cluster that are still in flight, including any that the hook
+ * started, without calling envoy_dynamic_module_on_cluster_http_callout_done.
  *
  * @param cluster_module_ptr is the pointer to the in-module cluster.
  */
@@ -10331,13 +12654,30 @@ void envoy_dynamic_module_on_cluster_lb_choose_host(
     envoy_dynamic_module_type_cluster_lb_async_handle_module_ptr* async_handle_out);
 
 /**
- * envoy_dynamic_module_on_cluster_lb_cancel_host_selection is called when the stream is destroyed
- * before async host selection completes (e.g., stream timeout). After this call, the module must
- * not call envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete for this handle.
+ * envoy_dynamic_module_on_cluster_lb_cancel_host_selection is called once for every async handle
+ * that envoy_dynamic_module_on_cluster_lb_choose_host returned, when Envoy is done with the
+ * selection. That happens when the request gives the selection up before the result arrives, such
+ * as on a stream timeout, and also after Envoy has delivered the result the module passed to
+ * envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete. The module releases the
+ * handle here, and a module that must know whether it already completed the selection records
+ * whether it called the completion callback for the handle. After this call, the module must not
+ * call envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete for this handle.
+ *
+ * Envoy calls this on the thread that called envoy_dynamic_module_on_cluster_lb_choose_host for
+ * the selection, and a module thread can be inside
+ * envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete for the same handle at
+ * that moment. A request can hold the selection after its cluster was removed or replaced, so
+ * Envoy can call this after envoy_dynamic_module_on_cluster_lb_destroy and
+ * envoy_dynamic_module_on_cluster_destroy, though always before
+ * envoy_dynamic_module_on_cluster_config_destroy. The module therefore releases the handle here
+ * and touches only state it owns. It uses neither the load balancer nor the cluster through
+ * ``lb_module_ptr`` or any Envoy pointer it kept, and it does not read the selection's context,
+ * which may already be gone.
  *
  * This is optional. Only modules that use asynchronous host selection need to implement this.
  *
- * @param lb_module_ptr is the pointer to the in-module load balancer.
+ * @param lb_module_ptr is the pointer to the in-module load balancer, which
+ * envoy_dynamic_module_on_cluster_lb_destroy may already have destroyed.
  * @param async_handle_module_ptr is the in-module async handle that was previously returned from
  * envoy_dynamic_module_on_cluster_lb_choose_host.
  */
@@ -10378,8 +12718,9 @@ void envoy_dynamic_module_on_cluster_worker_event(
 /**
  * envoy_dynamic_module_on_cluster_worker_slot_data_destroy is invoked when a previously published
  * worker-slot pointer is no longer referenced — that is, when the slot has been overwritten or
- * the cluster has been torn down. The module is expected to release any allocation backing the
- * pointer.
+ * the cluster has been torn down. Once Envoy stopped its workers at exit, it is invoked for the
+ * new pointer before envoy_dynamic_module_callback_cluster_worker_slot_set returns. The module is
+ * expected to release any allocation backing the pointer.
  *
  * This is optional but required for modules that publish payloads, otherwise the prior payload
  * leaks. The hook fires on whichever thread drops the last reference, so the module must make
@@ -10441,7 +12782,8 @@ void envoy_dynamic_module_on_cluster_shutdown(
 /**
  * envoy_dynamic_module_on_cluster_http_callout_done is called on the main thread when an HTTP
  * callout initiated by envoy_dynamic_module_callback_cluster_http_callout receives a response or
- * fails.
+ * fails. Envoy reports a failure from a later callback, and does not call this for the callouts in
+ * flight when the cluster is destroyed.
  *
  * This is optional. Only modules that use HTTP callouts need to implement this. If not
  * implemented, envoy_dynamic_module_callback_cluster_http_callout will return
@@ -10524,6 +12866,7 @@ void envoy_dynamic_module_on_cluster_worker_timer_fired(
  * @return true if all hosts were added successfully, false if any host failed (e.g., invalid
  * address or weight). On failure, no hosts are added.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_add_hosts(
     envoy_dynamic_module_type_cluster_envoy_ptr cluster_envoy_ptr, uint32_t priority,
     const envoy_dynamic_module_type_module_buffer* addresses, const uint32_t* weights,
@@ -10550,6 +12893,7 @@ bool envoy_dynamic_module_callback_cluster_add_hosts(
  * See envoy_dynamic_module_callback_cluster_add_hosts for all other parameters and return
  * semantics.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_add_hosts_with_hostnames(
     envoy_dynamic_module_type_cluster_envoy_ptr cluster_envoy_ptr, uint32_t priority,
     const envoy_dynamic_module_type_module_buffer* addresses,
@@ -10572,6 +12916,7 @@ bool envoy_dynamic_module_callback_cluster_add_hosts_with_hostnames(
  * @return the number of hosts that were successfully removed. Hosts not found in the cluster are
  * skipped.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_cluster_remove_hosts(
     envoy_dynamic_module_type_cluster_envoy_ptr cluster_envoy_ptr,
     const envoy_dynamic_module_type_cluster_host_envoy_ptr* host_envoy_ptrs, size_t count);
@@ -10592,6 +12937,7 @@ size_t envoy_dynamic_module_callback_cluster_remove_hosts(
  * @param health_status is the new health status for the host.
  * @return true if the host was found and updated, false if the host pointer is not in the cluster.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_update_host_health(
     envoy_dynamic_module_type_cluster_envoy_ptr cluster_envoy_ptr,
     envoy_dynamic_module_type_cluster_host_envoy_ptr host_envoy_ptr,
@@ -10612,6 +12958,7 @@ bool envoy_dynamic_module_callback_cluster_update_host_health(
  * @param address is the address string to look up, owned by the module.
  * @return the host pointer if found, or nullptr if the address is not in the cluster.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_cluster_host_envoy_ptr
 envoy_dynamic_module_callback_cluster_find_host_by_address(
     envoy_dynamic_module_type_cluster_envoy_ptr cluster_envoy_ptr,
@@ -10619,11 +12966,16 @@ envoy_dynamic_module_callback_cluster_find_host_by_address(
 
 /**
  * envoy_dynamic_module_callback_cluster_pre_init_complete signals that the cluster's initial host
- * discovery is complete. The module must call this during or after
- * envoy_dynamic_module_on_cluster_init to allow Envoy to start routing traffic to this cluster.
+ * discovery is complete. The module must call this from envoy_dynamic_module_on_cluster_new onward
+ * to allow Envoy to start routing traffic to this cluster.
+ *
+ * When called before envoy_dynamic_module_on_cluster_init returns, for example inside
+ * envoy_dynamic_module_on_cluster_new, this takes effect once envoy_dynamic_module_on_cluster_init
+ * returns. Otherwise it takes effect from a later callback on the main thread.
  *
  * @param cluster_envoy_ptr is the pointer to the Envoy cluster.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_pre_init_complete(
     envoy_dynamic_module_type_cluster_envoy_ptr cluster_envoy_ptr);
 
@@ -10640,8 +12992,29 @@ void envoy_dynamic_module_callback_cluster_pre_init_complete(
  *
  * @param cluster_envoy_ptr is the pointer to the Envoy cluster.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_use_persistent_host_map(
     envoy_dynamic_module_type_cluster_envoy_ptr cluster_envoy_ptr);
+
+/**
+ * envoy_dynamic_module_callback_cluster_config_use_persistent_host_partitions makes the cluster
+ * keep persistent host partitions, as if its ClusterConfig set use_persistent_host_partitions. This
+ * lets the module choose the host set storage without the cluster's configuration carrying the
+ * field. The same costs apply, so pair it with
+ * envoy_dynamic_module_callback_cluster_use_persistent_host_map.
+ *
+ * This is optional and must be called on the main thread during
+ * envoy_dynamic_module_on_cluster_config_new, before the cluster and its host sets exist. A call
+ * made then off the main thread is reported as a bug. A refusal for the lb_policy is logged.
+ *
+ * @param cluster_config_envoy_ptr is the pointer to the DynamicModuleClusterConfig.
+ * @return true if the cluster will keep persistent host partitions. It returns false on a null
+ * pointer, after envoy_dynamic_module_on_cluster_config_new returned, off the main thread, and
+ * when the cluster's lb_policy is not CLUSTER_PROVIDED.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_cluster_config_use_persistent_host_partitions(
+    envoy_dynamic_module_type_cluster_config_envoy_ptr cluster_config_envoy_ptr);
 
 /**
  * envoy_dynamic_module_callback_cluster_lb_get_healthy_host_count returns the number of healthy
@@ -10651,6 +13024,7 @@ void envoy_dynamic_module_callback_cluster_use_persistent_host_map(
  * @param priority is the priority level (typically 0 for default priority).
  * @return the number of healthy hosts at the given priority level.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_cluster_lb_get_healthy_host_count(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority);
 
@@ -10669,6 +13043,7 @@ size_t envoy_dynamic_module_callback_cluster_lb_get_healthy_host_count(
  * @return envoy_dynamic_module_type_cluster_host_envoy_ptr is the pointer to the host,
  * or nullptr if the index is out of bounds.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_cluster_host_envoy_ptr
 envoy_dynamic_module_callback_cluster_lb_get_healthy_host(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index);
@@ -10692,6 +13067,7 @@ envoy_dynamic_module_callback_cluster_lb_get_healthy_host(
  * @return true when every healthy host was written, false when the priority level does not exist or
  * hosts_capacity is smaller than hosts_size_out.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_get_healthy_hosts(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority,
     envoy_dynamic_module_type_cluster_host_envoy_ptr* hosts_out, size_t hosts_capacity,
@@ -10712,6 +13088,7 @@ bool envoy_dynamic_module_callback_cluster_lb_get_healthy_hosts(
  * @param lb_envoy_ptr is the pointer to the Envoy cluster load balancer.
  * @param result is the output for the cluster name. The buffer is owned by Envoy.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_lb_get_cluster_name(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -10724,6 +13101,7 @@ void envoy_dynamic_module_callback_cluster_lb_get_cluster_name(
  * @param priority is the priority level to query.
  * @return the number of all hosts at the given priority.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_cluster_lb_get_hosts_count(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority);
 
@@ -10735,6 +13113,7 @@ size_t envoy_dynamic_module_callback_cluster_lb_get_hosts_count(
  * @param priority is the priority level to query.
  * @return the number of degraded hosts at the given priority.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_cluster_lb_get_degraded_hosts_count(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority);
 
@@ -10745,6 +13124,7 @@ size_t envoy_dynamic_module_callback_cluster_lb_get_degraded_hosts_count(
  * @param lb_envoy_ptr is the pointer to the Envoy cluster load balancer.
  * @return the number of priority levels.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_cluster_lb_get_priority_set_size(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr);
 
@@ -10758,6 +13138,7 @@ size_t envoy_dynamic_module_callback_cluster_lb_get_priority_set_size(
  * @param result is the output for the host address as a string.
  * @return true if the host was found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_get_healthy_host_address(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -10771,6 +13152,7 @@ bool envoy_dynamic_module_callback_cluster_lb_get_healthy_host_address(
  * @param index is the index of the host within healthy hosts.
  * @return the weight of the host (1-128), or 0 if the host was not found.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint32_t envoy_dynamic_module_callback_cluster_lb_get_healthy_host_weight(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index);
 
@@ -10783,6 +13165,7 @@ uint32_t envoy_dynamic_module_callback_cluster_lb_get_healthy_host_weight(
  * @param index is the index of the host within all hosts.
  * @return the health status of the host.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_host_health envoy_dynamic_module_callback_cluster_lb_get_host_health(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index);
 
@@ -10800,6 +13183,7 @@ envoy_dynamic_module_type_host_health envoy_dynamic_module_callback_cluster_lb_g
  * @param result is the output for the health status of the host.
  * @return true if the host was found, false if the address is not in the host map.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_get_host_health_by_address(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr,
     envoy_dynamic_module_type_module_buffer address, envoy_dynamic_module_type_host_health* result);
@@ -10824,6 +13208,7 @@ bool envoy_dynamic_module_callback_cluster_lb_get_host_health_by_address(
  * @param address is the address string to look up, owned by the module.
  * @return the host pointer if found, or nullptr if the address is not in the cluster.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_cluster_host_envoy_ptr
 envoy_dynamic_module_callback_cluster_lb_find_host_by_address(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr,
@@ -10846,6 +13231,7 @@ envoy_dynamic_module_callback_cluster_lb_find_host_by_address(
  * @return envoy_dynamic_module_type_cluster_host_envoy_ptr is the pointer to the host,
  * or nullptr if the index is out of bounds.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_cluster_host_envoy_ptr envoy_dynamic_module_callback_cluster_lb_get_host(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index);
 
@@ -10859,6 +13245,7 @@ envoy_dynamic_module_type_cluster_host_envoy_ptr envoy_dynamic_module_callback_c
  * @param result is the output for the host address as a string.
  * @return true if the host was found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_get_host_address(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -10872,6 +13259,7 @@ bool envoy_dynamic_module_callback_cluster_lb_get_host_address(
  * @param index is the index of the host within all hosts.
  * @return the weight of the host (1-128), or 0 if the host was not found.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint32_t envoy_dynamic_module_callback_cluster_lb_get_host_weight(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index);
 
@@ -10886,6 +13274,7 @@ uint32_t envoy_dynamic_module_callback_cluster_lb_get_host_weight(
  * @param stat is the host stat to query.
  * @return the stat value, or 0 if the host was not found or the stat is invalid.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint64_t envoy_dynamic_module_callback_cluster_lb_get_host_stat(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index,
     envoy_dynamic_module_type_host_stat stat);
@@ -10903,6 +13292,7 @@ uint64_t envoy_dynamic_module_callback_cluster_lb_get_host_stat(
  * @param sub_zone is the output for the sub-zone string. Can be null if not needed.
  * @return true if the host was found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_get_host_locality(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index,
     envoy_dynamic_module_type_envoy_buffer* region, envoy_dynamic_module_type_envoy_buffer* zone,
@@ -10924,6 +13314,7 @@ bool envoy_dynamic_module_callback_cluster_lb_get_host_locality(
  * @param data is the opaque value to store. Use 0 to clear the data.
  * @return true if the data was stored successfully, false if the host was not found.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_set_host_data(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index,
     uintptr_t data);
@@ -10938,6 +13329,7 @@ bool envoy_dynamic_module_callback_cluster_lb_set_host_data(
  * @param data is the output for the stored opaque value. Set to 0 if no data was stored.
  * @return true if the host was found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_get_host_data(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index,
     uintptr_t* data);
@@ -10956,6 +13348,7 @@ bool envoy_dynamic_module_callback_cluster_lb_get_host_data(
  * until the end of the current event hook.
  * @return true if the key was found and the value is a string, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_get_host_metadata_string(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -10974,6 +13367,7 @@ bool envoy_dynamic_module_callback_cluster_lb_get_host_metadata_string(
  * @param result is the output for the number value.
  * @return true if the key was found and the value is a number, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_get_host_metadata_number(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -10992,6 +13386,7 @@ bool envoy_dynamic_module_callback_cluster_lb_get_host_metadata_number(
  * @param result is the output for the bool value.
  * @return true if the key was found and the value is a bool, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_get_host_metadata_bool(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -11006,6 +13401,7 @@ bool envoy_dynamic_module_callback_cluster_lb_get_host_metadata_bool(
  * @param priority is the priority level.
  * @return the number of locality buckets at the given priority.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_cluster_lb_get_locality_count(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority);
 
@@ -11018,6 +13414,7 @@ size_t envoy_dynamic_module_callback_cluster_lb_get_locality_count(
  * @param locality_index is the index of the locality bucket.
  * @return the number of hosts in the locality bucket, or 0 if the index is out of bounds.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_cluster_lb_get_locality_host_count(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority,
     size_t locality_index);
@@ -11033,6 +13430,7 @@ size_t envoy_dynamic_module_callback_cluster_lb_get_locality_host_count(
  * @param result is the output for the host address as a string.
  * @return true if the host was found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_get_locality_host_address(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority,
     size_t locality_index, size_t host_index, envoy_dynamic_module_type_envoy_buffer* result);
@@ -11046,6 +13444,7 @@ bool envoy_dynamic_module_callback_cluster_lb_get_locality_host_address(
  * @param locality_index is the index of the locality bucket.
  * @return the weight of the locality, or 0 if the index is out of bounds or weights are not set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint32_t envoy_dynamic_module_callback_cluster_lb_get_locality_weight(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority,
     size_t locality_index);
@@ -11054,11 +13453,15 @@ uint32_t envoy_dynamic_module_callback_cluster_lb_get_locality_weight(
  * envoy_dynamic_module_callback_cluster_scheduler_new creates a new scheduler for the given
  * cluster. The scheduler allows the module to dispatch events to the main thread from any thread.
  *
+ * This must only be called on the main thread, e.g. during the cluster creation or from the main
+ * thread hooks. Only the returned scheduler can be used from any thread.
+ *
  * @param cluster_envoy_ptr is the pointer to the Envoy cluster.
  * @return envoy_dynamic_module_type_cluster_scheduler_module_ptr is the pointer to the scheduler.
  * The module is responsible for deleting the scheduler via
  * envoy_dynamic_module_callback_cluster_scheduler_delete when it is no longer needed.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_cluster_scheduler_module_ptr
 envoy_dynamic_module_callback_cluster_scheduler_new(
     envoy_dynamic_module_type_cluster_envoy_ptr cluster_envoy_ptr);
@@ -11070,6 +13473,7 @@ envoy_dynamic_module_callback_cluster_scheduler_new(
  *
  * @param scheduler_module_ptr is the pointer to the scheduler to delete.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_scheduler_delete(
     envoy_dynamic_module_type_cluster_scheduler_module_ptr scheduler_module_ptr);
 
@@ -11083,17 +13487,21 @@ void envoy_dynamic_module_callback_cluster_scheduler_delete(
  * @param scheduler_module_ptr is the pointer to the scheduler.
  * @param event_id is a module-defined identifier to distinguish different scheduled events.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_scheduler_commit(
     envoy_dynamic_module_type_cluster_scheduler_module_ptr scheduler_module_ptr, uint64_t event_id);
 
 /**
  * envoy_dynamic_module_callback_cluster_run_on_all_workers posts the module's worker-event hook
  * to every worker thread registered with the server's thread-local engine. The main thread is
- * excluded. Must be called from the main thread.
+ * excluded. Must be called from the main thread. When called inside
+ * envoy_dynamic_module_on_cluster_new, the events are posted once that hook returns. Once Envoy
+ * stopped its workers at exit, this does nothing.
  *
  * @param cluster_envoy_ptr is the pointer to the Envoy cluster object.
  * @param event_id is a module-defined identifier delivered to each worker invocation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_run_on_all_workers(
     envoy_dynamic_module_type_cluster_envoy_ptr cluster_envoy_ptr, uint64_t event_id);
 
@@ -11101,7 +13509,8 @@ void envoy_dynamic_module_callback_cluster_run_on_all_workers(
  * envoy_dynamic_module_callback_cluster_worker_slot_set publishes an opaque module pointer to
  * the cluster's worker thread-local slot. All registered threads observe the same pointer
  * (single-pointer semantics — not a per-worker factory). Any previously published pointer is
- * released through the module's destroy hook. Must be called from the main thread.
+ * released through the module's destroy hook. Must be called from the main thread. Once Envoy
+ * stopped its workers at exit, the pointer is released through the destroy hook right away.
  *
  * Threads that are not yet registered with the TLS engine at the time of the call will not
  * observe this update.
@@ -11109,6 +13518,7 @@ void envoy_dynamic_module_callback_cluster_run_on_all_workers(
  * @param cluster_envoy_ptr is the pointer to the Envoy cluster object.
  * @param data_module_ptr is the opaque module pointer to publish. May be NULL to clear the slot.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_worker_slot_set(
     envoy_dynamic_module_type_cluster_envoy_ptr cluster_envoy_ptr,
     envoy_dynamic_module_type_cluster_worker_slot_data_module_ptr data_module_ptr);
@@ -11122,6 +13532,7 @@ void envoy_dynamic_module_callback_cluster_worker_slot_set(
  * @param cluster_envoy_ptr is the pointer to the Envoy cluster object.
  * @return the opaque module pointer most recently published to this thread, or NULL.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_cluster_worker_slot_data_module_ptr
 envoy_dynamic_module_callback_cluster_worker_slot_get(
     envoy_dynamic_module_type_cluster_envoy_ptr cluster_envoy_ptr);
@@ -11135,6 +13546,7 @@ envoy_dynamic_module_callback_cluster_worker_slot_get(
  * @param result is the output for the cluster name. The buffer is owned by Envoy and valid for
  * the duration of the call.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_get_name(
     envoy_dynamic_module_type_cluster_envoy_ptr cluster_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -11148,18 +13560,21 @@ void envoy_dynamic_module_callback_cluster_get_name(
  *
  * This must be called on a worker thread from within an
  * envoy_dynamic_module_on_cluster_lb_choose_host call, so that the worker dispatcher has been
- * captured for this load balancer. When the timer fires,
- * envoy_dynamic_module_on_cluster_worker_timer_fired is called on the same worker thread.
+ * captured for this load balancer. Envoy captures it only during a choose_host for a request with a
+ * downstream connection, so a worker whose load balancer has only served async client streams gets
+ * NULL. When the timer fires, envoy_dynamic_module_on_cluster_worker_timer_fired is called on the
+ * same worker thread.
  *
  * @param lb_envoy_ptr is the pointer to the Envoy-side load balancer. The module receives this as
  * the second parameter to envoy_dynamic_module_on_cluster_lb_new.
  * @return the pointer to the created timer, or NULL if no worker dispatcher has been captured yet
- * (no choose_host has run on this worker).
+ * (no choose_host for a request with a downstream connection has run on this worker).
  *
  * NOTE: it is the caller's responsibility to delete the timer using
  * envoy_dynamic_module_callback_cluster_worker_timer_delete when it is no longer needed, on the
  * same worker thread.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_cluster_worker_timer_module_ptr
 envoy_dynamic_module_callback_cluster_worker_timer_new(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr);
@@ -11174,6 +13589,7 @@ envoy_dynamic_module_callback_cluster_worker_timer_new(
  * envoy_dynamic_module_callback_cluster_worker_timer_new.
  * @param delay_milliseconds is the delay in milliseconds before the timer fires.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_worker_timer_enable(
     envoy_dynamic_module_type_cluster_worker_timer_module_ptr timer_ptr,
     uint64_t delay_milliseconds);
@@ -11188,6 +13604,7 @@ void envoy_dynamic_module_callback_cluster_worker_timer_enable(
  * @param timer_ptr is the pointer to the timer created by
  * envoy_dynamic_module_callback_cluster_worker_timer_new.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_worker_timer_disable(
     envoy_dynamic_module_type_cluster_worker_timer_module_ptr timer_ptr);
 
@@ -11201,6 +13618,7 @@ void envoy_dynamic_module_callback_cluster_worker_timer_disable(
  * envoy_dynamic_module_callback_cluster_worker_timer_new.
  * @return true if the timer is currently enabled, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_worker_timer_enabled(
     envoy_dynamic_module_type_cluster_worker_timer_module_ptr timer_ptr);
 
@@ -11217,6 +13635,7 @@ bool envoy_dynamic_module_callback_cluster_worker_timer_enabled(
  * @param timer_ptr is the pointer to the timer created by
  * envoy_dynamic_module_callback_cluster_worker_timer_new.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_worker_timer_delete(
     envoy_dynamic_module_type_cluster_worker_timer_module_ptr timer_ptr);
 
@@ -11241,6 +13660,7 @@ void envoy_dynamic_module_callback_cluster_worker_timer_delete(
  * cluster_config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_cluster_config_define_counter(
     envoy_dynamic_module_type_cluster_config_envoy_ptr cluster_config_envoy_ptr,
@@ -11262,6 +13682,7 @@ envoy_dynamic_module_callback_cluster_config_define_counter(
  * @param value is the value to increment the counter by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_cluster_config_increment_counter(
     envoy_dynamic_module_type_cluster_config_envoy_ptr cluster_config_envoy_ptr, size_t id,
@@ -11289,6 +13710,7 @@ envoy_dynamic_module_callback_cluster_config_increment_counter(
  * @param counter_ptr receives the handle. Must not be null. Left untouched on failure.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_cluster_config_resolve_counter_vec(
     envoy_dynamic_module_type_cluster_config_envoy_ptr cluster_config_envoy_ptr, size_t id,
@@ -11301,6 +13723,7 @@ envoy_dynamic_module_callback_cluster_config_resolve_counter_vec(
  * envoy_dynamic_module_callback_cluster_config_resolve_counter_vec for the parameter and return
  * contract.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_cluster_config_resolve_gauge_vec(
     envoy_dynamic_module_type_cluster_config_envoy_ptr cluster_config_envoy_ptr, size_t id,
@@ -11313,6 +13736,7 @@ envoy_dynamic_module_callback_cluster_config_resolve_gauge_vec(
  * envoy_dynamic_module_callback_cluster_config_resolve_counter_vec for the parameter and return
  * contract.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_cluster_config_resolve_histogram_vec(
     envoy_dynamic_module_type_cluster_config_envoy_ptr cluster_config_envoy_ptr, size_t id,
@@ -11327,6 +13751,7 @@ envoy_dynamic_module_callback_cluster_config_resolve_histogram_vec(
  * envoy_dynamic_module_callback_cluster_config_resolve_counter_vec.
  * @param value is the amount to add.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_metric_counter_add(
     envoy_dynamic_module_type_cluster_metric_counter_envoy_ptr counter_envoy_ptr, uint64_t value);
 
@@ -11338,6 +13763,7 @@ void envoy_dynamic_module_callback_cluster_metric_counter_add(
  * envoy_dynamic_module_callback_cluster_config_resolve_gauge_vec.
  * @param value is the amount to set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_metric_gauge_set(
     envoy_dynamic_module_type_cluster_metric_gauge_envoy_ptr gauge_envoy_ptr, uint64_t value);
 
@@ -11349,6 +13775,7 @@ void envoy_dynamic_module_callback_cluster_metric_gauge_set(
  * envoy_dynamic_module_callback_cluster_config_resolve_gauge_vec.
  * @param value is the amount to add.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_metric_gauge_add(
     envoy_dynamic_module_type_cluster_metric_gauge_envoy_ptr gauge_envoy_ptr, uint64_t value);
 
@@ -11360,6 +13787,7 @@ void envoy_dynamic_module_callback_cluster_metric_gauge_add(
  * envoy_dynamic_module_callback_cluster_config_resolve_gauge_vec.
  * @param value is the amount to subtract.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_metric_gauge_sub(
     envoy_dynamic_module_type_cluster_metric_gauge_envoy_ptr gauge_envoy_ptr, uint64_t value);
 
@@ -11371,6 +13799,7 @@ void envoy_dynamic_module_callback_cluster_metric_gauge_sub(
  * envoy_dynamic_module_callback_cluster_config_resolve_histogram_vec.
  * @param value is the value to record.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_metric_histogram_record(
     envoy_dynamic_module_type_cluster_metric_histogram_envoy_ptr histogram_envoy_ptr,
     uint64_t value);
@@ -11390,6 +13819,7 @@ void envoy_dynamic_module_callback_cluster_metric_histogram_record(
  * @param gauge_id_ptr where the opaque ID that represents a unique metric will be stored.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_cluster_config_define_gauge(
     envoy_dynamic_module_type_cluster_config_envoy_ptr cluster_config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer name,
@@ -11410,6 +13840,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_cluster_c
  * @param value is the value to set the gauge to.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_cluster_config_set_gauge(
     envoy_dynamic_module_type_cluster_config_envoy_ptr cluster_config_envoy_ptr, size_t id,
     envoy_dynamic_module_type_module_buffer* label_values, size_t label_values_length,
@@ -11429,6 +13860,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_cluster_c
  * @param value is the value to increment the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_cluster_config_increment_gauge(
     envoy_dynamic_module_type_cluster_config_envoy_ptr cluster_config_envoy_ptr, size_t id,
@@ -11449,6 +13881,7 @@ envoy_dynamic_module_callback_cluster_config_increment_gauge(
  * @param value is the value to decrement the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_cluster_config_decrement_gauge(
     envoy_dynamic_module_type_cluster_config_envoy_ptr cluster_config_envoy_ptr, size_t id,
@@ -11470,6 +13903,7 @@ envoy_dynamic_module_callback_cluster_config_decrement_gauge(
  * @param histogram_id_ptr where the opaque ID that represents a unique metric will be stored.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_cluster_config_define_histogram(
     envoy_dynamic_module_type_cluster_config_envoy_ptr cluster_config_envoy_ptr,
@@ -11491,6 +13925,7 @@ envoy_dynamic_module_callback_cluster_config_define_histogram(
  * @param value is the value to record.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_cluster_config_record_histogram_value(
     envoy_dynamic_module_type_cluster_config_envoy_ptr cluster_config_envoy_ptr, size_t id,
@@ -11516,6 +13951,7 @@ envoy_dynamic_module_callback_cluster_config_record_histogram_value(
  * @return true if a hash key was computed, false if no hash key is available or the context is
  * nullptr.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_context_compute_hash_key(
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr, uint64_t* hash_out);
 
@@ -11526,6 +13962,7 @@ bool envoy_dynamic_module_callback_cluster_lb_context_compute_hash_key(
  * @param context_envoy_ptr is the per-request load balancer context.
  * @return the number of headers, or 0 if the context is nullptr or no headers are available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_cluster_lb_context_get_downstream_headers_size(
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr);
 
@@ -11540,6 +13977,7 @@ size_t envoy_dynamic_module_callback_cluster_lb_context_get_downstream_headers_s
  * @return true if the headers were retrieved, false if the context is nullptr or no headers are
  * available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_context_get_downstream_headers(
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_envoy_http_header* result_headers);
@@ -11560,6 +13998,7 @@ bool envoy_dynamic_module_callback_cluster_lb_context_get_downstream_headers(
  * nullptr if not needed.
  * @return true if the header value was found at the given index, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_context_get_downstream_header(
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key,
@@ -11573,6 +14012,7 @@ bool envoy_dynamic_module_callback_cluster_lb_context_get_downstream_header(
  * @param context_envoy_ptr is the per-request load balancer context.
  * @return the retry count, or 0 if the context is nullptr.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint32_t envoy_dynamic_module_callback_cluster_lb_context_get_host_selection_retry_count(
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr);
 
@@ -11587,6 +14027,7 @@ uint32_t envoy_dynamic_module_callback_cluster_lb_context_get_host_selection_ret
  * @param index is the index of the host within the healthy host list at the given priority.
  * @return true if another host should be selected, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_context_should_select_another_host(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr,
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr, uint32_t priority,
@@ -11604,6 +14045,7 @@ bool envoy_dynamic_module_callback_cluster_lb_context_should_select_another_host
  * override host is not valid.
  * @return true if an override host is set, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_context_get_override_host(
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address, bool* strict);
@@ -11617,6 +14059,7 @@ bool envoy_dynamic_module_callback_cluster_lb_context_get_override_host(
  * during the current callback.
  * @return true if the SNI is available and non-empty, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_context_get_downstream_connection_sni(
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result_buffer);
@@ -11636,8 +14079,10 @@ bool envoy_dynamic_module_callback_cluster_lb_context_get_downstream_connection_
  * @return true if the operation is successful, false otherwise.
  *
  * Note that the buffer pointed by the pointer stored in result is owned by Envoy, and
- * is guaranteed to be valid for the duration of the current host-selection callback.
+ * is guaranteed to be valid until the end of the current host-selection callback unless the module
+ * sets the same key again.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* result);
@@ -11658,6 +14103,7 @@ bool envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
  * Note that the buffer pointed by the pointer stored in result is owned by Envoy, and is
  * guaranteed to be valid until the end of the current host-selection callback.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_typed(
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* result);
@@ -11675,6 +14121,7 @@ bool envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_typed(
  * @param value is the bytes value of the filter state to be set.
  * @return true if the operation is successful, false if the request has no stream info.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_bytes(
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer value);
@@ -11692,6 +14139,7 @@ bool envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_bytes(
  * @return true if the operation is successful, false if the request has no stream info, no
  * ObjectFactory is registered for the key, or the factory fails to create the object.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_typed(
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer value);
@@ -11706,6 +14154,7 @@ bool envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_typed(
  * @param stat is the host stat to query.
  * @return the stat value, or 0 if the context or host is nullptr.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint64_t envoy_dynamic_module_callback_cluster_lb_context_get_host_stat(
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_cluster_host_envoy_ptr host_envoy_ptr,
@@ -11723,6 +14172,7 @@ uint64_t envoy_dynamic_module_callback_cluster_lb_context_get_host_stat(
  * @param value is the number value to set.
  * @return true if the value was set, false if the request has no stream info.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_number(
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns, envoy_dynamic_module_type_module_buffer key,
@@ -11740,6 +14190,7 @@ bool envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_numbe
  * @param value is the string value to set.
  * @return true if the value was set, false if the request has no stream info.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_string(
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns, envoy_dynamic_module_type_module_buffer key,
@@ -11761,6 +14212,7 @@ bool envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_strin
  * @param entries_size is the number of entries in the array.
  * @return true if the values were set, false if the request has no stream info.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_string_batch(
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns,
@@ -11779,6 +14231,7 @@ bool envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_strin
  * @return true if the struct was merged, false if the request has no stream info or the buffer
  * does not parse as a google.protobuf.Struct.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_struct(
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns,
@@ -11796,6 +14249,7 @@ bool envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_struc
  * @return true if the entry was set, false if the request has no stream info or the buffer does
  * not parse as a google.protobuf.Any with a type URL.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_typed_metadata(
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns,
@@ -11803,9 +14257,21 @@ bool envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_typed_metadata
 
 /**
  * envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete is called by the module
- * to deliver the result of an asynchronous host selection. This must be called exactly once for
- * each async handle returned from envoy_dynamic_module_on_cluster_lb_choose_host, unless
+ * to pass the result of an asynchronous host selection to Envoy. This must be called exactly once
+ * for each async handle returned from envoy_dynamic_module_on_cluster_lb_choose_host, unless
  * envoy_dynamic_module_on_cluster_lb_cancel_host_selection was called first.
+ *
+ * The module may call this from any thread, including from inside
+ * envoy_dynamic_module_on_cluster_lb_choose_host. Envoy delivers the result later on the thread
+ * that called envoy_dynamic_module_on_cluster_lb_choose_host for this selection, never inside this
+ * call. Envoy drops the result when that call answered synchronously and when the selection was
+ * cancelled first. It also drops a result for a load balancer that is already gone, so the request
+ * then waits for its own timeout, which is a known limitation. Envoy tells selections apart by
+ * ``context_envoy_ptr``, which every attempt of the same request shares and which a later request
+ * can reuse once the earlier one is gone, so a result that arrives after another selection with the
+ * same pointer has started on this load balancer counts as the result of that selection. A module
+ * that holds one lock across this call and its cancel hook for a handle, and skips this call once
+ * the hook has run, never hands Envoy such a result.
  *
  * After calling this, the module must not use the ``lb_envoy_ptr`` for this async operation again.
  *
@@ -11816,6 +14282,7 @@ bool envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_typed_metadata
  * @param host is the selected host, or nullptr if host selection failed.
  * @param details is a description of the resolution outcome (e.g., error reason). Can be empty.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr,
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
@@ -11827,7 +14294,9 @@ void envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
  * and asynchronously delivers the response via envoy_dynamic_module_on_cluster_http_callout_done.
  *
  * This must be called on the main thread. The request requires ``:method``, ``:path``, and
- * ``host`` headers to be present.
+ * ``host`` headers to be present. Off the main thread this reports an Envoy bug and returns
+ * envoy_dynamic_module_type_http_callout_init_result_CannotCreateRequest. A callout that completes
+ * before this returns is reported only by the return value.
  *
  * @param cluster_envoy_ptr is the pointer to the Envoy cluster object.
  * @param callout_id_out is a pointer to a variable where the callout ID will be stored on success.
@@ -11839,6 +14308,7 @@ void envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
  * @param timeout_milliseconds is the timeout for the request in milliseconds.
  * @return the result of the callout initialization.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_http_callout_init_result
 envoy_dynamic_module_callback_cluster_http_callout(
     envoy_dynamic_module_type_cluster_envoy_ptr cluster_envoy_ptr, uint64_t* callout_id_out,
@@ -11892,6 +14362,7 @@ void envoy_dynamic_module_on_cluster_lb_on_host_membership_update(
  * callback.
  * @return true if the host was found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_get_member_update_host_address(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, size_t index, bool is_added,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -11908,6 +14379,7 @@ bool envoy_dynamic_module_callback_cluster_lb_get_member_update_host_address(
  * @return the host pointer if found, or nullptr if the index is out of bounds or the callback is
  * not active.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_cluster_host_envoy_ptr
 envoy_dynamic_module_callback_cluster_lb_get_member_update_host(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, size_t index, bool is_added);
@@ -11945,6 +14417,7 @@ typedef struct envoy_dynamic_module_type_packed_address {
  * @return true if the host was found and has an IP address, false on a null pointer, an
  * out-of-bounds index, the callback not being active, or a non-IP (pipe) address.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_get_member_update_host_packed_address(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, size_t index, bool is_added,
     envoy_dynamic_module_type_packed_address* result);
@@ -11960,16 +14433,18 @@ bool envoy_dynamic_module_callback_cluster_lb_get_member_update_host_packed_addr
  * envoy_dynamic_module_on_cluster_lb_on_host_membership_update, on the worker thread that runs it.
  *
  * Envoy only knows this when the cluster keeps persistent host partitions, which requires
- * use_persistent_host_partitions in the cluster's ClusterConfig, and no health refresh happened
- * since the previous update. A refresh covers every host, and with an active health checker it
- * precedes a worker's first update. Otherwise it returns false and the module must reread the hosts
- * it tracks.
+ * use_persistent_host_partitions in the cluster's ClusterConfig or a call to
+ * envoy_dynamic_module_callback_cluster_config_use_persistent_host_partitions, and no health
+ * refresh happened since the previous update. A refresh covers every host, and with an active
+ * health checker it precedes a worker's first update. Otherwise it returns false and the module
+ * must reread the hosts it tracks.
  *
  * @param lb_envoy_ptr is the pointer to the Envoy cluster load balancer.
  * @param result receives the count. Its contents are unspecified when the callback returns false.
  * @return true if the count is known, false on a null pointer, outside the callback, or when Envoy
  * does not know which hosts changed health.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host_count(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, size_t* result);
 
@@ -11992,6 +14467,7 @@ bool envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_h
  * @return the host pointer, or nullptr on a null pointer, an out-of-bounds index, outside the
  * callback, or when Envoy does not know which hosts changed health.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_cluster_host_envoy_ptr
 envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, size_t index, uint32_t* priority,
@@ -12147,6 +14623,72 @@ void envoy_dynamic_module_on_lb_on_host_membership_update(
  */
 void envoy_dynamic_module_on_lb_destroy(envoy_dynamic_module_type_lb_module_ptr lb_module_ptr);
 
+/**
+ * envoy_dynamic_module_on_lb_config_http_callout_done is called on the main thread when a callout
+ * finishes. In C, if the module does not implement this, a callout made once the server's init
+ * manager has started returns CannotCreateRequest. Rust SDK modules always export it.
+ *
+ * Runs on the main thread concurrently with workers; shared config state must be synchronized.
+ *
+ * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
+ * @param lb_config_module_ptr is the pointer to the in-module load balancer config.
+ * @param callout_id is the ID of the callout.
+ * @param result is the result of the callout.
+ * @param headers is the headers of the response.
+ * @param headers_size is the size of the headers.
+ * @param body_chunks is the body of the response.
+ * @param body_chunks_size is the size of the body.
+ *
+ * Envoy reports a failure from a later callback. headers and body_chunks are owned by Envoy, and
+ * they are guaranteed to be valid until the end of this event hook. They may be null if the
+ * callout fails or the response is empty. If a timeout or connection failure occurs before upstream
+ * response headers arrive, Envoy generates a local reply: result is Success with an HTTP status
+ * header indicating the error (504 for request timeout, 503 for connection failure or no healthy
+ * hosts).
+ */
+void envoy_dynamic_module_on_lb_config_http_callout_done(
+    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
+    envoy_dynamic_module_type_lb_config_module_ptr lb_config_module_ptr, uint64_t callout_id,
+    envoy_dynamic_module_type_http_callout_result result,
+    envoy_dynamic_module_type_envoy_http_header* headers, size_t headers_size,
+    envoy_dynamic_module_type_envoy_buffer* body_chunks, size_t body_chunks_size);
+
+/**
+ * envoy_dynamic_module_on_lb_config_timer is called on the main thread when the periodic timer
+ * fires. If the module does not implement this,
+ * envoy_dynamic_module_callback_lb_config_enable_timer does nothing.
+ *
+ * Runs on the main thread concurrently with workers; shared config state must be synchronized.
+ *
+ * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
+ * @param lb_config_module_ptr is the pointer to the in-module load balancer config.
+ */
+void envoy_dynamic_module_on_lb_config_timer(
+    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
+    envoy_dynamic_module_type_lb_config_module_ptr lb_config_module_ptr);
+
+/**
+ * envoy_dynamic_module_on_lb_config_server_initialized is called at most once on the main thread,
+ * and only if on_lb_config_new called
+ * envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized.
+ *
+ * When configured directly as a cluster's own policy added after startup, this runs once the
+ * cluster's init manager starts (for EDS, after the first endpoint assignment or fetch timeout).
+ * In AsyncPending mode, cluster warming is held until signal_init_complete is called.
+ *
+ * Warming is never held for configurations built before the server's init manager starts
+ * (including initial CDS responses) or for nested policies (such as under subset), which run
+ * inline during configuration.
+ *
+ * Runs on the main thread concurrently with workers; shared config state must be synchronized.
+ *
+ * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
+ * @param lb_config_module_ptr is the pointer to the in-module load balancer config.
+ */
+void envoy_dynamic_module_on_lb_config_server_initialized(
+    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
+    envoy_dynamic_module_type_lb_config_module_ptr lb_config_module_ptr);
+
 // =============================================================================
 // Load Balancer Callbacks
 // =============================================================================
@@ -12157,6 +14699,7 @@ void envoy_dynamic_module_on_lb_destroy(envoy_dynamic_module_type_lb_module_ptr 
  * @param lb_envoy_ptr is the pointer to the Envoy load balancer object.
  * @param result is the output for the cluster name.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_lb_get_cluster_name(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -12169,6 +14712,7 @@ void envoy_dynamic_module_callback_lb_get_cluster_name(
  * @param priority is the priority level to query.
  * @return the number of all hosts at the given priority.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_lb_get_hosts_count(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority);
 
@@ -12180,6 +14724,7 @@ size_t envoy_dynamic_module_callback_lb_get_hosts_count(
  * @param priority is the priority level to query.
  * @return the number of healthy hosts at the given priority.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_lb_get_healthy_hosts_count(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority);
 
@@ -12191,6 +14736,7 @@ size_t envoy_dynamic_module_callback_lb_get_healthy_hosts_count(
  * @param priority is the priority level to query.
  * @return the number of degraded hosts at the given priority.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_lb_get_degraded_hosts_count(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority);
 
@@ -12201,6 +14747,7 @@ size_t envoy_dynamic_module_callback_lb_get_degraded_hosts_count(
  * @param lb_envoy_ptr is the pointer to the Envoy load balancer object.
  * @return the number of priority levels.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_lb_get_priority_set_size(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr);
 
@@ -12214,6 +14761,7 @@ size_t envoy_dynamic_module_callback_lb_get_priority_set_size(
  * @param result is the output for the host address as a string.
  * @return true if the host was found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_lb_get_healthy_host_address(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -12227,6 +14775,7 @@ bool envoy_dynamic_module_callback_lb_get_healthy_host_address(
  * @param index is the index of the host within healthy hosts.
  * @return the weight of the host (1-128), or 0 if the host was not found.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint32_t envoy_dynamic_module_callback_lb_get_healthy_host_weight(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index);
 
@@ -12239,6 +14788,7 @@ uint32_t envoy_dynamic_module_callback_lb_get_healthy_host_weight(
  * @param index is the index of the host within all hosts.
  * @return the health status of the host.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_host_health envoy_dynamic_module_callback_lb_get_host_health(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index);
 
@@ -12257,6 +14807,7 @@ envoy_dynamic_module_type_host_health envoy_dynamic_module_callback_lb_get_host_
  * @param result is the output for the health status of the host.
  * @return true if the host was found, false if the address is not in the host map.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_lb_get_host_health_by_address(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr,
     envoy_dynamic_module_type_module_buffer address, envoy_dynamic_module_type_host_health* result);
@@ -12271,6 +14822,7 @@ bool envoy_dynamic_module_callback_lb_get_host_health_by_address(
  * @param result is the output for the host address as a string.
  * @return true if the host was found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_lb_get_host_address(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -12284,6 +14836,7 @@ bool envoy_dynamic_module_callback_lb_get_host_address(
  * @param index is the index of the host within all hosts.
  * @return the weight of the host (1-128), or 0 if the host was not found.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint32_t envoy_dynamic_module_callback_lb_get_host_weight(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index);
 
@@ -12300,6 +14853,7 @@ uint32_t envoy_dynamic_module_callback_lb_get_host_weight(
  * @param sub_zone is the output for the sub-zone string. Can be null if not needed.
  * @return true if the host was found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_lb_get_host_locality(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index,
     envoy_dynamic_module_type_envoy_buffer* region, envoy_dynamic_module_type_envoy_buffer* zone,
@@ -12321,6 +14875,7 @@ bool envoy_dynamic_module_callback_lb_get_host_locality(
  * @param data is the opaque value to store. Use 0 to clear the data.
  * @return true if the data was stored successfully, false if the host was not found.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_lb_set_host_data(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index,
     uintptr_t data);
@@ -12335,6 +14890,7 @@ bool envoy_dynamic_module_callback_lb_set_host_data(
  * @param data is the output for the stored opaque value. Set to 0 if no data was stored.
  * @return true if the host was found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_lb_get_host_data(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index,
     uintptr_t* data);
@@ -12353,6 +14909,7 @@ bool envoy_dynamic_module_callback_lb_get_host_data(
  * until the end of the current event hook.
  * @return true if the key was found and the value is a string, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_lb_get_host_metadata_string(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -12371,6 +14928,7 @@ bool envoy_dynamic_module_callback_lb_get_host_metadata_string(
  * @param result is the output for the number value.
  * @return true if the key was found and the value is a number, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_lb_get_host_metadata_number(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -12389,6 +14947,7 @@ bool envoy_dynamic_module_callback_lb_get_host_metadata_number(
  * @param result is the output for the bool value.
  * @return true if the key was found and the value is a bool, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_lb_get_host_metadata_bool(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -12402,6 +14961,7 @@ bool envoy_dynamic_module_callback_lb_get_host_metadata_bool(
  * @param priority is the priority level.
  * @return the number of locality buckets at the given priority.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_lb_get_locality_count(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority);
 
@@ -12414,6 +14974,7 @@ size_t envoy_dynamic_module_callback_lb_get_locality_count(
  * @param locality_index is the index of the locality bucket.
  * @return the number of hosts in the locality bucket, or 0 if the index is out of bounds.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_lb_get_locality_host_count(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t locality_index);
 
@@ -12428,6 +14989,7 @@ size_t envoy_dynamic_module_callback_lb_get_locality_host_count(
  * @param result is the output for the host address as a string.
  * @return true if the host was found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_lb_get_locality_host_address(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t locality_index,
     size_t host_index, envoy_dynamic_module_type_envoy_buffer* result);
@@ -12441,6 +15003,7 @@ bool envoy_dynamic_module_callback_lb_get_locality_host_address(
  * @param locality_index is the index of the locality bucket.
  * @return the weight of the locality, or 0 if the index is out of bounds or weights are not set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint32_t envoy_dynamic_module_callback_lb_get_locality_weight(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t locality_index);
 
@@ -12452,6 +15015,7 @@ uint32_t envoy_dynamic_module_callback_lb_get_locality_weight(
  * @param hash_out is the output for the computed hash.
  * @return true if a hash was computed, false if the context is null or no hash is available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_lb_context_compute_hash_key(
     envoy_dynamic_module_type_lb_context_envoy_ptr context_envoy_ptr, uint64_t* hash_out);
 
@@ -12464,6 +15028,7 @@ bool envoy_dynamic_module_callback_lb_context_compute_hash_key(
  * @param context_envoy_ptr is the pointer to the LoadBalancerContext.
  * @return the number of headers, or 0 if context is null or headers are not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_lb_context_get_downstream_headers_size(
     envoy_dynamic_module_type_lb_context_envoy_ptr context_envoy_ptr);
 
@@ -12483,6 +15048,7 @@ size_t envoy_dynamic_module_callback_lb_context_get_downstream_headers_size(
  * guaranteed until the end of the current choose_host callback.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_lb_context_get_downstream_headers(
     envoy_dynamic_module_type_lb_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_envoy_http_header* result_headers);
@@ -12504,6 +15070,7 @@ bool envoy_dynamic_module_callback_lb_context_get_downstream_headers(
  * NOTE: This parameter is optional and can be null if the module does not need this information.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_lb_context_get_downstream_header(
     envoy_dynamic_module_type_lb_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key,
@@ -12518,6 +15085,7 @@ bool envoy_dynamic_module_callback_lb_context_get_downstream_header(
  * @param context_envoy_ptr is the pointer to the LoadBalancerContext.
  * @return the maximum number of host selection retries, or 0 if the context is null.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint32_t envoy_dynamic_module_callback_lb_context_get_host_selection_retry_count(
     envoy_dynamic_module_type_lb_context_envoy_ptr context_envoy_ptr);
 
@@ -12533,6 +15101,7 @@ uint32_t envoy_dynamic_module_callback_lb_context_get_host_selection_retry_count
  * @param index is the index of the host within all hosts.
  * @return true if the host should be rejected and selection retried, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_lb_context_should_select_another_host(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr,
     envoy_dynamic_module_type_lb_context_envoy_ptr context_envoy_ptr, uint32_t priority,
@@ -12553,6 +15122,7 @@ bool envoy_dynamic_module_callback_lb_context_should_select_another_host(
  * back to normal selection.
  * @return true if an override host is set, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_lb_context_get_override_host(
     envoy_dynamic_module_type_lb_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address, bool* strict);
@@ -12569,6 +15139,7 @@ bool envoy_dynamic_module_callback_lb_context_get_override_host(
  * memory that is valid only for the duration of the on_host_membership_update callback.
  * @return true if the host was found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_lb_get_member_update_host_address(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, size_t index, bool is_added,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -12584,10 +15155,26 @@ bool envoy_dynamic_module_callback_lb_get_member_update_host_address(
  * @param stat is the host stat to query.
  * @return the stat value, or 0 if the host was not found or the stat is invalid.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint64_t
 envoy_dynamic_module_callback_lb_get_host_stat(envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr,
                                                uint32_t priority, size_t index,
                                                envoy_dynamic_module_type_host_stat stat);
+
+/**
+ * envoy_dynamic_module_callback_lb_get_healthy_host_stat returns the value of a per-host stat
+ * for a healthy host at the given priority and index.
+ *
+ * @param lb_envoy_ptr is the pointer to the Envoy load balancer object.
+ * @param priority is the priority level.
+ * @param index is the index of the host within healthy hosts.
+ * @param stat is the host stat to query.
+ * @return the stat value, or 0 if the host was not found or the stat is invalid.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+uint64_t envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+    envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index,
+    envoy_dynamic_module_type_host_stat stat);
 
 // =============================================================================
 // Load Balancer Callbacks - Metrics
@@ -12610,6 +15197,7 @@ envoy_dynamic_module_callback_lb_get_host_stat(envoy_dynamic_module_type_lb_envo
  * lb_config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_lb_config_define_counter(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer name,
@@ -12630,6 +15218,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_lb_config
  * @param value is the value to increment the counter by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_lb_config_increment_counter(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr, size_t id,
     envoy_dynamic_module_type_module_buffer* label_values, size_t label_values_length,
@@ -12652,6 +15241,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_lb_config
  * lb_config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_lb_config_define_gauge(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer name,
@@ -12672,6 +15262,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_lb_config
  * @param value is the value to set the gauge to.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_lb_config_set_gauge(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr, size_t id,
     envoy_dynamic_module_type_module_buffer* label_values, size_t label_values_length,
@@ -12691,6 +15282,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_lb_config
  * @param value is the value to increase the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_lb_config_increment_gauge(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr, size_t id,
     envoy_dynamic_module_type_module_buffer* label_values, size_t label_values_length,
@@ -12710,6 +15302,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_lb_config
  * @param value is the value to decrease the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_lb_config_decrement_gauge(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr, size_t id,
     envoy_dynamic_module_type_module_buffer* label_values, size_t label_values_length,
@@ -12732,6 +15325,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_lb_config
  * with lb_config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_lb_config_define_histogram(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer name,
@@ -12752,11 +15346,153 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_lb_config
  * @param value is the value to record in the histogram.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_lb_config_record_histogram_value(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr, size_t id,
     envoy_dynamic_module_type_module_buffer* label_values, size_t label_values_length,
     uint64_t value);
+
+// =============================================================================
+// Load Balancer Callbacks - HTTP Callout and Timer
+// =============================================================================
+
+/**
+ * envoy_dynamic_module_callback_lb_config_http_callout is called by the module to send an HTTP
+ * request on the main thread. The response is received in
+ * envoy_dynamic_module_on_lb_config_http_callout_done. Must be called on the main thread.
+ *
+ * Off the main thread a debug build aborts, and other builds return CannotCreateRequest. For a
+ * request with the required headers, it returns ClusterNotFound until the server's init manager
+ * starts after every cluster's initial warm-up, which covers on_lb_config_new at startup and any
+ * timer that fires before then. A callout that completes before this returns is reported only by
+ * the return value. Callouts in flight when the load balancer configuration is destroyed are
+ * cancelled without calling envoy_dynamic_module_on_lb_config_http_callout_done, and from
+ * envoy_dynamic_module_on_lb_config_destroy a request with the required headers returns
+ * CannotCreateRequest.
+ *
+ * A callout to a cluster using this load balancer can call choose_host synchronously on the
+ * main thread before returning, so the module must not hold locks across this call that
+ * choose_host takes. A callout to a new cluster's own name before it is active returns
+ * ClusterNotFound, and on an in-place update reaches the version it replaces, which can reset the
+ * callout when the update lands.
+ *
+ * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
+ * @param callout_id_out is a pointer to a variable where the callout ID will be stored. It is set
+ * only when this returns Success.
+ * @param cluster_name is the name of the cluster to which the callout is sent.
+ * @param headers is the headers of the request. It must contain :method, :path, and host headers.
+ * @param headers_size is the size of the headers.
+ * @param body is the body of the request.
+ * @param timeout_milliseconds is the timeout for the callout in milliseconds. Zero sets no
+ * timeout of its own.
+ * @return envoy_dynamic_module_type_http_callout_init_result is the result of the callout.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+envoy_dynamic_module_type_http_callout_init_result
+envoy_dynamic_module_callback_lb_config_http_callout(
+    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr, uint64_t* callout_id_out,
+    envoy_dynamic_module_type_module_buffer cluster_name,
+    envoy_dynamic_module_type_module_http_header* headers, size_t headers_size,
+    envoy_dynamic_module_type_module_buffer body, uint64_t timeout_milliseconds);
+
+/**
+ * envoy_dynamic_module_callback_lb_config_enable_timer is called by the module to arm a periodic
+ * timer on the main thread. Each fire calls envoy_dynamic_module_on_lb_config_timer and re-arms
+ * until disable. In C, this is a no-op when the module does not implement
+ * envoy_dynamic_module_on_lb_config_timer. Rust SDK modules always export this symbol. Must be
+ * called on the main thread. Off the main thread a debug build aborts, and other builds do
+ * nothing. An interval of 0 re-arms at 0 and runs on every main-thread event loop iteration.
+ *
+ * Envoy stops the timer on its own only when it destroys the load balancer configuration, after
+ * the last host, connection or request that uses that version of the cluster is gone, so a removed
+ * or updated cluster keeps its old timer running until then, beside the new one after an update.
+ *
+ * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
+ * @param interval_milliseconds is the timer interval in milliseconds.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+void envoy_dynamic_module_callback_lb_config_enable_timer(
+    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
+    uint64_t interval_milliseconds);
+
+/**
+ * envoy_dynamic_module_callback_lb_config_disable_timer is called by the module to stop the timer
+ * on the main thread. This is a no-op when the timer is not armed. Must be called on the main
+ * thread. Off the main thread a debug build aborts, and other builds do nothing.
+ *
+ * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+void envoy_dynamic_module_callback_lb_config_disable_timer(
+    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr);
+
+/**
+ * envoy_dynamic_module_type_lb_config_init_mode specifies how the server-initialized hook
+ * participates in cluster warming.
+ */
+typedef enum envoy_dynamic_module_type_lb_config_init_mode {
+  /**
+   * Synchronous initialization inline with on_server_initialized. Dynamic clusters unblock warming
+   * as soon as the hook returns.
+   */
+  envoy_dynamic_module_type_lb_config_init_mode_Inline = 0,
+  /**
+   * Asynchronous initialization. Dynamic clusters hold cluster warming until the module calls
+   * envoy_dynamic_module_callback_lb_config_signal_init_complete. Envoy does not time out the wait.
+   */
+  envoy_dynamic_module_type_lb_config_init_mode_AsyncPending = 1,
+  /**
+   * Not an init mode. Pins the type to a stable 32 bit size and widens its value range, so that a
+   * mode a newer ABI defines can be held and rejected by an Envoy that does not know it without
+   * undefined behavior.
+   */
+  envoy_dynamic_module_type_lb_config_init_mode_Sentinel = 0x7FFFFFFF,
+} envoy_dynamic_module_type_lb_config_init_mode;
+
+/**
+ * envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized is called by the module
+ * from envoy_dynamic_module_on_lb_config_new to opt into
+ * envoy_dynamic_module_on_lb_config_server_initialized. Must be called on the main thread; off the
+ * main thread a debug build aborts, and other builds return false.
+ *
+ * Only a cluster's own direct load balancing policy holds cluster warming. Configurations built
+ * before the server init manager starts never hold cluster warming, and nested policies (such as
+ * under subset) run inline without holding warming.
+ *
+ * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
+ * @param mode specifies whether dynamic cluster warming completes Inline or is AsyncPending.
+ * @return true if the hook was scheduled, or false if called after config creation, off the main
+ * thread in release builds, for an unknown mode, or when the hook is not implemented.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
+    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
+    envoy_dynamic_module_type_lb_config_init_mode mode);
+
+/**
+ * envoy_dynamic_module_callback_lb_config_signal_init_complete is called by the module to signal
+ * that initial routing state is ready.
+ *
+ * For dynamic clusters in AsyncPending mode, this marks the cluster's init target ready in a posted
+ * event, unblocking cluster warming. Envoy never times the hold out, and under ADS it also pauses
+ * CDS; a module should bound the wait with its own timer and decide whether to signal or keep
+ * warming.
+ *
+ * Calling this before the hook runs returns true and records the signal for when it runs, even
+ * where warming is not held. Calling this on configurations built before the server init manager
+ * starts, or when mode is Inline, returns false.
+ *
+ * Must be called on the main thread; off the main thread a debug build aborts, and other builds
+ * return false.
+ *
+ * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
+ * @return true if an armed init target transitioned to ready or a pending signal was recorded, or
+ * false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_lb_config_signal_init_complete(
+    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr);
 
 // =============================================================================
 // Matcher Types
@@ -12843,6 +15579,7 @@ bool envoy_dynamic_module_on_matcher_match(
  *        ResponseHeader, and ResponseTrailer.
  * @return the number of headers, or 0 if the header map is not available.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_matcher_get_headers_size(
     envoy_dynamic_module_type_matcher_input_envoy_ptr matcher_input_envoy_ptr,
     envoy_dynamic_module_type_http_header_type header_type);
@@ -12859,6 +15596,7 @@ size_t envoy_dynamic_module_callback_matcher_get_headers_size(
  * @param result_headers is the pointer to the array where headers will be stored.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_matcher_get_headers(
     envoy_dynamic_module_type_matcher_input_envoy_ptr matcher_input_envoy_ptr,
     envoy_dynamic_module_type_http_header_type header_type,
@@ -12880,6 +15618,7 @@ bool envoy_dynamic_module_callback_matcher_get_headers(
  *        the given key will be stored. This parameter is optional and can be null.
  * @return true if the header value is found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_matcher_get_header_value(
     envoy_dynamic_module_type_matcher_input_envoy_ptr matcher_input_envoy_ptr,
     envoy_dynamic_module_type_http_header_type header_type,
@@ -12894,6 +15633,7 @@ bool envoy_dynamic_module_callback_matcher_get_header_value(
  *
  * @param matcher_input_envoy_ptr is the pointer to the matcher input.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_matcher_set_error(
     envoy_dynamic_module_type_matcher_input_envoy_ptr matcher_input_envoy_ptr);
 
@@ -12992,6 +15732,7 @@ void envoy_dynamic_module_on_matcher_data_input_get(
  *        given key will be stored. This parameter is optional and can be null.
  * @return true if the header value is found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_matcher_data_input_get_header_value(
     envoy_dynamic_module_type_matcher_data_input_envoy_ptr data_input_envoy_ptr,
     envoy_dynamic_module_type_http_header_type header_type,
@@ -13006,6 +15747,7 @@ bool envoy_dynamic_module_callback_matcher_data_input_get_header_value(
  * @param data_input_envoy_ptr is the pointer to the matcher data input.
  * @param result is the value extracted by the module, owned by the module and copied by Envoy.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_matcher_data_input_set_result(
     envoy_dynamic_module_type_matcher_data_input_envoy_ptr data_input_envoy_ptr,
     envoy_dynamic_module_type_module_buffer result);
@@ -13150,6 +15892,14 @@ envoy_dynamic_module_on_cert_validator_do_verify_cert_chain(
  * The return value should be a combination of SSL_VERIFY_* flags (e.g. SSL_VERIFY_PEER,
  * SSL_VERIFY_FAIL_IF_NO_PEER_CERT). Returning 0 means SSL_VERIFY_NONE.
  *
+ * On a downstream TLS context Envoy applies the returned mode, and the listener's
+ * require_client_certificate setting can only add SSL_VERIFY_PEER and
+ * SSL_VERIFY_FAIL_IF_NO_PEER_CERT to it, never remove a flag. A module that returns both flags
+ * rejects a client that sends no certificate whether or not require_client_certificate is set. A
+ * module that returns 0 gets no client certificate request, and with require_client_certificate set
+ * Envoy requires a certificate but does not call do_verify_cert_chain, so every client is rejected.
+ * A module that validates client certificates must therefore return at least SSL_VERIFY_PEER.
+ *
  * @param config_module_ptr is the pointer to the in-module cert validator configuration.
  * @param handshaker_provides_certificates is true if the handshaker provides certificates itself.
  * @return int the SSL verify mode flags.
@@ -13187,6 +15937,7 @@ void envoy_dynamic_module_on_cert_validator_update_digest(
  * @param config_envoy_ptr is the verification call pointer provided to do_verify_cert_chain.
  * @param error_details is the error details string owned by the module.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cert_validator_set_error_details(
     envoy_dynamic_module_type_cert_validator_config_envoy_ptr config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer error_details);
@@ -13202,8 +15953,9 @@ void envoy_dynamic_module_callback_cert_validator_set_error_details(
  * @param key is the key string owned by the module.
  * @param value is the value string owned by the module.
  * @return true if the operation was successful, false otherwise (e.g. no connection context
- * available or the key already exists and is read-only).
+ * available).
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cert_validator_set_filter_state(
     envoy_dynamic_module_type_cert_validator_config_envoy_ptr config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer value);
@@ -13215,9 +15967,11 @@ bool envoy_dynamic_module_callback_cert_validator_set_filter_state(
  *
  * @param config_envoy_ptr is the verification call pointer provided to do_verify_cert_chain.
  * @param key is the key string owned by the module.
- * @param value_out is the output buffer where the value owned by Envoy will be stored.
+ * @param value_out is the output buffer where the value owned by Envoy will be stored. The value
+ * is valid until the module sets the same key again or the hook returns.
  * @return true if the value was found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cert_validator_get_filter_state(
     envoy_dynamic_module_type_cert_validator_config_envoy_ptr config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* value_out);
@@ -13437,8 +16191,8 @@ envoy_dynamic_module_type_tls_handshaker_result envoy_dynamic_module_on_tls_hand
 // context. When a handshake needs a certificate the selector picks one of them, lets Envoy select
 // one, or picks a dynamic certificate by name. The module provides dynamic certificates at
 // runtime, and a handshake that picks a dynamic certificate that is not provided yet can wait
-// until the module provides or removes it. Envoy applies the configured OCSP stapling policy to
-// the certificate it uses.
+// until the module provides or removes it, or until its request times out. Envoy applies the
+// configured OCSP stapling policy to the certificate it uses.
 
 // =============================================================================
 // TLS Certificate Selector Types
@@ -13520,7 +16274,8 @@ typedef enum envoy_dynamic_module_type_tls_certificate_selector_status {
   // Envoy uses the dynamic certificate named by certificate_name. When the module has not provided
   // it yet, the handshake waits for it if the module implements
   // envoy_dynamic_module_on_tls_certificate_selector_config_certificate_requested, and fails
-  // otherwise. When allow_dynamic_certificates is not set, the handshake fails.
+  // otherwise or when its request times out. When allow_dynamic_certificates is not set, the
+  // handshake fails.
   envoy_dynamic_module_type_tls_certificate_selector_status_Dynamic = 2,
   // Envoy fails the handshake.
   envoy_dynamic_module_type_tls_certificate_selector_status_Failed = 3,
@@ -13533,8 +16288,9 @@ typedef enum envoy_dynamic_module_type_tls_certificate_selector_status {
 /**
  * envoy_dynamic_module_on_tls_certificate_selector_config_new is called on the main thread when the
  * certificate selector config is loaded. Metrics can only be defined during this call. Dynamic
- * certificates provided during this call are available to the first handshake, unless the TLS
- * context waits for its SDS validation context.
+ * certificates provided during this call, or before
+ * envoy_dynamic_module_callback_tls_certificate_selector_config_signal_init_complete, are
+ * available to the first handshake, unless the TLS context waits for its SDS validation context.
  *
  * @param config_envoy_ptr is the pointer to the DynamicModuleTlsCertificateSelectorConfig object
  * for the corresponding config.
@@ -13556,9 +16312,8 @@ envoy_dynamic_module_on_tls_certificate_selector_config_new(
  * envoy_dynamic_module_on_tls_certificate_selector_config_destroy is called when the certificate
  * selector configuration is destroyed in Envoy, after every selector created from it is destroyed.
  * The module should release any resources associated with the in-module configuration. This may
- * run on a worker thread when a connection outlives the TLS context, or on a thread that calls
- * envoy_dynamic_module_callback_tls_certificate_selector_config_scheduler_commit, so it must not
- * assume the main thread.
+ * run on a worker thread when a connection outlives the TLS context, so it must not assume the main
+ * thread.
  *
  * @param config_module_ptr is the pointer to the in-module certificate selector configuration being
  * destroyed.
@@ -13627,11 +16382,14 @@ envoy_dynamic_module_on_tls_certificate_selector_select(
 /**
  * envoy_dynamic_module_on_tls_certificate_selector_config_certificate_requested is called on the
  * main thread when a handshake waits for a dynamic certificate that the module has not provided. It
- * is called once for each name until the certificate is provided or removed. The module
- * must answer with envoy_dynamic_module_callback_tls_certificate_selector_config_set_certificate or
+ * is called once for each name until the certificate is provided or removed, or its request times
+ * out. The module must answer with
+ * envoy_dynamic_module_callback_tls_certificate_selector_config_set_certificate or
  * envoy_dynamic_module_callback_tls_certificate_selector_config_remove_certificate, either during
  * this call or later. Until then Envoy keeps the name, and the handshakes that wait for the
- * certificate stay paused until their connections close.
+ * certificate stay paused until their connections close. When dynamic_certificate_request_timeout
+ * expires first, Envoy fails them and forgets the name, so a later handshake requests the
+ * certificate again. An answer after the timeout still applies to the name.
  *
  * This hook is optional. Without it, a handshake that selects a dynamic certificate that the module
  * has not provided fails.
@@ -13681,6 +16439,7 @@ void envoy_dynamic_module_on_tls_certificate_selector_config_scheduled(
  * valid only for the duration of the select event hook.
  * @return true if the server name is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_tls_certificate_selector_get_requested_server_name(
     envoy_dynamic_module_type_tls_certificate_selector_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result_out);
@@ -13697,6 +16456,7 @@ bool envoy_dynamic_module_callback_tls_certificate_selector_get_requested_server
  * is valid only for the duration of the select event hook.
  * @return true if the ClientHello has the extension, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_tls_certificate_selector_get_client_hello_extension(
     envoy_dynamic_module_type_tls_certificate_selector_context_envoy_ptr context_envoy_ptr,
     uint16_t extension_type, envoy_dynamic_module_type_envoy_buffer* result_out);
@@ -13713,6 +16473,7 @@ bool envoy_dynamic_module_callback_tls_certificate_selector_get_client_hello_ext
  * only for the duration of the select event hook.
  * @return true if the value was found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_tls_certificate_selector_get_filter_state(
     envoy_dynamic_module_type_tls_certificate_selector_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* value_out);
@@ -13737,6 +16498,7 @@ bool envoy_dynamic_module_callback_tls_certificate_selector_get_filter_state(
  * @return true if the certificate is set, false if it is invalid, dynamic certificates are not
  * allowed, or the TLS context is removed.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_tls_certificate_selector_config_set_certificate(
     envoy_dynamic_module_type_tls_certificate_selector_config_envoy_ptr config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer name,
@@ -13753,9 +16515,28 @@ bool envoy_dynamic_module_callback_tls_certificate_selector_config_set_certifica
  * @param config_envoy_ptr is the pointer to the DynamicModuleTlsCertificateSelectorConfig object.
  * @param name is the name of the dynamic certificate owned by the module.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_tls_certificate_selector_config_remove_certificate(
     envoy_dynamic_module_type_tls_certificate_selector_config_envoy_ptr config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer name);
+
+/**
+ * envoy_dynamic_module_callback_tls_certificate_selector_config_signal_init_complete is called by
+ * the module to signal that the certificate selector configuration has completed its
+ * initialization. Envoy registers an init target for every certificate selector configuration, so
+ * the listeners and clusters that use the TLS context warm until the first call, and Envoy does not
+ * time out the wait. Later calls do nothing.
+ *
+ * The module must call this during or after
+ * envoy_dynamic_module_on_tls_certificate_selector_config_new. If the module does not require
+ * asynchronous initialization, it should call this during that call. This must be called on the
+ * main thread.
+ *
+ * @param config_envoy_ptr is the pointer to the DynamicModuleTlsCertificateSelectorConfig object.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+void envoy_dynamic_module_callback_tls_certificate_selector_config_signal_init_complete(
+    envoy_dynamic_module_type_tls_certificate_selector_config_envoy_ptr config_envoy_ptr);
 
 /**
  * envoy_dynamic_module_callback_tls_certificate_selector_config_define_counter is called by the
@@ -13774,6 +16555,7 @@ void envoy_dynamic_module_callback_tls_certificate_selector_config_remove_certif
  * together with config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_tls_certificate_selector_config_define_counter(
     envoy_dynamic_module_type_tls_certificate_selector_config_envoy_ptr config_envoy_ptr,
@@ -13795,6 +16577,7 @@ envoy_dynamic_module_callback_tls_certificate_selector_config_define_counter(
  * @param value is the value to increment the counter by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_tls_certificate_selector_config_increment_counter(
     envoy_dynamic_module_type_tls_certificate_selector_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -13818,6 +16601,7 @@ envoy_dynamic_module_callback_tls_certificate_selector_config_increment_counter(
  * with config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_tls_certificate_selector_config_define_gauge(
     envoy_dynamic_module_type_tls_certificate_selector_config_envoy_ptr config_envoy_ptr,
@@ -13839,6 +16623,7 @@ envoy_dynamic_module_callback_tls_certificate_selector_config_define_gauge(
  * @param value is the value to set the gauge to.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_tls_certificate_selector_config_set_gauge(
     envoy_dynamic_module_type_tls_certificate_selector_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -13859,6 +16644,7 @@ envoy_dynamic_module_callback_tls_certificate_selector_config_set_gauge(
  * @param value is the value to increase the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_tls_certificate_selector_config_increment_gauge(
     envoy_dynamic_module_type_tls_certificate_selector_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -13879,6 +16665,7 @@ envoy_dynamic_module_callback_tls_certificate_selector_config_increment_gauge(
  * @param value is the value to decrease the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_tls_certificate_selector_config_decrement_gauge(
     envoy_dynamic_module_type_tls_certificate_selector_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -13903,6 +16690,7 @@ envoy_dynamic_module_callback_tls_certificate_selector_config_decrement_gauge(
  * with config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_tls_certificate_selector_config_define_histogram(
     envoy_dynamic_module_type_tls_certificate_selector_config_envoy_ptr config_envoy_ptr,
@@ -13925,6 +16713,7 @@ envoy_dynamic_module_callback_tls_certificate_selector_config_define_histogram(
  * @param value is the value to record in the histogram.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_tls_certificate_selector_config_record_histogram_value(
     envoy_dynamic_module_type_tls_certificate_selector_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -13937,6 +16726,9 @@ envoy_dynamic_module_callback_tls_certificate_selector_config_record_histogram_v
  * selector configuration on the main thread from any thread, including the ones managed by the
  * module.
  *
+ * This must only be called on the main thread, e.g. during the certificate selector config creation
+ * or from the main thread hooks. Only the returned scheduler can be used from any thread.
+ *
  * @param config_envoy_ptr is the pointer to the DynamicModuleTlsCertificateSelectorConfig object.
  * @return a pointer to the created scheduler.
  *
@@ -13945,6 +16737,7 @@ envoy_dynamic_module_callback_tls_certificate_selector_config_record_histogram_v
  * longer needed. See the comment on
  * envoy_dynamic_module_type_tls_certificate_selector_config_scheduler_module_ptr.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_tls_certificate_selector_config_scheduler_module_ptr
 envoy_dynamic_module_callback_tls_certificate_selector_config_scheduler_new(
     envoy_dynamic_module_type_tls_certificate_selector_config_envoy_ptr config_envoy_ptr);
@@ -13961,6 +16754,7 @@ envoy_dynamic_module_callback_tls_certificate_selector_config_scheduler_new(
  * @param event_id is the id of the event. It can be any module-defined value and is passed back to
  * the envoy_dynamic_module_on_tls_certificate_selector_config_scheduled event hook.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_tls_certificate_selector_config_scheduler_commit(
     envoy_dynamic_module_type_tls_certificate_selector_config_scheduler_module_ptr
         scheduler_module_ptr,
@@ -13973,6 +16767,7 @@ void envoy_dynamic_module_callback_tls_certificate_selector_config_scheduler_com
  * @param scheduler_module_ptr is the pointer to the scheduler created by
  * envoy_dynamic_module_callback_tls_certificate_selector_config_scheduler_new.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_tls_certificate_selector_config_scheduler_delete(
     envoy_dynamic_module_type_tls_certificate_selector_config_scheduler_module_ptr
         scheduler_module_ptr);
@@ -14149,6 +16944,7 @@ bool envoy_dynamic_module_on_config_validator_validate_delta(
  * @param rejection_message is the rejection details string owned by the module. An empty message is
  * treated the same as not setting a rejection message.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_config_validator_set_rejection_message(
     envoy_dynamic_module_type_config_validator_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer rejection_message);
@@ -14165,6 +16961,7 @@ void envoy_dynamic_module_callback_config_validator_set_rejection_message(
  * @param context_envoy_ptr is the pointer to the per-call validation context.
  * @return the number of clusters currently added via the xDS API, or 0 if the context is invalid.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint64_t envoy_dynamic_module_callback_config_validator_get_dynamic_cluster_count(
     envoy_dynamic_module_type_config_validator_context_envoy_ptr context_envoy_ptr);
 
@@ -14328,6 +17125,16 @@ void envoy_dynamic_module_on_upstream_http_tcp_bridge_on_upstream_data(
  * instance is being destroyed. The module should release any resources associated with the
  * bridge instance.
  *
+ * After this hook returns, Envoy closes the bridge's upstream connection if it is still open, so no
+ * other request reuses it, unless the module enabled its reuse with
+ * envoy_dynamic_module_callback_upstream_http_tcp_bridge_enable_upstream_connection_reuse and
+ * Envoy can hand the connection on, as that callback describes. When data the module sent is still
+ * queued as the request ends, Envoy first waits for the socket to take it, for as long as each
+ * write makes progress within one second, and otherwise tries to reset the connection, so the
+ * upstream does not mistake a cut request for a whole one. A reset of the request tries to reset
+ * the connection at once, and a close Envoy makes for another reason, such as when it shuts down
+ * or the host fails its health check, ends the wait with a plain close.
+ *
  * @param bridge_module_ptr is a pointer to the in-module per-request bridge instance.
  */
 void envoy_dynamic_module_on_upstream_http_tcp_bridge_destroy(
@@ -14352,6 +17159,7 @@ void envoy_dynamic_module_on_upstream_http_tcp_bridge_destroy(
  *        the given key will be stored. This parameter is optional and can be null.
  * @return true if the header value is found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_upstream_http_tcp_bridge_get_request_header(
     envoy_dynamic_module_type_upstream_http_tcp_bridge_envoy_ptr bridge_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* result,
@@ -14365,6 +17173,7 @@ bool envoy_dynamic_module_callback_upstream_http_tcp_bridge_get_request_header(
  * @return the number of request headers. 0 if there are no headers or headers could not be
  * retrieved.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_upstream_http_tcp_bridge_get_request_headers_size(
     envoy_dynamic_module_type_upstream_http_tcp_bridge_envoy_ptr bridge_envoy_ptr);
 
@@ -14379,6 +17188,7 @@ size_t envoy_dynamic_module_callback_upstream_http_tcp_bridge_get_request_header
  * @param result_headers is the pointer to the array where headers will be stored.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_upstream_http_tcp_bridge_get_request_headers(
     envoy_dynamic_module_type_upstream_http_tcp_bridge_envoy_ptr bridge_envoy_ptr,
     envoy_dynamic_module_type_envoy_http_header* result_headers);
@@ -14399,6 +17209,7 @@ bool envoy_dynamic_module_callback_upstream_http_tcp_bridge_get_request_headers(
  * @param result_buffer is the output array for buffer slices owned by Envoy.
  * @param result_buffer_length is the output for the number of slices.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_upstream_http_tcp_bridge_get_request_buffer(
     envoy_dynamic_module_type_upstream_http_tcp_bridge_envoy_ptr bridge_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result_buffer, size_t* result_buffer_length);
@@ -14410,6 +17221,7 @@ void envoy_dynamic_module_callback_upstream_http_tcp_bridge_get_request_buffer(
  * @param bridge_envoy_ptr is the pointer to the HttpTcpBridge object.
  * @return the number of buffer slices. 0 if the buffer is empty or could not be retrieved.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_upstream_http_tcp_bridge_get_request_buffer_chunks_size(
     envoy_dynamic_module_type_upstream_http_tcp_bridge_envoy_ptr bridge_envoy_ptr);
 
@@ -14429,6 +17241,7 @@ size_t envoy_dynamic_module_callback_upstream_http_tcp_bridge_get_request_buffer
  * @param result_buffer is the output array for buffer slices owned by Envoy.
  * @param result_buffer_length is the output for the number of slices.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_upstream_http_tcp_bridge_get_response_buffer(
     envoy_dynamic_module_type_upstream_http_tcp_bridge_envoy_ptr bridge_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result_buffer, size_t* result_buffer_length);
@@ -14440,6 +17253,7 @@ void envoy_dynamic_module_callback_upstream_http_tcp_bridge_get_response_buffer(
  * @param bridge_envoy_ptr is the pointer to the HttpTcpBridge object.
  * @return the number of buffer slices. 0 if the buffer is empty or could not be retrieved.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_upstream_http_tcp_bridge_get_response_buffer_chunks_size(
     envoy_dynamic_module_type_upstream_http_tcp_bridge_envoy_ptr bridge_envoy_ptr);
 
@@ -14447,12 +17261,14 @@ size_t envoy_dynamic_module_callback_upstream_http_tcp_bridge_get_response_buffe
 
 /**
  * envoy_dynamic_module_callback_upstream_http_tcp_bridge_send_upstream_data is called by the
- * module to send transformed data to the TCP upstream connection.
+ * module to send transformed data to the TCP upstream connection. Envoy drops data the module
+ * sends after it ended its upstream data.
  *
  * @param bridge_envoy_ptr is the pointer to the HttpTcpBridge object.
  * @param data is the data to send, owned by the module. Envoy copies the data.
  * @param end_stream is true to half-close the upstream connection after writing.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_upstream_http_tcp_bridge_send_upstream_data(
     envoy_dynamic_module_type_upstream_http_tcp_bridge_envoy_ptr bridge_envoy_ptr,
     envoy_dynamic_module_type_module_buffer data, bool end_stream);
@@ -14470,6 +17286,7 @@ void envoy_dynamic_module_callback_upstream_http_tcp_bridge_send_upstream_data(
  * @param headers_vector_size is the number of headers in the array.
  * @param body is the response body, owned by the module.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_upstream_http_tcp_bridge_send_response(
     envoy_dynamic_module_type_upstream_http_tcp_bridge_envoy_ptr bridge_envoy_ptr,
     uint32_t status_code, envoy_dynamic_module_type_module_http_header* headers_vector,
@@ -14485,6 +17302,7 @@ void envoy_dynamic_module_callback_upstream_http_tcp_bridge_send_response(
  * @param headers_vector_size is the number of headers in the array.
  * @param end_stream is true to end the stream after sending headers.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_upstream_http_tcp_bridge_send_response_headers(
     envoy_dynamic_module_type_upstream_http_tcp_bridge_envoy_ptr bridge_envoy_ptr,
     uint32_t status_code, envoy_dynamic_module_type_module_http_header* headers_vector,
@@ -14499,6 +17317,7 @@ void envoy_dynamic_module_callback_upstream_http_tcp_bridge_send_response_header
  * @param data is the response body data, owned by the module. Envoy copies the data.
  * @param end_stream is true to end the stream after sending data.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_upstream_http_tcp_bridge_send_response_data(
     envoy_dynamic_module_type_upstream_http_tcp_bridge_envoy_ptr bridge_envoy_ptr,
     envoy_dynamic_module_type_module_buffer data, bool end_stream);
@@ -14511,9 +17330,34 @@ void envoy_dynamic_module_callback_upstream_http_tcp_bridge_send_response_data(
  * @param trailers_vector is the array of response trailers owned by the module.
  * @param trailers_vector_size is the number of trailers in the array.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_upstream_http_tcp_bridge_send_response_trailers(
     envoy_dynamic_module_type_upstream_http_tcp_bridge_envoy_ptr bridge_envoy_ptr,
     envoy_dynamic_module_type_module_http_header* trailers_vector, size_t trailers_vector_size);
+
+// ----------------------- Upstream Connection Reuse ---------------------------
+
+/**
+ * envoy_dynamic_module_callback_upstream_http_tcp_bridge_enable_upstream_connection_reuse is called
+ * by the module to let the bridge's upstream connection serve another request to the same host
+ * after this request ends. Envoy otherwise closes the connection when the bridge is destroyed,
+ * since only the module knows where its protocol's exchange ends. The module must call this only
+ * once the upstream has sent its whole reply to this request and will send nothing more for it,
+ * since any later bytes reach whichever request uses the connection next. Reuse is best effort, so
+ * Envoy may still close the connection when it cannot hand it on intact. Examples are a request
+ * that has not reached the module in full, a connection the module or the upstream half-closed,
+ * paused reads, a write buffer that has not drained since it went over its high watermark, data
+ * the module sent that the socket has not taken yet, and a reset of the request, which includes a
+ * response that ends before the request does. The next request to use the connection can come
+ * from any downstream client or another user of the same TCP connection pool, and it inherits
+ * whatever state this exchange left at the upstream. Its bridge cannot tell that the connection
+ * was used before. Calling this again has no further effect, and the module cannot revoke it.
+ *
+ * @param bridge_envoy_ptr is the pointer to the HttpTcpBridge object.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+void envoy_dynamic_module_callback_upstream_http_tcp_bridge_enable_upstream_connection_reuse(
+    envoy_dynamic_module_type_upstream_http_tcp_bridge_envoy_ptr bridge_envoy_ptr);
 
 // =============================================================================
 // ================================== Tracer ===================================
@@ -14795,6 +17639,7 @@ void envoy_dynamic_module_on_tracer_span_destroy(
  * @param value_out is the buffer where the header value will be stored.
  * @return true if the header was found, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_tracer_get_trace_context_value(
     envoy_dynamic_module_type_tracer_span_envoy_ptr span_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* value_out);
@@ -14807,6 +17652,7 @@ bool envoy_dynamic_module_callback_tracer_get_trace_context_value(
  * @param key is the header key to set.
  * @param value is the header value to set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_tracer_set_trace_context_value(
     envoy_dynamic_module_type_tracer_span_envoy_ptr span_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer value);
@@ -14818,6 +17664,7 @@ void envoy_dynamic_module_callback_tracer_set_trace_context_value(
  * @param span_envoy_ptr is the pointer to the DynamicModuleSpan object.
  * @param key is the header key to remove.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_tracer_remove_trace_context_value(
     envoy_dynamic_module_type_tracer_span_envoy_ptr span_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key);
@@ -14830,6 +17677,7 @@ void envoy_dynamic_module_callback_tracer_remove_trace_context_value(
  * @param value_out is the buffer where the protocol string will be stored.
  * @return true if the protocol is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_tracer_get_trace_context_protocol(
     envoy_dynamic_module_type_tracer_span_envoy_ptr span_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* value_out);
@@ -14842,6 +17690,7 @@ bool envoy_dynamic_module_callback_tracer_get_trace_context_protocol(
  * @param value_out is the buffer where the host string will be stored.
  * @return true if the host is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_tracer_get_trace_context_host(
     envoy_dynamic_module_type_tracer_span_envoy_ptr span_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* value_out);
@@ -14854,6 +17703,7 @@ bool envoy_dynamic_module_callback_tracer_get_trace_context_host(
  * @param value_out is the buffer where the path string will be stored.
  * @return true if the path is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_tracer_get_trace_context_path(
     envoy_dynamic_module_type_tracer_span_envoy_ptr span_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* value_out);
@@ -14866,6 +17716,7 @@ bool envoy_dynamic_module_callback_tracer_get_trace_context_path(
  * @param value_out is the buffer where the method string will be stored.
  * @return true if the method is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_tracer_get_trace_context_method(
     envoy_dynamic_module_type_tracer_span_envoy_ptr span_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* value_out);
@@ -14886,6 +17737,7 @@ bool envoy_dynamic_module_callback_tracer_get_trace_context_method(
  * config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_tracer_define_counter(
     envoy_dynamic_module_type_tracer_config_envoy_ptr config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer name,
@@ -14906,6 +17758,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_tracer_de
  * @param gauge_id_ptr where the opaque ID that represents a unique metric will be stored.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_tracer_define_gauge(
     envoy_dynamic_module_type_tracer_config_envoy_ptr config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer name,
@@ -14926,6 +17779,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_tracer_de
  * @param histogram_id_ptr where the opaque ID that represents a unique metric will be stored.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_tracer_define_histogram(
     envoy_dynamic_module_type_tracer_config_envoy_ptr config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer name,
@@ -14946,6 +17800,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_tracer_de
  * @param value is the value to increment the counter by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_tracer_increment_counter(
     envoy_dynamic_module_type_tracer_config_envoy_ptr config_envoy_ptr, size_t id,
     envoy_dynamic_module_type_module_buffer* label_values, size_t label_values_length,
@@ -14965,6 +17820,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_tracer_in
  * @param value is the value to record.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_tracer_record_histogram_value(
     envoy_dynamic_module_type_tracer_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -14985,6 +17841,7 @@ envoy_dynamic_module_callback_tracer_record_histogram_value(
  * @param value is the value to set the gauge to.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_tracer_set_gauge(
     envoy_dynamic_module_type_tracer_config_envoy_ptr config_envoy_ptr, size_t id,
     envoy_dynamic_module_type_module_buffer* label_values, size_t label_values_length,
@@ -15201,6 +18058,7 @@ void envoy_dynamic_module_on_dns_resolver_reset_networking(
  * @param addresses is an array of resolved addresses with TTLs.
  * @param num_addresses is the number of elements in the addresses array.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_dns_resolve_complete(
     envoy_dynamic_module_type_dns_resolver_envoy_ptr resolver_envoy_ptr, uint64_t query_id,
     envoy_dynamic_module_type_dns_resolution_status status,
@@ -15228,6 +18086,7 @@ void envoy_dynamic_module_callback_dns_resolve_complete(
  * with config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_dns_resolver_config_define_counter(
     envoy_dynamic_module_type_dns_resolver_config_envoy_ptr config_envoy_ptr,
@@ -15249,6 +18108,7 @@ envoy_dynamic_module_callback_dns_resolver_config_define_counter(
  * @param value is the value to increment the counter by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_dns_resolver_config_increment_counter(
     envoy_dynamic_module_type_dns_resolver_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -15270,6 +18130,7 @@ envoy_dynamic_module_callback_dns_resolver_config_increment_counter(
  * @param gauge_id_ptr where the opaque ID that represents a unique metric will be stored.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_dns_resolver_config_define_gauge(
     envoy_dynamic_module_type_dns_resolver_config_envoy_ptr config_envoy_ptr,
@@ -15291,6 +18152,7 @@ envoy_dynamic_module_callback_dns_resolver_config_define_gauge(
  * @param value is the value to set the gauge to.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_dns_resolver_config_set_gauge(
     envoy_dynamic_module_type_dns_resolver_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -15311,6 +18173,7 @@ envoy_dynamic_module_callback_dns_resolver_config_set_gauge(
  * @param value is the value to increment the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_dns_resolver_config_increment_gauge(
     envoy_dynamic_module_type_dns_resolver_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -15331,6 +18194,7 @@ envoy_dynamic_module_callback_dns_resolver_config_increment_gauge(
  * @param value is the value to decrement the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_dns_resolver_config_decrement_gauge(
     envoy_dynamic_module_type_dns_resolver_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -15352,6 +18216,7 @@ envoy_dynamic_module_callback_dns_resolver_config_decrement_gauge(
  * @param histogram_id_ptr where the opaque ID that represents a unique metric will be stored.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_dns_resolver_config_define_histogram(
     envoy_dynamic_module_type_dns_resolver_config_envoy_ptr config_envoy_ptr,
@@ -15373,6 +18238,7 @@ envoy_dynamic_module_callback_dns_resolver_config_define_histogram(
  * @param value is the value to record.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_dns_resolver_config_record_histogram_value(
     envoy_dynamic_module_type_dns_resolver_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -15675,6 +18541,7 @@ bool envoy_dynamic_module_on_transport_socket_start_secure_transport(
  * non-zero, a value of zero with a Success status means the peer closed the read side.
  * @return the status of the read operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_transport_socket_io_status
 envoy_dynamic_module_callback_transport_socket_io_read(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr, char* buffer,
@@ -15690,6 +18557,7 @@ envoy_dynamic_module_callback_transport_socket_io_read(
  * @param bytes_written is set to the number of bytes actually written. Must not be null.
  * @return the status of the write operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_transport_socket_io_status
 envoy_dynamic_module_callback_transport_socket_io_write(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
@@ -15707,6 +18575,7 @@ envoy_dynamic_module_callback_transport_socket_io_write(
  * @return the status of the read operation. When the peer reset the connection, the status is Error
  * and a Close returned afterwards closes the connection as reset by the peer.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_transport_socket_io_status
 envoy_dynamic_module_callback_transport_socket_io_read_to_read_buffer(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
@@ -15723,6 +18592,7 @@ envoy_dynamic_module_callback_transport_socket_io_read_to_read_buffer(
  * @return the status of the write operation. When the peer reset the connection, the status is
  * Error and a Close returned afterwards closes the connection as reset by the peer.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_transport_socket_io_status
 envoy_dynamic_module_callback_transport_socket_io_write_from_write_buffer(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
@@ -15735,6 +18605,7 @@ envoy_dynamic_module_callback_transport_socket_io_write_from_write_buffer(
  *
  * @param transport_socket_envoy_ptr is the pointer to the Envoy transport socket object.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_transport_socket_io_shutdown_write(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr);
 
@@ -15748,6 +18619,7 @@ void envoy_dynamic_module_callback_transport_socket_io_shutdown_write(
  * @param transport_socket_envoy_ptr is the pointer to the Envoy transport socket object.
  * @return the native file descriptor, or -1 if it is unavailable.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 int envoy_dynamic_module_callback_transport_socket_get_fd(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr);
 
@@ -15759,6 +18631,7 @@ int envoy_dynamic_module_callback_transport_socket_get_fd(
  * @param data is a pointer to the data to add.
  * @param length is the length of the data in bytes.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_transport_socket_read_buffer_add(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
     const char* data, size_t length);
@@ -15770,6 +18643,7 @@ void envoy_dynamic_module_callback_transport_socket_read_buffer_add(
  * @param transport_socket_envoy_ptr is the pointer to the Envoy transport socket object.
  * @param length is the number of bytes to drain.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_transport_socket_write_buffer_drain(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr, size_t length);
 
@@ -15785,6 +18659,7 @@ void envoy_dynamic_module_callback_transport_socket_write_buffer_drain(
  * @param slices_count is the maximum number of slices to return on input, and the actual count on
  * output. Must not be null.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_transport_socket_write_buffer_get_slices(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* slices, size_t* slices_count);
@@ -15796,6 +18671,7 @@ void envoy_dynamic_module_callback_transport_socket_write_buffer_get_slices(
  * @param transport_socket_envoy_ptr is the pointer to the Envoy transport socket object.
  * @return the length of the write buffer in bytes, or zero when there is no active write buffer.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_transport_socket_write_buffer_length(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr);
 
@@ -15808,6 +18684,7 @@ size_t envoy_dynamic_module_callback_transport_socket_write_buffer_length(
  * @param transport_socket_envoy_ptr is the pointer to the Envoy transport socket object.
  * @param event is the connection event to raise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_transport_socket_raise_event(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
     envoy_dynamic_module_type_network_connection_event event);
@@ -15819,6 +18696,7 @@ void envoy_dynamic_module_callback_transport_socket_raise_event(
  * @param transport_socket_envoy_ptr is the pointer to the Envoy transport socket object.
  * @return true if the read buffer should be drained, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_transport_socket_should_drain_read_buffer(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr);
 
@@ -15829,6 +18707,7 @@ bool envoy_dynamic_module_callback_transport_socket_should_drain_read_buffer(
  *
  * @param transport_socket_envoy_ptr is the pointer to the Envoy transport socket object.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_transport_socket_set_is_readable(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr);
 
@@ -15841,6 +18720,7 @@ void envoy_dynamic_module_callback_transport_socket_set_is_readable(
  *
  * @param transport_socket_envoy_ptr is the pointer to the Envoy transport socket object.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_transport_socket_set_is_writable(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr);
 
@@ -15877,6 +18757,7 @@ void envoy_dynamic_module_callback_transport_socket_set_is_writable(
  * paired connection on the other side of the proxy, on the same worker.
  * @return true if the pump took over both sockets, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_transport_socket_start_splice(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
     envoy_dynamic_module_type_transport_socket_envoy_ptr peer_transport_socket_envoy_ptr);
@@ -15888,6 +18769,7 @@ bool envoy_dynamic_module_callback_transport_socket_start_splice(
  *
  * @param transport_socket_envoy_ptr is the pointer to the Envoy transport socket object.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_transport_socket_flush_write_buffer(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr);
 
@@ -15900,6 +18782,7 @@ void envoy_dynamic_module_callback_transport_socket_flush_write_buffer(
  * @param port_out is the output pointer to the port number.
  * @return true if the address is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_transport_socket_get_remote_address(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address_out, uint32_t* port_out);
@@ -15913,6 +18796,7 @@ bool envoy_dynamic_module_callback_transport_socket_get_remote_address(
  * @param port_out is the output pointer to the port number.
  * @return true if the address is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_transport_socket_get_local_address(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address_out, uint32_t* port_out);
@@ -15925,6 +18809,7 @@ bool envoy_dynamic_module_callback_transport_socket_get_local_address(
  * @param connection_id_out is the output pointer to the connection ID.
  * @return true if the connection ID is available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_transport_socket_get_connection_id(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
     uint64_t* connection_id_out);
@@ -15940,6 +18825,7 @@ bool envoy_dynamic_module_callback_transport_socket_get_connection_id(
  * @param connection_id_out is the output pointer to the upstream connection ID.
  * @return true if an upstream connection ID is recorded, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_transport_socket_get_upstream_connection_id(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
     uint64_t* connection_id_out);
@@ -15956,6 +18842,7 @@ bool envoy_dynamic_module_callback_transport_socket_get_upstream_connection_id(
  * @param bytes_received is the number of bytes received from the socket.
  * @param bytes_sent is the number of bytes sent to the socket.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_transport_socket_add_wire_bytes(
     envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
     uint64_t bytes_received, uint64_t bytes_sent);
@@ -15988,7 +18875,9 @@ typedef const void* envoy_dynamic_module_type_stat_sink_config_module_ptr;
  * envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr is an opaque handle to the metric
  * snapshot for a single flush. It is passed to the snapshot read-back callbacks.
  *
- * OWNERSHIP: Envoy owns the pointer. Valid only during the flush event hook.
+ * OWNERSHIP: Envoy owns the pointer. Valid only during the flush event hook. A handle returned by
+ * envoy_dynamic_module_callback_stat_sink_snapshot_retain is instead valid until the module passes
+ * it to envoy_dynamic_module_callback_stat_sink_snapshot_release.
  */
 typedef void* envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr;
 
@@ -16043,7 +18932,8 @@ void envoy_dynamic_module_on_stat_sink_config_destroy(
  * The module can iterate over counters, gauges, and text readouts via the snapshot callbacks.
  *
  * This is called on the main thread during the periodic stats flush. Implementations must not
- * block.
+ * block. A module that needs the snapshot after this call returns, for example to format it off
+ * the main thread, keeps it with envoy_dynamic_module_callback_stat_sink_snapshot_retain.
  *
  * @param config_module_ptr is the pointer to the in-module configuration object.
  * @param snapshot_envoy_ptr is the opaque snapshot handle. Valid only during this call.
@@ -16088,12 +18978,59 @@ void envoy_dynamic_module_on_stat_sink_config_scheduled(
 // =============================================================================
 
 /**
+ * envoy_dynamic_module_callback_stat_sink_snapshot_retain keeps the snapshot readable after the
+ * flush event hook returns, so a module can read and format it off the main thread.
+ *
+ * Envoy takes a reference on every stat in the snapshot and copies their values: counter values and
+ * deltas, gauge values, text readout values, and histogram sample counts, sums, and buckets. The
+ * snapshot callbacks on the returned handle report those copied values, so every read reflects the
+ * time of this call. Stat names and tags are read on demand from the referenced stats.
+ *
+ * The returned handle may be read and released on any thread, but by one thread at a time. The
+ * module must release it with envoy_dynamic_module_callback_stat_sink_snapshot_release, and must
+ * do so before envoy_dynamic_module_on_stat_sink_config_destroy returns. A stat stays in the
+ * store while a handle references it, even after its scope is removed or it is evicted, so it
+ * keeps appearing in later flush snapshots and a stat created again under its name gets it back
+ * with its value. A handle still held when the next flush starts keeps such stats in that flush,
+ * and retaining every flush before releasing the previous one keeps them indefinitely.
+ *
+ * With the handle passed to envoy_dynamic_module_on_stat_sink_flush, this must be called on the
+ * main thread during that hook. With a retained handle that has not been released, it may be called
+ * on any thread, by the thread currently reading that handle. The new handle then reports the
+ * values that handle copied, so they date from the first retain rather than from this call. Its
+ * cost is linear in the number of stats but does no name decoding.
+ *
+ * @param snapshot_envoy_ptr is the handle passed to envoy_dynamic_module_on_stat_sink_flush, or a
+ *        handle previously returned by this callback and not yet released.
+ * @return a new snapshot handle that every snapshot callback accepts. The module owns its lifetime
+ *         and must release it as described above.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr
+envoy_dynamic_module_callback_stat_sink_snapshot_retain(
+    envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr);
+
+/**
+ * envoy_dynamic_module_callback_stat_sink_snapshot_release drops a snapshot handle returned by
+ * envoy_dynamic_module_callback_stat_sink_snapshot_retain, along with its stat references. It may
+ * be called on any thread. The handle must not be used afterwards.
+ *
+ * @param retained_snapshot_envoy_ptr is a handle returned by
+ *        envoy_dynamic_module_callback_stat_sink_snapshot_retain. It must not be the handle passed
+ *        to envoy_dynamic_module_on_stat_sink_flush.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+void envoy_dynamic_module_callback_stat_sink_snapshot_release(
+    envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr retained_snapshot_envoy_ptr);
+
+/**
  * envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_count returns the number of
  * counters in the metric snapshot.
  *
  * @param snapshot_envoy_ptr is the opaque snapshot handle.
  * @return the number of counters.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_count(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr);
 
@@ -16115,6 +19052,7 @@ size_t envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_count(
  * @param delta_out is the output for the counter delta since the last flush.
  * @return true if the index is valid, false otherwise. When false, no outputs are written.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_stat_sink_snapshot_get_counter(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr, size_t index,
     char* name_buffer, size_t name_buffer_capacity, size_t* name_size, uint64_t* value_out,
@@ -16127,6 +19065,7 @@ bool envoy_dynamic_module_callback_stat_sink_snapshot_get_counter(
  * @param snapshot_envoy_ptr is the opaque snapshot handle.
  * @return the number of gauges.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_stat_sink_snapshot_get_gauge_count(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr);
 
@@ -16146,6 +19085,7 @@ size_t envoy_dynamic_module_callback_stat_sink_snapshot_get_gauge_count(
  * @param value_out is the output for the current gauge value.
  * @return true if the index is valid, false otherwise. When false, no outputs are written.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_stat_sink_snapshot_get_gauge(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr, size_t index,
     char* name_buffer, size_t name_buffer_capacity, size_t* name_size, uint64_t* value_out);
@@ -16157,6 +19097,7 @@ bool envoy_dynamic_module_callback_stat_sink_snapshot_get_gauge(
  * @param snapshot_envoy_ptr is the opaque snapshot handle.
  * @return the number of text readouts.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_stat_sink_snapshot_get_text_readout_count(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr);
 
@@ -16179,6 +19120,7 @@ size_t envoy_dynamic_module_callback_stat_sink_snapshot_get_text_readout_count(
  *        name_size. Must not be null.
  * @return true if the index is valid, false otherwise. When false, no outputs are written.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_stat_sink_snapshot_get_text_readout(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr, size_t index,
     char* name_buffer, size_t name_buffer_capacity, size_t* name_size, char* value_buffer,
@@ -16191,6 +19133,7 @@ bool envoy_dynamic_module_callback_stat_sink_snapshot_get_text_readout(
  * @param snapshot_envoy_ptr is the opaque snapshot handle.
  * @return the number of histograms.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_count(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr);
 
@@ -16212,6 +19155,7 @@ size_t envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_count(
  * @param sample_sum_out is the output for the cumulative sample sum.
  * @return true if the index is valid, false otherwise. When false, no outputs are written.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr, size_t index,
     char* name_buffer, size_t name_buffer_capacity, size_t* name_size, uint64_t* sample_count_out,
@@ -16226,6 +19170,7 @@ bool envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram(
  * @param histogram_index is the index of the histogram (0-based).
  * @return the number of buckets, or 0 if histogram_index is out of range.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_bucket_count(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr,
     size_t histogram_index);
@@ -16242,6 +19187,7 @@ size_t envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_bucket_cou
  * @param cumulative_count_out is the output for the count of samples at or below the upper bound.
  * @return true if both indices are valid, false otherwise. When false, no outputs are written.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_bucket(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr,
     size_t histogram_index, size_t bucket_index, double* upper_bound_out,
@@ -16257,7 +19203,11 @@ bool envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_bucket(
  * can use the raw name returned by envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram
  * to associate those observations with an owned copy of this name and its tags. No tag extraction
  * or histogram statistics computation is performed by these callbacks.
+ *
+ * They also accept a handle returned by envoy_dynamic_module_callback_stat_sink_snapshot_retain,
+ * on which they are valid until the handle is released.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag_extracted_name(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr, size_t index,
     char* name_buffer, size_t name_buffer_capacity, size_t* name_size);
@@ -16267,6 +19217,7 @@ bool envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag_extracte
  * counterpart of the counter tag-count callback below. Returns false for an out-of-range
  * histogram index without writing tag_count. A histogram with no tags returns true and zero.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag_count(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr, size_t index,
     size_t* tag_count);
@@ -16276,6 +19227,7 @@ bool envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag_count(
  * of the counter tag callback below, with the same buffer and truncation contract. Returns false
  * without writing outputs if either the histogram index or tag index is out of range.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr, size_t index,
     size_t tag_index, char* name_buffer, size_t name_buffer_capacity, size_t* name_size,
@@ -16297,19 +19249,24 @@ bool envoy_dynamic_module_callback_stat_sink_snapshot_get_histogram_tag(
  *        name callbacks above. Must not be null.
  * @return true if the index is valid, false otherwise. When false, no outputs are written.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_extracted_name(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr, size_t index,
     char* name_buffer, size_t name_buffer_capacity, size_t* name_size);
 
 /**
  * envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_count returns the number of
- * tags on the counter at the given index.
+ * tags on the counter at the given index. The tags include the fixed tags (e.g. from the
+ * ``--stats-tag`` CLI option), reported before the counter's own tags. A fixed tag is omitted when
+ * the counter has its own tag with the same raw (unsanitized) name. The same applies to the tags of
+ * the other metric types.
  *
  * @param snapshot_envoy_ptr is the opaque snapshot handle.
  * @param index is the index of the counter (0-based).
  * @param tag_count is set to the number of tags on the counter. Must not be null.
  * @return true if the index is valid, false otherwise. When false, tag_count is not written.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_count(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr, size_t index,
     size_t* tag_count);
@@ -16335,6 +19292,7 @@ bool envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_count(
  * @return true if both index and tag_index are valid, false otherwise. When false, no outputs are
  *         written.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr, size_t index,
     size_t tag_index, char* name_buffer, size_t name_buffer_capacity, size_t* name_size,
@@ -16344,6 +19302,7 @@ bool envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag(
  * envoy_dynamic_module_callback_stat_sink_snapshot_get_gauge_tag_extracted_name is the gauge
  * counterpart of the counter tag-extracted-name callback above.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_stat_sink_snapshot_get_gauge_tag_extracted_name(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr, size_t index,
     char* name_buffer, size_t name_buffer_capacity, size_t* name_size);
@@ -16352,6 +19311,7 @@ bool envoy_dynamic_module_callback_stat_sink_snapshot_get_gauge_tag_extracted_na
  * envoy_dynamic_module_callback_stat_sink_snapshot_get_gauge_tag_count is the gauge counterpart of
  * the counter tag-count callback above.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_stat_sink_snapshot_get_gauge_tag_count(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr, size_t index,
     size_t* tag_count);
@@ -16360,6 +19320,7 @@ bool envoy_dynamic_module_callback_stat_sink_snapshot_get_gauge_tag_count(
  * envoy_dynamic_module_callback_stat_sink_snapshot_get_gauge_tag is the gauge counterpart of the
  * counter tag callback above.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_stat_sink_snapshot_get_gauge_tag(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr, size_t index,
     size_t tag_index, char* name_buffer, size_t name_buffer_capacity, size_t* name_size,
@@ -16369,6 +19330,7 @@ bool envoy_dynamic_module_callback_stat_sink_snapshot_get_gauge_tag(
  * envoy_dynamic_module_callback_stat_sink_snapshot_get_text_readout_tag_extracted_name is the text
  * readout counterpart of the counter tag-extracted-name callback above.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_stat_sink_snapshot_get_text_readout_tag_extracted_name(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr, size_t index,
     char* name_buffer, size_t name_buffer_capacity, size_t* name_size);
@@ -16377,6 +19339,7 @@ bool envoy_dynamic_module_callback_stat_sink_snapshot_get_text_readout_tag_extra
  * envoy_dynamic_module_callback_stat_sink_snapshot_get_text_readout_tag_count is the text readout
  * counterpart of the counter tag-count callback above.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_stat_sink_snapshot_get_text_readout_tag_count(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr, size_t index,
     size_t* tag_count);
@@ -16385,6 +19348,7 @@ bool envoy_dynamic_module_callback_stat_sink_snapshot_get_text_readout_tag_count
  * envoy_dynamic_module_callback_stat_sink_snapshot_get_text_readout_tag is the text readout
  * counterpart of the counter tag callback above.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_stat_sink_snapshot_get_text_readout_tag(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_envoy_ptr, size_t index,
     size_t tag_index, char* name_buffer, size_t name_buffer_capacity, size_t* name_size,
@@ -16404,6 +19368,7 @@ bool envoy_dynamic_module_callback_stat_sink_snapshot_get_text_readout_tag(
  * @return envoy_dynamic_module_type_metrics_result_Success on success, or
  * envoy_dynamic_module_type_metrics_result_Frozen if called after the configuration is created.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_stat_sink_config_define_gauge(
     envoy_dynamic_module_type_stat_sink_config_envoy_ptr config_envoy_ptr,
@@ -16423,6 +19388,7 @@ envoy_dynamic_module_callback_stat_sink_config_define_gauge(
  * @return envoy_dynamic_module_type_metrics_result_Success on success, or
  * envoy_dynamic_module_type_metrics_result_MetricNotFound if the id does not identify a gauge.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_stat_sink_config_set_gauge(
     envoy_dynamic_module_type_stat_sink_config_envoy_ptr config_envoy_ptr, size_t gauge_id,
     uint64_t value);
@@ -16432,6 +19398,9 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_stat_sink
  * configuration scheduler. The scheduler dispatches events to the stats sink configuration on the
  * main thread from any thread, including the ones managed by the module.
  *
+ * This must only be called on the main thread, e.g. during the stats sink config creation or from
+ * the main thread hooks. Only the returned scheduler can be used from any thread.
+ *
  * @param config_envoy_ptr is the pointer to the DynamicModuleStatsSinkConfig object in Envoy.
  * @return a pointer to the created scheduler.
  *
@@ -16439,6 +19408,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_stat_sink
  * envoy_dynamic_module_callback_stat_sink_config_scheduler_delete when it is no longer needed.
  * See the comment on envoy_dynamic_module_type_stat_sink_config_scheduler_module_ptr.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_stat_sink_config_scheduler_module_ptr
 envoy_dynamic_module_callback_stat_sink_config_scheduler_new(
     envoy_dynamic_module_type_stat_sink_config_envoy_ptr config_envoy_ptr);
@@ -16455,6 +19425,7 @@ envoy_dynamic_module_callback_stat_sink_config_scheduler_new(
  * @param event_id is the id of the event. It can be any module-defined value and is passed back to
  * the envoy_dynamic_module_on_stat_sink_config_scheduled event hook.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_stat_sink_config_scheduler_commit(
     envoy_dynamic_module_type_stat_sink_config_scheduler_module_ptr scheduler_module_ptr,
     uint64_t event_id);
@@ -16466,6 +19437,7 @@ void envoy_dynamic_module_callback_stat_sink_config_scheduler_commit(
  * @param scheduler_module_ptr is the pointer to the scheduler created by
  * envoy_dynamic_module_callback_stat_sink_config_scheduler_new.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_stat_sink_config_scheduler_delete(
     envoy_dynamic_module_type_stat_sink_config_scheduler_module_ptr scheduler_module_ptr);
 
@@ -16624,14 +19596,17 @@ void envoy_dynamic_module_on_health_checker_session_destroy(
  * new health checker scheduler for a session. The scheduler is a thread-safe handle used to report
  * a health check result back to the session on the main thread from any thread.
  *
+ * This must only be called on the main thread, e.g. during the session creation or from the main
+ * thread hooks. Only the returned scheduler can be used from any thread.
+ *
  * @param session_envoy_ptr is the pointer to the DynamicModuleActiveHealthCheckSession object.
- *        This must be called on the main thread.
  * @return envoy_dynamic_module_type_health_checker_scheduler_module_ptr is the pointer to the
  *         created scheduler.
  *
  * NOTE: it is the caller's responsibility to delete the scheduler using
  * envoy_dynamic_module_callback_health_checker_scheduler_delete when it is no longer needed.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_health_checker_scheduler_module_ptr
 envoy_dynamic_module_callback_health_checker_scheduler_new(
     envoy_dynamic_module_type_health_checker_session_envoy_ptr session_envoy_ptr);
@@ -16649,6 +19624,7 @@ envoy_dynamic_module_callback_health_checker_scheduler_new(
  *        envoy_dynamic_module_callback_health_checker_scheduler_new.
  * @param health is the reported health status of the host.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_health_checker_scheduler_report(
     envoy_dynamic_module_type_health_checker_scheduler_module_ptr scheduler_module_ptr,
     envoy_dynamic_module_type_host_health health);
@@ -16659,6 +19635,7 @@ void envoy_dynamic_module_callback_health_checker_scheduler_report(
  *
  * @param scheduler_module_ptr is the pointer to the scheduler to delete.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_health_checker_scheduler_delete(
     envoy_dynamic_module_type_health_checker_scheduler_module_ptr scheduler_module_ptr);
 
@@ -16673,6 +19650,7 @@ void envoy_dynamic_module_callback_health_checker_scheduler_delete(
  *        is valid until the end of the current event hook.
  * @return true if the address was available, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_health_checker_get_host_address(
     envoy_dynamic_module_type_health_checker_session_envoy_ptr session_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -16691,6 +19669,7 @@ bool envoy_dynamic_module_callback_health_checker_get_host_address(
  *        until the end of the current event hook.
  * @return true if the key was found and the value is a string, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_health_checker_get_host_metadata_string(
     envoy_dynamic_module_type_health_checker_session_envoy_ptr session_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -16709,6 +19688,7 @@ bool envoy_dynamic_module_callback_health_checker_get_host_metadata_string(
  * @param result is the output for the number value.
  * @return true if the key was found and the value is a number, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_health_checker_get_host_metadata_number(
     envoy_dynamic_module_type_health_checker_session_envoy_ptr session_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -16727,6 +19707,7 @@ bool envoy_dynamic_module_callback_health_checker_get_host_metadata_number(
  * @param result is the output for the bool value.
  * @return true if the key was found and the value is a bool, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_health_checker_get_host_metadata_bool(
     envoy_dynamic_module_type_health_checker_session_envoy_ptr session_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -16741,6 +19722,7 @@ bool envoy_dynamic_module_callback_health_checker_get_host_metadata_bool(
  * @param session_envoy_ptr is the pointer to the DynamicModuleActiveHealthCheckSession object.
  * @return the current health status of the host.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_host_health envoy_dynamic_module_callback_health_checker_get_host_health(
     envoy_dynamic_module_type_health_checker_session_envoy_ptr session_envoy_ptr);
 
@@ -16763,6 +19745,7 @@ envoy_dynamic_module_type_host_health envoy_dynamic_module_callback_health_check
  * @return true if the pair was stored, false if the session pointer is null, the key is empty or
  * reserved, or a buffer is invalid.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_health_checker_set_health_metadata(
     envoy_dynamic_module_type_health_checker_session_envoy_ptr session_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer value);
@@ -16912,6 +19895,7 @@ bool envoy_dynamic_module_on_cluster_specifier_select(
  * @param context_envoy_ptr is the pointer to the cluster selection context.
  * @return the number of request headers.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_cluster_specifier_get_request_headers_size(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr);
 
@@ -16926,6 +19910,7 @@ size_t envoy_dynamic_module_callback_cluster_specifier_get_request_headers_size(
  * entries are owned by Envoy and are valid until the end of the current event hook.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_specifier_get_request_headers(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_envoy_http_header* result_headers);
@@ -16942,6 +19927,7 @@ bool envoy_dynamic_module_callback_cluster_specifier_get_request_headers(
  * @param total_count_out receives the total number of values for the key when non-null.
  * @return true if the header exists at the given index, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_specifier_get_request_header_value(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* result,
@@ -16958,6 +19944,7 @@ bool envoy_dynamic_module_callback_cluster_specifier_get_request_header_value(
  * owned by Envoy and is valid until the end of the current event hook.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_specifier_get_attribute_string(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id,
@@ -16973,6 +19960,7 @@ bool envoy_dynamic_module_callback_cluster_specifier_get_attribute_string(
  * @param result is the pointer to the variable where the integer value will be stored.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_specifier_get_attribute_int(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id, uint64_t* result);
@@ -16987,6 +19975,7 @@ bool envoy_dynamic_module_callback_cluster_specifier_get_attribute_int(
  * @param result is the pointer to the variable where the boolean value will be stored.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_specifier_get_attribute_bool(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id, bool* result);
@@ -17002,6 +19991,7 @@ bool envoy_dynamic_module_callback_cluster_specifier_get_attribute_bool(
  * owned by Envoy and is valid until the end of the current event hook.
  * @return true if a string value exists at the path, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_specifier_get_dynamic_metadata(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -17017,6 +20007,7 @@ bool envoy_dynamic_module_callback_cluster_specifier_get_dynamic_metadata(
  * @param result receives the number value. It is left untouched when this returns false.
  * @return true if a number value exists at the path, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_specifier_get_dynamic_metadata_number(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -17032,6 +20023,7 @@ bool envoy_dynamic_module_callback_cluster_specifier_get_dynamic_metadata_number
  * @param result receives the boolean value. It is left untouched when this returns false.
  * @return true if a boolean value exists at the path, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_specifier_get_dynamic_metadata_bool(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -17046,6 +20038,7 @@ bool envoy_dynamic_module_callback_cluster_specifier_get_dynamic_metadata_bool(
  * the current event hook. It is left untouched when this returns false.
  * @return true if the route has a name, false when the name is empty.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_specifier_get_route_name(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -17059,6 +20052,7 @@ bool envoy_dynamic_module_callback_cluster_specifier_get_route_name(
  * @param context_envoy_ptr is the pointer to the cluster selection context.
  * @return the random value for the request.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint64_t envoy_dynamic_module_callback_cluster_specifier_get_random_value(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr);
 
@@ -17082,6 +20076,7 @@ uint64_t envoy_dynamic_module_callback_cluster_specifier_get_random_value(
  * @return true if the counts were retrieved successfully, false otherwise (e.g., cluster not
  * routable from this worker).
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_specifier_get_cluster_host_count(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer cluster_name, uint32_t priority, size_t* total_count,
@@ -17100,6 +20095,7 @@ bool envoy_dynamic_module_callback_cluster_specifier_get_cluster_host_count(
  * A route that uses a cluster specifier has no cluster of its own, so a module that returns true
  * without setting a name fails the request with the cluster-not-found response code.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_specifier_set_cluster_name(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer cluster_name);
@@ -17112,6 +20108,7 @@ void envoy_dynamic_module_callback_cluster_specifier_set_cluster_name(
  * @param timeout_ms is the timeout in milliseconds. Values above the ceiling that the timer
  * implementation supports, which is 2147483647 seconds, are clamped to it.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_specifier_set_timeout(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     uint64_t timeout_ms);
@@ -17127,6 +20124,7 @@ void envoy_dynamic_module_callback_cluster_specifier_set_timeout(
  * @param idle_timeout_ms is the idle timeout in milliseconds. Values above the ceiling that the
  * timer implementation supports, which is 2147483647 seconds, are clamped to it.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_specifier_set_idle_timeout(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     uint64_t idle_timeout_ms);
@@ -17141,6 +20139,7 @@ void envoy_dynamic_module_callback_cluster_specifier_set_idle_timeout(
  * only raises the buffer limit of the stream, so a value below the limit already in effect does not
  * shrink it, but it does cap the body buffered for retries.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_specifier_set_request_body_buffer_limit(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     uint64_t limit_bytes);
@@ -17154,6 +20153,7 @@ void envoy_dynamic_module_callback_cluster_specifier_set_request_body_buffer_lim
  * envoy_dynamic_module_type_resource_priority_High is treated as
  * envoy_dynamic_module_type_resource_priority_Default.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_specifier_set_priority(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_resource_priority priority);
@@ -17170,6 +20170,7 @@ void envoy_dynamic_module_callback_cluster_specifier_set_priority(
  * @return true if the status code was accepted, false when it is out of range, in which case the
  * call changes nothing.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_specifier_set_cluster_not_found_response_code(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     uint32_t status_code);
@@ -17190,6 +20191,7 @@ bool envoy_dynamic_module_callback_cluster_specifier_set_cluster_not_found_respo
  * so the properties of the matched route stay in effect unless an earlier call already selected an
  * override.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_cluster_specifier_set_route_action_override(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer name);
@@ -17211,6 +20213,7 @@ bool envoy_dynamic_module_callback_cluster_specifier_set_route_action_override(
  * @param key is the key of the route metadata.
  * @param value is the number value to set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_specifier_set_route_metadata_number(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns, envoy_dynamic_module_type_module_buffer key,
@@ -17226,6 +20229,7 @@ void envoy_dynamic_module_callback_cluster_specifier_set_route_metadata_number(
  * @param key is the key of the route metadata.
  * @param value is the string value to set. Envoy copies the buffer.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_specifier_set_route_metadata_string(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns, envoy_dynamic_module_type_module_buffer key,
@@ -17241,6 +20245,7 @@ void envoy_dynamic_module_callback_cluster_specifier_set_route_metadata_string(
  * @param key is the key of the route metadata.
  * @param value is the bool value to set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_specifier_set_route_metadata_bool(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns, envoy_dynamic_module_type_module_buffer key,
@@ -17256,6 +20261,7 @@ void envoy_dynamic_module_callback_cluster_specifier_set_route_metadata_bool(
  * @param ns is the namespace of the route metadata.
  * @param serialized_struct is the serialized google.protobuf.Struct value to set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_specifier_set_route_metadata_struct(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns,
@@ -17271,6 +20277,7 @@ void envoy_dynamic_module_callback_cluster_specifier_set_route_metadata_struct(
  * @param ns is the namespace of the route metadata.
  * @param serialized_any is the serialized google.protobuf.Any value to set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_cluster_specifier_set_route_typed_metadata(
     envoy_dynamic_module_type_cluster_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns,
@@ -17297,6 +20304,7 @@ void envoy_dynamic_module_callback_cluster_specifier_set_route_typed_metadata(
  * together with config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_cluster_specifier_config_define_counter(
     envoy_dynamic_module_type_cluster_specifier_config_envoy_ptr config_envoy_ptr,
@@ -17318,6 +20326,7 @@ envoy_dynamic_module_callback_cluster_specifier_config_define_counter(
  * @param value is the value to increment the counter by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_cluster_specifier_config_increment_counter(
     envoy_dynamic_module_type_cluster_specifier_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -17341,6 +20350,7 @@ envoy_dynamic_module_callback_cluster_specifier_config_increment_counter(
  * config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_cluster_specifier_config_define_gauge(
     envoy_dynamic_module_type_cluster_specifier_config_envoy_ptr config_envoy_ptr,
@@ -17362,6 +20372,7 @@ envoy_dynamic_module_callback_cluster_specifier_config_define_gauge(
  * @param value is the value to set the gauge to.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_cluster_specifier_config_set_gauge(
     envoy_dynamic_module_type_cluster_specifier_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -17382,6 +20393,7 @@ envoy_dynamic_module_callback_cluster_specifier_config_set_gauge(
  * @param value is the value to increase the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_cluster_specifier_config_increment_gauge(
     envoy_dynamic_module_type_cluster_specifier_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -17402,6 +20414,7 @@ envoy_dynamic_module_callback_cluster_specifier_config_increment_gauge(
  * @param value is the value to decrease the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_cluster_specifier_config_decrement_gauge(
     envoy_dynamic_module_type_cluster_specifier_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -17425,6 +20438,7 @@ envoy_dynamic_module_callback_cluster_specifier_config_decrement_gauge(
  * together with config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_cluster_specifier_config_define_histogram(
     envoy_dynamic_module_type_cluster_specifier_config_envoy_ptr config_envoy_ptr,
@@ -17446,6 +20460,7 @@ envoy_dynamic_module_callback_cluster_specifier_config_define_histogram(
  * @param value is the value to record in the histogram.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_cluster_specifier_config_record_histogram_value(
     envoy_dynamic_module_type_cluster_specifier_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -17774,6 +20789,7 @@ void envoy_dynamic_module_on_route_specifier_user_data_discard(
  * @param config_envoy_ptr is the pointer to the route specifier configuration.
  * @return the number of route templates.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_route_specifier_config_get_template_count(
     envoy_dynamic_module_type_route_specifier_config_envoy_ptr config_envoy_ptr);
 
@@ -17788,6 +20804,7 @@ size_t envoy_dynamic_module_callback_route_specifier_config_get_template_count(
  * for the lifetime of the configuration.
  * @return true if the index is in range, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_config_get_template_id(
     envoy_dynamic_module_type_route_specifier_config_envoy_ptr config_envoy_ptr, size_t index,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -17802,6 +20819,7 @@ bool envoy_dynamic_module_callback_route_specifier_config_get_template_id(
  * @param template_id is the identifier of the template. The buffer is owned by the module.
  * @return the kind of the template, or None when the identifier is not declared.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_route_specifier_route_kind
 envoy_dynamic_module_callback_route_specifier_config_get_template_kind(
     envoy_dynamic_module_type_route_specifier_config_envoy_ptr config_envoy_ptr,
@@ -17817,6 +20835,7 @@ envoy_dynamic_module_callback_route_specifier_config_get_template_kind(
  * the module.
  * @return true if the override_id is declared, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_config_has_route_override(
     envoy_dynamic_module_type_route_specifier_config_envoy_ptr config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer override_id);
@@ -17842,6 +20861,7 @@ bool envoy_dynamic_module_callback_route_specifier_config_has_route_override(
  * routes in, when the identifier is empty or already used, when the bytes do not parse as a Route,
  * or when the route is invalid.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_config_register_route_template(
     envoy_dynamic_module_type_route_specifier_config_envoy_ptr config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer template_id,
@@ -17856,6 +20876,7 @@ bool envoy_dynamic_module_callback_route_specifier_config_register_route_templat
  * @param result is the output buffer for the identifier. The buffer is owned by Envoy and is valid
  * for the lifetime of the configuration.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_route_specifier_config_get_specifier_instance_id(
     envoy_dynamic_module_type_route_specifier_config_envoy_ptr config_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -17869,6 +20890,7 @@ void envoy_dynamic_module_callback_route_specifier_config_get_specifier_instance
  * @param config_envoy_ptr is the pointer to the route specifier configuration.
  * @return true if the configuration sets built_route_cache, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_config_has_built_route_cache(
     envoy_dynamic_module_type_route_specifier_config_envoy_ptr config_envoy_ptr);
 
@@ -17892,6 +20914,7 @@ bool envoy_dynamic_module_callback_route_specifier_config_has_built_route_cache(
  * with config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_route_specifier_config_define_counter(
     envoy_dynamic_module_type_route_specifier_config_envoy_ptr config_envoy_ptr,
@@ -17915,6 +20938,7 @@ envoy_dynamic_module_callback_route_specifier_config_define_counter(
  * @param value is the value to increment the counter by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_route_specifier_config_increment_counter(
     envoy_dynamic_module_type_route_specifier_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -17939,6 +20963,7 @@ envoy_dynamic_module_callback_route_specifier_config_increment_counter(
  * config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_route_specifier_config_define_gauge(
     envoy_dynamic_module_type_route_specifier_config_envoy_ptr config_envoy_ptr,
@@ -17962,6 +20987,7 @@ envoy_dynamic_module_callback_route_specifier_config_define_gauge(
  * @param value is the value to set the gauge to.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_route_specifier_config_set_gauge(
     envoy_dynamic_module_type_route_specifier_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -17984,6 +21010,7 @@ envoy_dynamic_module_callback_route_specifier_config_set_gauge(
  * @param value is the value to increase the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_route_specifier_config_increment_gauge(
     envoy_dynamic_module_type_route_specifier_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -18006,6 +21033,7 @@ envoy_dynamic_module_callback_route_specifier_config_increment_gauge(
  * @param value is the value to decrease the gauge by.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_route_specifier_config_decrement_gauge(
     envoy_dynamic_module_type_route_specifier_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -18030,6 +21058,7 @@ envoy_dynamic_module_callback_route_specifier_config_decrement_gauge(
  * together with config_envoy_ptr.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_route_specifier_config_define_histogram(
     envoy_dynamic_module_type_route_specifier_config_envoy_ptr config_envoy_ptr,
@@ -18053,6 +21082,7 @@ envoy_dynamic_module_callback_route_specifier_config_define_histogram(
  * @param value is the value to record.
  * @return the result of the operation.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_route_specifier_config_record_histogram_value(
     envoy_dynamic_module_type_route_specifier_config_envoy_ptr config_envoy_ptr, size_t id,
@@ -18068,6 +21098,7 @@ envoy_dynamic_module_callback_route_specifier_config_record_histogram_value(
  * @param context_envoy_ptr is the pointer to the route decision context.
  * @return the number of request headers.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_route_specifier_get_request_headers_size(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr);
 
@@ -18082,6 +21113,7 @@ size_t envoy_dynamic_module_callback_route_specifier_get_request_headers_size(
  * entries are owned by Envoy and are valid until the end of the current event hook.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_request_headers(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_envoy_http_header* result_headers);
@@ -18098,6 +21130,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_request_headers(
  * @param total_count_out receives the total number of values for the key when non-null.
  * @return true if the header exists at the given index, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_request_header_value(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* result,
@@ -18113,6 +21146,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_request_header_value(
  * the end of the current event hook.
  * @return true if the attribute is available and is a string, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_attribute_string(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id,
@@ -18127,6 +21161,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_attribute_string(
  * @param result is the output pointer for the value.
  * @return true if the attribute is available and is an integer, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_attribute_int(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id, uint64_t* result);
@@ -18140,6 +21175,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_attribute_int(
  * @param result is the output pointer for the value.
  * @return true if the attribute is available and is a boolean, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_attribute_bool(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id, bool* result);
@@ -18155,6 +21191,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_attribute_bool(
  * the end of the current event hook.
  * @return true if the entry exists and is a string, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_dynamic_metadata(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -18170,6 +21207,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_dynamic_metadata(
  * @param result is the output pointer for the value.
  * @return true if the entry exists and is a number, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_dynamic_metadata_number(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -18185,6 +21223,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_dynamic_metadata_number(
  * @param result is the output pointer for the value.
  * @return true if the entry exists and is a boolean, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_dynamic_metadata_bool(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -18203,6 +21242,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_dynamic_metadata_bool(
  * the end of the current event hook.
  * @return true if the key exists and holds such an object, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_filter_state_bytes(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* result);
@@ -18215,6 +21255,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_filter_state_bytes(
  * @param context_envoy_ptr is the pointer to the route decision context.
  * @return the random value for the request.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 uint64_t envoy_dynamic_module_callback_route_specifier_get_random_value(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr);
 
@@ -18238,6 +21279,7 @@ uint64_t envoy_dynamic_module_callback_route_specifier_get_random_value(
  * @return true if the counts were retrieved successfully, false otherwise (e.g., cluster not
  * routable from this worker).
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_cluster_host_count(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer cluster_name, uint32_t priority, size_t* total_count,
@@ -18261,6 +21303,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_cluster_host_count(
  * @param result is where the properties are stored. It is only written when this returns true.
  * @return true if a route was resolved for the request, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_input_route(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_route_specifier_input_route* result);
@@ -18272,6 +21315,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_input_route(
  * @param context_envoy_ptr is the pointer to the route decision context.
  * @return the kind of the route, or None when no route was resolved.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_route_specifier_route_kind
 envoy_dynamic_module_callback_route_specifier_get_input_route_kind(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr);
@@ -18285,6 +21329,7 @@ envoy_dynamic_module_callback_route_specifier_get_input_route_kind(
  * the end of the current event hook.
  * @return true if a route was resolved, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_input_route_name(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -18298,6 +21343,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_input_route_name(
  * the end of the current event hook.
  * @return true if a route was resolved, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_input_route_virtual_host_name(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -18311,6 +21357,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_input_route_virtual_host_
  * valid until the end of the current event hook.
  * @return true if the resolved route forwards the request to a cluster, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_input_route_cluster_name(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -18324,6 +21371,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_input_route_cluster_name(
  * timeout is disabled.
  * @return true if the resolved route forwards the request to a cluster, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_input_route_timeout(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     uint64_t* timeout_ms);
@@ -18336,6 +21384,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_input_route_timeout(
  * @param status_code is the output pointer for the status code.
  * @return true if the resolved route answers the request directly, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_input_route_response_code(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     uint32_t* status_code);
@@ -18351,6 +21400,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_input_route_response_code
  * is built once per route, so repeated reads for the same route return the same buffer.
  * @return true if the resolved route answers the request directly, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_input_route_redirect_location(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -18368,6 +21418,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_input_route_redirect_loca
  * the end of the current event hook.
  * @return true if the entry exists and is a string, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_input_route_metadata(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns, envoy_dynamic_module_type_module_buffer key,
@@ -18383,6 +21434,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_input_route_metadata(
  * @param result is the output pointer for the value.
  * @return true if the entry exists and is a number, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_input_route_metadata_number(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns, envoy_dynamic_module_type_module_buffer key,
@@ -18400,6 +21452,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_input_route_metadata_numb
  * @param result is where the properties are stored. It is only written when this returns true.
  * @return true if there is a previous route, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_previous_route(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_route_specifier_input_route* result);
@@ -18416,6 +21469,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_previous_route(
  * the end of the current event hook.
  * @return true if the entry exists and is a string, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_previous_route_metadata(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns, envoy_dynamic_module_type_module_buffer key,
@@ -18430,6 +21484,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_previous_route_metadata(
  * until the end of the current event hook.
  * @return true if a template was selected for the request, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_get_selected_template_id(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result);
@@ -18455,6 +21510,7 @@ bool envoy_dynamic_module_callback_route_specifier_get_selected_template_id(
  * @param template_id is the identifier of the template. The buffer is owned by the module.
  * @return true if the identifier is declared, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_set_route_template(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer template_id);
@@ -18470,6 +21526,7 @@ bool envoy_dynamic_module_callback_route_specifier_set_route_template(
  * @return true if the identifier named the selected template, false otherwise, in which case
  * nothing changes.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_unset_route_template(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer template_id);
@@ -18510,6 +21567,7 @@ bool envoy_dynamic_module_callback_route_specifier_unset_route_template(
  * @param key is the key the module identifies the route with.
  * @return what the cache found for the request.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 envoy_dynamic_module_type_route_specifier_built_route_lookup_result
 envoy_dynamic_module_callback_route_specifier_lookup_built_route(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr, uint64_t key);
@@ -18526,6 +21584,7 @@ envoy_dynamic_module_callback_route_specifier_lookup_built_route(
  * @param user_data is the value passed to on_route_specifier_route_destroy when the route is
  * destroyed, or to on_route_specifier_user_data_discard when no route carries it.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_route_specifier_set_route_user_data(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     uint64_t user_data);
@@ -18543,6 +21602,7 @@ void envoy_dynamic_module_callback_route_specifier_set_route_user_data(
  * @return true when matched is a case insensitive prefix of the path and the rewritten path is
  * within the configured maximum, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_set_prefix_rewrite(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer matched,
@@ -18575,6 +21635,7 @@ bool envoy_dynamic_module_callback_route_specifier_set_prefix_rewrite(
  * that starts with a slash and carries no query string or fragment, and the rule applies to the
  * current path within the configured maximum, false otherwise, in which case nothing is recorded.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_set_prefix_rewrite_rule(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_route_specifier_rewrite_span span,
@@ -18596,6 +21657,7 @@ bool envoy_dynamic_module_callback_route_specifier_set_prefix_rewrite_rule(
  * the module.
  * @return true if the override_id is declared, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_set_route_override(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer override_id);
@@ -18611,6 +21673,7 @@ bool envoy_dynamic_module_callback_route_specifier_set_route_override(
  * @return true if the identifier named the selected override, false otherwise, in which case
  * nothing changes.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_unset_route_override(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer override_id);
@@ -18625,6 +21688,7 @@ bool envoy_dynamic_module_callback_route_specifier_unset_route_override(
  * @param context_envoy_ptr is the pointer to the route decision context.
  * @param decision is the decision to record.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_route_specifier_set_decision(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_route_specifier_decision decision);
@@ -18639,6 +21703,7 @@ void envoy_dynamic_module_callback_route_specifier_set_decision(
  * @param cluster_name is the name of the cluster. The buffer is owned by the module.
  * @return true if the name is not empty and is a valid header value, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_set_cluster_name(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer cluster_name);
@@ -18654,9 +21719,34 @@ bool envoy_dynamic_module_callback_route_specifier_set_cluster_name(
  * @param route_name is the name to record. The buffer is owned by the module.
  * @return true if the name is not empty, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_set_route_name(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer route_name);
+
+/**
+ * envoy_dynamic_module_callback_route_specifier_set_virtual_cluster selects the virtual cluster of
+ * the request by one of the names that the virtual_cluster_override of the route specifier
+ * declares, or selects none with an empty name. The virtual_cluster_override configures how the
+ * router uses the selection. A later call replaces the selection.
+ *
+ * Like the recorded overrides, the selection takes effect only when the decision is left
+ * Unspecified. It is dropped without failing the decision when there is no route or when the route
+ * answers the request directly, and a selected virtual cluster is also dropped when the route
+ * belongs to a virtual host other than virtual_host_name. A route the built route cache holds
+ * keeps the selection it was built with, so the key the module looks the route up with must also
+ * determine the selection.
+ *
+ * @param context_envoy_ptr is the pointer to the route decision context.
+ * @param virtual_cluster_name is the name of the virtual cluster, or empty to select none. The
+ * buffer is owned by the module. Its pointer may be null only when its length is zero.
+ * @return true if the route specifier declares virtual clusters and the name is empty or one of
+ * them, false otherwise, in which case the selection does not change.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_route_specifier_set_virtual_cluster(
+    envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer virtual_cluster_name);
 
 /**
  * envoy_dynamic_module_callback_route_specifier_set_timeout records the route timeout for the
@@ -18666,6 +21756,7 @@ bool envoy_dynamic_module_callback_route_specifier_set_route_name(
  * @param timeout_ms is the timeout in milliseconds. Values above the ceiling that the timer
  * implementation supports, which is 2147483647 seconds, are clamped to it.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_route_specifier_set_timeout(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     uint64_t timeout_ms);
@@ -18680,6 +21771,7 @@ void envoy_dynamic_module_callback_route_specifier_set_timeout(
  * @param idle_timeout_ms is the idle timeout in milliseconds. Values above the ceiling that the
  * timer implementation supports, which is 2147483647 seconds, are clamped to it.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_route_specifier_set_idle_timeout(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     uint64_t idle_timeout_ms);
@@ -18692,6 +21784,7 @@ void envoy_dynamic_module_callback_route_specifier_set_idle_timeout(
  * @param max_stream_duration_ms is the maximum stream duration in milliseconds. Values above the
  * ceiling that the timer implementation supports, which is 2147483647 seconds, are clamped to it.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_route_specifier_set_max_stream_duration(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     uint64_t max_stream_duration_ms);
@@ -18706,6 +21799,7 @@ void envoy_dynamic_module_callback_route_specifier_set_max_stream_duration(
  * only raises the buffer limit of the stream, so a value below the limit already in effect does not
  * shrink it, but it does cap the body buffered for retries.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_route_specifier_set_request_body_buffer_limit(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     uint64_t limit_bytes);
@@ -18719,6 +21813,7 @@ void envoy_dynamic_module_callback_route_specifier_set_request_body_buffer_limit
  * envoy_dynamic_module_type_resource_priority_High is treated as
  * envoy_dynamic_module_type_resource_priority_Default.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_route_specifier_set_priority(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_resource_priority priority);
@@ -18734,6 +21829,7 @@ void envoy_dynamic_module_callback_route_specifier_set_priority(
  * accepted, because the code is used to terminate the request.
  * @return true if the status code was accepted, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_set_cluster_not_found_response_code(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     uint32_t status_code);
@@ -18750,6 +21846,7 @@ bool envoy_dynamic_module_callback_route_specifier_set_cluster_not_found_respons
  * @param key is the key of the route metadata. The buffer is owned by the module.
  * @param value is the value to set. The buffer is owned by the module.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_route_specifier_set_route_metadata_string(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns, envoy_dynamic_module_type_module_buffer key,
@@ -18764,6 +21861,7 @@ void envoy_dynamic_module_callback_route_specifier_set_route_metadata_string(
  * @param key is the key of the route metadata. The buffer is owned by the module.
  * @param value is the value to set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_route_specifier_set_route_metadata_number(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns, envoy_dynamic_module_type_module_buffer key,
@@ -18778,6 +21876,7 @@ void envoy_dynamic_module_callback_route_specifier_set_route_metadata_number(
  * @param key is the key of the route metadata. The buffer is owned by the module.
  * @param value is the value to set.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_callback_route_specifier_set_route_metadata_bool(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns, envoy_dynamic_module_type_module_buffer key,
@@ -18794,6 +21893,7 @@ void envoy_dynamic_module_callback_route_specifier_set_route_metadata_bool(
  * module.
  * @return true if the buffer parses as a google.protobuf.Any, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_set_route_typed_metadata(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer ns,
@@ -18808,6 +21908,7 @@ bool envoy_dynamic_module_callback_route_specifier_set_route_typed_metadata(
  * @param disabled is whether the filter is disabled.
  * @return true if the name is not empty, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_set_filter_disabled(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_name, bool disabled);
@@ -18821,6 +21922,7 @@ bool envoy_dynamic_module_callback_route_specifier_set_filter_disabled(
  * @param path is the path to send upstream. The buffer is owned by the module.
  * @return true if the path starts with '/' and is a valid header value, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_set_path(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer path);
@@ -18834,6 +21936,7 @@ bool envoy_dynamic_module_callback_route_specifier_set_path(
  * @param host is the authority to send upstream. The buffer is owned by the module.
  * @return true if the authority is valid, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_set_host(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer host);
@@ -18850,6 +21953,7 @@ bool envoy_dynamic_module_callback_route_specifier_set_host(
  * set_path and set_host being the way to replace those, and the value is a valid header value,
  * false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_add_request_header(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer value,
@@ -18863,6 +21967,7 @@ bool envoy_dynamic_module_callback_route_specifier_add_request_header(
  * @param key is the header key. The buffer is owned by the module.
  * @return true if the key is a valid header name that is not a pseudo header, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_remove_request_header(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key);
@@ -18878,6 +21983,7 @@ bool envoy_dynamic_module_callback_route_specifier_remove_request_header(
  * @return true if the action is known, the key is a valid header name that is not a pseudo header
  * and the value is a valid header value, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_add_response_header(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer value,
@@ -18891,6 +21997,7 @@ bool envoy_dynamic_module_callback_route_specifier_add_response_header(
  * @param key is the header key. The buffer is owned by the module.
  * @return true if the key is a valid header name that is not a pseudo header, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_route_specifier_remove_response_header(
     envoy_dynamic_module_type_route_specifier_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key);
@@ -19013,6 +22120,7 @@ bool envoy_dynamic_module_on_early_header_mutation_mutate(
  * @param envoy_ptr is the pointer to the early header mutation context.
  * @return the number of request headers.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 size_t envoy_dynamic_module_callback_early_header_mutation_get_headers_size(
     envoy_dynamic_module_type_early_header_mutation_context_envoy_ptr envoy_ptr);
 
@@ -19028,6 +22136,7 @@ size_t envoy_dynamic_module_callback_early_header_mutation_get_headers_size(
  * entries are owned by Envoy and are invalidated by any of the header setter callbacks below.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_early_header_mutation_get_headers(
     envoy_dynamic_module_type_early_header_mutation_context_envoy_ptr envoy_ptr,
     envoy_dynamic_module_type_envoy_http_header* result_headers);
@@ -19046,6 +22155,7 @@ bool envoy_dynamic_module_callback_early_header_mutation_get_headers(
  * @param total_count_out, when non-null, receives the total number of values for the key.
  * @return true if the header exists at the given index, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_early_header_mutation_get_header_value(
     envoy_dynamic_module_type_early_header_mutation_context_envoy_ptr envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* result,
@@ -19068,6 +22178,7 @@ bool envoy_dynamic_module_callback_early_header_mutation_get_header_value(
  * ``connection``,
  * ``upgrade``, ``te`` and ``x-forwarded-for`` headers right after this hook runs.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_early_header_mutation_set_header(
     envoy_dynamic_module_type_early_header_mutation_context_envoy_ptr envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer value);
@@ -19082,6 +22193,7 @@ bool envoy_dynamic_module_callback_early_header_mutation_set_header(
  * @param value is the value to add.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_early_header_mutation_add_header(
     envoy_dynamic_module_type_early_header_mutation_context_envoy_ptr envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer value);
@@ -19095,6 +22207,7 @@ bool envoy_dynamic_module_callback_early_header_mutation_add_header(
  * @return true if the operation is successful, false otherwise. Removing a key that does not exist
  * is successful.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_early_header_mutation_remove_header(
     envoy_dynamic_module_type_early_header_mutation_context_envoy_ptr envoy_ptr,
     envoy_dynamic_module_type_module_buffer key);
@@ -19115,6 +22228,7 @@ bool envoy_dynamic_module_callback_early_header_mutation_remove_header(
  * owned by Envoy and is valid until the end of the current event hook.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_early_header_mutation_get_attribute_string(
     envoy_dynamic_module_type_early_header_mutation_context_envoy_ptr envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id,
@@ -19130,6 +22244,7 @@ bool envoy_dynamic_module_callback_early_header_mutation_get_attribute_string(
  * @param result is the pointer to the variable where the integer value will be stored.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_early_header_mutation_get_attribute_int(
     envoy_dynamic_module_type_early_header_mutation_context_envoy_ptr envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id, uint64_t* result);
@@ -19144,6 +22259,7 @@ bool envoy_dynamic_module_callback_early_header_mutation_get_attribute_int(
  * @param result is the pointer to the variable where the boolean value will be stored.
  * @return true if the operation is successful, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_early_header_mutation_get_attribute_bool(
     envoy_dynamic_module_type_early_header_mutation_context_envoy_ptr envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id, bool* result);
@@ -19164,6 +22280,7 @@ bool envoy_dynamic_module_callback_early_header_mutation_get_attribute_bool(
  * hook.
  * @return true if a string value exists at the path, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_early_header_mutation_get_dynamic_metadata(
     envoy_dynamic_module_type_early_header_mutation_context_envoy_ptr envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -19179,6 +22296,7 @@ bool envoy_dynamic_module_callback_early_header_mutation_get_dynamic_metadata(
  * @param result is the pointer to the variable where the number value will be stored.
  * @return true if a number value exists at the path, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_early_header_mutation_get_dynamic_metadata_number(
     envoy_dynamic_module_type_early_header_mutation_context_envoy_ptr envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -19194,6 +22312,7 @@ bool envoy_dynamic_module_callback_early_header_mutation_get_dynamic_metadata_nu
  * @param result is the pointer to the variable where the boolean value will be stored.
  * @return true if a boolean value exists at the path, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_early_header_mutation_get_dynamic_metadata_bool(
     envoy_dynamic_module_type_early_header_mutation_context_envoy_ptr envoy_ptr,
     envoy_dynamic_module_type_module_buffer filter_name,
@@ -19211,6 +22330,7 @@ bool envoy_dynamic_module_callback_early_header_mutation_get_dynamic_metadata_bo
  * owned by Envoy and is valid until the end of the current event hook.
  * @return true if the key exists and holds a readable value, false otherwise.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_early_header_mutation_get_filter_state_bytes(
     envoy_dynamic_module_type_early_header_mutation_context_envoy_ptr envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* result);
@@ -19392,6 +22512,912 @@ bool envoy_dynamic_module_on_header_formatter_format(
     envoy_dynamic_module_type_header_formatter_envoy_ptr formatter_envoy_ptr,
     envoy_dynamic_module_type_header_formatter_module_ptr formatter_module_ptr,
     envoy_dynamic_module_type_envoy_buffer key, envoy_dynamic_module_type_module_buffer* result);
+
+// =============================================================================
+// ============================= Resource Monitor ==============================
+// =============================================================================
+//
+// This extension enables custom overload manager resource monitors via dynamic modules. At each
+// refresh interval of the overload manager, the module reports the pressure of the monitored
+// resource, which is the ratio of its usage to its limit. The overload actions and load shed points
+// with a trigger on the resource act on that pressure. A module can also enable synchronous
+// feedback, in which case the load shed points with a trigger on the resource ask the module for
+// the pressure each time they decide whether to shed load, and tell it about the load they accept.
+
+// =============================================================================
+// Resource Monitor Types
+// =============================================================================
+
+/**
+ * envoy_dynamic_module_type_resource_monitor_config_envoy_ptr is a raw pointer to the
+ * DynamicModuleResourceMonitorConfig class in Envoy.
+ *
+ * OWNERSHIP: Envoy owns the pointer. It remains valid until
+ * envoy_dynamic_module_on_resource_monitor_config_destroy returns, or until
+ * envoy_dynamic_module_on_resource_monitor_config_new returns if that returns nullptr.
+ */
+typedef void* envoy_dynamic_module_type_resource_monitor_config_envoy_ptr;
+
+/**
+ * envoy_dynamic_module_type_resource_monitor_config_module_ptr is a pointer to an in-module
+ * resource monitor configuration.
+ *
+ * OWNERSHIP: The module is responsible for managing the lifetime of the pointer.
+ */
+typedef const void* envoy_dynamic_module_type_resource_monitor_config_module_ptr;
+
+/**
+ * envoy_dynamic_module_type_resource_monitor_config_scheduler_module_ptr is a raw pointer to the
+ * DynamicModuleResourceMonitorConfigScheduler class in Envoy.
+ *
+ * The scheduler reports the outcome of a pending update from any thread, which lets a module
+ * compute the pressure off the main thread. It is created by
+ * envoy_dynamic_module_callback_resource_monitor_config_scheduler_new, used via
+ * envoy_dynamic_module_callback_resource_monitor_config_scheduler_report_resource_usage and
+ * envoy_dynamic_module_callback_resource_monitor_config_scheduler_report_failure, and destroyed by
+ * envoy_dynamic_module_callback_resource_monitor_config_scheduler_delete.
+ *
+ * OWNERSHIP: The allocation is done by Envoy but the module is responsible for managing the
+ * lifetime of the pointer. Since its lifecycle is owned by the module, this has the _module_ptr
+ * suffix.
+ */
+typedef void* envoy_dynamic_module_type_resource_monitor_config_scheduler_module_ptr;
+
+/**
+ * envoy_dynamic_module_type_resource_monitor_update_status is returned by
+ * envoy_dynamic_module_on_resource_monitor_update_resource_usage to report the outcome of an
+ * update. There is no related C++ enum. Envoy reports a successful update with
+ * Server::ResourceUpdateCallbacks::onSuccess and a failed one with onFailure.
+ */
+typedef enum envoy_dynamic_module_type_resource_monitor_update_status {
+  // The module wrote the pressure of the resource to resource_pressure.
+  envoy_dynamic_module_type_resource_monitor_update_status_Success = 0,
+  // The update failed. The overload manager counts it in the failed_updates statistic of the
+  // resource and keeps acting on the last reported pressure.
+  envoy_dynamic_module_type_resource_monitor_update_status_Failure = 1,
+  // The module reports the outcome later with
+  // envoy_dynamic_module_callback_resource_monitor_config_scheduler_report_resource_usage or
+  // envoy_dynamic_module_callback_resource_monitor_config_scheduler_report_failure.
+  envoy_dynamic_module_type_resource_monitor_update_status_Pending = 2,
+} envoy_dynamic_module_type_resource_monitor_update_status;
+
+// =============================================================================
+// Resource Monitor Event Hooks
+// =============================================================================
+
+/**
+ * envoy_dynamic_module_on_resource_monitor_config_new is called by the main thread when the
+ * overload manager creates the resource monitor during server initialization. This happens before
+ * clusters, listeners and worker threads are created.
+ *
+ * @param config_envoy_ptr is the pointer to the DynamicModuleResourceMonitorConfig object in Envoy.
+ * @param name is the resource_monitor_name from the configuration. It is owned by Envoy and valid
+ * only for the duration of this call.
+ * @param config is the resource monitor configuration bytes owned by Envoy and valid only for the
+ * duration of this call.
+ * @return a pointer to the in-module resource monitor configuration. Returning nullptr indicates a
+ * failure to initialize the module, and Envoy fails to start.
+ */
+envoy_dynamic_module_type_resource_monitor_config_module_ptr
+envoy_dynamic_module_on_resource_monitor_config_new(
+    envoy_dynamic_module_type_resource_monitor_config_envoy_ptr config_envoy_ptr,
+    envoy_dynamic_module_type_envoy_buffer name, envoy_dynamic_module_type_envoy_buffer config);
+
+/**
+ * envoy_dynamic_module_on_resource_monitor_config_destroy is called by the main thread when the
+ * resource monitor is destroyed. This happens when the server shuts down, and during startup when
+ * Envoy rejects the configuration after the module has created its own. Worker threads can still be
+ * running at that point, so state that the module shares with its other extensions must stay
+ * valid. A pending update is dropped without being reported. The module may be unloaded once this
+ * returns, so it must stop the threads it started before returning.
+ *
+ * When the server shuts down, if the module enables synchronous feedback and a load shed point has
+ * a trigger on the resource, this runs only after the worker threads have stopped and the bootstrap
+ * extensions have been destroyed. In that case and in validation mode, the module must not call
+ * envoy_dynamic_module_callback_get_concurrency or envoy_dynamic_module_callback_is_validation_mode
+ * here.
+ *
+ * @param config_module_ptr is the pointer to the in-module resource monitor configuration.
+ */
+void envoy_dynamic_module_on_resource_monitor_config_destroy(
+    envoy_dynamic_module_type_resource_monitor_config_module_ptr config_module_ptr);
+
+/**
+ * envoy_dynamic_module_on_resource_monitor_update_resource_usage is called by the main thread at
+ * each refresh interval of the overload manager to get the pressure of the resource.
+ * Implementations must not block. A module that needs slow work returns
+ * envoy_dynamic_module_type_resource_monitor_update_status_Pending and reports the outcome later.
+ *
+ * While an update is pending, the overload manager skips the following refreshes of the resource
+ * and counts them in the skipped_updates statistic of the resource. Envoy does not time out a
+ * pending update, so the overload manager keeps acting on the last reported pressure until the
+ * module reports the outcome.
+ *
+ * This hook is not called when the module enables synchronous feedback, and Envoy then accepts the
+ * configuration without it.
+ *
+ * @param config_envoy_ptr is the pointer to the DynamicModuleResourceMonitorConfig object in Envoy.
+ * @param config_module_ptr is the pointer to the in-module resource monitor configuration.
+ * @param resource_pressure is where the module writes the pressure of the resource before it
+ * returns envoy_dynamic_module_type_resource_monitor_update_status_Success. The pressure is the
+ * ratio of the resource usage to its limit. Envoy treats a value above 1 as 1, and a negative or
+ * non-finite value as a failed update.
+ * @return the outcome of the update.
+ */
+envoy_dynamic_module_type_resource_monitor_update_status
+envoy_dynamic_module_on_resource_monitor_update_resource_usage(
+    envoy_dynamic_module_type_resource_monitor_config_envoy_ptr config_envoy_ptr,
+    envoy_dynamic_module_type_resource_monitor_config_module_ptr config_module_ptr,
+    double* resource_pressure);
+
+/**
+ * envoy_dynamic_module_on_resource_monitor_get_resource_usage is called to get the pressure of the
+ * resource when the module enables synchronous feedback. The load shed points with a trigger on the
+ * resource call it each time they decide whether to shed load, on the thread that makes the
+ * decision, and the overload manager calls it on the main thread at each refresh interval. It runs
+ * concurrently on several threads, so implementations must be thread-safe and must not block.
+ *
+ * This hook is required when the module enables synchronous feedback, and Envoy rejects the
+ * configuration without it. Other modules do not need to implement it.
+ *
+ * @param config_module_ptr is the pointer to the in-module resource monitor configuration.
+ * @return the pressure of the resource, which is the ratio of its usage to its limit. Envoy treats
+ * a negative or NaN pressure as 0, and a pressure above 1 as 1.
+ */
+double envoy_dynamic_module_on_resource_monitor_get_resource_usage(
+    envoy_dynamic_module_type_resource_monitor_config_module_ptr config_module_ptr);
+
+/**
+ * envoy_dynamic_module_on_resource_monitor_load_accepted is called when the module enables
+ * synchronous feedback and a load shed point with a trigger on the resource decides not to shed
+ * load, on the thread that makes the decision. This lets the module account for the accepted load
+ * right away. It runs concurrently on several threads, so implementations must be thread-safe and
+ * must not block.
+ *
+ * This hook is optional. Modules that do not account for accepted load do not need to implement
+ * it.
+ *
+ * @param config_module_ptr is the pointer to the in-module resource monitor configuration.
+ * @param load_shed_point_name is the name of the load shed point. It is owned by Envoy and valid
+ * only for the duration of this call.
+ */
+void envoy_dynamic_module_on_resource_monitor_load_accepted(
+    envoy_dynamic_module_type_resource_monitor_config_module_ptr config_module_ptr,
+    envoy_dynamic_module_type_envoy_buffer load_shed_point_name);
+
+// =============================================================================
+// Resource Monitor Callbacks
+// =============================================================================
+
+/**
+ * envoy_dynamic_module_callback_resource_monitor_config_enable_synchronous_feedback enables
+ * synchronous feedback for the resource monitor. Envoy then gets the pressure from
+ * envoy_dynamic_module_on_resource_monitor_get_resource_usage instead of
+ * envoy_dynamic_module_on_resource_monitor_update_resource_usage, and reports the load that the
+ * load shed points accept to envoy_dynamic_module_on_resource_monitor_load_accepted. See
+ * envoy_dynamic_module_on_resource_monitor_config_destroy for when the destroy hook runs.
+ *
+ * This must be called on the main thread during
+ * envoy_dynamic_module_on_resource_monitor_config_new.
+ *
+ * @param config_envoy_ptr is the pointer to the DynamicModuleResourceMonitorConfig object in Envoy.
+ * @return true if synchronous feedback is enabled, false if this is not called on the main thread
+ * during envoy_dynamic_module_on_resource_monitor_config_new.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_resource_monitor_config_enable_synchronous_feedback(
+    envoy_dynamic_module_type_resource_monitor_config_envoy_ptr config_envoy_ptr);
+
+/**
+ * envoy_dynamic_module_callback_resource_monitor_config_scheduler_new creates a new resource
+ * monitor configuration scheduler, which reports the outcome of a pending update from any thread,
+ * including the ones managed by the module.
+ *
+ * This must only be called on the main thread, e.g. during the resource monitor config creation or
+ * from the main thread hooks. Only the returned scheduler can be used from any thread.
+ *
+ * The caller must delete the scheduler with
+ * envoy_dynamic_module_callback_resource_monitor_config_scheduler_delete when it is no longer
+ * needed. See the comment on
+ * envoy_dynamic_module_type_resource_monitor_config_scheduler_module_ptr.
+ *
+ * @param config_envoy_ptr is the pointer to the DynamicModuleResourceMonitorConfig object in Envoy.
+ * @return a pointer to the created scheduler.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+envoy_dynamic_module_type_resource_monitor_config_scheduler_module_ptr
+envoy_dynamic_module_callback_resource_monitor_config_scheduler_new(
+    envoy_dynamic_module_type_resource_monitor_config_envoy_ptr config_envoy_ptr);
+
+/**
+ * envoy_dynamic_module_callback_resource_monitor_config_scheduler_report_resource_usage reports
+ * the pressure of the resource for the update that
+ * envoy_dynamic_module_on_resource_monitor_update_resource_usage left pending.
+ *
+ * This can be called from any thread. Envoy applies the report on the main thread to the update
+ * that is pending then, and drops it if no update is pending or the resource monitor is destroyed
+ * or the server shuts down first.
+ *
+ * @param scheduler_module_ptr is the pointer to the scheduler created by
+ * envoy_dynamic_module_callback_resource_monitor_config_scheduler_new.
+ * @param resource_pressure is the pressure of the resource. Envoy treats a value above 1 as 1, and
+ * a negative or non-finite value as a failed update.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+void envoy_dynamic_module_callback_resource_monitor_config_scheduler_report_resource_usage(
+    envoy_dynamic_module_type_resource_monitor_config_scheduler_module_ptr scheduler_module_ptr,
+    double resource_pressure);
+
+/**
+ * envoy_dynamic_module_callback_resource_monitor_config_scheduler_report_failure reports that the
+ * update that envoy_dynamic_module_on_resource_monitor_update_resource_usage left pending failed.
+ *
+ * This can be called from any thread. Envoy applies the report on the main thread to the update
+ * that is pending then, and drops it if no update is pending or the resource monitor is destroyed
+ * or the server shuts down first.
+ *
+ * @param scheduler_module_ptr is the pointer to the scheduler created by
+ * envoy_dynamic_module_callback_resource_monitor_config_scheduler_new.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+void envoy_dynamic_module_callback_resource_monitor_config_scheduler_report_failure(
+    envoy_dynamic_module_type_resource_monitor_config_scheduler_module_ptr scheduler_module_ptr);
+
+/**
+ * envoy_dynamic_module_callback_resource_monitor_config_scheduler_delete deletes the scheduler
+ * created by envoy_dynamic_module_callback_resource_monitor_config_scheduler_new.
+ *
+ * This can be called from any thread, even after the resource monitor is destroyed.
+ *
+ * @param scheduler_module_ptr is the pointer to the scheduler created by
+ * envoy_dynamic_module_callback_resource_monitor_config_scheduler_new.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+void envoy_dynamic_module_callback_resource_monitor_config_scheduler_delete(
+    envoy_dynamic_module_type_resource_monitor_config_scheduler_module_ptr scheduler_module_ptr);
+
+// =============================================================================
+// ============================ Socket Interface ===============================
+// =============================================================================
+//
+// This extension enables custom socket interfaces via dynamic modules. A socket interface creates
+// the underlying sockets of listeners and clusters. Only the bootstrap's default_socket_interface
+// selects this interface, so Envoy asks the module for every socket of every listener and cluster
+// except the admin listener's, including health checks and Envoy gRPC xDS. For each socket the
+// module either lets Envoy create it through the standard socket interface, or creates the socket
+// itself and hands Envoy its file descriptor. For a socket it creates, the module can also perform
+// the socket's reads, writes and shutdown itself, or, for a listen socket, hand Envoy the
+// connections the listener accepts.
+//
+// Envoy creates and closes listen sockets on the main thread, and creates a client socket on the
+// thread that opens its connection, which is the main thread for health checks and xDS. No hook may
+// block. The extension is supported on POSIX platforms only, and not where Envoy maps IPv4 onto
+// IPv6 sockets, as on Android or on Apple with `always_use_v6`.
+
+// =============================================================================
+// Socket Interface Types
+// =============================================================================
+
+/**
+ * envoy_dynamic_module_type_socket_interface_config_envoy_ptr is a raw pointer to the
+ * DynamicModuleSocketInterfaceConfig class in Envoy.
+ *
+ * OWNERSHIP: Envoy owns the pointer. It remains valid until
+ * envoy_dynamic_module_on_socket_interface_config_destroy returns, or until
+ * envoy_dynamic_module_on_socket_interface_config_new returns if that returns nullptr.
+ */
+typedef void* envoy_dynamic_module_type_socket_interface_config_envoy_ptr;
+
+/**
+ * envoy_dynamic_module_type_socket_interface_config_module_ptr is a pointer to an in-module socket
+ * interface configuration.
+ *
+ * OWNERSHIP: The module is responsible for managing the lifetime of the pointer.
+ */
+typedef const void* envoy_dynamic_module_type_socket_interface_config_module_ptr;
+
+/**
+ * envoy_dynamic_module_type_socket_interface_socket_module_ptr is a pointer to the in-module state
+ * of one socket the module created. Envoy passes it back on every per-socket hook and to
+ * envoy_dynamic_module_on_socket_interface_socket_close. It may be null for a socket that sets no
+ * envoy_dynamic_module_type_socket_interface_socket_flag.
+ *
+ * OWNERSHIP: The module is responsible for managing the lifetime of the pointer.
+ */
+typedef const void* envoy_dynamic_module_type_socket_interface_socket_module_ptr;
+
+/**
+ * envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr is a handle that reports
+ * readiness events of one socket to Envoy with
+ * envoy_dynamic_module_callback_socket_interface_io_ready. Envoy hands it to the module with
+ * envoy_dynamic_module_on_socket_interface_set_socket_handle.
+ *
+ * OWNERSHIP: The allocation is done by Envoy but the module is responsible for managing the
+ * lifetime of the pointer, and must delete it with
+ * envoy_dynamic_module_callback_socket_interface_io_ready_delete. Since its lifecycle is owned by
+ * the module, this has the _module_ptr suffix.
+ */
+typedef void* envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr;
+
+/**
+ * envoy_dynamic_module_type_socket_interface_io_slice is one writable slice of an Envoy read
+ * buffer, passed to envoy_dynamic_module_on_socket_interface_io_read. The module writes the bytes
+ * it read into the slice. The memory is owned by Envoy and valid only during the call.
+ */
+typedef struct envoy_dynamic_module_type_socket_interface_io_slice {
+  char* ptr;
+  size_t length;
+} envoy_dynamic_module_type_socket_interface_io_slice;
+
+/**
+ * envoy_dynamic_module_type_socket_interface_address is an address the module reports for a
+ * connection it hands Envoy with envoy_dynamic_module_on_socket_interface_accept.
+ */
+typedef struct envoy_dynamic_module_type_socket_interface_address {
+  // The IP address or, for an AF_UNIX socket, the path. An empty address means the module does not
+  // report one, and Envoy reads the address from the file descriptor. An IP address is in the
+  // listen socket's family, an IPv4 address in v4-mapped form (`::ffff:a.b.c.d`) on an IPv6 socket;
+  // an address in another family fails the connection.
+  envoy_dynamic_module_type_module_buffer address;
+  // The port of the address, or 0 for AF_UNIX sockets.
+  uint32_t port;
+} envoy_dynamic_module_type_socket_interface_address;
+
+/**
+ * envoy_dynamic_module_type_socket_interface_socket_type mirrors the type of sockets Envoy
+ * supports.
+ */
+typedef enum envoy_dynamic_module_type_socket_interface_socket_type {
+  envoy_dynamic_module_type_socket_interface_socket_type_Stream = 0,
+  envoy_dynamic_module_type_socket_interface_socket_type_Datagram = 1,
+} envoy_dynamic_module_type_socket_interface_socket_type;
+
+/**
+ * envoy_dynamic_module_type_socket_interface_creation_options mirrors the socket creation options
+ * Envoy carries for a socket. The module decides how to honor them on its own socket.
+ */
+typedef struct envoy_dynamic_module_type_socket_interface_creation_options {
+  // Whether MPTCP is enabled on the socket. Only valid for stream sockets on Linux.
+  bool mptcp_enabled;
+  // The maximum size of the cache of addresses associated with packets received by this socket.
+  // 0 means no cache. Only valid for datagram sockets.
+  uint64_t max_addresses_cache_size;
+} envoy_dynamic_module_type_socket_interface_creation_options;
+
+/**
+ * envoy_dynamic_module_type_socket_interface_creation_result is returned by
+ * envoy_dynamic_module_on_socket_interface_socket.
+ */
+typedef enum envoy_dynamic_module_type_socket_interface_creation_result {
+  // The module does not create this socket, and Envoy creates it through the standard socket
+  // interface.
+  envoy_dynamic_module_type_socket_interface_creation_result_UseDefault = 0,
+  // The module created the socket and wrote its file descriptor.
+  envoy_dynamic_module_type_socket_interface_creation_result_Created = 1,
+  // The module created the socket and established its connection, or started a non-blocking
+  // connect that is still in flight, so Envoy must not connect it. Envoy treats the connection as
+  // established once the socket becomes writable, and reads its SO_ERROR then. A connection
+  // configured with a source address cannot use it, since binding a connected socket fails. A
+  // cluster's prebind socket options, such as SO_MARK or a bind to a device, are applied after the
+  // module connected the socket, so they do not shape its connect, and one that fails on a
+  // connected socket closes the connection.
+  envoy_dynamic_module_type_socket_interface_creation_result_AlreadyConnected = 2,
+  // The socket creation failed. Envoy uses a socket of the requested family and type whose bind,
+  // listen, connect and I/O fail, so the operation that requested the socket fails.
+  envoy_dynamic_module_type_socket_interface_creation_result_Error = 3,
+} envoy_dynamic_module_type_socket_interface_creation_result;
+
+/**
+ * envoy_dynamic_module_type_socket_interface_socket_flag is a bitmask the module writes for a
+ * socket it creates or accepts. A socket sets at most one flag, and only while hot restart is
+ * disabled, since a hot-restarted Envoy adopts its parent's listen sockets without their module
+ * state; Envoy rejects a socket that sets a flag while hot restart is enabled.
+ */
+typedef enum envoy_dynamic_module_type_socket_interface_socket_flag {
+  // Envoy delegates the socket's reads, writes and shutdown to the I/O hooks, and the module
+  // reports readiness for data the kernel does not signal. Only valid for stream sockets, and when
+  // the module implements the I/O hooks. Code that uses the file descriptor directly, such as a
+  // transport socket's splice, a listener filter's fd accessor or a reverse tunnel initiator, which
+  // wraps a copy's file descriptor in a plain handle after taking over the connection, bypasses
+  // these hooks. There is no Closed event, so a read-disabled connection sees a peer close the
+  // kernel cannot signal only once reads resume.
+  envoy_dynamic_module_type_socket_interface_socket_flag_DelegateIo = 0x1,
+  // The socket is a listen socket whose connections the module hands Envoy with
+  // envoy_dynamic_module_on_socket_interface_accept. Envoy never binds the socket or listens on it,
+  // and accepts only when the module reports Read readiness. Only valid for a stream socket created
+  // with the Created result, and when the module implements the accept hook. For a pipe listener,
+  // Envoy still unlinks the configured path, and a configured mode fails the listener, since the
+  // path is never created.
+  envoy_dynamic_module_type_socket_interface_socket_flag_HandsOverConnections = 0x2,
+} envoy_dynamic_module_type_socket_interface_socket_flag;
+
+/**
+ * envoy_dynamic_module_type_socket_interface_io_status is returned by the per-socket hooks.
+ */
+typedef enum envoy_dynamic_module_type_socket_interface_io_status {
+  // The operation succeeded, and the module wrote the transferred byte count where the hook takes
+  // one.
+  envoy_dynamic_module_type_socket_interface_io_status_Success = 0,
+  // The operation would block. Envoy retries once the kernel or the module reports readiness.
+  envoy_dynamic_module_type_socket_interface_io_status_Again = 1,
+  // The operation failed. Envoy fails the operation.
+  envoy_dynamic_module_type_socket_interface_io_status_Error = 2,
+  // Only valid from envoy_dynamic_module_on_socket_interface_io_shutdown: the module does not shut
+  // the socket down itself, and Envoy calls shutdown(2) on the file descriptor.
+  envoy_dynamic_module_type_socket_interface_io_status_NotImplemented = 3,
+} envoy_dynamic_module_type_socket_interface_io_status;
+
+/**
+ * envoy_dynamic_module_type_socket_interface_io_event is a bitmask of the readiness events the
+ * module reports with envoy_dynamic_module_callback_socket_interface_io_ready.
+ */
+typedef enum envoy_dynamic_module_type_socket_interface_io_event {
+  envoy_dynamic_module_type_socket_interface_io_event_Read = 0x1,
+  envoy_dynamic_module_type_socket_interface_io_event_Write = 0x2,
+} envoy_dynamic_module_type_socket_interface_io_event;
+
+// =============================================================================
+// Socket Interface Event Hooks
+// =============================================================================
+
+/**
+ * envoy_dynamic_module_on_socket_interface_config_new is called by the main thread when Envoy
+ * creates the socket interface during server initialization, before clusters, listeners and
+ * worker threads are created.
+ *
+ * @param config_envoy_ptr is the pointer to the DynamicModuleSocketInterfaceConfig object in Envoy.
+ * @param name is the socket_interface_name from the configuration. It is owned by Envoy and valid
+ * only for the duration of this call.
+ * @param config is the socket interface configuration bytes owned by Envoy and valid only for the
+ * duration of this call.
+ * @return a pointer to the in-module socket interface configuration. Returning nullptr indicates a
+ * failure to initialize the module, and Envoy fails to start.
+ */
+envoy_dynamic_module_type_socket_interface_config_module_ptr
+envoy_dynamic_module_on_socket_interface_config_new(
+    envoy_dynamic_module_type_socket_interface_config_envoy_ptr config_envoy_ptr,
+    envoy_dynamic_module_type_envoy_buffer name, envoy_dynamic_module_type_envoy_buffer config);
+
+/**
+ * envoy_dynamic_module_on_socket_interface_config_destroy is called once the socket interface and
+ * every socket the module created are gone, on the thread that releases the last of them, or
+ * during startup when Envoy rejects the configuration after the module has created its own. The
+ * module may be unloaded once this returns, so it must stop the threads it started before
+ * returning.
+ *
+ * @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ */
+void envoy_dynamic_module_on_socket_interface_config_destroy(
+    envoy_dynamic_module_type_socket_interface_config_module_ptr config_module_ptr);
+
+/**
+ * envoy_dynamic_module_on_socket_interface_ip_family_supported is called on any thread to ask
+ * whether the module supports the given address family. Envoy treats the interface as supporting
+ * a family the module or the host supports, so a module that declines a family the host supports
+ * leaves that family to the standard socket interface rather than disabling it. Envoy still asks
+ * the module for the sockets of a family it declines, and the module returns UseDefault for them.
+ *
+ * @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ * @param domain is the address family, such as AF_INET, AF_INET6 or AF_UNIX.
+ * @return true if the module supports the address family.
+ */
+bool envoy_dynamic_module_on_socket_interface_ip_family_supported(
+    envoy_dynamic_module_type_socket_interface_config_module_ptr config_module_ptr, int domain);
+
+/**
+ * envoy_dynamic_module_on_socket_interface_socket is called when Envoy creates a socket, on the
+ * thread that creates it. It runs concurrently on several threads, so implementations must be
+ * thread-safe.
+ *
+ * When the module creates the socket, it hands the file descriptor to Envoy, which owns and closes
+ * it from the point this returns. The file descriptor must have the requested address family and
+ * socket type, and an IP stream socket must take TCP_NODELAY, as TCP does; Envoy rejects one that
+ * does not, as it does a flag the socket cannot use, closing
+ * the file descriptor and treating the creation as failed. It must also be non-blocking, which
+ * Envoy does not check: a blocking one stalls its thread. Envoy does not tell the hook whether the
+ * socket becomes a listen or a client socket, and a client socket that sets HandsOverConnections
+ * fails its connect at once. On an IPv6 socket, the module sets IPV6_V6ONLY to socket_v6only
+ * itself, before binding it, as the standard socket interface does for both values. A module that
+ * declines a family in envoy_dynamic_module_on_socket_interface_ip_family_supported is still asked
+ * for that family's sockets and returns UseDefault for them.
+ *
+ * @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ * @param socket_type is the type of the socket.
+ * @param address is the address the socket is created for: the IP address or, for AF_UNIX, the
+ * path, which for an abstract socket is "@" followed by the name. It is empty when Envoy creates
+ * the socket without a concrete address.
+ * @param port is the port of the address, or 0 for AF_UNIX sockets and empty addresses.
+ * @param domain is the address family of the socket, such as AF_INET, AF_INET6 or AF_UNIX.
+ * @param socket_v6only is whether the socket must be IPv6-only.
+ * @param options are the socket creation options from Envoy.
+ * @param fd_out is where the module writes the file descriptor of the created socket before it
+ * returns Created or AlreadyConnected.
+ * @param flags_out is where the module writes a bitmask of
+ * envoy_dynamic_module_type_socket_interface_socket_flag values for the created socket. Envoy
+ * initializes it to 0, which leaves the socket's I/O to the kernel.
+ * @param socket_module_ptr_out is where the module writes the per-socket state of the created
+ * socket. It is required when the socket sets a flag, and may be left null otherwise. Envoy calls
+ * envoy_dynamic_module_on_socket_interface_socket_close for a non-null state.
+ * @return the outcome of the creation.
+ */
+envoy_dynamic_module_type_socket_interface_creation_result
+envoy_dynamic_module_on_socket_interface_socket(
+    envoy_dynamic_module_type_socket_interface_config_module_ptr config_module_ptr,
+    envoy_dynamic_module_type_socket_interface_socket_type socket_type,
+    envoy_dynamic_module_type_envoy_buffer address, uint32_t port, int domain, bool socket_v6only,
+    const envoy_dynamic_module_type_socket_interface_creation_options* options, int64_t* fd_out,
+    uint32_t* flags_out,
+    envoy_dynamic_module_type_socket_interface_socket_module_ptr* socket_module_ptr_out);
+
+/**
+ * envoy_dynamic_module_on_socket_interface_socket_close is called on the thread that closes a
+ * socket with a non-null per-socket state, after Envoy closed its file descriptor. The module
+ * releases its per-socket state here; bytes it took in
+ * envoy_dynamic_module_on_socket_interface_io_write and has not sent yet are its own to flush or
+ * drop; since the file descriptor number may already belong to another socket, a module that
+ * writes them later keeps its own dup(2) of it and closes that once done. This hook must not
+ * block.
+ *
+ * @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ * @param socket_module_ptr is the per-socket state of the socket.
+ */
+void envoy_dynamic_module_on_socket_interface_socket_close(
+    envoy_dynamic_module_type_socket_interface_config_module_ptr config_module_ptr,
+    envoy_dynamic_module_type_socket_interface_socket_module_ptr socket_module_ptr);
+
+/**
+ * envoy_dynamic_module_on_socket_interface_socket_duplicate is called when Envoy copies a socket
+ * that sets a flag, for example a listen socket for each worker when the listener does not use
+ * reuse_port, or on a listener update. The module creates the copy's file descriptor, for example
+ * with dup(2), and its own per-socket state, and the copy keeps the original's flags. The file
+ * descriptor must have the original's address family and type, and an IP one must take
+ * TCP_NODELAY. Envoy refuses the original's own file descriptor or per-socket state, which it
+ * neither closes nor releases, and closes and releases any other copy it rejects. This hook is
+ * required when the module implements the I/O hooks or the accept hook.
+ *
+ * Envoy copies a listen socket on the main thread during a listener update while the socket's
+ * worker may be calling envoy_dynamic_module_on_socket_interface_accept on it, so the module
+ * synchronizes the listen socket's state between the two hooks. An update that changes only the
+ * listener's filter chains keeps the workers accepting on the original socket and never accepts on
+ * the copy, so all copies of a listen socket hand over connections from one shared source.
+ *
+ * @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ * @param socket_module_ptr is the per-socket state of the socket being copied.
+ * @param fd_out is where the module writes the file descriptor of the copy before it returns
+ * Success.
+ * @param duplicate_socket_module_ptr_out is where the module writes the per-socket state of the
+ * copy before it returns Success.
+ * @return Success when the copy is created, or Error, in which case the copy is a socket whose
+ * operations fail. A failed copy of a listen socket fails the listener that needed it, and on a
+ * listener update also removes the listener it replaces.
+ */
+envoy_dynamic_module_type_socket_interface_io_status
+envoy_dynamic_module_on_socket_interface_socket_duplicate(
+    envoy_dynamic_module_type_socket_interface_config_module_ptr config_module_ptr,
+    envoy_dynamic_module_type_socket_interface_socket_module_ptr socket_module_ptr, int64_t* fd_out,
+    envoy_dynamic_module_type_socket_interface_socket_module_ptr* duplicate_socket_module_ptr_out);
+
+/**
+ * envoy_dynamic_module_on_socket_interface_set_socket_handle is called for a socket that sets a
+ * flag, on the thread that creates the socket, right after Envoy wraps the socket. The module
+ * stores the handle, reports readiness with
+ * envoy_dynamic_module_callback_socket_interface_io_ready, and deletes it with
+ * envoy_dynamic_module_callback_socket_interface_io_ready_delete. This hook is required when the
+ * module implements the I/O hooks or the accept hook.
+ *
+ * @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ * @param socket_module_ptr is the per-socket state of the socket.
+ * @param io_ready_handle_module_ptr is the readiness handle of the socket.
+ */
+void envoy_dynamic_module_on_socket_interface_set_socket_handle(
+    envoy_dynamic_module_type_socket_interface_config_module_ptr config_module_ptr,
+    envoy_dynamic_module_type_socket_interface_socket_module_ptr socket_module_ptr,
+    envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr
+        io_ready_handle_module_ptr);
+
+/**
+ * envoy_dynamic_module_on_socket_interface_io_read is called by the worker thread of a socket that
+ * sets the DelegateIo flag when Envoy reads from it. The module reads however it chooses and fills
+ * the slices in order, stopping at the first slice it does not fill completely, since Envoy commits
+ * the byte count as one prefix across the slices. The slices are owned by Envoy and valid only
+ * during this call. This hook is required when the module implements the I/O hooks.
+ *
+ * @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ * @param socket_module_ptr is the per-socket state of the socket.
+ * @param slices are the writable slices of the Envoy read buffer.
+ * @param num_slices is the number of slices.
+ * @param peek is whether Envoy only peeks at the data, as listener filters do with MSG_PEEK, in
+ * which case the module copies the bytes without consuming them. A consuming read after a peek
+ * returns the peeked bytes at once, since listener filters drain them in a loop that does not
+ * expect Again or the end of the stream.
+ * @param bytes_transferred is where the module writes the number of bytes it wrote into the
+ * slices before it returns Success. Success with 0 bytes means the end of the stream.
+ * @return the outcome of the read.
+ */
+envoy_dynamic_module_type_socket_interface_io_status
+envoy_dynamic_module_on_socket_interface_io_read(
+    envoy_dynamic_module_type_socket_interface_config_module_ptr config_module_ptr,
+    envoy_dynamic_module_type_socket_interface_socket_module_ptr socket_module_ptr,
+    envoy_dynamic_module_type_socket_interface_io_slice* slices, size_t num_slices, bool peek,
+    uint64_t* bytes_transferred);
+
+/**
+ * envoy_dynamic_module_on_socket_interface_io_write is called by the worker thread of a socket that
+ * sets the DelegateIo flag when Envoy writes to it. The module takes a prefix of the bytes, in
+ * order across the buffers, and stops at the first buffer it does not take completely. Envoy
+ * treats Success with 0 bytes as Again. After Again, the module reports Write readiness with
+ * envoy_dynamic_module_callback_socket_interface_io_ready once it can take more bytes, unless the
+ * kernel signals it. Bytes the module takes count as sent, so Envoy's write buffer limits no longer
+ * bound them; the module bounds what it buffers and returns Again once full. The buffers are owned
+ * by Envoy and valid only during this call. This hook is required when the module implements the
+ * I/O hooks.
+ *
+ * @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ * @param socket_module_ptr is the per-socket state of the socket.
+ * @param buffers are the buffers of bytes to write.
+ * @param num_buffers is the number of buffers.
+ * @param bytes_transferred is where the module writes the number of bytes it took before it
+ * returns Success. Envoy clamps it to the total length of the buffers.
+ * @return the outcome of the write.
+ */
+envoy_dynamic_module_type_socket_interface_io_status
+envoy_dynamic_module_on_socket_interface_io_write(
+    envoy_dynamic_module_type_socket_interface_config_module_ptr config_module_ptr,
+    envoy_dynamic_module_type_socket_interface_socket_module_ptr socket_module_ptr,
+    const envoy_dynamic_module_type_envoy_buffer* buffers, size_t num_buffers,
+    uint64_t* bytes_transferred);
+
+/**
+ * envoy_dynamic_module_on_socket_interface_io_shutdown is called by the worker thread of a socket
+ * that sets the DelegateIo flag when Envoy shuts down one side of it. This hook is optional even
+ * when the module implements the I/O hooks; without it, Envoy calls shutdown(2) on the file
+ * descriptor.
+ *
+ * @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ * @param socket_module_ptr is the per-socket state of the socket.
+ * @param how is the shutdown operation, such as SHUT_RD, SHUT_WR or SHUT_RDWR.
+ * @return the outcome of the shutdown, or NotImplemented to have Envoy call shutdown(2) on the
+ * file descriptor.
+ */
+envoy_dynamic_module_type_socket_interface_io_status
+envoy_dynamic_module_on_socket_interface_io_shutdown(
+    envoy_dynamic_module_type_socket_interface_config_module_ptr config_module_ptr,
+    envoy_dynamic_module_type_socket_interface_socket_module_ptr socket_module_ptr, int how);
+
+/**
+ * envoy_dynamic_module_on_socket_interface_accept is called by the worker thread of a listen
+ * socket that sets the HandsOverConnections flag, in place of accept(2), after the module reported
+ * Read readiness on it and while the listener accepts connections. The module hands Envoy the file
+ * descriptor of an established connection, for example one it received over its own transport,
+ * and Envoy runs it through the listener's filter chains like any accepted connection. Envoy keeps
+ * calling this hook until it returns Again or the listener stops accepting.
+ *
+ * From the point this returns Success, Envoy owns the file descriptor and closes it. It must be a
+ * connected stream socket of the listen socket's address family, and an IP one must take
+ * TCP_NODELAY, as TCP does. An AF_UNIX one needs a name, which Envoy reports as the peer address,
+ * unless the module reports the peer address. Envoy rejects a file descriptor that does not, as it
+ * does a flag the connection cannot use, closing the file descriptor. It also refuses the listen
+ * socket's own file descriptor or per-socket state, which it neither closes nor releases. It must
+ * also be non-blocking, which Envoy does not check. After Error, Envoy calls this hook again only
+ * once the module reports Read or the listener is re-enabled.
+ *
+ * This hook is optional, and independent of the I/O hooks.
+ *
+ * @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ * @param socket_module_ptr is the per-socket state of the listen socket.
+ * @param fd_out is where the module writes the file descriptor of the accepted connection before
+ * it returns Success.
+ * @param flags_out is where the module writes the flags of the accepted connection, where only
+ * DelegateIo is valid. Envoy initializes it to 0.
+ * @param accepted_socket_module_ptr_out is where the module writes the per-socket state of the
+ * accepted connection, which follows the same rules as the state of a created socket.
+ * @param local_address_out is where the module writes the local address of the connection, for
+ * example the destination of a connection it received over its own transport. Envoy uses it for
+ * filter chain matching only when the listener's address is a wildcard IP address or has port 0,
+ * since such a listen socket is never bound and reads its address back as the wildcard; otherwise
+ * the connection keeps the listener's address. Envoy initializes it to empty.
+ * @param peer_address_out is where the module writes the peer address of the connection, which
+ * filters such as RBAC and x-forwarded-for handling trust as the client's. On a dual-stack wildcard
+ * listener, a v4-mapped peer becomes IPv4 only beside a v4-mapped local address, reported or the
+ * file descriptor's, so an IPv4 client reported over a native IPv6 connection stays IPv6 and IPv4
+ * rules do not match it. Envoy initializes it to empty. The memory of both addresses must stay
+ * valid until the module's next accept call for the listen socket.
+ * @return Success when a connection is handed over, Again when no connection is pending, or Error
+ * when the accept failed.
+ */
+envoy_dynamic_module_type_socket_interface_io_status
+envoy_dynamic_module_on_socket_interface_accept(
+    envoy_dynamic_module_type_socket_interface_config_module_ptr config_module_ptr,
+    envoy_dynamic_module_type_socket_interface_socket_module_ptr socket_module_ptr, int64_t* fd_out,
+    uint32_t* flags_out,
+    envoy_dynamic_module_type_socket_interface_socket_module_ptr* accepted_socket_module_ptr_out,
+    envoy_dynamic_module_type_socket_interface_address* local_address_out,
+    envoy_dynamic_module_type_socket_interface_address* peer_address_out);
+
+// =============================================================================
+// Socket Interface Callbacks
+// =============================================================================
+
+/**
+ * envoy_dynamic_module_callback_socket_interface_io_ready reports readiness the kernel does not
+ * signal, for example bytes the module read ahead into its own buffers, or a connection pending on
+ * a listen socket that sets HandsOverConnections. Envoy keeps a reported Read until the matching
+ * hook returns Again, and a reported Write until it delivers it, and delivers them on the socket's
+ * worker while Envoy wants those events and once a connecting socket has connected, including
+ * readiness reported before Envoy registered the socket with its worker.
+ *
+ * This can be called from any thread, and is a no-op once the socket is closed.
+ *
+ * @param io_ready_handle_module_ptr is the readiness handle of the socket handed to the module
+ * with envoy_dynamic_module_on_socket_interface_set_socket_handle.
+ * @param events is a bitmask of envoy_dynamic_module_type_socket_interface_io_event values.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+void envoy_dynamic_module_callback_socket_interface_io_ready(
+    envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr
+        io_ready_handle_module_ptr,
+    uint32_t events);
+
+/**
+ * envoy_dynamic_module_callback_socket_interface_io_ready_delete deletes the readiness handle
+ * created by Envoy and handed to the module with
+ * envoy_dynamic_module_on_socket_interface_set_socket_handle.
+ *
+ * This can be called from any thread, at any time. The handle holds no reference to the socket,
+ * so deleting it after the socket closed is harmless, as is reporting readiness on it.
+ *
+ * @param io_ready_handle_module_ptr is the readiness handle of the socket.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+void envoy_dynamic_module_callback_socket_interface_io_ready_delete(
+    envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr
+        io_ready_handle_module_ptr);
+
+// =============================================================================
+// ========================= Local Address Selector ============================
+// =============================================================================
+
+// =============================================================================
+// Local Address Selector Types
+// =============================================================================
+
+/**
+ * envoy_dynamic_module_type_local_address_selector_config_envoy_ptr is a raw pointer to the
+ * DynamicModuleLocalAddressSelectorConfig class in Envoy. It is passed to the module when creating
+ * a new in-module selector configuration and stays valid until
+ * envoy_dynamic_module_on_local_address_selector_config_destroy returns for that configuration.
+ *
+ * This has 1:1 correspondence with
+ * envoy_dynamic_module_type_local_address_selector_config_module_ptr in the module.
+ *
+ * OWNERSHIP: Envoy owns the pointer.
+ */
+typedef void* envoy_dynamic_module_type_local_address_selector_config_envoy_ptr;
+
+/**
+ * envoy_dynamic_module_type_local_address_selector_config_module_ptr is a pointer to an in-module
+ * local address selector configuration created by
+ * envoy_dynamic_module_on_local_address_selector_config_new. Envoy creates one configuration per
+ * cluster, and every connection of that cluster shares it.
+ *
+ * OWNERSHIP: The module is responsible for managing the lifetime of the pointer. The pointer can be
+ * released when envoy_dynamic_module_on_local_address_selector_config_destroy is called for the
+ * same pointer.
+ */
+typedef const void* envoy_dynamic_module_type_local_address_selector_config_module_ptr;
+
+/**
+ * envoy_dynamic_module_type_local_address_selector_envoy_ptr is a raw pointer to the Envoy context
+ * of a single address selection. It is the target of
+ * envoy_dynamic_module_callback_local_address_selector_set_address.
+ *
+ * OWNERSHIP: Envoy owns the pointer.
+ *
+ * THREADING: This pointer is only valid for the duration of a single
+ * envoy_dynamic_module_on_local_address_selector_select call. The module must not store it, share
+ * it across threads, or use it after the hook returns.
+ */
+typedef void* envoy_dynamic_module_type_local_address_selector_envoy_ptr;
+
+// =============================================================================
+// Local Address Selector Event Hooks
+// =============================================================================
+
+/**
+ * envoy_dynamic_module_on_local_address_selector_config_new is called when Envoy creates the local
+ * address selector of a cluster. This is called on the main thread.
+ *
+ * @param config_envoy_ptr is the pointer to the DynamicModuleLocalAddressSelectorConfig object.
+ * @param name is the selector_name from the configuration.
+ * @param config is the selector_config from the configuration.
+ * @param cluster_name is the name of the cluster that the selector is created for. A selector set
+ *        in the bootstrap bind config is created for every cluster without its own bind config,
+ *        including the xDS clusters, each with its own name.
+ * @return a pointer to the in-module selector configuration. Returning nullptr rejects the
+ *         configuration, and with it the cluster.
+ */
+envoy_dynamic_module_type_local_address_selector_config_module_ptr
+envoy_dynamic_module_on_local_address_selector_config_new(
+    envoy_dynamic_module_type_local_address_selector_config_envoy_ptr config_envoy_ptr,
+    envoy_dynamic_module_type_envoy_buffer name, envoy_dynamic_module_type_envoy_buffer config,
+    envoy_dynamic_module_type_envoy_buffer cluster_name);
+
+/**
+ * envoy_dynamic_module_on_local_address_selector_config_destroy is called when the selector
+ * configuration is destroyed. Envoy releases it with the last reference to the cluster, which can
+ * happen on any thread.
+ *
+ * @param config_module_ptr is the pointer to the in-module selector configuration.
+ */
+void envoy_dynamic_module_on_local_address_selector_config_destroy(
+    envoy_dynamic_module_type_local_address_selector_config_module_ptr config_module_ptr);
+
+/**
+ * envoy_dynamic_module_on_local_address_selector_select is called before Envoy creates each
+ * upstream connection of the cluster, to pick its source address. Envoy calls it once per attempt,
+ * including each happy eyeballs attempt. It is called on worker threads and on the main thread, for
+ * example for health checks, so it can run concurrently for the same configuration. It runs on the
+ * thread's event loop, so the module must not block.
+ *
+ * Envoy only calls this hook for IP endpoints. A non-IP endpoint uses the default selection. The
+ * DynamicModuleLocalAddressSelector API docs list the connections that do not follow the result,
+ * such as those redirected to an HTTP/1.1 proxy.
+ *
+ * To use its own address, the module calls
+ * envoy_dynamic_module_callback_local_address_selector_set_address and returns true. Returning true
+ * without setting an address keeps the address that the default local address selector picks from
+ * the bind config.
+ *
+ * Returning false fails the connection. Envoy closes it without connecting, and the connection pool
+ * handles it as a local origin connect failure of the host. Envoy only skips the connect while the
+ * runtime guard envoy.reloadable_features.client_connection_skip_connect_after_local_error is on.
+ * With it off, Envoy still connects to the host from a source address the kernel picks before
+ * closing. The pool counts upstream_cx_connect_fail and fails every request waiting for a
+ * connection to the host. Outlier detection counts each of those requests against the host, as a
+ * 503 response, or as a local origin failure if the cluster's outlier detection sets
+ * split_external_local_origin_errors. Either way, failing one connection with several requests
+ * waiting can eject a healthy host. The TCP proxy is the exception: it does not report local
+ * connect failures to outlier detection. Active health checks of the host fail too.
+ *
+ * @param config_module_ptr is the pointer to the in-module selector configuration.
+ * @param selector_envoy_ptr is the pointer to the Envoy selection context. It is only valid during
+ *        this call.
+ * @param endpoint_address is the IP address of the upstream endpoint, without brackets for IPv6. A
+ *        scoped IPv6 address ends with ``%`` and its numeric scope ID, as in ``fe80::1%2``. The
+ *        buffer is owned by Envoy and is only valid during this call.
+ * @param endpoint_port is the port of the upstream endpoint.
+ * @return true to create the connection, false to fail it.
+ */
+bool envoy_dynamic_module_on_local_address_selector_select(
+    envoy_dynamic_module_type_local_address_selector_config_module_ptr config_module_ptr,
+    envoy_dynamic_module_type_local_address_selector_envoy_ptr selector_envoy_ptr,
+    envoy_dynamic_module_type_envoy_buffer endpoint_address, uint32_t endpoint_port);
+
+// =============================================================================
+// Local Address Selector Callbacks
+// =============================================================================
+
+/**
+ * envoy_dynamic_module_callback_local_address_selector_set_address records the source address of
+ * the connection being selected. It takes effect when the select hook returns true. A later call
+ * replaces an earlier one.
+ *
+ * The address must have the same IP family as the endpoint. Otherwise binding the socket fails and
+ * Envoy fails the connection. When the port is 0, the kernel picks the port at connect time, as for
+ * a ``source_address`` with port 0. Envoy keeps the socket options of the bind config, so options
+ * such as freebind and keepalive still apply, and for TCP and HTTP/3 its network namespace.
+ *
+ * @param selector_envoy_ptr is the pointer to the Envoy selection context.
+ * @param address is the source IP address, without brackets for IPv6. A scoped IPv6 address ends
+ *        with ``%`` and its scope ID, as in ``fe80::1%2``. The buffer is owned by the module.
+ * @param port is the source port.
+ * @return true if the address was recorded, false if the address is not a valid IP address or the
+ *         port is above 65535.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_local_address_selector_set_address(
+    envoy_dynamic_module_type_local_address_selector_envoy_ptr selector_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer address, uint32_t port);
 
 #ifdef __cplusplus
 }

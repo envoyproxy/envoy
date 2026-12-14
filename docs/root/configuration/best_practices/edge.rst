@@ -41,5 +41,4 @@ Additionally the :ref:`path_with_escaped_slashes_action setting <envoy_v3_api_fi
 
 The following is a YAML example of the above recommendations:
 
-.. literalinclude:: _include/edge.yaml
-    :language: yaml
+.. yamlinclude:: _include/edge.yaml

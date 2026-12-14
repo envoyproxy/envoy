@@ -15,7 +15,10 @@ namespace Ssl {
 
 class CertificateValidationContextConfigImpl : public CertificateValidationContextConfig {
 public:
-  // Create a CertificateValidationContextConfigImpl or return an error status.
+  // Create a CertificateValidationContextConfigImpl or return an error status. ca_cert_name is the
+  // name of the CA certificates, such as the name of the SDS secret that delivers them. The name
+  // field of the context takes precedence over it. If neither is set, the name is generated from
+  // the trusted CA data that is loaded.
   static absl::StatusOr<std::unique_ptr<CertificateValidationContextConfigImpl>>
   create(const envoy::extensions::transport_sockets::tls::v3::CertificateValidationContext& context,
          bool auto_sni_san_match, Api::Api& api, const std::string& ca_cert_name);

@@ -61,12 +61,11 @@ Use :ref:`upstream_packet_writer_config
 to select a writer per upstream UDP socket. Configuring a writer extension absent from the build is
 rejected. For GSO, use a Linux build with the GSO writer extension and configure:
 
-.. code-block:: yaml
-
-  upstream_packet_writer_config:
-    name: envoy.udp_packet_writer.gso
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.udp_packet_writer.v3.UdpGsoBatchWriterFactory
+.. yamlinclude:: _include/udp-proxy-gso.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       listener_filters[name=envoy.filters.udp_listener.udp_proxy]
+       typed_config.upstream_packet_writer_config
 
 Batches flush at event-loop iteration end. Oversized, multi-slice and empty datagrams are sent
 separately after flushing older packets. Blocked writers drop new datagrams as send errors and retry
@@ -126,12 +125,11 @@ The following matcher configuration will lead Envoy to route UDP datagrams accor
 source IPs, ignore datagrams other than those with a source IP of 127.0.0.1, and then filter the
 remaining datagrams to different clusters according to their source ports.
 
-.. literalinclude:: _include/udp-proxy-router.yaml
-   :language: yaml
-   :linenos:
-   :lineno-start: 14
-   :lines: 14-53
-   :caption: :download:`udp-proxy-router.yaml <_include/udp-proxy-router.yaml>`
+.. yamlinclude:: _include/udp-proxy-router.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      listener_filters[name=envoy.filters.udp_listener.udp_proxy]
+      typed_config.matcher
 
 .. _config_udp_listener_filters_udp_proxy_dynamic_cluster:
 
@@ -189,10 +187,11 @@ The following example configuration will cause Envoy to listen on UDP port 1234 
 server listening on port 1235, allowing 9000 byte packets in both directions (i.e., either jumbo
 frames or fragmented IP packets).
 
-.. literalinclude:: _include/udp-proxy.yaml
-   :language: yaml
-   :linenos:
-   :caption: :download:`udp-proxy.yaml <_include/udp-proxy.yaml>`
+.. yamlinclude:: _include/udp-proxy.yaml
+   :path: static_resources
+   :emphasize:
+      listeners[name=listener_0]
+         listener_filters[name=envoy.filters.udp_listener.udp_proxy]
 
 .. _config_udp_listener_filters_udp_proxy_stats:
 

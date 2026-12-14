@@ -167,6 +167,85 @@ typed_config:
                EnvoyException);
 }
 
+TEST_F(AccessLogImplTestWithRateLimitFilter, InvalidConfigWithNoConfigType) {
+  const std::string access_log = R"EOF(
+name: accesslog
+filter:
+  extension_filter:
+    name: local_ratelimit_extension_filter
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.access_loggers.filters.process_ratelimit.v3.ProcessRateLimitFilter
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
+  path: /dev/null
+  )EOF";
+  EXPECT_THROW(
+      AccessLog::AccessLogFactory::fromProto(parseAccessLogFromV3Yaml(access_log), context_),
+      EnvoyException);
+}
+
+TEST_F(AccessLogImplTestWithRateLimitFilter, InvalidConfigWithBothConfigTypes) {
+  const std::string access_log = R"EOF(
+name: accesslog
+filter:
+  extension_filter:
+    name: local_ratelimit_extension_filter
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.access_loggers.filters.process_ratelimit.v3.ProcessRateLimitFilter
+      token_bucket:
+        max_tokens: 1
+        tokens_per_fill: 1
+        fill_interval:
+          seconds: 1
+      dynamic_config:
+        resource_name: "token_bucket_name"
+        config_source:
+          ads: {}
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
+  path: /dev/null
+  )EOF";
+  EXPECT_THROW(
+      AccessLog::AccessLogFactory::fromProto(parseAccessLogFromV3Yaml(access_log), context_),
+      EnvoyException);
+}
+
+TEST_F(AccessLogImplTestWithRateLimitFilter, InlineTokenBucket) {
+  const std::string access_log = R"EOF(
+name: accesslog
+filter:
+  extension_filter:
+    name: local_ratelimit_extension_filter
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.access_loggers.filters.process_ratelimit.v3.ProcessRateLimitFilter
+      token_bucket:
+        max_tokens: 1
+        tokens_per_fill: 1
+        fill_interval:
+          seconds: 1
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
+  path: /dev/null
+  )EOF";
+
+  AccessLog::InstanceSharedPtr log =
+      AccessLog::AccessLogFactory::fromProto(parseAccessLogFromV3Yaml(access_log), context_);
+
+  // No subscription should be created for inline config.
+  ASSERT_EQ(subscriptions_.size(), 0);
+
+  // First log is written, second is rate limited.
+  expectWritesAndLog(log, /*expect_write_times=*/1, /*log_call_times=*/2);
+  EXPECT_EQ(context_.scope().counterFromString("access_log.process_ratelimit.allowed").value(), 1);
+  EXPECT_EQ(context_.scope().counterFromString("access_log.process_ratelimit.denied").value(), 1);
+
+  time_system_->advanceTimeWait(std::chrono::seconds(1));
+  // After refill.
+  expectWritesAndLog(log, /*expect_write_times=*/1, /*log_call_times=*/2);
+  EXPECT_EQ(context_.scope().counterFromString("access_log.process_ratelimit.allowed").value(), 2);
+  EXPECT_EQ(context_.scope().counterFromString("access_log.process_ratelimit.denied").value(), 2);
+}
+
 TEST_F(AccessLogImplTestWithRateLimitFilter, FilterDestructedBeforeCallback) {
   AccessLog::InstanceSharedPtr log1 = AccessLog::AccessLogFactory::fromProto(
       parseAccessLogFromV3Yaml(default_access_log_), context_);
@@ -220,7 +299,7 @@ TEST_F(AccessLogImplTestWithRateLimitFilter, HappyPath) {
   expectWritesAndLog(log, /*expect_write_times=*/0, /*log_call_times=*/1);
   EXPECT_EQ(context_.scope().counterFromString("access_log.process_ratelimit.denied").value(), 2);
 
-  time_system_->setMonotonicTime(MonotonicTime(std::chrono::seconds(1)));
+  time_system_->advanceTimeWait(std::chrono::seconds(1));
   // Next log is written, following one is rate limited.
   expectWritesAndLog(log, /*expect_write_times=*/1, /*log_call_times=*/2);
   EXPECT_EQ(context_.scope().counterFromString("access_log.process_ratelimit.allowed").value(), 2);
@@ -244,7 +323,7 @@ TEST_F(AccessLogImplTestWithRateLimitFilter, SharedTokenBucketInitTogether) {
   expectWritesAndLog(log1, /*expect_write_times=*/1, /*log_call_times=*/1);
   expectWritesAndLog(log2, /*expect_write_times=*/0, /*log_call_times=*/1);
 
-  time_system_->setMonotonicTime(MonotonicTime(std::chrono::seconds(1)));
+  time_system_->advanceTimeWait(std::chrono::seconds(1));
   expectWritesAndLog(log2, /*expect_write_times=*/1, /*log_call_times=*/1);
   expectWritesAndLog(log1, /*expect_write_times=*/0, /*log_call_times=*/1);
 }
@@ -268,7 +347,7 @@ TEST_F(AccessLogImplTestWithRateLimitFilter, SharedTokenBucketInitSeparately) {
       parseAccessLogFromV3Yaml(default_access_log_), context_);
   context_.init_manager_.initialize(init_watcher_);
   expectWritesAndLog(log2, /*expect_write_times=*/0, /*log_call_times=*/1);
-  time_system_->setMonotonicTime(MonotonicTime(std::chrono::seconds(1)));
+  time_system_->advanceTimeWait(std::chrono::seconds(1));
   expectWritesAndLog(log2, /*expect_write_times=*/1, /*log_call_times=*/1);
   expectWritesAndLog(log1, /*expect_write_times=*/0, /*log_call_times=*/1);
 }
@@ -319,7 +398,7 @@ TEST_F(AccessLogImplTestWithRateLimitFilter, RemoveAndAddResource) {
       callbacks_["token_bucket_name"]->onResourceUpdate(decoded_resources.refvec_[0].get(), ""));
   expectWritesAndLog(log1, /*expect_write_times=*/1, /*log_call_times=*/2);
 
-  time_system_->setMonotonicTime(MonotonicTime(std::chrono::seconds(1)));
+  time_system_->advanceTimeWait(std::chrono::seconds(1));
 
   // 2. Remove the token bucket.
   callbacks_["token_bucket_name"]->onResourceRemoved();
@@ -338,7 +417,6 @@ fill_interval:
   EXPECT_OK(
       callbacks_["token_bucket_name"]->onResourceUpdate(decoded_resources.refvec_[0].get(), ""));
   // The rate limiter should be working with the new config.
-  // time_system_->setMonotonicTime(MonotonicTime(std::chrono::seconds(4)));
   expectWritesAndLog(log1, /*expect_write_times=*/3, /*log_call_times=*/4);
 
   // A new log instance should also pick up the re-added config.
@@ -348,7 +426,7 @@ fill_interval:
   // It shares the same token bucket, so it's rate limited.
   expectWritesAndLog(log2, /*expect_write_times=*/0, /*log_call_times=*/1);
 
-  time_system_->setMonotonicTime(MonotonicTime(std::chrono::seconds(4)));
+  time_system_->advanceTimeWait(std::chrono::seconds(3));
   expectWritesAndLog(log2, /*expect_write_times=*/3, /*log_call_times=*/4);
 }
 
@@ -368,7 +446,7 @@ TEST_F(AccessLogImplTestWithRateLimitFilter,
       callbacks_["token_bucket_name"]->onResourceUpdate(decoded_resources.refvec_[0].get(), ""));
   expectWritesAndLog(log1, /*expect_write_times=*/1, /*log_call_times=*/2);
 
-  time_system_->setMonotonicTime(MonotonicTime(std::chrono::seconds(1)));
+  time_system_->advanceTimeWait(std::chrono::seconds(1));
 
   // 2. Remove the token bucket.
   callbacks_["token_bucket_name"]->onResourceRemoved();
@@ -399,7 +477,7 @@ fill_interval:
   // It shares the same token bucket, so it's rate limited.
   expectWritesAndLog(log2, /*expect_write_times=*/0, /*log_call_times=*/1);
 
-  time_system_->setMonotonicTime(MonotonicTime(std::chrono::seconds(4)));
+  time_system_->advanceTimeWait(std::chrono::seconds(3));
   expectWritesAndLog(log2, /*expect_write_times=*/3, /*log_call_times=*/4);
 }
 
