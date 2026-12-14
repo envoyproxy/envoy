@@ -2823,6 +2823,110 @@ TEST_F(HostImplTest, HealthcheckHostname) {
   EXPECT_EQ("foo", descr->hostnameForHealthChecks());
 }
 
+std::shared_ptr<HostImpl> makeMultiAddressHost(
+    const ClusterInfoConstSharedPtr& info, const std::vector<std::string>& urls,
+    const envoy::config::endpoint::v3::Endpoint::HealthCheckConfig& health_check_config) {
+  HostDescription::AddressVector address_list;
+  for (const std::string& url : urls) {
+    address_list.push_back(*Network::Utility::resolveUrl(url));
+  }
+  return std::shared_ptr<HostImpl>(
+      *HostImpl::create(info, "", address_list.front(), nullptr, nullptr, 1,
+                        std::make_shared<const envoy::config::core::v3::Locality>(),
+                        health_check_config, 0, envoy::config::core::v3::UNKNOWN, address_list));
+}
+
+class HostImplHealthCheckHappyEyeballsTest : public HostImplTest {
+protected:
+  TestScopedRuntime scoped_runtime_;
+  MockClusterMockPrioritySet cluster_;
+  envoy::config::endpoint::v3::Endpoint::HealthCheckConfig health_check_config_;
+};
+
+TEST_F(HostImplHealthCheckHappyEyeballsTest, PortOverrideAndClusterConfig) {
+  envoy::config::cluster::v3::UpstreamConnectionOptions::HappyEyeballsConfig config;
+  config.set_first_address_family_version(
+      envoy::config::cluster::v3::UpstreamConnectionOptions::V6);
+  config.mutable_first_address_family_count()->set_value(1);
+  EXPECT_CALL(*(cluster_.info_), happyEyeballsConfig()).WillRepeatedly(Return(config));
+  health_check_config_.set_port_value(8000);
+
+  auto host = makeMultiAddressHost(cluster_.info_, {"tcp://127.0.0.1:80", "tcp://[::1]:80"},
+                                   health_check_config_);
+  EXPECT_EQ("127.0.0.1:8000", host->healthCheckAddress()->asString());
+  EXPECT_THAT(host->sortedHealthCheckAddressListOrNull(),
+              testing::Pointee(testing::ElementsAre(AddressStringIs("[::1]:8000"),
+                                                    AddressStringIs("127.0.0.1:8000"))));
+  EXPECT_THAT(host->addressListOrNull(),
+              testing::Pointee(testing::ElementsAre(AddressStringIs("127.0.0.1:80"),
+                                                    AddressStringIs("[::1]:80"))));
+}
+
+TEST_F(HostImplHealthCheckHappyEyeballsTest, ExplicitAddressWins) {
+  auto* socket_address = health_check_config_.mutable_address()->mutable_socket_address();
+  socket_address->set_address("10.1.1.1");
+  socket_address->set_port_value(9000);
+
+  auto host = makeMultiAddressHost(cluster_.info_, {"tcp://127.0.0.1:80", "tcp://[::1]:80"},
+                                   health_check_config_);
+  EXPECT_EQ(nullptr, host->sortedHealthCheckAddressListOrNull());
+  EXPECT_EQ("10.1.1.1:9000", host->healthCheckAddress()->asString());
+}
+
+TEST_F(HostImplHealthCheckHappyEyeballsTest, RuntimeDisabledUsesHealthCheckAddress) {
+  scoped_runtime_.mergeValues({{"envoy.reloadable_features.health_check_happy_eyeballs", "false"}});
+  health_check_config_.set_port_value(8000);
+  auto host = makeMultiAddressHost(cluster_.info_, {"tcp://10.0.0.1:80", "tcp://[1::1]:80"},
+                                   health_check_config_);
+  ASSERT_NE(nullptr, host->sortedHealthCheckAddressListOrNull());
+
+  testing::StrictMock<Event::MockDispatcher> dispatcher;
+  auto* connection = new testing::StrictMock<Network::MockClientConnection>();
+  EXPECT_CALL(*connection, setBufferLimits(0));
+  EXPECT_CALL(*connection, connectionInfoSetter());
+  EXPECT_CALL(dispatcher, createClientConnection_(AddressStringIs("10.0.0.1:8000"), _, _, _))
+      .WillOnce(Return(connection));
+  EXPECT_CALL(*connection, streamInfo());
+
+  Host::CreateConnectionData data = host->createHealthCheckConnection(
+      dispatcher, /*transport_socket_options=*/nullptr, /*metadata=*/nullptr);
+  // Not wrapped in a HappyEyeballsConnectionImpl.
+  EXPECT_EQ(connection, data.connection_.get());
+}
+
+// Starts a happy eyeballs connection and its second attempt, returning the host's cx_total.
+uint64_t cxTotalAfterSecondAttempt(const HostSharedPtr& host, bool health_check) {
+  NiceMock<Event::MockDispatcher> dispatcher;
+  auto* timer = new NiceMock<Event::MockTimer>(&dispatcher);
+  auto* connection1 = new NiceMock<Network::MockClientConnection>();
+  auto* connection2 = new NiceMock<Network::MockClientConnection>();
+  EXPECT_CALL(dispatcher, createClientConnection_(_, _, _, _))
+      .WillOnce(Return(connection1))
+      .WillOnce(Return(connection2));
+
+  Host::CreateConnectionData data =
+      health_check ? host->createHealthCheckConnection(dispatcher, nullptr, nullptr)
+                   : host->createConnection(dispatcher, nullptr, nullptr);
+  data.connection_->connect();
+  timer->invokeCallback();
+  return host->stats().cx_total_.value();
+}
+
+TEST_F(HostImplHealthCheckHappyEyeballsTest, AdditionalAttemptsCountedForUpstreamConnections) {
+  auto host = makeMultiAddressHost(cluster_.info_, {"tcp://10.0.0.1:80", "tcp://[1::1]:80"},
+                                   health_check_config_);
+  // The first attempt is counted by the connection pool, so only the second is counted here.
+  EXPECT_EQ(1, cxTotalAfterSecondAttempt(host, /*health_check=*/false));
+  EXPECT_EQ(1, cluster_.info_->trafficStats()->upstream_cx_total_.value());
+}
+
+TEST_F(HostImplHealthCheckHappyEyeballsTest, AdditionalAttemptsNotCountedForHealthChecks) {
+  auto host = makeMultiAddressHost(cluster_.info_, {"tcp://10.0.0.1:80", "tcp://[1::1]:80"},
+                                   health_check_config_);
+  EXPECT_EQ(0, cxTotalAfterSecondAttempt(host, /*health_check=*/true));
+  EXPECT_EQ(0, cluster_.info_->trafficStats()->upstream_cx_total_.value());
+}
+
 std::optional<Network::Socket::Option::Details>
 findOptionDetails(const Network::Socket::Options& options, Network::SocketOptionName name,
                   envoy::config::core::v3::SocketOption::SocketState state,

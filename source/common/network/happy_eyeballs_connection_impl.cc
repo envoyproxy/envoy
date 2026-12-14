@@ -17,11 +17,12 @@ HappyEyeballsConnectionProvider::HappyEyeballsConnectionProvider(
     UpstreamTransportSocketFactory& socket_factory,
     TransportSocketOptionsConstSharedPtr transport_socket_options,
     const Upstream::HostDescriptionConstSharedPtr& host,
-    const ConnectionSocket::OptionsSharedPtr options)
+    const ConnectionSocket::OptionsSharedPtr options, bool count_additional_connection_attempts)
     : dispatcher_(dispatcher), address_list_(sorted_address_list),
       upstream_local_address_selector_(upstream_local_address_selector),
       socket_factory_(socket_factory), transport_socket_options_(transport_socket_options),
-      host_(host), options_(options) {
+      host_(host), options_(options),
+      count_additional_connection_attempts_(count_additional_connection_attempts) {
   ASSERT(address_list_ != nullptr && !address_list_->empty());
 }
 
@@ -30,7 +31,7 @@ bool HappyEyeballsConnectionProvider::hasNextConnection() {
 }
 
 ClientConnectionPtr HappyEyeballsConnectionProvider::createNextConnection(const uint64_t id) {
-  if (first_connection_created_) {
+  if (first_connection_created_ && count_additional_connection_attempts_) {
     // The stats for the first connection are handled in ActiveClient::ActiveClient
     host_->stats().cx_total_.inc();
     host_->cluster().trafficStats()->upstream_cx_total_.inc();

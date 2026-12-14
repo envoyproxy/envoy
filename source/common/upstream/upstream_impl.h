@@ -306,6 +306,14 @@ protected:
   static SharedConstAddressVector makeSortedAddressListOrNull(const ClusterInfo& cluster,
                                                               const AddressVector& address_list);
 
+  /**
+   * @return sorted_address_list with any health check port override applied, or nullptr if health
+   * checks use healthCheckAddress() alone (a single address or an explicit health check address).
+   */
+  static SharedConstAddressVector makeHealthCheckAddressListOrNull(
+      const envoy::config::endpoint::v3::Endpoint::HealthCheckConfig& health_check_config,
+      const SharedConstAddressVector& sorted_address_list);
+
 private:
   ClusterInfoConstSharedPtr cluster_;
   const std::string hostname_;
@@ -379,6 +387,9 @@ protected:
   // multiple addresses. Set at construction and never changed; read by
   // HostImpl::sortedAddressListOrNull().
   const SharedConstAddressVector sorted_address_list_or_null_;
+  // Happy eyeballs address list for health checks, see makeHealthCheckAddressListOrNull(). Set at
+  // construction and never changed; read by HostImpl::createHealthCheckConnection().
+  const SharedConstAddressVector sorted_health_check_address_list_or_null_;
 
 private:
   // No locks are required in this implementation: all address-related member
@@ -421,10 +432,6 @@ public:
   CreateConnectionData createConnection(
       Event::Dispatcher& dispatcher, const Network::ConnectionSocket::OptionsSharedPtr& options,
       Network::TransportSocketOptionsConstSharedPtr transport_socket_options) const override;
-  CreateConnectionData createHealthCheckConnection(
-      Event::Dispatcher& dispatcher,
-      Network::TransportSocketOptionsConstSharedPtr transport_socket_options,
-      const envoy::config::core::v3::Metadata* metadata) const override;
   CreateConnectionData createOrcaReportingConnection(
       Event::Dispatcher& dispatcher,
       Network::TransportSocketOptionsConstSharedPtr transport_socket_options,
@@ -525,6 +532,16 @@ protected:
    */
   virtual SharedConstAddressVector sortedAddressListOrNull() const PURE;
 
+  // Shared body of the createHealthCheckConnection() implementations. Connects to
+  // health_check_address, or uses happy eyeballs over sorted_health_check_address_list if it is
+  // non-null.
+  CreateConnectionData createHealthCheckConnectionImpl(
+      Event::Dispatcher& dispatcher,
+      Network::TransportSocketOptionsConstSharedPtr transport_socket_options,
+      const envoy::config::core::v3::Metadata* metadata,
+      const Network::Address::InstanceConstSharedPtr& health_check_address,
+      const SharedConstAddressVector& sorted_health_check_address_list) const;
+
   static CreateConnectionData
   createConnection(Event::Dispatcher& dispatcher, const ClusterInfo& cluster,
                    const Network::Address::InstanceConstSharedPtr& address,
@@ -532,7 +549,8 @@ protected:
                    Network::UpstreamTransportSocketFactory& socket_factory,
                    const Network::ConnectionSocket::OptionsSharedPtr& options,
                    Network::TransportSocketOptionsConstSharedPtr transport_socket_options,
-                   HostDescriptionConstSharedPtr host);
+                   HostDescriptionConstSharedPtr host,
+                   bool count_additional_connection_attempts = true);
   static std::optional<Network::Address::InstanceConstSharedPtr> maybeGetProxyRedirectAddress(
       const Network::TransportSocketOptionsConstSharedPtr transport_socket_options,
       HostDescriptionConstSharedPtr host,
@@ -591,6 +609,24 @@ public:
          const envoy::config::endpoint::v3::Endpoint::HealthCheckConfig& health_check_config,
          uint32_t priority, const envoy::config::core::v3::HealthStatus health_status,
          const AddressVector& address_list = {}, absl::string_view stat_name = {});
+
+  // Upstream::Host
+  CreateConnectionData createHealthCheckConnection(
+      Event::Dispatcher& dispatcher,
+      Network::TransportSocketOptionsConstSharedPtr transport_socket_options,
+      const envoy::config::core::v3::Metadata* metadata) const override {
+    return createHealthCheckConnectionImpl(dispatcher, std::move(transport_socket_options),
+                                           metadata, healthCheckAddress(),
+                                           sorted_health_check_address_list_or_null_);
+  }
+
+  /**
+   * @return the address list health checks use for happy eyeballs, or nullptr if health checks
+   * connect to healthCheckAddress() alone.
+   */
+  SharedConstAddressVector sortedHealthCheckAddressListOrNull() const {
+    return sorted_health_check_address_list_or_null_;
+  }
 
 protected:
   HostImpl(absl::Status& creation_status, ClusterInfoConstSharedPtr cluster,

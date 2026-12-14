@@ -79,6 +79,7 @@ private:
 
     void onData(Buffer::Instance& data);
     void onEvent(Network::ConnectionEvent event);
+    void sendRequest();
 
     // ActiveHealthCheckSession
     void onInterval() override;
@@ -91,6 +92,8 @@ private:
     // If true, stream close was initiated by us, not e.g. remote close or TCP reset.
     // In this case healthcheck status already reported, only state cleanup required.
     bool expect_close_{};
+    // If true, the request is sent once the new connection is established rather than immediately.
+    bool send_request_on_connected_{};
   };
 
   using TcpActiveHealthCheckSessionPtr = std::unique_ptr<TcpActiveHealthCheckSession>;

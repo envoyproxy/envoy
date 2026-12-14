@@ -28,9 +28,6 @@ public:
    * Sets new addresses. This can be called dynamically during operation, and
    * is thread-safe.
    *
-   * TODO: the health checker only gets the first address in the list and will
-   * not walk the full happy eyeballs list. We should eventually fix this.
-   *
    * TODO(jmarantz): change call-site to pass the address_list as a shared_ptr to
    * avoid having to copy it.
    *
@@ -51,6 +48,10 @@ public:
       Network::TransportSocketOptionsConstSharedPtr transport_socket_options,
       Network::UpstreamTransportSocketFactory& factory,
       Network::Address::InstanceConstSharedPtr orca_address) const override;
+  CreateConnectionData createHealthCheckConnection(
+      Event::Dispatcher& dispatcher,
+      Network::TransportSocketOptionsConstSharedPtr transport_socket_options,
+      const envoy::config::core::v3::Metadata* metadata) const override;
 
   // Upstream::HostDescription
   SharedConstAddressVector addressListOrNull() const override;
@@ -58,6 +59,10 @@ public:
   Network::Address::InstanceConstSharedPtr healthCheckAddress() const override;
   absl::string_view observabilityName() const override { return {}; }
   Network::Address::InstanceConstSharedPtr orcaReportingAddress() const override;
+
+  // The address list health checks use for happy eyeballs, or nullptr if health checks connect to
+  // healthCheckAddress() alone. Exposed so that tests can verify it follows address refreshes.
+  SharedConstAddressVector sortedHealthCheckAddressListOrNull() const;
 
   // Upstream::HostImplBase
   // Public (protected in the base class) so that tests can verify the sorted list is
@@ -83,6 +88,7 @@ private:
   // the raw and sorted lists stay consistent. nullptr unless there are multiple addresses.
   SharedConstAddressVector sorted_address_list_or_null_ ABSL_GUARDED_BY(address_lock_);
   Network::Address::InstanceConstSharedPtr health_check_address_ ABSL_GUARDED_BY(address_lock_);
+  SharedConstAddressVector sorted_health_check_address_list_or_null_ ABSL_GUARDED_BY(address_lock_);
   mutable absl::Mutex address_lock_;
 };
 

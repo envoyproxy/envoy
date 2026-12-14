@@ -11,6 +11,7 @@
 #include "test/mocks/upstream/host.h"
 #include "test/mocks/upstream/transport_socket_match.h"
 #include "test/test_common/status_utility.h"
+#include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -126,6 +127,63 @@ TEST(LogicalHostSortedAddressListTest, SortedListFollowsAddressUpdates) {
   host->setNewAddresses(v4_1, {}, envoy::config::endpoint::v3::LbEndpoint());
   EXPECT_EQ(host->addressListOrNull(), nullptr);
   EXPECT_EQ(host->sortedAddressListOrNull(), nullptr);
+}
+
+TEST(LogicalHostSortedHealthCheckAddressListTest, FollowsAddressUpdates) {
+  auto cluster_info = std::make_shared<NiceMock<Upstream::MockClusterInfo>>();
+  const Network::Address::InstanceConstSharedPtr v4_1 =
+      *Network::Utility::resolveUrl("tcp://10.0.0.1:1234");
+  const Network::Address::InstanceConstSharedPtr v6_1 =
+      *Network::Utility::resolveUrl("tcp://[1::1]:1234");
+  envoy::config::endpoint::v3::LbEndpoint lb_endpoint;
+  lb_endpoint.mutable_endpoint()->mutable_health_check_config()->set_port_value(8000);
+
+  auto host_or_error = Upstream::LogicalHost::create(
+      cluster_info, /*hostname=*/"", v4_1, /*address_list=*/{v4_1, v6_1},
+      envoy::config::endpoint::v3::LocalityLbEndpoints(), lb_endpoint,
+      /*override_transport_socket_options=*/nullptr);
+  ASSERT_TRUE(host_or_error.ok());
+  auto host = std::shared_ptr<Upstream::LogicalHost>(std::move(*host_or_error));
+  EXPECT_EQ("10.0.0.1:8000", host->healthCheckAddress()->asString());
+  EXPECT_THAT(host->sortedHealthCheckAddressListOrNull(),
+              testing::Pointee(testing::ElementsAre(AddressStringIs("10.0.0.1:8000"),
+                                                    AddressStringIs("[1::1]:8000"))));
+
+  const Network::Address::InstanceConstSharedPtr v6_2 =
+      *Network::Utility::resolveUrl("tcp://[1::2]:1234");
+  const Network::Address::InstanceConstSharedPtr v4_2 =
+      *Network::Utility::resolveUrl("tcp://10.0.0.2:1234");
+  host->setNewAddresses(v6_2, {v6_2, v4_2}, lb_endpoint);
+  EXPECT_EQ("[1::2]:8000", host->healthCheckAddress()->asString());
+  EXPECT_THAT(host->sortedHealthCheckAddressListOrNull(),
+              testing::Pointee(testing::ElementsAre(AddressStringIs("[1::2]:8000"),
+                                                    AddressStringIs("10.0.0.2:8000"))));
+
+  {
+    testing::StrictMock<Event::MockDispatcher> dispatcher;
+    auto* connection = new testing::StrictMock<Network::MockClientConnection>();
+    EXPECT_CALL(*connection, setBufferLimits(_));
+    EXPECT_CALL(*connection, addConnectionCallbacks(_));
+    EXPECT_CALL(*connection, connectionInfoSetter()).Times(AnyNumber());
+    EXPECT_CALL(dispatcher, createClientConnection_(AddressStringIs("[1::2]:8000"), _, _, _))
+        .WillOnce(Return(connection));
+    EXPECT_CALL(dispatcher, createTimer_(_));
+    EXPECT_CALL(*connection, streamInfo()).Times(AnyNumber());
+    Upstream::Host::CreateConnectionData data = host->createHealthCheckConnection(
+        dispatcher, /*transport_socket_options=*/nullptr, /*metadata=*/nullptr);
+    // The created connection is wrapped in a HappyEyeballsConnectionImpl.
+    EXPECT_NE(connection, data.connection_.get());
+  }
+
+  // Without a health check port override, health checks use the sorted endpoint addresses.
+  host->setNewAddresses(v4_1, {v4_1, v6_1}, envoy::config::endpoint::v3::LbEndpoint());
+  EXPECT_THAT(host->sortedHealthCheckAddressListOrNull(),
+              testing::Pointee(testing::ElementsAre(AddressStringIs("10.0.0.1:1234"),
+                                                    AddressStringIs("[1::1]:1234"))));
+
+  host->setNewAddresses(v4_1, {}, lb_endpoint);
+  EXPECT_EQ(nullptr, host->sortedHealthCheckAddressListOrNull());
+  EXPECT_EQ("10.0.0.1:8000", host->healthCheckAddress()->asString());
 }
 
 // Test fixture for LogicalHost per-connection transport socket resolution.

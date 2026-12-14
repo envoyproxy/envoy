@@ -107,6 +107,14 @@ void TcpHealthCheckerImpl::TcpActiveHealthCheckSession::onEvent(Network::Connect
     parent_.dispatcher_.deferredDelete(std::move(client_));
   }
 
+  if (event == Network::ConnectionEvent::Connected && send_request_on_connected_) {
+    send_request_on_connected_ = false;
+    sendRequest();
+    if (client_ == nullptr) {
+      return;
+    }
+  }
+
   if (event == Network::ConnectionEvent::Connected && parent_.receive_bytes_.empty()) {
     // In this case we are just testing that we can connect, so immediately succeed. Also, since
     // we are just doing a connection test, close the connection.
@@ -150,10 +158,23 @@ void TcpHealthCheckerImpl::TcpActiveHealthCheckSession::onInterval() {
     client_->addReadFilter(session_callbacks_);
 
     expect_close_ = false;
+    // With happy eyeballs, the connection information before Connected belongs to the first
+    // attempt, which may not be the winning connection. Generate the v1 header only after the
+    // winner is selected so its source and destination addresses are accurate.
+    send_request_on_connected_ = parent_.proxy_protocol_config_ != nullptr &&
+                                 parent_.proxy_protocol_config_->version() ==
+                                     envoy::config::core::v3::ProxyProtocolConfig::V1;
     client_->connect();
     client_->noDelay(true);
   }
 
+  if (!send_request_on_connected_) {
+    sendRequest();
+  }
+}
+
+void TcpHealthCheckerImpl::TcpActiveHealthCheckSession::sendRequest() {
+  ASSERT(client_ != nullptr);
   Buffer::OwnedImpl data;
   bool should_write_data = false;
 
