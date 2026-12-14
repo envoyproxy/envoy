@@ -13,7 +13,7 @@
 # written in it.
 
 start_date: 2026-12-06
-updated: 2026-12-07
+updated: 2026-12-10
 rotation:
 - phlax
 - mathetake
@@ -26,7 +26,6 @@ rotation:
 - yanavlasov
 - botengyao
 - RyanTheOptimist
-- danzh2010
 - jwendell
 - krinkinmu
 - yanjunxiang-google
@@ -35,3 +34,5 @@ rotation:
 - paul-r-gall
 - wbpcode
 - tonya11en
+- htuch
+- keith

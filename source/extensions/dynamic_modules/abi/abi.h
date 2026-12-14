@@ -1265,6 +1265,21 @@ typedef enum envoy_dynamic_module_type_http_filter_stream_reset_reason {
   envoy_dynamic_module_type_http_filter_stream_reset_reason_LocalRefusedStreamReset,
 } envoy_dynamic_module_type_http_filter_stream_reset_reason;
 
+/**
+ * envoy_dynamic_module_type_http_filter_skippable_hook names a per-stream HTTP filter event hook
+ * that an HTTP filter configuration can disable through
+ * envoy_dynamic_module_callback_http_filter_config_disable_hooks. Each value is one bit, so a set
+ * of hooks is the bitwise OR of their values. The request headers hook cannot be disabled.
+ */
+typedef enum envoy_dynamic_module_type_http_filter_skippable_hook {
+  envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody = 0x1,
+  envoy_dynamic_module_type_http_filter_skippable_hook_RequestTrailers = 0x2,
+  envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders = 0x4,
+  envoy_dynamic_module_type_http_filter_skippable_hook_ResponseBody = 0x8,
+  envoy_dynamic_module_type_http_filter_skippable_hook_ResponseTrailers = 0x10,
+  envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete = 0x20,
+} envoy_dynamic_module_type_http_filter_skippable_hook;
+
 // =============================================================================
 // HTTP Filter Event Hooks
 // =============================================================================
@@ -1362,7 +1377,8 @@ envoy_dynamic_module_on_http_filter_request_headers(
 
 /**
  * envoy_dynamic_module_on_http_filter_request_body is called when a new data frame of the HTTP
- * request body is received.
+ * request body is received. Envoy does not call it for a filter whose configuration disables it
+ * through envoy_dynamic_module_callback_http_filter_config_disable_hooks.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1378,7 +1394,8 @@ envoy_dynamic_module_on_http_filter_request_body(
 
 /**
  * envoy_dynamic_module_on_http_filter_request_trailers is called when the HTTP request trailers are
- * received.
+ * received. Envoy does not call it for a filter whose configuration disables it through
+ * envoy_dynamic_module_callback_http_filter_config_disable_hooks.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1394,7 +1411,8 @@ envoy_dynamic_module_on_http_filter_request_trailers(
 
 /**
  * envoy_dynamic_module_on_http_filter_response_headers is called when the HTTP response headers are
- * received.
+ * received. Envoy does not call it for a filter whose configuration disables it through
+ * envoy_dynamic_module_callback_http_filter_config_disable_hooks.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1411,7 +1429,8 @@ envoy_dynamic_module_on_http_filter_response_headers(
 
 /**
  * envoy_dynamic_module_on_http_filter_response_body is called when a new data frame of the HTTP
- * response body is received.
+ * response body is received. Envoy does not call it for a filter whose configuration disables it
+ * through envoy_dynamic_module_callback_http_filter_config_disable_hooks.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1428,7 +1447,8 @@ envoy_dynamic_module_on_http_filter_response_body(
 
 /**
  * envoy_dynamic_module_on_http_filter_response_trailers is called when the HTTP response trailers
- * are received.
+ * are received. Envoy does not call it for a filter whose configuration disables it through
+ * envoy_dynamic_module_callback_http_filter_config_disable_hooks.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1445,6 +1465,8 @@ envoy_dynamic_module_on_http_filter_response_trailers(
 /**
  * envoy_dynamic_module_on_http_filter_stream_complete is called when the HTTP stream is complete.
  * This is called before envoy_dynamic_module_on_http_filter_destroy and access logs are flushed.
+ * Envoy does not call it for a filter whose configuration disables it through
+ * envoy_dynamic_module_callback_http_filter_config_disable_hooks.
  *
  * Unlike envoy_dynamic_module_on_http_filter_destroy, this can run while another event hook of the
  * same filter is on the stack, because a hook that ends the stream completes it inline.
@@ -2246,6 +2268,49 @@ envoy_dynamic_module_type_load_shed_point_envoy_ptr
 envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer name);
+
+// ------------------------- Disabling event hooks -----------------------------
+
+/**
+ * envoy_dynamic_module_callback_http_filter_config_disable_hooks is called by the module during
+ * envoy_dynamic_module_on_http_filter_config_new to tell Envoy not to call some per-stream event
+ * hooks for every HTTP filter created from that configuration. One module can serve many
+ * configurations, so each configuration disables its own hooks. A call adds its hooks to those
+ * that the configuration's earlier calls disabled.
+ *
+ * Envoy does not call a disabled hook. It goes on with the stream as if the hook had returned
+ * Continue, so a configuration may only disable a hook whose implementation always returns Continue
+ * and does nothing else. Disabling any other hook silently drops its work, such as changing the
+ * response headers, reading or buffering a body, or the end of stream that the response headers,
+ * request and response body and request and response trailers hooks report. A configuration that
+ * disables envoy_dynamic_module_on_http_filter_stream_complete learns that the stream ended only
+ * from envoy_dynamic_module_on_http_filter_destroy. The module still exports every hook it
+ * disables, since Envoy resolves them when it loads the configuration.
+ *
+ * A disabled hook continues its direction as a hook that returns Continue does, so a filter that
+ * can stop a direction, such as one whose request headers hook waits for a callout, must not
+ * disable that direction's later hooks. The hooks stay disabled for every filter of the
+ * configuration, whatever per-route configuration the filter resolves.
+ *
+ * This must be called on the main thread while envoy_dynamic_module_on_http_filter_config_new runs.
+ * A call at any other time disables nothing and returns false, and a call off the main thread also
+ * reports an Envoy bug. A call whose hooks hold a bit that this Envoy's
+ * envoy_dynamic_module_type_http_filter_skippable_hook does not define also disables nothing and
+ * returns false, and Envoy logs it, so a module built against a newer header learns that this
+ * Envoy keeps calling those hooks. A module that calls this needs an Envoy that defines it, as
+ * with every callback.
+ *
+ * @param filter_config_envoy_ptr is the pointer to the DynamicModuleHttpFilterConfig object that
+ * envoy_dynamic_module_on_http_filter_config_new received.
+ * @param hooks is the bitwise OR of the envoy_dynamic_module_type_http_filter_skippable_hook values
+ * of the hooks to disable.
+ * @return true if Envoy accepted the call, including for 0, and false if it refused the call and
+ * disabled none of the hooks, because envoy_dynamic_module_on_http_filter_config_new had returned,
+ * the call was made off the main thread or hooks holds a bit this Envoy does not define.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_http_filter_config_disable_hooks(
+    envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr, uint64_t hooks);
 
 // ---------------------- HTTP Header/Trailer callbacks ------------------------
 
@@ -4181,6 +4246,16 @@ bool envoy_dynamic_module_callback_http_span_get_trace_id(
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_span_get_span_id(
     envoy_dynamic_module_type_span_envoy_ptr span, envoy_dynamic_module_type_envoy_buffer* result);
+
+/**
+ * envoy_dynamic_module_callback_http_span_is_sampled returns whether the span is sampled.
+ *
+ * @param span is the pointer to the span (either active span or child span).
+ * @return true if the span is sampled, false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_http_span_is_sampled(
+    envoy_dynamic_module_type_span_envoy_ptr span);
 
 /**
  * envoy_dynamic_module_callback_http_span_spawn_child creates a child span with the given

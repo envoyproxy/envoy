@@ -58,6 +58,36 @@ This extension emits the following statistics:
    no_metadata, Counter, Metadata key is absent from the import location.
 
 
+.. _config_internal_listener_close_details:
+
+Close details
+-------------
+
+When an internal listener closes a connection, the client side reports the local close reason and upstream transport
+failure reason set by the internal listener's network filters as its transport failure reason:
+``internal_listener_close:<local close reason>|internal_listener_upstream_failure:<upstream transport failure reason>``,
+omitting empty fields. Nothing is reported for closes initiated by the client side, or if the client side connection has
+a failure reason of its own, e.g. from its transport socket.
+
+An HTTP router using the internal listener as its upstream reports this reason in ``%UPSTREAM_TRANSPORT_FAILURE_REASON%``
+and its response code details, e.g. ``upstream_reset_before_response_started{connection_termination|<reason>}`` (it is
+omitted from the 503 response body by default while ``hide_transport_failure_reason_in_response_body`` is enabled).
+
+For :ref:`tcp_proxy <config_network_filters_tcp_proxy>`, a failure before the upstream connection is established has two
+shapes depending on when ``tcp_proxy`` closes the internal connection:
+
+* **Synchronous close during accept** (no route, no healthy upstream, or resource limit exceeded): the client side fails
+  to connect before sending the request, and the router reports a connection pool failure, e.g.
+  ``upstream_reset_before_response_started{remote_connection_failure|...}``.
+* **Asynchronous connect or tunnel failure** (e.g. the upstream rejects the CONNECT request, refuses the connection, or
+  times out): ``tcp_proxy`` closes the connection with ``tcp_initializion_failure:0`` (where ``0`` is
+  ``UpstreamFailureReason::ConnectFailed``), so the router reports e.g.
+  ``upstream_reset_before_response_started{connection_termination|internal_listener_close:tcp_initializion_failure:0|internal_listener_upstream_failure:tunnel_response:<status>}``.
+
+``tcp_proxy`` uses ``tcp_initializion_failure:`` only if it never established its upstream connection (so no client data
+reached the upstream), and clears any earlier connect failure reason once an upstream connection is established.
+
+
 Endpoint disambiguation
 -----------------------
 
