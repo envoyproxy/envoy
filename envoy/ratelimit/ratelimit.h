@@ -150,12 +150,12 @@ public:
    * policy into multiple descriptors. Callers pass an empty ``entry_tuples`` vector; each appended
    * tuple is combined with the entries produced by the other actions in the same policy.
    *
-   * Implementations should emit distinct tuples containing entries with non-empty keys. Any
-   * entries with empty keys are dropped during combination, and duplicate resulting descriptors
-   * are deduplicated by the caller. Each policy enforces a per-policy cap on cartesian expansion
-   * (currently 64 descriptors), checked before empty-key collapsing and deduplication; exceeding
-   * the cap logs a warning and aborts descriptor generation for this policy. Returning ``false``
-   * or returning ``true`` without appending any tuple also aborts descriptor generation for this
+   * Implementations should emit distinct tuples containing entries with non-empty keys. Callers do
+   * not deduplicate resulting descriptors, so duplicates are evaluated as emitted (which may charge
+   * quota more than once). Any entries with empty keys are dropped during combination. Each policy
+   * enforces a per-policy cap on cartesian expansion (currently 64 descriptors); exceeding the cap
+   * logs a warning and aborts descriptor generation for this policy. Returning ``false`` or
+   * returning ``true`` without appending any tuple also aborts descriptor generation for this
    * policy.
    *
    * The default implementation delegates to ``populateDescriptor()``: returning ``false`` aborts

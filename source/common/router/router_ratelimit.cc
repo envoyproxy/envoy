@@ -16,26 +16,10 @@
 #include "source/common/protobuf/utility.h"
 #include "source/common/runtime/runtime_features.h"
 
-#include "absl/container/flat_hash_set.h"
-#include "absl/hash/hash.h"
-
 namespace Envoy {
 namespace Router {
 
 namespace {
-
-struct DescriptorEntriesPtrHash {
-  size_t operator()(const RateLimit::DescriptorEntries* entries) const {
-    return absl::HashOf(*entries);
-  }
-};
-
-struct DescriptorEntriesPtrEq {
-  bool operator()(const RateLimit::DescriptorEntries* lhs,
-                  const RateLimit::DescriptorEntries* rhs) const {
-    return *lhs == *rhs;
-  }
-};
 
 void appendNonEmptyEntries(RateLimit::DescriptorEntries& dst,
                            const RateLimit::DescriptorEntries& src) {
@@ -109,26 +93,6 @@ bool populateDescriptorEntries(const std::vector<RateLimit::DescriptorProducerPt
       }
     }
     expanded_entries = std::move(next_expanded);
-  }
-
-  // Deduplicate resulting descriptors (preserving order) when fan-out produced multiple entries
-  // so duplicate or empty-key-collapsed tuples do not charge quota multiple times.
-  if (expanded_entries.size() > 1) {
-    absl::flat_hash_set<const RateLimit::DescriptorEntries*, DescriptorEntriesPtrHash,
-                        DescriptorEntriesPtrEq>
-        seen;
-    seen.reserve(expanded_entries.size());
-    size_t write_idx = 0;
-    for (size_t read_idx = 0; read_idx < expanded_entries.size(); ++read_idx) {
-      if (!seen.contains(&expanded_entries[read_idx])) {
-        if (write_idx != read_idx) {
-          expanded_entries[write_idx] = std::move(expanded_entries[read_idx]);
-        }
-        seen.insert(&expanded_entries[write_idx]);
-        ++write_idx;
-      }
-    }
-    expanded_entries.resize(write_idx);
   }
 
   return true;

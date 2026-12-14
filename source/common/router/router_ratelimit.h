@@ -310,7 +310,7 @@ constexpr size_t MaxDescriptorsPerPolicy = 64;
 
 /**
  * Evaluates a sequence of rate limit actions and expands any multi-tuple producers into
- * deduplicated descriptor-entry lists (capped at ``MaxDescriptorsPerPolicy``).
+ * descriptor-entry lists (capped at ``MaxDescriptorsPerPolicy``).
  *
  * @return true if descriptor generation succeeded, false if any action aborted or the fan-out cap
  *         was exceeded (in which case ``expanded_entries`` is cleared).

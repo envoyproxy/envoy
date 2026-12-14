@@ -2563,42 +2563,6 @@ actions:
   EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"model", "m2"}}), descriptors_[1].entries_);
 }
 
-TEST_F(RateLimitPolicyTest, MultiTupleFanOutDeduplicatesIdenticalAndCollapsedTuples) {
-  const std::string yaml = R"EOF(
-actions:
-- generic_key:
-    descriptor_key: tenant
-    descriptor_value: acme
-- extension:
-    name: test.multi_tuple_producer
-    typed_config:
-      "@type": type.googleapis.com/google.protobuf.Struct
-  )EOF";
-
-  MultiTupleDescriptorFactory factory("test.multi_tuple_producer", {
-                                                                       {{"model", "m1"}},
-                                                                       {{"", "collapsed-1"}},
-                                                                       {{"model", "m2"}},
-                                                                       {{"model", "m1"}},
-                                                                       {{"", "collapsed-2"}},
-                                                                       {{"model", "m3"}},
-                                                                   });
-  Registry::InjectFactory<Envoy::RateLimit::DescriptorProducerFactory> registration(factory);
-  setupTest(yaml);
-  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
-
-  // Order-preserving deduplication (including shifting unique entries after duplicates):
-  // m1, collapsed (tenant only), m2, m3.
-  ASSERT_EQ(4, descriptors_.size());
-  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"tenant", "acme"}, {"model", "m1"}}),
-            descriptors_[0].entries_);
-  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"tenant", "acme"}}), descriptors_[1].entries_);
-  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"tenant", "acme"}, {"model", "m2"}}),
-            descriptors_[2].entries_);
-  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"tenant", "acme"}, {"model", "m3"}}),
-            descriptors_[3].entries_);
-}
-
 TEST_F(RateLimitPolicyTest, MultiTupleFanOutExceedingCapLogsWarningAndAborts) {
   const std::string yaml = R"EOF(
 actions:
