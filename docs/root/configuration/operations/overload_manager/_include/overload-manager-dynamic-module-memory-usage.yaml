@@ -1,0 +1,17 @@
+overload_manager:
+  resource_monitors:
+  - name: "my_module_memory"
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor
+      dynamic_module_config:
+        name: "my_module"
+        do_not_close: true
+        memory_limit_bytes: 1073741824
+      memory_usage: {}
+  loadshed_points:
+  - name: "my_module.start_work"
+    triggers:
+    - name: "my_module_memory"
+      scaled:
+        scaling_threshold: 0.75
+        saturation_threshold: 0.9

@@ -1,0 +1,11 @@
+overload_manager:
+  resource_monitors:
+  - name: "my_module_memory"
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor
+      dynamic_module_config:
+        name: "my_module"
+      resource_monitor_name: "memory"
+      resource_monitor_config:
+        "@type": type.googleapis.com/google.protobuf.StringValue
+        value: "1073741824"
