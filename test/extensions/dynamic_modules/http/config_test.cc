@@ -438,7 +438,7 @@ TEST_F(DynamicModuleFilterConfigTest, RemoteSourceFetchSuccessAppliesMemoryLimit
   bool found = false;
   for (const Extensions::DynamicModules::LoadedModule& module :
        Extensions::DynamicModules::loadedModules()) {
-    if (module.name == "remote_memory") {
+    if (module.description.name == "remote_memory") {
       found = true;
       EXPECT_EQ(64U << 20, module.memory_limit_bytes);
     }
