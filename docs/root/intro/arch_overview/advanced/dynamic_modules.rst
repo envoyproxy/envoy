@@ -255,8 +255,10 @@ modules whose names give the same tag. Setting ``name`` keeps the series stable 
 file changes. A remote module without a ``name`` gets a series for each SHA-256, since its cached
 file is named after it. A module built with the Rust SDK reports these statistics once it passes its
 ``TrackingAllocator`` to ``memory::report_memory_usage``. A module built with the Go SDK reports
-them once it imports the ``memory`` package of the SDK, which reports the objects on its Go heap and
-its goroutine stacks as its reserved bytes, and no refused allocations.
+them once it imports
+``github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/memory``, which reports the
+memory that the Go runtime of the module holds as its reserved bytes, including the free heap that
+the runtime keeps until it returns it to the operating system, and no refused allocations.
 
 .. csv-table::
   :header: Name, Type, Description

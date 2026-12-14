@@ -6,5 +6,5 @@ reports them for every loaded module in the ``dynamic_modules.memory.reserved_by
 configured ``name`` of the module or else its file name, and refreshed at the bootstrap
 ``stats_flush_interval``. In the Rust SDK, a module passes its ``TrackingAllocator``, or another
 ``MemoryUsageSource``, to ``memory::report_memory_usage``. In the Go SDK, a module imports the
-``memory`` package, which exports the event hook and reports the objects on the Go heap and the
-goroutine stacks of the module, read from ``runtime/metrics``, as its reserved bytes.
+``memory`` package to report the memory that its Go runtime holds, including the free heap that the
+runtime keeps until it returns it to the operating system.
