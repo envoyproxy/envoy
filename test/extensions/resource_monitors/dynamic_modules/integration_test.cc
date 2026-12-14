@@ -23,6 +23,8 @@ constexpr char MemoryAllocatedBytesStat[] =
     "dynamic_modules.memory.allocated_bytes.module_name.memory_tracking_integration_test";
 constexpr char MemoryRefusedAllocationsStat[] =
     "dynamic_modules.memory.refused_allocations.module_name.memory_tracking_integration_test";
+constexpr char MemoryLimitBytesStat[] =
+    "dynamic_modules.memory.limit_bytes.module_name.memory_tracking_integration_test";
 
 class DynamicModuleResourceMonitorIntegrationTest
     : public testing::TestWithParam<Network::Address::IpVersion>,
@@ -52,11 +54,14 @@ public:
                               resource_monitor_config, overload_manager_fields);
   }
 
+  // Loads the module of the monitor with the given memory_limit_bytes, unless it is empty.
   void initializeOverloadManager(const std::string& module_name,
                                  const std::string& resource_monitor_name,
                                  const std::string& resource_monitor_config,
-                                 const std::string& overload_manager_fields) {
-    const std::string yaml = absl::StrCat(R"EOF(
+                                 const std::string& overload_manager_fields,
+                                 const std::string& memory_limit_bytes = "") {
+    const std::string yaml = absl::StrCat(
+        R"EOF(
 refresh_interval: 0.01s
 resource_monitors:
 - name: dynamic_module_monitor
@@ -64,14 +69,16 @@ resource_monitors:
     "@type": type.googleapis.com/envoy.extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor
     dynamic_module_config:
       name: )EOF",
-                                          module_name, R"EOF(
-      do_not_close: true
+        module_name, R"EOF(
+      do_not_close: true)EOF",
+        memory_limit_bytes.empty() ? "" : "\n      memory_limit_bytes: ", memory_limit_bytes,
+        R"EOF(
     resource_monitor_name: )EOF",
-                                          resource_monitor_name, R"EOF(
+        resource_monitor_name, R"EOF(
     resource_monitor_config:
       "@type": type.googleapis.com/google.protobuf.StringValue
       value: ")EOF",
-                                          resource_monitor_config, "\"\n", overload_manager_fields);
+        resource_monitor_config, "\"\n", overload_manager_fields);
     const auto overload_manager =
         TestUtility::parseYaml<envoy::config::overload::v3::OverloadManager>(yaml);
     config_helper_.addConfigModifier(
@@ -99,12 +106,14 @@ resource_monitors:
     codec_client_->close();
   }
 
-  // Monitors the memory of the given module with the given configuration of its memory monitor.
-  // The HTTP filter of the same module answers every request, so that the filters and the resource
+  // Monitors the memory of the given module with the given configuration of its memory monitor,
+  // and loads the module of the monitor with the given memory_limit_bytes, unless it is empty. The
+  // HTTP filter of the same module answers every request, so that the filters and the resource
   // monitor share the module and its allocator. Statistics flush every 100 ms, which also refreshes
   // the dynamic_modules.memory statistics.
   void initializeMemoryMonitor(const std::string& module_name,
-                               const std::string& resource_monitor_config) {
+                               const std::string& resource_monitor_config,
+                               const std::string& memory_limit_bytes = "") {
     config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
       bootstrap.mutable_stats_flush_interval()->set_nanos(100 * 1000 * 1000);
     });
@@ -117,7 +126,8 @@ typed_config:
   filter_name: memory
 )EOF",
                                              module_name));
-    initializeOverloadManager(module_name, "memory", resource_monitor_config, "");
+    initializeOverloadManager(module_name, "memory", resource_monitor_config, "",
+                              memory_limit_bytes);
   }
 
   // Sends a request with the given header to the HTTP filter of the module and expects the reply to
@@ -205,7 +215,7 @@ loadshed_points:
 }
 
 TEST_P(DynamicModuleResourceMonitorIntegrationTest, ReportsMemoryRetainedByFilters) {
-  initializeMemoryMonitor("memory_tracking_integration_test", "1048576");
+  initializeMemoryMonitor("memory_tracking_integration_test", "1048576 remove_limit");
 
   expectReply("x-retain-bytes", "786432", "200");
   test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Ge(75));
@@ -219,7 +229,8 @@ TEST_P(DynamicModuleResourceMonitorIntegrationTest, ReportsMemoryRetainedByFilte
 }
 
 TEST_P(DynamicModuleResourceMonitorIntegrationTest, RefusesMemoryBeyondHardLimit) {
-  initializeMemoryMonitor("memory_tracking_integration_test", "1048576 2097152");
+  initializeMemoryMonitor("memory_tracking_integration_test", "1048576", "2097152");
+  test_server_->waitForGauge(MemoryLimitBytesStat, Eq(2097152));
 
   // The budget does not refuse allocations, so the module can retain more than it.
   expectReply("x-retain-bytes", "1572864", "200");
