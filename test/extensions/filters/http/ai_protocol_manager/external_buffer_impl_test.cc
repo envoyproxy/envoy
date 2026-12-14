@@ -120,7 +120,7 @@ TEST_F(InMemoryExternalBufferTest, AllPendingWritesCancelledOnDestruction) {
 }
 
 // The read callback runs on-stack, before read() returns -- the synchronous
-// completion the BufferManager relies on for its re-entrant replay burst.
+// completion PayloadReader and ChainWriter tolerate during a replay burst.
 TEST_F(InMemoryExternalBufferTest, ReadInvokesCallbackBeforeReturning) {
   buffer_.write(std::make_unique<Buffer::OwnedImpl>("0123456789"), false,
                 [](ExternalBufferStatus) {});

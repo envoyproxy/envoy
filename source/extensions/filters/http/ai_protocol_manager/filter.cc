@@ -1,6 +1,8 @@
 #include "source/extensions/filters/http/ai_protocol_manager/filter.h"
 
+#include <algorithm>
 #include <memory>
+#include <utility>
 
 #include "envoy/common/exception.h"
 #include "envoy/data/ai/v3/token_usage.pb.h"
@@ -9,17 +11,24 @@
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/utility.h"
 #include "source/common/config/utility.h"
+#include "source/common/coroutine/dispatcher_executor.h"
+#include "source/common/coroutine/launch.h"
 #include "source/common/grpc/common.h"
 #include "source/common/http/header_utility.h"
 #include "source/common/http/headers.h"
 #include "source/common/http/utility.h"
 #include "source/common/protobuf/utility.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter_state.h"
+#include "source/extensions/filters/http/ai_protocol_manager/api_bindings.h"
+#include "source/extensions/filters/http/ai_protocol_manager/chain_writer.h"
 #include "source/extensions/filters/http/ai_protocol_manager/filter_chain_bridge.h"
 #include "source/extensions/filters/http/ai_protocol_manager/filter_manager.h"
+#include "source/extensions/filters/http/ai_protocol_manager/ingestion_buffer_manager.h"
 #include "source/extensions/filters/http/ai_protocol_manager/llm_protocol_adapter.h"
 #include "source/extensions/filters/http/ai_protocol_manager/schema.h"
+#include "source/extensions/filters/http/ai_protocol_manager/stream_payload.h"
 
+#include "absl/status/status.h"
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
@@ -204,6 +213,11 @@ FilterConfig::FilterConfig(
       inline_string_threshold_bytes_(PROTOBUF_GET_WRAPPED_OR_DEFAULT(
           proto.request_handling().limits(), inline_string_threshold_bytes,
           JsonWithExtBufParser::kDefaultInlineStringThresholdBytes)),
+      max_in_memory_bytes_(
+          proto.request_handling().limits().has_max_in_memory_bytes()
+              ? std::optional<uint32_t>(
+                    proto.request_handling().limits().max_in_memory_bytes().value())
+              : std::nullopt),
       token_usage_enabled_(proto.response_handling().has_token_usage()),
       include_unconfigured_routes_(
           proto.response_handling().token_usage().include_unconfigured_routes()),
@@ -257,23 +271,22 @@ absl::StatusOr<FilterConfigSharedPtr> FilterConfig::create(
 }
 
 void AiProtocolManagerFilter::onDestroy() {
-  if (decode_bridge_ != nullptr) {
-    // Detach the bridge first so all registered BufferManagers on this path are detached and
-    // their callbacks disarmed before cancelling coroutines in filter_manager_.
-    decode_bridge_->detachFromFilterChain();
-  }
-  if (decode_manager_ != nullptr) {
-    decode_manager_->onDestroy();
+  if (std::optional<Coroutine::DetachedHandle> handle = std::move(passthrough_handle_);
+      handle.has_value()) {
+    handle->cancel();
   }
   if (encode_bridge_ != nullptr) {
     encode_bridge_->detachFromFilterChain();
   }
-  if (encode_manager_ != nullptr) {
-    encode_manager_->onDestroy();
-  }
   if (filter_manager_ != nullptr) {
     filter_manager_->cancel();
   }
+  if (decode_bridge_ != nullptr) {
+    // Detach the bridge so all registered IngestionBufferManagers on this path are detached and
+    // their callbacks disarmed.
+    decode_bridge_->detachFromFilterChain();
+  }
+  decode_reader_.reset();
 }
 
 Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHeaderMap& headers,
@@ -294,54 +307,110 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHe
 
   // Copy what the route declared; see the note on route_has_request_ for why the
   // config is not held by pointer.
-  if (const RouteConfig* route_config =
-          Http::Utility::resolveMostSpecificPerFilterConfig<RouteConfig>(decoder_callbacks_);
-      route_config != nullptr) {
+  const RouteConfig* route_config =
+      Http::Utility::resolveMostSpecificPerFilterConfig<RouteConfig>(decoder_callbacks_);
+  if (route_config != nullptr) {
     route_has_request_ = route_config->hasRequest();
     request_protocol_ = route_config->requestProtocol();
     route_response_protocol_ = route_config->responseProtocol();
     route_request_binding_ = route_config->requestBinding();
     route_response_binding_ = route_config->responseBinding();
-    if (route_has_request_) {
-      if (const LLMProtocol declared =
-              RequestLlmProtocol::fromFilterState(*decoder_callbacks_->streamInfo().filterState());
-          declared != LLMProtocol::Unspecified) {
-        request_protocol_ = declared;
-      }
-      // The route's binding is how its clients carry the route's API, so it lapses for another.
-      if (request_protocol_ != route_config->requestProtocol()) {
-        route_request_binding_ = nullptr;
-      }
-      ENVOY_LOG(debug, "ai_protocol_manager: AI endpoint with request API {}",
-                llmProtocolName(request_protocol_));
-    }
   }
 
-  // A declared AI endpoint is parsed strictly. Any other route is parsed only if
-  // the filter opted into parsing unconfigured routes, and only for a request
-  // that can be held to end of stream without stalling it.
-  // TODO(penguingao): on a best-effort parse failure, release the held headers
-  // and buffered body immediately and pass the remainder through unbuffered,
-  // rather than buffering to end-of-stream.
+  // Check if an earlier filter set the request API in filter state. It overrides a
+  // route-level API, or marks the request as an AI endpoint on unconfigured routes.
+  StreamInfo::FilterState& filter_state = *decoder_callbacks_->streamInfo().filterState();
+  const LLMProtocol named = RequestLlmProtocol::fromFilterState(filter_state);
+  if (route_has_request_) {
+    if (named != LLMProtocol::Unspecified) {
+      request_protocol_ = named;
+    } else if (request_protocol_ != LLMProtocol::Unspecified) {
+      // Write the route's API to filter state so an upstream filter chain instance
+      // (which cannot access per-route config) can still read the client's API.
+      filter_state.setData(FilterStateKeys::LlmProtocolRequest,
+                           std::make_shared<RequestLlmProtocol>(request_protocol_),
+                           StreamInfo::FilterState::LifeSpan::FilterChain);
+    }
+    // The route's binding is how its clients carry the route's API, so it lapses for another.
+    if (request_protocol_ != route_config->requestProtocol()) {
+      route_request_binding_ = nullptr;
+    }
+    ENVOY_LOG(debug, "ai_protocol_manager: AI endpoint with request API {}",
+              llmProtocolName(request_protocol_));
+  } else if (named != LLMProtocol::Unspecified && canHoldRequest(headers)) {
+    // Filter state alone marks the request as an AI endpoint (for dynamic classifiers
+    // or upstream filter chains), provided the request can be buffered without stalling.
+    route_has_request_ = true;
+    request_protocol_ = named;
+    ENVOY_LOG(debug, "ai_protocol_manager: AI endpoint with request API {} from filter state",
+              llmProtocolName(request_protocol_));
+  }
+
+  // Declared AI endpoints are parsed strictly; other routes are only parsed if
+  // parse_unconfigured_routes is enabled and the request can be buffered without stalling.
+  // TODO(penguingao): on best-effort parse failure, flush buffered headers/body immediately
+  // and stream the rest through instead of buffering until end-of-stream.
   if (!isAiEndpoint() && (!config_->parseUnconfiguredRoutes() || !canHoldRequest(headers))) {
     ENVOY_LOG(trace, "ai_protocol_manager: route has no payload to inspect, passing through");
     return Http::FilterHeadersStatus::Continue;
   }
 
+  // Resolve the client binding once for every AI filter, failing fast on unparseable filter state.
+  absl::StatusOr<LlmBindingConstSharedPtr> named_binding =
+      LlmBindingObject::fromFilterState(filter_state, FilterStateKeys::BindingRequest);
+  if (!named_binding.ok()) {
+    ENVOY_LOG(debug, "ai_protocol_manager: rejecting request: filter state `{}`: {}",
+              FilterStateKeys::BindingRequest, named_binding.status().message());
+    config_->stats().request_binding_error_.inc();
+    payload_rejected_ = true;
+    decoder_callbacks_->sendLocalReply(
+        Http::Code::InternalServerError,
+        absl::StrCat("ai_protocol_manager: filter state `", FilterStateKeys::BindingRequest,
+                     "`: ", named_binding.status().message()),
+        nullptr, std::nullopt, "ai_protocol_manager_invalid_request_binding");
+    return Http::FilterHeadersStatus::StopIteration;
+  }
+  if (*named_binding != nullptr) {
+    request_binding_ = *std::move(named_binding);
+  } else if (route_request_binding_ != nullptr) {
+    request_binding_ = route_request_binding_;
+    // Mirror LlmProtocolRequest so an upstream instance without route config sees the binding.
+    filter_state.setData(FilterStateKeys::BindingRequest,
+                         std::make_shared<LlmBindingObject>(route_request_binding_),
+                         StreamInfo::FilterState::LifeSpan::FilterChain);
+  }
+
   JsonWithExtBufParser::Config parser_config;
   parser_config.inline_string_threshold_bytes = inlineStringThresholdBytes();
   request_parser_ = std::make_unique<JsonWithExtBufParser>(parser_config);
+  const uint64_t decoder_limit = decoder_callbacks_->decoderBufferLimit();
+  uint64_t max_in_memory_bytes = decoder_limit;
+  uint64_t bridge_buffer_limit = decoder_limit;
+  if (const std::optional<uint32_t> configured = config_->maxInMemoryBytes();
+      configured.has_value()) {
+    const uint64_t limit = *configured;
+    max_in_memory_bytes = decoder_limit > 0 ? std::min(limit, decoder_limit) : limit;
+    if (limit > 0) {
+      // Cap ingest back-pressure at twice the spill threshold (up to decoder_limit) so
+      // double-buffering (one write in flight while the next chunk accumulates) stays bounded
+      // without tripping back-pressure on every chunk.
+      const uint64_t double_limit = 2 * limit;
+      bridge_buffer_limit =
+          decoder_limit > 0 ? std::min(double_limit, decoder_limit) : double_limit;
+    }
+  }
   // Built here, not at setDecoderFilterCallbacks(), so a pass-through stream pays
   // for none of it: constructing it subscribes to upstream watermarks and claims
   // a schedulable callback.
-  decode_bridge_ =
-      std::make_unique<DecoderFilterChainBridge>(*decoder_callbacks_, config_->stats());
-  // A request small enough that the chain would have buffered it anyway is held in memory and
-  // replayed from there, so it costs no storage IO at all. Past that the chain would have pushed
-  // back, which is exactly the point at which offloading starts to pay for itself.
-  decode_manager_ = std::make_shared<BufferManager>(
-      BufferManager::Config{decoder_callbacks_->decoderBufferLimit()}, config_->bufferFactory(),
-      *decode_bridge_);
+  decode_bridge_ = std::make_unique<DecoderFilterChainBridge>(*decoder_callbacks_, config_->stats(),
+                                                              bridge_buffer_limit);
+  // A request small enough to stay within the in-memory threshold (the stream's decoder buffer
+  // limit by default, or the configured max_in_memory_bytes cap) is held in memory and forwarded
+  // from there without storage IO. Past that point it spills to the external buffer.
+  decode_ingester_ =
+      std::make_unique<IngestionBufferManager>(IngestionBufferManager::Config{max_in_memory_bytes},
+                                               config_->bufferFactory(), *decode_bridge_);
+  decode_writer_ = std::make_unique<ChainWriter>(*decode_bridge_);
 
   // Pin the headers so routing and admission filters do not act on them before
   // the payload is offloaded. decodeData() still fires while iteration is stopped
@@ -404,6 +473,7 @@ bool AiProtocolManagerFilter::feedParser(const Buffer::Instance& data, bool end_
   if (end_stream) {
     request_json_ = request_parser_->takeDocument();
     request_parser_.reset();
+    request_parsed_ = true;
     config_->stats().request_parsed_.inc();
   }
   return true;
@@ -413,51 +483,54 @@ void AiProtocolManagerFilter::rejectInvalidPayload(const absl::Status& status) {
   ENVOY_LOG(debug, "ai_protocol_manager: rejecting request: {}", status.message());
   payload_rejected_ = true;
   request_parser_.reset();
+  if (decode_bridge_ != nullptr) {
+    decode_bridge_->detachFromFilterChain();
+  }
+  decode_reader_.reset();
   decoder_callbacks_->sendLocalReply(Http::Code::BadRequest, status.message(), nullptr,
                                      std::nullopt, "ai_protocol_manager_invalid_json");
 }
 
 Http::FilterDataStatus AiProtocolManagerFilter::decodeData(Buffer::Instance& data,
                                                            bool end_stream) {
-  if (decode_manager_ == nullptr) {
-    // decodeHeaders() decided this stream is none of our business.
-    return Http::FilterDataStatus::Continue;
-  }
-  if (payload_rejected_) {
+  if (decodeRejected()) {
     // Already terminated by the local reply; drop whatever is still in flight.
     return Http::FilterDataStatus::StopIterationNoBuffer;
   }
-
-  if (request_parser_ != nullptr) {
-    // The framing promised a body but no byte of one arrived -- a chunked request
-    // whose only chunk is the terminator, or an empty terminal DATA frame. There
-    // is no payload to validate, so the request passes through, the same as one
-    // that ended on its headers. The parser has been fed nothing exactly when the
-    // manager has been given nothing, since every frame reaches both.
-    if (end_stream && data.length() == 0 && decode_manager_->empty()) {
-      request_parser_.reset();
-    } else if (!feedParser(data, end_stream)) {
-      return Http::FilterDataStatus::StopIterationNoBuffer;
-    }
+  if (decode_ingester_ == nullptr) {
+    // decodeHeaders() decided this stream is none of our business.
+    return Http::FilterDataStatus::Continue;
   }
 
-  decode_manager_->onData(data, end_stream);
+  // The framing promised a body but no byte of one arrived -- a chunked request
+  // whose only chunk is the terminator, or an empty terminal DATA frame. There
+  // is no payload to validate or forward, so let the headers and terminal frame flow.
+  if (end_stream && data.length() == 0 && decode_ingester_->empty()) {
+    request_parser_.reset();
+    return Http::FilterDataStatus::Continue;
+  }
+
+  if (request_parser_ != nullptr && !feedParser(data, end_stream)) {
+    return Http::FilterDataStatus::StopIterationNoBuffer;
+  }
+
+  decode_ingester_->onData(data, end_stream);
   if (end_stream) {
     finalizeDecode(/*has_trailers=*/false);
   }
-  // Hold the chain here; the BufferManager replays the payload once told to.
+  // Hold the chain here until the payload is forwarded into decode_writer_.
   return Http::FilterDataStatus::StopIterationNoBuffer;
 }
 
 Http::FilterTrailersStatus AiProtocolManagerFilter::decodeTrailers(Http::RequestTrailerMap&) {
-  if (decode_manager_ == nullptr) {
-    return Http::FilterTrailersStatus::Continue;
-  }
-  if (payload_rejected_) {
+  if (decodeRejected()) {
     return Http::FilterTrailersStatus::StopIteration;
   }
-  // A trailer-only request (no body) has nothing to replay; let the trailers flow.
-  if (decode_manager_->empty()) {
+  if (decode_ingester_ == nullptr) {
+    return Http::FilterTrailersStatus::Continue;
+  }
+  // A trailer-only request (no body) has nothing to forward; let the trailers flow.
+  if (decode_ingester_->empty()) {
     return Http::FilterTrailersStatus::Continue;
   }
 
@@ -471,43 +544,60 @@ Http::FilterTrailersStatus AiProtocolManagerFilter::decodeTrailers(Http::Request
   }
 
   finalizeDecode(/*has_trailers=*/true);
-  // Hold the trailers behind the replayed body until the replay-done callback
+  // Hold the trailers behind the forwarded body until the completion callback
   // above releases them.
   return Http::FilterTrailersStatus::StopIteration;
 }
 
 void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
-  decode_manager_->endStream();
+  decode_ingester_->endStream();
+  if (decodeRejected()) {
+    // A synchronous ExternalBuffer::write() failure during the terminal onData() or endStream()
+    // already sent the 500 local reply via DecoderFilterChainBridge::onUnrecoverableError().
+    return;
+  }
+  decode_reader_ = IngestionBufferManager::exportPayloadReader(std::move(decode_ingester_));
   auto on_complete = [this, has_trailers](absl::Status status) {
+    if (decodeRejected()) {
+      return;
+    }
     if (!status.ok()) {
-      ENVOY_LOG(error, "ai_protocol_manager: replay failed: {}", status.message());
-      if (!payload_rejected_) {
+      if (absl::IsCancelled(status)) {
+        return;
+      }
+      ENVOY_LOG(error, "ai_protocol_manager: request pipeline failed: {}", status.message());
+      if (absl::IsDataLoss(status) && decode_bridge_ != nullptr) {
+        decode_bridge_->notifyUnrecoverableError();
+      } else {
         payload_rejected_ = true;
+        if (decode_bridge_ != nullptr) {
+          decode_bridge_->detachFromFilterChain();
+        }
+        decode_reader_.reset();
         decoder_callbacks_->sendLocalReply(Http::Code::BadGateway, status.message(), nullptr,
                                            std::nullopt, "ai_protocol_manager_replay_error");
       }
       return;
     }
     if (has_trailers) {
-      // Body fully replayed; release the held trailers (they carry END_STREAM) so
+      // Body fully forwarded; release the held trailers (they carry END_STREAM) so
       // they follow the body in order.
       decoder_callbacks_->continueDecoding();
     } else {
-      // Terminate the stream with an empty end_stream data frame after the replayed
-      // body (also releases the held headers when the body was empty).
+      // Terminate the stream with an empty end_stream data frame after the forwarded body.
       Buffer::OwnedImpl end_marker;
       decoder_callbacks_->injectDecodedDataToFilterChain(end_marker, /*end_stream=*/true);
     }
   };
 
-  if (isAiEndpoint() && !decode_manager_->empty() && !payload_rejected_) {
+  if (request_parsed_) {
     ASSERT(request_headers_ != nullptr);
     const AiFilterContext context{.stream_info = decoder_callbacks_->streamInfo(),
                                   .request_headers = *request_headers_,
                                   .request_protocol = request_protocol_,
-                                  .request_payload_bytes = decode_manager_->length(),
+                                  .request_payload_bytes = decode_reader_->length(),
                                   .response_protocol = route_response_protocol_,
-                                  .request_binding = route_request_binding_,
+                                  .request_binding = request_binding_,
                                   .response_binding = route_response_binding_};
     std::vector<AiFilterSharedPtr> filters;
     filters.reserve(config_->aiFilterFactories().size());
@@ -533,18 +623,40 @@ void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
     // behave differently.
     filter_manager_ = std::make_unique<FilterManager>(std::move(filters));
     filter_manager_->startRequest(
-        std::move(request_json_), decode_manager_.get(), decoder_callbacks_->dispatcher(),
-        decoder_callbacks_->streamInfo(), std::move(on_complete), request_headers_,
+        std::move(request_json_), decode_writer_.get(), decode_reader_.get(),
+        decoder_callbacks_->dispatcher(), decoder_callbacks_->streamInfo(), std::move(on_complete),
+        request_headers_,
         [this](Http::Code code, std::string details) {
+          if (decodeRejected()) {
+            return;
+          }
           ENVOY_LOG(debug, "ai_protocol_manager: rejecting request via local reply: {} {}",
                     static_cast<uint32_t>(code), details);
           payload_rejected_ = true;
+          if (decode_bridge_ != nullptr) {
+            decode_bridge_->detachFromFilterChain();
+          }
+          decode_reader_.reset();
           decoder_callbacks_->sendLocalReply(code, details, nullptr, std::nullopt,
                                              "ai_protocol_manager_filter_rejected");
         },
-        config_->alwaysSerializeRequest(), request_protocol_);
+        config_->alwaysSerializeRequest(), request_protocol_,
+        clientPathMatcher(request_headers_->getPathValue(), request_binding_));
   } else {
-    decode_manager_->replay(0, decode_manager_->length(), std::move(on_complete));
+    auto executor =
+        std::make_shared<Coroutine::DispatcherExecutor>(decoder_callbacks_->dispatcher());
+    auto completed = std::make_shared<bool>(false);
+    Coroutine::DetachedHandle handle = Coroutine::launch(
+        streamPayload(*decode_reader_, 0, decode_reader_->length(), *decode_writer_),
+        std::move(executor),
+        [completed, on_complete = std::move(on_complete)](absl::Status status) mutable {
+          *completed = true;
+          on_complete(std::move(status));
+        },
+        Coroutine::StartMode::Inline);
+    if (!*completed) {
+      passthrough_handle_ = std::move(handle);
+    }
   }
 }
 
@@ -553,11 +665,6 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::encodeHeaders(Http::ResponseH
   if (config_ == nullptr) {
     return Http::FilterHeadersStatus::Continue;
   }
-
-  // TODO(penguingao): consider add request only / response only AI filter chain
-  // when there is a need. Currently, all AI filters handle both request and
-  // response.
-  const bool can_filter_response = filter_manager_ != nullptr && !payload_rejected_;
 
   // Route scoping: only declared AI endpoints are inspected unless the filter
   // opted into unconfigured routes, so enabling token usage on a mixed
@@ -569,8 +676,28 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::encodeHeaders(Http::ResponseH
   // request.
   const RouteConfig* route_config =
       Http::Utility::resolveMostSpecificPerFilterConfig<RouteConfig>(encoder_callbacks_);
-  const bool want_token_usage = config_->tokenUsageEnabled() &&
-                                (route_config != nullptr || config_->includeUnconfiguredRoutes());
+  // The route is not the only thing that declares an AI endpoint: a filter
+  // ahead can name the client's API in `envoy.ai.llm_protocol.request` filter
+  // state, and the decode path treats such a request as an AI endpoint with or
+  // without a route entry. The encode path has to agree, or a response whose
+  // request was parsed, filtered and transcoded as AI traffic would be skipped
+  // for token usage merely because the route itself says nothing -- the gap
+  // `include_unconfigured_routes` exists to opt into deliberately, not to fall
+  // into. Read fresh here for the same reason the route is.
+  const StreamInfo::FilterState& filter_state = *encoder_callbacks_->streamInfo().filterState();
+  const LLMProtocol filter_state_request_api = RequestLlmProtocol::fromFilterState(filter_state);
+  const bool want_token_usage =
+      config_->tokenUsageEnabled() &&
+      (route_config != nullptr || filter_state_request_api != LLMProtocol::Unspecified ||
+       config_->includeUnconfiguredRoutes());
+  // TODO(penguingao): consider add request only / response only AI filter chain
+  // when there is a need. Currently, all AI filters handle both request and
+  // response.
+  // A response runs the AI filters when its request was an AI call: a declared endpoint, or one
+  // whose API a filter named.
+  const bool can_filter_response =
+      filter_manager_ != nullptr && !decodeRejected() &&
+      (isAiEndpoint() || filter_state_request_api != LLMProtocol::Unspecified);
 
   if (!can_filter_response && !want_token_usage) {
     return Http::FilterHeadersStatus::Continue;
@@ -619,32 +746,38 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::encodeHeaders(Http::ResponseH
     headers.removeContentLength();
     encode_bridge_ = std::make_unique<EncoderFilterChainBridge>(
         *encoder_callbacks_, *decoder_callbacks_, config_->stats());
-    encode_manager_ = std::make_shared<BufferManager>(
-        BufferManager::Config{encoder_callbacks_->encoderBufferLimit()}, config_->bufferFactory(),
-        *encode_bridge_);
+    encode_writer_ = std::make_unique<ChainWriter>(*encode_bridge_);
     if (is_sse) {
       filter_manager_->startSseResponse(
-          config_->bufferFactory(), *encode_bridge_, *encode_manager_,
+          config_->bufferFactory(), *encode_bridge_, *encode_writer_,
           [this](absl::Status status) { onEncodeComplete(std::move(status)); });
     } else if (is_json) {
       filter_manager_->startUnaryResponse(
-          config_->bufferFactory(), *encode_bridge_, *encode_manager_,
+          config_->bufferFactory(), *encode_bridge_, *encode_writer_,
           [this](absl::Status status) { onEncodeComplete(std::move(status)); });
     }
   }
 
   if (want_token_usage) {
     // The wire API to extract against, in precedence order: the backend API a filter left in
-    // filter state, the route's declared response API, the route's declared request API, the
-    // configured fallback; Unspecified auto-detects from the response shape. Resolved through
-    // the same rule the transcoder follows, so the two cannot disagree about the backend.
+    // filter state, the route's declared response API, the request API in effect (the one a
+    // filter left in filter state, else the route's declared one), the configured fallback;
+    // Unspecified auto-detects from the response shape. The backend API is resolved through the
+    // same rule the transcoder follows, so the two cannot disagree about the backend. The request
+    // API stands in for an undeclared backend one on the assumption that, absent any word of
+    // translation, the backend speaks what the client does -- which is also what lets an
+    // endpoint declared from filter state alone extract as its named API rather than by guess.
     LLMProtocol protocol = config_->defaultLLMProtocol();
-    if (route_config != nullptr &&
-        route_config->effectiveResponseProtocol() != LLMProtocol::Unspecified) {
-      protocol = route_config->effectiveResponseProtocol();
+    if (filter_state_request_api != LLMProtocol::Unspecified) {
+      protocol = filter_state_request_api;
+    } else if (route_config != nullptr &&
+               route_config->requestProtocol() != LLMProtocol::Unspecified) {
+      protocol = route_config->requestProtocol();
     }
-    protocol =
-        ResponseLlmProtocol::resolve(*encoder_callbacks_->streamInfo().filterState(), protocol);
+    if (route_config != nullptr && route_config->responseProtocol() != LLMProtocol::Unspecified) {
+      protocol = route_config->responseProtocol();
+    }
+    protocol = ResponseLlmProtocol::resolve(filter_state, protocol);
 
     // Observation buffers charge the stream's memory account when tracking is
     // enabled; in an upstream installation the decoder callbacks resolve to the
@@ -687,8 +820,8 @@ Http::FilterDataStatus AiProtocolManagerFilter::encodeData(Buffer::Instance& dat
     }
   }
 
-  if (encode_manager_ != nullptr) {
-    if (encode_rejected_) {
+  if (encode_writer_ != nullptr) {
+    if (encodeRejected()) {
       data.drain(data.length());
       return Http::FilterDataStatus::StopIterationNoBuffer;
     }
@@ -711,8 +844,8 @@ Http::FilterTrailersStatus AiProtocolManagerFilter::encodeTrailers(Http::Respons
     finalizeResponseHandling();
   }
 
-  if (encode_manager_ != nullptr) {
-    if (encode_rejected_) {
+  if (encode_writer_ != nullptr) {
+    if (encodeRejected()) {
       return Http::FilterTrailersStatus::StopIteration;
     }
     encode_has_trailers_ = true;
@@ -728,10 +861,21 @@ Http::FilterTrailersStatus AiProtocolManagerFilter::encodeTrailers(Http::Respons
 }
 
 void AiProtocolManagerFilter::onEncodeComplete(absl::Status status) {
+  if (encodeRejected()) {
+    return;
+  }
   if (!status.ok()) {
+    if (absl::IsCancelled(status)) {
+      return;
+    }
     ENVOY_LOG(error, "ai_protocol_manager: response filter chain failed: {}", status.message());
-    if (!encode_rejected_) {
+    if (absl::IsDataLoss(status) && encode_bridge_ != nullptr) {
+      encode_bridge_->notifyUnrecoverableError();
+    } else {
       encode_rejected_ = true;
+      if (encode_bridge_ != nullptr) {
+        encode_bridge_->detachFromFilterChain();
+      }
       encoder_callbacks_->sendLocalReply(Http::Code::BadGateway, status.message(), nullptr,
                                          std::nullopt, "ai_protocol_manager_response_error");
     }

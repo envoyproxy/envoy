@@ -65,11 +65,7 @@ public:
     }
     envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport quic_config;
     quic_config.mutable_downstream_tls_context()->MergeFrom(tls_context);
-
-    auto& config_factory = Config::Utility::getAndCheckFactoryByName<
-        Server::Configuration::DownstreamTransportSocketConfigFactory>(
-        "envoy.transport_sockets.quic");
-    return *config_factory.createTransportSocketFactory(quic_config, factory_context_, {});
+    return createQuicUpstreamTlsContext(quic_config);
   }
 
   // Returns whether the fake upstream received a client certificate on the current upstream

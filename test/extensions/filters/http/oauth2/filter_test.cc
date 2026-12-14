@@ -564,8 +564,8 @@ public:
     startTokenFlowForTest(request_headers);
     Http::TestResponseHeaderMapImpl response;
     EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, true))
-        .WillOnce(Invoke(
-            [&response](Http::ResponseHeaderMap& headers, bool) { response.copyFrom(headers); }));
+        .WillOnce(
+            [&response](Http::ResponseHeaderMap& headers, bool) { response.copyFrom(headers); });
     filter_->onGetAccessTokenSuccess(access_token, id_token, "", std::chrono::seconds(600));
     return response;
   }
@@ -711,10 +711,9 @@ TEST_F(OAuth2Test, SdsDynamicGenericSecret) {
   EXPECT_CALL(secret_context.server_context_, mainThreadDispatcher())
       .WillRepeatedly(ReturnRef(dispatcher));
   EXPECT_CALL(secret_context, initManager()).Times(0);
-  EXPECT_CALL(init_manager, add(_))
-      .WillRepeatedly(Invoke([&init_handle](const Init::Target& target) {
-        init_handle = target.createHandle("test");
-      }));
+  EXPECT_CALL(init_manager, add(_)).WillRepeatedly([&init_handle](const Init::Target& target) {
+    init_handle = target.createHandle("test");
+  });
 
   auto client_secret_provider = secret_manager.findOrCreateGenericSecretProvider(
       config_source, "client", secret_context.server_context_, init_manager, true);
@@ -1331,7 +1330,7 @@ TEST_F(OAuth2Test, RequestSignout) {
   };
 
   EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, true))
-      .WillOnce(Invoke([&](Http::ResponseHeaderMap& headers, bool) {
+      .WillOnce([&](Http::ResponseHeaderMap& headers, bool) {
         EXPECT_EQ(headers.Status()->value(), "302");
         EXPECT_EQ(headers.get(Http::Headers::get().SetCookie).size(), 11);
         EXPECT_EQ(headers.get(Http::Headers::get().Location)[0]->value().getStringView(),
@@ -1347,11 +1346,35 @@ TEST_F(OAuth2Test, RequestSignout) {
         EXPECT_EQ(Http::Utility::parseSetCookieValue(headers, "CodeVerifier.1"), "deleted");
         EXPECT_EQ(Http::Utility::parseSetCookieValue(headers, "OauthNonce.2"), "deleted");
         EXPECT_EQ(Http::Utility::parseSetCookieValue(headers, "CodeVerifier.2"), "deleted");
-      }));
+      });
 
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
             filter_->decodeHeaders(request_headers, false));
 }
+
+struct LogoutTestParams {
+  const char* name_;
+  const char* cookie_;
+  const char* query_;
+};
+
+class OAuth2LogoutTest : public OAuth2Test, public testing::WithParamInterface<LogoutTestParams> {
+public:
+  void addIdTokenCookie(Http::RequestHeaderMap& headers) {
+    if (GetParam().cookie_ != nullptr) {
+      headers.addCopy(Http::Headers::get().Cookie, GetParam().cookie_);
+    }
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IdTokenCookies, OAuth2LogoutTest,
+                         testing::Values(LogoutTestParams{"NonEmpty", "IdToken=xyztoken",
+                                                          "id_token_hint=xyztoken&client_id=1"},
+                                         LogoutTestParams{"Missing", nullptr, "client_id=1"},
+                                         LogoutTestParams{"Empty", "IdToken=", "client_id=1"}),
+                         [](const testing::TestParamInfo<LogoutTestParams>& info) {
+                           return info.param.name_;
+                         });
 
 /**
  * Scenario: The OAuth filter receives a sign-out request when end session endpoint is configured.
@@ -1361,7 +1384,7 @@ TEST_F(OAuth2Test, RequestSignout) {
  * request-derived default
  * ``post_logout_redirect_uri`` query parameter (<scheme>://<host>/).
  */
-TEST_F(OAuth2Test, RequestSignoutWhenEndSessionEndpointIsConfigured) {
+TEST_P(OAuth2LogoutTest, RequestSignoutWhenEndSessionEndpointIsConfigured) {
   // Create a filter config with end session endpoint and openid scope.
   envoy::extensions::filters::http::oauth2::v3::OAuth2Config p;
   auto* endpoint = p.mutable_token_endpoint();
@@ -1390,8 +1413,8 @@ TEST_F(OAuth2Test, RequestSignoutWhenEndSessionEndpointIsConfigured) {
       {Http::Headers::get().Host.get(), "traffic.example.com"},
       {Http::Headers::get().Method.get(), Http::Headers::get().MethodValues.Get},
       {Http::Headers::get().Scheme.get(), "https"},
-      {Http::Headers::get().Cookie.get(), "IdToken=xyztoken"},
   };
+  addIdTokenCookie(request_headers);
 
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
@@ -1405,9 +1428,9 @@ TEST_F(OAuth2Test, RequestSignoutWhenEndSessionEndpointIsConfigured) {
        "RefreshToken=deleted; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT"},
       {Http::Headers::get().SetCookie.get(),
        "OauthExpires=deleted; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT"},
-      {Http::Headers::get().Location.get(), "https://auth.example.com/oauth/"
-                                            "logout?id_token_hint=xyztoken&client_id=1&post_logout_"
-                                            "redirect_uri=https%3A%2F%2Ftraffic.example.com%2F"},
+      {Http::Headers::get().Location.get(),
+       absl::StrCat("https://auth.example.com/oauth/logout?", GetParam().query_,
+                    "&post_logout_redirect_uri=https%3A%2F%2Ftraffic.example.com%2F")},
   };
   EXPECT_CALL(decoder_callbacks_, encodeHeaders_(HeaderMapEqualRef(&response_headers), true));
 
@@ -1422,7 +1445,7 @@ TEST_F(OAuth2Test, RequestSignoutWhenEndSessionEndpointIsConfigured) {
  * Expected behavior: the filter should redirect to the end session endpoint and use the configured
  * URI as the ``post_logout_redirect_uri`` query parameter, instead of the request-derived default.
  */
-TEST_F(OAuth2Test, RequestSignoutWithCustomPostLogoutRedirectUri) {
+TEST_P(OAuth2LogoutTest, RequestSignoutWithCustomPostLogoutRedirectUri) {
   // Create a filter config with end session endpoint, post logout redirect uri and openid scope.
   envoy::extensions::filters::http::oauth2::v3::OAuth2Config p;
   auto* endpoint = p.mutable_token_endpoint();
@@ -1452,8 +1475,8 @@ TEST_F(OAuth2Test, RequestSignoutWithCustomPostLogoutRedirectUri) {
       {Http::Headers::get().Host.get(), "traffic.example.com"},
       {Http::Headers::get().Method.get(), Http::Headers::get().MethodValues.Get},
       {Http::Headers::get().Scheme.get(), "https"},
-      {Http::Headers::get().Cookie.get(), "IdToken=xyztoken"},
   };
+  addIdTokenCookie(request_headers);
 
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
@@ -1468,9 +1491,8 @@ TEST_F(OAuth2Test, RequestSignoutWithCustomPostLogoutRedirectUri) {
       {Http::Headers::get().SetCookie.get(),
        "OauthExpires=deleted; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT"},
       {Http::Headers::get().Location.get(),
-       "https://auth.example.com/oauth/"
-       "logout?id_token_hint=xyztoken&client_id=1&post_logout_"
-       "redirect_uri=https%3A%2F%2Ftraffic.example.com%2Floggedout"},
+       absl::StrCat("https://auth.example.com/oauth/logout?", GetParam().query_,
+                    "&post_logout_redirect_uri=https%3A%2F%2Ftraffic.example.com%2Floggedout")},
   };
   EXPECT_CALL(decoder_callbacks_, encodeHeaders_(HeaderMapEqualRef(&response_headers), true));
 
@@ -1485,7 +1507,7 @@ TEST_F(OAuth2Test, RequestSignoutWithCustomPostLogoutRedirectUri) {
  * Expected behavior: the filter should substitute the token against the inbound request before
  * percent-encoding the value and emitting it as the ``post_logout_redirect_uri`` query parameter.
  */
-TEST_F(OAuth2Test, RequestSignoutWithFormattedPostLogoutRedirectUri) {
+TEST_P(OAuth2LogoutTest, RequestSignoutWithFormattedPostLogoutRedirectUri) {
   envoy::extensions::filters::http::oauth2::v3::OAuth2Config p;
   auto* endpoint = p.mutable_token_endpoint();
   endpoint->set_cluster("auth.example.com");
@@ -1513,8 +1535,8 @@ TEST_F(OAuth2Test, RequestSignoutWithFormattedPostLogoutRedirectUri) {
       {Http::Headers::get().Host.get(), "traffic.example.com"},
       {Http::Headers::get().Method.get(), Http::Headers::get().MethodValues.Get},
       {Http::Headers::get().Scheme.get(), "https"},
-      {Http::Headers::get().Cookie.get(), "IdToken=xyztoken"},
   };
+  addIdTokenCookie(request_headers);
 
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
@@ -1529,9 +1551,8 @@ TEST_F(OAuth2Test, RequestSignoutWithFormattedPostLogoutRedirectUri) {
       {Http::Headers::get().SetCookie.get(),
        "OauthExpires=deleted; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT"},
       {Http::Headers::get().Location.get(),
-       "https://auth.example.com/oauth/"
-       "logout?id_token_hint=xyztoken&client_id=1&post_logout_"
-       "redirect_uri=https%3A%2F%2Fapp.example.com%2Floggedout"},
+       absl::StrCat("https://auth.example.com/oauth/logout?", GetParam().query_,
+                    "&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Floggedout")},
   };
   EXPECT_CALL(decoder_callbacks_, encodeHeaders_(HeaderMapEqualRef(&response_headers), true));
 
@@ -1546,7 +1567,7 @@ TEST_F(OAuth2Test, RequestSignoutWithFormattedPostLogoutRedirectUri) {
  * Expected behavior: the filter should redirect to the end session endpoint without including the
  * ``post_logout_redirect_uri`` query parameter at all.
  */
-TEST_F(OAuth2Test, RequestSignoutWithDisabledPostLogoutRedirectUri) {
+TEST_P(OAuth2LogoutTest, RequestSignoutWithDisabledPostLogoutRedirectUri) {
   envoy::extensions::filters::http::oauth2::v3::OAuth2Config p;
   auto* endpoint = p.mutable_token_endpoint();
   endpoint->set_cluster("auth.example.com");
@@ -1575,8 +1596,8 @@ TEST_F(OAuth2Test, RequestSignoutWithDisabledPostLogoutRedirectUri) {
       {Http::Headers::get().Host.get(), "traffic.example.com"},
       {Http::Headers::get().Method.get(), Http::Headers::get().MethodValues.Get},
       {Http::Headers::get().Scheme.get(), "https"},
-      {Http::Headers::get().Cookie.get(), "IdToken=xyztoken"},
   };
+  addIdTokenCookie(request_headers);
 
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
@@ -1590,8 +1611,8 @@ TEST_F(OAuth2Test, RequestSignoutWithDisabledPostLogoutRedirectUri) {
        "RefreshToken=deleted; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT"},
       {Http::Headers::get().SetCookie.get(),
        "OauthExpires=deleted; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT"},
-      {Http::Headers::get().Location.get(), "https://auth.example.com/oauth/"
-                                            "logout?id_token_hint=xyztoken&client_id=1"},
+      {Http::Headers::get().Location.get(),
+       absl::StrCat("https://auth.example.com/oauth/logout?", GetParam().query_)},
   };
   EXPECT_CALL(decoder_callbacks_, encodeHeaders_(HeaderMapEqualRef(&response_headers), true));
 
@@ -6237,7 +6258,7 @@ TEST_F(OAuth2Test, SecureAttributeAddedForSecureCookiePrefixesOnSignout) {
     init(makeFilterConfig(p, secret_reader).value());
 
     EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, true))
-        .WillOnce(Invoke([&](Http::ResponseHeaderMap& passed_headers, bool) {
+        .WillOnce([&](Http::ResponseHeaderMap& passed_headers, bool) {
           EXPECT_EQ(passed_headers.get(Http::Headers::get().SetCookie).size(), 5);
           const auto& cookie_str =
               passed_headers.get(Http::Headers::get().SetCookie)[0]->value().getStringView();
@@ -6246,7 +6267,7 @@ TEST_F(OAuth2Test, SecureAttributeAddedForSecureCookiePrefixesOnSignout) {
           } else {
             EXPECT_THAT(cookie_str, testing::Not(testing::HasSubstr("; Secure")));
           }
-        }));
+        });
     auto request_headers = Http::TestRequestHeaderMapImpl{
         {Http::Headers::get().Host.get(), "traffic.example.com"},
         {Http::Headers::get().Path.get(), "/_signout"},
@@ -6322,9 +6343,9 @@ TEST_F(OAuth2Test, OAuthTestCustomCookiePaths) {
 
     Http::TestResponseHeaderMapImpl response_headers;
     EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, true))
-        .WillOnce(Invoke([&response_headers](Http::ResponseHeaderMap& headers, bool) {
+        .WillOnce([&response_headers](Http::ResponseHeaderMap& headers, bool) {
           response_headers = Http::TestResponseHeaderMapImpl(headers);
-        }));
+        });
 
     EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
               filter_->decodeHeaders(request_headers, false));
@@ -6389,9 +6410,9 @@ TEST_F(OAuth2Test, OAuthTestCustomCookiePaths) {
 
     Http::TestResponseHeaderMapImpl response_headers;
     EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, true))
-        .WillOnce(Invoke([&response_headers](Http::ResponseHeaderMap& headers, bool) {
+        .WillOnce([&response_headers](Http::ResponseHeaderMap& headers, bool) {
           response_headers = Http::TestResponseHeaderMapImpl(headers);
-        }));
+        });
 
     filter_->onGetAccessTokenSuccess("access_token", "id_token", "refresh_token",
                                      std::chrono::seconds(10));
@@ -6454,9 +6475,9 @@ TEST_F(OAuth2Test, OAuthTestCustomCookiePaths) {
 
     Http::TestResponseHeaderMapImpl response_headers;
     EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, true))
-        .WillOnce(Invoke([&response_headers](Http::ResponseHeaderMap& headers, bool) {
+        .WillOnce([&response_headers](Http::ResponseHeaderMap& headers, bool) {
           response_headers = Http::TestResponseHeaderMapImpl(headers);
-        }));
+        });
 
     EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
               filter_->decodeHeaders(signout_headers, false));
@@ -7348,10 +7369,10 @@ TEST_F(OAuth2Test, OversizedTokenIsRefused) {
 
     // The local reply is the only response, and it sets no cookies.
     EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, false))
-        .WillOnce(Invoke([](Http::ResponseHeaderMap& headers, bool) {
+        .WillOnce([](Http::ResponseHeaderMap& headers, bool) {
           EXPECT_EQ(headers.getStatusValue(), "503");
           EXPECT_THAT(setCookies(headers), testing::IsEmpty());
-        }));
+        });
     EXPECT_CALL(decoder_callbacks_,
                 sendLocalReply(Http::Code::ServiceUnavailable, "Service Unavailable", _, _,
                                "OAuth token exceeds the cookie chunk limit"));
@@ -7491,9 +7512,9 @@ TEST_F(OAuth2Test, SignOutDeletesChunkedTokenCookies) {
   };
   std::vector<std::string> set_cookies;
   EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, true))
-      .WillOnce(Invoke([&set_cookies](Http::ResponseHeaderMap& headers, bool) {
+      .WillOnce([&set_cookies](Http::ResponseHeaderMap& headers, bool) {
         set_cookies = setCookies(headers);
-      }));
+      });
 
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
             filter_->decodeHeaders(request_headers, false));

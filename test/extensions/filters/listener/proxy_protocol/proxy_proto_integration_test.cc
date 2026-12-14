@@ -43,10 +43,8 @@ ProxyProtoIntegrationTest::ProxyProtoIntegrationTest()
 }
 
 void ProxyProtoIntegrationTest::initialize() {
-  // The stats mode is read during server initialization, before the runtime loader exists, so it
-  // has to be set directly rather than with addRuntimeOverride().
-  Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.enable_stats_explicit_tags",
-                                explicitTags());
+  config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                    explicitTags() ? "true" : "false");
   HttpIntegrationTest::initialize();
   auto* store = dynamic_cast<Stats::ThreadLocalStoreImpl*>(&test_server_->statStore());
   ASSERT_NE(store, nullptr);
@@ -225,9 +223,8 @@ ProxyProtoTcpIntegrationTest::ProxyProtoTcpIntegrationTest()
 }
 
 void ProxyProtoTcpIntegrationTest::initialize() {
-  // See ProxyProtoIntegrationTest::initialize().
-  Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.enable_stats_explicit_tags",
-                                explicitTags());
+  config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                    explicitTags() ? "true" : "false");
   BaseIntegrationTest::initialize();
   auto* store = dynamic_cast<Stats::ThreadLocalStoreImpl*>(&test_server_->statStore());
   ASSERT_NE(store, nullptr);

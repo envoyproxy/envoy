@@ -346,6 +346,7 @@ protected:
     virtual HeaderMap& headers() PURE;
     virtual void allocTrailers() PURE;
     virtual HeaderMapPtr cloneTrailers(const HeaderMap& trailers) PURE;
+    virtual absl::string_view resetTransportFailureReason(StreamResetReason) const { return {}; }
 
     // Http::StreamEncoder
     void encodeData(Buffer::Instance& data, bool end_stream) override;
@@ -464,7 +465,13 @@ protected:
     bool remote_end_stream_ : 1 = false;
     bool remote_rst_ : 1 = false;
     bool data_deferred_ : 1 = false;
+    // Set once non-empty trailers have been handed to the adapter. They carry END_STREAM, so
+    // the body must not end the stream itself.
+    bool trailers_submitted_ : 1 = false;
     bool received_noninformational_headers_ : 1 = false;
+    // Set once a regular header has been received in the current header block. RFC 9113
+    // section 8.3 requires all pseudo-header fields to precede regular fields.
+    bool regular_header_received_ : 1 = false;
     bool pending_receive_buffer_high_watermark_called_ : 1 = false;
     bool pending_send_buffer_high_watermark_called_ : 1 = false;
     bool reset_due_to_messaging_error_ : 1 = false;
@@ -554,6 +561,7 @@ protected:
     HeadersState headersState() const override { return headers_state_; }
     // Do not use deferred reset on upstream connections.
     bool useDeferredReset() const override { return false; }
+    absl::string_view resetTransportFailureReason(StreamResetReason reason) const override;
     StreamDecoder* decoder() override { return &response_decoder_; }
     void decodeHeaders() override;
     void decodeTrailers() override;
@@ -765,6 +773,10 @@ protected:
   // Latched value of the `http2_reject_frames_after_end_stream` runtime feature, consulted for
   // every received HEADERS and DATA frame instead of performing a runtime lookup on the data path.
   const bool reject_frames_after_end_stream_ = false;
+  // Latched value of the `http2_trailers_after_exhausted_window` runtime feature.
+  const bool trailers_after_exhausted_window_ = false;
+  // Latched value of the `http2_reject_pseudo_header_after_regular_header` runtime feature.
+  const bool reject_pseudo_header_after_regular_header_ = false;
 
   // Status for any errors encountered by the nghttp2 callbacks.
   // nghttp2 library uses single return code to indicate callback failure and
@@ -787,7 +799,7 @@ protected:
   // Called when a stream encodes to the http2 connection which enables us to
   // keep the active_streams list in LRU if deferred processing.
   void updateActiveStreamsOnEncode(StreamImpl& stream) {
-    LinkedList::moveIntoList(stream.removeFromList(active_streams_), active_streams_);
+    stream.moveBetweenLists(active_streams_, active_streams_);
   }
 
   // dumpState helper method.

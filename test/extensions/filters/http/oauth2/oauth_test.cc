@@ -12,6 +12,7 @@
 #include "test/mocks/server/mocks.h"
 #include "test/mocks/upstream/mocks.h"
 #include "test/test_common/logging.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "absl/strings/str_cat.h"
@@ -28,7 +29,6 @@ namespace HttpFilters {
 namespace Oauth2 {
 
 using testing::_;
-using testing::Invoke;
 using testing::NiceMock;
 using testing::Return;
 
@@ -67,6 +67,35 @@ public:
     return AssertionSuccess();
   }
 
+  // Builds a client for the given token endpoint URI, dispatches an access token request, and
+  // returns the value of the ":scheme" pseudo-header on the outgoing request (empty if unset).
+  std::string schemeForTokenEndpointUri(const std::string& token_endpoint_uri) {
+    NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
+    envoy::config::core::v3::HttpUri uri;
+    uri.set_cluster("auth");
+    uri.set_uri(token_endpoint_uri);
+    uri.mutable_timeout()->set_seconds(1);
+    std::shared_ptr<OAuth2Client> client =
+        std::make_shared<OAuth2ClientImpl>(cm_, uri, nullptr, 0s);
+    client->setDecoderFilterCallbacks(decoder_callbacks);
+
+    std::string scheme;
+    EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
+        .WillOnce(
+            Invoke([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
+                       const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+              scheme = std::string(message->headers().getSchemeValue());
+              callbacks_.push_back(&cb);
+              return &request_;
+            }));
+
+    // The request is left in flight; the client cancels it when destroyed at scope exit.
+    EXPECT_CALL(request_, cancel());
+    client->setCallbacks(*mock_callbacks_);
+    client->asyncGetAccessToken("a", "b", "c", "d", "e");
+    return scheme;
+  }
+
   NiceMock<Upstream::MockClusterManager> cm_;
   std::shared_ptr<MockCallbacks> mock_callbacks_;
   Http::MockAsyncClientRequest request_;
@@ -92,9 +121,8 @@ TEST_F(OAuth2ClientTest, RequestAccessTokenSuccess) {
   mock_response->body().add(json);
 
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(Invoke([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
-                                 const Http::AsyncClient::RequestOptions&)
-                                 -> Http::AsyncClient::Request* {
+      .WillRepeatedly([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
         EXPECT_EQ(Http::Headers::get().MethodValues.Post,
                   message->headers().Method()->value().getStringView());
         EXPECT_EQ(Http::Headers::get().ContentTypeValues.FormUrlEncoded,
@@ -106,7 +134,7 @@ TEST_F(OAuth2ClientTest, RequestAccessTokenSuccess) {
                 Http::Headers::get().ContentTypeValues.Json);
         callbacks_.push_back(&cb);
         return &request_;
-      }));
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncGetAccessToken("a", "b", "c", "d", "e");
@@ -115,6 +143,36 @@ TEST_F(OAuth2ClientTest, RequestAccessTokenSuccess) {
   Http::MockAsyncClientRequest request(&cm_.thread_local_cluster_.async_client_);
   ASSERT_TRUE(popPendingCallback(
       [&](auto* callback) { callback->onSuccess(request, std::move(mock_response)); }));
+}
+
+// The token endpoint request carries ":scheme https" when the configured URI is https.
+TEST_F(OAuth2ClientTest, SchemeHeaderSetFromHttpsUri) {
+  EXPECT_LOG_CONTAINS("debug", "Dispatching OAuth request for access token.", {
+    EXPECT_EQ("https", schemeForTokenEndpointUri("https://auth.com/oauth/token"));
+  });
+}
+
+// The token endpoint request carries ":scheme http" when the configured URI is http.
+TEST_F(OAuth2ClientTest, SchemeHeaderSetFromHttpUri) {
+  EXPECT_LOG_CONTAINS("debug", "Dispatching OAuth request for access token.", {
+    EXPECT_EQ("http", schemeForTokenEndpointUri("http://auth.com/oauth/token"));
+  });
+}
+
+// A scheme-less configured URI leaves ":scheme" unset, preserving behavior for existing configs.
+TEST_F(OAuth2ClientTest, SchemeHeaderNotSetForSchemelessUri) {
+  EXPECT_LOG_CONTAINS("debug", "Dispatching OAuth request for access token.",
+                      { EXPECT_EQ("", schemeForTokenEndpointUri("auth.com/oauth/token")); });
+}
+
+// With the runtime guard disabled, ":scheme" is left unset even for an https URI.
+TEST_F(OAuth2ClientTest, SchemeHeaderNotSetWhenRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.oauth2_use_scheme_from_token_endpoint_uri", "false"}});
+  EXPECT_LOG_CONTAINS("debug", "Dispatching OAuth request for access token.", {
+    EXPECT_EQ("", schemeForTokenEndpointUri("https://auth.com/oauth/token"));
+  });
 }
 
 TEST_F(OAuth2ClientTest, RequestAccessTokenMissingExpiresIn) {
@@ -132,12 +190,11 @@ TEST_F(OAuth2ClientTest, RequestAccessTokenMissingExpiresIn) {
   mock_response->body().add(json);
 
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            callbacks_.push_back(&cb);
-            return &request_;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        callbacks_.push_back(&cb);
+        return &request_;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncGetAccessToken("a", "b", "c", "d", "e");
@@ -164,12 +221,11 @@ TEST_F(OAuth2ClientTest, RequestAccessTokenDefaultExpiresIn) {
   mock_response->body().add(json);
 
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            callbacks_.push_back(&cb);
-            return &request_;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        callbacks_.push_back(&cb);
+        return &request_;
+      });
 
   client_ = std::make_shared<OAuth2ClientImpl>(cm_, uri_, nullptr, 2000s);
   client_->setCallbacks(*mock_callbacks_);
@@ -196,12 +252,11 @@ TEST_F(OAuth2ClientTest, RequestAccessTokenIncompleteResponse) {
   mock_response->body().add(json);
 
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            callbacks_.push_back(&cb);
-            return &request_;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        callbacks_.push_back(&cb);
+        return &request_;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncGetAccessToken("a", "b", "c", "d", "e");
@@ -222,12 +277,11 @@ TEST_F(OAuth2ClientTest, RequestAccessTokenErrorResponse) {
       new Http::ResponseMessageImpl(std::move(mock_response_headers)));
 
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            callbacks_.push_back(&cb);
-            return &request_;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        callbacks_.push_back(&cb);
+        return &request_;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncGetAccessToken("a", "b", "c", "d", "e");
@@ -254,12 +308,11 @@ TEST_F(OAuth2ClientTest, RequestAccessTokenInvalidResponse) {
   mock_response->body().add(json);
 
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            callbacks_.push_back(&cb);
-            return &request_;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        callbacks_.push_back(&cb);
+        return &request_;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncGetAccessToken("a", "b", "c", "d", "e");
@@ -273,12 +326,11 @@ TEST_F(OAuth2ClientTest, RequestAccessTokenInvalidResponse) {
 
 TEST_F(OAuth2ClientTest, RequestAccessTokenNetworkError) {
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            callbacks_.push_back(&cb);
-            return &request_;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        callbacks_.push_back(&cb);
+        return &request_;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncGetAccessToken("a", "b", "c", "d", "e");
@@ -300,13 +352,12 @@ TEST_F(OAuth2ClientTest, RequestAccessTokenUnhealthyUpstream) {
       new Http::ResponseMessageImpl(std::move(mock_response_headers)));
 
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            // if there is no healthy upstream, the request fails immediately
-            cb.onSuccess(request_, std::move(mock_response));
-            return nullptr;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        // if there is no healthy upstream, the request fails immediately
+        cb.onSuccess(request_, std::move(mock_response));
+        return nullptr;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   EXPECT_CALL(*mock_callbacks_, handleOAuthFailure(_, _))
@@ -317,13 +368,12 @@ TEST_F(OAuth2ClientTest, RequestAccessTokenUnhealthyUpstream) {
 
 TEST_F(OAuth2ClientTest, RequestAccessTokenSyncNetworkError) {
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            // send() calls onFailure synchronously (e.g. connection pool overflow)
-            cb.onFailure(request_, Http::AsyncClient::FailureReason::Reset);
-            return nullptr;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        // send() calls onFailure synchronously (e.g. connection pool overflow)
+        cb.onFailure(request_, Http::AsyncClient::FailureReason::Reset);
+        return nullptr;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   EXPECT_CALL(*mock_callbacks_, handleOAuthFailure(_, _))
@@ -348,9 +398,8 @@ TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenSuccess) {
   mock_response->body().add(json);
 
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(Invoke([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
-                                 const Http::AsyncClient::RequestOptions&)
-                                 -> Http::AsyncClient::Request* {
+      .WillRepeatedly([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
         EXPECT_EQ(Http::Headers::get().MethodValues.Post,
                   message->headers().Method()->value().getStringView());
         EXPECT_EQ(Http::Headers::get().ContentTypeValues.FormUrlEncoded,
@@ -362,7 +411,7 @@ TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenSuccess) {
                 Http::Headers::get().ContentTypeValues.Json);
         callbacks_.push_back(&cb);
         return &request_;
-      }));
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncRefreshAccessToken("a", "b", "c");
@@ -389,9 +438,8 @@ TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenSuccessBasicAuthType) {
   mock_response->body().add(json);
 
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(Invoke([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
-                                 const Http::AsyncClient::RequestOptions&)
-                                 -> Http::AsyncClient::Request* {
+      .WillRepeatedly([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
         EXPECT_EQ(Http::Headers::get().MethodValues.Post,
                   message->headers().Method()->value().getStringView());
         EXPECT_EQ(Http::Headers::get().ContentTypeValues.FormUrlEncoded,
@@ -403,7 +451,7 @@ TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenSuccessBasicAuthType) {
                 Http::Headers::get().ContentTypeValues.Json);
         callbacks_.push_back(&cb);
         return &request_;
-      }));
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncRefreshAccessToken("a", "b", "c", AuthType::BasicAuth);
@@ -420,14 +468,13 @@ TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenSuccessBasicAuthType) {
 TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenBasicAuthEncodesRefreshToken) {
   EXPECT_CALL(request_, cancel()).Times(testing::AnyNumber());
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            EXPECT_EQ("grant_type=refresh_token&refresh_token=a%2Bb%2Fc%3D%26d",
-                      message->bodyAsString());
-            callbacks_.push_back(&cb);
-            return &request_;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        EXPECT_EQ("grant_type=refresh_token&refresh_token=a%2Bb%2Fc%3D%26d",
+                  message->bodyAsString());
+        callbacks_.push_back(&cb);
+        return &request_;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncRefreshAccessToken("a+b/c=&d", "client", "secret", AuthType::BasicAuth);
@@ -437,16 +484,15 @@ TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenBasicAuthEncodesRefreshToken) 
 TEST_F(OAuth2ClientTest, RequestAccessTokenTlsClientAuthNoClientSecret) {
   EXPECT_CALL(request_, cancel()).Times(testing::AnyNumber());
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            const std::string body = message->body().toString();
-            EXPECT_EQ(std::string::npos, body.find("client_secret="));
-            EXPECT_THAT(body, HasSubstr("client_id=client_id"));
-            EXPECT_TRUE(message->headers().get(Http::CustomHeaders::get().Authorization).empty());
-            callbacks_.push_back(&cb);
-            return &request_;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        const std::string body = message->body().toString();
+        EXPECT_EQ(std::string::npos, body.find("client_secret="));
+        EXPECT_THAT(body, HasSubstr("client_id=client_id"));
+        EXPECT_TRUE(message->headers().get(Http::CustomHeaders::get().Authorization).empty());
+        callbacks_.push_back(&cb);
+        return &request_;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncGetAccessToken("auth_code", "client_id", "secret", "cb", "verifier",
@@ -457,16 +503,15 @@ TEST_F(OAuth2ClientTest, RequestAccessTokenTlsClientAuthNoClientSecret) {
 TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenTlsClientAuthNoClientSecret) {
   EXPECT_CALL(request_, cancel()).Times(testing::AnyNumber());
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            const std::string body = message->body().toString();
-            EXPECT_EQ(std::string::npos, body.find("client_secret="));
-            EXPECT_THAT(body, HasSubstr("client_id=client_id"));
-            EXPECT_TRUE(message->headers().get(Http::CustomHeaders::get().Authorization).empty());
-            callbacks_.push_back(&cb);
-            return &request_;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        const std::string body = message->body().toString();
+        EXPECT_EQ(std::string::npos, body.find("client_secret="));
+        EXPECT_THAT(body, HasSubstr("client_id=client_id"));
+        EXPECT_TRUE(message->headers().get(Http::CustomHeaders::get().Authorization).empty());
+        callbacks_.push_back(&cb);
+        return &request_;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncRefreshAccessToken("refresh", "client_id", "secret", AuthType::TlsClientAuth);
@@ -482,12 +527,11 @@ TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenErrorResponse) {
       new Http::ResponseMessageImpl(std::move(mock_response_headers)));
 
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            callbacks_.push_back(&cb);
-            return &request_;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        callbacks_.push_back(&cb);
+        return &request_;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncRefreshAccessToken("a", "b", "c");
@@ -501,12 +545,11 @@ TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenErrorResponse) {
 
 TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenNetworkError) {
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            callbacks_.push_back(&cb);
-            return &request_;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        callbacks_.push_back(&cb);
+        return &request_;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncRefreshAccessToken("a", "b", "c");
@@ -528,13 +571,12 @@ TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenUnhealthyUpstream) {
       new Http::ResponseMessageImpl(std::move(mock_response_headers)));
 
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            // if there is no healthy upstream, the request fails immediately
-            cb.onSuccess(request_, std::move(mock_response));
-            return nullptr;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        // if there is no healthy upstream, the request fails immediately
+        cb.onSuccess(request_, std::move(mock_response));
+        return nullptr;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   EXPECT_CALL(*mock_callbacks_, onRefreshAccessTokenFailure())
@@ -551,12 +593,11 @@ TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenUnhealthyUpstreamAllowFailed) 
       new Http::ResponseMessageImpl(std::move(mock_response_headers)));
 
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            cb.onSuccess(request_, std::move(mock_response));
-            return nullptr;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        cb.onSuccess(request_, std::move(mock_response));
+        return nullptr;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   EXPECT_CALL(*mock_callbacks_, onRefreshAccessTokenFailure())
@@ -567,13 +608,12 @@ TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenUnhealthyUpstreamAllowFailed) 
 
 TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenSyncNetworkError) {
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            // send() calls onFailure synchronously (e.g. connection pool overflow)
-            cb.onFailure(request_, Http::AsyncClient::FailureReason::Reset);
-            return nullptr;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        // send() calls onFailure synchronously (e.g. connection pool overflow)
+        cb.onFailure(request_, Http::AsyncClient::FailureReason::Reset);
+        return nullptr;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   EXPECT_CALL(*mock_callbacks_, onRefreshAccessTokenFailure())
@@ -584,12 +624,11 @@ TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenSyncNetworkError) {
 
 TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenSyncNetworkErrorAllowFailed) {
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            cb.onFailure(request_, Http::AsyncClient::FailureReason::Reset);
-            return nullptr;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        cb.onFailure(request_, Http::AsyncClient::FailureReason::Reset);
+        return nullptr;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   EXPECT_CALL(*mock_callbacks_, onRefreshAccessTokenFailure())
@@ -602,12 +641,11 @@ TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenSyncNetworkErrorAllowFailed) {
 // handleRefreshTokenFailure calls continueDecoding() since the request was already dispatched.
 TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenNetworkErrorAllowFailedContinueDecoding) {
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            callbacks_.push_back(&cb);
-            return &request_;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        callbacks_.push_back(&cb);
+        return &request_;
+      });
 
   NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
   client_->setDecoderFilterCallbacks(decoder_callbacks);
@@ -627,20 +665,18 @@ TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenNetworkErrorAllowFailedContinu
 TEST_F(OAuth2ClientTest, RequestAccessTokenPrivateKeyJwtHasClientAssertion) {
   EXPECT_CALL(request_, cancel()).Times(testing::AnyNumber());
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            const std::string body = message->body().toString();
-            EXPECT_EQ(std::string::npos, body.find("client_secret="));
-            EXPECT_THAT(body, HasSubstr("client_id=client_id"));
-            EXPECT_THAT(body,
-                        HasSubstr("client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-"
-                                  "assertion-type%3Ajwt-bearer"));
-            EXPECT_THAT(body, HasSubstr("client_assertion=test_jwt_assertion"));
-            EXPECT_TRUE(message->headers().get(Http::CustomHeaders::get().Authorization).empty());
-            callbacks_.push_back(&cb);
-            return &request_;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        const std::string body = message->body().toString();
+        EXPECT_EQ(std::string::npos, body.find("client_secret="));
+        EXPECT_THAT(body, HasSubstr("client_id=client_id"));
+        EXPECT_THAT(body, HasSubstr("client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-"
+                                    "assertion-type%3Ajwt-bearer"));
+        EXPECT_THAT(body, HasSubstr("client_assertion=test_jwt_assertion"));
+        EXPECT_TRUE(message->headers().get(Http::CustomHeaders::get().Authorization).empty());
+        callbacks_.push_back(&cb);
+        return &request_;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   // For PrivateKeyJwt, the "secret" parameter holds the pre-built JWT assertion.
@@ -652,20 +688,18 @@ TEST_F(OAuth2ClientTest, RequestAccessTokenPrivateKeyJwtHasClientAssertion) {
 TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenPrivateKeyJwtHasClientAssertion) {
   EXPECT_CALL(request_, cancel()).Times(testing::AnyNumber());
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            const std::string body = message->body().toString();
-            EXPECT_EQ(std::string::npos, body.find("client_secret="));
-            EXPECT_THAT(body, HasSubstr("client_id=client_id"));
-            EXPECT_THAT(body,
-                        HasSubstr("client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-"
-                                  "assertion-type%3Ajwt-bearer"));
-            EXPECT_THAT(body, HasSubstr("client_assertion=test_jwt_assertion"));
-            EXPECT_TRUE(message->headers().get(Http::CustomHeaders::get().Authorization).empty());
-            callbacks_.push_back(&cb);
-            return &request_;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        const std::string body = message->body().toString();
+        EXPECT_EQ(std::string::npos, body.find("client_secret="));
+        EXPECT_THAT(body, HasSubstr("client_id=client_id"));
+        EXPECT_THAT(body, HasSubstr("client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-"
+                                    "assertion-type%3Ajwt-bearer"));
+        EXPECT_THAT(body, HasSubstr("client_assertion=test_jwt_assertion"));
+        EXPECT_TRUE(message->headers().get(Http::CustomHeaders::get().Authorization).empty());
+        callbacks_.push_back(&cb);
+        return &request_;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncRefreshAccessToken("refresh", "client_id", "test_jwt_assertion",
@@ -675,12 +709,11 @@ TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenPrivateKeyJwtHasClientAssertio
 
 TEST_F(OAuth2ClientTest, RequestRefreshAccessTokenNetworkErrorDoubleCallStateInvalid) {
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            callbacks_.push_back(&cb);
-            return &request_;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        callbacks_.push_back(&cb);
+        return &request_;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncRefreshAccessToken("a", "b", "c");
@@ -741,7 +774,7 @@ TEST_F(OAuth2ClientTest, RequestAccessTokenRetryPolicy) {
       std::make_shared<OAuth2ClientImpl>(cm_, uri_, std::move(parsed_retry_policy.value()), 2000s);
 
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks&,
               const Http::AsyncClient::RequestOptions& options) -> Http::AsyncClient::Request* {
             EXPECT_TRUE(options.parsed_retry_policy != nullptr);
@@ -755,7 +788,7 @@ TEST_F(OAuth2ClientTest, RequestAccessTokenRetryPolicy) {
             EXPECT_TRUE(retry_on & Router::RetryPolicy::RETRY_ON_5XX);
             EXPECT_TRUE(retry_on & Router::RetryPolicy::RETRY_ON_RESET);
             return nullptr;
-          }));
+          });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncGetAccessToken("a", "b", "c", "d", "e");
@@ -764,15 +797,14 @@ TEST_F(OAuth2ClientTest, RequestAccessTokenRetryPolicy) {
 TEST_F(OAuth2ClientTest, TestGetAccessTokenPlusInSecret) {
   EXPECT_CALL(request_, cancel()).Times(testing::AnyNumber());
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            const std::string body = message->body().toString();
-            EXPECT_THAT(body, HasSubstr("client_secret=abc%2Bdef"));
-            EXPECT_EQ(std::string::npos, body.find("client_secret=abc+def"));
-            callbacks_.push_back(&cb);
-            return &request_;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        const std::string body = message->body().toString();
+        EXPECT_THAT(body, HasSubstr("client_secret=abc%2Bdef"));
+        EXPECT_EQ(std::string::npos, body.find("client_secret=abc+def"));
+        callbacks_.push_back(&cb);
+        return &request_;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncGetAccessToken("auth_code", "client_id", "abc+def", "http://cb", "verifier");
@@ -782,15 +814,14 @@ TEST_F(OAuth2ClientTest, TestGetAccessTokenPlusInSecret) {
 TEST_F(OAuth2ClientTest, TestGetAccessTokenPlusInClientId) {
   EXPECT_CALL(request_, cancel()).Times(testing::AnyNumber());
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            const std::string body = message->body().toString();
-            EXPECT_THAT(body, HasSubstr("client_id=id%2Btest"));
-            EXPECT_EQ(std::string::npos, body.find("client_id=id+test"));
-            callbacks_.push_back(&cb);
-            return &request_;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        const std::string body = message->body().toString();
+        EXPECT_THAT(body, HasSubstr("client_id=id%2Btest"));
+        EXPECT_EQ(std::string::npos, body.find("client_id=id+test"));
+        callbacks_.push_back(&cb);
+        return &request_;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncGetAccessToken("auth_code", "id+test", "secret", "http://cb", "verifier");
@@ -800,15 +831,14 @@ TEST_F(OAuth2ClientTest, TestGetAccessTokenPlusInClientId) {
 TEST_F(OAuth2ClientTest, TestRefreshAccessTokenPlusInRefreshToken) {
   EXPECT_CALL(request_, cancel()).Times(testing::AnyNumber());
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            const std::string body = message->body().toString();
-            EXPECT_THAT(body, HasSubstr("refresh_token=tok%2Ben"));
-            EXPECT_EQ(std::string::npos, body.find("refresh_token=tok+en"));
-            callbacks_.push_back(&cb);
-            return &request_;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        const std::string body = message->body().toString();
+        EXPECT_THAT(body, HasSubstr("refresh_token=tok%2Ben"));
+        EXPECT_EQ(std::string::npos, body.find("refresh_token=tok+en"));
+        callbacks_.push_back(&cb);
+        return &request_;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncRefreshAccessToken("tok+en", "client_id", "secret");
@@ -818,12 +848,11 @@ TEST_F(OAuth2ClientTest, TestRefreshAccessTokenPlusInRefreshToken) {
 TEST_F(OAuth2ClientTest, CancelSuppressesLateOnSuccess) {
   EXPECT_CALL(request_, cancel());
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            callbacks_.push_back(&cb);
-            return &request_;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        callbacks_.push_back(&cb);
+        return &request_;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncGetAccessToken("a", "b", "c", "d", "e");
@@ -876,11 +905,11 @@ public:
     EXPECT_CALL(request_, cancel()).Times(testing::AnyNumber());
     EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
         .WillRepeatedly(
-            Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                       const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+            [&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
               callbacks_.push_back(&cb);
               return &request_;
-            }));
+            });
   }
 
   static std::string expectedTag() { return absl::StrCat("\"RequestId\":\"", RequestId, "\""); }
@@ -993,12 +1022,11 @@ TEST_F(OAuth2ClientTest, RequestAccessTokenNoStatus) {
       new Http::ResponseMessageImpl(std::move(mock_response_headers)));
 
   EXPECT_CALL(cm_.thread_local_cluster_.async_client_, send_(_, _, _))
-      .WillRepeatedly(
-          Invoke([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
-                     const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            callbacks_.push_back(&cb);
-            return &request_;
-          }));
+      .WillRepeatedly([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                          const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        callbacks_.push_back(&cb);
+        return &request_;
+      });
 
   client_->setCallbacks(*mock_callbacks_);
   client_->asyncGetAccessToken("a", "b", "c", "d", "e");

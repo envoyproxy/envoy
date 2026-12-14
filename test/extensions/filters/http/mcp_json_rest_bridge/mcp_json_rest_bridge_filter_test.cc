@@ -23,7 +23,6 @@ namespace {
 
 using testing::_;
 using testing::Eq;
-using testing::Invoke;
 using testing::Return;
 using testing::SizeIs;
 using testing::StrEq;
@@ -814,6 +813,71 @@ TEST_F(McpJsonRestBridgeFilterTest, IdFieldWithFloatReturnsError) {
           R"json({"error":{"code":-32600,"message":"Missing ID field"},"id":null,"jsonrpc":"2.0"})json"));
 }
 
+TEST_F(McpJsonRestBridgeFilterTest, UnsupportedNotificationReturnsBadRequest) {
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  // A notification without an ID is rejected as an unsupported method rather than for the missing
+  // ID, and with an HTTP error status since it has no JSON-RPC response.
+  EXPECT_CALL(
+      decoder_callbacks_,
+      sendLocalReply(
+          Eq(Http::Code::BadRequest),
+          StrEq(
+              R"json({"code":-32601,"message":"MCP method notifications/cancelled is not supported"})json"),
+          _, _, StrEq("mcp_json_rest_bridge_request_mcp_method_not_supported")));
+
+  Buffer::OwnedImpl body(
+      R"json({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}})json");
+  EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, NotificationsInitializedWithIdReturnsUnsupportedMethodError) {
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  // With an ID, the message is a request rather than a notification, so it does not get an empty
+  // 202 Accepted response.
+  EXPECT_CALL(
+      decoder_callbacks_,
+      sendLocalReply(
+          Eq(Http::Code::OK),
+          StrEq(
+              R"json({"code":-32601,"message":"MCP method notifications/initialized is not supported"})json"),
+          _, _, StrEq("mcp_json_rest_bridge_request_mcp_method_not_supported")));
+
+  Buffer::OwnedImpl body(
+      R"json({"jsonrpc":"2.0","id":1,"method":"notifications/initialized"})json");
+  EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, NotificationsInitializedWithNullIdReturnsError) {
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  // A message with an "id" member, even a null one, is not a notification, so its ID is validated.
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::OK),
+                             StrEq(R"json({"code":-32600,"message":"Missing ID field"})json"), _, _,
+                             StrEq("mcp_json_rest_bridge_request_id_not_found")));
+
+  Buffer::OwnedImpl body(
+      R"json({"jsonrpc":"2.0","id":null,"method":"notifications/initialized"})json");
+  EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+}
+
 TEST_F(McpJsonRestBridgeFilterTest, InvalidInputJsonReturnsError) {
   ASSERT_OK(makeFilter());
 
@@ -854,6 +918,74 @@ TEST_F(McpJsonRestBridgeFilterTest, InvalidInputJsonReturnsError) {
       nlohmann::json::parse(response_body.toString()),
       nlohmann::json::parse(
           R"json({"error":{"code":-32700,"message":"JSON parse error"},"id":null,"jsonrpc":"2.0"})json"));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, HeadersOnlyPostRequestReturnsParseError) {
+  ASSERT_OK(makeFilter());
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::BadRequest),
+                             StrEq(R"json({"code":-32700,"message":"JSON parse error"})json"), _, _,
+                             StrEq("mcp_json_rest_bridge_request_failed_to_parse_json_rpc")));
+
+  Protobuf::Struct expected_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_request_failed_to_parse_json_rpc"
+  })json",
+                            expected_metadata);
+
+  EXPECT_CALL(
+      decoder_callbacks_.stream_info_,
+      setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge", ProtoEq(expected_metadata)));
+
+  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/true),
+            Http::FilterHeadersStatus::StopIteration);
+
+  // Simulates how the router filter handles the local response.
+  response_headers_ = {{"content-type", "text/plain"}, {"content-length", "123456"}};
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+  Buffer::OwnedImpl response_body(R"json({"code":-32700,"message":"JSON parse error"})json");
+  EXPECT_EQ(filter_->encodeData(response_body, /*end_stream=*/true),
+            Http::FilterDataStatus::Continue);
+  EXPECT_THAT(response_headers_.getContentTypeValue(), StrEq("application/json"));
+  EXPECT_THAT(response_headers_.getContentLengthValue(),
+              StrEq(std::to_string(response_body.length())));
+  EXPECT_EQ(
+      nlohmann::json::parse(response_body.toString()),
+      nlohmann::json::parse(
+          R"json({"error":{"code":-32700,"message":"JSON parse error"},"id":null,"jsonrpc":"2.0"})json"));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, EmptyRequestBodyReturnsParseError) {
+  ASSERT_OK(makeFilter());
+
+  // The body is still expected, so decodeHeaders() must not reply yet.
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  // This newer expectation takes precedence over the one above.
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::BadRequest),
+                             StrEq(R"json({"code":-32700,"message":"JSON parse error"})json"), _, _,
+                             StrEq("mcp_json_rest_bridge_request_failed_to_parse_json_rpc")));
+
+  Protobuf::Struct expected_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_request_failed_to_parse_json_rpc"
+  })json",
+                            expected_metadata);
+
+  EXPECT_CALL(
+      decoder_callbacks_.stream_info_,
+      setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge", ProtoEq(expected_metadata)));
+
+  Buffer::OwnedImpl body;
+  EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
 }
 
 TEST_F(McpJsonRestBridgeFilterTest, InvalidProtocolVersionParamsReturnsError) {
@@ -1199,11 +1331,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListStatelessMissingMcpMethodHeaderRetu
               sendLocalReply(Eq(Http::Code::BadRequest),
                              testing::HasSubstr(R"json("code":-32020)json"), _, _,
                              StrEq("mcp_json_rest_bridge_request_mcp_header_mismatch")))
-      .WillOnce(testing::Invoke(
-          [&local_reply_body](Http::Code, absl::string_view body,
-                              std::function<void(Http::ResponseHeaderMap&)>,
-                              const std::optional<Grpc::Status::GrpcStatus>,
-                              absl::string_view) { local_reply_body = std::string(body); }));
+      .WillOnce([&local_reply_body](Http::Code, absl::string_view body,
+                                    std::function<void(Http::ResponseHeaderMap&)>,
+                                    const std::optional<Grpc::Status::GrpcStatus>,
+                                    absl::string_view) { local_reply_body = std::string(body); });
 
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}})json");
@@ -1244,11 +1375,10 @@ TEST_F(McpJsonRestBridgeFilterTest,
               sendLocalReply(Eq(Http::Code::BadRequest),
                              testing::HasSubstr(R"json("code":-32020)json"), _, _,
                              StrEq("mcp_json_rest_bridge_request_mcp_header_mismatch")))
-      .WillOnce(testing::Invoke(
-          [&local_reply_body](Http::Code, absl::string_view body,
-                              std::function<void(Http::ResponseHeaderMap&)>,
-                              const std::optional<Grpc::Status::GrpcStatus>,
-                              absl::string_view) { local_reply_body = std::string(body); }));
+      .WillOnce([&local_reply_body](Http::Code, absl::string_view body,
+                                    std::function<void(Http::ResponseHeaderMap&)>,
+                                    const std::optional<Grpc::Status::GrpcStatus>,
+                                    absl::string_view) { local_reply_body = std::string(body); });
 
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}})json");
@@ -1341,11 +1471,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsCallStatelessMissingMcpNameHeaderReturn
               sendLocalReply(Eq(Http::Code::BadRequest),
                              testing::HasSubstr(R"json("code":-32020)json"), _, _,
                              StrEq("mcp_json_rest_bridge_request_mcp_header_mismatch")))
-      .WillOnce(testing::Invoke(
-          [&local_reply_body](Http::Code, absl::string_view body,
-                              std::function<void(Http::ResponseHeaderMap&)>,
-                              const std::optional<Grpc::Status::GrpcStatus>,
-                              absl::string_view) { local_reply_body = std::string(body); }));
+      .WillOnce([&local_reply_body](Http::Code, absl::string_view body,
+                                    std::function<void(Http::ResponseHeaderMap&)>,
+                                    const std::optional<Grpc::Status::GrpcStatus>,
+                                    absl::string_view) { local_reply_body = std::string(body); });
 
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"list_api_keys","arguments":{"parent":"projects/test-codelab","pageSize":1},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}})json");
@@ -1389,11 +1518,10 @@ TEST_F(McpJsonRestBridgeFilterTest,
               sendLocalReply(Eq(Http::Code::BadRequest),
                              testing::HasSubstr(R"json("code":-32020)json"), _, _,
                              StrEq("mcp_json_rest_bridge_request_mcp_header_mismatch")))
-      .WillOnce(testing::Invoke(
-          [&local_reply_body](Http::Code, absl::string_view body,
-                              std::function<void(Http::ResponseHeaderMap&)>,
-                              const std::optional<Grpc::Status::GrpcStatus>,
-                              absl::string_view) { local_reply_body = std::string(body); }));
+      .WillOnce([&local_reply_body](Http::Code, absl::string_view body,
+                                    std::function<void(Http::ResponseHeaderMap&)>,
+                                    const std::optional<Grpc::Status::GrpcStatus>,
+                                    absl::string_view) { local_reply_body = std::string(body); });
 
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"list_api_keys","arguments":{"parent":"projects/test-codelab","pageSize":1},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}})json");
@@ -1435,11 +1563,10 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsCallStatelessMissingParamsNameReturnsHe
               sendLocalReply(Eq(Http::Code::BadRequest),
                              testing::HasSubstr(R"json("code":-32020)json"), _, _,
                              StrEq("mcp_json_rest_bridge_request_mcp_header_mismatch")))
-      .WillOnce(testing::Invoke(
-          [&local_reply_body](Http::Code, absl::string_view body,
-                              std::function<void(Http::ResponseHeaderMap&)>,
-                              const std::optional<Grpc::Status::GrpcStatus>,
-                              absl::string_view) { local_reply_body = std::string(body); }));
+      .WillOnce([&local_reply_body](Http::Code, absl::string_view body,
+                                    std::function<void(Http::ResponseHeaderMap&)>,
+                                    const std::optional<Grpc::Status::GrpcStatus>,
+                                    absl::string_view) { local_reply_body = std::string(body); });
 
   Protobuf::Struct expected_metadata;
   MessageUtil::loadFromJson(R"json({
@@ -1551,11 +1678,10 @@ TEST_F(McpJsonRestBridgeFilterTest,
               sendLocalReply(Eq(Http::Code::BadRequest),
                              testing::HasSubstr(R"json("code":-32020)json"), _, _,
                              StrEq("mcp_json_rest_bridge_request_mcp_header_mismatch")))
-      .WillOnce(testing::Invoke(
-          [&local_reply_body](Http::Code, absl::string_view body,
-                              std::function<void(Http::ResponseHeaderMap&)>,
-                              const std::optional<Grpc::Status::GrpcStatus>,
-                              absl::string_view) { local_reply_body = std::string(body); }));
+      .WillOnce([&local_reply_body](Http::Code, absl::string_view body,
+                                    std::function<void(Http::ResponseHeaderMap&)>,
+                                    const std::optional<Grpc::Status::GrpcStatus>,
+                                    absl::string_view) { local_reply_body = std::string(body); });
 
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"list_api_keys","arguments":{"parent":"projects/test-codelab","pageSize":1},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}})json");
@@ -1599,11 +1725,10 @@ TEST_F(McpJsonRestBridgeFilterTest,
               sendLocalReply(Eq(Http::Code::BadRequest),
                              testing::HasSubstr(R"json("code":-32020)json"), _, _,
                              StrEq("mcp_json_rest_bridge_request_mcp_header_mismatch")))
-      .WillOnce(testing::Invoke(
-          [&local_reply_body](Http::Code, absl::string_view body,
-                              std::function<void(Http::ResponseHeaderMap&)>,
-                              const std::optional<Grpc::Status::GrpcStatus>,
-                              absl::string_view) { local_reply_body = std::string(body); }));
+      .WillOnce([&local_reply_body](Http::Code, absl::string_view body,
+                                    std::function<void(Http::ResponseHeaderMap&)>,
+                                    const std::optional<Grpc::Status::GrpcStatus>,
+                                    absl::string_view) { local_reply_body = std::string(body); });
 
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"list_api_keys","arguments":{"parent":"projects/test-codelab","pageSize":1},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}})json");
@@ -1647,11 +1772,10 @@ TEST_F(McpJsonRestBridgeFilterTest,
               sendLocalReply(Eq(Http::Code::BadRequest),
                              testing::HasSubstr(R"json("code":-32020)json"), _, _,
                              StrEq("mcp_json_rest_bridge_request_mcp_header_mismatch")))
-      .WillOnce(testing::Invoke(
-          [&local_reply_body](Http::Code, absl::string_view body,
-                              std::function<void(Http::ResponseHeaderMap&)>,
-                              const std::optional<Grpc::Status::GrpcStatus>,
-                              absl::string_view) { local_reply_body = std::string(body); }));
+      .WillOnce([&local_reply_body](Http::Code, absl::string_view body,
+                                    std::function<void(Http::ResponseHeaderMap&)>,
+                                    const std::optional<Grpc::Status::GrpcStatus>,
+                                    absl::string_view) { local_reply_body = std::string(body); });
 
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"list_api_keys","arguments":{"parent":"projects/test-codelab","pageSize":1},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}})json");
@@ -1696,11 +1820,10 @@ TEST_F(McpJsonRestBridgeFilterTest,
               sendLocalReply(Eq(Http::Code::BadRequest),
                              testing::HasSubstr(R"json("code":-32020)json"), _, _,
                              StrEq("mcp_json_rest_bridge_request_mcp_header_mismatch")))
-      .WillOnce(testing::Invoke(
-          [&local_reply_body](Http::Code, absl::string_view body,
-                              std::function<void(Http::ResponseHeaderMap&)>,
-                              const std::optional<Grpc::Status::GrpcStatus>,
-                              absl::string_view) { local_reply_body = std::string(body); }));
+      .WillOnce([&local_reply_body](Http::Code, absl::string_view body,
+                                    std::function<void(Http::ResponseHeaderMap&)>,
+                                    const std::optional<Grpc::Status::GrpcStatus>,
+                                    absl::string_view) { local_reply_body = std::string(body); });
 
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"list_api_keys","arguments":{"parent":"projects/test-codelab","pageSize":1},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}})json");
@@ -3579,7 +3702,7 @@ TEST_F(McpJsonRestBridgeFilterTest,
 
   EXPECT_CALL(
       decoder_callbacks_,
-      sendLocalReply(Eq(Http::Code::OK),
+      sendLocalReply(Eq(Http::Code::BadRequest),
                      StrEq(R"json({"code":-32602,"message":"Unsupported MCP version"})json"), _, _,
                      StrEq("mcp_json_rest_bridge_request_unsupported_mcp_version")));
   Buffer::OwnedImpl body(R"json({"jsonrpc":"2.0","method":"notifications/initialized"})json");
@@ -3906,6 +4029,35 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolCallHeadersOnly204EmitsSyntheticSuccessR
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
+  {
+    testing::InSequence s;
+    Protobuf::Struct expected_request_metadata;
+    MessageUtil::loadFromJson(R"json({
+      "status": "mcp_json_rest_bridge_ok",
+      "method": "tools/call",
+      "params": {
+        "name": "get_api_key"
+      }
+    })json",
+                              expected_request_metadata);
+    EXPECT_CALL(decoder_callbacks_.stream_info_,
+                setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                   ProtoEq(expected_request_metadata)));
+
+    Protobuf::Struct expected_response_metadata;
+    MessageUtil::loadFromJson(R"json({
+      "status": "mcp_json_rest_bridge_ok",
+      "method": "tools/call",
+      "params": {
+        "name": "get_api_key"
+      },
+      "backend_response_code": 204
+    })json",
+                              expected_response_metadata);
+    EXPECT_CALL(decoder_callbacks_.stream_info_,
+                setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                   ProtoEq(expected_response_metadata)));
+  }
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_api_key"}})json");
   EXPECT_EQ(filter_->decodeData(request_body, /*end_stream=*/true),
@@ -3914,9 +4066,9 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolCallHeadersOnly204EmitsSyntheticSuccessR
   const std::string expected =
       R"json({"id":7,"jsonrpc":"2.0","result":{"content":[{"text":"","type":"text"}],"isError":false}})json";
   EXPECT_CALL(encoder_callbacks_, addEncodedData(_, false))
-      .WillOnce(Invoke([&expected](Buffer::Instance& data, bool) {
+      .WillOnce([&expected](Buffer::Instance& data, bool) {
         EXPECT_EQ(nlohmann::json::parse(data.toString()), nlohmann::json::parse(expected));
-      }));
+      });
 
   response_headers_ = {{":status", "204"}};
   EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/true),
@@ -3932,6 +4084,35 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolCallHeadersOnly5xxEmitsSyntheticErrorRes
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
+  {
+    testing::InSequence s;
+    Protobuf::Struct expected_request_metadata;
+    MessageUtil::loadFromJson(R"json({
+      "status": "mcp_json_rest_bridge_ok",
+      "method": "tools/call",
+      "params": {
+        "name": "get_api_key"
+      }
+    })json",
+                              expected_request_metadata);
+    EXPECT_CALL(decoder_callbacks_.stream_info_,
+                setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                   ProtoEq(expected_request_metadata)));
+
+    Protobuf::Struct expected_response_metadata;
+    MessageUtil::loadFromJson(R"json({
+      "status": "mcp_json_rest_bridge_response_http_status_error",
+      "method": "tools/call",
+      "params": {
+        "name": "get_api_key"
+      },
+      "backend_response_code": 503
+    })json",
+                              expected_response_metadata);
+    EXPECT_CALL(decoder_callbacks_.stream_info_,
+                setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                   ProtoEq(expected_response_metadata)));
+  }
   Buffer::OwnedImpl request_body(
       R"json({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"get_api_key"}})json");
   EXPECT_EQ(filter_->decodeData(request_body, /*end_stream=*/true),
@@ -3940,9 +4121,9 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolCallHeadersOnly5xxEmitsSyntheticErrorRes
   const std::string expected =
       R"json({"id":8,"jsonrpc":"2.0","result":{"content":[{"text":"","type":"text"}],"isError":true}})json";
   EXPECT_CALL(encoder_callbacks_, addEncodedData(_, false))
-      .WillOnce(Invoke([&expected](Buffer::Instance& data, bool) {
+      .WillOnce([&expected](Buffer::Instance& data, bool) {
         EXPECT_EQ(nlohmann::json::parse(data.toString()), nlohmann::json::parse(expected));
-      }));
+      });
 
   response_headers_ = {{":status", "503"}};
   EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/true),
@@ -3952,11 +4133,89 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolCallHeadersOnly5xxEmitsSyntheticErrorRes
   EXPECT_EQ(response_headers_.getStatusValue(), "200");
 }
 
+TEST_F(McpJsonRestBridgeFilterTest, ToolCallHeadersOnly401PreservesStatusAndSetsMetadata) {
+  ASSERT_OK(makeFilter());
+  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
+  {
+    testing::InSequence s;
+    Protobuf::Struct expected_request_metadata;
+    MessageUtil::loadFromJson(R"json({
+      "status": "mcp_json_rest_bridge_ok",
+      "method": "tools/call",
+      "params": {
+        "name": "get_api_key"
+      }
+    })json",
+                              expected_request_metadata);
+    EXPECT_CALL(decoder_callbacks_.stream_info_,
+                setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                   ProtoEq(expected_request_metadata)));
+
+    Protobuf::Struct expected_response_metadata;
+    MessageUtil::loadFromJson(R"json({
+      "status": "mcp_json_rest_bridge_response_http_status_error",
+      "method": "tools/call",
+      "params": {
+        "name": "get_api_key"
+      },
+      "backend_response_code": 401
+    })json",
+                              expected_response_metadata);
+    EXPECT_CALL(decoder_callbacks_.stream_info_,
+                setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                   ProtoEq(expected_response_metadata)));
+  }
+  Buffer::OwnedImpl request_body(
+      R"json({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"get_api_key"}})json");
+  EXPECT_EQ(filter_->decodeData(request_body, /*end_stream=*/true),
+            Http::FilterDataStatus::Continue);
+
+  const std::string expected =
+      R"json({"id":10,"jsonrpc":"2.0","result":{"content":[{"text":"","type":"text"}],"isError":true}})json";
+  EXPECT_CALL(encoder_callbacks_, addEncodedData(_, false))
+      .WillOnce([&expected](Buffer::Instance& data, bool) {
+        EXPECT_EQ(nlohmann::json::parse(data.toString()), nlohmann::json::parse(expected));
+      });
+
+  response_headers_ = {{":status", "401"}};
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/true),
+            Http::FilterHeadersStatus::Continue);
+  EXPECT_THAT(response_headers_.getContentTypeValue(), StrEq("application/json"));
+  EXPECT_THAT(response_headers_.getContentLengthValue(), StrEq(std::to_string(expected.size())));
+  EXPECT_EQ(response_headers_.getStatusValue(), "401");
+}
+
 TEST_F(McpJsonRestBridgeFilterTest, ToolsListHeadersOnly204EmitsSyntheticServerError) {
   ASSERT_OK(makeFilter());
   request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
+  {
+    testing::InSequence s;
+    Protobuf::Struct expected_request_metadata;
+    MessageUtil::loadFromJson(R"json({
+      "status": "mcp_json_rest_bridge_ok",
+      "method": "tools/list"
+    })json",
+                              expected_request_metadata);
+    EXPECT_CALL(decoder_callbacks_.stream_info_,
+                setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                   ProtoEq(expected_request_metadata)));
+
+    Protobuf::Struct expected_response_metadata;
+    MessageUtil::loadFromJson(R"json({
+      "status": "mcp_json_rest_bridge_response_failed_to_parse_json_rpc",
+      "method": "tools/list",
+      "backend_response_code": 204
+    })json",
+                              expected_response_metadata);
+    EXPECT_CALL(decoder_callbacks_.stream_info_,
+                setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                   ProtoEq(expected_response_metadata)));
+  }
   Buffer::OwnedImpl request_body(R"json({"jsonrpc":"2.0","id":9,"method":"tools/list"})json");
   EXPECT_EQ(filter_->decodeData(request_body, /*end_stream=*/true),
             Http::FilterDataStatus::Continue);
@@ -3964,9 +4223,9 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListHeadersOnly204EmitsSyntheticServerE
   const std::string expected =
       R"json({"error":{"code":-32000,"message":"Server error"},"id":9,"jsonrpc":"2.0"})json";
   EXPECT_CALL(encoder_callbacks_, addEncodedData(_, false))
-      .WillOnce(Invoke([&expected](Buffer::Instance& data, bool) {
+      .WillOnce([&expected](Buffer::Instance& data, bool) {
         EXPECT_EQ(nlohmann::json::parse(data.toString()), nlohmann::json::parse(expected));
-      }));
+      });
 
   response_headers_ = {{":status", "204"}};
   EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/true),
@@ -3974,6 +4233,85 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListHeadersOnly204EmitsSyntheticServerE
   EXPECT_THAT(response_headers_.getContentTypeValue(), StrEq("application/json"));
   EXPECT_THAT(response_headers_.getContentLengthValue(), StrEq(std::to_string(expected.size())));
   EXPECT_EQ(response_headers_.getStatusValue(), "200");
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, ToolsListHeadersOnly5xxEmitsSyntheticServerError) {
+  ASSERT_OK(makeFilter());
+  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+  {
+    testing::InSequence s;
+    Protobuf::Struct expected_request_metadata;
+    MessageUtil::loadFromJson(R"json({
+      "status": "mcp_json_rest_bridge_ok",
+      "method": "tools/list"
+    })json",
+                              expected_request_metadata);
+    EXPECT_CALL(decoder_callbacks_.stream_info_,
+                setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                   ProtoEq(expected_request_metadata)));
+
+    Protobuf::Struct expected_response_metadata;
+    MessageUtil::loadFromJson(R"json({
+      "status": "mcp_json_rest_bridge_response_http_status_error",
+      "method": "tools/list",
+      "backend_response_code": 503
+    })json",
+                              expected_response_metadata);
+    EXPECT_CALL(decoder_callbacks_.stream_info_,
+                setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                   ProtoEq(expected_response_metadata)));
+  }
+  Buffer::OwnedImpl request_body(R"json({"jsonrpc":"2.0","id":11,"method":"tools/list"})json");
+  EXPECT_EQ(filter_->decodeData(request_body, /*end_stream=*/true),
+            Http::FilterDataStatus::Continue);
+
+  const std::string expected =
+      R"json({"error":{"code":-32000,"message":"Server error"},"id":11,"jsonrpc":"2.0"})json";
+  EXPECT_CALL(encoder_callbacks_, addEncodedData(_, false))
+      .WillOnce([&expected](Buffer::Instance& data, bool) {
+        EXPECT_EQ(nlohmann::json::parse(data.toString()), nlohmann::json::parse(expected));
+      });
+
+  response_headers_ = {{":status", "503"}};
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/true),
+            Http::FilterHeadersStatus::Continue);
+  EXPECT_THAT(response_headers_.getContentTypeValue(), StrEq("application/json"));
+  EXPECT_THAT(response_headers_.getContentLengthValue(), StrEq(std::to_string(expected.size())));
+  EXPECT_EQ(response_headers_.getStatusValue(), "200");
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, OperationFailedHeadersOnlyDoesNotOverwriteMetadata) {
+  ASSERT_OK(makeFilter());
+  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  Protobuf::Struct expected_error_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_request_failed_to_parse_json_rpc"
+  })json",
+                            expected_error_metadata);
+  EXPECT_CALL(decoder_callbacks_.stream_info_,
+              setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                 ProtoEq(expected_error_metadata)));
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Eq(Http::Code::BadRequest), _, _, _, _));
+
+  Buffer::OwnedImpl bad_body("not-json");
+  EXPECT_EQ(filter_->decodeData(bad_body, /*end_stream=*/true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+
+  // If encodeHeaders is invoked with end_stream=true after OperationFailed, it must pass through
+  // untouched without overwriting metadata, rewriting headers, or injecting an empty body.
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata(_, _)).Times(0);
+  EXPECT_CALL(encoder_callbacks_, addEncodedData(_, _)).Times(0);
+  response_headers_ = {{":status", "400"}, {"content-type", "text/plain"}};
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/true),
+            Http::FilterHeadersStatus::Continue);
+  EXPECT_EQ(response_headers_.getStatusValue(), "400");
+  EXPECT_THAT(response_headers_.getContentTypeValue(), StrEq("text/plain"));
+  EXPECT_EQ(response_headers_.ContentLength(), nullptr);
 }
 
 TEST_F(McpJsonRestBridgeFilterTest, DynamicMetadataNotStoredWhenNotConfigured) {
@@ -4010,6 +4348,7 @@ public:
   void SetUp() override {
     envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridge proto_config;
     TestUtility::loadFromYaml(R"yaml(
+request_storage_mode: DYNAMIC_METADATA
 tool_config:
   tools:
     - name: get_api_key
@@ -4063,6 +4402,20 @@ tool_config:
 TEST_F(McpJsonRestBridgeStreamingFilterTest, SingleChunkReturnsFullJsonRpcResponse) {
   sendToolsCallRequest();
 
+  Protobuf::Struct expected_response_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_ok",
+    "method": "tools/call",
+    "params": {
+      "name": "get_api_key"
+    },
+    "backend_response_code": 200
+  })json",
+                            expected_response_metadata);
+  EXPECT_CALL(decoder_callbacks_.stream_info_,
+              setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                 ProtoEq(expected_response_metadata)));
+
   response_headers_ = {
       {":status", "200"}, {"content-type", "text/plain"}, {"content-length", "11"}};
   EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
@@ -4070,6 +4423,7 @@ TEST_F(McpJsonRestBridgeStreamingFilterTest, SingleChunkReturnsFullJsonRpcRespon
   EXPECT_THAT(response_headers_.getContentTypeValue(), StrEq("application/json"));
   EXPECT_FALSE(response_headers_.has(Http::Headers::get().ContentLength));
 
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata(_, _)).Times(0);
   Buffer::OwnedImpl chunk("hello world");
   EXPECT_EQ(filter_->encodeData(chunk, /*end_stream=*/true), Http::FilterDataStatus::Continue);
   EXPECT_EQ(
@@ -4178,11 +4532,26 @@ TEST_F(McpJsonRestBridgeStreamingFilterTest, SpecialCharactersAreEscaped) {
 TEST_F(McpJsonRestBridgeStreamingFilterTest, ErrorResponseSetsIsErrorTrue) {
   sendToolsCallRequest();
 
+  Protobuf::Struct expected_response_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_response_http_status_error",
+    "method": "tools/call",
+    "params": {
+      "name": "get_api_key"
+    },
+    "backend_response_code": 500
+  })json",
+                            expected_response_metadata);
+  EXPECT_CALL(decoder_callbacks_.stream_info_,
+              setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                 ProtoEq(expected_response_metadata)));
+
   response_headers_ = {{":status", "500"}, {"content-length", "21"}};
   EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::Continue);
   EXPECT_THAT(response_headers_.getContentTypeValue(), StrEq("application/json"));
   EXPECT_FALSE(response_headers_.has(Http::Headers::get().ContentLength));
+  EXPECT_EQ(response_headers_.getStatusValue(), "200");
 
   Buffer::OwnedImpl chunk("Internal Server Error");
   EXPECT_EQ(filter_->encodeData(chunk, /*end_stream=*/true), Http::FilterDataStatus::Continue);
@@ -4190,6 +4559,36 @@ TEST_F(McpJsonRestBridgeStreamingFilterTest, ErrorResponseSetsIsErrorTrue) {
       nlohmann::json::parse(chunk.toString()),
       nlohmann::json::parse(
           R"json({"id":123,"jsonrpc":"2.0","result":{"content":[{"text":"Internal Server Error","type":"text"}],"isError":true}})json"));
+}
+
+TEST_F(McpJsonRestBridgeStreamingFilterTest, UnauthorizedResponsePreservesStatusAndSetsMetadata) {
+  sendToolsCallRequest();
+
+  Protobuf::Struct expected_response_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_response_http_status_error",
+    "method": "tools/call",
+    "params": {
+      "name": "get_api_key"
+    },
+    "backend_response_code": 401
+  })json",
+                            expected_response_metadata);
+  EXPECT_CALL(decoder_callbacks_.stream_info_,
+              setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                 ProtoEq(expected_response_metadata)));
+
+  response_headers_ = {{":status", "401"}};
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::Continue);
+  EXPECT_EQ(response_headers_.getStatusValue(), "401");
+
+  Buffer::OwnedImpl chunk("Unauthorized");
+  EXPECT_EQ(filter_->encodeData(chunk, /*end_stream=*/true), Http::FilterDataStatus::Continue);
+  EXPECT_EQ(
+      nlohmann::json::parse(chunk.toString()),
+      nlohmann::json::parse(
+          R"json({"id":123,"jsonrpc":"2.0","result":{"content":[{"text":"Unauthorized","type":"text"}],"isError":true}})json"));
 }
 
 TEST_F(McpJsonRestBridgeStreamingFilterTest, TrailersAppendSuffix) {
@@ -4218,11 +4617,26 @@ TEST_F(McpJsonRestBridgeStreamingFilterTest, TrailersAppendSuffix) {
 TEST_F(McpJsonRestBridgeStreamingFilterTest, TrailersEmptyBodyEmitsPrefixAndSuffix) {
   sendToolsCallRequest();
 
+  Protobuf::Struct expected_response_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_ok",
+    "method": "tools/call",
+    "params": {
+      "name": "get_api_key"
+    },
+    "backend_response_code": 200
+  })json",
+                            expected_response_metadata);
+  EXPECT_CALL(decoder_callbacks_.stream_info_,
+              setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                 ProtoEq(expected_response_metadata)));
+
   response_headers_ = {{":status", "200"}};
   EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::Continue);
 
-  // No data chunks arrive. Trailers arrive.
+  // No data chunks arrive. Trailers arrive; metadata must not be written a second time.
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata(_, _)).Times(0);
   Http::TestResponseTrailerMapImpl response_trailers;
   EXPECT_CALL(encoder_callbacks_, addEncodedData(_, false)).WillOnce([&](Buffer::Instance& data, bool) {
     // Verify both prefix and suffix are injected to form a valid envelope.
@@ -4235,8 +4649,126 @@ TEST_F(McpJsonRestBridgeStreamingFilterTest, TrailersEmptyBodyEmitsPrefixAndSuff
   EXPECT_EQ(filter_->encodeTrailers(response_trailers), Http::FilterTrailersStatus::Continue);
 }
 
+TEST_F(McpJsonRestBridgeStreamingFilterTest, HeadersOnly204EmitsSyntheticSuccessResult) {
+  sendToolsCallRequest();
+
+  Protobuf::Struct expected_response_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_ok",
+    "method": "tools/call",
+    "params": {
+      "name": "get_api_key"
+    },
+    "backend_response_code": 204
+  })json",
+                            expected_response_metadata);
+  EXPECT_CALL(decoder_callbacks_.stream_info_,
+              setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                 ProtoEq(expected_response_metadata)));
+
+  const std::string expected =
+      R"json({"id":123,"jsonrpc":"2.0","result":{"content":[{"text":"","type":"text"}],"isError":false}})json";
+  EXPECT_CALL(encoder_callbacks_, addEncodedData(_, false))
+      .WillOnce([&expected](Buffer::Instance& data, bool) {
+        EXPECT_EQ(nlohmann::json::parse(data.toString()), nlohmann::json::parse(expected));
+      });
+
+  response_headers_ = {{":status", "204"}};
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/true),
+            Http::FilterHeadersStatus::Continue);
+  EXPECT_THAT(response_headers_.getContentTypeValue(), StrEq("application/json"));
+  EXPECT_THAT(response_headers_.getContentLengthValue(), StrEq(std::to_string(expected.size())));
+  EXPECT_EQ(response_headers_.getStatusValue(), "200");
+}
+
+TEST_F(McpJsonRestBridgeStreamingFilterTest, HeadersOnly5xxEmitsSyntheticErrorResult) {
+  sendToolsCallRequest();
+
+  Protobuf::Struct expected_response_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_response_http_status_error",
+    "method": "tools/call",
+    "params": {
+      "name": "get_api_key"
+    },
+    "backend_response_code": 503
+  })json",
+                            expected_response_metadata);
+  EXPECT_CALL(decoder_callbacks_.stream_info_,
+              setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                 ProtoEq(expected_response_metadata)));
+
+  const std::string expected =
+      R"json({"id":123,"jsonrpc":"2.0","result":{"content":[{"text":"","type":"text"}],"isError":true}})json";
+  EXPECT_CALL(encoder_callbacks_, addEncodedData(_, false))
+      .WillOnce([&expected](Buffer::Instance& data, bool) {
+        EXPECT_EQ(nlohmann::json::parse(data.toString()), nlohmann::json::parse(expected));
+      });
+
+  response_headers_ = {{":status", "503"}};
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/true),
+            Http::FilterHeadersStatus::Continue);
+  EXPECT_THAT(response_headers_.getContentTypeValue(), StrEq("application/json"));
+  EXPECT_THAT(response_headers_.getContentLengthValue(), StrEq(std::to_string(expected.size())));
+  EXPECT_EQ(response_headers_.getStatusValue(), "200");
+}
+
+TEST_F(McpJsonRestBridgeStreamingFilterTest,
+       StatelessHeadersOnly204EmitsSyntheticSuccessResultWithResultType) {
+  envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridge
+      stateless_proto_config;
+
+  TestUtility::loadFromYaml(R"yaml(
+server_info:
+  max_supported_protocol_version: "2026-07-28"
+tool_config:
+  tools:
+    - name: get_api_key
+      http_rule:
+        get: "/v1/apiKeys"
+      text_content_streaming_enabled: true
+)yaml",
+                            stateless_proto_config);
+
+  ASSERT_OK_AND_ASSIGN(config_, McpJsonRestBridgeFilterConfig::create(stateless_proto_config));
+
+  filter_ = std::make_unique<McpJsonRestBridgeFilter>(config_);
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+  filter_->setEncoderFilterCallbacks(encoder_callbacks_);
+
+  sendToolsCallRequest(true);
+
+  const std::string expected =
+      R"json({"id":123,"jsonrpc":"2.0","result":{"content":[{"text":"","type":"text"}],"isError":false,"resultType":"complete"}})json";
+  EXPECT_CALL(encoder_callbacks_, addEncodedData(_, false))
+      .WillOnce([&expected](Buffer::Instance& data, bool) {
+        EXPECT_EQ(nlohmann::json::parse(data.toString()), nlohmann::json::parse(expected));
+      });
+
+  response_headers_ = {{":status", "204"}};
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/true),
+            Http::FilterHeadersStatus::Continue);
+  EXPECT_THAT(response_headers_.getContentTypeValue(), StrEq("application/json"));
+  EXPECT_THAT(response_headers_.getContentLengthValue(), StrEq(std::to_string(expected.size())));
+  EXPECT_EQ(response_headers_.getStatusValue(), "200");
+}
+
 TEST_F(McpJsonRestBridgeStreamingFilterTest, SseResponseStreaming) {
   sendToolsCallRequest();
+
+  Protobuf::Struct expected_response_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_ok",
+    "method": "tools/call",
+    "params": {
+      "name": "get_api_key"
+    },
+    "backend_response_code": 200
+  })json",
+                            expected_response_metadata);
+  EXPECT_CALL(decoder_callbacks_.stream_info_,
+              setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                 ProtoEq(expected_response_metadata)));
 
   response_headers_ = {{":status", "200"}, {"content-type", "text/event-stream"}};
   EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
@@ -4307,6 +4839,7 @@ tool_config:
 TEST_F(McpJsonRestBridgeStreamingFilterTest, SseResponseExceedsMaxResponseBodySize) {
   envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridge proto_config;
   TestUtility::loadFromYaml(R"yaml(
+    request_storage_mode: DYNAMIC_METADATA
     tool_config:
       tools:
         - name: "get_api_key"
@@ -4323,18 +4856,120 @@ TEST_F(McpJsonRestBridgeStreamingFilterTest, SseResponseExceedsMaxResponseBodySi
 
   sendToolsCallRequest();
 
+  Protobuf::Struct expected_headers_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_ok",
+    "method": "tools/call",
+    "params": {
+      "name": "get_api_key"
+    },
+    "backend_response_code": 200
+  })json",
+                            expected_headers_metadata);
+
+  Protobuf::Struct expected_error_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_response_too_large",
+    "method": "tools/call",
+    "params": {
+      "name": "get_api_key"
+    },
+    "backend_response_code": 200
+  })json",
+                            expected_error_metadata);
+
+  {
+    testing::InSequence seq;
+    EXPECT_CALL(decoder_callbacks_.stream_info_,
+                setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                   ProtoEq(expected_headers_metadata)));
+    EXPECT_CALL(decoder_callbacks_.stream_info_,
+                setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                   ProtoEq(expected_error_metadata)));
+    EXPECT_CALL(
+        encoder_callbacks_,
+        sendLocalReply(
+            Eq(Http::Code::InternalServerError),
+            StrEq(
+                R"json({"error":{"code":-32000,"message":"Response body limit exceeded"},"id":123,"jsonrpc":"2.0"})json"),
+            _, Eq(Grpc::Status::WellKnownGrpcStatus::Internal),
+            StrEq("mcp_json_rest_bridge_filter_streaming_payload_preparation_error")));
+  }
+
   response_headers_ = {{":status", "200"}, {"content-type", "text/event-stream"}};
   EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::Continue);
 
-  EXPECT_CALL(
-      encoder_callbacks_,
-      sendLocalReply(
-          Eq(Http::Code::InternalServerError),
-          StrEq(
-              R"json({"error":{"code":-32000,"message":"Response body limit exceeded"},"id":123,"jsonrpc":"2.0"})json"),
-          _, Eq(Grpc::Status::WellKnownGrpcStatus::Internal),
-          StrEq("mcp_json_rest_bridge_filter_streaming_payload_preparation_error")));
+  Buffer::OwnedImpl chunk("data: too long payload\n\n");
+  EXPECT_EQ(filter_->encodeData(chunk, /*end_stream=*/false),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+}
+
+TEST_F(McpJsonRestBridgeStreamingFilterTest,
+       SseErrorResponseExceedsMaxResponseBodySizePreservesBackendCode) {
+  envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridge proto_config;
+  TestUtility::loadFromYaml(R"yaml(
+    request_storage_mode: DYNAMIC_METADATA
+    tool_config:
+      tools:
+        - name: "get_api_key"
+          http_rule:
+            get: "/v1/apiKeys"
+          text_content_streaming_enabled: true
+    max_response_body_size: 10
+  )yaml",
+                            proto_config);
+  ASSERT_OK_AND_ASSIGN(config_, McpJsonRestBridgeFilterConfig::create(proto_config));
+  filter_ = std::make_unique<McpJsonRestBridgeFilter>(config_);
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+  filter_->setEncoderFilterCallbacks(encoder_callbacks_);
+
+  sendToolsCallRequest();
+
+  Protobuf::Struct expected_headers_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_response_http_status_error",
+    "method": "tools/call",
+    "params": {
+      "name": "get_api_key"
+    },
+    "backend_response_code": 502
+  })json",
+                            expected_headers_metadata);
+
+  Protobuf::Struct expected_error_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_response_too_large",
+    "method": "tools/call",
+    "params": {
+      "name": "get_api_key"
+    },
+    "backend_response_code": 502
+  })json",
+                            expected_error_metadata);
+
+  {
+    testing::InSequence seq;
+    EXPECT_CALL(decoder_callbacks_.stream_info_,
+                setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                   ProtoEq(expected_headers_metadata)));
+    EXPECT_CALL(decoder_callbacks_.stream_info_,
+                setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                   ProtoEq(expected_error_metadata)));
+    EXPECT_CALL(
+        encoder_callbacks_,
+        sendLocalReply(
+            Eq(Http::Code::InternalServerError),
+            StrEq(
+                R"json({"error":{"code":-32000,"message":"Response body limit exceeded"},"id":123,"jsonrpc":"2.0"})json"),
+            _, Eq(Grpc::Status::WellKnownGrpcStatus::Internal),
+            StrEq("mcp_json_rest_bridge_filter_streaming_payload_preparation_error")));
+  }
+
+  response_headers_ = {{":status", "502"}, {"content-type", "text/event-stream"}};
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::Continue);
+  EXPECT_EQ(response_headers_.getStatusValue(), "200");
 
   Buffer::OwnedImpl chunk("data: too long payload\n\n");
   EXPECT_EQ(filter_->encodeData(chunk, /*end_stream=*/false),
@@ -4736,7 +5371,7 @@ TEST_F(TraceContextExtractionTest, TraceContextNotExtractedForInitialize) {
               StrEq("old-baggage"));
 }
 
-class McpHttpMethodFilterTest : public testing::TestWithParam<std::string> {
+class McpHttpMethodFilterTestBase : public testing::Test {
 public:
   void SetUp() override {
     envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridge proto_config;
@@ -4762,6 +5397,9 @@ public:
   Http::TestResponseHeaderMapImpl response_headers_;
 };
 
+class McpHttpMethodFilterTest : public McpHttpMethodFilterTestBase,
+                                public testing::WithParamInterface<std::string> {};
+
 INSTANTIATE_TEST_SUITE_P(NonPostMethods, McpHttpMethodFilterTest,
                          testing::Values("GET", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT",
                                          "TRACE"),
@@ -4784,17 +5422,66 @@ TEST_P(McpHttpMethodFilterTest, NonPostMethodsReturnMethodNotAllowed) {
   EXPECT_CALL(
       decoder_callbacks_.stream_info_,
       setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge", ProtoEq(expected_metadata)));
-  Http::TestResponseHeaderMapImpl additional_response_headers;
-  EXPECT_CALL(decoder_callbacks_, encodeHeaders_)
-      .WillOnce(testing::SaveArg<0>(&additional_response_headers));
+  EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, /*end_stream=*/false))
+      .WillOnce(testing::SaveArg<0>(&response_headers_));
   request_headers_ = {{":path", "/mcp"}, {":method", GetParam()}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::StopIteration);
 
-  ASSERT_THAT(additional_response_headers.get(Http::LowerCaseString("allow")), SizeIs(1));
-  EXPECT_THAT(
-      additional_response_headers.get(Http::LowerCaseString("allow"))[0]->value().getStringView(),
-      StrEq("POST"));
+  ASSERT_THAT(response_headers_.get(Http::LowerCaseString("allow")), SizeIs(1));
+  EXPECT_THAT(response_headers_.get(Http::LowerCaseString("allow"))[0]->value().getStringView(),
+              StrEq("POST"));
+
+  // Simulate how the filter manager passes the local response through the encoder filter chain.
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::Continue);
+  Buffer::OwnedImpl response_body("HTTP Method Not Allowed");
+  EXPECT_EQ(filter_->encodeData(response_body, /*end_stream=*/true),
+            Http::FilterDataStatus::Continue);
+  EXPECT_THAT(response_headers_.getStatusValue(), StrEq("405"));
+  EXPECT_THAT(response_headers_.getContentTypeValue(), StrEq("text/plain"));
+  EXPECT_THAT(response_headers_.getContentLengthValue(), StrEq("23"));
+  ASSERT_THAT(response_headers_.get(Http::LowerCaseString("allow")), SizeIs(1));
+  EXPECT_THAT(response_headers_.get(Http::LowerCaseString("allow"))[0]->value().getStringView(),
+              StrEq("POST"));
+  EXPECT_THAT(response_body.toString(), StrEq("HTTP Method Not Allowed"));
+}
+
+TEST_F(McpHttpMethodFilterTestBase, HeadMethodReturnsHeadersOnlyMethodNotAllowed) {
+  decoder_callbacks_.is_head_request_ = true;
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::MethodNotAllowed), StrEq("HTTP Method Not Allowed"), _,
+                             Eq(Grpc::Status::WellKnownGrpcStatus::InvalidArgument),
+                             StrEq("mcp_json_rest_bridge_http_request_method_not_post")));
+
+  Protobuf::Struct expected_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_http_request_method_not_post"
+  })json",
+                            expected_metadata);
+
+  EXPECT_CALL(
+      decoder_callbacks_.stream_info_,
+      setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge", ProtoEq(expected_metadata)));
+  EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, /*end_stream=*/true))
+      .WillOnce(testing::SaveArg<0>(&response_headers_));
+  EXPECT_CALL(decoder_callbacks_, encodeData(_, _)).Times(0);
+  EXPECT_CALL(encoder_callbacks_, addEncodedData(_, _)).Times(0);
+
+  request_headers_ = {{":path", "/mcp"}, {":method", "HEAD"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/true),
+            Http::FilterHeadersStatus::StopIteration);
+
+  // Simulate how the filter manager passes the headers-only HEAD local response through the
+  // encoder filter chain.
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/true),
+            Http::FilterHeadersStatus::Continue);
+  EXPECT_THAT(response_headers_.getStatusValue(), StrEq("405"));
+  EXPECT_THAT(response_headers_.getContentTypeValue(), StrEq("text/plain"));
+  EXPECT_THAT(response_headers_.getContentLengthValue(), StrEq("23"));
+  ASSERT_THAT(response_headers_.get(Http::LowerCaseString("allow")), SizeIs(1));
+  EXPECT_THAT(response_headers_.get(Http::LowerCaseString("allow"))[0]->value().getStringView(),
+              StrEq("POST"));
 }
 
 TEST_F(McpJsonRestBridgeFilterTest, ToolsListPerRouteConfig) {
@@ -4847,33 +5534,32 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListPerRouteConfig) {
   EXPECT_CALL(decoder_callbacks_,
               sendLocalReply(Eq(Http::Code::OK), _, _, Eq(Grpc::Status::WellKnownGrpcStatus::Ok),
                              StrEq("mcp_json_rest_bridge_tools_list")))
-      .WillOnce(
-          testing::Invoke([](Http::Code, absl::string_view body,
-                             std::function<void(Http::ResponseHeaderMap&)> modify_headers,
-                             const std::optional<Grpc::Status::GrpcStatus>, absl::string_view) {
-            auto parsed_response = nlohmann::json::parse(body);
+      .WillOnce([](Http::Code, absl::string_view body,
+                   std::function<void(Http::ResponseHeaderMap&)> modify_headers,
+                   const std::optional<Grpc::Status::GrpcStatus>, absl::string_view) {
+        auto parsed_response = nlohmann::json::parse(body);
 
-            EXPECT_EQ(parsed_response["jsonrpc"], "2.0");
-            EXPECT_EQ(parsed_response["id"], "req-1");
+        EXPECT_EQ(parsed_response["jsonrpc"], "2.0");
+        EXPECT_EQ(parsed_response["id"], "req-1");
 
-            auto tools = parsed_response["result"]["tools"];
-            EXPECT_EQ(tools.size(), 2);
+        auto tools = parsed_response["result"]["tools"];
+        EXPECT_EQ(tools.size(), 2);
 
-            EXPECT_EQ(tools[0]["name"], "simple_tool");
-            EXPECT_EQ(tools[0]["title"], "My Tool");
-            EXPECT_EQ(tools[0]["description"], "Does something.");
-            EXPECT_EQ(tools[0]["inputSchema"]["type"], "object");
+        EXPECT_EQ(tools[0]["name"], "simple_tool");
+        EXPECT_EQ(tools[0]["title"], "My Tool");
+        EXPECT_EQ(tools[0]["description"], "Does something.");
+        EXPECT_EQ(tools[0]["inputSchema"]["type"], "object");
 
-            EXPECT_EQ(tools[1]["name"], "complex_tool");
-            EXPECT_EQ(tools[1]["title"], "Complex \"Tool\"");
-            EXPECT_EQ(tools[1]["description"], "Has\\nspecial \"chars\" & \\t stuff.");
-            EXPECT_EQ(tools[1]["inputSchema"]["type"], "object");
-            EXPECT_EQ(tools[1]["inputSchema"]["properties"]["a"]["type"], "string");
+        EXPECT_EQ(tools[1]["name"], "complex_tool");
+        EXPECT_EQ(tools[1]["title"], "Complex \"Tool\"");
+        EXPECT_EQ(tools[1]["description"], "Has\\nspecial \"chars\" & \\t stuff.");
+        EXPECT_EQ(tools[1]["inputSchema"]["type"], "object");
+        EXPECT_EQ(tools[1]["inputSchema"]["properties"]["a"]["type"], "string");
 
-            Http::TestResponseHeaderMapImpl headers;
-            modify_headers(headers);
-            EXPECT_EQ("application/json", headers.getContentTypeValue());
-          }));
+        Http::TestResponseHeaderMapImpl headers;
+        modify_headers(headers);
+        EXPECT_EQ("application/json", headers.getContentTypeValue());
+      });
 
   EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(data, true));
 }
@@ -4899,22 +5585,21 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListLocalEmpty) {
   EXPECT_CALL(decoder_callbacks_,
               sendLocalReply(Eq(Http::Code::OK), _, _, Eq(Grpc::Status::WellKnownGrpcStatus::Ok),
                              StrEq("mcp_json_rest_bridge_tools_list")))
-      .WillOnce(
-          testing::Invoke([](Http::Code, absl::string_view body,
-                             std::function<void(Http::ResponseHeaderMap&)> modify_headers,
-                             const std::optional<Grpc::Status::GrpcStatus>, absl::string_view) {
-            auto parsed_response = nlohmann::json::parse(body);
+      .WillOnce([](Http::Code, absl::string_view body,
+                   std::function<void(Http::ResponseHeaderMap&)> modify_headers,
+                   const std::optional<Grpc::Status::GrpcStatus>, absl::string_view) {
+        auto parsed_response = nlohmann::json::parse(body);
 
-            EXPECT_EQ(parsed_response["jsonrpc"], "2.0");
-            EXPECT_EQ(parsed_response["id"], "req-1");
+        EXPECT_EQ(parsed_response["jsonrpc"], "2.0");
+        EXPECT_EQ(parsed_response["id"], "req-1");
 
-            auto tools = parsed_response["result"]["tools"];
-            EXPECT_TRUE(tools.empty());
+        auto tools = parsed_response["result"]["tools"];
+        EXPECT_TRUE(tools.empty());
 
-            Http::TestResponseHeaderMapImpl headers;
-            modify_headers(headers);
-            EXPECT_EQ("application/json", headers.getContentTypeValue());
-          }));
+        Http::TestResponseHeaderMapImpl headers;
+        modify_headers(headers);
+        EXPECT_EQ("application/json", headers.getContentTypeValue());
+      });
 
   EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(data, true));
 }
@@ -5118,25 +5803,24 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListLocalPerRouteConfig) {
   EXPECT_CALL(decoder_callbacks_,
               sendLocalReply(Eq(Http::Code::OK), _, _, Eq(Grpc::Status::WellKnownGrpcStatus::Ok),
                              StrEq("mcp_json_rest_bridge_tools_list")))
-      .WillOnce(
-          testing::Invoke([](Http::Code, absl::string_view body,
-                             std::function<void(Http::ResponseHeaderMap&)> modify_headers,
-                             const std::optional<Grpc::Status::GrpcStatus>, absl::string_view) {
-            auto parsed_response = nlohmann::json::parse(body);
+      .WillOnce([](Http::Code, absl::string_view body,
+                   std::function<void(Http::ResponseHeaderMap&)> modify_headers,
+                   const std::optional<Grpc::Status::GrpcStatus>, absl::string_view) {
+        auto parsed_response = nlohmann::json::parse(body);
 
-            EXPECT_EQ(parsed_response["jsonrpc"], "2.0");
-            EXPECT_EQ(parsed_response["id"], "req-2");
-            auto tools = parsed_response["result"]["tools"];
-            EXPECT_EQ(tools.size(), 1);
-            EXPECT_EQ(tools[0]["name"], "my_local_tool");
-            EXPECT_EQ(tools[0]["title"], "My Local Tool");
-            EXPECT_EQ(tools[0]["description"], "Does a local thing.");
-            EXPECT_EQ(tools[0]["inputSchema"]["type"], "object");
+        EXPECT_EQ(parsed_response["jsonrpc"], "2.0");
+        EXPECT_EQ(parsed_response["id"], "req-2");
+        auto tools = parsed_response["result"]["tools"];
+        EXPECT_EQ(tools.size(), 1);
+        EXPECT_EQ(tools[0]["name"], "my_local_tool");
+        EXPECT_EQ(tools[0]["title"], "My Local Tool");
+        EXPECT_EQ(tools[0]["description"], "Does a local thing.");
+        EXPECT_EQ(tools[0]["inputSchema"]["type"], "object");
 
-            Http::TestResponseHeaderMapImpl headers;
-            modify_headers(headers);
-            EXPECT_EQ("application/json", headers.getContentTypeValue());
-          }));
+        Http::TestResponseHeaderMapImpl headers;
+        modify_headers(headers);
+        EXPECT_EQ("application/json", headers.getContentTypeValue());
+      });
 
   EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(data, true));
 }
@@ -5182,29 +5866,490 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListLocalStatelessResponseIncludesResul
   EXPECT_CALL(decoder_callbacks_,
               sendLocalReply(Eq(Http::Code::OK), _, _, Eq(Grpc::Status::WellKnownGrpcStatus::Ok),
                              StrEq("mcp_json_rest_bridge_tools_list")))
-      .WillOnce(
-          testing::Invoke([](Http::Code, absl::string_view body,
-                             std::function<void(Http::ResponseHeaderMap&)> modify_headers,
-                             const std::optional<Grpc::Status::GrpcStatus>, absl::string_view) {
-            auto parsed_response = nlohmann::json::parse(body);
+      .WillOnce([](Http::Code, absl::string_view body,
+                   std::function<void(Http::ResponseHeaderMap&)> modify_headers,
+                   const std::optional<Grpc::Status::GrpcStatus>, absl::string_view) {
+        auto parsed_response = nlohmann::json::parse(body);
 
-            EXPECT_EQ(parsed_response["jsonrpc"], "2.0");
-            EXPECT_EQ(parsed_response["id"], "req-2");
+        EXPECT_EQ(parsed_response["jsonrpc"], "2.0");
+        EXPECT_EQ(parsed_response["id"], "req-2");
 
-            // New 2026-07-28 result field.
-            EXPECT_EQ(parsed_response["result"]["resultType"], "complete");
+        // New 2026-07-28 result fields (with default cacheScope and ttlMs).
+        EXPECT_EQ(parsed_response["result"]["cacheScope"], "public");
+        EXPECT_EQ(parsed_response["result"]["ttlMs"], 0);
+        EXPECT_EQ(parsed_response["result"]["resultType"], "complete");
 
-            auto tools = parsed_response["result"]["tools"];
-            EXPECT_EQ(tools.size(), 1);
-            EXPECT_EQ(tools[0]["name"], "my_local_tool");
-            EXPECT_EQ(tools[0]["title"], "My Local Tool");
-            EXPECT_EQ(tools[0]["description"], "Does a local thing.");
-            EXPECT_EQ(tools[0]["inputSchema"]["type"], "object");
+        auto tools = parsed_response["result"]["tools"];
+        EXPECT_EQ(tools.size(), 1);
+        EXPECT_EQ(tools[0]["name"], "my_local_tool");
+        EXPECT_EQ(tools[0]["title"], "My Local Tool");
+        EXPECT_EQ(tools[0]["description"], "Does a local thing.");
+        EXPECT_EQ(tools[0]["inputSchema"]["type"], "object");
 
-            Http::TestResponseHeaderMapImpl headers;
-            modify_headers(headers);
-            EXPECT_EQ("application/json", headers.getContentTypeValue());
-          }));
+        Http::TestResponseHeaderMapImpl headers;
+        modify_headers(headers);
+        EXPECT_EQ("application/json", headers.getContentTypeValue());
+      });
+
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(data, true));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest,
+       ToolsListLocalStatelessResponseWithFilterConfigCacheConfigPublicAndTtl) {
+  proto_config_.Clear();
+  proto_config_.mutable_server_info()->mutable_max_supported_protocol_version()->set_value(
+      "2026-07-28");
+  auto* tool_config = proto_config_.mutable_tool_config();
+  auto* cache_config = tool_config->mutable_tool_list_local()->mutable_cache_config();
+  cache_config->set_cache_scope(
+      envoy::extensions::filters::http::mcp_json_rest_bridge::v3::CACHE_SCOPE_PUBLIC);
+  cache_config->mutable_ttl()->set_seconds(300);
+
+  auto* tool = tool_config->add_tools();
+  tool->set_name("my_local_tool");
+  tool->mutable_tool_list_config()->set_title("My Local Tool");
+  tool->mutable_tool_list_config()->set_description("Does a local thing.");
+  tool->mutable_tool_list_config()->set_input_schema(R"({"type":"object"})");
+
+  ASSERT_OK(makeFilter());
+
+  EXPECT_CALL(decoder_callbacks_, requestHeaders())
+      .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
+
+  request_headers_.setMethod("POST");
+  request_headers_.setPath("/mcp");
+  request_headers_.setContentType("application/json");
+  request_headers_.setCopy(Http::LowerCaseString("mcp-protocol-version"), "2026-07-28");
+  request_headers_.addCopy(Http::LowerCaseString("mcp-method"), "tools/list");
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+
+  std::string json =
+      R"({"jsonrpc":"2.0","method":"tools/list","id":"req-2","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}})";
+  Buffer::OwnedImpl data(json);
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::OK), _, _, Eq(Grpc::Status::WellKnownGrpcStatus::Ok),
+                             StrEq("mcp_json_rest_bridge_tools_list")))
+      .WillOnce([](Http::Code, absl::string_view body,
+                   std::function<void(Http::ResponseHeaderMap&)> modify_headers,
+                   const std::optional<Grpc::Status::GrpcStatus>, absl::string_view) {
+        auto parsed_response = nlohmann::json::parse(body);
+
+        EXPECT_EQ(parsed_response["jsonrpc"], "2.0");
+        EXPECT_EQ(parsed_response["id"], "req-2");
+        EXPECT_EQ(parsed_response["result"]["cacheScope"], "public");
+        EXPECT_EQ(parsed_response["result"]["ttlMs"], 300000);
+        EXPECT_EQ(parsed_response["result"]["resultType"], "complete");
+
+        auto tools = parsed_response["result"]["tools"];
+        EXPECT_EQ(tools.size(), 1);
+        EXPECT_EQ(tools[0]["name"], "my_local_tool");
+
+        Http::TestResponseHeaderMapImpl headers;
+        modify_headers(headers);
+        EXPECT_EQ("application/json", headers.getContentTypeValue());
+      });
+
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(data, true));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest,
+       ToolsListLocalStatelessResponseWithPerRouteCacheConfigPrivateAndSubSecondTtl) {
+  proto_config_.Clear();
+  proto_config_.mutable_server_info()->mutable_max_supported_protocol_version()->set_value(
+      "2026-07-28");
+  ASSERT_OK(makeFilter());
+
+  envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridgePerRoute
+      override_config;
+  auto* override_tool_config = override_config.add_tool_config();
+  auto* cache_config = override_tool_config->mutable_tool_list_local()->mutable_cache_config();
+  cache_config->set_cache_scope(
+      envoy::extensions::filters::http::mcp_json_rest_bridge::v3::CACHE_SCOPE_PRIVATE);
+  cache_config->mutable_ttl()->set_seconds(60);
+  cache_config->mutable_ttl()->set_nanos(500000000);
+
+  auto* tool = override_tool_config->add_tools();
+  tool->set_name("my_local_tool");
+  tool->mutable_tool_list_config()->set_title("My Local Tool");
+  tool->mutable_tool_list_config()->set_description("Does a local thing.");
+  tool->mutable_tool_list_config()->set_input_schema(R"({"type":"object"})");
+
+  ASSERT_OK_AND_ASSIGN(auto override_ptr, McpJsonRestBridgePerRouteConfig::create(override_config));
+
+  ON_CALL(*decoder_callbacks_.route_, mostSpecificPerFilterConfig)
+      .WillByDefault(testing::Return(override_ptr.get()));
+
+  EXPECT_CALL(decoder_callbacks_, requestHeaders())
+      .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
+
+  request_headers_.setMethod("POST");
+  request_headers_.setPath("/mcp");
+  request_headers_.setContentType("application/json");
+  request_headers_.setCopy(Http::LowerCaseString("mcp-protocol-version"), "2026-07-28");
+  request_headers_.addCopy(Http::LowerCaseString("mcp-method"), "tools/list");
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+
+  std::string json =
+      R"({"jsonrpc":"2.0","method":"tools/list","id":"req-2","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}})";
+  Buffer::OwnedImpl data(json);
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::OK), _, _, Eq(Grpc::Status::WellKnownGrpcStatus::Ok),
+                             StrEq("mcp_json_rest_bridge_tools_list")))
+      .WillOnce([](Http::Code, absl::string_view body,
+                   std::function<void(Http::ResponseHeaderMap&)> modify_headers,
+                   const std::optional<Grpc::Status::GrpcStatus>, absl::string_view) {
+        auto parsed_response = nlohmann::json::parse(body);
+
+        EXPECT_EQ(parsed_response["jsonrpc"], "2.0");
+        EXPECT_EQ(parsed_response["id"], "req-2");
+        EXPECT_EQ(parsed_response["result"]["cacheScope"], "private");
+        EXPECT_EQ(parsed_response["result"]["ttlMs"], 60500);
+        EXPECT_EQ(parsed_response["result"]["resultType"], "complete");
+
+        auto tools = parsed_response["result"]["tools"];
+        EXPECT_EQ(tools.size(), 1);
+        EXPECT_EQ(tools[0]["name"], "my_local_tool");
+
+        Http::TestResponseHeaderMapImpl headers;
+        modify_headers(headers);
+        EXPECT_EQ("application/json", headers.getContentTypeValue());
+      });
+
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(data, true));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest,
+       ToolsListLocalStatelessResponseInheritsFallbackCacheConfigWhenOmitted) {
+  proto_config_.Clear();
+  proto_config_.mutable_server_info()->mutable_max_supported_protocol_version()->set_value(
+      "2026-07-28");
+  ASSERT_OK(makeFilter());
+
+  envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridgePerRoute
+      per_route_proto;
+  auto* exact_config = per_route_proto.add_tool_config();
+  exact_config->mutable_default_server_info()->set_host("a.com");
+  exact_config->mutable_default_server_info()->set_path("/mcp");
+  exact_config->mutable_tool_list_local();
+  auto* exact_tool = exact_config->add_tools();
+  exact_tool->set_name("tool_exact");
+  exact_tool->mutable_tool_list_config()->set_input_schema(R"({"type":"object"})");
+
+  auto* fallback_config = per_route_proto.add_tool_config();
+  fallback_config->mutable_default_server_info()->set_path("/mcp");
+  auto* fallback_cache = fallback_config->mutable_tool_list_local()->mutable_cache_config();
+  fallback_cache->set_cache_scope(
+      envoy::extensions::filters::http::mcp_json_rest_bridge::v3::CACHE_SCOPE_PRIVATE);
+  fallback_cache->mutable_ttl()->set_seconds(30);
+  auto* fallback_tool = fallback_config->add_tools();
+  fallback_tool->set_name("tool_fallback");
+  fallback_tool->mutable_tool_list_config()->set_input_schema(R"({"type":"object"})");
+
+  ASSERT_OK_AND_ASSIGN(auto override_ptr, McpJsonRestBridgePerRouteConfig::create(per_route_proto));
+  ON_CALL(*decoder_callbacks_.route_, mostSpecificPerFilterConfig)
+      .WillByDefault(testing::Return(override_ptr.get()));
+
+  EXPECT_CALL(decoder_callbacks_, requestHeaders())
+      .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
+
+  request_headers_.setMethod("POST");
+  request_headers_.setHost("a.com");
+  request_headers_.setPath("/mcp");
+  request_headers_.setContentType("application/json");
+  request_headers_.setCopy(Http::LowerCaseString("mcp-protocol-version"), "2026-07-28");
+  request_headers_.addCopy(Http::LowerCaseString("mcp-method"), "tools/list");
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+
+  std::string json =
+      R"({"jsonrpc":"2.0","method":"tools/list","id":"req-2","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}})";
+  Buffer::OwnedImpl data(json);
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::OK), _, _, Eq(Grpc::Status::WellKnownGrpcStatus::Ok),
+                             StrEq("mcp_json_rest_bridge_tools_list")))
+      .WillOnce([](Http::Code, absl::string_view body, auto&&, auto&&, auto&&) {
+        auto parsed_response = nlohmann::json::parse(body);
+        EXPECT_EQ(parsed_response["result"]["cacheScope"], "private");
+        EXPECT_EQ(parsed_response["result"]["ttlMs"], 30000);
+        EXPECT_EQ(parsed_response["result"]["resultType"], "complete");
+
+        auto tools = parsed_response["result"]["tools"];
+        ASSERT_EQ(tools.size(), 2);
+        EXPECT_EQ(tools[0]["name"], "tool_exact");
+        EXPECT_EQ(tools[1]["name"], "tool_fallback");
+      });
+
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(data, true));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest,
+       ToolsListLocalStatelessResponseExplicitCacheConfigOverridesFallback) {
+  proto_config_.Clear();
+  proto_config_.mutable_server_info()->mutable_max_supported_protocol_version()->set_value(
+      "2026-07-28");
+  ASSERT_OK(makeFilter());
+
+  envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridgePerRoute
+      per_route_proto;
+  auto* exact_config = per_route_proto.add_tool_config();
+  exact_config->mutable_default_server_info()->set_host("a.com");
+  exact_config->mutable_default_server_info()->set_path("/mcp");
+  auto* exact_cache = exact_config->mutable_tool_list_local()->mutable_cache_config();
+  exact_cache->set_cache_scope(
+      envoy::extensions::filters::http::mcp_json_rest_bridge::v3::CACHE_SCOPE_PUBLIC);
+  exact_cache->mutable_ttl()->set_seconds(300);
+  auto* exact_tool = exact_config->add_tools();
+  exact_tool->set_name("tool_exact");
+  exact_tool->mutable_tool_list_config()->set_input_schema(R"({"type":"object"})");
+
+  auto* fallback_config = per_route_proto.add_tool_config();
+  fallback_config->mutable_default_server_info()->set_path("/mcp");
+  auto* fallback_cache = fallback_config->mutable_tool_list_local()->mutable_cache_config();
+  fallback_cache->set_cache_scope(
+      envoy::extensions::filters::http::mcp_json_rest_bridge::v3::CACHE_SCOPE_PRIVATE);
+  fallback_cache->mutable_ttl()->set_seconds(0);
+  auto* fallback_tool = fallback_config->add_tools();
+  fallback_tool->set_name("tool_fallback");
+  fallback_tool->mutable_tool_list_config()->set_input_schema(R"({"type":"object"})");
+
+  ASSERT_OK_AND_ASSIGN(auto override_ptr, McpJsonRestBridgePerRouteConfig::create(per_route_proto));
+  ON_CALL(*decoder_callbacks_.route_, mostSpecificPerFilterConfig)
+      .WillByDefault(testing::Return(override_ptr.get()));
+
+  EXPECT_CALL(decoder_callbacks_, requestHeaders())
+      .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
+
+  request_headers_.setMethod("POST");
+  request_headers_.setHost("a.com");
+  request_headers_.setPath("/mcp");
+  request_headers_.setContentType("application/json");
+  request_headers_.setCopy(Http::LowerCaseString("mcp-protocol-version"), "2026-07-28");
+  request_headers_.addCopy(Http::LowerCaseString("mcp-method"), "tools/list");
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+
+  std::string json =
+      R"({"jsonrpc":"2.0","method":"tools/list","id":"req-2","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}})";
+  Buffer::OwnedImpl data(json);
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::OK), _, _, Eq(Grpc::Status::WellKnownGrpcStatus::Ok),
+                             StrEq("mcp_json_rest_bridge_tools_list")))
+      .WillOnce([](Http::Code, absl::string_view body, auto&&, auto&&, auto&&) {
+        auto parsed_response = nlohmann::json::parse(body);
+        EXPECT_EQ(parsed_response["result"]["cacheScope"], "public");
+        EXPECT_EQ(parsed_response["result"]["ttlMs"], 300000);
+        EXPECT_EQ(parsed_response["result"]["resultType"], "complete");
+
+        auto tools = parsed_response["result"]["tools"];
+        ASSERT_EQ(tools.size(), 2);
+        EXPECT_EQ(tools[0]["name"], "tool_exact");
+        EXPECT_EQ(tools[1]["name"], "tool_fallback");
+      });
+
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(data, true));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest,
+       ToolsListLocalStatelessResponseExplicitEmptyCacheConfigResetsFallbackToDefaults) {
+  proto_config_.Clear();
+  proto_config_.mutable_server_info()->mutable_max_supported_protocol_version()->set_value(
+      "2026-07-28");
+  ASSERT_OK(makeFilter());
+
+  envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridgePerRoute
+      per_route_proto;
+  auto* exact_config = per_route_proto.add_tool_config();
+  exact_config->mutable_default_server_info()->set_host("a.com");
+  exact_config->mutable_default_server_info()->set_path("/mcp");
+  exact_config->mutable_tool_list_local()->mutable_cache_config();
+  auto* exact_tool = exact_config->add_tools();
+  exact_tool->set_name("tool_exact");
+  exact_tool->mutable_tool_list_config()->set_input_schema(R"({"type":"object"})");
+
+  auto* fallback_config = per_route_proto.add_tool_config();
+  fallback_config->mutable_default_server_info()->set_path("/mcp");
+  auto* fallback_cache = fallback_config->mutable_tool_list_local()->mutable_cache_config();
+  fallback_cache->set_cache_scope(
+      envoy::extensions::filters::http::mcp_json_rest_bridge::v3::CACHE_SCOPE_PRIVATE);
+  fallback_cache->mutable_ttl()->set_seconds(30);
+  auto* fallback_tool = fallback_config->add_tools();
+  fallback_tool->set_name("tool_fallback");
+  fallback_tool->mutable_tool_list_config()->set_input_schema(R"({"type":"object"})");
+
+  ASSERT_OK_AND_ASSIGN(auto override_ptr, McpJsonRestBridgePerRouteConfig::create(per_route_proto));
+  ON_CALL(*decoder_callbacks_.route_, mostSpecificPerFilterConfig)
+      .WillByDefault(testing::Return(override_ptr.get()));
+
+  EXPECT_CALL(decoder_callbacks_, requestHeaders())
+      .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
+
+  request_headers_.setMethod("POST");
+  request_headers_.setHost("a.com");
+  request_headers_.setPath("/mcp");
+  request_headers_.setContentType("application/json");
+  request_headers_.setCopy(Http::LowerCaseString("mcp-protocol-version"), "2026-07-28");
+  request_headers_.addCopy(Http::LowerCaseString("mcp-method"), "tools/list");
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+
+  std::string json =
+      R"({"jsonrpc":"2.0","method":"tools/list","id":"req-2","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}})";
+  Buffer::OwnedImpl data(json);
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::OK), _, _, Eq(Grpc::Status::WellKnownGrpcStatus::Ok),
+                             StrEq("mcp_json_rest_bridge_tools_list")))
+      .WillOnce([](Http::Code, absl::string_view body, auto&&, auto&&, auto&&) {
+        auto parsed_response = nlohmann::json::parse(body);
+        EXPECT_EQ(parsed_response["result"]["cacheScope"], "public");
+        EXPECT_EQ(parsed_response["result"]["ttlMs"], 0);
+        EXPECT_EQ(parsed_response["result"]["resultType"], "complete");
+
+        auto tools = parsed_response["result"]["tools"];
+        ASSERT_EQ(tools.size(), 2);
+        EXPECT_EQ(tools[0]["name"], "tool_exact");
+        EXPECT_EQ(tools[1]["name"], "tool_fallback");
+      });
+
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(data, true));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest,
+       ToolsListLocalStatelessResponseWithCacheScopeOnlyDefaultsTtlToZero) {
+  proto_config_.Clear();
+  proto_config_.mutable_server_info()->mutable_max_supported_protocol_version()->set_value(
+      "2026-07-28");
+  auto* tool_config = proto_config_.mutable_tool_config();
+  tool_config->mutable_tool_list_local()->mutable_cache_config()->set_cache_scope(
+      envoy::extensions::filters::http::mcp_json_rest_bridge::v3::CACHE_SCOPE_PRIVATE);
+
+  auto* tool = tool_config->add_tools();
+  tool->set_name("my_local_tool");
+  tool->mutable_tool_list_config()->set_input_schema(R"({"type":"object"})");
+
+  ASSERT_OK(makeFilter());
+
+  EXPECT_CALL(decoder_callbacks_, requestHeaders())
+      .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
+
+  request_headers_.setMethod("POST");
+  request_headers_.setPath("/mcp");
+  request_headers_.setContentType("application/json");
+  request_headers_.setCopy(Http::LowerCaseString("mcp-protocol-version"), "2026-07-28");
+  request_headers_.addCopy(Http::LowerCaseString("mcp-method"), "tools/list");
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+
+  std::string json =
+      R"({"jsonrpc":"2.0","method":"tools/list","id":"req-2","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}})";
+  Buffer::OwnedImpl data(json);
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::OK), _, _, Eq(Grpc::Status::WellKnownGrpcStatus::Ok),
+                             StrEq("mcp_json_rest_bridge_tools_list")))
+      .WillOnce([](Http::Code, absl::string_view body, auto&&, auto&&, auto&&) {
+        auto parsed_response = nlohmann::json::parse(body);
+        EXPECT_EQ(parsed_response["result"]["cacheScope"], "private");
+        EXPECT_EQ(parsed_response["result"]["ttlMs"], 0);
+        EXPECT_EQ(parsed_response["result"]["resultType"], "complete");
+      });
+
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(data, true));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest,
+       ToolsListLocalStatelessResponseWithTtlOnlyDefaultsCacheScopeToPublic) {
+  proto_config_.Clear();
+  proto_config_.mutable_server_info()->mutable_max_supported_protocol_version()->set_value(
+      "2026-07-28");
+  auto* tool_config = proto_config_.mutable_tool_config();
+  tool_config->mutable_tool_list_local()->mutable_cache_config()->mutable_ttl()->set_seconds(120);
+
+  auto* tool = tool_config->add_tools();
+  tool->set_name("my_local_tool");
+  tool->mutable_tool_list_config()->set_input_schema(R"({"type":"object"})");
+
+  ASSERT_OK(makeFilter());
+
+  EXPECT_CALL(decoder_callbacks_, requestHeaders())
+      .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
+
+  request_headers_.setMethod("POST");
+  request_headers_.setPath("/mcp");
+  request_headers_.setContentType("application/json");
+  request_headers_.setCopy(Http::LowerCaseString("mcp-protocol-version"), "2026-07-28");
+  request_headers_.addCopy(Http::LowerCaseString("mcp-method"), "tools/list");
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+
+  std::string json =
+      R"({"jsonrpc":"2.0","method":"tools/list","id":"req-2","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}})";
+  Buffer::OwnedImpl data(json);
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::OK), _, _, Eq(Grpc::Status::WellKnownGrpcStatus::Ok),
+                             StrEq("mcp_json_rest_bridge_tools_list")))
+      .WillOnce([](Http::Code, absl::string_view body, auto&&, auto&&, auto&&) {
+        auto parsed_response = nlohmann::json::parse(body);
+        EXPECT_EQ(parsed_response["result"]["cacheScope"], "public");
+        EXPECT_EQ(parsed_response["result"]["ttlMs"], 120000);
+        EXPECT_EQ(parsed_response["result"]["resultType"], "complete");
+      });
+
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(data, true));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest,
+       ToolsListLocalNonStatelessResponseOmitsCacheFieldsEvenWhenConfigured) {
+  proto_config_.Clear();
+  auto* tool_config = proto_config_.mutable_tool_config();
+  auto* cache_config = tool_config->mutable_tool_list_local()->mutable_cache_config();
+  cache_config->set_cache_scope(
+      envoy::extensions::filters::http::mcp_json_rest_bridge::v3::CACHE_SCOPE_PRIVATE);
+  cache_config->mutable_ttl()->set_seconds(300);
+
+  auto* tool = tool_config->add_tools();
+  tool->set_name("my_local_tool");
+  tool->mutable_tool_list_config()->set_input_schema(R"({"type":"object"})");
+
+  ASSERT_OK(makeFilter());
+
+  EXPECT_CALL(decoder_callbacks_, requestHeaders())
+      .WillRepeatedly(testing::Return(Http::RequestHeaderMapOptRef(request_headers_)));
+
+  request_headers_.setMethod("POST");
+  request_headers_.setPath("/mcp");
+  request_headers_.setContentType("application/json");
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+
+  std::string json = R"({"jsonrpc": "2.0", "method": "tools/list", "id": "req-2"})";
+  Buffer::OwnedImpl data(json);
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Eq(Http::Code::OK), _, _, Eq(Grpc::Status::WellKnownGrpcStatus::Ok),
+                             StrEq("mcp_json_rest_bridge_tools_list")))
+      .WillOnce([](Http::Code, absl::string_view body, auto&&, auto&&, auto&&) {
+        auto parsed_response = nlohmann::json::parse(body);
+        EXPECT_FALSE(parsed_response["result"].contains("cacheScope"));
+        EXPECT_FALSE(parsed_response["result"].contains("ttlMs"));
+        EXPECT_FALSE(parsed_response["result"].contains("resultType"));
+        EXPECT_EQ(parsed_response["result"]["tools"].size(), 1);
+      });
 
   EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(data, true));
 }
@@ -5242,30 +6387,32 @@ TEST_F(McpJsonRestBridgeFilterTest, ToolsListLocalNoDescription) {
   EXPECT_CALL(decoder_callbacks_,
               sendLocalReply(Eq(Http::Code::OK), _, _, Eq(Grpc::Status::WellKnownGrpcStatus::Ok),
                              StrEq("mcp_json_rest_bridge_tools_list")))
-      .WillOnce(
-          testing::Invoke([](Http::Code, absl::string_view body,
-                             std::function<void(Http::ResponseHeaderMap&)> modify_headers,
-                             const std::optional<Grpc::Status::GrpcStatus>, absl::string_view) {
-            auto parsed_response = nlohmann::json::parse(body);
+      .WillOnce([](Http::Code, absl::string_view body,
+                   std::function<void(Http::ResponseHeaderMap&)> modify_headers,
+                   const std::optional<Grpc::Status::GrpcStatus>, absl::string_view) {
+        auto parsed_response = nlohmann::json::parse(body);
 
-            EXPECT_EQ(parsed_response["jsonrpc"], "2.0");
-            EXPECT_EQ(parsed_response["id"], "req-2");
-            auto tools = parsed_response["result"]["tools"];
-            EXPECT_EQ(tools.size(), 2);
-            EXPECT_EQ(tools[0]["name"], "tool_1");
-            EXPECT_EQ(tools[0]["title"], "Tool with no description");
-            EXPECT_FALSE(tools[0].contains("description"));
-            EXPECT_EQ(tools[0]["inputSchema"]["type"], "object");
+        EXPECT_EQ(parsed_response["jsonrpc"], "2.0");
+        EXPECT_EQ(parsed_response["id"], "req-2");
+        EXPECT_FALSE(parsed_response["result"].contains("cacheScope"));
+        EXPECT_FALSE(parsed_response["result"].contains("ttlMs"));
+        EXPECT_FALSE(parsed_response["result"].contains("resultType"));
+        auto tools = parsed_response["result"]["tools"];
+        EXPECT_EQ(tools.size(), 2);
+        EXPECT_EQ(tools[0]["name"], "tool_1");
+        EXPECT_EQ(tools[0]["title"], "Tool with no description");
+        EXPECT_FALSE(tools[0].contains("description"));
+        EXPECT_EQ(tools[0]["inputSchema"]["type"], "object");
 
-            EXPECT_EQ(tools[1]["name"], "tool_2");
-            EXPECT_EQ(tools[1]["title"], "Tool with a description");
-            EXPECT_EQ(tools[1]["description"], "Description.");
-            EXPECT_EQ(tools[1]["inputSchema"]["type"], "object");
+        EXPECT_EQ(tools[1]["name"], "tool_2");
+        EXPECT_EQ(tools[1]["title"], "Tool with a description");
+        EXPECT_EQ(tools[1]["description"], "Description.");
+        EXPECT_EQ(tools[1]["inputSchema"]["type"], "object");
 
-            Http::TestResponseHeaderMapImpl headers;
-            modify_headers(headers);
-            EXPECT_EQ("application/json", headers.getContentTypeValue());
-          }));
+        Http::TestResponseHeaderMapImpl headers;
+        modify_headers(headers);
+        EXPECT_EQ("application/json", headers.getContentTypeValue());
+      });
 
   EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(data, true));
 }
@@ -5479,6 +6626,61 @@ TEST_F(McpJsonRestBridgeFilterTest,
 
   Buffer::OwnedImpl body(
       R"json({"jsonrpc":"2.0","id":12,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2025-11-25"}}})json");
+  EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, StatelessToolsCallWithoutProtocolVersionMetaReturnsError) {
+  proto_config_.mutable_server_info()->mutable_max_supported_protocol_version()->set_value(
+      "2026-07-28");
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"mcp-method", "tools/call"},
+                      {"mcp-name", "create_api_key"},
+                      {"mcp-protocol-version", "2026-07-28"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  EXPECT_CALL(
+      decoder_callbacks_,
+      sendLocalReply(
+          Eq(Http::Code::BadRequest),
+          StrEq(
+              R"json({"code":-32602,"message":"Missing or invalid params._meta field: io.modelcontextprotocol/protocolVersion"})json"),
+          _, _, StrEq("mcp_json_rest_bridge_request_mcp_protocol_version_meta_invalid")));
+
+  Buffer::OwnedImpl body(
+      R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"create_api_key"}})json");
+  EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+}
+
+TEST_F(McpJsonRestBridgeFilterTest,
+       StatelessToolsCallWithNonStringProtocolVersionMetaReturnsError) {
+  proto_config_.mutable_server_info()->mutable_max_supported_protocol_version()->set_value(
+      "2026-07-28");
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"mcp-method", "tools/call"},
+                      {"mcp-name", "create_api_key"},
+                      {"mcp-protocol-version", "2026-07-28"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  EXPECT_CALL(
+      decoder_callbacks_,
+      sendLocalReply(
+          Eq(Http::Code::BadRequest),
+          StrEq(
+              R"json({"code":-32602,"message":"Missing or invalid params._meta field: io.modelcontextprotocol/protocolVersion"})json"),
+          _, _, StrEq("mcp_json_rest_bridge_request_mcp_protocol_version_meta_invalid")));
+
+  Buffer::OwnedImpl body(
+      R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"create_api_key","_meta":{"io.modelcontextprotocol/protocolVersion":123}}})json");
   EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true),
             Http::FilterDataStatus::StopIterationNoBuffer);
 }

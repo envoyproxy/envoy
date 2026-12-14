@@ -1,5 +1,7 @@
 #include <fcntl.h>
 
+#include "envoy/common/platform.h"
+
 #ifndef WIN32
 #include <net/if.h>
 
@@ -40,7 +42,6 @@ using ::Envoy::StatusHelpers::IsOk;
 using ::Envoy::StatusHelpers::IsOkAndHolds;
 using testing::DoAll;
 using testing::Eq;
-using testing::Invoke;
 using ::testing::Not;
 using testing::Return;
 using testing::ReturnRef;
@@ -59,10 +60,10 @@ TEST(NetworkUtility, WriteEmptyDatagramConnected) {
 
   EXPECT_CALL(io_handle, wasConnected()).WillOnce(Return(true));
   EXPECT_CALL(io_handle, send(_, 0))
-      .WillOnce(Invoke([](const void* buffer, size_t) -> Api::IoCallUint64Result {
+      .WillOnce([](const void* buffer, size_t) -> Api::IoCallUint64Result {
         EXPECT_NE(nullptr, buffer);
         return Api::ioCallUint64ResultNoError();
-      }));
+      });
   EXPECT_CALL(io_handle, writev(_, _)).Times(0);
   EXPECT_CALL(io_handle, sendmsg(_, _, _, _, _)).Times(0);
 
@@ -390,6 +391,11 @@ TEST(NetworkUtility, GetAddressWithPort) {
       std::make_shared<Address::Ipv6Instance>("::1", 80, &custom_socket_interface);
   auto addr_v6_custom_sock_new_port = Utility::getAddressWithPort(*addr_v6_custom_sock, 8080);
   EXPECT_EQ(&custom_socket_interface, &addr_v6_custom_sock_new_port->socketInterface());
+
+  for (const auto& address : {addr_v4_custom_sock->withNetworkNamespace("/test/netns"),
+                              addr_v6_custom_sock->withNetworkNamespace("/test/netns")}) {
+    EXPECT_EQ("/test/netns", Utility::getAddressWithPort(*address, 0)->networkNamespace());
+  }
 }
 
 class NetworkUtilityGetLocalAddress : public testing::TestWithParam<Address::IpVersion> {};
@@ -459,6 +465,74 @@ TEST_P(NetworkUtilityGetLocalAddress, GetLocalAddressGetifaddrsFailure) {
   EXPECT_EQ(ip_version, local_address->ip()->version());
   EXPECT_NE(nullptr, local_address);
   EXPECT_EQ(*expected_address, *local_address);
+}
+
+// The lookup reports the errno of a failed SO_ORIGINAL_DST from the system call result, and whether
+// a transparent socket's local address stands in for it.
+TEST(NetworkUtility, LookupOriginalDst) {
+#if defined(SOL_IP) && !defined(WIN32)
+  testing::NiceMock<Network::MockConnectionSocket> socket;
+  testing::NiceMock<Api::MockOsSysCalls> os_sys_calls;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_sys_calls);
+  EXPECT_CALL(socket, addressType()).WillRepeatedly(Return(Address::Type::Ip));
+  EXPECT_CALL(socket, ipVersion()).WillRepeatedly(Return(Address::IpVersion::v4));
+  sockaddr_storage storage;
+  auto& sin = reinterpret_cast<sockaddr_in&>(storage);
+  sin.sin_family = AF_INET;
+  sin.sin_port = htons(9527);
+  sin.sin_addr.s_addr = inet_addr("12.34.56.78");
+
+  EXPECT_CALL(socket, getSocketOption(Eq(SOL_IP), Eq(SO_ORIGINAL_DST), _, _))
+      .WillOnce(DoAll(SetArg2Sockaddr(storage), Return(Api::SysCallIntResult{0, 0})));
+  Utility::OriginalDstLookup lookup = Utility::lookupOriginalDst(socket);
+  ASSERT_NE(nullptr, lookup.address);
+  EXPECT_EQ("12.34.56.78:9527", lookup.address->asString());
+  EXPECT_EQ(0, lookup.lookup_errno);
+  EXPECT_FALSE(lookup.transparent);
+
+  // A stale errno shows that the lookup reports the errno of the system call result.
+  errno = EBADF;
+  EXPECT_CALL(socket, getSocketOption(Eq(SOL_IP), Eq(SO_ORIGINAL_DST), _, _))
+      .WillOnce(Return(Api::SysCallIntResult{-1, ENOENT}));
+  EXPECT_CALL(os_sys_calls, supportsIpTransparent(Address::IpVersion::v4)).WillOnce(Return(false));
+  lookup = Utility::lookupOriginalDst(socket);
+  EXPECT_EQ(nullptr, lookup.address);
+  EXPECT_EQ(ENOENT, lookup.lookup_errno);
+  EXPECT_FALSE(lookup.transparent);
+
+  EXPECT_CALL(socket, getSocketOption(Eq(SOL_IP), Eq(SO_ORIGINAL_DST), _, _))
+      .WillOnce(Return(Api::SysCallIntResult{-1, ENOPROTOOPT}));
+  EXPECT_CALL(os_sys_calls, supportsIpTransparent(Address::IpVersion::v4)).WillOnce(Return(true));
+  EXPECT_CALL(socket, getSocketOption(Eq(SOL_IP), Eq(IP_TRANSPARENT), _, _))
+      .WillOnce(DoAll(SetArg2Int(1), Return(Api::SysCallIntResult{0, 0})));
+  EXPECT_CALL(os_sys_calls, getsockname(_, _, _))
+      .WillOnce(DoAll(SetArg1Sockaddr(storage), SetArg2Uint32(sizeof(sockaddr_in)),
+                      Return(Api::SysCallIntResult{0, 0})));
+  lookup = Utility::lookupOriginalDst(socket);
+  ASSERT_NE(nullptr, lookup.address);
+  EXPECT_EQ("12.34.56.78:9527", lookup.address->asString());
+  EXPECT_EQ(ENOPROTOOPT, lookup.lookup_errno);
+  EXPECT_TRUE(lookup.transparent);
+
+  // A host that supports transparent sockets keeps the errno of a socket that is not transparent.
+  EXPECT_CALL(socket, getSocketOption(Eq(SOL_IP), Eq(SO_ORIGINAL_DST), _, _))
+      .WillOnce(Return(Api::SysCallIntResult{-1, ENOENT}));
+  EXPECT_CALL(os_sys_calls, supportsIpTransparent(Address::IpVersion::v4)).WillOnce(Return(true));
+  EXPECT_CALL(socket, getSocketOption(Eq(SOL_IP), Eq(IP_TRANSPARENT), _, _))
+      .WillOnce(DoAll(SetArg2Int(0), Return(Api::SysCallIntResult{0, 0})));
+  lookup = Utility::lookupOriginalDst(socket);
+  EXPECT_EQ(nullptr, lookup.address);
+  EXPECT_EQ(ENOENT, lookup.lookup_errno);
+  EXPECT_FALSE(lookup.transparent);
+
+  // An address that does not parse has no errno.
+  sin.sin_family = AF_UNSPEC;
+  EXPECT_CALL(socket, getSocketOption(Eq(SOL_IP), Eq(SO_ORIGINAL_DST), _, _))
+      .WillOnce(DoAll(SetArg2Sockaddr(storage), Return(Api::SysCallIntResult{0, 0})));
+  lookup = Utility::lookupOriginalDst(socket);
+  EXPECT_EQ(nullptr, lookup.address);
+  EXPECT_EQ(0, lookup.lookup_errno);
+#endif
 }
 
 TEST(NetworkUtility, GetOriginalDst) {
@@ -946,11 +1020,11 @@ TEST_F(ExecInNetnsTest, Basic) {
   TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_syscalls);
   TestThreadsafeSingletonInjector<Api::LinuxOsSysCallsImpl> linux_os_calls(&linux_os_syscalls);
 
-  EXPECT_CALL(os_syscalls, close(_)).WillRepeatedly(Invoke([this](int fd) -> Api::SysCallIntResult {
+  EXPECT_CALL(os_syscalls, close(_)).WillRepeatedly([this](int fd) -> Api::SysCallIntResult {
     EXPECT_THAT(fake_fd_map_, Contains(Key(fd)));
     fake_fd_map_.erase(fd);
     return {0, 0};
-  }));
+  });
 
   EXPECT_CALL(linux_os_syscalls, setns(_, Eq(CLONE_NEWNET)))
       .WillRepeatedly(([this](int fd, int) -> Api::SysCallIntResult {
@@ -962,11 +1036,11 @@ TEST_F(ExecInNetnsTest, Basic) {
   // Every time open() is called, we want to make up some fd and associate it with the "path" that
   // was provided.
   EXPECT_CALL(os_syscalls, open(_, O_RDONLY))
-      .WillRepeatedly(Invoke([this](const char* pathname, int) -> Api::SysCallIntResult {
+      .WillRepeatedly([this](const char* pathname, int) -> Api::SysCallIntResult {
         int fd = this->next_fd_++;
         fake_fd_map_[fd] = pathname;
         return {fd, 0};
-      }));
+      });
 
   // We expect no calls to "setns" at this point, so the string should be empty.
   EXPECT_EQ(getCurrentNetns(), "");
@@ -1024,7 +1098,7 @@ TEST_F(ExecInNetnsTest, OpenFail) {
 
   // Open will always fail.
   EXPECT_CALL(os_syscalls, open(_, O_RDONLY))
-      .WillRepeatedly(Invoke([](const char*, int) -> Api::SysCallIntResult { return {-1, -1}; }));
+      .WillRepeatedly([](const char*, int) -> Api::SysCallIntResult { return {-1, -1}; });
 
   // No other syscalls are expected.
 
@@ -1055,6 +1129,31 @@ TEST_F(ExecInNetnsTest, SetnsFail) {
   EXPECT_THAT(result, HasStatusMessage(testing::StartsWith("failed to set netns to ns1")));
 }
 
+// 0 is a valid file descriptor (e.g. when stdin is closed), so a namespace file opened as fd 0 must
+// be entered and closed rather than rejected and leaked.
+TEST_F(ExecInNetnsTest, NetnsOpenReturnsFdZero) {
+  // Make the tests use mock syscalls.
+  testing::StrictMock<Api::MockLinuxOsSysCalls> linux_os_syscalls;
+  testing::StrictMock<Api::MockOsSysCalls> os_syscalls;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_syscalls);
+  TestThreadsafeSingletonInjector<Api::LinuxOsSysCallsImpl> linux_os_calls(&linux_os_syscalls);
+
+  testing::InSequence s;
+  EXPECT_CALL(os_syscalls, open(testing::StrEq("/proc/thread-self/ns/net"), O_RDONLY))
+      .WillOnce(Return(Api::SysCallIntResult{1337, 0}));
+  EXPECT_CALL(os_syscalls, open(testing::StrEq("ns1"), O_RDONLY))
+      .WillOnce(Return(Api::SysCallIntResult{0, 0}));
+  EXPECT_CALL(linux_os_syscalls, setns(0, CLONE_NEWNET))
+      .WillOnce(Return(Api::SysCallIntResult{0, 0}));
+  EXPECT_CALL(linux_os_syscalls, setns(1337, CLONE_NEWNET))
+      .WillOnce(Return(Api::SysCallIntResult{0, 0}));
+  EXPECT_CALL(os_syscalls, close(0)).WillOnce(Return(Api::SysCallIntResult{0, 0}));
+  EXPECT_CALL(os_syscalls, close(1337)).WillOnce(Return(Api::SysCallIntResult{0, 0}));
+
+  auto result = Utility::execInNetworkNamespace([]() -> int { return 42; }, "ns1");
+  EXPECT_THAT(result, IsOkAndHolds(42));
+}
+
 TEST_F(ExecInNetnsTest, FailtoReturnToOriginalNetns) {
   EXPECT_DEATH(
       {
@@ -1066,18 +1165,17 @@ TEST_F(ExecInNetnsTest, FailtoReturnToOriginalNetns) {
             &linux_os_syscalls);
 
         EXPECT_CALL(os_syscalls, open(_, O_RDONLY))
-            .WillRepeatedly(
-                Invoke([](const char*, int) -> Api::SysCallIntResult { return {1337, 0}; }));
-        EXPECT_CALL(os_syscalls, close(_)).WillRepeatedly(Invoke([](int) -> Api::SysCallIntResult {
+            .WillRepeatedly([](const char*, int) -> Api::SysCallIntResult { return {1337, 0}; });
+        EXPECT_CALL(os_syscalls, close(_)).WillRepeatedly([](int) -> Api::SysCallIntResult {
           return {0, 0};
-        }));
+        });
 
         // Succeed on the first network namespace syscall, which would jump to a different netns.
         // The second call, which would jump back to the original netns, should fail. This is an
         // unrecoverable error, so it should result in process death.
         EXPECT_CALL(linux_os_syscalls, setns(_, _))
-            .WillOnce(Invoke([](int, int) -> Api::SysCallIntResult { return {0, 0}; }))
-            .WillOnce(Invoke([](int, int) -> Api::SysCallIntResult { return {-1, -1}; }));
+            .WillOnce([](int, int) -> Api::SysCallIntResult { return {0, 0}; })
+            .WillOnce([](int, int) -> Api::SysCallIntResult { return {-1, -1}; });
 
         auto _ = Utility::execInNetworkNamespace([]() -> int { return 0; }, "bleh");
       },
@@ -1089,10 +1187,8 @@ TEST_F(ExecInNetnsTest, ValidateNetworkNamespaceSuccess) {
   TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_syscalls);
 
   EXPECT_CALL(os_syscalls, open(_, O_RDONLY))
-      .WillOnce(Invoke([](const char*, int) -> Api::SysCallIntResult { return {42, 0}; }));
-  EXPECT_CALL(os_syscalls, close(42)).WillOnce(Invoke([](int) -> Api::SysCallIntResult {
-    return {0, 0};
-  }));
+      .WillOnce([](const char*, int) -> Api::SysCallIntResult { return {42, 0}; });
+  EXPECT_CALL(os_syscalls, close(42)).WillOnce([](int) -> Api::SysCallIntResult { return {0, 0}; });
 
   EXPECT_TRUE(Utility::validateNetworkNamespace("/var/run/netns/ns1").ok());
 }
@@ -1103,7 +1199,7 @@ TEST_F(ExecInNetnsTest, ValidateNetworkNamespaceOpenFail) {
 
   // open() fails (e.g. the namespace does not exist). No close() is expected.
   EXPECT_CALL(os_syscalls, open(_, O_RDONLY))
-      .WillOnce(Invoke([](const char*, int) -> Api::SysCallIntResult { return {-1, -1}; }));
+      .WillOnce([](const char*, int) -> Api::SysCallIntResult { return {-1, -1}; });
 
   auto status = Utility::validateNetworkNamespace("/var/run/netns/does_not_exist");
   EXPECT_FALSE(status.ok());

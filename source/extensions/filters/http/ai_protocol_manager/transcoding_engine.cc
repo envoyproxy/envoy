@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "source/common/buffer/buffer_impl.h"
+#include "source/extensions/filters/http/ai_protocol_manager/api_bindings.h"
 #include "source/extensions/filters/http/ai_protocol_manager/llm_protocol_adapter.h"
 
 #include "absl/container/flat_hash_set.h"
@@ -1147,12 +1148,6 @@ StreamGrammar anthropicStreamFromIr() {
   };
 }
 
-// A binding Envoy defines. Its pattern is a constant, so it parses.
-LlmBindingConstSharedPtr builtInBinding(absl::string_view pattern,
-                                        std::vector<LlmBinding::Mutation>&& mutations) {
-  return std::make_shared<const LlmBinding>(*UriPattern::parse(pattern), std::move(mutations));
-}
-
 // Builds the declarative transcoding pack for Anthropic Messages <-> IR (OpenAI Chat).
 DialectTranscodePack createAnthropicTranscodePack() {
   return DialectTranscodePack{
@@ -1160,20 +1155,9 @@ DialectTranscodePack createAnthropicTranscodePack() {
       .request = {.to_ir = anthropicRequestToIr(), .from_ir = anthropicRequestFromIr()},
       .response = {.to_ir = anthropicResponseToIr(), .from_ir = anthropicResponseFromIr()},
       .stream = {.to_ir = anthropicStreamToIr(), .from_ir = anthropicStreamFromIr()},
-      // Claude on Vertex AI: the model in the path alone, and the Vertex API version in the body.
-      .client_bindings = {builtInBinding(
-          "/{version}/projects/{project}/locations/{location}/publishers/anthropic/models/"
-          "{model}:{rawPredict|streamRawPredict}",
-          {{.body_field = "model"},
-           {.body_field = "anthropic_version",
-            .value = nlohmann::json("vertex-2023-10-16"),
-            .keep_existing = true}})},
+      .binding = apiBindings(LLMProtocol::AnthropicMessages).api,
+      .client_bindings = apiBindings(LLMProtocol::AnthropicMessages).client,
   };
-}
-
-// Gemini names the model and the streaming mode in the path alone.
-std::vector<LlmBinding::Mutation> geminiMutations() {
-  return {{.body_field = "model"}, {.body_field = "stream"}};
 }
 
 // Gemini GenerateContent request -> IR request.
@@ -1518,15 +1502,8 @@ DialectTranscodePack createGeminiTranscodePack() {
       .request = {.to_ir = geminiRequestToIr(), .from_ir = geminiRequestFromIr()},
       .response = {.to_ir = geminiResponseToIr(), .from_ir = geminiResponseFromIr()},
       .stream = {.to_ir = geminiStreamToIr(), .from_ir = geminiStreamFromIr()},
-      // The Gemini API's layout. A request leaves in it unless a binding names another, such as
-      // Vertex AI's, which nests the same methods under a project and a location.
-      .binding =
-          builtInBinding("/v1beta/models/{model}:{generateContent|streamGenerateContent?alt=sse}",
-                         geminiMutations()),
-      .client_bindings = {builtInBinding(
-          "/{version}/projects/{project}/locations/{location}/publishers/google/models/"
-          "{model}:{generateContent|streamGenerateContent?alt=sse}",
-          geminiMutations())},
+      .binding = apiBindings(LLMProtocol::GeminiGenerateContent).api,
+      .client_bindings = apiBindings(LLMProtocol::GeminiGenerateContent).client,
   };
 }
 
@@ -1538,6 +1515,8 @@ DialectTranscodePack createOpenAiChatTranscodePack() {
                                             TranscodingEngine::kIrProtocol, {}),
                   .from_ir = TranscodeRuleSet(TranscodingEngine::kIrProtocol,
                                               LLMProtocol::OpenAiChatCompletions, {})},
+      .binding = apiBindings(LLMProtocol::OpenAiChatCompletions).api,
+      .client_bindings = apiBindings(LLMProtocol::OpenAiChatCompletions).client,
   };
 }
 
@@ -2729,22 +2708,36 @@ std::string irModel(const nlohmann::json& json) {
   return model != json.end() && model->is_string() ? model->get<std::string>() : "";
 }
 
+// The request header lookup a leg reads under: `ctx`'s, or one that finds nothing when the caller
+// set none.
+HeaderLookup headerLookup(const TranscodeContext& ctx) {
+  if (ctx.request_header) {
+    return ctx.request_header;
+  }
+  return [](absl::string_view) { return std::optional<std::string>(); };
+}
+
 // Runs a request leg, reading the client's binding into the body before the rules (`ToIr`), or
 // applying the backend's to the body after them (`FromIr`).
 absl::Status transcodeRequest(const DialectTranscodePack& pack, TranscodeDirection direction,
                               TranscodeContext& ctx, nlohmann::json& json) {
   const bool is_ir = pack.protocol == TranscodingEngine::kIrProtocol;
   ctx.rewritten_path.reset();
+  ctx.header_mutations.clear();
   ctx.read.reset();
   ctx.unresolved = false;
+  const HeaderLookup header = headerLookup(ctx);
   if (direction == TranscodeDirection::ToIr) {
-    // The rules then see what the path names as if the body had named it.
-    //
-    // TODO(ginama): `readGeminiTarget()` in the request_info AI filter's extractor.cc parses the
-    // same paths for the same reason. Have it read them through the engine rather than keep its own
-    // copy.
-    ctx.read = readClientPath(ctx.request_binding, pack.binding, pack.client_bindings,
-                              ctx.request_path, json);
+    // Rules see what the path names as if the body had named it. Reusing `client_match` avoids
+    // re-running URI matching while still evaluating against the current body and headers.
+    if (ctx.client_match != nullptr) {
+      if (ctx.client_match->has_value()) {
+        ctx.read = applyMatchedBinding(**ctx.client_match, json, header);
+      }
+    } else {
+      ctx.read = readClientPath(ctx.request_binding, pack.binding, pack.client_bindings,
+                                ctx.request_path, json, header);
+    }
     if (!is_ir) {
       absl::Status status = pack.request.to_ir.execute(json, &ctx);
       if (!status.ok()) {
@@ -2752,6 +2745,14 @@ absl::Status transcodeRequest(const DialectTranscodePack& pack, TranscodeDirecti
       }
     }
     ctx.ir_model = irModel(json);
+    // The headers the arrived binding writes are the provider's, like the body fields it writes,
+    // which `readClientPath` took out of the body: they leave with the request only if it goes
+    // back out in the same binding, which restores them.
+    if (ctx.read.has_value()) {
+      for (const auto& [name, sent] : ctx.read->written_headers) {
+        ctx.header_mutations.push_back({name, std::nullopt});
+      }
+    }
     return absl::OkStatus();
   }
 
@@ -2782,7 +2783,8 @@ absl::Status transcodeRequest(const DialectTranscodePack& pack, TranscodeDirecti
     return absl::OkStatus();
   }
   absl::StatusOr<std::optional<std::string>> path =
-      writeRequest(*binding, pack.binding.get(), ctx.arrived, json, ctx.unresolved);
+      writeRequest(*binding, pack.binding.get(), ctx.arrived, json, header, ctx.header_mutations,
+                   ctx.unresolved);
   if (!path.ok()) {
     return path.status();
   }
@@ -3034,10 +3036,12 @@ std::string TranscodingEngine::modelFromRequestPath(LLMProtocol dialect, absl::s
                                                     const LlmBindingConstSharedPtr& binding) const {
   const auto pack = packs_.find(dialect);
   nlohmann::json scratch = nlohmann::json::object();
+  // Only the model is wanted, so the request's headers do not matter here.
+  const HeaderLookup no_headers = [](absl::string_view) { return std::optional<std::string>(); };
   std::optional<LlmBindingRead> read =
       pack != packs_.end() ? readClientPath(binding, pack->second.binding,
-                                            pack->second.client_bindings, path, scratch)
-                           : readClientPath(binding, nullptr, {}, path, scratch);
+                                            pack->second.client_bindings, path, scratch, no_headers)
+                           : readClientPath(binding, nullptr, {}, path, scratch, no_headers);
   return read.has_value() ? std::move(read->model) : "";
 }
 

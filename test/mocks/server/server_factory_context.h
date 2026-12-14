@@ -51,6 +51,7 @@ public:
   MOCK_METHOD(const Stats::SinkPredicates*, sinkPredicates, (), (const));
   MOCK_METHOD(bool, enableDeferredCreationStats, (), (const));
   MOCK_METHOD(uint32_t, evictOnFlush, (), (const));
+  MOCK_METHOD(const std::string&, evictionIntervalRuntimeKey, (), (const));
 };
 
 class MockServerFactoryContext : public virtual ServerFactoryContext {
@@ -60,6 +61,7 @@ public:
 
   MOCK_METHOD(Upstream::ClusterManager&, clusterManager, ());
   MOCK_METHOD(Config::XdsManager&, xdsManager, ());
+  MOCK_METHOD(Config::WorkerConfigUpdateNotifier&, workerConfigUpdateNotifier, ());
   MOCK_METHOD(Http::HttpServerPropertiesCacheManager&, httpServerPropertiesCacheManager, ());
   MOCK_METHOD(Event::Dispatcher&, mainThreadDispatcher, ());
   MOCK_METHOD(const Server::Options&, options, ());
@@ -162,6 +164,7 @@ public:
 
   MOCK_METHOD(Upstream::ClusterManager&, clusterManager, ());
   MOCK_METHOD(Config::XdsManager&, xdsManager, ());
+  MOCK_METHOD(Config::WorkerConfigUpdateNotifier&, workerConfigUpdateNotifier, ());
   MOCK_METHOD(Http::HttpServerPropertiesCacheManager&, httpServerPropertiesCacheManager, ());
   MOCK_METHOD(Event::Dispatcher&, mainThreadDispatcher, ());
   MOCK_METHOD(const Server::Options&, options, ());

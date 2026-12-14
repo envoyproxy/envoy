@@ -53,8 +53,6 @@ using ::Envoy::StatusHelpers::IsOk;
 using testing::_;
 using testing::DoAll;
 using testing::InSequence;
-using testing::Invoke;
-using testing::InvokeWithoutArgs;
 using testing::NiceMock;
 using ::testing::Not;
 using testing::Return;
@@ -736,6 +734,23 @@ public:
     addCompletionCallback();
   }
 
+  void setupResponseHeadersToMetadataHC() {
+    const std::string yaml = R"EOF(
+    timeout: 1s
+    interval: 1s
+    no_traffic_interval: 5s
+    interval_jitter: 1s
+    unhealthy_threshold: 2
+    healthy_threshold: 2
+    http_health_check:
+      path: /healthcheck
+      response_headers_to_metadata: ["X-Probe-Status", "x-probe-zone", "x-probe-missing"]
+    )EOF";
+
+    allocHealthChecker(yaml);
+    addCompletionCallback();
+  }
+
   void expectSessionCreate(const HostWithHealthCheckMap& health_check_map) {
     // Expectations are in LIFO order.
     TestSessionPtr new_test_session(new TestSession());
@@ -755,14 +770,14 @@ public:
 
     EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _))
         .Times(testing::AnyNumber())
-        .WillRepeatedly(InvokeWithoutArgs([&]() -> Network::ClientConnection* {
+        .WillRepeatedly([&]() -> Network::ClientConnection* {
           const uint32_t index = connection_index_.front();
           connection_index_.pop_front();
           return test_sessions_[index]->client_connection_;
-        }));
+        });
     EXPECT_CALL(*health_checker_, createCodecClient_(_, _))
-        .WillRepeatedly(Invoke([&](Upstream::Host::CreateConnectionData& conn_data,
-                                   Http::CodecType codec_type) -> Http::CodecClient* {
+        .WillRepeatedly([&](Upstream::Host::CreateConnectionData& conn_data,
+                            Http::CodecType codec_type) -> Http::CodecClient* {
           if (!health_check_map.empty()) {
             const auto& health_check_config =
                 health_check_map.at(conn_data.host_description_->address()->asString());
@@ -781,7 +796,7 @@ public:
               Http::CodecType::HTTP1, std::move(conn_data.connection_), test_session.codec_,
               nullptr, Upstream::makeTestHost(cluster, "tcp://127.0.0.1:9000"), dispatcher_);
           return test_session.codec_client_;
-        }));
+        });
   }
 
   void expectStreamCreate(size_t index) {
@@ -844,6 +859,13 @@ public:
     }
     test_sessions_[index]->stream_response_callbacks_->decodeTrailers(
         Http::ResponseTrailerMapPtr{new Http::TestResponseTrailerMapImpl{{"some", "trailer"}}});
+  }
+
+  // Completes the in-flight request of session `index` with a headers-only response.
+  void respondHeaders(size_t index,
+                      const std::initializer_list<std::pair<std::string, std::string>>& headers) {
+    test_sessions_[index]->stream_response_callbacks_->decodeHeaders(
+        std::make_unique<Http::TestResponseHeaderMapImpl>(headers), true);
   }
 
   void expectSessionCreate() { expectSessionCreate(health_checker_map_); }
@@ -1061,6 +1083,298 @@ TEST_F(HttpHealthCheckerImplTest, LastHealthCheckHttpStatusClearedOnNetworkFailu
                    ->hosts_[0]
                    ->lastHealthCheckHttpStatus()
                    .has_value());
+}
+
+// The configured response headers are attached to the host as health check metadata keyed by the
+// lower-cased header name. A header missing from the response has no entry, the values of a
+// repeated header are joined, and headers that are not configured are ignored.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataRecorded) {
+  setupResponseHeadersToMetadataHC();
+  EXPECT_CALL(*this, onHostStatus(_, HealthTransition::Unchanged));
+
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  cluster_->info_->trafficStats()->upstream_cx_total_.inc();
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.min_interval", _))
+      .WillOnce(Return(45000));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  respondHeaders(0, {{":status", "200"},
+                     {"x-probe-status", "ok"},
+                     {"x-probe-zone", "a"},
+                     {"x-probe-zone", "b"},
+                     {"x-not-configured", "ignored"}});
+  EXPECT_THAT(cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->healthCheckMetadata(),
+              testing::UnorderedElementsAre(testing::Pair("x-probe-status", "ok"),
+                                            testing::Pair("x-probe-zone", "a,b")));
+}
+
+// Every complete response replaces the whole metadata map, including an unhealthy one, so a header
+// that disappears from the response disappears from the metadata.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataReplacedOnEveryResponse) {
+  setupResponseHeadersToMetadataHC();
+  EXPECT_CALL(*this, onHostStatus(_, _)).Times(2);
+
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  cluster_->info_->trafficStats()->upstream_cx_total_.inc();
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.min_interval", _))
+      .WillRepeatedly(Return(45000));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  respondHeaders(0, {{":status", "200"}, {"x-probe-status", "ok"}, {"x-probe-zone", "a"}});
+  EXPECT_THAT(cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->healthCheckMetadata(),
+              testing::UnorderedElementsAre(testing::Pair("x-probe-status", "ok"),
+                                            testing::Pair("x-probe-zone", "a")));
+
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  expectStreamCreate(0);
+  test_sessions_[0]->interval_timer_->invokeCallback();
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  EXPECT_CALL(event_logger_, logEjectUnhealthy(_, _, _, _));
+  respondHeaders(0, {{":status", "503"}, {"x-probe-status", "draining"}});
+  EXPECT_THAT(cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->healthCheckMetadata(),
+              testing::UnorderedElementsAre(testing::Pair("x-probe-status", "draining")));
+}
+
+// A timeout clears the metadata so that HDS does not report the headers of an earlier response.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataClearedOnTimeout) {
+  setupResponseHeadersToMetadataHC();
+  EXPECT_CALL(*this, onHostStatus(_, _)).Times(2);
+
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  cluster_->info_->trafficStats()->upstream_cx_total_.inc();
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _)).Times(2);
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.min_interval", _))
+      .WillRepeatedly(Return(45000));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  respondHeaders(0, {{":status", "200"}, {"x-probe-status", "ok"}});
+  EXPECT_FALSE(cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->healthCheckMetadata().empty());
+
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  expectStreamCreate(0);
+  test_sessions_[0]->interval_timer_->invokeCallback();
+  EXPECT_CALL(*test_sessions_[0]->client_connection_,
+              close(Network::ConnectionCloseType::Abort, _));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  test_sessions_[0]->timeout_timer_->invokeCallback();
+  EXPECT_TRUE(cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->healthCheckMetadata().empty());
+}
+
+// A connection failure while the request is in flight clears the metadata too. Unlike a timeout,
+// it is reported by the session itself rather than by the timeout handling of the base class.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataClearedOnDisconnect) {
+  setupResponseHeadersToMetadataHC();
+  EXPECT_CALL(*this, onHostStatus(_, _)).Times(2);
+
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  cluster_->info_->trafficStats()->upstream_cx_total_.inc();
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _)).Times(2);
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.min_interval", _))
+      .WillRepeatedly(Return(45000));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  respondHeaders(0, {{":status", "200"}, {"x-probe-status", "ok"}});
+  EXPECT_FALSE(cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->healthCheckMetadata().empty());
+
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  expectStreamCreate(0);
+  test_sessions_[0]->interval_timer_->invokeCallback();
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  test_sessions_[0]->client_connection_->raiseEvent(Network::ConnectionEvent::RemoteClose);
+  EXPECT_EQ(1UL, cluster_->info_->stats_store_.counter("health_check.network_failure").value());
+  EXPECT_TRUE(cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->healthCheckMetadata().empty());
+}
+
+// Header values come from the upstream and HDS reports them in protobuf strings: a value that is
+// not valid UTF-8 is sanitized, and a long one is truncated.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataSanitizesValues) {
+  setupResponseHeadersToMetadataHC();
+  EXPECT_CALL(*this, onHostStatus(_, HealthTransition::Unchanged));
+
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  cluster_->info_->trafficStats()->upstream_cx_total_.inc();
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.min_interval", _))
+      .WillOnce(Return(45000));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  respondHeaders(
+      0,
+      {{":status", "200"}, {"x-probe-status", std::string(1000, 'a')}, {"x-probe-zone", "z\xff"}});
+  const auto& metadata =
+      cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->healthCheckMetadata();
+  EXPECT_EQ(std::string(256, 'a'), metadata.at("x-probe-status"));
+  EXPECT_EQ(MessageUtil::sanitizeUtf8String("z\xff"), metadata.at("x-probe-zone"));
+  EXPECT_NE("z\xff", metadata.at("x-probe-zone"));
+}
+
+// The host outlives the health checker's session and can be reused by a checker that does not
+// collect response headers, so the metadata is cleared once the session is gone.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataClearedWhenHostRemoved) {
+  setupResponseHeadersToMetadataHC();
+  EXPECT_CALL(*this, onHostStatus(_, HealthTransition::Unchanged));
+
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  const HostSharedPtr host = cluster_->prioritySet().getMockHostSet(0)->hosts_[0];
+  cluster_->info_->trafficStats()->upstream_cx_total_.inc();
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.min_interval", _))
+      .WillOnce(Return(45000));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  respondHeaders(0, {{":status", "200"}, {"x-probe-status", "ok"}});
+  EXPECT_FALSE(host->healthCheckMetadata().empty());
+
+  EXPECT_CALL(*test_sessions_[0]->client_connection_,
+              close(Network::ConnectionCloseType::Abort, _));
+  cluster_->prioritySet().getMockHostSet(0)->hosts_.clear();
+  cluster_->prioritySet().getMockHostSet(0)->runCallbacks({}, {host});
+  EXPECT_TRUE(host->healthCheckMetadata().empty());
+}
+
+// An HDS update can replace the health checker and keep the host, so the metadata is also cleared
+// when the health checker is destroyed with its sessions.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataClearedWhenHealthCheckerDestroyed) {
+  setupResponseHeadersToMetadataHC();
+  EXPECT_CALL(*this, onHostStatus(_, HealthTransition::Unchanged));
+
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  const HostSharedPtr host = cluster_->prioritySet().getMockHostSet(0)->hosts_[0];
+  cluster_->info_->trafficStats()->upstream_cx_total_.inc();
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.min_interval", _))
+      .WillOnce(Return(45000));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  respondHeaders(0, {{":status", "200"}, {"x-probe-status", "ok"}});
+  EXPECT_FALSE(host->healthCheckMetadata().empty());
+
+  EXPECT_CALL(*test_sessions_[0]->client_connection_,
+              close(Network::ConnectionCloseType::Abort, _));
+  health_checker_.reset();
+  EXPECT_TRUE(host->healthCheckMetadata().empty());
+}
+
+// Without response_headers_to_metadata the checker never writes the host's health check metadata,
+// neither on a response nor on a network failure, so metadata set by anything else is preserved.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataUnsetLeavesMetadataUntouched) {
+  setupNoServiceValidationHC();
+  EXPECT_CALL(*this, onHostStatus(_, _)).Times(2);
+
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  const HostSharedPtr& host = cluster_->prioritySet().getMockHostSet(0)->hosts_[0];
+  host->setHealthCheckMetadata({{"owned-elsewhere", "x"}});
+  cluster_->info_->trafficStats()->upstream_cx_total_.inc();
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _)).Times(2);
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.min_interval", _))
+      .WillRepeatedly(Return(45000));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  respondHeaders(0, {{":status", "200"}, {"x-probe-status", "ok"}});
+  EXPECT_EQ(200U, host->lastHealthCheckHttpStatus());
+  EXPECT_THAT(host->healthCheckMetadata(),
+              testing::UnorderedElementsAre(testing::Pair("owned-elsewhere", "x")));
+
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  expectStreamCreate(0);
+  test_sessions_[0]->interval_timer_->invokeCallback();
+  EXPECT_CALL(*test_sessions_[0]->client_connection_,
+              close(Network::ConnectionCloseType::Abort, _));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  test_sessions_[0]->timeout_timer_->invokeCallback();
+  EXPECT_FALSE(host->lastHealthCheckHttpStatus().has_value());
+  EXPECT_THAT(host->healthCheckMetadata(),
+              testing::UnorderedElementsAre(testing::Pair("owned-elsewhere", "x")));
+}
+
+// HDS reports the response status code under ``http_status_code``, so a header of that name, in any
+// case, is rejected rather than allowed to overwrite it.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataRejectsReservedName) {
+  for (const std::string name : {"http_status_code", "HTTP_Status_Code"}) {
+    SCOPED_TRACE(name);
+    const std::string yaml = fmt::format(R"EOF(
+    timeout: 1s
+    interval: 1s
+    unhealthy_threshold: 2
+    healthy_threshold: 2
+    http_health_check:
+      path: /healthcheck
+      response_headers_to_metadata: ["x-probe-status", "{}"]
+    )EOF",
+                                         name);
+    EXPECT_THROW_WITH_MESSAGE(allocHealthChecker(yaml), EnvoyException,
+                              "response_headers_to_metadata of the health check of cluster "
+                              "fake_cluster cannot contain the reserved name 'http_status_code'");
+  }
+}
+
+// An empty header name could never match a response header, so it is rejected.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataRejectsEmptyName) {
+  const std::string yaml = R"EOF(
+    timeout: 1s
+    interval: 1s
+    unhealthy_threshold: 2
+    healthy_threshold: 2
+    http_health_check:
+      path: /healthcheck
+      response_headers_to_metadata: [""]
+    )EOF";
+  EXPECT_THROW(allocHealthChecker(yaml), ProtoValidationException);
 }
 
 // Tests that a failure to create the health check connection (e.g. a network namespace binding
@@ -1655,12 +1969,12 @@ TEST_F(HttpHealthCheckerImplTest, ZeroRetryInterval) {
   expectStreamCreate(0);
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
+      .WillOnce([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
         EXPECT_EQ(headers.getHostValue(), host);
         EXPECT_EQ(headers.getPathValue(), path);
         EXPECT_EQ(headers.getSchemeValue(), Http::Headers::get().SchemeValues.Http);
         return Http::okStatus();
-      }));
+      });
   health_checker_->start();
 
   EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _)).WillOnce(Return(0));
@@ -2182,10 +2496,10 @@ TEST_F(HttpHealthCheckerImplTest, AlpnNegotiatingConnectionHostRemovedInFailureC
 
   expectNoCodecClient(0);
 
-  EXPECT_CALL(*this, onHostStatus(_, _)).WillOnce(Invoke([&](HostSharedPtr host, HealthTransition) {
+  EXPECT_CALL(*this, onHostStatus(_, _)).WillOnce([&](HostSharedPtr host, HealthTransition) {
     cluster_->prioritySet().getMockHostSet(0)->hosts_.clear();
     cluster_->prioritySet().getMockHostSet(0)->runCallbacks({}, {host});
-  }));
+  });
   EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _)).Times(testing::AnyNumber());
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer()).Times(testing::AnyNumber());
   EXPECT_CALL(event_logger_, logUnhealthy(_, _, _, true, _));
@@ -2212,12 +2526,12 @@ TEST_F(HttpHealthCheckerImplTest, SuccessServiceCheckSetsCorrectLastHcPassTime) 
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
   simTime().advanceTimeWait(std::chrono::seconds(4));
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, true))
-      .WillRepeatedly(Invoke([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
+      .WillRepeatedly([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
         EXPECT_EQ(headers.getHostValue(), host);
         EXPECT_EQ(headers.getPathValue(), path);
         EXPECT_EQ(headers.getSchemeValue(), Http::Headers::get().SchemeValues.Http);
         return Http::okStatus();
-      }));
+      });
   health_checker_->start();
 
   EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
@@ -2255,12 +2569,9 @@ TEST_F(HttpHealthCheckerImplTest, SuccessServiceCheckSetsCorrectLastHcPassTime) 
   test_sessions_[0]->interval_timer_->invokeCallback();
   EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
   respond(0, "200", false, false, true, false, health_checked_cluster, false);
-  auto last_hc_pass_time_ms =
-      std::chrono::time_point_cast<std::chrono::milliseconds>(
-          cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->lastHcPassTime().value())
-          .time_since_epoch();
+  const auto recovery_time = simTime().monotonicTime();
   // Last HC pass time is only updated when host transitions from unhealthy to healthy state.
-  EXPECT_EQ(std::chrono::milliseconds(13000), last_hc_pass_time_ms);
+  EXPECT_EQ(recovery_time, cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->lastHcPassTime());
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
   expectStreamCreate(0);
   EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
@@ -2270,12 +2581,9 @@ TEST_F(HttpHealthCheckerImplTest, SuccessServiceCheckSetsCorrectLastHcPassTime) 
   EXPECT_CALL(event_logger_, logAddHealthy(_, _, false));
   respond(0, "200", false, false, true, false, health_checked_cluster, false);
   simTime().advanceTimeWait(std::chrono::seconds(4));
-  last_hc_pass_time_ms =
-      std::chrono::time_point_cast<std::chrono::milliseconds>(
-          cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->lastHcPassTime().value())
-          .time_since_epoch();
+
   // Last HC pass time is only updated when host transitions from unhealthy to healthy state.
-  EXPECT_EQ(std::chrono::milliseconds(13000), last_hc_pass_time_ms);
+  EXPECT_EQ(recovery_time, cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->lastHcPassTime());
 }
 
 TEST_F(HttpHealthCheckerImplTest, SuccessServicePrefixPatternCheck) {
@@ -2294,12 +2602,12 @@ TEST_F(HttpHealthCheckerImplTest, SuccessServicePrefixPatternCheck) {
   expectStreamCreate(0);
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
+      .WillOnce([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
         EXPECT_EQ(headers.getHostValue(), host);
         EXPECT_EQ(headers.getPathValue(), path);
         EXPECT_EQ(headers.getSchemeValue(), Http::Headers::get().SchemeValues.Http);
         return Http::okStatus();
-      }));
+      });
   health_checker_->start();
 
   EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
@@ -2330,12 +2638,12 @@ TEST_F(HttpHealthCheckerImplTest, SuccessServiceExactPatternCheck) {
   expectStreamCreate(0);
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
+      .WillOnce([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
         EXPECT_EQ(headers.getHostValue(), host);
         EXPECT_EQ(headers.getPathValue(), path);
         EXPECT_EQ(headers.getSchemeValue(), Http::Headers::get().SchemeValues.Http);
         return Http::okStatus();
-      }));
+      });
   health_checker_->start();
 
   EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
@@ -2366,12 +2674,12 @@ TEST_F(HttpHealthCheckerImplTest, SuccessServiceRegexPatternCheck) {
   expectStreamCreate(0);
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
+      .WillOnce([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
         EXPECT_EQ(headers.getHostValue(), host);
         EXPECT_EQ(headers.getPathValue(), path);
         EXPECT_EQ(headers.getSchemeValue(), Http::Headers::get().SchemeValues.Http);
         return Http::okStatus();
-      }));
+      });
   health_checker_->start();
 
   EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
@@ -2410,11 +2718,11 @@ TEST_F(HttpHealthCheckerImplTest, SuccessServiceCheckWithCustomHostValueOnTheHos
   expectStreamCreate(0);
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
+      .WillOnce([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
         EXPECT_EQ(headers.getHostValue(), host);
         EXPECT_EQ(headers.getPathValue(), path);
         return Http::okStatus();
-      }));
+      });
   health_checker_->start();
 
   EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
@@ -2457,11 +2765,11 @@ TEST_F(HttpHealthCheckerImplTest,
   expectStreamCreate(0);
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
+      .WillOnce([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
         EXPECT_EQ(headers.getHostValue(), host);
         EXPECT_EQ(headers.getPathValue(), path);
         return Http::okStatus();
-      }));
+      });
   health_checker_->start();
 
   EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
@@ -2493,11 +2801,11 @@ TEST_F(HttpHealthCheckerImplTest, SuccessServiceCheckWithCustomHostValue) {
   expectStreamCreate(0);
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
+      .WillOnce([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
         EXPECT_EQ(headers.getHostValue(), host);
         EXPECT_EQ(headers.getPathValue(), path);
         return Http::okStatus();
-      }));
+      });
   health_checker_->start();
 
   EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
@@ -2558,7 +2866,7 @@ TEST_F(HttpHealthCheckerImplTest, SuccessServiceCheckWithAdditionalHeaders) {
   expectStreamCreate(0);
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, true))
-      .WillRepeatedly(Invoke([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
+      .WillRepeatedly([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
         EXPECT_EQ(headers.get(header_ok)[0]->value().getStringView(), value_ok);
         EXPECT_EQ(headers.get(header_cool)[0]->value().getStringView(), value_cool);
         EXPECT_EQ(headers.get(header_awesome)[0]->value().getStringView(), value_awesome);
@@ -2582,7 +2890,7 @@ TEST_F(HttpHealthCheckerImplTest, SuccessServiceCheckWithAdditionalHeaders) {
             date_formatter.fromTime(dispatcher_.timeSource().systemTime());
         EXPECT_EQ(headers.get(start_time)[0]->value().getStringView(), current_start_time);
         return Http::okStatus();
-      }));
+      });
   health_checker_->start();
 
   EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
@@ -2623,10 +2931,10 @@ TEST_F(HttpHealthCheckerImplTest, SuccessServiceCheckWithoutUserAgent) {
   expectStreamCreate(0);
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, true))
-      .WillRepeatedly(Invoke([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
+      .WillRepeatedly([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
         EXPECT_EQ(headers.UserAgent(), nullptr);
         return Http::okStatus();
-      }));
+      });
   health_checker_->start();
 
   EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
@@ -2886,10 +3194,10 @@ TEST_F(HttpHealthCheckerImplTest, HttpFailRemoveHostInCallbackNoClose) {
   health_checker_->start();
 
   EXPECT_CALL(*this, onHostStatus(_, HealthTransition::Changed))
-      .WillOnce(Invoke([&](HostSharedPtr host, HealthTransition) {
+      .WillOnce([&](HostSharedPtr host, HealthTransition) {
         cluster_->prioritySet().getMockHostSet(0)->hosts_ = {};
         cluster_->prioritySet().runUpdateCallbacks(0, {}, {host});
-      }));
+      });
   EXPECT_CALL(event_logger_, logEjectUnhealthy(_, _, _, _));
   EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _)).Times(0);
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer()).Times(0);
@@ -2908,10 +3216,10 @@ TEST_F(HttpHealthCheckerImplTest, HttpFailRemoveHostInCallbackClose) {
   health_checker_->start();
 
   EXPECT_CALL(*this, onHostStatus(_, HealthTransition::Changed))
-      .WillOnce(Invoke([&](HostSharedPtr host, HealthTransition) {
+      .WillOnce([&](HostSharedPtr host, HealthTransition) {
         cluster_->prioritySet().getMockHostSet(0)->hosts_ = {};
         cluster_->prioritySet().runUpdateCallbacks(0, {}, {host});
-      }));
+      });
   EXPECT_CALL(event_logger_, logEjectUnhealthy(_, _, _, _));
   EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _)).Times(0);
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer()).Times(0);
@@ -3770,11 +4078,11 @@ TEST_F(HttpHealthCheckerImplTest, SuccessServiceCheckWithAltPort) {
   expectStreamCreate(0);
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
+      .WillOnce([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
         EXPECT_EQ(headers.getHostValue(), host);
         EXPECT_EQ(headers.getPathValue(), path);
         return Http::okStatus();
-      }));
+      });
   health_checker_->start();
 
   EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
@@ -3844,11 +4152,11 @@ TEST_F(HttpHealthCheckerImplTest, SuccessServiceCheckWithAltAddress) {
   expectStreamCreate(0);
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
+      .WillOnce([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
         EXPECT_EQ(headers.getHostValue(), host);
         EXPECT_EQ(headers.getPathValue(), path);
         return Http::okStatus();
-      }));
+      });
   health_checker_->start();
 
   EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
@@ -4380,12 +4688,12 @@ TEST_F(HttpHealthCheckerImplTest, ServiceNameMatch) {
   expectStreamCreate(0);
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
+      .WillOnce([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
         EXPECT_EQ(headers.getHostValue(), host);
         EXPECT_EQ(headers.getPathValue(), path);
         EXPECT_EQ(headers.getSchemeValue(), Http::Headers::get().SchemeValues.Http);
         return Http::okStatus();
-      }));
+      });
   health_checker_->start();
 
   EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
@@ -4442,11 +4750,11 @@ TEST_F(HttpHealthCheckerImplTest, DefaultMethodGet) {
   expectStreamCreate(0);
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
+      .WillOnce([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
         EXPECT_EQ(Http::Headers::get().MethodValues.Get,
                   std::string(headers.Method()->value().getStringView()));
         return Http::okStatus();
-      }));
+      });
   health_checker_->start();
 
   EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
@@ -4471,11 +4779,11 @@ TEST_F(HttpHealthCheckerImplTest, MethodHead) {
   expectStreamCreate(0);
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
+      .WillOnce([&](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
         EXPECT_EQ(Http::Headers::get().MethodValues.Head,
                   std::string(headers.Method()->value().getStringView()));
         return Http::okStatus();
-      }));
+      });
   health_checker_->start();
 
   EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
@@ -5987,19 +6295,19 @@ TEST_F(HttpHealthCheckerImplTest, PayloadPostMethod) {
   expected_payload.add("Hello World");
 
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, false))
-      .WillOnce(Invoke([&](const Http::RequestHeaderMap& headers, bool end_stream) -> Http::Status {
+      .WillOnce([&](const Http::RequestHeaderMap& headers, bool end_stream) -> Http::Status {
         EXPECT_EQ(headers.getMethodValue(), "POST");
         EXPECT_EQ(headers.getPathValue(), "/healthcheck");
         EXPECT_EQ(headers.getContentLengthValue(), "11"); // "Hello World" is 11 bytes
         EXPECT_FALSE(end_stream); // Should not end stream yet as we have body to send
         return Http::okStatus();
-      }));
+      });
 
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeData(_, true))
-      .WillOnce(Invoke([&](Buffer::Instance& data, bool end_stream) -> void {
+      .WillOnce([&](Buffer::Instance& data, bool end_stream) -> void {
         EXPECT_EQ(data.toString(), "Hello World");
         EXPECT_TRUE(end_stream); // Should end stream after sending body
-      }));
+      });
 
   health_checker_->start();
 
@@ -6043,19 +6351,19 @@ TEST_F(HttpHealthCheckerImplTest, PayloadPutMethod) {
   const std::string expected_json = "{\n  \"ping\": \"ok\"\n}";
 
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, false))
-      .WillOnce(Invoke([&](const Http::RequestHeaderMap& headers, bool end_stream) -> Http::Status {
+      .WillOnce([&](const Http::RequestHeaderMap& headers, bool end_stream) -> Http::Status {
         EXPECT_EQ(headers.getMethodValue(), "PUT");
         EXPECT_EQ(headers.getPathValue(), "/api/health");
         EXPECT_EQ(headers.getContentLengthValue(), std::to_string(expected_json.length()));
         EXPECT_FALSE(end_stream);
         return Http::okStatus();
-      }));
+      });
 
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeData(_, true))
-      .WillOnce(Invoke([&](Buffer::Instance& data, bool end_stream) -> void {
+      .WillOnce([&](Buffer::Instance& data, bool end_stream) -> void {
         EXPECT_EQ(data.toString(), expected_json);
         EXPECT_TRUE(end_stream);
-      }));
+      });
 
   health_checker_->start();
 
@@ -6176,18 +6484,18 @@ TEST_F(HttpHealthCheckerImplTest, PayloadOptionsMethodSuccess) {
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
 
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, false))
-      .WillOnce(Invoke([&](const Http::RequestHeaderMap& headers, bool end_stream) -> Http::Status {
+      .WillOnce([&](const Http::RequestHeaderMap& headers, bool end_stream) -> Http::Status {
         EXPECT_EQ(headers.getMethodValue(), "OPTIONS");
         EXPECT_EQ(headers.getContentLengthValue(), "5"); // "Hello" is 5 bytes
         EXPECT_FALSE(end_stream);
         return Http::okStatus();
-      }));
+      });
 
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeData(_, true))
-      .WillOnce(Invoke([&](Buffer::Instance& data, bool end_stream) -> void {
+      .WillOnce([&](Buffer::Instance& data, bool end_stream) -> void {
         EXPECT_EQ(data.toString(), "Hello");
         EXPECT_TRUE(end_stream);
-      }));
+      });
 
   health_checker_->start();
 
@@ -6228,18 +6536,18 @@ TEST_F(HttpHealthCheckerImplTest, PayloadPatchMethodSuccess) {
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
 
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, false))
-      .WillOnce(Invoke([&](const Http::RequestHeaderMap& headers, bool end_stream) -> Http::Status {
+      .WillOnce([&](const Http::RequestHeaderMap& headers, bool end_stream) -> Http::Status {
         EXPECT_EQ(headers.getMethodValue(), "PATCH");
         EXPECT_EQ(headers.getContentLengthValue(), "15"); // {"test":"true"} is 15 bytes
         EXPECT_FALSE(end_stream);
         return Http::okStatus();
-      }));
+      });
 
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeData(_, true))
-      .WillOnce(Invoke([&](Buffer::Instance& data, bool end_stream) -> void {
+      .WillOnce([&](Buffer::Instance& data, bool end_stream) -> void {
         EXPECT_EQ(data.toString(), "{\"test\":\"true\"}");
         EXPECT_TRUE(end_stream);
-      }));
+      });
 
   health_checker_->start();
 
@@ -6278,13 +6586,13 @@ TEST_F(HttpHealthCheckerImplTest, NoPayloadGetMethodDefault) {
 
   // Verify that when no payload is specified, GET method works normally and no body is sent.
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([&](const Http::RequestHeaderMap& headers, bool end_stream) -> Http::Status {
+      .WillOnce([&](const Http::RequestHeaderMap& headers, bool end_stream) -> Http::Status {
         EXPECT_EQ(headers.getMethodValue(), "GET");
         EXPECT_EQ(headers.getPathValue(), "/healthcheck");
         EXPECT_EQ(headers.ContentLength(), nullptr); // No Content-Length header should be set
         EXPECT_TRUE(end_stream);                     // Should end stream as there's no body to send
         return Http::okStatus();
-      }));
+      });
 
   health_checker_->start();
 
@@ -6326,18 +6634,18 @@ TEST_F(HttpHealthCheckerImplTest, MinimalPayloadPostMethod) {
 
   // Verify that minimal payload is sent correctly.
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeHeaders(_, false))
-      .WillOnce(Invoke([&](const Http::RequestHeaderMap& headers, bool end_stream) -> Http::Status {
+      .WillOnce([&](const Http::RequestHeaderMap& headers, bool end_stream) -> Http::Status {
         EXPECT_EQ(headers.getMethodValue(), "POST");
         EXPECT_EQ(headers.getContentLengthValue(), "1"); // "1" is 1 byte
         EXPECT_FALSE(end_stream);
         return Http::okStatus();
-      }));
+      });
 
   EXPECT_CALL(test_sessions_[0]->request_encoder_, encodeData(_, true))
-      .WillOnce(Invoke([&](Buffer::Instance& data, bool end_stream) -> void {
+      .WillOnce([&](Buffer::Instance& data, bool end_stream) -> void {
         EXPECT_EQ(data.toString(), "1");
         EXPECT_TRUE(end_stream);
-      }));
+      });
 
   health_checker_->start();
 

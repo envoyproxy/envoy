@@ -8,6 +8,8 @@
 #include "envoy/common/callback.h"
 #include "envoy/common/optref.h"
 #include "envoy/config/cluster/v3/cluster.pb.h"
+#include "envoy/event/dispatcher.h"
+#include "envoy/event/dispatcher_thread_deletable.h"
 #include "envoy/event/timer.h"
 #include "envoy/extensions/clusters/dynamic_modules/v3/cluster.pb.h"
 #include "envoy/extensions/clusters/dynamic_modules/v3/cluster.pb.validate.h"
@@ -35,6 +37,8 @@ namespace Envoy {
 namespace Extensions {
 namespace Clusters {
 namespace DynamicModules {
+
+class PersistentHostSet;
 
 class DynamicModuleCluster;
 class DynamicModuleClusterScheduler;
@@ -77,11 +81,16 @@ public:
    * @param cluster_config the configuration bytes to pass to the module.
    * @param module the loaded dynamic module.
    * @param stats_scope the stats scope for creating custom metrics.
+   * @param persistent_host_partitions_allowed whether the module may opt the cluster into
+   * persistent host partitions, which requires lb_policy CLUSTER_PROVIDED.
+   * @param main_thread_dispatcher the main thread's dispatcher, which destroys the config when its
+   * last reference is released on another thread.
    * @return a shared pointer to the config, or an error status.
    */
   static absl::StatusOr<std::shared_ptr<DynamicModuleClusterConfig>>
   create(const std::string& cluster_name, const std::string& cluster_config,
-         Envoy::Extensions::DynamicModules::DynamicModulePtr module, Stats::Scope& stats_scope);
+         Envoy::Extensions::DynamicModules::DynamicModulePtr module, Stats::Scope& stats_scope,
+         bool persistent_host_partitions_allowed, Event::Dispatcher& main_thread_dispatcher);
 
   ~DynamicModuleClusterConfig();
 
@@ -108,6 +117,14 @@ public:
   // The in-module configuration pointer.
   envoy_dynamic_module_type_cluster_config_module_ptr in_module_config_ = nullptr;
 
+  // Whether the cluster's host sets are PersistentHostSet. Set by the module during
+  // on_cluster_config_new or from ClusterConfig.
+  bool use_persistent_host_partitions_ = false;
+  // Whether the module may set use_persistent_host_partitions_, which requires CLUSTER_PROVIDED.
+  const bool persistent_host_partitions_allowed_;
+  // Set when the module asked for persistent host partitions and was refused.
+  bool persistent_host_partitions_refused_ = false;
+
   // ----------------------------- Metrics Support -----------------------------
   // The shared registry holding all module-defined metrics.
   Extensions::DynamicModules::MetricRegistry& metrics() { return metrics_; }
@@ -125,7 +142,7 @@ public:
 private:
   DynamicModuleClusterConfig(const std::string& cluster_name, const std::string& cluster_config,
                              Envoy::Extensions::DynamicModules::DynamicModulePtr module,
-                             Stats::Scope& stats_scope);
+                             Stats::Scope& stats_scope, bool persistent_host_partitions_allowed);
 
   const std::string cluster_name_;
   const std::string cluster_config_;
@@ -160,6 +177,7 @@ using DynamicModuleClusterHandleSharedPtr = std::shared_ptr<DynamicModuleCluster
  * The module manages hosts via add/remove callbacks and provides its own load balancer.
  */
 class DynamicModuleCluster : public Upstream::ClusterImplBase,
+                             public Event::DispatcherThreadDeletable,
                              public std::enable_shared_from_this<DynamicModuleCluster> {
 public:
   ~DynamicModuleCluster() override;
@@ -168,6 +186,7 @@ public:
   Upstream::Cluster::InitializePhase initializePhase() const override {
     return Upstream::Cluster::InitializePhase::Primary;
   }
+  void initialize(std::function<absl::Status()> callback) override;
 
   // Methods called by the dynamic module via ABI callbacks.
   bool addHosts(
@@ -243,12 +262,36 @@ protected:
 
   // Upstream::ClusterImplBase.
   void startPreInit() override;
+  void reloadHealthyHostsHelper(const Upstream::HostSharedPtr& host) override;
 
 private:
+  /**
+   * Creates the in-module cluster. The factory calls this once a shared_ptr owns the cluster so
+   * that schedulers and callouts created in on_cluster_new can reach it.
+   */
+  absl::Status initializeInModuleCluster();
+
   /**
    * Registers server lifecycle callbacks (server_initialized, drain, shutdown).
    */
   void registerLifecycleCallbacks();
+
+  /**
+   * Finishes the pre-init phase unless the cluster manager released this cluster.
+   */
+  void completePreInit();
+
+  // The PersistentHostSet at `priority`, created if missing. Only valid with persistent partitions.
+  PersistentHostSet& persistentHostSet(uint32_t priority);
+  // Whether the host sets are PersistentHostSet. The factory is fixed once a host set exists.
+  bool usesPersistentHostSets() const;
+  // Hands `snapshot`, returned by a PersistentHostSet change, to the priority set with its delta.
+  void updateHostsFromSnapshot(uint32_t priority, Upstream::HostSetSnapshotConstSharedPtr snapshot,
+                               const Upstream::HostVector& hosts_added,
+                               const Upstream::HostVector& hosts_removed);
+  // Re-partitions `host` in its persistent host set. Returns false, changing nothing, if the
+  // cluster has no persistent host sets or the set does not hold `host`.
+  bool applyPersistentHealthChange(const Upstream::HostSharedPtr& host);
 
   friend class DynamicModuleClusterFactory;
   friend class DynamicModuleClusterScheduler;
@@ -261,8 +304,8 @@ private:
    */
   class HttpCalloutCallback : public Http::AsyncClient::Callbacks {
   public:
-    HttpCalloutCallback(std::shared_ptr<DynamicModuleCluster> cluster, uint64_t id)
-        : cluster_(std::move(cluster)), callout_id_(id) {}
+    HttpCalloutCallback(DynamicModuleCluster& cluster, uint64_t id)
+        : cluster_(cluster), callout_id_(id) {}
     ~HttpCalloutCallback() override = default;
 
     void onSuccess(const Http::AsyncClient::Request& request,
@@ -275,7 +318,9 @@ private:
     Http::AsyncClient::Request* request_ = nullptr;
 
   private:
-    const std::shared_ptr<DynamicModuleCluster> cluster_;
+    // Not owning, so that a callout in flight does not keep a released cluster alive. The cluster
+    // cancels its callouts when it is destroyed.
+    DynamicModuleCluster& cluster_;
     const uint64_t callout_id_{};
   };
 
@@ -329,10 +374,19 @@ private:
 
   // Thread-local slot backing both the worker fan-out and the worker_slot_set/get pattern.
   ThreadLocal::TypedSlotPtr<WorkerSlotData> worker_slot_;
+  // The worker events that on_cluster_new requested, posted once it returns.
+  std::vector<uint64_t> worker_event_ids_from_on_cluster_new_;
 
   // HTTP callout tracking.
   uint64_t next_callout_id_ = 1; // 0 is reserved as an invalid id.
   absl::flat_hash_map<uint64_t, std::unique_ptr<HttpCalloutCallback>> http_callouts_;
+
+  // Whether on_cluster_init has returned.
+  bool on_cluster_init_returned_ = false;
+  // Whether the module called pre_init_complete before on_cluster_init returned.
+  bool pre_init_complete_pending_ = false;
+  // Set once the cluster manager released this cluster.
+  bool released_ = false;
 };
 
 /**
@@ -401,6 +455,12 @@ private:
  */
 class DynamicModuleAsyncHostSelectionRegistry {
 public:
+  // `dispatcher` belongs to the load balancer's thread. The registry holds no reference to the
+  // cluster, its handle or its config, since a module thread can hold it for a whole completion
+  // call. A `cancelable` pins only the config.
+  explicit DynamicModuleAsyncHostSelectionRegistry(Event::Dispatcher& dispatcher)
+      : dispatcher_(&dispatcher) {}
+
   /**
    * Records a new in-flight selection. The caller keeps a copy of `cancelled` in the `cancelable`
    * it returns to the router, so cancellation state outlives this entry.
@@ -429,6 +489,23 @@ public:
     return it == entries_.end() ? nullptr : it->second;
   }
 
+  /**
+   * Posts `callback` to the load balancer's thread, or drops it once the load balancer is gone,
+   * since that thread may destroy its dispatcher next.
+   */
+  void postToLoadBalancerThread(Event::PostCb callback) {
+    absl::MutexLock lock(&dispatcher_mutex_);
+    if (dispatcher_ != nullptr) {
+      dispatcher_->post(std::move(callback));
+    }
+  }
+
+  /** Called by the load balancer's destructor, after which nothing is posted to its thread. */
+  void onLoadBalancerDestroyed() {
+    absl::MutexLock lock(&dispatcher_mutex_);
+    dispatcher_ = nullptr;
+  }
+
   /** Number of in-flight selections. */
   size_t sizeForTest() const {
     absl::MutexLock lock(&mutex_);
@@ -436,6 +513,9 @@ public:
   }
 
 private:
+  // Separate from `mutex_`, so the entry updates every chooseHost makes never wait behind a post.
+  absl::Mutex dispatcher_mutex_;
+  Event::Dispatcher* dispatcher_ ABSL_GUARDED_BY(dispatcher_mutex_);
   mutable absl::Mutex mutex_;
   absl::flat_hash_map<envoy_dynamic_module_type_cluster_lb_context_envoy_ptr,
                       std::shared_ptr<std::atomic<bool>>>
@@ -448,20 +528,21 @@ using DynamicModuleAsyncHostSelectionRegistrySharedPtr =
 /**
  * Async host selection handle that bridges the dynamic module's async host selection to Envoy's
  * LoadBalancerContext::onAsyncHostSelection. This is created when the module returns an async
- * pending result from choose_host, and destroyed after the module delivers the result or the
- * selection is canceled.
+ * pending result from choose_host, and destroyed after Envoy delivers the result or the selection
+ * is canceled.
  */
 class DynamicModuleAsyncHostSelectionHandle : public Upstream::AsyncHostSelectionHandle {
 public:
-  // `registry` and `context` drop this selection's entry on destruction. Both may be null or unset
-  // in unit tests that exercise cancellation without a registry.
+  // `config` supplies the module's cancel hook. `registry` and `context` drop this selection's
+  // entry on destruction. Each may be null or unset in unit tests that exercise cancellation
+  // without a module or a registry.
   DynamicModuleAsyncHostSelectionHandle(
       envoy_dynamic_module_type_cluster_lb_async_handle_module_ptr async_handle,
       envoy_dynamic_module_type_cluster_lb_module_ptr in_module_lb,
-      OnClusterLbCancelHostSelectionType cancel_fn, std::shared_ptr<std::atomic<bool>> cancelled,
+      DynamicModuleClusterConfigSharedPtr config, std::shared_ptr<std::atomic<bool>> cancelled,
       DynamicModuleAsyncHostSelectionRegistrySharedPtr registry = nullptr,
       envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context = nullptr)
-      : async_handle_(async_handle), in_module_lb_(in_module_lb), cancel_fn_(cancel_fn),
+      : async_handle_(async_handle), in_module_lb_(in_module_lb), config_(std::move(config)),
         cancelled_(std::move(cancelled)), registry_(std::move(registry)), context_(context) {}
 
   ~DynamicModuleAsyncHostSelectionHandle() override;
@@ -471,7 +552,9 @@ public:
 private:
   envoy_dynamic_module_type_cluster_lb_async_handle_module_ptr async_handle_;
   envoy_dynamic_module_type_cluster_lb_module_ptr in_module_lb_{nullptr};
-  OnClusterLbCancelHostSelectionType cancel_fn_;
+  // Owns the module, so the cancel hook this handle calls on destruction never runs after the
+  // module is unloaded, even when the router keeps the handle past a cluster removal.
+  DynamicModuleClusterConfigSharedPtr config_;
   // Per-selection cancellation flag. The completion path reads the same object through the
   // registry, so setting it here is observed there. The router may destroy this handle right after
   // cancel(), which is why the flag is shared rather than owned.
@@ -540,11 +623,10 @@ public:
   }
 
   /**
-   * Returns the worker thread's dispatcher captured during chooseHost, or nullptr if no chooseHost
-   * has run on this worker yet. Used by the async completion callback to post to the owning worker
-   * without touching the LoadBalancerContext from a background thread, and by the worker timer ABI
-   * callbacks to create timers on the correct dispatcher. Sticky and atomic, since the completion
-   * may read it from any thread while the worker writes it.
+   * Returns the worker thread's dispatcher captured during a chooseHost with a downstream
+   * connection, or nullptr if no such chooseHost has run on this worker yet. Used by the worker
+   * timer ABI callbacks to create timers on the correct dispatcher. Sticky and atomic, so a read
+   * from another thread is not a data race.
    */
   Event::Dispatcher* workerDispatcher() const {
     return worker_dispatcher_.load(std::memory_order_acquire);
@@ -563,6 +645,10 @@ public:
   // Accessors for hosts added/removed during the on_host_membership_update callback.
   const Upstream::HostVector* hostsAdded() const { return hosts_added_; }
   const Upstream::HostVector* hostsRemoved() const { return hosts_removed_; }
+
+  // Hosts whose health changed since the previous update this worker applied, or nullptr outside
+  // the callback or when unknown (a priority without persistent partitions, or a health refresh).
+  const Upstream::HostVector* healthChangedHosts();
 
   // Returns the priority set that this load balancer subscribes to for host membership updates.
   const Upstream::PrioritySet& memberUpdatePrioritySet() const { return priority_set_; }
@@ -584,13 +670,13 @@ private:
   envoy_dynamic_module_type_cluster_lb_module_ptr in_module_lb_;
 
   // In-flight async host selections keyed by LoadBalancerContext pointer. Shared with every
-  // `cancelable` handed to the router so one outliving this load balancer stays safe.
-  const DynamicModuleAsyncHostSelectionRegistrySharedPtr async_selections_{
-      std::make_shared<DynamicModuleAsyncHostSelectionRegistry>()};
+  // `cancelable` handed to the router so one outliving this load balancer stays safe. It posts each
+  // result to the thread that built this load balancer, which every chooseHost runs on.
+  const DynamicModuleAsyncHostSelectionRegistrySharedPtr async_selections_;
 
-  // Worker thread dispatcher captured during chooseHost, used for async completion posting and to
-  // create worker timers. Sticky: once captured it is never cleared, since the worker dispatcher is
-  // stable for the worker's life. Atomic because a module completion may read it from any thread.
+  // Worker thread dispatcher captured during chooseHost, used to create worker timers. Sticky: once
+  // captured it is never cleared, since the worker dispatcher is stable for the worker's life.
+  // Atomic so a read from another thread is not a data race.
   std::atomic<Event::Dispatcher*> worker_dispatcher_{nullptr};
 
   // Per-host data storage keyed by (priority, index). This is per-LB-instance (per-worker).
@@ -602,6 +688,12 @@ private:
 
   // Membership update callback handle.
   Envoy::Common::CallbackHandlePtr member_update_cb_;
+  // Records the priorities each membership update touched, which fire before the member callback.
+  Envoy::Common::CallbackHandlePtr priority_update_cb_;
+  std::vector<uint32_t> updated_priorities_;
+  // Built on the first healthChangedHosts() call of a membership update callback.
+  std::optional<Upstream::HostVector> health_changed_hosts_;
+  bool health_changed_hosts_known_{false};
 
   friend class DynamicModuleClusterTestPeer;
 };

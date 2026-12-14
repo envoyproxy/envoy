@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <memory>
+#include <thread>
 
 #include "envoy/config/core/v3/base.pb.h"
 
@@ -30,7 +31,6 @@
 using testing::_;
 using testing::AtLeast;
 using testing::InSequence;
-using testing::Invoke;
 using testing::Return;
 
 namespace Envoy {
@@ -59,12 +59,12 @@ public:
     // Avoid strict mock failures for the following calls. We want strict for other calls.
     EXPECT_CALL(decoder_callbacks_, addDecodedData(_, _))
         .Times(AtLeast(0))
-        .WillRepeatedly(Invoke([this](Buffer::Instance& data, bool) {
+        .WillRepeatedly([this](Buffer::Instance& data, bool) {
           if (decoder_callbacks_.buffer_ == nullptr) {
             decoder_callbacks_.buffer_ = std::make_unique<Buffer::OwnedImpl>();
           }
           decoder_callbacks_.buffer_->move(data);
-        }));
+        });
 
     EXPECT_CALL(decoder_callbacks_, activeSpan()).Times(AtLeast(0));
     EXPECT_CALL(decoder_callbacks_, decodingBuffer()).Times(AtLeast(0));
@@ -72,12 +72,12 @@ public:
 
     EXPECT_CALL(encoder_callbacks_, addEncodedData(_, _))
         .Times(AtLeast(0))
-        .WillRepeatedly(Invoke([this](Buffer::Instance& data, bool) {
+        .WillRepeatedly([this](Buffer::Instance& data, bool) {
           if (encoder_callbacks_.buffer_ == nullptr) {
             encoder_callbacks_.buffer_ = std::make_unique<Buffer::OwnedImpl>();
           }
           encoder_callbacks_.buffer_->move(data);
-        }));
+        });
     EXPECT_CALL(encoder_callbacks_, activeSpan()).Times(AtLeast(0));
     EXPECT_CALL(encoder_callbacks_, encodingBuffer()).Times(AtLeast(0));
     EXPECT_CALL(decoder_callbacks_, streamInfo()).Times(testing::AnyNumber());
@@ -220,15 +220,15 @@ TEST_F(GolangHttpFilterTest, BufferedDataAfterDestroyDuringContinue) {
   bool destroyed = false;
   bool data_called_after_destroy = false;
   ON_CALL(*dso_lib, envoyGoFilterOnHttpData(_, _, _, _))
-      .WillByDefault(Invoke(
+      .WillByDefault(
           [&destroyed, &data_called_after_destroy](processState*, GoUint64, GoUint64, GoUint64) {
             if (destroyed) {
               data_called_after_destroy = true;
             }
             return static_cast<uint64_t>(GolangStatus::Continue);
-          }));
+          });
   ON_CALL(*dso_lib, envoyGoFilterOnHttpDestroy(_, _))
-      .WillByDefault(Invoke([&destroyed](httpRequest*, int) { destroyed = true; }));
+      .WillByDefault([&destroyed](httpRequest*, int) { destroyed = true; });
 
   const auto yaml = R"EOF(
     library_id: test
@@ -263,9 +263,7 @@ TEST_F(GolangHttpFilterTest, BufferedDataAfterDestroyDuringContinue) {
   Buffer::OwnedImpl body("request body");
   EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter->decodeData(body, false));
 
-  EXPECT_CALL(mock_callbacks, continueDecoding()).WillOnce(Invoke([&filter]() {
-    filter->onDestroy();
-  }));
+  EXPECT_CALL(mock_callbacks, continueDecoding()).WillOnce([&filter]() { filter->onDestroy(); });
 
   filter->continueStatusInternal(filter->testDecodingState(), GolangStatus::Continue);
 
@@ -320,11 +318,11 @@ TEST_F(GolangHttpFilterTest, ContinueStatusFromInsideHeaderCgoCallbackPostsToDis
   filter->setEncoderFilterCallbacks(mock_enc_callbacks);
 
   EXPECT_CALL(*dso_lib, envoyGoFilterOnHttpHeader(_, _, _, _))
-      .WillOnce(Invoke([&filter](processState*, int, int, uint64_t) -> uint64_t {
+      .WillOnce([&filter](processState*, int, int, uint64_t) -> uint64_t {
         auto status = filter->continueStatus(filter->testDecodingState(), GolangStatus::Continue);
         EXPECT_EQ(CAPIStatus::CAPIOK, status);
         return static_cast<uint64_t>(GolangStatus::Running);
-      }));
+      });
 
   // No inline continueDecoding while the cgo frame is on the stack: state must still
   // be ProcessingHeader when handleHeaderGolangStatus runs.
@@ -336,6 +334,74 @@ TEST_F(GolangHttpFilterTest, ContinueStatusFromInsideHeaderCgoCallbackPostsToDis
   EXPECT_TRUE(captured_post != nullptr) << "continueStatus must defer via dispatcher.post()";
 
   filter->onDestroy();
+  delete filter->testReq();
+}
+
+// A Go thread that continues the filter must not go through the stream's filter callbacks to
+// find the dispatcher: they are owned by the stream, which the worker thread may be destroying.
+TEST_F(GolangHttpFilterTest, ContinueStatusFromGoThreadDoesNotUseFilterCallbacks) {
+  auto dso_lib = std::make_shared<NiceMock<Dso::MockHttpFilterDsoImpl>>();
+  ON_CALL(*dso_lib, envoyGoFilterNewHttpPluginConfig(_)).WillByDefault(Return(1));
+
+  const auto yaml = R"EOF(
+    library_id: test
+    library_path: test
+    plugin_name: test
+    )EOF";
+  envoy::extensions::filters::http::golang::v3alpha::Config proto_config;
+  TestUtility::loadFromYaml(yaml, proto_config);
+  NiceMock<Server::Configuration::MockFactoryContext> mock_context;
+  auto config = std::make_shared<FilterConfig>(proto_config, dso_lib, "", mock_context);
+  ASSERT_TRUE(config->newGoPluginConfig().ok());
+
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> mock_callbacks;
+  NiceMock<Http::MockStreamEncoderFilterCallbacks> mock_enc_callbacks;
+  NiceMock<Envoy::Network::MockConnection> mock_connection;
+  auto addr = (*Network::Address::PipeInstance::create("/test/test.sock")).release();
+  Network::Address::InstanceConstSharedPtr addr_ptr(addr);
+  ON_CALL(mock_callbacks, connection())
+      .WillByDefault(Return(OptRef<const Network::Connection>{mock_connection}));
+  mock_connection.stream_info_.downstream_connection_info_provider_->setRemoteAddress(addr_ptr);
+  mock_connection.stream_info_.downstream_connection_info_provider_->setLocalAddress(addr_ptr);
+
+  auto filter = std::make_shared<TestFilter>(config, dso_lib, 0);
+  filter->setDecoderFilterCallbacks(mock_callbacks);
+  filter->setEncoderFilterCallbacks(mock_enc_callbacks);
+
+  // Go keeps processing the headers, as it would in a goroutine.
+  EXPECT_CALL(*dso_lib, envoyGoFilterOnHttpHeader(_, _, _, _))
+      .WillOnce(Return(static_cast<uint64_t>(GolangStatus::Running)));
+  Http::TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter->decodeHeaders(request_headers, false));
+
+  // Capture the post rather than running it inline.
+  Event::PostCb captured_post;
+  EXPECT_CALL(mock_callbacks.dispatcher_, post(_)).WillOnce([&captured_post](Event::PostCb cb) {
+    captured_post = std::move(cb);
+  });
+  EXPECT_CALL(mock_callbacks, dispatcher()).Times(0);
+  EXPECT_CALL(mock_enc_callbacks, dispatcher()).Times(0);
+
+  CAPIStatus status = CAPIStatus::CAPIInternalFailure;
+  std::thread go_thread([&filter, &status] {
+    status = filter->continueStatus(filter->testDecodingState(), GolangStatus::Continue);
+  });
+  go_thread.join();
+
+  EXPECT_EQ(CAPIStatus::CAPIOK, status);
+  EXPECT_TRUE(captured_post != nullptr);
+  testing::Mock::VerifyAndClearExpectations(&mock_callbacks);
+  testing::Mock::VerifyAndClearExpectations(&mock_enc_callbacks);
+
+  // Once the filter is destroyed, nothing more is posted.
+  filter->onDestroy();
+  std::thread late_go_thread([&filter, &status] {
+    status = filter->continueStatus(filter->testDecodingState(), GolangStatus::Continue);
+  });
+  late_go_thread.join();
+  EXPECT_EQ(CAPIStatus::CAPIFilterIsDestroy, status);
+
   delete filter->testReq();
 }
 

@@ -71,6 +71,23 @@ protected:
   Stats::Scope& scope_{*stats_store_.rootScope()};
 };
 
+TEST_F(GrpcStatsFilterConfigTest, UpstreamFactoryCreatesFilter) {
+  auto* factory =
+      Registry::FactoryRegistry<Server::Configuration::UpstreamHttpFilterConfigFactory>::getFactory(
+          "envoy.filters.http.grpc_stats");
+  ASSERT_NE(nullptr, factory);
+
+  NiceMock<Server::Configuration::MockUpstreamFactoryContext> context;
+  config_.mutable_stats_for_all_methods()->set_value(true);
+  auto callback =
+      Server::Configuration::createHttpFilterFactory(*factory, config_, "stats", context);
+  ASSERT_TRUE(callback.ok()) << callback.status();
+
+  Http::MockFilterChainFactoryCallbacks filter_callback;
+  EXPECT_CALL(filter_callback, addStreamFilter(_));
+  callback.value()(filter_callback);
+}
+
 TEST_F(GrpcStatsFilterConfigTest, StatsHttp2HeaderOnlyResponse) {
   config_.mutable_stats_for_all_methods()->set_value(true);
   initialize();
@@ -391,6 +408,30 @@ TEST_F(GrpcStatsFilterConfigTest, StatsAllowlistMatch) {
   EXPECT_EQ(1UL, decoder_callbacks_.clusterInfo()
                      ->statsScope()
                      .counterFromString("grpc.BadCompanions.GetBadCompanions.total")
+                     .value());
+}
+
+// Test that replace_dots_in_grpc_service_name is applied to allowlisted methods.
+TEST_F(GrpcStatsFilterConfigTest, StatsAllowlistMatchReplaceDotsInGrpcServiceName) {
+  auto* service = config_.mutable_individual_method_stats_allowlist()->mutable_services()->Add();
+  service->set_name("lyft.users.BadCompanions");
+  *service->mutable_method_names()->Add() = "GetBadCompanions";
+  config_.set_replace_dots_in_grpc_service_name(true);
+  initialize();
+
+  Http::TestRequestHeaderMapImpl request_headers{
+      {"content-type", "application/grpc"},
+      {":path", "/lyft.users.BadCompanions/GetBadCompanions"}};
+
+  doRequestResponse(request_headers);
+
+  EXPECT_EQ(1UL, decoder_callbacks_.clusterInfo()
+                     ->statsScope()
+                     .counterFromString("grpc.lyft_users_BadCompanions.GetBadCompanions.success")
+                     .value());
+  EXPECT_EQ(1UL, decoder_callbacks_.clusterInfo()
+                     ->statsScope()
+                     .counterFromString("grpc.lyft_users_BadCompanions.GetBadCompanions.total")
                      .value());
 }
 

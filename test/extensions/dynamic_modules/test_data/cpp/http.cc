@@ -178,6 +178,7 @@ public:
   HeadersStatus onRequestHeaders(HeaderMap& headers, bool) override {
     handle_.clearRouteCache();
     handle_.refreshRouteCluster();
+    handle_.drainConnectionUponCompletion();
 
     testHeaders(headers);
 
@@ -556,6 +557,7 @@ public:
       (void)trace_id;
       auto span_id = span->getSpanID();
       (void)span_id;
+      headers.set("x-span-sampled", span->isSampled() ? "true" : "false");
       auto child = span->spawnChild("child");
       if (child != nullptr) {
         child->setTag("child-key", "child-value");
