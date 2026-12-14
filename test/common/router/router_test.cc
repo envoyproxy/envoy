@@ -1988,6 +1988,24 @@ TEST_F(RouterConnectionResetTest, ConnectionTerminationLeavesNoMarkerByDefault) 
   EXPECT_FALSE(connectionMarkedCounted());
 }
 
+// An object of another type under the marker's name, as config could set, does not mark the
+// connection, so every stream that the close resets counts and the object stays.
+TEST_F(RouterConnectionResetTest, ConnectionTerminationIgnoresOtherObjectUnderMarkerName) {
+  class OtherObject : public StreamInfo::FilterState::Object {};
+  countConnectionTerminationOnce();
+  expectOutlierResults(2, 2);
+  newUpstreamConnection();
+  upstream_stream_info_.filter_state_->setData(
+      "envoy.router.outlier_detection_connection_termination_counted",
+      std::make_shared<OtherObject>(), StreamInfo::FilterState::LifeSpan::Connection);
+  sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
+                      Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
+  sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
+                      Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
+  EXPECT_NE(nullptr, upstream_stream_info_.filter_state_->getDataReadOnly<OtherObject>(
+                         "envoy.router.outlier_detection_connection_termination_counted"));
+}
+
 // A protocol error can reset one stream of a connection that stays open, so each counts.
 TEST_F(RouterConnectionResetTest, ProtocolErrorCountsEveryStream) {
   countConnectionTerminationOnce();
