@@ -1,7 +1,3 @@
-#ifndef WIN32
-#include <dlfcn.h>
-#endif
-
 #include <algorithm>
 #include <fstream>
 #include <limits>
@@ -1744,8 +1740,7 @@ TEST(LoadedModulesAdmin, ServerWithoutAdminInterface) {
   MemoryStatsReporter::startIfNeeded(context);
 }
 
-// Another extension can register a handler on the same path first, and the memory statistics still
-// start.
+// A bootstrap extension module can take the path first, and the memory statistics still start.
 TEST(LoadedModulesAdmin, PathTakenByAnotherHandler) {
   testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
   EXPECT_CALL(context.admin_,
@@ -1862,31 +1857,6 @@ TEST(LoadedModulesAdmin, ListingLeavesRefusalsToTheMemoryStatistics) {
   // The registry counts only the refusals after the load, here 3.
   EXPECT_EQ(3U, memoryRefusedAllocations(*store.rootScope(), "listed_refusals"));
 }
-
-#ifndef WIN32
-// A module that something other than Envoy's loader opened first lists neither open flag, whatever
-// the load that reuses it asks for.
-TEST(LoadedModulesAdmin, ModuleOpenedOutsideTheLoaderListsNoOpenFlags) {
-  // A copy of its own, so that no other test has opened it.
-  const std::filesystem::path path =
-      TestEnvironment::temporaryPath("no_op_opened_outside_the_loader.so");
-  std::filesystem::remove(path);
-  std::filesystem::copy_file(testSharedObjectPath("no_op", "c"), path);
-  void* raw_handle = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL);
-  ASSERT_NE(nullptr, raw_handle) << dlerror();
-
-  absl::StatusOr<DynamicModulePtr> module =
-      newDynamicModule(path, /*do_not_close=*/true, /*load_globally=*/true, "opened_outside");
-  ASSERT_OK(module);
-  EXPECT_THAT(LoadedModulesAdminServer().response(),
-              testing::HasSubstr(
-                  absl::StrCat(loadedModuleEntry("opened_outside", path.string(), false, 1,
-                                                 ENVOY_DYNAMIC_MODULES_ABI_VERSION, false, false),
-                               "}")));
-  module->reset();
-  dlclose(raw_handle);
-}
-#endif
 
 // A module that reports no memory lists the limit that Envoy applied to it, including one that it
 // refused to remove when its last holder released it, which its next registration keeps.

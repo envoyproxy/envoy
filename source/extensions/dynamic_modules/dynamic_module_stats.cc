@@ -118,7 +118,7 @@ void registerLoadedModulesAdminHandler(OptRef<Server::Admin> admin) {
   if (!admin.has_value()) {
     return;
   }
-  // Another extension can register a handler on the same path first.
+  // A bootstrap extension module can register an admin handler on the same path first.
   if (!admin->addHandler(std::string(LoadedModulesAdminPath), "list the loaded dynamic modules",
                          handlerLoadedModules, /*removable=*/false,
                          /*mutates_server_state=*/false)) {
