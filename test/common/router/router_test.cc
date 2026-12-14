@@ -2338,6 +2338,46 @@ TEST_F(RouterTest, AcceptedConnectReportsRequestComplete) {
       Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{{":status", "200"}}), false);
 }
 
+// Over HTTP/2 an upgrade is accepted with a 2xx, which clears the request level count.
+TEST_F(RouterTest, AcceptedUpgradeOverHttp2ReportsRequestComplete) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http2);
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{
+      {"x-envoy-internal", "true"}, {"connection", "upgrade"}, {"upgrade", "websocket"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+
+  auto& outlier_detector = cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_;
+  EXPECT_CALL(outlier_detector, putResult(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
+      .Times(1);
+  response_decoder->decodeHeaders(
+      Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{{":status", "200"}}), false);
+}
+
+// Over HTTP/1.1 only a 101 accepts an upgrade, so a plain 200 doesn't clear the count.
+TEST_F(RouterTest, UpgradeAnswered200OverHttp11DoesNotReportRequestComplete) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http11);
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{
+      {"x-envoy-internal", "true"}, {"connection", "upgrade"}, {"upgrade", "websocket"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+
+  auto& outlier_detector = cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_;
+  EXPECT_CALL(outlier_detector, putResult(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
+      .Times(0);
+  response_decoder->decodeHeaders(
+      Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{{":status", "200"}}), false);
+}
+
 // A CONNECT rejected with a non-2xx status is not an accepted tunnel, and the response doesn't end
 // the stream, so nothing clears the request level count.
 TEST_F(RouterTest, RejectedConnectDoesNotReportRequestComplete) {
