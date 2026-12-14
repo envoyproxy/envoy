@@ -235,6 +235,7 @@ envoy_extension_cc_dyn_module_test(
         "//test/extensions/dynamic_modules/test_data/rust:http_integration_test_static",
         "//test/integration:base_overload_integration_test_lib",
         "//test/integration:http_integration_lib",
+        "//test/integration/filters:local_reply_during_decoding_filter_lib",
         "//test/test_common:logging_lib",
         "@envoy_api//envoy/config/route/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/filters/http/dynamic_modules/v3:pkg_cc_proto",

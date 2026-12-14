@@ -664,7 +664,7 @@ TEST_F(DynamicModuleHttpDisabledHooksTest, EarlierGuardsWinOverDisabledHooks) {
 // every call Envoy makes into its per-stream hooks, from the filter creation to its destruction.
 class DynamicModuleHttpLoadShedPointTest : public DynamicModuleHttpDisabledHooksTest {
 public:
-  DynamicModuleHttpFilterConfigSharedPtr newShedConfig() {
+  DynamicModuleHttpFilterConfigSharedPtr newConfigWithLoadShedPoint() {
     return newConfig("http_disabled_hooks", "0", "c", &load_shed_point_);
   }
 
@@ -690,7 +690,7 @@ public:
 // A shed stream gets one 503 with the overload manager response flag, and the module creates no
 // filter for it and sees none of its hooks, the destroy hook included.
 TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamNeverCallsIntoTheModule) {
-  auto config = newShedConfig();
+  auto config = newConfigWithLoadShedPoint();
   const uint64_t before = stream_calls_();
   auto filter = newShedFilter(config);
 
@@ -716,7 +716,7 @@ TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamNeverCallsIntoTheModule) {
 // A composite filter that creates this filter on the request trailers delegates the trailers to it
 // first, so the 503 goes out from there rather than the stream stalling.
 TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamFirstSeenAtRequestTrailersIsAnswered) {
-  auto config = newShedConfig();
+  auto config = newConfigWithLoadShedPoint();
   const uint64_t before = stream_calls_();
   auto filter = newShedFilter(config);
 
@@ -733,29 +733,96 @@ TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamFirstSeenAtRequestTrailersI
   EXPECT_EQ(before, stream_calls_());
 }
 
-// A composite filter that creates this filter on the response headers delegates them to it first,
-// so the 503 replaces the response rather than the response passing unshed.
-TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamFirstSeenAtResponseHeadersIsAnswered) {
-  auto config = newShedConfig();
+// A composite filter that resumes past a delegated filter can hand this filter the request body
+// first, so the 503 goes out from there rather than the stream stalling.
+TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamFirstSeenAtRequestBodyIsAnswered) {
+  auto config = newConfigWithLoadShedPoint();
   const uint64_t before = stream_calls_();
   auto filter = newShedFilter(config);
 
   expectShedLocalReply();
-  TestResponseHeaderMapImpl response_headers{{":status", "200"}};
-  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->encodeHeaders(response_headers, false));
+  Buffer::OwnedImpl request_body("request");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter->decodeData(request_body, false));
   EXPECT_TRUE(decoder_callbacks_.stream_info_.hasResponseFlag(
       StreamInfo::CoreResponseFlag::OverloadManager));
 
-  TestResponseHeaderMapImpl local_reply_headers{{":status", "503"}};
-  EXPECT_EQ(FilterHeadersStatus::Continue, filter->encodeHeaders(local_reply_headers, true));
+  TestRequestTrailerMapImpl request_trailers;
+  EXPECT_EQ(FilterTrailersStatus::StopIteration, filter->decodeTrailers(request_trailers));
   filter->onDestroy();
   filter.reset();
   EXPECT_EQ(before, stream_calls_());
 }
 
+// A composite filter that creates this filter on the response headers delegates them to it first,
+// so the 503 replaces a response from the upstream rather than the response passing unshed.
+TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamFirstSeenAtResponseHeadersIsAnswered) {
+  auto config = newConfigWithLoadShedPoint();
+  const uint64_t before = stream_calls_();
+  auto filter = newShedFilter(config);
+
+  decoder_callbacks_.stream_info_.setResponseCodeDetails(
+      StreamInfo::ResponseCodeDetails::get().ViaUpstream);
+  expectShedLocalReply();
+  TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->encodeHeaders(response_headers, false));
+  EXPECT_TRUE(decoder_callbacks_.stream_info_.hasResponseFlag(
+      StreamInfo::CoreResponseFlag::OverloadManager));
+  filter->onDestroy();
+  filter.reset();
+  EXPECT_EQ(before, stream_calls_());
+}
+
+// A composite filter can create this filter on the response trailers, after the response headers
+// went out, so the shed answer there resets the stream.
+TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamFirstSeenAtResponseTrailersIsAnswered) {
+  auto config = newConfigWithLoadShedPoint();
+  const uint64_t before = stream_calls_();
+  auto filter = newShedFilter(config);
+
+  decoder_callbacks_.stream_info_.setResponseCodeDetails(
+      StreamInfo::ResponseCodeDetails::get().ViaUpstream);
+  expectShedLocalReply();
+  TestResponseTrailerMapImpl response_trailers{{"checksum", "1"}};
+  EXPECT_EQ(FilterTrailersStatus::StopIteration, filter->encodeTrailers(response_trailers));
+  EXPECT_TRUE(decoder_callbacks_.stream_info_.hasResponseFlag(
+      StreamInfo::CoreResponseFlag::OverloadManager));
+  filter->onDestroy();
+  filter.reset();
+  EXPECT_EQ(before, stream_calls_());
+}
+
+// A local reply that another filter or the connection manager sends before this filter sees the
+// request reaches this filter first on the response path, and passes through unchanged, so that
+// answers such as a health check or a rate limit keep their status.
+TEST_F(DynamicModuleHttpLoadShedPointTest, LocalReplyFromElsewherePassesThrough) {
+  for (const std::optional<std::string>& details :
+       {std::optional<std::string>(), std::optional<std::string>("local_rate_limited"),
+        std::optional<std::string>("")}) {
+    SCOPED_TRACE(details.value_or("no details"));
+    auto config = newConfigWithLoadShedPoint();
+    const uint64_t before = stream_calls_();
+    auto filter = newShedFilter(config);
+
+    decoder_callbacks_.stream_info_.response_code_details_ = details;
+    EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+    TestResponseHeaderMapImpl response_headers{{":status", "429"}};
+    EXPECT_EQ(FilterHeadersStatus::Continue, filter->encodeHeaders(response_headers, false));
+    Buffer::OwnedImpl response_body("rate limited");
+    EXPECT_EQ(FilterDataStatus::Continue, filter->encodeData(response_body, false));
+    TestResponseTrailerMapImpl response_trailers;
+    EXPECT_EQ(FilterTrailersStatus::Continue, filter->encodeTrailers(response_trailers));
+    EXPECT_FALSE(decoder_callbacks_.stream_info_.hasResponseFlag(
+        StreamInfo::CoreResponseFlag::OverloadManager));
+    filter->onDestroy();
+    filter.reset();
+    EXPECT_EQ(before, stream_calls_());
+    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+  }
+}
+
 // A stream that the point accepts reaches the module as it does without a point.
 TEST_F(DynamicModuleHttpLoadShedPointTest, AcceptedStreamCallsIntoTheModule) {
-  auto config = newShedConfig();
+  auto config = newConfigWithLoadShedPoint();
   const uint64_t before = stream_calls_();
 
   EXPECT_CALL(load_shed_point_, shouldShedLoad()).WillOnce(testing::Return(false));

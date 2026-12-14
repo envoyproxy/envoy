@@ -34,7 +34,8 @@ public:
 
   /**
    * Initializes the in-module filter, unless the load shed point of the configuration sheds the
-   * stream, in which case decodeHeaders() answers the request without calling into the module.
+   * stream, in which case the first request hook, or the first response hook for a response from
+   * the upstream, answers the request without calling into the module.
    */
   void initializeInModuleFilter();
 
@@ -134,14 +135,6 @@ public:
                       std::function<void(ResponseHeaderMap& headers)> modify_headers,
                       const std::optional<Grpc::Status::GrpcStatus> grpc_status,
                       absl::string_view details);
-
-  /**
-   * Answers the request of a stream that the load shed point shed, unless the stream was not shed
-   * or the answer was already sent. A filter that composite creates late first sees the request
-   * trailers or the response headers, so every hook that can run first calls this.
-   * @return true if the answer was sent.
-   */
-  bool sendShedLocalReply();
 
   // Drive the response encoder directly for the streaming-response ABI. These set
   // sent_local_reply_ so the module's own encode hooks are not re-entered for the response it is
@@ -318,6 +311,23 @@ public:
   uint32_t workerIndex() const { return worker_index_; }
 
 private:
+  /**
+   * Answers the request of a stream that the load shed point shed, unless the stream was not shed
+   * or the answer was already sent. A filter that a composite filter creates late first sees the
+   * request body or trailers, or the response headers or trailers, so each of those hooks calls
+   * this when the module created no filter.
+   * @return true if the answer was sent.
+   */
+  bool sendShedLocalReply();
+
+  /**
+   * Same as sendShedLocalReply(), but only for a response that came from the upstream. Any other
+   * response, such as a local reply of another filter or of the connection manager, passes
+   * through unchanged.
+   * @return true if the answer was sent.
+   */
+  bool sendShedLocalReplyForUpstreamResponse();
+
   /**
    * This is a helper function to get the `this` pointer as a void pointer which is passed to the
    * various event hooks.

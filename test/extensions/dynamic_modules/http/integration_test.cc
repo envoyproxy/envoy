@@ -1926,6 +1926,39 @@ TEST_P(DynamicModulesLoadShedPointIntegrationTest, CompositeFilterShedsAtTheResp
                    ->value());
 }
 
+// A local reply that an earlier filter sends reaches the shed filter on the response path first,
+// and keeps its status and response code details rather than becoming the filter's 503. The point
+// still counts the stream, since the filter checked it when the filter chain was created.
+TEST_P(DynamicModulesLoadShedPointIntegrationTest, LocalReplyOfAnEarlierFilterPassesThrough) {
+  useAccessLog("%RESPONSE_CODE% %RESPONSE_FLAGS% details=%RESPONSE_CODE_DETAILS%");
+  nameFilterLoadShedPoint("test.dynamic_module_filter_load_shed_point");
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        TestUtility::loadFromYaml(R"EOF(
+name: local-reply-during-decode
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.LocalReplyDuringDecodeConfig
+)EOF",
+                                  *hcm.add_http_filters());
+        for (int i = hcm.http_filters_size() - 1; i > 0; --i) {
+          hcm.mutable_http_filters()->SwapElements(i, i - 1);
+        }
+      });
+  initializeOverloadedLoadShedPoint(/*bypass_overload_manager=*/false);
+
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("500", response->headers().getStatusValue());
+  const std::string log = waitForAccessLog(access_log_name_);
+  EXPECT_THAT(log, testing::StartsWith("500 - details="));
+  EXPECT_THAT(log, testing::Not(testing::HasSubstr("overload")));
+  test_server_->waitForCounter(
+      "overload.test.dynamic_module_filter_load_shed_point.shed_load_count", testing::Eq(1));
+  EXPECT_EQ(0, test_server_->counter("overload.test.dynamic_module_load_shed_point.shed_load_count")
+                   ->value());
+}
+
 // The overload manager of a running Envoy has no point with the name, so the listener and with it
 // Envoy fail to start.
 TEST_P(DynamicModulesLoadShedPointIntegrationTest, UnknownFilterLoadShedPointFailsTheListener) {

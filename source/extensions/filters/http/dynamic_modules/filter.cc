@@ -173,6 +173,7 @@ FilterHeadersStatus DynamicModuleHttpFilter::decodeHeaders(RequestHeaderMap&, bo
 
 FilterDataStatus DynamicModuleHttpFilter::decodeData(Buffer::Instance& chunk, bool end_of_stream) {
   if (in_module_filter_ == nullptr) {
+    sendShedLocalReply();
     return FilterDataStatus::StopIterationNoBuffer;
   }
   const auto on_request_body = config_->on_http_filter_request_body_;
@@ -224,8 +225,8 @@ Filter1xxHeadersStatus DynamicModuleHttpFilter::encode1xxHeaders(ResponseHeaderM
 
 FilterHeadersStatus DynamicModuleHttpFilter::encodeHeaders(ResponseHeaderMap&, bool end_of_stream) {
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
-    return sendShedLocalReply() ? FilterHeadersStatus::StopIteration
-                                : FilterHeadersStatus::Continue;
+    return sendShedLocalReplyForUpstreamResponse() ? FilterHeadersStatus::StopIteration
+                                                   : FilterHeadersStatus::Continue;
   }
   const auto on_response_headers = config_->on_http_filter_response_headers_;
   if (on_response_headers == nullptr) {
@@ -263,7 +264,8 @@ FilterDataStatus DynamicModuleHttpFilter::encodeData(Buffer::Instance& chunk, bo
 
 FilterTrailersStatus DynamicModuleHttpFilter::encodeTrailers(ResponseTrailerMap&) {
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
-    return FilterTrailersStatus::Continue;
+    return sendShedLocalReplyForUpstreamResponse() ? FilterTrailersStatus::StopIteration
+                                                   : FilterTrailersStatus::Continue;
   }
   const auto on_response_trailers = config_->on_http_filter_response_trailers_;
   if (on_response_trailers == nullptr) {
@@ -303,6 +305,20 @@ bool DynamicModuleHttpFilter::sendShedLocalReply() {
   sendLocalReply(Code::ServiceUnavailable, "envoy overloaded", nullptr, std::nullopt,
                  StreamInfo::ResponseCodeDetails::get().Overload);
   return sent_local_reply_;
+}
+
+bool DynamicModuleHttpFilter::sendShedLocalReplyForUpstreamResponse() {
+  if (!shed_load_) {
+    return false;
+  }
+  // A local reply from an earlier filter or the connection manager also reaches this filter first
+  // on the response path, and replacing it would turn answers such as a health check into a 503.
+  const std::optional<std::string>& details =
+      decoder_callbacks_->streamInfo().responseCodeDetails();
+  if (!details.has_value() || *details != StreamInfo::ResponseCodeDetails::get().ViaUpstream) {
+    return false;
+  }
+  return sendShedLocalReply();
 }
 
 void DynamicModuleHttpFilter::sendResponseHeaders(ResponseHeaderMapPtr&& headers, bool end_stream) {
