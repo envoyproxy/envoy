@@ -14,6 +14,8 @@ envoy_cc_library(
     srcs = [
         "background_fetch_manager.cc",
         "dynamic_module_stats.cc",
+        "dynamic_modules.cc",
+        "module_registry.cc",
         "program_init_state.cc",
     ] + select({
         "//bazel:windows_x86_64": ["win32/dynamic_modules.cc"],
@@ -23,6 +25,7 @@ envoy_cc_library(
         "background_fetch_manager.h",
         "dynamic_module_stats.h",
         "dynamic_modules.h",
+        "module_registry.h",
         "program_init_state.h",
     ],
     external_deps = ["ssl"],

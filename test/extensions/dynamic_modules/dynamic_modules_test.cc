@@ -1,4 +1,6 @@
 #include <fstream>
+#include <optional>
+#include <vector>
 
 #include "envoy/extensions/dynamic_modules/v3/dynamic_modules.pb.h"
 
@@ -9,6 +11,7 @@
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/dynamic_modules/dynamic_module_stats.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
+#include "source/extensions/dynamic_modules/module_registry.h"
 
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/mocks/init/mocks.h"
@@ -17,6 +20,7 @@
 #include "test/test_common/logging.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
+#include "test/test_common/thread_factory_for_test.h"
 #include "test/test_common/utility.h"
 
 #include "absl/strings/ascii.h"
@@ -31,6 +35,31 @@ namespace DynamicModules {
 using ::Envoy::StatusHelpers::HasStatus;
 using ::Envoy::StatusHelpers::HasStatusCode;
 using ::Envoy::StatusHelpers::HasStatusMessage;
+
+namespace {
+
+// Returns the object that the registry of loaded modules records under the given name.
+std::optional<LoadedModule> findLoadedModule(absl::string_view name) {
+  std::optional<LoadedModule> found;
+  for (LoadedModule& module : loadedModules()) {
+    if (module.info.name == name) {
+      EXPECT_FALSE(found.has_value()) << "more than one loaded object is named " << name;
+      found = std::move(module);
+    }
+  }
+  return found;
+}
+
+// Sets what the program_memory_usage test module reports.
+void setMemoryUsage(const DynamicModule& module, bool tracks_memory, uint64_t allocated_bytes,
+                    uint64_t refused_allocations) {
+  const auto set_memory_usage =
+      module.getFunctionPointer<void (*)(bool, uint64_t, uint64_t)>("set_memory_usage");
+  ASSERT_OK(set_memory_usage);
+  (*set_memory_usage)(tracks_memory, allocated_bytes, refused_allocations);
+}
+
+} // namespace
 
 TEST(DynamicModuleTestGeneral, InvalidPath) {
   EXPECT_LOG_CONTAINS("error", "Unable to load dynamic module invalid_name", {
@@ -238,6 +267,123 @@ TEST_P(DynamicModuleTestLanguages, ABIVersionMismatch) {
   });
 }
 
+TEST(DynamicModuleMemoryUsage, ModuleReportsItsMemoryUsage) {
+  absl::StatusOr<DynamicModulePtr> module =
+      newDynamicModule(testSharedObjectPath("program_memory_usage", "c"), false);
+  ASSERT_OK(module);
+  setMemoryUsage(**module, true, 4096, 3);
+  const std::optional<MemoryUsage> usage = (*module)->memoryUsage();
+  ASSERT_TRUE(usage.has_value());
+  EXPECT_EQ(4096U, usage->allocated_bytes);
+  EXPECT_EQ(3U, usage->refused_allocations);
+
+  // A module whose hook returns false reports nothing.
+  setMemoryUsage(**module, false, 4096, 3);
+  EXPECT_FALSE((*module)->memoryUsage().has_value());
+}
+
+// The Rust SDK exports the memory usage hook from every module, and it returns false until the
+// module registers an allocator, while the C module does not export it.
+TEST_P(DynamicModuleTestLanguages, ModuleWithoutMemoryTrackingReportsNoMemoryUsage) {
+  absl::StatusOr<DynamicModulePtr> module =
+      newDynamicModule(testSharedObjectPath("no_op", GetParam()), false);
+  ASSERT_OK(module);
+  EXPECT_EQ(GetParam() == "rust",
+            (*module)
+                ->getFunctionPointer<decltype(&envoy_dynamic_module_on_program_get_memory_usage)>(
+                    "envoy_dynamic_module_on_program_get_memory_usage")
+                .ok());
+  EXPECT_FALSE((*module)->memoryUsage().has_value());
+}
+
+TEST(LoadedModuleRegistry, RecordsEachLoadedObjectOnce) {
+  const std::string path = testSharedObjectPath("program_memory_usage", "c");
+  EXPECT_FALSE(findLoadedModule(path).has_value());
+
+  absl::StatusOr<DynamicModulePtr> first = newDynamicModule(path, false);
+  ASSERT_OK(first);
+  absl::StatusOr<DynamicModulePtr> second = newDynamicModule(path, false);
+  ASSERT_OK(second);
+  setMemoryUsage(**first, true, 2048, 1);
+  std::optional<LoadedModule> loaded = findLoadedModule(path);
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_EQ(2U, loaded->references);
+  // Without a configured name, the registry names the object by its path.
+  EXPECT_EQ(path, loaded->info.path);
+  EXPECT_EQ("", loaded->info.sha256);
+  EXPECT_EQ(ENVOY_DYNAMIC_MODULES_ABI_VERSION, loaded->info.abi_version);
+  EXPECT_FALSE(loaded->info.do_not_close);
+  EXPECT_FALSE(loaded->info.load_globally);
+  ASSERT_TRUE(loaded->memory_usage.has_value());
+  EXPECT_EQ(2048U, loaded->memory_usage->allocated_bytes);
+  EXPECT_EQ(1U, loaded->memory_usage->refused_allocations);
+  const uint64_t id = loaded->id;
+
+  first->reset();
+  loaded = findLoadedModule(path);
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_EQ(1U, loaded->references);
+  EXPECT_EQ(id, loaded->id);
+
+  // The last holder removes the object, and a later load records it again as a new object.
+  second->reset();
+  EXPECT_FALSE(findLoadedModule(path).has_value());
+  absl::StatusOr<DynamicModulePtr> third = newDynamicModule(path, false);
+  ASSERT_OK(third);
+  loaded = findLoadedModule(path);
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_EQ(1U, loaded->references);
+  EXPECT_NE(id, loaded->id);
+}
+
+TEST(LoadedModuleRegistry, ResidentModuleKeepsItsAbiVersion) {
+  // A copy of its own, since do_not_close keeps the module loaded for the rest of the process.
+  const std::filesystem::path path =
+      TestEnvironment::temporaryPath("program_memory_usage_resident.so");
+  // A copy that an earlier process left behind is read-only, like the shared object that it copies.
+  std::filesystem::remove(path);
+  std::filesystem::copy_file(testSharedObjectPath("program_memory_usage", "c"), path);
+  absl::StatusOr<DynamicModulePtr> module = newDynamicModule(path, /*do_not_close=*/true);
+  ASSERT_OK(module);
+  module->reset();
+  EXPECT_FALSE(findLoadedModule(path.string()).has_value());
+
+  // The module is still loaded, so this load does not run its program init again.
+  module = newDynamicModule(path, /*do_not_close=*/true);
+  ASSERT_OK(module);
+  const std::optional<LoadedModule> loaded = findLoadedModule(path.string());
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_EQ(ENVOY_DYNAMIC_MODULES_ABI_VERSION, loaded->info.abi_version);
+  EXPECT_TRUE(loaded->info.do_not_close);
+}
+
+// The last holder of a module can release it on any thread while the main thread reads the
+// registry, which calls into the module.
+TEST(LoadedModuleRegistry, HoldersReleaseTheModuleOnOtherThreads) {
+  const std::string path = testSharedObjectPath("program_memory_usage", "c");
+  constexpr uint32_t holders = 8;
+  std::vector<DynamicModulePtr> modules;
+  for (uint32_t i = 0; i < holders; ++i) {
+    absl::StatusOr<DynamicModulePtr> module = newDynamicModule(path, false);
+    ASSERT_OK(module);
+    modules.push_back(std::move(*module));
+  }
+
+  std::vector<Thread::ThreadPtr> threads;
+  for (size_t i = 0; i < modules.size(); ++i) {
+    threads.push_back(
+        Thread::threadFactoryForTest().createThread([&modules, i] { modules[i].reset(); }));
+  }
+  while (const std::optional<LoadedModule> loaded = findLoadedModule(path)) {
+    EXPECT_LE(loaded->references, holders);
+    EXPECT_TRUE(loaded->memory_usage.has_value());
+  }
+  for (Thread::ThreadPtr& thread : threads) {
+    thread->join();
+  }
+  EXPECT_FALSE(findLoadedModule(path).has_value());
+}
+
 TEST(CreateDynamicModulesByName, EnvoyDynamicModulesSearchPathSet) {
   TestEnvironment::setEnvVar(
       "ENVOY_DYNAMIC_MODULES_SEARCH_PATH",
@@ -361,6 +507,26 @@ TEST(StaticModule, MultipleRustModules) {
   listener_config_destroy.value()(listener_config);
 }
 
+TEST(StaticModule, RegistryRecordsEveryLoad) {
+  absl::StatusOr<DynamicModulePtr> first = newStaticModule("program_memory_usage_static");
+  ASSERT_OK(first);
+  absl::StatusOr<DynamicModulePtr> second = newStaticModule("program_memory_usage_static");
+  ASSERT_OK(second);
+  std::optional<LoadedModule> loaded = findLoadedModule("program_memory_usage_static");
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_EQ(2U, loaded->references);
+  EXPECT_EQ("", loaded->info.path);
+  EXPECT_EQ(ENVOY_DYNAMIC_MODULES_ABI_VERSION, loaded->info.abi_version);
+  // The hook of a static module is resolved with its prefix.
+  ASSERT_TRUE(loaded->memory_usage.has_value());
+  EXPECT_EQ(1234U, loaded->memory_usage->allocated_bytes);
+  EXPECT_EQ(5U, loaded->memory_usage->refused_allocations);
+
+  first->reset();
+  second->reset();
+  EXPECT_FALSE(findLoadedModule("program_memory_usage_static").has_value());
+}
+
 TEST(CreateDynamicModulesByName, ModuleNotFound) {
   EXPECT_LOG_CONTAINS("error", "Unable to load dynamic module", {
     absl::StatusOr<DynamicModulePtr> module = newDynamicModuleByName("no_op", false);
@@ -385,6 +551,17 @@ TEST(CreateDynamicModulesByName, ModuleNotFoundIncrementsCounter) {
   EXPECT_EQ(1U, failureCounter(scope, ModuleLoadErrorStat, "my-bridge"));
 }
 
+TEST(CreateDynamicModulesByName, RegistryRecordsTheModuleName) {
+  DynamicModulesTestEnvironment::setModulesSearchPath();
+  absl::StatusOr<DynamicModulePtr> module = newDynamicModuleByName("program_memory_usage", false);
+  ASSERT_OK(module);
+  const std::optional<LoadedModule> loaded = findLoadedModule("program_memory_usage");
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_TRUE(std::filesystem::equivalent(testSharedObjectPath("program_memory_usage", "c"),
+                                          loaded->info.path));
+  TestEnvironment::unsetEnvVar("ENVOY_DYNAMIC_MODULES_SEARCH_PATH");
+}
+
 TEST(NewDynamicModuleFromBytes, Success) {
   std::filesystem::path test_lib = testSharedObjectPath("no_op", "c");
   std::ifstream input(test_lib, std::ios::binary);
@@ -399,9 +576,13 @@ TEST(NewDynamicModuleFromBytes, Success) {
   std::filesystem::remove(temp_path);
 
   absl::StatusOr<DynamicModulePtr> module =
-      newDynamicModuleFromBytes(module_bytes, sha256, false, false);
+      newDynamicModuleFromBytes(module_bytes, sha256, false, false, "remote_module");
   EXPECT_OK(module) << "Failed to load module from bytes";
   EXPECT_TRUE(std::filesystem::exists(temp_path));
+  const std::optional<LoadedModule> loaded = findLoadedModule("remote_module");
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_EQ(temp_path.string(), loaded->info.path);
+  EXPECT_EQ(sha256, loaded->info.sha256);
 
   // Cleanup.
   module->reset();
@@ -638,6 +819,19 @@ TEST_F(NewDynamicModuleByConfigTest, LocalFileSuccess) {
   EXPECT_EQ(result->async, nullptr);
 }
 
+// A local file with a configured name is recorded under that name.
+TEST_F(NewDynamicModuleByConfigTest, LocalFileRecordsTheConfiguredName) {
+  const std::string path = testSharedObjectPath("program_memory_usage", "c");
+  ProtoDynamicModuleConfig config;
+  config.set_name("configured_name");
+  config.mutable_module()->mutable_local()->set_filename(path);
+  auto result = newDynamicModuleByConfig(config, "test_module");
+  ASSERT_OK(result);
+  const std::optional<LoadedModule> loaded = findLoadedModule("configured_name");
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_EQ(path, loaded->info.path);
+}
+
 // Local-file loading of a missing path reports a load error.
 TEST_F(NewDynamicModuleByConfigTest, LocalFileFailure) {
   ProtoDynamicModuleConfig config;
@@ -679,6 +873,9 @@ TEST_F(NewDynamicModuleByConfigTest, RemoteCacheHitLoads) {
   ASSERT_OK(result);
   EXPECT_NE(result->loaded, nullptr);
   EXPECT_EQ(result->async, nullptr);
+  const std::optional<LoadedModule> loaded = findLoadedModule(cached.string());
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_EQ(sha, loaded->info.sha256);
 
   // Unload the module first, since Windows cannot delete a loaded DLL.
   result->loaded.reset();

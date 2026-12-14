@@ -831,6 +831,31 @@ pub enum envoy_dynamic_module_type_upstream_timing_event {
  hook of the configuration or on threads of its own, since Envoy can destroy the overload manager
  before the configuration when it shuts down.*/
 pub type envoy_dynamic_module_type_load_shed_point_envoy_ptr = *mut ::std::os::raw::c_void;
+/** envoy_dynamic_module_type_memory_usage is the memory that a module reports through
+ envoy_dynamic_module_on_program_get_memory_usage.*/
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct envoy_dynamic_module_type_memory_usage {
+    pub allocated_bytes: u64,
+    pub refused_allocations: u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    [
+        "Size of envoy_dynamic_module_type_memory_usage",
+    ][::std::mem::size_of::<envoy_dynamic_module_type_memory_usage>() - 16usize];
+    [
+        "Alignment of envoy_dynamic_module_type_memory_usage",
+    ][::std::mem::align_of::<envoy_dynamic_module_type_memory_usage>() - 8usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_memory_usage::allocated_bytes",
+    ][::std::mem::offset_of!(envoy_dynamic_module_type_memory_usage, allocated_bytes)
+        - 0usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_memory_usage::refused_allocations",
+    ][::std::mem::offset_of!(envoy_dynamic_module_type_memory_usage, refused_allocations)
+        - 8usize];
+};
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_on_program_init is called by the main thread exactly when the module is
@@ -851,6 +876,22 @@ unsafe extern "C" {
  @return envoy_dynamic_module_type_abi_version_module_ptr is the ABI version the dynamic module
  was built against. Null means the error and the load fails.*/
     pub fn envoy_dynamic_module_on_program_init() -> envoy_dynamic_module_type_abi_version_module_ptr;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_program_get_memory_usage is called by Envoy to get the memory that the
+ module uses, which Envoy reports in the dynamic_modules.memory statistics.
+
+ Optional. Returns false when the module does not track its memory. Envoy may call it from any
+ thread, concurrently. It must not block, allocate or call back into Envoy.
+
+ @param usage is where the module writes its memory usage. Envoy owns it, and it is only valid
+ until this function returns.
+ @return true if the module wrote its memory usage to usage, false if it does not track its
+ memory.*/
+    pub fn envoy_dynamic_module_on_program_get_memory_usage(
+        usage: *mut envoy_dynamic_module_type_memory_usage,
+    ) -> bool;
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {

@@ -46,7 +46,13 @@ void logModuleLoadFailure(absl::string_view module, absl::string_view reason) {
 
 absl::StatusOr<DynamicModulePtr>
 newDynamicModule(const std::filesystem::path& object_file_absolute_path, const bool do_not_close,
-                 const bool load_globally) {
+                 const bool load_globally, absl::string_view name, absl::string_view sha256) {
+  LoadedModuleInfo info{name.empty() ? object_file_absolute_path.string() : std::string(name),
+                        object_file_absolute_path.string(),
+                        std::string(sha256),
+                        "",
+                        do_not_close,
+                        load_globally};
   // Exactly one of RTLD_LAZY or RTLD_NOW must be present. By default the loader binds now
   // (RTLD_NOW), resolving every referenced symbol at load so a missing symbol fails the load
   // instead of crashing later on first use. The runtime guard reverts to RTLD_LAZY, which resolves
@@ -70,7 +76,10 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
     if (programInitSucceeded(handle) ||
         !Runtime::runtimeFeatureEnabled(
             "envoy.reloadable_features.dynamic_modules_rerun_failed_program_init")) {
-      return std::make_unique<DynamicModule>(handle);
+      DynamicModulePtr dynamic_module = std::make_unique<DynamicModule>(handle);
+      info.abi_version = programInitAbiVersion(handle);
+      dynamic_module->registerLoaded(std::move(info));
+      return dynamic_module;
     }
   } else {
     int mode = binding_mode;
@@ -114,10 +123,10 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
     return absl::InvalidArgumentError(
         absl::StrCat("Failed to initialize dynamic module: ", object_file_absolute_path.c_str()));
   }
-  setProgramInitSucceeded(handle, true);
   // Copy the version out of module memory right away, since the returned pointer is only
   // guaranteed valid immediately after on_program_init returns.
   const std::string module_abi_version(abi_version);
+  setProgramInitSucceeded(handle, true, module_abi_version);
   // We log a warning if the ABI version does not match exactly.
   if (module_abi_version != ENVOY_DYNAMIC_MODULES_ABI_VERSION) {
     ENVOY_LOG_TO_LOGGER(
@@ -129,6 +138,8 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
     ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), info,
                         "Dynamic module ABI version {} matched.", module_abi_version);
   }
+  info.abi_version = module_abi_version;
+  dynamic_module->registerLoaded(std::move(info));
   return dynamic_module;
 }
 
@@ -152,7 +163,7 @@ absl::StatusOr<DynamicModulePtr> newDynamicModuleByNameImpl(const absl::string_v
   const std::filesystem::path file_path_absolute = std::filesystem::absolute(file_path);
   if (std::filesystem::exists(file_path_absolute)) {
     absl::StatusOr<DynamicModulePtr> dynamic_module =
-        newDynamicModule(file_path_absolute, do_not_close, load_globally);
+        newDynamicModule(file_path_absolute, do_not_close, load_globally, module_name);
     // If the file exists but failed to load, return the error without trying other paths.
     // This allows the user to get the detailed error message such as missing dependencies, ABI
     // mismatch, etc.
@@ -167,8 +178,8 @@ absl::StatusOr<DynamicModulePtr> newDynamicModuleByNameImpl(const absl::string_v
   // > searches for the object ...
   //
   // which basically says dlopen searches for LD_LIBRARY_PATH and /usr/lib, etc.
-  absl::StatusOr<DynamicModulePtr> dynamic_module =
-      newDynamicModule(fmt::format("lib{}.so", module_name), do_not_close, load_globally);
+  absl::StatusOr<DynamicModulePtr> dynamic_module = newDynamicModule(
+      fmt::format("lib{}.so", module_name), do_not_close, load_globally, module_name);
   if (dynamic_module.ok()) {
     return dynamic_module;
   }
@@ -193,6 +204,7 @@ absl::StatusOr<DynamicModulePtr> newDynamicModuleByName(
 }
 
 DynamicModule::~DynamicModule() {
+  unregisterLoaded();
   if (!static_module_name_.empty()) {
     // Static modules have no dlopen handle to close.
     return;
@@ -315,7 +327,8 @@ absl::Status writeDynamicModuleBytesToDisk(const absl::string_view module_bytes,
 absl::StatusOr<DynamicModulePtr> newDynamicModuleFromBytes(const absl::string_view module_bytes,
                                                            const absl::string_view sha256,
                                                            const bool do_not_close,
-                                                           const bool load_globally) {
+                                                           const bool load_globally,
+                                                           absl::string_view name) {
   auto status = writeDynamicModuleBytesToDisk(module_bytes, sha256);
   if (!status.ok()) {
     return status;
@@ -323,7 +336,7 @@ absl::StatusOr<DynamicModulePtr> newDynamicModuleFromBytes(const absl::string_vi
   auto temp_file_path = moduleTempPath(sha256);
   // If the module was already loaded at this path, newDynamicModule's RTLD_NOLOAD check
   // returns the existing handle without re-init.
-  auto result = newDynamicModule(temp_file_path, do_not_close, load_globally);
+  auto result = newDynamicModule(temp_file_path, do_not_close, load_globally, name, sha256);
   if (!result.ok()) {
     // Clean up the invalid file.
     std::filesystem::remove(temp_file_path);
@@ -358,6 +371,7 @@ absl::StatusOr<DynamicModulePtr> newStaticModule(const absl::string_view module_
     ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), info,
                         "Static module ABI version {} matched.", abi_version);
   }
+  dynamic_module->registerLoaded({std::string(module_name), "", "", abi_version, false, false});
   return dynamic_module;
 }
 
@@ -390,8 +404,9 @@ newDynamicModuleByConfig(const ProtoDynamicModuleConfig& config, absl::string_vi
 
   if (!config.module().local().filename().empty()) {
     // Module specified by local file path.
-    auto dynamic_module = newDynamicModule(config.module().local().filename(),
-                                           config.do_not_close(), config.load_globally());
+    auto dynamic_module =
+        newDynamicModule(config.module().local().filename(), config.do_not_close(),
+                         config.load_globally(), config.name());
     if (!dynamic_module.ok()) {
       incrementLoadFailure(context, stat_name, ModuleLoadErrorStat);
 
@@ -437,8 +452,8 @@ newDynamicModuleByConfig(const ProtoDynamicModuleConfig& config, absl::string_vi
                      verify_status.message());
       // Fall through to the fetch logic below.
     } else {
-      auto dynamic_module =
-          newDynamicModule(cached_path, config.do_not_close(), config.load_globally());
+      auto dynamic_module = newDynamicModule(cached_path, config.do_not_close(),
+                                             config.load_globally(), config.name(), sha256);
       if (dynamic_module.ok()) {
         BackgroundFetchManager::singleton(context->singletonManager())->erase(sha256);
         return DynamicModuleLoadResult{std::move(dynamic_module.value()), nullptr};
@@ -489,8 +504,8 @@ newDynamicModuleByConfig(const ProtoDynamicModuleConfig& config, absl::string_vi
       context->mainThreadDispatcher(), context->api().randomGenerator(),
       /*allow_empty=*/true,
       [stat_name = std::string(stat_name), sha256 = std::string(sha256), weak_state, context,
-       do_not_close = config.do_not_close(),
-       load_globally = config.load_globally()](const std::string& data) {
+       do_not_close = config.do_not_close(), load_globally = config.load_globally(),
+       name = config.name()](const std::string& data) {
         auto state = weak_state.lock();
         if (!state) {
           return;
@@ -502,7 +517,8 @@ newDynamicModuleByConfig(const ProtoDynamicModuleConfig& config, absl::string_vi
               "Remote dynamic module fetch returned empty data; module will not be loaded");
           return;
         }
-        auto module_or_error = newDynamicModuleFromBytes(data, sha256, do_not_close, load_globally);
+        auto module_or_error =
+            newDynamicModuleFromBytes(data, sha256, do_not_close, load_globally, name);
         if (!module_or_error.ok()) {
           incrementLoadFailure(context, stat_name, RemoteFetchErrorStat);
           ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules),

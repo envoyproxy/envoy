@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "envoy/common/optref.h"
@@ -12,6 +13,7 @@
 #include "envoy/stats/scope.h"
 
 #include "source/extensions/common/wasm/remote_async_datasource.h"
+#include "source/extensions/dynamic_modules/module_registry.h"
 
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -34,12 +36,30 @@ using ProtoDynamicModuleConfig = envoy::extensions::dynamic_modules::v3::Dynamic
 class DynamicModule {
 public:
   // Constructor for a dynamically loaded module (via dlopen).
-  explicit DynamicModule(void* handle) : handle_(handle) {}
+  explicit DynamicModule(void* handle)
+      : handle_(handle), on_program_get_memory_usage_(resolveOnProgramGetMemoryUsage()) {}
   // Constructor for a statically linked module. Symbols are resolved via dlsym(RTLD_DEFAULT)
   // with the module name used as a prefix: "<static_module_name>_<symbol>".
   explicit DynamicModule(absl::string_view static_module_name)
-      : handle_(nullptr), static_module_name_(static_module_name) {}
+      : handle_(nullptr), static_module_name_(static_module_name),
+        on_program_get_memory_usage_(resolveOnProgramGetMemoryUsage()) {}
   ~DynamicModule();
+
+  /**
+   * @return the memory usage that the module reports through
+   * envoy_dynamic_module_on_program_get_memory_usage, or nullopt if the module does not export it
+   * or it returns false. Can be called from any thread.
+   */
+  std::optional<MemoryUsage> memoryUsage() const {
+    return callOnProgramGetMemoryUsage(on_program_get_memory_usage_);
+  }
+
+  /**
+   * Records this object in the process-wide registry of loaded modules until it is destroyed. The
+   * loader calls it once, after the program init of the module succeeded.
+   * @param info what the registry records about the loaded object, if this is its first record.
+   */
+  void registerLoaded(LoadedModuleInfo info);
 
   /**
    * Get a function pointer from the dynamic module with a specific type.
@@ -67,11 +87,20 @@ private:
    */
   void* getSymbol(const absl::string_view symbol_ref) const;
 
+  OnProgramGetMemoryUsageType resolveOnProgramGetMemoryUsage() const;
+
+  // Removes this object from the registry of loaded modules if it registered. The destructor calls
+  // it before it closes the handle.
+  void unregisterLoaded();
+
   // The raw dlopen handle that can be used to look up symbols. nullptr for static modules.
   void* handle_;
   // Non-empty for statically linked modules. When set, getSymbol() looks up
   // "<static_module_name>_<symbol>" via dlsym(RTLD_DEFAULT) instead of using handle_.
   const std::string static_module_name_;
+  // nullptr when the module does not export envoy_dynamic_module_on_program_get_memory_usage.
+  const OnProgramGetMemoryUsageType on_program_get_memory_usage_;
+  bool registered_{false};
 };
 
 using DynamicModulePtr = std::unique_ptr<DynamicModule>;
@@ -96,10 +125,16 @@ using DynamicModulePtr = std::unique_ptr<DynamicModule>;
  * only if it failed, and never when the
  * ``envoy.reloadable_features.dynamic_modules_rerun_failed_program_init`` runtime guard is
  * disabled.
+ *
+ * @param name the configured name of the module, which the registry of loaded modules records for
+ * an object that it does not hold yet. Defaults to the path of the object file.
+ * @param sha256 the SHA-256 of a module that was fetched from a remote source, which the registry
+ * records the same way.
  */
 absl::StatusOr<DynamicModulePtr>
 newDynamicModule(const std::filesystem::path& object_file_absolute_path, const bool do_not_close,
-                 const bool load_globally = false);
+                 const bool load_globally = false, absl::string_view name = {},
+                 absl::string_view sha256 = {});
 
 /**
  * Creates a new DynamicModule by name under the search path specified by the environment variable
@@ -152,11 +187,14 @@ absl::StatusOr<DynamicModulePtr> newStaticModule(const absl::string_view module_
  * @param load_globally if true, the dlopen will be called with RTLD_GLOBAL, so the loaded object
  * can share symbols with other dynamically loaded modules. This is useful for modules that need to
  * share symbols with other modules.
+ * @param name the configured name of the module, which the registry of loaded modules records.
+ * Defaults to the path of the temporary file.
  */
 absl::StatusOr<DynamicModulePtr> newDynamicModuleFromBytes(const absl::string_view module_bytes,
                                                            const absl::string_view sha256,
                                                            const bool do_not_close,
-                                                           const bool load_globally = false);
+                                                           const bool load_globally = false,
+                                                           absl::string_view name = {});
 
 /**
  * Writes module bytes to disk at the canonical cache path for the given SHA256.

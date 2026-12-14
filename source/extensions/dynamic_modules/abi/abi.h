@@ -713,6 +713,18 @@ typedef enum envoy_dynamic_module_type_upstream_timing_event {
  */
 typedef void* envoy_dynamic_module_type_load_shed_point_envoy_ptr;
 
+/**
+ * envoy_dynamic_module_type_memory_usage is the memory that a module reports through
+ * envoy_dynamic_module_on_program_get_memory_usage.
+ */
+typedef struct envoy_dynamic_module_type_memory_usage {
+  // The bytes that the module counts against its memory limit. This can exceed its live
+  // allocations by the memory its allocator holds in reserve.
+  uint64_t allocated_bytes;
+  // The allocations that the module refused under its memory limit since it was loaded.
+  uint64_t refused_allocations;
+} envoy_dynamic_module_type_memory_usage;
+
 // =============================================================================
 // Common Event Hooks
 // =============================================================================
@@ -742,6 +754,21 @@ typedef void* envoy_dynamic_module_type_load_shed_point_envoy_ptr;
  * was built against. Null means the error and the load fails.
  */
 envoy_dynamic_module_type_abi_version_module_ptr envoy_dynamic_module_on_program_init(void);
+
+/**
+ * envoy_dynamic_module_on_program_get_memory_usage is called by Envoy to get the memory that the
+ * module uses, which Envoy reports in the dynamic_modules.memory statistics.
+ *
+ * Optional. Returns false when the module does not track its memory. Envoy may call it from any
+ * thread, concurrently. It must not block, allocate or call back into Envoy.
+ *
+ * @param usage is where the module writes its memory usage. Envoy owns it, and it is only valid
+ * until this function returns.
+ * @return true if the module wrote its memory usage to usage, false if it does not track its
+ * memory.
+ */
+bool envoy_dynamic_module_on_program_get_memory_usage(
+    envoy_dynamic_module_type_memory_usage* usage);
 
 // =============================================================================
 // Common Callbacks
