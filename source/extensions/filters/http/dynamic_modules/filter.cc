@@ -39,6 +39,12 @@ DynamicModuleHttpFilter::ensureSchedulerTarget() {
 
 void DynamicModuleHttpFilter::initializeInModuleFilter() {
   ASSERT(in_module_filter_ == nullptr);
+  // Checked before the module creates its filter, so that a shed stream costs the module nothing.
+  Server::LoadShedPoint* load_shed_point = config_->load_shed_point_;
+  if (load_shed_point != nullptr && load_shed_point->shouldShedLoad()) {
+    shed_load_ = true;
+    return;
+  }
   in_module_filter_ = config_->on_http_filter_new_(config_->in_module_config_, thisAsVoidPtr());
   maybeRegisterDownstreamWatermarkCallbacks();
 }
@@ -148,6 +154,13 @@ void DynamicModuleHttpFilter::destroy(OptRef<Event::Dispatcher> dispatcher) {
 FilterHeadersStatus DynamicModuleHttpFilter::decodeHeaders(RequestHeaderMap&, bool end_of_stream) {
   HookScope hook_scope(*this);
   if (in_module_filter_ == nullptr) {
+    if (shed_load_) {
+      decoder_callbacks_->streamInfo().setResponseFlag(
+          StreamInfo::CoreResponseFlag::OverloadManager);
+      sendLocalReply(Code::ServiceUnavailable, "envoy overloaded", nullptr, std::nullopt,
+                     StreamInfo::ResponseCodeDetails::get().Overload);
+      return FilterHeadersStatus::StopIteration;
+    }
     // The module failed to create the filter, so fail the request closed instead of calling a null
     // filter. Network and listener filters guard the same way.
     sendLocalReply(Code::InternalServerError, "", nullptr, std::nullopt,

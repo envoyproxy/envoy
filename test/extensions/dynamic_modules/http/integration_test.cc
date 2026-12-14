@@ -1,5 +1,6 @@
 #include <atomic>
 
+#include "envoy/config/route/v3/route_components.pb.h"
 #include "envoy/extensions/filters/http/dynamic_modules/v3/dynamic_modules.pb.h"
 #include "envoy/registry/registry.h"
 #include "envoy/server/tracer_config.h"
@@ -1697,6 +1698,39 @@ public:
     codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
   }
 
+  // Names the load shed point that the module checks on the filter too, so that Envoy sheds the
+  // filter's streams at it, and routes ``/no_module`` around the filter.
+  void initializeOverloadedFilterLoadShedPoint() {
+    useAccessLog("%RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS%");
+    config_helper_.addConfigModifier(
+        [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+               hcm) {
+          for (auto& filter : *hcm.mutable_http_filters()) {
+            if (filter.name() != "envoy.extensions.filters.http.dynamic_modules") {
+              continue;
+            }
+            envoy::extensions::filters::http::dynamic_modules::v3::DynamicModuleFilter config;
+            ASSERT_TRUE(filter.typed_config().UnpackTo(&config));
+            config.set_load_shed_point("test.dynamic_module_load_shed_point");
+            std::ignore = filter.mutable_typed_config()->PackFrom(config);
+          }
+          auto* virtual_host = hcm.mutable_route_config()->mutable_virtual_hosts(0);
+          auto* route = virtual_host->add_routes();
+          route->mutable_match()->set_prefix("/no_module");
+          route->mutable_route()->set_cluster("cluster_0");
+          envoy::config::route::v3::FilterConfig disabled;
+          disabled.set_disabled(true);
+          std::ignore = (*route->mutable_typed_per_filter_config())
+                            ["envoy.extensions.filters.http.dynamic_modules"]
+                                .PackFrom(disabled);
+          // Routes match in order, so this one goes ahead of the catch-all route.
+          for (int i = virtual_host->routes_size() - 1; i > 0; --i) {
+            virtual_host->mutable_routes()->SwapElements(i, i - 1);
+          }
+        });
+    initializeOverloadedLoadShedPoint(/*bypass_overload_manager=*/false);
+  }
+
   // Returns what the module told the upstream about whether it got the load shed point.
   std::string loadShedPointPresence() {
     const auto presence =
@@ -1748,6 +1782,39 @@ TEST_P(DynamicModulesLoadShedPointIntegrationTest, UpstreamFilterGetsNoLoadShedP
   EXPECT_EQ("200", response->headers().getStatusValue());
   EXPECT_EQ("absent", loadShedPointPresence());
   EXPECT_EQ(0, test_server_->counter("overload.test.dynamic_module_load_shed_point.shed_load_count")
+                   ->value());
+}
+
+// Envoy sheds the filter's streams at the point the filter names before the module runs, so the
+// module, which would shed with the body ``shed`` and count a second shed, never sees them, and a
+// route without the filter is not shed.
+TEST_P(DynamicModulesLoadShedPointIntegrationTest, FilterShedsItsStreamsBeforeTheModuleRuns) {
+  initializeOverloadedFilterLoadShedPoint();
+
+  Http::TestRequestHeaderMapImpl no_module_request_headers{
+      {":method", "GET"}, {":path", "/no_module"}, {":scheme", "http"}, {":authority", "host"}};
+  auto response =
+      sendRequestAndWaitForResponse(no_module_request_headers, 0, default_response_headers_, 0);
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ("", loadShedPointPresence());
+  EXPECT_THAT(waitForAccessLog(access_log_name_, 0), testing::HasSubstr("- via_upstream"));
+
+  response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("503", response->headers().getStatusValue());
+  EXPECT_EQ("envoy overloaded", response->body());
+  EXPECT_THAT(waitForAccessLog(access_log_name_, 1), testing::HasSubstr("OM overload"));
+  test_server_->waitForCounter("overload.test.dynamic_module_load_shed_point.shed_load_count",
+                               testing::Eq(1));
+
+  updateResource(0.8);
+  test_server_->waitForGauge("overload.test.dynamic_module_load_shed_point.scale_percent",
+                             testing::Eq(0));
+  response =
+      sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ("present", loadShedPointPresence());
+  EXPECT_EQ(1, test_server_->counter("overload.test.dynamic_module_load_shed_point.shed_load_count")
                    ->value());
 }
 

@@ -136,6 +136,7 @@ envoy_extension_cc_dyn_module_test(
         "//source/extensions/filters/http/dynamic_modules:filter_lib",
         "//test/extensions/dynamic_modules:util",
         "//test/mocks/http:http_mocks",
+        "//test/mocks/server:overload_manager_mocks",
         "//test/mocks/server:server_factory_context_mocks",
         "//test/mocks/upstream:cluster_manager_mocks",
         "//test/mocks/upstream:thread_local_cluster_mocks",
@@ -231,6 +232,7 @@ envoy_extension_cc_dyn_module_test(
         "//test/integration:base_overload_integration_test_lib",
         "//test/integration:http_integration_lib",
         "//test/test_common:logging_lib",
+        "@envoy_api//envoy/config/route/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/filters/http/dynamic_modules/v3:pkg_cc_proto",
     ],
 )

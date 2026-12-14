@@ -195,6 +195,10 @@ public:
   // filters and when the factory context of the filter bypasses the overload manager.
   const OptRef<Server::LoadShedPointProvider> load_shed_point_provider_;
 
+  // The load shed point at which the filters of this configuration shed their streams before they
+  // call into the module, or nullptr when the configuration names none.
+  Server::LoadShedPoint* load_shed_point_ = nullptr;
+
   bool terminal_filter_ = false;
 
   // The shared registry holding all module-defined metrics.
@@ -425,6 +429,7 @@ newDynamicModuleHttpPerRouteConfig(const absl::string_view filter_name,
  * initialization.
  * @param load_shed_point_provider the provider of the load shed points the module can check, if
  * any.
+ * @param load_shed_point the load shed point at which the filters shed their streams, if any.
  * @return a shared pointer to the new config object or an error if the module could not be loaded.
  */
 absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilterConfig(
@@ -433,7 +438,8 @@ absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilte
     Extensions::DynamicModules::DynamicModulePtr dynamic_module, Stats::Scope& stats_scope,
     Server::Configuration::ServerFactoryContext& context,
     OptRef<Init::Manager> init_manager = std::nullopt,
-    OptRef<Server::LoadShedPointProvider> load_shed_point_provider = std::nullopt);
+    OptRef<Server::LoadShedPointProvider> load_shed_point_provider = std::nullopt,
+    Server::LoadShedPoint* load_shed_point = nullptr);
 
 } // namespace HttpFilters
 } // namespace DynamicModules

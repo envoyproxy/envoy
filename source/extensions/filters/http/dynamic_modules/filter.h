@@ -33,7 +33,8 @@ public:
   ~DynamicModuleHttpFilter() override;
 
   /**
-   * Initializes the in-module filter.
+   * Initializes the in-module filter, unless the load shed point of the configuration sheds the
+   * stream, in which case decodeHeaders() answers the request without calling into the module.
    */
   void initializeInModuleFilter();
 
@@ -353,6 +354,9 @@ private:
   // the configuration disabled the stream complete hook. See streamControlBlocked().
   bool in_local_reply_hook_ = false;
   bool stream_completed_ = false;
+  // True when the load shed point of the configuration shed this stream, in which case the module
+  // never created a filter for it.
+  bool shed_load_ = false;
 
   const DynamicModuleHttpFilterConfigSharedPtr config_ = nullptr;
   envoy_dynamic_module_type_http_filter_module_ptr in_module_filter_ = nullptr;

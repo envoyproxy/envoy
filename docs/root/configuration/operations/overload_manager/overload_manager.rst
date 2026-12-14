@@ -153,6 +153,34 @@ with its pressure in the ``overload.my_module_memory.pressure`` gauge:
         "@type": type.googleapis.com/google.protobuf.StringValue
         value: "1073741824"
 
+To shed only the module's own traffic as its memory fills, add a load shed point of its own, with a
+trigger on this resource monitor at a soft threshold below the hard limit, and name the point in the
+:ref:`load_shed_point
+<envoy_v3_api_field_extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter.load_shed_point>`
+of the module's HTTP filter. Past the threshold, the filter answers new requests with a ``503``
+before the module allocates anything for them, and the hard limit stays the backstop. Requests
+already in flight keep allocating, so leave room between the two for them:
+
+.. code-block:: yaml
+
+  loadshed_points:
+  - name: "my_module.memory"
+    triggers:
+    - name: "my_module_memory"
+      threshold:
+        value: 0.9
+
+.. code-block:: yaml
+
+  http_filters:
+  - name: envoy.filters.http.dynamic_modules
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
+      dynamic_module_config:
+        name: "my_module"
+      filter_name: "my_filter"
+      load_shed_point: "my_module.memory"
+
 .. _config_overload_manager_triggers:
 
 Triggers
@@ -375,6 +403,14 @@ listener that :ref:`bypasses the overload manager
 <envoy_v3_api_field_config.listener.v3.Listener.bypass_overload_manager>` gets none, unless it was
 created by the route configuration or the Filter Chain Discovery Service (FCDS), and upstream HTTP
 filters get none.
+
+The dynamic module HTTP filter can also shed its streams itself, before it calls into the module,
+at the point that its :ref:`load_shed_point
+<envoy_v3_api_field_extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter.load_shed_point>`
+names. Envoy rejects the filter's configuration when the overload manager has no point with that
+name, or when the filter would get none as above, rather than let the filter never shed. A filter
+created by the route configuration or FCDS on a listener that bypasses the overload manager still
+gets the point, and sheds.
 
 Envoy's load shed points are:
 

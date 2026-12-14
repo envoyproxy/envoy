@@ -29,7 +29,8 @@ public:
   createFilterFactory(const FilterConfig& proto_config, const std::string& stat_prefix,
                       Server::Configuration::ServerFactoryContext& context, Stats::Scope& scope,
                       OptRef<Init::Manager> init_manager,
-                      OptRef<Server::LoadShedPointProvider> load_shed_point_provider = {});
+                      OptRef<Server::LoadShedPointProvider> load_shed_point_provider = {},
+                      Server::LoadShedPoint* load_shed_point = nullptr);
 
   absl::StatusOr<Router::RouteSpecificFilterConfigConstSharedPtr>
   createHttpFilterRouteConfigTyped(const RouteConfigProto&,

@@ -239,7 +239,8 @@ absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilte
     const absl::string_view metrics_namespace, const bool terminal_filter,
     Extensions::DynamicModules::DynamicModulePtr dynamic_module, Stats::Scope& stats_scope,
     Server::Configuration::ServerFactoryContext& context, OptRef<Init::Manager> init_manager,
-    OptRef<Server::LoadShedPointProvider> load_shed_point_provider) {
+    OptRef<Server::LoadShedPointProvider> load_shed_point_provider,
+    Server::LoadShedPoint* load_shed_point) {
   auto constructor =
       dynamic_module->getFunctionPointer<decltype(&envoy_dynamic_module_on_http_filter_config_new)>(
           "envoy_dynamic_module_on_http_filter_config_new");
@@ -366,6 +367,7 @@ absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilte
   }
 
   config->terminal_filter_ = terminal_filter;
+  config->load_shed_point_ = load_shed_point;
   // Release-store: pairs with the acquire-loads in the per-request ``define_*`` callbacks
   // (in abi_impl.cc) so a worker thread that observes ``stat_creation_frozen_=true`` is
   // guaranteed to also observe all preceding writes to ``config``. Defends against an
