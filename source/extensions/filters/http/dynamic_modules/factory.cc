@@ -178,12 +178,12 @@ DynamicModuleConfigFactory::createHttpFilterRouteConfigTyped(
     filter_name = proto_config.per_route_config_name();
   }
 
-  // Per-route configs report every failure under the dedicated ``per_route_config_error`` stat, so
-  // no factory context is passed to the shared loader (which would otherwise emit its own
-  // ``module_load_error``/``remote_fetch_error`` counters and double-count). As a result remote
-  // module sources are not supported on the per-route path; only local-file and by-name sources
-  // load synchronously. The memory limit is applied after the load, so that a module that does not
-  // accept it counts memory_limit_error like on every other path.
+  // Per-route configs report every failure under the dedicated ``per_route_config_error`` stat,
+  // except a memory limit that the module does not accept, which counts ``memory_limit_error`` like
+  // on every other path. So no factory context is passed to the shared loader (which would
+  // otherwise emit its own ``module_load_error``/``remote_fetch_error`` counters and double-count),
+  // and the memory limit is applied after the load. As a result remote module sources are not
+  // supported on the per-route path; only local-file and by-name sources load synchronously.
   auto load_result = Extensions::DynamicModules::newDynamicModuleByConfig(
       Extensions::DynamicModules::configWithoutMemoryLimit(module_config), filter_name);
   if (!load_result.ok()) {
@@ -193,7 +193,8 @@ DynamicModuleConfigFactory::createHttpFilterRouteConfigTyped(
   }
   auto dynamic_module = std::move(load_result->loaded);
   RETURN_IF_NOT_OK(Extensions::DynamicModules::applyConfiguredMemoryLimit(
-      module_config, *dynamic_module, context, filter_name));
+      module_config, *dynamic_module, context, filter_name,
+      Extensions::DynamicModules::PerRouteConfigErrorStat));
 
   std::string config;
   if (proto_config.has_filter_config()) {

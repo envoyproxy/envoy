@@ -52,9 +52,9 @@ struct ModuleMemoryReport {
   // The allocations that the objects of this name refused since the previous call to
   // takeModuleMemoryReports(), including those of objects released meanwhile.
   uint64_t new_refused_allocations{};
-  // The memory limits that Envoy applied to the objects of this name that report their memory,
-  // combined with combineMemoryLimits().
-  uint64_t memory_limit_bytes{};
+  // The memory limits that Envoy applied to every loaded object of this name, combined with
+  // combineMemoryLimits(), or nullopt if no object of this name reports its memory or has a limit.
+  std::optional<uint64_t> memory_limit_bytes;
 };
 
 /**
@@ -116,13 +116,23 @@ bool requestLoadedModuleMemoryLimit(const void* handle, absl::string_view static
  * object. When the strictest remaining request is looser than the limit that Envoy applied, Envoy
  * raises the limit to it through the memory limit hook, and when no request remains, removes the
  * limit by passing 0. A module that refuses keeps the limit that Envoy applied before, which is
- * logged. Can be called from any thread, and must be called before the holder unregisters.
+ * logged, and the next registration of the object sees it. Can be called from any thread, and must
+ * be called before the holder unregisters.
  * @param handle the handle of the loaded object, nullptr for a statically linked module.
  * @param static_module_name the name of a statically linked module, empty otherwise.
  * @param limit_bytes the memory limit that the holder requested.
  */
 void releaseLoadedModuleMemoryLimit(const void* handle, absl::string_view static_module_name,
                                     uint64_t limit_bytes);
+
+/**
+ * Forgets a memory limit that an object refused to remove when its last holder released it. The
+ * registry keeps such a limit for the next registration of the object, since a module can stay
+ * loaded. The loader calls this when it opens a shared object that was not loaded, since a handle
+ * can be reused for another object after the object that had it is unloaded.
+ * @param handle the handle of the newly opened object.
+ */
+void forgetRetainedMemoryLimit(const void* handle);
 
 /**
  * @return a snapshot of every object in the registry of loaded modules, with the memory usage that
