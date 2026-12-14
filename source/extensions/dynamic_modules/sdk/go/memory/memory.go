@@ -6,22 +6,24 @@
 //
 // The package exports the envoy_dynamic_module_on_program_get_memory_usage event hook, so only a
 // module that imports it reports its memory, and Envoy reports nothing for a module that does not.
-// The Go SDK enforces no memory limit, so the hook reports its best count of the heap bytes that
-// the module holds as its reserved bytes, and zero refused allocations. That count is the memory
-// that the Go runtime holds, /memory/classes/total:bytes minus /memory/classes/heap/released:bytes
-// in runtime/metrics, which is the quantity that the memory limit of the Go runtime governs. It
-// includes the objects on the Go heap, the goroutine stacks, the metadata of the runtime and the
-// free heap that the runtime keeps until its scavenger returns it to the operating system. So the
-// reported bytes drop only once the scavenger returns the memory that a garbage collection freed,
-// which it does gradually. Memory that the module allocates through cgo is not counted. The hook
-// returns false when the runtime does not report one of these metrics.
+// The hook reports the memory that the Go runtime holds as the reserved bytes of the module, which
+// is /memory/classes/total:bytes minus /memory/classes/heap/released:bytes in runtime/metrics. That
+// is the quantity that the soft memory limit of the Go runtime, GOMEMLIMIT, caps. The soft limit
+// never refuses an allocation, so the hook reports zero refused allocations. The count includes the
+// objects on the Go heap, the goroutine stacks, the metadata of the runtime and the free heap that
+// the runtime has not returned to the operating system. The scavenger of the runtime can keep some
+// free heap indefinitely, and returns it at once when the runtime nears a memory limit, so the
+// reported bytes can stay above the live memory of the module after a garbage collection. Memory
+// that the module allocates through cgo is not counted. The hook returns false when the runtime
+// does not report one of these metrics.
 //
-// Envoy calls the hook only after envoy_dynamic_module_on_program_init succeeded, from any thread.
-// Envoy calls it while it holds a process-wide lock that loading and unloading any module waits
-// on, so the hook must return promptly and must not call back into Envoy. The hook reads
-// runtime/metrics into samples allocated once. runtime/metrics takes a lock of the runtime that
-// every other reader of runtime/metrics in the module shares, so the hook can briefly wait for
-// them or for a stop-the-world pause of the runtime.
+// Envoy calls the hook only after envoy_dynamic_module_on_program_init succeeded, from any thread,
+// and may call it concurrently. Envoy may hold a process-wide lock that loading and unloading any
+// module waits on while it calls the hook, so the hook must return promptly and must not call back
+// into Envoy. The hook reads runtime/metrics into samples allocated once. A call that finds another
+// call reading returns the bytes of the last completed read instead of waiting. The hook can still
+// wait briefly on the lock of the runtime that every reader of runtime/metrics in the module
+// shares.
 package memory
 
 /*
@@ -35,7 +37,6 @@ import (
 	"math"
 	"runtime/metrics"
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/internal/recovery"
 )
@@ -73,7 +74,8 @@ func heldBytes(samples []metrics.Sample) (uint64, bool) {
 // readHeldBytes returns the bytes that the Go runtime holds, or false when the runtime did not
 // report them.
 func readHeldBytes() (uint64, bool) {
-	// Envoy serializes its calls, so this only keeps a call of the hook from waiting on another.
+	// Envoy may call the hook concurrently, so a call that finds another reading returns the last
+	// completed read instead of waiting.
 	if !reading.CompareAndSwap(false, true) {
 		held := lastReadHeldBytes.Load()
 		return held, held != unreported
@@ -89,37 +91,17 @@ func readHeldBytes() (uint64, bool) {
 	return held, ok
 }
 
-// memoryUsage has the layout of envoy_dynamic_module_type_memory_usage.
-type memoryUsage struct {
-	reservedBytes      uint64
-	refusedAllocations uint64
-}
-
+// envoyMemoryUsage lets the tests of the package, which cannot use cgo, call the export.
 type envoyMemoryUsage = C.envoy_dynamic_module_type_memory_usage
 
-// The export reads the usage that Envoy passes as a memoryUsage.
-var (
-	_ [unsafe.Sizeof(memoryUsage{}) - unsafe.Sizeof(envoyMemoryUsage{})]struct{}
-	_ [unsafe.Sizeof(envoyMemoryUsage{}) - unsafe.Sizeof(memoryUsage{})]struct{}
-	_ [unsafe.Offsetof(memoryUsage{}.refusedAllocations) -
-		unsafe.Offsetof(envoyMemoryUsage{}.refused_allocations)]struct{}
-	_ [unsafe.Offsetof(envoyMemoryUsage{}.refused_allocations) -
-		unsafe.Offsetof(memoryUsage{}.refusedAllocations)]struct{}
-)
-
-// reportMemoryUsage writes the memory of the Go runtime to usage, and returns whether it did.
-func reportMemoryUsage(usage *memoryUsage) (reported bool) {
-	defer recovery.Export("envoy_dynamic_module_on_program_get_memory_usage", false, &reported)
+//export envoy_dynamic_module_on_program_get_memory_usage
+func envoy_dynamic_module_on_program_get_memory_usage(usage *envoyMemoryUsage) (reported C.bool) {
+	defer recovery.Export("envoy_dynamic_module_on_program_get_memory_usage", C.bool(false), &reported)
 	held, ok := readHeldBytes()
 	if !ok {
 		return false
 	}
-	usage.reservedBytes = held
-	usage.refusedAllocations = 0
+	usage.reserved_bytes = C.uint64_t(held)
+	usage.refused_allocations = 0
 	return true
-}
-
-//export envoy_dynamic_module_on_program_get_memory_usage
-func envoy_dynamic_module_on_program_get_memory_usage(usage *envoyMemoryUsage) C.bool {
-	return C.bool(reportMemoryUsage((*memoryUsage)(unsafe.Pointer(usage))))
 }
