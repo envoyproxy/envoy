@@ -9647,12 +9647,13 @@ TEST_F(RouterTest,
         // Stale Attempt 1 router-generated SNI/SAN must be cleared when switching to a cluster
         // without auto_sni / auto_san_validation.
         EXPECT_EQ(nullptr, lb_context->upstreamTransportSocketOptions());
-        const auto* retry_criteria = lb_context->metadataMatchCriteria();
-        EXPECT_NE(nullptr, retry_criteria);
-        if (retry_criteria != nullptr && !retry_criteria->metadataMatchCriteria().empty()) {
+        auto verify_retry_criteria = [](const Router::MetadataMatchCriteria* retry_criteria) {
+          ASSERT_NE(nullptr, retry_criteria);
+          ASSERT_FALSE(retry_criteria->metadataMatchCriteria().empty());
           EXPECT_EQ("model-b",
                     retry_criteria->metadataMatchCriteria()[0]->value().value().string_value());
-        }
+        };
+        verify_retry_criteria(lb_context->metadataMatchCriteria());
         return Upstream::HostSelectionResponse{fallback_cluster.lb_.host_};
       });
 
@@ -9693,8 +9694,41 @@ TEST_F(RouterTest, RetryRefreshTransportAndLbRuntimeGuardDisabledPreservesInitia
   upstream_options.set_auto_sni(true);
   cm_.thread_local_cluster_.cluster_.info_->upstream_http_protocol_options_ = upstream_options;
 
+  callbacks_.route_->route_entry_.retry_policy_->refresh_cluster_on_retry_ = true;
+  ON_CALL(callbacks_.stream_info_, shouldSchemeMatchUpstream()).WillByDefault(Return(true));
+
+  auto ssl_ctx = std::make_shared<NiceMock<Ssl::MockClientContext>>();
+  NiceMock<Network::MockTransportSocketFactory> tls_socket_factory;
+  ON_CALL(tls_socket_factory, sslCtx()).WillByDefault(Return(ssl_ctx));
+  ON_CALL(*cm_.thread_local_cluster_.lb_.host_, transportSocketFactory())
+      .WillByDefault(ReturnRef(tls_socket_factory));
+  ON_CALL(*cm_.thread_local_cluster_.conn_pool_.host_, transportSocketFactory())
+      .WillByDefault(ReturnRef(tls_socket_factory));
+
+  NiceMock<Upstream::MockThreadLocalCluster> plaintext_cluster;
+  plaintext_cluster.cluster_.info_->name_ = "plaintext_fallback";
+  plaintext_cluster.lb_.host_->cluster_.name_ = "plaintext_fallback";
+  plaintext_cluster.conn_pool_.host_->cluster_.name_ = "plaintext_fallback";
+
+  Protobuf::Struct initial_lb_meta;
+  (*initial_lb_meta.mutable_fields())["model"].set_string_value("model-a");
+  callbacks_.stream_info_.setDynamicMetadata(Envoy::Config::MetadataFilters::get().ENVOY_LB,
+                                             initial_lb_meta);
+
   NiceMock<Http::MockRequestEncoder> encoder1;
   Http::ResponseDecoder* response_decoder = nullptr;
+  EXPECT_CALL(cm_.thread_local_cluster_, chooseHost(_))
+      .WillOnce(
+          [this](Upstream::LoadBalancerContext* lb_context) -> Upstream::HostSelectionResponse {
+            auto verify_initial_criteria = [](const Router::MetadataMatchCriteria* criteria) {
+              ASSERT_NE(nullptr, criteria);
+              ASSERT_FALSE(criteria->metadataMatchCriteria().empty());
+              EXPECT_EQ("model-a",
+                        criteria->metadataMatchCriteria()[0]->value().value().string_value());
+            };
+            verify_initial_criteria(lb_context->metadataMatchCriteria());
+            return Upstream::HostSelectionResponse{cm_.thread_local_cluster_.lb_.host_};
+          });
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
       putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
@@ -9706,6 +9740,11 @@ TEST_F(RouterTest, RetryRefreshTransportAndLbRuntimeGuardDisabledPreservesInitia
                                          {"x-envoy-internal", "true"}};
   HttpTestUtility::addDefaultHeaders(headers);
   headers.setHost("model-a.example.com");
+  EXPECT_CALL(encoder1, encodeHeaders(_, true))
+      .WillOnce([](const Http::RequestHeaderMap& encoded_headers, bool) {
+        EXPECT_EQ("https", encoded_headers.getSchemeValue());
+        return Http::okStatus();
+      });
   router_->decodeHeaders(headers, true);
 
   router_->retry_state_->expectHeadersRetry();
@@ -9717,22 +9756,147 @@ TEST_F(RouterTest, RetryRefreshTransportAndLbRuntimeGuardDisabledPreservesInitia
   response_decoder->decodeHeaders(std::move(response_headers1), true);
 
   EXPECT_CALL(*router_->retry_state_, onRetryAttempt(_, Ref(callbacks_.stream_info_)))
-      .WillOnce([](Http::RequestHeaderMap& request_headers, StreamInfo::StreamInfo&) {
+      .WillOnce([](Http::RequestHeaderMap& request_headers,
+                   StreamInfo::StreamInfo& downstream_stream_info) {
         request_headers.setHost("model-b.example.com");
+        Protobuf::Struct lb_meta;
+        (*lb_meta.mutable_fields())["model"].set_string_value("model-b");
+        downstream_stream_info.setDynamicMetadata(Envoy::Config::MetadataFilters::get().ENVOY_LB,
+                                                  lb_meta);
+      });
+  EXPECT_CALL(callbacks_.downstream_callbacks_, refreshRouteCluster()).WillOnce([this]() {
+    callbacks_.route_->route_entry_.cluster_name_ = "plaintext_fallback";
+  });
+  EXPECT_CALL(cm_, getThreadLocalCluster(absl::string_view("plaintext_fallback")))
+      .WillOnce(Return(&plaintext_cluster));
+  EXPECT_CALL(plaintext_cluster, chooseHost(_))
+      .WillOnce([&](Upstream::LoadBalancerContext* lb_context) -> Upstream::HostSelectionResponse {
+        auto verify_cached_criteria = [](const Router::MetadataMatchCriteria* criteria) {
+          ASSERT_NE(nullptr, criteria);
+          ASSERT_FALSE(criteria->metadataMatchCriteria().empty());
+          EXPECT_EQ("model-a",
+                    criteria->metadataMatchCriteria()[0]->value().value().string_value());
+        };
+        verify_cached_criteria(lb_context->metadataMatchCriteria());
+        return Upstream::HostSelectionResponse{plaintext_cluster.lb_.host_};
       });
 
   NiceMock<Http::MockRequestEncoder> encoder2;
   EXPECT_CALL(
-      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+      plaintext_cluster.conn_pool_.host_->outlier_detector_,
       putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
-  expectNewStreamWithImmediateEncoder(encoder2, &response_decoder, Http::Protocol::Http10);
-  EXPECT_CALL(encoder2, encodeHeaders(_, true));
+  EXPECT_CALL(plaintext_cluster.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        response_decoder = &decoder;
+        EXPECT_CALL(*router_->retry_state_, onHostAttempted(_));
+        callbacks.onPoolReady(encoder2, plaintext_cluster.conn_pool_.host_, upstream_stream_info_,
+                              Http::Protocol::Http10);
+        return nullptr;
+      });
+  EXPECT_CALL(encoder2, encodeHeaders(_, true))
+      .WillOnce([](const Http::RequestHeaderMap& encoded_headers, bool) {
+        // Guard disabled: :scheme stays "https" from Attempt 1 even on plaintext fallback cluster.
+        EXPECT_EQ("https", encoded_headers.getSchemeValue());
+        return Http::okStatus();
+      });
 
   router_->retry_state_->callback_();
   ASSERT_NE(nullptr, router_->upstreamTransportSocketOptions());
   EXPECT_EQ("model-a.example.com",
             router_->upstreamTransportSocketOptions()->serverNameOverride().value_or(""));
 
+  router_->onDestroy();
+}
+
+TEST_F(RouterTest, HedgedRetryPreservesAutoSniAndTransportSocketOptions) {
+  envoy::config::core::v3::UpstreamHttpProtocolOptions upstream_options;
+  upstream_options.set_auto_sni(true);
+  upstream_options.set_auto_san_validation(true);
+  cm_.thread_local_cluster_.cluster_.info_->upstream_http_protocol_options_ = upstream_options;
+  enableHedgeOnPerTryTimeout();
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder1 = nullptr;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        response_decoder1 = &decoder;
+        EXPECT_CALL(*router_->retry_state_, onHostAttempted(_));
+        callbacks.onPoolReady(encoder1, cm_.thread_local_cluster_.conn_pool_.host_,
+                              upstream_stream_info_, Http::Protocol::Http10);
+        return nullptr;
+      });
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
+                        std::optional<uint64_t>(std::nullopt)))
+      .Times(2);
+  expectPerTryTimerCreate();
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{":authority", "model-a.example.com"},
+                                         {"x-envoy-upstream-rq-per-try-timeout-ms", "5"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  headers.setHost("model-a.example.com");
+  router_->decodeHeaders(headers, true);
+
+  ASSERT_NE(nullptr, router_->upstreamTransportSocketOptions());
+  EXPECT_EQ("model-a.example.com",
+            router_->upstreamTransportSocketOptions()->serverNameOverride().value_or(""));
+  EXPECT_THAT(router_->upstreamTransportSocketOptions()->verifySubjectAltNameListOverride(),
+              testing::ElementsAre("model-a.example.com"));
+
+  EXPECT_CALL(
+      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(504)));
+  EXPECT_CALL(encoder1.stream_, resetStream(_)).Times(0);
+  router_->retry_state_->expectHedgedPerTryTimeoutRetry();
+  per_try_timeout_->invokeCallback();
+
+  EXPECT_CALL(*router_->retry_state_, onRetryAttempt(_, Ref(callbacks_.stream_info_)))
+      .WillOnce([](Http::RequestHeaderMap& request_headers, StreamInfo::StreamInfo&) {
+        request_headers.setHost("model-b.example.com");
+      });
+
+  NiceMock<Http::MockRequestEncoder> encoder2;
+  Http::ResponseDecoder* response_decoder2 = nullptr;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        response_decoder2 = &decoder;
+        EXPECT_CALL(*router_->retry_state_, onHostAttempted(_));
+        callbacks.onPoolReady(encoder2, cm_.thread_local_cluster_.conn_pool_.host_,
+                              upstream_stream_info_, Http::Protocol::Http10);
+        return nullptr;
+      });
+  EXPECT_CALL(encoder2, encodeHeaders(_, true));
+  expectPerTryTimerCreate();
+
+  router_->retry_state_->callback_();
+
+  // Hedged retries keep earlier attempts in flight, so FilterState SNI/SAN and
+  // transport_socket_options_ remain pinned to Attempt 1.
+  const auto* sni =
+      callbacks_.stream_info_.filterState()
+          ->getIndexedDataReadOnly<StreamInfo::FilterStateIndex::UpstreamServerName>();
+  ASSERT_NE(nullptr, sni);
+  EXPECT_EQ("model-a.example.com", sni->value());
+  const auto* san =
+      callbacks_.stream_info_.filterState()
+          ->getIndexedDataReadOnly<StreamInfo::FilterStateIndex::UpstreamSubjectAltNames>();
+  ASSERT_NE(nullptr, san);
+  EXPECT_THAT(san->value(), testing::ElementsAre("model-a.example.com"));
+  ASSERT_NE(nullptr, router_->upstreamTransportSocketOptions());
+  EXPECT_EQ("model-a.example.com",
+            router_->upstreamTransportSocketOptions()->serverNameOverride().value_or(""));
+  EXPECT_THAT(router_->upstreamTransportSocketOptions()->verifySubjectAltNameListOverride(),
+              testing::ElementsAre("model-a.example.com"));
+
+  EXPECT_CALL(encoder1.stream_, resetStream(_));
+  EXPECT_CALL(encoder2.stream_, resetStream(_));
   router_->onDestroy();
 }
 

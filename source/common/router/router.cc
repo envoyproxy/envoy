@@ -2557,13 +2557,16 @@ void Filter::doRetry(bool can_send_early_data, bool can_use_http3, TimeoutRetry 
   }
 
   // Refresh LB metadata_match_, router-applied auto-SNI/SAN + transport_socket_options_, and
-  // upstream :scheme when onRetryAttempt or upstream filters update headers, FilterState, or
-  // DynamicMetadata across attempts. Note that the cached route is not refreshed on retry;
-  // cluster refresh is gated separately by cross_cluster_retry_ below.
+  // upstream :scheme when onRetryAttempt updates headers, FilterState, or DynamicMetadata across
+  // attempts. Note that the cached route is not refreshed on retry; cluster refresh is gated
+  // separately by cross_cluster_retry_ below.
   //
-  // Skip mutating auto-SNI/SAN and transport_socket_options_ when hedge_on_per_try_timeout_ is
-  // enabled because soft per-try timeouts start hedged retries without resetting earlier
-  // in-flight attempts, which share downstream FilterState and transport_socket_options_.
+  // On non-hedged retries, clear router-applied auto-SNI/SAN before onRetryAttempt() so Attempt 1
+  // transport-socket values do not leak into Attempt 2. Pre-router downstream overrides leave
+  // auto_sni_applied_/auto_san_applied_ false and are kept, and overrides set in onRetryAttempt()
+  // run after this call and are also kept. Skip mutating auto-SNI/SAN and
+  // transport_socket_options_ when hedge_on_per_try_timeout_ is enabled because earlier attempts
+  // remain in flight and share downstream FilterState and transport_socket_options_.
   if (refresh_transport_and_lb_on_retry_ && !hedging_params_.hedge_on_per_try_timeout_) {
     clearRouterAutoSniAndSan();
   }

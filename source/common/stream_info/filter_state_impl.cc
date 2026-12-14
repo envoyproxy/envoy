@@ -113,7 +113,8 @@ void FilterStateImpl::clearData(absl::string_view data_name, FilterState::LifeSp
     }
     return;
   }
-  data_storage_.erase(data_name);
+  // Extract before destruction so the stored object is destroyed after the map update completes.
+  auto node = data_storage_.extract(data_name);
 }
 
 bool FilterStateImpl::hasDataWithName(absl::string_view data_name) const {
