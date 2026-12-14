@@ -26,16 +26,15 @@ The hot restart functionality has the following general architecture:
   itself down. This time is configurable via the :option:`--parent-shutdown-time-s` option. Note
   that the `--parent-shutdown-time-s` option is independent of the `--drain-time-s` value, and so
   the parent shutdown time should be set to a larger value.
-  The experimental runtime guard
-  ``envoy.reloadable_features.hot_restart_terminate_drained_parent`` (disabled by default)
-  allows earlier termination of drained TCP, UDP proxy, and HTTP/3 parents. TCP listening sockets
-  must be closed, and connections, UDP sessions, QUIC time-wait state, and pending writes must drain.
-  UDP drain state is checked on workers through the existing stats exchange. The child
-  takes over UDP sockets before the parent stops reading them and finishes forwarding; termination
-  follows a later stats response. UDP requires the guard in both processes; enabling it also enables
-  UDP session handoff. Disabling parent stats merging disables early termination.
-  Internal listeners, restored-destination handoff, UDP filters without
-  drain readiness, and older parent binaries retain the configured shutdown timeout.
+  With :option:`--terminate-drained-parent`, the new process terminates a drained TCP, UDP proxy,
+  or HTTP/3 parent earlier. TCP listening sockets must be closed, and connections, UDP sessions,
+  QUIC time-wait state, and pending writes must drain. The parent checks this on each stats
+  exchange, so early termination needs periodic stats flushes and is disabled by
+  :option:`--skip-hot-restart-parent-stats`. The child takes over UDP sockets before the parent
+  stops reading them and finishes forwarding. The parent must report drained on two consecutive
+  stats exchanges, which leaves time for work that outlives connections, such as access logging.
+  Internal listeners, restored-destination handoff, UDP filters without drain readiness, and older
+  parent binaries retain the configured shutdown timeout.
 * Any remaining connections to the old Envoy process are closed. The hot restart functionality
   does not transfer existing connections to the new process.
 * Envoy’s hot restart support was designed so that it will work correctly even if the new Envoy

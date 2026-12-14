@@ -199,13 +199,9 @@ TEST_P(ActiveUdpListenerTest, MultipleFiltersOnReceiveErrorStopIteration) {
 }
 
 TEST_P(ActiveUdpListenerTest, HotRestartShutdownForwardsUnknownSessions) {
-  TestScopedRuntime runtime;
-  runtime.mergeValues({{"envoy.reloadable_features.hot_restart_terminate_drained_parent", "true"},
-                       {"envoy.reloadable_features.udp_hot_restart_session_handoff", "false"}});
   setup();
 
   auto test_filter = std::make_unique<NiceMock<Network::MockUdpListenerReadFilter>>(cb_);
-  auto& filter = *test_filter;
   // Only the post-shutdown datagram of the registered session is served locally.
   EXPECT_CALL(*test_filter, onData(_));
   active_listener_->addReadFilter(std::move(test_filter));
@@ -220,53 +216,25 @@ TEST_P(ActiveUdpListenerTest, HotRestartShutdownForwardsUnknownSessions) {
   options.non_dispatched_udp_packet_handler_ = packet_handler;
   active_listener_->shutdownListener(options);
   EXPECT_NE(active_listener_->listener(), nullptr);
-  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
 
   // The registered session is still served locally.
   active_listener_->onData(makeRecvData(1000));
 
   // An unregistered session is forwarded to the child instance without creating local state,
   // so a repeated datagram is forwarded again.
-  EXPECT_CALL(packet_handler, handle(0, _, _)).Times(5);
+  EXPECT_CALL(packet_handler, handle(0, _, _)).Times(3);
   active_listener_->onData(makeRecvData(2000));
   active_listener_->onData(makeRecvData(2000));
 
   // After the handle is dropped, the session is forwarded too.
   handle.reset();
   active_listener_->onData(makeRecvData(1000));
-
-  EXPECT_CALL(filter, isDrained()).WillOnce(Return(false)).WillOnce(Return(true));
-  active_listener_->shutdownListener(options);
-  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
-  active_listener_->shutdownListener(options);
-  EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
-  Event::PostCb posted;
-  ON_CALL(dispatcher_, isThreadSafe()).WillByDefault(Return(false));
-  EXPECT_CALL(dispatcher_, post(_)).Times(2).WillRepeatedly([&](Event::PostCb cb) {
-    posted = std::move(cb);
-  });
-  EXPECT_CALL(listener_config_, listenerTag()).Times(2).WillRepeatedly(Return(1));
-  active_listener_->post(makeRecvData(2000));
-  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
-  // Stopping the reader must preserve forwarding of packets already queued on this worker.
-  active_listener_->shutdownListener({});
-  EXPECT_EQ(active_listener_->listener(), nullptr);
-  EXPECT_CALL(conn_handler_, getUdpListenerCallbacks(_, _))
-      .Times(2)
-      .WillRepeatedly(Return(Network::UdpListenerCallbacksOptRef{*active_listener_}));
-  posted();
-  posted = nullptr;
-  active_listener_->post(makeRecvData(2000));
-  posted();
-  posted = nullptr;
-  EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
 }
 
 TEST_P(ActiveUdpListenerTest, HotRestartShutdownGuardDisabledServesLocally) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.udp_hot_restart_session_handoff", "false"},
-       {"envoy.reloadable_features.hot_restart_terminate_drained_parent", "false"}});
+      {{"envoy.reloadable_features.udp_hot_restart_session_handoff", "false"}});
   setup();
 
   auto test_filter = std::make_unique<NiceMock<Network::MockUdpListenerReadFilter>>(cb_);
@@ -281,15 +249,54 @@ TEST_P(ActiveUdpListenerTest, HotRestartShutdownGuardDisabledServesLocally) {
   active_listener_->shutdownListener(options);
 
   EXPECT_NE(active_listener_->listener(), nullptr);
-  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
   active_listener_->onData(makeRecvData(1000));
   active_listener_->onData(makeRecvData(2000));
+}
 
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.udp_hot_restart_session_handoff", "true"}});
-  EXPECT_CALL(packet_handler, handle(0, _, _));
+// The parent's drain check forwards unknown sessions even with session handoff disabled, and keeps
+// packets queued by other workers in drain accounting, also after this worker stops reading.
+TEST_P(ActiveUdpListenerTest, HotRestartDrainCheck) {
+  TestScopedRuntime runtime;
+  runtime.mergeValues({{"envoy.reloadable_features.udp_hot_restart_session_handoff", "false"}});
+  setup();
+
+  auto test_filter = std::make_unique<NiceMock<Network::MockUdpListenerReadFilter>>(cb_);
+  EXPECT_CALL(*test_filter, isDrained()).WillOnce(Return(false)).WillOnce(Return(true));
+  active_listener_->addReadFilter(std::move(test_filter));
+
+  Network::MockNonDispatchedUdpPacketHandler packet_handler;
+  Network::ExtraShutdownListenerOptions options;
+  options.non_dispatched_udp_packet_handler_ = packet_handler;
+  options.check_hot_restart_drain_ = true;
   active_listener_->shutdownListener(options);
+  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
+  active_listener_->shutdownListener(options);
+  EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
+
+  EXPECT_CALL(packet_handler, handle(0, _, _)).Times(3);
   active_listener_->onData(makeRecvData(2000));
+
+  Event::PostCb posted;
+  ON_CALL(dispatcher_, isThreadSafe()).WillByDefault(Return(false));
+  EXPECT_CALL(dispatcher_, post(_)).Times(2).WillRepeatedly([&](Event::PostCb cb) {
+    posted = std::move(cb);
+  });
+  EXPECT_CALL(listener_config_, listenerTag()).Times(2).WillRepeatedly(Return(1));
+  EXPECT_CALL(conn_handler_, getUdpListenerCallbacks(_, _))
+      .Times(2)
+      .WillRepeatedly(Return(Network::UdpListenerCallbacksOptRef{*active_listener_}));
+  active_listener_->post(makeRecvData(2000));
+  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
+  Network::ExtraShutdownListenerOptions stop;
+  stop.stop_udp_reading_ = true;
+  active_listener_->shutdownListener(stop);
+  EXPECT_EQ(active_listener_->listener(), nullptr);
+  posted();
+  posted = nullptr;
+  active_listener_->post(makeRecvData(2000));
+  posted();
+  posted = nullptr;
+  EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
 }
 
 TEST_P(ActiveUdpListenerTest, RegularShutdownDestroysListener) {

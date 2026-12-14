@@ -103,10 +103,11 @@ public:
 
   void closeIdleQuicConnections(bool is_saturated);
 
+  bool flushWriter() { return writer()->Flush().status == quic::WRITE_STATUS_OK; }
+
   bool isDrained() {
     return NumSessions() == 0 && num_buffered_sessions() == 0 &&
-           time_wait_list_manager()->num_connections() == 0 && !HasPendingWrites() &&
-           writer()->Flush().status == quic::WRITE_STATUS_OK;
+           time_wait_list_manager()->num_connections() == 0 && !HasPendingWrites();
   }
 
 protected:

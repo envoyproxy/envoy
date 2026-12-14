@@ -1601,8 +1601,16 @@ void ListenerManagerImpl::stopListener(Network::ListenerConfig& listener,
 }
 
 void ListenerManagerImpl::stopListeners(StopListenersType stop_listeners_type,
-                                        const Network::ExtraShutdownListenerOptions& options) {
+                                        const Network::ExtraShutdownListenerOptions& options,
+                                        std::function<void()> completion) {
   stop_listeners_type_ = stop_listeners_type;
+  // One count for this loop, so the completion cannot run before every listener is posted.
+  auto listeners_pending_stop = std::make_shared<uint64_t>(1);
+  auto on_listener_stopped = [completion = std::move(completion), listeners_pending_stop]() {
+    if (--*listeners_pending_stop == 0 && completion != nullptr) {
+      completion();
+    }
+  };
   for (Network::ListenerConfig& listener : listeners()) {
     if (stop_listeners_type != StopListenersType::InboundOnly ||
         listener.listenerInfo()->direction() == envoy::config::core::v3::INBOUND) {
@@ -1616,7 +1624,8 @@ void ListenerManagerImpl::stopListeners(StopListenersType stop_listeners_type,
       // Close the socket once all workers stopped accepting its connections.
       // This allows clients to fast fail instead of waiting in the accept queue.
       const uint64_t listener_tag = listener.listenerTag();
-      stopListener(listener, options, [this, listener_tag]() {
+      ++*listeners_pending_stop;
+      stopListener(listener, options, [this, listener_tag, on_listener_stopped]() {
         // Only stop the listener if we don't have a record of its tag.
         // This prevents us from double incrementing if listeners are stopped twice.
         // This can happen if the admin endpoint is triggered for inbound_only and then
@@ -1630,9 +1639,11 @@ void ListenerManagerImpl::stopListeners(StopListenersType stop_listeners_type,
             }
           }
         }
+        on_listener_stopped();
       });
     }
   }
+  on_listener_stopped();
 }
 
 void ListenerManagerImpl::onServerDrainStart(Network::DrainDirection direction,

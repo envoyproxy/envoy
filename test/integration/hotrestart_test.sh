@@ -288,6 +288,71 @@ done
 # Hotrestart in specified UDS
 run_testsuite "${HOT_RESTART_JSON_V4}" "${SOCKET_DIR}/envoy_domain_socket" "600" || exit 1
 
+# A drained parent must exit long before --parent-shutdown-time-s once the child runs with
+# --terminate-drained-parent.
+function check_terminate_drained_parent() {
+  local BASE_ID BASE_ID_PATH SERVER_0_PID SERVER_1_PID
+  BASE_ID_PATH=$(mktemp 'envoy_test_base_id.XXXXXX')
+  run_in_background_saving_pid "${ENVOY_BIN}" -c "$1" --restart-epoch 0 --use-dynamic-base-id \
+      --base-id-path "${BASE_ID_PATH}" --service-cluster cluster --service-node node
+  SERVER_0_PID=$BACKGROUND_PID
+  BASE_ID=$(cat "${BASE_ID_PATH}")
+  while [ -z "${BASE_ID}" ]; do
+    sleep 0.5
+    BASE_ID=$(cat "${BASE_ID_PATH}")
+  done
+
+  run_in_background_saving_pid "${ENVOY_BIN}" -c "$1" --restart-epoch 1 --base-id "${BASE_ID}" \
+      --service-cluster cluster --service-node node --parent-shutdown-time-s 600 \
+      --terminate-drained-parent
+  SERVER_1_PID=$BACKGROUND_PID
+
+  # Termination takes a few stats exchanges at the default 5s flush interval.
+  for _ in $(seq 60); do
+    grep -qs '^State:\s*[^Z]' "/proc/${SERVER_0_PID}/status" || break
+    sleep 1
+  done
+  check_not grep -qs '^State:\s*[^Z]' "/proc/${SERVER_0_PID}/status"
+  wait "${SERVER_0_PID}"
+  kill "${SERVER_1_PID}"
+  wait "${SERVER_1_PID}"
+}
+
+start_test "--terminate-drained-parent with TCP listeners"
+check_terminate_drained_parent "${JSON_TEST_ARRAY[0]}"
+
+start_test "--terminate-drained-parent with a UDP proxy listener"
+HOT_RESTART_UDP_JSON="${TEST_TMPDIR}"/hot_restart_udp.yaml
+cat > "${HOT_RESTART_UDP_JSON}" <<EOF
+static_resources:
+  listeners:
+  - name: udp
+    address:
+      socket_address: {protocol: UDP, address: 127.0.0.1, port_value: 0}
+    listener_filters:
+    - name: udp_proxy
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.v3.UdpProxyConfig
+        stat_prefix: udp
+        matcher:
+          on_no_match:
+            action:
+              name: route
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.v3.Route
+                cluster: udp_upstream
+  clusters:
+  - name: udp_upstream
+    load_assignment:
+      cluster_name: udp_upstream
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address: {address: 127.0.0.1, port_value: 9}
+EOF
+check_terminate_drained_parent "${HOT_RESTART_UDP_JSON}"
+
 start_test "disabling hot_restart by command line."
 CLI_HOT_RESTART_VERSION=$("${ENVOY_BIN}" --hot-restart-version --disable-hot-restart 2>&1)
 check [ "disabled" = "${CLI_HOT_RESTART_VERSION}" ]

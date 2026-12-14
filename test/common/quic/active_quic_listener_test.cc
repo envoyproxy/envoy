@@ -479,13 +479,14 @@ TEST_P(ActiveQuicListenerTest, ReceiveCHLO) {
 #endif
   readFromClientSockets();
 
-  scoped_runtime_.mergeValues(
-      {{"envoy.reloadable_features.hot_restart_terminate_drained_parent", "true"}});
   Network::MockNonDispatchedUdpPacketHandler packet_handler;
   Network::ExtraShutdownListenerOptions options;
   options.non_dispatched_udp_packet_handler_ = packet_handler;
+  options.check_hot_restart_drain_ = true;
   quic_listener_->shutdownListener(options);
   EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
+  quic_listener_->resumeListening();
+  EXPECT_FALSE(quic_dispatcher_->accept_new_connections());
   const_cast<quic::QuicSession*>(session)->connection()->CloseConnection(
       quic::QUIC_NO_ERROR, "closed by test",
       quic::ConnectionCloseBehavior::SEND_CONNECTION_CLOSE_PACKET);
@@ -506,7 +507,6 @@ TEST_P(ActiveQuicListenerTest, ReceiveCHLODuringHotRestartShouldForwardPacket) {
   Network::ExtraShutdownListenerOptions options;
   options.non_dispatched_udp_packet_handler_ = mock_packet_forwarding;
   quic_listener_->shutdownListener(options);
-  quic_listener_->resumeListening();
   quic::QuicBufferedPacketStore* const buffered_packets =
       quic::test::QuicDispatcherPeer::GetBufferedPackets(quic_dispatcher_);
   maybeConfigureMocks(/* connection_count = */ 0);

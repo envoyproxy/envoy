@@ -279,7 +279,8 @@ absl::Status ApiListenerManagerImpl::startWorkers(OptRef<GuardDog> guard_dog,
 }
 
 void ApiListenerManagerImpl::stopListeners(StopListenersType,
-                                           const Network::ExtraShutdownListenerOptions&) {
+                                           const Network::ExtraShutdownListenerOptions&,
+                                           std::function<void()>) {
   if (worker_) {
     worker_->stopListener();
   } else {

@@ -80,7 +80,8 @@ public:
   uint64_t numConnections() const override { return 0; }
   bool removeListener(const std::string&) override { return true; }
   absl::Status startWorkers(OptRef<GuardDog> guard_dog, std::function<void()> callback) override;
-  void stopListeners(StopListenersType, const Network::ExtraShutdownListenerOptions&) override;
+  void stopListeners(StopListenersType, const Network::ExtraShutdownListenerOptions&,
+                     std::function<void()>) override;
   // API listeners own no downstream network connections, so there is nothing to notify when a
   // server-wide drain sequence begins.
   void onServerDrainStart(Network::DrainDirection, Network::ConnectionDrainEvent) override {}
