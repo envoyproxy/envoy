@@ -24,6 +24,7 @@ struct MemoryUsage {
 };
 
 using OnProgramGetMemoryUsageType = bool (*)(envoy_dynamic_module_type_memory_usage*);
+using OnProgramSetMemoryLimitType = bool (*)(uint64_t);
 
 /**
  * Calls the envoy_dynamic_module_on_program_get_memory_usage of a module.
@@ -63,6 +64,8 @@ struct LoadedModule {
   uint32_t references;
   // What the module reported when the snapshot was taken.
   std::optional<MemoryUsage> memory_usage;
+  // The last memory limit that the module accepted, or 0 if it has none.
+  uint64_t memory_limit_bytes;
 };
 
 /**
@@ -86,6 +89,31 @@ void registerLoadedModule(const void* handle, absl::string_view static_module_na
  * @param static_module_name the name of a statically linked module, empty otherwise.
  */
 void unregisterLoadedModule(const void* handle, absl::string_view static_module_name);
+
+/**
+ * Passes a memory limit to a loaded object through its
+ * envoy_dynamic_module_on_program_set_memory_limit, and records the limit when the module accepts
+ * it. The record outlives the registration of the object, since a module that stays loaded keeps
+ * enforcing its limit, until forgetLoadedModuleMemoryLimit() is called for its handle. The registry
+ * stays locked while the module runs the hook, so that the recorded limit is the one the module
+ * accepted last.
+ * @param handle the handle of the loaded object, nullptr for a statically linked module.
+ * @param static_module_name the name of a statically linked module, empty otherwise.
+ * @param on_program_set_memory_limit the memory limit hook of the module.
+ * @param limit_bytes the memory limit in bytes.
+ * @return whether the module accepted the limit.
+ */
+bool setLoadedModuleMemoryLimit(const void* handle, absl::string_view static_module_name,
+                                OnProgramSetMemoryLimitType on_program_set_memory_limit,
+                                uint64_t limit_bytes);
+
+/**
+ * Forgets the memory limit recorded for a handle. The loader calls it when it opens a shared
+ * object that was not loaded, since a handle can be reused for another object after the object
+ * that had it is unloaded.
+ * @param handle the handle of the newly opened object.
+ */
+void forgetLoadedModuleMemoryLimit(const void* handle);
 
 /**
  * @return a snapshot of every object in the registry of loaded modules, with the memory usage that

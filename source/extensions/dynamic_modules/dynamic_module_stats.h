@@ -31,6 +31,8 @@ constexpr absl::string_view RemoteFetchErrorStat = "remote_fetch_error";
 constexpr absl::string_view ConfigInitErrorStat = "config_init_error";
 // A per-route configuration failed to load or initialize.
 constexpr absl::string_view PerRouteConfigErrorStat = "per_route_config_error";
+// The module did not accept the memory limit that its configuration sets.
+constexpr absl::string_view MemoryLimitErrorStat = "memory_limit_error";
 
 /**
  * Increments the ``dynamic_modules.<leaf>`` counter, tagged with ``config_name``.
@@ -57,13 +59,16 @@ constexpr absl::string_view MemoryStatPrefix = "memory";
 constexpr absl::string_view MemoryAllocatedBytesStat = "allocated_bytes";
 // The allocations that the modules of a name refused under their memory limits.
 constexpr absl::string_view MemoryRefusedAllocationsStat = "refused_allocations";
+// The memory limits of the modules of a name, or 0 if any of them has none.
+constexpr absl::string_view MemoryLimitBytesStat = "limit_bytes";
 
 /**
  * Sets the ``dynamic_modules.memory.`` statistics from the memory that each loaded module reports
- * through envoy_dynamic_module_on_program_get_memory_usage, on a main thread timer at the stats
- * flush interval. Each statistic is tagged with ``module_name``, the name in the registry of loaded
- * modules, and sums the objects that share that name. A server has one reporter, which polls every
- * loaded module of the process.
+ * through envoy_dynamic_module_on_program_get_memory_usage, and the memory limit that the registry
+ * of loaded modules records for it, on a main thread timer at the stats flush interval. Each
+ * statistic is tagged with ``module_name``, the name in the registry of loaded modules, and sums
+ * the objects that share that name. A server has one reporter, which polls every loaded module of
+ * the process.
  */
 class MemoryStatsReporter : public Singleton::Instance {
 public:

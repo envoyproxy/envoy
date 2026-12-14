@@ -23,12 +23,16 @@ struct RegisteredModule {
   OnProgramGetMemoryUsageType on_program_get_memory_usage;
 };
 
+using ModuleKey = std::pair<const void*, std::string>;
+
 // Loads happen on the main thread, but the last holder of a module can release it on any thread.
 struct ModuleRegistry {
   absl::Mutex mutex;
   uint64_t next_id ABSL_GUARDED_BY(mutex){1};
-  absl::flat_hash_map<std::pair<const void*, std::string>, RegisteredModule>
-      modules ABSL_GUARDED_BY(mutex);
+  absl::flat_hash_map<ModuleKey, RegisteredModule> modules ABSL_GUARDED_BY(mutex);
+  // The last memory limit that each loaded object accepted, kept while the object is not in
+  // modules, since it can stay loaded.
+  absl::flat_hash_map<ModuleKey, uint64_t> memory_limits ABSL_GUARDED_BY(mutex);
 };
 
 ModuleRegistry& moduleRegistry() { MUTABLE_CONSTRUCT_ON_FIRST_USE(ModuleRegistry); }
@@ -71,14 +75,35 @@ void unregisterLoadedModule(const void* handle, absl::string_view static_module_
   }
 }
 
+bool setLoadedModuleMemoryLimit(const void* handle, absl::string_view static_module_name,
+                                OnProgramSetMemoryLimitType on_program_set_memory_limit,
+                                uint64_t limit_bytes) {
+  ModuleRegistry& registry = moduleRegistry();
+  absl::MutexLock lock(registry.mutex);
+  if (!on_program_set_memory_limit(limit_bytes)) {
+    return false;
+  }
+  registry.memory_limits.insert_or_assign(std::make_pair(handle, std::string(static_module_name)),
+                                          limit_bytes);
+  return true;
+}
+
+void forgetLoadedModuleMemoryLimit(const void* handle) {
+  ModuleRegistry& registry = moduleRegistry();
+  absl::MutexLock lock(registry.mutex);
+  registry.memory_limits.erase(std::make_pair(handle, std::string()));
+}
+
 std::vector<LoadedModule> loadedModules() {
   ModuleRegistry& registry = moduleRegistry();
   absl::MutexLock lock(registry.mutex);
   std::vector<LoadedModule> modules;
   modules.reserve(registry.modules.size());
   for (const auto& [key, module] : registry.modules) {
+    const auto limit = registry.memory_limits.find(key);
     modules.push_back({module.id, module.info, module.references,
-                       callOnProgramGetMemoryUsage(module.on_program_get_memory_usage)});
+                       callOnProgramGetMemoryUsage(module.on_program_get_memory_usage),
+                       limit == registry.memory_limits.end() ? 0 : limit->second});
   }
   return modules;
 }

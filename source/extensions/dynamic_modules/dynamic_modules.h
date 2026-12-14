@@ -62,6 +62,15 @@ public:
   void registerLoaded(LoadedModuleInfo info);
 
   /**
+   * Passes a memory limit to the module through envoy_dynamic_module_on_program_set_memory_limit,
+   * and records it in the registry of loaded modules when the module accepts it. Must be called on
+   * the main thread, after registerLoaded().
+   * @param limit_bytes the memory limit in bytes, greater than 0.
+   * @return an error if the module does not export the hook or rejects the limit.
+   */
+  absl::Status setMemoryLimit(uint64_t limit_bytes);
+
+  /**
    * Get a function pointer from the dynamic module with a specific type.
    * @param T the function pointer type to cast the symbol to.
    * @param symbol_ref the symbol to look up.
@@ -292,6 +301,22 @@ newDynamicModuleByConfig(const ProtoDynamicModuleConfig& config, absl::string_vi
                          OptRef<Server::Configuration::CommonFactoryContext> context = {},
                          OptRef<Init::Manager> init_manager = {},
                          std::function<void(DynamicModulePtr)> on_loaded = nullptr);
+
+/**
+ * Applies the ``memory_limit_bytes`` of the configuration to a module that it loaded, if it sets
+ * one, and increments ``dynamic_modules.memory_limit_error`` when the module does not accept it.
+ * newDynamicModuleByConfig() calls it before it returns a module. An extension that loads a module
+ * from a DynamicModuleConfig in another way calls it before it uses the module.
+ * @param config the configuration that loaded the module.
+ * @param module the loaded module.
+ * @param context the factory context whose scope the error counter is created on. May be absent.
+ * @param stat_name the configured name of the extension instance using the module.
+ * @return an error if the configuration sets a limit that the module does not accept.
+ */
+absl::Status applyConfiguredMemoryLimit(const ProtoDynamicModuleConfig& config,
+                                        DynamicModule& module,
+                                        OptRef<Server::Configuration::CommonFactoryContext> context,
+                                        absl::string_view stat_name);
 
 } // namespace DynamicModules
 } // namespace Extensions

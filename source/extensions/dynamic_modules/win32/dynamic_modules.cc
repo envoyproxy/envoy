@@ -140,6 +140,7 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
       }
     }
     setProgramInitSucceeded(handle, false);
+    forgetLoadedModuleMemoryLimit(handle);
   }
 
   DynamicModulePtr dynamic_module = std::make_unique<DynamicModule>(handle);
@@ -429,6 +430,7 @@ newDynamicModuleByConfig(const ProtoDynamicModuleConfig& config, absl::string_vi
       return absl::InvalidArgumentError(
           absl::StrCat("Failed to load dynamic module: ", dynamic_module.status().message()));
     }
+    RETURN_IF_NOT_OK(applyConfiguredMemoryLimit(config, **dynamic_module, context, stat_name));
     return DynamicModuleLoadResult{std::move(dynamic_module.value()), nullptr};
   }
 
@@ -446,6 +448,7 @@ newDynamicModuleByConfig(const ProtoDynamicModuleConfig& config, absl::string_vi
       return absl::InvalidArgumentError(
           absl::StrCat("Failed to load dynamic module: ", dynamic_module.status().message()));
     }
+    RETURN_IF_NOT_OK(applyConfiguredMemoryLimit(config, **dynamic_module, context, stat_name));
     return DynamicModuleLoadResult{std::move(dynamic_module.value()), nullptr};
   }
 
@@ -489,6 +492,7 @@ newDynamicModuleByConfig(const ProtoDynamicModuleConfig& config, absl::string_vi
                                              config.load_globally(), config.name(), sha256);
       if (dynamic_module.ok()) {
         BackgroundFetchManager::singleton(context->singletonManager())->erase(sha256);
+        RETURN_IF_NOT_OK(applyConfiguredMemoryLimit(config, **dynamic_module, context, stat_name));
         return DynamicModuleLoadResult{std::move(dynamic_module.value()), nullptr};
       }
       // File exists, hash matches, but failed to load — re-fetching the same SHA256 would
@@ -537,8 +541,7 @@ newDynamicModuleByConfig(const ProtoDynamicModuleConfig& config, absl::string_vi
       context->mainThreadDispatcher(), context->api().randomGenerator(),
       /*allow_empty=*/true,
       [stat_name = std::string(stat_name), sha256 = std::string(sha256), weak_state, context,
-       do_not_close = config.do_not_close(), load_globally = config.load_globally(),
-       name = config.name()](const std::string& data) {
+       config](const std::string& data) {
         auto state = weak_state.lock();
         if (!state) {
           return;
@@ -550,13 +553,20 @@ newDynamicModuleByConfig(const ProtoDynamicModuleConfig& config, absl::string_vi
               "Remote dynamic module fetch returned empty data; module will not be loaded");
           return;
         }
-        auto module_or_error =
-            newDynamicModuleFromBytes(data, sha256, do_not_close, load_globally, name);
+        auto module_or_error = newDynamicModuleFromBytes(data, sha256, config.do_not_close(),
+                                                         config.load_globally(), config.name());
         if (!module_or_error.ok()) {
           incrementLoadFailure(context, stat_name, RemoteFetchErrorStat);
           ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules),
                               error, "Failed to load remote dynamic module from bytes: {}",
                               module_or_error.status().message());
+          return;
+        }
+        if (absl::Status status =
+                applyConfiguredMemoryLimit(config, **module_or_error, context, stat_name);
+            !status.ok()) {
+          ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules),
+                              error, "Failed to load remote dynamic module: {}", status.message());
           return;
         }
         if (state->on_loaded) {

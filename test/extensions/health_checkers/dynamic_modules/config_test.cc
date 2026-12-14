@@ -12,6 +12,7 @@
 #include "test/test_common/environment.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/str_replace.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -108,6 +109,19 @@ TEST_F(DynamicModuleHealthCheckerFactoryTest, InvalidModule) {
       EnvoyException, "Failed to load dynamic module.*");
 
   EXPECT_EQ(1U, failureCounter(context.server_context_.serverScope(), "module_load_error", "test"));
+}
+
+TEST_F(DynamicModuleHealthCheckerFactoryTest, MemoryLimitOfModuleWithoutTheHook) {
+  NiceMock<Server::Configuration::MockHealthCheckerFactoryContext> context;
+  const std::string yaml = absl::StrReplaceAll(
+      healthCheckYaml("health_checker_no_op", "test", /*with_config=*/false),
+      {{"do_not_close: true", "do_not_close: true\n          memory_limit_bytes: 1048576"}});
+  EXPECT_THROW_WITH_REGEX(
+      factory_.createCustomHealthChecker(Upstream::parseHealthCheckFromV3Yaml(yaml), context),
+      EnvoyException, "does not export envoy_dynamic_module_on_program_set_memory_limit");
+
+  EXPECT_EQ(1U,
+            failureCounter(context.server_context_.serverScope(), "memory_limit_error", "test"));
 }
 
 // Each missing required symbol is rejected at config load with a symbol-resolution error.

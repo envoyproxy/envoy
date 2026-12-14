@@ -4,7 +4,10 @@ package envoy.extensions.dynamic_modules.v3;
 
 import "envoy/config/core/v3/base.proto";
 
+import "google/protobuf/wrappers.proto";
+
 import "udpa/annotations/status.proto";
+import "validate/validate.proto";
 
 option java_package = "io.envoyproxy.envoy.extensions.dynamic_modules.v3";
 option java_outer_classname = "DynamicModulesProto";
@@ -31,7 +34,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // the ABI is stabilized, this restriction will be revisited. Until then, Envoy checks the hash of
 // the ABI header files to ensure that the dynamic modules are built against the same version of the
 // ABI.
-// [#next-free-field: 8]
+// [#next-free-field: 9]
 message DynamicModuleConfig {
   // The name of the dynamic module.
   //
@@ -112,4 +115,22 @@ message DynamicModuleConfig {
   //
   // Defaults to ``false``.
   bool nack_on_cache_miss = 7;
+
+  // The memory limit in bytes that the allocator of the module enforces. The client passes it to
+  // the module through the ``envoy_dynamic_module_on_program_set_memory_limit`` event hook of the
+  // module, after the module is loaded and before any extension of this configuration uses it. A
+  // module that reaches the limit refuses the allocations that would exceed it.
+  //
+  // Every configuration that loads the same module shares one limit. The client applies the limit
+  // on every load whose configuration sets it, including a load of a module that is already
+  // loaded, and the last applied limit wins, so a configuration update can raise or lower it. A
+  // load whose configuration does not set it leaves the current limit of the module unchanged.
+  //
+  // The load fails, and the configuration is rejected, when the module does not support memory
+  // limits or rejects the value, for example because it already holds more memory than the limit.
+  // For a module that is fetched from ``module.remote``, the limit is applied once the module is
+  // fetched, and a failure leaves the extension uninstalled like a failed fetch.
+  //
+  // If not specified, the client sets no memory limit on the module.
+  google.protobuf.UInt64Value memory_limit_bytes = 8 [(validate.rules).uint64 = {gt: 0}];
 }

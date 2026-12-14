@@ -60,6 +60,27 @@ void setMemoryUsage(const DynamicModule& module, bool tracks_memory, uint64_t al
   (*set_memory_usage)(tracks_memory, allocated_bytes, refused_allocations);
 }
 
+// Returns the memory limit that the program_memory_limit test module enforces, 0 for none.
+uint64_t enforcedMemoryLimit(const DynamicModule& module) {
+  const auto get_limit =
+      module.getFunctionPointer<uint64_t (*)()>("program_memory_limit_get_limit");
+  EXPECT_OK(get_limit);
+  return get_limit.ok() ? (*get_limit)() : 0;
+}
+
+// Builds a config that loads the given local file under the given name, with the given memory
+// limit if it is not 0.
+ProtoDynamicModuleConfig memoryLimitConfig(const std::string& path, absl::string_view name,
+                                           uint64_t memory_limit_bytes) {
+  ProtoDynamicModuleConfig config;
+  config.set_name(std::string(name));
+  config.mutable_module()->mutable_local()->set_filename(path);
+  if (memory_limit_bytes != 0) {
+    config.mutable_memory_limit_bytes()->set_value(memory_limit_bytes);
+  }
+  return config;
+}
+
 } // namespace
 
 TEST(DynamicModuleTestGeneral, InvalidPath) {
@@ -999,6 +1020,139 @@ TEST_F(NewDynamicModuleByConfigTest, RemoteAsyncReturnsAsyncState) {
   EXPECT_FALSE(on_loaded_called);
 }
 
+TEST_F(NewDynamicModuleByConfigTest, MemoryLimitIsApplied) {
+  auto result = newDynamicModuleByConfig(
+      memoryLimitConfig(testSharedObjectPath("program_memory_limit", "c"), "limited", 1 << 20),
+      "test_module", context_);
+  ASSERT_OK(result);
+  EXPECT_EQ(1U << 20, enforcedMemoryLimit(*result->loaded));
+  const std::optional<LoadedModule> loaded = findLoadedModule("limited");
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_EQ(1U << 20, loaded->memory_limit_bytes);
+  EXPECT_EQ(0U, failureCounter(context_.scope(), MemoryLimitErrorStat, "test_module"));
+}
+
+// The test module holds 4096 bytes, so it rejects a lower limit.
+TEST_F(NewDynamicModuleByConfigTest, RejectedMemoryLimitFailsTheLoad) {
+  EXPECT_THAT(
+      newDynamicModuleByConfig(
+          memoryLimitConfig(testSharedObjectPath("program_memory_limit", "c"), "limited", 1024),
+          "test_module", context_),
+      HasStatus(absl::StatusCode::kInvalidArgument,
+                "Failed to set the memory limit of 1024 bytes: the dynamic module does not "
+                "support memory limits or rejected it"));
+  EXPECT_EQ(1U, failureCounter(context_.scope(), MemoryLimitErrorStat, "test_module"));
+  EXPECT_FALSE(findLoadedModule("limited").has_value());
+}
+
+TEST_F(NewDynamicModuleByConfigTest, MemoryLimitFailsTheLoadOfAModuleWithoutTheHook) {
+  EXPECT_THAT(newDynamicModuleByConfig(
+                  memoryLimitConfig(testSharedObjectPath("no_op", "c"), "no_hook", 1 << 20),
+                  "test_module", context_),
+              HasStatus(absl::StatusCode::kInvalidArgument,
+                        "Failed to set the memory limit of 1048576 bytes: the dynamic module does "
+                        "not export envoy_dynamic_module_on_program_set_memory_limit, so it does "
+                        "not support memory limits"));
+  EXPECT_EQ(1U, failureCounter(context_.scope(), MemoryLimitErrorStat, "test_module"));
+}
+
+// Every load of a module that is already loaded applies its limit again, the last accepted limit
+// wins, and a load without a limit leaves it.
+TEST_F(NewDynamicModuleByConfigTest, LastAppliedMemoryLimitWins) {
+  const std::string path = testSharedObjectPath("program_memory_limit", "c");
+  auto first = newDynamicModuleByConfig(memoryLimitConfig(path, "limited", 1 << 20), "test_module");
+  ASSERT_OK(first);
+  auto raised =
+      newDynamicModuleByConfig(memoryLimitConfig(path, "limited", 2 << 20), "test_module");
+  ASSERT_OK(raised);
+  EXPECT_EQ(2U << 20, enforcedMemoryLimit(*first->loaded));
+  auto lowered = newDynamicModuleByConfig(memoryLimitConfig(path, "limited", 8192), "test_module");
+  ASSERT_OK(lowered);
+  EXPECT_EQ(8192U, enforcedMemoryLimit(*first->loaded));
+
+  auto unlimited = newDynamicModuleByConfig(memoryLimitConfig(path, "limited", 0), "test_module");
+  ASSERT_OK(unlimited);
+  EXPECT_EQ(8192U, enforcedMemoryLimit(*first->loaded));
+  EXPECT_THAT(newDynamicModuleByConfig(memoryLimitConfig(path, "limited", 1024), "test_module"),
+              HasStatusCode(absl::StatusCode::kInvalidArgument));
+  EXPECT_EQ(8192U, enforcedMemoryLimit(*first->loaded));
+
+  const std::optional<LoadedModule> loaded = findLoadedModule("limited");
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_EQ(4U, loaded->references);
+  EXPECT_EQ(8192U, loaded->memory_limit_bytes);
+}
+
+// A module that stays loaded keeps its limit after its last holder releases it, and a module that
+// is unloaded starts without one.
+TEST_F(NewDynamicModuleByConfigTest, MemoryLimitLastsAsLongAsTheModuleIsLoaded) {
+  // A copy of its own, since do_not_close keeps the module loaded for the rest of the process.
+  const std::filesystem::path resident_path =
+      TestEnvironment::temporaryPath("program_memory_limit_resident.so");
+  std::filesystem::remove(resident_path);
+  std::filesystem::copy_file(testSharedObjectPath("program_memory_limit", "c"), resident_path);
+  ProtoDynamicModuleConfig resident_config =
+      memoryLimitConfig(resident_path.string(), "resident", 1 << 20);
+  resident_config.set_do_not_close(true);
+  auto resident = newDynamicModuleByConfig(resident_config, "test_module");
+  ASSERT_OK(resident);
+  resident->loaded.reset();
+  EXPECT_FALSE(findLoadedModule("resident").has_value());
+  resident_config.clear_memory_limit_bytes();
+  resident = newDynamicModuleByConfig(resident_config, "test_module");
+  ASSERT_OK(resident);
+  EXPECT_EQ(1U << 20, enforcedMemoryLimit(*resident->loaded));
+  std::optional<LoadedModule> loaded = findLoadedModule("resident");
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_EQ(1U << 20, loaded->memory_limit_bytes);
+
+  const std::string path = testSharedObjectPath("program_memory_limit", "c");
+  auto unloaded = newDynamicModuleByConfig(memoryLimitConfig(path, "unloaded", 1 << 20), "test");
+  ASSERT_OK(unloaded);
+  unloaded->loaded.reset();
+  unloaded = newDynamicModuleByConfig(memoryLimitConfig(path, "unloaded", 0), "test");
+  ASSERT_OK(unloaded);
+  EXPECT_EQ(0U, enforcedMemoryLimit(*unloaded->loaded));
+  loaded = findLoadedModule("unloaded");
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_EQ(0U, loaded->memory_limit_bytes);
+}
+
+TEST_F(NewDynamicModuleByConfigTest, StaticModuleMemoryLimit) {
+  ProtoDynamicModuleConfig config;
+  config.set_name("program_memory_limit_static");
+  config.mutable_memory_limit_bytes()->set_value(1 << 20);
+  auto result = newDynamicModuleByConfig(config, "test_module", context_);
+  ASSERT_OK(result);
+
+  config.mutable_memory_limit_bytes()->set_value(1024);
+  EXPECT_THAT(newDynamicModuleByConfig(config, "test_module", context_),
+              HasStatusCode(absl::StatusCode::kInvalidArgument));
+  EXPECT_EQ(1U, failureCounter(context_.scope(), MemoryLimitErrorStat, "test_module"));
+  const std::optional<LoadedModule> loaded = findLoadedModule("program_memory_limit_static");
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_EQ(1U << 20, loaded->memory_limit_bytes);
+}
+
+TEST_F(NewDynamicModuleByConfigTest, RemoteCacheHitAppliesMemoryLimit) {
+  const std::string module_path = testSharedObjectPath("no_op", "c");
+  const std::string sha = sha256Hex(readModuleBytes(module_path));
+  const auto cached = moduleTempPath(sha);
+  std::filesystem::create_directories(cached.parent_path());
+  std::filesystem::copy_file(module_path, cached,
+                             std::filesystem::copy_options::overwrite_existing);
+  std::filesystem::permissions(cached, std::filesystem::perms::owner_write,
+                               std::filesystem::perm_options::add);
+
+  ProtoDynamicModuleConfig config = makeRemoteConfig(sha);
+  config.mutable_memory_limit_bytes()->set_value(1 << 20);
+  EXPECT_THAT(newDynamicModuleByConfig(config, "test_module", context_),
+              HasStatusMessage(testing::HasSubstr(
+                  "does not export envoy_dynamic_module_on_program_set_memory_limit")));
+  EXPECT_EQ(1U, failureCounter(context_.scope(), MemoryLimitErrorStat, "test_module"));
+  std::filesystem::remove(cached);
+}
+
 } // namespace
 
 TEST(MemoryStatsReporter, ReportsTheMemoryOfEachModuleName) {
@@ -1087,6 +1241,48 @@ TEST(MemoryStatsReporter, StartsOncePerServer) {
   MemoryStatsReporter::startIfNeeded(context);
   // A load without a factory context starts nothing.
   MemoryStatsReporter::startIfNeeded(std::nullopt);
+}
+
+// A statically linked module and a shared object loaded under its name share the statistics of the
+// name.
+TEST(MemoryStatsReporter, ReportsTheMemoryLimitOfEachModuleName) {
+  constexpr char name[] = "program_memory_limit_static";
+  constexpr char gauge_name[] =
+      "dynamic_modules.memory.limit_bytes.module_name.program_memory_limit_static";
+  ProtoDynamicModuleConfig static_config;
+  static_config.set_name(name);
+  static_config.mutable_memory_limit_bytes()->set_value(1 << 20);
+  auto static_module = newDynamicModuleByConfig(static_config, "test_module");
+  ASSERT_OK(static_module);
+
+  Stats::IsolatedStoreImpl store;
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
+  MemoryStatsReporter reporter(dispatcher, *store.rootScope(), std::chrono::milliseconds(5000));
+  timer->invokeCallback();
+  Stats::GaugeSharedPtr gauge = TestUtility::findGauge(store, gauge_name);
+  ASSERT_NE(nullptr, gauge);
+  EXPECT_EQ(1U << 20, gauge->value());
+  EXPECT_EQ("dynamic_modules.memory.limit_bytes", gauge->tagExtractedName());
+  EXPECT_THAT(gauge->tags(), testing::ElementsAre(Stats::Tag{"module_name", name}));
+
+  // The name has no limit while one of its objects has none.
+  const std::string path = testSharedObjectPath("program_memory_limit", "c");
+  auto shared_object = newDynamicModuleByConfig(memoryLimitConfig(path, name, 0), "test_module");
+  ASSERT_OK(shared_object);
+  timer->invokeCallback();
+  EXPECT_EQ(0U, gauge->value());
+  auto limited = newDynamicModuleByConfig(memoryLimitConfig(path, name, 2 << 20), "test_module");
+  ASSERT_OK(limited);
+  timer->invokeCallback();
+  EXPECT_EQ(3U << 20, gauge->value());
+
+  // The gauge of a name whose objects are all unloaded goes back to 0.
+  static_module->loaded.reset();
+  shared_object->loaded.reset();
+  limited->loaded.reset();
+  timer->invokeCallback();
+  EXPECT_EQ(0U, gauge->value());
 }
 
 TEST(DynamicModuleStats, IncrementConfigLoadFailure) {

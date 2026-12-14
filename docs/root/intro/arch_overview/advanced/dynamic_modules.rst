@@ -232,6 +232,7 @@ load-balancing policy, ``tracer_name`` for the tracer or ``cluster_name`` for th
   config_init_error, Counter, "Total configurations that failed to initialize after the module loaded successfully (the module rejected or failed to parse the supplied configuration)."
   remote_fetch_error, Counter, "Total failures fetching or loading a remote module source, including rejected cache misses when ``nack_on_cache_miss`` is set. Only the HTTP filter supports remote module sources."
   per_route_config_error, Counter, "Total per-route configurations that failed to load or initialize. Only emitted by the HTTP filter."
+  memory_limit_error, Counter, "Total loads that failed because the module does not support the configured :ref:`memory_limit_bytes <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` or rejected it."
 
 In addition to the counters above, a module can define its own custom metrics when its extension
 type receives a factory context. These are emitted under the configurable :ref:`metrics_namespace
@@ -254,6 +255,21 @@ Rust SDK reports them once it passes its ``TrackingAllocator`` to ``memory::repo
 
   allocated_bytes, Gauge, "Bytes that the module counts against its memory limit, including the memory that its allocator holds in reserve. It returns to 0 when the module is unloaded."
   refused_allocations, Counter, "Total allocations that the module refused under its memory limit."
+  limit_bytes, Gauge, "The memory limit that Envoy last set on the module through :ref:`memory_limit_bytes <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>`, or 0 when the module has none. Modules that share a name report the sum of their limits, or 0 when any of them has none."
+
+The :ref:`memory_limit_bytes
+<envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` field
+sets a memory limit that the allocator of the module enforces. Envoy passes it to the module through
+the optional ``envoy_dynamic_module_on_program_set_memory_limit`` event hook on every load whose
+configuration sets it, including a load of a module that is already loaded, before it creates any
+extension configuration of that load. The last limit that the module accepts applies, so a
+configuration update can raise or lower it, and a load without the field leaves the current limit.
+A load fails, its configuration is rejected and ``memory_limit_error`` above counts it when the
+module does not implement the hook or rejects the limit, for example because it already holds more
+memory. A module
+built with the Rust SDK enforces the limit once it passes its ``TrackingAllocator`` to
+``memory::report_memory_usage``, and a refused allocation then aborts the process unless the module
+allocates with a fallible API such as ``Vec::try_reserve``.
 
 Logging
 ---------------------------

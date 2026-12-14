@@ -60,6 +60,19 @@ Stats::Counter& refusedAllocationsCounter(Stats::Scope& scope, absl::string_view
   return Stats::Utility::counterFromElements(scope, stat_name.elements, stat_name.tags);
 }
 
+Stats::Gauge& limitBytesGauge(Stats::Scope& scope, absl::string_view module_name) {
+  const MemoryStatName stat_name(scope, MemoryLimitBytesStat, module_name);
+  return Stats::Utility::gaugeFromElements(scope, stat_name.elements,
+                                           Stats::Gauge::ImportMode::NeverImport, stat_name.tags);
+}
+
+// What the objects that share a name report together.
+struct NameTotals {
+  MemoryUsage usage{};
+  uint64_t limit_bytes{};
+  bool every_object_has_a_limit{true};
+};
+
 } // namespace
 
 MemoryStatsReporter::MemoryStatsReporter(Event::Dispatcher& main_thread_dispatcher,
@@ -92,7 +105,7 @@ void MemoryStatsReporter::startIfNeeded(
 
 void MemoryStatsReporter::report() {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
-  absl::flat_hash_map<std::string, MemoryUsage> usage_by_name;
+  absl::flat_hash_map<std::string, NameTotals> totals_by_name;
   absl::flat_hash_map<uint64_t, uint64_t> refused_allocations;
   for (const LoadedModule& module : loadedModules()) {
     const auto previous = refused_allocations_.find(module.id);
@@ -107,22 +120,27 @@ void MemoryStatsReporter::report() {
     const uint64_t refused = module.memory_usage->refused_allocations;
     const uint64_t previous_refused =
         previous == refused_allocations_.end() ? 0 : std::min(previous->second, refused);
-    MemoryUsage& usage = usage_by_name[module.info.name];
-    usage.allocated_bytes += module.memory_usage->allocated_bytes;
-    usage.refused_allocations += refused - previous_refused;
+    NameTotals& totals = totals_by_name[module.info.name];
+    totals.usage.allocated_bytes += module.memory_usage->allocated_bytes;
+    totals.usage.refused_allocations += refused - previous_refused;
+    totals.limit_bytes += module.memory_limit_bytes;
+    totals.every_object_has_a_limit =
+        totals.every_object_has_a_limit && module.memory_limit_bytes > 0;
     refused_allocations.emplace(module.id, refused);
   }
   refused_allocations_ = std::move(refused_allocations);
 
   for (const std::string& name : reported_names_) {
-    if (!usage_by_name.contains(name)) {
+    if (!totals_by_name.contains(name)) {
       allocatedBytesGauge(scope_, name).set(0);
+      limitBytesGauge(scope_, name).set(0);
     }
   }
   reported_names_.clear();
-  for (const auto& [name, usage] : usage_by_name) {
-    refusedAllocationsCounter(scope_, name).add(usage.refused_allocations);
-    allocatedBytesGauge(scope_, name).set(usage.allocated_bytes);
+  for (const auto& [name, totals] : totals_by_name) {
+    refusedAllocationsCounter(scope_, name).add(totals.usage.refused_allocations);
+    allocatedBytesGauge(scope_, name).set(totals.usage.allocated_bytes);
+    limitBytesGauge(scope_, name).set(totals.every_object_has_a_limit ? totals.limit_bytes : 0);
     reported_names_.insert(name);
   }
 }
