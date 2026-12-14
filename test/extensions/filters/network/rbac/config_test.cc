@@ -7,6 +7,7 @@
 
 #include "test/extensions/filters/common/rbac/extension_input.h"
 #include "test/mocks/server/factory_context.h"
+#include "test/test_common/test_runtime.h"
 
 #include "fmt/printf.h"
 #include "gmock/gmock.h"
@@ -16,6 +17,7 @@
 using testing::_;
 using testing::HasSubstr;
 using testing::NiceMock;
+using testing::Return;
 
 namespace Envoy {
 namespace Extensions {
@@ -72,17 +74,19 @@ private:
 
     Stats::IsolatedStoreImpl store;
     NiceMock<Server::Configuration::MockServerFactoryContext> context;
-    EXPECT_THROW(
-        std::ignore = std::make_shared<RoleBasedAccessControlFilterConfig>(
-            config, *store.rootScope(), context, ProtobufMessage::getStrictValidationVisitor()),
-        Envoy::EnvoyException);
+    EXPECT_THROW(std::ignore = std::make_shared<RoleBasedAccessControlFilterConfig>(
+                     config, *store.rootScope(), context,
+                     ProtobufMessage::getStrictValidationVisitor(),
+                     /*is_quic=*/false),
+                 Envoy::EnvoyException);
 
     config.clear_matcher();
     *config.mutable_shadow_matcher() = matcher_proto;
-    EXPECT_THROW(
-        std::ignore = std::make_shared<RoleBasedAccessControlFilterConfig>(
-            config, *store.rootScope(), context, ProtobufMessage::getStrictValidationVisitor()),
-        Envoy::EnvoyException);
+    EXPECT_THROW(std::ignore = std::make_shared<RoleBasedAccessControlFilterConfig>(
+                     config, *store.rootScope(), context,
+                     ProtobufMessage::getStrictValidationVisitor(),
+                     /*is_quic=*/false),
+                 Envoy::EnvoyException);
   }
 };
 
@@ -121,6 +125,39 @@ TEST_F(RoleBasedAccessControlNetworkFilterConfigFactoryTest, ValidMatcherProto) 
   Network::MockConnection connection;
   EXPECT_CALL(connection, addReadFilter(_));
   cb(connection);
+}
+
+TEST_F(RoleBasedAccessControlNetworkFilterConfigFactoryTest, DelayDenyRejectedOnQuicListener) {
+  envoy::extensions::filters::network::rbac::v3::RBAC config;
+  config.set_stat_prefix("stats");
+  *config.mutable_delay_deny() = ProtobufUtil::TimeUtil::MillisecondsToDuration(500);
+
+  NiceMock<Server::Configuration::MockFactoryContext> context;
+  RoleBasedAccessControlNetworkFilterConfigFactory factory;
+  EXPECT_TRUE(factory.createFilterFactoryFromProto(config, context).ok());
+
+  ON_CALL(context.listener_info_, isQuic()).WillByDefault(Return(true));
+  auto result = factory.createFilterFactoryFromProto(config, context);
+  EXPECT_FALSE(result.ok());
+  EXPECT_EQ(result.status().message(),
+            "RBAC network filter: delay_deny is not supported on QUIC listeners");
+
+  config.clear_delay_deny();
+  EXPECT_TRUE(factory.createFilterFactoryFromProto(config, context).ok());
+}
+
+TEST_F(RoleBasedAccessControlNetworkFilterConfigFactoryTest,
+       DelayDenyAcceptedOnQuicListenerWithRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.network_rbac_enforce_on_quic", "false"}});
+  envoy::extensions::filters::network::rbac::v3::RBAC config;
+  config.set_stat_prefix("stats");
+  *config.mutable_delay_deny() = ProtobufUtil::TimeUtil::MillisecondsToDuration(500);
+
+  NiceMock<Server::Configuration::MockFactoryContext> context;
+  ON_CALL(context.listener_info_, isQuic()).WillByDefault(Return(true));
+  RoleBasedAccessControlNetworkFilterConfigFactory factory;
+  EXPECT_TRUE(factory.createFilterFactoryFromProto(config, context).ok());
 }
 
 TEST_F(RoleBasedAccessControlNetworkFilterConfigFactoryTest, EmptyProto) {
@@ -241,16 +278,18 @@ TEST_F(RoleBasedAccessControlNetworkFilterConfigFactoryTest, ExtensionInput) {
         Envoy::Matcher::DataInputStage::RequestHeaders);
     EXPECT_THROW_WITH_REGEX(
         std::ignore = std::make_shared<RoleBasedAccessControlFilterConfig>(
-            config, *store.rootScope(), context, ProtobufMessage::getStrictValidationVisitor()),
+            config, *store.rootScope(), context, ProtobufMessage::getStrictValidationVisitor(),
+            /*is_quic=*/false),
         Envoy::EnvoyException,
         "RBAC network filter cannot match 'type.googleapis.com/google.protobuf.StringValue'");
   }
   {
     Filters::Common::RBAC::TestExtensionInputFactory input_factory(
         Envoy::Matcher::DataInputStage::Connection);
-    EXPECT_NO_THROW(
-        std::ignore = std::make_shared<RoleBasedAccessControlFilterConfig>(
-            config, *store.rootScope(), context, ProtobufMessage::getStrictValidationVisitor()));
+    EXPECT_NO_THROW(std::ignore = std::make_shared<RoleBasedAccessControlFilterConfig>(
+                        config, *store.rootScope(), context,
+                        ProtobufMessage::getStrictValidationVisitor(),
+                        /*is_quic=*/false));
   }
 }
 
