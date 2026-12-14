@@ -50,7 +50,7 @@ A matcher is one of:
     A list of predicates, tried in order. Each predicate is a single
     :ref:`input <envoy_v3_api_field_.xds.type.matcher.v3.Matcher.MatcherList.Predicate.SinglePredicate.input>`
     and how to match it, or ``and_matcher``, ``or_matcher`` or ``not_matcher`` of other predicates.
-    The first that matches gives the result.
+    The first that matches is used.
 :ref:`matcher_tree <envoy_v3_api_field_.xds.type.matcher.v3.Matcher.matcher_tree>`
     A single input, looked up in a map:
 
@@ -62,20 +62,28 @@ A matcher is one of:
       An :ref:`extension <arch_overview_matching_api_matchers>`, such as an IP range trie.
 
 What a match gives (:ref:`on_match <envoy_v3_api_msg_.xds.type.matcher.v3.Matcher.OnMatch>`) is
-either an action, or another matcher. If that matcher does not match, matching carries on: with
-the next predicate of a list, or the next shorter prefix of a prefix map.
+either an action, or another matcher, nested in the first.
 
-If nothing matches,
-:ref:`on_no_match <envoy_v3_api_field_.xds.type.matcher.v3.Matcher.on_no_match>` is used. Without
-it, the matcher does not match, and what that means is up to what uses it: for example, a listener
-uses its default filter chain, and a filter wrapped in ``ExtensionWithMatcher`` runs as usual.
+If nothing in a matcher matches, its
+:ref:`on_no_match <envoy_v3_api_field_.xds.type.matcher.v3.Matcher.on_no_match>` is used. If it has
+none:
+
+* A nested matcher goes back to its parent, which carries on as if it had not matched there: with the
+  next predicate of a list, or the next less specific prefix, IP range or server name of a tree, and
+  then with its own ``on_no_match``. So matching a predicate does not settle the result, unless it
+  leads to an action. To keep the parent from carrying on, give the nested matcher an
+  ``on_no_match``.
+* The outermost matcher does not match, and what that means is up to what uses it: for example, a
+  listener uses its default filter chain, and a filter wrapped in ``ExtensionWithMatcher`` runs as
+  usual.
 
 With :ref:`keep_matching <envoy_v3_api_field_.xds.type.matcher.v3.Matcher.OnMatch.keep_matching>`,
 the action is taken, but matching carries on as if it had not matched. Only some uses support it:
 others reject it.
 
-If an input's data is not available yet, such as the response headers while the request is being
-handled, matching waits until it is.
+If matching needs data that is not available yet, such as the response headers while the request is
+being handled, it stops there, without trying the predicates that follow. When there is more data, it
+starts again from the beginning: it does not carry on from where it stopped.
 
 Inputs
 ------
@@ -96,15 +104,17 @@ HTTP requests
   or its :ref:`class <envoy_v3_api_msg_type.matcher.v3.HttpResponseStatusCodeClassMatchInput>`
   (such as ``5xx``).
 * Whether the response is a :ref:`local reply <extension_envoy.matching.inputs.local_reply>`.
-* :ref:`Dynamic metadata <extension_envoy.matching.inputs.dynamic_metadata>`.
+* :ref:`Dynamic metadata <extension_envoy.matching.inputs.dynamic_metadata>`, for the
+  :ref:`metadata matcher <extension_envoy.matching.matchers.metadata_matcher>`. Other matchers are
+  not rejected with this input, but get no value from it.
 * :ref:`CEL attributes <extension_envoy.matching.inputs.cel_data_input>`, for the
   :ref:`CEL matcher <extension_envoy.matching.matchers.cel_matcher>`.
 * :ref:`Dynamic module data <envoy_v3_api_msg_extensions.matching.http.dynamic_modules.v3.HttpDynamicModuleMatchInput>`,
   for the :ref:`dynamic modules matcher <extension_envoy.matching.matchers.dynamic_modules>`, which
   only takes this input.
 * A :ref:`value from a dynamic module <envoy_v3_api_msg_extensions.matching.http.dynamic_modules.v3.DynamicModuleDataInput>`:
-  a string that your code gives, from the request and response, for any matcher, such as an
-  ``exact_match_map``.
+  a string that your code gives, from the request and response, for any matcher that takes a string,
+  such as an ``exact_match_map``.
 * The :ref:`network <extension_category_envoy.matching.network.input>` and
   :ref:`TLS <extension_category_envoy.matching.ssl.input>` inputs of the connection, except the
   transport and application protocols.
@@ -220,7 +230,8 @@ suffix, contains or regex), or with an
   `Common Expression Language <https://github.com/google/cel-spec>`_ expression of
   :ref:`CEL attributes <extension_envoy.matching.inputs.cel_data_input>`.
 * :ref:`IP <extension_envoy.matching.matchers.ip>`: whether an address is in a list of CIDR ranges.
-* :ref:`Metadata <extension_envoy.matching.matchers.metadata_matcher>`: a metadata value.
+* :ref:`Metadata <extension_envoy.matching.matchers.metadata_matcher>`: a value from the
+  :ref:`dynamic metadata <extension_envoy.matching.inputs.dynamic_metadata>` input.
 * :ref:`Runtime fraction <extension_envoy.matching.matchers.runtime_fraction>`: a fraction of
   inputs, by a hash of the input.
 * :ref:`Consistent hashing <extension_envoy.matching.matchers.consistent_hashing>`: whether a hash
@@ -248,7 +259,7 @@ For example, this predicate matches request paths with a URI template:
       "@type": type.googleapis.com/envoy.extensions.matching.input_matchers.uri_template.v3.UriTemplate
       path_template: "/api/{version}/items/{id}"
 
-A tree can look its input up with a custom matcher, for network and HTTP inputs:
+A tree can look its input up with a custom matcher:
 
 .. _extension_envoy.matching.custom_matchers.ip_range_matcher:
 
@@ -259,7 +270,7 @@ A tree can look its input up with a custom matcher, for network and HTTP inputs:
 
 * :ref:`Server names <envoy_v3_api_msg_.xds.type.matcher.v3.ServerNameMatcher>`: exact and wildcard
   domain names, tried from the most specific, so ``www.example.com``, then ``*.example.com``, then
-  ``*.com``, then ``*``.
+  ``*.com``, then ``*``. Not supported for UDP.
 
 .. _extension_envoy.matching.inputs.cel_data_input:
 
