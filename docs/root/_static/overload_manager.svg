@@ -60,6 +60,6 @@
     <text x="435" y="168" text-anchor="start">state, 0 to 1</text>
     <text x="725" y="168" text-anchor="start">state, 0 to 1</text>
     <text x="435" y="324" text-anchor="start">sent when it changes</text>
-    <text x="725" y="324" text-anchor="start">read each time</text>
+    <text x="725" y="324" text-anchor="start">read at each decision</text>
   </g>
 </svg>
