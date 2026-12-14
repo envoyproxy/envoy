@@ -171,37 +171,50 @@ void MemoryStatsReporter::report() {
   struct NameUsage {
     std::optional<uint64_t> reserved_bytes;
     uint64_t new_refused_allocations{};
-    uint64_t memory_limit_bytes{};
+    std::optional<uint64_t> memory_limit_bytes;
   };
   absl::flat_hash_map<std::string, NameUsage> usage_by_stat_name;
   for (const ModuleMemoryReport& module_report : takeModuleMemoryReports()) {
     NameUsage& usage = usage_by_stat_name[Stats::Utility::sanitizeStatsName(module_report.name)];
     if (module_report.reserved_bytes.has_value()) {
-      usage.memory_limit_bytes =
-          usage.reserved_bytes.has_value()
-              ? combineMemoryLimits(usage.memory_limit_bytes, module_report.memory_limit_bytes)
-              : module_report.memory_limit_bytes;
       usage.reserved_bytes = usage.reserved_bytes.value_or(0) + *module_report.reserved_bytes;
+    }
+    if (module_report.memory_limit_bytes.has_value()) {
+      usage.memory_limit_bytes =
+          usage.memory_limit_bytes.has_value()
+              ? combineMemoryLimits(*usage.memory_limit_bytes, *module_report.memory_limit_bytes)
+              : *module_report.memory_limit_bytes;
     }
     usage.new_refused_allocations += module_report.new_refused_allocations;
   }
 
   absl::flat_hash_set<std::string> reported_names;
+  absl::flat_hash_set<std::string> limited_names;
   for (const auto& [stat_name, usage] : usage_by_stat_name) {
-    refusedAllocationsCounter(scope_, stat_name).add(usage.new_refused_allocations);
+    if (usage.reserved_bytes.has_value() || usage.new_refused_allocations > 0) {
+      refusedAllocationsCounter(scope_, stat_name).add(usage.new_refused_allocations);
+    }
     if (usage.reserved_bytes.has_value()) {
       reservedBytesGauge(scope_, stat_name).set(*usage.reserved_bytes);
-      limitBytesGauge(scope_, stat_name).set(usage.memory_limit_bytes);
       reported_names.insert(stat_name);
+    }
+    if (usage.memory_limit_bytes.has_value()) {
+      limitBytesGauge(scope_, stat_name).set(*usage.memory_limit_bytes);
+      limited_names.insert(stat_name);
     }
   }
   for (const std::string& stat_name : reported_names_) {
     if (!reported_names.contains(stat_name)) {
       reservedBytesGauge(scope_, stat_name).set(0);
+    }
+  }
+  for (const std::string& stat_name : limited_names_) {
+    if (!limited_names.contains(stat_name)) {
       limitBytesGauge(scope_, stat_name).set(0);
     }
   }
   reported_names_ = std::move(reported_names);
+  limited_names_ = std::move(limited_names);
 }
 
 } // namespace DynamicModules

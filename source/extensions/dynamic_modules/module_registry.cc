@@ -10,6 +10,7 @@
 #include "source/extensions/dynamic_modules/abi/abi.h"
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/synchronization/mutex.h"
 
 namespace Envoy {
@@ -34,14 +35,24 @@ struct RegisteredModule {
   uint64_t applied_memory_limit_bytes{};
 };
 
+// A memory limit that a module refused to remove when its last holder released it.
+struct RetainedMemoryLimit {
+  uint64_t limit_bytes;
+  OnProgramSetMemoryLimitType on_program_set_memory_limit;
+};
+
+using ModuleKey = std::pair<const void*, std::string>;
+
 // Loads and releases can run on any thread, since the last holder of a module can release it on
 // any thread and the Hickory DNS resolver loads a static module on a worker.
 struct ModuleRegistry {
   absl::Mutex mutex;
-  absl::flat_hash_map<std::pair<const void*, std::string>, RegisteredModule>
-      modules ABSL_GUARDED_BY(mutex);
+  absl::flat_hash_map<ModuleKey, RegisteredModule> modules ABSL_GUARDED_BY(mutex);
   // The refusals of the objects released since the last report, by name.
   absl::flat_hash_map<std::string, uint64_t> released_refused_allocations ABSL_GUARDED_BY(mutex);
+  // The limits that objects which are not in modules may still enforce, since they can stay
+  // loaded, until the next registration of the object or forgetRetainedMemoryLimit().
+  absl::flat_hash_map<ModuleKey, RetainedMemoryLimit> retained_memory_limits ABSL_GUARDED_BY(mutex);
 };
 
 ModuleRegistry& moduleRegistry() { MUTABLE_CONSTRUCT_ON_FIRST_USE(ModuleRegistry); }
@@ -74,8 +85,8 @@ void registerLoadedModule(const void* handle, absl::string_view static_module_na
                           OnProgramGetMemoryUsageType on_program_get_memory_usage) {
   ModuleRegistry& registry = moduleRegistry();
   absl::MutexLock lock(registry.mutex);
-  auto [it, inserted] =
-      registry.modules.try_emplace(std::make_pair(handle, std::string(static_module_name)));
+  const ModuleKey key(handle, std::string(static_module_name));
+  auto [it, inserted] = registry.modules.try_emplace(key);
   if (inserted) {
     // A module that stayed loaded since an earlier registration keeps the refusals that were
     // counted then.
@@ -84,6 +95,13 @@ void registerLoadedModule(const void* handle, absl::string_view static_module_na
     it->second = RegisteredModule{
         std::move(description), 0, on_program_get_memory_usage,
         usage.has_value() ? std::optional<uint64_t>(usage->refused_allocations) : std::nullopt};
+    // It also keeps a limit that it refused to remove.
+    if (auto retained = registry.retained_memory_limits.find(key);
+        retained != registry.retained_memory_limits.end()) {
+      it->second.applied_memory_limit_bytes = retained->second.limit_bytes;
+      it->second.on_program_set_memory_limit = retained->second.on_program_set_memory_limit;
+      registry.retained_memory_limits.erase(retained);
+    }
   }
   ++it->second.references;
 }
@@ -105,7 +123,18 @@ void unregisterLoadedModule(const void* handle, absl::string_view static_module_
       registry.released_refused_allocations[module.description.name] += refused;
     }
   }
+  if (module.applied_memory_limit_bytes != 0) {
+    registry.retained_memory_limits.insert_or_assign(
+        it->first,
+        RetainedMemoryLimit{module.applied_memory_limit_bytes, module.on_program_set_memory_limit});
+  }
   registry.modules.erase(it);
+}
+
+void forgetRetainedMemoryLimit(const void* handle) {
+  ModuleRegistry& registry = moduleRegistry();
+  absl::MutexLock lock(registry.mutex);
+  registry.retained_memory_limits.erase(std::make_pair(handle, std::string()));
 }
 
 bool requestLoadedModuleMemoryLimit(const void* handle, absl::string_view static_module_name,
@@ -185,19 +214,30 @@ std::vector<ModuleMemoryReport> takeModuleMemoryReports() {
   ModuleRegistry& registry = moduleRegistry();
   absl::MutexLock lock(registry.mutex);
   absl::flat_hash_map<std::string, ModuleMemoryReport> reports;
+  // The combined limit of every live object of each name, and the names with an object that reports
+  // its memory or has a limit, whose reports carry it.
+  absl::flat_hash_map<std::string, uint64_t> limit_by_name;
+  absl::flat_hash_set<std::string> names_with_limit;
   for (auto& [key, module] : registry.modules) {
+    const uint64_t limit = module.applied_memory_limit_bytes;
+    if (auto [combined, first] = limit_by_name.try_emplace(module.description.name, limit);
+        !first) {
+      combined->second = combineMemoryLimits(combined->second, limit);
+    }
     const std::optional<MemoryUsage> usage =
         callOnProgramGetMemoryUsage(module.on_program_get_memory_usage);
+    if (usage.has_value() || limit != 0) {
+      names_with_limit.insert(module.description.name);
+    }
     if (!usage.has_value()) {
       continue;
     }
     ModuleMemoryReport& report = reports[module.description.name];
-    report.memory_limit_bytes =
-        report.reserved_bytes.has_value()
-            ? combineMemoryLimits(report.memory_limit_bytes, module.applied_memory_limit_bytes)
-            : module.applied_memory_limit_bytes;
     report.reserved_bytes = report.reserved_bytes.value_or(0) + usage->reserved_bytes;
     report.new_refused_allocations += takeNewRefusedAllocations(module, *usage);
+  }
+  for (const std::string& name : names_with_limit) {
+    reports[name].memory_limit_bytes = limit_by_name[name];
   }
   for (const auto& [name, refused] : registry.released_refused_allocations) {
     reports[name].new_refused_allocations += refused;

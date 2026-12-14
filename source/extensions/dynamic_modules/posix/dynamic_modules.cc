@@ -104,6 +104,7 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
           "Failed to load dynamic module: ", object_file_absolute_path.c_str(), " : ", reason));
     }
     recordSharedObjectOpened(handle, do_not_close, load_globally);
+    forgetRetainedMemoryLimit(handle);
   }
 
   DynamicModulePtr dynamic_module = std::make_unique<DynamicModule>(handle);

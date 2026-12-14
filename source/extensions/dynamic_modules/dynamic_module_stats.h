@@ -95,8 +95,10 @@ private:
 
   Stats::Scope& scope_;
   const std::chrono::milliseconds interval_;
-  // The sanitized names whose gauge the last report set.
+  // The sanitized names whose reserved bytes gauge the last report set.
   absl::flat_hash_set<std::string> reported_names_;
+  // The sanitized names whose limit gauge the last report set.
+  absl::flat_hash_set<std::string> limited_names_;
   const Event::TimerPtr timer_;
 };
 
