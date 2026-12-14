@@ -49,7 +49,7 @@ message DynamicModuleConfig {
   // The name also tags the :ref:`memory statistics <arch_overview_dynamic_modules_stats>` of the
   // module, also when ``module`` is set, so setting it keeps those series stable. The first load of
   // a module sets its tag. If not specified, the tag is the file name of the module without the
-  // ``lib`` prefix and the ``.so`` extension.
+  // ``lib`` prefix and its extension.
   //
   // .. note::
   //   There is some remaining work to make the search path configurable via command line options.
