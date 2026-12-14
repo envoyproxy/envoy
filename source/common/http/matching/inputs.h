@@ -247,8 +247,8 @@ DECLARE_FACTORY(HttpRequestQueryParamsDataInputFactory);
 
 class HttpRequestPathDataInput : public Matcher::DataInput<HttpMatchingData> {
 public:
-  HttpRequestPathDataInput(bool ignore_case, bool ensure_trailing_slash)
-      : ignore_case_(ignore_case), ensure_trailing_slash_(ensure_trailing_slash) {}
+  HttpRequestPathDataInput(bool lowercase, bool ensure_trailing_slash)
+      : lowercase_(lowercase), ensure_trailing_slash_(ensure_trailing_slash) {}
 
   Matcher::DataInputGetResult get(const HttpMatchingData& data) const override {
     const auto maybe_headers = data.requestHeaders();
@@ -261,22 +261,21 @@ public:
       return Matcher::DataInputGetResult::NoData();
     }
 
-    const absl::string_view clean_path =
+    const absl::string_view path =
         PathUtil::removeQueryAndFragment(path_entry->value().getStringView());
     const bool needs_trailing_slash =
-        ensure_trailing_slash_ && !clean_path.empty() && !absl::EndsWith(clean_path, "/");
-    const bool needs_lowercase =
-        ignore_case_ && std::any_of(clean_path.begin(), clean_path.end(), [](char c) {
-          return absl::ascii_isupper(static_cast<unsigned char>(c));
-        });
+        ensure_trailing_slash_ && !path.empty() && !absl::EndsWith(path, "/");
+    const bool needs_lowercase = lowercase_ && std::any_of(path.begin(), path.end(), [](char c) {
+                                   return absl::ascii_isupper(static_cast<unsigned char>(c));
+                                 });
     if (!needs_lowercase && !needs_trailing_slash) {
       // View into the request header map, which outlives the match evaluation.
-      return Matcher::DataInputGetResult::CreateStringView(clean_path);
+      return Matcher::DataInputGetResult::CreateStringView(path);
     }
 
     std::string result;
-    result.reserve(clean_path.size() + (needs_trailing_slash ? 1 : 0));
-    result.append(clean_path.data(), clean_path.size());
+    result.reserve(path.size() + (needs_trailing_slash ? 1 : 0));
+    result.append(path.data(), path.size());
     if (needs_trailing_slash) {
       result.push_back('/');
     }
@@ -287,7 +286,7 @@ public:
   }
 
 private:
-  const bool ignore_case_;
+  const bool lowercase_;
   const bool ensure_trailing_slash_;
 };
 
@@ -301,9 +300,9 @@ public:
     const auto& typed_config = MessageUtil::downcastAndValidate<
         const envoy::type::matcher::v3::HttpRequestPathMatchInput&>(config, validation_visitor);
 
-    return [ignore_case = typed_config.ignore_case(),
+    return [lowercase = typed_config.lowercase(),
             ensure_trailing_slash = typed_config.ensure_trailing_slash()] {
-      return std::make_unique<HttpRequestPathDataInput>(ignore_case, ensure_trailing_slash);
+      return std::make_unique<HttpRequestPathDataInput>(lowercase, ensure_trailing_slash);
     };
   }
 

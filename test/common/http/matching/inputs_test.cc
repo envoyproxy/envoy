@@ -333,7 +333,7 @@ TEST(MatchingData, HttpRequestPathDataInput) {
 
   // Request headers not available yet.
   {
-    HttpRequestPathDataInput input(/*ignore_case=*/false, /*ensure_trailing_slash=*/false);
+    HttpRequestPathDataInput input(/*lowercase=*/false, /*ensure_trailing_slash=*/false);
     const auto result = input.get(data);
     EXPECT_EQ(result.availability(), Matcher::DataAvailability::NotAvailable);
     EXPECT_EQ(result.stringData(), std::nullopt);
@@ -341,7 +341,7 @@ TEST(MatchingData, HttpRequestPathDataInput) {
 
   // Missing :path header when request headers are present.
   {
-    HttpRequestPathDataInput input(/*ignore_case=*/false, /*ensure_trailing_slash=*/false);
+    HttpRequestPathDataInput input(/*lowercase=*/false, /*ensure_trailing_slash=*/false);
     TestRequestHeaderMapImpl request_headers({{"host", "example.com"}});
     data.onRequestHeaders(request_headers);
     const auto result = input.get(data);
@@ -349,9 +349,9 @@ TEST(MatchingData, HttpRequestPathDataInput) {
     EXPECT_EQ(result.stringData(), std::nullopt);
   }
 
-  // Case-sensitive clean path strips query parameters and fragment (zero-copy view).
+  // Case-sensitive path strips query parameters and fragment (zero-copy view).
   {
-    HttpRequestPathDataInput input(/*ignore_case=*/false, /*ensure_trailing_slash=*/false);
+    HttpRequestPathDataInput input(/*lowercase=*/false, /*ensure_trailing_slash=*/false);
     TestRequestHeaderMapImpl request_headers({{":path", "/Api/V1/Items?foo=bar&baz=1#section"}});
     data.onRequestHeaders(request_headers);
     const auto result = input.get(data);
@@ -363,7 +363,7 @@ TEST(MatchingData, HttpRequestPathDataInput) {
 
   // Fragment before '?' strips from the first '#' as well.
   {
-    HttpRequestPathDataInput input(/*ignore_case=*/false, /*ensure_trailing_slash=*/false);
+    HttpRequestPathDataInput input(/*lowercase=*/false, /*ensure_trailing_slash=*/false);
     TestRequestHeaderMapImpl request_headers({{":path", "/Api/V1#section?notquery"}});
     data.onRequestHeaders(request_headers);
     const auto result = input.get(data);
@@ -372,10 +372,10 @@ TEST(MatchingData, HttpRequestPathDataInput) {
     EXPECT_EQ(result.stringData()->data(), request_headers.getPathValue().data());
   }
 
-  // Case-insensitive clean path lowercases ASCII characters (including percent-encoded hex digits),
+  // Lowercase mode converts ASCII characters (including percent-encoded hex digits) to lowercase,
   // leaves non-ASCII UTF-8 bytes untouched, and strips query/fragment.
   {
-    HttpRequestPathDataInput input(/*ignore_case=*/true, /*ensure_trailing_slash=*/false);
+    HttpRequestPathDataInput input(/*lowercase=*/true, /*ensure_trailing_slash=*/false);
     TestRequestHeaderMapImpl request_headers({{":path", "/Api/V1/%2FItems/\xC3\x89?Foo=Bar#Top"}});
     data.onRequestHeaders(request_headers);
     const auto result = input.get(data);
@@ -385,8 +385,8 @@ TEST(MatchingData, HttpRequestPathDataInput) {
 
   // Matrix parameters (';param') are preserved as part of the path.
   {
-    HttpRequestPathDataInput input(/*ignore_case=*/false, /*ensure_trailing_slash=*/false);
-    HttpRequestPathDataInput slash_input(/*ignore_case=*/false, /*ensure_trailing_slash=*/true);
+    HttpRequestPathDataInput input(/*lowercase=*/false, /*ensure_trailing_slash=*/false);
+    HttpRequestPathDataInput slash_input(/*lowercase=*/false, /*ensure_trailing_slash=*/true);
     TestRequestHeaderMapImpl request_headers({{":path", "/api;v=1/items;x=2?q=1"}});
     data.onRequestHeaders(request_headers);
     EXPECT_EQ(input.get(data).stringData().value(), "/api;v=1/items;x=2");
@@ -395,7 +395,7 @@ TEST(MatchingData, HttpRequestPathDataInput) {
 
   // ensure_trailing_slash appends '/' when missing, preserves existing '/', and handles root '/'.
   {
-    HttpRequestPathDataInput input(/*ignore_case=*/false, /*ensure_trailing_slash=*/true);
+    HttpRequestPathDataInput input(/*lowercase=*/false, /*ensure_trailing_slash=*/true);
 
     TestRequestHeaderMapImpl root_headers({{":path", "/?q=1"}});
     data.onRequestHeaders(root_headers);
@@ -420,9 +420,9 @@ TEST(MatchingData, HttpRequestPathDataInput) {
     EXPECT_EQ(input.get(data).stringData().value(), "");
   }
 
-  // Combined ignore_case + ensure_trailing_slash, including long (> SSO) paths and existing '/'.
+  // Combined lowercase + ensure_trailing_slash, including long paths and existing '/'.
   {
-    HttpRequestPathDataInput input(/*ignore_case=*/true, /*ensure_trailing_slash=*/true);
+    HttpRequestPathDataInput input(/*lowercase=*/true, /*ensure_trailing_slash=*/true);
     TestRequestHeaderMapImpl request_headers({{":path", "/ApI/V1?Query=Upper"}});
     data.onRequestHeaders(request_headers);
     EXPECT_EQ(input.get(data).stringData().value(), "/api/v1/");
@@ -463,7 +463,7 @@ TEST(MatchingData, HttpRequestPathDataInput) {
     EXPECT_EQ(factory->name(), "envoy.matching.inputs.request_path");
     EXPECT_NE(factory->createEmptyConfigProto(), nullptr);
     envoy::type::matcher::v3::HttpRequestPathMatchInput config;
-    config.set_ignore_case(true);
+    config.set_lowercase(true);
     config.set_ensure_trailing_slash(true);
     ProtobufMessage::NullValidationVisitorImpl validation_visitor;
     auto data_input = factory->createDataInputFactoryCb(config, validation_visitor)();
@@ -483,7 +483,7 @@ TEST(MatchingData, HttpRequestPathDataInputZeroCopyFastPaths) {
 
   // Case-sensitive without trailing slash normalization returns a view.
   {
-    HttpRequestPathDataInput input(/*ignore_case=*/false, /*ensure_trailing_slash=*/false);
+    HttpRequestPathDataInput input(/*lowercase=*/false, /*ensure_trailing_slash=*/false);
     TestRequestHeaderMapImpl request_headers({{":path", long_mixed_with_slash + "?q=1"}});
     data.onRequestHeaders(request_headers);
     const auto result = input.get(data);
@@ -492,9 +492,9 @@ TEST(MatchingData, HttpRequestPathDataInputZeroCopyFastPaths) {
     EXPECT_EQ(result.stringData()->data(), request_headers.getPathValue().data());
   }
 
-  // ignore_case on an already-lowercase path returns a view without allocating.
+  // lowercase on an already-lowercase path returns a view without allocating.
   {
-    HttpRequestPathDataInput input(/*ignore_case=*/true, /*ensure_trailing_slash=*/false);
+    HttpRequestPathDataInput input(/*lowercase=*/true, /*ensure_trailing_slash=*/false);
     TestRequestHeaderMapImpl request_headers({{":path", long_lower_no_slash + "?Q=UPPER"}});
     data.onRequestHeaders(request_headers);
     const auto result = input.get(data);
@@ -505,7 +505,7 @@ TEST(MatchingData, HttpRequestPathDataInputZeroCopyFastPaths) {
 
   // ensure_trailing_slash on a path already ending in '/' returns a view without allocating.
   {
-    HttpRequestPathDataInput input(/*ignore_case=*/false, /*ensure_trailing_slash=*/true);
+    HttpRequestPathDataInput input(/*lowercase=*/false, /*ensure_trailing_slash=*/true);
     TestRequestHeaderMapImpl request_headers({{":path", long_mixed_with_slash + "?q=1"}});
     data.onRequestHeaders(request_headers);
     const auto result = input.get(data);
@@ -514,9 +514,9 @@ TEST(MatchingData, HttpRequestPathDataInputZeroCopyFastPaths) {
     EXPECT_EQ(result.stringData()->data(), request_headers.getPathValue().data());
   }
 
-  // ignore_case + ensure_trailing_slash on an already-lowercase path ending in '/' returns a view.
+  // lowercase + ensure_trailing_slash on an already-lowercase path ending in '/' returns a view.
   {
-    HttpRequestPathDataInput input(/*ignore_case=*/true, /*ensure_trailing_slash=*/true);
+    HttpRequestPathDataInput input(/*lowercase=*/true, /*ensure_trailing_slash=*/true);
     TestRequestHeaderMapImpl request_headers({{":path", long_lower_with_slash + "#FRAG"}});
     data.onRequestHeaders(request_headers);
     const auto result = input.get(data);

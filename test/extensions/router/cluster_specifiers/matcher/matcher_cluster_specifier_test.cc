@@ -163,7 +163,7 @@ cluster_matcher:
                 name: envoy.matching.inputs.request_path
                 typed_config:
                   '@type': type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
-                  ignore_case: true
+                  lowercase: true
                   ensure_trailing_slash: true
               value_match:
                 prefix: "/api/"

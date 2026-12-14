@@ -1823,7 +1823,7 @@ virtual_hosts:
         name: envoy.matching.inputs.request_path
         typed_config:
           "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
-          ignore_case: false
+          lowercase: false
           ensure_trailing_slash: false
       exact_match_map:
         map:
@@ -1875,7 +1875,7 @@ virtual_hosts:
             name: envoy.matching.inputs.request_path
             typed_config:
               "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
-              ignore_case: true
+              lowercase: true
               ensure_trailing_slash: false
           exact_match_map:
             map:
@@ -1896,7 +1896,7 @@ virtual_hosts:
                 name: envoy.matching.inputs.request_path
                 typed_config:
                   "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
-                  ignore_case: false
+                  lowercase: false
                   ensure_trailing_slash: true
               prefix_match_map:
                 map:
@@ -1933,7 +1933,7 @@ virtual_hosts:
                                 name: envoy.matching.inputs.request_path
                                 typed_config:
                                   "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
-                                  ignore_case: false
+                                  lowercase: false
                                   ensure_trailing_slash: false
                               value_match:
                                 prefix: "/strict/"
@@ -1988,7 +1988,7 @@ virtual_hosts:
                     name: envoy.matching.inputs.request_path
                     typed_config:
                       "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
-                      ignore_case: true
+                      lowercase: true
                       ensure_trailing_slash: true
                   prefix_match_map:
                     map:
@@ -2013,7 +2013,7 @@ virtual_hosts:
                               name: envoy.matching.inputs.request_path
                               typed_config:
                                 "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
-                                ignore_case: false
+                                lowercase: false
                                 ensure_trailing_slash: false
                             value_match:
                               safe_regex:
@@ -2037,7 +2037,7 @@ virtual_hosts:
                             name: envoy.matching.inputs.request_path
                             typed_config:
                               "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
-                              ignore_case: false
+                              lowercase: false
                               ensure_trailing_slash: true
                           prefix_match_map:
                             map:
@@ -2225,7 +2225,7 @@ virtual_hosts:
                   name: envoy.matching.inputs.request_path
                   typed_config:
                     "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
-                    ignore_case: true
+                    lowercase: true
                 value_match:
                   prefix: "/v2"
             on_match:
