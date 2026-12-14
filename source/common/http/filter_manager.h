@@ -1368,6 +1368,9 @@ private:
 
   bool isTerminalDecoderFilter(const ActiveStreamDecoderFilter& filter) const;
 
+  // Executes any prepared local reply and disarms the request timeout on an aborted decode path.
+  void finishAbortedDecode(bool end_stream);
+
   /**
    * Called before local reply is made by the filter manager.
    * @param data the data associated with the local reply.

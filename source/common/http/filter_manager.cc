@@ -825,11 +825,7 @@ void FilterManager::decodeHeaders(ActiveStreamDecoderFilter* filter, RequestHead
         (*entry)->handle_->decodeComplete();
         state_.filter_call_state_ &= ~FilterCallState::DecodeComplete;
       }
-      executeLocalReplyIfPrepared();
-      if (end_stream && !state_.destroyed_ &&
-          !filter_manager_callbacks_.responseHeaders().has_value()) {
-        disarmRequestTimeout();
-      }
+      finishAbortedDecode(end_stream);
       return;
     }
 
@@ -863,11 +859,7 @@ void FilterManager::decodeHeaders(ActiveStreamDecoderFilter* filter, RequestHead
         ENVOY_STREAM_LOG(trace,
                          "decodeComplete filter iteration aborted due to local reply: filter={}",
                          *this, (*entry)->filter_context_.config_name);
-        executeLocalReplyIfPrepared();
-        if (end_stream && !state_.destroyed_ &&
-            !filter_manager_callbacks_.responseHeaders().has_value()) {
-          disarmRequestTimeout();
-        }
+        finishAbortedDecode(end_stream);
         return;
       }
     }
@@ -1019,11 +1011,7 @@ void FilterManager::decodeData(ActiveStreamDecoderFilter* filter, Buffer::Instan
     if (state_.decoder_filter_chain_aborted_) {
       ENVOY_STREAM_LOG(trace, "decodeData filter iteration aborted due to local reply: filter={}",
                        *this, (*entry)->filter_context_.config_name);
-      executeLocalReplyIfPrepared();
-      if (end_stream && !state_.destroyed_ &&
-          !filter_manager_callbacks_.responseHeaders().has_value()) {
-        disarmRequestTimeout();
-      }
+      finishAbortedDecode(end_stream);
       return;
     }
 
@@ -1155,10 +1143,7 @@ void FilterManager::decodeTrailers(ActiveStreamDecoderFilter* filter, RequestTra
                        "decodeTrailers filter iteration aborted due to local reply: filter={}",
                        *this, (*entry)->filter_context_.config_name);
       (*entry)->commonHandleAfterTrailersCallback(status);
-      executeLocalReplyIfPrepared();
-      if (!state_.destroyed_ && !filter_manager_callbacks_.responseHeaders().has_value()) {
-        disarmRequestTimeout();
-      }
+      finishAbortedDecode(/*end_stream=*/true);
       return;
     }
 
@@ -2637,6 +2622,14 @@ void FilterManager::resetStream(StreamResetReason reason,
 
 bool FilterManager::isTerminalDecoderFilter(const ActiveStreamDecoderFilter& filter) const {
   return !decoder_filters_.entries_.empty() && decoder_filters_.entries_.back().get() == &filter;
+}
+
+void FilterManager::finishAbortedDecode(bool end_stream) {
+  executeLocalReplyIfPrepared();
+  if (end_stream && !state_.destroyed_ &&
+      !filter_manager_callbacks_.responseHeaders().has_value()) {
+    disarmRequestTimeout();
+  }
 }
 
 void ActiveStreamFilterBase::resetStream(Http::StreamResetReason reset_reason,

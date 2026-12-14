@@ -3010,6 +3010,40 @@ TEST_F(FilterManagerDecodeLifecycleTest, AddDecodedDataFromDecodeCompleteTrigger
   }
 }
 
+// Guards that forwardRequestTrailers() does not re-enter decodeTrailers() while DecodeComplete is
+// active (e.g., when decodeComplete() injects data), so the next filter receives trailers and
+// decodeComplete() exactly once after the earlier filter's decodeComplete() returns.
+TEST_F(FilterManagerDecodeLifecycleTest, ForwardRequestTrailersSkippedDuringDecodeComplete) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.filter_manager_forward_held_trailers", "true"}});
+  auto [filter_1, filter_2] = setupTwoDecoderFilters();
+  bool filter_1_complete_finished = false;
+
+  InSequence s;
+  EXPECT_CALL(*filter_1, decodeHeaders(_, false)).WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*filter_2, decodeHeaders(_, false)).WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*filter_1, decodeTrailers(_)).WillOnce(Return(FilterTrailersStatus::Continue));
+  EXPECT_CALL(*filter_1, decodeComplete()).WillOnce([&, f1 = filter_1.get()]() {
+    Buffer::OwnedImpl extra("extra");
+    f1->callbacks_->injectDecodedDataToFilterChain(extra, false);
+    filter_1_complete_finished = true;
+  });
+  EXPECT_CALL(*filter_2, decodeData(_, false)).WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*filter_2, decodeTrailers(_)).WillOnce([&](RequestTrailerMap&) {
+    EXPECT_TRUE(filter_1_complete_finished);
+    return FilterTrailersStatus::Continue;
+  });
+  EXPECT_CALL(*filter_2, decodeComplete());
+  EXPECT_CALL(filter_manager_callbacks_, disarmRequestTimeout());
+  EXPECT_CALL(*filter_1, onDestroy());
+  EXPECT_CALL(*filter_2, onDestroy());
+
+  filter_manager_->decodeHeaders(*headers_, false);
+  sendTrailers();
+  filter_manager_->destroyFilters();
+}
+
 class FilterManagerEncodeLifecycleTest : public FilterManagerTest {
 public:
   enum class EncodePhase { Headers, Data, Trailers };
@@ -3374,6 +3408,46 @@ TEST_F(FilterManagerEncodeLifecycleTest, AddEncodedDataFromEncodeCompleteTrigger
     EXPECT_TRUE(encode_complete_called);
     filter_manager_->destroyFilters();
   }
+}
+
+// Guards that forwardResponseTrailers() does not re-enter encodeTrailers() while EncodeComplete is
+// active (e.g., when encodeComplete() injects data), so the next filter receives trailers and
+// encodeComplete() exactly once after the earlier filter's encodeComplete() returns.
+TEST_F(FilterManagerEncodeLifecycleTest, ForwardResponseTrailersSkippedDuringEncodeComplete) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.filter_manager_forward_held_trailers", "true"}});
+  auto chain = setupTwoEncoderFilters();
+  bool first_filter_complete_finished = false;
+
+  InSequence s;
+  EXPECT_CALL(*chain.first_filter, encodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*chain.second_filter, encodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(filter_manager_callbacks_, encodeHeaders(ContainsHeader(":status", "200"), false));
+  EXPECT_CALL(*chain.first_filter, encodeTrailers(_))
+      .WillOnce(Return(FilterTrailersStatus::Continue));
+  EXPECT_CALL(*chain.first_filter, encodeComplete()).WillOnce([&]() {
+    Buffer::OwnedImpl extra("extra");
+    chain.first_filter->callbacks_->injectEncodedDataToFilterChain(extra, false);
+    first_filter_complete_finished = true;
+  });
+  EXPECT_CALL(*chain.second_filter, encodeData(_, false))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(filter_manager_callbacks_, encodeData(_, false));
+  EXPECT_CALL(*chain.second_filter, encodeTrailers(_)).WillOnce([&](ResponseTrailerMap&) {
+    EXPECT_TRUE(first_filter_complete_finished);
+    return FilterTrailersStatus::Continue;
+  });
+  EXPECT_CALL(*chain.second_filter, encodeComplete());
+  EXPECT_CALL(filter_manager_callbacks_, encodeTrailers(_));
+  EXPECT_CALL(filter_manager_callbacks_, endStream());
+  EXPECT_CALL(*chain.second_filter, onDestroy());
+  EXPECT_CALL(*chain.first_filter, onDestroy());
+
+  driveEncodeThroughPhase(*chain.driver_decoder, EncodePhase::Trailers);
+  filter_manager_->destroyFilters();
 }
 
 TEST_F(FilterManagerPerFilterBufferTest, InjectedDecodedDataKeepsStreamEndStream) {
