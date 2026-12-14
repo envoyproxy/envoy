@@ -5613,7 +5613,7 @@ TEST_P(ProtocolIntegrationTest, HandleUpstreamSocketFail) {
   ASSERT_TRUE(response->waitForEndStream());
   if (upstreamProtocol() == Http::CodecType::HTTP3) {
 #ifdef WIN32
-    // QUICHE formats this error via the C runtime lookup for WSAEBADF ("Unknown error"),
+    // QUICHE formats this error via the C runtime lookup for `WSAEBADF` ("Unknown error"),
     // whereas Envoy::errorDetails uses Win32 FormatMessage.
     const std::string expected_error_description = "Unknown_error";
 #else
