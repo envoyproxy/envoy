@@ -327,10 +327,9 @@ absl::StatusOr<CertValidatorPtr> DynamicModuleCertValidatorFactory::createCertVa
   }
   // The memory limit is applied after the load, so that a module that does not accept it counts
   // memory_limit_error.
-  Envoy::Extensions::DynamicModules::ProtoDynamicModuleConfig load_config = module_config;
-  load_config.clear_memory_limit_bytes();
   auto load_result = Envoy::Extensions::DynamicModules::newDynamicModuleByConfig(
-      load_config, proto_config.validator_name());
+      Envoy::Extensions::DynamicModules::configWithoutMemoryLimit(module_config),
+      proto_config.validator_name());
   if (!load_result.ok()) {
     Envoy::Extensions::DynamicModules::incrementLoadFailure(
         context, proto_config.validator_name(),
