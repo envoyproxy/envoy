@@ -234,6 +234,11 @@ impl<A: GlobalAlloc> TrackingAllocator<A> {
   ///
   /// Returns false and keeps the current limit if the limit is larger than 2^62 bytes, or lower
   /// than the bytes already reserved, which include the credit of the other threads.
+  ///
+  /// The allocator keeps one limit. When the allocator is passed to [`report_memory_usage`] and a
+  /// configuration of the module sets `memory_limit_bytes`, Envoy sets this limit and removes it
+  /// when no configuration requests one any more, which overwrites and clears a limit that the
+  /// module sets by itself, so such a module does not call this.
   #[must_use]
   pub fn set_limit(&self, limit_bytes: NonZeroU64) -> bool {
     if limit_bytes.get() > MAX_LIMIT_BYTES {
@@ -602,17 +607,21 @@ pub trait MemoryUsageSource: Sync {
   /// thread that loads or releases the configuration, while other threads of the module may
   /// allocate.
   ///
-  /// The default returns false, for a source that does not enforce memory limits.
+  /// The default returns false, for a source that does not enforce memory limits. A source that
+  /// overrides it also overrides [`MemoryUsageSource::remove_limit`].
   fn set_limit(&self, _limit_bytes: NonZeroU64) -> bool {
     false
   }
 
   /// Removes the memory limit that Envoy set through [`MemoryUsageSource::set_limit`], when Envoy
-  /// releases the last configuration that requests one. Envoy calls it only after `set_limit`
-  /// returned true, from the thread that releases the configuration.
+  /// releases the last configuration that requests one, and returns whether the source removed
+  /// it. Envoy calls it only after `set_limit` returned true, from the thread that releases the
+  /// configuration, and logs a refusal, after which it keeps treating the limit as applied.
   ///
-  /// The default does nothing, for a source that does not enforce memory limits.
-  fn remove_limit(&self) {}
+  /// The default returns false, for a source that does not enforce memory limits.
+  fn remove_limit(&self) -> bool {
+    false
+  }
 }
 
 impl<A: GlobalAlloc + Sync> MemoryUsageSource for TrackingAllocator<A> {
@@ -637,9 +646,10 @@ impl<A: GlobalAlloc + Sync> MemoryUsageSource for TrackingAllocator<A> {
     TrackingAllocator::set_limit(self, limit_bytes)
   }
 
-  /// Calls [`TrackingAllocator::remove_limit`].
-  fn remove_limit(&self) {
-    TrackingAllocator::remove_limit(self)
+  /// Calls [`TrackingAllocator::remove_limit`], and returns true.
+  fn remove_limit(&self) -> bool {
+    TrackingAllocator::remove_limit(self);
+    true
   }
 }
 
@@ -692,10 +702,7 @@ ffi_export! {
     // Envoy passes 0 to remove the limit that it set.
     match NonZeroU64::new(limit_bytes) {
       Some(limit_bytes) => source.set_limit(limit_bytes),
-      None => {
-        source.remove_limit();
-        true
-      },
+      None => source.remove_limit(),
     }
   }
   on_panic = false
@@ -1401,7 +1408,6 @@ mod tests {
       }
     }
     assert!(!FixedSource.set_limit(limit(1 << 20)));
-    FixedSource.remove_limit();
-    assert!(FixedSource.memory_usage().is_some());
+    assert!(!FixedSource.remove_limit());
   }
 }
