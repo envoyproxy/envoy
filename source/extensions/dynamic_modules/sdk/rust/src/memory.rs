@@ -4,8 +4,9 @@
 //! allocates through it, and can refuse the allocations beyond a memory limit. A
 //! [`MemoryResourceMonitor`] reports these bytes to the overload manager through the dynamic module
 //! resource monitor, so that overload actions and load shed points can act when the module exceeds
-//! its budget. A module that passes its allocator to [`report_memory_usage`] also reports its
-//! memory and its refused allocations in the `dynamic_modules.memory` statistics of Envoy.
+//! its budget. A module that passes its allocator, or another [`MemoryUsageSource`], to
+//! [`report_memory_usage`] also reports its memory and its refused allocations in the
+//! `dynamic_modules.memory` statistics of Envoy.
 //!
 //! Only a module built as a shared object of its own can use the allocator, since all the Rust
 //! code linked into Envoy has a single global allocator.
@@ -560,42 +561,60 @@ impl<A: GlobalAlloc + Sync + 'static> ResourceMonitor for MemoryResourceMonitor<
   }
 }
 
-/// The memory usage of an allocator, as the memory usage event hook reports it.
-trait MemoryUsageSource: Sync {
-  fn memory_usage(&self) -> abi::envoy_dynamic_module_type_memory_usage;
+/// The memory that a module reports to Envoy through [`report_memory_usage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryUsage {
+  /// The bytes that the module has reserved for its allocations, which its memory limit caps. A
+  /// module without a memory limit, or one that does not reserve memory for its allocations,
+  /// reports its best count of the heap bytes that it holds.
+  pub reserved_bytes: u64,
+  /// The allocations that the module refused under its memory limit since it was loaded.
+  pub refused_allocations: u64,
 }
 
-impl<A: GlobalAlloc + Sync + 'static> MemoryUsageSource for TrackingAllocator<A> {
-  fn memory_usage(&self) -> abi::envoy_dynamic_module_type_memory_usage {
-    abi::envoy_dynamic_module_type_memory_usage {
-      // The bytes that the limit is checked against, which reach the limit when refusals start.
-      allocated_bytes: self.reserved.0.load(Ordering::Relaxed).max(0) as u64,
-      refused_allocations: self.refused_allocations.0.load(Ordering::Relaxed),
+/// A source of the memory that a module reports to Envoy through [`report_memory_usage`].
+///
+/// Envoy calls [`MemoryUsageSource::memory_usage`] through the
+/// `envoy_dynamic_module_on_program_get_memory_usage` event hook only after the program init of
+/// the module succeeded, from any thread. It calls it while it holds a process-wide lock that
+/// loading and unloading any module waits on, so it must return promptly and must not call back
+/// into Envoy.
+pub trait MemoryUsageSource: Sync {
+  /// Returns the memory of the module, or `None` when it has none to report, so that Envoy reports
+  /// nothing for the module.
+  fn memory_usage(&self) -> Option<MemoryUsage>;
+}
+
+impl<A: GlobalAlloc + Sync> MemoryUsageSource for TrackingAllocator<A> {
+  /// Returns the bytes that the allocator checks against its limit, which include the credit that
+  /// its threads hold beyond [`TrackingAllocator::allocated_bytes`] and reach the limit when the
+  /// allocator starts to refuse allocations, and the allocations that a limit refused. Returns
+  /// `None` until the allocator has counted an allocation, so that a module whose global allocator
+  /// is another one reports nothing.
+  fn memory_usage(&self) -> Option<MemoryUsage> {
+    if !self.counting.load(Ordering::Relaxed) {
+      return None;
     }
+    Some(MemoryUsage {
+      reserved_bytes: self.reserved.0.load(Ordering::Relaxed).max(0) as u64,
+      refused_allocations: self.refused_allocations.0.load(Ordering::Relaxed),
+    })
   }
 }
 
-static REPORTED_ALLOCATOR: OnceLock<&'static dyn MemoryUsageSource> = OnceLock::new();
+static REPORTED_SOURCE: OnceLock<&'static dyn MemoryUsageSource> = OnceLock::new();
 
-/// Reports the memory of `allocator` to Envoy, which sets the
-/// `dynamic_modules.memory.allocated_bytes` gauge and adds to the
-/// `dynamic_modules.memory.refused_allocations` counter of the module at each stats flush.
+/// Reports the memory of `source` to Envoy, such as the [`TrackingAllocator`] that the module
+/// declares as its global allocator. Envoy sets the `dynamic_modules.memory.reserved_bytes` gauge
+/// and adds to the `dynamic_modules.memory.refused_allocations` counter of the module from it.
 ///
 /// The SDK exports the `envoy_dynamic_module_on_program_get_memory_usage` event hook for every
 /// module, and it returns false until the module calls this, so Envoy reports nothing for a module
-/// that does not. Only the first call takes effect, so a module calls this once, for example from
-/// its program init function, with the allocator that it declares as its global allocator.
-///
-/// The event hook reports the bytes that the allocator checks against its limit, which include the
-/// credit that its threads hold beyond [`TrackingAllocator::allocated_bytes`] and reach the limit
-/// when the allocator starts to refuse allocations, and the number of allocations that a limit
-/// refused since the module was loaded. Envoy may call the event hook from any thread,
-/// concurrently, and it reads two atomic counters without blocking, allocating or calling back into
-/// Envoy.
-pub fn report_memory_usage<A: GlobalAlloc + Sync + 'static>(
-  allocator: &'static TrackingAllocator<A>,
-) {
-  let _ = REPORTED_ALLOCATOR.set(allocator);
+/// that does not. Only the first call takes effect, and a later one returns false, so a module
+/// calls this once, for example from its program init function. See [`MemoryUsageSource`] for when
+/// and how Envoy reads the source.
+pub fn report_memory_usage(source: &'static dyn MemoryUsageSource) -> bool {
+  REPORTED_SOURCE.set(source).is_ok()
 }
 
 ffi_export! {
@@ -606,10 +625,13 @@ ffi_export! {
   unsafe fn envoy_dynamic_module_on_program_get_memory_usage(
     usage: *mut abi::envoy_dynamic_module_type_memory_usage,
   ) -> bool {
-    let Some(allocator) = REPORTED_ALLOCATOR.get() else {
+    let Some(memory_usage) = REPORTED_SOURCE.get().and_then(|source| source.memory_usage()) else {
       return false;
     };
-    *usage = allocator.memory_usage();
+    *usage = abi::envoy_dynamic_module_type_memory_usage {
+      reserved_bytes: memory_usage.reserved_bytes,
+      refused_allocations: memory_usage.refused_allocations,
+    };
     true
   }
   on_panic = false
@@ -1233,7 +1255,7 @@ mod tests {
       });
     });
     assert_eq!(refused(), 4);
-    assert_eq!(allocator.memory_usage().refused_allocations, 4);
+    assert_eq!(allocator.memory_usage().unwrap().refused_allocations, 4);
   }
 
   #[test]
@@ -1242,17 +1264,22 @@ mod tests {
     static OTHER_ALLOCATOR: TrackingAllocator = TrackingAllocator::new(System);
     let _serialized = serialize_slot_tests();
     let untouched = abi::envoy_dynamic_module_type_memory_usage {
-      allocated_bytes: 7,
+      reserved_bytes: 7,
       refused_allocations: 7,
     };
     let mut usage = untouched;
-    // No other test registers an allocator.
+    // No other test registers a source.
     assert!(!unsafe { envoy_dynamic_module_on_program_get_memory_usage(&mut usage) });
     assert_eq!(usage, untouched);
 
-    report_memory_usage(&ALLOCATOR);
+    assert!(report_memory_usage(&ALLOCATOR));
     // Only the first registration takes effect.
-    report_memory_usage(&OTHER_ALLOCATOR);
+    assert!(!report_memory_usage(&OTHER_ALLOCATOR));
+    // An allocator that has counted nothing is not the global allocator of the module.
+    assert_eq!(ALLOCATOR.memory_usage(), None);
+    assert!(!unsafe { envoy_dynamic_module_on_program_get_memory_usage(&mut usage) });
+    assert_eq!(usage, untouched);
+
     assert!(ALLOCATOR.set_limit(limit(1 << 20)));
     assert!(OTHER_ALLOCATOR.set_limit(limit(4096)));
     unsafe {
@@ -1266,7 +1293,7 @@ mod tests {
       assert_eq!(
         usage,
         abi::envoy_dynamic_module_type_memory_usage {
-          allocated_bytes: 1 << 20,
+          reserved_bytes: 1 << 20,
           refused_allocations: 1,
         }
       );

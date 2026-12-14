@@ -718,9 +718,11 @@ typedef void* envoy_dynamic_module_type_load_shed_point_envoy_ptr;
  * envoy_dynamic_module_on_program_get_memory_usage.
  */
 typedef struct envoy_dynamic_module_type_memory_usage {
-  // The bytes that the module counts against its memory limit. This can exceed its live
-  // allocations by the memory its allocator holds in reserve.
-  uint64_t allocated_bytes;
+  // The bytes that the module has reserved for its allocations, which its memory limit caps. This
+  // can exceed its live allocations by the memory that its allocator holds in reserve. A module
+  // without a memory limit, or one that does not reserve memory for its allocations, reports its
+  // best count of the heap bytes that it holds.
+  uint64_t reserved_bytes;
   // The allocations that the module refused under its memory limit since it was loaded.
   uint64_t refused_allocations;
 } envoy_dynamic_module_type_memory_usage;
@@ -759,8 +761,10 @@ envoy_dynamic_module_type_abi_version_module_ptr envoy_dynamic_module_on_program
  * envoy_dynamic_module_on_program_get_memory_usage is called by Envoy to get the memory that the
  * module uses, which Envoy reports in the dynamic_modules.memory statistics.
  *
- * Optional. Returns false when the module does not track its memory. Envoy may call it from any
- * thread, concurrently. It must not block, allocate or call back into Envoy.
+ * Optional. Returns false when the module does not track its memory. Envoy calls it only after
+ * envoy_dynamic_module_on_program_init succeeded, from any thread. Envoy calls it while it holds a
+ * process-wide lock that loading and unloading any module waits on, so it must return promptly and
+ * must not call back into Envoy.
  *
  * @param usage is where the module writes its memory usage. Envoy owns it, and it is only valid
  * until this function returns.

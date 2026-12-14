@@ -77,30 +77,31 @@ bool fileContentEquals(const std::filesystem::path& path, absl::string_view expe
 
 absl::StatusOr<DynamicModulePtr>
 newDynamicModule(const std::filesystem::path& object_file_absolute_path, const bool do_not_close,
-                 const bool load_globally, absl::string_view name, absl::string_view sha256) {
+                 const bool load_globally, absl::string_view name) {
   // Windows has no equivalent of RTLD_GLOBAL: every DLL resolves its imports against the modules
   // named in its import table, so load_globally has no effect. Likewise, the loader always binds
   // imports at load time, so the RTLD_NOW / RTLD_LAZY runtime guard does not apply.
+  UNREFERENCED_PARAMETER(load_globally);
+
   const std::wstring wide_path = object_file_absolute_path.wstring();
   const std::string path_string = object_file_absolute_path.string();
-  LoadedModuleInfo info{name.empty() ? path_string : std::string(name),
-                        path_string,
-                        std::string(sha256),
-                        "",
-                        do_not_close,
-                        load_globally};
+  const std::string registry_name =
+      name.empty() ? moduleNameFromPath(object_file_absolute_path) : std::string(name);
 
   // GetModuleHandleExW without GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT returns the handle of
   // an already resident module and increments its reference count, which mirrors
   // dlopen(RTLD_NOLOAD). This avoids the duplicate call to the init function, unless it failed.
   HMODULE handle = nullptr;
   if (::GetModuleHandleExW(0, wide_path.c_str(), &handle) && handle != nullptr) {
-    if (programInitSucceeded(handle) ||
+    const bool program_init_succeeded = programInitSucceeded(handle);
+    if (program_init_succeeded ||
         !Runtime::runtimeFeatureEnabled(
             "envoy.reloadable_features.dynamic_modules_rerun_failed_program_init")) {
       DynamicModulePtr dynamic_module = std::make_unique<DynamicModule>(handle);
-      info.abi_version = programInitAbiVersion(handle);
-      dynamic_module->registerLoaded(std::move(info));
+      // A module whose program init failed is not polled for its memory.
+      if (program_init_succeeded) {
+        dynamic_module->registerLoaded(registry_name);
+      }
       return dynamic_module;
     }
   } else {
@@ -159,10 +160,10 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
     return absl::InvalidArgumentError(
         absl::StrCat("Failed to initialize dynamic module: ", path_string));
   }
+  setProgramInitSucceeded(handle, true);
   // Copy the version out of module memory right away, since the returned pointer is only
   // guaranteed valid immediately after on_program_init returns.
   const std::string module_abi_version(abi_version);
-  setProgramInitSucceeded(handle, true, module_abi_version);
   // We log a warning if the ABI version does not match exactly.
   if (module_abi_version != ENVOY_DYNAMIC_MODULES_ABI_VERSION) {
     ENVOY_LOG_TO_LOGGER(
@@ -174,8 +175,7 @@ newDynamicModule(const std::filesystem::path& object_file_absolute_path, const b
     ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), info,
                         "Dynamic module ABI version {} matched.", module_abi_version);
   }
-  info.abi_version = module_abi_version;
-  dynamic_module->registerLoaded(std::move(info));
+  dynamic_module->registerLoaded(registry_name);
   return dynamic_module;
 }
 
@@ -227,7 +227,7 @@ absl::StatusOr<DynamicModulePtr> newDynamicModuleByNameImpl(const absl::string_v
 
 absl::StatusOr<DynamicModulePtr> newDynamicModuleByName(
     const absl::string_view module_name, const bool do_not_close, const bool load_globally,
-    OptRef<Server::Configuration::CommonFactoryContext> context, absl::string_view stat_name) {
+    OptRef<Server::Configuration::ServerFactoryContext> context, absl::string_view stat_name) {
   MemoryStatsReporter::startIfNeeded(context);
   absl::StatusOr<DynamicModulePtr> result =
       newDynamicModuleByNameImpl(module_name, do_not_close, load_globally);
@@ -366,7 +366,7 @@ absl::StatusOr<DynamicModulePtr> newDynamicModuleFromBytes(const absl::string_vi
   auto temp_file_path = moduleTempPath(sha256);
   // If the module was already loaded at this path, newDynamicModule's GetModuleHandleExW check
   // returns the existing handle without re-init.
-  auto result = newDynamicModule(temp_file_path, do_not_close, load_globally, name, sha256);
+  auto result = newDynamicModule(temp_file_path, do_not_close, load_globally, name);
   if (!result.ok()) {
     // Clean up the invalid file. Removal fails if the file is still mapped by the process, which
     // is not fatal.
@@ -403,13 +403,13 @@ absl::StatusOr<DynamicModulePtr> newStaticModule(const absl::string_view module_
     ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), info,
                         "Static module ABI version {} matched.", abi_version);
   }
-  dynamic_module->registerLoaded({std::string(module_name), "", "", abi_version, false, false});
+  dynamic_module->registerLoaded(module_name);
   return dynamic_module;
 }
 
 absl::StatusOr<DynamicModuleLoadResult>
 newDynamicModuleByConfig(const ProtoDynamicModuleConfig& config, absl::string_view stat_name,
-                         OptRef<Server::Configuration::CommonFactoryContext> context,
+                         OptRef<Server::Configuration::ServerFactoryContext> context,
                          OptRef<Init::Manager> init_manager,
                          std::function<void(DynamicModulePtr)> on_loaded) {
   MemoryStatsReporter::startIfNeeded(context);
@@ -486,7 +486,7 @@ newDynamicModuleByConfig(const ProtoDynamicModuleConfig& config, absl::string_vi
       // Fall through to the fetch logic below.
     } else {
       auto dynamic_module = newDynamicModule(cached_path, config.do_not_close(),
-                                             config.load_globally(), config.name(), sha256);
+                                             config.load_globally(), config.name());
       if (dynamic_module.ok()) {
         BackgroundFetchManager::singleton(context->singletonManager())->erase(sha256);
         return DynamicModuleLoadResult{std::move(dynamic_module.value()), nullptr};
@@ -536,7 +536,8 @@ newDynamicModuleByConfig(const ProtoDynamicModuleConfig& config, absl::string_vi
       context->clusterManager(), *init_manager, config.module().remote(),
       context->mainThreadDispatcher(), context->api().randomGenerator(),
       /*allow_empty=*/true,
-      [stat_name = std::string(stat_name), sha256 = std::string(sha256), weak_state, context,
+      [stat_name = std::string(stat_name), sha256 = std::string(sha256), weak_state,
+       context = OptRef<Server::Configuration::CommonFactoryContext>(context),
        do_not_close = config.do_not_close(), load_globally = config.load_globally(),
        name = config.name()](const std::string& data) {
         auto state = weak_state.lock();
