@@ -1047,8 +1047,8 @@ modify different aspects of the server:
 .. http:get:: /dynamic_modules
 
   Lists every :ref:`dynamic module <arch_overview_dynamic_modules>` that Envoy holds loaded, as
-  JSON. Envoy registers the endpoint on the first module load of an extension that receives a server
-  factory context, and it lists the modules of every extension. A module whose
+  JSON. Envoy registers the endpoint once the server runs, after it first loads a module on its main
+  thread, and it lists the modules of every extension. A module whose
   ``envoy_dynamic_module_on_program_init`` failed is not listed. Each entry of ``modules``, sorted
   by ``name`` and then ``path``, has these fields:
 
@@ -1071,10 +1071,12 @@ modify different aspects of the server:
   * ``memory``: only for a module that reports its memory through the optional
     ``envoy_dynamic_module_on_program_get_memory_usage`` event hook. ``reserved_bytes`` and
     ``refused_allocations`` are what the module reports at the time of the request, where
-    ``refused_allocations`` counts the allocations that the module refused since it was loaded, and
-    ``limit_bytes`` is the :ref:`memory_limit_bytes
-    <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` that
-    the module accepted last, or 0 when it has none.
+    ``refused_allocations`` counts the allocations that the module refused since the process first
+    loaded it. ``limit_bytes`` is the memory limit that Envoy applied to the module from
+    :ref:`memory_limit_bytes
+    <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>`, the
+    strictest that the configurations holding the module request, or 0 when Envoy applied none. A
+    limit that the module sets by itself is not reflected.
 
   Example response, formatted here for reading:
 
