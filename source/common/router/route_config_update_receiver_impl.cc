@@ -62,7 +62,7 @@ ConfigTraitsImpl::createConfig(const Protobuf::Message& rc,
 
 absl::Status RouteConfigUpdateReceiverImpl::onRdsUpdate(const Protobuf::Message& rc,
                                                         const std::string& version_info) {
-  std::optional<Rds::ChangedConfig> changed = base_.changedConfigHashes(rc);
+  std::optional<Rds::ChangedConfig> changed = base_.changedConfig(rc);
   if (!changed.has_value()) {
     // The route configuration is unchanged, so there is nothing to build, warm up or publish. An
     // update that is still warming up is deliberately left alone.
@@ -71,12 +71,20 @@ absl::Status RouteConfigUpdateReceiverImpl::onRdsUpdate(const Protobuf::Message&
   ASSERT(Envoy::Protobuf::DynamicCastMessage<envoy::config::route::v3::RouteConfiguration>(&rc));
   const auto& route_config = static_cast<const envoy::config::route::v3::RouteConfiguration&>(rc);
   const bool has_vhds = route_config.has_vhds();
+  const bool reuse_serialized =
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.rds_reuse_serialized_route_config");
 
   uint64_t new_vhds_config_hash = 0ul;
   std::unique_ptr<VirtualHostMap> rds_virtual_hosts;
-  // Only deep-copy RouteConfiguration when VHDS virtual hosts must be merged into it.
-  std::unique_ptr<envoy::config::route::v3::RouteConfiguration> merged_route_config;
+  // Only deep-copy RouteConfiguration when VHDS virtual hosts must be merged into it (or when
+  // the runtime guard is disabled).
+  std::unique_ptr<envoy::config::route::v3::RouteConfiguration> copied_route_config;
   const envoy::config::route::v3::RouteConfiguration* effective_route_config = &route_config;
+  if (!reuse_serialized) {
+    copied_route_config =
+        std::make_unique<envoy::config::route::v3::RouteConfiguration>(route_config);
+    effective_route_config = copied_route_config.get();
+  }
   if (has_vhds) {
     // Exclude wait_for_warm_on_init from the subscription hash: vhds_configuration_changed only
     // gates post-initialization subscription replacement, where initial warming has already
@@ -93,11 +101,13 @@ absl::Status RouteConfigUpdateReceiverImpl::onRdsUpdate(const Protobuf::Message&
     }
     if (vhds_virtual_hosts_ != nullptr && !vhds_virtual_hosts_->empty()) {
       // If there are vhosts supplied by VHDS, merge them with RDS vhosts.
-      merged_route_config =
-          std::make_unique<envoy::config::route::v3::RouteConfiguration>(route_config);
+      if (copied_route_config == nullptr) {
+        copied_route_config =
+            std::make_unique<envoy::config::route::v3::RouteConfiguration>(route_config);
+        effective_route_config = copied_route_config.get();
+      }
       rebuildRouteConfigVirtualHosts(*rds_virtual_hosts, *vhds_virtual_hosts_,
-                                     *merged_route_config);
-      effective_route_config = merged_route_config.get();
+                                     *copied_route_config);
     }
   }
 
@@ -147,7 +157,7 @@ absl::Status RouteConfigUpdateReceiverImpl::onRdsUpdate(const Protobuf::Message&
   // The new route configuration and VHDS subscription have been built without error, now we can
   // update the state and start warming up.
   Protobuf::Any route_config_any;
-  if (merged_route_config == nullptr) {
+  if (copied_route_config == nullptr) {
     MessageUtil::packFromSerialized(route_config_any, *effective_route_config,
                                     std::move(changed->serialized));
   } else {

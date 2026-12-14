@@ -1935,6 +1935,140 @@ TEST_P(McpFilterIntegrationTest, PerRouteOverrideInheritsClearRouteCache) {
   EXPECT_EQ("catch-all", response2->body());
 }
 
+// Trailing JSON-RPC object in a second chunk must be rejected before reaching upstream in
+// REJECT_NO_MCP mode.
+TEST_P(McpFilterIntegrationTest, TrailingSecondJsonObjectRejectedInRejectMode) {
+  initializeFilter(R"EOF(
+    name: envoy.filters.http.mcp
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.mcp.v3.Mcp
+      traffic_mode: REJECT_NO_MCP
+  )EOF");
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  const std::string benign = R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})";
+  const std::string smuggled =
+      "\n"
+      R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete_all"}})";
+
+  auto encoder_decoder = codec_client_->startRequest(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":path", "/mcp"},
+                                     {":scheme", "http"},
+                                     {":authority", "host"},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}});
+  auto& encoder = encoder_decoder.first;
+  auto response = std::move(encoder_decoder.second);
+
+  codec_client_->sendData(encoder, benign, false);
+  codec_client_->sendData(encoder, smuggled, true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("400", response->headers().getStatusValue());
+  test_server_->waitForCounter("http.config_test.mcp.invalid_json", testing::Eq(1));
+}
+
+// Trailing JSON-RPC object in a second chunk must withhold object #1's metadata in PASS_THROUGH
+// mode so downstream filters do not see benign attributes from only the first object.
+TEST_P(McpFilterIntegrationTest, TrailingSecondJsonObjectWithholdsMetadataInPassThroughMode) {
+  config_helper_.prependFilter(R"EOF(
+    name: envoy.filters.http.mcp
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.mcp.v3.Mcp
+      traffic_mode: PASS_THROUGH
+      request_storage_mode: DYNAMIC_METADATA
+  )EOF");
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        auto* hdr = hcm.mutable_route_config()->mutable_request_headers_to_add()->Add();
+        hdr->mutable_header()->set_key("x-observed-mcp-method");
+        hdr->mutable_header()->set_value("%DYNAMIC_METADATA(envoy.filters.http.mcp:method)%");
+      });
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  const std::string benign = R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})";
+  const std::string smuggled =
+      "\n"
+      R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete_all"}})";
+
+  auto encoder_decoder = codec_client_->startRequest(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":path", "/mcp"},
+                                     {":scheme", "http"},
+                                     {":authority", "host"},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}});
+  auto& encoder = encoder_decoder.first;
+  auto response = std::move(encoder_decoder.second);
+
+  codec_client_->sendData(encoder, benign, false);
+  codec_client_->sendData(encoder, smuggled, true);
+
+  waitForNextUpstreamRequest();
+  EXPECT_EQ(benign + smuggled, upstream_request_->body().toString());
+  auto observed = upstream_request_->headers().get(Http::LowerCaseString("x-observed-mcp-method"));
+  if (!observed.empty()) {
+    EXPECT_TRUE(observed[0]->value().getStringView().empty());
+  }
+
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  test_server_->waitForCounter("http.config_test.mcp.invalid_json", testing::Eq(1));
+}
+
+// Trailing whitespace after the root JSON object in a separate chunk must still succeed.
+TEST_P(McpFilterIntegrationTest, TrailingWhitespaceChunkSucceeds) {
+  config_helper_.prependFilter(R"EOF(
+    name: envoy.filters.http.mcp
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.mcp.v3.Mcp
+      traffic_mode: REJECT_NO_MCP
+      request_storage_mode: DYNAMIC_METADATA
+  )EOF");
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        auto* hdr = hcm.mutable_route_config()->mutable_request_headers_to_add()->Add();
+        hdr->mutable_header()->set_key("x-observed-mcp-method");
+        hdr->mutable_header()->set_value("%DYNAMIC_METADATA(envoy.filters.http.mcp:method)%");
+      });
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  const std::string body = R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})";
+  const std::string ws = "\r\n  \t";
+
+  auto encoder_decoder = codec_client_->startRequest(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":path", "/mcp"},
+                                     {":scheme", "http"},
+                                     {":authority", "host"},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}});
+  auto& encoder = encoder_decoder.first;
+  auto response = std::move(encoder_decoder.second);
+
+  codec_client_->sendData(encoder, body, false);
+  codec_client_->sendData(encoder, ws, true);
+
+  waitForNextUpstreamRequest();
+  EXPECT_EQ(body + ws, upstream_request_->body().toString());
+  auto observed = upstream_request_->headers().get(Http::LowerCaseString("x-observed-mcp-method"));
+  ASSERT_FALSE(observed.empty());
+  EXPECT_EQ("tools/list", observed[0]->value().getStringView());
+
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+}
+
 } // namespace
 } // namespace Mcp
 } // namespace HttpFilters

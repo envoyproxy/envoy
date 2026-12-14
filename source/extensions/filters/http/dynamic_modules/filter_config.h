@@ -109,8 +109,10 @@ public:
   // The corresponding in-module configuration.
   envoy_dynamic_module_type_http_filter_config_module_ptr in_module_config_ = nullptr;
 
-  // The function pointers for the module related to the HTTP filter. All of them are resolved
-  // during the construction of the config and made sure they are not nullptr after that.
+  // The function pointers for the module related to the HTTP filter. The required ones are resolved
+  // during the construction of the config and made sure they are not nullptr after that, except
+  // for the hooks the configuration disables. Those are nullptr, and the filter answers them
+  // without calling the module. See envoy_dynamic_module_callback_http_filter_config_disable_hooks.
 
   OnHttpConfigDestroyType on_http_filter_config_destroy_ = nullptr;
   OnHttpFilterNewType on_http_filter_new_ = nullptr;
@@ -172,6 +174,17 @@ public:
   // freeze rather than a stale ``false``.
   std::atomic<bool> secret_subscription_frozen_{false};
 
+  // Set by the factory once ``envoy_dynamic_module_on_http_filter_config_new`` has returned, after
+  // which ``disableHooks`` refuses to disable more hooks. Uses the same release/acquire contract as
+  // ``stat_creation_frozen_`` above. The factory then reads ``disabled_hooks_`` once and clears the
+  // hooks it names, before the configuration reaches any worker.
+  std::atomic<bool> hook_disabling_frozen_{false};
+
+  // The hooks that ``disableHooks`` disabled, as a set of
+  // ``envoy_dynamic_module_type_http_filter_skippable_hook`` bits. Written only before
+  // ``hook_disabling_frozen_`` is set, and then read once by the factory.
+  uint64_t disabled_hooks_ = 0;
+
   // The init manager to register dynamic secret subscriptions with, so that a listener does not
   // start serving before its secrets have been delivered. Only valid while the module's
   // ``config_new`` hook is running: the referenced init manager belongs to the filter chain factory
@@ -202,6 +215,18 @@ public:
    * @return a 1-based ID that can be passed to ``getGenericSecretById``, or 0 on failure.
    */
   size_t subscribeGenericSecret(absl::string_view name, absl::string_view sds_config_source);
+
+  /**
+   * Adds hooks to those that Envoy does not call for the filters of this configuration.
+   *
+   * This is only callable during ``envoy_dynamic_module_on_http_filter_config_new``, since the
+   * factory applies the set once that hook returns, before any worker can create a filter.
+   *
+   * @param hooks the set of ``envoy_dynamic_module_type_http_filter_skippable_hook`` bits.
+   * @return true if the hooks are disabled, false if none of them is, when called after the
+   * configuration was created or when the set holds a bit this Envoy does not define.
+   */
+  bool disableHooks(uint64_t hooks);
 
   /**
    * @param id the ID previously returned by ``subscribeGenericSecret``.

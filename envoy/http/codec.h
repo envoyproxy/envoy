@@ -625,6 +625,10 @@ struct Http1Settings {
   // If false, only methods from a hard-coded list of known methods are accepted.
   // Only implemented in BalsaParser. http-parser only accepts known methods.
   bool allow_custom_methods_{false};
+
+  // If true, a message whose headers or trailers use obsolete line folding is rejected. If false,
+  // the folded lines are joined into one value. Only implemented in BalsaParser.
+  bool reject_obsolete_line_folding_{false};
 };
 
 /**

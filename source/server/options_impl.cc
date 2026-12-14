@@ -158,6 +158,10 @@ OptionsImpl::OptionsImpl(std::vector<std::string> args,
   TCLAP::ValueArg<uint32_t> file_flush_min_size_kb("", "file-flush-min-size-kb",
                                                    "Minimum size in KB for log flushing", false, 64,
                                                    "uint32_t", cmd);
+  TCLAP::ValueArg<uint64_t> file_buffer_max_size_kb(
+      "", "file-buffer-max-size-kb",
+      "Maximum size in KB of the buffer of each log file, 0 for unlimited", false, 0, "uint64_t",
+      cmd);
   TCLAP::ValueArg<uint32_t> drain_time_s("", "drain-time-s",
                                          "Hot restart and LDS removal drain time in seconds", false,
                                          600, "uint32_t", cmd);
@@ -316,6 +320,13 @@ OptionsImpl::OptionsImpl(std::vector<std::string> args,
   service_zone_ = service_zone.getValue();
   file_flush_interval_msec_ = std::chrono::milliseconds(file_flush_interval_msec.getValue());
   file_flush_min_size_kb_ = file_flush_min_size_kb.getValue();
+  file_buffer_max_size_kb_ = file_buffer_max_size_kb.getValue();
+  if (file_buffer_max_size_kb_ > 0 && file_buffer_max_size_kb_ <= file_flush_min_size_kb_) {
+    throw MalformedArgvException(
+        fmt::format("error: --file-buffer-max-size-kb ({}) must be 0 (unlimited) or greater than "
+                    "--file-flush-min-size-kb ({})",
+                    file_buffer_max_size_kb_, file_flush_min_size_kb_));
+  }
   drain_time_ = std::chrono::seconds(drain_time_s.getValue());
   parent_shutdown_time_ = std::chrono::seconds(parent_shutdown_time_s.getValue());
   socket_path_ = socket_path.getValue();
@@ -458,6 +469,8 @@ Server::CommandLineOptionsPtr OptionsImpl::toCommandLineOptions() const {
   }
   command_line_options->mutable_file_flush_interval()->MergeFrom(
       Protobuf::util::TimeUtil::MillisecondsToDuration(fileFlushIntervalMsec().count()));
+  command_line_options->set_file_flush_min_size(fileFlushMinSizeKB());
+  command_line_options->set_file_buffer_max_size(fileBufferMaxSizeKB());
 
   command_line_options->mutable_drain_time()->MergeFrom(
       Protobuf::util::TimeUtil::SecondsToDuration(drainTime().count()));

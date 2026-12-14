@@ -5,6 +5,7 @@
 #include "source/common/common/hash.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/rds/util.h"
+#include "source/common/runtime/runtime_features.h"
 
 namespace Envoy {
 namespace Rds {
@@ -116,7 +117,7 @@ void RouteConfigUpdateReceiverImpl::updateState(
 }
 
 std::optional<ChangedConfig>
-RouteConfigUpdateReceiverImpl::changedConfigHashes(const Protobuf::Message& rc) {
+RouteConfigUpdateReceiverImpl::changedConfig(const Protobuf::Message& rc) {
   ConfigHashes& last_config_hashes = warming_state_.last_config_hashes_.has_value()
                                          ? *warming_state_.last_config_hashes_
                                          : last_config_hashes_;
@@ -142,14 +143,18 @@ RouteConfigUpdateReceiverImpl::changedConfigHashes(const Protobuf::Message& rc) 
 // Rds::RouteConfigUpdateReceiver
 absl::Status RouteConfigUpdateReceiverImpl::onRdsUpdate(const Protobuf::Message& rc,
                                                         const std::string& version_info) {
-  std::optional<ChangedConfig> changed = changedConfigHashes(rc);
+  std::optional<ChangedConfig> changed = changedConfig(rc);
   if (!changed.has_value()) {
     // The route configuration is unchanged, so there is nothing to build, warm up or publish. An
     // update that is still warming up is deliberately left alone.
     return absl::OkStatus();
   }
 
-  updateConfig(rc, changed->hashes, version_info, std::move(changed->serialized));
+  const bool reuse_serialized =
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.rds_reuse_serialized_route_config");
+  updateConfig(rc, changed->hashes, version_info,
+               reuse_serialized ? std::optional<std::string>(std::move(changed->serialized))
+                                : std::nullopt);
   startWarming();
   return absl::OkStatus();
 }

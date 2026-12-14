@@ -76,11 +76,72 @@ public:
     auto fs_value =
         filter_manager_->streamInfo().filterState()->getDataReadOnly<LocalReplyOwnerObject>(
             LocalReplyFilterStateKey);
+    EXPECT_EQ(fs_value->filterConfigName(), expected_name);
     EXPECT_EQ(fs_value->serializeAsString(), expected_name);
 
     auto expected = std::make_unique<Protobuf::StringValue>();
     expected->set_value(expected_name);
     EXPECT_TRUE(MessageDifferencer::Equals(*(fs_value->serializeAsProto()), *expected));
+  }
+
+  // Sends a local reply to a request that carries a gRPC content type but uses the given method,
+  // and checks whether the reply is gRPC-style (trailers-only 200 with grpc-status) or plain HTTP.
+  void runGrpcContentTypeLocalReplyTest(const std::string& method,
+                                        bool grpc_local_reply_requires_post,
+                                        bool expect_grpc_reply) {
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues({{"envoy.reloadable_features.grpc_local_reply_requires_post",
+                                 grpc_local_reply_requires_post ? "true" : "false"}});
+    initialize();
+
+    std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
+    EXPECT_CALL(*filter, decodeHeaders(_, true))
+        .WillRepeatedly([&](RequestHeaderMap&, bool) -> FilterHeadersStatus {
+          filter->callbacks_->sendLocalReply(Code::ServiceUnavailable, "no healthy upstream",
+                                             nullptr, std::nullopt, "details");
+          return FilterHeadersStatus::StopIteration;
+        });
+
+    EXPECT_CALL(filter_factory_, createFilterChain(_))
+        .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+          auto factory = createDecoderFilterFactoryCb(filter);
+          callbacks.setFilterConfigName("configName1");
+          factory(callbacks);
+          return true;
+        });
+
+    RequestHeaderMapPtr request_headers{
+        new TestRequestHeaderMapImpl{{":authority", "host"},
+                                     {":path", "/"},
+                                     {":method", method},
+                                     {"content-type", "application/grpc"}}};
+    ON_CALL(filter_manager_callbacks_, requestHeaders())
+        .WillByDefault(Return(makeOptRef(*request_headers)));
+
+    filter_manager_->createDownstreamFilterChain();
+    filter_manager_->requestHeadersInitialized();
+
+    EXPECT_CALL(local_reply_, rewrite(_, _, _, _, _, _));
+    EXPECT_CALL(filter_manager_callbacks_, setResponseHeaders_(_))
+        .WillOnce([expect_grpc_reply](auto& response_headers) {
+          if (expect_grpc_reply) {
+            EXPECT_EQ("200", response_headers.getStatusValue());
+            EXPECT_THAT(response_headers,
+                        ContainsHeader(Http::Headers::get().ContentType, "application/grpc"));
+            EXPECT_THAT(response_headers, ContainsHeader(Http::Headers::get().GrpcStatus, "14"));
+          } else {
+            EXPECT_EQ("503", response_headers.getStatusValue());
+            EXPECT_THAT(response_headers,
+                        ContainsHeader(Http::Headers::get().ContentType, "text/plain"));
+            EXPECT_EQ(nullptr, response_headers.GrpcStatus());
+          }
+        });
+    EXPECT_CALL(filter_manager_callbacks_, encodeHeaders(_, _));
+    EXPECT_CALL(filter_manager_callbacks_, endStream());
+
+    filter_manager_->decodeHeaders(*request_headers, true);
+
+    filter_manager_->destroyFilters();
   }
 
   void runSendDirectLocalReplySavedResponseMetadataTest(bool flush_saved_response_metadata) {
@@ -242,6 +303,7 @@ TEST_F(FilterManagerTest, SidestreamWatermarksSeparatedFromEncoderFilterWatermar
   decoder_filter->callbacks_->addSidestreamWatermarkCallbacks(sidestream_callbacks);
 
   EXPECT_FALSE(filter_manager_->aboveHighWatermark());
+  EXPECT_FALSE(decoder_filter->callbacks_->downstreamAboveHighWatermark());
 
   // Encoder filter high watermark: only downstream_callbacks should be notified;
   // sidestream_callbacks must NOT be notified.
@@ -249,6 +311,7 @@ TEST_F(FilterManagerTest, SidestreamWatermarksSeparatedFromEncoderFilterWatermar
   EXPECT_CALL(sidestream_callbacks, onAboveWriteBufferHighWatermark()).Times(0);
   filter_manager_->callEncoderFilterHighWatermarkCallbacks();
   EXPECT_TRUE(filter_manager_->aboveHighWatermark());
+  EXPECT_FALSE(decoder_filter->callbacks_->downstreamAboveHighWatermark());
 
   // True downstream high watermark: both downstream_callbacks and sidestream_callbacks should be
   // notified.
@@ -256,6 +319,7 @@ TEST_F(FilterManagerTest, SidestreamWatermarksSeparatedFromEncoderFilterWatermar
   EXPECT_CALL(sidestream_callbacks, onAboveWriteBufferHighWatermark());
   filter_manager_->callHighWatermarkCallbacks();
   EXPECT_TRUE(filter_manager_->aboveHighWatermark());
+  EXPECT_TRUE(decoder_filter->callbacks_->downstreamAboveHighWatermark());
 
   // True downstream low watermark: both downstream_callbacks and sidestream_callbacks should be
   // notified.
@@ -263,6 +327,7 @@ TEST_F(FilterManagerTest, SidestreamWatermarksSeparatedFromEncoderFilterWatermar
   EXPECT_CALL(sidestream_callbacks, onBelowWriteBufferLowWatermark());
   filter_manager_->callLowWatermarkCallbacks();
   EXPECT_TRUE(filter_manager_->aboveHighWatermark());
+  EXPECT_FALSE(decoder_filter->callbacks_->downstreamAboveHighWatermark());
 
   // Encoder filter low watermark: only downstream_callbacks should be notified;
   // sidestream_callbacks must NOT be notified.
@@ -270,6 +335,7 @@ TEST_F(FilterManagerTest, SidestreamWatermarksSeparatedFromEncoderFilterWatermar
   EXPECT_CALL(sidestream_callbacks, onBelowWriteBufferLowWatermark()).Times(0);
   filter_manager_->callEncoderFilterLowWatermarkCallbacks();
   EXPECT_FALSE(filter_manager_->aboveHighWatermark());
+  EXPECT_FALSE(decoder_filter->callbacks_->downstreamAboveHighWatermark());
 
   // Clean up
   decoder_filter->callbacks_->removeDownstreamWatermarkCallbacks(downstream_callbacks);
@@ -476,6 +542,31 @@ TEST_F(FilterManagerTest, RequestHeadersOrResponseHeadersAccess) {
   filter_manager_->destroyFilters();
 }
 
+TEST_F(FilterManagerTest, SendLocalReplyToPostWithGrpcContentTypeIsGrpc) {
+  runGrpcContentTypeLocalReplyTest("POST", /*grpc_local_reply_requires_post=*/true,
+                                   /*expect_grpc_reply=*/true);
+}
+
+// A request with a gRPC content type but a method other than POST is not a gRPC request
+// (https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md), so it gets an ordinary HTTP
+// local reply rather than a trailers-only 200 that an HTTP cache could store. See
+// https://github.com/envoyproxy/envoy/issues/48070.
+TEST_F(FilterManagerTest, SendLocalReplyToGetWithGrpcContentTypeIsNotGrpc) {
+  runGrpcContentTypeLocalReplyTest("GET", /*grpc_local_reply_requires_post=*/true,
+                                   /*expect_grpc_reply=*/false);
+}
+
+TEST_F(FilterManagerTest, SendLocalReplyToHeadWithGrpcContentTypeIsNotGrpc) {
+  runGrpcContentTypeLocalReplyTest("HEAD", /*grpc_local_reply_requires_post=*/true,
+                                   /*expect_grpc_reply=*/false);
+}
+
+// With the runtime guard disabled the legacy gRPC-style reply is produced for any method.
+TEST_F(FilterManagerTest, SendLocalReplyToGetWithGrpcContentTypeIsGrpcWhenPostNotRequired) {
+  runGrpcContentTypeLocalReplyTest("GET", /*grpc_local_reply_requires_post=*/false,
+                                   /*expect_grpc_reply=*/true);
+}
+
 // Verifies that the local reply persists the gRPC classification even if the request headers are
 // modified.
 TEST_F(FilterManagerTest, SendLocalReplyDuringDecodingGrpcClassiciation) {
@@ -496,7 +587,7 @@ TEST_F(FilterManagerTest, SendLocalReplyDuringDecodingGrpcClassiciation) {
   RequestHeaderMapPtr grpc_headers{
       new TestRequestHeaderMapImpl{{":authority", "host"},
                                    {":path", "/"},
-                                   {":method", "GET"},
+                                   {":method", "POST"},
                                    {"content-type", "application/grpc"}}};
 
   ON_CALL(filter_manager_callbacks_, requestHeaders())
@@ -572,7 +663,7 @@ TEST_F(FilterManagerTest, SendLocalReplyDuringEncodingGrpcClassiciation) {
   RequestHeaderMapPtr grpc_headers{
       new TestRequestHeaderMapImpl{{":authority", "host"},
                                    {":path", "/"},
-                                   {":method", "GET"},
+                                   {":method", "POST"},
                                    {"content-type", "application/grpc"}}};
 
   ON_CALL(filter_manager_callbacks_, requestHeaders())
@@ -6632,6 +6723,18 @@ TEST_F(BaseFilterManagerTest, DeferredLocalReplyScopeResetStreamDropsPreparedRep
     filter_2_->callbacks_->resetStream(StreamResetReason::LocalReset, "");
   }
   destroyFiltersNow();
+}
+
+// Verify filterConfigName() exposes a zero-copy view of the underlying filter config name.
+TEST(LocalReplyOwnerObjectTest, FilterConfigName) {
+  constexpr absl::string_view kFilterConfigName = "envoy.filters.http.custom";
+  const LocalReplyOwnerObject owner(kFilterConfigName);
+  EXPECT_EQ(owner.filterConfigName(), kFilterConfigName);
+  EXPECT_EQ(owner.filterConfigName().data(), kFilterConfigName.data());
+  EXPECT_EQ(owner.serializeAsString(), kFilterConfigName);
+
+  const LocalReplyOwnerObject empty_owner("");
+  EXPECT_TRUE(empty_owner.filterConfigName().empty());
 }
 
 } // namespace
