@@ -1,10 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 520" font-family="Arial, Helvetica, sans-serif" font-size="14" text-anchor="middle">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 520" font-family="Arial, Helvetica, sans-serif" font-size="16" text-anchor="middle">
   <title>Overload manager: from resource monitors on the main thread to actions on the workers</title>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto">
       <path d="M0 0L10 5L0 10z" fill="#434343"/>
     </marker>
   </defs>
+
+  <!-- So that the labels can be read in the dark theme too -->
+  <rect width="880" height="520" rx="16" fill="#fff"/>
 
   <!-- Threads -->
   <g stroke="#757575">
@@ -13,7 +16,7 @@
     <rect x="18" y="358" width="844" height="144" rx="16" fill="#fff2cc"/>
     <rect x="10" y="350" width="844" height="144" rx="16" fill="#fff2cc"/>
   </g>
-  <g font-size="16" font-weight="bold" text-anchor="start">
+  <g font-size="18" font-weight="bold" text-anchor="start">
     <text x="30" y="40">Main thread</text>
     <text x="30" y="380">Worker threads</text>
   </g>
@@ -35,7 +38,7 @@
     <text x="425" y="420">Act on the state</text>
     <text x="715" y="420">Shed load, or not</text>
   </g>
-  <g font-size="12">
+  <g font-size="14">
     <text x="125" y="111">such as heap or CPU</text>
     <text x="425" y="111">compare it with thresholds</text>
     <text x="425" y="251">highest state of their triggers</text>
@@ -54,7 +57,7 @@
     <path d="M425 270V388"/>
     <path d="M715 270V388"/>
   </g>
-  <g font-size="12">
+  <g font-size="14">
     <text x="264" y="72">pressure</text>
     <text x="264" y="87">0 to 1</text>
     <text x="435" y="168" text-anchor="start">state, 0 to 1</text>

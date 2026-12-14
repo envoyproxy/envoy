@@ -26,7 +26,7 @@ Load shed points
     headers, also has triggers, and sheds load there, with a probability of their state.
 
 .. image:: /_static/overload_manager.svg
-   :width: 80%
+   :width: 100%
    :align: center
    :alt: On the main thread, resource monitors give triggers the pressure, and triggers give actions
          and load shed points a state. Worker threads act on it.
