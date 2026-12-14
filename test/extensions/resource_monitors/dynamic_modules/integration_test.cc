@@ -23,6 +23,8 @@ constexpr char MemoryAllocatedBytesStat[] =
     "dynamic_modules.memory.allocated_bytes.module_name.memory_tracking_integration_test";
 constexpr char MemoryRefusedAllocationsStat[] =
     "dynamic_modules.memory.refused_allocations.module_name.memory_tracking_integration_test";
+constexpr char GoMemoryAllocatedBytesStat[] =
+    "dynamic_modules.memory.allocated_bytes.module_name.memory_usage_integration_test";
 
 class DynamicModuleResourceMonitorIntegrationTest
     : public testing::TestWithParam<Network::Address::IpVersion>,
@@ -99,12 +101,9 @@ resource_monitors:
     codec_client_->close();
   }
 
-  // Monitors the memory of the given module with the given configuration of its memory monitor.
-  // The HTTP filter of the same module answers every request, so that the filters and the resource
-  // monitor share the module and its allocator. Statistics flush every 100 ms, which also refreshes
-  // the dynamic_modules.memory statistics.
-  void initializeMemoryMonitor(const std::string& module_name,
-                               const std::string& resource_monitor_config) {
+  // Answers every request with the HTTP filter of the given module. Statistics flush every 100 ms,
+  // which also refreshes the dynamic_modules.memory statistics. A Go module cannot be closed.
+  void addMemoryFilter(const std::string& module_name) {
     config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
       bootstrap.mutable_stats_flush_interval()->set_nanos(100 * 1000 * 1000);
     });
@@ -114,9 +113,18 @@ typed_config:
   "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
   dynamic_module_config:
     name: {}
+    do_not_close: true
   filter_name: memory
 )EOF",
                                              module_name));
+  }
+
+  // Monitors the memory of the given module with the given configuration of its memory monitor.
+  // The HTTP filter of the same module answers every request, so that the filters and the resource
+  // monitor share the module and its allocator.
+  void initializeMemoryMonitor(const std::string& module_name,
+                               const std::string& resource_monitor_config) {
+    addMemoryFilter(module_name);
     initializeOverloadManager(module_name, "memory", resource_monitor_config, "");
   }
 
@@ -235,6 +243,22 @@ TEST_P(DynamicModuleResourceMonitorIntegrationTest, RefusesMemoryBeyondHardLimit
   test_server_->waitForCounter(MemoryRefusedAllocationsStat, Ge(refused_before + 1));
   expectReply("x-release", "true", "200");
   test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Lt(10));
+}
+
+// The Go SDK implements no resource monitor, so only the HTTP filter loads the Go module.
+TEST_P(DynamicModuleResourceMonitorIntegrationTest, ReportsGoHeapOfModule) {
+  TestEnvironment::setEnvVar(
+      "ENVOY_DYNAMIC_MODULES_SEARCH_PATH",
+      TestEnvironment::substitute("{{ test_rundir }}/test/extensions/dynamic_modules/test_data/go"),
+      1);
+  addMemoryFilter("memory_usage_integration_test");
+  initialize();
+
+  expectReply("x-retain-bytes", "8388608", "200");
+  test_server_->waitForGauge(GoMemoryAllocatedBytesStat, Ge(8388608));
+
+  expectReply("x-release", "true", "200");
+  test_server_->waitForGauge(GoMemoryAllocatedBytesStat, Lt(8388608));
 }
 
 } // namespace

@@ -247,6 +247,8 @@ tagged with ``module_name``, set to the configured :ref:`name
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.name>` of the module, or else
 to the path of its file, and sums the loaded modules that share that name. A module built with the
 Rust SDK reports them once it passes its ``TrackingAllocator`` to ``memory::report_memory_usage``.
+A module built with the Go SDK reports its Go heap and goroutine stacks once it imports the
+``memory`` package of the SDK, and reports no refused allocations.
 
 .. csv-table::
   :header: Name, Type, Description

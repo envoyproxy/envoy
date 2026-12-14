@@ -144,6 +144,13 @@ go_test(
 )
 
 go_test(
+    name = "go_sdk_memory_test",
+    srcs = ["//source/extensions/dynamic_modules:sdk/go/memory/memory_test.go"],
+    embed = ["//source/extensions/dynamic_modules:go_sdk_memory"],
+    tags = ["nocoverage"],
+)
+
+go_test(
     name = "go_sdk_shared_test",
     srcs = [
         "//source/extensions/dynamic_modules:sdk/go/shared/headers_test.go",

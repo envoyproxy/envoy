@@ -197,6 +197,7 @@ go_library(
 exports_files(
     [
         "sdk/go/internal/scheduler/scheduler_test.go",
+        "sdk/go/memory/memory_test.go",
         "sdk/go/shared/headers_test.go",
         "sdk/go/shared/types_test.go",
     ],
@@ -235,4 +236,16 @@ go_library(
         "//source/extensions/dynamic_modules:go_sdk_internal_scheduler",
         "//source/extensions/dynamic_modules:go_sdk_shared",
     ],
+)
+
+go_library(
+    name = "go_sdk_memory",
+    srcs = [
+        "sdk/go/memory/memory.go",
+        "//source/extensions/dynamic_modules/abi:abi.h",
+    ],
+    cgo = True,
+    importpath = "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/memory",
+    visibility = ["//visibility:public"],
+    deps = ["//source/extensions/dynamic_modules:go_sdk_internal_recovery"],
 )
