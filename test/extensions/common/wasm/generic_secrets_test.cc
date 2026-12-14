@@ -1,6 +1,9 @@
+#include "envoy/config/core/v3/config_source.pb.h"
 #include "envoy/extensions/transport_sockets/tls/v3/secret.pb.h"
 #include "envoy/extensions/wasm/v3/wasm.pb.h"
 
+#include "source/common/init/manager_impl.h"
+#include "source/common/init/watcher_impl.h"
 #include "source/extensions/common/wasm/generic_secrets.h"
 
 #include "test/mocks/init/mocks.h"
@@ -45,7 +48,8 @@ protected:
   }
 
   // Replaces the secret manager with a mock that returns `provider` for the SDS secret "api-key",
-  // and checks the init manager the subscription is created with.
+  // and checks the init manager the subscription is created with. The subscription warms exactly
+  // when it joins an init manager.
   void expectSdsSubscription(std::shared_ptr<Secret::MockGenericSecretConfigProvider> provider,
                              Init::Manager* expected_init_manager) {
     auto secret_manager = std::make_unique<NiceMock<Secret::MockSecretManager>>();
@@ -57,7 +61,7 @@ protected:
                                  ? !manager.has_value()
                                  : manager.has_value() && &manager.ref() == expected_init_manager;
                     }),
-                    true))
+                    expected_init_manager != nullptr))
         .WillOnce(Return(provider));
     context_.secret_manager_ = std::move(secret_manager);
   }
@@ -165,6 +169,17 @@ generic_secrets:
               testing::HasSubstr("ENVOY_WASM_GENERIC_SECRETS_TEST_UNDEFINED"));
 }
 
+TEST_F(GenericSecretsTest, NameWithNulIsRejected) {
+  envoy::extensions::wasm::v3::PluginConfig config;
+  (*config.mutable_generic_secrets())[std::string("api\0key", 7)].set_name("api-key");
+
+  auto secrets = GenericSecrets::create(config, context_, std::nullopt);
+  EXPECT_FALSE(secrets.ok());
+  EXPECT_EQ(absl::StatusCode::kInvalidArgument, secrets.status().code());
+  EXPECT_EQ("generic secret name 'api\\000key' must not contain a NUL byte",
+            secrets.status().message());
+}
+
 TEST_F(GenericSecretsTest, SdsSecretJoinsInitManagerAndIsUpdatedInPlace) {
   auto provider = std::make_shared<NiceMock<Secret::MockGenericSecretConfigProvider>>();
   GenericSecretProto current;
@@ -203,6 +218,30 @@ TEST_F(GenericSecretsTest, SdsSecretWithoutInitManager) {
   auto secrets = create(std::string(SdsConfig));
   ASSERT_OK(secrets);
   EXPECT_EQ("v1", *secrets.value()->get("key", ""));
+}
+
+// A plugin created without an init manager must not mark the secret as ready for other users that
+// are still waiting for it, e.g. a listener that is warming with the same SDS secret.
+TEST_F(GenericSecretsTest, SdsSecretWithoutInitManagerDoesNotUnblockWarmingUsers) {
+  envoy::config::core::v3::ConfigSource config_source;
+  config_source.mutable_ads();
+
+  Init::ManagerImpl listener_init_manager("listener");
+  auto warming_provider = context_.secretManager().findOrCreateGenericSecretProvider(
+      config_source, "api-key", context_, listener_init_manager, /*warm=*/true);
+  ASSERT_NE(nullptr, warming_provider);
+  bool listener_ready = false;
+  Init::WatcherImpl watcher("listener", [&listener_ready] { listener_ready = true; });
+  listener_init_manager.initialize(watcher);
+  EXPECT_FALSE(listener_ready);
+
+  auto secrets = create(std::string(SdsConfig));
+  ASSERT_OK(secrets);
+  ASSERT_NE(nullptr, secrets.value());
+
+  // The listener keeps waiting for the secret.
+  EXPECT_FALSE(listener_ready);
+  EXPECT_EQ(Init::Manager::State::Initializing, listener_init_manager.state());
 }
 
 } // namespace

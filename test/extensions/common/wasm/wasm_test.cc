@@ -2221,8 +2221,8 @@ TEST_P(PluginConfigTest, SdsGenericSecretInitManager) {
         .WillByDefault(Return(initialized ? Init::Manager::State::Initialized
                                           : Init::Manager::State::Initializing));
     auto secret_manager = std::make_unique<NiceMock<Secret::MockSecretManager>>();
-    // SDS secrets join the init manager only while it has not initialized yet, because adding a
-    // target to an initialized manager is an error.
+    // SDS secrets join the init manager, and warm, only while it has not initialized yet, because
+    // adding a target to an initialized manager is an error.
     EXPECT_CALL(*secret_manager,
                 findOrCreateGenericSecretProvider(
                     _, "api-key", _, testing::Truly([&](OptRef<Init::Manager> manager) {
@@ -2230,7 +2230,7 @@ TEST_P(PluginConfigTest, SdsGenericSecretInitManager) {
                                  ? !manager.has_value()
                                  : manager.has_value() && &manager.ref() == &server_.init_manager_;
                     }),
-                    true))
+                    /*warm=*/!initialized))
         .WillOnce(Return(std::make_shared<NiceMock<Secret::MockGenericSecretConfigProvider>>()));
     server_.secret_manager_ = std::move(secret_manager);
 

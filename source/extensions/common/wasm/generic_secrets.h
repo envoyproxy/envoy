@@ -37,9 +37,9 @@ public:
    * thread.
    * @param init_manager the init manager that SDS secrets join, so that its owner does not finish
    * initializing until they are delivered. std::nullopt when the owner has already initialized,
-   * in which case the subscriptions start right away.
-   * @return the secrets, nullptr when the configuration declares none, or an error when a static
-   * secret does not exist.
+   * in which case the subscriptions start right away, without warming.
+   * @return the secrets, nullptr when the configuration declares none, or an error when a name
+   * contains a NUL byte or a static secret does not exist.
    * @throw EnvoyException when an SDS subscription cannot be created from its config source.
    */
   static absl::StatusOr<GenericSecretsSharedPtr>

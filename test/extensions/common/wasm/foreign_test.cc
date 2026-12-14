@@ -264,6 +264,29 @@ TEST_F(GetGenericSecretTest, PluginWithoutSecrets) {
   EXPECT_EQ(WasmResult::NotFound, call("key", result));
 }
 
+// A plugin can make any context of its VM effective, including one of another plugin that shares
+// the VM. The secrets are still those of the plugin the host called into.
+TEST_F(GetGenericSecretTest, EffectiveContextOfAnotherPlugin) {
+  envoy::extensions::wasm::v3::PluginConfig config;
+  config.set_name("other-plugin");
+  auto other_plugin = std::make_shared<Plugin>(config, local_info_);
+  Context other_context(wasm_.get(), other_plugin);
+  std::string result;
+
+  // The other plugin cannot read this plugin's secrets through one of its contexts.
+  proxy_wasm::current_context_ = &other_context;
+  proxy_wasm::effective_context_id_ = root_context_->id();
+  EXPECT_EQ(WasmResult::NotFound, call("key", result));
+
+  // This plugin still reads its own secrets with the other plugin's context effective.
+  proxy_wasm::current_context_ = root_context_.get();
+  proxy_wasm::effective_context_id_ = other_context.id();
+  EXPECT_EQ(WasmResult::Ok, call("key", result));
+  EXPECT_EQ("s3cr3t", result);
+
+  proxy_wasm::effective_context_id_ = 0;
+}
+
 TEST_F(GetGenericSecretTest, AllocationFailure) {
   EXPECT_EQ(WasmResult::InternalFailure,
             function_(*wasm_, "key", [](size_t) -> void* { return nullptr; }));

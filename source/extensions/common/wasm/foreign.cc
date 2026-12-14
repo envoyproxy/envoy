@@ -232,11 +232,14 @@ RegisterForeignFunction registerClearRouteCacheForeignFunction(
 // value is empty, or when the requested entry does not exist: the thread local copy of the secret
 // does not tell these cases apart. Empty is deliberately never returned, because proxy-wasm SDKs
 // such as the Rust one do not expect it.
+//
+// The secrets are those of the plugin of the context the host called into, not of the effective
+// context: a plugin can make any context of its VM effective, including one of another plugin.
 RegisterForeignFunction registerGetGenericSecretForeignFunction(
     "get_generic_secret",
     [](WasmBase&, std::string_view arguments,
        const std::function<void*(size_t size)>& alloc_result) -> WasmResult {
-      auto context = static_cast<Context*>(proxy_wasm::contextOrEffectiveContext());
+      auto context = static_cast<Context*>(proxy_wasm::current_context_);
       if (context == nullptr || context->plugin() == nullptr) {
         return WasmResult::BadArgument;
       }
@@ -252,7 +255,7 @@ RegisterForeignFunction registerGetGenericSecretForeignFunction(
 
       const GenericSecrets* secrets = context->plugin()->genericSecrets();
       const OptRef<const std::string> value =
-          secrets != nullptr ? secrets->get(name, entry) : absl::nullopt;
+          secrets != nullptr ? secrets->get(name, entry) : std::nullopt;
       if (!value.has_value()) {
         return WasmResult::NotFound;
       }
