@@ -525,7 +525,9 @@ TEST(RequestInfoExtractorTest, UnrecognizedOutputTypeReadsAsAbsentWithoutFlag) {
            {LLMProtocol::GeminiGenerateContent,
             R"({"generationConfig":{"responseMimeType":"text /plain"}})"},
            {LLMProtocol::GeminiGenerateContent,
-            R"({"generationConfig":{"responseMimeType":"image/*"}})"},
+            // Split the slash and asterisk so the spell checker does not start a block comment.
+            R"({"generationConfig":{"responseMimeType":"image/)"
+            R"(*"}})"},
            {LLMProtocol::GeminiGenerateContent,
             R"({"generationConfig":{"responseMimeType":"; charset=utf-8"}})"},
            {LLMProtocol::GeminiGenerateContent,

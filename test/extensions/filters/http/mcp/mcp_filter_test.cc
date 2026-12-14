@@ -4355,6 +4355,134 @@ TEST_F(McpFilterTest, TraceContextReparentActiveSpan) {
   }
 }
 
+TEST_F(McpFilterTest, TraceContextRewriteContentLengthBeforeEndStream) {
+  using ::envoy::extensions::filters::http::mcp::v3::Mcp;
+
+  // SPELLCHECKER(off)
+  static constexpr absl::string_view kChunk1WithTracestate =
+      R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"test","_meta":{"traceparent":"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01","tracestate":"rojo=00f067aa0ba902b7"},"payload":")";
+  static constexpr absl::string_view kChunk1WithoutTracestate =
+      R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"test","_meta":{"traceparent":"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"},"payload":")";
+  static constexpr absl::string_view kChunk2 = R"(remaining-body-bytes"}})";
+  // SPELLCHECKER(on)
+
+  struct TestCase {
+    absl::string_view label;
+    absl::string_view chunk1;
+    absl::string_view active_span_tracestate;
+    std::optional<std::string> incoming_content_length;
+    std::optional<std::string> expected_content_length;
+  };
+
+  // SPELLCHECKER(off)
+  // kChunk1WithTracestate has tracestate "rojo=00f067aa0ba902b7" (21 bytes).
+  // kChunk1WithoutTracestate inserts `,"tracestate":"<ts>"` (16 + ts.size() bytes).
+  // SPELLCHECKER(on)
+  const uint64_t total_with_ts = kChunk1WithTracestate.size() + kChunk2.size();
+  const uint64_t total_without_ts = kChunk1WithoutTracestate.size() + kChunk2.size();
+  // "a=1" is 3 bytes vs 21 bytes => delta = -18.
+  // "foobar=123" inserted => `,"tracestate":"foobar=123"` => delta = +26.
+  const TestCase kTestCases[] = {
+      {
+          .label = "chunked request (no Content-Length) does not add Content-Length",
+          .chunk1 = kChunk1WithoutTracestate,
+          .active_span_tracestate = "foobar=123",
+          .incoming_content_length = std::nullopt,
+          .expected_content_length = std::nullopt,
+      },
+      {
+          .label = "Content-Length unchanged when rewrite delta is zero",
+          .chunk1 = kChunk1WithTracestate,
+          .active_span_tracestate = "",
+          .incoming_content_length = absl::StrCat(total_with_ts),
+          .expected_content_length = absl::StrCat(total_with_ts),
+      },
+      {
+          .label = "Content-Length increased by positive rewrite delta",
+          .chunk1 = kChunk1WithoutTracestate,
+          .active_span_tracestate = "foobar=123",
+          .incoming_content_length = absl::StrCat(total_without_ts),
+          .expected_content_length = absl::StrCat(total_without_ts + 26),
+      },
+      {
+          .label = "Content-Length decreased by negative rewrite delta",
+          .chunk1 = kChunk1WithTracestate,
+          .active_span_tracestate = "a=1",
+          .incoming_content_length = absl::StrCat(total_with_ts),
+          .expected_content_length = absl::StrCat(total_with_ts - 18),
+      },
+      {
+          .label = "invalid Content-Length removed when rewrite delta is nonzero",
+          .chunk1 = kChunk1WithoutTracestate,
+          .active_span_tracestate = "foobar=123",
+          .incoming_content_length = "not-a-number",
+          .expected_content_length = std::nullopt,
+      },
+      {
+          .label = "Content-Length overflow removes header",
+          .chunk1 = kChunk1WithoutTracestate,
+          .active_span_tracestate = "foobar=123",
+          .incoming_content_length = absl::StrCat(std::numeric_limits<uint64_t>::max()),
+          .expected_content_length = std::nullopt,
+      },
+      {
+          .label = "Content-Length underflow removes header",
+          .chunk1 = kChunk1WithTracestate,
+          .active_span_tracestate = "a=1",
+          .incoming_content_length = "5",
+          .expected_content_length = std::nullopt,
+      },
+  };
+
+  for (const TestCase& tc : kTestCases) {
+    SCOPED_TRACE(tc.label);
+
+    Mcp proto_config;
+    proto_config.set_traffic_mode(Mcp::PASS_THROUGH);
+    proto_config.mutable_max_request_body_size()->set_value(tc.chunk1.size());
+    proto_config.mutable_propagate_trace_context()->set_mode(
+        Mcp::TraceContextPropagationConfig::REWRITE_AND_REPARENT_SPAN);
+    config_ = std::make_shared<McpFilterConfig>(proto_config, "test.", factory_context_.scope());
+    filter_ = std::make_unique<McpFilter>(config_);
+    filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+
+    Http::TestRequestHeaderMapImpl headers{
+        {":method", "POST"},
+        {"content-type", "application/json"},
+        {"accept", "application/json, text/event-stream"},
+    };
+    if (tc.incoming_content_length.has_value()) {
+      headers.setCopy(Http::Headers::get().ContentLength, *tc.incoming_content_length);
+    }
+    ON_CALL(decoder_callbacks_, requestHeaders())
+        .WillByDefault(Return(Http::RequestHeaderMapOptRef(headers)));
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+    Buffer::OwnedImpl chunk1_buffer(tc.chunk1);
+    EXPECT_CALL(decoder_callbacks_.active_span_, getSpanId())
+        .WillOnce(Return(std::string("21b6bcb2a5588606")));
+    EXPECT_CALL(decoder_callbacks_.active_span_, getTracestate())
+        .WillOnce(Return(std::string(tc.active_span_tracestate)));
+    EXPECT_CALL(decoder_callbacks_.active_span_, updateParent(_, false));
+    ON_CALL(decoder_callbacks_, modifyDecodingBuffer(_))
+        .WillByDefault(
+            [&chunk1_buffer](std::function<void(Buffer::Instance&)> cb) { cb(chunk1_buffer); });
+
+    EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(chunk1_buffer, false));
+
+    if (tc.expected_content_length.has_value()) {
+      ASSERT_NE(headers.ContentLength(), nullptr);
+      EXPECT_EQ(headers.getContentLengthValue(), *tc.expected_content_length);
+    } else {
+      EXPECT_EQ(headers.ContentLength(), nullptr);
+    }
+
+    // Subsequent chunk passes through untouched.
+    Buffer::OwnedImpl chunk2_buffer(kChunk2);
+    EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(chunk2_buffer, true));
+  }
+}
+
 TEST_F(McpFilterTest, TraceContextEnabledValidParentAndState) {
   envoy::extensions::filters::http::mcp::v3::Mcp proto_config;
   proto_config.mutable_propagate_trace_context();

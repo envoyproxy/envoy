@@ -358,6 +358,109 @@ fn test_envoy_dynamic_module_on_http_filter_config_scheduled() {
 }
 
 #[test]
+fn test_assert_disabled_hooks_are_no_ops() {
+  use abi::envoy_dynamic_module_type_http_filter_skippable_hook as Hook;
+  const HOOKS: [Hook; 6] = [
+    Hook::RequestBody,
+    Hook::RequestTrailers,
+    Hook::ResponseHeaders,
+    Hook::ResponseBody,
+    Hook::ResponseTrailers,
+    Hook::StreamComplete,
+  ];
+  let every_hook = HOOKS.iter().fold(0, |hooks, hook| hooks | *hook as u64);
+
+  // A filter that keeps every default may disable every hook.
+  struct DefaultFilter;
+  impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for DefaultFilter {}
+  assert_disabled_hooks_are_no_ops(every_hook, &DefaultFilter);
+
+  // A filter that does work in one hook only, which stops iteration at the end of the stream or
+  // reads from Envoy, and keeps the default of every other hook.
+  struct OneHookFilter(Hook);
+  impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for OneHookFilter {
+    fn on_request_body(
+      &self,
+      _envoy_filter: &mut EHF,
+      end_of_stream: bool,
+    ) -> abi::envoy_dynamic_module_type_on_http_filter_request_body_status {
+      if self.0 == Hook::RequestBody && end_of_stream {
+        abi::envoy_dynamic_module_type_on_http_filter_request_body_status::StopIterationAndBuffer
+      } else {
+        abi::envoy_dynamic_module_type_on_http_filter_request_body_status::Continue
+      }
+    }
+    fn on_request_trailers(
+      &self,
+      envoy_filter: &mut EHF,
+    ) -> abi::envoy_dynamic_module_type_on_http_filter_request_trailers_status {
+      if self.0 == Hook::RequestTrailers {
+        let _ = envoy_filter.get_request_trailer_value("checksum");
+      }
+      abi::envoy_dynamic_module_type_on_http_filter_request_trailers_status::Continue
+    }
+    fn on_response_headers(
+      &self,
+      _envoy_filter: &mut EHF,
+      end_of_stream: bool,
+    ) -> abi::envoy_dynamic_module_type_on_http_filter_response_headers_status {
+      if self.0 == Hook::ResponseHeaders && end_of_stream {
+        abi::envoy_dynamic_module_type_on_http_filter_response_headers_status::StopIteration
+      } else {
+        abi::envoy_dynamic_module_type_on_http_filter_response_headers_status::Continue
+      }
+    }
+    fn on_response_body(
+      &self,
+      _envoy_filter: &mut EHF,
+      end_of_stream: bool,
+    ) -> abi::envoy_dynamic_module_type_on_http_filter_response_body_status {
+      if self.0 == Hook::ResponseBody && end_of_stream {
+        abi::envoy_dynamic_module_type_on_http_filter_response_body_status::StopIterationAndBuffer
+      } else {
+        abi::envoy_dynamic_module_type_on_http_filter_response_body_status::Continue
+      }
+    }
+    fn on_response_trailers(
+      &self,
+      envoy_filter: &mut EHF,
+    ) -> abi::envoy_dynamic_module_type_on_http_filter_response_trailers_status {
+      if self.0 == Hook::ResponseTrailers {
+        let _ = envoy_filter.get_response_trailer_value("checksum");
+      }
+      abi::envoy_dynamic_module_type_on_http_filter_response_trailers_status::Continue
+    }
+    fn on_stream_complete(&self, envoy_filter: &mut EHF) {
+      if self.0 == Hook::StreamComplete {
+        let _ = envoy_filter.get_response_trailer_value("checksum");
+      }
+    }
+  }
+  for hook in HOOKS {
+    // Disabling the one hook that does work fails the check, so each bit checks its own hook.
+    let result = std::panic::catch_unwind(|| {
+      assert_disabled_hooks_are_no_ops(hook as u64, &OneHookFilter(hook));
+    });
+    assert!(
+      result.is_err(),
+      "{hook:?} does work, so disabling it must fail the check"
+    );
+    // Disabling every other hook passes.
+    assert_disabled_hooks_are_no_ops(every_hook & !(hook as u64), &OneHookFilter(hook));
+  }
+
+  // A bit the helper does not know fails the check, so a hook added to the enum but not to the
+  // helper is never disabled unchecked.
+  let result = std::panic::catch_unwind(|| {
+    assert_disabled_hooks_are_no_ops(every_hook + 1, &DefaultFilter);
+  });
+  assert!(
+    result.is_err(),
+    "a bit the helper does not check must fail the check"
+  );
+}
+
+#[test]
 // This tests the round-trip of the envoy_dynamic_module_on_http_filter_new_impl and
 // envoy_dynamic_module_on_http_filter_destroy.
 fn test_envoy_dynamic_module_on_http_filter_new_destroy() {
@@ -7558,6 +7661,397 @@ fn test_catch_unwind_http_scheduled_after_poison_is_skipped() {
     result.is_ok(),
     "late on_scheduled should be skipped after CatchUnwind is poisoned",
   );
+}
+
+// A panic in a callout stream end hook or a downstream watermark hook schedules a stream reset,
+// since those hooks can run inside the stream's own teardown or write, so the stream fails closed
+// even when no later hook runs to fail it. The scheduled event resets the stream once.
+#[test]
+fn test_catch_unwind_http_event_hook_panic_schedules_the_reset() {
+  struct PanicFilter;
+  impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for PanicFilter {
+    fn on_http_stream_complete(&self, _envoy_filter: &mut EHF, _stream_handle: u64) {
+      panic!("intentional panic in on_http_stream_complete");
+    }
+    fn on_http_stream_reset(
+      &self,
+      _envoy_filter: &mut EHF,
+      _stream_handle: u64,
+      _reset_reason: abi::envoy_dynamic_module_type_http_stream_reset_reason,
+    ) {
+      panic!("intentional panic in on_http_stream_reset");
+    }
+    fn on_downstream_above_write_buffer_high_watermark(&self, _envoy_filter: &mut EHF) {
+      panic!("intentional panic in on_downstream_above_write_buffer_high_watermark");
+    }
+    fn on_downstream_below_write_buffer_low_watermark(&self, _envoy_filter: &mut EHF) {
+      panic!("intentional panic in on_downstream_below_write_buffer_low_watermark");
+    }
+  }
+
+  type Hook = fn(&CatchUnwind<PanicFilter>, &mut MockEnvoyHttpFilter);
+  let hooks: [Hook; 4] = [
+    |w, e| HttpFilter::on_http_stream_complete(w, e, 1),
+    |w, e| {
+      HttpFilter::on_http_stream_reset(
+        w,
+        e,
+        1,
+        abi::envoy_dynamic_module_type_http_stream_reset_reason::LocalReset,
+      )
+    },
+    |w, e| HttpFilter::on_downstream_above_write_buffer_high_watermark(w, e),
+    |w, e| HttpFilter::on_downstream_below_write_buffer_low_watermark(w, e),
+  ];
+  for hook in hooks {
+    let wrapper = CatchUnwind::new(PanicFilter);
+    let mut envoy_filter = MockEnvoyHttpFilter::default();
+    // The mock expects no reset yet, so a reset from inside the hook fails the test.
+    envoy_filter.expect_new_scheduler().times(1).returning(|| {
+      let mut scheduler = MockEnvoyHttpFilterScheduler::new();
+      scheduler.expect_commit().times(1).return_const(());
+      Box::new(scheduler)
+    });
+    hook(&wrapper, &mut envoy_filter);
+    // The wrapper is poisoned, so the same hook again neither calls the filter nor schedules.
+    hook(&wrapper, &mut envoy_filter);
+    envoy_filter.checkpoint();
+
+    envoy_filter.expect_reset_stream().times(1).return_const(());
+    HttpFilter::on_scheduled(&wrapper, &mut envoy_filter, 0);
+    // The reset runs once, and a later event on the poisoned wrapper is skipped.
+    HttpFilter::on_scheduled(&wrapper, &mut envoy_filter, 0);
+    envoy_filter.checkpoint();
+  }
+}
+
+// A status hook whose call poisons the wrapper through a nested hook, such as a callout stream
+// reset hook that a module's reset of its callout runs inline and that panics, fails the stream
+// closed itself, rather than returning the filter's own status and leaving the stream to the reset
+// that the nested hook scheduled.
+#[test]
+fn test_catch_unwind_http_status_hook_fails_closed_when_a_nested_hook_panics() {
+  thread_local! {
+    static WRAPPER_PTR: std::cell::Cell<*const std::ffi::c_void> =
+      const { std::cell::Cell::new(std::ptr::null()) };
+  }
+  struct NestedPanicFilter;
+  impl HttpFilter<MockEnvoyHttpFilter> for NestedPanicFilter {
+    fn on_request_headers(
+      &self,
+      envoy_filter: &mut MockEnvoyHttpFilter,
+      _end_of_stream: bool,
+    ) -> abi::envoy_dynamic_module_type_on_http_filter_request_headers_status {
+      let wrapper =
+        unsafe { &*(WRAPPER_PTR.with(|p| p.get()) as *const CatchUnwind<NestedPanicFilter>) };
+      HttpFilter::on_http_stream_reset(
+        wrapper,
+        envoy_filter,
+        1,
+        abi::envoy_dynamic_module_type_http_stream_reset_reason::LocalReset,
+      );
+      abi::envoy_dynamic_module_type_on_http_filter_request_headers_status::Continue
+    }
+    fn on_http_stream_reset(
+      &self,
+      _envoy_filter: &mut MockEnvoyHttpFilter,
+      _stream_handle: u64,
+      _reset_reason: abi::envoy_dynamic_module_type_http_stream_reset_reason,
+    ) {
+      panic!("intentional panic in on_http_stream_reset");
+    }
+  }
+
+  let wrapper = CatchUnwind::new(NestedPanicFilter);
+  WRAPPER_PTR.with(|p| p.set(&wrapper as *const CatchUnwind<NestedPanicFilter> as *const _));
+  let mut envoy_filter = MockEnvoyHttpFilter::default();
+  envoy_filter.expect_new_scheduler().times(1).returning(|| {
+    let mut scheduler = MockEnvoyHttpFilterScheduler::new();
+    scheduler.expect_commit().times(1).return_const(());
+    Box::new(scheduler)
+  });
+  envoy_filter
+    .expect_send_response()
+    .withf(|status, _, _, _| *status == 500)
+    .times(1)
+    .return_const(());
+  assert_eq!(
+    HttpFilter::on_request_headers(&wrapper, &mut envoy_filter, false),
+    abi::envoy_dynamic_module_type_on_http_filter_request_headers_status::StopIteration
+  );
+  envoy_filter.checkpoint();
+
+  // The status hook failed the stream closed, so the scheduled event resets nothing more.
+  HttpFilter::on_scheduled(&wrapper, &mut envoy_filter, 0);
+  envoy_filter.checkpoint();
+}
+
+// A panic in `on_scheduled` resets the stream there, so a reset that a nested hook of that call
+// scheduled before the panic does not reset the stream a second time from the next event.
+#[test]
+fn test_catch_unwind_http_scheduled_panic_takes_over_the_scheduled_reset() {
+  thread_local! {
+    static WRAPPER_PTR: std::cell::Cell<*const std::ffi::c_void> =
+      const { std::cell::Cell::new(std::ptr::null()) };
+  }
+  struct NestedPanicFilter;
+  impl HttpFilter<MockEnvoyHttpFilter> for NestedPanicFilter {
+    fn on_scheduled(&self, envoy_filter: &mut MockEnvoyHttpFilter, _event_id: u64) {
+      let wrapper =
+        unsafe { &*(WRAPPER_PTR.with(|p| p.get()) as *const CatchUnwind<NestedPanicFilter>) };
+      HttpFilter::on_downstream_above_write_buffer_high_watermark(wrapper, envoy_filter);
+      panic!("intentional panic in on_scheduled");
+    }
+    fn on_downstream_above_write_buffer_high_watermark(
+      &self,
+      _envoy_filter: &mut MockEnvoyHttpFilter,
+    ) {
+      panic!("intentional panic in on_downstream_above_write_buffer_high_watermark");
+    }
+  }
+
+  let wrapper = CatchUnwind::new(NestedPanicFilter);
+  WRAPPER_PTR.with(|p| p.set(&wrapper as *const CatchUnwind<NestedPanicFilter> as *const _));
+  let mut envoy_filter = MockEnvoyHttpFilter::default();
+  envoy_filter.expect_new_scheduler().times(1).returning(|| {
+    let mut scheduler = MockEnvoyHttpFilterScheduler::new();
+    scheduler.expect_commit().times(1).return_const(());
+    Box::new(scheduler)
+  });
+  envoy_filter.expect_reset_stream().times(1).return_const(());
+  HttpFilter::on_scheduled(&wrapper, &mut envoy_filter, 1);
+  envoy_filter.checkpoint();
+
+  // The event the nested hook scheduled resets nothing more.
+  HttpFilter::on_scheduled(&wrapper, &mut envoy_filter, 0);
+  envoy_filter.checkpoint();
+}
+
+// A status hook that panics after a nested hook scheduled a reset fails the stream closed itself,
+// so the next event does not reset the stream a second time, which could cut off the 500 response.
+#[test]
+fn test_catch_unwind_http_status_hook_panic_takes_over_the_scheduled_reset() {
+  thread_local! {
+    static WRAPPER_PTR: std::cell::Cell<*const std::ffi::c_void> =
+      const { std::cell::Cell::new(std::ptr::null()) };
+  }
+  struct NestedPanicFilter;
+  impl HttpFilter<MockEnvoyHttpFilter> for NestedPanicFilter {
+    fn on_request_headers(
+      &self,
+      envoy_filter: &mut MockEnvoyHttpFilter,
+      _end_of_stream: bool,
+    ) -> abi::envoy_dynamic_module_type_on_http_filter_request_headers_status {
+      let wrapper =
+        unsafe { &*(WRAPPER_PTR.with(|p| p.get()) as *const CatchUnwind<NestedPanicFilter>) };
+      HttpFilter::on_http_stream_complete(wrapper, envoy_filter, 1);
+      panic!("intentional panic in on_request_headers");
+    }
+    fn on_http_stream_complete(
+      &self,
+      _envoy_filter: &mut MockEnvoyHttpFilter,
+      _stream_handle: u64,
+    ) {
+      panic!("intentional panic in on_http_stream_complete");
+    }
+  }
+
+  let wrapper = CatchUnwind::new(NestedPanicFilter);
+  WRAPPER_PTR.with(|p| p.set(&wrapper as *const CatchUnwind<NestedPanicFilter> as *const _));
+  let mut envoy_filter = MockEnvoyHttpFilter::default();
+  envoy_filter.expect_new_scheduler().times(1).returning(|| {
+    let mut scheduler = MockEnvoyHttpFilterScheduler::new();
+    scheduler.expect_commit().times(1).return_const(());
+    Box::new(scheduler)
+  });
+  envoy_filter
+    .expect_send_response()
+    .withf(|status, _, _, _| *status == 500)
+    .times(1)
+    .return_const(());
+  assert_eq!(
+    HttpFilter::on_request_headers(&wrapper, &mut envoy_filter, false),
+    abi::envoy_dynamic_module_type_on_http_filter_request_headers_status::StopIteration
+  );
+  envoy_filter.checkpoint();
+
+  // The status hook failed the stream closed, so the scheduled event resets nothing more.
+  HttpFilter::on_scheduled(&wrapper, &mut envoy_filter, 0);
+  envoy_filter.checkpoint();
+}
+
+// A nested hook whose panic schedules no reset, such as `on_local_reply`, leaves the stream to the
+// status hook that ran it, which still returns the filter's own status, as it did before.
+#[test]
+fn test_catch_unwind_http_status_hook_keeps_its_status_after_a_logged_nested_panic() {
+  thread_local! {
+    static WRAPPER_PTR: std::cell::Cell<*const std::ffi::c_void> =
+      const { std::cell::Cell::new(std::ptr::null()) };
+  }
+  struct NestedPanicFilter;
+  impl HttpFilter<MockEnvoyHttpFilter> for NestedPanicFilter {
+    fn on_response_headers(
+      &self,
+      envoy_filter: &mut MockEnvoyHttpFilter,
+      _end_of_stream: bool,
+    ) -> abi::envoy_dynamic_module_type_on_http_filter_response_headers_status {
+      let wrapper =
+        unsafe { &*(WRAPPER_PTR.with(|p| p.get()) as *const CatchUnwind<NestedPanicFilter>) };
+      HttpFilter::on_local_reply(wrapper, envoy_filter, 403, EnvoyBuffer::default(), false);
+      abi::envoy_dynamic_module_type_on_http_filter_response_headers_status::Continue
+    }
+    fn on_local_reply(
+      &self,
+      _envoy_filter: &mut MockEnvoyHttpFilter,
+      _response_code: u32,
+      _details: EnvoyBuffer,
+      _reset_imminent: bool,
+    ) -> abi::envoy_dynamic_module_type_on_http_filter_local_reply_status {
+      panic!("intentional panic in on_local_reply");
+    }
+  }
+
+  let wrapper = CatchUnwind::new(NestedPanicFilter);
+  WRAPPER_PTR.with(|p| p.set(&wrapper as *const CatchUnwind<NestedPanicFilter> as *const _));
+  // The mock expects no reset and no response.
+  let mut envoy_filter = MockEnvoyHttpFilter::default();
+  assert_eq!(
+    HttpFilter::on_response_headers(&wrapper, &mut envoy_filter, false),
+    abi::envoy_dynamic_module_type_on_http_filter_response_headers_status::Continue
+  );
+  envoy_filter.checkpoint();
+}
+
+// A status hook whose call runs a nested callout stream hook that panics and resets the stream at
+// once fails closed too, rather than returning `Continue` for a stream it already reset.
+#[test]
+fn test_catch_unwind_http_status_hook_fails_closed_after_a_nested_reset() {
+  thread_local! {
+    static WRAPPER_PTR: std::cell::Cell<*const std::ffi::c_void> =
+      const { std::cell::Cell::new(std::ptr::null()) };
+  }
+  struct NestedPanicFilter;
+  impl HttpFilter<MockEnvoyHttpFilter> for NestedPanicFilter {
+    fn on_request_headers(
+      &self,
+      envoy_filter: &mut MockEnvoyHttpFilter,
+      _end_of_stream: bool,
+    ) -> abi::envoy_dynamic_module_type_on_http_filter_request_headers_status {
+      let wrapper =
+        unsafe { &*(WRAPPER_PTR.with(|p| p.get()) as *const CatchUnwind<NestedPanicFilter>) };
+      HttpFilter::on_http_stream_data(wrapper, envoy_filter, 1, &[], false);
+      abi::envoy_dynamic_module_type_on_http_filter_request_headers_status::Continue
+    }
+    fn on_http_stream_data(
+      &self,
+      _envoy_filter: &mut MockEnvoyHttpFilter,
+      _stream_handle: u64,
+      _data: &[EnvoyBuffer],
+      _end_stream: bool,
+    ) {
+      panic!("intentional panic in on_http_stream_data");
+    }
+  }
+
+  let wrapper = CatchUnwind::new(NestedPanicFilter);
+  WRAPPER_PTR.with(|p| p.set(&wrapper as *const CatchUnwind<NestedPanicFilter> as *const _));
+  let mut envoy_filter = MockEnvoyHttpFilter::default();
+  envoy_filter.expect_reset_stream().times(1).return_const(());
+  envoy_filter
+    .expect_send_response()
+    .withf(|status, _, _, _| *status == 500)
+    .times(1)
+    .return_const(());
+  assert_eq!(
+    HttpFilter::on_request_headers(&wrapper, &mut envoy_filter, false),
+    abi::envoy_dynamic_module_type_on_http_filter_request_headers_status::StopIteration
+  );
+  envoy_filter.checkpoint();
+}
+
+// An asynchronous hook that resets the stream at once after its panic takes over a reset that a
+// nested hook of the same call scheduled, so the next event does not reset the stream again.
+#[test]
+fn test_catch_unwind_http_callout_done_panic_takes_over_the_scheduled_reset() {
+  thread_local! {
+    static WRAPPER_PTR: std::cell::Cell<*const std::ffi::c_void> =
+      const { std::cell::Cell::new(std::ptr::null()) };
+  }
+  struct NestedPanicFilter;
+  impl HttpFilter<MockEnvoyHttpFilter> for NestedPanicFilter {
+    fn on_http_callout_done(
+      &self,
+      envoy_filter: &mut MockEnvoyHttpFilter,
+      _callout_id: u64,
+      _result: abi::envoy_dynamic_module_type_http_callout_result,
+      _response_headers: Option<&[(EnvoyBuffer, EnvoyBuffer)]>,
+      _response_body: Option<&[EnvoyBuffer]>,
+    ) {
+      let wrapper =
+        unsafe { &*(WRAPPER_PTR.with(|p| p.get()) as *const CatchUnwind<NestedPanicFilter>) };
+      HttpFilter::on_downstream_below_write_buffer_low_watermark(wrapper, envoy_filter);
+      panic!("intentional panic in on_http_callout_done");
+    }
+    fn on_downstream_below_write_buffer_low_watermark(
+      &self,
+      _envoy_filter: &mut MockEnvoyHttpFilter,
+    ) {
+      panic!("intentional panic in on_downstream_below_write_buffer_low_watermark");
+    }
+  }
+
+  let wrapper = CatchUnwind::new(NestedPanicFilter);
+  WRAPPER_PTR.with(|p| p.set(&wrapper as *const CatchUnwind<NestedPanicFilter> as *const _));
+  let mut envoy_filter = MockEnvoyHttpFilter::default();
+  envoy_filter.expect_new_scheduler().times(1).returning(|| {
+    let mut scheduler = MockEnvoyHttpFilterScheduler::new();
+    scheduler.expect_commit().times(1).return_const(());
+    Box::new(scheduler)
+  });
+  envoy_filter.expect_reset_stream().times(1).return_const(());
+  HttpFilter::on_http_callout_done(
+    &wrapper,
+    &mut envoy_filter,
+    1,
+    abi::envoy_dynamic_module_type_http_callout_result::Success,
+    None,
+    None,
+  );
+  envoy_filter.checkpoint();
+
+  // The event the nested hook scheduled resets nothing more.
+  HttpFilter::on_scheduled(&wrapper, &mut envoy_filter, 0);
+  envoy_filter.checkpoint();
+}
+
+// A status hook on a wrapper that a panic poisoned fails the stream closed, and drops the reset
+// that the panic scheduled, so the next event does not reset the stream a second time.
+#[test]
+fn test_catch_unwind_http_status_hook_on_a_poisoned_wrapper_takes_over_the_scheduled_reset() {
+  struct PanicFilter;
+  impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for PanicFilter {
+    fn on_downstream_above_write_buffer_high_watermark(&self, _envoy_filter: &mut EHF) {
+      panic!("intentional panic in on_downstream_above_write_buffer_high_watermark");
+    }
+  }
+
+  let wrapper = CatchUnwind::new(PanicFilter);
+  let mut envoy_filter = MockEnvoyHttpFilter::default();
+  envoy_filter.expect_new_scheduler().times(1).returning(|| {
+    let mut scheduler = MockEnvoyHttpFilterScheduler::new();
+    scheduler.expect_commit().times(1).return_const(());
+    Box::new(scheduler)
+  });
+  HttpFilter::on_downstream_above_write_buffer_high_watermark(&wrapper, &mut envoy_filter);
+  envoy_filter.checkpoint();
+
+  envoy_filter.expect_reset_stream().times(1).return_const(());
+  HttpFilter::on_response_body(&wrapper, &mut envoy_filter, false);
+  envoy_filter.checkpoint();
+
+  // The status hook failed the stream closed, so the scheduled event resets nothing more.
+  HttpFilter::on_scheduled(&wrapper, &mut envoy_filter, 0);
+  envoy_filter.checkpoint();
 }
 
 // Regression test for CatchUnwind re-entrancy. Envoy can synchronously re-enter the same wrapper
@@ -17112,6 +17606,23 @@ pub extern "C" fn envoy_dynamic_module_callback_load_shed_point_should_shed_load
   unsafe { *(load_shed_point_envoy_ptr as *const bool) }
 }
 
+// The calls the HTTP filter config disable hooks stub received.
+static HTTP_FILTER_CONFIG_DISABLE_HOOKS_CALLS: std::sync::Mutex<Vec<(usize, u64)>> =
+  std::sync::Mutex::new(Vec::new());
+
+// Accepts any set but one, so the test sees both results pass through.
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_http_filter_config_disable_hooks(
+  filter_config_envoy_ptr: abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr,
+  hooks: u64,
+) -> bool {
+  HTTP_FILTER_CONFIG_DISABLE_HOOKS_CALLS
+    .lock()
+    .unwrap()
+    .push((filter_config_envoy_ptr as usize, hooks));
+  hooks != u64::MAX
+}
+
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
   filter_config_envoy_ptr: abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr,
@@ -17162,6 +17673,20 @@ fn test_http_filter_config_get_load_shed_point() {
     raw_ptr: load_shed_point_filter_config(LoadShedPointFilter::Http),
   };
   check_load_shed_points(|name| config.get_load_shed_point(name));
+}
+
+// The SDK passes the set and the result through as they are, so a set with a bit this SDK does not
+// define reaches Envoy, which refuses it.
+#[test]
+fn test_http_filter_config_disable_hooks() {
+  let raw_ptr = 0x5eed as abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr;
+  let mut config = EnvoyHttpFilterConfigImpl { raw_ptr };
+  assert!(config.disable_hooks(0x3f));
+  assert!(!config.disable_hooks(u64::MAX));
+  assert_eq!(
+    *HTTP_FILTER_CONFIG_DISABLE_HOOKS_CALLS.lock().unwrap(),
+    vec![(0x5eed, 0x3f), (0x5eed, u64::MAX)]
+  );
 }
 
 #[test]

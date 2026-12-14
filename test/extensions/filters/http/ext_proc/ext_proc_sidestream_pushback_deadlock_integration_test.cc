@@ -31,6 +31,8 @@ constexpr absl::string_view kFc3Flag = "envoy.reloadable_features.grpc_side_stre
 constexpr absl::string_view kSidestreamResumed =
     "cluster.ext_proc_server_0.upstream_flow_control_resumed_reading_total";
 constexpr absl::string_view kMessageTimeouts = "http.config_test.ext_proc.message_timeouts";
+constexpr absl::string_view kPushbackSkipped =
+    "http.config_test.ext_proc.downstream_flow_control_pushback_skipped";
 
 constexpr uint32_t kBufferLimit = 16 * 1024;
 constexpr uint32_t kClientStreamWindow = 65535;
@@ -150,6 +152,7 @@ protected:
     verifyDownstreamResponse(*response, 200);
     EXPECT_EQ(kResponseBodySize, response->body().size());
     EXPECT_EQ(0, counterValue(kMessageTimeouts));
+    EXPECT_EQ(0, counterValue(kPushbackSkipped));
   }
 
   void runFullDuplexWithPassThroughServer(bool flow_control_3_enabled) {
@@ -188,12 +191,22 @@ protected:
           return false;
         });
     verifyUpstreamAndSidestreamFlowControlPaused(/*expect_sidestream_paused=*/false);
+    if (flow_control_3_enabled) {
+      EXPECT_EQ(1, counterValue(kPushbackSkipped));
+    } else {
+      EXPECT_EQ(0, counterValue(kPushbackSkipped));
+    }
 
     // Client continues uploading before end_stream; side stream remains unpaused.
     sendClientRequestChunks(kMiddleChunks, kChunkSize, /*end_stream=*/false);
     echoRequestBytes(kMiddleChunks * kChunkSize);
     waitForUpstreamRequestData((kRequestChunks - 1) * kChunkSize);
     verifyUpstreamAndSidestreamFlowControlPaused(/*expect_sidestream_paused=*/false);
+    if (flow_control_3_enabled) {
+      EXPECT_EQ(1, counterValue(kPushbackSkipped));
+    } else {
+      EXPECT_EQ(0, counterValue(kPushbackSkipped));
+    }
 
     // Client sends the final chunk (end_stream = true). With flow control 3 on,
     // the side stream now pauses.
