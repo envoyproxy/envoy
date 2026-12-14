@@ -113,6 +113,37 @@ filter_config:
                                      context.messageValidationVisitor());
 }
 
+// A per-route config counts a memory limit that its module does not accept like every other path.
+TEST(DynamicModuleConfigFactory, PerRouteMemoryLimitUnsupported) {
+  TestEnvironment::setEnvVar(
+      "ENVOY_DYNAMIC_MODULES_SEARCH_PATH",
+      TestEnvironment::substitute("{{ test_rundir }}/test/extensions/dynamic_modules/test_data/c"),
+      1);
+
+  const std::string yaml = R"EOF(
+dynamic_module_config:
+    name: no_op
+    do_not_close: true
+    memory_limit_bytes: 1048576
+filter_name: foo
+)EOF";
+
+  envoy::extensions::filters::http::dynamic_modules::v3::DynamicModuleFilterPerRoute proto_config;
+  TestUtility::loadFromYamlAndValidate(yaml, proto_config);
+
+  NiceMock<Server::Configuration::MockFactoryContext> context;
+  Envoy::Server::Configuration::DynamicModuleConfigFactory factory;
+  auto result = createPerRouteConfig(factory, proto_config, context.server_factory_context_,
+                                     context.messageValidationVisitor());
+  EXPECT_THAT(result, HasStatus(absl::StatusCode::kInvalidArgument,
+                                testing::HasSubstr("does not export "
+                                                   "envoy_dynamic_module_on_program_set_memory_"
+                                                   "limit")));
+  Stats::Scope& server_scope = context.server_factory_context_.scope();
+  EXPECT_EQ(1U, failureCounter(server_scope, "memory_limit_error", "foo"));
+  EXPECT_EQ(0U, failureCounter(server_scope, "per_route_config_error", "foo"));
+}
+
 // The per-route path honors the ``module.local.filename`` data source. With only ``local.filename``
 // set (no ``name``), reaching per-route symbol resolution rather than a "Failed to load dynamic
 // module" error proves the local file was loaded; the no_op C module simply lacks the per-route

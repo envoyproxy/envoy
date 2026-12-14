@@ -80,17 +80,29 @@ MemoryStatsReporter::MemoryStatsReporter(Event::Dispatcher& main_thread_dispatch
   timer_->enableTimer(interval_);
 }
 
+MemoryStatsReporter::~MemoryStatsReporter() {
+  // A later server in this process must not count the refusals that this one did not report.
+  takeModuleMemoryReports();
+}
+
 void MemoryStatsReporter::startIfNeeded(
     OptRef<Server::Configuration::ServerFactoryContext> context) {
-  if (!context.has_value()) {
+  // The process sets its server context only on the main thread, so a load without a context on
+  // a worker, such as the Hickory DNS resolver's, starts nothing. A load before the server sets it
+  // starts nothing either, and the next load that has it starts the reporter, which then polls
+  // every module loaded earlier.
+  Server::Configuration::ServerFactoryContext* server_context =
+      context.has_value() ? &*context
+                          : Server::Configuration::ServerFactoryContextInstance::getExisting();
+  if (server_context == nullptr) {
     return;
   }
-  context->singletonManager().getTyped<MemoryStatsReporter>(
+  server_context->singletonManager().getTyped<MemoryStatsReporter>(
       SINGLETON_MANAGER_REGISTERED_NAME(dynamic_module_memory_stats_reporter),
-      [&server_context = *context] {
+      [server_context] {
         return std::make_shared<MemoryStatsReporter>(
-            server_context.mainThreadDispatcher(), server_context.serverScope(),
-            std::chrono::milliseconds(PROTOBUF_GET_MS_OR_DEFAULT(server_context.bootstrap(),
+            server_context->mainThreadDispatcher(), server_context->serverScope(),
+            std::chrono::milliseconds(PROTOBUF_GET_MS_OR_DEFAULT(server_context->bootstrap(),
                                                                  stats_flush_interval, 5000)));
       },
       /*pin=*/true);

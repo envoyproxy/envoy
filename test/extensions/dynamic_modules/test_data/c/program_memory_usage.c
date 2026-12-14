@@ -25,3 +25,5 @@ void set_memory_usage(bool tracks, uint64_t reserved, uint64_t refused) {
   atomic_store(&reserved_bytes, reserved);
   atomic_store(&refused_allocations, refused);
 }
+
+void add_refused_allocations(uint64_t refused) { atomic_fetch_add(&refused_allocations, refused); }

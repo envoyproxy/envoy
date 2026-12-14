@@ -27,10 +27,8 @@ fn init() -> bool {
 }
 
 /// Creates a monitor that reports the memory of the module against the heap size in bytes that the
-/// configuration holds. Envoy sets the hard limit of the allocator from `memory_limit_bytes`, and a
-/// load without it leaves the limit in place. The module stays loaded between the tests of a test
-/// binary, so a configuration that ends with `remove_limit` removes the limit that an earlier test
-/// set.
+/// configuration holds. Envoy sets the hard limit of the allocator from `memory_limit_bytes`, and
+/// removes it when it releases the last configuration that requests one.
 fn new_resource_monitor_fn(
   name: &str,
   config: &[u8],
@@ -39,13 +37,7 @@ fn new_resource_monitor_fn(
   if name != "memory" {
     return None;
   }
-  let mut words = std::str::from_utf8(config).ok()?.split_whitespace();
-  let max_heap_size_bytes: NonZeroU64 = words.next()?.parse().ok()?;
-  match words.next() {
-    Some("remove_limit") => ALLOCATOR.remove_limit(),
-    Some(_) => return None,
-    None => {},
-  }
+  let max_heap_size_bytes: NonZeroU64 = std::str::from_utf8(config).ok()?.parse().ok()?;
   Some(Box::new(MemoryResourceMonitor::new(
     &ALLOCATOR,
     max_heap_size_bytes,

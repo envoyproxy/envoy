@@ -242,7 +242,10 @@ loadshed_points:
 }
 
 TEST_P(DynamicModuleResourceMonitorIntegrationTest, ReportsMemoryRetainedByFilters) {
-  initializeMemoryMonitor("memory_tracking_integration_test", "1048576 remove_limit");
+  initializeMemoryMonitor("memory_tracking_integration_test", "1048576");
+  // The module stays loaded between the tests of this binary, and Envoy removed the limit that an
+  // earlier test set when that server released its configurations.
+  test_server_->waitForGauge(MemoryLimitBytesStat, Eq(0));
 
   expectReply("x-retain-bytes", "786432", "200");
   test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Ge(75));
