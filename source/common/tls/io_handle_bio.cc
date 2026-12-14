@@ -39,6 +39,9 @@ int io_handle_read(BIO* b, char* out, int outl) {
       BIO_set_retry_read(b);
     } else {
       ERR_put_error(ERR_LIB_SYS, 0, result.err_->getSystemErrorCode(), __FILE__, __LINE__);
+      // Non-syscall implementations of IoHandle::readv() typically do not set
+      // errno on failure. Set it here so OpenSSL doesn't pick up a stale errno.
+      errno = result.err_->getSystemErrorCode();
     }
     return -1;
   }
@@ -72,6 +75,9 @@ int io_handle_write(BIO* b, const char* in, int inl) {
       BIO_set_retry_write(b);
     } else {
       ERR_put_error(ERR_LIB_SYS, 0, result.err_->getSystemErrorCode(), __FILE__, __LINE__);
+      // Non-syscall implementations of IoHandle::writev() typically do not set
+      // errno on failure. Set it here so OpenSSL doesn't pick up a stale errno.
+      errno = result.err_->getSystemErrorCode();
     }
     return -1;
   }
