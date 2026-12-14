@@ -109,8 +109,13 @@ absl::StatusOr<Http::FilterFactoryCb> DynamicModuleConfigFactory::createFilterFa
     const FilterConfig& proto_config, const std::string&,
     Server::Configuration::ServerFactoryContext& context, Stats::Scope& scope,
     OptRef<Init::Manager> init_manager,
-    OptRef<Server::LoadShedPointProvider> load_shed_point_provider,
-    Server::LoadShedPoint* load_shed_point) {
+    OptRef<Server::LoadShedPointProvider> load_shed_point_provider, bool is_upstream) {
+  // A filter that never sheds would let the module run into its hard limits under the pressure the
+  // point is meant to relieve, so a point that cannot be resolved fails the configuration.
+  absl::StatusOr<Server::LoadShedPoint*> load_shed_point_or_error =
+      resolveLoadShedPoint(proto_config, load_shed_point_provider, is_upstream);
+  RETURN_IF_NOT_OK_REF(load_shed_point_or_error.status());
+  Server::LoadShedPoint* load_shed_point = load_shed_point_or_error.value();
 
   const auto& module_config = proto_config.dynamic_module_config();
 
@@ -186,21 +191,12 @@ DynamicModuleConfigFactory::createHttpFilterFactoryFromProtoTyped(
   // load shed point.
   const bool has_load_shed_points =
       !extra_context.is_upstream && !extra_context.bypass_overload_manager;
-  const OptRef<Server::LoadShedPointProvider> load_shed_point_provider =
+  return createFilterFactory(
+      proto_config, extra_context.stats_prefix, context, extra_context.scopeOr(context),
+      extra_context.init_manager,
       has_load_shed_points ? makeOptRef<Server::LoadShedPointProvider>(context.overloadManager())
-                           : OptRef<Server::LoadShedPointProvider>();
-  // A filter that never sheds would let the module run into its hard limits under the pressure the
-  // point is meant to relieve, so a point that cannot be resolved fails the configuration.
-  absl::StatusOr<Server::LoadShedPoint*> load_shed_point =
-      resolveLoadShedPoint(proto_config, load_shed_point_provider, extra_context.is_upstream);
-  if (!load_shed_point.ok()) {
-    Extensions::DynamicModules::incrementLoadFailure(
-        context, proto_config.filter_name(), Extensions::DynamicModules::ConfigInitErrorStat);
-    return load_shed_point.status();
-  }
-  return createFilterFactory(proto_config, extra_context.stats_prefix, context,
-                             extra_context.scopeOr(context), extra_context.init_manager,
-                             load_shed_point_provider, load_shed_point.value());
+                           : OptRef<Server::LoadShedPointProvider>(),
+      extra_context.is_upstream);
 }
 
 absl::StatusOr<Router::RouteSpecificFilterConfigConstSharedPtr>

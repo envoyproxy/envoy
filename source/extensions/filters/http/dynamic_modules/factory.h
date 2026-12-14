@@ -30,7 +30,7 @@ public:
                       Server::Configuration::ServerFactoryContext& context, Stats::Scope& scope,
                       OptRef<Init::Manager> init_manager,
                       OptRef<Server::LoadShedPointProvider> load_shed_point_provider = {},
-                      Server::LoadShedPoint* load_shed_point = nullptr);
+                      bool is_upstream = false);
 
   absl::StatusOr<Router::RouteSpecificFilterConfigConstSharedPtr>
   createHttpFilterRouteConfigTyped(const RouteConfigProto&,

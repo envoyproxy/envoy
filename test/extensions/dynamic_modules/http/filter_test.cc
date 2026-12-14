@@ -275,9 +275,9 @@ public:
       envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete |
       envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders;
 
-  DynamicModuleHttpFilterConfigSharedPtr newConfig(const std::string& module_name,
-                                                   const std::string& filter_config,
-                                                   const std::string& language = "c") {
+  DynamicModuleHttpFilterConfigSharedPtr
+  newConfig(const std::string& module_name, const std::string& filter_config,
+            const std::string& language = "c", Server::LoadShedPoint* load_shed_point = nullptr) {
     auto dynamic_module = newDynamicModule(testSharedObjectPath(module_name, language), false);
     RELEASE_ASSERT(dynamic_module.ok(), std::string(dynamic_module.status().message()));
     if (module_name == "http_disabled_hooks") {
@@ -296,7 +296,8 @@ public:
     }
     auto config = newDynamicModuleHttpFilterConfig(
         "disabled_hooks", filter_config, DefaultMetricsNamespace, false,
-        std::move(dynamic_module.value()), *stats_store_.createScope(""), context_);
+        std::move(dynamic_module.value()), *stats_store_.createScope(""), context_, std::nullopt,
+        std::nullopt, load_shed_point);
     RELEASE_ASSERT(config.ok(), std::string(config.status().message()));
     return config.value();
   }
@@ -663,28 +664,44 @@ TEST_F(DynamicModuleHttpDisabledHooksTest, EarlierGuardsWinOverDisabledHooks) {
 // every call Envoy makes into its per-stream hooks, from the filter creation to its destruction.
 class DynamicModuleHttpLoadShedPointTest : public DynamicModuleHttpDisabledHooksTest {
 public:
+  DynamicModuleHttpFilterConfigSharedPtr newShedConfig() {
+    return newConfig("http_disabled_hooks", "0", "c", &load_shed_point_);
+  }
+
+  // Creates a filter whose stream the point sheds.
+  std::shared_ptr<DynamicModuleHttpFilter>
+  newShedFilter(const DynamicModuleHttpFilterConfigSharedPtr& config) {
+    EXPECT_CALL(load_shed_point_, shouldShedLoad()).WillOnce(testing::Return(true));
+    auto filter = newFilter(config);
+    testing::Mock::VerifyAndClearExpectations(&load_shed_point_);
+    return filter;
+  }
+
+  // Expects the one 503 that answers a shed stream.
+  void expectShedLocalReply() {
+    EXPECT_CALL(decoder_callbacks_,
+                sendLocalReply(Code::ServiceUnavailable, absl::string_view("envoy overloaded"), _,
+                               _, absl::string_view("overload")));
+  }
+
   testing::StrictMock<Server::MockLoadShedPoint> load_shed_point_;
 };
 
-// A shed stream gets a 503 with the overload manager response flag, and the module creates no
+// A shed stream gets one 503 with the overload manager response flag, and the module creates no
 // filter for it and sees none of its hooks, the destroy hook included.
 TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamNeverCallsIntoTheModule) {
-  auto config = newConfig("http_disabled_hooks", "0");
-  config->load_shed_point_ = &load_shed_point_;
+  auto config = newShedConfig();
   const uint64_t before = stream_calls_();
+  auto filter = newShedFilter(config);
 
-  EXPECT_CALL(load_shed_point_, shouldShedLoad()).WillOnce(testing::Return(true));
-  auto filter = newFilter(config);
-  testing::Mock::VerifyAndClearExpectations(&load_shed_point_);
-
-  EXPECT_CALL(decoder_callbacks_,
-              sendLocalReply(Code::ServiceUnavailable, absl::string_view("envoy overloaded"), _, _,
-                             absl::string_view("overload")));
+  expectShedLocalReply();
   TestRequestHeaderMapImpl request_headers{{":path", "/"}};
-  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->decodeHeaders(request_headers, true));
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->decodeHeaders(request_headers, false));
   EXPECT_TRUE(decoder_callbacks_.stream_info_.hasResponseFlag(
       StreamInfo::CoreResponseFlag::OverloadManager));
 
+  TestRequestTrailerMapImpl request_trailers;
+  EXPECT_EQ(FilterTrailersStatus::StopIteration, filter->decodeTrailers(request_trailers));
   TestResponseHeaderMapImpl response_headers{{":status", "503"}};
   EXPECT_EQ(FilterHeadersStatus::Continue, filter->encodeHeaders(response_headers, false));
   Buffer::OwnedImpl data("envoy overloaded");
@@ -696,10 +713,49 @@ TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamNeverCallsIntoTheModule) {
   EXPECT_EQ(before, stream_calls_());
 }
 
+// A composite filter that creates this filter on the request trailers delegates the trailers to it
+// first, so the 503 goes out from there rather than the stream stalling.
+TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamFirstSeenAtRequestTrailersIsAnswered) {
+  auto config = newShedConfig();
+  const uint64_t before = stream_calls_();
+  auto filter = newShedFilter(config);
+
+  expectShedLocalReply();
+  TestRequestTrailerMapImpl request_trailers;
+  EXPECT_EQ(FilterTrailersStatus::StopIteration, filter->decodeTrailers(request_trailers));
+  EXPECT_TRUE(decoder_callbacks_.stream_info_.hasResponseFlag(
+      StreamInfo::CoreResponseFlag::OverloadManager));
+
+  TestResponseHeaderMapImpl response_headers{{":status", "503"}};
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter->encodeHeaders(response_headers, true));
+  filter->onDestroy();
+  filter.reset();
+  EXPECT_EQ(before, stream_calls_());
+}
+
+// A composite filter that creates this filter on the response headers delegates them to it first,
+// so the 503 replaces the response rather than the response passing unshed.
+TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamFirstSeenAtResponseHeadersIsAnswered) {
+  auto config = newShedConfig();
+  const uint64_t before = stream_calls_();
+  auto filter = newShedFilter(config);
+
+  expectShedLocalReply();
+  TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->encodeHeaders(response_headers, false));
+  EXPECT_TRUE(decoder_callbacks_.stream_info_.hasResponseFlag(
+      StreamInfo::CoreResponseFlag::OverloadManager));
+
+  TestResponseHeaderMapImpl local_reply_headers{{":status", "503"}};
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter->encodeHeaders(local_reply_headers, true));
+  filter->onDestroy();
+  filter.reset();
+  EXPECT_EQ(before, stream_calls_());
+}
+
 // A stream that the point accepts reaches the module as it does without a point.
 TEST_F(DynamicModuleHttpLoadShedPointTest, AcceptedStreamCallsIntoTheModule) {
-  auto config = newConfig("http_disabled_hooks", "0");
-  config->load_shed_point_ = &load_shed_point_;
+  auto config = newShedConfig();
   const uint64_t before = stream_calls_();
 
   EXPECT_CALL(load_shed_point_, shouldShedLoad()).WillOnce(testing::Return(false));

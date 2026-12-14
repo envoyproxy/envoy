@@ -93,11 +93,8 @@ public:
     setUpstreamProtocol(Http::CodecType::HTTP2);
   };
 
-  void
-  initializeFilter(const std::string& filter_name, const std::string& config = "",
-                   const std::string& per_route_config = "",
-                   const std::string& type_url = "type.googleapis.com/google.protobuf.StringValue",
-                   bool upstream_filter = false, const std::string& per_route_type_url = "") {
+  // Makes the test module of the language under test loadable, and returns its name.
+  std::string setUpIntegrationTestModule() {
     std::string module_name = "http_integration_test";
     if (GetParam() != "rust_static") {
       TestEnvironment::setEnvVar(
@@ -109,6 +106,15 @@ public:
       module_name += "_static";
     }
     TestEnvironment::setEnvVar("GODEBUG", "cgocheck=0", 1);
+    return module_name;
+  }
+
+  void
+  initializeFilter(const std::string& filter_name, const std::string& config = "",
+                   const std::string& per_route_config = "",
+                   const std::string& type_url = "type.googleapis.com/google.protobuf.StringValue",
+                   bool upstream_filter = false, const std::string& per_route_type_url = "") {
+    const std::string module_name = setUpIntegrationTestModule();
 
     constexpr auto filter_config = R"EOF(
 name: envoy.extensions.filters.http.dynamic_modules
@@ -1673,47 +1679,79 @@ TEST_P(DynamicModulesIntegrationTest, RuntimeValues) {
 class DynamicModulesLoadShedPointIntegrationTest : public BaseOverloadIntegrationTest,
                                                    public DynamicModulesIntegrationTest {
 public:
-  // Saturates the trigger of the load shed point that the module checks.
-  void initializeOverloadedLoadShedPoint(bool bypass_overload_manager,
-                                         bool upstream_filter = false) {
-    setupOverloadManagerConfig(
+  // Returns a load shed point that a fake resource saturates at a pressure of 0.9.
+  static envoy::config::overload::v3::LoadShedPoint
+  fakeResourceLoadShedPoint(absl::string_view name) {
+    envoy::config::overload::v3::LoadShedPoint load_shed_point =
         TestUtility::parseYaml<envoy::config::overload::v3::LoadShedPoint>(R"EOF(
-      name: "test.dynamic_module_load_shed_point"
       triggers:
         - name: "envoy.resource_monitors.testonly.fake_resource_monitor"
           threshold:
             value: 0.9
-    )EOF"));
+    )EOF");
+    load_shed_point.set_name(std::string(name));
+    return load_shed_point;
+  }
+
+  // Configures the load shed point that the module checks through its own callbacks and the one
+  // that the filter configuration names, so that each check shows in its own counter.
+  void setUpLoadShedPoints(bool bypass_overload_manager) {
+    setupOverloadManagerConfig(fakeResourceLoadShedPoint("test.dynamic_module_load_shed_point"));
+    *overload_manager_config_.add_loadshed_points() =
+        fakeResourceLoadShedPoint("test.dynamic_module_filter_load_shed_point");
     config_helper_.addConfigModifier(
         [this, bypass_overload_manager](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
           *bootstrap.mutable_overload_manager() = overload_manager_config_;
           bootstrap.mutable_static_resources()->mutable_listeners(0)->set_bypass_overload_manager(
               bypass_overload_manager);
         });
-    initializeFilter("load_shed_point", "test.dynamic_module_load_shed_point", "",
-                     "type.googleapis.com/google.protobuf.StringValue", upstream_filter);
+  }
+
+  // Saturates both load shed points and connects a client.
+  void saturateLoadShedPoints() {
     updateResource(0.95);
     test_server_->waitForGauge("overload.test.dynamic_module_load_shed_point.scale_percent",
+                               testing::Eq(100));
+    test_server_->waitForGauge("overload.test.dynamic_module_filter_load_shed_point.scale_percent",
                                testing::Eq(100));
     codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
   }
 
-  // Names the load shed point that the module checks on the filter too, so that Envoy sheds the
-  // filter's streams at it, and routes ``/no_module`` around the filter.
-  void initializeOverloadedFilterLoadShedPoint() {
-    useAccessLog("%RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS%");
+  // Saturates the trigger of the load shed point that the module checks.
+  void initializeOverloadedLoadShedPoint(bool bypass_overload_manager,
+                                         bool upstream_filter = false) {
+    setUpLoadShedPoints(bypass_overload_manager);
+    initializeFilter("load_shed_point", "test.dynamic_module_load_shed_point", "",
+                     "type.googleapis.com/google.protobuf.StringValue", upstream_filter);
+    saturateLoadShedPoints();
+  }
+
+  // Names the given load shed point on the dynamic module filter of the connection manager.
+  void nameFilterLoadShedPoint(const std::string& load_shed_point) {
     config_helper_.addConfigModifier(
-        [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
-               hcm) {
+        [load_shed_point](
+            envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+                hcm) {
           for (auto& filter : *hcm.mutable_http_filters()) {
             if (filter.name() != "envoy.extensions.filters.http.dynamic_modules") {
               continue;
             }
             envoy::extensions::filters::http::dynamic_modules::v3::DynamicModuleFilter config;
             ASSERT_TRUE(filter.typed_config().UnpackTo(&config));
-            config.set_load_shed_point("test.dynamic_module_load_shed_point");
+            config.set_load_shed_point(load_shed_point);
             std::ignore = filter.mutable_typed_config()->PackFrom(config);
           }
+        });
+  }
+
+  // Names the filter's own load shed point on the filter, so that Envoy sheds the filter's streams
+  // at it, and routes ``/no_module`` around the filter.
+  void initializeOverloadedFilterLoadShedPoint() {
+    useAccessLog("%RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS%");
+    nameFilterLoadShedPoint("test.dynamic_module_filter_load_shed_point");
+    config_helper_.addConfigModifier(
+        [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+               hcm) {
           auto* virtual_host = hcm.mutable_route_config()->mutable_virtual_hosts(0);
           auto* route = virtual_host->add_routes();
           route->mutable_match()->set_prefix("/no_module");
@@ -1729,6 +1767,49 @@ public:
           }
         });
     initializeOverloadedLoadShedPoint(/*bypass_overload_manager=*/false);
+  }
+
+  // Puts the dynamic module filter behind a composite filter that creates it only once a response
+  // has the ``match-response: match`` header, with the filter's own load shed point named on it.
+  void initializeOverloadedCompositeLoadShedPoint() {
+    useAccessLog("%RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS%");
+    setUpLoadShedPoints(/*bypass_overload_manager=*/false);
+    constexpr auto composite_config = R"EOF(
+name: composite
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.composite.v3.Composite
+  matcher:
+    matcher_list:
+      matchers:
+      - predicate:
+          single_predicate:
+            input:
+              name: response-header-match
+              typed_config:
+                "@type": type.googleapis.com/envoy.type.matcher.v3.HttpResponseHeaderMatchInput
+                header_name: match-response
+            value_match:
+              exact: match
+        on_match:
+          action:
+            name: composite-action
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.composite.v3.ExecuteFilterAction
+              typed_config:
+                name: envoy.extensions.filters.http.dynamic_modules
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
+                  dynamic_module_config:
+                    name: {}
+                  filter_name: load_shed_point
+                  filter_config:
+                    "@type": type.googleapis.com/google.protobuf.StringValue
+                    value: test.dynamic_module_load_shed_point
+                  load_shed_point: test.dynamic_module_filter_load_shed_point
+)EOF";
+    config_helper_.prependFilter(fmt::format(composite_config, setUpIntegrationTestModule()));
+    initialize();
+    saturateLoadShedPoints();
   }
 
   // Returns what the module told the upstream about whether it got the load shed point.
@@ -1786,8 +1867,9 @@ TEST_P(DynamicModulesLoadShedPointIntegrationTest, UpstreamFilterGetsNoLoadShedP
 }
 
 // Envoy sheds the filter's streams at the point the filter names before the module runs, so the
-// module, which would shed with the body ``shed`` and count a second shed, never sees them, and a
-// route without the filter is not shed.
+// module, which would shed at its own point with the body ``shed``, never sees them, and a route
+// without the filter is not shed. The two points are distinct so that each counter shows who
+// checked it.
 TEST_P(DynamicModulesLoadShedPointIntegrationTest, FilterShedsItsStreamsBeforeTheModuleRuns) {
   initializeOverloadedFilterLoadShedPoint();
 
@@ -1804,18 +1886,53 @@ TEST_P(DynamicModulesLoadShedPointIntegrationTest, FilterShedsItsStreamsBeforeTh
   EXPECT_EQ("503", response->headers().getStatusValue());
   EXPECT_EQ("envoy overloaded", response->body());
   EXPECT_THAT(waitForAccessLog(access_log_name_, 1), testing::HasSubstr("OM overload"));
-  test_server_->waitForCounter("overload.test.dynamic_module_load_shed_point.shed_load_count",
-                               testing::Eq(1));
+  test_server_->waitForCounter(
+      "overload.test.dynamic_module_filter_load_shed_point.shed_load_count", testing::Eq(1));
+  EXPECT_EQ(0, test_server_->counter("overload.test.dynamic_module_load_shed_point.shed_load_count")
+                   ->value());
 
   updateResource(0.8);
+  test_server_->waitForGauge("overload.test.dynamic_module_filter_load_shed_point.scale_percent",
+                             testing::Eq(0));
   test_server_->waitForGauge("overload.test.dynamic_module_load_shed_point.scale_percent",
                              testing::Eq(0));
   response =
       sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
   EXPECT_EQ("200", response->headers().getStatusValue());
   EXPECT_EQ("present", loadShedPointPresence());
-  EXPECT_EQ(1, test_server_->counter("overload.test.dynamic_module_load_shed_point.shed_load_count")
+  EXPECT_EQ(1, test_server_
+                   ->counter("overload.test.dynamic_module_filter_load_shed_point.shed_load_count")
                    ->value());
+  EXPECT_EQ(0, test_server_->counter("overload.test.dynamic_module_load_shed_point.shed_load_count")
+                   ->value());
+}
+
+// A composite filter that creates the filter on the response headers hands those headers to it
+// first, and the filter replaces the response with its 503 there, without calling the module.
+TEST_P(DynamicModulesLoadShedPointIntegrationTest, CompositeFilterShedsAtTheResponseHeaders) {
+  initializeOverloadedCompositeLoadShedPoint();
+
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(
+      Http::TestResponseHeaderMapImpl{{":status", "200"}, {"match-response", "match"}}, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("503", response->headers().getStatusValue());
+  EXPECT_EQ("envoy overloaded", response->body());
+  EXPECT_THAT(waitForAccessLog(access_log_name_), testing::HasSubstr("OM overload"));
+  test_server_->waitForCounter(
+      "overload.test.dynamic_module_filter_load_shed_point.shed_load_count", testing::Eq(1));
+  EXPECT_EQ(0, test_server_->counter("overload.test.dynamic_module_load_shed_point.shed_load_count")
+                   ->value());
+}
+
+// The overload manager of a running Envoy has no point with the name, so the listener and with it
+// Envoy fail to start.
+TEST_P(DynamicModulesLoadShedPointIntegrationTest, UnknownFilterLoadShedPointFailsTheListener) {
+  setUpLoadShedPoints(/*bypass_overload_manager=*/false);
+  nameFilterLoadShedPoint("test.unknown_load_shed_point");
+  EXPECT_DEATH(initializeFilter("load_shed_point", "test.dynamic_module_load_shed_point"),
+               "the overload manager has no load shed point named 'test.unknown_load_shed_point'");
 }
 
 } // namespace Envoy

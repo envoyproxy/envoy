@@ -155,10 +155,7 @@ FilterHeadersStatus DynamicModuleHttpFilter::decodeHeaders(RequestHeaderMap&, bo
   HookScope hook_scope(*this);
   if (in_module_filter_ == nullptr) {
     if (shed_load_) {
-      decoder_callbacks_->streamInfo().setResponseFlag(
-          StreamInfo::CoreResponseFlag::OverloadManager);
-      sendLocalReply(Code::ServiceUnavailable, "envoy overloaded", nullptr, std::nullopt,
-                     StreamInfo::ResponseCodeDetails::get().Overload);
+      sendShedLocalReply();
       return FilterHeadersStatus::StopIteration;
     }
     // The module failed to create the filter, so fail the request closed instead of calling a null
@@ -196,6 +193,7 @@ FilterDataStatus DynamicModuleHttpFilter::decodeData(Buffer::Instance& chunk, bo
 
 FilterTrailersStatus DynamicModuleHttpFilter::decodeTrailers(RequestTrailerMap&) {
   if (in_module_filter_ == nullptr) {
+    sendShedLocalReply();
     return FilterTrailersStatus::StopIteration;
   }
   const auto on_request_trailers = config_->on_http_filter_request_trailers_;
@@ -226,7 +224,8 @@ Filter1xxHeadersStatus DynamicModuleHttpFilter::encode1xxHeaders(ResponseHeaderM
 
 FilterHeadersStatus DynamicModuleHttpFilter::encodeHeaders(ResponseHeaderMap&, bool end_of_stream) {
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
-    return FilterHeadersStatus::Continue;
+    return sendShedLocalReply() ? FilterHeadersStatus::StopIteration
+                                : FilterHeadersStatus::Continue;
   }
   const auto on_response_headers = config_->on_http_filter_response_headers_;
   if (on_response_headers == nullptr) {
@@ -294,6 +293,16 @@ void DynamicModuleHttpFilter::sendLocalReply(
   }
   sent_local_reply_ = true;
   decoder_callbacks_->sendLocalReply(code, body, modify_headers, grpc_status, details);
+}
+
+bool DynamicModuleHttpFilter::sendShedLocalReply() {
+  if (!shed_load_ || sent_local_reply_) {
+    return false;
+  }
+  decoder_callbacks_->streamInfo().setResponseFlag(StreamInfo::CoreResponseFlag::OverloadManager);
+  sendLocalReply(Code::ServiceUnavailable, "envoy overloaded", nullptr, std::nullopt,
+                 StreamInfo::ResponseCodeDetails::get().Overload);
+  return sent_local_reply_;
 }
 
 void DynamicModuleHttpFilter::sendResponseHeaders(ResponseHeaderMapPtr&& headers, bool end_stream) {

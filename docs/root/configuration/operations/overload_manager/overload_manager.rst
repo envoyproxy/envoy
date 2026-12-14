@@ -159,7 +159,10 @@ trigger on this resource monitor at a soft threshold below the hard limit, and n
 <envoy_v3_api_field_extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter.load_shed_point>`
 of the module's HTTP filter. Past the threshold, the filter answers new requests with a ``503``
 before the module allocates anything for them, and the hard limit stays the backstop. Requests
-already in flight keep allocating, so leave room between the two for them:
+already in flight keep allocating, and a resource monitor that is not synchronous only updates the
+pressure once per ``refresh_interval``, so leave room between the two for both. A threshold
+trigger sheds every new request at once, while a ``scaled`` trigger sheds a growing share of them
+as the memory fills, which is smoother:
 
 .. code-block:: yaml
 
@@ -167,8 +170,9 @@ already in flight keep allocating, so leave room between the two for them:
   - name: "my_module.memory"
     triggers:
     - name: "my_module_memory"
-      threshold:
-        value: 0.9
+      scaled:
+        scaling_threshold: 0.8
+        saturation_threshold: 0.9
 
 .. code-block:: yaml
 
@@ -410,7 +414,11 @@ at the point that its :ref:`load_shed_point
 names. Envoy rejects the filter's configuration when the overload manager has no point with that
 name, or when the filter would get none as above, rather than let the filter never shed. A filter
 created by the route configuration or FCDS on a listener that bypasses the overload manager still
-gets the point, and sheds.
+gets the point, and sheds, as does a filter that the per-route actions of an upstream composite
+filter create. The filter's ``503`` has no :ref:`x-envoy-local-overloaded
+<config_http_conn_man_headers_x-envoy-local-overloaded>` header and does not count in
+``downstream_rq_overload_close``. Count it with the point's ``shed_load_count``, which also counts
+streams that Envoy answered before they reached the filter.
 
 Envoy's load shed points are:
 

@@ -135,6 +135,14 @@ public:
                       const std::optional<Grpc::Status::GrpcStatus> grpc_status,
                       absl::string_view details);
 
+  /**
+   * Answers the request of a stream that the load shed point shed, unless the stream was not shed
+   * or the answer was already sent. A filter that composite creates late first sees the request
+   * trailers or the response headers, so every hook that can run first calls this.
+   * @return true if the answer was sent.
+   */
+  bool sendShedLocalReply();
+
   // Drive the response encoder directly for the streaming-response ABI. These set
   // sent_local_reply_ so the module's own encode hooks are not re-entered for the response it is
   // producing, matching sendLocalReply.

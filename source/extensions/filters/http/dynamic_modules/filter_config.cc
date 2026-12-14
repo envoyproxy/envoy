@@ -22,13 +22,14 @@ DynamicModuleHttpFilterConfig::DynamicModuleHttpFilterConfig(
     const absl::string_view metrics_namespace,
     Extensions::DynamicModules::DynamicModulePtr dynamic_module, Stats::Scope& stats_scope,
     Server::Configuration::ServerFactoryContext& context, OptRef<Init::Manager> init_manager,
-    OptRef<Server::LoadShedPointProvider> load_shed_point_provider)
+    OptRef<Server::LoadShedPointProvider> load_shed_point_provider,
+    Server::LoadShedPoint* load_shed_point)
     : cluster_manager_(context.clusterManager()),
       main_thread_dispatcher_(context.mainThreadDispatcher()),
       stats_scope_(stats_scope.createScope(absl::StrCat(metrics_namespace, "."))),
       metrics_(*stats_scope_), init_manager_(init_manager),
-      load_shed_point_provider_(load_shed_point_provider), server_context_(context),
-      filter_name_(filter_name), filter_config_(filter_config),
+      load_shed_point_provider_(load_shed_point_provider), load_shed_point_(load_shed_point),
+      server_context_(context), filter_name_(filter_name), filter_config_(filter_config),
       metrics_namespace_(metrics_namespace), dynamic_module_(std::move(dynamic_module)) {}
 
 size_t DynamicModuleHttpFilterConfig::subscribeGenericSecret(absl::string_view name,
@@ -356,7 +357,7 @@ absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilte
 
   auto config = std::make_shared<DynamicModuleHttpFilterConfig>(
       filter_name, filter_config, metrics_namespace, std::move(dynamic_module), stats_scope,
-      context, init_manager, load_shed_point_provider);
+      context, init_manager, load_shed_point_provider, load_shed_point);
   config->scheduler_target_->initialize(config->main_thread_dispatcher_, config);
 
   const void* filter_config_envoy_ptr = (*constructor.value())(
@@ -367,7 +368,6 @@ absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilte
   }
 
   config->terminal_filter_ = terminal_filter;
-  config->load_shed_point_ = load_shed_point;
   // Release-store: pairs with the acquire-loads in the per-request ``define_*`` callbacks
   // (in abi_impl.cc) so a worker thread that observes ``stat_creation_frozen_=true`` is
   // guaranteed to also observe all preceding writes to ``config``. Defends against an

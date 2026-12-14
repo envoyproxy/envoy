@@ -96,13 +96,15 @@ public:
    * is cleared afterwards.
    * @param load_shed_point_provider the provider of the load shed points the module can check, if
    * any.
+   * @param load_shed_point the load shed point at which the filters shed their streams, if any.
    */
   DynamicModuleHttpFilterConfig(
       const absl::string_view filter_name, const absl::string_view filter_config,
       const absl::string_view metrics_namespace, DynamicModulePtr dynamic_module,
       Stats::Scope& stats_scope, Server::Configuration::ServerFactoryContext& context,
       OptRef<Init::Manager> init_manager = std::nullopt,
-      OptRef<Server::LoadShedPointProvider> load_shed_point_provider = std::nullopt);
+      OptRef<Server::LoadShedPointProvider> load_shed_point_provider = std::nullopt,
+      Server::LoadShedPoint* load_shed_point = nullptr);
 
   ~DynamicModuleHttpFilterConfig();
 
@@ -197,7 +199,7 @@ public:
 
   // The load shed point at which the filters of this configuration shed their streams before they
   // call into the module, or nullptr when the configuration names none.
-  Server::LoadShedPoint* load_shed_point_ = nullptr;
+  Server::LoadShedPoint* const load_shed_point_;
 
   bool terminal_filter_ = false;
 

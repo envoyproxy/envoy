@@ -211,7 +211,10 @@ envoy_extension_cc_dyn_module_test(
     env = {
         "GODEBUG": "cgocheck=0",
     },
-    extension_names = ["envoy.filters.http.dynamic_modules"],
+    extension_names = [
+        "envoy.filters.http.composite",
+        "envoy.filters.http.dynamic_modules",
+    ],
     rbe_pool = {
         "gcc": {"build": "linux_x64_small"},
         "openssl": {"link": "linux_x64_small"},
@@ -225,6 +228,7 @@ envoy_extension_cc_dyn_module_test(
         "//source/common/common:minimal_logger_lib",
         "//source/common/protobuf",
         "//source/extensions/dynamic_modules:abi_impl",
+        "//source/extensions/filters/http/composite:config",
         "//source/extensions/filters/http/dynamic_modules:abi_impl",
         "//source/extensions/filters/http/dynamic_modules:factory_registration",
         "//test/extensions/dynamic_modules:util",

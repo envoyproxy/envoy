@@ -307,10 +307,17 @@ TEST_F(DynamicModuleFilterConfigTest, RemoteSourceFetchSuccess) {
                                                                     sha256, R"EOF("
     do_not_close: true
   filter_name: "test_filter"
+  load_shed_point: "my_module.memory"
   )EOF"));
 
   envoy::extensions::filters::http::dynamic_modules::v3::DynamicModuleFilter proto_config;
   TestUtility::loadFromYamlAndValidate(yaml, proto_config);
+
+  // The point is resolved when the configuration is created, before the module is fetched.
+  NiceMock<Server::MockLoadShedPoint> load_shed_point;
+  EXPECT_CALL(context_.server_factory_context_.overload_manager_,
+              getLoadShedPoint(absl::string_view("my_module.memory")))
+      .WillOnce(testing::Return(&load_shed_point));
 
   // Set up cluster and HTTP client to return the module bytes on fetch.
   auto& cm = context_.server_factory_context_.cluster_manager_;
@@ -354,6 +361,7 @@ TEST_F(DynamicModuleFilterConfigTest, RemoteSourceFetchSuccess) {
   EXPECT_EQ(static_cast<Server::LoadShedPointProvider*>(
                 &context_.server_factory_context_.overload_manager_),
             dynamic_module_filter->getFilterConfig().load_shed_point_provider_.ptr());
+  EXPECT_EQ(&load_shed_point, dynamic_module_filter->getFilterConfig().load_shed_point_);
 }
 
 // Remote fetch returns data that is not a valid shared object (invalid ELF).
@@ -1090,7 +1098,7 @@ TEST_F(DynamicModuleFilterConfigTest, UnknownLoadShedPointIsRejected) {
                                            context_),
       HasStatus(absl::StatusCode::kInvalidArgument,
                 testing::HasSubstr("the overload manager has no load shed point named 'missing'")));
-  EXPECT_EQ(1U, failureCounter(context_.server_factory_context_.scope(), "config_init_error",
+  EXPECT_EQ(0U, failureCounter(context_.server_factory_context_.scope(), "config_init_error",
                                "test_filter"));
 }
 
@@ -1106,7 +1114,7 @@ TEST_F(DynamicModuleFilterConfigTest, LoadShedPointOnUpstreamFilterIsRejected) {
               HasStatus(absl::StatusCode::kInvalidArgument,
                         testing::HasSubstr("load_shed_point 'my_module.memory' is not supported on "
                                            "an upstream filter")));
-  EXPECT_EQ(1U, failureCounter(upstream_context.server_factory_context_.scope(),
+  EXPECT_EQ(0U, failureCounter(upstream_context.server_factory_context_.scope(),
                                "config_init_error", "test_filter"));
 }
 
@@ -1121,7 +1129,7 @@ TEST_F(DynamicModuleFilterConfigTest, LoadShedPointOnListenerBypassingOverloadMa
               HasStatus(absl::StatusCode::kInvalidArgument,
                         testing::HasSubstr("load_shed_point 'my_module.memory' is not supported on "
                                            "a listener that bypasses the overload manager")));
-  EXPECT_EQ(1U, failureCounter(context_.server_factory_context_.scope(), "config_init_error",
+  EXPECT_EQ(0U, failureCounter(context_.server_factory_context_.scope(), "config_init_error",
                                "test_filter"));
 }
 

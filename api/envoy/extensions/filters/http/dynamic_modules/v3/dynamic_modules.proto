@@ -90,16 +90,30 @@ message DynamicModuleFilter {
   // <envoy_v3_api_msg_extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor>`
   // that measures the memory of the module, so that only the traffic of this filter is shed.
   //
-  // The client checks the point once per stream, when it creates the filter for the stream. When
+  // The client draws the point once per stream, when it creates the filter for the stream. When
   // the point sheds the stream, the client answers the request with a ``503`` local reply, the
-  // ``OM`` :ref:`response flag <config_access_log_format_response_flags>` and the ``overload``
-  // :ref:`response code details <config_http_conn_man_details>`. The module then creates no filter
-  // for the stream, and none of its hooks run for it.
+  // ``OM`` (overload manager) :ref:`response flag <config_access_log_format_response_flags>` and
+  // the ``overload`` :ref:`response code details <config_http_conn_man_details>`, from the first
+  // hook of the filter that runs. For a filter that a composite filter creates late, that hook is
+  // the request trailers or the response headers. The module then creates no filter for the
+  // stream, and none of its hooks run for it. The point's ``shed_load_count`` counts these streams.
+  //
+  // The client draws the point even for a stream that it answers before this filter sees the
+  // request headers, such as with an early local reply or from an earlier filter, so
+  // ``shed_load_count`` and the accepted load that a synchronous feedback resource monitor sees can
+  // exceed the ``503`` replies of this filter. A module that also checks the same point through its
+  // own load shed point callbacks counts the load of a stream twice.
   //
   // The configuration is rejected when the overload manager has no load shed point with this name,
   // when the filter is an upstream filter, or when the filter is on a listener that
   // :ref:`bypasses the overload manager
-  // <envoy_v3_api_field_config.listener.v3.Listener.bypass_overload_manager>`.
+  // <envoy_v3_api_field_config.listener.v3.Listener.bypass_overload_manager>`. A filter that the
+  // route configuration creates, such as through a :ref:`route based filter chain
+  // <arch_overview_http_filters_route_based_filter_chain>` or the per-route actions of a composite
+  // filter, or that the Filter Chain Discovery Service (FCDS) creates, does not see that its
+  // listener bypasses the overload manager, so it gets the point and sheds. The per-route actions
+  // of a composite filter are built as downstream filters, so they are not rejected inside an
+  // upstream composite filter either.
   //
   // If not specified, defaults to empty, and the filter never sheds its streams.
   string load_shed_point = 5;
