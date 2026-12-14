@@ -72,6 +72,13 @@ public:
 
   Ssl::CurveNIDVector getClientEcdsaCapabilities(const SSL_CLIENT_HELLO& ssl_client_hello) const;
 
+  // Returns the types of the keys other than ECDSA that the client supports, for which
+  // getClientEcdsaCapabilities() tells the curves instead. A client that uses TLS 1.3 tells them in
+  // the signature algorithms that it offers for TLS 1.3 handshake signatures. Any other client only
+  // supports RSA, if it offers an RSA cipher suite that this context enables, and an RSA signature
+  // algorithm or no signature_algorithms extension.
+  Ssl::PkeyTypeVector getClientKeyTypes(const SSL_CLIENT_HELLO& ssl_client_hello) const;
+
   int sessionTicketProcess(SSL* ssl, uint8_t* key_name, uint8_t* iv, EVP_CIPHER_CTX* ctx,
                            HMAC_CTX* hmac_ctx, int encrypt);
   bool hasSessionTicketKeys() const { return !session_ticket_keys_.empty(); }

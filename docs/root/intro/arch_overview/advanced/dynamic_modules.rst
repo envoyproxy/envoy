@@ -174,12 +174,36 @@ Other traffic is unaffected.
 
 For an HTTP filter the guard fails closed without the wrapper. After a request-path, response-path
 or asynchronous callback panics, the SDK does not call the filter again and returns the stop status
-of each later callback that has one, and it ends the stream once. A request-path callback sends a
-500 response, unless a local reply was already sent for the stream, and a response-path or
-asynchronous callback resets the stream. The filter is not called again, which includes its
-stream complete and callout callbacks, so a module that releases a resource in one of them cannot
-rely on it after a panic. A panic in a notification callback, such as a watermark or the local
-reply callback, is only logged, and the filter keeps running.
+of each later callback that has one and that the configuration did not disable, and it ends the
+stream once. A request-path callback sends a 500 response, unless a local reply was already sent
+for the stream, and a response-path or asynchronous callback resets the stream. The filter is not
+called again, which includes its stream complete and callout callbacks, so a module that releases
+a resource in one of them cannot rely on it after a panic. A panic in a notification callback, such
+as a watermark or the local reply callback, is only logged, and the filter keeps running.
+
+Disabling HTTP filter hooks
+---------------------------
+A module serves every HTTP filter configuration that names it, so it exports each per-stream event
+hook once for all of them. A configuration whose filters answer some hooks with ``Continue`` and do
+nothing else can disable them with the
+``envoy_dynamic_module_callback_http_filter_config_disable_hooks`` callback while Envoy creates the
+configuration. Envoy then does not call those hooks for the configuration's filters, and goes on as
+if they had returned ``Continue``. The response headers, request and response body, request and
+response trailers and stream complete hooks can be disabled. A disabled hook continues its
+direction, so a filter that can stop a direction, such as one whose request headers hook waits for
+a callout, must not disable that direction's later hooks. A call after the configuration is
+created, off the main thread or with a bit Envoy does not define disables nothing and returns
+false, and Envoy also reports a call off the main thread as a bug. The Rust SDK exposes it as
+``EnvoyHttpFilterConfig::disable_hooks``.
+
+With the wrapper, a panic in an HTTP filter's callout stream complete or reset callback, or in a
+downstream watermark callback, resets the stream, unlike the guard alone, which only logs a panic
+in a watermark callback. The wrapper schedules the reset rather than resetting from inside the
+callback, since a watermark callback runs inside the codec's write of the stream, and a callout
+stream complete or reset callback runs before the module's send or reset of the callout returns,
+which a watermark callback can make. The next scheduled event of the filter carries it out, so the
+wrapper must be the filter that Envoy calls. A status-returning callback that runs a nested
+callback that resets the stream or schedules a reset ends the stream itself.
 
 Getting started
 --------------------------

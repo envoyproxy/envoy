@@ -1,72 +1,17 @@
-  .. _config_access_log:
+.. _config_access_log:
 
 Access logging
 ==============
 
+See the :ref:`architecture overview <arch_overview_access_logs>` for where access logs can be
+configured, when entries are written, filters and sinks.
+
 Configuration
--------------------------
+-------------
 
-Access logs are configured as part of the :ref:`HTTP connection manager config
-<config_http_conn_man>`, :ref:`TCP Proxy <config_network_filters_tcp_proxy>`,
-:ref:`UDP Proxy <config_udp_listener_filters_udp_proxy>` or
-:ref:`Thrift Proxy <config_network_filters_thrift_proxy>`.
-
-* :ref:`v3 API reference <envoy_v3_api_msg_config.accesslog.v3.AccessLog>`
-
-.. _config_access_log_format:
-
-Format Rules
-------------
-
-Access log formats contain command operators that extract the relevant data and insert it.
-They support two formats: :ref:`"format strings" <config_access_log_format_strings>` and
-:ref:`"format dictionaries" <config_access_log_format_dictionaries>`. In both cases, the command operators
-are used to extract the relevant data, which is then inserted into the specified log format.
-Only one access log format may be specified at a time.
-
-.. _config_access_log_format_strings:
-
-Format Strings
---------------
-
-Format strings are plain strings, specified using the ``format`` key. They may contain
-either command operators or other characters interpreted as a plain string.
-The access log formatter does not make any assumptions about a new line separator, so one
-has to be specified as part of the format string.
-See the :ref:`default format <config_access_log_default_format>` for an example.
-
-.. _config_access_log_default_format:
-
-Default Format String
----------------------
-
-If a custom format string is not specified, Envoy uses the following default format:
-
-.. code-block:: none
-
-  [%START_TIME%] "%REQUEST_HEADER(:METHOD)% %REQUEST_HEADER(X-ENVOY-ORIGINAL-PATH?:PATH)% %PROTOCOL%"
-  %RESPONSE_CODE% %RESPONSE_FLAGS% %BYTES_RECEIVED% %BYTES_SENT% %DURATION%
-  %RESPONSE_HEADER(X-ENVOY-UPSTREAM-SERVICE-TIME)% "%REQUEST_HEADER(X-FORWARDED-FOR)%" "%REQUEST_HEADER(USER-AGENT)%"
-  "%REQUEST_HEADER(X-REQUEST-ID)%" "%REQUEST_HEADER(:AUTHORITY)%" "%UPSTREAM_HOST%"
-
-Example of the default Envoy access log format:
-
-.. code-block:: console
-
-  [2016-04-15T20:17:00.310Z] "POST /api/v1/locations HTTP/2" 204 - 154 0 226 100 "10.0.35.28"
-  "nsq2http" "cc21d9b0-cf5c-432b-8c7e-98aeb7988cd2" "locations" "tcp://10.0.2.1:80"
-
-.. _config_access_log_format_dictionaries:
-
-Format Dictionaries
--------------------
-
-Format dictionaries are dictionaries that specify a structured access log output format,
-specified using the ``json_format`` or ``typed_json_format`` keys. This allows logs to be output in
-a structured format such as JSON. Similar to format strings, command operators are evaluated and
-their values inserted into the format dictionary to construct the log output.
-
-For example, the following Envoy configuration snippet shows how to configure ``json_format``:
+Each :ref:`access log <envoy_v3_api_msg_config.accesslog.v3.AccessLog>` has a sink, in its
+``typed_config``, and optionally a ``filter``. For example, an HTTP connection manager that logs
+each request to stdout, as JSON:
 
 .. yamlinclude:: _include/json-format-config.yaml
     :path:
@@ -75,51 +20,107 @@ For example, the following Envoy configuration snippet shows how to configure ``
        filters[name=envoy.filters.network.http_connection_manager]
        typed_config.access_log
 
-The following JSON object would be written to the log file:
+.. _config_access_log_format:
+
+Formats
+-------
+
+The file, stdout and stderr sinks write each entry in the format of their ``log_format``
+(a :ref:`SubstitutionFormatString <envoy_v3_api_msg_config.core.v3.SubstitutionFormatString>`):
+
+:ref:`text_format_source <envoy_v3_api_field_config.core.v3.SubstitutionFormatString.text_format_source>`
+    A :ref:`format string <config_access_log_format_strings>`, for plain text.
+:ref:`json_format <envoy_v3_api_field_config.core.v3.SubstitutionFormatString.json_format>`
+    A :ref:`format dictionary <config_access_log_format_dictionaries>`, for JSON.
+
+Without a format (``log_format``, or the file sink's deprecated fields), they use the
+:ref:`default format <config_access_log_default_format>`.
+
+Both are made of :ref:`command operators <config_access_log_command_operators>`, such as
+``%RESPONSE_CODE%``, which Envoy replaces with values for each entry.
+
+.. attention::
+
+  The :ref:`file sink <envoy_v3_api_msg_extensions.access_loggers.file.v3.FileAccessLog>`'s own
+  top-level ``format``, ``json_format`` and ``typed_json_format`` fields are deprecated: use
+  ``log_format``.
+
+.. _config_access_log_format_strings:
+
+Format strings
+^^^^^^^^^^^^^^
+
+A format string is text, with command operators. Envoy does not add a newline, so end the string
+with one.
+
+.. _config_access_log_default_format:
+
+Default format
+^^^^^^^^^^^^^^
+
+Without a format, Envoy uses this format string:
+
+.. code-block:: none
+
+  [%START_TIME%] "%REQUEST_HEADER(:METHOD)% %REQUEST_HEADER(X-ENVOY-ORIGINAL-PATH?:PATH)% %PROTOCOL%"
+  %RESPONSE_CODE% %RESPONSE_FLAGS% %BYTES_RECEIVED% %BYTES_SENT% %DURATION%
+  %RESPONSE_HEADER(X-ENVOY-UPSTREAM-SERVICE-TIME)% "%REQUEST_HEADER(X-FORWARDED-FOR)%" "%REQUEST_HEADER(USER-AGENT)%"
+  "%REQUEST_HEADER(X-REQUEST-ID)%" "%REQUEST_HEADER(:AUTHORITY)%" "%UPSTREAM_HOST%"
+
+For example:
+
+.. code-block:: console
+
+  [2016-04-15T20:17:00.310Z] "POST /api/v1/locations HTTP/2" 204 - 154 0 226 100 "10.0.35.28"
+  "nsq2http" "cc21d9b0-cf5c-432b-8c7e-98aeb7988cd2" "locations" "tcp://10.0.2.1:80"
+
+.. _config_access_log_format_dictionaries:
+
+Format dictionaries
+^^^^^^^^^^^^^^^^^^^
+
+A format dictionary maps keys to values, for structured output, such as JSON. A value can be a
+string of text, command operators, or both, or a number, a boolean, a list, or a nested dictionary.
+
+With the ``json_format`` of the example above, each entry is written as:
 
 .. code-block:: json
 
-  {"protocol": "HTTP/1.1", "duration": "123", "my_custom_header": "value_of_MY_CUSTOM_HEADER"}
+  {"duration":123,"my_custom_header":"value_of_MY_CUSTOM_HEADER","protocol":"HTTP/1.1"}
 
-This allows you to specify a custom key for each command operator.
+Envoy writes each entry on one line, with the keys sorted and no whitespace, and adds the newline
+itself.
 
-The ``typed_json_format`` differs from ``json_format`` in that values are rendered as JSON numbers,
-booleans, and nested objects or lists where applicable. In the example, the request duration
-would be rendered as the number ``123``.
-
-Format dictionaries have the following restrictions:
-
-* The dictionary must map strings to strings (specifically, strings to command operators). Nesting
-  is supported.
-* When using the ``typed_json_format`` command operators will only produce typed output if the
-  command operator is the only string that appears in the dictionary value. For example,
-  ``"%DURATION%"`` will log a numeric duration value, but ``"%DURATION%.0"`` will log a string
-  value.
+Values have types: a command operator gives a number, a boolean, an object or a list where it has
+one. This only applies where the operator is the whole value: ``"%DURATION%"`` gives a number, but
+``"%DURATION%.0"`` gives a string.
 
 .. note::
 
-  When using the ``typed_json_format``, integer values that exceed :math:`2^{53}` will be
-  represented with reduced precision as they must be converted to floating point numbers.
+  Envoy writes integers exactly, but JSON parsers that read numbers as floating point lose
+  precision for integers greater than :math:`2^{53}`.
 
 .. _config_access_log_command_operators:
 
-Command Operators
+Command operators
 -----------------
 
-Command operators are used to extract values that will be inserted into the access logs.
-The same operators are used by different types of access logs (such as HTTP and TCP). Some
-fields may have slightly different meanings, depending on what type of log it is. Differences
-are noted in the descriptions.
+Command operators are replaced with values for each entry. Most access logs, such as HTTP and TCP,
+share the same operators, though some give different values for each, as their descriptions say.
 
-.. note::
+Some components have their own. The :ref:`DNS filter <envoy_v3_api_field_extensions.filters.udp.dns_filter.v3.DnsFilterConfig.access_log>`
+currently accepts only its own operators (such as ``%QUERY_NAME%``), and rejects a format with any
+other.
 
-  If a value is not set/empty, the logs will contain a ``-`` character or, for JSON logs,
-  the string ``"-"``. For typed JSON logs unset values are represented as ``null`` values and empty
-  strings are rendered as ``""``. The :ref:`omit_empty_values
-  <envoy_v3_api_field_config.core.v3.SubstitutionFormatString.omit_empty_values>` option could be used
-  to omit empty values entirely.
+Where a value is not set, Envoy writes ``-``, in text and within a longer JSON string (so
+``"header=%REQUEST_HEADER(missing)%"`` gives ``"header=-"``). Where the operator is the whole JSON
+value, it writes ``null``.
 
-Unless otherwise noted, command operators produce string outputs for typed JSON logs.
+With :ref:`omit_empty_values <envoy_v3_api_field_config.core.v3.SubstitutionFormatString.omit_empty_values>`,
+Envoy writes nothing instead of ``-``, and leaves out JSON keys whose whole value is not set.
 
-See all the available command operators in the :ref:`substitution formatter documentation
-<config_advanced_substitution_operators>`.
+Values that are set but empty, such as an empty header, are ``""`` in JSON.
+
+Values are strings unless the operator's description says otherwise.
+
+See the :ref:`command operators <config_advanced_substitution_operators>`.

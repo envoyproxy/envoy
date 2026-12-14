@@ -8,7 +8,6 @@
 #include "source/common/common/assert.h"
 #include "source/common/common/empty_string.h"
 #include "source/common/config/datasource.h"
-#include "source/common/crypto/utility.h"
 #include "source/common/network/cidr_range.h"
 #include "source/common/protobuf/message_validator_impl.h"
 #include "source/common/protobuf/utility.h"
@@ -17,6 +16,7 @@
 #include "source/common/shared_pool/shared_pool.h"
 #include "source/common/ssl/certificate_validation_context_config_impl.h"
 #include "source/common/tls/ssl_handshaker.h"
+#include "source/common/tls/utility.h"
 
 #include "absl/strings/strip.h"
 #include "openssl/crypto.h"
@@ -31,14 +31,6 @@ SINGLETON_MANAGER_REGISTRATION(cipher_suites_pool);
 
 namespace {
 
-std::string generateCertificateHash(const std::string& cert_data) {
-  // Calculate SHA-256 hash of cert data and take first 8 chars
-  auto hash =
-      Hex::encode(Envoy::Common::Crypto::UtilitySingleton::get().getSha256Digest(cert_data));
-
-  return hash.substr(0, 8);
-}
-
 std::vector<TlsCertificateConfigProviderSharedPtrWithName> getTlsCertificateConfigProviders(
     const envoy::extensions::transport_sockets::tls::v3::CommonTlsContext& config,
     Server::Configuration::TransportSocketFactoryContext& factory_context,
@@ -51,15 +43,10 @@ std::vector<TlsCertificateConfigProviderSharedPtrWithName> getTlsCertificateConf
         continue;
       }
 
-      std::string cert_id = "unnamed_cert_";
-      if (tls_certificate.has_certificate_chain()) {
-        const std::string hash_id =
-            generateCertificateHash(tls_certificate.certificate_chain().inline_bytes());
-        absl::StrAppend(&cert_id, hash_id);
-      }
-
+      // An inline certificate has no secret name. It is named when it is loaded, from its name
+      // field or from the certificate data that is loaded.
       providers.push_back(TlsCertificateConfigProviderSharedPtrWithName{
-          cert_id,
+          "",
           factory_context.serverFactoryContext().secretManager().createInlineTlsCertificateProvider(
               tls_certificate)});
     }
@@ -131,20 +118,12 @@ getCertificateValidationContextConfigProvider(
   switch (config.validation_context_type_case()) {
   case envoy::extensions::transport_sockets::tls::v3::CommonTlsContext::ValidationContextTypeCase::
       kValidationContext: {
-    std::string ca_cert_id = "unnamed_ca_cert";
-    const auto& validation_context = config.validation_context();
-    if (validation_context.has_trusted_ca()) {
-      const std::string hash_id =
-          generateCertificateHash(validation_context.trusted_ca().inline_bytes());
-      if (!hash_id.empty()) {
-        absl::StrAppend(&ca_cert_id, "_", hash_id);
-      }
-    }
+    // An inline validation context has no secret name. It is named when it is loaded, from its name
+    // field or from the trusted CA data that is loaded.
     return CertificateValidationContextConfigProviderSharedPtrWithName{
-        ca_cert_id,
-        factory_context.serverFactoryContext()
-            .secretManager()
-            .createInlineCertificateValidationContextProvider(config.validation_context())};
+        "", factory_context.serverFactoryContext()
+                .secretManager()
+                .createInlineCertificateValidationContextProvider(config.validation_context())};
   }
   case envoy::extensions::transport_sockets::tls::v3::CommonTlsContext::ValidationContextTypeCase::
       kValidationContextSdsSecretConfig: {

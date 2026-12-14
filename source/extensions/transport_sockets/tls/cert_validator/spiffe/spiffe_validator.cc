@@ -147,6 +147,7 @@ SPIFFEValidator::SPIFFEValidator(const Envoy::Ssl::CertificateValidationContextC
                                  Stats::Scope& scope, absl::Status& creation_status)
     : stats_(stats), time_source_(context.timeSource()) {
   ASSERT(config != nullptr);
+  ca_cert_name_ = config->caCertName();
   allow_expired_certificate_ = config->allowExpiredCertificate();
   suppress_client_ca_list_ = config->suppressClientCaList();
 
@@ -184,7 +185,7 @@ SPIFFEValidator::SPIFFEValidator(const Envoy::Ssl::CertificateValidationContextC
     auto provider_status = bundle_map_->getOrCreate(message.trust_bundles());
     SET_AND_RETURN_IF_NOT_OK(provider_status.status(), creation_status);
     bundle_provider_ = *std::move(provider_status);
-    initializeCertExpirationStats(scope, config->caCertName());
+    initializeCertExpirationStats(scope);
     return;
   }
 
@@ -290,7 +291,7 @@ SPIFFEValidator::SPIFFEValidator(const Envoy::Ssl::CertificateValidationContextC
         std::move(store);
   }
 
-  initializeCertExpirationStats(scope, config->caCertName());
+  initializeCertExpirationStats(scope);
 }
 
 absl::Status SPIFFEValidator::addClientValidationContext(SSL_CTX* ctx, bool) {
@@ -549,21 +550,22 @@ std::string SPIFFEValidator::extractTrustDomain(const std::string& san) {
   return "";
 }
 
-void SPIFFEValidator::initializeCertExpirationStats(Stats::Scope& scope,
-                                                    const std::string& cert_name) {
+std::string SPIFFEValidator::caCertName(size_t idx) const {
+  // The underscore between the name and the index avoids collisions.
+  return absl::StrCat(ca_cert_name_, "_", idx);
+}
+
+void SPIFFEValidator::initializeCertExpirationStats(Stats::Scope& scope) {
   // TODO(peterl328): Due to current interface, we only receive one cert name.
   // Since we may have multiple certificates here, we will use the provided cert name and append
   // an index to it. Assumes the order in the ca_certs_ vector doesn't change.
-  int idx = 0;
+  size_t idx = 0;
   OptRef<SpiffeData> spiffe_data = getSpiffeData();
   if (!spiffe_data) {
     return;
   }
   for (bssl::UniquePtr<X509>& cert : spiffe_data->ca_certs_) {
-    // Add underscore between cert name and index to avoid collisions
-    std::string cert_name_with_idx = absl::StrCat(cert_name, "_", idx);
-
-    Stats::Gauge& expiration_gauge = createCertificateExpirationGauge(scope, cert_name_with_idx);
+    Stats::Gauge& expiration_gauge = createCertificateExpirationGauge(scope, caCertName(idx));
     expiration_gauge.set(Utility::getExpirationUnixTime(cert.get()).count());
 
     idx++;
@@ -592,6 +594,7 @@ std::vector<Envoy::Ssl::CertificateDetailsPtr> SPIFFEValidator::getCaCertInforma
   std::vector<Envoy::Ssl::CertificateDetailsPtr> ca_details;
   for (const auto& cert : spiffe_data->ca_certs_) {
     ca_details.push_back(Utility::certificateDetails(cert.get(), getCaFileName(), time_source_));
+    ca_details.back()->set_name(caCertName(ca_details.size() - 1));
   }
   return ca_details;
 };

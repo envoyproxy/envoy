@@ -1,6 +1,7 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -53,6 +54,14 @@ const uint64_t MaxStatNameLength = 127;
 
 class ThreadLocalStoreTestingPeer {
 public:
+  static size_t numCachedCounters(ThreadLocalStoreImpl& store) {
+    size_t count = 0;
+    for (const auto& [id, entry] : store.tlsCache().scope_cache_) {
+      count += entry.counters_.size();
+    }
+    return count;
+  }
+
   static TlsHistogramSharedPtr findTlsHistogram(ThreadLocalStoreImpl& store, StatName name) {
     for (const auto& entry : store.tlsCache().tls_histogram_cache_) {
       if (entry.second->statName() == name) {
@@ -798,6 +807,111 @@ TEST_F(StatsThreadLocalStoreTest, CleanupCallback) {
   tls_.shutdownGlobalThreading();
   store_->shutdownThreading();
   tls_.shutdownThread();
+}
+
+TEST_F(StatsThreadLocalStoreTest, EvictionGenerationWithoutThreading) {
+  EXPECT_EQ(0, store_->evictionGeneration());
+  store_->evictUnused();
+  EXPECT_EQ(0, store_->evictionGeneration());
+  store_->shutdownThreading();
+  EXPECT_EQ(std::numeric_limits<uint64_t>::max(), store_->evictionGeneration());
+}
+
+TEST_F(StatsThreadLocalStoreTest, EvictionGenerationBeforeTlsInitialization) {
+  tls_.defer_data_ = true;
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+  EXPECT_EQ(0, store_->evictionGeneration());
+  tls_.call();
+  EXPECT_EQ(0, store_->evictionGeneration());
+}
+
+TEST_F(StatsThreadLocalStoreTest, EvictionGeneration) {
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+  EXPECT_EQ(0, store_->evictionGeneration());
+  ScopeSharedPtr scope = store_->createScope("scope.", true);
+  scope->counterFromString("counter").add(7);
+
+  // Marking a used metric unused does not clear any cache entries.
+  store_->evictUnused();
+  EXPECT_EQ(0, store_->evictionGeneration());
+  store_->evictUnused();
+  EXPECT_EQ(1, store_->evictionGeneration());
+  EXPECT_TRUE(store_->counters().empty());
+
+  store_->evictUnused();
+  EXPECT_EQ(1, store_->evictionGeneration());
+  EXPECT_EQ(0, scope->counterFromString("counter").value());
+  store_->evictUnused();
+  EXPECT_EQ(2, store_->evictionGeneration());
+
+  tls_.shutdownGlobalThreading();
+  store_->shutdownThreading();
+  // Shutdown must not move the generation back to a value seen earlier, such as zero.
+  EXPECT_EQ(std::numeric_limits<uint64_t>::max(), store_->evictionGeneration());
+  tls_.shutdownThread();
+  EXPECT_EQ(std::numeric_limits<uint64_t>::max(), store_->evictionGeneration());
+}
+
+class StatsEvictionGenerationThreadTest : public ThreadLocalRealThreadsMixin, public testing::Test {
+public:
+  StatsEvictionGenerationThreadTest() : ThreadLocalRealThreadsMixin(2) {}
+};
+
+TEST_F(StatsEvictionGenerationThreadTest, AdvancesBeforeMetricsAreReleased) {
+  ScopeSharedPtr scope = store_->createScope("evictable.", true);
+  Counter* counter = nullptr;
+  runOnMainBlocking([&]() {
+    counter = &scope->counterFromString("counter");
+    counter->add(7);
+    EXPECT_EQ(0, store_->evictionGeneration());
+  });
+  runOnAllWorkersBlocking([&]() {
+    EXPECT_EQ(counter, &scope->counterFromString("counter"));
+    EXPECT_EQ(0, store_->evictionGeneration());
+  });
+
+  runOnMainBlocking([&]() {
+    store_->evictUnused();
+    EXPECT_EQ(0, store_->evictionGeneration());
+  });
+  runOnAllWorkersBlocking([&]() { EXPECT_EQ(0, store_->evictionGeneration()); });
+
+  runOnMainBlocking([&]() {
+    store_->evictUnused();
+    EXPECT_EQ(1, store_->evictionGeneration());
+    // Block the main dispatcher until all worker checks finish. The eviction completion cannot
+    // release its owning references while this callback is running. Workers only hold raw pointers.
+    runOnAllWorkersBlocking([&]() {
+      EXPECT_EQ(1, store_->evictionGeneration());
+      EXPECT_EQ(0, ThreadLocalStoreTestingPeer::numCachedCounters(*store_));
+      EXPECT_EQ(7, counter->value());
+      EXPECT_EQ(1, counter->use_count());
+    });
+  });
+  mainDispatchBlock();
+  EXPECT_TRUE(store_->counters().empty());
+
+  // With the evicted counter destroyed, every thread must resolve a new, zero-valued counter.
+  runOnAllWorkersBlocking([&]() {
+    EXPECT_EQ(1, store_->evictionGeneration());
+    EXPECT_EQ(0, scope->counterFromString("counter").value());
+  });
+  runOnMainBlocking([&]() {
+    EXPECT_EQ(0, scope->counterFromString("counter").value());
+    store_->evictUnused();
+    EXPECT_EQ(2, store_->evictionGeneration());
+  });
+  runOnAllWorkersBlocking([&]() { EXPECT_EQ(2, store_->evictionGeneration()); });
+  mainDispatchBlock();
+  runOnMainBlocking([&]() {
+    store_->evictUnused();
+    EXPECT_EQ(2, store_->evictionGeneration());
+  });
+  runOnAllWorkersBlocking([&]() { EXPECT_EQ(2, store_->evictionGeneration()); });
+  runOnMainBlocking([&]() { scope.reset(); });
+  shutdownThreading();
+  runOnAllWorkersBlocking(
+      [&]() { EXPECT_EQ(std::numeric_limits<uint64_t>::max(), store_->evictionGeneration()); });
 }
 
 TEST_F(StatsThreadLocalStoreTest, Eviction) {
@@ -3806,7 +3920,7 @@ TEST_F(StatsThreadLocalStoreTest, DeferredHistogramDeleteChunkedAndShutdown) {
 
 // Regression test for `shutdownThreading()` racing with a worker releasing the final
 // `ParentHistogramImpl` reference while `alloc_.shutdownThreading()` is deleting stats.
-TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingConcurrentHistogramRelease) {
+TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingConcurrentHistogramRelease1) {
   class HookedCounter : public Counter {
   public:
     HookedCounter(Counter* inner, std::function<void()> on_destroy)
@@ -4070,6 +4184,70 @@ TEST_P(StatsThreadLocalStoreDeferStatDeletionTest, CapturedAtStartup) {
   store_->shutdownThreading();
   tls_.shutdownThread();
   EXPECT_EQ(num_symbols_before, symbol_table_.numSymbols());
+}
+
+// Regression test for shutdownThreading() setting shutting_down_ before
+// marking/clearing histogram_set_: if central_cache_entries_to_cleanup_.clear()
+// drops the last reference to a ParentHistogramImpl, decHistogramRefCount()
+// observes shutting_down_ == true, skips erasing from histogram_set_, and frees
+// the histogram before the subsequent histogram_set_ loop calls setShuttingDown().
+TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingPendingScopeHistogramRelease) {
+  std::vector<Event::PostCb> posted_callbacks;
+  ON_CALL(main_thread_dispatcher_, post(_)).WillByDefault([&](Event::PostCb cb) {
+    posted_callbacks.push_back(std::move(cb));
+  });
+
+  // Create a histogram in a temporary scope before initializeThreading() so its
+  // sole reference is held by the scope's CentralCacheEntry (not in TLS cache).
+  ScopeSharedPtr temp_scope = store_->createScope("pending_shutdown.");
+  temp_scope->histogramFromString("h", Histogram::Unit::Unspecified);
+  ASSERT_EQ(1, store_->histograms().size());
+
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+
+  // Dropping temp_scope queues its CentralCacheEntry in
+  // central_cache_entries_to_cleanup_ and posts clearScopesFromCaches(), which
+  // has not run yet when shutdownThreading() executes.
+  temp_scope.reset();
+  ASSERT_EQ(1, posted_callbacks.size());
+
+  tls_.shutdownGlobalThreading();
+  store_->shutdownThreading();
+  tls_.shutdownThread();
+}
+
+// Regression test verifying that a worker releasing the final reference to a
+// ParentHistogramImpl while shutdownThreading() is paused just before acquiring
+// hist_mutex_ cannot observe shutting_down_ == true and free the histogram
+// without removing it from histogram_set_.
+TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingConcurrentHistogramRelease2) {
+  ON_CALL(main_thread_dispatcher_, post(_)).WillByDefault([](Event::PostCb) {});
+
+  ParentHistogramSharedPtr sole_histogram;
+  {
+    ScopeSharedPtr temp_scope = store_->createScope("concurrent_shutdown.");
+    temp_scope->histogramFromString("h", Histogram::Unit::Unspecified);
+    ASSERT_EQ(1, store_->histograms().size());
+    sole_histogram = store_->histograms()[0];
+  }
+  ASSERT_EQ(1, sole_histogram.use_count());
+
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+  tls_.shutdownGlobalThreading();
+
+  store_->sync().enable();
+  store_->sync().waitOn(ThreadLocalStoreImpl::ShutdownThreadingSync);
+
+  Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
+  Thread::ThreadPtr worker = thread_factory.createThread([&]() {
+    store_->sync().barrierOn(ThreadLocalStoreImpl::ShutdownThreadingSync);
+    sole_histogram.reset();
+    store_->sync().signal(ThreadLocalStoreImpl::ShutdownThreadingSync);
+  });
+
+  store_->shutdownThreading();
+  worker->join();
+  tls_.shutdownThread();
 }
 
 } // namespace Stats
