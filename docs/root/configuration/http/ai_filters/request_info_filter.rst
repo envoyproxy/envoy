@@ -33,11 +33,17 @@ when it runs first:
   :header: Attribute, OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Gemini
   :widths: 1, 1, 1, 1, 1
 
-  ``model``, ``model``, ``model``, ``model``, model segment of the request path
-  ``stream``, ``stream``, ``stream``, ``stream``, "``:generateContent`` (``false``) or ``:streamGenerateContent`` (``true``) operation in the request path"
+  ``model``, ``model``, ``model``, "``model``, or the model segment of the request path on Vertex AI", model segment of the request path
+  ``stream``, ``stream``, ``stream``, "``stream``, or ``true`` for ``:streamRawPredict`` on Vertex AI when the body names none", "``:generateContent`` (``false``) or ``:streamGenerateContent`` (``true``) operation in the request path"
   ``max_output_tokens``, "``max_completion_tokens``, else ``max_tokens``", ``max_output_tokens``, ``max_tokens``, "``generationConfig.maxOutputTokens`` (camelCase or snake_case)"
   ``message_count``, ``messages``, "``input`` (a string counts as one message)", ``messages``, ``contents``
   ``tool_count``, ``tools``, ``tools``, ``tools``, ``tools``
+
+The table shows each API's built-in layouts. For any API, ``model`` and ``stream`` are read from
+the path where the request's :ref:`binding <config_http_ai_filters_transcoder_instructions>`
+carries them there: the path's value wins for a field the binding removes from the body, and
+otherwise only fills in what the body leaves out. A route binding such as
+``/gateway/{model}/{chat|chat-stream}`` does this for OpenAI Chat Completions too.
 
 Without an API, only ``model`` and ``stream`` are read. Every value is
 client-declared and optional. A value Envoy cannot use (wrong type, out of

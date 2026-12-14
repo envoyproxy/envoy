@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <list>
 #include <memory>
 #include <string>
@@ -27,6 +28,7 @@ namespace Stats {
 const char ThreadLocalStoreImpl::DeleteScopeSync[] = "delete-scope";
 const char ThreadLocalStoreImpl::IterateScopeSync[] = "iterate-scope";
 const char ThreadLocalStoreImpl::MainDispatcherCleanupSync[] = "main-dispatcher-cleanup";
+const char ThreadLocalStoreImpl::ShutdownThreadingSync[] = "shutdown-threading";
 
 ThreadLocalStoreImpl::ThreadLocalStoreImpl(Allocator& alloc)
     : alloc_(alloc), tag_producer_(std::make_unique<TagProducerImpl>()),
@@ -286,9 +288,25 @@ void ThreadLocalStoreImpl::initializeThreading(Event::Dispatcher& main_thread_di
 }
 
 void ThreadLocalStoreImpl::shutdownThreading() {
-  // This will block both future cache fills as well as cache flushes.
-  shutting_down_ = true;
   ASSERT(!tls_.has_value() || tls_->isShutdown());
+  sync_.syncPoint(ShutdownThreadingSync);
+
+  // Set shutting_down_ and mark/clear histogram_set_ together under hist_mutex_
+  // so neither central_cache_entries_to_cleanup_.clear() below nor a concurrent
+  // thread releasing the final ParentHistogramImpl reference can observe
+  // shutting_down_ == true, skip erasing from histogram_set_, and free the
+  // histogram before the loop below marks it as shutting down.
+  {
+    Thread::LockGuard lock(hist_mutex_);
+    // This will block both future cache fills as well as cache flushes.
+    shutting_down_ = true;
+    for (ParentHistogramImpl* histogram : histogram_set_) {
+      histogram->setShuttingDown(true);
+    }
+    histogram_set_.clear();
+    sinked_histograms_.clear();
+    histograms_to_cleanup_.clear();
+  }
 
   // We can't call runOnAllThreads here as global threading has already been shutdown. It is okay
   // to simply clear the scopes and central cache entries here as they will be cleaned up during
@@ -299,14 +317,6 @@ void ThreadLocalStoreImpl::shutdownThreading() {
     central_cache_entries_to_cleanup_.clear();
     retained_counters_.clear();
   }
-
-  Thread::LockGuard lock(hist_mutex_);
-  for (ParentHistogramImpl* histogram : histogram_set_) {
-    histogram->setShuttingDown(true);
-  }
-  histogram_set_.clear();
-  sinked_histograms_.clear();
-  histograms_to_cleanup_.clear();
 }
 
 void ThreadLocalStoreImpl::mergeHistograms(PostMergeCb merge_complete_cb) {
@@ -1399,6 +1409,19 @@ struct MetricBag {
 
 } // namespace
 
+uint64_t ThreadLocalStoreImpl::evictionGeneration() const {
+  if (shutting_down_) {
+    // Workers keep running callbacks until they stop, so never return a value a thread may have
+    // seen before shutdown: a cache that last saw zero must still drop metrics released earlier.
+    return std::numeric_limits<uint64_t>::max();
+  }
+  if (!tls_cache_) {
+    return 0;
+  }
+  const auto cache = tls_cache_->get();
+  return cache.has_value() ? cache->eviction_generation_ : 0;
+}
+
 void ThreadLocalStoreImpl::evictUnused() {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
 
@@ -1491,6 +1514,8 @@ void ThreadLocalStoreImpl::evictUnused() {
                              return metrics.histograms_.contains(kv.first);
                            });
           }
+          // Publish invalidation on this thread before the completion callback can release metrics.
+          ++tls_cache->eviction_generation_;
         },
         [evicted_metrics]() {
           // We want to delete stale stats on the main thread since stat

@@ -9,8 +9,10 @@ py_binary(
     args = [
         "$(location //:reviewers.yaml)",
         "$(location //tools/oncall:rotation.yaml)",
+        "$(location //:OWNERS.md)",
     ],
     data = [
+        "//:OWNERS.md",
         "//:reviewers.yaml",
         "//tools/oncall:rotation.yaml",
     ],

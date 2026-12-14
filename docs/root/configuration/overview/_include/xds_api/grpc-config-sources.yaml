@@ -1,0 +1,103 @@
+node:
+  cluster: envoy_cluster
+  id: envoy_node
+
+layered_runtime:
+  layers:
+  - name: rtds
+    rtds_layer:
+      name: some_runtime_layer_name
+      rtds_config:
+        api_config_source:
+          api_type: GRPC
+          grpc_services:
+          - envoy_grpc:
+              cluster_name: some_xds_cluster
+
+static_resources:
+  listeners:
+  - name: listener_rds
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 10000
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: ingress_http
+          rds:
+            route_config_name: some_route_name
+            config_source:
+              api_config_source:
+                api_type: GRPC
+                grpc_services:
+                - envoy_grpc:
+                    cluster_name: some_xds_cluster
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  - name: listener_scoped_rds
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 10001
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: ingress_http
+          scoped_routes:
+            name: some_scoped_route_name
+            scoped_rds:
+              scoped_rds_config_source:
+                api_config_source:
+                  api_type: GRPC
+                  grpc_services:
+                  - envoy_grpc:
+                      cluster_name: some_xds_cluster
+            scope_key_builder:
+              fragments:
+              - header_value_extractor:
+                  name: x-route-scope
+                  index: 0
+            rds_config_source:
+              api_config_source:
+                api_type: GRPC
+                grpc_services:
+                - envoy_grpc:
+                    cluster_name: some_xds_cluster
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+  clusters:
+  - name: service
+    type: EDS
+    eds_cluster_config:
+      eds_config:
+        api_config_source:
+          api_type: GRPC
+          grpc_services:
+          - envoy_grpc:
+              cluster_name: some_xds_cluster
+  - name: some_xds_cluster
+    type: STRICT_DNS
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config:
+          http2_protocol_options: {}
+    load_assignment:
+      cluster_name: some_xds_cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: my-control-plane
+                port_value: 18000

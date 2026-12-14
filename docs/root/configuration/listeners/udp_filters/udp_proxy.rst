@@ -61,12 +61,11 @@ Use :ref:`upstream_packet_writer_config
 to select a writer per upstream UDP socket. Configuring a writer extension absent from the build is
 rejected. For GSO, use a Linux build with the GSO writer extension and configure:
 
-.. code-block:: yaml
-
-  upstream_packet_writer_config:
-    name: envoy.udp_packet_writer.gso
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.udp_packet_writer.v3.UdpGsoBatchWriterFactory
+.. yamlinclude:: _include/udp-proxy-gso.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       listener_filters[name=envoy.filters.udp_listener.udp_proxy]
+       typed_config.upstream_packet_writer_config
 
 Batches flush at event-loop iteration end. Oversized, multi-slice and empty datagrams are sent
 separately after flushing older packets. Blocked writers drop new datagrams as send errors and retry

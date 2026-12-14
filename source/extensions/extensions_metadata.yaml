@@ -626,8 +626,10 @@ envoy.filters.http.grpc_json_transcoder:
 envoy.filters.http.grpc_stats:
   categories:
   - envoy.filters.http
+  - envoy.filters.http.upstream
   security_posture: robust_to_untrusted_downstream
   status: stable
+  status_upstream: alpha
   type_urls:
   - envoy.extensions.filters.http.grpc_stats.v3.FilterConfig
 envoy.filters.http.grpc_web:
@@ -990,7 +992,7 @@ envoy.filters.network.fault:
   categories:
   - envoy.filters.network
   security_posture: robust_to_untrusted_downstream
-  status: wip
+  status: alpha
   type_urls:
   - envoy.extensions.filters.network.fault.v3.NetworkFault
 envoy.filters.network.reverse_tunnel:

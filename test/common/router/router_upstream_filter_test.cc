@@ -907,8 +907,8 @@ TEST_F(RouterUpstreamFilterTest, UpstreamFilterLocalReplyNotChargedToHostOrUpstr
       Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "200"}}}, true);
 
   EXPECT_EQ("encoder_filter_rejected_response", callbacks_.details());
-  EXPECT_EQ(0U, connPool().host_->stats_.rq_error_.value());
-  EXPECT_EQ(0U, connPool().host_->stats_.rq_success_.value());
+  EXPECT_EQ(0U, connPool().host_->stats_.rqError().value());
+  EXPECT_EQ(0U, connPool().host_->stats_.rqSuccess().value());
   EXPECT_EQ(0U, cluster_info_->stats_store_.counter("upstream_rq_200").value());
   EXPECT_EQ(0U, cluster_info_->stats_store_.counter("upstream_rq_502").value());
   EXPECT_EQ(0U, cluster_info_->stats_store_.counter("upstream_rq_5xx").value());
@@ -1130,7 +1130,7 @@ TEST_F(RouterUpstreamFilterTest, UpstreamFilterLocalReplyRetriedAndSucceeds) {
   EXPECT_EQ(1, encoder_filter_1->encode_headers_called_);
   EXPECT_EQ(0, encoder_filter_1->encode_data_called_);
   EXPECT_FALSE(callbacks_.streamInfo().responseCodeDetails().has_value());
-  EXPECT_EQ(0U, connPool().host_->stats_.rq_error_.value());
+  EXPECT_EQ(0U, connPool().host_->stats_.rqError().value());
 
   EXPECT_CALL(*router_->retry_state_, shouldRetryHeaders(_, _, _))
       .WillOnce(Return(RetryStatus::No));
@@ -1274,7 +1274,7 @@ TEST_F(RouterUpstreamFilterTest, NonRetriableLocalReplyWhileHedgedRequestInFligh
       Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "200"}}}, true);
   EXPECT_EQ(1, encoder_filter_2->encode_headers_called_);
   EXPECT_EQ(1U, router_->upstreamRequests().size());
-  EXPECT_EQ(0U, connPool().host_->stats_.rq_error_.value());
+  EXPECT_EQ(0U, connPool().host_->stats_.rqError().value());
   testing::Mock::VerifyAndClearExpectations(&callbacks_);
 
   EXPECT_CALL(callbacks_, encodeHeaders_(_, true))
@@ -1284,7 +1284,7 @@ TEST_F(RouterUpstreamFilterTest, NonRetriableLocalReplyWhileHedgedRequestInFligh
   response_decoder_1->decodeHeaders(
       Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "200"}}}, true);
   EXPECT_EQ(StreamInfo::ResponseCodeDetails::get().ViaUpstream, callbacks_.details());
-  EXPECT_EQ(0U, connPool().host_->stats_.rq_error_.value());
+  EXPECT_EQ(0U, connPool().host_->stats_.rqError().value());
 }
 
 // Retrying a request with both buffered body and trailers must not dereference an empty

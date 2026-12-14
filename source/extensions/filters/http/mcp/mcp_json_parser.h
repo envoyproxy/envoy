@@ -8,11 +8,16 @@
 #include <unordered_set>
 #include <vector>
 
+#include "envoy/buffer/buffer.h"
 #include "envoy/extensions/filters/http/mcp/v3/mcp.pb.h"
 
 #include "source/common/common/logger.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/extensions/filters/common/mcp/constants.h"
+
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -145,6 +150,9 @@ public:
   // Finalize extraction after parsing complete
   void finalizeExtraction();
 
+  // Invalidate any extracted attributes after a parse error (e.g. trailing non-whitespace bytes).
+  void invalidate();
+
   // Check if optional fields are configured for the current method
   bool hasOptionalFields();
 
@@ -223,6 +231,7 @@ private:
 
   // Parsing completion state
   bool can_stop_parsing_{false};
+  bool finalized_{false};
 
   // Duplicate key detection
   bool has_duplicate_keys_{false};
@@ -291,6 +300,13 @@ public:
 
   // Reset parser for reuse
   void reset();
+
+  // Rewrites the MCP request body's `params._meta.traceparent` and
+  // `params._meta.tracestate` values with `new_parent_id` and `new_tracestate`
+  // respectively. No-op when either `new_parent_id` or `new_tracestate` is
+  // empty.
+  static absl::Status rewriteTraceContext(Buffer::Instance& body, absl::string_view new_parent_id,
+                                          std::string new_tracestate);
 
 private:
   McpParserConfig config_;
