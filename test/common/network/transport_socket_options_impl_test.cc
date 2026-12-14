@@ -419,6 +419,12 @@ TEST(PeerAddressDecoratingTransportSocketOptionsTest, OtherDecoratorsForwardPeer
       peer,
       ServerNameDecoratingTransportSocketOptions("www.example.com", inner).peerAddressOverride());
   EXPECT_EQ(peer, AlpnDecoratingTransportSocketOptions({"h2"}, inner).peerAddressOverride());
+  EXPECT_EQ(peer, Http11ProxyDecoratingTransportSocketOptions(
+                      TransportSocketOptions::Http11ProxyInfo(
+                          "www.example.com:443",
+                          std::make_shared<Address::Ipv4Instance>("10.0.0.9", 3128)),
+                      inner)
+                      .peerAddressOverride());
   EXPECT_EQ(nullptr, TransportSocketOptionsImpl().peerAddressOverride());
 }
 
