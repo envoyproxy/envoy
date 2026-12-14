@@ -153,6 +153,54 @@ with its pressure in the ``overload.my_module_memory.pressure`` gauge:
         "@type": type.googleapis.com/google.protobuf.StringValue
         value: "1073741824"
 
+With :ref:`memory_usage
+<envoy_v3_api_field_extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor.memory_usage>`,
+the resource monitor needs no code in the module. It monitors the memory that the module reports
+through the optional ``envoy_dynamic_module_on_program_get_memory_usage`` event hook, and calls none
+of the module's resource monitor event hooks. The pressure is the bytes that the module has reserved
+for its allocations divided by :ref:`max_heap_size_bytes
+<envoy_v3_api_field_extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor.MemoryUsage.max_heap_size_bytes>`,
+which defaults to the :ref:`memory_limit_bytes
+<envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` of the
+monitor's ``dynamic_module_config``. Envoy rejects the configuration when it sets neither, or when
+the module does not export the event hook. A module built with the Rust SDK reports its memory once
+it passes its ``TrackingAllocator`` to ``memory::report_memory_usage``.
+
+This monitor gives synchronous feedback, so a load shed point with a trigger on it reads the memory
+of the module each time it decides whether to shed load. When the module does not report its
+memory, the update at each refresh fails, and a load shed point keeps the last pressure that the
+monitor read.
+
+The monitor loads its module the same way that a filter does, and Envoy loads a module file once, so
+a monitor and the filters that name the same module file, by the same ``name`` or local file name,
+share one loaded module and its memory. A monitor that names another file monitors another instance
+of the module, with its own memory.
+
+For example, a module's HTTP filter can check a load shed point of its own before it starts work
+that allocates, which it looks up with
+``envoy_dynamic_module_callback_http_filter_config_get_load_shed_point``, or
+``EnvoyHttpFilterConfig::get_load_shed_point`` in the Rust SDK. The following configuration sets a
+memory limit of 1 GiB on the module, sheds a growing share of that work from 75% of the limit and
+all of it from 90%, so that the module sheds work before its allocator refuses allocations.
+
+.. code-block:: yaml
+
+  resource_monitors:
+  - name: "my_module_memory"
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor
+      dynamic_module_config:
+        name: "my_module"
+        memory_limit_bytes: 1073741824
+      memory_usage: {}
+  loadshed_points:
+  - name: "my_module.start_work"
+    triggers:
+    - name: "my_module_memory"
+      scaled:
+        scaling_threshold: 0.75
+        saturation_threshold: 0.9
+
 .. _config_overload_manager_triggers:
 
 Triggers

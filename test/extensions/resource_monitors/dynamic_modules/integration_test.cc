@@ -79,6 +79,10 @@ resource_monitors:
       "@type": type.googleapis.com/google.protobuf.StringValue
       value: ")EOF",
         resource_monitor_config, "\"\n", overload_manager_fields);
+    initializeWithOverloadManager(yaml);
+  }
+
+  void initializeWithOverloadManager(const std::string& yaml) {
     const auto overload_manager =
         TestUtility::parseYaml<envoy::config::overload::v3::OverloadManager>(yaml);
     config_helper_.addConfigModifier(
@@ -117,6 +121,14 @@ resource_monitors:
     config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
       bootstrap.mutable_stats_flush_interval()->set_nanos(100 * 1000 * 1000);
     });
+    addMemoryFilter(module_name, "");
+    initializeOverloadManager(module_name, "memory", resource_monitor_config, "",
+                              memory_limit_bytes);
+  }
+
+  // Adds the HTTP filter of the given module that retains memory, which checks the load shed point
+  // with the given name before it retains memory, unless the name is empty.
+  void addMemoryFilter(const std::string& module_name, const std::string& load_shed_point_name) {
     config_helper_.prependFilter(fmt::format(R"EOF(
 name: envoy.extensions.filters.http.dynamic_modules
 typed_config:
@@ -124,10 +136,33 @@ typed_config:
   dynamic_module_config:
     name: {}
   filter_name: memory
+  filter_config:
+    "@type": type.googleapis.com/google.protobuf.StringValue
+    value: "{}"
 )EOF",
-                                             module_name));
-    initializeOverloadManager(module_name, "memory", resource_monitor_config, "",
-                              memory_limit_bytes);
+                                             module_name, load_shed_point_name));
+  }
+
+  // Monitors the memory that the given module reports, relative to the given memory limit, which
+  // the monitor sets on the module, and adds the given overload manager fields.
+  void initializeMemoryUsageMonitor(const std::string& module_name,
+                                    const std::string& memory_limit_bytes,
+                                    const std::string& overload_manager_fields) {
+    initializeWithOverloadManager(absl::StrCat(R"EOF(
+refresh_interval: 0.01s
+resource_monitors:
+- name: dynamic_module_monitor
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor
+    dynamic_module_config:
+      name: )EOF",
+                                               module_name, R"EOF(
+      do_not_close: true
+      memory_limit_bytes: )EOF",
+                                               memory_limit_bytes, R"EOF(
+    memory_usage: {}
+)EOF",
+                                               overload_manager_fields));
   }
 
   // Sends a request with the given header to the HTTP filter of the module and expects the reply to
@@ -241,6 +276,36 @@ TEST_P(DynamicModuleResourceMonitorIntegrationTest, RefusesMemoryBeyondHardLimit
   // refusals since this server loaded it.
   expectReply("x-retain-bytes", "1048576", "507");
   test_server_->waitForCounter(MemoryRefusedAllocationsStat, Eq(1));
+  expectReply("x-release", "true", "200");
+  test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Lt(10));
+}
+
+TEST_P(DynamicModuleResourceMonitorIntegrationTest, ShedsLoadOnModuleMemoryUsage) {
+  // The monitor needs no resource monitor in the module. Its pressure is the memory of the module
+  // over the 4 MiB limit that it sets, and the filter of the same module checks a load shed point
+  // on it before it retains memory, which sheds all retentions from 70% of the limit.
+  addMemoryFilter("memory_tracking_integration_test", "memory_tracking.retain");
+  initializeMemoryUsageMonitor("memory_tracking_integration_test", "4194304", R"EOF(
+loadshed_points:
+- name: memory_tracking.retain
+  triggers:
+  - name: dynamic_module_monitor
+    scaled:
+      scaling_threshold: 0.5
+      saturation_threshold: 0.7
+)EOF");
+
+  expectReply("x-retain-bytes", "3145728", "200");
+  test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Ge(75));
+
+  // The load shed point reads the memory when it decides, so it sheds the next retention.
+  expectReply("x-retain-bytes", "1024", "503");
+  test_server_->waitForCounter("overload.memory_tracking.retain.shed_load_count", Eq(1));
+
+  // A release is never shed, and the next retention reads the lower pressure right away.
+  expectReply("x-release", "true", "200");
+  expectReply("x-retain-bytes", "1024", "200");
+  EXPECT_EQ(1, test_server_->counter("overload.memory_tracking.retain.shed_load_count")->value());
   expectReply("x-release", "true", "200");
   test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Lt(10));
 }

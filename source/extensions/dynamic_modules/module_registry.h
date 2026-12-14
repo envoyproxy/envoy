@@ -57,6 +57,15 @@ struct ModuleMemoryReport {
 };
 
 /**
+ * Reads the memory that a module reports through its
+ * envoy_dynamic_module_on_program_get_memory_usage.
+ * @param on_program_get_memory_usage the memory usage hook of the module, or nullptr.
+ * @return the memory usage, or nullopt if the hook is nullptr or returns false.
+ */
+std::optional<MemoryUsage>
+callOnProgramGetMemoryUsage(OnProgramGetMemoryUsageType on_program_get_memory_usage);
+
+/**
  * @return the memory limit of two groups of loaded objects together, which is the sum of their
  * limits, or 0 if either of them has no limit.
  */

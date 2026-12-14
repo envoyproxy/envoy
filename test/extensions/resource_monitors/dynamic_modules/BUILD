@@ -15,6 +15,8 @@ envoy_extension_cc_dyn_module_test(
     name = "config_test",
     srcs = ["config_test.cc"],
     data = [
+        "//test/extensions/dynamic_modules/test_data/c:program_memory_limit",
+        "//test/extensions/dynamic_modules/test_data/c:program_memory_usage",
         "//test/extensions/dynamic_modules/test_data/c:resource_monitor_missing_config_destroy",
         "//test/extensions/dynamic_modules/test_data/c:resource_monitor_missing_config_new",
         "//test/extensions/dynamic_modules/test_data/c:resource_monitor_missing_update_resource_usage",
@@ -44,6 +46,7 @@ envoy_extension_cc_dyn_module_test(
     name = "resource_monitor_test",
     srcs = ["resource_monitor_test.cc"],
     data = [
+        "//test/extensions/dynamic_modules/test_data/c:program_memory_usage",
         "//test/extensions/dynamic_modules/test_data/c:resource_monitor_no_op",
         "//test/extensions/dynamic_modules/test_data/c:resource_monitor_synchronous_feedback",
     ],

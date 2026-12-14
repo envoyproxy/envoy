@@ -40,18 +40,6 @@ struct ModuleRegistry {
 
 ModuleRegistry& moduleRegistry() { MUTABLE_CONSTRUCT_ON_FIRST_USE(ModuleRegistry); }
 
-std::optional<MemoryUsage>
-callOnProgramGetMemoryUsage(OnProgramGetMemoryUsageType on_program_get_memory_usage) {
-  if (on_program_get_memory_usage == nullptr) {
-    return std::nullopt;
-  }
-  envoy_dynamic_module_type_memory_usage usage{};
-  if (!on_program_get_memory_usage(&usage)) {
-    return std::nullopt;
-  }
-  return MemoryUsage{usage.reserved_bytes, usage.refused_allocations};
-}
-
 // Returns the last memory limit that the object accepted, or 0 if it has none.
 uint64_t memoryLimitOf(const absl::flat_hash_map<ModuleKey, uint64_t>& memory_limits,
                        const ModuleKey& key) {
@@ -67,6 +55,18 @@ uint64_t takeNewRefusedAllocations(RegisteredModule& module, const MemoryUsage& 
 }
 
 } // namespace
+
+std::optional<MemoryUsage>
+callOnProgramGetMemoryUsage(OnProgramGetMemoryUsageType on_program_get_memory_usage) {
+  if (on_program_get_memory_usage == nullptr) {
+    return std::nullopt;
+  }
+  envoy_dynamic_module_type_memory_usage usage{};
+  if (!on_program_get_memory_usage(&usage)) {
+    return std::nullopt;
+  }
+  return MemoryUsage{usage.reserved_bytes, usage.refused_allocations};
+}
 
 void registerLoadedModule(const void* handle, absl::string_view static_module_name,
                           absl::string_view name,

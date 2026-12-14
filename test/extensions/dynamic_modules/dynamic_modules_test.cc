@@ -174,6 +174,34 @@ TEST(DynamicModuleTestGeneral, MemoryLimitNeedsASuccessfulProgramInit) {
                         "dynamic module did not succeed"));
 }
 
+// Without the runtime guard, a load of a module whose program init failed returns the module
+// without running it again, and Envoy reads the memory of a module only after a program init
+// succeeded.
+TEST(DynamicModuleTestGeneral, MemoryUsageNeedsASuccessfulProgramInit) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.dynamic_modules_rerun_failed_program_init", "false"}});
+  // A copy of its own, since do_not_close keeps the module loaded after its program init fails.
+  const std::filesystem::path path =
+      TestEnvironment::temporaryPath("program_init_fail_once_memory_usage.so");
+  std::filesystem::remove(path);
+  std::filesystem::copy_file(testSharedObjectPath("program_init_fail_once", "c"), path);
+  EXPECT_LOG_CONTAINS("error", "envoy_dynamic_module_on_program_init returned null", {
+    EXPECT_THAT(newDynamicModule(path, /*do_not_close=*/true),
+                HasStatusCode(absl::StatusCode::kInvalidArgument));
+  });
+
+  absl::StatusOr<DynamicModulePtr> module = newDynamicModule(path, /*do_not_close=*/true);
+  ASSERT_OK(module);
+  const auto on_program_get_memory_usage =
+      (*module)->getFunctionPointer<OnProgramGetMemoryUsageType>(
+          "envoy_dynamic_module_on_program_get_memory_usage");
+  ASSERT_OK(on_program_get_memory_usage);
+  envoy_dynamic_module_type_memory_usage usage{};
+  EXPECT_TRUE((*on_program_get_memory_usage)(&usage));
+  EXPECT_FALSE((*module)->memoryUsage().has_value());
+}
+
 TEST(DynamicModuleTestGeneral, ProgramInitRunsAgainAfterTheModuleIsUnloaded) {
   for (int load = 0; load < 2; ++load) {
     SCOPED_TRACE(load);
@@ -333,6 +361,20 @@ TEST(DynamicModuleMemoryUsage, ModuleReportsItsMemoryUsage) {
   EXPECT_FALSE(loaded->memory_usage.has_value());
 }
 
+TEST(DynamicModuleMemoryUsage, DynamicModuleReadsTheMemoryUsageOfItsModule) {
+  absl::StatusOr<DynamicModulePtr> module =
+      newDynamicModule(testSharedObjectPath("program_memory_usage", "c"), false);
+  ASSERT_OK(module);
+  setMemoryUsage(**module, true, 4096, 3);
+  const std::optional<MemoryUsage> usage = (*module)->memoryUsage();
+  ASSERT_TRUE(usage.has_value());
+  EXPECT_EQ(4096U, usage->reserved_bytes);
+  EXPECT_EQ(3U, usage->refused_allocations);
+
+  setMemoryUsage(**module, false, 4096, 3);
+  EXPECT_FALSE((*module)->memoryUsage().has_value());
+}
+
 // The Rust SDK exports the memory usage hook from every module, and it returns false until the
 // module registers a source, while the C module does not export it.
 TEST_P(DynamicModuleTestLanguages, ModuleWithoutMemoryTrackingReportsNoMemoryUsage) {
@@ -347,6 +389,7 @@ TEST_P(DynamicModuleTestLanguages, ModuleWithoutMemoryTrackingReportsNoMemoryUsa
   const std::optional<LoadedModule> loaded = findLoadedModule("no_op");
   ASSERT_TRUE(loaded.has_value());
   EXPECT_FALSE(loaded->memory_usage.has_value());
+  EXPECT_FALSE((*module)->memoryUsage().has_value());
 }
 
 TEST(LoadedModuleRegistry, ModuleNameFromPath) {

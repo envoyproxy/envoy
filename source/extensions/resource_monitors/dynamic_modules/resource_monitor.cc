@@ -127,6 +127,53 @@ void DynamicModuleResourceMonitorConfigScheduler::post(
       });
 }
 
+std::optional<double> DynamicModuleMemoryResourceMonitor::readResourcePressure() {
+  const std::optional<Extensions::DynamicModules::MemoryUsage> memory_usage =
+      dynamic_module_->memoryUsage();
+  if (!memory_usage.has_value()) {
+    return std::nullopt;
+  }
+  const double resource_pressure = std::min(static_cast<double>(memory_usage->reserved_bytes) /
+                                                static_cast<double>(max_heap_size_bytes_),
+                                            1.0);
+  // Every worker reads the pressure at each decision, so a store only on a change keeps the cache
+  // line shared while the memory of the module is steady.
+  if (last_resource_pressure_.load(std::memory_order_relaxed) != resource_pressure) {
+    last_resource_pressure_.store(resource_pressure, std::memory_order_relaxed);
+  }
+  return resource_pressure;
+}
+
+Server::ResourceUsage DynamicModuleMemoryResourceMonitor::getResourceUsage() {
+  if (const std::optional<double> resource_pressure = readResourcePressure();
+      resource_pressure.has_value()) {
+    return {*resource_pressure};
+  }
+  return {last_resource_pressure_.load(std::memory_order_relaxed)};
+}
+
+void DynamicModuleMemoryResourceMonitor::updateResourceUsage(
+    Server::ResourceUpdateCallbacks& callbacks) {
+  const std::optional<double> resource_pressure = readResourcePressure();
+  if (!resource_pressure.has_value()) {
+    callbacks.onFailure(absl::InternalError("the module does not report its memory usage"));
+    return;
+  }
+  callbacks.onSuccess({*resource_pressure});
+}
+
+absl::StatusOr<Server::ResourceMonitorPtr>
+newDynamicModuleMemoryResourceMonitor(Extensions::DynamicModules::DynamicModulePtr dynamic_module,
+                                      uint64_t max_heap_size_bytes) {
+  ASSERT_IS_MAIN_OR_TEST_THREAD();
+  const auto on_program_get_memory_usage =
+      dynamic_module->getFunctionPointer<Extensions::DynamicModules::OnProgramGetMemoryUsageType>(
+          "envoy_dynamic_module_on_program_get_memory_usage");
+  RETURN_IF_NOT_OK_REF(on_program_get_memory_usage.status());
+  return std::make_unique<DynamicModuleMemoryResourceMonitor>(std::move(dynamic_module),
+                                                              max_heap_size_bytes);
+}
+
 absl::StatusOr<DynamicModuleResourceMonitorConfigSharedPtr>
 newDynamicModuleResourceMonitorConfig(absl::string_view resource_monitor_name,
                                       absl::string_view resource_monitor_config,

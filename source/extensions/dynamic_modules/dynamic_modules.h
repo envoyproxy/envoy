@@ -63,6 +63,16 @@ public:
   absl::Status setMemoryLimit(uint64_t limit_bytes);
 
   /**
+   * Reads the memory that the module reports through
+   * envoy_dynamic_module_on_program_get_memory_usage, without taking the lock of the registry of
+   * loaded modules, since this object keeps the module loaded. Can be called from any thread,
+   * concurrently.
+   * @return the memory usage, or nullopt if the program init of the module did not succeed, or the
+   * module does not export the hook or does not report its memory.
+   */
+  std::optional<MemoryUsage> memoryUsage() const;
+
+  /**
    * Get a function pointer from the dynamic module with a specific type.
    * @param T the function pointer type to cast the symbol to.
    * @param symbol_ref the symbol to look up.

@@ -578,9 +578,11 @@ pub struct MemoryUsage {
 ///
 /// Envoy calls [`MemoryUsageSource::memory_usage`] through the
 /// `envoy_dynamic_module_on_program_get_memory_usage` event hook only after the program init of
-/// the module succeeded, from any thread. It calls it while it holds a process-wide lock that
-/// loading and unloading any module waits on, so it must return promptly and must not call back
-/// into Envoy. The same rules hold for [`MemoryUsageSource::set_limit`].
+/// the module succeeded, from any thread, concurrently. It calls it for its statistics while it
+/// holds a process-wide lock that loading and unloading any module waits on, and a resource monitor
+/// that monitors the memory of the module calls it each time a load shed point decides whether to
+/// shed load, so it must return promptly and must not call back into Envoy. Envoy calls
+/// [`MemoryUsageSource::set_limit`] while it holds the same lock, so the same holds for it.
 pub trait MemoryUsageSource: Sync {
   /// Returns the memory of the module, or `None` when it has none to report, so that Envoy reports
   /// nothing for the module.

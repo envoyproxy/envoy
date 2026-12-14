@@ -55,6 +55,26 @@ public:
     return proto_config;
   }
 
+  // Monitors the memory of the given C module, with no heap size.
+  static DynamicModuleResourceMonitorProto makeMemoryProto(const std::string& module_name) {
+    auto proto_config = makeProto(module_name, "c", "");
+    proto_config.mutable_memory_usage();
+    return proto_config;
+  }
+
+  // Sets the reserved bytes that the program_memory_usage C module reports.
+  static void setReservedBytes(uint64_t reserved_bytes) {
+    // The monitors and this load share one dlopen of the same path.
+    auto module = Extensions::DynamicModules::newDynamicModule(
+        Extensions::DynamicModules::testSharedObjectPath("program_memory_usage", "c"),
+        /*do_not_close=*/true);
+    ASSERT_OK(module.status());
+    auto set_memory_usage =
+        module.value()->getFunctionPointer<void (*)(bool, uint64_t, uint64_t)>("set_memory_usage");
+    ASSERT_OK(set_memory_usage.status());
+    set_memory_usage.value()(/*tracks=*/true, reserved_bytes, /*refused=*/0);
+  }
+
   absl::StatusOr<Server::ResourceMonitorPtr>
   createMonitor(const DynamicModuleResourceMonitorProto& proto_config) {
     return factory_.createResourceMonitor(proto_config, context_);
@@ -233,8 +253,104 @@ TEST_F(DynamicModuleResourceMonitorFactoryTest, InvalidResourceMonitorConfig) {
 TEST_F(DynamicModuleResourceMonitorFactoryTest, MissingResourceMonitorName) {
   auto proto_config = makeProto("resource_monitor_no_op", "c", "monitor");
   proto_config.clear_resource_monitor_name();
+  EXPECT_THAT(createMonitor(proto_config).status(),
+              HasStatus(absl::StatusCode::kInvalidArgument,
+                        "resource_monitor_name is required without memory_usage"));
+}
+
+TEST_F(DynamicModuleResourceMonitorFactoryTest, CreatesMemoryMonitor) {
+  auto proto_config = makeMemoryProto("program_memory_usage");
+  proto_config.mutable_memory_usage()->mutable_max_heap_size_bytes()->set_value(8192);
+  auto monitor = createMonitor(proto_config);
+  ASSERT_OK(monitor.status());
+  auto* synchronous_feedback_monitor =
+      dynamic_cast<Server::SynchronousFeedbackResourceMonitor*>(monitor->get());
+  ASSERT_NE(nullptr, synchronous_feedback_monitor);
+
+  setReservedBytes(2048);
+  EXPECT_EQ(Server::ResourceUsage{0.25}, synchronous_feedback_monitor->getResourceUsage());
+  testing::StrictMock<MockResourceUpdateCallbacks> callbacks;
+  EXPECT_CALL(callbacks, onSuccess(Server::ResourceUsage{0.25}));
+  synchronous_feedback_monitor->updateResourceUsage(callbacks);
+}
+
+TEST_F(DynamicModuleResourceMonitorFactoryTest, MemoryMonitorDefaultsHeapSizeToMemoryLimit) {
+  // The module accepts the limit and reports 4096 reserved bytes.
+  auto proto_config = makeMemoryProto("program_memory_limit");
+  proto_config.mutable_dynamic_module_config()->mutable_memory_limit_bytes()->set_value(16384);
+  auto monitor = createMonitor(proto_config);
+  ASSERT_OK(monitor.status());
+  auto* synchronous_feedback_monitor =
+      dynamic_cast<Server::SynchronousFeedbackResourceMonitor*>(monitor->get());
+  ASSERT_NE(nullptr, synchronous_feedback_monitor);
+  EXPECT_EQ(Server::ResourceUsage{0.25}, synchronous_feedback_monitor->getResourceUsage());
+
+  // An explicit heap size takes precedence over the limit.
+  proto_config.mutable_memory_usage()->mutable_max_heap_size_bytes()->set_value(8192);
+  monitor = createMonitor(proto_config);
+  ASSERT_OK(monitor.status());
+  synchronous_feedback_monitor =
+      dynamic_cast<Server::SynchronousFeedbackResourceMonitor*>(monitor->get());
+  ASSERT_NE(nullptr, synchronous_feedback_monitor);
+  EXPECT_EQ(Server::ResourceUsage{0.5}, synchronous_feedback_monitor->getResourceUsage());
+}
+
+TEST_F(DynamicModuleResourceMonitorFactoryTest, MemoryMonitorRequiresHeapSizeOrMemoryLimit) {
+  EXPECT_THAT(createMonitor(makeMemoryProto("program_memory_usage")).status(),
+              HasStatus(absl::StatusCode::kInvalidArgument,
+                        "memory_usage requires max_heap_size_bytes or the memory_limit_bytes of "
+                        "dynamic_module_config"));
+}
+
+TEST_F(DynamicModuleResourceMonitorFactoryTest, MemoryMonitorRejectsResourceMonitorFields) {
+  auto proto_config = makeMemoryProto("program_memory_usage");
+  proto_config.mutable_memory_usage()->mutable_max_heap_size_bytes()->set_value(8192);
+  proto_config.set_resource_monitor_name("monitor");
+  EXPECT_THAT(createMonitor(proto_config).status(),
+              HasStatus(absl::StatusCode::kInvalidArgument,
+                        "resource_monitor_name and resource_monitor_config must not be set with "
+                        "memory_usage"));
+
+  proto_config.clear_resource_monitor_name();
+  Protobuf::StringValue config;
+  config.set_value("x");
+  ASSERT_TRUE(proto_config.mutable_resource_monitor_config()->PackFrom(config));
+  EXPECT_THAT(createMonitor(proto_config).status(),
+              HasStatus(absl::StatusCode::kInvalidArgument,
+                        "resource_monitor_name and resource_monitor_config must not be set with "
+                        "memory_usage"));
+}
+
+TEST_F(DynamicModuleResourceMonitorFactoryTest, MemoryMonitorRejectsModuleWithoutMemoryUsageHook) {
+  auto proto_config = makeMemoryProto("resource_monitor_no_op");
+  proto_config.mutable_memory_usage()->mutable_max_heap_size_bytes()->set_value(8192);
+  EXPECT_THAT(
+      createMonitor(proto_config).status().message(),
+      HasSubstr("Failed to resolve symbol envoy_dynamic_module_on_program_get_memory_usage"));
+}
+
+TEST_F(DynamicModuleResourceMonitorFactoryTest, MemoryMonitorRejectsZeroHeapSize) {
+  auto proto_config = makeMemoryProto("program_memory_usage");
+  proto_config.mutable_memory_usage()->mutable_max_heap_size_bytes()->set_value(0);
   EXPECT_THROW_WITH_REGEX(std::ignore = createMonitor(proto_config), EnvoyException,
-                          "ResourceMonitorName");
+                          "MaxHeapSizeBytes");
+}
+
+TEST_F(DynamicModuleResourceMonitorFactoryTest, MemoryMonitorCallsNoResourceMonitorHook) {
+  // The module creates no resource monitor for an empty name, so the monitor is created only
+  // because it does not ask the module for one. The module does not report its memory.
+  DynamicModuleResourceMonitorProto proto_config;
+  proto_config.mutable_dynamic_module_config()->mutable_module()->mutable_local()->set_filename(
+      Extensions::DynamicModules::testSharedObjectPath("resource_monitor_test", "rust"));
+  proto_config.mutable_dynamic_module_config()->set_do_not_close(true);
+  proto_config.mutable_memory_usage()->mutable_max_heap_size_bytes()->set_value(8192);
+  auto monitor = createMonitor(proto_config);
+  ASSERT_OK(monitor.status());
+
+  testing::StrictMock<MockResourceUpdateCallbacks> callbacks;
+  EXPECT_CALL(callbacks, onFailure(HasStatus(absl::StatusCode::kInternal,
+                                             "the module does not report its memory usage")));
+  monitor.value()->updateResourceUsage(callbacks);
 }
 
 TEST_F(DynamicModuleResourceMonitorFactoryTest, MissingDynamicModuleConfig) {

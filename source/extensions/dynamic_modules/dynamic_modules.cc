@@ -55,6 +55,14 @@ absl::Status DynamicModule::setMemoryLimit(uint64_t limit_bytes) {
   return absl::OkStatus();
 }
 
+std::optional<MemoryUsage> DynamicModule::memoryUsage() const {
+  // The loader registers a module only once its program init succeeded.
+  if (!registered_) {
+    return std::nullopt;
+  }
+  return callOnProgramGetMemoryUsage(on_program_get_memory_usage_);
+}
+
 absl::Status applyConfiguredMemoryLimit(const ProtoDynamicModuleConfig& config,
                                         DynamicModule& module,
                                         OptRef<Server::Configuration::CommonFactoryContext> context,

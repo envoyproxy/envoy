@@ -759,12 +759,14 @@ envoy_dynamic_module_type_abi_version_module_ptr envoy_dynamic_module_on_program
 
 /**
  * envoy_dynamic_module_on_program_get_memory_usage is called by Envoy to get the memory that the
- * module uses, which Envoy reports in the dynamic_modules.memory statistics.
+ * module uses, which Envoy reports in the dynamic_modules.memory statistics and as the pressure of
+ * a resource monitor that monitors the memory of the module.
  *
  * Optional. Returns false when the module does not track its memory. Envoy calls it only after
- * envoy_dynamic_module_on_program_init succeeded, from any thread. Envoy calls it while it holds a
- * process-wide lock that loading and unloading any module waits on, so it must return promptly and
- * must not call back into Envoy.
+ * envoy_dynamic_module_on_program_init succeeded, from any thread, concurrently. Envoy calls it for
+ * the statistics while it holds a process-wide lock that loading and unloading any module waits
+ * on, and a resource monitor calls it each time a load shed point decides whether to shed load, so
+ * it must return promptly and must not call back into Envoy.
  *
  * @param usage is where the module writes its memory usage. Envoy owns it, and it is only valid
  * until this function returns.
