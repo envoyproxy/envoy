@@ -2592,14 +2592,17 @@ size_t envoy_dynamic_module_callback_http_get_body_chunks_size(
 
 /**
  * envoy_dynamic_module_callback_http_append_body is called by the module to append
- * the given data to the end of the body.
+ * the given data to the end of the body. Appending no data changes nothing, so it never creates a
+ * buffered body that does not exist yet.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
  * @param body_type is the type of the body to append to (request/response,
  * received/buffered body).
  * @param data is the body data to be appended.
- * @return true if the body is available, false otherwise.
+ * @return true if the body is available, false otherwise. An empty append to a buffered body
+ * returns true even when no body is buffered yet, and false, as any other append, once the stream
+ * completed, while the local reply hook runs or after the filter was destroyed.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_append_body(
