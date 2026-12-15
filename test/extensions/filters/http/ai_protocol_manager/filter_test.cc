@@ -2453,10 +2453,21 @@ TEST_F(AiProtocolManagerFilterTest, DeclaredEndpointSkipsNonJsonAndFullDuplexReq
                                        {"content-type", "application/grpc-web+json"}},
         Http::TestRequestHeaderMapImpl{{":method", "POST"},
                                        {":path", "/pkg.Svc/Call"},
+                                       {"content-type", "application/grpc-web-text+json"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/pkg.Svc/Call"},
+                                       {"content-type", "Application/gRPC-Web-Text+json"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/pkg.Svc/Call"},
                                        {"content-type", "application/connect+json"}},
         Http::TestRequestHeaderMapImpl{{":method", "POST"},
                                        {":path", "/pkg.Svc/Call"},
                                        {"content-type", "Application/Connect+json"}},
+        Http::TestRequestHeaderMapImpl{
+            {":method", "POST"}, {":path", "/stream"}, {"content-type", "application/stream+json"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/stream"},
+                                       {"content-type", "Application/Stream+json; charset=utf-8"}},
         Http::TestRequestHeaderMapImpl{{":method", "GET"},
                                        {":path", "/ws"},
                                        {"content-type", "application/json"},
@@ -3003,11 +3014,14 @@ TEST_F(AiProtocolManagerFilterTest, UnaryJsonResponseEngagesOnStructuredSuffixAn
   ASSERT_TRUE(injected_end_stream_);
 
   // Framed RPC responses (`application/grpc+json`, `application/grpc-web+json`,
-  // `application/connect+json`, case-insensitively) carry a 5-byte binary envelope and must pass
-  // through without starting the unary JSON pipeline.
+  // `application/grpc-web-text+json`, `application/connect+json`, case-insensitively) and
+  // streaming multi-document JSON (`application/stream+json`) must pass through without starting
+  // the unary JSON pipeline.
   for (const absl::string_view framed_ct :
        {"application/grpc+json", "Application/gRPC+json", "application/grpc-web+json",
-        "application/connect+json", "Application/Connect+json"}) {
+        "application/grpc-web-text+json", "Application/gRPC-Web-Text+json",
+        "application/connect+json", "Application/Connect+json", "application/stream+json",
+        "Application/Stream+json; charset=utf-8"}) {
     Http::TestResponseHeaderMapImpl framed_headers{
         {":status", "200"}, {"content-type", std::string(framed_ct)}, {"content-length", "50"}};
     EXPECT_EQ(filter_->encodeHeaders(framed_headers, false), Http::FilterHeadersStatus::Continue)
@@ -3485,6 +3499,200 @@ TEST_F(AiProtocolManagerFilterTest, RequestOnlyAiFiltersPreserveTokenUsageExtrac
   EXPECT_EQ(published.input_tokens().value(), 10);
   EXPECT_EQ(published.output_tokens().value(), 5);
   EXPECT_EQ(published.total_tokens().value(), 15);
+}
+
+// Content-Encoding on the request path mirrors response handling: any non-identity coding
+// (e.g. gzip or zstd) skips holding/parsing and counts `request_unsupported_content_encoding`
+// only for eligible JSON requests; identity-only variants proceed normally.
+TEST_F(AiProtocolManagerFilterTest, RequestContentEncodingMatrix) {
+  // Declared named route with gzip.
+  {
+    createFilter();
+    setRouteConfig();
+    request_headers_ = Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                      {":path", "/v1/messages"},
+                                                      {"content-type", "application/json"},
+                                                      {"content-encoding", "gzip"}};
+    EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+              Http::FilterHeadersStatus::Continue);
+    Buffer::OwnedImpl compressed("\x1f\x8b\x08\x00not-json");
+    EXPECT_EQ(filter_->decodeData(compressed, /*end_stream=*/true),
+              Http::FilterDataStatus::Continue);
+    EXPECT_EQ(local_reply_calls_, 0);
+    EXPECT_EQ(RequestLlmProtocol::fromFilterState(*callbacks_.stream_info_.filterState()),
+              LLMProtocol::Unspecified);
+    EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 1);
+  }
+  // Declared named route with repeated headers: identity then zstd.
+  {
+    createFilter();
+    setRouteConfig();
+    request_headers_ = Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                      {":path", "/v1/responses"},
+                                                      {"content-type", "application/json"},
+                                                      {"content-encoding", "identity"},
+                                                      {"content-encoding", "zstd"}};
+    EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+              Http::FilterHeadersStatus::Continue);
+    EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 2);
+  }
+  // Comma-separated codings in one header entry.
+  {
+    createFilter();
+    setRouteConfig();
+    request_headers_ = Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                      {":path", "/v1/messages"},
+                                                      {"content-type", "application/json"},
+                                                      {"content-encoding", "identity, gzip"}};
+    EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+              Http::FilterHeadersStatus::Continue);
+    EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 3);
+  }
+  // Empty list element is malformed and skips holding the request.
+  {
+    createFilter();
+    setRouteConfig();
+    request_headers_ = Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                      {":path", "/v1/messages"},
+                                                      {"content-type", "application/json"},
+                                                      {"content-encoding", "identity,,identity"}};
+    EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+              Http::FilterHeadersStatus::Continue);
+    EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 4);
+  }
+  // Best-effort unconfigured route with compressed JSON skips without buffering.
+  {
+    createFilter(/*parse_unconfigured_routes=*/true);
+    ON_CALL(callbacks_, mostSpecificPerFilterConfig()).WillByDefault(testing::Return(nullptr));
+    request_headers_ = Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                      {":path", "/v1/messages"},
+                                                      {"content-type", "application/json"},
+                                                      {"content-encoding", "gzip"}};
+    EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+              Http::FilterHeadersStatus::Continue);
+    EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 5);
+  }
+  // Unconfigured route with parse_unconfigured_routes=false: ineligible, so no stat increment.
+  {
+    createFilter(/*parse_unconfigured_routes=*/false);
+    ON_CALL(callbacks_, mostSpecificPerFilterConfig()).WillByDefault(testing::Return(nullptr));
+    request_headers_ = Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                      {":path", "/other"},
+                                                      {"content-type", "application/json"},
+                                                      {"content-encoding", "gzip"}};
+    EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+              Http::FilterHeadersStatus::Continue);
+    EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 5); // Unchanged.
+  }
+  // Non-JSON content type with gzip on a declared route: ineligible, so no stat increment.
+  {
+    createFilter();
+    setRouteConfig();
+    request_headers_ = Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                      {":path", "/upload"},
+                                                      {"content-type", "text/plain"},
+                                                      {"content-encoding", "gzip"}};
+    EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+              Http::FilterHeadersStatus::Continue);
+    EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 5); // Unchanged.
+  }
+  // Identity-only codings (case-insensitive, repeated, with optional whitespace) proceed normally.
+  {
+    createFilter();
+    setRouteConfig();
+    request_headers_ = Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                      {":path", "/v1/messages"},
+                                                      {"content-type", "application/json"},
+                                                      {"content-encoding", " identity , IDENTITY "},
+                                                      {"content-encoding", "identity"}};
+    EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+              Http::FilterHeadersStatus::StopIteration);
+    Buffer::OwnedImpl body(R"({"model":"claude","messages":[]})");
+    EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true),
+              Http::FilterDataStatus::StopIterationNoBuffer);
+    drain();
+    EXPECT_EQ(local_reply_calls_, 0);
+    EXPECT_EQ(counterValue("request_parsed"), 1);
+    EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 5); // Unchanged.
+  }
+}
+
+// A filter-state-declared endpoint (e.g. dynamic classifier setting
+// `envoy.ai.llm_protocol.request`) also skips compressed JSON requests rather than failing with
+// 400 when no decompressor ran ahead of this filter.
+TEST_F(AiProtocolManagerFilterTest, FilterStateDeclaredCompressedJsonRequestSkipped) {
+  createFilter(/*parse_unconfigured_routes=*/false);
+  callbacks_.stream_info_.filterState()->setData(
+      FilterStateKeys::LlmProtocolRequest,
+      std::make_shared<RequestLlmProtocol>(LLMProtocol::AnthropicMessages),
+      StreamInfo::FilterState::LifeSpan::FilterChain);
+
+  request_headers_ = Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                    {":path", "/v1/messages"},
+                                                    {"content-type", "application/json"},
+                                                    {"content-encoding", "gzip"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::Continue);
+
+  Buffer::OwnedImpl compressed("\x1f\x8b\x08\x00binary-gzip-bytes");
+  EXPECT_EQ(filter_->decodeData(compressed, /*end_stream=*/true), Http::FilterDataStatus::Continue);
+  EXPECT_EQ(local_reply_calls_, 0);
+  EXPECT_EQ(counterValue("request_parse_error"), 0);
+  EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 1);
+}
+
+// Skipping a compressed request does not prevent response-side token_usage extraction on an
+// uncompressed 2xx response for the same declared route.
+TEST_F(AiProtocolManagerFilterTest, CompressedRequestPreservesResponseTokenUsageExtraction) {
+  if (filter_ != nullptr) {
+    filter_->onDestroy();
+  }
+  envoy::extensions::filters::http::ai_protocol_manager::v3::AiProtocolManager proto;
+  proto.mutable_request_handling();
+  proto.mutable_response_handling()->mutable_token_usage();
+  filter_ = std::make_unique<AiProtocolManagerFilter>(std::make_shared<const FilterConfig>(
+      proto, *stats_store_.rootScope(), AiFilterFactories{}, factory_));
+  filter_->setDecoderFilterCallbacks(callbacks_);
+  filter_->setEncoderFilterCallbacks(encoder_callbacks_);
+
+  PerRouteProto anthropic_route;
+  anthropic_route.mutable_request()->set_llm_protocol(envoy::type::ai::v3::ANTHROPIC_MESSAGES);
+  setRouteConfig(anthropic_route);
+  ON_CALL(encoder_callbacks_, streamInfo())
+      .WillByDefault(testing::ReturnRef(callbacks_.stream_info_));
+  std::string published_ns;
+  Protobuf::Any published_any;
+  ON_CALL(callbacks_.stream_info_, setDynamicTypedMetadata(_, _))
+      .WillByDefault(testing::Invoke([&](const std::string& ns, const Protobuf::Any& value) {
+        published_ns = ns;
+        published_any = value;
+      }));
+
+  request_headers_ = Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                    {":path", "/v1/messages"},
+                                                    {"content-type", "application/json"},
+                                                    {"content-encoding", "gzip"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::Continue);
+  Buffer::OwnedImpl compressed("\x1f\x8b\x08\x00binary-gzip-bytes");
+  EXPECT_EQ(filter_->decodeData(compressed, /*end_stream=*/true), Http::FilterDataStatus::Continue);
+  EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 1);
+
+  const std::string usage_json =
+      R"({"type":"message","model":"claude-opus-5","usage":{"input_tokens":12,"output_tokens":8}})";
+  Http::TestResponseHeaderMapImpl resp_headers{{":status", "200"},
+                                               {"content-type", "application/json"}};
+  EXPECT_EQ(filter_->encodeHeaders(resp_headers, false), Http::FilterHeadersStatus::Continue);
+  Buffer::OwnedImpl resp_body(usage_json);
+  EXPECT_EQ(filter_->encodeData(resp_body, true), Http::FilterDataStatus::Continue);
+
+  EXPECT_EQ(counterValue("token_usage_found"), 1);
+  EXPECT_EQ(published_ns, "envoy.ai.token_usage");
+  envoy::data::ai::v3::TokenUsage published;
+  ASSERT_TRUE(published_any.UnpackTo(&published));
+  EXPECT_EQ(published.llm_protocol(), envoy::type::ai::v3::ANTHROPIC_MESSAGES);
+  EXPECT_EQ(published.input_tokens().value(), 12);
+  EXPECT_EQ(published.output_tokens().value(), 8);
 }
 
 } // namespace

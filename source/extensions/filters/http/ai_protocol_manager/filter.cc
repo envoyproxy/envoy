@@ -53,8 +53,9 @@ bool contentTypeMatches(absl::string_view content_type, absl::string_view expect
 
 // Unframed HTTP JSON (`application/json` or any `+json` structured-syntax suffix),
 // excluding length-prefixed framed RPC envelopes (`application/grpc+json`,
-// `application/grpc-web+json`, `application/connect+json`). Parameters and case
-// are ignored.
+// `application/grpc-web+json`, `application/grpc-web-text+json`,
+// `application/connect+json`) and multi-document streaming JSON
+// (`application/stream+json`). Parameters and case are ignored.
 bool isUnframedJsonContentType(absl::string_view content_type) {
   const absl::string_view normalized = StringUtil::trim(StringUtil::cropRight(content_type, ";"));
   if (absl::EqualsIgnoreCase(normalized, "application/json")) {
@@ -65,7 +66,9 @@ bool isUnframedJsonContentType(absl::string_view content_type) {
   }
   return !absl::StartsWithIgnoreCase(normalized, "application/grpc+") &&
          !absl::StartsWithIgnoreCase(normalized, "application/grpc-web+") &&
-         !absl::StartsWithIgnoreCase(normalized, "application/connect+");
+         !absl::StartsWithIgnoreCase(normalized, "application/grpc-web-text+") &&
+         !absl::StartsWithIgnoreCase(normalized, "application/connect+") &&
+         !absl::EqualsIgnoreCase(normalized, "application/stream+json");
 }
 
 // Whether the request carries an unframed HTTP JSON body that can be held to
@@ -96,9 +99,10 @@ bool isJsonResponse(const Http::ResponseHeaderMap& headers, bool end_stream) {
   return isUnframedJsonContentType(headers.getContentTypeValue());
 }
 
-// Extraction requires an unencoded body: every entry and comma-separated
-// coding of the (repeatable) Content-Encoding header must be `identity`.
-bool contentEncodingIsIdentity(const Http::ResponseHeaderMap& headers) {
+// Parsing and extraction require an unencoded body: every entry and
+// comma-separated coding of the (repeatable) Content-Encoding header must be
+// `identity`.
+bool contentEncodingIsIdentity(const Http::HeaderMap& headers) {
   const auto entries = headers.get(Http::CustomHeaders::get().ContentEncoding);
   for (size_t i = 0; i < entries.size(); ++i) {
     // keep_empty_string=true rejects malformed values like `identity,,`.
@@ -315,31 +319,58 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHe
   }
 
   // Copy what the route declared; see the note on request_mode_ for why the
-  // config is not held by pointer.
+  // config is not held by pointer. Resolve eligibility before mutating state so
+  // skipped requests (including compressed ones) leave filter state untouched.
   const RouteConfig* route_config =
       Http::Utility::resolveMostSpecificPerFilterConfig<RouteConfig>(decoder_callbacks_);
   const bool route_has_request = route_config != nullptr && route_config->hasRequest();
   const LLMProtocol route_api =
       route_has_request ? route_config->requestProtocol() : LLMProtocol::Unspecified;
-  if (route_config != nullptr) {
-    route_response_protocol_ = route_config->responseProtocol();
-    route_request_binding_ = route_config->requestBinding();
-    route_response_binding_ = route_config->responseBinding();
-  }
 
   // Check if an earlier filter set the request API in filter state. It overrides a
   // route-level API, or marks the request as an AI endpoint on unconfigured routes.
   StreamInfo::FilterState& filter_state = *decoder_callbacks_->streamInfo().filterState();
   const LLMProtocol filter_state_api = RequestLlmProtocol::fromFilterState(filter_state);
-  request_protocol_ = filter_state_api != LLMProtocol::Unspecified ? filter_state_api : route_api;
+  const LLMProtocol effective_request_protocol =
+      filter_state_api != LLMProtocol::Unspecified ? filter_state_api : route_api;
 
   // Classify how to handle this JSON request:
   // - Named wire API (from route or filter state) -> Strict (malformed JSON -> 400).
   // - Unnamed per-route `request {}` or `parse_unconfigured_routes` -> BestEffort
   //   (malformed JSON fails open).
   // - Otherwise -> Skip.
-  if (request_protocol_ != LLMProtocol::Unspecified) {
-    request_mode_ = RequestMode::Strict;
+  RequestMode mode = RequestMode::Skip;
+  if (effective_request_protocol != LLMProtocol::Unspecified) {
+    mode = RequestMode::Strict;
+  } else if (route_has_request || config_->parseUnconfiguredRoutes()) {
+    mode = RequestMode::BestEffort;
+  }
+
+  // TODO(penguingao): on best-effort parse failure, flush buffered headers/body immediately
+  // and stream the rest through instead of buffering until end-of-stream.
+  if (mode == RequestMode::Skip) {
+    ENVOY_LOG(trace, "ai_protocol_manager: route has no payload to inspect, passing through");
+    return Http::FilterHeadersStatus::Continue;
+  }
+
+  // Compressed bodies cannot be JSON-parsed here: unless a decompressor filter
+  // runs ahead of this filter on the decode path, skip holding the request
+  // rather than rejecting compressed bytes with a 400.
+  if (!contentEncodingIsIdentity(headers)) {
+    config_->stats().request_unsupported_content_encoding_.inc();
+    ENVOY_LOG(debug, "ai_protocol_manager: skipping request with non-identity content-encoding");
+    return Http::FilterHeadersStatus::Continue;
+  }
+
+  request_mode_ = mode;
+  request_protocol_ = effective_request_protocol;
+  if (route_config != nullptr) {
+    route_response_protocol_ = route_config->responseProtocol();
+    route_request_binding_ = route_config->requestBinding();
+    route_response_binding_ = route_config->responseBinding();
+  }
+
+  if (request_mode_ == RequestMode::Strict) {
     if (filter_state_api == LLMProtocol::Unspecified) {
       // Write the route's API to filter state so an upstream filter chain instance
       // (which cannot access per-route config) can still read the client's API.
@@ -352,17 +383,6 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHe
     }
     ENVOY_LOG(debug, "ai_protocol_manager: strict AI endpoint with request API {}",
               llmProtocolName(request_protocol_));
-  } else if (route_has_request || config_->parseUnconfiguredRoutes()) {
-    request_mode_ = RequestMode::BestEffort;
-  } else {
-    request_mode_ = RequestMode::Skip;
-  }
-
-  // TODO(penguingao): on best-effort parse failure, flush buffered headers/body immediately
-  // and stream the rest through instead of buffering until end-of-stream.
-  if (request_mode_ == RequestMode::Skip) {
-    ENVOY_LOG(trace, "ai_protocol_manager: route has no payload to inspect, passing through");
-    return Http::FilterHeadersStatus::Continue;
   }
 
   // Resolve the client binding once for every AI filter, failing fast on unparseable filter state.

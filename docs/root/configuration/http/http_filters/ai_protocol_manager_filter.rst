@@ -50,15 +50,19 @@ While such a body is being offloaded, the request headers are held at this filte
 and released to the subsequent filters only once replay begins, so they never act
 on the headers before the payload they depend on is available.
 
-On a route declaring a named AI endpoint, an unframed HTTP JSON request body
-is parsed as it is offloaded, so that a payload which is not well-formed JSON
-is rejected here rather than forwarded for the upstream to interpret
-differently. Non-JSON requests (such as ``multipart/form-data`` uploads) and
-full-duplex or tunnel streams pass through untouched, so deployments relying on
-AI filters such as :ref:`schema validation
-<config_http_ai_filters_schema_validation>` for fail-closed enforcement must
-enforce ``Content-Type`` at the route or upstream. Parsing is incremental and
-shares the offload's byte
+On a route declaring a named AI endpoint, an unencoded, unframed HTTP JSON
+request body is parsed as it is offloaded, so that a payload which is not
+well-formed JSON is rejected here rather than forwarded for the upstream to
+interpret differently. Non-JSON requests (such as ``multipart/form-data``
+uploads), compressed requests (non-identity ``content-encoding``, counted by
+``request_unsupported_content_encoding``), and full-duplex or tunnel streams
+pass through untouched. To inspect compressed JSON requests, place the
+:ref:`decompressor filter <config_http_filters_decompressor>` ahead of this
+filter on the decode path; deployments relying on AI filters such as
+:ref:`schema validation <config_http_ai_filters_schema_validation>` for
+fail-closed enforcement must enforce ``Content-Type`` and ``Content-Encoding``
+(or decompress) at the route, filter chain, or upstream. Parsing is incremental
+and shares the offload's byte
 stream, so an invalid payload fails as soon as the offending byte arrives rather
 than after the whole upload. Oversized string values are left in the external
 buffer and referenced by offset, so a large prompt does not reappear in
@@ -109,10 +113,12 @@ Configuration
 Which routes are AI endpoints is declared per route, with
 :ref:`AiProtocolManagerPerRoute
 <envoy_v3_api_msg_extensions.filters.http.ai_protocol_manager.v3.AiProtocolManagerPerRoute>`.
-Request processing only holds unframed HTTP JSON payloads (``application/json``
-or a ``+json`` suffix, excluding gRPC, gRPC-Web, Connect streaming, upgrades,
-and CONNECT); non-JSON requests (such as ``multipart/form-data`` uploads),
-full-duplex streams, and tunnels pass through untouched on every route. A route
+Request processing only holds unencoded, unframed HTTP JSON payloads
+(``application/json`` or a ``+json`` suffix, excluding gRPC, gRPC-Web, Connect
+streaming, ``application/stream+json``, upgrades, CONNECT, and non-identity
+``content-encoding``); non-JSON requests (such as ``multipart/form-data``
+uploads), compressed requests, full-duplex streams, and tunnels pass through
+untouched on every route. A route
 carrying a :ref:`request
 <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.AiProtocolManagerPerRoute.request>`
 declaration that names a :ref:`wire API
@@ -550,6 +556,7 @@ The filter outputs statistics in the ``ai_protocol_manager.`` namespace.
   request_parsed, Counter, A held request payload was parsed into a document.
   request_parse_error, Counter, A declared AI endpoint's payload was not well-formed JSON and was rejected with a 400.
   request_passthrough, Counter, "A payload on an unconfigured route failed to parse under :ref:`parse_unconfigured_routes <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.RequestHandling.parse_unconfigured_routes>` and was forwarded unchanged; never a request failure."
+  request_unsupported_content_encoding, Counter, An eligible JSON request carried a non-identity ``content-encoding``; request parsing was skipped.
   request_binding_error, Counter, "The ``envoy.ai.binding.request`` filter state held a binding that failed to parse and the request was rejected with a 500."
   route_binding_unused, Counter, "A request on a route that declares a :ref:`binding <config_http_ai_filters_transcoder_instructions>` no AI filter of the chain applies, such as a ``response.binding`` with no transcoder running a request ``FROM_IR`` leg."
   request_external_buffer_error, Counter, The external buffer failed irrecoverably on the request path and the stream was answered with a 500.
