@@ -528,10 +528,13 @@ public:
 
 protected:
   struct Scheduler {
-    // EdfScheduler for weighted LB. The edf_ is only created when the original
-    // host weights of 2 or more hosts differ. When not present, the
-    // implementation of chooseHostOnce falls back to unweightedHostPick.
+    // EdfScheduler for weighted LB. The edf_ is only created when the source has 2 or more hosts
+    // and either their original weights differ or it was built during a slow start window. When
+    // not present, chooseHostOnce and peekAnotherHost fall back to the unweighted pick and peek.
     std::unique_ptr<EdfScheduler<Host>> edf_;
+    // True when edf_ was built during a slow start window, so the first pick or peek after the
+    // window rebuilds it with the full weights, or with no schedule when the weights are equal.
+    bool built_in_slow_start_{false};
   };
 
   void initialize();
@@ -560,6 +563,11 @@ private:
                                                 const HostsSource& source) PURE;
   virtual HostConstSharedPtr unweightedHostPick(const HostVector& hosts_to_use,
                                                 const HostsSource& source) PURE;
+
+  // Returns the scheduler for the source, first rebuilding its priority when its EDF schedule was
+  // built during a slow start window that has ended, since no host update may follow the window.
+  // The rebuild runs only while envoy.reloadable_features.edf_lb_refresh_after_slow_start is on.
+  Scheduler& schedulerForPick(const HostsSource& source);
 
   // Scheduler for each valid HostsSource.
   absl::flat_hash_map<HostsSource, Scheduler, HostsSourceHash> scheduler_;
