@@ -242,7 +242,9 @@ HotRestartingParent::Internal::getListenSocketsForChild(const HotRestartMessage:
         // socketTypeFromUrl should return a valid value since resolveUrl returned a valid address.
         ASSERT(socket_type.ok());
 
-        if (socket_factory->socketType() == *socket_type) {
+        // Workers close their UDP sockets once the child has taken them over.
+        if (socket_factory->socketType() == *socket_type &&
+            !(udp_stop_requested_ && *socket_type == Network::Socket::Type::Datagram)) {
           // worker_index() will default to 0 if not set which is the behavior before this field
           // was added. Thus, this should be safe for both roll forward and roll back.
           if (request.pass_listen_socket().worker_index() < server_->options().concurrency()) {
