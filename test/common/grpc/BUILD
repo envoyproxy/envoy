@@ -24,6 +24,7 @@ envoy_cc_test(
         },
     },
     deps = [
+        "//source/common/common:base64_lib",
         "//source/common/event:dispatcher_lib",
         "//source/common/formatter:formatter_extension_lib",
         "//source/common/grpc:async_client_lib",
@@ -243,6 +244,7 @@ envoy_cc_test(
     },
     deps = [
         ":grpc_client_integration_test_harness_lib",
+        "//source/common/common:base64_lib",
         "//source/common/grpc:async_client_lib",
         "//source/extensions/grpc_credentials/example:config",
         "//test/test_common:test_runtime_lib",
