@@ -1,3 +1,4 @@
+#include "envoy/config/subscription.h"
 #include "envoy/extensions/transport_sockets/tls/cert_mappers/filter_state_override/v3/config.pb.h"
 #include "envoy/extensions/transport_sockets/tls/cert_mappers/sni/v3/config.pb.h"
 #include "envoy/extensions/transport_sockets/tls/cert_mappers/static_name/v3/config.pb.h"
@@ -190,6 +191,74 @@ public:
   bool has_ctx_{false};
   bool staple_{false};
 };
+
+struct SelectionResultRecord {
+  bool called_{false};
+  bool has_ctx_{false};
+};
+
+class RecordingCertificateSelectionCallback : public Ssl::CertificateSelectionCallback {
+public:
+  RecordingCertificateSelectionCallback(Event::Dispatcher& dispatcher,
+                                        SelectionResultRecord& record)
+      : dispatcher_(dispatcher), record_(record) {}
+  Event::Dispatcher& dispatcher() override { return dispatcher_; }
+  void onCertificateSelectionResult(OptRef<const Ssl::TlsContext> ctx, bool) override {
+    record_.called_ = true;
+    record_.has_ctx_ = ctx.has_value();
+  }
+
+private:
+  Event::Dispatcher& dispatcher_;
+  SelectionResultRecord& record_;
+};
+
+// A handshake waiting for a secret fails when its subscription reports a failure, and the next
+// handshake for the same name starts a new subscription.
+TEST_F(OnDemandTest, PendingSelectionFailsOnSubscriptionFailure) {
+  auto& subscription_factory =
+      factory_context_.server_context_.cluster_manager_.subscription_factory_;
+  // Queue posted callbacks so that a subscription is not destroyed from within its own callback.
+  auto& dispatcher = factory_context_.server_context_.dispatcher_;
+  std::vector<Event::PostCb> posted;
+  ON_CALL(dispatcher, post(_)).WillByDefault([&posted](Event::PostCb cb) {
+    posted.push_back(std::move(cb));
+  });
+  const auto run_posted = [&posted] {
+    while (!posted.empty()) {
+      auto cb = std::move(posted.front());
+      posted.erase(posted.begin());
+      cb();
+    }
+  };
+  EXPECT_CALL(subscription_factory, subscriptionFromConfigSource(_, _, _, _, _, _)).Times(2);
+  auto factory = create(defaultConfig());
+  ASSERT_OK(factory);
+  auto selector = factory.value()->create(selector_context_);
+
+  bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_method()));
+  bssl::UniquePtr<SSL> ssl(SSL_new(ctx.get()));
+  SSL_CLIENT_HELLO client_hello{};
+  client_hello.ssl = ssl.get();
+
+  for (const auto reason : {Config::ConfigUpdateFailureReason::FetchTimedout,
+                            Config::ConfigUpdateFailureReason::UpdateRejected}) {
+    SelectionResultRecord record;
+    auto result = selector->selectTlsContext(
+        client_hello, std::make_unique<RecordingCertificateSelectionCallback>(dispatcher, record));
+    EXPECT_EQ(Ssl::SelectionResult::SelectionStatus::Pending, result.status);
+    run_posted();
+    ASSERT_NE(nullptr, subscription_factory.callbacks_);
+    EXPECT_FALSE(record.called_);
+
+    const EnvoyException e("rejected");
+    subscription_factory.callbacks_->onConfigUpdateFailed(
+        reason, reason == Config::ConfigUpdateFailureReason::UpdateRejected ? &e : nullptr);
+    run_posted();
+    EXPECT_TRUE(record.called_);
+    EXPECT_FALSE(record.has_ctx_);
+  }
+}
 
 TEST_F(OnDemandTest, SelectorRejectsInvalidSni) {
   auto factory = create(R"EOF(
