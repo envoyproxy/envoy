@@ -248,13 +248,12 @@ HotRestartingParent::Internal::getListenSocketsForChild(const HotRestartMessage:
           // worker_index() will default to 0 if not set which is the behavior before this field
           // was added. Thus, this should be safe for both roll forward and roll back.
           if (request.pass_listen_socket().worker_index() < server_->options().concurrency()) {
+            Network::SocketSharedPtr socket =
+                socket_factory->getListenSocket(request.pass_listen_socket().worker_index());
             wrapped_reply.mutable_reply()->mutable_pass_listen_socket()->set_fd(
-                socket_factory->getListenSocket(request.pass_listen_socket().worker_index())
-                    ->ioHandle()
-                    .fdDoNotUse());
+                socket->ioHandle().fdDoNotUse());
             if (*socket_type == Network::Socket::Type::Datagram) {
-              udp_workers_inherited_ =
-                  std::max(udp_workers_inherited_, request.pass_listen_socket().worker_index() + 1);
+              udp_sockets_inherited_.insert(socket.get());
             }
           }
           break;
@@ -325,10 +324,14 @@ void HotRestartingParent::Internal::exportDrainStatusToChild(
       return;
     }
     if (listener.udpListenerConfig().has_value()) {
-      // A child with fewer workers leaves some of our sockets uninherited. Closing them would drop
-      // their queued datagrams, so keep reading until the shutdown timeout instead.
-      if (udp_workers_inherited_ < server_->options().concurrency()) {
-        return;
+      // Closing a socket the child did not inherit (with fewer workers, or a listener missing from
+      // its config) would drop its queued datagrams, so keep the shutdown timeout instead.
+      for (auto& factory : listener.listenSocketFactories()) {
+        for (uint32_t worker = 0; worker < server_->options().concurrency(); ++worker) {
+          if (!udp_sockets_inherited_.contains(factory->getListenSocket(worker).get())) {
+            return;
+          }
+        }
       }
       has_udp_listener = true;
       continue;

@@ -713,10 +713,31 @@ TEST_F(HotRestartingParentReadinessTest, StopsPassingUdpSocketsOnceChildTakesOve
                     .fd());
 }
 
-TEST_F(HotRestartingParentReadinessTest, WaitsForTimeoutWhenChildInheritsFewerUdpSockets) {
+TEST_F(HotRestartingParentReadinessTest, WaitsForTimeoutWhenChildDoesNotInheritEveryUdpSocket) {
   hot_restarting_parent_.drainListeners();
   ON_CALL(server_.options_, concurrency()).WillByDefault(Return(2));
+  EXPECT_CALL(*static_cast<Network::MockListenSocketFactory*>(listener_.socket_factories_[0].get()),
+              getListenSocket(1))
+      .WillRepeatedly(Return(std::make_shared<NiceMock<Network::MockListenSocket>>()));
   passUdpSocketToChild();
+  EXPECT_CALL(server_.listener_manager_, stopListeners(_, _, _)).Times(0);
+  EXPECT_FALSE(readyToTerminate());
+  EXPECT_FALSE(drainStatus().udp_listeners_drained());
+}
+
+TEST_F(HotRestartingParentReadinessTest, WaitsForTimeoutWhenChildDoesNotInheritEveryUdpListener) {
+  hot_restarting_parent_.drainListeners();
+  passUdpSocketToChild();
+  NiceMock<Network::MockListenerConfig> uninherited;
+  ON_CALL(uninherited, udpListenerConfig())
+      .WillByDefault(Return(Network::UdpListenerConfigOptRef{udp_config_}));
+  EXPECT_CALL(
+      *static_cast<Network::MockListenSocketFactory*>(uninherited.socket_factories_[0].get()),
+      getListenSocket(_))
+      .WillRepeatedly(Return(uninherited.socket_));
+  ON_CALL(server_.listener_manager_, listeners(ListenerManager::ListenerState::ALL))
+      .WillByDefault(Return(std::vector<std::reference_wrapper<Network::ListenerConfig>>{
+          std::ref(listener_), std::ref(uninherited)}));
   EXPECT_CALL(server_.listener_manager_, stopListeners(_, _, _)).Times(0);
   EXPECT_FALSE(readyToTerminate());
   EXPECT_FALSE(drainStatus().udp_listeners_drained());
