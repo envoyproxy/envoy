@@ -270,7 +270,10 @@ struct StreamInfoImpl : public StreamInfo {
     // formatter processing this value.
     ASSERT(!StringUtil::hasNewLine(rc_details));
 
-    response_code_details_.emplace(rc_details);
+    // rc_details may be a view into response_code_details_ itself, for example when a caller
+    // passes back the details it read from this stream. Build the new string before the old
+    // one is released.
+    response_code_details_ = std::string(rc_details);
   }
 
   const std::optional<std::string>& connectionTerminationDetails() const override {
@@ -278,7 +281,9 @@ struct StreamInfoImpl : public StreamInfo {
   }
 
   void setConnectionTerminationDetails(absl::string_view connection_termination_details) override {
-    connection_termination_details_.emplace(connection_termination_details);
+    // The argument may be a view into connection_termination_details_ itself. Build the new
+    // string before the old one is released.
+    connection_termination_details_ = std::string(connection_termination_details);
   }
 
   void addBytesSent(uint64_t bytes_sent) override { bytes_sent_ += bytes_sent; }
