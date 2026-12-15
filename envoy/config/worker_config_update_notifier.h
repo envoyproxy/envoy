@@ -68,7 +68,9 @@ public:
      * Invokes the callback with the latest version of the resource from each source, if that
      * version has been installed on every worker. The callback may already have received it. The
      * callback is invoked before this returns, and may destroy this handle. Must not be called
-     * while callbacks are being invoked.
+     * while callbacks are being invoked. Keep the handle to receive later updates: e.g. calling
+     * this directly on the handle that addCallback() returns, without storing it, reports once and
+     * then removes the callback.
      */
     virtual void reportInstalled() PURE;
   };
