@@ -50,5 +50,9 @@ envoy_extension_cc_test(
         "//source/common/stats:thread_local_store_lib",
         "//source/extensions/filters/http/grpc_stats:config",
         "//test/integration:http_integration_lib",
+        "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/filters/http/grpc_stats/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/filters/http/upstream_codec/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/filters/network/http_connection_manager/v3:pkg_cc_proto",
     ],
 )

@@ -233,6 +233,7 @@ envoy_cc_mock(
         ":overload_manager_mocks",
         ":server_lifecycle_notifier_mocks",
         "//envoy/server:factory_context_interface",
+        "//source/common/config:worker_config_update_notifier_lib",
         "//source/common/grpc:context_lib",
         "//source/common/http:context_lib",
         "//source/common/quic:quic_stat_names_lib",

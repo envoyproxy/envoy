@@ -29,7 +29,9 @@ envoy_cc_library(
     hdrs = ["sotw_subscription_state.h"],
     deps = [
         ":subscription_state_lib",
+        "//source/common/common:cleanup_lib",
         "//source/common/config:api_version_lib",
+        "//source/common/config:decoded_resource_cache_lib",
         "//source/common/config:decoded_resource_lib",
         "//source/common/config:utility_lib",
         "//source/common/grpc:common_lib",

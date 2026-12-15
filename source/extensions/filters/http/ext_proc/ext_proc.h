@@ -52,7 +52,8 @@ namespace ExternalProcessing {
   COUNTER(clear_route_cache_upstream_ignored)                                                      \
   COUNTER(http_not_ok_resp_received)                                                               \
   COUNTER(immediate_responses_sent)                                                                \
-  COUNTER(server_half_closed)
+  COUNTER(server_half_closed)                                                                      \
+  COUNTER(downstream_flow_control_pushback_skipped)
 
 struct ExtProcFilterStats {
   ALL_EXT_PROC_FILTER_STATS(GENERATE_COUNTER_STRUCT)
@@ -655,6 +656,7 @@ public:
 
 private:
   void updateDownstreamWatermarkPushback();
+  void recordDownstreamPushbackSkippedStats(const absl::Status& status);
   const Grpc::GrpcServiceConfigWithHashKey& grpcServiceConfigWithHashKey() const {
     return route_config_with_hash_key_ != nullptr ? *route_config_with_hash_key_
                                                   : config_->grpcServiceConfigWithHashKey();
@@ -795,6 +797,8 @@ private:
 
   // Whether to emit client-side spans for external processing requests.
   bool emit_client_span_{true};
+
+  bool downstream_pushback_skipped_recorded_{false};
 
   std::optional<uint32_t> max_streamed_body_chunk_size_;
 };
