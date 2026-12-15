@@ -381,10 +381,10 @@ REPOSITORY_LOCATIONS_SPEC = dict(
         urls = ["https://github.com/google/brotli/archive/{version}.tar.gz"],
     ),
     zstd = dict(
-        version = "1.5.7",
-        sha256 = "37d7284556b20954e56e1ca85b80226768902e2edabd3b649e9e72c0c9012ee3",
+        version = "1.6.0",
+        sha256 = "2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8",
         strip_prefix = "zstd-{version}",
-        urls = ["https://github.com/facebook/zstd/archive/v{version}.tar.gz"],
+        urls = ["https://github.com/facebook/zstd/releases/download/v{version}/zstd-{version}.tar.gz"],
     ),
     zlib_ng = dict(
         version = "2.3.2",
