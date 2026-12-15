@@ -49,11 +49,11 @@ on:
         default: true
 
 env:
-  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
-  _TS_1: &ts-checkout envoyproxy/toolshed/actions/github/checkout@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
-  _TS_2: &ts-email-validate envoyproxy/toolshed/actions/email/validate@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
-  _TS_3: &ts-pr envoyproxy/toolshed/actions/github/pr@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
-  _TS_4: &ts-run envoyproxy/toolshed/actions/github/run@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_1: &ts-checkout envoyproxy/toolshed/actions/github/checkout@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_2: &ts-email-validate envoyproxy/toolshed/actions/email/validate@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_3: &ts-pr envoyproxy/toolshed/actions/github/pr@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_4: &ts-run envoyproxy/toolshed/actions/github/run@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
   COMMITTER_NAME: publish-envoy[bot]
   COMMITTER_EMAIL: 140627008+publish-envoy[bot]@users.noreply.github.com
 

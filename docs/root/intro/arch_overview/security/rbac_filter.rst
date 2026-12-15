@@ -63,18 +63,13 @@ authorization condition written in the `Common Expression Language
 clause that must be satisfied for the policy to match. For example, the following condition checks
 whether the request path starts with ``/v1/``:
 
-.. code-block:: yaml
-
-  call_expr:
-    function: startsWith
-    args:
-    - select_expr:
-       operand:
-         ident_expr:
-           name: request
-       field: path
-    - const_expr:
-       string_value: /v1/
+.. yamlinclude:: _include/rbac-condition.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.rbac]
+       typed_config.rules.policies.v1-api.condition
 
 Envoy provides a number of :ref:`request attributes <arch_overview_request_attributes>`
 for expressive policies. Most attributes are optional and provide the default

@@ -125,6 +125,10 @@ TagNameValues::TagNameValues() {
   addRe2(SSL_CURVE, R"(^<LISTENER_OR_CLUSTER_WITH_NAME>\.ssl\.curves(\.(<CIPHER>))$)",
          ".ssl.curves.");
 
+  // listener.[<address>.]ssl.hello_retry_requests.(<curve>)
+  addRe2(SSL_CURVE, R"(^<LISTENER_OR_CLUSTER_WITH_NAME>\.ssl\.hello_retry_requests(\.(<CIPHER>))$)",
+         ".ssl.hello_retry_requests.");
+
   // Signing algorithms and ciphers have the same pattern so they use the same regex.
   // listener.[<address>.]ssl.sigalgs.(<algorithm>)
   addRe2(SSL_SIGALG, R"(^<LISTENER_OR_CLUSTER_WITH_NAME>\.ssl\.sigalgs(\.(<CIPHER>))$)",

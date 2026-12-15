@@ -1272,6 +1272,20 @@ pub enum envoy_dynamic_module_type_http_filter_stream_reset_reason {
     LocalReset = 0,
     LocalRefusedStreamReset = 1,
 }
+#[repr(u32)]
+/** envoy_dynamic_module_type_http_filter_skippable_hook names a per-stream HTTP filter event hook
+ that an HTTP filter configuration can disable through
+ envoy_dynamic_module_callback_http_filter_config_disable_hooks. Each value is one bit, so a set
+ of hooks is the bitwise OR of their values. The request headers hook cannot be disabled.*/
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum envoy_dynamic_module_type_http_filter_skippable_hook {
+    RequestBody = 1,
+    RequestTrailers = 2,
+    ResponseHeaders = 4,
+    ResponseBody = 8,
+    ResponseTrailers = 16,
+    StreamComplete = 32,
+}
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_on_http_filter_config_new is called by the main thread when the http
@@ -1368,7 +1382,8 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_on_http_filter_request_body is called when a new data frame of the HTTP
- request body is received.
+ request body is received. Envoy does not call it for a filter whose configuration disables it
+ through envoy_dynamic_module_callback_http_filter_config_disable_hooks.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.
@@ -1385,7 +1400,8 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_on_http_filter_request_trailers is called when the HTTP request trailers are
- received.
+ received. Envoy does not call it for a filter whose configuration disables it through
+ envoy_dynamic_module_callback_http_filter_config_disable_hooks.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.
@@ -1401,7 +1417,8 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_on_http_filter_response_headers is called when the HTTP response headers are
- received.
+ received. Envoy does not call it for a filter whose configuration disables it through
+ envoy_dynamic_module_callback_http_filter_config_disable_hooks.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.
@@ -1419,7 +1436,8 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_on_http_filter_response_body is called when a new data frame of the HTTP
- response body is received.
+ response body is received. Envoy does not call it for a filter whose configuration disables it
+ through envoy_dynamic_module_callback_http_filter_config_disable_hooks.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.
@@ -1437,7 +1455,8 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_on_http_filter_response_trailers is called when the HTTP response trailers
- are received.
+ are received. Envoy does not call it for a filter whose configuration disables it through
+ envoy_dynamic_module_callback_http_filter_config_disable_hooks.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.
@@ -1454,6 +1473,8 @@ unsafe extern "C" {
 unsafe extern "C" {
     /** envoy_dynamic_module_on_http_filter_stream_complete is called when the HTTP stream is complete.
  This is called before envoy_dynamic_module_on_http_filter_destroy and access logs are flushed.
+ Envoy does not call it for a filter whose configuration disables it through
+ envoy_dynamic_module_callback_http_filter_config_disable_hooks.
 
  Unlike envoy_dynamic_module_on_http_filter_destroy, this can run while another event hook of the
  same filter is on the stack, because a hook that ends the stream completes it inline.
@@ -2311,6 +2332,48 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
+    /** envoy_dynamic_module_callback_http_filter_config_disable_hooks is called by the module during
+ envoy_dynamic_module_on_http_filter_config_new to tell Envoy not to call some per-stream event
+ hooks for every HTTP filter created from that configuration. One module can serve many
+ configurations, so each configuration disables its own hooks. A call adds its hooks to those
+ that the configuration's earlier calls disabled.
+
+ Envoy does not call a disabled hook. It goes on with the stream as if the hook had returned
+ Continue, so a configuration may only disable a hook whose implementation always returns Continue
+ and does nothing else. Disabling any other hook silently drops its work, such as changing the
+ response headers, reading or buffering a body, or the end of stream that the response headers,
+ request and response body and request and response trailers hooks report. A configuration that
+ disables envoy_dynamic_module_on_http_filter_stream_complete learns that the stream ended only
+ from envoy_dynamic_module_on_http_filter_destroy. The module still exports every hook it
+ disables, since Envoy resolves them when it loads the configuration.
+
+ A disabled hook continues its direction as a hook that returns Continue does, so a filter that
+ can stop a direction, such as one whose request headers hook waits for a callout, must not
+ disable that direction's later hooks. The hooks stay disabled for every filter of the
+ configuration, whatever per-route configuration the filter resolves.
+
+ This must be called on the main thread while envoy_dynamic_module_on_http_filter_config_new runs.
+ A call at any other time disables nothing and returns false, and a call off the main thread also
+ reports an Envoy bug. A call whose hooks hold a bit that this Envoy's
+ envoy_dynamic_module_type_http_filter_skippable_hook does not define also disables nothing and
+ returns false, and Envoy logs it, so a module built against a newer header learns that this
+ Envoy keeps calling those hooks. A module that calls this needs an Envoy that defines it, as
+ with every callback.
+
+ @param filter_config_envoy_ptr is the pointer to the DynamicModuleHttpFilterConfig object that
+ envoy_dynamic_module_on_http_filter_config_new received.
+ @param hooks is the bitwise OR of the envoy_dynamic_module_type_http_filter_skippable_hook values
+ of the hooks to disable.
+ @return true if Envoy accepted the call, including for 0, and false if it refused the call and
+ disabled none of the hooks, because envoy_dynamic_module_on_http_filter_config_new had returned,
+ the call was made off the main thread or hooks holds a bit this Envoy does not define.*/
+    pub fn envoy_dynamic_module_callback_http_filter_config_disable_hooks(
+        filter_config_envoy_ptr: envoy_dynamic_module_type_http_filter_config_envoy_ptr,
+        hooks: u64,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
     /** envoy_dynamic_module_callback_http_get_header is called by the module to get the
  value of the header with the given key. Since a header can have multiple values, the
  index is used to get the specific value. This returns the number of values for the given key, so
@@ -2609,14 +2672,17 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_callback_http_append_body is called by the module to append
- the given data to the end of the body.
+ the given data to the end of the body. Appending no data changes nothing, so it never creates a
+ buffered body that does not exist yet.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.
  @param body_type is the type of the body to append to (request/response,
  received/buffered body).
  @param data is the body data to be appended.
- @return true if the body is available, false otherwise.*/
+ @return true if the body is available, false otherwise. An empty append to a buffered body
+ returns true even when no body is buffered yet, and false, as any other append, once the stream
+ completed, while the local reply hook runs or after the filter was destroyed.*/
     pub fn envoy_dynamic_module_callback_http_append_body(
         filter_envoy_ptr: envoy_dynamic_module_type_http_filter_envoy_ptr,
         body_type: envoy_dynamic_module_type_http_body_type,
@@ -4273,6 +4339,16 @@ unsafe extern "C" {
     pub fn envoy_dynamic_module_callback_http_span_get_span_id(
         span: envoy_dynamic_module_type_span_envoy_ptr,
         result: *mut envoy_dynamic_module_type_envoy_buffer,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_http_span_is_sampled returns whether the span is sampled.
+
+ @param span is the pointer to the span (either active span or child span).
+ @return true if the span is sampled, false otherwise.*/
+    pub fn envoy_dynamic_module_callback_http_span_is_sampled(
+        span: envoy_dynamic_module_type_span_envoy_ptr,
     ) -> bool;
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
@@ -6155,9 +6231,13 @@ unsafe extern "C" {
  downstream connection's transport socket is of startTLS type. At the moment it is the only
  transport socket type which can be programmatically converted from non-secure to secure mode.
 
+ Before the first switch the connection writes the clear-text bytes it still buffers, so this
+ call can run the module's connection event and write buffer watermark hooks, and close the
+ connection before it returns. A false return means that no switch happened and is final when
+ the connection was closed. See Network::Connection::startSecureTransport() for every case.
+
  @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
- @return true if the downstream transport was successfully converted to secure mode, false
- otherwise.*/
+ @return true if secure transport is active on the downstream connection when this call returns.*/
     pub fn envoy_dynamic_module_callback_network_filter_start_downstream_secure_transport(
         filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
     ) -> bool;
@@ -6172,9 +6252,13 @@ unsafe extern "C" {
  it is the only transport socket type which can be programmatically converted from non-secure
  mode to secure mode.
 
+ Before the first switch the upstream connection writes the clear-text bytes it still buffers,
+ so this call can run connection callbacks, which may reach the module's hooks, and close the
+ upstream connection before it returns. A false return means that no switch happened and is final
+ when the connection was closed. See Network::Connection::startSecureTransport() for every case.
+
  @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
- @return true if the upstream transport was successfully converted to secure mode, false
- otherwise.*/
+ @return true if secure transport is active on the upstream connection when this call returns.*/
     pub fn envoy_dynamic_module_callback_network_filter_start_upstream_secure_transport(
         filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
     ) -> bool;
@@ -9469,6 +9553,57 @@ unsafe extern "C" {
         logger_envoy_ptr: envoy_dynamic_module_type_access_logger_envoy_ptr,
         key: envoy_dynamic_module_type_module_buffer,
         result: *mut envoy_dynamic_module_type_envoy_buffer,
+    ) -> bool;
+}
+#[repr(u32)]
+/** envoy_dynamic_module_type_filter_state_source selects the filter state that the
+ envoy_dynamic_module_callback_access_logger_get_filter_state_field_* functions read.*/
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum envoy_dynamic_module_type_filter_state_source {
+    Stream = 0,
+    Upstream = 1,
+    Sentinel = 2147483647,
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** Get a string field of a filter state object without serializing the object. The returned buffer
+ is borrowed from the object and may only be used during the current log callback.
+
+ @param logger_envoy_ptr is the pointer to the log context.
+ @param source selects the filter state to read.
+ @param key is the filter state object key.
+ @param field is the field name understood by that object.
+ @param result receives the borrowed string, or an empty buffer when this returns false.
+ @return true if the field holds a string. False if the source is not one this Envoy knows, if the
+ source has no filter state, which for the upstream source includes a stream without a selected
+ upstream connection, if no object is stored under the key, if the object does not support field
+ access, if the object has no value for the field, or if the field holds a number.*/
+    pub fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+        logger_envoy_ptr: envoy_dynamic_module_type_access_logger_envoy_ptr,
+        source: envoy_dynamic_module_type_filter_state_source,
+        key: envoy_dynamic_module_type_module_buffer,
+        field: envoy_dynamic_module_type_module_buffer,
+        result: *mut envoy_dynamic_module_type_envoy_buffer,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** Get an integer field of a filter state object without serializing the object.
+
+ @param logger_envoy_ptr is the pointer to the log context.
+ @param source selects the filter state to read.
+ @param key is the filter state object key.
+ @param field is the field name understood by that object.
+ @param result receives the integer. It is left unchanged when this returns false.
+ @return true if the field holds an integer. False in the same cases as
+ envoy_dynamic_module_callback_access_logger_get_filter_state_field_string, except that a string
+ field returns false and an integer field returns true.*/
+    pub fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+        logger_envoy_ptr: envoy_dynamic_module_type_access_logger_envoy_ptr,
+        source: envoy_dynamic_module_type_filter_state_source,
+        key: envoy_dynamic_module_type_module_buffer,
+        field: envoy_dynamic_module_type_module_buffer,
+        result: *mut i64,
     ) -> bool;
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
@@ -13803,7 +13938,8 @@ unsafe extern "C" {
  @return true if the operation is successful, false otherwise.
 
  Note that the buffer pointed by the pointer stored in result is owned by Envoy, and
- is guaranteed to be valid for the duration of the current host-selection callback.*/
+ is guaranteed to be valid until the end of the current host-selection callback unless the module
+ sets the same key again.*/
     pub fn envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
         context_envoy_ptr: envoy_dynamic_module_type_cluster_lb_context_envoy_ptr,
         key: envoy_dynamic_module_type_module_buffer,
@@ -15703,7 +15839,7 @@ unsafe extern "C" {
  @param key is the key string owned by the module.
  @param value is the value string owned by the module.
  @return true if the operation was successful, false otherwise (e.g. no connection context
- available or the key already exists and is read-only).*/
+ available).*/
     pub fn envoy_dynamic_module_callback_cert_validator_set_filter_state(
         config_envoy_ptr: envoy_dynamic_module_type_cert_validator_config_envoy_ptr,
         key: envoy_dynamic_module_type_module_buffer,
@@ -15718,7 +15854,8 @@ unsafe extern "C" {
 
  @param config_envoy_ptr is the verification call pointer provided to do_verify_cert_chain.
  @param key is the key string owned by the module.
- @param value_out is the output buffer where the value owned by Envoy will be stored.
+ @param value_out is the output buffer where the value owned by Envoy will be stored. The value
+ is valid until the module sets the same key again or the hook returns.
  @return true if the value was found, false otherwise.*/
     pub fn envoy_dynamic_module_callback_cert_validator_get_filter_state(
         config_envoy_ptr: envoy_dynamic_module_type_cert_validator_config_envoy_ptr,

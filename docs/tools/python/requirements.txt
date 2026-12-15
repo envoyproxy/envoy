@@ -1404,9 +1404,9 @@ sphinxcontrib-htmlhelp==2.1.0 \
     # via
     #   -r tools/python/requirements.in
     #   sphinx
-sphinxcontrib-httpdomain==2.0.0 \
-    --hash=sha256:9e4e8733bf41ee4d9d5f9eb4dbf3cc2c22a665221ba42c5c3ae181b98af8855d \
-    --hash=sha256:e968775c9994f8139cb6ff91e1f6a8557396a2cc08073997eed10d9b39f96df3
+sphinxcontrib-httpdomain==2.2.1 \
+    --hash=sha256:0ac1e32cd49360967d89132fd56ab68e2347614d99d10683596747e0dcc1d2d9 \
+    --hash=sha256:a2710c982476974288cb41044acf26334468aa85e73015e87a1294c62d93f114
     # via -r tools/python/requirements.in
 sphinxcontrib-jquery==4.1 \
     --hash=sha256:1620739f04e36a2c779f1a131a2dfd49b2fd07351bf1968ced074365933abc7a \

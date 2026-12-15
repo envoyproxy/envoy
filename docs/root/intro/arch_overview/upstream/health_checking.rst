@@ -194,21 +194,9 @@ Each endpoint can also have a :ref:`health_check_config
 
 For example, to check an endpoint at ``127.0.0.1:8080``:
 
-.. code-block:: yaml
-
-  load_assignment:
-    endpoints:
-    - lb_endpoints:
-      - endpoint:
-          health_check_config:
-            address:
-              socket_address:
-                address: 127.0.0.1
-                port_value: 8080
-          address:
-            socket_address:
-              address: localhost
-              port_value: 80
+.. yamlinclude:: _include/health-checking-endpoint.yaml
+    :path: static_resources.clusters[name=service].load_assignment
+    :emphasize: endpoints[0].lb_endpoints[0].endpoint.health_check_config
 
 .. _arch_overview_health_checking_fast_failure:
 

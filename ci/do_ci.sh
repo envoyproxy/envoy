@@ -577,8 +577,19 @@ if [[ $# -ge 1 ]]; then
 else
   COVERAGE_TEST_TARGETS=("//test/...")
   if [[ "${CI_TARGET}" == "release" || "${CI_TARGET}" == "release.test_only" ]]; then
-    # We test contrib on release only.
-    COVERAGE_TEST_TARGETS=("${COVERAGE_TEST_TARGETS[@]}" "//contrib/...")
+    COVERAGE_TEST_TARGETS=(
+        "${COVERAGE_TEST_TARGETS[@]}"
+        # We test contrib on release only.
+        "//contrib/..."
+        # Check ABI callback function visibility on llvm x64
+        //test/extensions/dynamic_modules:abi_exports_test
+    )
+  elif [[ "${CI_TARGET}" == "gcc" || "${CI_TARGET}" == "gcc.test" ]]; then
+    COVERAGE_TEST_TARGETS=(
+        "${COVERAGE_TEST_TARGETS[@]}"
+        # Check ABI callback function visibility with gcc
+        //test/extensions/dynamic_modules:abi_exports_test
+    )
   elif [[ "${CI_TARGET}" == "msan" ]]; then
     COVERAGE_TEST_TARGETS=("${COVERAGE_TEST_TARGETS[@]}" "-//test/extensions/...")
   fi
@@ -795,6 +806,9 @@ case $CI_TARGET in
         echo "dependency validate_reachability_test..."
         bazel test "${BAZEL_BUILD_OPTIONS[@]}" \
               //tools/dependency:validate_reachability_test
+        echo "dependency SBOM..."
+        bazel test "${BAZEL_BUILD_OPTIONS[@]}" \
+              //tools/dependency:sbom_test
         echo "dependency graph structure..."
         hermetic_jq
         "${ENVOY_SRCDIR}/tools/dependency/validate_graph_structure.sh"
@@ -1189,6 +1203,7 @@ case $CI_TARGET in
                         "//distribution/publish:publish_multiarch_${arch}"
                         "//distribution/publish:publish_multiarch_${arch}_debs")
                 done
+                SIGNING_INPUT_TARGETS+=(//tools/dependency:sbom)
                 PUBLISH_TARGETS+=(//distribution:signed)
                 rm -f "${BUILD_DIR}/envoy/release.signed.tar.zst"
             fi

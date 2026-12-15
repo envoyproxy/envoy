@@ -137,6 +137,7 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl SSL_get_curve_name \
   --uncomment-func-decl SSL_get_peer_signature_algorithm \
   --uncomment-func-decl SSL_get_signature_algorithm_used \
+  --uncomment-func-decl SSL_used_hello_retry_request \
   --uncomment-func-decl SSL_get_signature_algorithm_name \
   --uncomment-func-decl SSL_get0_ocsp_response \
   --uncomment-func-decl SSL_set_chain_and_key \

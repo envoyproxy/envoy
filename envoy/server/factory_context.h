@@ -9,6 +9,7 @@
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/config/typed_config.h"
 #include "envoy/config/typed_metadata.h"
+#include "envoy/config/worker_config_update_notifier.h"
 #include "envoy/config/xds_manager.h"
 #include "envoy/grpc/context.h"
 #include "envoy/http/codes.h"
@@ -130,6 +131,12 @@ public:
    * @return Config::XdsManager& singleton for use by the entire server.
    */
   virtual Config::XdsManager& xdsManager() PURE;
+
+  /**
+   * @return Config::WorkerConfigUpdateNotifier& the server-wide notifier of xDS resources that have
+   * been installed on every worker. Main thread only.
+   */
+  virtual Config::WorkerConfigUpdateNotifier& workerConfigUpdateNotifier() PURE;
 
   /**
    * @return const Http::HttpServerPropertiesCacheManager& instance for use by the entire server.

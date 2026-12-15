@@ -25,19 +25,13 @@ Statistics
 
 The filter can optionally emit statistics when the :ref:`stat_prefix <envoy_v3_api_field_extensions.filters.http.header_to_metadata.v3.Config.stat_prefix>` field is configured.
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: envoy.filters.http.header_to_metadata
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.header_to_metadata.v3.Config
-      stat_prefix: header_converter
-      request_rules:
-      - header: x-version
-        on_header_present:
-          metadata_namespace: envoy.lb
-          key: version
-          type: STRING
+.. yamlinclude:: _include/header-to-metadata-filter-stats.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.header_to_metadata]
+    :emphasize: typed_config.stat_prefix
 
 This configuration would emit statistics such as:
 
