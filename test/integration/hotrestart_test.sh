@@ -289,7 +289,8 @@ done
 run_testsuite "${HOT_RESTART_JSON_V4}" "${SOCKET_DIR}/envoy_domain_socket" "600" || exit 1
 
 # A drained parent must exit long before --parent-shutdown-time-s once the child runs with
-# --terminate-drained-parent.
+# --terminate-drained-parent, and must stay up without it: pass "off" as the second argument to
+# check the latter.
 function check_terminate_drained_parent() {
   local ADMIN_ADDRESS_PATH BASE_ID BASE_ID_PATH CHILD_JSON SERVER_0_PID SERVER_1_PID wait_status
   BASE_ID_PATH=$(mktemp 'envoy_test_base_id.XXXXXX')
@@ -311,6 +312,18 @@ function check_terminate_drained_parent() {
   "${ENVOY_SRCDIR}"/tools/socket_passing/socket_passing "-o" "$1" "-a" "${ADMIN_ADDRESS_PATH}" \
     "-u" "${CHILD_JSON}"
 
+  if [[ "$2" == "off" ]]; then
+    run_in_background_saving_pid "${ENVOY_BIN}" -c "${CHILD_JSON}" --restart-epoch 1 \
+        --base-id "${BASE_ID}" --service-cluster cluster --service-node node \
+        --parent-shutdown-time-s 600
+    SERVER_1_PID=$BACKGROUND_PID
+    # Longer than termination takes with the option.
+    sleep 30
+    check grep -qs '^State:\s*[^Z]' "/proc/${SERVER_0_PID}/status"
+    kill "${SERVER_1_PID}" "${SERVER_0_PID}"
+    wait "${SERVER_1_PID}" "${SERVER_0_PID}"
+    return
+  fi
   run_in_background_saving_pid "${ENVOY_BIN}" -c "${CHILD_JSON}" --restart-epoch 1 \
       --base-id "${BASE_ID}" --service-cluster cluster --service-node node --parent-shutdown-time-s 600 \
       --terminate-drained-parent
@@ -329,6 +342,9 @@ function check_terminate_drained_parent() {
 
 start_test "--terminate-drained-parent with TCP listeners"
 check_terminate_drained_parent "${JSON_TEST_ARRAY[0]}"
+
+start_test "without --terminate-drained-parent the drained parent stays up"
+check_terminate_drained_parent "${JSON_TEST_ARRAY[0]}" off
 
 start_test "--terminate-drained-parent with a UDP proxy listener"
 HOT_RESTART_UDP_JSON="${TEST_TMPDIR}"/hot_restart_udp.yaml
@@ -367,6 +383,55 @@ admin:
     socket_address: {address: 127.0.0.1, port_value: 0}
 EOF
 check_terminate_drained_parent "${HOT_RESTART_UDP_JSON}"
+
+if [[ -n "${ENVOY_HTTP3}" ]]; then
+  start_test "--terminate-drained-parent with a QUIC listener"
+  CERTS_DIR="${ENVOY_SRCDIR}"/test/config/integration/certs
+  HOT_RESTART_QUIC_JSON="${TEST_TMPDIR}"/hot_restart_quic.yaml
+  cat > "${HOT_RESTART_QUIC_JSON}" <<EOF
+static_resources:
+  listeners:
+  - name: quic
+    address:
+      socket_address:
+        address: 127.0.0.1
+        port_value: 0
+        protocol: UDP
+    udp_listener_config:
+      quic_options: {}
+    filter_chains:
+    - transport_socket:
+        name: envoy.transport_sockets.quic
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.quic.v3.QuicDownstreamTransport
+          downstream_tls_context:
+            common_tls_context:
+              tls_certificates:
+              - certificate_chain: {filename: "${CERTS_DIR}/servercert.pem"}
+                private_key: {filename: "${CERTS_DIR}/serverkey.pem"}
+      filters:
+      - name: http
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: quic
+          codec_type: HTTP3
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+          route_config:
+            virtual_hosts:
+            - name: quic
+              domains: ["*"]
+              routes:
+              - match: {prefix: "/"}
+                direct_response: {status: 200}
+admin:
+  address:
+    socket_address: {address: 127.0.0.1, port_value: 0}
+EOF
+  check_terminate_drained_parent "${HOT_RESTART_QUIC_JSON}"
+fi
 
 start_test "disabling hot_restart by command line."
 CLI_HOT_RESTART_VERSION=$("${ENVOY_BIN}" --hot-restart-version --disable-hot-restart 2>&1)
