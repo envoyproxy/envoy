@@ -105,9 +105,12 @@ public:
 
   bool flushWriter() { return writer()->Flush().status == quic::WRITE_STATUS_OK; }
 
-  bool isDrained() {
+  bool isDrained() const {
+    // QuicDispatcher only has a non-const time_wait_list_manager() accessor.
     return NumSessions() == 0 && num_buffered_sessions() == 0 &&
-           time_wait_list_manager()->num_connections() == 0 && !HasPendingWrites();
+           const_cast<EnvoyQuicDispatcher*>(this)->time_wait_list_manager()->num_connections() ==
+               0 &&
+           !HasPendingWrites();
   }
 
 protected:

@@ -528,6 +528,11 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
+    name = "hot_restart_drain_tracker_lib",
+    hdrs = ["hot_restart_drain_tracker.h"],
+)
+
+envoy_cc_library(
     name = "utility_lib",
     srcs = ["utility.cc"],
     hdrs = ["utility.h"],
