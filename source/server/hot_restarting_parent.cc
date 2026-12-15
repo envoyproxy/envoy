@@ -293,6 +293,27 @@ void HotRestartingParent::Internal::exportDrainStatusToChild(
     HotRestartMessage::Reply::DrainStatus* status,
     const HotRestartMessage::Request::DrainStatus& request, bool udp_forwarding_flushed) {
   const bool was_ready = std::exchange(ready_at_last_check_, false);
+  // The child already reads its inherited UDP sockets, so stop reading ours right away.
+  if (request.stop_udp_listeners() && !udp_stop_requested_) {
+    udp_stop_requested_ = true;
+    Network::ExtraShutdownListenerOptions options;
+    options.stop_udp_reading_ = true;
+    // Pending until every worker has stopped reading. Then close the sockets so that sockets the
+    // child did not inherit leave the SO_REUSEPORT group instead of queueing unread datagrams.
+    server_->listenerManager().stopListeners(
+        ListenerManager::StopListenersType::All, options,
+        [this, stopping = std::make_shared<Network::HotRestartDrainTracker>()]() mutable {
+          for (Network::ListenerConfig& listener :
+               server_->listenerManager().listeners(ListenerManager::ListenerState::ALL)) {
+            if (listener.udpListenerConfig().has_value()) {
+              for (auto& factory : listener.listenSocketFactories()) {
+                factory->closeAllSockets();
+              }
+            }
+          }
+          stopping.reset();
+        });
+  }
   if (!draining_ || !udp_forwarding_flushed || server_->listenerManager().numConnections() != 0 ||
       !server_->listenerManager().listeners(ListenerManager::ListenerState::WARMING).empty()) {
     return;
@@ -323,30 +344,9 @@ void HotRestartingParent::Internal::exportDrainStatusToChild(
   }
   if (has_udp_listener && !udp_stop_requested_) {
     Network::ExtraShutdownListenerOptions options;
-    std::function<void()> completion;
-    if (request.stop_udp_listeners()) {
-      udp_stop_requested_ = true;
-      options.stop_udp_reading_ = true;
-      // Pending until every worker has stopped reading. Then close the sockets so that sockets the
-      // child did not inherit leave the SO_REUSEPORT group instead of queueing unread datagrams.
-      completion = [this,
-                    stopping = std::make_shared<Network::HotRestartDrainTracker>()]() mutable {
-        for (Network::ListenerConfig& listener :
-             server_->listenerManager().listeners(ListenerManager::ListenerState::ALL)) {
-          if (listener.udpListenerConfig().has_value()) {
-            for (auto& factory : listener.listenSocketFactories()) {
-              factory->closeAllSockets();
-            }
-          }
-        }
-        stopping.reset();
-      };
-    } else {
-      options.non_dispatched_udp_packet_handler_ = *this;
-      options.check_hot_restart_drain_ = true;
-    }
-    server_->listenerManager().stopListeners(ListenerManager::StopListenersType::All, options,
-                                             std::move(completion));
+    options.non_dispatched_udp_packet_handler_ = *this;
+    options.check_hot_restart_drain_ = true;
+    server_->listenerManager().stopListeners(ListenerManager::StopListenersType::All, options);
   }
   if (!Network::HotRestartDrainTracker::hasPendingWork()) {
     status->set_udp_listeners_drained(has_udp_listener && !udp_stop_requested_);
