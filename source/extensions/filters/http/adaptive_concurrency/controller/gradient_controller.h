@@ -309,6 +309,10 @@ private:
   // is used to determine whether the controller should trigger an additional minRTT measurement
   // after remaining at the minimum limit for too long.
   uint32_t consecutive_min_concurrency_set_ ABSL_GUARDED_BY(sample_mutation_mtx_);
+  // Whether holding a `min_concurrency_limit` above `min_concurrency` has started a minRTT
+  // calculation since the last scheduled one completed, and whether that calculation is running.
+  bool floor_recalculation_used_ ABSL_GUARDED_BY(sample_mutation_mtx_) = false;
+  bool floor_recalculation_running_ ABSL_GUARDED_BY(sample_mutation_mtx_) = false;
 
   // We will disregard sampling any requests admitted before this timestamp to prevent sampling
   // requests admitted before the start of a minRTT window and potentially skewing the minRTT.
