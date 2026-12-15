@@ -570,7 +570,7 @@ TEST_P(DriverWithSdkTest, SpanBaggageRoundTrips) {
   EXPECT_TRUE(span->getBaggage("unset_key").empty());
 }
 
-TEST_P(DriverWithSdkTest, SpanTraceIdUniquePerRoot) {
+TEST_P(DriverWithSdkTest, SpanGetTraceIdAndSpanIdAreUniquePerSpan) {
   Tracing::TestTraceContextImpl trace_context{};
   Tracing::Decision decision{Tracing::Reason::Sampling, true};
 
@@ -585,7 +585,7 @@ TEST_P(DriverWithSdkTest, SpanTraceIdUniquePerRoot) {
   EXPECT_NE(other_span->getSpanId(), span->getSpanId());
 }
 
-TEST_P(DriverWithSdkTest, SpanSpawnChildSharesTraceIdAndGetsNewSpanId) {
+TEST_P(DriverWithSdkTest, SpawnChildSharesTraceIdAndGetsNewSpanId) {
   Tracing::TestTraceContextImpl trace_context{};
   Tracing::Decision decision{Tracing::Reason::Sampling, true};
 
