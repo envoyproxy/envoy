@@ -2237,9 +2237,12 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
 
   // An HTTP upstream that accepts a CONNECT or an upgrade has answered the request, but an
   // upgraded stream never ends with a normal completed response (an HTTP/1 one always ends in a
-  // reset). Clear the request level failure count here, past the retry checks, so pre-accept
-  // timeouts don't pile up on a host that keeps accepting.
+  // reset). Report LocalOriginRequestComplete here, past the retry checks, which resets both the
+  // connection level and the request level failure counts, so pre-accept timeouts don't pile up on
+  // a host that keeps accepting. Require an HTTP upstream: a TCP upstream that terminates a CONNECT
+  // reports no protocol, and its 200 is Envoy's own, so the host never answered.
   if (!upstream_filter_local_reply && downstream_headers_ != nullptr &&
+      upstream_request.streamInfo().protocol().has_value() &&
       ENVOY_RUNTIME_FEATURE_ENABLED(
           "envoy.reloadable_features.outlier_split_local_origin_request_failures")) {
     const bool is_connect = Http::HeaderUtility::isConnect(*downstream_headers_);
@@ -2249,9 +2252,8 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
       accepted = Http::CodeUtility::is2xx(response_code);
     } else if (is_upgrade) {
       // HTTP/1 accepts with a 101. Over HTTP/2 and HTTP/3 a 2xx accepts it.
-      const auto protocol = upstream_request.streamInfo().protocol();
       accepted = response_code == enumToInt(Http::Code::SwitchingProtocols) ||
-                 (protocol.has_value() && *protocol > Http::Protocol::Http11 &&
+                 (*upstream_request.streamInfo().protocol() > Http::Protocol::Http11 &&
                   Http::CodeUtility::is2xx(response_code));
     }
     if (accepted) {

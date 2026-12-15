@@ -52,10 +52,11 @@ enum class Result {
                                   // counted as a request level failure, which a successful
                                   // connection does not reset.
   LocalOriginRequestComplete,     // The upstream response finished (end_stream was received, with
-                                  // any status). With split_external_local_origin_errors this
-                                  // resets the consecutive local origin failure counters. It does
-                                  // not count towards success rate, so also report the response
-                                  // result as usual.
+                                  // any status), or an HTTP upstream accepted a CONNECT or an
+                                  // upgrade. With split_external_local_origin_errors this resets
+                                  // both the connection level and the request level consecutive
+                                  // local origin failure counts. It does not count towards success
+                                  // rate, so also report the response result as usual.
 
   // The entries below only make sense when Envoy understands requests/responses for the
   // protocol being proxied. They do not make sense for TcpProxy, for example.

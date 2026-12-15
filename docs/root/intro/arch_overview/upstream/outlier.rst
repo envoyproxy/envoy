@@ -171,8 +171,10 @@ as a connection level failure, so the next successful connection clears it. Body
 they only send headers until the upstream accepts, so a timeout while waiting for that answer is a request level failure.
 An upgrade request that declares a body (``content-length`` other than ``0`` or ``transfer-encoding``) is not exempt: the router
 holds the body until the upstream accepts, so a timeout before that is a connection level failure.
-When an HTTP upstream accepts a CONNECT (2xx) or an upgrade (101, or 2xx over HTTP/2 and HTTP/3), the router clears the
-request level count at that point, because an upgraded stream doesn't end with a normal completed response.
+When an HTTP upstream accepts a CONNECT (2xx) or an upgrade (101, or 2xx over HTTP/2 and HTTP/3), the router resets both the
+connection level and the request level count at that point, because an upgraded stream doesn't end with a normal
+completed response. A CONNECT that Envoy terminates itself with a TCP upstream doesn't reset them, since the host never
+answered.
 This keeps downstream backpressure and a slow upstream filter from ejecting a healthy host. For the same reason, a host that resets every request it accepts
 still isn't ejected: the reset counts as a connection level failure and the next connection clears it.
 
