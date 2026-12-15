@@ -705,6 +705,8 @@ TEST_F(TcpConnPoolImplTest, MaxPendingRequests) {
  */
 TEST_F(TcpConnPoolImplTest, PendingRequestTimeout) {
   ON_CALL(*cluster_, pendingRqTimeout()).WillByDefault(Return(std::chrono::milliseconds(100)));
+  // Allow one connection, so that a second request has to wait for the first one's.
+  cluster_->resetResourceManager(1, 1024, 1024, 1, 1);
   initialize();
 
   // Request 1 takes the only connection. The pool arms a request's timer as it queues the request,

@@ -334,7 +334,7 @@ void Router::UpstreamRequest::onPoolFailure(ConnectionPool::PoolFailureReason re
     }
     parent_.callbacks_->continueDecoding();
   } else if (reason == ConnectionPool::PoolFailureReason::PendingTimeout) {
-    // Also asynchronous, but it says the pool lacked capacity, so the host is not charged.
+    // Also asynchronous, but it does not show that the host failed, so the host is not charged.
     parent_.callbacks_->continueDecoding();
   }
 }

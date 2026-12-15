@@ -2837,8 +2837,8 @@ tunneling_config:
   session->onStreamFailure(ConnectionPool::PoolFailureReason::Timeout, "", upstream_host_);
 }
 
-// A pending request timeout says the pool lacked capacity, so the session retries the tunnel
-// without reporting the host to outlier detection.
+// A pending request timeout does not show that the host failed, so the session retries the
+// tunnel without reporting the host to outlier detection.
 TEST_F(UdpProxyFilterTest, TunnelingSessionPendingTimeoutRetriesWithoutOutlierDetection) {
   Event::MockTimer* idle_timer = new Event::MockTimer(&callbacks_.udp_listener_.dispatcher_);
   EXPECT_CALL(*idle_timer, enableTimer(_, _)).Times(0);

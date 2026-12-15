@@ -147,11 +147,11 @@ void ConnectivityGrid::WrapperCallbacks::onConnectionAttemptFailed(
     first_connect_failure_ = {reason, std::string(transport_failure_reason), host};
   }
 
-  // A pending timeout says the HTTP/3 pool lacked capacity, not that HTTP/3 failed to connect.
-  if (grid_.isPoolHttp3(attempt->pool()) &&
-      reason == ConnectionPool::PoolFailureReason::PendingTimeout) {
-    http3_attempt_pending_timeout_ = true;
-  } else if (grid_.isPoolHttp3(attempt->pool())) {
+  if (grid_.isPoolHttp3(attempt->pool())) {
+    // A pending timeout does not show that HTTP/3 fails to connect.
+    if (reason == ConnectionPool::PoolFailureReason::PendingTimeout) {
+      http3_attempt_pending_timeout_ = true;
+    }
     if (shouldAttemptSecondHttp3Connection()) {
       attemptSecondHttp3Connection();
       // Return - the above attempt will handle everything else.
@@ -183,15 +183,15 @@ void ConnectivityGrid::WrapperCallbacks::onConnectionAttemptFailed(
   }
 
   // If this point is reached, all pools have been tried. Pass the pool failure up to the
-  // original caller, if the caller hasn't already been notified. A pending timeout says the pool
-  // lacked capacity, not that the host failed, so an earlier connect failure of another attempt is
-  // the one reported, whichever order the attempts ended in.
+  // original caller, if the caller hasn't already been notified. A pending timeout does not show
+  // that the host failed, so another attempt's connect failure is the one reported, whichever
+  // order the attempts ended in.
   if (reason == ConnectionPool::PoolFailureReason::PendingTimeout &&
       first_connect_failure_.has_value()) {
-    const std::string details = fmt::format(
-        "{} (with other attempt failure reason {}, {}: {})", first_connect_failure_->details,
-        static_cast<int>(reason), grid_.isPoolHttp3(attempt->pool()) ? "QUIC" : "TCP",
-        transport_failure_reason);
+    const std::string details =
+        fmt::format("{} (with other attempt failure reason {}, {}: {})",
+                    first_connect_failure_->details, static_cast<int>(reason),
+                    grid_.isPoolHttp3(attempt->pool()) ? "QUIC" : "TCP", transport_failure_reason);
     prev_pool_failure_reason_.reset();
     signalFailureAndDeleteSelf(first_connect_failure_->reason, details,
                                first_connect_failure_->host);

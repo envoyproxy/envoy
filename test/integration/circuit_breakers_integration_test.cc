@@ -487,7 +487,8 @@ TEST_P(OutlierDetectionIntegrationTest, ClusterOverwriteGatewayErrors) {
 // A request queued behind a host at its connection limit, or on HTTP/2 at its one stream, fails
 // once the cluster's pending request timeout passes, which sits below the connect timeout. The
 // router retries it under connect-failure, and outlier detection, set to eject on the first local
-// origin failure, does not count it.
+// origin failure, does not count it. The first request also waits in the queue while its own
+// connection is established, so the timeout leaves a loopback connect ample time on a slow build.
 TEST_P(CircuitBreakersIntegrationTest, PendingRequestTimeoutIsRetriedWithoutEjection) {
   // Keep the harness from merging its default connect timeout over the one set below.
   config_helper_.setConnectTimeout(std::chrono::seconds(1));

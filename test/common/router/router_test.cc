@@ -561,7 +561,7 @@ TEST_F(RouterTest, PoolFailureDueToConnectTimeout) {
 }
 
 // A pending request timeout is reported as a connection timeout, but neither outlier detection nor
-// the host's error stats count it, since it says the pool lacked capacity.
+// the host's error stats count it, since it does not show that the host failed.
 TEST_F(RouterTest, PoolFailureDueToPendingTimeout) {
   // The pool queues the request, and the pending request timeout fires after newStream returns.
   Http::ConnectionPool::Callbacks* conn_pool_callbacks = nullptr;

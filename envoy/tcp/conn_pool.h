@@ -106,7 +106,7 @@ public:
    * @param transport_failure_reason supplies the details of the transport failure reason.
    * @param host supplies the description of the host that caused the failure. This may be nullptr
    *             if no host was involved in the failure (for example overflow). For a pending
-   *             timeout it is the pool's host, which did not fail and is not to be charged.
+   *             timeout it is the pool's host, which a caller does not charge for the timeout.
    */
   virtual void onPoolFailure(PoolFailureReason reason, absl::string_view transport_failure_reason,
                              Upstream::HostDescriptionConstSharedPtr host) PURE;

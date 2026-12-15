@@ -167,9 +167,8 @@ public:
     bool has_tried_http3_alternate_address_ = false;
     // True if the HTTP/3 attempt failed.
     bool http3_attempt_failed_{};
-    // True if an HTTP/3 attempt ended with a pending timeout, which says the pool lacked capacity,
-    // not that HTTP/3 failed to connect, so no HTTP/3 connect failure of this request marks it
-    // broken.
+    // True if an HTTP/3 attempt ended with a pending timeout, which does not show that HTTP/3 fails
+    // to connect, so no HTTP/3 connect failure of this request marks it broken.
     bool http3_attempt_pending_timeout_{};
     // True if the TCP attempt succeeded.
     bool tcp_attempt_succeeded_{};

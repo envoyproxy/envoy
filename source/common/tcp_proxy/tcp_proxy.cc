@@ -920,7 +920,7 @@ void Filter::onGenericPoolFailure(ConnectionPool::PoolFailureReason reason,
   switch (reason) {
   case ConnectionPool::PoolFailureReason::Overflow:
   case ConnectionPool::PoolFailureReason::LocalConnectionFailure:
-  // A pending timeout says the pool lacked capacity, so it retries without charging the host.
+  // A pending timeout does not show that the host failed, so it retries without charging the host.
   case ConnectionPool::PoolFailureReason::PendingTimeout:
     upstream_callbacks_->onEvent(Network::ConnectionEvent::LocalClose);
     break;
