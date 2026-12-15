@@ -1032,11 +1032,21 @@ WasmResult Context::redisCall(std::string_view cluster, std::vector<std::string>
   if (timeout_millis == 0 || timeout_millis > kMaxRedisCallTimeoutMillis) {
     return WasmResult::BadArgument;
   }
-  // Being destroyed: refuse rather than register a handler in a map that's about to be
-  // destroyed itself. Guest code can only reach this point during ~Context() by re-entering
-  // through the guest callback finishRedisCall() invokes for an already-outstanding call.
-  if (!*alive_) {
-    return WasmResult::InternalFailure;
+  // The VM context (id_ == 0, i.e. this == wasm()->vm_context()) isn't a request/stream/root
+  // context and isn't registered the same way in the guest; delivering a result to it later can
+  // null-deref in the Null VM trampoline (envoy_on_redis_call_result in wasm_vm.cc) or run on a
+  // partially destroyed Wasm during ~WasmBase.
+  if (id_ == 0) {
+    return WasmResult::BadArgument;
+  }
+  if (!envoyWasm()->on_redis_call_result_) {
+    // Fail fast rather than issue the command upstream (potentially mutating state) only to have
+    // finishRedisCall() silently drop the reply because there's nowhere to deliver it.
+    return WasmResult::Unimplemented;
+  }
+  // Allocated lazily: most Contexts never call redisCall(), so skip the heap allocation for them.
+  if (alive_ == nullptr) {
+    alive_ = std::make_shared<bool>(true);
   }
   auto cluster_string = std::string(cluster);
   auto* thread_local_cluster = clusterManager().getThreadLocalCluster(cluster_string);
@@ -1097,6 +1107,26 @@ void Context::RedisCallHandler::onUpstreamData(::Envoy::Buffer::Instance& data, 
     return;
   }
   if (decoder_ == nullptr) {
+    // DecoderImpl treats bytes that don't start with a recognized RESP type byte as an inline
+    // command (see codec_impl.cc's InlineStart handling) rather than a protocol error -- a
+    // fallback meant for inbound client commands, not replies. This client only ever expects a
+    // reply here, so a non-conformant first byte (garbled bytes, or a non-Redis endpoint
+    // entirely) must be rejected outright rather than silently parsed as some inline "command"
+    // RespValue of type Array.
+    if (data.length() > 0) {
+      static constexpr char kValidRespTypeBytes[] = "+-:$*_#,(!=%~>|";
+      uint8_t first_byte;
+      data.copyOut(0, 1, &first_byte);
+      if (absl::string_view(kValidRespTypeBytes).find(static_cast<char>(first_byte)) ==
+          absl::string_view::npos) {
+        if (conn_data_ != nullptr) {
+          conn_data_->connection().close(Network::ConnectionCloseType::NoFlush);
+          conn_data_ = nullptr;
+        }
+        context_->onRedisCallFailure(call_id_); // May destroy *this*; nothing may follow.
+        return;
+      }
+    }
     decoder_ =
         std::make_unique<::Envoy::Extensions::NetworkFilters::Common::Redis::DecoderImpl>(*this);
   }
@@ -1583,9 +1613,10 @@ WasmResult Context::getMetric(uint32_t metric_id, uint64_t* result_uint64_ptr) {
 }
 
 Context::~Context() {
-  // Idempotent: onDone() (see there) already set this false on every teardown path that reaches
-  // it. Kept here too for any path that destroys a Context without calling onDone() at all.
-  *alive_ = false; // Tells any already-posted RedisCallHandler completion not to run.
+  // Null here means redisCall() was never invoked, so there's nothing to flip or cancel below.
+  if (alive_ != nullptr) {
+    *alive_ = false; // Tells any already-posted RedisCallHandler completion not to run.
+  }
 
   // Cancel any outstanding requests.
   for (auto& p : http_request_) {
@@ -1607,33 +1638,16 @@ Context::~Context() {
 }
 
 void Context::cancelOutstandingRedisCalls() {
-  if (redis_call_request_.empty()) {
-    return;
-  }
-  // A call still outstanding when its Context is torn down won't time out on its own, since
-  // handler.timer_ is destroyed below with the handler -- deliver a definite Failure now instead
-  // of leaving it to never complete. This includes handlers with completing_ set: alive_ was
-  // already flipped false by whichever caller (onDone() or ~Context(), see there) got here first,
-  // so the completion they already posted to the dispatcher is guaranteed to no-op instead of
-  // delivering their real outcome -- without this forced Failure, such a call's result would be
-  // silently dropped rather than resolved, which arch_overview's documented
-  // destruction-cancellation contract requires.
-  //
-  // Collect the ids first: finishRedisCall() erases its handler from redis_call_request_, which
-  // would invalidate an iterator over the map being erased from.
-  std::vector<uint32_t> outstanding_call_ids;
-  outstanding_call_ids.reserve(redis_call_request_.size());
+  // Same as the httpCall/grpcCall cancellation above: release the underlying connection/pool
+  // handle, but don't deliver any result to the guest. This Context is being destroyed, so there
+  // is nothing left to deliver it to.
   for (auto& p : redis_call_request_) {
-    outstanding_call_ids.push_back(p.first);
-  }
-  for (uint32_t call_id : outstanding_call_ids) {
-    auto& handler = redis_call_request_.find(call_id)->second;
+    auto& handler = p.second;
     if (handler.cancel_handle_ != nullptr) {
       handler.cancel_handle_->cancel(Tcp::ConnectionPool::CancelPolicy::Default);
     } else if (handler.conn_data_ != nullptr) {
       handler.conn_data_->connection().close(Network::ConnectionCloseType::NoFlush);
     }
-    finishRedisCall(call_id, envoy::source::extensions::common::wasm::RedisCallResult::Failure);
   }
 }
 
@@ -1785,30 +1799,6 @@ void Context::log(const Formatter::Context& log_context,
   access_log_response_headers_ = nullptr;
   access_log_response_trailers_ = nullptr;
   access_log_stream_info_ = nullptr;
-}
-
-bool Context::onDone() {
-  // Every proxy-wasm teardown path (onDestroy() below, onCloseTCP(), and
-  // WasmBase::startShutdown() for root contexts) calls onDelete() immediately after onDone()
-  // returns. For the Null VM runtime, onDelete() erases this context's entry from the guest-side
-  // NullPlugin::context_map_ -- so a redis_call forced-Failure delivery attempted later, from
-  // ~Context(), finds that entry already gone and crashes (getContextBase() returns nullptr,
-  // which the generated onRedisCallResult trampoline dereferences unconditionally). Resolving
-  // outstanding calls here, while the guest side is still registered, is what actually lets the
-  // module receive them; ~Context() keeps its own call to cancelOutstandingRedisCalls() as a
-  // fallback for any teardown path that destroys a Context without going through onDone() at
-  // all, which by then finds nothing left to do.
-  //
-  // Flip alive_ false here too, before erasing any handler: a RedisCallHandler::onRespValue
-  // completion already posted to the dispatcher captures the handler via `this`, and
-  // cancelOutstandingRedisCalls() below destroys that handler by erasing it from
-  // redis_call_request_. Without this, the posted completion's `if (*alive)` check (see there)
-  // would still read true -- alive_ wasn't otherwise flipped until ~Context(), which for every
-  // real teardown path runs well after onDone() -- and it would call back through the
-  // now-dangling handler pointer.
-  *alive_ = false;
-  cancelOutstandingRedisCalls();
-  return ContextBase::onDone();
 }
 
 void Context::onDestroy() {
@@ -2191,6 +2181,17 @@ void Context::onHttpCallFailure(uint32_t token, Http::AsyncClient::FailureReason
 void Context::finishRedisCall(
     uint32_t call_id, envoy::source::extensions::common::wasm::RedisCallResult::Status status,
     std::string response) {
+  // TODO: convert this into a function in proxy-wasm-cpp-host and use here.
+  if (proxy_wasm::current_context_ != nullptr) {
+    // onPoolFailure() can call back into here synchronously from redisCall() itself (e.g.
+    // newConnection() failing immediately), which is still on the guest's call stack for the
+    // proxy_call_foreign_function that issued the call. Defer rather than reenter the guest.
+    envoyWasm()->addAfterVmCallAction(
+        [this, call_id, status, response = std::move(response)]() mutable {
+          finishRedisCall(call_id, status, std::move(response));
+        });
+    return;
+  }
   if (redis_call_request_.erase(call_id) == 0) {
     return;
   }
@@ -2208,8 +2209,15 @@ void Context::finishRedisCall(
   result.set_call_id(call_id);
   std::string serialized;
   std::ignore = result.SerializeToString(&serialized);
-  buffer_.set(serialized);
-  envoyWasm()->on_redis_call_result_(this, id_, call_id, static_cast<uint32_t>(serialized.size()));
+  // Own the serialized bytes: on_redis_call_result_ triggers the guest to read the buffer back
+  // out via getBufferBytes(), which can happen after this function returns (e.g. once the
+  // addAfterVmCallAction above defers the actual delivery), by which point a non-owning
+  // buffer_.set(serialized) would be left pointing at a destroyed local.
+  const uint32_t size = static_cast<uint32_t>(serialized.size());
+  auto owned_data = std::make_unique<char[]>(size);
+  memcpy(owned_data.get(), serialized.data(), size); // NOLINT(safe-memcpy)
+  buffer_.set(std::move(owned_data), size);
+  envoyWasm()->on_redis_call_result_(this, id_, call_id, size);
 }
 
 void Context::onRedisCallFailure(uint32_t call_id) {

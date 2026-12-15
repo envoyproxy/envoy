@@ -107,9 +107,7 @@ The call is split into two parts, the same split as every other asynchronous for
 1. The foreign function call itself is synchronous and only starts the Redis request; it returns
    immediately with either an error, or a ``call_id`` identifying the eventual result.
 2. The result is delivered later, asynchronously, via the same Envoy-specific host-to-guest
-   callback pattern as DNS resolution (``envoy_on_redis_call_result``, mirroring
-   ``envoy_on_resolve_dns``) -- **on the context that issued the call**, never on some other
-   context. Unlike ``onResolveDns`` (root context only), ``onRedisCallResult`` is available on
+   callback ``envoy_on_redis_call_result`` **on the context that issued the call**. ``onRedisCallResult`` is available on
    both root and stream-level contexts, so a module issuing ``redis_call`` from a stream-level
    context receives its result there directly, with no need to route it back itself.
 
@@ -157,10 +155,9 @@ pooled connection for however long they block, up to ``timeout_millis`` below.
   denylisted command. No size cap beyond the calling module's own linear memory.
 
 ``timeout_millis``
-  Mandatory, bounded to 5 minutes. Destroying the originating context cancels the call and
-  delivers a forced ``Failure`` result to that context before it finishes being destroyed --
-  unlike ``httpCall``/``grpcCall``, whose cancellation on context destruction is silent.
-  ``timeout_millis`` otherwise bounds how long the call may run.
+  Mandatory, bounded to 5 minutes. Destroying the originating context cancels the call
+  silently, with no result delivered to the guest. ``timeout_millis`` otherwise bounds how long
+  the call may run.
 
 There is no dedicated concurrency limit on outstanding calls: backpressure comes from the target
 cluster's own circuit breakers, the same as ``httpCall``/``grpcCall``.
@@ -169,7 +166,10 @@ The foreign function call returns:
 
 * ``WasmResult::Ok`` with a serialized ``RedisCallStartResult`` on success.
 * ``WasmResult::BadArgument`` if ``command_args`` is empty or rejected, ``timeout_millis`` is zero
-  or exceeds 5 minutes, or the cluster doesn't exist/has no connection pool.
+  or exceeds 5 minutes, the cluster doesn't exist/has no connection pool, or the call is made from
+  the VM context (outside any root or stream context).
+* ``WasmResult::Unimplemented`` if the module doesn't export ``envoy_on_redis_call_result``, so the
+  command is rejected up front instead of being sent upstream with nowhere for the reply to go.
 
 **Start result** (``RedisCallStartResult``), returned synchronously:
 
@@ -181,13 +181,15 @@ The foreign function call returns:
 **Result** (``RedisCallResult``), delivered via ``onRedisCallResult(call_id, data_size)``:
 
 ``status``
-  ``Ok`` or ``Failure``. Failure covers connection/pool errors, a malformed reply, a reply that
-  arrives after the one expected (which also closes the connection instead of returning it to the
-  pool), a timeout, the issuing context being destroyed before a reply arrives, and a reply
-  exceeding the 10 MiB re-encoded-size cap -- enforced cumulatively against wire bytes received,
-  not only once a reply finishes decoding. That cap bounds wire bytes, not the RESP decoder's own
-  transient allocation while decoding an aggregate's header, which the decoder bounds separately
-  via its own element-count/nesting limits.
+  ``Ok`` or ``Failure``. Failure covers connection/pool errors, a reply whose first byte isn't a
+  valid RESP2/RESP3 type byte -- rejected outright rather than accepted via the decoder's
+  request-side inline-command fallback, since this client only ever expects a reply here -- a
+  timeout, and a reply exceeding the 10 MiB re-encoded-size cap -- enforced cumulatively against
+  wire bytes received, not only once a reply finishes decoding. That cap bounds wire bytes, not the RESP decoder's own transient
+  allocation while decoding an aggregate's header, which the decoder bounds separately via its own
+  element-count/nesting limits. An unsolicited second reply arriving on the same connection after
+  the first has already been delivered does not change that already-delivered result; it only
+  causes the connection to be closed rather than released back to the pool.
 
 ``response``
   On ``Ok``, the reply re-encoded as RESP2 regardless of whether the peer spoke RESP2 or RESP3.
@@ -200,7 +202,12 @@ The foreign function call returns:
 A plugin using ``redis_call`` implements ``onRedisCallResult`` -- declared on
 ``EnvoyContextBase``, and so available on both ``EnvoyRootContext`` and ``EnvoyContext`` (see
 ``source/extensions/common/wasm/ext/envoy_proxy_wasm_api.h``) -- on whichever context issues the
-call. A minimal, correct implementation (C++ SDK):
+call. For the C++ SDK, a stream-level context class issuing (or receiving the result of) a
+``redis_call`` must derive from ``EnvoyContext``, not a bare ``proxy_wasm::Context``: the
+host-to-guest trampoline that delivers the result (``envoy_on_redis_call_result`` in
+``wasm_vm.cc``, used by the Null VM runtime) unconditionally ``static_cast``s a non-root context to
+``EnvoyContext*`` before calling ``onRedisCallResult`` on it. A minimal, correct implementation
+(C++ SDK):
 
 .. code-block:: c++
 
@@ -222,10 +229,10 @@ itself, a module never needs to route a result back to a different context the w
 resolution's root-only ``onResolveDns`` requires.
 
 A call still outstanding when its context is destroyed -- including when reconfiguration replaces
-a root context, or a stream ends before its ``redis_call`` completes -- is cancelled and resolved
-as a forced ``Failure`` to that context before destruction finishes. A module never needs to guard
-against this itself, but should expect any call outstanding at that moment to resolve as
-``Failure`` rather than being silently dropped.
+a root context, or a stream ends before its ``redis_call`` completes -- is cancelled silently, the
+same way ``httpCall``/``grpcCall`` cancel their own outstanding requests on context destruction. No
+result is delivered to the guest for it; a module that needs to know its call never completed must
+track that itself (e.g. by also acting on the context's own destruction/stream-end callback).
 
 Wasm runtime
 ------------

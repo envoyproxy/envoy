@@ -164,17 +164,17 @@ TEST_F(RedisCallNullVmTest, FailureRoundTripThroughRealModule) {
 
 // Covers ~Context()'s other branch, not exercised by the tests above: an outstanding call that had
 // already connected (onPoolReady fired, so conn_data_ is set and cancel_handle_ is null) when the
-// root Context is destroyed must close the connection, not invoke a null cancel_handle_, and must
-// still deliver the forced Failure to the module synchronously before the Context finishes being
-// destroyed.
+// root Context is destroyed must close the connection, not invoke a null cancel_handle_.
 TEST_F(RedisCallNullVmTest, OutstandingConnectedCallDestroyedByContextTeardownClosesConnection) {
   std::string stale_result;
   auto* upstream_callbacks = startCallAndConnect(kCluster, {"GET", "stale"}, &stale_result);
   ASSERT_NE(upstream_callbacks, nullptr);
 
+  // Like httpCall/grpcCall, tearing down the context cancels the call silently: the connection is
+  // closed, but the module never receives a result for it (no onRedisCallResult export call, so
+  // no log_ call either).
   EXPECT_CALL(connection_, close(Network::ConnectionCloseType::NoFlush));
-  EXPECT_CALL(*root_context_, log_(spdlog::level::warn, testing::HasSubstr("status=2")));
-  plugin_handle_.reset(); // Runs ~Context() on root_context_ synchronously: forces Failure now.
+  plugin_handle_.reset(); // Runs ~Context() on root_context_ synchronously.
 }
 
 // Every test above delivers its result to root_context_, whose guest-side type
@@ -286,10 +286,9 @@ TEST_F(RedisCallAbiBoundaryTest, SuccessStartsCallThroughRealAbi) {
   wasm_ = plugin_handle_->wasmHandle();
   proxy_wasm::current_context_ = root_context_;
 
-  // The call started above is left outstanding when the fixture tears down below: onDone()
-  // forces a Failure delivery through the real ABI before the guest-side context registration is
-  // torn down (see Context::onDone() in context.cc).
-  EXPECT_CALL(*root_context_, log_(spdlog::level::warn, testing::HasSubstr("status=2")));
+  // The call started above is left outstanding when the fixture tears down below. Like
+  // httpCall/grpcCall, ~Context() cancels it silently -- no result is delivered through the real
+  // ABI, so the module never logs a status for it.
 }
 
 TEST_F(RedisCallAbiBoundaryTest, EmptyCommandArgsIsBadArgumentThroughRealAbi) {

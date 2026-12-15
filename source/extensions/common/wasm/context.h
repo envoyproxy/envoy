@@ -184,12 +184,6 @@ public:
   // proxy_wasm::ContextBase
   void onDownstreamConnectionClose(CloseType) override;
   void onUpstreamConnectionClose(CloseType) override;
-  // Delivers a forced Failure for any redis_call still outstanding on this context before
-  // ContextBase::onDone()'s guest callback runs -- every teardown path (this function's callers,
-  // onCloseTCP(), and WasmBase::startShutdown() for root contexts) calls onDelete() immediately
-  // after onDone() returns, which erases the guest's own registration for this context id; past
-  // that point no host-to-guest callback can reach it. See context.cc for the full explanation.
-  bool onDone() override;
 
   // Http::StreamFilterBase. Note: This calls onDone() in Wasm.
   void onDestroy() override;
@@ -415,7 +409,9 @@ protected:
   void finishRedisCall(uint32_t call_id,
                        envoy::source::extensions::common::wasm::RedisCallResult::Status status,
                        std::string response = "");
-  // Cancels and resolves every outstanding redis_call as Failure. Called from ~Context().
+  // Cancels every outstanding redis_call's underlying connection/pool handle, the same way
+  // ~Context() cancels outstanding httpCall/grpcCall requests above -- no result is delivered to
+  // the guest. Called only from ~Context().
   void cancelOutstandingRedisCalls();
 
   void onGrpcCreateInitialMetadata(uint32_t token, Http::RequestHeaderMap& metadata);
@@ -506,9 +502,10 @@ protected:
   // earlier call with the same id might still be outstanding.
   uint32_t next_redis_call_id_ = 1;
 
-  // Set false by ~Context(); a completion posted from RedisCallHandler captures this by value to
-  // detect a destroyed Context before delivering.
-  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
+  // Allocated lazily on first redisCall() -- most Contexts never call it, so this avoids a
+  // heap allocation on every Wasm Context. Set false by ~Context(); a completion posted from
+  // RedisCallHandler captures this by value to detect a destroyed Context before delivering.
+  std::shared_ptr<bool> alive_;
 
   // Opaque state.
   absl::flat_hash_map<std::string, std::unique_ptr<StorageObject>> data_storage_;

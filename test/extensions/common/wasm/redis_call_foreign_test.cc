@@ -51,7 +51,6 @@ public:
     wasm_ = std::make_shared<Wasm>(plugin_->wasmConfig(), "", scope_, *api_, cluster_manager_,
                                    *dispatcher_);
     context_ = std::make_unique<Context>(wasm_.get(), plugin_);
-    proxy_wasm::current_context_ = context_.get();
 
     // Test-only stand-in for a loaded module's exported envoy_on_redis_call_result, capturing
     // exactly what finishRedisCall() delivers -- the same contract test_redis_call_cpp.cc's real
@@ -78,8 +77,22 @@ public:
   // Serializes RedisCallArguments and invokes the real "redis_call" foreign function, mirroring
   // what a Wasm module does via proxy_call_foreign_function. timeout_millis is mandatory (see
   // Context::redisCall()); defaults to an arbitrary valid value for tests that don't care.
+  //
+  // Scopes current_context_/after_vm_call_actions_ exactly the way a real guest-call dispatch
+  // does (see e.g. ContextBase::onConfigure plus the per-VM-backend module-call wrappers in
+  // proxy-wasm-cpp-host): DeferAfterCallActions is constructed first (so it destructs last) and
+  // SaveRestoreContext second (so it destructs first), both scoped tightly around the single
+  // foreign-function invocation. This matters because finishRedisCall() defers via
+  // addAfterVmCallAction() rather than reentering the guest when current_context_ is non-null
+  // (e.g. a synchronous newConnection() failure, still on this call's stack) -- without this
+  // scoping, current_context_ would stay set for the test's entire lifetime and nothing would
+  // ever flush that deferred action. `issuing_context` defaults to the fixture's root-ish
+  // context_, but a test exercising a stream-level context (see
+  // StreamContextDestructionCancelsAndDeliversFailureToIt) passes that context instead, exactly
+  // as a module issuing redis_call from a stream context would.
   WasmResult callRedis(absl::string_view cluster, const std::vector<std::string>& command_args,
-                       std::string* result_buffer, uint32_t timeout_millis = 1000) {
+                       std::string* result_buffer, uint32_t timeout_millis = 1000,
+                       proxy_wasm::ContextBase* issuing_context = nullptr) {
     envoy::source::extensions::common::wasm::RedisCallArguments args;
     args.set_cluster(std::string(cluster));
     for (const auto& arg : command_args) {
@@ -89,6 +102,10 @@ public:
     std::string serialized;
     std::ignore = args.SerializeToString(&serialized);
     auto function = proxy_wasm::getForeignFunction("redis_call");
+    proxy_wasm::ContextBase* context =
+        issuing_context != nullptr ? issuing_context : context_.get();
+    proxy_wasm::DeferAfterCallActions actions(context);
+    proxy_wasm::SaveRestoreContext saved_context(context);
     return function(*wasm_, serialized, [result_buffer](size_t size) -> void* {
       result_buffer->resize(size);
       return result_buffer->data();
@@ -363,6 +380,33 @@ TEST_F(RedisCallForeignTest, PoolFailureCompletesSynchronously) {
   EXPECT_TRUE(redis_result.response().empty());
 }
 
+TEST_F(RedisCallForeignTest, NewConnectionFailsSynchronously) {
+  // Unlike PoolFailureCompletesSynchronously above (whose poolFailure() call happens after
+  // callRedis() has already returned), this simulates newConnection() itself failing before
+  // returning a Cancellable -- e.g. a circuit-breaker overflow -- by invoking onPoolFailure()
+  // synchronously, still on redisCall()'s own call stack. That is what finishRedisCall()'s
+  // current_context_ check guards against reentering the guest for (see its comment); this
+  // exercises that defer-and-flush path end-to-end rather than just the normal case where
+  // current_context_ is already null by the time the failure is reported.
+  EXPECT_CALL(thread_local_cluster_.tcp_conn_pool_, newConnection(_))
+      .WillOnce([this](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
+        cb.onPoolFailure(Tcp::ConnectionPool::PoolFailureReason::Overflow, "",
+                         thread_local_cluster_.tcp_conn_pool_.host_);
+        return nullptr;
+      });
+
+  std::string result_buffer;
+  EXPECT_EQ(callRedis(kCluster, {"GET", "mykey"}, &result_buffer), WasmResult::Ok);
+
+  // The deferred completion is flushed before callRedis() itself returns: no dispatcher post
+  // needed.
+  EXPECT_EQ(delivery_count_, 1);
+  auto redis_result = lastDeliveredResult();
+  EXPECT_EQ(redis_result.status(),
+            envoy::source::extensions::common::wasm::RedisCallResult::Failure);
+  EXPECT_TRUE(redis_result.response().empty());
+}
+
 TEST_F(RedisCallForeignTest, ConnectionDropAfterPoolReadyIsDeferredFailure) {
   std::string result_buffer;
   auto* upstream_callbacks = startCallAndConnect(kCluster, {"GET", "mykey"}, &result_buffer);
@@ -380,8 +424,9 @@ TEST_F(RedisCallForeignTest, RootDestroyedAfterDeferredCompletionPostedIsSafe) {
   // RedisCallHandler::onRespValue/deferredFailure post the actual completion to the dispatcher
   // rather than completing inline (see their comments), capturing the Context* plus its alive_
   // flag. Destroying the Context between that post and the dispatcher running it must not leave
-  // the posted lambda holding a dangling pointer, and the call must still be resolved -- not
-  // silently dropped -- by the destruction itself.
+  // the posted lambda holding a dangling pointer. Like httpCall/grpcCall, destroying the context
+  // cancels the call silently -- no result is delivered for it, either by the destruction itself
+  // or by the already-posted completion once it runs.
   std::string result_buffer;
   auto* upstream_callbacks = startCallAndConnect(kCluster, {"GET", "mykey"}, &result_buffer);
   ASSERT_NE(upstream_callbacks, nullptr);
@@ -389,22 +434,17 @@ TEST_F(RedisCallForeignTest, RootDestroyedAfterDeferredCompletionPostedIsSafe) {
   upstream_callbacks->onEvent(Network::ConnectionEvent::RemoteClose);
   // deferredFailure() has posted the completion to the dispatcher; it has not run yet.
 
-  proxy_wasm::current_context_ = nullptr;
   context_.reset();
 
   // ~Context() flips *alive_ to false before cancelOutstandingRedisCalls() runs, so the posted
-  // completion above is guaranteed to no-op instead of dereferencing the now-destroyed Context --
-  // but cancelOutstandingRedisCalls() still delivers a forced Failure for this handler
-  // synchronously, during context_.reset() itself, precisely because that posted completion can
-  // no longer be relied on.
-  EXPECT_EQ(delivery_count_, 1);
-  EXPECT_EQ(lastDeliveredResult().status(),
-            envoy::source::extensions::common::wasm::RedisCallResult::Failure);
+  // completion above is guaranteed to no-op instead of dereferencing the now-destroyed Context.
+  // conn_data_ was already nulled by deferredFailure() above, so cancelOutstandingRedisCalls() has
+  // nothing left to cancel either -- no result is delivered.
+  EXPECT_EQ(delivery_count_, 0);
 
-  // Running the already-posted completion must still be a safe no-op -- and, just as important,
-  // must not deliver a second result for the same call.
+  // Running the already-posted completion must still be a safe no-op.
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
-  EXPECT_EQ(delivery_count_, 1);
+  EXPECT_EQ(delivery_count_, 0);
 }
 
 TEST_F(RedisCallForeignTest, ProtocolErrorOnMalformedReplyCompletesSynchronously) {
@@ -577,16 +617,13 @@ TEST_F(RedisCallForeignTest, ContextDestroyedWhilePendingCancelsHandle) {
 
   EXPECT_CALL(thread_local_cluster_.tcp_conn_pool_.handles_.front(), cancel(_));
 
-  proxy_wasm::current_context_ = nullptr;
   context_.reset();
 
-  // ~Context()'s cancelOutstandingRedisCalls() still delivers a forced Failure for the call it
-  // just cancelled -- see redis_call_null_vm_test.cc's
+  // Like httpCall/grpcCall, ~Context()'s cancelOutstandingRedisCalls() cancels the outstanding
+  // handle but delivers nothing to the guest -- see redis_call_null_vm_test.cc's
   // OutstandingConnectedCallDestroyedByContextTeardownClosesConnection for the same contract
   // exercised through a real loaded module.
-  EXPECT_EQ(delivery_count_, 1);
-  EXPECT_EQ(lastDeliveredResult().status(),
-            envoy::source::extensions::common::wasm::RedisCallResult::Failure);
+  EXPECT_EQ(delivery_count_, 0);
 }
 
 TEST_F(RedisCallForeignTest, ContextDestroyedAfterPoolReadyClosesConnection) {
@@ -595,12 +632,10 @@ TEST_F(RedisCallForeignTest, ContextDestroyedAfterPoolReadyClosesConnection) {
 
   EXPECT_CALL(connection_, close(Network::ConnectionCloseType::NoFlush));
 
-  proxy_wasm::current_context_ = nullptr;
   context_.reset();
 
-  EXPECT_EQ(delivery_count_, 1);
-  EXPECT_EQ(lastDeliveredResult().status(),
-            envoy::source::extensions::common::wasm::RedisCallResult::Failure);
+  // Silent cancellation: the connection is closed, but no result is delivered to the guest.
+  EXPECT_EQ(delivery_count_, 0);
 }
 
 TEST_F(RedisCallForeignTest, TimeoutFiresBeforeConnectCancelsHandle) {
@@ -830,27 +865,22 @@ TEST_F(RedisCallForeignTest, FragmentedOversizedReplyFailsBeforeExceedingCap) {
   EXPECT_TRUE(redis_result.response().empty());
 }
 
-TEST_F(RedisCallForeignTest, StreamContextDestructionCancelsAndDeliversFailureToIt) {
-  // Unlike the old shared-queue design (all redis_call state lived on rootContext()), delivery is
+TEST_F(RedisCallForeignTest, StreamContextDestructionCancelsHandle) {
+  // Unlike the old shared-queue design (all redis_call state lived on rootContext()), state is
   // now per-Context like httpCall/grpcCall: destroying the Context that issued the call cancels
-  // it via ~Context()'s cancelOutstandingRedisCalls(), which still synchronously delivers a
-  // forced Failure to *that* Context's id -- not root's -- before it finishes being destroyed.
+  // it via that Context's own ~Context()/cancelOutstandingRedisCalls() -- not root's -- silently,
+  // with nothing delivered to either context.
   auto plugin_handle = std::make_shared<PluginHandle>(std::make_shared<WasmHandle>(wasm_), plugin_);
   auto stream_context = std::make_unique<Context>(wasm_.get(), context_->id(), plugin_handle);
-  uint32_t stream_context_id = stream_context->id();
 
-  proxy_wasm::current_context_ = stream_context.get();
   std::string result_buffer;
-  ASSERT_EQ(callRedis(kCluster, {"GET", "mykey"}, &result_buffer), WasmResult::Ok);
-  proxy_wasm::current_context_ = context_.get();
+  ASSERT_EQ(callRedis(kCluster, {"GET", "mykey"}, &result_buffer, 1000, stream_context.get()),
+            WasmResult::Ok);
 
   EXPECT_CALL(thread_local_cluster_.tcp_conn_pool_.handles_.front(), cancel(_));
   stream_context.reset();
 
-  EXPECT_EQ(delivery_count_, 1);
-  EXPECT_EQ(delivered_context_id_, stream_context_id);
-  EXPECT_EQ(lastDeliveredResult().status(),
-            envoy::source::extensions::common::wasm::RedisCallResult::Failure);
+  EXPECT_EQ(delivery_count_, 0);
 }
 
 TEST_F(RedisCallForeignTest, SecondReplyInSameReadClosesConnectionButDeliversFirstResult) {
