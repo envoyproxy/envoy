@@ -1,5 +1,6 @@
 #include <chrono>
 #include <iostream>
+#include <limits>
 #include <thread>
 
 #include "envoy/extensions/filters/http/adaptive_concurrency/v3/adaptive_concurrency.pb.h"
@@ -280,6 +281,52 @@ min_rtt_calc_params:
 
   EXPECT_CALL(runtime_.snapshot_, getInteger(_, 31000)).WillOnce(Return(1));
   EXPECT_EQ(config.minRTTCalcInterval(), std::chrono::milliseconds(1));
+}
+
+// Verify that a runtime override of zero is ignored for each integer setting that the proto
+// requires to be greater than zero, and so is a value too large for a uint32_t.
+TEST_F(GradientControllerConfigTest, PositiveIntegerRuntimeOverrides) {
+  const std::string yaml = R"EOF(
+concurrency_limit_params:
+  max_concurrency_limit: 1337
+  concurrency_update_interval: 0.123s
+  min_concurrency_limit: 4
+min_rtt_calc_params:
+  interval: 31s
+  request_count: 52
+  min_concurrency: 8
+)EOF";
+
+  auto config = makeConfig(yaml, runtime_);
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger(_, 123)).WillOnce(Return(0));
+  EXPECT_EQ(config.sampleRTTCalcInterval(), std::chrono::milliseconds(123));
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger(_, 1337)).WillOnce(Return(0));
+  EXPECT_EQ(config.maxConcurrencyLimit(), 1337);
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger(_, 52)).WillOnce(Return(0));
+  EXPECT_EQ(config.minRTTAggregateRequestCount(), 52);
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger(_, 8)).WillOnce(Return(0));
+  EXPECT_EQ(config.minRTTCalcConcurrency(), 8);
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger(_, 4)).WillOnce(Return(0));
+  EXPECT_EQ(config.minConcurrencyLimit(), 4);
+
+  // 2^32 would be truncated to zero in a uint32_t, and 2^32 + 1 to one.
+  EXPECT_CALL(runtime_.snapshot_, getInteger(_, 8)).WillOnce(Return(uint64_t(1) << 32));
+  EXPECT_EQ(config.minRTTCalcConcurrency(), 8);
+  EXPECT_CALL(runtime_.snapshot_, getInteger(_, 8))
+      .WillOnce(Return(uint64_t(std::numeric_limits<uint32_t>::max()) + 2));
+  EXPECT_EQ(config.minRTTCalcConcurrency(), 8);
+
+  // The largest uint32_t and 1 are still honored.
+  EXPECT_CALL(runtime_.snapshot_, getInteger(_, 8))
+      .WillOnce(Return(std::numeric_limits<uint32_t>::max()));
+  EXPECT_EQ(config.minRTTCalcConcurrency(), std::numeric_limits<uint32_t>::max());
+  EXPECT_CALL(runtime_.snapshot_, getInteger(_, 8)).WillOnce(Return(1));
+  EXPECT_EQ(config.minRTTCalcConcurrency(), 1);
 }
 
 TEST_F(GradientControllerConfigTest, DefaultValuesTest) {
@@ -1065,6 +1112,43 @@ min_rtt_calc_params:
                                    Event::Dispatcher::RunType::Block);
     sampleLatency(controller, std::chrono::milliseconds(5));
   }
+}
+
+// Verify that a runtime override of zero for the minRTT calculation concurrency is ignored. A
+// concurrency limit of zero blocks every request, so no latency sample would ever end the minRTT
+// calculation and the limit would stay at zero.
+TEST_F(GradientControllerTest, MinRTTCalcConcurrencyRuntimeZero) {
+  const std::string yaml = R"EOF(
+sample_aggregate_percentile:
+  value: 50
+concurrency_limit_params:
+  concurrency_update_interval: 0.1s
+min_rtt_calc_params:
+  jitter:
+    value: 0.0
+  interval: 30s
+  request_count: 5
+  min_concurrency: 7
+)EOF";
+
+  ON_CALL(runtime_.snapshot_,
+          getInteger("adaptive_concurrency.gradient_controller.min_concurrency", _))
+      .WillByDefault(Return(0));
+
+  auto controller = makeController(yaml);
+  verifyMinRTTActive();
+  // A limit of zero would block every request, so stop before sampling.
+  ASSERT_EQ(controller->concurrencyLimit(), 7);
+  advancePastMinRTTStage(controller, yaml, std::chrono::milliseconds(5));
+  verifyMinRTTInactive();
+  verifyMinRTTValue(std::chrono::milliseconds(5));
+
+  // The next minRTT calculation also pins the configured concurrency, not zero.
+  time_system_.advanceTimeAndRun(std::chrono::seconds(31), *dispatcher_,
+                                 Event::Dispatcher::RunType::Block);
+  verifyMinRTTActive();
+  ASSERT_EQ(controller->concurrencyLimit(), 7);
+  tryForward(controller, true);
 }
 
 // Test that consecutively setting the concurrency limit to the minimum triggers a minRTT

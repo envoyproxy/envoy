@@ -177,7 +177,8 @@ adaptive_concurrency.gradient_controller.min_rtt_calc_interval_ms
     of ``0`` is ignored and the configured interval is used.
 
 adaptive_concurrency.gradient_controller.min_rtt_aggregate_request_count
-    Overrides the number of requests sampled for calculation of the minRTT.
+    Overrides the number of requests sampled for calculation of the minRTT. A value of ``0``, or one
+    too large for 32 bits, is ignored and the configured value is used.
 
 adaptive_concurrency.gradient_controller.jitter
     Overrides the random delay introduced to the minRTT calculation start time. A value of ``10``
@@ -186,9 +187,11 @@ adaptive_concurrency.gradient_controller.jitter
 
 adaptive_concurrency.gradient_controller.sample_rtt_calc_interval_ms
     Overrides the interval in which the concurrency limit is recalculated based on sampled latencies.
+    A value of ``0`` is ignored and the configured interval is used.
 
 adaptive_concurrency.gradient_controller.max_concurrency_limit
-    Overrides the maximum allowed concurrency limit.
+    Overrides the maximum allowed concurrency limit. A value of ``0``, or one too large for 32 bits,
+    is ignored and the configured value is used.
 
 adaptive_concurrency.gradient_controller.min_rtt_buffer
     Overrides the padding added to the minRTT when calculating the concurrency limit.
@@ -201,11 +204,13 @@ adaptive_concurrency.gradient_controller.sample_aggregate_percentile
 adaptive_concurrency.gradient_controller.min_concurrency
     Overrides the concurrency that is pinned while measuring the minRTT. If
     ``min_concurrency_limit`` is not configured, this value is also used as the minimum calculated
-    concurrency limit.
+    concurrency limit. A value of ``0``, or one too large for 32 bits, is ignored and the configured
+    value is used.
 
 adaptive_concurrency.gradient_controller.min_concurrency_limit
     Overrides the minimum calculated concurrency limit. This does not affect the concurrency that is
-    pinned while measuring the minRTT.
+    pinned while measuring the minRTT. A value of ``0``, or one too large for 32 bits, is ignored
+    and the configured value is used.
 
 Statistics
 ----------

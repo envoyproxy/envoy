@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <limits>
 #include <vector>
 
 #include "envoy/common/random_generator.h"
@@ -65,17 +66,21 @@ public:
   std::chrono::milliseconds sampleRTTCalcInterval() const {
     const auto ms = runtime_.snapshot().getInteger(RuntimeKeys::get().SampleRTTCalcIntervalKey,
                                                    sample_rtt_calc_interval_.count());
+    // A runtime value of zero would re-arm the sample timer with 0ms from its own callback, so it
+    // is ignored in favor of the configured interval.
+    if (ms == 0) {
+      return sample_rtt_calc_interval_;
+    }
     return std::chrono::milliseconds(ms);
   }
 
   uint32_t maxConcurrencyLimit() const {
-    return runtime_.snapshot().getInteger(RuntimeKeys::get().MaxConcurrencyLimitKey,
-                                          max_concurrency_limit_);
+    return positiveRuntimeUint32(RuntimeKeys::get().MaxConcurrencyLimitKey, max_concurrency_limit_);
   }
 
   uint32_t minRTTAggregateRequestCount() const {
-    return runtime_.snapshot().getInteger(RuntimeKeys::get().MinRTTAggregateRequestCountKey,
-                                          min_rtt_aggregate_request_count_);
+    return positiveRuntimeUint32(RuntimeKeys::get().MinRTTAggregateRequestCountKey,
+                                 min_rtt_aggregate_request_count_);
   }
 
   // The percentage is normalized to the range [0.0, 1.0].
@@ -93,15 +98,14 @@ public:
   }
 
   uint32_t minRTTCalcConcurrency() const {
-    return runtime_.snapshot().getInteger(RuntimeKeys::get().MinConcurrencyKey, min_concurrency_);
+    return positiveRuntimeUint32(RuntimeKeys::get().MinConcurrencyKey, min_concurrency_);
   }
 
   uint32_t minConcurrencyLimit() const {
     if (!min_concurrency_limit_configured_) {
       return minRTTCalcConcurrency();
     }
-    return runtime_.snapshot().getInteger(RuntimeKeys::get().MinConcurrencyLimitKey,
-                                          min_concurrency_limit_);
+    return positiveRuntimeUint32(RuntimeKeys::get().MinConcurrencyLimitKey, min_concurrency_limit_);
   }
 
   std::chrono::milliseconds fixedValue() const { return fixed_value_; }
@@ -139,6 +143,18 @@ private:
   };
 
   using RuntimeKeys = ConstSingleton<RuntimeKeyValues>;
+
+  // Runtime overrides are not checked against the proto's validation rules. Each field read through
+  // this helper must be greater than zero in the proto, so a runtime value of zero is ignored in
+  // favor of the configured value. So is a value too large for a uint32_t, as Runtime::UInt32 does,
+  // since it would otherwise be truncated (2^32 to zero).
+  uint32_t positiveRuntimeUint32(const std::string& key, uint32_t configured) const {
+    const uint64_t value = runtime_.snapshot().getInteger(key, configured);
+    if (value == 0 || value > std::numeric_limits<uint32_t>::max()) {
+      return configured;
+    }
+    return static_cast<uint32_t>(value);
+  }
 
   Runtime::Loader& runtime_;
 
