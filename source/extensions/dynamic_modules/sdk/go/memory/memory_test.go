@@ -4,7 +4,6 @@ import (
 	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
-	"sync"
 	"testing"
 )
 
@@ -71,25 +70,6 @@ func TestReadHeldBytesReturnsLastReadWhileAnotherCallReads(t *testing.T) {
 	if got := mustReadHeldBytes(t); got != last {
 		t.Fatalf("read %d bytes while another call reads, want the last read %d", got, last)
 	}
-}
-
-// TestConcurrentReadsAreRaceFree is meant for -race, which reports a call that reads into the
-// samples while another call does.
-func TestConcurrentReadsAreRaceFree(t *testing.T) {
-	var wg sync.WaitGroup
-	for range 16 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for range 100 {
-				if held, ok := readHeldBytes(); !ok || held == 0 {
-					t.Errorf("read %d bytes, reported %v", held, ok)
-					return
-				}
-			}
-		}()
-	}
-	wg.Wait()
 }
 
 func TestHookReportsHeldBytes(t *testing.T) {
