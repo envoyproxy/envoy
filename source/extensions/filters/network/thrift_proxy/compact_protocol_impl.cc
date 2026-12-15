@@ -187,8 +187,13 @@ bool CompactProtocolImpl::readFieldBegin(Buffer::Instance& buffer, std::string& 
     compact_field_id = static_cast<int16_t>(id);
   } else {
     // Short form field header: 4 bits of field id delta, 4 bits of field type.
+    int32_t id = static_cast<int32_t>(last_field_id_) + static_cast<int32_t>(delta_and_type >> 4);
+    if (id > std::numeric_limits<int16_t>::max()) {
+      throw EnvoyException(absl::StrCat("invalid compact protocol field id ", id));
+    }
+
     compact_field_type = static_cast<CompactFieldType>(delta_and_type & 0x0F);
-    compact_field_id = last_field_id_ + static_cast<int16_t>(delta_and_type >> 4);
+    compact_field_id = static_cast<int16_t>(id);
   }
 
   field_type = convertCompactFieldType(compact_field_type);

@@ -150,6 +150,9 @@ public:
   // Finalize extraction after parsing complete
   void finalizeExtraction();
 
+  // Invalidate any extracted attributes after a parse error (e.g. trailing non-whitespace bytes).
+  void invalidate();
+
   // Check if optional fields are configured for the current method
   bool hasOptionalFields();
 
@@ -228,6 +231,7 @@ private:
 
   // Parsing completion state
   bool can_stop_parsing_{false};
+  bool finalized_{false};
 
   // Duplicate key detection
   bool has_duplicate_keys_{false};

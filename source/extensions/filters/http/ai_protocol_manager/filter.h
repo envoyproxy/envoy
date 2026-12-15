@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -54,6 +55,7 @@ public:
   bool parseUnconfiguredRoutes() const { return parse_unconfigured_routes_; }
   bool alwaysSerializeRequest() const { return always_serialize_request_; }
   uint32_t inlineStringThresholdBytes() const { return inline_string_threshold_bytes_; }
+  std::optional<uint32_t> maxInMemoryBytes() const { return max_in_memory_bytes_; }
   bool tokenUsageEnabled() const { return token_usage_enabled_; }
   bool includeUnconfiguredRoutes() const { return include_unconfigured_routes_; }
   LLMProtocol defaultLLMProtocol() const { return default_llm_protocol_; }
@@ -73,6 +75,7 @@ private:
   const bool parse_unconfigured_routes_ = false;
   const bool always_serialize_request_ = true;
   const uint32_t inline_string_threshold_bytes_ = 0;
+  const std::optional<uint32_t> max_in_memory_bytes_;
   const bool token_usage_enabled_ = false;
   const bool include_unconfigured_routes_ = false;
   const LLMProtocol default_llm_protocol_ = LLMProtocol::Unspecified;

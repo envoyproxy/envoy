@@ -128,6 +128,7 @@ public:
   }
 
   bool downstreamWatermarkPushbackEnabled() const { return downstream_pushback_enabled_; }
+  bool hasDownstreamWatermarkCallbacks() const { return !downstream_watermark_callbacks_.empty(); }
 
   /**
    * The set function needs to be called by stream decoder filter before side stream connection is
