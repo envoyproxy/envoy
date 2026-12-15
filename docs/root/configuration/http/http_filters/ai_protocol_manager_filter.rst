@@ -103,16 +103,18 @@ Configuration
 Which routes are AI endpoints is declared per route, with
 :ref:`AiProtocolManagerPerRoute
 <envoy_v3_api_msg_extensions.filters.http.ai_protocol_manager.v3.AiProtocolManagerPerRoute>`.
-A route carrying a :ref:`request
+Request processing only holds unframed HTTP JSON payloads (``application/json``
+or a ``+json`` suffix, excluding gRPC, Connect streaming, upgrades, and
+CONNECT); non-JSON requests (such as ``multipart/form-data`` uploads),
+full-duplex streams, and tunnels pass through untouched on every route. A route
+carrying a :ref:`request
 <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.AiProtocolManagerPerRoute.request>`
 declaration that names a :ref:`wire API
-<envoy_v3_api_enum_type.ai.v3.LLMProtocol>` is parsed strictly (when
+<envoy_v3_api_enum_type.ai.v3.LLMProtocol>` parses JSON payloads strictly (when
 ``request_handling`` is enabled): a malformed body is rejected with a 400. An
 unnamed ``request {}`` (``LLM_PROTOCOL_UNSPECIFIED``) with no API in filter
-state parses JSON payloads best-effort, passing non-JSON payloads through and
-forwarding malformed JSON unchanged. Full-duplex and tunnel streams (gRPC,
-Connect streaming, upgrades, and CONNECT) are skipped on all routes. This is
-normally attached to a route matching the provider's REST path, such as
+state parses JSON payloads best-effort, forwarding malformed JSON unchanged.
+This is normally attached to a route matching the provider's REST path, such as
 ``/chat/completions``:
 
 .. yamlinclude:: _include/ai-protocol-manager-filter.yaml
@@ -154,9 +156,9 @@ schema.
 Setting this filter state marks a request as an AI endpoint without per-route
 config (for a static default, use :ref:`RouteConfiguration.typed_per_filter_config
 <envoy_v3_api_field_config.route.v3.RouteConfiguration.typed_per_filter_config>`).
-Unlike a named per-route config, it only holds JSON requests so non-JSON
-payloads pass through untouched. Conversely, route-declared endpoints populate
-this object when unset so upstream filter chains can read the client's API.
+Like a named per-route config, it holds unframed HTTP JSON payloads and parses
+them strictly. Conversely, route-declared endpoints populate this object when
+unset so upstream filter chains can read the client's API.
 
 Other routes pass through untouched unless :ref:`parse_unconfigured_routes
 <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.RequestHandling.parse_unconfigured_routes>`

@@ -164,19 +164,19 @@ private:
 // Feeding first also fails a malformed payload the moment the bad byte arrives,
 // not after the whole upload.
 //
-// Request processing runs in one of three modes (RequestMode):
-// - Strict: a route naming a wire API (`request.llm_protocol`) parses strictly
-//   regardless of Content-Type; a filter ahead naming `envoy.ai.llm_protocol.request`
-//   in filter state parses strictly on JSON payloads. Malformed JSON is rejected
-//   with a 400 so Envoy and the backend cannot read the same body differently.
+// Request processing only holds unframed HTTP JSON payloads (`application/json`
+// or a `+json` suffix, excluding gRPC, Connect streaming, upgrades, and
+// CONNECT); all other requests pass through untouched on every route. Eligible
+// JSON requests run in one of three modes (RequestMode):
+// - Strict: a route naming a wire API (`request.llm_protocol`) or a filter
+//   ahead naming `envoy.ai.llm_protocol.request` in filter state. Malformed
+//   JSON is rejected with a 400 so Envoy and the backend cannot read the same
+//   body differently.
 // - BestEffort: an unnamed per-route `request {}` (`LLM_PROTOCOL_UNSPECIFIED`)
 //   with no API in filter state, or an unconfigured route when
-//   `parse_unconfigured_routes` is enabled. Only JSON payloads are held, and
-//   malformed JSON is forwarded unchanged.
-// - Skip: everything else passes through untouched. Full-duplex and tunnel
-//   streams (gRPC, Connect streaming, upgrades, and CONNECT) are always skipped
-//   on every route, since holding their headers until end of stream can stall
-//   them and their payloads are not HTTP JSON bodies.
+//   `parse_unconfigured_routes` is enabled. Malformed JSON is forwarded
+//   unchanged.
+// - Skip: everything else passes through untouched.
 //
 // At end of payload the configured AI filters run over the parsed document
 // (filter_manager.h); payload schema validation is one of them. Normalization

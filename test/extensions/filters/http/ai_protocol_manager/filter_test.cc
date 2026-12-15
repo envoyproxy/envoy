@@ -2420,22 +2420,25 @@ TEST_F(AiProtocolManagerFilterTest, BestEffortSkipsMissingContentType) {
             Http::FilterHeadersStatus::Continue);
 }
 
-// The gate belongs to best effort alone; a declared endpoint is managed whatever
-// the content type says.
-TEST_F(AiProtocolManagerFilterTest, DeclaredEndpointIgnoresGate) {
-  setRouteConfig();
-  Http::TestRequestHeaderMapImpl headers{
-      {":method", "POST"}, {":path", "/chat/completions"}, {"content-type", "text/plain"}};
-  EXPECT_EQ(filter_->decodeHeaders(headers, /*end_stream=*/false),
-            Http::FilterHeadersStatus::StopIteration);
-}
-
-// Even on a declared endpoint, full-duplex and tunnel streams (gRPC, Connect
-// streaming, upgrades, CONNECT) are never held: holding headers until end of
-// stream can stall them and their payloads are not HTTP JSON bodies.
-TEST_F(AiProtocolManagerFilterTest, DeclaredEndpointSkipsFullDuplexAndTunnelRequests) {
+// Even on a declared endpoint naming a wire API, non-JSON payloads (such as
+// multipart/form-data uploads, form-encoded, or binary bodies) and full-duplex
+// or tunnel streams (gRPC, Connect streaming, upgrades, CONNECT) are never held
+// and do not populate request-API filter state.
+TEST_F(AiProtocolManagerFilterTest, DeclaredEndpointSkipsNonJsonAndFullDuplexRequests) {
   for (const Http::TestRequestHeaderMapImpl& headers :
-       {Http::TestRequestHeaderMapImpl{
+       {Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/v1/files"},
+                                       {"content-type", "multipart/form-data; boundary=----abc"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/login"},
+                                       {"content-type", "application/x-www-form-urlencoded"}},
+        Http::TestRequestHeaderMapImpl{
+            {":method", "POST"}, {":path", "/chat/completions"}, {"content-type", "text/plain"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/upload"},
+                                       {"content-type", "application/octet-stream"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"}, {":path", "/upload"}},
+        Http::TestRequestHeaderMapImpl{
             {":method", "POST"}, {":path", "/pkg.Svc/Call"}, {"content-type", "application/grpc"}},
         Http::TestRequestHeaderMapImpl{{":method", "POST"},
                                        {":path", "/pkg.Svc/Call"},
@@ -2455,6 +2458,9 @@ TEST_F(AiProtocolManagerFilterTest, DeclaredEndpointSkipsFullDuplexAndTunnelRequ
     request_headers_ = headers;
     EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
               Http::FilterHeadersStatus::Continue)
+        << request_headers_.getPathValue();
+    EXPECT_EQ(RequestLlmProtocol::fromFilterState(*callbacks_.stream_info_.filterState()),
+              LLMProtocol::Unspecified)
         << request_headers_.getPathValue();
   }
 }
