@@ -12,6 +12,7 @@
 #include "gtest/gtest.h"
 
 using testing::_;
+using testing::ElementsAre;
 using testing::InSequence;
 using testing::NiceMock;
 using testing::Return;
@@ -868,6 +869,61 @@ TEST_F(MultiHealthCheckerDegradedTest, ExcludedWithoutFailedStillPropagated) {
   checker_a->reportResult(host, false, false, false, false, true);
   EXPECT_TRUE(host->healthFlagGet(Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL));
   EXPECT_FALSE(host->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
+}
+
+// The cluster only rebuilds its host sets on a change, so excluding a host that is already failed
+// must be reported as one.
+TEST_F(MultiHealthCheckerDegradedTest, ExcludedWhileFailedReportsChange) {
+  setup();
+  auto host = makeTestHost(cluster_->info_, "tcp://127.0.0.1:80");
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {host};
+  health_checker_->start();
+
+  auto* checker_a = fake_factory_.instances_[0];
+  auto* checker_b = fake_factory_.instances_[1];
+
+  checker_a->reportResult(host, true, false);
+  checker_b->reportResult(host, false, false);
+  EXPECT_TRUE(host->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
+  EXPECT_FALSE(host->healthFlagGet(Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL));
+
+  std::vector<HealthTransition> transitions;
+  health_checker_->addHostCheckCompleteCb([&](const HostSharedPtr&, HealthTransition transition,
+                                              HealthState) { transitions.push_back(transition); });
+
+  // Checker B fails and excludes the host. The host was already failed by checker A.
+  checker_b->reportResult(host, true, false, false, false, true);
+  EXPECT_TRUE(host->healthFlagGet(Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL));
+
+  // The same result again changes nothing.
+  checker_b->reportResult(host, true, false, false, false, true);
+  EXPECT_THAT(transitions, ElementsAre(HealthTransition::Changed, HealthTransition::Unchanged));
+}
+
+// The cluster only rebuilds its host sets on a change, so no longer excluding a host that is still
+// failed must be reported as one.
+TEST_F(MultiHealthCheckerDegradedTest, NoLongerExcludedWhileFailedReportsChange) {
+  setup();
+  auto host = makeTestHost(cluster_->info_, "tcp://127.0.0.1:80");
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {host};
+  health_checker_->start();
+
+  auto* checker_a = fake_factory_.instances_[0];
+  auto* checker_b = fake_factory_.instances_[1];
+
+  checker_a->reportResult(host, true, false, false, false, true);
+  checker_b->reportResult(host, true, false);
+  EXPECT_TRUE(host->healthFlagGet(Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL));
+
+  std::vector<HealthTransition> transitions;
+  health_checker_->addHostCheckCompleteCb([&](const HostSharedPtr&, HealthTransition transition,
+                                              HealthState) { transitions.push_back(transition); });
+
+  // Checker A passes. The host is still failed by checker B, but no longer excluded.
+  checker_a->reportResult(host, false, false);
+  EXPECT_TRUE(host->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
+  EXPECT_FALSE(host->healthFlagGet(Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL));
+  EXPECT_THAT(transitions, ElementsAre(HealthTransition::Changed));
 }
 
 } // namespace

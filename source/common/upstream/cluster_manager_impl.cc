@@ -21,9 +21,11 @@
 #include "envoy/upstream/load_balancer.h"
 #include "envoy/upstream/upstream.h"
 
+#include "source/common/access_log/access_log_impl.h"
 #include "source/common/common/assert.h"
 #include "source/common/common/enum_to_int.h"
 #include "source/common/common/fmt.h"
+#include "source/common/common/hash.h"
 #include "source/common/common/utility.h"
 #include "source/common/config/dependent_type_urls.h"
 #include "source/common/config/null_grpc_mux_impl.h"
@@ -47,6 +49,7 @@
 #include "source/common/upstream/load_balancer_context_base.h"
 #include "source/common/upstream/load_stats_reporter_impl.h"
 #include "source/common/upstream/priority_conn_pool_map_impl.h"
+#include "source/server/generic_factory_context.h"
 
 #include "absl/hash/hash.h"
 #include "absl/status/status.h"
@@ -343,10 +346,10 @@ ClusterManagerImpl::ClusterManagerImpl(const envoy::config::bootstrap::v3::Boots
   // single instance here and share it with the async client of every cluster on every worker
   // thread. This must happen on the main thread, before any worker can call httpAsyncClient().
   async_client_router_config_ = std::make_shared<Router::FilterConfig>(
-      context_, http_context_.asyncClientStatPrefix(), *stats_.rootScope(), *this, runtime_,
-      random_, std::make_unique<Router::ShadowWriterImpl>(*this), true, false, false, false, false,
-      false, false, Protobuf::RepeatedPtrField<std::string>{}, time_source_, http_context_,
-      router_context_);
+      context_, *stats_.rootScope(), http_context_.asyncClientStatPrefix(), *stats_.rootScope(),
+      *this, runtime_, random_, std::make_unique<Router::ShadowWriterImpl>(*this), true, false,
+      false, false, false, false, false, Protobuf::RepeatedPtrField<std::string>{}, time_source_,
+      http_context_, router_context_);
 
   if (auto admin = context.admin(); admin.has_value()) {
     config_tracker_entry_ = admin->getConfigTracker().add(
@@ -413,8 +416,9 @@ ClusterManagerImpl::initialize(const envoy::config::bootstrap::v3::Bootstrap& bo
       // include a conditional ads_mux_->start() call, if other uses cases for "post-cluster-init"
       // functionality pops up.
       auto status_or_cluster =
-          loadCluster(cluster, MessageUtil::hash(cluster), "", /*added_via_api=*/false,
-                      required_for_ads, active_clusters_);
+          loadCluster(cluster, MessageUtil::hash(cluster),
+                      HashUtil::xxHash64(MessageUtil::serializeDeterministically(cluster)), "",
+                      /*added_via_api=*/false, required_for_ads, active_clusters_);
       RETURN_IF_NOT_OK_REF(status_or_cluster.status());
     }
   }
@@ -432,8 +436,9 @@ ClusterManagerImpl::initialize(const envoy::config::bootstrap::v3::Bootstrap& bo
       // Passing "false" for required_for_ads because an ADS cluster cannot be
       // defined using EDS (or non-primary cluster).
       auto status_or_cluster =
-          loadCluster(cluster, MessageUtil::hash(cluster), "", /*added_via_api=*/false,
-                      /*required_for_ads=*/false, active_clusters_);
+          loadCluster(cluster, MessageUtil::hash(cluster),
+                      HashUtil::xxHash64(MessageUtil::serializeDeterministically(cluster)), "",
+                      /*added_via_api=*/false, /*required_for_ads=*/false, active_clusters_);
       if (!status_or_cluster.status().ok()) {
         return status_or_cluster.status();
       }
@@ -462,6 +467,36 @@ ClusterManagerImpl::initialize(const envoy::config::bootstrap::v3::Bootstrap& bo
   tls_.set([this, local_cluster_params](Event::Dispatcher& dispatcher) {
     return std::make_shared<ThreadLocalClusterManagerImpl>(*this, dispatcher, local_cluster_params);
   });
+
+  struct AsyncClientAccessLog : public AccessLog::Instance {
+    AsyncClientAccessLog(AccessLog::InstanceSharedPtr log, ThreadLocal::Instance& tls)
+        : log_(std::move(log)), tls_(tls) {}
+    void log(const AccessLog::LogContext& context, const StreamInfo::StreamInfo& info) override {
+      // Async streams can outlive the TLS slots used by formatters and extension filters.
+      if (!tls_.isShutdown()) {
+        log_->log(context, info);
+      }
+    }
+    const AccessLog::InstanceSharedPtr log_;
+    ThreadLocal::Instance& tls_;
+  };
+
+  // Formatters and extension filters may depend on static clusters and thread local state.
+  // gRPC/OTLP sinks are excluded because they would log their own async client exports.
+  Server::GenericFactoryContextImpl generic_context(context_, context_.messageValidationVisitor());
+  for (const auto& log : bootstrap.cluster_manager().async_client_upstream_log()) {
+    const std::string type = Config::Utility::getFactoryType(log.typed_config());
+    if (type != "envoy.extensions.access_loggers.file.v3.FileAccessLog" &&
+        type != "envoy.extensions.access_loggers.stream.v3.StdoutAccessLog" &&
+        type != "envoy.extensions.access_loggers.stream.v3.StderrAccessLog") {
+      return absl::InvalidArgumentError(
+          fmt::format("async_client_upstream_log: unsupported access logger type '{}'; only file "
+                      "and stdout/stderr access loggers are supported",
+                      type));
+    }
+    async_client_router_config_->upstream_logs_.push_back(std::make_shared<AsyncClientAccessLog>(
+        AccessLog::AccessLogFactory::fromProto(log, generic_context), context_.threadLocal()));
+  }
 
   const auto& dyn_resources = bootstrap.dynamic_resources();
   // We can now potentially create the CDS API once the backing cluster exists.
@@ -811,19 +846,46 @@ ClusterManagerImpl::addOrUpdateCluster(const envoy::config::cluster::v3::Cluster
   const std::string& cluster_name = cluster.name();
   const auto existing_active_cluster = active_clusters_.find(cluster_name);
   const auto existing_warming_cluster = warming_clusters_.find(cluster_name);
-  const uint64_t new_hash = MessageUtil::hash(cluster);
+  // Each check below compares the serialized config first, so MessageUtil::hash() only runs for a
+  // new config or one whose bytes differ from the cluster it is compared with.
+  const uint64_t serialized_hash =
+      HashUtil::xxHash64(MessageUtil::serializeDeterministically(cluster));
+  std::optional<uint64_t> new_hash;
+  const auto block_update = [&cluster, serialized_hash, &new_hash](ClusterData& cluster_data) {
+    if (cluster_data.serialized_config_hash_ == serialized_hash) {
+      return true;
+    }
+    if (!new_hash.has_value()) {
+      new_hash = MessageUtil::hash(cluster);
+    }
+    if (!cluster_data.blockUpdate(*new_hash)) {
+      return false;
+    }
+    // Storing the hash of these bytes lets the next push of the same bytes skip
+    // MessageUtil::hash(). A blocked update brings new bytes when the cluster is static, or when
+    // MessageUtil::hash() finds the config equal although its bytes differ, for example on a
+    // full-proto build when the sender re-encodes an Any payload with its map entries in another
+    // order after a restart or an upgrade. Without this, every later push of these bytes would pay
+    // for both hashes, which costs more than MessageUtil::hash() alone. A sender that re-encodes on
+    // every push pays for both anyway.
+    cluster_data.serialized_config_hash_ = serialized_hash;
+    return true;
+  };
   if (existing_warming_cluster != warming_clusters_.end()) {
     // If the cluster is the same as the warming cluster of the same name, block the update.
-    if (existing_warming_cluster->second->blockUpdate(new_hash)) {
+    if (block_update(*existing_warming_cluster->second)) {
       return false;
     }
     // NB: https://github.com/envoyproxy/envoy/issues/14598
     // Always proceed if the cluster is different from the existing warming cluster.
   } else if (existing_active_cluster != active_clusters_.end() &&
-             existing_active_cluster->second->blockUpdate(new_hash)) {
+             block_update(*existing_active_cluster->second)) {
     // If there's no warming cluster of the same name, and if the cluster is the same as the active
     // cluster of the same name, block the update.
     return false;
+  }
+  if (!new_hash.has_value()) {
+    new_hash = MessageUtil::hash(cluster);
   }
 
   if (existing_active_cluster != active_clusters_.end() ||
@@ -853,7 +915,8 @@ ClusterManagerImpl::addOrUpdateCluster(const envoy::config::cluster::v3::Cluster
   // Preserve the previous cluster data to avoid early destroy. The same cluster should be added
   // before destroy to avoid early initialization complete.
   auto status_or_cluster =
-      loadCluster(cluster, new_hash, std::string(version_info), /*added_via_api=*/true,
+      loadCluster(cluster, *new_hash, serialized_hash, std::string(version_info),
+                  /*added_via_api=*/true,
                   /*required_for_ads=*/false, warming_clusters_, avoid_cds_removal);
   RETURN_IF_NOT_OK_REF(status_or_cluster.status());
   const ClusterDataPtr previous_cluster = std::move(status_or_cluster.value());
@@ -945,17 +1008,16 @@ bool ClusterManagerImpl::removeCluster(absl::string_view cluster_name, const boo
   return removed;
 }
 
-absl::StatusOr<ClusterManagerImpl::ClusterDataPtr>
-ClusterManagerImpl::loadCluster(const envoy::config::cluster::v3::Cluster& cluster,
-                                const uint64_t cluster_hash, const std::string& version_info,
-                                bool added_via_api, const bool required_for_ads,
-                                ClusterMap& cluster_map, const bool avoid_cds_removal) {
+absl::StatusOr<ClusterManagerImpl::ClusterDataPtr> ClusterManagerImpl::loadCluster(
+    const envoy::config::cluster::v3::Cluster& cluster, const uint64_t cluster_hash,
+    const uint64_t serialized_cluster_hash, const std::string& version_info, bool added_via_api,
+    const bool required_for_ads, ClusterMap& cluster_map, const bool avoid_cds_removal) {
   absl::StatusOr<std::pair<ClusterSharedPtr, ThreadAwareLoadBalancerPtr>>
       new_cluster_pair_or_error =
           factory_.clusterFromProto(cluster, outlier_event_logger_, added_via_api);
 
   if (!new_cluster_pair_or_error.ok()) {
-    return absl::InvalidArgumentError(std::string(new_cluster_pair_or_error.status().message()));
+    return absl::InvalidArgumentError(new_cluster_pair_or_error.status().message());
   }
   auto& new_cluster = new_cluster_pair_or_error->first;
   auto& lb = new_cluster_pair_or_error->second;
@@ -1009,20 +1071,23 @@ ClusterManagerImpl::loadCluster(const envoy::config::cluster::v3::Cluster& clust
       }
     });
   }
+  Protobuf::Any cluster_any;
+  MessageUtil::packFrom(cluster_any, cluster);
   ClusterDataPtr result;
   auto cluster_entry_it = cluster_map.find(cluster_info->name());
   if (cluster_entry_it != cluster_map.end()) {
-    result = std::exchange(cluster_entry_it->second,
-                           std::make_unique<ClusterData>(
-                               cluster, cluster_hash, version_info, added_via_api, required_for_ads,
-                               std::move(new_cluster), time_source_, avoid_cds_removal));
+    result = std::exchange(
+        cluster_entry_it->second,
+        std::make_unique<ClusterData>(std::move(cluster_any), cluster_hash, serialized_cluster_hash,
+                                      version_info, added_via_api, required_for_ads,
+                                      std::move(new_cluster), time_source_, avoid_cds_removal));
   } else {
     bool inserted = false;
     std::tie(cluster_entry_it, inserted) = cluster_map.emplace(
         cluster_info->name(),
-        std::make_unique<ClusterData>(cluster, cluster_hash, version_info, added_via_api,
-                                      required_for_ads, std::move(new_cluster), time_source_,
-                                      avoid_cds_removal));
+        std::make_unique<ClusterData>(std::move(cluster_any), cluster_hash, serialized_cluster_hash,
+                                      version_info, added_via_api, required_for_ads,
+                                      std::move(new_cluster), time_source_, avoid_cds_removal));
     ASSERT(inserted);
   }
 
@@ -1923,18 +1988,18 @@ ClusterManagerImpl::dumpClusterConfigs(const Matchers::StringMatcher& name_match
   config_dump->set_version_info(cds_api_ != nullptr ? cds_api_->versionInfo() : "");
   for (const auto& active_cluster_pair : active_clusters_) {
     const auto& cluster = *active_cluster_pair.second;
-    if (!name_matcher.match(cluster.cluster_config_.name())) {
+    if (!name_matcher.match(cluster.cluster_->info()->name())) {
       continue;
     }
     if (!cluster.added_via_api_) {
       auto& static_cluster = *config_dump->mutable_static_clusters()->Add();
-      std::ignore = static_cluster.mutable_cluster()->PackFrom(cluster.cluster_config_);
+      *static_cluster.mutable_cluster() = cluster.clusterConfigAny();
       TimestampUtil::systemClockToTimestamp(cluster.last_updated_,
                                             *(static_cluster.mutable_last_updated()));
     } else {
       auto& dynamic_cluster = *config_dump->mutable_dynamic_active_clusters()->Add();
       dynamic_cluster.set_version_info(cluster.version_info_);
-      std::ignore = dynamic_cluster.mutable_cluster()->PackFrom(cluster.cluster_config_);
+      *dynamic_cluster.mutable_cluster() = cluster.clusterConfigAny();
       TimestampUtil::systemClockToTimestamp(cluster.last_updated_,
                                             *(dynamic_cluster.mutable_last_updated()));
     }
@@ -1942,12 +2007,12 @@ ClusterManagerImpl::dumpClusterConfigs(const Matchers::StringMatcher& name_match
 
   for (const auto& warming_cluster_pair : warming_clusters_) {
     const auto& cluster = *warming_cluster_pair.second;
-    if (!name_matcher.match(cluster.cluster_config_.name())) {
+    if (!name_matcher.match(cluster.cluster_->info()->name())) {
       continue;
     }
     auto& dynamic_cluster = *config_dump->mutable_dynamic_warming_clusters()->Add();
     dynamic_cluster.set_version_info(cluster.version_info_);
-    std::ignore = dynamic_cluster.mutable_cluster()->PackFrom(cluster.cluster_config_);
+    *dynamic_cluster.mutable_cluster() = cluster.clusterConfigAny();
     TimestampUtil::systemClockToTimestamp(cluster.last_updated_,
                                           *(dynamic_cluster.mutable_last_updated()));
   }

@@ -140,7 +140,7 @@ public:
                         headers_->getMethodValue() == Http::Headers::get().MethodValues.Head;
     }
     Http::Utility::sendLocalReply(
-        false,
+        []() { return false; },
         Http::Utility::EncodeFunctions(
             {nullptr, nullptr,
              [&](Http::ResponseHeaderMapPtr&& headers, bool end_stream) -> void {

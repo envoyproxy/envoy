@@ -13,37 +13,37 @@ use std::ffi::c_void;
 // -----------------------------------------------------------------------------
 
 /// Handle for a counter metric without labels defined by the tracer module.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TracerCounterHandle {
   id: usize,
 }
 
 /// Handle for a labeled counter metric defined by the tracer module.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TracerCounterVecHandle {
   id: usize,
 }
 
 /// Handle for a gauge metric without labels defined by the tracer module.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TracerGaugeHandle {
   id: usize,
 }
 
 /// Handle for a labeled gauge metric defined by the tracer module.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TracerGaugeVecHandle {
   id: usize,
 }
 
 /// Handle for a histogram metric without labels defined by the tracer module.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TracerHistogramHandle {
   id: usize,
 }
 
 /// Handle for a labeled histogram metric defined by the tracer module.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TracerHistogramVecHandle {
   id: usize,
 }
@@ -634,11 +634,7 @@ ffi_export! {
   unsafe fn envoy_dynamic_module_on_tracer_config_destroy(
     config_module_ptr: abi::envoy_dynamic_module_type_tracer_config_module_ptr,
   ) {
-    let config = config_module_ptr as *mut *mut dyn TracerConfig;
-    unsafe {
-      let _outer = Box::from_raw(config);
-      let _inner = Box::from_raw(*config);
-    }
+    crate::drop_wrapped_c_void_ptr!(config_module_ptr, TracerConfig);
   }
 }
 
@@ -967,4 +963,56 @@ macro_rules! declare_tracer_init_functions {
       on_panic = ::std::ptr::null()
     }
   };
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::collections::HashSet;
+  use std::sync::atomic::{AtomicBool, Ordering};
+
+  #[test]
+  fn config_destroy_drops_inner_config() {
+    static DROPPED: AtomicBool = AtomicBool::new(false);
+
+    struct DroppingConfig;
+    impl Drop for DroppingConfig {
+      fn drop(&mut self) {
+        DROPPED.store(true, Ordering::SeqCst);
+      }
+    }
+    impl TracerConfig for DroppingConfig {
+      fn start_span(
+        &self,
+        _envoy_span: &dyn EnvoyTracerSpan,
+        _operation_name: &str,
+        _traced: bool,
+        _reason: TraceReason,
+      ) -> Option<Box<dyn TracerSpan>> {
+        None
+      }
+    }
+
+    let config: Box<dyn TracerConfig> = Box::new(DroppingConfig);
+    let config_ptr = wrap_into_c_void_ptr!(config);
+    unsafe { envoy_dynamic_module_on_tracer_config_destroy(config_ptr) };
+    assert!(DROPPED.load(Ordering::SeqCst));
+  }
+
+  #[test]
+  fn metric_handles_are_comparable_and_hashable() {
+    let a = TracerCounterHandle { id: 1 };
+    assert_eq!(a, TracerCounterHandle { id: 1 });
+    assert_ne!(a, TracerCounterHandle { id: 2 });
+
+    let mut set = HashSet::new();
+    set.insert(a);
+    assert!(!set.insert(TracerCounterHandle { id: 1 }));
+
+    assert_eq!(TracerGaugeHandle { id: 5 }, TracerGaugeHandle { id: 5 });
+    assert_eq!(
+      TracerHistogramHandle { id: 7 },
+      TracerHistogramHandle { id: 7 }
+    );
+  }
 }

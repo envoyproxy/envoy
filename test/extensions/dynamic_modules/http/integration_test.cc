@@ -6,10 +6,12 @@
 #include "envoy/tracing/trace_driver.h"
 
 #include "source/common/common/base64.h"
+#include "source/common/common/cleanup.h"
 #include "source/common/common/logger.h"
 #include "source/common/protobuf/protobuf.h"
 
 #include "test/extensions/dynamic_modules/util.h"
+#include "test/integration/base_overload_integration_test.h"
 #include "test/integration/http_integration.h"
 #include "test/test_common/logging.h"
 
@@ -776,8 +778,9 @@ TEST_P(DynamicModulesIntegrationTest, SendResponseFromOnRequestHeaders) {
 // A live, non-serializable object stored in filter state at Request lifespan is carried across
 // recreate_stream: the rebuilt filter recovers the same object and echoes its value.
 TEST_P(DynamicModulesIntegrationTest, FilterStateObjectSurvivesRecreateStream) {
-  if (GetParam() != "rust" && GetParam() != "rust_static") {
-    GTEST_SKIP() << "the filter_state_object_recreate filter is only in the rust test module";
+  if (GetParam() != "rust" && GetParam() != "rust_static" && GetParam() != "go") {
+    GTEST_SKIP()
+        << "the filter_state_object_recreate filter is only in the rust and go test modules";
   }
   initializeFilter("filter_state_object_recreate");
   codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
@@ -969,6 +972,78 @@ TEST_P(DynamicModulesIntegrationTest, Scheduler) {
   auto response = std::move(encoder_decoder.second);
 
   waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().Status()->value().getStringView());
+}
+
+// The add-metadata-encode-headers filter sits between the module and the router, so it adds
+// metadata before the module sees the response headers, and the filter manager hands that metadata
+// to the module once the module's headers hook returns StopIteration. The metadata must not mark
+// the response as continued, or the module's later continue_encoding is dropped and the response
+// never completes. The cpp module stops all iteration instead, so the filter manager holds the
+// metadata until the module continues, and those cases pass either way.
+TEST_P(DynamicModulesIntegrationTest, SchedulerResumesResponseAfterMetadata) {
+  config_helper_.prependFilter(R"EOF(
+name: add-metadata-encode-headers-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.AddMetadataEncodeHeadersFilterConfig
+)EOF");
+  initializeFilter("http_filter_scheduler");
+  codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
+
+  auto encoder_decoder = codec_client_->startRequest(default_request_headers_, true);
+  auto response = std::move(encoder_decoder.second);
+  // Keep the decoder alive while closing a stalled stream after an assertion failure.
+  Cleanup cleanup([this]() { cleanupUpstreamAndDownstream(); });
+
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().Status()->value().getStringView());
+}
+
+// The request direction. The request-metadata filter sits in front of the module and adds metadata
+// in its decodeHeaders, and the filter manager hands that metadata to the module once the module's
+// headers hook returns StopIteration. The metadata must not mark the request as continued, or the
+// module's later continue_decoding is dropped and the request never reaches the upstream. As in
+// the response case, the cpp module's stop all keeps the metadata from it until it continues.
+TEST_P(DynamicModulesIntegrationTest, SchedulerResumesRequestAfterMetadata) {
+  // Config modifiers run when the config is finalized, after initializeFilter() prepends the
+  // module, so this puts the metadata filter in front of it.
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        TestUtility::loadFromYaml(R"EOF(
+name: request-metadata-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.RequestMetadataFilterConfig
+)EOF",
+                                  *hcm.add_http_filters());
+        for (int i = hcm.http_filters_size() - 1; i > 0; --i) {
+          hcm.mutable_http_filters()->SwapElements(i, i - 1);
+        }
+      });
+  initializeFilter("http_filter_scheduler");
+  codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
+
+  // The headers carry no end of stream. With it the filter manager would add an empty body after
+  // the metadata, and a body chunk the module continues resumes the request on its own. So only
+  // the module's continue_decoding sends these headers upstream, and a request stalled in the
+  // module fails this bounded wait.
+  auto encoder_decoder = codec_client_->startRequest(default_request_headers_);
+  auto response = std::move(encoder_decoder.second);
+  Cleanup cleanup([this]() { cleanupUpstreamAndDownstream(); });
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
+
+  codec_client_->sendData(encoder_decoder.first, 0, true);
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
   upstream_request_->encodeHeaders(default_response_headers_, true);
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -1665,6 +1740,88 @@ TEST_P(DynamicModulesIntegrationTest, RuntimeValues) {
   EXPECT_EQ("true", header("x-runtime-missing-bool"));
   EXPECT_EQ("1234", header("x-runtime-missing-int"));
   EXPECT_EQ("2.5", header("x-runtime-missing-number"));
+}
+
+class DynamicModulesLoadShedPointIntegrationTest : public BaseOverloadIntegrationTest,
+                                                   public DynamicModulesIntegrationTest {
+public:
+  // Saturates the trigger of the load shed point that the module checks.
+  void initializeOverloadedLoadShedPoint(bool bypass_overload_manager,
+                                         bool upstream_filter = false) {
+    setupOverloadManagerConfig(
+        TestUtility::parseYaml<envoy::config::overload::v3::LoadShedPoint>(R"EOF(
+      name: "test.dynamic_module_load_shed_point"
+      triggers:
+        - name: "envoy.resource_monitors.testonly.fake_resource_monitor"
+          threshold:
+            value: 0.9
+    )EOF"));
+    config_helper_.addConfigModifier(
+        [this, bypass_overload_manager](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+          *bootstrap.mutable_overload_manager() = overload_manager_config_;
+          bootstrap.mutable_static_resources()->mutable_listeners(0)->set_bypass_overload_manager(
+              bypass_overload_manager);
+        });
+    initializeFilter("load_shed_point", "test.dynamic_module_load_shed_point", "",
+                     "type.googleapis.com/google.protobuf.StringValue", upstream_filter);
+    updateResource(0.95);
+    test_server_->waitForGauge("overload.test.dynamic_module_load_shed_point.scale_percent",
+                               testing::Eq(100));
+    codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  }
+
+  // Returns what the module told the upstream about whether it got the load shed point.
+  std::string loadShedPointPresence() {
+    const auto presence =
+        upstream_request_->headers().get(Http::LowerCaseString("x-load-shed-point"));
+    return presence.empty() ? "" : std::string(presence[0]->value().getStringView());
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    IpVersions, DynamicModulesLoadShedPointIntegrationTest, DynamicModulesIntegrationTestValues,
+    Extensions::DynamicModules::DynamicModuleTestLanguages::languageParamToTestName);
+
+TEST_P(DynamicModulesLoadShedPointIntegrationTest, ShedsLoad) {
+  initializeOverloadedLoadShedPoint(/*bypass_overload_manager=*/false);
+
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("503", response->headers().getStatusValue());
+  EXPECT_EQ("shed", response->body());
+  test_server_->waitForCounter("overload.test.dynamic_module_load_shed_point.shed_load_count",
+                               testing::Eq(1));
+
+  updateResource(0.8);
+  test_server_->waitForGauge("overload.test.dynamic_module_load_shed_point.scale_percent",
+                             testing::Eq(0));
+  response =
+      sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ("present", loadShedPointPresence());
+}
+
+TEST_P(DynamicModulesLoadShedPointIntegrationTest,
+       ListenerBypassingOverloadManagerGetsNoLoadShedPoint) {
+  initializeOverloadedLoadShedPoint(/*bypass_overload_manager=*/true);
+
+  auto response =
+      sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ("absent", loadShedPointPresence());
+  EXPECT_EQ(0, test_server_->counter("overload.test.dynamic_module_load_shed_point.shed_load_count")
+                   ->value());
+}
+
+TEST_P(DynamicModulesLoadShedPointIntegrationTest, UpstreamFilterGetsNoLoadShedPoint) {
+  initializeOverloadedLoadShedPoint(/*bypass_overload_manager=*/false, /*upstream_filter=*/true);
+
+  auto response =
+      sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ("absent", loadShedPointPresence());
+  EXPECT_EQ(0, test_server_->counter("overload.test.dynamic_module_load_shed_point.shed_load_count")
+                   ->value());
 }
 
 } // namespace Envoy

@@ -1,0 +1,25 @@
+static_resources:
+  clusters:
+  - name: service
+    load_balancing_policy:
+      policies:
+      - typed_extension_config:
+          name: envoy.load_balancing_policies.wrr_locality
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.load_balancing_policies.wrr_locality.v3.WrrLocality
+            endpoint_picking_policy:
+              policies:
+              - typed_extension_config:
+                  name: envoy.load_balancing_policies.client_side_weighted_round_robin
+                  typed_config:
+                    "@type":
+                      type.googleapis.com/envoy.extensions.load_balancing_policies.client_side_weighted_round_robin.v3.ClientSideWeightedRoundRobin
+    load_assignment:
+      cluster_name: service
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 8080

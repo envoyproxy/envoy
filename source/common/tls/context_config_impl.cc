@@ -8,7 +8,6 @@
 #include "source/common/common/assert.h"
 #include "source/common/common/empty_string.h"
 #include "source/common/config/datasource.h"
-#include "source/common/crypto/utility.h"
 #include "source/common/network/cidr_range.h"
 #include "source/common/protobuf/message_validator_impl.h"
 #include "source/common/protobuf/utility.h"
@@ -17,7 +16,9 @@
 #include "source/common/shared_pool/shared_pool.h"
 #include "source/common/ssl/certificate_validation_context_config_impl.h"
 #include "source/common/tls/ssl_handshaker.h"
+#include "source/common/tls/utility.h"
 
+#include "absl/strings/strip.h"
 #include "openssl/crypto.h"
 #include "openssl/ssl.h"
 
@@ -29,14 +30,6 @@ namespace Tls {
 SINGLETON_MANAGER_REGISTRATION(cipher_suites_pool);
 
 namespace {
-
-std::string generateCertificateHash(const std::string& cert_data) {
-  // Calculate SHA-256 hash of cert data and take first 8 chars
-  auto hash =
-      Hex::encode(Envoy::Common::Crypto::UtilitySingleton::get().getSha256Digest(cert_data));
-
-  return hash.substr(0, 8);
-}
 
 std::vector<TlsCertificateConfigProviderSharedPtrWithName> getTlsCertificateConfigProviders(
     const envoy::extensions::transport_sockets::tls::v3::CommonTlsContext& config,
@@ -50,15 +43,10 @@ std::vector<TlsCertificateConfigProviderSharedPtrWithName> getTlsCertificateConf
         continue;
       }
 
-      std::string cert_id = "unnamed_cert_";
-      if (tls_certificate.has_certificate_chain()) {
-        const std::string hash_id =
-            generateCertificateHash(tls_certificate.certificate_chain().inline_bytes());
-        absl::StrAppend(&cert_id, hash_id);
-      }
-
+      // An inline certificate has no secret name. It is named when it is loaded, from its name
+      // field or from the certificate data that is loaded.
       providers.push_back(TlsCertificateConfigProviderSharedPtrWithName{
-          cert_id,
+          "",
           factory_context.serverFactoryContext().secretManager().createInlineTlsCertificateProvider(
               tls_certificate)});
     }
@@ -130,20 +118,12 @@ getCertificateValidationContextConfigProvider(
   switch (config.validation_context_type_case()) {
   case envoy::extensions::transport_sockets::tls::v3::CommonTlsContext::ValidationContextTypeCase::
       kValidationContext: {
-    std::string ca_cert_id = "unnamed_ca_cert";
-    const auto& validation_context = config.validation_context();
-    if (validation_context.has_trusted_ca()) {
-      const std::string hash_id =
-          generateCertificateHash(validation_context.trusted_ca().inline_bytes());
-      if (!hash_id.empty()) {
-        absl::StrAppend(&ca_cert_id, "_", hash_id);
-      }
-    }
+    // An inline validation context has no secret name. It is named when it is loaded, from its name
+    // field or from the trusted CA data that is loaded.
     return CertificateValidationContextConfigProviderSharedPtrWithName{
-        ca_cert_id,
-        factory_context.serverFactoryContext()
-            .secretManager()
-            .createInlineCertificateValidationContextProvider(config.validation_context())};
+        "", factory_context.serverFactoryContext()
+                .secretManager()
+                .createInlineCertificateValidationContextProvider(config.validation_context())};
   }
   case envoy::extensions::transport_sockets::tls::v3::CommonTlsContext::ValidationContextTypeCase::
       kValidationContextSdsSecretConfig: {
@@ -208,6 +188,7 @@ ContextConfigImpl::ContextConfigImpl(
                                                 default_min_protocol_version)),
       max_protocol_version_(tlsVersionFromProto(config.tls_params().tls_maximum_protocol_version(),
                                                 default_max_protocol_version)),
+      max_send_fragment_(PROTOBUF_GET_OPTIONAL_WRAPPED(config, max_send_fragment)),
       factory_context_(factory_context), tls_keylog_path_(config.key_log().path()),
       compliance_policy_(Utility::compliancePolicyFromProto(config.tls_params())) {
   SET_AND_RETURN_IF_NOT_OK(creation_status, creation_status);
@@ -361,6 +342,13 @@ unsigned ContextConfigImpl::tlsVersionFromProto(
   return Utility::tlsVersionFromProto(version, default_version);
 }
 
+std::string ContextConfigImpl::maybeRemoveP384(const std::string& default_curves) {
+  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.p384_default_ecdh_curves")) {
+    return default_curves;
+  }
+  return std::string(absl::StripSuffix(default_curves, ":P-384"));
+}
+
 const unsigned ClientContextConfigImpl::DEFAULT_MIN_VERSION = TLS1_2_VERSION;
 const unsigned ClientContextConfigImpl::DEFAULT_MAX_VERSION = TLS1_3_VERSION;
 const unsigned ClientContextConfigImpl::DEFAULT_MAX_VERSION_LEGACY = TLS1_2_VERSION;
@@ -379,15 +367,19 @@ const std::string ClientContextConfigImpl::DEFAULT_CIPHER_SUITES_FIPS =
 
 const std::string ClientContextConfigImpl::DEFAULT_CURVES = "X25519MLKEM768:"
                                                             "X25519:"
-                                                            "P-256";
+                                                            "P-256:"
+                                                            "P-384";
 
 const std::string ClientContextConfigImpl::DEFAULT_CURVES_NO_PQC = "X25519:"
-                                                                   "P-256";
+                                                                   "P-256:"
+                                                                   "P-384";
 
 const std::string ClientContextConfigImpl::DEFAULT_CURVES_FIPS = "X25519MLKEM768:"
-                                                                 "P-256";
+                                                                 "P-256:"
+                                                                 "P-384";
 
-const std::string ClientContextConfigImpl::DEFAULT_CURVES_FIPS_NO_PQC = "P-256";
+const std::string ClientContextConfigImpl::DEFAULT_CURVES_FIPS_NO_PQC = "P-256:"
+                                                                        "P-384";
 
 absl::StatusOr<std::unique_ptr<ClientContextConfigImpl>> ClientContextConfigImpl::create(
     const envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext& config,
@@ -410,9 +402,10 @@ ClientContextConfigImpl::ClientContextConfigImpl(
               ? DEFAULT_MAX_VERSION
               : DEFAULT_MAX_VERSION_LEGACY,
           FIPS_mode() ? DEFAULT_CIPHER_SUITES_FIPS : DEFAULT_CIPHER_SUITES,
-          Runtime::runtimeFeatureEnabled("envoy.reloadable_features.pqc_default_ecdh_curves")
-              ? (FIPS_mode() ? DEFAULT_CURVES_FIPS : DEFAULT_CURVES)
-              : (FIPS_mode() ? DEFAULT_CURVES_FIPS_NO_PQC : DEFAULT_CURVES_NO_PQC),
+          maybeRemoveP384(
+              Runtime::runtimeFeatureEnabled("envoy.reloadable_features.pqc_default_ecdh_curves")
+                  ? (FIPS_mode() ? DEFAULT_CURVES_FIPS : DEFAULT_CURVES)
+                  : (FIPS_mode() ? DEFAULT_CURVES_FIPS_NO_PQC : DEFAULT_CURVES_NO_PQC)),
           factory_context, creation_status),
       server_name_indication_(config.sni()), auto_host_sni_(config.auto_host_sni()),
       allow_renegotiation_(config.allow_renegotiation()),
