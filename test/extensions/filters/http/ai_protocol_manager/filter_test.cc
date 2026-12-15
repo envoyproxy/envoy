@@ -3149,6 +3149,8 @@ TEST_F(AiProtocolManagerFilterTest, ParsedJsonAsyncExternalBufferWriteErrorSuppr
 TEST_F(AiProtocolManagerFilterTest, SseResponseExternalBufferWriteErrorSendsSingle500) {
   class YieldingDroppingSseFilter : public AiFilter {
   public:
+    bool handlesResponse() const override { return true; }
+
     Coroutine::Task<absl::Status> decode(AiRequestReceiver receive_request,
                                          AiRequestPropagator propagate_request,
                                          LocalReplier) override {
