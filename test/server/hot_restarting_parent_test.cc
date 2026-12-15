@@ -678,6 +678,31 @@ TEST_F(HotRestartingParentReadinessTest, WaitsForUdpHandoffAndWorkerStops) {
   EXPECT_FALSE(status.udp_listeners_drained());
 }
 
+TEST_F(HotRestartingParentReadinessTest, StopsPassingUdpSocketsOnceChildTakesOver) {
+  hot_restarting_parent_.drainListeners();
+  ON_CALL(server_.listener_manager_, listeners(ListenerManager::ListenerState::ACTIVE))
+      .WillByDefault(Return(
+          std::vector<std::reference_wrapper<Network::ListenerConfig>>{std::ref(listener_)}));
+  auto& factory =
+      *static_cast<Network::MockListenSocketFactory*>(listener_.socket_factories_[0].get());
+  Network::Address::InstanceConstSharedPtr address =
+      std::make_shared<Network::Address::Ipv4Instance>("0.0.0.0", 80);
+  EXPECT_CALL(factory, localAddress()).WillRepeatedly(ReturnRef(address));
+  EXPECT_CALL(factory, socketType()).WillRepeatedly(Return(Network::Socket::Type::Datagram));
+  ON_CALL(listener_, bindToPort()).WillByDefault(Return(true));
+  HotRestartMessage::Request request;
+  request.mutable_pass_listen_socket()->set_address("udp://0.0.0.0:80");
+  EXPECT_NE(
+      -1,
+      hot_restarting_parent_.getListenSocketsForChild(request).reply().pass_listen_socket().fd());
+
+  EXPECT_CALL(server_.listener_manager_, stopListeners(_, _, _));
+  drainStatus(true);
+  EXPECT_EQ(
+      -1,
+      hot_restarting_parent_.getListenSocketsForChild(request).reply().pass_listen_socket().fd());
+}
+
 TEST_F(HotRestartingParentReadinessTest, NeverReadyWithRestoredDestinationHandoff) {
   hot_restarting_parent_.drainListeners();
   ON_CALL(listener_, handOffRestoredDestinationConnections()).WillByDefault(Return(true));
