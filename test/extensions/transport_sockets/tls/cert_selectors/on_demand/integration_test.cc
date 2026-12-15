@@ -43,18 +43,23 @@ const envoy::service::secret::v3::SdsDummy _sds_dummy;
 struct TestParams {
   Network::Address::IpVersion ip_version;
   bool upstream;
+  // Enables envoy.reloadable_features.tls_certificate_selection_v2, which only affects downstream
+  // connections.
+  bool selection_v2;
 };
 
 std::string testParamsToString(const testing::TestParamInfo<TestParams>& p) {
-  return fmt::format("{}_{}", TestUtility::ipVersionToString(p.param.ip_version),
-                     p.param.upstream ? "Upstream" : "Downstream");
+  return fmt::format("{}_{}{}", TestUtility::ipVersionToString(p.param.ip_version),
+                     p.param.upstream ? "Upstream" : "Downstream",
+                     p.param.selection_v2 ? "_SelectionV2" : "");
 }
 
 std::vector<TestParams> testParams() {
   std::vector<TestParams> ret;
   for (auto ip_version : TestEnvironment::getIpVersionsForTest()) {
-    ret.push_back(TestParams{ip_version, true});
-    ret.push_back(TestParams{ip_version, false});
+    ret.push_back(TestParams{ip_version, true, false});
+    ret.push_back(TestParams{ip_version, false, false});
+    ret.push_back(TestParams{ip_version, false, true});
   }
   return ret;
 }
@@ -69,6 +74,10 @@ public:
   void TearDown() override { cleanUpXdsConnection(); }
 
   void setup(const std::string& config = "") {
+    if (GetParam().selection_v2) {
+      config_helper_.addRuntimeOverride("envoy.reloadable_features.tls_certificate_selection_v2",
+                                        "true");
+    }
     const std::string on_demand_config = config.empty() ? defaultConfig() : config;
     config_helper_.addConfigModifier([this, on_demand_config](
                                          envoy::config::bootstrap::v3::Bootstrap& bootstrap) {

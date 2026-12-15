@@ -2687,6 +2687,61 @@ BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsStapleOcspResponse) {
   testUtil(test_options.enableOcspStapling().setExpectedOcspResponse(expected_response));
 }
 
+// Without SNI, a certificate that fails the OCSP policy is replaced by the next one with the same
+// type and size of key. Here the first RSA 2048 certificate is must-staple with an expired
+// response.
+BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsOcspFallbackWithinKeyType) {
+  TestScopedRuntime scoped_runtime;
+  setCertificateSelectionV2Enabled(scoped_runtime, true);
+  const std::string server_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/revoked_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/revoked_key.pem"
+      ocsp_staple:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/revoked_ocsp_resp.der"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/good_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/good_key.pem"
+      ocsp_staple:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/good_ocsp_resp.der"
+  ocsp_staple_policy: lenient_stapling
+  )EOF";
+  const std::string expected_response =
+      TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
+          "{{ test_rundir }}/test/common/tls/ocsp/test_data/good_ocsp_resp.der"));
+  TestUtilOptions test_options("common_tls_context: {}", server_ctx_yaml, true, version_);
+  testUtil(test_options.enableOcspStapling()
+               .setExpectedOcspResponse(expected_response)
+               .setExpectedServerStats("ssl.ocsp_staple_responses"));
+}
+
+// With lenient stapling, a certificate whose response is expired is served without it, which is
+// counted once the certificate is selected for a client that requested stapling.
+BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsOcspStapleOmitted) {
+  TestScopedRuntime scoped_runtime;
+  setCertificateSelectionV2Enabled(scoped_runtime, true);
+  const std::string server_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/good_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/good_key.pem"
+      ocsp_staple:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/unknown_ocsp_resp.der"
+  ocsp_staple_policy: lenient_stapling
+  )EOF";
+  TestUtilOptions test_options("common_tls_context: {}", server_ctx_yaml, true, version_);
+  testUtil(test_options.enableOcspStapling()
+               .setExpectedOcspResponse("")
+               .setExpectedServerStats("ssl.ocsp_staple_omitted")
+               .setNotExpectedServerStats("ssl.ocsp_staple_responses"));
+}
+
 // A credential can sign with a private key provider.
 BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsWithPrivateKeyProvider) {
   TestScopedRuntime scoped_runtime;
@@ -3190,7 +3245,8 @@ TEST_P(SslSocketTest, MultiCertPreferStrongerKeys) {
     signature_algorithms:
     - ecdsa_secp256r1_sha256)EOF",
        TEST_SAN_DNS_ECDSA_1_CERT_256_HASH},
-      // So does RSA key exchange, although it signs nothing.
+      // RSA key exchange signs nothing, so the RSA certificate is selected without a signature
+      // algorithm.
       {"TLS 1.2 RSA key exchange without RSA signature algorithms",
        R"EOF(
     tls_minimum_protocol_version: TLSv1_2
@@ -3202,7 +3258,7 @@ TEST_P(SslSocketTest, MultiCertPreferStrongerKeys) {
     - P-256
     signature_algorithms:
     - ecdsa_secp256r1_sha256)EOF",
-       TEST_SAN_DNS_ECDSA_1_CERT_256_HASH, R"EOF(
+       TEST_SAN_DNS_RSA_4096_1_CERT_256_HASH, R"EOF(
     tls_params:
       cipher_suites:
       - ECDHE-ECDSA-AES128-GCM-SHA256
@@ -3217,6 +3273,40 @@ TEST_P(SslSocketTest, MultiCertPreferStrongerKeys) {
         absl::StrCat(kServer1EcdsaAndRsaCerts, test_case.server_tls_params), true, version_);
     testUtil(test_options);
   }
+}
+
+// A client that supports none of the certificates for its server name gets none: the handshake
+// fails, rather than serving a certificate for another name or the first certificate.
+TEST_P(SslSocketTest, MultiCertUnsupportedKeyFailsHandshake) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.tls_certificate_selection_v2", "true"}});
+  const std::string server_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - name: rsa
+      certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_key.pem"
+    - name: ecdsa
+      certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_key.pem"
+)EOF";
+  // The client supports neither the RSA nor the ECDSA key.
+  const std::string client_ctx_yaml = R"EOF(
+    sni: "server1.example.com"
+    common_tls_context:
+      tls_params:
+        tls_minimum_protocol_version: TLSv1_3
+        tls_maximum_protocol_version: TLSv1_3
+        signature_algorithms:
+        - ed25519
+)EOF";
+  TestUtilOptions test_options(client_ctx_yaml, server_ctx_yaml, false, version_);
+  testUtil(test_options.setExpectedServerStats("ssl.connection_error")
+               .setNotExpectedServerStats("ssl.certificate.rsa.selected"));
 }
 
 // A wildcard server name can also have a certificate for each key type and size.
@@ -3315,8 +3405,9 @@ TEST_P(SslSocketTest, MultiCertPreferStrongerKeysWithoutSni) {
 #ifndef ENVOY_SSL_OPENSSL
 // Ed25519 certificates are not tested with the OpenSSL compatibility layer.
 
-// A certificate with a key type other than ECDSA and RSA, here Ed25519, is only selected for a TLS
-// 1.3 client that offers a signature algorithm for it, and is preferred over RSA 2048.
+// A certificate with a key type other than ECDSA and RSA, here Ed25519, is selected for a client
+// that offers a signature algorithm for it, and is preferred over RSA 2048. In TLS 1.2, BoringSSL
+// repurposes the ECDSA cipher suites for Ed25519 keys.
 TEST_P(SslSocketTest, MultiCertSelectOtherKeyTypeForTls13Clients) {
   if (FIPS_mode()) {
     GTEST_SKIP() << "Ed25519 certificates are not supported in FIPS mode";
@@ -3344,11 +3435,19 @@ TEST_P(SslSocketTest, MultiCertSelectOtherKeyTypeForTls13Clients) {
     - rsa_pss_rsae_sha256)EOF",
        TEST_SAN_DNS_ED25519_1_CERT_256_HASH},
       {"TLS 1.3 RSA", std::string(kTls13WithRsaOnly), TEST_SAN_DNS_RSA_1_CERT_256_HASH},
-      {"TLS 1.2", R"EOF(
+      // A TLS 1.2 client that offers the ed25519 signature algorithm and an ECDSA cipher suite
+      // also gets the Ed25519 certificate.
+      {"TLS 1.2 Ed25519", R"EOF(
     tls_minimum_protocol_version: TLSv1_2
     tls_maximum_protocol_version: TLSv1_2
     signature_algorithms:
     - ed25519
+    - rsa_pss_rsae_sha256)EOF",
+       TEST_SAN_DNS_ED25519_1_CERT_256_HASH},
+      {"TLS 1.2 RSA", R"EOF(
+    tls_minimum_protocol_version: TLSv1_2
+    tls_maximum_protocol_version: TLSv1_2
+    signature_algorithms:
     - rsa_pss_rsae_sha256)EOF",
        TEST_SAN_DNS_RSA_1_CERT_256_HASH},
   };

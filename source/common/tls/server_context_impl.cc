@@ -199,6 +199,8 @@ ServerContextImpl::ServerContextImpl(
     for (size_t i = 0; i < tls_certificates.size(); ++i) {
       tls_contexts_[i].selected_counter_ = &createCertificateSelectedCounter(
           certificateStatsScope(), tls_certificates[i].get().certificateName());
+      tls_contexts_[i].ocsp_staple_responses_counter_ = &stats_.ocsp_staple_responses_;
+      tls_contexts_[i].ocsp_staple_omitted_counter_ = &stats_.ocsp_staple_omitted_;
     }
   }
 

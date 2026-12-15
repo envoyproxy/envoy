@@ -389,6 +389,9 @@ envoy_cc_test(
 envoy_cc_test(
     name = "handshaker_factory_test",
     srcs = ["handshaker_factory_test.cc"],
+    data = [
+        "//test/common/tls/test_data:certs",
+    ],
     rbe_pool = {
         "default": {"build": "linux_x64_small"},
         "coverage": {
@@ -410,6 +413,7 @@ envoy_cc_test(
         "//test/mocks/runtime:runtime_mocks",
         "//test/mocks/server:server_mocks",
         "//test/mocks/ssl:ssl_mocks",
+        "//test/test_common:environment_lib",
         "//test/test_common:registry_lib",
         "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",
     ],

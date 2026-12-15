@@ -216,6 +216,19 @@ void SslExtendedSocketInfoImpl::onCredentialSelected(const Ssl::TlsContext& sele
   if (selected_ctx.selected_counter_ != nullptr) {
     selected_ctx.selected_counter_->inc();
   }
+  // The selector doesn't know which certificate the TLS library selects, so whether its OCSP
+  // response is stapled is counted here. The TLS library only sends the response of a stapling
+  // credential to a client that requested OCSP stapling.
+  SSL* ssl = ssl_handshaker_.ssl();
+  if (SSL_get_tlsext_status_type(ssl) == TLSEXT_STATUSTYPE_ocsp) {
+    Stats::Counter* counter =
+        SSL_get0_selected_credential(ssl) == selected_ctx.stapling_credential_.get()
+            ? selected_ctx.ocsp_staple_responses_counter_
+            : selected_ctx.ocsp_staple_omitted_counter_;
+    if (counter != nullptr) {
+      counter->inc();
+    }
+  }
 }
 
 Ssl::CertificateSelectionCallbackPtr

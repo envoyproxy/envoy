@@ -6,6 +6,7 @@
 #include "source/common/tls/utility.h"
 
 #include "absl/algorithm/container.h"
+#include "absl/container/inlined_vector.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -15,7 +16,7 @@ namespace Tls {
 namespace {
 
 // Read for each handshake, so that flipping the guard applies to existing contexts.
-bool keyPreferenceEnabled() {
+bool selectionV2Enabled() {
   return Runtime::runtimeFeatureEnabled("envoy.reloadable_features.tls_certificate_selection_v2");
 }
 
@@ -31,6 +32,9 @@ DefaultTlsCertificateSelector::DefaultTlsCertificateSelector(
   for (const Ssl::TlsContext& ctx : tls_contexts_) {
     has_rsa_ |= (ctx.cert_chain_ != nullptr && ctx.pkey_type_ == EVP_PKEY_RSA);
   }
+  same_tls_params_ = absl::c_all_of(tls_contexts_, [this](const Ssl::TlsContext& ctx) {
+    return ctx.tls_params_ == tls_contexts_.front().tls_params_;
+  });
 };
 
 DefaultTlsCertificateSelector::SelectionOrder
@@ -46,6 +50,20 @@ DefaultTlsCertificateSelector::buildSelectionOrder(bool key_preference) const {
     // Load DNS SAN entries and Subject Common Name as server name patterns after certificate
     // chain loaded, and populate ServerNamesMap which will be used to match SNI.
     populateServerNamesMap(ctx, key_preference, order.server_names_map_);
+  }
+  if (key_preference) {
+    for (size_t i = 0; i < order.preference_order_.size(); ++i) {
+      const Ssl::TlsContext& ctx = order.preference_order_[i];
+      auto key_class =
+          absl::c_find_if(order.key_classes_, [&](const std::vector<size_t>& certificates) {
+            return sameKeyType(order.preference_order_[certificates.front()], ctx, key_preference);
+          });
+      if (key_class == order.key_classes_.end()) {
+        order.key_classes_.push_back({i});
+      } else {
+        key_class->push_back(i);
+      }
+    }
   }
   return order;
 }
@@ -150,16 +168,22 @@ DefaultTlsCertificateSelector::selectTlsContext(const SSL_CLIENT_HELLO& ssl_clie
                                                 Ssl::CertificateSelectionCallbackPtr) {
   absl::string_view sni =
       absl::NullSafeStringView(SSL_get_servername(ssl_client_hello.ssl, TLSEXT_NAMETYPE_host_name));
+  const bool client_ocsp_capable = isClientOcspCapable(ssl_client_hello);
+  const bool selection_v2 = selectionV2Enabled();
+  // The handshaker applies a selection as credentials, so the TLS library can select from several
+  // certificates, and counts whether it staples the OCSP response of the one it selects.
+  const bool credentials = selection_v2 && hasCredentials();
+  if (credentials && same_tls_params_) {
+    return selectCertificates(sni, client_ocsp_capable);
+  }
+
   const Ssl::CurveNIDVector client_ecdsa_capabilities =
       server_ctx_.getClientEcdsaCapabilities(ssl_client_hello);
-  const bool client_ocsp_capable = isClientOcspCapable(ssl_client_hello);
-  const bool key_preference = keyPreferenceEnabled();
   const Ssl::PkeyTypeVector client_key_types =
-      key_preference ? server_ctx_.getClientKeyTypes(ssl_client_hello) : Ssl::PkeyTypeVector{};
+      selection_v2 ? server_ctx_.getClientKeyTypes(ssl_client_hello) : Ssl::PkeyTypeVector{};
 
-  auto [selected_ctx, ocsp_staple_action] =
-      findTlsContextImpl(sni, client_ecdsa_capabilities, client_key_types, client_ocsp_capable,
-                         key_preference, nullptr);
+  auto [selected_ctx, ocsp_staple_action] = findTlsContextImpl(
+      sni, client_ecdsa_capabilities, client_key_types, client_ocsp_capable, selection_v2, nullptr);
 
   auto stats = server_ctx_.stats();
   if (client_ocsp_capable) {
@@ -168,10 +192,14 @@ DefaultTlsCertificateSelector::selectTlsContext(const SSL_CLIENT_HELLO& ssl_clie
 
   switch (ocsp_staple_action) {
   case Ssl::OcspStapleAction::Staple:
-    stats.ocsp_staple_responses_.inc();
+    if (!credentials) {
+      stats.ocsp_staple_responses_.inc();
+    }
     break;
   case Ssl::OcspStapleAction::NoStaple:
-    stats.ocsp_staple_omitted_.inc();
+    if (!credentials) {
+      stats.ocsp_staple_omitted_.inc();
+    }
     break;
   case Ssl::OcspStapleAction::Fail:
     stats.ocsp_staple_failed_.inc();
@@ -183,6 +211,93 @@ DefaultTlsCertificateSelector::selectTlsContext(const SSL_CLIENT_HELLO& ssl_clie
 
   return {Ssl::SelectionResult::SelectionStatus::Success,
           {{&selected_ctx, ocsp_staple_action == Ssl::OcspStapleAction::Staple}}};
+}
+
+Ssl::SelectionResult DefaultTlsCertificateSelector::selectCertificates(absl::string_view sni,
+                                                                       bool client_ocsp_capable) {
+  const SelectionOrder& order = key_preference_order_;
+  std::vector<Ssl::SelectedCertificate> certificates;
+
+  // Selects `ctx` if it adheres to the OCSP policy.
+  const auto select = [&](const Ssl::TlsContext& ctx) {
+    const Ssl::OcspStapleAction action =
+        ocspStapleAction(ctx, client_ocsp_capable, ocsp_staple_policy_);
+    if (action != Ssl::OcspStapleAction::Fail) {
+      certificates.push_back({&ctx, action == Ssl::OcspStapleAction::Staple});
+    }
+  };
+  // Selects the certificates for `server_name` that adhere to the OCSP policy, unless they are
+  // selected already.
+  const auto select_for_name = [&](absl::string_view server_name) {
+    const auto it = order.server_names_map_.find(server_name);
+    if (it == order.server_names_map_.end()) {
+      return;
+    }
+    const size_t selected = certificates.size();
+    for (const Ssl::TlsContext& ctx : it->second) {
+      if (std::none_of(certificates.begin(), certificates.begin() + selected,
+                       [&ctx](const Ssl::SelectedCertificate& certificate) {
+                         return certificate.tls_context == &ctx;
+                       })) {
+        select(ctx);
+      }
+    }
+  };
+
+  if (!sni.empty()) {
+    // The certificates for the exact server name, then for its wildcard domain, i.e. ".example.com"
+    // for "www.example.com". If the client supports none of them, the handshake fails: a
+    // certificate for another name would fail the client's check of the name, so a fallback
+    // certificate would only delay that failure. One would also be selected when no certificate
+    // matches the client's requested trust anchors, keeping the TLS library from answering with the
+    // trust domains the certificates are available under, which lets the client retry with a
+    // matching certificate.
+    // https://datatracker.ietf.org/doc/html/rfc6125#section-6.4
+    select_for_name(sni);
+    const size_t pos = sni.find('.', 1);
+    if (pos < sni.size() - 1 && pos != std::string::npos) {
+      select_for_name(sni.substr(pos));
+    }
+  }
+  // Without SNI, or if no certificate for the server name adheres to the OCSP policy, all the
+  // certificates, but with SNI only if full_scan_certs_on_sni_mismatch is enabled, and otherwise
+  // the first. Of all the certificates, the first of each type and size of key that adheres to the
+  // OCSP policy is enough, as the TLS library would select no other.
+  if (certificates.empty()) {
+    if (sni.empty() || full_scan_certs_on_sni_mismatch_) {
+      // The indexes in preference_order_ of the selected certificates, and whether to staple them.
+      absl::InlinedVector<std::pair<size_t, bool>, 8> selected;
+      for (const std::vector<size_t>& key_class : order.key_classes_) {
+        for (const size_t i : key_class) {
+          const Ssl::OcspStapleAction action = ocspStapleAction(
+              order.preference_order_[i], client_ocsp_capable, ocsp_staple_policy_);
+          if (action != Ssl::OcspStapleAction::Fail) {
+            selected.emplace_back(i, action == Ssl::OcspStapleAction::Staple);
+            break;
+          }
+        }
+      }
+      // In order of preference, as a key class is in the order of its most preferred certificate,
+      // which may fail the OCSP policy.
+      absl::c_sort(selected);
+      for (const auto& [i, staple] : selected) {
+        certificates.push_back({&order.preference_order_[i].get(), staple});
+      }
+    } else {
+      select(tls_contexts_.front());
+    }
+  }
+
+  auto stats = server_ctx_.stats();
+  if (client_ocsp_capable) {
+    stats.ocsp_staple_requests_.inc();
+  }
+  if (certificates.empty()) {
+    stats.ocsp_staple_failed_.inc();
+    return {Ssl::SelectionResult::SelectionStatus::Failed};
+  }
+  // Whether the OCSP response is stapled is counted once the TLS library selects a certificate.
+  return {Ssl::SelectionResult::SelectionStatus::Success, std::move(certificates)};
 }
 
 Ssl::OcspStapleAction
@@ -233,7 +348,7 @@ DefaultTlsCertificateSelector::findTlsContext(absl::string_view sni,
                                               const Ssl::CurveNIDVector& client_ecdsa_capabilities,
                                               bool client_ocsp_capable, bool* cert_matched_sni) {
   return findTlsContextImpl(sni, client_ecdsa_capabilities, Ssl::PkeyTypeVector{EVP_PKEY_RSA},
-                            client_ocsp_capable, keyPreferenceEnabled(), cert_matched_sni);
+                            client_ocsp_capable, selectionV2Enabled(), cert_matched_sni);
 }
 
 std::pair<const Ssl::TlsContext&, Ssl::OcspStapleAction>
