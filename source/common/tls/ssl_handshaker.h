@@ -91,8 +91,12 @@ public:
     ASSERT(cert_selection_handle_ == nullptr);
     cert_selection_handle_ = std::move(cert_selection_handle);
   }
-  void onCertificateSelectionCompleted(OptRef<const Ssl::TlsContext> selected_ctx, bool staple,
+  void onCertificateSelectionCompleted(const std::vector<Ssl::SelectedCertificate>& certificates,
                                        bool async) override;
+  void onCredentialSelected(const Ssl::TlsContext& selected_ctx) override;
+  // Returns the certificate that the TLS library selected from credentials, or nullptr if it
+  // didn't select one.
+  X509* credentialCertificate() const { return credential_certificate_.get(); }
   Ssl::CertificateSelectionStatus certificateSelectionResult() const override {
     return cert_selection_result_;
   }
@@ -108,6 +112,9 @@ public:
   uint16_t localSignatureAlgorithm() const override { return local_signature_algorithm_; }
 
 private:
+  // Applies the selected certificates to the connection. Returns false if that fails.
+  bool applySelectedCertificates(const std::vector<Ssl::SelectedCertificate>& certificates);
+
   Envoy::Ssl::ClientValidationStatus certificate_validation_status_{
       Envoy::Ssl::ClientValidationStatus::NotValidated};
   SslHandshakerImpl& ssl_handshaker_;
@@ -126,6 +133,9 @@ private:
   // NotStarted if no cert selection has ever been kicked off.
   Ssl::CertificateSelectionStatus cert_selection_result_{
       Ssl::CertificateSelectionStatus::NotStarted};
+  // The certificate that the TLS library selected from credentials, once it has. Its selection is
+  // counted once.
+  bssl::UniquePtr<X509> credential_certificate_;
   // Stores the detailed certificate validation error message.
   std::string cert_validation_error_;
   // Stores additional per-connection data needed by the certificate selector.
@@ -169,6 +179,15 @@ public:
   }
 
   bssl::UniquePtr<SSL> ssl_;
+
+protected:
+  // ConnectionInfoImplBase
+  // The TLS library forgets the certificate that it selected from credentials after the handshake,
+  // and the connection has no certificate of its own then.
+  X509* localCertificate() const override {
+    X509* cert = extended_socket_info_.credentialCertificate();
+    return cert != nullptr ? cert : ConnectionInfoImplBase::localCertificate();
+  }
 
 private:
   Ssl::HandshakeCallbacks* handshake_callbacks_;

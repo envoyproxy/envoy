@@ -16,7 +16,7 @@ namespace {
 
 // Read for each handshake, so that flipping the guard applies to existing contexts.
 bool keyPreferenceEnabled() {
-  return Runtime::runtimeFeatureEnabled("envoy.reloadable_features.tls_certificate_key_preference");
+  return Runtime::runtimeFeatureEnabled("envoy.reloadable_features.tls_certificate_selection_v2");
 }
 
 } // namespace
@@ -175,14 +175,14 @@ DefaultTlsCertificateSelector::selectTlsContext(const SSL_CLIENT_HELLO& ssl_clie
     break;
   case Ssl::OcspStapleAction::Fail:
     stats.ocsp_staple_failed_.inc();
-    return {Ssl::SelectionResult::SelectionStatus::Failed, nullptr, false};
+    return {Ssl::SelectionResult::SelectionStatus::Failed};
   case Ssl::OcspStapleAction::ClientNotCapable:
     // This happens when client does not support OCSP, do nothing.
     break;
   }
 
-  return {Ssl::SelectionResult::SelectionStatus::Success, &selected_ctx,
-          ocsp_staple_action == Ssl::OcspStapleAction::Staple};
+  return {Ssl::SelectionResult::SelectionStatus::Success,
+          {{&selected_ctx, ocsp_staple_action == Ssl::OcspStapleAction::Staple}}};
 }
 
 Ssl::OcspStapleAction

@@ -85,7 +85,7 @@ private:
   // ServerContext own this selector, it's safe to use itself here.
   ServerContextImpl& server_ctx_;
   const std::vector<Ssl::TlsContext>& tls_contexts_;
-  // envoy.reloadable_features.tls_certificate_key_preference is read for each handshake, so that
+  // envoy.reloadable_features.tls_certificate_selection_v2 is read for each handshake, so that
   // flipping it applies to existing contexts. The selection order for each of its values is built
   // up front.
   const SelectionOrder key_preference_order_;

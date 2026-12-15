@@ -57,7 +57,7 @@ statistics:
    :header: Name, Type, Description
    :widths: 1, 1, 2
 
-   ``selected``, Counter, "Total times the listener selected the certificate for a connection, including QUIC (HTTP/3) connections. Session resumptions, which present no certificate, and handshakes that fail after the selection are also counted."
+   ``selected``, Counter, "Total times the certificate was selected for a connection."
 
 .. _config_listener_stats_tcp:
 

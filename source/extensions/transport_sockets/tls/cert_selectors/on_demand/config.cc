@@ -241,8 +241,7 @@ BaseAsyncSelector::doSelectTlsContext(const std::string& name, const bool client
     auto handle = std::make_shared<Handle>(*std::move(current_context));
     return Ssl::SelectionResult{
         .status = Ssl::SelectionResult::SelectionStatus::Success,
-        .selected_ctx = tls_context,
-        .staple = (staple_action == Ssl::OcspStapleAction::Staple),
+        .certificates = {{tls_context, staple_action == Ssl::OcspStapleAction::Staple}},
         .handle = std::move(handle),
     };
   }

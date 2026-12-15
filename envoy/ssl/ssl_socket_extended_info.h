@@ -111,12 +111,19 @@ public:
 
   /**
    * Called after the cert selection completes either synchronously or asynchronously.
-   * @param selected_ctx selected Ssl::TlsContext, it's empty when selection failed.
-   * @param async true if the validation is completed asynchronously.
-   * @param staple true when need to set OCSP response.
+   * @param certificates the selected certificates, in decreasing order of preference. It's empty
+   * when selection failed.
+   * @param async true if the selection is completed asynchronously.
    */
-  virtual void onCertificateSelectionCompleted(OptRef<const Ssl::TlsContext> selected_ctx,
-                                               bool staple, bool async) PURE;
+  virtual void onCertificateSelectionCompleted(const std::vector<SelectedCertificate>& certificates,
+                                               bool async) PURE;
+
+  /**
+   * Called on each step of the server handshake after the TLS library has selected a certificate
+   * from the credentials of the selected certificates.
+   * @param selected_ctx the TLS context of the certificate that the TLS library selected.
+   */
+  virtual void onCredentialSelected(const TlsContext& selected_ctx) PURE;
 
   /**
    * @return CertificateSelectionStatus the cert selection status.

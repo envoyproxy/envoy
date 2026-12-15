@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 #include "envoy/api/api.h"
 #include "envoy/config/typed_config.h"
 #include "envoy/network/connection.h"
@@ -189,6 +191,15 @@ public:
 
 using SelectionHandleConstSharedPtr = std::shared_ptr<const SelectionHandle>;
 
+// A certificate selected for a connection.
+struct SelectedCertificate {
+  // The TLS context of the certificate.
+  const Ssl::TlsContext* tls_context{nullptr};
+  // True if the OCSP response of the certificate should be stapled. Then the context must have an
+  // OCSP response.
+  bool staple{false};
+};
+
 struct SelectionResult {
   enum class SelectionStatus {
     // A certificate was successfully selected.
@@ -201,10 +212,15 @@ struct SelectionResult {
 
   // Status of the certificate selection.
   SelectionStatus status;
-  // Selected TLS context: it must be non-null when status is Success.
-  const Ssl::TlsContext* selected_ctx{nullptr};
-  // True if OCSP stapling should be enabled.
-  bool staple{false};
+  // The selected certificates, which must not be empty when status is Success, in decreasing order
+  // of preference. The TLS library uses the first that the client supports.
+  //
+  // Selecting more than one certificate is only supported for downstream connections, and only if
+  // the context's signing algorithms are the default.
+  // The certificates must be of the same server context and have the same per-certificate TLS
+  // parameters. The settings of the first certificate's context and its per-certificate TLS
+  // parameters apply to the connection.
+  std::vector<SelectedCertificate> certificates;
   // Optional handle to attach to the individual TLS socket connection.
   SelectionHandleConstSharedPtr handle{nullptr};
 };

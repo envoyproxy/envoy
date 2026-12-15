@@ -385,14 +385,15 @@ int ClientContextImpl::selectTlsContext(SSL* ssl) {
   extended_socket_info->setCertSelectionHandle(std::move(result.handle));
   switch (result.status) {
   case Ssl::SelectionResult::SelectionStatus::Success:
-    extended_socket_info->onCertificateSelectionCompleted(*result.selected_ctx, result.staple,
-                                                          false);
-    return 1;
+    extended_socket_info->onCertificateSelectionCompleted(result.certificates, false);
+    return extended_socket_info->certificateSelectionResult() ==
+                   Ssl::CertificateSelectionStatus::Successful
+               ? 1
+               : 0;
   case Ssl::SelectionResult::SelectionStatus::Pending:
     return -1;
   case Ssl::SelectionResult::SelectionStatus::Failed:
-    extended_socket_info->onCertificateSelectionCompleted(OptRef<const Ssl::TlsContext>(), false,
-                                                          false);
+    extended_socket_info->onCertificateSelectionCompleted({}, false);
     return 0;
   }
   PANIC_DUE_TO_CORRUPT_ENUM;

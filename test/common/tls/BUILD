@@ -137,6 +137,7 @@ envoy_cc_test(
         "//source/common/tls:ssl_socket_lib",
         "//source/common/tls:utility_lib",
         "//source/common/tls/private_key:private_key_manager_lib",
+        "//test/common/tls/cert_selector:async_cert_selector",
         "//test/common/tls/cert_validator:timed_cert_validator",
         "//test/common/tls/test_data:cert_infos",
         "//test/mocks/buffer:buffer_mocks",
@@ -380,6 +381,7 @@ envoy_cc_test(
         "//test/mocks/server:server_mocks",
         "//test/mocks/ssl:ssl_mocks",
         "//test/test_common:logging_lib",
+        "//test/test_common:utility_lib",
         "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",
     ],
 )

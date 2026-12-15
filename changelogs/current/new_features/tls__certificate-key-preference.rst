@@ -1,4 +1,4 @@
-Added the runtime guard ``envoy.reloadable_features.tls_certificate_key_preference``, default
+Added the runtime guard ``envoy.reloadable_features.tls_certificate_selection_v2``, default
 ``false``. When set to ``true``, a listener with :ref:`multiple certificates
 <arch_overview_ssl_cert_select>`, including a QUIC listener, selects, of the certificates that the
 client supports, the first in this order of keys: ECDSA with P-521, ECDSA with P-384, RSA with

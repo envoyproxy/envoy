@@ -35,8 +35,7 @@ Ssl::SelectionResult serveTlsContext(const Ssl::TlsContext& tls_context, bool cl
     return {.status = Ssl::SelectionResult::SelectionStatus::Failed};
   }
   return {.status = Ssl::SelectionResult::SelectionStatus::Success,
-          .selected_ctx = &tls_context,
-          .staple = ocsp_staple_action == Ssl::OcspStapleAction::Staple,
+          .certificates = {{&tls_context, ocsp_staple_action == Ssl::OcspStapleAction::Staple}},
           .handle = std::move(handle)};
 }
 
@@ -85,9 +84,12 @@ void DynamicCertificateHandle::notify(AsyncContextConstSharedPtr context) {
     context_ = context;
   }
   Event::Dispatcher& dispatcher = cb_->dispatcher();
+  // A dynamic module selects one certificate.
+  const Ssl::TlsContext* selected_ctx =
+      result.certificates.empty() ? nullptr : result.certificates.front().tls_context;
+  const bool staple = !result.certificates.empty() && result.certificates.front().staple;
   // The context capture keeps the selected TLS context alive until the callback runs.
-  dispatcher.post([cb = std::move(cb_), context = std::move(context),
-                   selected_ctx = result.selected_ctx, staple = result.staple] {
+  dispatcher.post([cb = std::move(cb_), context = std::move(context), selected_ctx, staple] {
     cb->onCertificateSelectionResult(makeOptRefFromPtr(selected_ctx), staple);
   });
 }

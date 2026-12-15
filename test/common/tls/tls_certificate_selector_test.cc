@@ -93,7 +93,7 @@ public:
     switch (mod_) {
     case Ssl::SelectionResult::SelectionStatus::Success:
       ENVOY_LOG_MISC(info, "debug: select cert done");
-      return {mod_, &getTlsContext(), false};
+      return {mod_, {{&getTlsContext(), false}}};
       break;
     case Ssl::SelectionResult::SelectionStatus::Pending:
       ENVOY_LOG_MISC(info, "debug: select cert async");
@@ -103,7 +103,7 @@ public:
     default:
       break;
     }
-    return {mod_, nullptr, false};
+    return {mod_};
   }
 
   std::pair<const Ssl::TlsContext&, Ssl::OcspStapleAction>
@@ -538,13 +538,26 @@ INSTANTIATE_TEST_SUITE_P(
     });
 
 // A selector can switch a handshake from a TLS context with session ticket keys to one without
-// them, which completes the handshake without a session ticket.
+// them, which completes the handshake without a session ticket, also when the certificate is
+// applied as a credential.
 TEST_P(TlsCertificateSelectorSessionTicketTest, SelectedContextWithoutKeysSendsNoTicket) {
-  EXPECT_FALSE(nextConnectionOffersSession(/*selected_context_has_keys=*/false));
+  for (const bool selection_v2 : {false, true}) {
+    SCOPED_TRACE(selection_v2);
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues({{"envoy.reloadable_features.tls_certificate_selection_v2",
+                                 selection_v2 ? "true" : "false"}});
+    EXPECT_FALSE(nextConnectionOffersSession(/*selected_context_has_keys=*/false));
+  }
 }
 
 TEST_P(TlsCertificateSelectorSessionTicketTest, SelectedContextWithKeysSendsTicket) {
-  EXPECT_TRUE(nextConnectionOffersSession(/*selected_context_has_keys=*/true));
+  for (const bool selection_v2 : {false, true}) {
+    SCOPED_TRACE(selection_v2);
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues({{"envoy.reloadable_features.tls_certificate_selection_v2",
+                                 selection_v2 ? "true" : "false"}});
+    EXPECT_TRUE(nextConnectionOffersSession(/*selected_context_has_keys=*/true));
+  }
 }
 
 TEST(TlsCertificateSelectorFactoryQuicTest, QUICFactory) {

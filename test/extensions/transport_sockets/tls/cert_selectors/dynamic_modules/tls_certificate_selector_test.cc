@@ -72,6 +72,18 @@ using UpstreamTlsContext = envoy::extensions::transport_sockets::tls::v3::Upstre
 using OcspStaplePolicy = Ssl::ServerContextConfig::OcspStaplePolicy;
 using SelectionStatus = Ssl::SelectionResult::SelectionStatus;
 
+// The TLS context of the certificate that a dynamic module selected, or nullptr if it selected
+// none.
+const Ssl::TlsContext* selectedCtx(const Ssl::SelectionResult& result) {
+  EXPECT_LE(result.certificates.size(), 1);
+  return result.certificates.empty() ? nullptr : result.certificates.front().tls_context;
+}
+
+// True if the certificate that a dynamic module selected staples its OCSP response.
+bool staples(const Ssl::SelectionResult& result) {
+  return !result.certificates.empty() && result.certificates.front().staple;
+}
+
 // The status_request extension of a ClientHello, which marks the client as OCSP capable.
 constexpr uint8_t StatusRequestExtension[] = {0x00, 0x05, 0x00, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00};
 
@@ -80,7 +92,7 @@ constexpr uint8_t AlpnExtension[] = {0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, '
 
 // Makes `client_hello` a TLS 1.2 ClientHello that offers ECDHE-RSA-AES128-GCM-SHA256, without which
 // Envoy's default certificate selector does not select an RSA certificate when
-// envoy.reloadable_features.tls_certificate_key_preference is enabled.
+// envoy.reloadable_features.tls_certificate_selection_v2 is enabled.
 void offerRsaCipherSuite(SSL_CLIENT_HELLO& client_hello) {
   static constexpr uint8_t EcdheRsaAes128GcmSha256[] = {0xc0, 0x2f};
   client_hello.version = TLS1_2_VERSION;
@@ -419,21 +431,21 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, SelectsCertificateByServerName) 
   initializeDownstream("tls_certificate_selector_by_server_name");
   const Ssl::SelectionResult result = selectDownstream("www.lyft2.com");
   EXPECT_EQ(SelectionStatus::Success, result.status);
-  EXPECT_EQ(&server_context_->getTlsContexts()[1], result.selected_ctx);
-  EXPECT_FALSE(result.staple);
+  EXPECT_EQ(&server_context_->getTlsContexts()[1], selectedCtx(result));
+  EXPECT_FALSE(staples(result));
   EXPECT_FALSE(selector_->providesCertificates());
 }
 
 TEST_F(DynamicModuleTlsCertificateSelectorTest, SelectsCertificateWithoutServerName) {
   initializeDownstream("tls_certificate_selector_by_server_name");
-  EXPECT_EQ(&server_context_->getTlsContexts()[1], selectDownstream(nullptr).selected_ctx);
+  EXPECT_EQ(&server_context_->getTlsContexts()[1], selectedCtx(selectDownstream(nullptr)));
 }
 
 TEST_F(DynamicModuleTlsCertificateSelectorTest, ModuleFailureFailsSelection) {
   initializeDownstream("tls_certificate_selector_by_server_name");
   const Ssl::SelectionResult result = selectDownstream("www.example.com");
   EXPECT_EQ(SelectionStatus::Failed, result.status);
-  EXPECT_EQ(nullptr, result.selected_ctx);
+  EXPECT_EQ(nullptr, selectedCtx(result));
 }
 
 TEST_F(DynamicModuleTlsCertificateSelectorTest, OutOfRangeIndexFailsSelection) {
@@ -462,11 +474,11 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, StaplesOcspResponseForCapableCli
 
   const Ssl::SelectionResult result = selectDownstream("www.lyft.com", StatusRequestExtension);
   EXPECT_EQ(SelectionStatus::Success, result.status);
-  EXPECT_EQ(&server_context_->getTlsContexts()[0], result.selected_ctx);
-  EXPECT_TRUE(result.staple);
+  EXPECT_EQ(&server_context_->getTlsContexts()[0], selectedCtx(result));
+  EXPECT_TRUE(staples(result));
 
   // A client that does not request OCSP stapling gets no staple.
-  EXPECT_FALSE(selectDownstream("www.lyft.com").staple);
+  EXPECT_FALSE(staples(selectDownstream("www.lyft.com")));
 }
 
 TEST_F(DynamicModuleTlsCertificateSelectorTest, OcspPolicyFailureFailsSelection) {
@@ -493,14 +505,14 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, FindTlsContextIsNotImplemented) 
 TEST_F(DynamicModuleTlsCertificateSelectorTest, PassThroughLetsEnvoySelectByServerName) {
   initializeDownstream("tls_certificate_selector_dynamic");
   // The module serves the first certificate for this name, which Envoy would not select.
-  EXPECT_EQ(&server_context_->getTlsContexts()[0], selectDownstream("lyft2.com").selected_ctx);
+  EXPECT_EQ(&server_context_->getTlsContexts()[0], selectedCtx(selectDownstream("lyft2.com")));
   // The module passes this name through to Envoy, which selects the certificate for it.
   ASSERT_EQ(1, SSL_set_tlsext_host_name(ssl_.get(), "www.lyft2.com"));
   SSL_CLIENT_HELLO client_hello{};
   client_hello.ssl = ssl_.get();
   offerRsaCipherSuite(client_hello);
   EXPECT_EQ(&server_context_->getTlsContexts()[1],
-            selector_->selectTlsContext(client_hello, nullptr).selected_ctx);
+            selectedCtx(selector_->selectTlsContext(client_hello, nullptr)));
   EXPECT_EQ(1U, counterValue("dynamicmodulescustom.selected.outcome.configured"));
   EXPECT_EQ(1U, counterValue("dynamicmodulescustom.selected.outcome.passthrough"));
 }
@@ -526,15 +538,15 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, ServesProvidedDynamicCertificate
 
   const Ssl::SelectionResult result = selectDownstream("dynamic.lyft.com");
   EXPECT_EQ(SelectionStatus::Success, result.status);
-  EXPECT_TRUE(servesCertificate(result.selected_ctx, "server2"));
-  EXPECT_FALSE(result.staple);
+  EXPECT_TRUE(servesCertificate(selectedCtx(result), "server2"));
+  EXPECT_FALSE(staples(result));
   ASSERT_NE(nullptr, result.handle);
 
   // The handle keeps the certificate alive for the handshake after it is replaced and removed.
   ASSERT_TRUE(setCertificate("dynamic.lyft.com", "server"));
-  EXPECT_TRUE(servesCertificate(selectDownstream("dynamic.lyft.com").selected_ctx, "server"));
+  EXPECT_TRUE(servesCertificate(selectedCtx(selectDownstream("dynamic.lyft.com")), "server"));
   removeCertificate("dynamic.lyft.com");
-  EXPECT_TRUE(servesCertificate(result.selected_ctx, "server2"));
+  EXPECT_TRUE(servesCertificate(selectedCtx(result), "server2"));
   EXPECT_EQ(0U, counterValue("dynamicmodulescustom.requested"));
 }
 
@@ -613,7 +625,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, DynamicCertificateWithoutRequest
                       "not provided",
                       { EXPECT_EQ(SelectionStatus::Failed, selectDownstream("lyft.com").status); });
   ASSERT_TRUE(setCertificate("dynamic.lyft.com", "server2"));
-  EXPECT_TRUE(servesCertificate(selectDownstream("lyft.com").selected_ctx, "server2"));
+  EXPECT_TRUE(servesCertificate(selectedCtx(selectDownstream("lyft.com")), "server2"));
 }
 
 TEST_F(DynamicModuleTlsCertificateSelectorTest, DeclinedDynamicCertificateFailsHandshake) {
@@ -664,7 +676,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, InvalidDynamicCertificateIsRejec
   // An invalid replacement keeps the current certificate.
   ASSERT_TRUE(setCertificatePem("dynamic.lyft.com", certificate_chain, private_key));
   EXPECT_FALSE(setCertificatePem("dynamic.lyft.com", "not a certificate", private_key));
-  EXPECT_TRUE(servesCertificate(selectDownstream("dynamic.lyft.com").selected_ctx, "server2"));
+  EXPECT_TRUE(servesCertificate(selectedCtx(selectDownstream("dynamic.lyft.com")), "server2"));
 }
 
 TEST_F(DynamicModuleTlsCertificateSelectorTest, DynamicCertificateStaplesOcspResponse) {
@@ -672,8 +684,8 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, DynamicCertificateStaplesOcspRes
   ASSERT_TRUE(setCertificate("dynamic.lyft.com", "server_ecdsa", "server_ecdsa_ocsp_resp.der"));
   const Ssl::SelectionResult result = selectDownstream("dynamic.lyft.com", StatusRequestExtension);
   EXPECT_EQ(SelectionStatus::Success, result.status);
-  EXPECT_TRUE(servesCertificate(result.selected_ctx, "server_ecdsa"));
-  EXPECT_TRUE(result.staple);
+  EXPECT_TRUE(servesCertificate(selectedCtx(result), "server_ecdsa"));
+  EXPECT_TRUE(staples(result));
 }
 
 TEST_F(DynamicModuleTlsCertificateSelectorTest, WaitingHandshakeFailsOcspPolicy) {
@@ -731,7 +743,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, DynamicCertificatesDoNotWaitForT
   auto& context_manager = factory_context_.server_context_.ssl_context_manager_;
   EXPECT_CALL(context_manager, addContext(_)).Times(0);
   ASSERT_TRUE(setCertificate("dynamic.lyft.com", "server2"));
-  EXPECT_TRUE(servesCertificate(selectDownstream("dynamic.lyft.com").selected_ctx, "server2"));
+  EXPECT_TRUE(servesCertificate(selectedCtx(selectDownstream("dynamic.lyft.com")), "server2"));
   EXPECT_EQ(0U, dynamicCertificateGauge("active"));
 
   testing::Mock::VerifyAndClearExpectations(&context_manager);
@@ -853,7 +865,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, RequestedHookProvidesOtherCertif
       });
   const Ssl::SelectionResult result = selectDownstream("many.lyft.com", {}, std::move(callback));
   EXPECT_EQ(SelectionStatus::Pending, result.status);
-  EXPECT_TRUE(servesCertificate(selectDownstream("dynamic.31.lyft.com").selected_ctx, "server2"));
+  EXPECT_TRUE(servesCertificate(selectedCtx(selectDownstream("dynamic.31.lyft.com")), "server2"));
 }
 
 TEST_F(DynamicModuleTlsCertificateSelectorTest, ConfigUpdateRebuildsDynamicCertificates) {
@@ -868,8 +880,8 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, ConfigUpdateRebuildsDynamicCerti
 
   EXPECT_TRUE(factory_->onConfigUpdate().ok());
   const Ssl::SelectionResult after = selectDownstream("dynamic.lyft.com");
-  EXPECT_NE(before.selected_ctx, after.selected_ctx);
-  EXPECT_TRUE(servesCertificate(after.selected_ctx, "server2"));
+  EXPECT_NE(selectedCtx(before), selectedCtx(after));
+  EXPECT_TRUE(servesCertificate(selectedCtx(after), "server2"));
 }
 
 TEST_F(DynamicModuleTlsCertificateSelectorTest, ConfigUpdateRemovesDynamicCertificatesThatFail) {
@@ -995,7 +1007,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, DynamicCertificatesOutliveConfig
   selector_.reset();
   factory_.reset();
   config_.reset();
-  EXPECT_TRUE(servesCertificate(served.selected_ctx, "server2"));
+  EXPECT_TRUE(servesCertificate(selectedCtx(served), "server2"));
 }
 
 TEST_F(DynamicModuleTlsCertificateSelectorTest, DynamicCertificatesStopWithTlsContext) {
@@ -1091,7 +1103,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest,
       .WillOnce(testing::SaveArg<0>(&added));
   ASSERT_TRUE(setCertificate("dynamic.lyft.com", "server_ecdsa", "server_ecdsa_ocsp_resp.der"));
   ASSERT_NE(nullptr, added);
-  const Ssl::TlsContext* served = selectDownstream("dynamic.lyft.com").selected_ctx;
+  const Ssl::TlsContext* served = selectedCtx(selectDownstream("dynamic.lyft.com"));
   ASSERT_TRUE(servesCertificate(served, "server_ecdsa"));
 
   EXPECT_THAT(server_context_->getCaCertInformation(), testing::SizeIs(1));
@@ -1322,7 +1334,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, LateAnswerAfterRequestTimeoutIsS
 
   ASSERT_TRUE(setCertificate("dynamic.lyft.com", "server2"));
   EXPECT_EQ(0U, dynamicCertificateGauge("pending"));
-  EXPECT_TRUE(servesCertificate(selectDownstream("dynamic.lyft.com").selected_ctx, "server2"));
+  EXPECT_TRUE(servesCertificate(selectedCtx(selectDownstream("dynamic.lyft.com")), "server2"));
   EXPECT_EQ(1U, counterValue("dynamicmodulescustom.requested"));
 }
 
@@ -1351,8 +1363,8 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, UpstreamSelectsCertificateByServ
 
   const Ssl::SelectionResult result = selectUpstream("www.lyft2.com");
   EXPECT_EQ(SelectionStatus::Success, result.status);
-  EXPECT_EQ(&client_context_->getTlsContexts()[1], result.selected_ctx);
-  EXPECT_FALSE(result.staple);
+  EXPECT_EQ(&client_context_->getTlsContexts()[1], selectedCtx(result));
+  EXPECT_FALSE(staples(result));
 }
 
 TEST_F(DynamicModuleTlsCertificateSelectorTest, UpstreamPassThroughServesFirstCertificate) {
@@ -1360,7 +1372,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, UpstreamPassThroughServesFirstCe
   addCertificate(*tls_context.mutable_common_tls_context(), "server");
   addCertificate(*tls_context.mutable_common_tls_context(), "server2");
   initializeUpstream(tls_context, "tls_certificate_selector_dynamic");
-  EXPECT_EQ(&client_context_->getTlsContexts()[0], selectUpstream("www.lyft2.com").selected_ctx);
+  EXPECT_EQ(&client_context_->getTlsContexts()[0], selectedCtx(selectUpstream("www.lyft2.com")));
 }
 
 TEST_F(DynamicModuleTlsCertificateSelectorTest, UpstreamContextWithoutCertificateHasEmptyEntry) {
@@ -1368,8 +1380,8 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, UpstreamContextWithoutCertificat
   // Without a server name the module selects the last entry, which has no certificate.
   const Ssl::SelectionResult result = upstream_selector_->selectTlsContext(*ssl_, nullptr, nullptr);
   EXPECT_EQ(SelectionStatus::Success, result.status);
-  EXPECT_EQ(&client_context_->getTlsContexts()[0], result.selected_ctx);
-  EXPECT_EQ(nullptr, result.selected_ctx->cert_chain_);
+  EXPECT_EQ(&client_context_->getTlsContexts()[0], selectedCtx(result));
+  EXPECT_EQ(nullptr, selectedCtx(result)->cert_chain_);
   // The empty entry matches no server name.
   EXPECT_EQ(SelectionStatus::Failed, selectUpstream("www.lyft.com").status);
 }
@@ -1386,8 +1398,8 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, UpstreamServesDynamicCertificate
   ASSERT_TRUE(setCertificate("dynamic.lyft.com", "server2"));
   const Ssl::SelectionResult result = selectUpstream("dynamic.lyft.com");
   EXPECT_EQ(SelectionStatus::Success, result.status);
-  EXPECT_TRUE(servesCertificate(result.selected_ctx, "server2"));
-  EXPECT_FALSE(result.staple);
+  EXPECT_TRUE(servesCertificate(selectedCtx(result), "server2"));
+  EXPECT_FALSE(staples(result));
   EXPECT_EQ(1U, dynamicCertificateGauge("active"));
 }
 
@@ -1397,8 +1409,8 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, UpstreamConfigUpdateRebuildsDyna
   const Ssl::SelectionResult before = selectUpstream("dynamic.lyft.com");
   EXPECT_TRUE(upstream_factory_->onConfigUpdate().ok());
   const Ssl::SelectionResult after = selectUpstream("dynamic.lyft.com");
-  EXPECT_NE(before.selected_ctx, after.selected_ctx);
-  EXPECT_TRUE(servesCertificate(after.selected_ctx, "server2"));
+  EXPECT_NE(selectedCtx(before), selectedCtx(after));
+  EXPECT_TRUE(servesCertificate(selectedCtx(after), "server2"));
 }
 
 TEST_F(DynamicModuleTlsCertificateSelectorTest, SchedulerDeliversEventsToModule) {
@@ -1694,7 +1706,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorConfigFactoryTest, DownstreamFactoryCr
   client_hello.ssl = ssl_.get();
   offerRsaCipherSuite(client_hello);
   EXPECT_EQ(&server_context_->getTlsContexts()[1],
-            selector->selectTlsContext(client_hello, nullptr).selected_ctx);
+            selectedCtx(selector->selectTlsContext(client_hello, nullptr)));
 }
 
 // A TLS context can serve only dynamic certificates, which the module can provide while its
@@ -1722,7 +1734,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorConfigFactoryTest, ServesOnlyDynamicCe
   client_hello.ssl = ssl_.get();
   const Ssl::SelectionResult result = selector->selectTlsContext(client_hello, nullptr);
   EXPECT_EQ(SelectionStatus::Success, result.status);
-  EXPECT_TRUE(servesCertificate(result.selected_ctx, "server2"));
+  EXPECT_TRUE(servesCertificate(selectedCtx(result), "server2"));
   EXPECT_EQ(0U, counterValue("dynamicmodulescustom.requested"));
 }
 

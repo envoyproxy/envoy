@@ -204,7 +204,7 @@ Only a single TLS certificate is supported today for :ref:`UpstreamTlsContexts
 Key preference
 ^^^^^^^^^^^^^^
 
-When the runtime guard ``envoy.reloadable_features.tls_certificate_key_preference`` is set to ``true``, certificates
+When the runtime guard ``envoy.reloadable_features.tls_certificate_selection_v2`` is set to ``true``, certificates
 are selected by the type and size of their keys, rather than only preferring ECDSA over RSA:
 
 * A name or name pattern can have a certificate for each key type and size. If multiple certificates with the same key

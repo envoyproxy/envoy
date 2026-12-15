@@ -40,7 +40,11 @@ void CertificateSelectionCallbackImpl::onCertificateSelectionResult(
   if (!extended_socket_info_.has_value()) {
     return;
   }
-  extended_socket_info_->onCertificateSelectionCompleted(selected_ctx, staple, true);
+  std::vector<Ssl::SelectedCertificate> certificates;
+  if (selected_ctx.has_value()) {
+    certificates.push_back({&selected_ctx.ref(), staple});
+  }
+  extended_socket_info_->onCertificateSelectionCompleted(certificates, true);
 }
 
 SslExtendedSocketInfoImpl::~SslExtendedSocketInfoImpl() {
@@ -85,54 +89,132 @@ Ssl::ValidateResultCallbackPtr SslExtendedSocketInfoImpl::createValidateResultCa
   return callback;
 }
 
+namespace {
+
+// Applies the per-certificate TLS parameters of `tls_context` to `ssl`. Returns false if that
+// fails, which the server context's validation of the params at config load rules out.
+bool applyTlsParams(const Ssl::TlsContext& tls_context, SSL* ssl) {
+  if (!tls_context.tls_params_.has_value()) {
+    return true;
+  }
+  if (absl::Status s = Utility::applyTlsParamsToSsl(*tls_context.tls_params_,
+                                                    tls_context.provides_ciphers_and_curves_,
+                                                    tls_context.provides_sigalgs_, ssl);
+      !s.ok()) {
+    IS_ENVOY_BUG(absl::StrCat("Failed to apply per-certificate tls_params: ", s.message()));
+    return false;
+  }
+  return true;
+}
+
+} // namespace
+
 void SslExtendedSocketInfoImpl::onCertificateSelectionCompleted(
-    OptRef<const Ssl::TlsContext> selected_ctx, bool staple, bool async) {
+    const std::vector<Ssl::SelectedCertificate>& certificates, bool async) {
   RELEASE_ASSERT(cert_selection_result_ == Ssl::CertificateSelectionStatus::Pending,
                  "onCertificateSelectionCompleted twice");
-  if (!selected_ctx.has_value()) {
-    cert_selection_result_ = Ssl::CertificateSelectionStatus::Failed;
-  } else {
-    cert_selection_result_ = Ssl::CertificateSelectionStatus::Successful;
-    // Apply the selected context. This must be done before OCSP stapling below
-    // since applying the context can remove the previously-set OCSP response.
-    // This will only return NULL if memory allocation fails.
-    RELEASE_ASSERT(SSL_set_SSL_CTX(ssl_handshaker_.ssl(), selected_ctx->ssl_ctx_.get()) != nullptr,
-                   "");
-    // QUIC selects certs via ProofSource::GetProof(), not cert_cb, so tls_params_ never applies
-    // there.
-    bool params_ok = true;
-    if (selected_ctx->tls_params_.has_value()) {
-      if (absl::Status s = Utility::applyTlsParamsToSsl(
-              *selected_ctx->tls_params_, selected_ctx->provides_ciphers_and_curves_,
-              selected_ctx->provides_sigalgs_, ssl_handshaker_.ssl());
-          !s.ok()) {
-        ENVOY_LOG_MISC(warn, "Failed to apply per-certificate tls_params: {}", s.message());
-        cert_selection_result_ = Ssl::CertificateSelectionStatus::Failed;
-        params_ok = false;
-      }
-    }
-
-    // Upstream client certificates, which are also selected here, have no counter.
-    if (params_ok && selected_ctx->selected_counter_ != nullptr) {
-      selected_ctx->selected_counter_->inc();
-    }
-
-    if (params_ok && staple) {
-      // We avoid setting the OCSP response if the client didn't request it, but doing so is safe.
-      RELEASE_ASSERT(selected_ctx->ocsp_response_,
-                     "OCSP response must be present under OcspStapleAction::Staple");
-      const std::vector<uint8_t>& resp_bytes = selected_ctx->ocsp_response_->rawBytes();
-      const int rc =
-          SSL_set_ocsp_response(ssl_handshaker_.ssl(), resp_bytes.data(), resp_bytes.size());
-      RELEASE_ASSERT(rc != 0, "");
-    }
-  }
+  cert_selection_result_ = applySelectedCertificates(certificates)
+                               ? Ssl::CertificateSelectionStatus::Successful
+                               : Ssl::CertificateSelectionStatus::Failed;
   if (cert_selection_callback_.has_value()) {
     cert_selection_callback_.reset();
     // Resume handshake.
     if (async) {
       ssl_handshaker_.handshakeCallbacks()->onAsynchronousCertificateSelectionComplete();
     }
+  }
+}
+
+bool SslExtendedSocketInfoImpl::applySelectedCertificates(
+    const std::vector<Ssl::SelectedCertificate>& certificates) {
+  if (certificates.empty()) {
+    return false;
+  }
+  SSL* ssl = ssl_handshaker_.ssl();
+  // The certificates have the same per-certificate params, so those of the first apply.
+  const Ssl::TlsContext& first = *certificates.front().tls_context;
+  for (const Ssl::SelectedCertificate& certificate : certificates) {
+    if (certificate.staple && certificate.tls_context->ocsp_response_ == nullptr) {
+      IS_ENVOY_BUG("A TLS certificate without an OCSP response was selected to staple one");
+      return false;
+    }
+  }
+
+  // The TLS library selects from the certificates' credentials, if their context has them, which
+  // is the only way to select from more than one. Without the runtime guard, a single certificate
+  // is applied by switching to its SSL_CTX instead.
+  if (certificates.size() > 1 ||
+      (first.credential(certificates.front().staple) != nullptr &&
+       Runtime::runtimeFeatureEnabled("envoy.reloadable_features.tls_certificate_selection_v2"))) {
+    std::vector<const SSL_CREDENTIAL*> credentials;
+    for (const Ssl::SelectedCertificate& certificate : certificates) {
+      const SSL_CREDENTIAL* credential = certificate.tls_context->credential(certificate.staple);
+      if (credential == nullptr) {
+        // The context's configuration, such as its signing algorithms, rules out credentials.
+        ENVOY_LOG_PERIODIC_MISC(warn, std::chrono::seconds(10),
+                                "Selected {} TLS certificates of a context that can only select "
+                                "one, since it has no credentials",
+                                certificates.size());
+        return false;
+      }
+      credentials.push_back(credential);
+    }
+    // Switch to the first certificate's SSL_CTX, as without credentials, so that the settings of
+    // its context apply, such as its session ticket keys and its validation of client certificates.
+    // This must be done before applying the per-certificate params, which it can reset.
+    RELEASE_ASSERT(SSL_set_SSL_CTX(ssl, first.ssl_ctx_.get()) != nullptr, "");
+    if (!applyTlsParams(first, ssl)) {
+      return false;
+    }
+    // Clear the certificate and key that switching to the SSL_CTX sets, so that the TLS library
+    // only selects from the credentials.
+    SSL_certs_clear(ssl);
+    for (const SSL_CREDENTIAL* credential : credentials) {
+      // This only fails if the credential is incomplete, which buildCredentials() rules out, if
+      // the handshake is done, or if allocation fails.
+      if (!SSL_add1_credential(ssl, credential)) {
+        IS_ENVOY_BUG(absl::StrCat("Failed to add a TLS credential to the connection: ",
+                                  Utility::getLastCryptoError().value_or("unknown")));
+        return false;
+      }
+    }
+    // The selection is counted when the TLS library has selected a credential, in
+    // onCredentialSelected().
+    return true;
+  }
+
+  // Apply the selected context. This must be done before OCSP stapling below
+  // since applying the context can remove the previously-set OCSP response.
+  // This will only return NULL if memory allocation fails.
+  RELEASE_ASSERT(SSL_set_SSL_CTX(ssl, first.ssl_ctx_.get()) != nullptr, "");
+  // QUIC selects certs via ProofSource::GetProof(), not cert_cb, so tls_params_ never applies
+  // there.
+  if (!applyTlsParams(first, ssl)) {
+    return false;
+  }
+
+  // Upstream client certificates, which are also selected here, have no counter.
+  if (first.selected_counter_ != nullptr) {
+    first.selected_counter_->inc();
+  }
+
+  if (certificates.front().staple) {
+    // We avoid setting the OCSP response if the client didn't request it, but doing so is safe.
+    // The response is present, as checked above.
+    const std::vector<uint8_t>& resp_bytes = first.ocsp_response_->rawBytes();
+    const int rc = SSL_set_ocsp_response(ssl, resp_bytes.data(), resp_bytes.size());
+    RELEASE_ASSERT(rc != 0, "");
+  }
+  return true;
+}
+
+void SslExtendedSocketInfoImpl::onCredentialSelected(const Ssl::TlsContext& selected_ctx) {
+  if (credential_certificate_ != nullptr) {
+    return;
+  }
+  credential_certificate_ = bssl::UpRef(selected_ctx.cert_chain_.get());
+  if (selected_ctx.selected_counter_ != nullptr) {
+    selected_ctx.selected_counter_->inc();
   }
 }
 
