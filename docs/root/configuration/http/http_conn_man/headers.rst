@@ -331,12 +331,14 @@ with the PROXY protocol, Envoy's connection is not encrypted, so it would set
 :ref:`forward_proto_config <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.forward_proto_config>`
 sets it from the original destination port instead:
 
-.. code-block:: yaml
-
-  http_connection_manager:
-    forward_proto_config:
-      https_destination_ports: [443, 8443]
-      http_destination_ports: [80, 8080]
+.. yamlinclude:: _include/headers-forward-proto.yaml
+    :path: static_resources.listeners[name=listener_0]
+    :emphasize:
+       listener_filters
+       filter_chains[0].filters[name=envoy.filters.network.http_connection_manager]
+          typed_config.use_remote_address
+       filter_chains[0].filters[name=envoy.filters.network.http_connection_manager]
+          typed_config.forward_proto_config
 
 If the local address was restored by the :ref:`proxy_protocol <config_listener_filters_proxy_protocol>`
 listener filter, and its port is in ``https_destination_ports``, Envoy sets ``https``. If it is in

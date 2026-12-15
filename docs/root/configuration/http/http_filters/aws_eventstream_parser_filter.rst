@@ -31,34 +31,12 @@ Use Cases
 AWS Bedrock streaming APIs return token usage information at the end of streaming responses using the EventStream protocol.
 This filter can extract the token count and other metadata, making it available for logging, metrics, and observability:
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: envoy.filters.http.aws_eventstream_parser
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.aws_eventstream_parser.v3.AwsEventstreamParser
-      response_rules:
-        content_parser:
-          name: envoy.content_parsers.json
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.content_parsers.json.v3.JsonContentParser
-            rules:
-            - rule:
-                selectors:
-                - key: "amazon-bedrock-invocationMetrics"
-                - key: "inputTokenCount"
-                on_present:
-                  metadata_namespace: envoy.lb
-                  key: input_tokens
-                  type: NUMBER
-            - rule:
-                selectors:
-                - key: "amazon-bedrock-invocationMetrics"
-                - key: "outputTokenCount"
-                on_present:
-                  metadata_namespace: envoy.lb
-                  key: output_tokens
-                  type: NUMBER
+.. yamlinclude:: _include/aws-eventstream-parser-filter-bedrock.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.aws_eventstream_parser]
 
 In this example, the filter extracts ``inputTokenCount`` and ``outputTokenCount`` from the EventStream messages and writes them to
 the ``envoy.lb`` metadata namespace. This metadata can then be:
@@ -94,31 +72,12 @@ Configuration
 Complete Example
 ~~~~~~~~~~~~~~~~
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: envoy.filters.http.aws_eventstream_parser
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.aws_eventstream_parser.v3.AwsEventstreamParser
-      response_rules:
-        content_parser:
-          name: envoy.content_parsers.json
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.content_parsers.json.v3.JsonContentParser
-            rules:
-            - rule:
-                selectors:
-                - key: "usage"
-                - key: "total_tokens"
-                on_present:
-                  metadata_namespace: envoy.lb
-                  key: tokens
-                  type: NUMBER
-        header_rules:
-        - header_name: ":event-type"
-          on_present:
-            metadata_namespace: envoy.lb
-            key: event_type
+.. yamlinclude:: _include/aws-eventstream-parser-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.aws_eventstream_parser]
 
 Key Configuration Options
 ~~~~~~~~~~~~~~~~~~~~~~~~~

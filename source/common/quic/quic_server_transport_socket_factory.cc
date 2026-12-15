@@ -64,7 +64,9 @@ QuicServerTransportSocketConfigFactory::createTransportSocketFactory(
 
   auto factory_or_error = QuicServerTransportSocketFactory::create(
       enable_early_data, enable_resumption, context.statsScope(), std::move(server_config),
-      context.serverFactoryContext().sslContextManager());
+      context.serverFactoryContext().sslContextManager(),
+      PROTOBUF_GET_WRAPPED_OR_DEFAULT(quic_transport, enable_ja3_fingerprinting, false),
+      PROTOBUF_GET_WRAPPED_OR_DEFAULT(quic_transport, enable_ja4_fingerprinting, false));
   RETURN_IF_NOT_OK(factory_or_error.status());
   (*factory_or_error)->initialize();
   return std::move(*factory_or_error);
@@ -152,10 +154,13 @@ absl::Status initializeQuicCertAndKey(Ssl::TlsContext& context,
 absl::StatusOr<std::unique_ptr<QuicServerTransportSocketFactory>>
 QuicServerTransportSocketFactory::create(bool enable_early_data, bool enable_resumption,
                                          Stats::Scope& store, Ssl::ServerContextConfigPtr config,
-                                         Envoy::Ssl::ContextManager& manager) {
+                                         Envoy::Ssl::ContextManager& manager,
+                                         bool enable_ja3_fingerprinting,
+                                         bool enable_ja4_fingerprinting) {
   absl::Status creation_status = absl::OkStatus();
   auto ret = std::unique_ptr<QuicServerTransportSocketFactory>(new QuicServerTransportSocketFactory(
-      enable_early_data, enable_resumption, store, std::move(config), manager, creation_status));
+      enable_early_data, enable_resumption, store, std::move(config), manager,
+      enable_ja3_fingerprinting, enable_ja4_fingerprinting, creation_status));
   RETURN_IF_NOT_OK(creation_status);
   return ret;
 }
@@ -163,11 +168,13 @@ QuicServerTransportSocketFactory::create(bool enable_early_data, bool enable_res
 QuicServerTransportSocketFactory::QuicServerTransportSocketFactory(
     bool enable_early_data, bool enable_resumption, Stats::Scope& scope,
     Ssl::ServerContextConfigPtr config, Envoy::Ssl::ContextManager& manager,
-    absl::Status& creation_status)
+    bool enable_ja3_fingerprinting, bool enable_ja4_fingerprinting, absl::Status& creation_status)
     : QuicTransportSocketFactoryBase(scope, "server"), manager_(manager), stats_scope_(scope),
       config_(std::move(config)), tls_params_{.ecdh_curves = config_->ecdhCurves(),
                                               .compliance_policy = config_->compliancePolicy()},
-      enable_early_data_(enable_early_data), enable_resumption_(enable_resumption) {
+      enable_early_data_(enable_early_data), enable_resumption_(enable_resumption),
+      enable_ja3_fingerprinting_(enable_ja3_fingerprinting),
+      enable_ja4_fingerprinting_(enable_ja4_fingerprinting) {
   auto ctx_or_error = createSslServerContext();
   SET_AND_RETURN_IF_NOT_OK(ctx_or_error.status(), creation_status);
   ssl_ctx_ = *ctx_or_error;
@@ -217,7 +224,8 @@ void QuicServerTransportSocketFactory::initialize() {
 
 QuicServerTransportSocketFactory::CertificateAndKey
 QuicServerTransportSocketFactory::getTlsCertificateAndKey(absl::string_view sni,
-                                                          bool* cert_matched_sni) const {
+                                                          bool* cert_matched_sni,
+                                                          bool count_selection) const {
   // onSecretUpdated() could be invoked in the middle of checking the existence of , and using,
   // ssl_ctx. Capture ssl_ctx_ into a local variable so that we check and use the same ssl_ctx.
   Envoy::Ssl::ServerContextSharedPtr ssl_ctx;
@@ -240,12 +248,15 @@ QuicServerTransportSocketFactory::getTlsCertificateAndKey(absl::string_view sni,
           : Ssl::CurveNIDVector{NID_X9_62_prime256v1};
   auto [tls_context, ocsp_staple_action] =
       ctx->findTlsContext(sni, supported_curves, false /* TODO: ocsp_capable */, cert_matched_sni);
+  // The counter is in the certificate stats scope of the context, which ``ssl_ctx`` keeps alive.
+  if (count_selection && tls_context.selected_counter_ != nullptr) {
+    tls_context.selected_counter_->inc();
+  }
 
   // Thread safety note: accessing the tls_context requires holding a shared_ptr to the ``ssl_ctx``.
   // Both of these members are themselves reference counted, so it is safe to use them after
-  // ``ssl_ctx`` goes out of scope after the function returns. The counter belongs to the stats
-  // scope, which outlives this factory.
-  return {tls_context.quic_cert_, tls_context.quic_private_key_, tls_context.selected_counter_};
+  // ``ssl_ctx`` goes out of scope after the function returns.
+  return {tls_context.quic_cert_, tls_context.quic_private_key_};
 }
 
 absl::Status QuicServerTransportSocketFactory::onSecretUpdated() {

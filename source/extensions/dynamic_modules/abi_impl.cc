@@ -3773,6 +3773,9 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_http_span_get_trace_id, false,
 WEAK_STUB(bool, envoy_dynamic_module_callback_http_span_get_span_id, false,
           envoy_dynamic_module_type_span_envoy_ptr, envoy_dynamic_module_type_envoy_buffer*)
 
+WEAK_STUB(bool, envoy_dynamic_module_callback_http_span_is_sampled, false,
+          envoy_dynamic_module_type_span_envoy_ptr)
+
 WEAK_STUB(envoy_dynamic_module_type_child_span_module_ptr,
           envoy_dynamic_module_callback_http_span_spawn_child, nullptr,
           envoy_dynamic_module_type_http_filter_envoy_ptr, envoy_dynamic_module_type_span_envoy_ptr,
@@ -3846,6 +3849,9 @@ WEAK_STUB(envoy_dynamic_module_type_load_shed_point_envoy_ptr,
           envoy_dynamic_module_callback_http_filter_config_get_load_shed_point, nullptr,
           envoy_dynamic_module_type_http_filter_config_envoy_ptr,
           envoy_dynamic_module_type_module_buffer)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_http_filter_config_disable_hooks, false,
+          envoy_dynamic_module_type_http_filter_config_envoy_ptr, uint64_t)
 
 WEAK_STUB_VOID(envoy_dynamic_module_callback_listener_filter_set_detected_transport_protocol,
                envoy_dynamic_module_type_listener_filter_envoy_ptr,

@@ -499,6 +499,40 @@ TEST_F(ReverseTunnelFilterConfigFactoryTest, ConnectionLimitRejectedWhenCapIsSet
   ASSERT_THAT(result, HasStatusMessage(testing::HasSubstr("max_connections_per_node")));
 }
 
+TEST_F(ReverseTunnelFilterConfigFactoryTest, PerFilterCapRejectedWithoutConnectionLimit) {
+  envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel proto_config;
+  proto_config.set_max_connections_per_node(2);
+
+  NiceMock<Server::Configuration::MockServerFactoryContext> server_context;
+  envoy::extensions::bootstrap::reverse_tunnel::upstream_socket_interface::v3::
+      UpstreamReverseConnectionSocketInterface extension_config;
+  auto cleanup = setExtension(extension_config, server_context);
+
+  ReverseTunnelFilterConfigFactory factory;
+  NiceMock<Server::Configuration::MockFactoryContext> context;
+  auto result = factory.createFilterFactoryFromProto(proto_config, context);
+  ASSERT_THAT(result, HasStatusMessage(testing::HasSubstr("enable_connection_limit is false")));
+}
+
+TEST_F(ReverseTunnelFilterConfigFactoryTest,
+       ConnectionLimitAcceptedWithPerFilterCapWhenBootstrapCapIsZero) {
+  envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel proto_config;
+  proto_config.set_enable_connection_limit(true);
+  proto_config.set_max_connections_per_node(2);
+
+  NiceMock<Server::Configuration::MockServerFactoryContext> server_context;
+  envoy::extensions::bootstrap::reverse_tunnel::upstream_socket_interface::v3::
+      UpstreamReverseConnectionSocketInterface extension_config;
+  extension_config.set_max_connections_per_node(0);
+  auto cleanup = setExtension(extension_config, server_context);
+
+  ReverseTunnelFilterConfigFactory factory;
+  NiceMock<Server::Configuration::MockFactoryContext> context;
+  auto result = factory.createFilterFactoryFromProto(proto_config, context);
+  ASSERT_OK(result);
+  EXPECT_TRUE(result.value() != nullptr);
+}
+
 TEST_F(ReverseTunnelFilterConfigFactoryTest, ConnectionLimitAcceptedWhenCapIsGreaterThanZero) {
   envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel proto_config;
   proto_config.set_enable_connection_limit(true);

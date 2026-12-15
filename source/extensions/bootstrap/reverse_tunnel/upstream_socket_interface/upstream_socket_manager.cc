@@ -134,7 +134,7 @@ void UpstreamSocketManager::onGoAway(int fd) {
 
 void UpstreamSocketManager::handoffSocketToWorker(
     const std::string& node_id, const std::string& cluster_id, Network::ConnectionSocketPtr socket,
-    const std::chrono::seconds& ping_interval, absl::string_view tenant_id,
+    const std::chrono::milliseconds& ping_interval, absl::string_view tenant_id,
     absl::string_view initiator_worker_id, absl::string_view initiator_connection_id,
     bool skip_detailed_stats) {
   dispatcher_.post([this, node_id, cluster_id, ping_interval, tenant_id = std::string(tenant_id),
@@ -150,7 +150,7 @@ void UpstreamSocketManager::handoffSocketToWorker(
 
 void UpstreamSocketManager::addConnectionSocket(
     const std::string& node_id, const std::string& cluster_id, Network::ConnectionSocketPtr socket,
-    const std::chrono::seconds& ping_interval, bool rebalanced, absl::string_view tenant_id,
+    const std::chrono::milliseconds& ping_interval, bool rebalanced, absl::string_view tenant_id,
     absl::string_view initiator_worker_id, absl::string_view initiator_connection_id,
     bool counted_for_rebalancing, bool skip_detailed_stats) {
   // Both node_id and cluster_id are mandatory for consistent state management and stats tracking.
@@ -234,6 +234,9 @@ void UpstreamSocketManager::addConnectionSocket(
     extension->updateConnectionStats(scoped_node_id, scoped_cluster_id, true /* increment */,
                                      tenant_isolation_enabled_,
                                      /*emit_detailed_stats=*/!skip_detailed_stats);
+    extension->updateIdleSocketStats(node_to_cluster_map_[scoped_node_id], true /* increment */,
+                                     tenant_isolation_enabled_,
+                                     /*emit_detailed_stats=*/!skip_detailed_stats);
     extension->emitSyntheticLifecycleLog(kLifecycleEventTunnelSetup, fd_to_lifecycle_info_[fd],
                                          dispatcher_.timeSource(),
                                          AccessLog::AccessLogType::TcpUpstreamConnected);
@@ -251,16 +254,14 @@ void UpstreamSocketManager::addConnectionSocket(
       },
       Event::PlatformDefaultTriggerType, Event::FileReadyType::Read);
 
-  // Store ping_interval_ if not yet set.
-  if (ping_interval_ == std::chrono::seconds::zero()) {
-    ping_interval_ = ping_interval;
-  }
+  // Store the per-connection ping interval so listeners with different intervals do not interfere.
+  fd_to_ping_interval_map_[fd] = ping_interval;
 
   // Create per-connection send timer with jitter (matching HTTP/2 keepalive pattern).
   fd_to_ping_send_timer_map_[fd] =
       dispatcher_.createTimer([this, fd]() { sendPingForConnection(fd); });
   fd_to_ping_send_timer_map_[fd]->enableTimer(
-      std::chrono::milliseconds(pingIntervalWithJitterMs()));
+      std::chrono::milliseconds(pingIntervalWithJitterMs(ping_interval)));
 
   // Note the reverse connection start time.
   fd_to_start_time_map_[fd] = dispatcher_.timeSource().monotonicTime();
@@ -270,12 +271,15 @@ void UpstreamSocketManager::addConnectionSocket(
 }
 
 bool UpstreamSocketManager::canAcceptConnection(absl::string_view node_id,
-                                                absl::string_view tenant_id) const {
+                                                absl::string_view tenant_id,
+                                                uint32_t max_connections_override) const {
   const std::string scoped_node_id =
       maybeBuildTenantScopedIdentifier(tenant_isolation_enabled_, tenant_id, node_id);
   auto it = node_to_active_fd_count_.find(scoped_node_id);
   const uint32_t count = it == node_to_active_fd_count_.end() ? 0 : it->second;
-  return count < max_connections_per_node_;
+  const uint32_t limit =
+      max_connections_override > 0 ? max_connections_override : max_connections_per_node_;
+  return count < limit;
 }
 
 Network::ConnectionSocketPtr
@@ -312,6 +316,11 @@ UpstreamSocketManager::getConnectionSocket(const std::string& node_id) {
   if (counted_idle_fds_.erase(fd) != 0) {
     decrementIdleCount(node_id);
   }
+  if (auto* extension = getUpstreamExtension()) {
+    extension->updateIdleSocketStats(
+        cluster_id, false /* increment */, tenant_isolation_enabled_,
+        /*emit_detailed_stats=*/!skip_detailed_stats_fds_.contains(fd));
+  }
   const std::string& remoteConnectionKey =
       socket->connectionInfoProvider().remoteAddress()->asString();
 
@@ -323,6 +332,7 @@ UpstreamSocketManager::getConnectionSocket(const std::string& node_id) {
   fd_to_event_map_.erase(fd);
   fd_to_timer_map_.erase(fd);
   fd_to_ping_send_timer_map_.erase(fd);
+  fd_to_ping_interval_map_.erase(fd);
   fd_to_ping_misses_.erase(fd);
   fd_to_socket_it_map_.erase(fd);
 
@@ -554,10 +564,16 @@ void UpstreamSocketManager::markSocketDead(const int fd) {
     if (counted_idle_fds_.erase(fd) != 0) {
       decrementIdleCount(node_id);
     }
+    if (extension != nullptr) {
+      extension->updateIdleSocketStats(
+          getClusterForNode(node_id), false /* increment */, tenant_isolation_enabled_,
+          /*emit_detailed_stats=*/!skip_detailed_stats_fds_.contains(fd));
+    }
 
     fd_to_event_map_.erase(fd);
     fd_to_timer_map_.erase(fd);
     fd_to_ping_send_timer_map_.erase(fd);
+    fd_to_ping_interval_map_.erase(fd);
 
     // Update the cx_idle_expire_time_ histogram with this info.
     auto start_time = findStartTime(fd);
@@ -746,7 +762,14 @@ void UpstreamSocketManager::sendPingForConnection(int fd) {
   auto buffer = ::Envoy::Extensions::Bootstrap::ReverseConnection::ReverseConnectionUtility::
       createPingResponse();
 
-  auto ping_response_timeout = ping_interval_ / 2;
+  auto interval_it = fd_to_ping_interval_map_.find(fd);
+  if (interval_it == fd_to_ping_interval_map_.end()) {
+    IS_ENVOY_BUG(fmt::format("reverse_tunnel: no ping interval for fd {}", fd));
+    markSocketDead(fd);
+    return;
+  }
+  const auto ping_response_timeout =
+      std::max(std::chrono::milliseconds(1), interval_it->second / 2);
   fd_to_timer_map_[fd]->enableTimer(ping_response_timeout);
 
   while (buffer->length() > 0) {
@@ -823,18 +846,26 @@ void UpstreamSocketManager::onPingMiss(const int fd, const bool unexpected_data)
   }
 }
 
-uint64_t UpstreamSocketManager::pingIntervalWithJitterMs() {
+uint64_t UpstreamSocketManager::pingIntervalWithJitterMs(std::chrono::milliseconds ping_interval) {
   // 15% upward jitter, matching the HTTP/2 keepalive pattern.
   constexpr uint64_t jitter_percent = 15;
-  const uint64_t interval_ms = static_cast<uint64_t>(ping_interval_.count()) * 1000;
+  const uint64_t interval_ms = static_cast<uint64_t>(std::max<int64_t>(1, ping_interval.count()));
   return ReverseConnectionUtility::addJitter(interval_ms, jitter_percent, *random_generator_);
 }
 
 void UpstreamSocketManager::rearmPingSendTimer(int fd) {
   auto send_it = fd_to_ping_send_timer_map_.find(fd);
-  if (send_it != fd_to_ping_send_timer_map_.end()) {
-    send_it->second->enableTimer(std::chrono::milliseconds(pingIntervalWithJitterMs()));
+  if (send_it == fd_to_ping_send_timer_map_.end()) {
+    return;
   }
+  auto interval_it = fd_to_ping_interval_map_.find(fd);
+  if (interval_it == fd_to_ping_interval_map_.end()) {
+    IS_ENVOY_BUG(fmt::format("reverse_tunnel: no ping interval for fd {}", fd));
+    markSocketDead(fd);
+    return;
+  }
+  send_it->second->enableTimer(
+      std::chrono::milliseconds(pingIntervalWithJitterMs(interval_it->second)));
 }
 
 UpstreamSocketManager::~UpstreamSocketManager() {
@@ -867,6 +898,7 @@ UpstreamSocketManager::~UpstreamSocketManager() {
   }
   fd_to_ping_send_timer_map_.clear();
   skip_detailed_stats_fds_.clear();
+  fd_to_ping_interval_map_.clear();
 
   // Emit any deferred close logs before tearing down. If a lifecycle filter never reported
   // a close reason (e.g., connection destroyed without firing callbacks), we emit the

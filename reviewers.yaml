@@ -1,3 +1,7 @@
+# As OWNERS.md has them, which the PR notifier checks: its maintainers are `maintainer`, and
+# those only of /mobile are `mobile-maintainer`. Only those with a Slack id are notified.
+abeyad:
+  mobile-maintainer: true
 agrawroh:
   maintainer: true
   slack: U025KC9D7T5
@@ -14,7 +18,7 @@ daixiang0:
   first-pass: true
   slack: U020CJG6UU8
 danzh2010:
-  maintainer: true
+  mobile-maintainer: true
   slack: UDR2MA31P
 ggreenway:
   maintainer: true
