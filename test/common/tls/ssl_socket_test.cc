@@ -11536,6 +11536,8 @@ TEST_P(SslCloseNotifyDrainTimeoutTest, PeerSilentConnectionStaysOpenWithoutKnob)
     server_connection_->readDisable(false);
   }
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+}
+
 // A TLS socket that the kernel aborted, such as by SOCK_DESTROY or bpf_sock_destroy(), fails its
 // read with ECONNABORTED, and it reports a reset like ECONNRESET.
 class SslSocketConnectionAbortedTest : public SslSocketTest {
