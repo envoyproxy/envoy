@@ -194,16 +194,16 @@ TEST_F(RedisCallNullVmTest, ResultDeliveredToNonRootContextUsesDefaultNoOpHandle
   auto* upstream_callbacks = startCallAndConnect(kCluster, {"PING"}, &result_buffer);
   ASSERT_NE(upstream_callbacks, nullptr);
 
-  // Real redis_call() callers only have current_context_ set for the duration of the
-  // synchronous foreign-function call above; clear it before the asynchronous delivery below,
-  // the same way control would have returned out of that call in production. Otherwise
-  // finishRedisCall() (see its current_context_ check) wrongly thinks it's still reentrantly
-  // nested inside stream_context's own VM call, and defers itself via
-  // Wasm::addAfterVmCallAction() -- a queue owned by the whole Wasm instance, not by
-  // stream_context -- capturing a raw stream_context pointer that outlives stream_context
-  // itself (destroyed at the end of this test), and is only run later during this fixture's
-  // teardown, on an already-dangling pointer.
-  proxy_wasm::current_context_ = root_context_;
+  // Real redis_call() callers only have current_context_ set (non-null) for the duration of the
+  // synchronous foreign-function call above; it reverts to nullptr once that call returns, same
+  // as in production, before the asynchronous delivery below runs. Otherwise finishRedisCall()
+  // (see its `current_context_ != nullptr` reentrancy check) wrongly thinks it's still
+  // reentrantly nested inside some VM call, and defers itself via
+  // Wasm::addAfterVmCallAction() -- a queue owned by the whole Wasm instance -- capturing a raw
+  // stream_context pointer (the call's actual owner, regardless of what current_context_ points
+  // to) that outlives stream_context itself (destroyed at the end of this test), and is only run
+  // later during this fixture's teardown, on an already-dangling pointer.
+  proxy_wasm::current_context_ = nullptr;
 
   // No log_ expectation: EnvoyContextBase::onRedisCallResult()'s default body is empty, so the
   // module never logs anything for this delivery.
