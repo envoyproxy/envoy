@@ -11,6 +11,7 @@
 #include "source/common/common/hex.h"
 #include "source/common/tracing/common_values.h"
 #include "source/common/tracing/trace_context_impl.h"
+#include "source/common/tracing/tracer_impl.h"
 #include "source/common/version/version.h"
 #include "source/extensions/tracers/opentelemetry/b3_span_context.h"
 #include "source/extensions/tracers/opentelemetry/otlp_utils.h"
@@ -42,7 +43,7 @@ const Tracing::TraceContextHandler& traceStateHeader() {
   CONSTRUCT_ON_FIRST_USE(Tracing::TraceContextHandler, "tracestate");
 }
 
-void callSampler(SamplerSharedPtr sampler, const StreamInfo::StreamInfo& stream_info,
+void callSampler(const SamplerSharedPtr& sampler, const StreamInfo::StreamInfo& stream_info,
                  const std::optional<SpanContext> span_context, Span& new_span,
                  const std::string& operation_name,
                  OptRef<const Tracing::TraceContext> trace_context) {
@@ -56,7 +57,7 @@ void callSampler(SamplerSharedPtr sampler, const StreamInfo::StreamInfo& stream_
 
   if (sampling_result.attributes) {
     for (auto const& attribute : *sampling_result.attributes) {
-      new_span.setAttribute(attribute.first, attribute.second);
+      new_span.setSamplerAttribute(attribute.first, attribute.second);
     }
   }
   if (!sampling_result.tracestate.empty()) {
@@ -101,12 +102,32 @@ void Span::updateParent(const Tracing::TraceContext& trace_context, bool preserv
   setParentContextIsRemote(context->isRemote());
   setTraceId(context->traceId());
   setParentId(context->spanId());
+  setTracestate("");
 
-  // Replace the span's tracestate with the incoming context's tracestate, if
-  // it's non-empty. This might clobber the sampler-selected tracestate.
+  // Don't let a route refresh reset the sampled flag. See
+  // `ConnectionManagerImpl::ActiveStream::refreshTracing()`.
+  disableLocalDecision();
+
+  const Tracing::Decision tracing_decision =
+      Tracing::TracerUtility::shouldTraceRequest(stream_info_);
+
+  // Resample now that we have the correct trace context.
+  if (parent_tracer_.sampler() != nullptr) {
+    ENVOY_LOG(debug, "Resampling in updateParent");
+    clearSamplerAttributes();
+    callSampler(parent_tracer_.sampler(), stream_info_,
+                /*span_context=*/*context,
+                /*new_span=*/*this, std::string(name()), trace_context);
+    if (!tracing_decision.traced) {
+      setSampled(false);
+    }
+    return;
+  }
+
   if (!context->tracestate().empty()) {
     setTracestate(context->tracestate());
   }
+  setSampled(tracing_decision.traced && context->sampled());
 }
 
 void Span::finishSpan() {
@@ -193,6 +214,21 @@ void Span::setAttribute(absl::string_view name, const OTelAttribute& attribute_v
   key_value.set_key(std::string{name});
   *key_value.mutable_value() = value_proto;
   *span_.add_attributes() = key_value;
+}
+
+void Span::setSamplerAttribute(absl::string_view name, const OTelAttribute& value) {
+  setAttribute(name, value);
+  sampler_attribute_keys_.emplace(name);
+}
+
+void Span::clearSamplerAttributes() {
+  auto* attributes = span_.mutable_attributes();
+  attributes->erase(std::remove_if(attributes->begin(), attributes->end(),
+                                   [this](const opentelemetry::proto::common::v1::KeyValue& kv) {
+                                     return sampler_attribute_keys_.contains(kv.key());
+                                   }),
+                    attributes->end());
+  sampler_attribute_keys_.clear();
 }
 
 ::opentelemetry::proto::trace::v1::Status_StatusCode

@@ -10,6 +10,7 @@
 #include "source/common/http/utility.h"
 #include "source/common/network/socket_option_impl.h"
 #include "source/common/router/string_accessor_impl.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/tracing/null_span_impl.h"
 #include "source/common/tracing/tracer_impl.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
@@ -17,14 +18,40 @@
 #include "source/extensions/dynamic_modules/abi_conversions.h"
 #include "source/extensions/filters/http/dynamic_modules/filter.h"
 
-namespace Envoy {
-namespace Extensions {
-namespace DynamicModules {
-namespace HttpFilters {
-
-using Envoy::Extensions::DynamicModules::MetricRegistry;
+// NOLINT(namespace-envoy)
 
 namespace {
+
+using Envoy::enumToInt;
+using Envoy::OptRef;
+using Envoy::Extensions::DynamicModules::ContextAccessor;
+using Envoy::Extensions::DynamicModules::HeadersMapOptConstRef;
+using Envoy::Extensions::DynamicModules::narrowToInt;
+using Envoy::Extensions::DynamicModules::HttpFilters::DynamicModuleHttpFilter;
+using Envoy::Extensions::DynamicModules::HttpFilters::DynamicModuleHttpFilterConfig;
+using Envoy::Extensions::DynamicModules::HttpFilters::DynamicModuleHttpFilterConfigScheduler;
+using Envoy::Extensions::DynamicModules::HttpFilters::DynamicModuleHttpFilterConfigSharedPtr;
+using Envoy::Extensions::DynamicModules::HttpFilters::DynamicModuleHttpFilterScheduler;
+using Envoy::Extensions::DynamicModules::HttpFilters::DynamicModuleHttpPerRouteFilterConfig;
+using Envoy::Http::RequestHeaderMapImpl;
+using Envoy::Http::RequestHeaderMapOptRef;
+using Envoy::Http::RequestTrailerMapImpl;
+using Envoy::Http::ResponseHeaderMap;
+using Envoy::Http::ResponseHeaderMapImpl;
+using Envoy::Http::ResponseTrailerMapImpl;
+namespace Buffer = Envoy::Buffer;
+namespace Grpc = Envoy::Grpc;
+namespace Http = Envoy::Http;
+namespace Network = Envoy::Network;
+namespace Protobuf = Envoy::Protobuf;
+namespace Router = Envoy::Router;
+namespace Ssl = Envoy::Ssl;
+namespace Stats = Envoy::Stats;
+namespace StreamInfo = Envoy::StreamInfo;
+namespace Tracing = Envoy::Tracing;
+namespace Upstream = Envoy::Upstream;
+
+using Envoy::Extensions::DynamicModules::MetricRegistry;
 
 void bodyBufferToModule(const Buffer::Instance& buffer,
                         envoy_dynamic_module_type_envoy_buffer* result_buffer_vector) {
@@ -50,6 +77,11 @@ static Stats::StatNameTagVector buildTagsForModuleMetric(
     tags.push_back(Stats::StatNameTag(label_names[i], label_value));
   }
   return tags;
+}
+
+bool skipEmptyBufferedAppend() {
+  return ENVOY_RUNTIME_FEATURE_ENABLED(
+      "envoy.reloadable_features.dynamic_modules_skip_empty_buffered_append");
 }
 
 // Converts a module owned buffer to a string view, tolerating the null buffer that a module passes
@@ -1028,6 +1060,12 @@ bool envoy_dynamic_module_callback_http_filter_config_get_generic_secret(
   return secretToModuleBuffer(filter_config->getGenericSecretById(id), result);
 }
 
+bool envoy_dynamic_module_callback_http_filter_config_disable_hooks(
+    envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
+    uint64_t hooks) {
+  return static_cast<DynamicModuleHttpFilterConfig*>(filter_config_envoy_ptr)->disableHooks(hooks);
+}
+
 envoy_dynamic_module_type_load_shed_point_envoy_ptr
 envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
@@ -1236,6 +1274,16 @@ bool envoy_dynamic_module_callback_http_append_body(
     if (filter->decoder_callbacks_ == nullptr) {
       return false;
     }
+    // Adding data outside a data callback, or past the buffer limit, makes the filter manager send
+    // a local reply.
+    if (filter->streamControlBlocked("append_body")) {
+      return false;
+    }
+    // Adding even an empty buffer creates the buffered body, and the filter manager then gives a
+    // header-only request a body, so there is nothing to do for empty data.
+    if (data_view.empty() && skipEmptyBufferedAppend()) {
+      return true;
+    }
     if (auto buffer = filter->decoder_callbacks_->decodingBuffer(); buffer != nullptr) {
       filter->decoder_callbacks_->modifyDecodingBuffer(
           [data_view](Buffer::Instance& buffer) { buffer.add(data_view); });
@@ -1256,6 +1304,15 @@ bool envoy_dynamic_module_callback_http_append_body(
   case envoy_dynamic_module_type_http_body_type_BufferedResponseBody: {
     if (filter->encoder_callbacks_ == nullptr) {
       return false;
+    }
+    // Adding data outside a data callback, or past the buffer limit, makes the filter manager send
+    // a local reply.
+    if (filter->streamControlBlocked("append_body")) {
+      return false;
+    }
+    // As for the request body, an empty buffer would give a header-only response a body.
+    if (data_view.empty() && skipEmptyBufferedAppend()) {
+      return true;
     }
     if (auto buffer = filter->encoder_callbacks_->encodingBuffer(); buffer != nullptr) {
       filter->encoder_callbacks_->modifyEncodingBuffer(
@@ -2599,7 +2656,7 @@ envoy_dynamic_module_type_http_filter_scheduler_module_ptr
 envoy_dynamic_module_callback_http_filter_scheduler_new(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr) {
   auto filter = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr);
-  return new DynamicModuleHttpFilterScheduler(filter->schedulerTarget());
+  return new DynamicModuleHttpFilterScheduler(filter->ensureSchedulerTarget());
 }
 
 void envoy_dynamic_module_callback_http_filter_scheduler_delete(
@@ -2905,6 +2962,14 @@ bool envoy_dynamic_module_callback_http_span_get_span_id(
   return true;
 }
 
+bool envoy_dynamic_module_callback_http_span_is_sampled(
+    envoy_dynamic_module_type_span_envoy_ptr span_ptr) {
+  if (span_ptr == nullptr) {
+    return false;
+  }
+  return static_cast<Tracing::Span*>(span_ptr)->exportedSpan();
+}
+
 envoy_dynamic_module_type_child_span_module_ptr envoy_dynamic_module_callback_http_span_spawn_child(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_span_envoy_ptr span_ptr,
@@ -3145,7 +3210,7 @@ void envoy_dynamic_module_callback_http_filter_reset_stream(
     envoy_dynamic_module_type_http_filter_stream_reset_reason reason,
     envoy_dynamic_module_type_module_buffer details) {
   auto* filter = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr);
-  if (filter->decoder_callbacks_ == nullptr) {
+  if (filter->decoder_callbacks_ == nullptr || filter->streamControlBlocked("reset_stream")) {
     return;
   }
   Http::StreamResetReason envoy_reason;
@@ -3170,7 +3235,10 @@ void envoy_dynamic_module_callback_http_filter_reset_stream(
 void envoy_dynamic_module_callback_http_filter_send_go_away_and_close(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, bool graceful) {
   auto* filter = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr);
-  if (filter->decoder_callbacks_ == nullptr) {
+  // A graceful go away only starts a drain. An immediate one closes the connection, which resets
+  // every stream on it, the one whose hook is running included.
+  if (filter->decoder_callbacks_ == nullptr ||
+      (!graceful && filter->streamControlBlocked("send_go_away"))) {
     return;
   }
   filter->decoder_callbacks_->sendGoAwayAndClose(graceful);
@@ -3180,7 +3248,7 @@ bool envoy_dynamic_module_callback_http_filter_recreate_stream(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_http_header* headers, size_t headers_size) {
   auto* filter = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr);
-  if (filter->decoder_callbacks_ == nullptr) {
+  if (filter->decoder_callbacks_ == nullptr || filter->streamControlBlocked("recreate_stream")) {
     return false;
   }
 
@@ -3225,7 +3293,3 @@ void envoy_dynamic_module_callback_http_drain_connection_upon_completion(
 }
 
 } // extern "C"
-} // namespace HttpFilters
-} // namespace DynamicModules
-} // namespace Extensions
-} // namespace Envoy

@@ -652,5 +652,45 @@ TEST_P(QuicMtlsIntegrationTest, MtlsResumptionRefusedButRequestSucceedsWhenCertR
   codec_client_->close();
 }
 
+// The listener's TLS handshake stats count the client certificate of QUIC mTLS connections. The
+// resumed connection receives no certificate, but reports the one of the session it resumes, like
+// a TCP TLS connection does.
+TEST_P(QuicMtlsIntegrationTest, TlsHandshakeStatsWithClientCertificate) {
+  concurrency_ = 1;
+  setupServerWithClientCertValidation("cacert.pem", "servercert.pem", "serverkey.pem",
+                                      /*require_client_cert=*/true, /*accept_untrusted=*/false,
+                                      /*enable_resumption=*/true);
+  initialize();
+
+  establishAndResumeMtlsSession();
+
+  test_server_->waitForCounter(listenerStatPrefix("ssl.handshake"), testing::Eq(2u));
+  EXPECT_EQ(1u, test_server_->counter(listenerStatPrefix("ssl.session_reused"))->value());
+  EXPECT_EQ(0u, test_server_->counter(listenerStatPrefix("ssl.no_certificate"))->value());
+  // The client certificate is RSA, so the client signs the handshake with `rsa_pss_rsae_sha256`.
+  // As with the certificate, the resumed connection reports the signature of the session it
+  // resumes.
+  Stats::CounterSharedPtr sigalgs =
+      test_server_->counter(listenerStatPrefix("ssl.sigalgs.rsa_pss_rsae_sha256"));
+  ASSERT_NE(nullptr, sigalgs);
+  EXPECT_EQ(2u, sigalgs->value());
+}
+
+// A client that is asked for an optional certificate and sends none counts in the listener's
+// `no_certificate` stat.
+TEST_P(QuicMtlsIntegrationTest, TlsHandshakeStatsOptionalClientCertAbsent) {
+  setupServerWithClientCertValidation("cacert.pem", "servercert.pem", "serverkey.pem",
+                                      /*require_client_cert=*/false);
+  ssl_client_option_.no_cert_ = true;
+  initialize();
+
+  sendRequestAndExpectSuccess();
+  codec_client_->close();
+
+  test_server_->waitForCounter(listenerStatPrefix("ssl.handshake"), testing::Eq(1u));
+  EXPECT_EQ(1u, test_server_->counter(listenerStatPrefix("ssl.no_certificate"))->value());
+  EXPECT_EQ(nullptr, test_server_->counter(listenerStatPrefix("ssl.sigalgs.rsa_pss_rsae_sha256")));
+}
+
 } // namespace Quic
 } // namespace Envoy

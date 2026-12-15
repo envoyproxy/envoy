@@ -541,10 +541,9 @@ TEST_F(AsyncClientImplTest, OngoingRequestWithWatermarking) {
   request->sendData(empty, true);
 
   ResponseHeaderMapPtr response_headers(new TestResponseHeaderMapImpl{{":status", "200"}});
-  // On request end, we expect to run the low watermark callbacks and remove the
-  // downstream watermark callbacks.
+  // On request end, we expect to run the low watermark callbacks. Downstream watermark callbacks
+  // were never added because onPoolReady ran before setWatermarkCallbacks.
   EXPECT_CALL(watermark_callbacks, onSidestreamBelowLowWatermark());
-  EXPECT_CALL(watermark_callbacks, removeDownstreamWatermarkCallbacks(_));
   response_decoder_->decodeHeaders(std::move(response_headers), true);
 }
 
@@ -587,10 +586,7 @@ TEST_F(AsyncClientImplTest, OngoingRequestWithWatermarkingAndReset) {
   EXPECT_CALL(watermark_callbacks, onSidestreamAboveHighWatermark());
   dynamic_cast<MockStream&>(stream_encoder_.getStream()).runHighWatermarkCallbacks();
 
-  // Reset the stream, which will call the low watermark callbacks and remove
-  // the downstream watermark callbacks.
   EXPECT_CALL(watermark_callbacks, onSidestreamBelowLowWatermark());
-  EXPECT_CALL(watermark_callbacks, removeDownstreamWatermarkCallbacks(_));
   expectSuccess(request, 503);
   stream_encoder_.getStream().resetStream(StreamResetReason::RemoteReset);
 }
@@ -2450,6 +2446,61 @@ TEST_F(AsyncClientImplTest, RemoveWatermarkCallbacks) {
   EXPECT_CALL(stream_callbacks_, onReset());
 }
 
+// Verify that AsyncStreamImpl forwards downstream watermark registration and removal directly.
+TEST_F(AsyncClientImplTest, DownstreamWatermarkCallbacksDirectForwarding) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.async_client_downstream_flow_control2", "true"}});
+
+  StrictMock<MockSidestreamWatermarkCallbacks> sidestream_watermark_callbacks;
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  stream->setWatermarkCallbacks(sidestream_watermark_callbacks);
+  stream->sendHeaders(headers_, false);
+
+  StrictMock<MockDownstreamWatermarkCallbacks> downstream_watermark_callbacks;
+  Http::StreamDecoderFilterCallbacks* filter_callbacks =
+      dynamic_cast<Http::AsyncStreamImpl*>(stream);
+
+  EXPECT_CALL(sidestream_watermark_callbacks,
+              addDownstreamWatermarkCallbacks(testing::Ref(downstream_watermark_callbacks)));
+  filter_callbacks->addDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+
+  EXPECT_CALL(sidestream_watermark_callbacks,
+              removeDownstreamWatermarkCallbacks(testing::Ref(downstream_watermark_callbacks)));
+  stream->removeWatermarkCallbacks();
+
+  // Subsequent teardown removal after removeWatermarkCallbacks() is a no-op.
+  filter_callbacks->removeDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+  EXPECT_CALL(stream_callbacks_, onReset());
+}
+
+// Verify flipping async_client_downstream_flow_control2 off mid-stream still unregisters cleanly.
+TEST_F(AsyncClientImplTest, RemoveDownstreamWatermarkCallbacksAfterRuntimeFlagFlippedOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.async_client_downstream_flow_control2", "true"}});
+
+  StrictMock<MockSidestreamWatermarkCallbacks> sidestream_watermark_callbacks;
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  stream->setWatermarkCallbacks(sidestream_watermark_callbacks);
+  stream->sendHeaders(headers_, false);
+
+  StrictMock<MockDownstreamWatermarkCallbacks> downstream_watermark_callbacks;
+  Http::StreamDecoderFilterCallbacks* filter_callbacks =
+      dynamic_cast<Http::AsyncStreamImpl*>(stream);
+
+  EXPECT_CALL(sidestream_watermark_callbacks, addDownstreamWatermarkCallbacks(_));
+  filter_callbacks->addDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+
+  // Flip flag off mid-stream.
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.async_client_downstream_flow_control2", "false"}});
+
+  EXPECT_CALL(sidestream_watermark_callbacks, removeDownstreamWatermarkCallbacks(_));
+  filter_callbacks->removeDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+  EXPECT_CALL(stream_callbacks_, onReset());
+}
+
 TEST_F(AsyncClientImplTest, RdsGettersTest) {
   AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
   stream->sendHeaders(headers_, false);
@@ -2560,6 +2611,103 @@ TEST_F(AsyncClientImplTest, MetadataMatchCriteriaWithValidRouteEntry) {
             dynamic_cast<const StreamInfo::StreamInfo*>(&parent_stream_info));
   EXPECT_EQ(stream->streamInfo().route()->routeEntry()->metadataMatchCriteria(),
             metadata_criteria.get());
+}
+
+TEST_F(AsyncClientImplTest, StreamOptionsProtocol) {
+  AsyncClient::Stream* stream = client_.start(
+      stream_callbacks_, AsyncClient::StreamOptions().setProtocol(Http::Protocol::Http2));
+  EXPECT_EQ(stream->streamInfo().protocol(), Http::Protocol::Http2);
+
+  EXPECT_CALL(stream_callbacks_, onReset());
+}
+
+TEST_F(AsyncClientImplTest, StreamOptionsEquality) {
+  AsyncClient::StreamOptions opts1;
+  AsyncClient::StreamOptions opts2;
+  EXPECT_EQ(opts1, opts2);
+
+  opts1.setProtocol(Http::Protocol::Http2);
+  EXPECT_NE(opts1, opts2);
+
+  opts2.setProtocol(Http::Protocol::Http2);
+  EXPECT_EQ(opts1, opts2);
+}
+
+TEST_F(AsyncClientImplTest, GrpcStreamSetsHttp2Protocol) {
+  Buffer::InstancePtr body{new Buffer::OwnedImpl("test body")};
+
+  EXPECT_CALL(cm_.thread_local_cluster_,
+              httpConnPool(_, _, Eq(std::make_optional(Http::Protocol::Http2)), _));
+
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce(
+          [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
+              const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
+            callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
+                                  stream_info_, {});
+            response_decoder_ = &decoder;
+            return nullptr;
+          });
+
+  TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  headers.setContentType("application/grpc");
+
+  EXPECT_CALL(stream_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferEqual(body.get()), true));
+
+  expectResponseHeaders(stream_callbacks_, 200, false);
+  EXPECT_CALL(stream_callbacks_, onData(BufferEqual(body.get()), true));
+  EXPECT_CALL(stream_callbacks_, onComplete());
+
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  EXPECT_EQ(stream->streamInfo().protocol(), Http::Protocol::Http11);
+
+  stream->sendHeaders(headers, false);
+  EXPECT_EQ(stream->streamInfo().protocol(), Http::Protocol::Http2);
+  stream->sendData(*body, true);
+
+  response_decoder_->decodeHeaders(
+      ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "200"}}), false);
+  response_decoder_->decodeData(*body, true);
+}
+
+TEST_F(AsyncClientImplTest, NonGrpcStreamRetainsHttp11Protocol) {
+  Buffer::InstancePtr body{new Buffer::OwnedImpl("test body")};
+
+  EXPECT_CALL(cm_.thread_local_cluster_,
+              httpConnPool(_, _, Eq(std::make_optional(Http::Protocol::Http11)), _));
+
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce(
+          [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
+              const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
+            callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
+                                  stream_info_, {});
+            response_decoder_ = &decoder;
+            return nullptr;
+          });
+
+  TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+
+  EXPECT_CALL(stream_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferEqual(body.get()), true));
+
+  expectResponseHeaders(stream_callbacks_, 200, false);
+  EXPECT_CALL(stream_callbacks_, onData(BufferEqual(body.get()), true));
+  EXPECT_CALL(stream_callbacks_, onComplete());
+
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  EXPECT_EQ(stream->streamInfo().protocol(), Http::Protocol::Http11);
+
+  stream->sendHeaders(headers, false);
+  EXPECT_EQ(stream->streamInfo().protocol(), Http::Protocol::Http11);
+  stream->sendData(*body, true);
+
+  response_decoder_->decodeHeaders(
+      ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "200"}}), false);
+  response_decoder_->decodeData(*body, true);
 }
 
 } // namespace

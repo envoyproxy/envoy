@@ -37,6 +37,7 @@
 #include "test/mocks/upstream/thread_local_cluster.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/struct_matchers.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "absl/synchronization/mutex.h"
@@ -3123,6 +3124,110 @@ TEST(ABIImpl, BufferedResponseBody) {
             4);
 }
 
+// Adding an empty buffer creates the buffered body, and the filter manager then turns a header-only
+// request or response into one with an empty body. So an empty append to a buffered body that does
+// not exist yet must not add data, while a non-empty append still does.
+TEST(ABIImpl, BufferedBodyEmptyAppendAddsNoBody) {
+  Stats::TestUtil::TestStore stats_store;
+  Stats::TestUtil::TestScope stats_scope{"", stats_store};
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  auto filter_config = std::make_shared<DynamicModuleHttpFilterConfig>(
+      "some_name", "some_config", DefaultMetricsNamespace, nullptr, stats_scope, context);
+  DynamicModuleHttpFilter filter{filter_config, stats_scope.symbolTable(), 0};
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
+  NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  EXPECT_CALL(decoder_callbacks, streamInfo()).WillRepeatedly(testing::ReturnRef(stream_info));
+  EXPECT_CALL(encoder_callbacks, streamInfo()).WillRepeatedly(testing::ReturnRef(stream_info));
+  filter.setDecoderFilterCallbacks(decoder_callbacks);
+  filter.setEncoderFilterCallbacks(encoder_callbacks);
+  EXPECT_CALL(decoder_callbacks, decodingBuffer()).WillRepeatedly(testing::ReturnNull());
+  EXPECT_CALL(encoder_callbacks, encodingBuffer()).WillRepeatedly(testing::ReturnNull());
+
+  const std::string empty;
+  EXPECT_CALL(decoder_callbacks, addDecodedData(_, _)).Times(0);
+  EXPECT_CALL(encoder_callbacks, addEncodedData(_, _)).Times(0);
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedRequestBody, {nullptr, 0}));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedRequestBody,
+      {empty.data(), empty.size()}));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedResponseBody, {nullptr, 0}));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedResponseBody,
+      {empty.data(), empty.size()}));
+  testing::Mock::VerifyAndClearExpectations(&decoder_callbacks);
+  testing::Mock::VerifyAndClearExpectations(&encoder_callbacks);
+
+  // An empty append to a body that is buffered already leaves it as it is.
+  Buffer::OwnedImpl decoding_buffer("req");
+  Buffer::OwnedImpl encoding_buffer("resp");
+  EXPECT_CALL(decoder_callbacks, decodingBuffer())
+      .WillRepeatedly(testing::Return(&decoding_buffer));
+  EXPECT_CALL(encoder_callbacks, encodingBuffer())
+      .WillRepeatedly(testing::Return(&encoding_buffer));
+  EXPECT_CALL(decoder_callbacks, modifyDecodingBuffer(_)).Times(0);
+  EXPECT_CALL(encoder_callbacks, modifyEncodingBuffer(_)).Times(0);
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedRequestBody, {nullptr, 0}));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedResponseBody, {nullptr, 0}));
+  EXPECT_EQ(decoding_buffer.toString(), "req");
+  EXPECT_EQ(encoding_buffer.toString(), "resp");
+  testing::Mock::VerifyAndClearExpectations(&decoder_callbacks);
+  testing::Mock::VerifyAndClearExpectations(&encoder_callbacks);
+
+  const std::string data = "foo";
+  EXPECT_CALL(decoder_callbacks, decodingBuffer()).WillRepeatedly(testing::ReturnNull());
+  EXPECT_CALL(encoder_callbacks, encodingBuffer()).WillRepeatedly(testing::ReturnNull());
+  EXPECT_CALL(decoder_callbacks, addDecodedData(_, true))
+      .WillOnce([&](Buffer::Instance& added, bool) { EXPECT_EQ(added.toString(), data); });
+  EXPECT_CALL(encoder_callbacks, addEncodedData(_, true))
+      .WillOnce([&](Buffer::Instance& added, bool) { EXPECT_EQ(added.toString(), data); });
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedRequestBody,
+      {data.data(), data.size()}));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedResponseBody,
+      {data.data(), data.size()}));
+
+  // Once the stream completed it takes no body changes, so an empty append still fails.
+  filter.onStreamComplete();
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedRequestBody, {nullptr, 0}));
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedResponseBody, {nullptr, 0}));
+}
+
+// With the runtime guard off, an empty append to a buffered body that does not exist yet still adds
+// an empty buffer, as before the guard.
+TEST(ABIImpl, BufferedBodyEmptyAppendWithTheGuardOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.dynamic_modules_skip_empty_buffered_append", "false"}});
+  Stats::SymbolTableImpl symbol_table;
+  DynamicModuleHttpFilter filter{nullptr, symbol_table, 0};
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
+  NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  EXPECT_CALL(decoder_callbacks, streamInfo()).WillRepeatedly(testing::ReturnRef(stream_info));
+  EXPECT_CALL(encoder_callbacks, streamInfo()).WillRepeatedly(testing::ReturnRef(stream_info));
+  filter.setDecoderFilterCallbacks(decoder_callbacks);
+  filter.setEncoderFilterCallbacks(encoder_callbacks);
+  EXPECT_CALL(decoder_callbacks, decodingBuffer()).WillRepeatedly(testing::ReturnNull());
+  EXPECT_CALL(encoder_callbacks, encodingBuffer()).WillRepeatedly(testing::ReturnNull());
+
+  EXPECT_CALL(decoder_callbacks, addDecodedData(_, true))
+      .WillOnce([](Buffer::Instance& added, bool) { EXPECT_EQ(0, added.length()); });
+  EXPECT_CALL(encoder_callbacks, addEncodedData(_, true))
+      .WillOnce([](Buffer::Instance& added, bool) { EXPECT_EQ(0, added.length()); });
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedRequestBody, {nullptr, 0}));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      &filter, envoy_dynamic_module_type_http_body_type_BufferedResponseBody, {nullptr, 0}));
+}
+
 // destroy() clears the stream callbacks before it hands the in-module filter to the dispatcher, so
 // every callback that needs them must be a no-op for the module hooks that still run in between.
 TEST(ABIImpl, StreamCallbacksAfterTeardown) {
@@ -4804,6 +4909,19 @@ TEST_F(DynamicModuleHttpFilterTest, SpanGetSpanId) {
   EXPECT_EQ(std::string(result.ptr, result.length), "span789");
 }
 
+TEST_F(DynamicModuleHttpFilterTest, SpanIsSampled) {
+  NiceMock<Tracing::MockSpan> mock_span;
+  EXPECT_CALL(decoder_callbacks_, activeSpan()).WillOnce(testing::ReturnRef(mock_span));
+
+  auto* span = envoy_dynamic_module_callback_http_get_active_span(filter_.get());
+  ASSERT_NE(span, nullptr);
+
+  EXPECT_CALL(mock_span, exportedSpan()).WillOnce(testing::Return(true));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_span_is_sampled(span));
+  EXPECT_CALL(mock_span, exportedSpan()).WillOnce(testing::Return(false));
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_span_is_sampled(span));
+}
+
 TEST_F(DynamicModuleHttpFilterTest, SpanSpawnChild) {
   NiceMock<Tracing::MockSpan> mock_span;
   NiceMock<Tracing::MockSpan>* child_span = new NiceMock<Tracing::MockSpan>();
@@ -4852,6 +4970,7 @@ TEST_F(DynamicModuleHttpFilterTest, TracingCallbacksWithNullSpan) {
       nullptr, {key.data(), key.size()}, &result));
   EXPECT_FALSE(envoy_dynamic_module_callback_http_span_get_trace_id(nullptr, &result));
   EXPECT_FALSE(envoy_dynamic_module_callback_http_span_get_span_id(nullptr, &result));
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_span_is_sampled(nullptr));
   EXPECT_EQ(envoy_dynamic_module_callback_http_span_spawn_child(nullptr, nullptr,
                                                                 {key.data(), key.size()}),
             nullptr);
@@ -5922,6 +6041,49 @@ TEST_F(DynamicModuleHttpFilterSchedulerTest,
   envoy_dynamic_module_callback_http_filter_scheduler_commit(scheduler, 123);
 
   envoy_dynamic_module_callback_http_filter_scheduler_delete(scheduler);
+}
+
+TEST_F(DynamicModuleHttpFilterSchedulerTest,
+       HttpFilterSchedulerCreatedBeforeDecoderCallbacksPostsOnceCallbacksAreSet) {
+  auto* scheduler = envoy_dynamic_module_callback_http_filter_scheduler_new(filterPtr());
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+
+  EXPECT_CALL(worker_thread_dispatcher_, post(_));
+  envoy_dynamic_module_callback_http_filter_scheduler_commit(scheduler, 123);
+
+  envoy_dynamic_module_callback_http_filter_scheduler_delete(scheduler);
+}
+
+TEST_F(DynamicModuleHttpFilterSchedulerTest, HttpFilterSchedulerCreatedAfterOnDestroyIsNoOp) {
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+  filter_->onDestroy();
+  auto* scheduler = envoy_dynamic_module_callback_http_filter_scheduler_new(filterPtr());
+  ASSERT_NE(nullptr, scheduler);
+
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).Times(0);
+  envoy_dynamic_module_callback_http_filter_scheduler_commit(scheduler, 123);
+
+  envoy_dynamic_module_callback_http_filter_scheduler_delete(scheduler);
+}
+
+TEST_F(DynamicModuleHttpFilterSchedulerTest, HttpFilterSchedulerTargetIsCreatedOnFirstScheduler) {
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+  EXPECT_EQ(nullptr, filter_->schedulerTargetForTest());
+
+  auto* scheduler = envoy_dynamic_module_callback_http_filter_scheduler_new(filterPtr());
+  const auto target = filter_->schedulerTargetForTest();
+  ASSERT_NE(nullptr, target);
+  auto* other_scheduler = envoy_dynamic_module_callback_http_filter_scheduler_new(filterPtr());
+  EXPECT_EQ(target, filter_->schedulerTargetForTest());
+
+  envoy_dynamic_module_callback_http_filter_scheduler_delete(scheduler);
+  envoy_dynamic_module_callback_http_filter_scheduler_delete(other_scheduler);
+}
+
+TEST_F(DynamicModuleHttpFilterSchedulerTest, HttpFilterWithoutSchedulerHasNoTarget) {
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+  filter_->onDestroy();
+  EXPECT_EQ(nullptr, filter_->schedulerTargetForTest());
 }
 
 // Verifies that the config scheduler `commit` posts to the main thread dispatcher.

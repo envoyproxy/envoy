@@ -12,6 +12,7 @@
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/network/transport_socket.h"
 #include "test/mocks/stream_info/mocks.h"
+#include "test/test_common/test_runtime.h"
 
 using testing::Return;
 using testing::ReturnRef;
@@ -1163,6 +1164,62 @@ TEST_F(MultiConnectionBaseImplTest, StartSecureTransport) {
   // Verify that startSecureTransport calls are delegated to the remaining connection.
   EXPECT_CALL(*createdConnections()[1], startSecureTransport()).WillOnce(Return(false));
   EXPECT_FALSE(impl_->startSecureTransport());
+}
+
+TEST_F(MultiConnectionBaseImplTest, StartSecureTransportRefusedWithDeferredWrites) {
+  setupMultiConnectionImpl(3);
+  startConnect();
+
+  Buffer::OwnedImpl data("clear-text");
+  impl_->write(data, false);
+  EXPECT_CALL(*createdConnections()[0], startSecureTransport()).Times(0);
+  EXPECT_FALSE(impl_->startSecureTransport());
+
+  EXPECT_CALL(*nextConnection(), startSecureTransport()).Times(0);
+  timeOutAndStartNextAttempt();
+  EXPECT_CALL(*createdConnections()[1], write(_, false))
+      .WillOnce([](Buffer::Instance& buffer, bool) {
+        EXPECT_EQ("clear-text", buffer.toString());
+        buffer.drain(buffer.length());
+      });
+  connectSecondAttempt();
+
+  EXPECT_CALL(*createdConnections()[1], startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(impl_->startSecureTransport());
+}
+
+TEST_F(MultiConnectionBaseImplTest, StartSecureTransportAgainWithDeferredWrites) {
+  setupMultiConnectionImpl(3);
+  startConnect();
+
+  EXPECT_CALL(*createdConnections()[0], startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(impl_->startSecureTransport());
+
+  EXPECT_CALL(*nextConnection(), startSecureTransport()).WillOnce(Return(true));
+  timeOutAndStartNextAttempt();
+
+  Buffer::OwnedImpl data("secure");
+  impl_->write(data, false);
+  EXPECT_EQ(0, data.length());
+  EXPECT_CALL(*createdConnections()[0], startSecureTransport()).WillOnce(Return(true));
+  EXPECT_CALL(*createdConnections()[1], startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(impl_->startSecureTransport());
+}
+
+TEST_F(MultiConnectionBaseImplTest, StartSecureTransportWithDeferredWritesAndGuardOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.flush_clear_text_before_secure_transport", "false"}});
+  setupMultiConnectionImpl(3);
+  startConnect();
+
+  Buffer::OwnedImpl data("clear-text");
+  impl_->write(data, false);
+  EXPECT_CALL(*createdConnections()[0], startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(impl_->startSecureTransport());
+
+  EXPECT_CALL(*nextConnection(), startSecureTransport()).WillOnce(Return(true));
+  timeOutAndStartNextAttempt();
 }
 
 TEST_F(MultiConnectionBaseImplTest, StartSecureTransportAfterConnect) {

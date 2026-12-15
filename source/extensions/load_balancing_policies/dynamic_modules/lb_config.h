@@ -103,7 +103,8 @@ public:
                   Http::RequestMessagePtr&& message, uint64_t timeout_milliseconds);
   void enableTimer(uint64_t interval_milliseconds);
   void disableTimer();
-  bool scheduleOnServerInitialized();
+  bool scheduleOnServerInitialized(envoy_dynamic_module_type_lb_config_init_mode mode);
+  bool signalInitComplete();
 
   // ----------------------------- Metrics Support -----------------------------
   // The shared registry holding all module-defined metrics.
@@ -147,7 +148,7 @@ public:
    */
   static absl::StatusOr<std::unique_ptr<TypedDynamicModuleLbConfig>>
   create(DynamicModuleLbConfigSharedPtr config,
-         Server::Configuration::ServerFactoryContext& server_context);
+         Server::Configuration::ServerFactoryContext& server_context, Init::Manager& init_manager);
 
   ~TypedDynamicModuleLbConfig() override;
 
@@ -157,14 +158,16 @@ public:
                   Http::RequestMessagePtr&& message, uint64_t timeout_milliseconds);
   void enableTimer(uint64_t interval_milliseconds);
   void disableTimer();
-  bool scheduleOnServerInitialized();
+  bool scheduleOnServerInitialized(envoy_dynamic_module_type_lb_config_init_mode mode);
+  bool signalInitComplete();
 
 private:
   TypedDynamicModuleLbConfig(DynamicModuleLbConfigSharedPtr config,
                              Server::Configuration::ServerFactoryContext& server_context);
 
   uint64_t getNextCalloutId() { return next_callout_id_++; }
-  void armServerInitializedHook();
+  void armServerInitializedHook(Init::Manager& init_manager);
+  void postInitTargetReady();
   void onTimer();
 
   /**
@@ -192,18 +195,26 @@ private:
     Event::Dispatcher& dispatcher_;
   };
 
+  enum class InitState {
+    Uninitialized,
+    Initializing,
+    Initialized,
+  };
+
   const DynamicModuleLbConfigSharedPtr config_;
   Server::Configuration::ServerFactoryContext& server_context_;
   Event::Dispatcher& dispatcher_;
   std::unique_ptr<Init::TargetImpl> init_target_;
-  bool server_initialized_requested_ = false;
-  bool server_initialized_armed_ = false;
+  bool server_initialized_armed_{false};
+  std::optional<envoy_dynamic_module_type_lb_config_init_mode> init_mode_;
+  InitState init_state_{InitState::Uninitialized};
+  std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
 
   Event::TimerPtr timer_;
   std::chrono::milliseconds timer_interval_{0};
-  bool timer_enabled_ = false;
+  bool timer_enabled_{false};
 
-  uint64_t next_callout_id_ = 1; // 0 is reserved as an invalid id.
+  uint64_t next_callout_id_{1}; // 0 is reserved as an invalid id.
   absl::flat_hash_map<uint64_t, std::unique_ptr<HttpCalloutCallback>> http_callouts_;
 };
 

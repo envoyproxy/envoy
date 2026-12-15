@@ -485,12 +485,107 @@ TEST_F(HttpTcpBridgeTerminalResponseTest, EncodeDataSendsTerminalTrailers) {
   bridge_->encodeData(data, false);
 }
 
-// A non terminal data send keeps the stream open, so it is applied inline during the hook.
+// A non terminal data send keeps the stream open, and it is applied once the hook returns like any
+// other send made during a hook.
 TEST_F(HttpTcpBridgeTerminalResponseTest, OnUpstreamDataSendsNonTerminalData) {
   EXPECT_CALL(mock_upstream_to_downstream_, decodeData(_, false));
 
   Buffer::OwnedImpl data("upstream response");
   bridge_->onUpstreamData(data, false);
+}
+
+// =============================================================================
+// HttpTcpBridge tests for the deferral of every response send made during a module hook.
+// =============================================================================
+
+class HttpTcpBridgeRetriableResponseTest : public HttpTcpBridgeTest {
+public:
+  HttpTcpBridgeRetriableResponseTest() { createBridge("upstream_bridge_retriable_response"); }
+};
+
+// The module sends non terminal 503 headers, a data chunk and the data that ends the stream from
+// on_upstream_data. All three reach the downstream in order with the status and the bytes the
+// module gave, which the order alone does not prove, since a send that ended the stream was
+// deferred before too.
+TEST_F(HttpTcpBridgeRetriableResponseTest, SendsMadeInAHookAreAppliedInOrder) {
+  testing::InSequence sequence;
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeHeaders(_, false))
+      .WillOnce(Invoke([](Envoy::Http::ResponseHeaderMapPtr&& headers, bool) {
+        EXPECT_EQ("503", headers->getStatusValue());
+      }));
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeData(_, false))
+      .WillOnce(Invoke([](Buffer::Instance& data, bool) { EXPECT_EQ("chunk", data.toString()); }));
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeData(_, true))
+      .WillOnce(Invoke([](Buffer::Instance& data, bool) { EXPECT_EQ("last", data.toString()); }));
+
+  Buffer::OwnedImpl data("upstream response");
+  bridge_->onUpstreamData(data, false);
+}
+
+// The router retries a 503 by resetting the stream and then destroying the bridge from inside
+// decodeHeaders. The module aborts when its destroy hook runs under on_upstream_data, so the test
+// passes only when the headers reach the router after the hook returned, and the sends that follow
+// the destroyed bridge are dropped.
+TEST_F(HttpTcpBridgeRetriableResponseTest, RouterDestroysTheBridgeOnlyAfterTheHookReturned) {
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeHeaders(_, false))
+      .WillOnce(Invoke([this](Envoy::Http::ResponseHeaderMapPtr&&, bool) {
+        bridge_->resetStream();
+        bridge_.reset();
+      }));
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeData(_, _)).Times(0);
+
+  Buffer::OwnedImpl data("upstream response");
+  bridge_->onUpstreamData(data, false);
+  EXPECT_EQ(nullptr, bridge_);
+}
+
+// The router may also discard the upstream request without destroying the bridge, which clears the
+// downstream handle through resetStream, and the sends still queued are dropped.
+TEST_F(HttpTcpBridgeRetriableResponseTest, SendsAreDroppedWhenTheRouterResetsTheStream) {
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeHeaders(_, false))
+      .WillOnce(
+          Invoke([this](Envoy::Http::ResponseHeaderMapPtr&&, bool) { bridge_->resetStream(); }));
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeData(_, _)).Times(0);
+
+  Buffer::OwnedImpl data("upstream response");
+  bridge_->onUpstreamData(data, false);
+}
+
+// A complete response sent from a hook is its headers and then its body, and a router that retries
+// the status destroys the bridge on the headers, so the body never reaches it.
+TEST_F(HttpTcpBridgeHeadersEndStreamTest, SendResponseInAHookStopsWhenTheRouterDestroysTheBridge) {
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeHeaders(_, false))
+      .WillOnce(Invoke([this](Envoy::Http::ResponseHeaderMapPtr&&, bool) { bridge_.reset(); }));
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeData(_, _)).Times(0);
+
+  Envoy::Http::TestRequestHeaderMapImpl headers{{":method", "GET"}, {":path", "/test"}};
+  EXPECT_OK(bridge_->encodeHeaders(headers, true));
+  EXPECT_EQ(nullptr, bridge_);
+}
+
+class HttpTcpBridgeSendAfterEndTest : public HttpTcpBridgeTest {
+public:
+  HttpTcpBridgeSendAfterEndTest() { createBridge("upstream_bridge_send_after_end"); }
+};
+
+// A send the module makes after it ended the response is dropped, so the router sees one response.
+TEST_F(HttpTcpBridgeSendAfterEndTest, SendsAfterTheResponseEndedAreDropped) {
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeHeaders(_, true));
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeData(_, _)).Times(0);
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeTrailers(_)).Times(0);
+
+  Buffer::OwnedImpl data("upstream response");
+  bridge_->onUpstreamData(data, false);
+}
+
+// A send_response outside a hook delivers its headers and its body one after the other, so a router
+// that destroys the bridge on the headers never receives the body.
+TEST_F(HttpTcpBridgeTest, SendResponseOutsideHookStopsWhenTheRouterDestroysTheBridge) {
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeHeaders(_, false))
+      .WillOnce(Invoke([this](Envoy::Http::ResponseHeaderMapPtr&&, bool) { bridge_.reset(); }));
+  EXPECT_CALL(mock_upstream_to_downstream_, decodeData(_, _)).Times(0);
+  bridge_->sendResponse(503, nullptr, 0, "body");
+  EXPECT_EQ(nullptr, bridge_);
 }
 
 // A send_response called outside a module hook is applied inline, since no hook borrow is live.

@@ -70,50 +70,13 @@ Security considerations
 Example configuration
 ---------------------
 
-.. code-block:: yaml
-
-  overload_manager:
-    refresh_interval: 0.001s
-    resource_monitors:
-    - name: envoy.resource_monitors.fixed_heap
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.resource_monitors.fixed_heap.v3.FixedHeapConfig
-        max_heap_size_bytes: 4294967296  # 4 GiB
-    loadshed_points:
-    # Less important traffic is shed first, so it gets the lower threshold.
-    - name: envoy.load_shed_points.priority.low
-      triggers:
-      - name: envoy.resource_monitors.fixed_heap
-        threshold: { value: 0.70 }
-    # The most critical traffic is shed last, only under severe pressure.
-    - name: envoy.load_shed_points.priority.high
-      triggers:
-      - name: envoy.resource_monitors.fixed_heap
-        threshold: { value: 0.90 }
-
-  static_resources:
-    listeners:
-    - name: listener_0
-      filter_chains:
-      - filters:
-        - name: envoy.filters.network.http_connection_manager
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
-            stat_prefix: ingress_http
-            http_filters:
-            - name: envoy.filters.http.priority_load_shed
-              typed_config:
-                "@type": type.googleapis.com/envoy.extensions.filters.http.priority_load_shed.v3.PriorityLoadShed
-                header_name: x-message-priority
-                buckets:
-                - value_range: { start: 0, end: 16 }
-                  load_shed_point: envoy.load_shed_points.priority.high
-                - value_range: { start: 16, end: 32 }
-                  load_shed_point: envoy.load_shed_points.priority.low
-                default_load_shed_point: envoy.load_shed_points.priority.low
-            - name: envoy.filters.http.router
-              typed_config:
-                "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+.. yamlinclude:: _include/priority-load-shed-filter.yaml
+    :emphasize:
+       overload_manager.loadshed_points
+       static_resources.listeners[name=listener_0]
+          filter_chains[0]
+          filters[name=envoy.filters.network.http_connection_manager]
+          typed_config.http_filters[name=envoy.filters.http.priority_load_shed]
 
 Statistics
 ----------

@@ -143,9 +143,7 @@ static_resources:
               socket_address:
                 address: 127.0.0.1
                 port_value: 4318
-    # OTLP request compression:
-    # The following snippet enables OTLP request compression when used over HTTP/1.1
-    # with protobuf or JSON payloads.
+    # OTLP request compression, over HTTP/1.1 with protobuf or JSON payloads:
     typed_extension_protocol_options:
       envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
         "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
