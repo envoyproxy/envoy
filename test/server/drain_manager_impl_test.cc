@@ -82,9 +82,10 @@ protected:
 TEST_F(DrainManagerImplTest, DoesNotPollParentByDefault) {
   DrainManagerImpl drain_manager(server_, envoy::config::listener::v3::Listener::DEFAULT,
                                  server_.dispatcher());
+  // Only the shutdown timer is created: there is no drain status timer.
+  EXPECT_CALL(server_.dispatcher_, createTimer_(_)).Times(0);
   Event::MockTimer* shutdown_timer = new Event::MockTimer(&server_.dispatcher_);
   EXPECT_CALL(*shutdown_timer, enableTimer(std::chrono::milliseconds(900000), _));
-  EXPECT_CALL(server_.hot_restart_, parentReadyToTerminate()).Times(0);
   drain_manager.startParentShutdownSequence();
 }
 

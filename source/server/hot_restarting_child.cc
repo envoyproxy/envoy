@@ -354,7 +354,9 @@ bool HotRestartingChild::parentReadyToTerminate() {
   HotRestartMessage wrapped_request;
   wrapped_request.mutable_request()->mutable_drain_status()->set_stop_udp_listeners(
       stop_udp_listeners);
-  if (!main_rpc_stream_.sendHotRestartMessage(parent_address_, wrapped_request)) {
+  // A parent that already exited must not take the child down with it.
+  if (!main_rpc_stream_.sendHotRestartMessage(parent_address_, wrapped_request,
+                                              /*allow_failure=*/true)) {
     onParentUnreachable("the drain status request could not be sent");
     return false;
   }

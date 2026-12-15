@@ -611,7 +611,8 @@ public:
 TEST_F(HotRestartingParentReadinessTest, WaitsForDrainAndConnections) {
   EXPECT_FALSE(readyToTerminate());
   hot_restarting_parent_.drainListeners();
-  EXPECT_TRUE(readyToTerminate());
+  EXPECT_FALSE(drainStatus().ready_to_terminate());
+  EXPECT_TRUE(drainStatus().ready_to_terminate());
   ON_CALL(server_.listener_manager_, numConnections()).WillByDefault(Return(1));
   EXPECT_FALSE(readyToTerminate());
   ON_CALL(server_.listener_manager_, numConnections()).WillByDefault(Return(0));
@@ -620,12 +621,6 @@ TEST_F(HotRestartingParentReadinessTest, WaitsForDrainAndConnections) {
   EXPECT_FALSE(readyToTerminate());
   connections_.dec();
   EXPECT_TRUE(readyToTerminate());
-}
-
-TEST_F(HotRestartingParentReadinessTest, WaitsForSecondReadyCheck) {
-  hot_restarting_parent_.drainListeners();
-  EXPECT_FALSE(drainStatus().ready_to_terminate());
-  EXPECT_TRUE(drainStatus().ready_to_terminate());
 }
 
 TEST_F(HotRestartingParentReadinessTest, WaitsForPendingWorkAndUdpForwarding) {

@@ -1283,7 +1283,7 @@ matcher:
 }
 
 // A hot restart parent waits for the filter's sessions to end before reporting it has drained.
-TEST_F(UdpProxyFilterTest, IsDrainedWithoutSessions) {
+TEST_F(UdpProxyFilterTest, IsDrainedTracksSessions) {
   setup(readConfig(R"EOF(
 stat_prefix: foo
 matcher:
