@@ -16,14 +16,16 @@ AsyncContextConfig::AsyncContextConfig(absl::string_view cert_name,
                                        Server::Configuration::ServerFactoryContext& factory_context,
                                        const envoy::config::core::v3::ConfigSource& config_source,
                                        OptRef<Init::Manager> init_manager, UpdateCb update_cb,
-                                       RemoveCb remove_cb)
+                                       RemoveCb remove_cb, FailureCb failure_cb)
     : factory_context_(factory_context), cert_name_(cert_name),
       cert_provider_(factory_context_.secretManager().findOrCreateTlsCertificateProvider(
           config_source, cert_name_, factory_context_, init_manager, false)),
       update_cb_(update_cb),
       update_cb_handle_(cert_provider_->addUpdateCallback([this]() { return loadCert(); })),
       remove_cb_(remove_cb), remove_cb_handle_(cert_provider_->addRemoveCallback(
-                                 [this]() { return remove_cb_(cert_name_); })) {}
+                                 [this]() { return remove_cb_(cert_name_); })),
+      failure_cb_(failure_cb), failure_cb_handle_(cert_provider_->addUpdateFailureCallback(
+                                   [this]() { failure_cb_(cert_name_); })) {}
 
 absl::Status AsyncContextConfig::loadCert() {
   // Called on main, possibly during the constructor.
@@ -98,7 +100,8 @@ void SecretManager::addCertificateConfig(absl::string_view secret_name, HandleSh
             -> absl::Status { return updateCertificate(secret_name, cert_config); },
         [this](absl::string_view secret_name) -> absl::Status {
           return removeCertificateConfig(secret_name);
-        });
+        },
+        [this](absl::string_view secret_name) { onCertificateFetchFailure(secret_name); });
     stats_->cert_requested_.inc();
     stats_->cert_active_.inc();
   }
@@ -156,6 +159,22 @@ absl::Status SecretManager::removeCertificateConfig(absl::string_view secret_nam
         }
       });
   return absl::OkStatus();
+}
+
+void SecretManager::onCertificateFetchFailure(absl::string_view secret_name) {
+  // Same as removeCertificateConfig(), the subscription cannot be removed during its callback.
+  factory_context_.mainThreadDispatcher().post(
+      [weak_this = std::weak_ptr<SecretManager>(shared_from_this()),
+       name = std::string(secret_name)] {
+        if (auto that = weak_this.lock(); that) {
+          auto it = that->cache_.find(name);
+          // Keep serving a certificate received before the failure.
+          if (it != that->cache_.end() && it->second.cert_context_ == nullptr) {
+            ENVOY_LOG(debug, "Failed to fetch certificate '{}'", name);
+            that->doRemoveCertificateConfig(name);
+          }
+        }
+      });
 }
 
 void SecretManager::doRemoveCertificateConfig(absl::string_view secret_name) {

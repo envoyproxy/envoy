@@ -173,6 +173,10 @@ public:
 
   void setConfigSource(envoy::config::core::v3::ConfigSource* config_source) {
     config_source->set_resource_api_version(envoy::config::core::v3::ApiVersion::V3);
+    if (initial_fetch_timeout_.count() > 0) {
+      *config_source->mutable_initial_fetch_timeout() =
+          Protobuf::util::TimeUtil::MillisecondsToDuration(initial_fetch_timeout_.count());
+    }
     auto* api_config_source = config_source->mutable_api_config_source();
     api_config_source->set_api_type(envoy::config::core::v3::ApiConfigSource::DELTA_GRPC);
     api_config_source->set_transport_api_version(envoy::config::core::v3::V3);
@@ -207,6 +211,7 @@ protected:
   const bool upstream_selector_;
   bool mtls_{false};
   bool validation_sds_{false};
+  std::chrono::milliseconds initial_fetch_timeout_{0};
   std::string filter_state_value_;
   // Certificate-level TLS parameters to attach to every certificate secret sent over SDS.
   std::optional<envoy::extensions::transport_sockets::tls::v3::TlsParameters> cert_tls_params_;
@@ -527,6 +532,22 @@ TEST_P(OnDemandIntegrationTest, BasicFail) {
   waitSendSdsResponse("server", "", true);
   conn->waitForDisconnect();
   test_server_->waitForGauge(onDemandStat("cert_active"), Eq(0));
+}
+
+// A pending connection fails when the secret is not received within the initial fetch timeout, and
+// the next connection subscribes again.
+TEST_P(OnDemandIntegrationTest, InitialFetchTimeout) {
+  initial_fetch_timeout_ = std::chrono::milliseconds(500);
+  setup();
+  for (uint32_t i = 1; i <= 2; i++) {
+    auto conn = createClientConnection();
+    if (upstream_selector_) {
+      conn->waitForUpstreamConnection();
+    }
+    waitCertsRequested(i);
+    conn->waitForDisconnect();
+    test_server_->waitForGauge(onDemandStat("cert_active"), Eq(0));
+  }
 }
 
 TEST_P(OnDemandIntegrationTest, TwoPendingConnections) {
