@@ -411,8 +411,9 @@ void SecretManager::addCertificateConfig(absl::string_view secret_name, HandleSh
   }
   END_TRY
   CATCH(const EnvoyException& e, {
-    ENVOY_LOG(warn, "Failed to start the certificate subscription for '{}': {}", secret_name,
-              e.what());
+    ENVOY_LOG_PERIODIC(warn, std::chrono::seconds(10),
+                       "Failed to start the certificate subscription for '{}': {}", secret_name,
+                       e.what());
     auto it = cache_.find(secret_name);
     ASSERT(it != cache_.end() && it->second->generation_ == generation &&
            it->second->cert_context_ == nullptr);

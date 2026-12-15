@@ -861,16 +861,13 @@ TEST_F(OnDemandSecretManagerTest, PrefetchSubscriptionFailureRollsBackEntry) {
           findOrCreateTlsCertificateProvider(_, std::string("second.com"), _, _, _))
       .WillByDefault(::testing::Throw(EnvoyException("provider creation failed")));
 
-  // The failed prefetch is rolled back like an on-demand fetch, and construction succeeds.
-  std::shared_ptr<SecretManager> secret_manager;
-  EXPECT_LOG_CONTAINS(
-      "warn",
-      "Failed to start the certificate subscription for 'second.com': provider creation failed",
-      secret_manager = std::make_shared<SecretManager>(
-          config, factory_context_,
-          [](Stats::Scope& scope, Server::Configuration::ServerFactoryContext&,
-             const Ssl::TlsCertificateConfig&,
-             absl::Status&) { return std::make_shared<FakeAsyncContext>(scope); }));
+  // The failed prefetch is rolled back like an on-demand fetch, and construction succeeds. The
+  // warning is rate limited process-wide, so the tests do not assert on it.
+  auto secret_manager = std::make_shared<SecretManager>(
+      config, factory_context_,
+      [](Stats::Scope& scope, Server::Configuration::ServerFactoryContext&,
+         const Ssl::TlsCertificateConfig&,
+         absl::Status&) { return std::make_shared<FakeAsyncContext>(scope); });
   EXPECT_EQ(2, counterValue("on_demand_secret.cert_requested"));
   EXPECT_EQ(1, gaugeValue("on_demand_secret.cert_active"));
   EXPECT_EQ(1, gaugeValue("on_demand_secret.cert_pending"));
@@ -929,10 +926,7 @@ TEST_F(OnDemandSecretManagerTest, OnDemandSubscriptionFailureRollsBackPendingEnt
                ::testing::Truly([](OptRef<const Ssl::TlsContext> ctx) { return !ctx.has_value(); }),
                false));
   auto handle = std::make_shared<Handle>(std::move(cb), false);
-  EXPECT_LOG_CONTAINS(
-      "warn",
-      "Failed to start the certificate subscription for 'example.com': provider creation failed",
-      EXPECT_NO_THROW(secret_manager->addCertificateConfig("example.com", handle, {})));
+  EXPECT_NO_THROW(secret_manager->addCertificateConfig("example.com", handle, {}));
   EXPECT_EQ(1, counterValue("on_demand_secret.cert_requested"));
   EXPECT_EQ(0, gaugeValue("on_demand_secret.cert_active"));
   EXPECT_EQ(0, gaugeValue("on_demand_secret.cert_pending"));
@@ -989,10 +983,7 @@ TEST_F(OnDemandSecretManagerTest, OnDemandSynchronousLoadFailureRollsBackPending
                ::testing::Truly([](OptRef<const Ssl::TlsContext> ctx) { return !ctx.has_value(); }),
                false));
   auto handle = std::make_shared<Handle>(std::move(cb), false);
-  EXPECT_LOG_CONTAINS(
-      "warn",
-      "Failed to start the certificate subscription for 'example.com': parent tls config mismatch",
-      EXPECT_NO_THROW(secret_manager->addCertificateConfig("example.com", handle, {})));
+  EXPECT_NO_THROW(secret_manager->addCertificateConfig("example.com", handle, {}));
   EXPECT_EQ(1, counterValue("on_demand_secret.cert_requested"));
   EXPECT_EQ(0, gaugeValue("on_demand_secret.cert_active"));
   EXPECT_EQ(0, gaugeValue("on_demand_secret.cert_pending"));

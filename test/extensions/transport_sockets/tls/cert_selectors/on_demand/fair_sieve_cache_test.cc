@@ -10,6 +10,9 @@
 
 #include "source/extensions/transport_sockets/tls/cert_selectors/on_demand/fair_sieve_cache.h"
 
+#include "test/test_common/logging.h"
+#include "test/test_common/utility.h"
+
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/str_cat.h"
 #include "gtest/gtest.h"
@@ -67,6 +70,30 @@ TEST(FairSievePolicyTest, UnboundedIsNoOp) {
   EXPECT_FALSE(evicted.has_value());
   EXPECT_EQ(0, policy.activeCount());
   EXPECT_FALSE(policy.onRemoved("r1"));
+}
+
+TEST(FairSievePolicyTest, ActivationWithoutPendingIsABugWhenLoadedEntriesAreRetained) {
+  // With a cap or idle tracking, the owner must report the fetch before its activation.
+  for (bool track_idle : {false, true}) {
+    Policy policy(/*max_active=*/track_idle ? 0 : 2, /*max_pending=*/0, track_idle);
+    ASSERT_TRUE(policy.retainsActive());
+    EXPECT_ENVOY_BUG(
+        {
+          std::optional<Policy::EvictionResult> evicted;
+          EXPECT_EQ(nullptr, policy.onActivated("x", evicted));
+          EXPECT_FALSE(evicted.has_value());
+        },
+        "onActivated invoked without onPendingAdded");
+    EXPECT_EQ(0, policy.activeCount());
+    EXPECT_EQ(0, policy.tenantCount());
+  }
+
+  // Pending-only mode drops entries on activation, so an untracked key is expected there.
+  Policy pending_only(/*max_active=*/0, /*max_pending=*/2);
+  std::optional<Policy::EvictionResult> evicted;
+  EXPECT_EQ(nullptr, pending_only.onActivated("x", evicted));
+  EXPECT_FALSE(evicted.has_value());
+  EXPECT_EQ(0, pending_only.activeCount());
 }
 
 TEST(FairSievePolicyTest, SingleTenantSieveLazyPromotionAndQuickDemotion) {

@@ -108,5 +108,10 @@ message Config {
   // ``idle_timeout`` after its last use. Removals are paced across main-thread event-loop ticks
   // to bound per-tick work after large bursts. Secrets listed in ``prefetch_secret_names`` are
   // exempt from idle expiration. Expired secrets increment ``on_demand_secret.cert_idle_expired``.
+  //
+  // It is recommended to also set ``max_active_secrets``. Each sweep scans every cached secret on
+  // the main thread, and without ``max_active_secrets`` nothing caps the number of cached secrets,
+  // so the cost of a sweep grows with the number of distinct secret names that handshakes request
+  // within ``idle_timeout``.
   google.protobuf.Duration idle_timeout = 6 [(validate.rules).duration = {gte {seconds: 1}}];
 }

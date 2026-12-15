@@ -83,6 +83,8 @@ envoy_cc_test(
     srcs = ["fair_sieve_cache_test.cc"],
     deps = [
         "//source/extensions/transport_sockets/tls/cert_selectors/on_demand:fair_sieve_cache_lib",
+        "//test/test_common:logging_lib",
+        "//test/test_common:utility_lib",
         "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/strings",
     ],
