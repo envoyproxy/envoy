@@ -156,6 +156,7 @@ envoy_cc_library(
         ":status_macros_lib",
         ":task_lib",
         "//envoy/buffer:buffer_interface",
+        "//envoy/common:pure_lib",
         "//envoy/event:dispatcher_interface",
         "//envoy/http:async_client_interface",
         "//envoy/stream_info:stream_info_interface",

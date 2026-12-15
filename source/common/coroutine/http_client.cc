@@ -5,6 +5,7 @@
 #include <optional>
 #include <utility>
 
+#include "envoy/common/pure.h"
 #include "envoy/event/dispatcher.h"
 
 #include "source/common/buffer/buffer_impl.h"
@@ -321,36 +322,55 @@ public:
 
 namespace {
 
-class WriteReadyAwaitable : public LeafAwaitable<absl::Status> {
+template <typename T, absl::AnyInvocable<void(T)> StreamState::* Waiter>
+class StreamWaiterAwaitable : public LeafAwaitable<T> {
 public:
-  WriteReadyAwaitable(StreamStatePtr state, bool wait_for_watermark)
-      : state_(std::move(state)), wait_for_watermark_(wait_for_watermark) {
+  explicit StreamWaiterAwaitable(StreamStatePtr state) : state_(std::move(state)) {
     ASSERT(state_ != nullptr);
   }
 
 protected:
-  std::optional<absl::Status> tryImmediate() override {
+  virtual std::optional<T> tryReady() PURE;
+
+  StreamState& state() { return *state_; }
+
+  std::optional<T> tryImmediate() final {
     if (state_->reset_) {
       return absl::AbortedError("stream reset");
     }
-    if (state_->local_closed_ || state_->response_complete_) {
+    return tryReady();
+  }
+
+  void onStart() final {
+    auto& waiter = state_.get()->*Waiter;
+    ASSERT(!waiter);
+    waiter = [this](T res) { this->complete(std::move(res)); };
+  }
+
+  void onCancel() final { state_.get()->*Waiter = nullptr; }
+
+private:
+  StreamStatePtr state_;
+};
+
+class WriteReadyAwaitable final
+    : public StreamWaiterAwaitable<absl::Status, &StreamState::write_waiter_> {
+public:
+  WriteReadyAwaitable(StreamStatePtr state, bool wait_for_watermark)
+      : StreamWaiterAwaitable(std::move(state)), wait_for_watermark_(wait_for_watermark) {}
+
+protected:
+  std::optional<absl::Status> tryReady() override {
+    if (state().local_closed_ || state().response_complete_) {
       return absl::FailedPreconditionError("stream is closed");
     }
-    if (!wait_for_watermark_ || state_->high_watermark_count_ == 0) {
+    if (!wait_for_watermark_ || state().high_watermark_count_ == 0) {
       return absl::OkStatus();
     }
     return std::nullopt;
   }
 
-  void onStart() override {
-    ASSERT(!state_->write_waiter_);
-    state_->write_waiter_ = [this](absl::Status status) { complete(std::move(status)); };
-  }
-
-  void onCancel() override { state_->write_waiter_ = nullptr; }
-
 private:
-  StreamStatePtr state_;
   const bool wait_for_watermark_;
 };
 
@@ -366,101 +386,55 @@ Task<absl::Status> waitForWriteReady(StreamStatePtr state, bool wait_for_waterma
   }
 }
 
-class HeadersAwaitable : public LeafAwaitable<absl::StatusOr<Envoy::Http::ResponseHeaderMapPtr>> {
+class HeadersAwaitable final
+    : public StreamWaiterAwaitable<absl::StatusOr<Envoy::Http::ResponseHeaderMapPtr>,
+                                   &StreamState::headers_waiter_> {
 public:
-  explicit HeadersAwaitable(StreamStatePtr state) : state_(std::move(state)) {
-    ASSERT(state_ != nullptr);
-  }
+  using StreamWaiterAwaitable::StreamWaiterAwaitable;
 
 protected:
-  std::optional<absl::StatusOr<Envoy::Http::ResponseHeaderMapPtr>> tryImmediate() override {
-    if (state_->reset_) {
-      return absl::AbortedError("stream reset");
+  std::optional<absl::StatusOr<Envoy::Http::ResponseHeaderMapPtr>> tryReady() override {
+    if (state().response_headers_ != nullptr) {
+      return std::move(state().response_headers_);
     }
-    if (state_->response_headers_ != nullptr) {
-      return std::move(state_->response_headers_);
-    }
-    ASSERT(!state_->completed_);
+    ASSERT(!state().completed_);
     return std::nullopt;
   }
-
-  void onStart() override {
-    ASSERT(!state_->headers_waiter_);
-    state_->headers_waiter_ = [this](absl::StatusOr<Envoy::Http::ResponseHeaderMapPtr> res) {
-      complete(std::move(res));
-    };
-  }
-
-  void onCancel() override { state_->headers_waiter_ = nullptr; }
-
-private:
-  StreamStatePtr state_;
 };
 
-class DataAwaitable : public LeafAwaitable<absl::StatusOr<Buffer::InstancePtr>> {
+class DataAwaitable final : public StreamWaiterAwaitable<absl::StatusOr<Buffer::InstancePtr>,
+                                                         &StreamState::data_waiter_> {
 public:
-  explicit DataAwaitable(StreamStatePtr state) : state_(std::move(state)) {
-    ASSERT(state_ != nullptr);
-  }
+  using StreamWaiterAwaitable::StreamWaiterAwaitable;
 
 protected:
-  std::optional<absl::StatusOr<Buffer::InstancePtr>> tryImmediate() override {
-    if (state_->reset_) {
-      return absl::AbortedError("stream reset");
-    }
-    if (!state_->data_queue_.empty()) {
-      auto chunk = std::move(state_->data_queue_.front());
-      state_->data_queue_.pop_front();
-      state_->removeQueuedResponseBytes(chunk->length());
+  std::optional<absl::StatusOr<Buffer::InstancePtr>> tryReady() override {
+    if (!state().data_queue_.empty()) {
+      auto chunk = std::move(state().data_queue_.front());
+      state().data_queue_.pop_front();
+      state().removeQueuedResponseBytes(chunk->length());
       return chunk;
     }
-    if (state_->response_complete_ || state_->discarding_response_body_) {
+    if (state().response_complete_ || state().discarding_response_body_) {
       return Buffer::InstancePtr{nullptr};
     }
     return std::nullopt;
   }
-
-  void onStart() override {
-    ASSERT(!state_->data_waiter_);
-    state_->data_waiter_ = [this](absl::StatusOr<Buffer::InstancePtr> res) {
-      complete(std::move(res));
-    };
-  }
-
-  void onCancel() override { state_->data_waiter_ = nullptr; }
-
-private:
-  StreamStatePtr state_;
 };
 
-class TrailersAwaitable : public LeafAwaitable<absl::StatusOr<Envoy::Http::ResponseTrailerMapPtr>> {
+class TrailersAwaitable final
+    : public StreamWaiterAwaitable<absl::StatusOr<Envoy::Http::ResponseTrailerMapPtr>,
+                                   &StreamState::trailers_waiter_> {
 public:
-  explicit TrailersAwaitable(StreamStatePtr state) : state_(std::move(state)) {
-    ASSERT(state_ != nullptr);
-  }
+  using StreamWaiterAwaitable::StreamWaiterAwaitable;
 
 protected:
-  std::optional<absl::StatusOr<Envoy::Http::ResponseTrailerMapPtr>> tryImmediate() override {
-    if (state_->reset_) {
-      return absl::AbortedError("stream reset");
-    }
-    if (state_->response_complete_) {
-      return std::move(state_->response_trailers_);
+  std::optional<absl::StatusOr<Envoy::Http::ResponseTrailerMapPtr>> tryReady() override {
+    if (state().response_complete_) {
+      return std::move(state().response_trailers_);
     }
     return std::nullopt;
   }
-
-  void onStart() override {
-    ASSERT(!state_->trailers_waiter_);
-    state_->trailers_waiter_ = [this](absl::StatusOr<Envoy::Http::ResponseTrailerMapPtr> res) {
-      complete(std::move(res));
-    };
-  }
-
-  void onCancel() override { state_->trailers_waiter_ = nullptr; }
-
-private:
-  StreamStatePtr state_;
 };
 
 Task<absl::StatusOr<Buffer::InstancePtr>> getDataImpl(StreamStatePtr state) {
