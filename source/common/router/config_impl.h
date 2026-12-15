@@ -913,7 +913,7 @@ public:
     return std::nullopt;
   }
   const UpgradeMap& upgradeMap() const override;
-  const EarlyDataPolicy& earlyDataPolicy() const override { return *early_data_policy_; }
+  const EarlyDataPolicy& earlyDataPolicy() const override;
 
   // Router::DirectResponseEntry
   std::string newUri(const Http::RequestHeaderMap& headers,
@@ -942,7 +942,7 @@ public:
   std::optional<bool> filterDisabled(absl::string_view config_name) const override;
   const RouteSpecificFilterConfig*
   mostSpecificPerFilterConfig(absl::string_view name) const override {
-    auto* config = per_filter_configs_->get(name);
+    auto* config = per_filter_configs_ != nullptr ? per_filter_configs_->get(name) : nullptr;
     return config ? config : vhost_->mostSpecificPerFilterConfig(name);
   }
   RouteSpecificFilterConfigs perFilterConfigs(absl::string_view) const override;
@@ -1500,10 +1500,11 @@ public:
   }
 
   const RouteSpecificFilterConfig* perFilterConfig(absl::string_view name) const {
-    return per_filter_configs_->get(name);
+    return per_filter_configs_ != nullptr ? per_filter_configs_->get(name) : nullptr;
   }
   std::optional<bool> filterDisabled(absl::string_view config_name) const {
-    return per_filter_configs_->disabled(config_name);
+    return per_filter_configs_ != nullptr ? per_filter_configs_->disabled(config_name)
+                                          : std::nullopt;
   }
   RouteSpecifierSpan routeSpecifiers() const { return route_specifiers_; }
   Runtime::Loader& runtime() const { return loader_; }
