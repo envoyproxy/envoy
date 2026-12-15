@@ -49,6 +49,7 @@ envoy::data::ai::v3::RequestInfo toProto(const RequestAttributes& attrs) {
   if (attrs.tool_count.has_value()) {
     typed.mutable_tool_count()->set_value(attrs.tool_count.value());
   }
+  typed.set_output_type(attrs.output_type);
   return typed;
 }
 

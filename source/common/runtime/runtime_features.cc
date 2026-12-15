@@ -75,6 +75,10 @@ RUNTIME_GUARD(envoy_reloadable_features_dynamic_modules_rerun_failed_program_ini
 // references a symbol the main program does not provide then fails to load rather than crashing
 // later when the symbol is first reached. Disable to restore the previous RTLD_LAZY behavior.
 RUNTIME_GUARD(envoy_reloadable_features_dynamic_modules_rtld_now);
+// When enabled, which is the default, an HTTP dynamic module's append of no data to a buffered body
+// changes nothing, so it never turns a header-only request or response into one with an empty body.
+// Disable to restore the previous behavior, in which such an append created an empty buffered body.
+RUNTIME_GUARD(envoy_reloadable_features_dynamic_modules_skip_empty_buffered_append);
 // When enabled, the filter factory of an ECDS HTTP filter uses the stats prefix of its parent
 // (e.g. "http.<stat_prefix>.") rather than "extension_config_discovery.<type>.<name>.".
 RUNTIME_GUARD(envoy_reloadable_features_ecds_filter_use_parent_stats_prefix);
@@ -235,6 +239,11 @@ RUNTIME_GUARD(envoy_reloadable_features_quic_upstream_client_certificates);
 RUNTIME_GUARD(envoy_reloadable_features_quic_upstream_reads_fixed_number_packets);
 RUNTIME_GUARD(envoy_reloadable_features_quic_validate_headers_only_content_length);
 RUNTIME_GUARD(envoy_reloadable_features_rbac_respect_ignore_path_parameters);
+// When enabled, RDS updates reuse the deterministic serialized RouteConfiguration bytes computed
+// during change detection instead of re-serializing, and skip deep-copying RouteConfiguration
+// unless VHDS virtual hosts must be merged. Disable to restore the previous copy and
+// re-serialization behavior.
+RUNTIME_GUARD(envoy_reloadable_features_rds_reuse_serialized_route_config);
 RUNTIME_GUARD(envoy_reloadable_features_re2_use_latin1_mode);
 // Reports ECONNABORTED as a connection reset. On TLS sockets this takes effect only while
 // ssl_socket_report_connection_reset is also true.

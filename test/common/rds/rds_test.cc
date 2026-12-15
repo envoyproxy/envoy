@@ -35,6 +35,7 @@
 #include "test/test_common/logging.h"
 #include "test/test_common/simulated_time_system.h"
 #include "test/test_common/status_utility.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "absl/strings/str_cat.h"
@@ -161,8 +162,43 @@ TEST_F(RdsConfigUpdateReceiverTest, OnRdsUpdate) {
   EXPECT_TRUE(config_update_->configInfo().has_value());
   EXPECT_EQ("2", config_update_->configInfo().value().version_);
   EXPECT_EQ(time2, config_update_->lastUpdated());
+  EXPECT_EQ(MessageUtil::serializeDeterministically(response2),
+            config_update_->configInfo().value().config_.value());
+  envoy::config::route::v3::RouteConfiguration unpacked_response2;
+  EXPECT_OK(
+      MessageUtil::unpackTo(config_update_->configInfo().value().config_, unpacked_response2));
+  EXPECT_TRUE(TestUtility::protoEqual(response2, unpacked_response2));
 
   EXPECT_EQ(1, config.use_count());
+}
+
+TEST_F(RdsConfigUpdateReceiverTest, OnRdsUpdateWithReuseSerializedGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.rds_reuse_serialized_route_config", "false"}});
+  setup();
+
+  const std::string response_json = R"EOF(
+{
+  "name": "foo_route_config",
+  "virtual_hosts": [
+    {
+      "name": "foo",
+      "domains": ["*"]
+    }
+  ]
+}
+)EOF";
+  auto response =
+      TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(response_json);
+
+  EXPECT_OK(config_update_->onRdsUpdate(response, "1"));
+  EXPECT_EQ("foo", *route("foo"));
+  ASSERT_TRUE(config_update_->configInfo().has_value());
+  EXPECT_EQ("1", config_update_->configInfo().value().version_);
+  envoy::config::route::v3::RouteConfiguration unpacked;
+  EXPECT_OK(MessageUtil::unpackTo(config_update_->configInfo().value().config_, unpacked));
+  EXPECT_TRUE(TestUtility::protoEqual(response, unpacked));
 }
 
 TEST_F(RdsConfigUpdateReceiverTest, EmptyRouteConfig) {

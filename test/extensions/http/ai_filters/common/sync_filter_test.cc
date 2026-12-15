@@ -178,6 +178,14 @@ TEST_F(SyncAiFilterTest, ErrorStatusTriggersLocalReply) {
   EXPECT_EQ(local_reply_details, "bad request payload");
 }
 
+TEST_F(SyncAiFilterTest, SyncAiFilterDoesNotHandleResponse) {
+  auto filter = std::make_shared<TestSyncMutationFilter>("gpt-4o");
+  EXPECT_FALSE(filter->handlesResponse());
+
+  FilterManager manager({std::move(filter)});
+  EXPECT_FALSE(manager.hasResponseFilters());
+}
+
 } // namespace
 } // namespace Common
 } // namespace AiFilters

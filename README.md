@@ -11,6 +11,7 @@ involved and how Envoy plays a role, read the CNCF
 [![CII Best Practices](https://bestpractices.coreinfrastructure.org/projects/1266/badge)](https://bestpractices.coreinfrastructure.org/projects/1266)
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/envoyproxy/envoy/badge)](https://securityscorecards.dev/viewer/?uri=github.com/envoyproxy/envoy)
 [![CLOMonitor](https://img.shields.io/endpoint?url=https://clomonitor.io/api/projects/cncf/envoy/badge)](https://clomonitor.io/projects/cncf/envoy)
+[![On-call](https://storage.googleapis.com/envoy-cncf-postsubmit/oncall/oncall.svg)](https://www.envoyproxy.io/ci/#/oncall)
 
 ## Documentation
 

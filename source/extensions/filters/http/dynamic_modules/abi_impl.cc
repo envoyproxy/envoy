@@ -10,6 +10,7 @@
 #include "source/common/http/utility.h"
 #include "source/common/network/socket_option_impl.h"
 #include "source/common/router/string_accessor_impl.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/tracing/null_span_impl.h"
 #include "source/common/tracing/tracer_impl.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
@@ -76,6 +77,11 @@ static Stats::StatNameTagVector buildTagsForModuleMetric(
     tags.push_back(Stats::StatNameTag(label_names[i], label_value));
   }
   return tags;
+}
+
+bool skipEmptyBufferedAppend() {
+  return ENVOY_RUNTIME_FEATURE_ENABLED(
+      "envoy.reloadable_features.dynamic_modules_skip_empty_buffered_append");
 }
 
 // Converts a module owned buffer to a string view, tolerating the null buffer that a module passes
@@ -1273,6 +1279,11 @@ bool envoy_dynamic_module_callback_http_append_body(
     if (filter->streamControlBlocked("append_body")) {
       return false;
     }
+    // Adding even an empty buffer creates the buffered body, and the filter manager then gives a
+    // header-only request a body, so there is nothing to do for empty data.
+    if (data_view.empty() && skipEmptyBufferedAppend()) {
+      return true;
+    }
     if (auto buffer = filter->decoder_callbacks_->decodingBuffer(); buffer != nullptr) {
       filter->decoder_callbacks_->modifyDecodingBuffer(
           [data_view](Buffer::Instance& buffer) { buffer.add(data_view); });
@@ -1298,6 +1309,10 @@ bool envoy_dynamic_module_callback_http_append_body(
     // a local reply.
     if (filter->streamControlBlocked("append_body")) {
       return false;
+    }
+    // As for the request body, an empty buffer would give a header-only response a body.
+    if (data_view.empty() && skipEmptyBufferedAppend()) {
+      return true;
     }
     if (auto buffer = filter->encoder_callbacks_->encodingBuffer(); buffer != nullptr) {
       filter->encoder_callbacks_->modifyEncodingBuffer(

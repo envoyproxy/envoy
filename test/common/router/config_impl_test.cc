@@ -5413,6 +5413,98 @@ virtual_hosts:
       config.route(genHeaders("www2.lyft.com", "/bar", "GET"), 0)->routeEntry()->shadowPolicies();
   EXPECT_EQ(1, rc_policies.size());
   EXPECT_EQ("rc_cluster", rc_policies[0]->cluster());
+
+  // Routes without their own request_mirror_policies share the virtual host's vector without
+  // copying.
+  const auto& vhost_shadow_policies =
+      dynamic_cast<const CommonVirtualHostImpl&>(
+          config.route(genHeaders("www.lyft.com", "/bar", "GET"), 0)->virtualHost())
+          .shadowPolicies();
+  EXPECT_EQ(&vhost_shadow_policies, &rc_vh_shadow_policies);
+  EXPECT_NE(&vhost_shadow_policies, &rc_vh_route_shadow_policies);
+}
+
+TEST_F(RouteMatcherTest, MinimalRouteLazySubStructs) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+- name: www
+  domains: ["*"]
+  routes:
+  - match:
+      prefix: "/minimal"
+    route:
+      cluster: c1
+  - match:
+      prefix: "/idle_only"
+    route:
+      cluster: c1
+      idle_timeout: 5s
+    request_body_buffer_limit: 2000
+  - match:
+      prefix: "/grpc_only"
+      grpc: {}
+    route:
+      cluster: c1
+  - match:
+      prefix: "/direct_empty"
+    direct_response:
+      status: 204
+)EOF";
+
+  factory_context_.cluster_manager_.initializeClusters({"c1"}, {});
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                        creation_status_);
+
+  const auto minimal = config.route(genHeaders("example.com", "/minimal", "GET"), 0);
+  ASSERT_NE(nullptr, minimal.route);
+  const auto* minimal_entry = minimal->routeEntry();
+  ASSERT_NE(nullptr, minimal_entry);
+  EXPECT_EQ(nullptr, minimal_entry->pathMatcher());
+  EXPECT_EQ(nullptr, minimal_entry->pathRewriter());
+  EXPECT_TRUE(minimal_entry->opaqueConfig().empty());
+  EXPECT_TRUE(minimal_entry->upgradeMap().empty());
+  EXPECT_EQ(std::nullopt, minimal_entry->idleTimeout());
+  EXPECT_EQ(std::nullopt, minimal_entry->flushTimeout());
+  EXPECT_EQ(std::nullopt, minimal_entry->maxStreamDuration());
+  EXPECT_EQ(std::nullopt, minimal_entry->connectConfig());
+  EXPECT_EQ(std::numeric_limits<uint64_t>::max(), minimal_entry->requestBodyBufferLimit());
+  EXPECT_EQ(nullptr, minimal_entry->corsPolicy());
+  EXPECT_EQ(nullptr, minimal_entry->hashPolicy());
+  EXPECT_EQ(nullptr, minimal_entry->metadataMatchCriteria());
+  EXPECT_EQ(nullptr, minimal_entry->tlsContextMatchCriteria());
+  EXPECT_EQ(nullptr, minimal->decorator());
+  EXPECT_EQ(nullptr, minimal->tracingConfig());
+
+  Http::TestRequestHeaderMapImpl req_headers = genHeaders("example.com", "/minimal", "GET");
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  EXPECT_TRUE(minimal_entry->currentUrlPathAfterRewrite(req_headers, {}, stream_info).empty());
+  minimal_entry->finalizeRequestHeaders(req_headers, {}, stream_info, false);
+  EXPECT_EQ("/minimal", req_headers.getPathValue());
+  EXPECT_EQ("example.com", req_headers.getHostValue());
+
+  const auto idle_only = config.route(genHeaders("example.com", "/idle_only", "GET"), 0);
+  ASSERT_NE(nullptr, idle_only.route);
+  EXPECT_EQ(std::chrono::milliseconds(5000), idle_only->routeEntry()->idleTimeout());
+  EXPECT_EQ(2000, idle_only->routeEntry()->requestBodyBufferLimit());
+  EXPECT_EQ(std::nullopt, idle_only->routeEntry()->flushTimeout());
+
+  EXPECT_EQ(nullptr, config.route(genHeaders("example.com", "/grpc_only", "POST"), 0).route);
+  auto grpc_headers = genHeaders("example.com", "/grpc_only", "POST");
+  grpc_headers.setContentType("application/grpc");
+  EXPECT_NE(nullptr, config.route(grpc_headers, 0).route);
+
+  const auto direct_empty = config.route(genHeaders("example.com", "/direct_empty", "GET"), 0);
+  ASSERT_NE(nullptr, direct_empty.route);
+  const auto* direct_entry = direct_empty->directResponseEntry();
+  ASSERT_NE(nullptr, direct_entry);
+  EXPECT_EQ(Http::Code::NoContent, direct_entry->responseCode());
+  EXPECT_TRUE(direct_entry->responseContentType().empty());
+  std::string body_out;
+  Http::TestResponseHeaderMapImpl response_headers;
+  EXPECT_TRUE(direct_entry
+                  ->formatBody(genHeaders("example.com", "/direct_empty", "GET"), response_headers,
+                               stream_info, body_out)
+                  .empty());
 }
 
 // Test if the higher level mirror policies are properly applied when routes
@@ -8814,6 +8906,10 @@ virtual_hosts:
     route:
       cluster: www2
   - match:
+      prefix: "/foo2"
+    route:
+      cluster: www2
+  - match:
       prefix: "/bar"
     route:
       cluster: www2
@@ -8827,29 +8923,26 @@ virtual_hosts:
   TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
                         creation_status_);
 
-  // Default allows safe requests using early data.
+  // Default allows safe requests using early data and shares the singleton policy instance.
   Http::TestRequestHeaderMapImpl foo_request1 = genHeaders("www.lyft.com", "/foo", "GET");
-  EXPECT_TRUE(config.route(foo_request1, 0)
-                  ->routeEntry()
-                  ->earlyDataPolicy()
-                  .allowsEarlyDataForRequest(foo_request1));
+  const auto foo_route = config.route(foo_request1, 0);
+  EXPECT_TRUE(foo_route->routeEntry()->earlyDataPolicy().allowsEarlyDataForRequest(foo_request1));
   Http::TestRequestHeaderMapImpl foo_request2 = genHeaders("www.lyft.com", "/foo", "POST");
-  EXPECT_FALSE(config.route(foo_request2, 0)
-                   ->routeEntry()
-                   ->earlyDataPolicy()
-                   .allowsEarlyDataForRequest(foo_request2));
+  EXPECT_FALSE(foo_route->routeEntry()->earlyDataPolicy().allowsEarlyDataForRequest(foo_request2));
+
+  Http::TestRequestHeaderMapImpl foo2_request = genHeaders("www.lyft.com", "/foo2", "GET");
+  const auto foo2_route = config.route(foo2_request, 0);
+  EXPECT_EQ(&foo_route->routeEntry()->earlyDataPolicy(),
+            &foo2_route->routeEntry()->earlyDataPolicy());
 
   // Disable early data.
   Http::TestRequestHeaderMapImpl bar_request1 = genHeaders("www.lyft.com", "/bar", "GET");
-  EXPECT_FALSE(config.route(bar_request1, 0)
-                   ->routeEntry()
-                   ->earlyDataPolicy()
-                   .allowsEarlyDataForRequest(bar_request1));
+  const auto bar_route = config.route(bar_request1, 0);
+  EXPECT_NE(&foo_route->routeEntry()->earlyDataPolicy(),
+            &bar_route->routeEntry()->earlyDataPolicy());
+  EXPECT_FALSE(bar_route->routeEntry()->earlyDataPolicy().allowsEarlyDataForRequest(bar_request1));
   Http::TestRequestHeaderMapImpl bar_request2 = genHeaders("www.lyft.com", "/bar", "POST");
-  EXPECT_FALSE(config.route(bar_request2, 0)
-                   ->routeEntry()
-                   ->earlyDataPolicy()
-                   .allowsEarlyDataForRequest(bar_request2));
+  EXPECT_FALSE(bar_route->routeEntry()->earlyDataPolicy().allowsEarlyDataForRequest(bar_request2));
 }
 
 TEST_F(RouteMatcherTest, ConfigRouteStats) {
@@ -13180,6 +13273,41 @@ virtual_hosts:
 
   const auto route5 = config.route(genHeaders("host3", "/route5", "GET"), 0);
   EXPECT_TRUE(route5->filterDisabled("test.filter").value());
+}
+
+TEST_F(PerFilterConfigsTest, EmptyPerFilterConfigsReturnsNullptr) {
+  Protobuf::Map<std::string, Protobuf::Any> empty_configs;
+  NiceMock<Init::MockManager> init_manager;
+  auto empty_or_error = PerFilterConfigs::create(
+      empty_configs, factory_context_, ProtobufMessage::getStrictValidationVisitor(), init_manager);
+  ASSERT_OK(empty_or_error.status());
+  EXPECT_EQ(nullptr, empty_or_error.value());
+
+  const std::string yaml = R"EOF(
+virtual_hosts:
+  - name: bar
+    domains: ["*"]
+    routes:
+      - match: { prefix: "/single" }
+        route: { cluster: baz }
+      - match: { prefix: "/weighted" }
+        route:
+          weighted_clusters:
+            clusters:
+              - name: baz
+                weight: 100
+)EOF";
+  factory_context_.cluster_manager_.initializeClusters({"baz"}, {});
+  const TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                              creation_status_);
+
+  for (const char* path : {"/single", "/weighted"}) {
+    const auto route = config.route(genHeaders("host", path, "GET"), 0);
+    ASSERT_NE(nullptr, route.route);
+    EXPECT_EQ(nullptr, route->mostSpecificPerFilterConfig("test.filter"));
+    EXPECT_TRUE(route->perFilterConfigs("test.filter").empty());
+    EXPECT_EQ(std::nullopt, route->filterDisabled("test.filter"));
+  }
 }
 
 class RouteMatchOverrideTest : public testing::Test, public ConfigImplTestBase {};

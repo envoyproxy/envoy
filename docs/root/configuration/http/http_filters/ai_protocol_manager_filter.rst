@@ -50,9 +50,15 @@ While such a body is being offloaded, the request headers are held at this filte
 and released to the subsequent filters only once replay begins, so they never act
 on the headers before the payload they depend on is available.
 
-On a route declared to be an AI endpoint, the body is parsed as it is offloaded,
-so that a payload which is not well-formed JSON is rejected here rather than
-forwarded for the upstream to interpret differently. Parsing is incremental and shares the offload's byte
+On a route declaring a named AI endpoint, an unframed HTTP JSON request body
+is parsed as it is offloaded, so that a payload which is not well-formed JSON
+is rejected here rather than forwarded for the upstream to interpret
+differently. Non-JSON requests (such as ``multipart/form-data`` uploads) and
+full-duplex or tunnel streams pass through untouched, so deployments relying on
+AI filters such as :ref:`schema validation
+<config_http_ai_filters_schema_validation>` for fail-closed enforcement must
+enforce ``Content-Type`` at the route or upstream. Parsing is incremental and
+shares the offload's byte
 stream, so an invalid payload fails as soon as the offending byte arrives rather
 than after the whole upload. Oversized string values are left in the external
 buffer and referenced by offset, so a large prompt does not reappear in
@@ -85,12 +91,11 @@ selection (and therefore once per retry or hedged attempt).
 
   Two caveats apply to the upstream placement, and only to routes the filter
   inspects. The filter holds the request headers until the payload has been
-  fully offloaded, and upstream filter
-  chains have no per-upgrade-type chain selection (the
-  :ref:`upgrade_configs <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.upgrade_configs>`
-  escape hatch is downstream-only), so the filter must not front upgrade or
-  CONNECT routes, or other requests whose body does not end promptly: such
-  streams would stall until the request times out. Additionally, local replies
+  fully offloaded (full-duplex and tunnel streams such as gRPC, Connect
+  streaming, upgrades, and CONNECT are skipped automatically), so the filter
+  must not buffer arbitrary long-lived streaming HTTP request bodies whose
+  payload does not end promptly: such streams would stall until the request
+  times out. Additionally, local replies
   raised from an upstream filter chain (such as this filter's external-buffer
   error reply) are delivered directly to the downstream client without
   consulting the router's retry or hedging logic.
@@ -104,13 +109,19 @@ Configuration
 Which routes are AI endpoints is declared per route, with
 :ref:`AiProtocolManagerPerRoute
 <envoy_v3_api_msg_extensions.filters.http.ai_protocol_manager.v3.AiProtocolManagerPerRoute>`.
-A route carrying a :ref:`request
+Request processing only holds unframed HTTP JSON payloads (``application/json``
+or a ``+json`` suffix, excluding gRPC, gRPC-Web, Connect streaming, upgrades,
+and CONNECT); non-JSON requests (such as ``multipart/form-data`` uploads),
+full-duplex streams, and tunnels pass through untouched on every route. A route
+carrying a :ref:`request
 <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.AiProtocolManagerPerRoute.request>`
-declaration names the :ref:`wire API
-<envoy_v3_api_enum_type.ai.v3.LLMProtocol>` its request payload follows, and
-(when ``request_handling`` is enabled) its payload is parsed strictly: a
-malformed body is rejected with a 400. This is normally attached to a route
-matching the provider's REST path, such as ``/chat/completions``:
+declaration that names a :ref:`wire API
+<envoy_v3_api_enum_type.ai.v3.LLMProtocol>` parses JSON payloads strictly (when
+``request_handling`` is enabled): a malformed body is rejected with a 400. An
+unnamed ``request {}`` (``LLM_PROTOCOL_UNSPECIFIED``) with no API in filter
+state parses JSON payloads best-effort, forwarding malformed JSON unchanged.
+This is normally attached to a route matching the provider's REST path, such as
+``/chat/completions``:
 
 .. yamlinclude:: _include/ai-protocol-manager-filter.yaml
     :path:
@@ -151,9 +162,10 @@ schema.
 Setting this filter state marks a request as an AI endpoint without per-route
 config (for a static default, use :ref:`RouteConfiguration.typed_per_filter_config
 <envoy_v3_api_field_config.route.v3.RouteConfiguration.typed_per_filter_config>`).
-Unlike per-route config, it only buffers non-streaming JSON requests so streams
-and upgrades never stall. Conversely, route-declared endpoints populate this
-object when unset so upstream filter chains can read the client's API.
+Like a named per-route config, it holds unframed HTTP JSON payloads and parses
+them strictly. Conversely, when ``request_handling`` is enabled, a
+route-declared endpoint populates this object on held unframed JSON requests
+when unset so upstream filter chains can read the client's API.
 
 Other routes pass through untouched unless :ref:`parse_unconfigured_routes
 <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.RequestHandling.parse_unconfigured_routes>`
@@ -162,7 +174,8 @@ A payload that parses runs the AI filters with no API declared, so a single
 catch-all route -- a dynamic forward proxy's, say -- can leave the API to the
 :ref:`schema validation filter <config_http_ai_filters_schema_validation>`
 to detect. The response runs the AI filters only when one of them detected
-the request's API; other responses on the route are left untouched. Every
+the request's API and at least one filter handles responses; other responses on
+the route are left untouched. Every
 JSON request on such a route is re-serialized unless :ref:`reserialize_body
 <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.RequestHandling.reserialize_body>`
 is ``DISABLE``, which suits AI filters that only read the request.
@@ -195,9 +208,9 @@ set to ``DISABLE``, the received body is forwarded byte for byte instead, and
 edits AI filters make to the document are not sent; use it only with AI filters
 that read the request.
 
-A response runs the AI filters when its request was an AI call: a declared
-AI endpoint, or one whose API an AI filter detected. Any other response
-passes through untouched.
+A response runs the AI filters when its request was an AI call (a named
+endpoint, or one whose API a filter named or detected) and at least one filter
+in the chain handles responses. Any other response passes through untouched.
 
 The available AI filters are described under :ref:`AI filters
 <config_http_ai_filters>`.

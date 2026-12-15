@@ -128,6 +128,7 @@ TEST_P(RequestInfoIntegrationTest, PublishesRecordBeforeReleasingHeaders) {
 
   const std::string payload =
       R"({"model":"gpt-4o","stream":false,"max_completion_tokens":64,)"
+      R"("response_format":{"type":"json_object"},)"
       R"("messages":[{"role":"user","content":"hi"}],)"
       R"("tools":[{"type":"function","function":{"name":"lookup","parameters":{}}}]})";
   codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -156,6 +157,7 @@ TEST_P(RequestInfoIntegrationTest, PublishesRecordBeforeReleasingHeaders) {
   EXPECT_EQ(captured_.max_output_tokens().value(), 64);
   EXPECT_EQ(captured_.message_count().value(), 1);
   EXPECT_EQ(captured_.tool_count().value(), 1);
+  EXPECT_EQ(captured_.output_type(), "json");
   EXPECT_EQ(counterValue("ai_protocol_manager.request_info.published"), 1);
   EXPECT_EQ(counterValue("ai_protocol_manager.request_info.partial"), 0);
 }

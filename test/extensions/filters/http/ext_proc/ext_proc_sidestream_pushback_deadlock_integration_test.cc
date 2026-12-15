@@ -192,7 +192,8 @@ protected:
         });
     verifyUpstreamAndSidestreamFlowControlPaused(/*expect_sidestream_paused=*/false);
     if (flow_control_3_enabled) {
-      EXPECT_EQ(1, counterValue(kPushbackSkipped));
+      // Recorded just after the upstream is paused, once the response body is handled.
+      test_server_->waitForCounter(std::string(kPushbackSkipped), testing::Eq(1));
     } else {
       EXPECT_EQ(0, counterValue(kPushbackSkipped));
     }

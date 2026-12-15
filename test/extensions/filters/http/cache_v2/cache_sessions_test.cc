@@ -1429,6 +1429,236 @@ TEST_F(CacheSessionsTest, ExpiredAtExpiresHeaderRequiresValidation) {
   EXPECT_TRUE(lookup->requiresValidation(response_headers, std::chrono::seconds(0)));
 }
 
+TEST_F(CacheSessionsTest, ValidationReplacementKeepsQueuedBodyReadOnOriginalEntry) {
+  EXPECT_CALL(*mock_http_cache_, lookup(LookupHasPath("/a"), _));
+  EXPECT_CALL(*mock_http_cache_, touch(KeyHasPath("/a"), _)).Times(3);
+  EXPECT_CALL(*mock_http_cache_, evict(_, KeyHasPath("/a")));
+  ActiveLookupResultPtr hit_result, validation_result, later_result;
+  cache_sessions_->lookup(testLookupRequest("/a"),
+                          [&](ActiveLookupResultPtr r) { hit_result = std::move(r); });
+  pumpDispatcher();
+  // The session owns the entry's reader; the test only keeps a raw pointer to it.
+  auto reader = std::make_unique<testing::StrictMock<MockCacheReader>>();
+  MockCacheReader* original_reader = reader.get();
+  auto cached_headers = cacheableResponseHeaders(5);
+  cached_headers->setCopy(Http::CustomHeaders::get().Etag, "\"v1\"");
+  consumeCallback(captured_lookup_callbacks_[0])(
+      LookupResult{std::move(reader), std::move(cached_headers), nullptr,
+                   ResponseMetadata{api_->timeSource().systemTime()}, 5});
+  pumpDispatcher();
+  ASSERT_THAT(hit_result, NotNull());
+  EXPECT_EQ(hit_result->status_, CacheEntryStatus::Hit);
+  testing::StrictMock<MockFunction<void(Http::ResponseHeaderMapPtr, EndStream)>> headers_cb;
+  EXPECT_CALL(headers_cb, Call(Pointee(HasHeader("etag", "\"v1\"")), EndStream::More));
+  hit_result->http_source_->getHeaders(headers_cb.AsStdFunction());
+
+  // A no-cache request starts a validation of the same entry.
+  cache_sessions_->lookup(testLookupRequestWithNoCache("/a"),
+                          [&](ActiveLookupResultPtr r) { validation_result = std::move(r); });
+  pumpDispatcher();
+  ASSERT_EQ(fake_upstream_get_headers_callbacks_.size(), 1);
+  EXPECT_THAT(fake_upstream_sent_headers_[0], Pointee(HasHeader("if-none-match", "\"v1\"")));
+
+  // The earlier hit asks for its body, which queues a read of the entry.
+  testing::StrictMock<MockFunction<void(Buffer::InstancePtr, EndStream)>> body_cb;
+  hit_result->http_source_->getBody(AdjustedByteRange(0, 5), body_cb.AsStdFunction());
+  EXPECT_CALL(*original_reader, getBody(_, RangeIs(0, 5), _))
+      .WillOnce([](Event::Dispatcher&, AdjustedByteRange, GetBodyCallback&& cb) {
+        cb(std::make_unique<Buffer::OwnedImpl>("abcde"), EndStream::More);
+      });
+  EXPECT_CALL(body_cb, Call(Pointee(BufferString("abcde")), EndStream::End));
+
+  // Before that read runs, upstream answers the validation with a new response.
+  std::shared_ptr<CacheProgressReceiver> progress;
+  EXPECT_CALL(*mock_http_cache_,
+              insert(_, KeyHasPath("/a"), Pointee(HasHeader("etag", "\"v2\"")), _, NotNull(), _))
+      .WillOnce(
+          [&](Event::Dispatcher&, Key, Http::ResponseHeaderMapPtr, ResponseMetadata, HttpSourcePtr,
+              std::shared_ptr<CacheProgressReceiver> receiver) { progress = std::move(receiver); });
+  auto new_headers = cacheableResponseHeaders(7);
+  new_headers->setCopy(Http::CustomHeaders::get().Etag, "\"v2\"");
+  consumeCallback(fake_upstream_get_headers_callbacks_[0])(
+      Http::createHeaderMap<Http::ResponseHeaderMapImpl>(*new_headers), EndStream::More);
+  // The queued read is still served from the entry the hit was given.
+  pumpDispatcher();
+  Mock::VerifyAndClearExpectations(&body_cb);
+
+  // The validating request, and later requests, get the new response.
+  ASSERT_THAT(progress, NotNull());
+  progress->onHeadersInserted(std::make_unique<testing::StrictMock<MockCacheReader>>(),
+                              Http::createHeaderMap<Http::ResponseHeaderMapImpl>(*new_headers),
+                              false);
+  pumpDispatcher();
+  ASSERT_THAT(validation_result, NotNull());
+  EXPECT_EQ(validation_result->status_, CacheEntryStatus::Miss);
+  testing::StrictMock<MockFunction<void(Http::ResponseHeaderMapPtr, EndStream)>> new_headers_cb;
+  EXPECT_CALL(new_headers_cb, Call(Pointee(HasHeader("etag", "\"v2\"")), EndStream::More)).Times(2);
+  validation_result->http_source_->getHeaders(new_headers_cb.AsStdFunction());
+  cache_sessions_->lookup(testLookupRequest("/a"),
+                          [&](ActiveLookupResultPtr r) { later_result = std::move(r); });
+  pumpDispatcher();
+  ASSERT_THAT(later_result, NotNull());
+  EXPECT_EQ(later_result->status_, CacheEntryStatus::Hit);
+  later_result->http_source_->getHeaders(new_headers_cb.AsStdFunction());
+  EXPECT_EQ(fake_upstreams_.size(), 1);
+  auto subscribers = mock_factory_context_.server_factory_context_.store_.findGaugeByString(
+      "cache.cache_sessions_subscribers.cache_label.mock_cache");
+  ASSERT_TRUE(subscribers.has_value());
+  EXPECT_EQ(subscribers.value().get().value(), 0);
+}
+
+TEST_P(CacheSessionsValidationTest, UncacheableValidationKeepsQueuedBodyReadOnOriginalEntry) {
+  EXPECT_CALL(*mock_http_cache_, lookup(LookupHasPath("/a"), _));
+  EXPECT_CALL(*mock_http_cache_, touch(KeyHasPath("/a"), _)).Times(2);
+  EXPECT_CALL(*mock_http_cache_, evict(_, KeyHasPath("/a")));
+  EXPECT_CALL(*mock_http_cache_, updateHeaders).Times(0);
+  EXPECT_CALL(*mock_http_cache_, insert).Times(0);
+  ActiveLookupResultPtr hit_result, validation_result;
+  cache_sessions_->lookup(testLookupRequest("/a"),
+                          [&](ActiveLookupResultPtr r) { hit_result = std::move(r); });
+  pumpDispatcher();
+  // The session owns the entry's reader; the test only keeps a raw pointer to it.
+  auto reader = std::make_unique<testing::StrictMock<MockCacheReader>>();
+  MockCacheReader* original_reader = reader.get();
+  auto cached_headers = cacheableResponseHeaders(5);
+  cached_headers->setCopy(Http::CustomHeaders::get().Etag, "\"v1\"");
+  consumeCallback(captured_lookup_callbacks_[0])(
+      LookupResult{std::move(reader), std::move(cached_headers), nullptr,
+                   ResponseMetadata{api_->timeSource().systemTime()}, 5});
+  pumpDispatcher();
+  ASSERT_THAT(hit_result, NotNull());
+  EXPECT_EQ(hit_result->status_, CacheEntryStatus::Hit);
+  testing::StrictMock<MockFunction<void(Http::ResponseHeaderMapPtr, EndStream)>> headers_cb;
+  EXPECT_CALL(headers_cb, Call(Pointee(HasHeader("etag", "\"v1\"")), EndStream::More));
+  hit_result->http_source_->getHeaders(headers_cb.AsStdFunction());
+
+  // A no-cache request starts a validation of the same entry.
+  cache_sessions_->lookup(testLookupRequestWithNoCache("/a"),
+                          [&](ActiveLookupResultPtr r) { validation_result = std::move(r); });
+  pumpDispatcher();
+  ASSERT_EQ(fake_upstream_get_headers_callbacks_.size(), 1);
+
+  // The earlier hit asks for its body, which queues a read of the entry.
+  testing::StrictMock<MockFunction<void(Buffer::InstancePtr, EndStream)>> body_cb;
+  hit_result->http_source_->getBody(AdjustedByteRange(0, 5), body_cb.AsStdFunction());
+  EXPECT_CALL(*original_reader, getBody(_, RangeIs(0, 5), _))
+      .WillOnce([](Event::Dispatcher&, AdjustedByteRange, GetBodyCallback&& cb) {
+        cb(std::make_unique<Buffer::OwnedImpl>("abcde"), EndStream::More);
+      });
+  EXPECT_CALL(body_cb, Call(Pointee(BufferString("abcde")), EndStream::End));
+
+  // Before that read runs, upstream answers 304, but the merged response can't be stored.
+  const std::string validation_cache_control =
+      GetParam() ? "public, max-age=60" : "private, max-age=60";
+  EXPECT_CALL(*mock_cacheable_response_checker_,
+              isCacheableResponse(HasHeader("cache-control", validation_cache_control)))
+      .WillOnce(Return(GetParam()))
+      .RetiresOnSaturation();
+  auto validation_headers =
+      std::make_unique<Http::TestResponseHeaderMapImpl>(Http::TestResponseHeaderMapImpl{
+          {":status", "304"}, {"etag", "\"v1\""}, {"cache-control", validation_cache_control}});
+  if (GetParam()) {
+    validation_headers->addCopy("vary", "cookie");
+  }
+  consumeCallback(fake_upstream_get_headers_callbacks_[0])(std::move(validation_headers),
+                                                           EndStream::End);
+  // The queued read is still served from the entry the hit was given.
+  pumpDispatcher();
+  Mock::VerifyAndClearExpectations(&body_cb);
+
+  // The validating request fetches a full response instead.
+  ASSERT_EQ(fake_upstream_get_headers_callbacks_.size(), 2);
+  EXPECT_THAT(fake_upstream_sent_headers_[1], Pointee(HasNoHeader("if-none-match")));
+  EXPECT_THAT(validation_result, IsNull());
+  EXPECT_CALL(*mock_cacheable_response_checker_, isCacheableResponse).WillOnce(Return(false));
+  auto private_headers = cacheableResponseHeaders(5);
+  private_headers->setCopy(Http::CustomHeaders::get().CacheControl, "private, max-age=60");
+  consumeCallback(fake_upstream_get_headers_callbacks_[1])(std::move(private_headers),
+                                                           EndStream::More);
+  pumpDispatcher();
+  ASSERT_THAT(validation_result, NotNull());
+  EXPECT_EQ(validation_result->status_, CacheEntryStatus::Uncacheable);
+  EXPECT_THAT(validation_result->http_source_, NotNull());
+  EXPECT_EQ(fake_upstreams_.size(), 2);
+  auto subscribers = mock_factory_context_.server_factory_context_.store_.findGaugeByString(
+      "cache.cache_sessions_subscribers.cache_label.mock_cache");
+  ASSERT_TRUE(subscribers.has_value());
+  EXPECT_EQ(subscribers.value().get().value(), 0);
+}
+
+TEST_F(CacheSessionsTest, ValidationReplacementKeepsOriginalEntryForEarlierHit) {
+  EXPECT_CALL(*mock_http_cache_, lookup(LookupHasPath("/a"), _));
+  EXPECT_CALL(*mock_http_cache_, touch(KeyHasPath("/a"), _)).Times(2);
+  EXPECT_CALL(*mock_http_cache_, evict(_, KeyHasPath("/a")));
+  ActiveLookupResultPtr hit_result, validation_result;
+  cache_sessions_->lookup(testLookupRequest("/a"),
+                          [&](ActiveLookupResultPtr r) { hit_result = std::move(r); });
+  pumpDispatcher();
+  // The session owns the entry's reader; the test only keeps a raw pointer to it.
+  auto reader = std::make_unique<testing::StrictMock<MockCacheReader>>();
+  MockCacheReader* original_reader = reader.get();
+  EXPECT_CALL(*original_reader, getBody(_, RangeIs(0, 5), _))
+      .WillOnce([](Event::Dispatcher&, AdjustedByteRange, GetBodyCallback&& cb) {
+        cb(std::make_unique<Buffer::OwnedImpl>("abcde"), EndStream::More);
+      });
+  auto cached_headers = cacheableResponseHeaders(5);
+  cached_headers->setCopy(Http::CustomHeaders::get().Etag, "\"v1\"");
+  Http::TestResponseTrailerMapImpl cached_trailers{{"x-version", "v1"}};
+  consumeCallback(captured_lookup_callbacks_[0])(
+      LookupResult{std::move(reader), std::move(cached_headers),
+                   Http::createHeaderMap<Http::ResponseTrailerMapImpl>(cached_trailers),
+                   ResponseMetadata{api_->timeSource().systemTime()}, 5});
+  pumpDispatcher();
+  // The hit has its lookup result, but has not asked for headers yet.
+  ASSERT_THAT(hit_result, NotNull());
+  EXPECT_EQ(hit_result->status_, CacheEntryStatus::Hit);
+
+  // A no-cache request validates the entry, and upstream answers with a new response.
+  cache_sessions_->lookup(testLookupRequestWithNoCache("/a"),
+                          [&](ActiveLookupResultPtr r) { validation_result = std::move(r); });
+  pumpDispatcher();
+  ASSERT_EQ(fake_upstream_get_headers_callbacks_.size(), 1);
+  std::shared_ptr<CacheProgressReceiver> progress;
+  EXPECT_CALL(*mock_http_cache_, insert(_, KeyHasPath("/a"), _, _, NotNull(), _))
+      .WillOnce(
+          [&](Event::Dispatcher&, Key, Http::ResponseHeaderMapPtr, ResponseMetadata, HttpSourcePtr,
+              std::shared_ptr<CacheProgressReceiver> receiver) { progress = std::move(receiver); });
+  auto new_headers = cacheableResponseHeaders(7);
+  new_headers->setCopy(Http::CustomHeaders::get().Etag, "\"v2\"");
+  consumeCallback(fake_upstream_get_headers_callbacks_[0])(
+      Http::createHeaderMap<Http::ResponseHeaderMapImpl>(*new_headers), EndStream::More);
+  pumpDispatcher();
+  ASSERT_THAT(progress, NotNull());
+
+  // The earlier hit still reads the headers, body and trailers of the entry it was given.
+  testing::StrictMock<MockFunction<void(Http::ResponseHeaderMapPtr, EndStream)>> headers_cb;
+  EXPECT_CALL(headers_cb,
+              Call(Pointee(AllOf(HasHeader("etag", "\"v1\""), HasHeader("content-length", "5"))),
+                   EndStream::More));
+  hit_result->http_source_->getHeaders(headers_cb.AsStdFunction());
+  testing::StrictMock<MockFunction<void(Buffer::InstancePtr, EndStream)>> body_cb;
+  EXPECT_CALL(body_cb, Call(Pointee(BufferString("abcde")), EndStream::More));
+  hit_result->http_source_->getBody(AdjustedByteRange(0, 5), body_cb.AsStdFunction());
+  pumpDispatcher();
+  testing::StrictMock<MockFunction<void(Http::ResponseTrailerMapPtr, EndStream)>> trailers_cb;
+  EXPECT_CALL(trailers_cb, Call(Pointee(IsSupersetOfHeaders(cached_trailers)), EndStream::End));
+  hit_result->http_source_->getTrailers(trailers_cb.AsStdFunction());
+  pumpDispatcher();
+
+  // The validating request gets the new response.
+  progress->onHeadersInserted(std::make_unique<testing::StrictMock<MockCacheReader>>(),
+                              Http::createHeaderMap<Http::ResponseHeaderMapImpl>(*new_headers),
+                              false);
+  pumpDispatcher();
+  ASSERT_THAT(validation_result, NotNull());
+  EXPECT_EQ(validation_result->status_, CacheEntryStatus::Miss);
+  testing::StrictMock<MockFunction<void(Http::ResponseHeaderMapPtr, EndStream)>> new_headers_cb;
+  EXPECT_CALL(new_headers_cb,
+              Call(Pointee(AllOf(HasHeader("etag", "\"v2\""), HasHeader("content-length", "7"))),
+                   EndStream::More));
+  validation_result->http_source_->getHeaders(new_headers_cb.AsStdFunction());
+}
+
 TEST_F(CacheSessionsTest, ExpiredSMaxageRequiresValidationEvenWhenRequestAllowsMaxStale) {
   auto headers = requestHeaders("/a");
   headers.addCopy("cache-control", "max-stale=500");

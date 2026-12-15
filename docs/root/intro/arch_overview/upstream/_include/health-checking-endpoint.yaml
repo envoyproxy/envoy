@@ -15,11 +15,10 @@ static_resources:
       - lb_endpoints:
         - endpoint:
             health_check_config:
-              port_value: 8080
               address:
                 socket_address:
                   address: 127.0.0.1
-                  port_value: 80
+                  port_value: 8080
             address:
               socket_address:
                 address: localhost

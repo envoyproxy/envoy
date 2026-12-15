@@ -412,6 +412,17 @@ public:
   static void packFrom(Protobuf::Any& any_message, const Protobuf::Message& message);
 
   /**
+   * Pack a message into a google.protobuf.Any using already-serialized bytes, avoiding
+   * re-serialization.
+   *
+   * @param any_message destination google.protobuf.Any.
+   * @param message source message (used only for its type name).
+   * @param serialized pre-serialized wire-format bytes of message.
+   */
+  static void packFromSerialized(Protobuf::Any& any_message, const Protobuf::Message& message,
+                                 std::string&& serialized);
+
+  /**
    * Convert from google.protobuf.Any to a typed message. This should be used
    * instead of the inbuilt UnpackTo as it performs validation of results.
    *

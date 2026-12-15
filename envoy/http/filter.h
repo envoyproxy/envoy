@@ -1152,6 +1152,11 @@ public:
 
   /**
    * Called at the end of the stream, when all data has been decoded.
+   *
+   * Note: filters must not call addDecodedData(), addDecodedTrailers(), or synchronously call
+   * continueDecoding() from decodeComplete(). Calling sendLocalReply(), resetStream(), or
+   * sendGoAwayAndClose() aborts further decoder filter chain iteration, with local replies
+   * deferred until decodeComplete() returns.
    */
   virtual void decodeComplete() {}
 };
@@ -1400,6 +1405,10 @@ public:
 
   /**
    * Called at the end of the stream, when all data has been encoded.
+   *
+   * Note: filters must not call addEncodedData(), addEncodedTrailers(), or synchronously call
+   * continueEncoding() from encodeComplete(). Calling sendLocalReply(), resetStream(), or
+   * sendGoAwayAndClose() aborts further encoder filter chain iteration.
    */
   virtual void encodeComplete() {}
 };
@@ -1499,6 +1508,17 @@ public:
    * @param filter supplies the filter to add.
    */
   virtual void addStreamFilter(Http::StreamFilterSharedPtr filter) PURE;
+
+  /**
+   * Hints how many filter factories the chain about to be created runs, so the implementation can
+   * reserve storage for the filters they add. FilterChainUtility::createFilterChainForFactories()
+   * calls this once before it runs the factories, and a filter factory should not call it. The
+   * count is the factories enabled by default, those whose config is missing included. A route may
+   * enable or disable factories, and a factory may add no filter or several, so the count is a hint
+   * and never a limit. The default implementation does nothing.
+   * @param filter_count supplies the number of filter factories enabled by default.
+   */
+  virtual void reserveFilters(uint32_t /* filter_count */) {}
 
   /**
    * Add an access log handler that is called when the stream is destroyed.
