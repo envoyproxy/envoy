@@ -112,6 +112,7 @@ TEST_F(DrainManagerImplTest, TerminatesDrainedParentEarly) {
     EXPECT_CALL(server_.hot_restart_, mergeParentStatsIfAny(_));
     EXPECT_CALL(server_.hot_restart_, sendParentTerminateRequest());
   }
+  EXPECT_CALL(*shutdown_timer, disableTimer());
   status_timer->invokeCallback();
 }
 

@@ -512,6 +512,11 @@ TEST_P(ActiveQuicListenerTest, HotRestartDrainCheckWaitsForSessionsAndTimeWait) 
   quic_listener_->shutdownListener(options);
   EXPECT_TRUE(quic_dispatcher_->isDrained());
   EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
+
+  Network::ExtraShutdownListenerOptions stop;
+  stop.stop_udp_reading_ = true;
+  quic_listener_->shutdownListener(stop);
+  EXPECT_FALSE(listen_socket_->isOpen());
 }
 
 TEST_P(ActiveQuicListenerTest, ReceiveCHLODuringHotRestartShouldForwardPacket) {

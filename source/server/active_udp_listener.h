@@ -105,9 +105,13 @@ public:
   void onDataWorker(Network::UdpRecvData&& data) override;
 
   // ActiveListenerImplBase
-  void pauseListening() override { udp_listener_->disable(); }
+  // Once the child reads the socket, ours is closed and overload actions must leave it alone.
+  void pauseListening() override {
+    if (!udp_reading_stopped_) {
+      udp_listener_->disable();
+    }
+  }
   void resumeListening() override {
-    // Once the child reads the socket, an overload action must not resume our reads.
     if (!udp_reading_stopped_) {
       udp_listener_->enable();
     }
@@ -115,7 +119,10 @@ public:
   void shutdownListener(const Network::ExtraShutdownListenerOptions& options) override {
     if (options.stop_udp_reading_) {
       // Keep the listener so packets queued by other workers are still forwarded to the child.
+      // Closing our socket, which this worker owns with SO_REUSEPORT, takes it out of the group
+      // even if the child did not inherit it.
       udp_listener_->disable();
+      listen_socket_.close();
       udp_reading_stopped_ = true;
       return;
     }

@@ -298,10 +298,11 @@ TEST_P(ActiveUdpListenerTest, HotRestartDrainCheckForwardsAndTracksQueuedPackets
   EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
   Network::ExtraShutdownListenerOptions stop;
   stop.stop_udp_reading_ = true;
-  // Reads stop for good, even if an overload action resumes listeners.
+  // Reads stop and the socket closes for good, even if an overload action pauses or resumes.
   EXPECT_CALL(*file_event, setEnabled(0));
   active_listener_->shutdownListener(stop);
-  EXPECT_CALL(*file_event, setEnabled(_)).Times(0);
+  EXPECT_FALSE(listen_socket_->isOpen());
+  active_listener_->pauseListening();
   active_listener_->resumeListening();
   posted();
   posted = nullptr;
