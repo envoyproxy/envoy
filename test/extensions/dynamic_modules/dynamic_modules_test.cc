@@ -1740,7 +1740,8 @@ TEST(LoadedModulesAdmin, ServerWithoutAdminInterface) {
   MemoryStatsReporter::startIfNeeded(context);
 }
 
-// A bootstrap extension module can take the path first, and the memory statistics still start.
+// An extension that is not a dynamic module can take the path first, and the memory statistics
+// still start.
 TEST(LoadedModulesAdmin, PathTakenByAnotherHandler) {
   testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
   EXPECT_CALL(context.admin_,
@@ -1760,7 +1761,12 @@ TEST(LoadedModulesAdmin, ListsStaticAndSharedModules) {
   absl::StatusOr<DynamicModulePtr> static_module_again =
       newStaticModule("program_memory_usage_static");
   ASSERT_OK(static_module_again);
-  const std::string no_hook_path = testSharedObjectPath("no_op", "c");
+  // A copy of its own, since another test keeps the shared no_op module loaded with do_not_close,
+  // and a resident module keeps the open flags of its first load.
+  const std::string no_hook_path = TestEnvironment::temporaryPath("listed_no_op.so");
+  // A copy that an earlier process left behind is read-only, like the shared object that it copies.
+  std::filesystem::remove(no_hook_path);
+  std::filesystem::copy_file(testSharedObjectPath("no_op", "c"), no_hook_path);
   absl::StatusOr<DynamicModulePtr> no_hook =
       newDynamicModule(no_hook_path, /*do_not_close=*/false, /*load_globally=*/false, "listed_a");
   ASSERT_OK(no_hook);
