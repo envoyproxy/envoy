@@ -281,7 +281,9 @@ void ThreadLocalStoreImpl::initializeThreading(Event::Dispatcher& main_thread_di
   // From here until `shutdownThreading()`, stats must be destroyed on the main thread. Releasing a
   // scope or evicting stats clears the TLS caches on the workers, and then releases the stats from
   // a completion callback on the main thread.
+#ifndef NDEBUG
   alloc_.setRequireMainThreadDeletion(true);
+#endif
   tls_cache_ = ThreadLocal::TypedSlot<TlsCache>::makeUnique(tls);
   tls_cache_->set(
       [](Event::Dispatcher&) -> std::shared_ptr<TlsCache> { return std::make_shared<TlsCache>(); });
@@ -291,7 +293,9 @@ void ThreadLocalStoreImpl::initializeThreading(Event::Dispatcher& main_thread_di
 void ThreadLocalStoreImpl::shutdownThreading() {
   // Worker threads may still release stats from here on, because `InstanceBase::terminate()`
   // shuts down stats threading before it stops the workers.
+#ifndef NDEBUG
   alloc_.setRequireMainThreadDeletion(false);
+#endif
   ASSERT(!tls_.has_value() || tls_->isShutdown());
   sync_.syncPoint(ShutdownThreadingSync);
 

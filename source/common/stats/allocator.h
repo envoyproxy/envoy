@@ -117,6 +117,7 @@ public:
   void markGaugeForDeletion(const GaugeSharedPtr& gauge);
   void markTextReadoutForDeletion(const TextReadoutSharedPtr& text_readout);
 
+#ifndef NDEBUG
   /**
    * While enabled, debug builds assert that stats from this allocator are destroyed on the main
    * thread, so main-thread code such as stats sinks and admin handlers can hold stats by
@@ -130,6 +131,7 @@ public:
   bool requireMainThreadDeletion() const {
     return require_main_thread_deletion_.load(std::memory_order_relaxed);
   }
+#endif
 
 protected:
   virtual Counter* makeCounterInternal(StatName name, StatName tag_extracted_name,
@@ -163,8 +165,10 @@ private:
 
   Thread::ThreadSynchronizer sync_;
 
+#ifndef NDEBUG
   // Atomic because the main thread sets it while other threads may be destroying stats.
   std::atomic<bool> require_main_thread_deletion_{false};
+#endif
 
   // Retain storage for deleted stats; these are no longer in maps because
   // the matcher-pattern was established after they were created. Since the

@@ -243,7 +243,9 @@ public:
   void releaseHistogramCrossThread(uint64_t histogram_id);
   // Whether debug builds assert that stats are destroyed on the main thread; see
   // `Allocator::setRequireMainThreadDeletion()`.
+#ifndef NDEBUG
   bool requireMainThreadDeletion() const { return alloc_.requireMainThreadDeletion(); }
+#endif
 
   const TagProducer& tagProducer() const { return *tag_producer_; }
   void extractAndAppendTags(StatName name, StatNamePool& pool, StatNameTagVector& tags) override;

@@ -3890,6 +3890,7 @@ TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingConcurrentHistogramRelease) {
   tls_.shutdownThread();
 }
 
+#ifndef NDEBUG
 TEST_F(StatsThreadLocalStoreTest, RequireMainThreadDeletionWhileThreading) {
   EXPECT_FALSE(store_->requireMainThreadDeletion());
   store_->initializeThreading(main_thread_dispatcher_, tls_);
@@ -3899,6 +3900,7 @@ TEST_F(StatsThreadLocalStoreTest, RequireMainThreadDeletionWhileThreading) {
   EXPECT_FALSE(store_->requireMainThreadDeletion());
   tls_.shutdownThread();
 }
+#endif
 
 // Checks that stats are destroyed on the main thread, which here is the test thread, in all build
 // modes: release builds compile out the assertions in the stat destructors, so the allocator
