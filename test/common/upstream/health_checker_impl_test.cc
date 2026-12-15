@@ -1,4 +1,5 @@
 #include <chrono>
+#include <map>
 #include <memory>
 #include <ostream>
 #include <string>
@@ -100,6 +101,24 @@ TEST(HealthCheckerFactoryTest, CreateGrpc) {
                     .value()
                     .get()));
 }
+
+// Keeps health flags apart from the host, like MultiHealthChecker does for each of its health
+// checkers, so tests can check that a health checker sets its flags through the callbacks.
+class SeparateHealthFlagCallbacks : public HealthFlagCallbacks {
+public:
+  bool get(const Host& host, Host::HealthFlag flag) override {
+    return (flags_[&host] & static_cast<uint32_t>(flag)) != 0;
+  }
+  void set(Host& host, Host::HealthFlag flag) override {
+    flags_[&host] |= static_cast<uint32_t>(flag);
+  }
+  void clear(Host& host, Host::HealthFlag flag) override {
+    flags_[&host] &= ~static_cast<uint32_t>(flag);
+  }
+
+private:
+  std::map<const Host*, uint32_t> flags_;
+};
 
 class TestHttpHealthCheckerImpl : public HttpHealthCheckerImpl {
 public:
@@ -978,6 +997,8 @@ public:
   std::vector<TestSessionPtr> test_sessions_;
   // Codec mocks that no codec client ever took ownership of, see expectNoCodecClient().
   std::vector<std::unique_ptr<Http::MockClientConnection>> unattached_codecs_;
+  // Declared before health_checker_ so that it outlives the health checker that uses it.
+  SeparateHealthFlagCallbacks separate_health_flag_callbacks_;
   std::shared_ptr<TestHttpHealthCheckerImpl> health_checker_;
   std::list<uint32_t> connection_index_;
   std::list<uint32_t> codec_index_;
@@ -3345,6 +3366,62 @@ TEST_F(HttpHealthCheckerImplTest, ImmediateFailure) {
       Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL));
   EXPECT_EQ(Host::Health::Unhealthy,
             cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->coarseHealth());
+}
+
+// With multiple health checks, each health checker sets its flags through the health flag
+// callbacks, and MultiHealthChecker overwrites the host's flags with the aggregate of them. So the
+// immediate health check fail flag must be set through the callbacks too, or it is lost.
+TEST_F(HttpHealthCheckerImplTest, ImmediateFailureSetsFlagThroughHealthFlagCallbacks) {
+  ON_CALL(context_, healthFlagCallbacks())
+      .WillByDefault(ReturnRef(separate_health_flag_callbacks_));
+  setupNoServiceValidationHC();
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(*this, onHostStatus(_, HealthTransition::Changed));
+  EXPECT_CALL(event_logger_, logEjectUnhealthy(_, _, _, _));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  EXPECT_CALL(event_logger_, logUnhealthy(_, _, _, true, _));
+  respond(0, "503", false, false, true, false, std::nullopt, false, true);
+
+  Host& host = *cluster_->prioritySet().getMockHostSet(0)->hosts_[0];
+  EXPECT_TRUE(separate_health_flag_callbacks_.get(host, Host::HealthFlag::FAILED_ACTIVE_HC));
+  EXPECT_TRUE(
+      separate_health_flag_callbacks_.get(host, Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL));
+  // Nothing is set on the host directly.
+  EXPECT_FALSE(host.healthFlagGet(Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL));
+}
+
+// Same as above, for a response that fails because its body does not match.
+TEST_F(HttpHealthCheckerImplTest, ImmediateFailExpectedResponseSetsFlagThroughHealthFlagCallbacks) {
+  ON_CALL(context_, healthFlagCallbacks())
+      .WillByDefault(ReturnRef(separate_health_flag_callbacks_));
+  setupServiceValidationWithNoBufferSizeHC("Everything OK");
+  EXPECT_CALL(*this, onHostStatus(_, HealthTransition::Changed));
+  EXPECT_CALL(event_logger_, logEjectUnhealthy(_, _, _, _));
+  EXPECT_CALL(event_logger_, logUnhealthy(_, _, _, true, _));
+
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  respondBody(0, "200", {"Something Not OK"}, true);
+
+  Host& host = *cluster_->prioritySet().getMockHostSet(0)->hosts_[0];
+  EXPECT_TRUE(separate_health_flag_callbacks_.get(host, Host::HealthFlag::FAILED_ACTIVE_HC));
+  EXPECT_TRUE(
+      separate_health_flag_callbacks_.get(host, Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL));
+  EXPECT_FALSE(host.healthFlagGet(Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL));
 }
 
 TEST_F(HttpHealthCheckerImplTest, HttpFailLogError) {
