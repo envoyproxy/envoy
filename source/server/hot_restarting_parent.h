@@ -5,6 +5,8 @@
 #include "source/common/common/hash.h"
 #include "source/server/hot_restarting_base.h"
 
+#include "absl/container/flat_hash_set.h"
+
 namespace Envoy {
 namespace Server {
 
@@ -66,8 +68,8 @@ public:
     HotRestartMessageSender& udp_sender_;
     bool draining_{false};
     bool udp_stop_requested_{false};
-    // Number of workers whose UDP sockets the child inherited.
-    uint32_t udp_workers_inherited_{0};
+    // UDP sockets passed to the child.
+    absl::flat_hash_set<const Network::Socket*> udp_sockets_inherited_;
     bool ready_at_last_check_{false};
   };
 

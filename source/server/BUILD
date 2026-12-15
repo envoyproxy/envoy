@@ -215,6 +215,7 @@ envoy_cc_library(
         "//source/common/stats:stat_merger_lib",
         "//source/common/stats:symbol_table_lib",
         "//source/common/stats:utility_lib",
+        "@abseil-cpp//absl/container:flat_hash_set",
     ],
 )
 
