@@ -1,11 +1,12 @@
 #pragma once
 
+#include <memory>
+#include <set>
+
 #include "envoy/network/connection_handler.h"
 
 #include "source/common/common/hash.h"
 #include "source/server/hot_restarting_base.h"
-
-#include "absl/container/flat_hash_set.h"
 
 namespace Envoy {
 namespace Server {
@@ -68,8 +69,8 @@ public:
     HotRestartMessageSender& udp_sender_;
     bool draining_{false};
     bool udp_stop_requested_{false};
-    // UDP sockets passed to the child.
-    absl::flat_hash_set<const Network::Socket*> udp_sockets_inherited_;
+    // UDP sockets passed to the child, keyed by owner so a freed socket never matches a new one.
+    std::set<std::weak_ptr<Network::Socket>, std::owner_less<>> udp_sockets_inherited_;
     bool ready_at_last_check_{false};
   };
 

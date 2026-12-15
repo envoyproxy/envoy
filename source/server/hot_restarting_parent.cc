@@ -253,7 +253,7 @@ HotRestartingParent::Internal::getListenSocketsForChild(const HotRestartMessage:
             wrapped_reply.mutable_reply()->mutable_pass_listen_socket()->set_fd(
                 socket->ioHandle().fdDoNotUse());
             if (*socket_type == Network::Socket::Type::Datagram) {
-              udp_sockets_inherited_.insert(socket.get());
+              udp_sockets_inherited_.insert(socket);
             }
           }
           break;
@@ -328,7 +328,7 @@ void HotRestartingParent::Internal::exportDrainStatusToChild(
       // its config) would drop its queued datagrams, so keep the shutdown timeout instead.
       for (auto& factory : listener.listenSocketFactories()) {
         for (uint32_t worker = 0; worker < server_->options().concurrency(); ++worker) {
-          if (!udp_sockets_inherited_.contains(factory->getListenSocket(worker).get())) {
+          if (!udp_sockets_inherited_.contains(factory->getListenSocket(worker))) {
             return;
           }
         }
