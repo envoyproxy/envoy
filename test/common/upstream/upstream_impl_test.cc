@@ -2927,6 +2927,31 @@ TEST_F(HostImplHealthCheckHappyEyeballsTest, AdditionalAttemptsNotCountedForHeal
   EXPECT_EQ(0, cluster_.info_->trafficStats()->upstream_cx_total_.value());
 }
 
+TEST_F(HostImplHealthCheckHappyEyeballsTest, FailedFirstCreationNotCounted) {
+  auto host = makeMultiAddressHost(cluster_.info_, {"tcp://10.0.0.1:80", "tcp://[1::1]:80"},
+                                   health_check_config_);
+  NiceMock<Event::MockDispatcher> dispatcher;
+  EXPECT_CALL(dispatcher, createClientConnection_(_, _, _, _))
+      .WillOnce(Return(nullptr))
+      .WillOnce(Return(new NiceMock<Network::MockClientConnection>()));
+
+  EXPECT_NE(nullptr, host->createConnection(dispatcher, nullptr, nullptr).connection_);
+  EXPECT_EQ(0, host->stats().cx_total_.value());
+  EXPECT_EQ(0, cluster_.info_->trafficStats()->upstream_cx_total_.value());
+}
+
+TEST_F(HostImplHealthCheckHappyEyeballsTest, AllCreationsFailReturnsNull) {
+  auto host = makeMultiAddressHost(cluster_.info_, {"tcp://10.0.0.1:80", "tcp://[1::1]:80"},
+                                   health_check_config_);
+  NiceMock<Event::MockDispatcher> dispatcher;
+  EXPECT_CALL(dispatcher, createClientConnection_(_, _, _, _))
+      .Times(2)
+      .WillRepeatedly(Return(nullptr));
+
+  EXPECT_EQ(nullptr, host->createConnection(dispatcher, nullptr, nullptr).connection_);
+  EXPECT_EQ(0, host->stats().cx_total_.value());
+}
+
 std::optional<Network::Socket::Option::Details>
 findOptionDetails(const Network::Socket::Options& options, Network::SocketOptionName name,
                   envoy::config::core::v3::SocketOption::SocketState state,

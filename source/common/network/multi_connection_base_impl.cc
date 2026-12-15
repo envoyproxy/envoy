@@ -14,7 +14,9 @@ MultiConnectionBaseImpl::MultiConnectionBaseImpl(Event::Dispatcher& dispatcher,
       next_attempt_timer_(dispatcher_.createTimer([this]() -> void { tryAnotherConnection(); })) {
   ENVOY_LOG_EVENT(debug, "multi_connection_new_cx", "[C{}] connections={}", id_,
                   connection_provider_->totalConnections());
-  connections_.push_back(createNextConnection());
+  if (auto connection = createNextConnection(); connection != nullptr) {
+    connections_.push_back(std::move(connection));
+  }
 }
 
 MultiConnectionBaseImpl::~MultiConnectionBaseImpl() = default;
@@ -463,8 +465,13 @@ void MultiConnectionBaseImpl::dumpState(std::ostream& os, int indent_level) cons
 }
 
 ClientConnectionPtr MultiConnectionBaseImpl::createNextConnection() {
-  ASSERT(connection_provider_->hasNextConnection());
-  auto connection = connection_provider_->createNextConnection(id_);
+  ClientConnectionPtr connection;
+  while (connection_provider_->hasNextConnection() && connection == nullptr) {
+    connection = connection_provider_->createNextConnection(id_);
+  }
+  if (connection == nullptr) {
+    return nullptr;
+  }
   callbacks_wrappers_.push_back(std::make_unique<ConnectionCallbacksWrapper>(*this, *connection));
   connection->addConnectionCallbacks(*callbacks_wrappers_.back());
 
@@ -501,7 +508,11 @@ ClientConnectionPtr MultiConnectionBaseImpl::createNextConnection() {
 
 void MultiConnectionBaseImpl::tryAnotherConnection() {
   ENVOY_LOG(trace, "Trying another connection.");
-  connections_.push_back(createNextConnection());
+  auto connection = createNextConnection();
+  if (connection == nullptr) {
+    return;
+  }
+  connections_.push_back(std::move(connection));
   connections_.back()->connect();
   maybeScheduleNextAttempt();
 }

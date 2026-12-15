@@ -925,7 +925,7 @@ Host::CreateConnectionData HostImplBase::createConnection(
         upstream_local_address.socket_options_, connection_transport_socket_options);
   } else if (sorted_address_list != nullptr && sorted_address_list->size() > 1) {
     ENVOY_LOG(debug, "Upstream using happy eyeballs config.");
-    connection = std::make_unique<Network::HappyEyeballsConnectionImpl>(
+    connection = Network::HappyEyeballsConnectionImpl::create(
         dispatcher, sorted_address_list, source_address_selector, socket_factory,
         transport_socket_options, host, options, count_additional_connection_attempts);
   } else {

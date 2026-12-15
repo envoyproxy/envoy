@@ -31,12 +31,6 @@ bool HappyEyeballsConnectionProvider::hasNextConnection() {
 }
 
 ClientConnectionPtr HappyEyeballsConnectionProvider::createNextConnection(const uint64_t id) {
-  if (first_connection_created_ && count_additional_connection_attempts_) {
-    // The stats for the first connection are handled in ActiveClient::ActiveClient
-    host_->stats().cx_total_.inc();
-    host_->cluster().trafficStats()->upstream_cx_total_.inc();
-  }
-  first_connection_created_ = true;
   ASSERT(hasNextConnection());
   ENVOY_LOG_EVENT(debug, "happy_eyeballs_cx_attempt", "C[{}] address={}", id,
                   (*address_list_)[next_address_]->asStringView());
@@ -44,10 +38,38 @@ ClientConnectionPtr HappyEyeballsConnectionProvider::createNextConnection(const 
   auto upstream_local_address = upstream_local_address_selector_->getUpstreamLocalAddress(
       address, options_, makeOptRefFromPtr(transport_socket_options_.get()));
 
-  return dispatcher_.createClientConnection(
+  auto connection = dispatcher_.createClientConnection(
       address, upstream_local_address.address_,
       socket_factory_.createTransportSocket(transport_socket_options_, host_),
       upstream_local_address.socket_options_, transport_socket_options_);
+  if (connection == nullptr) {
+    return nullptr;
+  }
+  if (first_connection_created_ && count_additional_connection_attempts_) {
+    // The stats for the first connection are handled in ActiveClient::ActiveClient
+    host_->stats().cx_total_.inc();
+    host_->cluster().trafficStats()->upstream_cx_total_.inc();
+  }
+  first_connection_created_ = true;
+  return connection;
+}
+
+ClientConnectionPtr HappyEyeballsConnectionImpl::create(
+    Event::Dispatcher& dispatcher,
+    const Upstream::HostDescription::SharedConstAddressVector& sorted_address_list,
+    const std::shared_ptr<const Upstream::UpstreamLocalAddressSelector>&
+        upstream_local_address_selector,
+    UpstreamTransportSocketFactory& socket_factory,
+    TransportSocketOptionsConstSharedPtr transport_socket_options,
+    const Upstream::HostDescriptionConstSharedPtr& host,
+    const ConnectionSocket::OptionsSharedPtr options, bool count_additional_connection_attempts) {
+  auto connection = std::unique_ptr<HappyEyeballsConnectionImpl>(new HappyEyeballsConnectionImpl(
+      dispatcher, sorted_address_list, upstream_local_address_selector, socket_factory,
+      transport_socket_options, host, options, count_additional_connection_attempts));
+  if (!connection->hasConnection()) {
+    return nullptr;
+  }
+  return connection;
 }
 
 size_t HappyEyeballsConnectionProvider::nextConnection() { return next_address_; }

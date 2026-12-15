@@ -79,6 +79,22 @@ private:
 class HappyEyeballsConnectionImpl : public MultiConnectionBaseImpl,
                                     Logger::Loggable<Logger::Id::happy_eyeballs> {
 public:
+  /**
+   * @return a happy eyeballs connection, or nullptr if no connection could be created for any
+   * address in sorted_address_list.
+   */
+  static ClientConnectionPtr
+  create(Event::Dispatcher& dispatcher,
+         const Upstream::HostDescription::SharedConstAddressVector& sorted_address_list,
+         const std::shared_ptr<const Upstream::UpstreamLocalAddressSelector>&
+             upstream_local_address_selector,
+         UpstreamTransportSocketFactory& socket_factory,
+         TransportSocketOptionsConstSharedPtr transport_socket_options,
+         const Upstream::HostDescriptionConstSharedPtr& host,
+         const ConnectionSocket::OptionsSharedPtr options,
+         bool count_additional_connection_attempts);
+
+private:
   HappyEyeballsConnectionImpl(
       Event::Dispatcher& dispatcher,
       const Upstream::HostDescription::SharedConstAddressVector& sorted_address_list,
