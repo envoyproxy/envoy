@@ -1032,10 +1032,6 @@ WasmResult Context::redisCall(std::string_view cluster, std::vector<std::string>
   if (timeout_millis == 0 || timeout_millis > kMaxRedisCallTimeoutMillis) {
     return WasmResult::BadArgument;
   }
-  // The VM context (id_ == 0, i.e. this == wasm()->vm_context()) isn't a request/stream/root
-  // context and isn't registered the same way in the guest; delivering a result to it later can
-  // null-deref in the Null VM trampoline (envoy_on_redis_call_result in wasm_vm.cc) or run on a
-  // partially destroyed Wasm during ~WasmBase.
   if (id_ == 0) {
     return WasmResult::BadArgument;
   }
@@ -1107,12 +1103,6 @@ void Context::RedisCallHandler::onUpstreamData(::Envoy::Buffer::Instance& data, 
     return;
   }
   if (decoder_ == nullptr) {
-    // DecoderImpl treats bytes that don't start with a recognized RESP type byte as an inline
-    // command (see codec_impl.cc's InlineStart handling) rather than a protocol error -- a
-    // fallback meant for inbound client commands, not replies. This client only ever expects a
-    // reply here, so a non-conformant first byte (garbled bytes, or a non-Redis endpoint
-    // entirely) must be rejected outright rather than silently parsed as some inline "command"
-    // RespValue of type Array.
     if (data.length() > 0) {
       static constexpr char kValidRespTypeBytes[] = "+-:$*_#,(!=%~>|";
       uint8_t first_byte;
