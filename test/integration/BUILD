@@ -672,8 +672,13 @@ envoy_sh_test(
     data = [
         "test_utility.sh",
         "//test/config/integration:server_config_files",
+        "//test/config/integration/certs",
         "//tools/socket_passing",
     ],
+    env = select({
+        "//bazel:disable_http3": {},
+        "//conditions:default": {"ENVOY_HTTP3": "1"},
+    }),
     # Hot restart does not apply on Windows, skipping
     tags = ["skip_on_windows"],
 )
