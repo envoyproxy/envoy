@@ -1,5 +1,4 @@
 #include <chrono>
-#include <map>
 #include <memory>
 #include <ostream>
 #include <string>
@@ -15,6 +14,7 @@
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/buffer/zero_copy_input_stream_impl.h"
 #include "source/common/common/base64.h"
+#include "source/common/common/enum_to_int.h"
 #include "source/common/grpc/common.h"
 #include "source/common/http/headers.h"
 #include "source/common/json/json_loader.h"
@@ -47,6 +47,7 @@
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
+#include "absl/container/flat_hash_map.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -107,17 +108,13 @@ TEST(HealthCheckerFactoryTest, CreateGrpc) {
 class SeparateHealthFlagCallbacks : public HealthFlagCallbacks {
 public:
   bool get(const Host& host, Host::HealthFlag flag) override {
-    return (flags_[&host] & static_cast<uint32_t>(flag)) != 0;
+    return (flags_[&host] & enumToInt(flag)) != 0;
   }
-  void set(Host& host, Host::HealthFlag flag) override {
-    flags_[&host] |= static_cast<uint32_t>(flag);
-  }
-  void clear(Host& host, Host::HealthFlag flag) override {
-    flags_[&host] &= ~static_cast<uint32_t>(flag);
-  }
+  void set(Host& host, Host::HealthFlag flag) override { flags_[&host] |= enumToInt(flag); }
+  void clear(Host& host, Host::HealthFlag flag) override { flags_[&host] &= ~enumToInt(flag); }
 
 private:
-  std::map<const Host*, uint32_t> flags_;
+  absl::flat_hash_map<const Host*, uint32_t> flags_;
 };
 
 class TestHttpHealthCheckerImpl : public HttpHealthCheckerImpl {
@@ -3394,7 +3391,7 @@ TEST_F(HttpHealthCheckerImplTest, ImmediateFailureSetsFlagThroughHealthFlagCallb
   EXPECT_TRUE(
       separate_health_flag_callbacks_.get(host, Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL));
   // Nothing is set on the host directly.
-  EXPECT_FALSE(host.healthFlagGet(Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL));
+  EXPECT_EQ(0U, host.healthFlagsGetAll());
 }
 
 // Same as above, for a response that fails because its body does not match.
@@ -3421,7 +3418,7 @@ TEST_F(HttpHealthCheckerImplTest, ImmediateFailExpectedResponseSetsFlagThroughHe
   EXPECT_TRUE(separate_health_flag_callbacks_.get(host, Host::HealthFlag::FAILED_ACTIVE_HC));
   EXPECT_TRUE(
       separate_health_flag_callbacks_.get(host, Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL));
-  EXPECT_FALSE(host.healthFlagGet(Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL));
+  EXPECT_EQ(0U, host.healthFlagsGetAll());
 }
 
 TEST_F(HttpHealthCheckerImplTest, HttpFailLogError) {
