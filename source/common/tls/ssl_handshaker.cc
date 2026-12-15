@@ -156,8 +156,9 @@ bool SslExtendedSocketInfoImpl::applySelectedCertificates(
   // is applied by switching to its SSL_CTX instead.
   if (certificates.size() > 1 ||
       (first.credential(certificates.front().staple) != nullptr && selection_v2)) {
-    // The certificates must be of one server context, which owns their SSL_CTXs, and have the same
-    // per-certificate params, since those of the first apply whichever the TLS library selects.
+    // The certificates must be of one server context, which owns their SSL_CTX objects, and have
+    // the same per-certificate params, since those of the first apply whichever the TLS library
+    // selects.
     ASSERT(std::all_of(certificates.begin(), certificates.end(),
                        [&first](const Ssl::SelectedCertificate& certificate) {
                          return SSL_CTX_get_app_data(certificate.tls_context->ssl_ctx_.get()) ==

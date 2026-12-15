@@ -3492,7 +3492,7 @@ TEST_P(SslSocketTest, MultiCertPreferStrongerKeysWithoutSni) {
 
 // A certificate with a key type other than ECDSA and RSA, here Ed25519, is selected for a client
 // that offers a signature algorithm for it, and is preferred over RSA 2048. In TLS 1.2, BoringSSL
-// repurposes the ECDSA cipher suites for Ed25519 keys.
+// also uses the ECDSA cipher suites for Ed25519 keys.
 TEST_P(SslSocketTest, MultiCertSelectOtherKeyTypeForTls13Clients) {
   if (FIPS_mode()) {
     GTEST_SKIP() << "Ed25519 certificates are not supported in FIPS mode";

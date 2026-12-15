@@ -83,7 +83,7 @@ struct TlsContext {
   // entries stay reusable by sibling contexts and the next xDS generation.
   Extensions::TransportSockets::Tls::CertChainSharedPtr shared_cert_chain_;
   Extensions::TransportSockets::Tls::PrivateKeySharedPtr shared_private_key_;
-  // This certificate as SSL_CREDENTIALs, so that the TLS library can select it from several
+  // This certificate as SSL_CREDENTIAL objects, so that the TLS library can select it from several
   // (see Ssl::SelectedCertificate): without its OCSP response, and with it if it has one. Null if
   // the certificate can't be selected that way. See buildCredentials().
   bssl::UniquePtr<SSL_CREDENTIAL> credential_;

@@ -862,8 +862,8 @@ absl::Status TlsContext::loadPkcs12(const std::string& data, const std::string& 
 
 namespace {
 
-// The index of the ex_data of the SSL_CREDENTIALs of TlsContext::buildCredentials(), which points
-// to their TlsContext.
+// The index of the ex_data of the SSL_CREDENTIAL objects of TlsContext::buildCredentials(), which
+// points to their TlsContext.
 int credentialExDataIndex() {
   CONSTRUCT_ON_FIRST_USE(int, []() -> int {
     const int index = SSL_CREDENTIAL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
