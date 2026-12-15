@@ -54,6 +54,16 @@ bool shouldReturnConnReset(bool receive_data_reset, uint64_t pending_data_length
           !Runtime::runtimeFeatureEnabled(
               "envoy.reloadable_features.user_space_socket_read_pending_data_before_rst"));
 }
+
+int closedPeerWriteError(bool receive_data_reset, bool write_broken_pipe) {
+  if (receive_data_reset) {
+    return SOCKET_ERROR_CONNRESET;
+  }
+  if (write_broken_pipe) {
+    return SOCKET_ERROR_PIPE;
+  }
+  return SOCKET_ERROR_INVAL;
+}
 } // namespace
 
 const Network::Address::InstanceConstSharedPtr& IoHandleImpl::getCommonInternalAddress() {
@@ -105,13 +115,16 @@ Api::IoCallUint64Result IoHandleImpl::close() {
                 static_cast<void*>(peer_handle_));
       // Record peer destruction before waking Read/Closed events on the peer.
       peer_handle_->onPeerDestroy();
-      const bool send_rst_on_unread_data =
-          pending_received_data_.length() > 0 &&
-          Runtime::runtimeFeatureEnabled(
-              "envoy.reloadable_features.enable_send_rst_on_user_space_socket");
-      if (rst_requested_ || send_rst_on_unread_data) {
-        // Propagate RST if abortive close was requested, or if closing with unread data in the
-        // receive buffer (matching TCP behavior per RFC 1122 section 4.2.2.13).
+      if (rst_requested_) {
+        peer_handle_->setRst();
+      } else if (pending_received_data_.length() > 0 &&
+                 Runtime::runtimeFeatureEnabled(
+                     "envoy.reloadable_features.user_space_socket_rst_on_unread_data") &&
+                 Runtime::runtimeFeatureEnabled(
+                     "envoy.reloadable_features.user_space_socket_read_pending_data_before_rst")) {
+        // Propagate RST when closing with unread data in the receive buffer (matching TCP behavior
+        // per RFC 1122 section 4.2.2.13). Requires drain-before-RST so already-queued peer bytes
+        // (such as early HTTP responses or TLS close_notify) are not discarded.
         peer_handle_->setRst();
       } else {
         // Notify the peer that it will not receive more data. shutdown(WRITE).
@@ -209,7 +222,8 @@ Api::IoCallUint64Result IoHandleImpl::writev(const Buffer::RawSlice* slices, uin
   }
   // Closed peer.
   if (!peer_handle_) {
-    return {0, Network::IoSocketError::create(SOCKET_ERROR_INVAL)};
+    return {0, Network::IoSocketError::create(
+                   closedPeerWriteError(receive_data_reset_, write_broken_pipe_))};
   }
   // Error: write after close.
   if (peer_handle_->hasReceivedEof()) {
@@ -245,7 +259,8 @@ Api::IoCallUint64Result IoHandleImpl::write(Buffer::Instance& buffer) {
   }
   // Closed peer.
   if (!peer_handle_) {
-    return {0, Network::IoSocketError::create(SOCKET_ERROR_INVAL)};
+    return {0, Network::IoSocketError::create(
+                   closedPeerWriteError(receive_data_reset_, write_broken_pipe_))};
   }
   // Error: write after close.
   if (peer_handle_->hasReceivedEof()) {

@@ -63,6 +63,10 @@ TEST(IoSocketHandleImpl, TestIoSocketError) {
   EXPECT_EQ(IoSocketError::IoErrorCode::ConnectionReset, error9->getErrorCode());
   EXPECT_EQ(errorDetails(SOCKET_ERROR_CONNRESET), error9->getErrorDetails());
 
+  Api::IoErrorPtr error_pipe = IoSocketError::create(SOCKET_ERROR_PIPE);
+  EXPECT_EQ(IoSocketError::IoErrorCode::BrokenPipe, error_pipe->getErrorCode());
+  EXPECT_EQ(errorDetails(SOCKET_ERROR_PIPE), error_pipe->getErrorDetails());
+
   // Random unknown error
   Api::IoErrorPtr error10 = IoSocketError::create(123);
   EXPECT_EQ(IoSocketError::IoErrorCode::UnknownError, error10->getErrorCode());

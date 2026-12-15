@@ -1694,10 +1694,13 @@ TEST_F(IoHandleImplTest, ResetCloseReturnsConnectionResetImmediatelyWhenDrainGua
   EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, recv_res.err_->getErrorCode());
 }
 
+// A (io_handle_) calls write(), then B (io_handle_peer_) calls close() without reading the data.
+// B sends an RST to A; because B never sent FIN, A's subsequent read()/readv()/recv() and
+// write()/writev() calls all return ECONNRESET.
 TEST_F(IoHandleImplTest, CloseWithUnreadDataEmitsConnectionResetGuardEnabled) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"}});
+      {{"envoy.reloadable_features.user_space_socket_rst_on_unread_data", "true"}});
 
   Buffer::OwnedImpl buf_to_write("hello");
   auto write_res = io_handle_->write(buf_to_write);
@@ -1716,10 +1719,8 @@ TEST_F(IoHandleImplTest, CloseWithUnreadDataEmitsConnectionResetGuardEnabled) {
   ASSERT_NE(nullptr, read_res.err_);
   EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, read_res.err_->getErrorCode());
 
-  Buffer::Slice mutable_slice(1024, nullptr);
-  auto slice = mutable_slice.reserve(1024);
-  Buffer::RawSlice raw_slice{slice.mem_, slice.len_};
-  auto readv_res = io_handle_->readv(1024, &raw_slice, 1);
+  auto [guard, slice] = allocateOneSlice(1024);
+  auto readv_res = io_handle_->readv(1024, &slice, 1);
   EXPECT_FALSE(readv_res.ok());
   EXPECT_EQ(0, readv_res.return_value_);
   ASSERT_NE(nullptr, readv_res.err_);
@@ -1730,12 +1731,29 @@ TEST_F(IoHandleImplTest, CloseWithUnreadDataEmitsConnectionResetGuardEnabled) {
   EXPECT_EQ(0, recv_res.return_value_);
   ASSERT_NE(nullptr, recv_res.err_);
   EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, recv_res.err_->getErrorCode());
+
+  Buffer::OwnedImpl more_data("world");
+  auto write_after_reset = io_handle_->write(more_data);
+  EXPECT_FALSE(write_after_reset.ok());
+  ASSERT_NE(nullptr, write_after_reset.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset,
+            write_after_reset.err_->getErrorCode());
+
+  auto writev_after_reset = io_handle_->writev(&slice, 1);
+  EXPECT_FALSE(writev_after_reset.ok());
+  ASSERT_NE(nullptr, writev_after_reset.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset,
+            writev_after_reset.err_->getErrorCode());
 }
 
+// A calls write(), then B calls close() without reading while
+// user_space_socket_rst_on_unread_data is disabled. B sends a normal EOF instead of RST, so A's
+// read() returns EOF (0) and write() returns InvalidArgument.
 TEST_F(IoHandleImplTest, CloseWithUnreadDataEmitsEofGuardDisabled) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "false"}});
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"},
+       {"envoy.reloadable_features.user_space_socket_rst_on_unread_data", "false"}});
 
   Buffer::OwnedImpl buf_to_write("hello");
   auto write_res = io_handle_->write(buf_to_write);
@@ -1752,12 +1770,21 @@ TEST_F(IoHandleImplTest, CloseWithUnreadDataEmitsEofGuardDisabled) {
   EXPECT_TRUE(read_res.ok());
   EXPECT_EQ(0, read_res.return_value_);
   EXPECT_EQ(nullptr, read_res.err_);
+
+  Buffer::OwnedImpl more_data("world");
+  auto write_after_close = io_handle_->write(more_data);
+  EXPECT_FALSE(write_after_close.ok());
+  ASSERT_NE(nullptr, write_after_close.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::InvalidArgument,
+            write_after_close.err_->getErrorCode());
 }
 
+// A calls write("hello world"), B reads only 5 bytes and calls close() with unread bytes
+// remaining. B sends an RST to A, so A's read() returns ECONNRESET.
 TEST_F(IoHandleImplTest, CloseWithPartiallyReadDataEmitsConnectionReset) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"}});
+      {{"envoy.reloadable_features.user_space_socket_rst_on_unread_data", "true"}});
 
   Buffer::OwnedImpl buf_to_write("hello world");
   ASSERT_TRUE(io_handle_->write(buf_to_write).ok());
@@ -1778,10 +1805,12 @@ TEST_F(IoHandleImplTest, CloseWithPartiallyReadDataEmitsConnectionReset) {
   EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, read_res.err_->getErrorCode());
 }
 
+// A calls write(), B calls recv(MSG_PEEK) (which does not drain its receive buffer) and calls
+// close(). Because unread bytes remain, B sends an RST to A and A's read() returns ECONNRESET.
 TEST_F(IoHandleImplTest, CloseAfterPeekOnlyEmitsConnectionReset) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"}});
+      {{"envoy.reloadable_features.user_space_socket_rst_on_unread_data", "true"}});
 
   Buffer::OwnedImpl buf_to_write("hello");
   ASSERT_TRUE(io_handle_->write(buf_to_write).ok());
@@ -1800,10 +1829,12 @@ TEST_F(IoHandleImplTest, CloseAfterPeekOnlyEmitsConnectionReset) {
   EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, read_res.err_->getErrorCode());
 }
 
+// A calls write(), B drains all buffered bytes with read(), and then B calls close(). Because no
+// unread bytes remain, B sends a normal EOF and A's read() returns 0.
 TEST_F(IoHandleImplTest, CloseAfterDrainingReadBufferEmitsEof) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"}});
+      {{"envoy.reloadable_features.user_space_socket_rst_on_unread_data", "true"}});
 
   Buffer::OwnedImpl buf_to_write("hello");
   ASSERT_TRUE(io_handle_->write(buf_to_write).ok());
@@ -1824,23 +1855,164 @@ TEST_F(IoHandleImplTest, CloseAfterDrainingReadBufferEmitsEof) {
   EXPECT_EQ(nullptr, read_res.err_);
 }
 
-TEST_F(IoHandleImplTest, CloseWithUnreadDataAfterShutdownWriteEmitsConnectionReset) {
+// A calls write() (leaving unread data at B), B calls write("early response") and close(). B
+// sends an RST to A; A drains the queued response first, and the subsequent read() returns
+// ECONNRESET.
+TEST_F(IoHandleImplTest, CloseWithUnreadDataDrainsPendingPeerResponseBeforeConnectionReset) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"}});
+      {{"envoy.reloadable_features.user_space_socket_rst_on_unread_data", "true"}});
 
-  // Peer half-closes its write side, then receives data it does not read before closing.
+  // Client writes unread request data while peer writes an early response and closes.
+  Buffer::OwnedImpl req("unread request");
+  ASSERT_TRUE(io_handle_->write(req).ok());
+  Buffer::OwnedImpl resp("early response");
+  ASSERT_TRUE(io_handle_peer_->write(resp).ok());
+  io_handle_peer_->close();
+
+  // Already-queued peer response bytes are drained before surfacing ECONNRESET.
+  Buffer::OwnedImpl read_buf;
+  auto data_res = io_handle_->read(read_buf, 1024);
+  EXPECT_TRUE(data_res.ok());
+  EXPECT_EQ(14, data_res.return_value_);
+  EXPECT_EQ("early response", read_buf.toString());
+
+  auto reset_res = io_handle_->read(read_buf, 1024);
+  EXPECT_FALSE(reset_res.ok());
+  ASSERT_NE(nullptr, reset_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, reset_res.err_->getErrorCode());
+}
+
+// A calls write(), B calls write("early response") and close() while
+// user_space_socket_read_pending_data_before_rst is disabled. Rather than discarding B's queued
+// response, B falls back to a normal EOF, so A reads the response and then receives EOF (0).
+TEST_F(IoHandleImplTest, CloseWithUnreadDataFallsBackToEofWhenDrainBeforeRstGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.user_space_socket_read_pending_data_before_rst", "false"},
+       {"envoy.reloadable_features.user_space_socket_rst_on_unread_data", "true"}});
+
+  // Client writes unread request data while peer writes an early response and closes.
+  Buffer::OwnedImpl req("unread request");
+  ASSERT_TRUE(io_handle_->write(req).ok());
+  Buffer::OwnedImpl resp("early response");
+  ASSERT_TRUE(io_handle_peer_->write(resp).ok());
+  io_handle_peer_->close();
+
+  // With drain-before-RST disabled, unread-rx close falls back to EOF rather than discarding the
+  // queued peer response.
+  Buffer::OwnedImpl read_buf;
+  auto data_res = io_handle_->read(read_buf, 1024);
+  EXPECT_TRUE(data_res.ok());
+  EXPECT_EQ(14, data_res.return_value_);
+  EXPECT_EQ("early response", read_buf.toString());
+
+  auto eof_res = io_handle_->read(read_buf, 1024);
+  EXPECT_TRUE(eof_res.ok());
+  EXPECT_EQ(0, eof_res.return_value_);
+  EXPECT_EQ(nullptr, eof_res.err_);
+}
+
+// B calls write("response") and shutdown(WR), A calls write(), then B calls close() without
+// reading A's data. B sends an RST, but because B already sent FIN (A is in CLOSE_WAIT), A drains
+// the pre-FIN response and receives EOF on read()/readv()/recv(), while write()/writev() return
+// EPIPE.
+TEST_F(IoHandleImplTest, CloseWithUnreadDataAfterShutdownWriteEmitsEofOnReadAndBrokenPipeOnWrite) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.user_space_socket_rst_on_unread_data", "true"}});
+
+  // Peer writes response and half-closes its write side (moving io_handle_ into CLOSE_WAIT /
+  // SOCK_DONE), then receives data it does not read before closing.
+  Buffer::OwnedImpl resp("response");
+  ASSERT_TRUE(io_handle_peer_->write(resp).ok());
   EXPECT_EQ(0, io_handle_peer_->shutdown(ENVOY_SHUT_WR).return_value_);
   Buffer::OwnedImpl buf_to_write("hello");
   ASSERT_TRUE(io_handle_->write(buf_to_write).ok());
 
   io_handle_peer_->close();
 
+  // In CLOSE_WAIT, read() drains pre-FIN bytes and returns clean EOF (never ECONNRESET).
+  Buffer::OwnedImpl read_buf;
+  auto data_res = io_handle_->read(read_buf, 1024);
+  EXPECT_TRUE(data_res.ok());
+  EXPECT_EQ(8, data_res.return_value_);
+  EXPECT_EQ("response", read_buf.toString());
+
+  auto eof_res = io_handle_->read(read_buf, 1024);
+  EXPECT_TRUE(eof_res.ok());
+  EXPECT_EQ(0, eof_res.return_value_);
+  EXPECT_EQ(nullptr, eof_res.err_);
+
+  auto [guard, slice] = allocateOneSlice(1024);
+  auto readv_eof = io_handle_->readv(1024, &slice, 1);
+  EXPECT_TRUE(readv_eof.ok());
+  EXPECT_EQ(0, readv_eof.return_value_);
+  EXPECT_EQ(nullptr, readv_eof.err_);
+
+  auto recv_eof = io_handle_->recv(buf_.data(), buf_.size(), 0);
+  EXPECT_TRUE(recv_eof.ok());
+  EXPECT_EQ(0, recv_eof.return_value_);
+  EXPECT_EQ(nullptr, recv_eof.err_);
+
+  // Writing to the closed peer in CLOSE_WAIT returns EPIPE (BrokenPipe), not ECONNRESET.
+  Buffer::OwnedImpl more_data("world");
+  auto write_res = io_handle_->write(more_data);
+  EXPECT_FALSE(write_res.ok());
+  ASSERT_NE(nullptr, write_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::BrokenPipe, write_res.err_->getErrorCode());
+
+  auto writev_res = io_handle_->writev(&slice, 1);
+  EXPECT_FALSE(writev_res.ok());
+  ASSERT_NE(nullptr, writev_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::BrokenPipe, writev_res.err_->getErrorCode());
+}
+
+// B calls setAbortiveClose() and close() without having sent FIN. A receives an RST, so A's
+// subsequent write()/writev() calls return ECONNRESET.
+TEST_F(IoHandleImplTest, ResetCloseWriteReturnsConnectionReset) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"}});
+
+  io_handle_peer_->setAbortiveClose();
+  io_handle_peer_->close();
+
+  Buffer::OwnedImpl buf_to_write("hello");
+  auto write_res = io_handle_->write(buf_to_write);
+  EXPECT_FALSE(write_res.ok());
+  ASSERT_NE(nullptr, write_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, write_res.err_->getErrorCode());
+
+  auto [guard, slice] = allocateOneSlice(1024);
+  auto writev_res = io_handle_->writev(&slice, 1);
+  EXPECT_FALSE(writev_res.ok());
+  ASSERT_NE(nullptr, writev_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, writev_res.err_->getErrorCode());
+}
+
+// B calls shutdown(WR), then calls setAbortiveClose() and close(). B sends an RST after FIN (A is
+// in CLOSE_WAIT), so A's read() returns EOF (0) while A's write() returns EPIPE.
+TEST_F(IoHandleImplTest, ResetCloseAfterPeerShutdownWriteEmitsEofOnReadAndBrokenPipeOnWrite) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"}});
+
+  EXPECT_EQ(0, io_handle_peer_->shutdown(ENVOY_SHUT_WR).return_value_);
+  io_handle_peer_->setAbortiveClose();
+  io_handle_peer_->close();
+
   Buffer::OwnedImpl read_buf;
   auto read_res = io_handle_->read(read_buf, 1024);
-  EXPECT_FALSE(read_res.ok());
-  ASSERT_NE(nullptr, read_res.err_);
-  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, read_res.err_->getErrorCode());
+  EXPECT_TRUE(read_res.ok());
+  EXPECT_EQ(0, read_res.return_value_);
+  EXPECT_EQ(nullptr, read_res.err_);
+
+  Buffer::OwnedImpl buf_to_write("hello");
+  auto write_res = io_handle_->write(buf_to_write);
+  EXPECT_FALSE(write_res.ok());
+  ASSERT_NE(nullptr, write_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::BrokenPipe, write_res.err_->getErrorCode());
 }
 } // namespace
 } // namespace UserSpace
