@@ -243,7 +243,6 @@ void DrainManagerImpl::startParentShutdownSequence() {
     // Merge the parent's final stats before it exits.
     server_.hotRestart().mergeParentStatsIfAny(server_.stats());
     server_.hotRestart().sendParentTerminateRequest();
-    parent_shutdown_timer_->disableTimer();
   });
   parent_drain_status_timer_->enableTimer(server_.statsConfig().flushInterval());
 }
