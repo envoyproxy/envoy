@@ -66,21 +66,20 @@ bool isJsonContentType(absl::string_view content_type) {
          absl::EndsWithIgnoreCase(normalized, "+json");
 }
 
-// Whether an unconfigured route's request can be held to end of stream.
-//
-// Holding the headers is only safe if the client finishes its request before it
-// wants a response. A full-duplex stream -- gRPC or Connect streaming, an
-// upgrade, CONNECT -- may instead wait on a response the held upstream cannot
-// produce, and stall until it times out.
+// Whether the request carries full-duplex or tunnel framing whose headers
+// cannot be held to end of stream without stalling. A full-duplex stream --
+// gRPC or Connect streaming, an upgrade, CONNECT -- may wait on a response the
+// held upstream cannot produce, and stall until it times out.
+bool isFullDuplexOrTunnel(const Http::RequestHeaderMap& headers) {
+  return Grpc::Common::isGrpcRequestHeaders(headers) ||
+         Grpc::Common::isConnectStreamingRequestHeaders(headers) ||
+         Http::Utility::isUpgrade(headers) || Http::HeaderUtility::isConnect(headers);
+}
+
+// Whether an unconfigured, unnamed, or filter-state-declared route's request
+// can be held to end of stream for JSON parsing.
 bool canHoldRequest(const Http::RequestHeaderMap& headers) {
-  if (Grpc::Common::isGrpcRequestHeaders(headers) ||
-      Grpc::Common::isConnectStreamingRequestHeaders(headers)) {
-    return false;
-  }
-  if (Http::Utility::isUpgrade(headers) || Http::HeaderUtility::isConnect(headers)) {
-    return false;
-  }
-  return isJsonContentType(headers.getContentTypeValue());
+  return !isFullDuplexOrTunnel(headers) && isJsonContentType(headers.getContentTypeValue());
 }
 
 // Whether a response carries an unframed unary JSON body (`application/json`
@@ -305,6 +304,14 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHe
     return Http::FilterHeadersStatus::Continue;
   }
 
+  // Never hold a full-duplex or tunnel stream (gRPC, Connect streaming, upgrade,
+  // CONNECT), even on a declared route: holding headers until end of stream can
+  // stall the stream, and framed/tunnel payloads are not HTTP JSON bodies.
+  if (isFullDuplexOrTunnel(headers)) {
+    ENVOY_LOG(trace, "ai_protocol_manager: skipping full-duplex or tunnel request");
+    return Http::FilterHeadersStatus::Continue;
+  }
+
   // Copy what the route declared; see the note on route_has_request_ for why the
   // config is not held by pointer.
   const RouteConfig* route_config =
@@ -334,6 +341,14 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHe
     // The route's binding is how its clients carry the route's API, so it lapses for another.
     if (request_protocol_ != route_config->requestProtocol()) {
       route_request_binding_ = nullptr;
+    }
+    if (request_protocol_ == LLMProtocol::Unspecified && !canHoldRequest(headers)) {
+      // A route that declared `request {}` without naming a wire API has no
+      // wire contract to enforce on non-JSON payloads; pass them through so
+      // form-encoded or binary HTTP POSTs are not rejected.
+      route_has_request_ = false;
+      ENVOY_LOG(trace, "ai_protocol_manager: unnamed request route skipping non-JSON payload");
+      return Http::FilterHeadersStatus::Continue;
     }
     ENVOY_LOG(debug, "ai_protocol_manager: AI endpoint with request API {}",
               llmProtocolName(request_protocol_));
@@ -457,7 +472,7 @@ bool AiProtocolManagerFilter::feedParser(const Buffer::Instance& data, bool end_
   }
 
   if (!status.ok()) {
-    if (isAiEndpoint()) {
+    if (isAiEndpoint() && request_protocol_ != LLMProtocol::Unspecified) {
       config_->stats().request_parse_error_.inc();
       rejectInvalidPayload(status);
       return false;
@@ -690,13 +705,10 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::encodeHeaders(Http::ResponseH
       config_->tokenUsageEnabled() &&
       (route_config != nullptr || filter_state_request_api != LLMProtocol::Unspecified ||
        config_->includeUnconfiguredRoutes());
-  // TODO(penguingao): consider add request only / response only AI filter chain
-  // when there is a need. Currently, all AI filters handle both request and
-  // response.
-  // A response runs the AI filters when its request was an AI call: a declared endpoint, or one
-  // whose API a filter named.
+  // A response runs the AI filters when its request was an AI call (a declared endpoint, or one
+  // whose API a filter named) and at least one filter in the chain handles responses.
   const bool can_filter_response =
-      filter_manager_ != nullptr && !decodeRejected() &&
+      filter_manager_ != nullptr && filter_manager_->hasResponseFilters() && !decodeRejected() &&
       (isAiEndpoint() || filter_state_request_api != LLMProtocol::Unspecified);
 
   if (!can_filter_response && !want_token_usage) {

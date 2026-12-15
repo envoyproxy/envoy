@@ -2447,6 +2447,77 @@ TEST_F(AiProtocolManagerFilterTest, DeclaredEndpointIgnoresGate) {
             Http::FilterHeadersStatus::StopIteration);
 }
 
+// Even on a declared endpoint, full-duplex and tunnel streams (gRPC, Connect
+// streaming, upgrades, CONNECT) are never held: holding headers until end of
+// stream can stall them and their payloads are not HTTP JSON bodies.
+TEST_F(AiProtocolManagerFilterTest, DeclaredEndpointSkipsFullDuplexAndTunnelRequests) {
+  for (const Http::TestRequestHeaderMapImpl& headers :
+       {Http::TestRequestHeaderMapImpl{
+            {":method", "POST"}, {":path", "/pkg.Svc/Call"}, {"content-type", "application/grpc"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/pkg.Svc/Call"},
+                                       {"content-type", "application/grpc+json"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/pkg.Svc/Call"},
+                                       {"content-type", "application/connect+json"}},
+        Http::TestRequestHeaderMapImpl{{":method", "GET"},
+                                       {":path", "/ws"},
+                                       {"content-type", "application/json"},
+                                       {"connection", "keep-alive, Upgrade"},
+                                       {"upgrade", "websocket"}},
+        Http::TestRequestHeaderMapImpl{
+            {":method", "CONNECT"}, {":path", "/"}, {"content-type", "application/json"}}}) {
+    createFilter(/*parse_unconfigured_routes=*/true);
+    setRouteConfig();
+    request_headers_ = headers;
+    EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+              Http::FilterHeadersStatus::Continue)
+        << request_headers_.getPathValue();
+  }
+}
+
+// An unnamed per-route `request {}` (LLM_PROTOCOL_UNSPECIFIED) with no API in
+// filter state has no wire contract to enforce: non-JSON HTTP POSTs (such as
+// form-encoded or binary bodies) pass through untouched, and malformed JSON
+// fails open rather than returning 400.
+TEST_F(AiProtocolManagerFilterTest, UnnamedRequestRouteSkipsNonJsonAndFailsOpen) {
+  PerRouteProto unnamed;
+  unnamed.mutable_request();
+
+  for (const Http::TestRequestHeaderMapImpl& headers :
+       {Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/api/4.0/login"},
+                                       {"content-type", "application/x-www-form-urlencoded"}},
+        Http::TestRequestHeaderMapImpl{
+            {":method", "POST"}, {":path", "/upload"}, {"content-type", "text/plain"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/upload"},
+                                       {"content-type", "application/octet-stream"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"}, {":path", "/upload"}}}) {
+    createFilter(/*parse_unconfigured_routes=*/true);
+    setRouteConfig(unnamed);
+    request_headers_ = headers;
+    EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+              Http::FilterHeadersStatus::Continue)
+        << request_headers_.getPathValue();
+  }
+
+  // With JSON Content-Type, an unnamed route parses best-effort and forwards malformed payloads.
+  createFilter(/*parse_unconfigured_routes=*/false);
+  setRouteConfig(unnamed);
+  EXPECT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl bad_json(R"({"model" "gpt-4"})");
+  EXPECT_EQ(filter_->decodeData(bad_json, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+
+  EXPECT_EQ(local_reply_calls_, 0);
+  EXPECT_EQ(injected_.toString(), R"({"model" "gpt-4"})");
+  EXPECT_TRUE(injected_end_stream_);
+  EXPECT_EQ(counterValue("request_passthrough"), 1);
+  EXPECT_EQ(counterValue("request_parse_error"), 0);
+}
+
 // A declared endpoint is strict regardless of the filter-level
 // parse_unconfigured_routes setting: the request declaration is what says
 // this payload has to be well formed.
@@ -2512,6 +2583,8 @@ class SseTaggingAiFilter : public AiFilter {
 public:
   explicit SseTaggingAiFilter(std::string tag, bool fail = false)
       : tag_(std::move(tag)), fail_(fail) {}
+
+  bool handlesResponse() const override { return true; }
 
   Coroutine::Task<absl::Status> decode(AiRequestReceiver receive_request,
                                        AiRequestPropagator propagate_request,
@@ -2696,6 +2769,8 @@ public:
   explicit UnaryTaggingAiFilter(std::string tag, std::vector<std::string>* order = nullptr,
                                 bool fail = false)
       : tag_(std::move(tag)), order_(order), fail_(fail) {}
+
+  bool handlesResponse() const override { return true; }
 
   Coroutine::Task<absl::Status> decode(AiRequestReceiver receive_request,
                                        AiRequestPropagator propagate_request,
@@ -3446,6 +3521,32 @@ TEST_F(AiProtocolManagerFilterTest, MaxInMemoryBytesAppliesWhenDecoderBufferLimi
   drain();
   EXPECT_TRUE(injected_end_stream_);
   EXPECT_EQ(injected_.toString(), std::string(128, 'x') + "y");
+}
+
+// When no AI filter in the chain handles responses (e.g. request_info / schema_validation only),
+// responses pass through untouched: Content-Length is preserved and non-JSON/malformed bodies
+// do not trigger a 502 Bad Gateway.
+TEST_F(AiProtocolManagerFilterTest, RequestOnlyAiFiltersDoNotInterceptResponse) {
+  createFilterWithAiFilters({[](const AiFilterContext&) -> AiFilterSharedPtr {
+    return std::make_shared<PassThroughAiFilter>();
+  }});
+  setRouteConfig();
+  EXPECT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl req_body(R"({"model":"gpt-4","messages":[{"role":"user","content":"hi"}]})");
+  EXPECT_EQ(filter_->decodeData(req_body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  ASSERT_TRUE(injected_end_stream_);
+
+  Http::TestResponseHeaderMapImpl resp_headers{
+      {":status", "200"}, {"content-type", "application/json"}, {"content-length", "8"}};
+  EXPECT_EQ(filter_->encodeHeaders(resp_headers, false), Http::FilterHeadersStatus::Continue);
+  EXPECT_EQ(resp_headers.getContentLengthValue(), "8");
+
+  Buffer::OwnedImpl resp_body("not json");
+  EXPECT_EQ(filter_->encodeData(resp_body, true), Http::FilterDataStatus::Continue);
+  EXPECT_EQ(resp_body.toString(), "not json");
+  EXPECT_EQ(encode_local_reply_calls_, 0);
 }
 
 } // namespace

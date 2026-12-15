@@ -1,5 +1,6 @@
 #include "source/extensions/filters/http/ai_protocol_manager/filter_manager.h"
 
+#include <algorithm>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -37,6 +38,11 @@ void FilterManager::startRequest(JsonWithExtBuf payload_index, ChainWriter* writ
       std::move(on_complete), request_headers, std::move(local_reply_fn), always_serialize,
       request_protocol, std::move(binding_matcher));
   request_manager_->start();
+}
+
+bool FilterManager::hasResponseFilters() const {
+  return std::any_of(filters_.begin(), filters_.end(),
+                     [](const AiFilterSharedPtr& filter) { return filter->handlesResponse(); });
 }
 
 void FilterManager::startSseResponse(ExternalBufferFactory& buffer_factory,

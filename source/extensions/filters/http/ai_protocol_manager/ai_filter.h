@@ -111,6 +111,11 @@ public:
   // applies is counted, since nothing else shows it is ignored.
   virtual BindingUse bindingUse() const { return {}; }
 
+  // Whether this filter inspects or transforms responses (`encodeSSE` / `encodeUnary`).
+  // Request-only filters leave this false so the HTTP filter does not buffer, parse, or
+  // re-serialize responses when no filter in the chain handles them.
+  virtual bool handlesResponse() const { return false; }
+
   // Invoked when an AI request arrives.
   // Returns absl::OkStatus() on normal completion, or an error status on failure.
   virtual Coroutine::Task<absl::Status> decode(AiRequestReceiver receive_request,

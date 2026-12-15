@@ -165,19 +165,22 @@ private:
 // Feeding first also fails a malformed payload the moment the bad byte arrives,
 // not after the whole upload.
 //
-// A route carrying a per-route request declaration is a declared AI endpoint,
-// and its payload is the filter's to manage: parsed strictly, with a malformed
-// one rejected so Envoy and the backend cannot read the same body differently.
-// A filter ahead can declare the endpoint instead, by naming the client's API
-// in `envoy.ai.llm_protocol.request` filter state; such a request is held only
-// if it can be held to end of stream (see below), since the writer may not
-// have looked at its framing. A route without either is parsed only if the
-// filter opted into parse_unconfigured_routes -- offered for routes that
-// declare no API, where a parse failure is never a reason to fail a
-// request -- and is otherwise untouched. That opt-in covers routes that never
-// asked for it, so it takes only a request it can hold to end of stream
-// without stalling it, which rules out gRPC and Connect streaming, upgrades,
-// and CONNECT. A route-declared endpoint carries no such gate.
+// A route carrying a per-route request declaration naming a wire API is a
+// strict AI endpoint: its payload is parsed strictly regardless of
+// Content-Type, with a malformed one rejected so Envoy and the backend cannot
+// read the same body differently. A route carrying an unnamed `request {}`
+// (LLM_PROTOCOL_UNSPECIFIED) with no API in filter state acts as best-effort:
+// non-JSON Content-Type passes through and malformed JSON is forwarded
+// unchanged. A filter ahead can declare the endpoint instead, by naming the
+// client's API in `envoy.ai.llm_protocol.request` filter state; such a request
+// is held only if it carries a JSON content type, since the writer may not
+// have looked at its payload type. A route without either is parsed only if
+// the filter opted into parse_unconfigured_routes -- offered for routes that
+// declare no API, where a parse failure is never a reason to fail a request --
+// and is otherwise untouched. Full-duplex and tunnel streams (gRPC, Connect
+// streaming, upgrades, and CONNECT) are never held on any route, since holding
+// their headers until end of stream can stall them and their payloads are not
+// HTTP JSON bodies.
 //
 // At end of payload the configured AI filters run over the parsed document
 // (filter_manager.h); payload schema validation is one of them. Normalization
