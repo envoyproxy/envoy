@@ -59,6 +59,7 @@ envoy_extension_cc_dyn_module_test(
     deps = [
         "//source/extensions/tracers/dynamic_modules:abi_impl",
         "//source/extensions/tracers/dynamic_modules:tracer_config_lib",
+        "//test/extensions/dynamic_modules:util",
         "//test/mocks/stream_info:stream_info_mocks",
         "//test/mocks/tracing:tracing_mocks",
         "//test/test_common:environment_lib",

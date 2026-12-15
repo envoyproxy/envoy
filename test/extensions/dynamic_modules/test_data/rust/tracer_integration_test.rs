@@ -86,7 +86,7 @@ impl TracerConfig for TracerConfigImpl {
       .ctx
       .increment_counter(self.metrics.spans_started, 1);
     let id = self.metrics.next_id.fetch_add(1, Ordering::Relaxed);
-    let trace_id = format!("rust-trace-{}", id);
+    let trace_id = format!("trace-{}", id);
     let mut span = TracerSpanImpl::new(self.metrics.clone(), trace_id, id);
     span
       .baggage
@@ -157,7 +157,7 @@ impl TracerSpan for TracerSpanImpl {
 
   fn inject_context(&mut self, envoy_span: &dyn EnvoyTracerSpan) {
     if let Some(trace_id) = self.get_trace_id() {
-      envoy_span.set_context_value("x-rust-trace-id", trace_id.as_bytes());
+      envoy_span.set_context_value("x-test-trace-id", trace_id.as_bytes());
     }
   }
 
@@ -202,6 +202,6 @@ impl TracerSpan for TracerSpanImpl {
   }
 
   fn get_span_id(&self) -> Option<String> {
-    Some(format!("rust-span-{}", self.id))
+    Some(format!("span-{}", self.id))
   }
 }
