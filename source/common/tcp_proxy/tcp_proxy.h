@@ -34,6 +34,7 @@
 #include "source/common/network/drain_close_util.h"
 #include "source/common/network/filter_impl.h"
 #include "source/common/network/hash_policy.h"
+#include "source/common/network/hot_restart_drain_tracker.h"
 #include "source/common/network/utility.h"
 #include "source/common/stream_info/stream_info_impl.h"
 #include "source/common/tcp_proxy/upstream.h"
