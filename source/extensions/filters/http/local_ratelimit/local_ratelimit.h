@@ -105,10 +105,6 @@ public:
   void consumeDescriptors(absl::Span<const RateLimit::Descriptor> descriptors) const {
     rate_limiter_->consumeDescriptors(descriptors);
   }
-  envoy::extensions::filters::http::local_ratelimit::v3::LocalRateLimit::RequestMode
-  requestMode() const {
-    return request_mode_;
-  }
   bool isPeekMode() const {
     return request_mode_ ==
            envoy::extensions::filters::http::local_ratelimit::v3::LocalRateLimit::PEEK;
@@ -255,6 +251,9 @@ private:
   // no applied config uses CONSUME mode.
   std::optional<Filters::Common::LocalRateLimit::LocalRateLimiter::Result>
   evaluateConsumeConfigs(const Http::RequestHeaderMap& headers);
+  void logPopulatedDescriptors(absl::Span<const RateLimit::Descriptor> descriptors) const;
+  void populateLevelDescriptors(const FilterConfig& config, const Http::RequestHeaderMap& headers,
+                                std::vector<RateLimit::Descriptor>& descriptors) const;
   void populateDescriptors(std::vector<RateLimit::Descriptor>& descriptors,
                            Http::RequestHeaderMap& headers);
   void populateDescriptors(const Router::RateLimitPolicy& rate_limit_policy,

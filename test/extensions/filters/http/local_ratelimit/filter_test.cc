@@ -2069,6 +2069,13 @@ rate_limits:
                               /*per_route=*/true);
     EXPECT_TRUE(status.ok()) << status.message();
 
+    envoy::extensions::filters::http::local_ratelimit::v3::LocalRateLimit peek_no_descriptors;
+    TestUtility::loadFromYaml("stat_prefix: test\nrequest_mode: PEEK\n", peek_no_descriptors);
+    status = absl::OkStatus();
+    FilterConfig ok_no_descriptors(peek_no_descriptors, factory_context_, *stats_.rootScope(),
+                                   status, /*per_route=*/true);
+    EXPECT_TRUE(status.ok()) << status.message();
+
     envoy::extensions::filters::http::local_ratelimit::v3::LocalRateLimit consume_per_route;
     TestUtility::loadFromYaml("stat_prefix: test\n", consume_per_route);
     status = absl::OkStatus();
@@ -2425,6 +2432,43 @@ rate_limits:
     EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(req_headers, false));
     EXPECT_EQ(1U, findCounter("test.http_local_rate_limit.shadow_mode"));
   }
+
+  // 4) Allow normalizes shadow-only failure to ok without incrementing over_limit_overridden,
+  // rate_limited, or shadow_mode, and suppresses stale X-RateLimit-* headers from the shadow
+  // bucket.
+  {
+    auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
+    ConfigurableResponseConsumerFactory allow_factory(
+        "test.allow_shadow_consumer", calls,
+        RateLimit::ResponseConsumerResult{RateLimit::ResponseDecision::Allow,
+                                          /*clear_route_cache=*/true});
+    Registry::InjectFactory<RateLimit::ResponseConsumerFactory> reg(allow_factory);
+
+    setUpTest(fmt::format(yaml_tmpl, "test.allow_shadow_consumer"));
+    std::vector<RateLimit::Descriptor> drain{{{{"target", "shadow_exhausted"}}}};
+    config_->consumeDescriptors(drain);
+
+    const uint64_t ok_before = findCounter("test.http_local_rate_limit.ok");
+    const uint64_t rate_limited_before = findCounter("test.http_local_rate_limit.rate_limited");
+    const uint64_t shadow_before = findCounter("test.http_local_rate_limit.shadow_mode");
+    const uint64_t overridden_before =
+        findCounter("test.http_local_rate_limit.over_limit_overridden");
+
+    Http::TestRequestHeaderMapImpl req_headers{{"x-target", "shadow_exhausted"}};
+    EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(req_headers, false));
+    ASSERT_EQ(calls->size(), 1);
+    EXPECT_EQ((*calls)[0].overall_status, RateLimit::OverallStatus::Ok);
+    EXPECT_TRUE((*calls)[0].statuses[0].shadow_over_limit);
+    EXPECT_EQ(ok_before + 1, findCounter("test.http_local_rate_limit.ok"));
+    EXPECT_EQ(rate_limited_before, findCounter("test.http_local_rate_limit.rate_limited"));
+    EXPECT_EQ(shadow_before, findCounter("test.http_local_rate_limit.shadow_mode"));
+    EXPECT_EQ(overridden_before, findCounter("test.http_local_rate_limit.over_limit_overridden"));
+
+    Http::TestResponseHeaderMapImpl resp_headers;
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(resp_headers, false));
+    EXPECT_EQ("", resp_headers.get_("x-ratelimit-remaining"));
+  }
 }
 
 TEST_F(RateLimitsOverrideOptionFilterTest, AllLevelsPeekAndResponseConsumerAggregation) {
@@ -2503,7 +2547,56 @@ TEST_F(RateLimitsOverrideOptionFilterTest, AllLevelsPeekAndResponseConsumerAggre
               filter_2_->decodeHeaders(request_headers, false));
   }
 
-  // 3) ALL_LEVELS with PEEK and NO response_consumer does not consume tokens.
+  // 3) When route PEEK is allowed and VH PEEK hits shadow_mode, evaluatePeekConfigs preserves the
+  // shadow-mode rejection; when all PEEK levels allow and the lower CONSUME level hits shadow_mode,
+  // decodeHeaders preserves the CONSUME shadow-mode rejection.
+  {
+    auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
+    ConfigurableResponseConsumerFactory default_factory(
+        "test.all_levels_default_consumer", calls,
+        RateLimit::ResponseConsumerResult{RateLimit::ResponseDecision::Default, false});
+    Registry::InjectFactory<RateLimit::ResponseConsumerFactory> reg(default_factory);
+
+    // 3a) Route PEEK (ok) + VH PEEK (exhausted shadow) + Filter CONSUME (ok).
+    setUpTest({.max_tokens = 2},
+              {.option = AllLevels, .max_tokens = 1, .shadow_mode = true, .peek = true},
+              {.option = AllLevels,
+               .max_tokens = 2,
+               .peek = true,
+               .response_consumer_name = "test.all_levels_default_consumer"});
+
+    std::vector<RateLimit::Descriptor> drain_vh{{{{"generic_key", "vh-key"}}}};
+    vh_config_->consumeDescriptors(drain_vh);
+
+    const uint64_t shadow_before = findCounter("test.http_local_rate_limit.shadow_mode");
+    Http::TestRequestHeaderMapImpl request_headers;
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
+    ASSERT_EQ(calls->size(), 1);
+    EXPECT_EQ((*calls)[0].overall_status, RateLimit::OverallStatus::Ok);
+    ASSERT_EQ((*calls)[0].statuses.size(), 2);
+    EXPECT_EQ((*calls)[0].statuses[0].code, RateLimit::DescriptorStatus::Code::Ok);
+    EXPECT_TRUE((*calls)[0].statuses[1].shadow_over_limit);
+    EXPECT_EQ(shadow_before + 1, findCounter("test.http_local_rate_limit.shadow_mode"));
+
+    // 3b) Route PEEK (ok) + VH PEEK (ok) + Filter CONSUME (exhausted shadow).
+    setUpTest({.max_tokens = 1, .shadow_mode = true},
+              {.option = AllLevels, .max_tokens = 2, .peek = true},
+              {.option = AllLevels,
+               .max_tokens = 2,
+               .peek = true,
+               .response_consumer_name = "test.all_levels_default_consumer"});
+
+    std::vector<RateLimit::Descriptor> drain_filter{{{{"generic_key", "filter-key"}}}};
+    config_->consumeDescriptors(drain_filter);
+
+    const uint64_t shadow_before_consume = findCounter("test.http_local_rate_limit.shadow_mode");
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
+    ASSERT_EQ(calls->size(), 2);
+    EXPECT_EQ((*calls)[1].overall_status, RateLimit::OverallStatus::Ok);
+    EXPECT_EQ(shadow_before_consume + 1, findCounter("test.http_local_rate_limit.shadow_mode"));
+  }
+
+  // 4) ALL_LEVELS with PEEK and NO response_consumer does not consume tokens.
   setUpTest({.option = AllLevels, .max_tokens = 1, .peek = true},
             {.option = AllLevels, .max_tokens = 1, .peek = true},
             {.option = AllLevels, .max_tokens = 1, .peek = true});

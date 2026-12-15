@@ -1632,16 +1632,19 @@ TEST_F(PeekAndStatusTest, PeekDescriptorsDoesNotMutateOrEvictWildcardCache) {
   alice[0].hits_addend_ = 3;
   rate_limiter_->consumeDescriptors(alice);
 
-  // Peeking unseen wildcard values must NOT allocate entries or evict alice from the size-1 cache.
-  std::vector<RateLimit::Descriptor> unseen{{{{"user", "bob"}}}, {{{"user", "charlie"}}}};
+  // Peeking unseen wildcard values and non-matching descriptors must NOT allocate entries or evict
+  // alice from the size-1 cache.
+  std::vector<RateLimit::Descriptor> unseen{
+      {{{"user", "bob"}}}, {{{"user", "charlie"}}}, {{{"other", "unmatched"}}}};
   std::vector<RateLimit::DescriptorStatus> unseen_statuses;
   auto unseen_res = rate_limiter_->peekDescriptors(unseen, &unseen_statuses);
   EXPECT_TRUE(unseen_res.allowed);
-  ASSERT_EQ(unseen_statuses.size(), 2);
+  ASSERT_EQ(unseen_statuses.size(), 3);
   EXPECT_EQ(unseen_statuses[0].code, RateLimit::DescriptorStatus::Code::Ok);
   EXPECT_EQ(unseen_statuses[0].limit_remaining, 2);
   EXPECT_EQ(unseen_statuses[1].code, RateLimit::DescriptorStatus::Code::Ok);
   EXPECT_EQ(unseen_statuses[1].limit_remaining, 2);
+  EXPECT_EQ(unseen_statuses[2].code, RateLimit::DescriptorStatus::Code::Unknown);
 
   // Alice's bucket and debt remain intact in the cache!
   std::vector<RateLimit::Descriptor> alice_peek{{{{"user", "alice"}}}};
@@ -1669,6 +1672,90 @@ TEST_F(PeekAndStatusTest, PeekDescriptorsScalesLimitRemainingByShareFactor) {
   ASSERT_EQ(statuses.size(), 1);
   EXPECT_EQ(statuses[0].code, RateLimit::DescriptorStatus::Code::Ok);
   EXPECT_EQ(statuses[0].limit_remaining, 2);
+}
+
+TEST_F(PeekAndStatusTest, PeekDescriptorsZeroCostProbeRequiresOneRequestCapacity) {
+  // 1) Unshared bucket: max_tokens=2, tokens_per_fill=1, fill_interval=10s (0.1 tokens/s).
+  TestUtility::loadFromYaml(fmt::format(single_descriptor_config_yaml, 2, 1, "10s"),
+                            *descriptors_.Add());
+  rate_limiter_ = std::make_shared<LocalRateLimiterImpl>(
+      std::chrono::milliseconds(0), 0, 0, dispatcher_, descriptors_,
+      /*always_consume_default_token_bucket=*/false);
+
+  std::vector<RateLimit::Descriptor> zero_probe = descriptor_;
+  zero_probe[0].hits_addend_ = 0;
+
+  // Full bucket admits zero-cost probe.
+  std::vector<RateLimit::DescriptorStatus> statuses;
+  auto res = rate_limiter_->peekDescriptors(zero_probe, &statuses);
+  EXPECT_TRUE(res.allowed);
+  ASSERT_EQ(statuses.size(), 1);
+  EXPECT_EQ(statuses[0].code, RateLimit::DescriptorStatus::Code::Ok);
+  EXPECT_EQ(statuses[0].limit_remaining, 2);
+  EXPECT_EQ(statuses[0].duration_until_reset, std::chrono::milliseconds(0));
+
+  // Exhaust bucket to 0 tokens -> zero-cost probe must reject with 10s wait for 1 token.
+  std::vector<RateLimit::Descriptor> drain = descriptor_;
+  drain[0].hits_addend_ = 2;
+  rate_limiter_->consumeDescriptors(drain);
+
+  res = rate_limiter_->peekDescriptors(zero_probe, &statuses);
+  EXPECT_FALSE(res.allowed);
+  ASSERT_EQ(statuses.size(), 1);
+  EXPECT_EQ(statuses[0].code, RateLimit::DescriptorStatus::Code::OverLimit);
+  EXPECT_EQ(statuses[0].limit_remaining, 0);
+  EXPECT_EQ(statuses[0].duration_until_reset, std::chrono::milliseconds(10000));
+
+  // Partially refilled (5s -> 0.5 tokens < 1.0) -> still OverLimit with 5s wait.
+  dispatcher_.globalTimeSystem().advanceTimeWait(std::chrono::seconds(5));
+  res = rate_limiter_->peekDescriptors(zero_probe, &statuses);
+  EXPECT_FALSE(res.allowed);
+  EXPECT_EQ(statuses[0].code, RateLimit::DescriptorStatus::Code::OverLimit);
+  EXPECT_EQ(statuses[0].limit_remaining, 0);
+  EXPECT_EQ(statuses[0].duration_until_reset, std::chrono::milliseconds(5000));
+
+  // Refilled to 1.0 token -> zero-cost probe now passes.
+  dispatcher_.globalTimeSystem().advanceTimeWait(std::chrono::seconds(5));
+  res = rate_limiter_->peekDescriptors(zero_probe, &statuses);
+  EXPECT_TRUE(res.allowed);
+  EXPECT_EQ(statuses[0].code, RateLimit::DescriptorStatus::Code::Ok);
+  EXPECT_EQ(statuses[0].limit_remaining, 1);
+  EXPECT_EQ(statuses[0].duration_until_reset, std::chrono::milliseconds(0));
+
+  // 2) Shared bucket (share_factor=0.5): 1 request requires 2 raw tokens (0.2 raw tokens/s).
+  descriptors_.Clear();
+  TestUtility::loadFromYaml(fmt::format(single_descriptor_config_yaml, 4, 2, "10s"),
+                            *descriptors_.Add());
+  auto share_provider = std::make_shared<testing::StrictMock<MockShareProvider>>();
+  EXPECT_CALL(*share_provider, getTokensShareFactor()).WillRepeatedly(Return(0.5));
+  rate_limiter_ = std::make_shared<LocalRateLimiterImpl>(
+      std::chrono::milliseconds(0), 0, 0, dispatcher_, descriptors_, false, share_provider);
+
+  // Drain all 4 raw tokens (hits_addend=2 / share_factor=0.5).
+  rate_limiter_->consumeDescriptors(drain);
+
+  // Empty shared bucket -> OverLimit with 10s wait for 2 raw tokens.
+  res = rate_limiter_->peekDescriptors(zero_probe, &statuses);
+  EXPECT_FALSE(res.allowed);
+  EXPECT_EQ(statuses[0].code, RateLimit::DescriptorStatus::Code::OverLimit);
+  EXPECT_EQ(statuses[0].limit_remaining, 0);
+  EXPECT_EQ(statuses[0].duration_until_reset, std::chrono::milliseconds(10000));
+
+  // Halfway refilled (5s -> 1.0 raw token < 2.0 shared threshold) -> still OverLimit with 5s wait.
+  dispatcher_.globalTimeSystem().advanceTimeWait(std::chrono::seconds(5));
+  res = rate_limiter_->peekDescriptors(zero_probe, &statuses);
+  EXPECT_FALSE(res.allowed);
+  EXPECT_EQ(statuses[0].code, RateLimit::DescriptorStatus::Code::OverLimit);
+  EXPECT_EQ(statuses[0].limit_remaining, 0);
+  EXPECT_EQ(statuses[0].duration_until_reset, std::chrono::milliseconds(5000));
+
+  // Refilled to 2.0 raw tokens (1 shared request unit) -> passes.
+  dispatcher_.globalTimeSystem().advanceTimeWait(std::chrono::seconds(5));
+  res = rate_limiter_->peekDescriptors(zero_probe, &statuses);
+  EXPECT_TRUE(res.allowed);
+  EXPECT_EQ(statuses[0].code, RateLimit::DescriptorStatus::Code::Ok);
+  EXPECT_EQ(statuses[0].limit_remaining, 1);
+  EXPECT_EQ(statuses[0].duration_until_reset, std::chrono::milliseconds(0));
 }
 
 } // Namespace LocalRateLimit

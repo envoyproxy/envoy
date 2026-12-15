@@ -137,7 +137,9 @@ bool RateLimitTokenBucket::peek(double factor, uint64_t to_consume, bool is_refu
                                 RateLimit::DescriptorStatus* status) const {
   const double max_tokens = token_bucket_.maxTokens();
   const double remaining = token_bucket_.remainingTokens();
-  const double threshold = requiredThreshold(factor, to_consume);
+  // A zero-cost non-refund probe requires capacity for at least one request, matching consume().
+  const uint64_t effective_cost = std::max<uint64_t>(1, to_consume);
+  const double threshold = requiredThreshold(factor, effective_cost);
   const bool allowed = is_refund ? true : (max_tokens > 0.0 && remaining >= threshold);
 
   if (status != nullptr) {

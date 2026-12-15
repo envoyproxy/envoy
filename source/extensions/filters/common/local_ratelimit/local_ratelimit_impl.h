@@ -128,6 +128,8 @@ public:
   bool consume(double factor = 1.0, uint64_t tokens = 1, bool overdraft = false);
   // Checks whether `to_consume` tokens can be consumed from a single remaining-token snapshot
   // without mutating the bucket, and optionally populates `status` from that same snapshot.
+  // A non-refund check with `to_consume == 0` requires capacity for one request, matching
+  // consume().
   bool peek(double factor = 1.0, uint64_t to_consume = 1, bool is_refund = false,
             RateLimit::DescriptorStatus* status = nullptr) const;
   // Refill tokens back to the bucket, capped at max_tokens.
