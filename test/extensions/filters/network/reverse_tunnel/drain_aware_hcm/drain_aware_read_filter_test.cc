@@ -1,7 +1,10 @@
 #include <utility>
 #include <vector>
 
+#include "envoy/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/v3/downstream_reverse_connection_socket_interface.pb.h"
+
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_connection_io_handle.h"
+#include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_tunnel_initiator_extension.h"
 #include "source/extensions/filters/network/reverse_tunnel/drain_aware_hcm/drain_aware_read_filter.h"
 
 #include "test/mocks/event/mocks.h"
@@ -170,9 +173,13 @@ INSTANTIATE_TEST_SUITE_P(DrainStrategies, DrainAwareReadFilterReplacementTest,
 
 TEST_P(DrainAwareReadFilterReplacementTest, InPlaceDrainPreservesIdleTunnelUntilHcmTakesOver) {
   ON_CALL(context_.options_, drainTime()).WillByDefault(Return(std::chrono::seconds(10)));
+  envoy::extensions::bootstrap::reverse_tunnel::downstream_socket_interface::v3::
+      DownstreamReverseConnectionSocketInterface extension_config;
+  Bootstrap::ReverseConnection::ReverseTunnelInitiatorExtension extension(context_,
+                                                                          extension_config);
   Bootstrap::ReverseConnection::ReverseConnectionSocketConfig config;
   Bootstrap::ReverseConnection::ReverseConnectionIOHandle parent(
-      INVALID_SOCKET, config, context_.cluster_manager_, nullptr, *context_.store_.rootScope());
+      INVALID_SOCKET, config, context_.cluster_manager_, extension, *context_.store_.rootScope());
   auto filter = makeFilter(/*reverse_tunnel=*/true, &parent);
   EXPECT_EQ(Network::FilterStatus::Continue, filter->onNewConnection());
   EXPECT_CALL(context_.api_.random_, random()).Times(0);

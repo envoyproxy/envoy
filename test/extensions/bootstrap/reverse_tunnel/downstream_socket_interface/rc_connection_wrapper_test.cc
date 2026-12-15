@@ -118,7 +118,7 @@ protected:
     config.handshake_configurator =
         std::make_shared<Http1HandshakeConfigurator>(std::move(framing));
     return std::make_unique<ReverseConnectionIOHandle>(-1, // dummy fd
-                                                       config, cluster_manager_, extension_.get(),
+                                                       config, cluster_manager_, *extension_,
                                                        *stats_scope_);
   }
 
@@ -325,13 +325,11 @@ TEST_F(RCConnectionWrapperTest, ConnectHttpHandshakeSuccess) {
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
 
   // Create RCConnectionWrapper with the mock connection.
-  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster");
+  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
+                              "test-conn-id");
 
   // Call connect() method.
-  const absl::Status result = wrapper.connect("test-tenant", "test-cluster", "test-node");
-
-  // The handshake request was dispatched successfully.
-  EXPECT_TRUE(result.ok());
+  wrapper.connect("test-tenant", "test-cluster", "test-node");
 }
 
 // Test RCConnectionWrapper::connect() honors custom request paths.
@@ -370,7 +368,7 @@ TEST_F(RCConnectionWrapperTest, ConnectHttpHandshakeWithCustomRequestPath) {
   auto local_io_handle = createTestIOHandle(custom_config, std::move(framing));
 
   RCConnectionWrapper wrapper(*local_io_handle, std::move(mock_connection), mock_host,
-                              "test-cluster");
+                              "test-cluster", "test-conn-id");
 
   (void)wrapper.connect("test-tenant", "test-cluster", "test-node");
 
@@ -418,7 +416,7 @@ TEST_F(RCConnectionWrapperTest, ConnectHttpHandshakeWithAdditionalHeaders) {
   auto local_io_handle = createTestIOHandle(custom_config, std::move(framing));
 
   RCConnectionWrapper wrapper(*local_io_handle, std::move(mock_connection), mock_host,
-                              "test-cluster");
+                              "test-cluster", "test-conn-id");
 
   (void)wrapper.connect("test-tenant", "test-cluster", "test-node");
 
@@ -468,7 +466,7 @@ TEST_F(RCConnectionWrapperTest, ConnectHttpHandshakeAdditionalHeadersOverwrite) 
   auto local_io_handle = createTestIOHandle(custom_config, std::move(framing));
 
   RCConnectionWrapper wrapper(*local_io_handle, std::move(mock_connection), mock_host,
-                              "test-cluster");
+                              "test-cluster", "test-conn-id");
 
   (void)wrapper.connect("test-tenant", "test-cluster", "test-node");
 
@@ -522,7 +520,7 @@ TEST_F(RCConnectionWrapperTest, ConnectHttpHandshakeAdditionalHeadersAddIfAbsent
   auto local_io_handle = createTestIOHandle(custom_config, std::move(framing));
 
   RCConnectionWrapper wrapper(*local_io_handle, std::move(mock_connection), mock_host,
-                              "test-cluster");
+                              "test-cluster", "test-conn-id");
 
   (void)wrapper.connect("test-tenant", "test-cluster", "test-node");
 
@@ -578,7 +576,7 @@ TEST_F(RCConnectionWrapperTest, ConnectHttpHandshakeAdditionalHeadersOverwriteIf
   auto local_io_handle = createTestIOHandle(custom_config, std::move(framing));
 
   RCConnectionWrapper wrapper(*local_io_handle, std::move(mock_connection), mock_host,
-                              "test-cluster");
+                              "test-cluster", "test-conn-id");
 
   (void)wrapper.connect("test-tenant", "test-cluster", "test-node");
 
@@ -634,7 +632,7 @@ TEST_F(RCConnectionWrapperTest, ConnectHttpHandshakeFormatterHeaders) {
   auto local_io_handle = createTestIOHandle(custom_config, std::move(framing));
 
   RCConnectionWrapper wrapper(*local_io_handle, std::move(mock_connection), mock_host,
-                              "test-cluster");
+                              "test-cluster", "test-conn-id");
 
   (void)wrapper.connect("test-tenant", "test-cluster", "test-node");
 
@@ -683,7 +681,7 @@ TEST_F(RCConnectionWrapperTest, ConnectHttpHandshakeLiteralHeaders) {
   auto local_io_handle = createTestIOHandle(custom_config, std::move(framing));
 
   RCConnectionWrapper wrapper(*local_io_handle, std::move(mock_connection), mock_host,
-                              "test-cluster");
+                              "test-cluster", "test-conn-id");
 
   (void)wrapper.connect("test-tenant", "test-cluster", "test-node");
 
@@ -709,17 +707,18 @@ TEST_F(RCConnectionWrapperTest, HandshakeHeadersResolvedThroughSocketPathAfterIn
   formatter->set_name("envoy.formatter.TestFormatter");
   std::ignore = formatter->mutable_typed_config()->PackFrom(Protobuf::StringValue());
 
-  auto live_extension =
-      std::make_unique<ReverseTunnelInitiatorExtension>(context_, handshake_config);
   auto live_tls_slot =
       ThreadLocal::TypedSlot<DownstreamSocketThreadLocal>::makeUnique(thread_local_);
   live_tls_slot->set([registry = thread_local_registry_](Event::Dispatcher&) { return registry; });
-  live_extension->setTestOnlyTLSRegistry(std::move(live_tls_slot));
 
   // Create the reverse-connection socket through the genuine initiator path while the extension is
   // still uninitialized.
-  ReverseTunnelInitiator initiator(context_);
-  initiator.extension_ = live_extension.get();
+  ReverseTunnelInitiator initiator;
+  auto created_extension = initiator.createBootstrapExtension(handshake_config, context_);
+  ASSERT_TRUE(created_extension.ok());
+  auto* live_extension = initiator.getExtension();
+  ASSERT_NE(live_extension, nullptr);
+  live_extension->setTestOnlyTLSRegistry(std::move(live_tls_slot));
   ReverseConnectionAddress::ReverseConnectionConfig addr_config;
   addr_config.src_cluster_id = "test-cluster";
   addr_config.src_node_id = "test-node";
@@ -761,7 +760,8 @@ TEST_F(RCConnectionWrapperTest, HandshakeHeadersResolvedThroughSocketPathAfterIn
       });
 
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
-  RCConnectionWrapper wrapper(*io_handle, std::move(mock_connection), mock_host, "test-cluster");
+  RCConnectionWrapper wrapper(*io_handle, std::move(mock_connection), mock_host, "test-cluster",
+                              "test-conn-id");
   (void)wrapper.connect("test-tenant", "test-cluster", "test-node");
 
   const std::string encoded_request = captured_buffer.toString();
@@ -801,7 +801,8 @@ TEST_F(RCConnectionWrapperTest, ConnectIncludesInitiationTimeHeader) {
 
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
 
-  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster");
+  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
+                              "test-conn-id");
 
   auto before_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -865,7 +866,8 @@ TEST_F(RCConnectionWrapperTest, ConnectHonorsSuppliedInitiationTime) {
 
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
 
-  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster");
+  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
+                              "test-conn-id");
 
   // A fixed timestamp well in the past that could never equal "now".
   const int64_t supplied_ms = 1000;
@@ -918,7 +920,8 @@ TEST_F(RCConnectionWrapperTest, ConnectIncludesWorkerAndConnectionIdHeaders) {
 
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
 
-  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster");
+  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
+                              "98765");
   (void)wrapper.connect("test-tenant", "test-cluster", "test-node");
 
   const std::string encoded_request = captured_buffer.toString();
@@ -963,20 +966,17 @@ TEST_F(RCConnectionWrapperTest, ConnectHttpHandshakeWriteFailure) {
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
 
   // Create RCConnectionWrapper with the mock connection.
-  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster");
+  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
+                              "test-conn-id");
 
   // The write throws and connect() does not catch it.
-  absl::Status result = absl::OkStatus();
   try {
-    result = wrapper.connect("test-tenant", "test-cluster", "test-node");
+    wrapper.connect("test-tenant", "test-cluster", "test-node");
   } catch (const EnvoyException& e) {
     // The connect() method doesn't handle exceptions, so we expect it to throw.
     EXPECT_STREQ(e.what(), "Write failed");
     return; // Exit test early since exception was thrown.
   }
-
-  // If no exception was thrown, the handshake request was dispatched successfully.
-  EXPECT_TRUE(result.ok());
 }
 
 // Test RCConnectionWrapper::onHandshakeSuccess method.
@@ -1492,7 +1492,7 @@ TEST_F(RCConnectionWrapperTest, ConnectEmitsUpgradeHeaders) {
 
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
   RCConnectionWrapper wrapper(*upgrade_io_handle, std::move(mock_connection), mock_host,
-                              "test-cluster");
+                              "test-cluster", "test-conn-id");
   (void)wrapper.connect("tenant", "cluster", "node");
 
   EXPECT_THAT(written, testing::HasSubstr("upgrade: reverse-tunnel"));
@@ -1530,7 +1530,8 @@ TEST_F(RCConnectionWrapperTest, DispatchHttp1ErrorPath) {
 
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
 
-  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster");
+  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
+                              "test-conn-id");
   // Initialize the handshake inside the wrapper.
   (void)wrapper.connect("tenant", "cluster", "node");
 
@@ -1575,8 +1576,8 @@ TEST_F(RCConnectionWrapperTest, DispatchForbiddenWithBodyDoesNotCloseDuringDispa
 
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
   auto wrapper = std::make_unique<RCConnectionWrapper>(*io_handle_, std::move(mock_connection),
-                                                       mock_host, "test-cluster");
-  (void)wrapper->connect("tenant", "cluster", "node");
+                                                       mock_host, "test-cluster", "test-conn-id");
+  wrapper->connect("tenant", "cluster", "node");
 
   RCConnectionWrapper* wrapper_ptr = wrapper.get();
   pushConnectionWrapper(std::move(wrapper));
@@ -1672,8 +1673,8 @@ TEST_F(RCConnectionWrapperTest, LocalCloseFailsHandshake) {
   addHostConnectionInfo("10.0.0.1:80", "test-cluster", 1);
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
   auto wrapper = std::make_unique<RCConnectionWrapper>(*io_handle_, std::move(mock_connection),
-                                                       mock_host, "test-cluster");
-  (void)wrapper->connect("tenant", "cluster", "node");
+                                                       mock_host, "test-cluster", "test-conn-id");
+  wrapper->connect("tenant", "cluster", "node");
   RCConnectionWrapper* wrapper_ptr = wrapper.get();
   pushConnectionWrapper(std::move(wrapper));
   addWrapperToHostMap(wrapper_ptr, "10.0.0.1:80");
@@ -1715,8 +1716,8 @@ TEST_F(RCConnectionWrapperTest, CloseDisarmsDeadlineAndIsIgnoredAfterOutcome) {
     addHostConnectionInfo("10.0.0.1:80", "test-cluster", 1);
     auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
     auto wrapper = std::make_unique<RCConnectionWrapper>(*io_handle_, std::move(connection),
-                                                         mock_host, "test-cluster");
-    (void)wrapper->connect("tenant", "cluster", "node");
+                                                         mock_host, "test-cluster", "test-conn-id");
+    wrapper->connect("tenant", "cluster", "node");
     RCConnectionWrapper* wrapper_ptr = wrapper.get();
     pushConnectionWrapper(std::move(wrapper));
     addWrapperToHostMap(wrapper_ptr, "10.0.0.1:80");
@@ -1758,7 +1759,8 @@ TEST_F(RCConnectionWrapperTest, DestructorInvokesShutdown) {
   EXPECT_CALL(*mock_connection, id()).WillRepeatedly(Return(777));
 
   {
-    RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster");
+    RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
+                                "test-conn-id");
     // No explicit shutdown; leaving scope should run destructor which calls shutdown.
   }
 }
@@ -1770,7 +1772,8 @@ TEST_F(RCConnectionWrapperTest, ReleaseConnection) {
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
 
   // Create RCConnectionWrapper with the mock connection.
-  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster");
+  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
+                              "test-conn-id");
 
   // Verify connection exists before release.
   EXPECT_NE(wrapper.getConnection(), nullptr);
@@ -1809,7 +1812,8 @@ TEST_F(RCConnectionWrapperTest, ReleaseConnectionDetachesCallbacksAndReadFilter)
       });
 
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
-  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster");
+  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
+                              "test-conn-id");
   (void)wrapper.connect("tenant", "cluster", "node");
 
   auto released_connection = wrapper.releaseConnection();
@@ -1846,7 +1850,8 @@ TEST_F(RCConnectionWrapperTest, ShutdownDetachesAndDefersConnectionDeletion) {
       });
 
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
-  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster");
+  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
+                              "test-conn-id");
   (void)wrapper.connect("tenant", "cluster", "node");
 
   const size_t deferred_before = dispatcher_.to_delete_.size();
@@ -1864,7 +1869,8 @@ TEST_F(RCConnectionWrapperTest, GetConnection) {
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
 
   // Create RCConnectionWrapper with the mock connection.
-  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster");
+  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
+                              "test-conn-id");
 
   // Get the connection.
   auto* connection = wrapper.getConnection();
@@ -1884,7 +1890,8 @@ TEST_F(RCConnectionWrapperTest, GetHost) {
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
 
   // Create RCConnectionWrapper with the mock connection.
-  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster");
+  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
+                              "test-conn-id");
 
   // Get the host.
   auto host = wrapper.getHost();
@@ -1900,7 +1907,8 @@ TEST_F(RCConnectionWrapperTest, OnAboveWriteBufferHighWatermark) {
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
 
   // Create RCConnectionWrapper with the mock connection.
-  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster");
+  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
+                              "test-conn-id");
 
   // Call onAboveWriteBufferHighWatermark - should be a no-op.
   wrapper.onAboveWriteBufferHighWatermark();
@@ -1913,7 +1921,8 @@ TEST_F(RCConnectionWrapperTest, OnBelowWriteBufferLowWatermark) {
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
 
   // Create RCConnectionWrapper with the mock connection.
-  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster");
+  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
+                              "test-conn-id");
 
   // Call onBelowWriteBufferLowWatermark - should be a no-op.
   wrapper.onBelowWriteBufferLowWatermark();
@@ -1931,7 +1940,8 @@ TEST_F(RCConnectionWrapperTest, Shutdown) {
     EXPECT_CALL(*mock_connection, state()).WillRepeatedly(Return(Network::Connection::State::Open));
     EXPECT_CALL(*mock_connection, id()).WillRepeatedly(Return(12345));
 
-    RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster");
+    RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
+                                "test-conn-id");
 
     EXPECT_NE(wrapper.getConnection(), nullptr);
     wrapper.shutdown();
@@ -1951,7 +1961,8 @@ TEST_F(RCConnectionWrapperTest, Shutdown) {
     EXPECT_CALL(*mock_connection, close(_)).Times(0);
     EXPECT_CALL(*mock_connection, id()).WillRepeatedly(Return(12346));
 
-    RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster");
+    RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
+                                "test-conn-id");
 
     EXPECT_NE(wrapper.getConnection(), nullptr);
     wrapper.shutdown();
@@ -1972,7 +1983,8 @@ TEST_F(RCConnectionWrapperTest, Shutdown) {
     EXPECT_CALL(*mock_connection, close(_)).Times(0);
     EXPECT_CALL(*mock_connection, id()).WillRepeatedly(Return(12347));
 
-    RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster");
+    RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
+                                "test-conn-id");
 
     EXPECT_NE(wrapper.getConnection(), nullptr);
     wrapper.shutdown();
@@ -1983,7 +1995,7 @@ TEST_F(RCConnectionWrapperTest, Shutdown) {
     auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
 
     // Create wrapper with null connection.
-    RCConnectionWrapper wrapper(*io_handle_, nullptr, mock_host, "test-cluster");
+    RCConnectionWrapper wrapper(*io_handle_, nullptr, mock_host, "test-cluster", "test-conn-id");
 
     EXPECT_EQ(wrapper.getConnection(), nullptr);
     wrapper.shutdown(); // Should not crash
@@ -1999,7 +2011,8 @@ TEST_F(RCConnectionWrapperTest, Shutdown) {
     EXPECT_CALL(*mock_connection, state()).WillRepeatedly(Return(Network::Connection::State::Open));
     EXPECT_CALL(*mock_connection, id()).WillRepeatedly(Return(12348));
 
-    RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster");
+    RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
+                                "test-conn-id");
 
     EXPECT_NE(wrapper.getConnection(), nullptr);
 
@@ -2020,7 +2033,8 @@ TEST_F(RCConnectionWrapperTest, NoOpMethods) {
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
 
   // Create RCConnectionWrapper with the mock connection.
-  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster");
+  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
+                              "test-conn-id");
 
   // Test Network::ConnectionCallbacks no-op methods
   wrapper.onAboveWriteBufferHighWatermark();
@@ -2034,7 +2048,7 @@ TEST_F(RCConnectionWrapperTest, ShutdownIsIdempotent) {
   EXPECT_CALL(*mock_connection, id()).WillRepeatedly(Return(999));
   EXPECT_CALL(*mock_connection, removeConnectionCallbacks(_));
   auto wrapper = std::make_unique<RCConnectionWrapper>(*io_handle_, std::move(mock_connection),
-                                                       mock_host, "test-cluster");
+                                                       mock_host, "test-cluster", "test-conn-id");
 
   wrapper->shutdown();
   ASSERT_EQ(wrapper->getConnection(), nullptr);
@@ -2049,7 +2063,8 @@ TEST_F(RCConnectionWrapperTest, ShutdownIsIdempotent) {
 TEST_F(RCConnectionWrapperTest, ClearedReadFilterSwallowsData) {
   auto mock_connection = getDeletableConn(dispatcher_);
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
-  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster");
+  RCConnectionWrapper wrapper(*io_handle_, std::move(mock_connection), mock_host, "test-cluster",
+                              "test-conn-id");
   SimpleConnReadFilter filter(wrapper);
   filter.clearParent();
 
@@ -2114,13 +2129,14 @@ TEST_F(RCConnectionWrapperTest, RetryAfterSetsHostBackoff) {
 TEST_F(RCConnectionWrapperTest, ConnectWithoutConfiguratorFails) {
   ReverseConnectionSocketConfig bare_config = createDefaultTestConfig();
   auto bare_handle = std::make_unique<ReverseConnectionIOHandle>(-1, bare_config, cluster_manager_,
-                                                                 extension_.get(), *stats_scope_);
+                                                                 *extension_, *stats_scope_);
   auto mock_connection = getDeletableConn(dispatcher_);
   EXPECT_CALL(*mock_connection, addReadFilter(_)).Times(0);
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
-  RCConnectionWrapper wrapper(*bare_handle, std::move(mock_connection), mock_host, "test-cluster");
+  RCConnectionWrapper wrapper(*bare_handle, std::move(mock_connection), mock_host, "test-cluster",
+                              "test-conn-id");
 
-  EXPECT_ENVOY_BUG(EXPECT_FALSE(wrapper.connect("test-tenant", "test-cluster", "test-node").ok()),
+  EXPECT_ENVOY_BUG(wrapper.connect("test-tenant", "test-cluster", "test-node"),
                    "socket config carries no handshake configurator");
 }
 
@@ -2132,107 +2148,48 @@ struct HandshakeCallCounts {
   int reads{0};
 };
 
-// How a scripted handshake's start() behaves.
-enum class StartBehavior {
-  // Reports a failure and returns an error, as the contract requires.
-  FailWithOutcome,
-  // Reports a failure but returns ok, which violates the contract.
-  OutcomeWithOkStatus,
-  // Returns an error without reporting an outcome, which violates the contract.
-  FailWithoutOutcome,
-};
-
-class MisbehavingStartHandshake : public InitiatorHandshake {
+class FailingStartHandshake : public InitiatorHandshake {
 public:
-  MisbehavingStartHandshake(InitiatorHandshakeCallbacks& callbacks, StartBehavior behavior,
-                            HandshakeCallCounts& counts)
-      : callbacks_(callbacks), behavior_(behavior), counts_(counts) {}
-  absl::Status start(std::optional<int64_t>) override {
-    if (behavior_ != StartBehavior::FailWithoutOutcome) {
-      callbacks_.onHandshakeDone(HandshakeOutcome::failure("finished early"), std::nullopt);
-    }
-    return behavior_ == StartBehavior::OutcomeWithOkStatus ? absl::OkStatus()
-                                                           : absl::InternalError("start failed");
+  explicit FailingStartHandshake(HandshakeCallCounts& counts) : counts_(counts) {}
+  HandshakeOutcome start(std::optional<int64_t>) override {
+    return HandshakeOutcome::failure("start failed");
   }
   void onData(Buffer::Instance&) override { ++counts_.reads; }
   void cancel() override { ++counts_.cancels; }
   Buffer::InstancePtr takeResidual() override { return nullptr; }
 
 private:
-  InitiatorHandshakeCallbacks& callbacks_;
-  const StartBehavior behavior_;
   HandshakeCallCounts& counts_;
 };
 
-class MisbehavingStartConfigurator : public InitiatorHandshakeConfigurator {
+class FailingStartConfigurator : public InitiatorHandshakeConfigurator {
 public:
-  MisbehavingStartConfigurator(StartBehavior behavior, HandshakeCallCounts& counts)
-      : behavior_(behavior), counts_(counts) {}
-  std::unique_ptr<InitiatorHandshake>
-  createHandshake(InitiatorHandshakeCallbacks& callbacks) const override {
-    return std::make_unique<MisbehavingStartHandshake>(callbacks, behavior_, counts_);
+  explicit FailingStartConfigurator(HandshakeCallCounts& counts) : counts_(counts) {}
+  std::unique_ptr<InitiatorHandshake> createHandshake(InitiatorHandshakeCallbacks&) const override {
+    return std::make_unique<FailingStartHandshake>(counts_);
   }
 
 private:
-  const StartBehavior behavior_;
   HandshakeCallCounts& counts_;
 };
 
 } // namespace
 
-// An attempt that ended inside start() with an ok status is a contract violation: connect()
-// reports it rather than arming a deadline on a finished attempt.
-TEST_F(RCConnectionWrapperTest, TerminalOutcomeInsideStartWithOkStatusFails) {
-  HandshakeCallCounts counts;
-  ReverseConnectionSocketConfig config = createDefaultTestConfig();
-  config.handshake_configurator =
-      std::make_shared<MisbehavingStartConfigurator>(StartBehavior::OutcomeWithOkStatus, counts);
-  auto handle = std::make_unique<ReverseConnectionIOHandle>(-1, config, cluster_manager_,
-                                                            extension_.get(), *stats_scope_);
-  auto mock_connection = getDeletableConn(dispatcher_);
-  EXPECT_CALL(dispatcher_, createTimer_(_)).Times(0);
-  auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
-  RCConnectionWrapper wrapper(*handle, std::move(mock_connection), mock_host, "test-cluster");
-
-  EXPECT_ENVOY_BUG(EXPECT_FALSE(wrapper.connect("test-tenant", "test-cluster", "test-node").ok()),
-                   "returned ok");
-}
-
-// A start() failure without a terminal outcome is a contract violation that connect() reports.
-TEST_F(RCConnectionWrapperTest, StartFailureWithoutOutcomeFails) {
-  HandshakeCallCounts counts;
-  ReverseConnectionSocketConfig config = createDefaultTestConfig();
-  config.handshake_configurator =
-      std::make_shared<MisbehavingStartConfigurator>(StartBehavior::FailWithoutOutcome, counts);
-  auto handle = std::make_unique<ReverseConnectionIOHandle>(-1, config, cluster_manager_,
-                                                            extension_.get(), *stats_scope_);
-  auto mock_connection = getDeletableConn(dispatcher_);
-  EXPECT_CALL(dispatcher_, createTimer_(_)).Times(0);
-  auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
-  RCConnectionWrapper wrapper(*handle, std::move(mock_connection), mock_host, "test-cluster");
-
-  EXPECT_ENVOY_BUG(EXPECT_FALSE(wrapper.connect("test-tenant", "test-cluster", "test-node").ok()),
-                   "start() failed without reporting a terminal outcome");
-#if defined(NDEBUG) || defined(ENVOY_CONFIG_COVERAGE)
-  // Where ENVOY_BUG only logs, connect() ran on and cancelled the handshake once.
-  EXPECT_EQ(counts.cancels, 1);
-#endif
-}
-
-// A failure reported inside start() cancels the handshake, and later reads no longer reach it.
+// A synchronous failure returned by start() cancels the handshake, and later reads no longer reach
+// it.
 TEST_F(RCConnectionWrapperTest, FailureInsideStartCancelsAndStopsReads) {
   HandshakeCallCounts counts;
   ReverseConnectionSocketConfig config = createDefaultTestConfig();
-  config.handshake_configurator =
-      std::make_shared<MisbehavingStartConfigurator>(StartBehavior::FailWithOutcome, counts);
+  config.handshake_configurator = std::make_shared<FailingStartConfigurator>(counts);
   auto handle = std::make_unique<ReverseConnectionIOHandle>(-1, config, cluster_manager_,
-                                                            extension_.get(), *stats_scope_);
+                                                            *extension_, *stats_scope_);
   auto mock_connection = getDeletableConn(dispatcher_);
   EXPECT_CALL(dispatcher_, createTimer_(_)).Times(0);
   auto mock_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
-  RCConnectionWrapper wrapper(*handle, std::move(mock_connection), mock_host, "test-cluster");
+  RCConnectionWrapper wrapper(*handle, std::move(mock_connection), mock_host, "test-cluster",
+                              "test-conn-id");
 
-  EXPECT_FALSE(wrapper.connect("test-tenant", "test-cluster", "test-node").ok());
+  wrapper.connect("test-tenant", "test-cluster", "test-node");
   EXPECT_EQ(counts.cancels, 1);
 
   Buffer::OwnedImpl late("late bytes");

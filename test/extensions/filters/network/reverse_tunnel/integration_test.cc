@@ -1247,7 +1247,7 @@ TEST_P(ReverseTunnelDrainIntegrationTest, EnablingGuardDuringListenerDrainStopsR
                                     "false");
   drain_strategy_ = Server::DrainStrategy::Immediate;
   drain_time_ = std::chrono::seconds(600);
-  setDeterministicValue();
+  setDeterministicSeed(1);
   addDrainingAwareReverseConnectionHcmListener(/*reverse_connection_count=*/2);
   config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
     auto* filter = bootstrap.mutable_static_resources()

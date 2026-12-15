@@ -100,6 +100,14 @@ public:
    */
   std::string connectionInfo() const;
 
+  /**
+   * Propagate the reverse tunnel's connection key into the accepted listener socket's filter
+   * state so downstream filters and access logs can correlate the accepted connection with the
+   * initiator's reverse connection ID.
+   */
+  void mergeStateInto(envoy::config::core::v3::Metadata& metadata,
+                      StreamInfo::FilterState& filter_state) override;
+
 private:
   // The socket that this IOHandle owns and manages lifetime for.
   Network::ConnectionSocketPtr owned_socket_;

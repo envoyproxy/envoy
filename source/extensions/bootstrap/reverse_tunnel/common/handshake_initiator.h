@@ -13,7 +13,6 @@
 
 #include "source/common/protobuf/protobuf.h"
 
-#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -169,6 +168,9 @@ public:
   // applies.
   virtual void onHandshakeDone(HandshakeOutcome outcome,
                                std::optional<std::chrono::milliseconds> retry_after) = 0;
+
+  // The ID of the reverse connection.
+  virtual absl::string_view reverseConnectionId() const = 0;
 };
 
 /**
@@ -189,10 +191,10 @@ public:
    * connection.
    * @param initiation_time_ms epoch millis advertised as the tunnel's initiation time; absent
    *        means the current time.
-   * @return ok when the request was dispatched and the attempt is still in flight. start() never
-   *         reports success; a failure reported from within it must come with a non-ok status.
+   * @return an accepted ``HandshakeOutcome`` when the request was dispatched and the attempt is
+   *         still in flight, or a failure ``HandshakeOutcome`` if dispatch failed synchronously.
    */
-  virtual absl::Status start(std::optional<int64_t> initiation_time_ms) = 0;
+  virtual HandshakeOutcome start(std::optional<int64_t> initiation_time_ms) = 0;
 
   /**
    * Feeds bytes received on the connection into the handshake. The owner delivers every read

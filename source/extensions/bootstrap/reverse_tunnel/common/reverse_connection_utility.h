@@ -31,6 +31,10 @@ public:
   static constexpr absl::string_view DRAIN_METADATA_KEY = "envoy.reverse_tunnel.drain";
   static constexpr absl::string_view DRAIN_METADATA_VALUE = "true";
 
+  // Connection filter-state key carrying the initiator's per-connection reverse tunnel ID.
+  static constexpr absl::string_view FILTER_STATE_INITIATOR_CONNECTION_ID =
+      "envoy.reverse_tunnel.initiator_connection_id";
+
   // Upgrade token advertised when the handshake is negotiated as an HTTP/1.1 Upgrade.
   // Used by both the initiator (request `Upgrade:` header) and responder (`101` response).
   static constexpr absl::string_view REVERSE_TUNNEL_UPGRADE_PROTOCOL = "reverse-tunnel";
