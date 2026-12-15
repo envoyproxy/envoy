@@ -177,7 +177,6 @@ RUNTIME_GUARD(envoy_reloadable_features_local_ratelimit_local_cluster_preserve_o
 RUNTIME_GUARD(envoy_reloadable_features_local_ratelimit_shadow_mode_no_short_circuit);
 RUNTIME_GUARD(envoy_reloadable_features_match_headers_individually);
 RUNTIME_GUARD(envoy_reloadable_features_metadata_formatter_only_truncate_string);
-RUNTIME_GUARD(envoy_reloadable_features_mobile_restart_dns_cache_on_network_available);
 RUNTIME_GUARD(envoy_reloadable_features_mobile_use_network_observer_registry);
 RUNTIME_GUARD(envoy_reloadable_features_network_ext_proc_enforce_processing_mode);
 // When enabled, a non-graceful admin drain (/drain_listeners without `graceful`) also starts a
@@ -444,6 +443,10 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_tls_certificate_compression_brotli
 // TODO(wbpcode): flip to true after deployments have had a few releases to adopt the behavior
 // change.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_odcds_missing_cluster_cache);
+
+// When enabled, Envoy Mobile restarts the DNS cache when the default network becomes available
+// again.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_mobile_restart_dns_cache_on_network_available);
 
 // Block of non-boolean flags. Use of int flags is deprecated. Do not add more.
 ABSL_FLAG(uint64_t, re2_max_program_size_error_level, 100, ""); // NOLINT

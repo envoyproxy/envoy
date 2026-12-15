@@ -184,7 +184,8 @@ public:
     Platform::EngineBuilder builder;
     builder.addDnsPreresolveHostnames({"foo.invalid"})
         .addDnsFailureRefreshSeconds(60, 120)
-        .addDnsRefreshSeconds(60);
+        .addDnsRefreshSeconds(60)
+        .addRuntimeGuard("mobile_restart_dns_cache_on_network_available", true);
     useMockDnsResolver(builder);
     runEngine(engine, builder, LOG_LEVEL);
     ASSERT_TRUE(test_context.on_engine_running.WaitForNotificationWithTimeout(
@@ -231,6 +232,7 @@ public:
         createDefaultEngineCallbacks(test_context), std::move(logger),
         /*event_tracker=*/nullptr);
     Platform::EngineBuilder builder;
+    builder.addRuntimeGuard("mobile_restart_dns_cache_on_network_available", true);
     // Also exercise the IPv6 filter update that runs before restart().
     builder.addRuntimeGuard("dns_cache_set_ip_version_to_remove", true);
     auto bootstrap = builder.generateBootstrap();
@@ -630,7 +632,7 @@ TEST_F(InternalEngineTest, DefaultNetworkAvailableDoesNotRestartDnsWhenRuntimeGu
       /*event_tracker=*/nullptr);
   Platform::EngineBuilder builder;
   useMockDnsResolver(builder);
-  builder.addRuntimeGuard("mobile_restart_dns_cache_on_network_available", false);
+  // mobile_restart_dns_cache_on_network_available is off by default.
   runEngine(engine, builder, LOG_LEVEL);
   ASSERT_TRUE(test_context.on_engine_running.WaitForNotificationWithTimeout(
       absl::Seconds(kDefaultTimeoutSec)));
@@ -795,6 +797,7 @@ TEST_F(InternalEngineTest, DefaultNetworkAvailableUpdatesIpVersionToRemoveBefore
   engine->disableDnsRefreshOnNetworkChange(true);
 
   Platform::EngineBuilder builder;
+  builder.addRuntimeGuard("mobile_restart_dns_cache_on_network_available", true);
   builder.addRuntimeGuard("dns_cache_set_ip_version_to_remove", true);
   envoy::config::core::v3::TypedExtensionConfig dns_resolver_config;
   dns_resolver_config.set_name("envoy.test.dualstack_dns_resolver");

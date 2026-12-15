@@ -120,8 +120,9 @@ public:
 
   /**
    * This function is called when the default network is available. Restarts the DNS cache if it
-   * was stopped when the network became unavailable. Can be disabled with the
-   * `envoy.reloadable_features.mobile_restart_dns_cache_on_network_available` runtime guard.
+   * was stopped when the network became unavailable. This restart happens only when the
+   * `envoy.reloadable_features.mobile_restart_dns_cache_on_network_available` runtime guard is
+   * enabled (disabled by default).
    */
   void onDefaultNetworkAvailable();
 
