@@ -1989,7 +1989,7 @@ fn test_envoy_dynamic_module_on_network_filter_callbacks() {
   struct TestNetworkFilter;
   impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TestNetworkFilter {
     fn on_new_connection(
-      &mut self,
+      &self,
       _envoy_filter: &mut ENF,
     ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
       ON_NEW_CONNECTION_CALLED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1997,7 +1997,7 @@ fn test_envoy_dynamic_module_on_network_filter_callbacks() {
     }
 
     fn on_read(
-      &mut self,
+      &self,
       _envoy_filter: &mut ENF,
       _data_length: usize,
       _end_stream: bool,
@@ -2007,7 +2007,7 @@ fn test_envoy_dynamic_module_on_network_filter_callbacks() {
     }
 
     fn on_write(
-      &mut self,
+      &self,
       _envoy_filter: &mut ENF,
       _data_length: usize,
       _end_stream: bool,
@@ -2017,7 +2017,7 @@ fn test_envoy_dynamic_module_on_network_filter_callbacks() {
     }
 
     fn on_event(
-      &mut self,
+      &self,
       _envoy_filter: &mut ENF,
       _event: abi::envoy_dynamic_module_type_network_connection_event,
     ) {
@@ -2056,6 +2056,100 @@ fn test_envoy_dynamic_module_on_network_filter_callbacks() {
   assert!(ON_READ_CALLED.load(std::sync::atomic::Ordering::SeqCst));
   assert!(ON_WRITE_CALLED.load(std::sync::atomic::Ordering::SeqCst));
   assert!(ON_EVENT_CALLED.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+// Envoy calls `on_event` on a network filter from inside another hook when the module closes the
+// connection with an aborting close type, and `on_write` the same way when the module writes,
+// since the write runs the filter chain from the first filter. Both trampolines then hold a
+// reference to the same module filter at once, so the hooks take a shared reference and the
+// filter keeps what they change in cells. The trait signature is what keeps this sound. Miri
+// reports undefined behavior for the same nesting on the original `&mut self` signature, and
+// none here.
+fn test_network_filter_hook_reentered_from_another_hook() {
+  thread_local! {
+    static FILTER_PTR: std::cell::Cell<abi::envoy_dynamic_module_type_network_filter_module_ptr> =
+      const { std::cell::Cell::new(std::ptr::null()) };
+  }
+
+  struct NestedConfig;
+  impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for NestedConfig {
+    fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
+      Box::new(NestedFilter {
+        state: std::cell::Cell::new(0),
+      })
+    }
+  }
+
+  // The hooks below pass a null Envoy pointer, so the filter must never call back into Envoy.
+  struct NestedFilter {
+    state: std::cell::Cell<u32>,
+  }
+  impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for NestedFilter {
+    fn on_new_connection(
+      &self,
+      _envoy_filter: &mut ENF,
+    ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
+      self.state.set(1);
+      // Envoy's re-entry, as `write` triggers it through the filter chain.
+      let status = envoy_dynamic_module_on_network_filter_write(
+        std::ptr::null_mut(),
+        FILTER_PTR.with(std::cell::Cell::get),
+        100,
+        false,
+      );
+      assert_eq!(
+        status,
+        abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
+      );
+      // The nested hook's change is visible here.
+      assert_eq!(self.state.get(), 2);
+      // And the event that an aborting `close` raises before it returns.
+      envoy_dynamic_module_on_network_filter_event(
+        std::ptr::null_mut(),
+        FILTER_PTR.with(std::cell::Cell::get),
+        abi::envoy_dynamic_module_type_network_connection_event::LocalClose,
+      );
+      assert_eq!(self.state.get(), 3);
+      self.state.set(4);
+      abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
+    }
+
+    fn on_write(
+      &self,
+      _envoy_filter: &mut ENF,
+      _data_length: usize,
+      _end_stream: bool,
+    ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
+      assert_eq!(self.state.get(), 1);
+      self.state.set(2);
+      abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
+    }
+
+    fn on_event(
+      &self,
+      _envoy_filter: &mut ENF,
+      _event: abi::envoy_dynamic_module_type_network_connection_event,
+    ) {
+      assert_eq!(self.state.get(), 2);
+      self.state.set(3);
+    }
+  }
+
+  let filter_config = NestedConfig;
+  let filter = network::envoy_dynamic_module_on_network_filter_new_impl(
+    &mut EnvoyNetworkFilterImpl {
+      raw: std::ptr::null_mut(),
+    },
+    &filter_config,
+  );
+  FILTER_PTR.with(|ptr| ptr.set(filter));
+
+  assert_eq!(
+    envoy_dynamic_module_on_network_filter_new_connection(std::ptr::null_mut(), filter),
+    abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
+  );
+  envoy_dynamic_module_on_network_filter_destroy(filter);
 }
 
 // =============================================================================
@@ -4020,11 +4114,11 @@ fn test_network_filter_watermark_callbacks() {
 
   struct TestNetworkFilter;
   impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TestNetworkFilter {
-    fn on_above_write_buffer_high_watermark(&mut self, _envoy_filter: &mut ENF) {
+    fn on_above_write_buffer_high_watermark(&self, _envoy_filter: &mut ENF) {
       ON_ABOVE_HIGH_WATERMARK_CALLED.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn on_below_write_buffer_low_watermark(&mut self, _envoy_filter: &mut ENF) {
+    fn on_below_write_buffer_low_watermark(&self, _envoy_filter: &mut ENF) {
       ON_BELOW_LOW_WATERMARK_CALLED.store(true, std::sync::atomic::Ordering::SeqCst);
     }
   }
@@ -7347,7 +7441,7 @@ fn test_catch_unwind_network_filter_panic() {
   struct PanicFilter;
   impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for PanicFilter {
     fn on_read(
-      &mut self,
+      &self,
       _envoy_filter: &mut ENF,
       _data_length: usize,
       _end_stream: bool,
@@ -7429,7 +7523,7 @@ fn test_catch_unwind_network_on_write_panic() {
   struct PanicFilter;
   impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for PanicFilter {
     fn on_write(
-      &mut self,
+      &self,
       _envoy_filter: &mut ENF,
       _data_length: usize,
       _end_stream: bool,
@@ -10647,7 +10741,7 @@ fn test_mock_envoy_network_filter_on_new_connection() {
   struct TestNetworkFilter;
   impl NetworkFilter<network::MockEnvoyNetworkFilter> for TestNetworkFilter {
     fn on_new_connection(
-      &mut self,
+      &self,
       envoy_filter: &mut network::MockEnvoyNetworkFilter,
     ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
       assert_eq!(envoy_filter.get_connection_id(), 42);
@@ -10665,7 +10759,7 @@ fn test_mock_envoy_network_filter_on_new_connection() {
     .expect_get_remote_address()
     .returning(|| ("10.0.0.1".to_string(), 1234));
 
-  let mut filter = TestNetworkFilter;
+  let filter = TestNetworkFilter;
   assert_eq!(
     filter.on_new_connection(&mut mock),
     abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
@@ -10677,7 +10771,7 @@ fn test_mock_envoy_network_filter_on_read() {
   struct TestNetworkFilter;
   impl NetworkFilter<network::MockEnvoyNetworkFilter> for TestNetworkFilter {
     fn on_read(
-      &mut self,
+      &self,
       envoy_filter: &mut network::MockEnvoyNetworkFilter,
       data_length: usize,
       _end_stream: bool,
@@ -10700,7 +10794,7 @@ fn test_mock_envoy_network_filter_on_read() {
     .times(1)
     .returning(|_| ());
 
-  let mut filter = TestNetworkFilter;
+  let filter = TestNetworkFilter;
   assert_eq!(
     filter.on_read(&mut mock, 100, false),
     abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
@@ -11070,7 +11164,7 @@ fn test_network_filter_callout_done_with_null_buffers_yields_empty_vecs() {
   struct TestNetworkFilter;
   impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for TestNetworkFilter {
     fn on_http_callout_done(
-      &mut self,
+      &self,
       _envoy_filter: &mut ENF,
       _callout_id: u64,
       _result: abi::envoy_dynamic_module_type_http_callout_result,
