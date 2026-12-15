@@ -38,7 +38,8 @@ AsyncTlsCertificateSelector::selectTlsContext(const SSL_CLIENT_HELLO&,
     return result;
   }
 
-  if (mode_ == "async") {
+  if (mode_ == "async" || mode_ == "async_all") {
+    // Selects the first certificate asynchronously, or with "async_all", all of them.
     ENVOY_LOG_MISC(info, "debug: select cert async");
     stats_.cert_selection_async_.inc();
     cb_ = std::move(cb);
@@ -81,9 +82,15 @@ AsyncTlsCertificateSelector::selectTlsContext(const SSL_CLIENT_HELLO&,
 
 void AsyncTlsCertificateSelector::selectTlsContextAsync() {
   ENVOY_LOG_MISC(info, "debug: select cert async done");
-  // choose the first one.
-  auto& tls_context = selector_ctx_.getTlsContexts()[0];
-  cb_->onCertificateSelectionResult(tls_context, false);
+  Ssl::SelectedCertificates certificates;
+  for (const Ssl::TlsContext& tls_context : selector_ctx_.getTlsContexts()) {
+    certificates.push_back({&tls_context, false});
+    if (mode_ != "async_all") {
+      // choose the first one.
+      break;
+    }
+  }
+  cb_->onCertificateSelectionResult(certificates);
   selection_timer_.reset();
 }
 

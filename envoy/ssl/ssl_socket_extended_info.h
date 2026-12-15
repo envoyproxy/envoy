@@ -10,6 +10,7 @@
 #include "envoy/ssl/handshaker.h"
 
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "openssl/ssl.h"
 #include "openssl/x509.h"
 
@@ -115,15 +116,14 @@ public:
    * when selection failed.
    * @param async true if the selection is completed asynchronously.
    */
-  virtual void onCertificateSelectionCompleted(const std::vector<SelectedCertificate>& certificates,
+  virtual void onCertificateSelectionCompleted(absl::Span<const SelectedCertificate> certificates,
                                                bool async) PURE;
 
   /**
-   * Called on each step of the server handshake after the TLS library has selected a certificate
-   * from the credentials of the selected certificates.
-   * @param selected_ctx the TLS context of the certificate that the TLS library selected.
+   * Called on each state change of a server handshake, so that what's only known once the TLS
+   * library has parsed the ClientHello and selected a certificate can be recorded.
    */
-  virtual void onCredentialSelected(const TlsContext& selected_ctx) PURE;
+  virtual void onServerHandshakeProgress() PURE;
 
   /**
    * @return CertificateSelectionStatus the cert selection status.

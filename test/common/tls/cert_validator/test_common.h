@@ -39,12 +39,12 @@ public:
     return nullptr;
   }
   void setCertSelectionHandle(Ssl::SelectionHandleConstSharedPtr) override {}
-  void onCertificateSelectionCompleted(const std::vector<Ssl::SelectedCertificate>& certificates,
+  void onCertificateSelectionCompleted(absl::Span<const Ssl::SelectedCertificate> certificates,
                                        bool) override {
     cert_selection_result_ = !certificates.empty() ? Ssl::CertificateSelectionStatus::Successful
                                                    : Ssl::CertificateSelectionStatus::Failed;
   }
-  void onCredentialSelected(const Ssl::TlsContext&) override {}
+  void onServerHandshakeProgress() override {}
   Ssl::CertificateSelectionStatus certificateSelectionResult() const override {
     return cert_selection_result_;
   }

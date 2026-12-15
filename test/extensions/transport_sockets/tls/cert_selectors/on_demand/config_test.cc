@@ -179,10 +179,13 @@ public:
   explicit MockCertificateSelectionCallback(Event::Dispatcher& dispatcher)
       : dispatcher_(dispatcher) {}
   Event::Dispatcher& dispatcher() override { return dispatcher_; }
-  void onCertificateSelectionResult(OptRef<const Ssl::TlsContext> ctx, bool staple) override {
+  void
+  onCertificateSelectionResult(absl::Span<const Ssl::SelectedCertificate> certificates) override {
+    // The on-demand selector selects at most one certificate.
+    EXPECT_LE(certificates.size(), 1);
     called_ = true;
-    has_ctx_ = ctx.has_value();
-    staple_ = staple;
+    has_ctx_ = !certificates.empty();
+    staple_ = has_ctx_ && certificates.front().staple;
   }
 
   Event::Dispatcher& dispatcher_;

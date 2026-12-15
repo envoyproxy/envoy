@@ -75,7 +75,10 @@ envoy_cc_library(
 envoy_cc_library(
     name = "ssl_socket_extended_info_interface",
     hdrs = ["ssl_socket_extended_info.h"],
-    deps = [":handshaker_interface"],
+    deps = [
+        ":handshaker_interface",
+        "@abseil-cpp//absl/types:span",
+    ],
 )
 
 envoy_cc_library(
@@ -96,5 +99,7 @@ envoy_cc_library(
         "//envoy/server:lifecycle_notifier_interface",
         "//envoy/server:options_interface",
         "//envoy/singleton:manager_interface",
+        "@abseil-cpp//absl/container:inlined_vector",
+        "@abseil-cpp//absl/types:span",
     ],
 )

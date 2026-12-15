@@ -405,15 +405,11 @@ void ContextImpl::keylogCallback(const SSL* ssl, const char* line) {
 }
 
 void ContextImpl::infoCallback(const SSL* ssl, int type, int) {
+  auto* extended_socket_info = reinterpret_cast<Envoy::Ssl::SslExtendedSocketInfo*>(
+      SSL_get_ex_data(ssl, ContextImpl::sslExtendedSocketInfoIndex()));
   if (type == SSL_CB_ACCEPT_LOOP) {
-    // Count the certificate that the TLS library selected from credentials, once it has. The
-    // selected credential is only available during the handshake.
-    const Ssl::TlsContext* selected =
-        Ssl::TlsContext::fromCredential(SSL_get0_selected_credential(ssl));
-    if (selected != nullptr) {
-      reinterpret_cast<Envoy::Ssl::SslExtendedSocketInfo*>(
-          SSL_get_ex_data(ssl, ContextImpl::sslExtendedSocketInfoIndex()))
-          ->onCredentialSelected(*selected);
+    if (extended_socket_info != nullptr) {
+      extended_socket_info->onServerHandshakeProgress();
     }
     return;
   }
@@ -421,8 +417,6 @@ void ContextImpl::infoCallback(const SSL* ssl, int type, int) {
   if (type != SSL_CB_HANDSHAKE_DONE || SSL_session_reused(ssl)) {
     return;
   }
-  auto* extended_socket_info = reinterpret_cast<Envoy::Ssl::SslExtendedSocketInfo*>(
-      SSL_get_ex_data(ssl, ContextImpl::sslExtendedSocketInfoIndex()));
   extended_socket_info->setLocalSignatureAlgorithm(SSL_get_signature_algorithm_used(ssl));
 }
 

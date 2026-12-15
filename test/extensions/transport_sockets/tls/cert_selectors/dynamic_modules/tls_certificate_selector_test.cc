@@ -179,7 +179,16 @@ public:
   }
 
   MOCK_METHOD(Event::Dispatcher&, dispatcher, ());
-  MOCK_METHOD(void, onCertificateSelectionResult, (OptRef<const Ssl::TlsContext>, bool));
+  void
+  onCertificateSelectionResult(absl::Span<const Ssl::SelectedCertificate> certificates) override {
+    // A dynamic module selects at most one certificate.
+    EXPECT_LE(certificates.size(), 1);
+    onSelected(certificates.empty() ? OptRef<const Ssl::TlsContext>()
+                                    : makeOptRef(*certificates.front().tls_context),
+               !certificates.empty() && certificates.front().staple);
+  }
+  // Called with the selected certificate, if any, and whether its OCSP response is stapled.
+  MOCK_METHOD(void, onSelected, (OptRef<const Ssl::TlsContext>, bool));
 };
 
 // A dynamic certificate whose OCSP stapling policy always fails.
@@ -556,7 +565,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, HandshakeWaitsForDynamicCertific
   std::vector<Ssl::SelectionResult> results;
   for (int i = 0; i < 4; i++) {
     auto callback = newCallback();
-    EXPECT_CALL(*callback, onCertificateSelectionResult(_, false))
+    EXPECT_CALL(*callback, onSelected(_, false))
         .WillOnce([](OptRef<const Ssl::TlsContext> tls_context, bool) {
           EXPECT_TRUE(servesCertificate(tls_context.ptr(), "server2"));
         });
@@ -585,7 +594,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, WaitingHandshakeResumesOnItsDisp
   removeCertificate("dynamic.lyft.com");
   result.handle.reset();
 
-  EXPECT_CALL(waiting, onCertificateSelectionResult(_, false))
+  EXPECT_CALL(waiting, onSelected(_, false))
       .WillOnce([](OptRef<const Ssl::TlsContext> tls_context, bool) {
         EXPECT_TRUE(servesCertificate(tls_context.ptr(), "server2"));
       });
@@ -596,7 +605,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, WaitingHandshakeResumesOnItsDisp
 TEST_F(DynamicModuleTlsCertificateSelectorTest, WaitingHandshakeStaplesOcspResponse) {
   initializeDownstream("tls_certificate_selector_dynamic", downstreamTlsContext(), true);
   auto callback = newCallback();
-  EXPECT_CALL(*callback, onCertificateSelectionResult(_, true))
+  EXPECT_CALL(*callback, onSelected(_, true))
       .WillOnce([](OptRef<const Ssl::TlsContext> tls_context, bool) {
         EXPECT_TRUE(servesCertificate(tls_context.ptr(), "server_ecdsa"));
       });
@@ -609,7 +618,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, WaitingHandshakeStaplesOcspRespo
 TEST_F(DynamicModuleTlsCertificateSelectorTest, WaitingHandshakeIsResumedOnce) {
   initializeDownstream("tls_certificate_selector_dynamic", downstreamTlsContext(), true);
   auto callback = newCallback();
-  EXPECT_CALL(*callback, onCertificateSelectionResult(_, false));
+  EXPECT_CALL(*callback, onSelected(_, false));
   const Ssl::SelectionResult result = selectDownstream("dynamic.lyft.com", {}, std::move(callback));
   ASSERT_TRUE(setCertificate("dynamic.lyft.com", "server2"));
   ASSERT_TRUE(setCertificate("dynamic.lyft.com", "server"));
@@ -632,7 +641,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, DynamicCertificateWithoutRequest
 TEST_F(DynamicModuleTlsCertificateSelectorTest, DeclinedDynamicCertificateFailsHandshake) {
   initializeDownstream("tls_certificate_selector_dynamic", downstreamTlsContext(), true);
   auto callback = newCallback();
-  EXPECT_CALL(*callback, onCertificateSelectionResult(_, false))
+  EXPECT_CALL(*callback, onSelected(_, false))
       .WillOnce([](OptRef<const Ssl::TlsContext> tls_context, bool) {
         EXPECT_FALSE(tls_context.has_value());
       });
@@ -654,7 +663,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, RemovedDynamicCertificateIsReque
   const Ssl::SelectionResult result = selectDownstream("dynamic.lyft.com", {}, std::move(callback));
   EXPECT_EQ(SelectionStatus::Pending, result.status);
   EXPECT_EQ(1U, counterValue("dynamicmodulescustom.requested"));
-  EXPECT_CALL(waiting, onCertificateSelectionResult(_, false))
+  EXPECT_CALL(waiting, onSelected(_, false))
       .WillOnce([](OptRef<const Ssl::TlsContext> tls_context, bool) {
         EXPECT_FALSE(tls_context.has_value());
       });
@@ -691,7 +700,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, DynamicCertificateStaplesOcspRes
 
 TEST_F(DynamicModuleTlsCertificateSelectorTest, WaitingHandshakeFailsOcspPolicy) {
   auto callback = newCallback();
-  EXPECT_CALL(*callback, onCertificateSelectionResult(_, false))
+  EXPECT_CALL(*callback, onSelected(_, false))
       .WillOnce([](OptRef<const Ssl::TlsContext> tls_context, bool) {
         EXPECT_FALSE(tls_context.has_value());
       });
@@ -722,7 +731,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, DynamicCertificatesWaitForValida
   StrictMock<Ssl::MockCertificateValidationContextConfig> validation_context;
   EXPECT_CALL(mock_tls_config_, certificateValidationContext())
       .WillRepeatedly(Return(&validation_context));
-  EXPECT_CALL(waiting, onCertificateSelectionResult(_, false))
+  EXPECT_CALL(waiting, onSelected(_, false))
       .WillOnce([](OptRef<const Ssl::TlsContext> tls_context, bool) {
         EXPECT_TRUE(servesCertificate(tls_context.ptr(), "server2"));
       });
@@ -821,7 +830,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, DeferredInvalidDynamicCertificat
   ASSERT_TRUE(setCertificatePem("dynamic.lyft.com", readCertificateFile("server2cert.pem"),
                                 readCertificateFile("serverkey.pem")));
   auto callback = newCallback();
-  EXPECT_CALL(*callback, onCertificateSelectionResult(_, false))
+  EXPECT_CALL(*callback, onSelected(_, false))
       .WillOnce([](OptRef<const Ssl::TlsContext> tls_context, bool) {
         EXPECT_FALSE(tls_context.has_value());
       });
@@ -840,7 +849,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, DeferredInvalidDynamicCertificat
 TEST_F(DynamicModuleTlsCertificateSelectorTest, RejectedCertificateFailsWaitingHandshakes) {
   initializeDownstream("tls_certificate_selector_dynamic", downstreamTlsContext(), true);
   auto callback = newCallback();
-  EXPECT_CALL(*callback, onCertificateSelectionResult(_, false))
+  EXPECT_CALL(*callback, onSelected(_, false))
       .WillOnce([](OptRef<const Ssl::TlsContext> tls_context, bool) {
         EXPECT_FALSE(tls_context.has_value());
       });
@@ -860,7 +869,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, RequestedHookProvidesOtherCertif
   useDownstreamConfig(createConfig("tls_certificate_selector_dynamic", *server_config_,
                                    serverContextFactory(), false, certificateAndKeyPem("server2")));
   auto callback = newCallback();
-  EXPECT_CALL(*callback, onCertificateSelectionResult(_, false))
+  EXPECT_CALL(*callback, onSelected(_, false))
       .WillOnce([](OptRef<const Ssl::TlsContext> tls_context, bool) {
         EXPECT_TRUE(servesCertificate(tls_context.ptr(), "server2"));
       });
@@ -930,8 +939,8 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, FinishedHandshakesAreNotNotified
   const Ssl::SelectionResult third_result =
       selectDownstream("dynamic.lyft.com", {}, std::move(third_callback));
 
-  EXPECT_CALL(first, onCertificateSelectionResult(_, false));
-  EXPECT_CALL(third, onCertificateSelectionResult(_, false));
+  EXPECT_CALL(first, onSelected(_, false));
+  EXPECT_CALL(third, onSelected(_, false));
   ASSERT_TRUE(setCertificate("dynamic.lyft.com", "server2"));
 }
 
@@ -965,7 +974,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, CertificateProvidedBeforeRequest
   EXPECT_EQ(SelectionStatus::Pending, result.status);
   ASSERT_TRUE(setCertificate("dynamic.lyft.com", "server2"));
 
-  EXPECT_CALL(waiting, onCertificateSelectionResult(_, false))
+  EXPECT_CALL(waiting, onSelected(_, false))
       .WillOnce([](OptRef<const Ssl::TlsContext> tls_context, bool) {
         EXPECT_TRUE(servesCertificate(tls_context.ptr(), "server2"));
       });
@@ -1014,7 +1023,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, DynamicCertificatesOutliveConfig
 TEST_F(DynamicModuleTlsCertificateSelectorTest, DynamicCertificatesStopWithTlsContext) {
   initializeDownstream("tls_certificate_selector_dynamic", downstreamTlsContext(), true);
   auto callback = newCallback();
-  EXPECT_CALL(*callback, onCertificateSelectionResult(_, false))
+  EXPECT_CALL(*callback, onSelected(_, false))
       .WillOnce([](OptRef<const Ssl::TlsContext> tls_context, bool) {
         EXPECT_FALSE(tls_context.has_value());
       });
@@ -1140,7 +1149,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest,
 TEST_F(DynamicModuleTlsCertificateSelectorTest, DynamicCertificateStatsCountEveryOutcome) {
   initializeDownstream("tls_certificate_selector_dynamic", downstreamTlsContext(), true);
   auto callback = newCallback();
-  EXPECT_CALL(*callback, onCertificateSelectionResult(_, false));
+  EXPECT_CALL(*callback, onSelected(_, false));
   const Ssl::SelectionResult waiting =
       selectDownstream("dynamic.lyft.com", {}, std::move(callback));
   ASSERT_EQ(SelectionStatus::Pending, waiting.status);
@@ -1161,7 +1170,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, DynamicCertificateStatsCountEver
 
   // A declined request is not a removed certificate.
   auto declined_callback = newCallback();
-  EXPECT_CALL(*declined_callback, onCertificateSelectionResult(_, false));
+  EXPECT_CALL(*declined_callback, onSelected(_, false));
   const Ssl::SelectionResult declined_result =
       selectDownstream("decline.lyft.com", {}, std::move(declined_callback));
   EXPECT_EQ(SelectionStatus::Pending, declined_result.status);
@@ -1289,7 +1298,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, CertificateRequestTimesOut) {
   useTimingOutConfig();
   Event::MockTimer* timer = expectRequestTimer();
   auto callback = newCallback();
-  EXPECT_CALL(*callback, onCertificateSelectionResult(_, false))
+  EXPECT_CALL(*callback, onSelected(_, false))
       .WillOnce([](OptRef<const Ssl::TlsContext> tls_context, bool) {
         EXPECT_FALSE(tls_context.has_value());
       });
@@ -1314,7 +1323,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, AnsweredCertificateRequestStopsT
   bool timer_destroyed = false;
   expectRequestTimer()->timer_destroyed_ = &timer_destroyed;
   auto callback = newCallback();
-  EXPECT_CALL(*callback, onCertificateSelectionResult(_, false));
+  EXPECT_CALL(*callback, onSelected(_, false));
   const Ssl::SelectionResult result = selectDownstream("dynamic.lyft.com", {}, std::move(callback));
   ASSERT_EQ(SelectionStatus::Pending, result.status);
   ASSERT_TRUE(setCertificate("dynamic.lyft.com", "server2"));
@@ -1328,7 +1337,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, LateAnswerAfterRequestTimeoutIsS
   useTimingOutConfig();
   Event::MockTimer* timer = expectRequestTimer();
   auto callback = newCallback();
-  EXPECT_CALL(*callback, onCertificateSelectionResult(_, false));
+  EXPECT_CALL(*callback, onSelected(_, false));
   const Ssl::SelectionResult result = selectDownstream("dynamic.lyft.com", {}, std::move(callback));
   ASSERT_EQ(SelectionStatus::Pending, result.status);
   timer->invokeCallback();

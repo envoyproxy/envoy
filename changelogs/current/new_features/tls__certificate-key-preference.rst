@@ -11,4 +11,6 @@ first certificate it can use of all the certificates. QUIC listeners, and listen
 ``signature_algorithms`` or a compliance policy or whose certificates set different ``tls_params``,
 use the same order, but select a certificate by the keys that the ClientHello indicates the client
 supports, and fall back to another certificate if it supports none of them. QUIC clients are
-assumed to support RSA.
+assumed to support RSA. The OCSP stapling statistics are also counted for listeners with a
+:ref:`custom certificate selector
+<envoy_v3_api_field_extensions.transport_sockets.tls.v3.CommonTlsContext.custom_tls_certificate_selector>`.

@@ -38,13 +38,9 @@ void ValidateResultCallbackImpl::onCertValidationResult(bool succeeded,
 void CertificateSelectionCallbackImpl::onSslHandshakeCancelled() { extended_socket_info_.reset(); }
 
 void CertificateSelectionCallbackImpl::onCertificateSelectionResult(
-    OptRef<const Ssl::TlsContext> selected_ctx, bool staple) {
+    absl::Span<const Ssl::SelectedCertificate> certificates) {
   if (!extended_socket_info_.has_value()) {
     return;
-  }
-  std::vector<Ssl::SelectedCertificate> certificates;
-  if (selected_ctx.has_value()) {
-    certificates.push_back({&selected_ctx.ref(), staple});
   }
   extended_socket_info_->onCertificateSelectionCompleted(certificates, true);
 }
@@ -112,7 +108,7 @@ bool applyTlsParams(const Ssl::TlsContext& tls_context, SSL* ssl) {
 } // namespace
 
 void SslExtendedSocketInfoImpl::onCertificateSelectionCompleted(
-    const std::vector<Ssl::SelectedCertificate>& certificates, bool async) {
+    absl::Span<const Ssl::SelectedCertificate> certificates, bool async) {
   RELEASE_ASSERT(cert_selection_result_ == Ssl::CertificateSelectionStatus::Pending,
                  "onCertificateSelectionCompleted twice");
   cert_selection_result_ = applySelectedCertificates(certificates)
@@ -128,7 +124,7 @@ void SslExtendedSocketInfoImpl::onCertificateSelectionCompleted(
 }
 
 bool SslExtendedSocketInfoImpl::applySelectedCertificates(
-    const std::vector<Ssl::SelectedCertificate>& certificates) {
+    absl::Span<const Ssl::SelectedCertificate> certificates) {
   if (certificates.empty()) {
     return false;
   }
@@ -142,12 +138,24 @@ bool SslExtendedSocketInfoImpl::applySelectedCertificates(
     }
   }
 
+  const bool selection_v2 =
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.tls_certificate_selection_v2");
+  // With the runtime guard, whether the OCSP response is stapled is counted here, for any
+  // certificate selector, in the stats of the context that the connection was created from, which
+  // selected the certificates, as are the other handshake stats. Selectors only decide what to
+  // staple.
+  if (selection_v2 && SSL_is_server(ssl)) {
+    if (auto* context = static_cast<ContextImpl*>(SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl)));
+        context != nullptr) {
+      ocsp_stats_ = &context->stats();
+    }
+  }
+
   // The TLS library selects from the certificates' credentials, if their context has them, which
   // is the only way to select from more than one. Without the runtime guard, a single certificate
   // is applied by switching to its SSL_CTX instead.
   if (certificates.size() > 1 ||
-      (first.credential(certificates.front().staple) != nullptr &&
-       Runtime::runtimeFeatureEnabled("envoy.reloadable_features.tls_certificate_selection_v2"))) {
+      (first.credential(certificates.front().staple) != nullptr && selection_v2)) {
     // The certificates must be of one server context, which owns their SSL_CTXs, and have the same
     // per-certificate params, since those of the first apply whichever the TLS library selects.
     ASSERT(std::all_of(certificates.begin(), certificates.end(),
@@ -170,12 +178,6 @@ bool SslExtendedSocketInfoImpl::applySelectedCertificates(
       }
       credentials.push_back(credential);
     }
-    // The context that the connection was created from selected the certificates, so its stats
-    // count the OCSP stapling, as they count the other handshake stats.
-    if (auto* context = static_cast<ContextImpl*>(SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl)));
-        context != nullptr) {
-      credential_selection_stats_ = &context->stats();
-    }
     // Switch to the first certificate's SSL_CTX, as without credentials, so that the settings of
     // its context apply. That includes its validation of client certificates, and the callbacks
     // that find the context through the SSL_CTX, such as the one for its session ticket keys.
@@ -196,8 +198,8 @@ bool SslExtendedSocketInfoImpl::applySelectedCertificates(
         return false;
       }
     }
-    // The selection is counted when the TLS library has selected a credential, in
-    // onCredentialSelected().
+    // The selection is counted once the TLS library has selected a credential.
+    pending_count_ = PendingCount::Credential;
     return true;
   }
 
@@ -223,28 +225,41 @@ bool SslExtendedSocketInfoImpl::applySelectedCertificates(
     const int rc = SSL_set_ocsp_response(ssl, resp_bytes.data(), resp_bytes.size());
     RELEASE_ASSERT(rc != 0, "");
   }
+  if (ocsp_stats_ != nullptr) {
+    pending_count_ = PendingCount::SslCtx;
+    ssl_ctx_staple_ = certificates.front().staple;
+  }
   return true;
 }
 
-void SslExtendedSocketInfoImpl::onCredentialSelected(const Ssl::TlsContext& selected_ctx) {
-  if (credential_certificate_ != nullptr) {
+void SslExtendedSocketInfoImpl::onServerHandshakeProgress() {
+  if (pending_count_ == PendingCount::None) {
     return;
   }
-  credential_certificate_ = bssl::UpRef(selected_ctx.cert_chain_.get());
-  if (selected_ctx.selected_counter_ != nullptr) {
-    selected_ctx.selected_counter_->inc();
-  }
-  // The selector doesn't know which certificate the TLS library selects, so whether its OCSP
-  // response is stapled is counted here, in the stats of the context that selected it, as are the
-  // requests. The TLS library only sends the response of a stapling credential to a client that
-  // requested OCSP stapling.
   SSL* ssl = ssl_handshaker_.ssl();
-  if (credential_selection_stats_ != nullptr &&
-      SSL_get_tlsext_status_type(ssl) == TLSEXT_STATUSTYPE_ocsp) {
-    if (SSL_get0_selected_credential(ssl) == selected_ctx.stapling_credential_.get()) {
-      credential_selection_stats_->ocsp_staple_responses_.inc();
+  bool stapled = ssl_ctx_staple_;
+  if (pending_count_ == PendingCount::Credential) {
+    // The selected credential is only available during the handshake.
+    const SSL_CREDENTIAL* credential = SSL_get0_selected_credential(ssl);
+    const Ssl::TlsContext* selected = Ssl::TlsContext::fromCredential(credential);
+    if (selected == nullptr) {
+      // The TLS library hasn't selected a credential yet.
+      return;
+    }
+    credential_certificate_ = bssl::UpRef(selected->cert_chain_.get());
+    if (selected->selected_counter_ != nullptr) {
+      selected->selected_counter_->inc();
+    }
+    stapled = credential == selected->stapling_credential_.get();
+  }
+  pending_count_ = PendingCount::None;
+  // The ClientHello's extensions, parsed by now, tell whether the client requested stapling. The
+  // TLS library only sends the response to a client that did.
+  if (ocsp_stats_ != nullptr && SSL_get_tlsext_status_type(ssl) == TLSEXT_STATUSTYPE_ocsp) {
+    if (stapled) {
+      ocsp_stats_->ocsp_staple_responses_.inc();
     } else {
-      credential_selection_stats_->ocsp_staple_omitted_.inc();
+      ocsp_stats_->ocsp_staple_omitted_.inc();
     }
   }
 }

@@ -52,8 +52,11 @@ void Handle::notify(AsyncContextConstSharedPtr cert_ctx) {
   Event::Dispatcher& dispatcher = cb_->dispatcher();
   // TODO: This could benefit from batching events by the dispatcher in the outer loop.
   dispatcher.post([cb = std::move(cb_), cert_ctx, staple] {
-    cb->onCertificateSelectionResult(
-        makeOptRefFromPtr(cert_ctx ? &cert_ctx->tlsContext() : nullptr), staple);
+    Ssl::SelectedCertificates certificates;
+    if (cert_ctx) {
+      certificates.push_back({&cert_ctx->tlsContext(), staple});
+    }
+    cb->onCertificateSelectionResult(certificates);
   });
   cb_ = nullptr;
 }

@@ -2655,6 +2655,28 @@ BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsSelectedAsynchronously) {
   }
 }
 
+// An asynchronous selection can also select several certificates, of which the TLS library selects
+// the first that the client supports.
+BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsSeveralSelectedAsynchronously) {
+  TestScopedRuntime scoped_runtime;
+  setCertificateSelectionV2Enabled(scoped_runtime, true);
+  std::string rsa_stat;
+  std::string ecdsa_stat;
+  // The selector selects the RSA and then the ECDSA certificate.
+  const std::string server_ctx_yaml = certificateCredentialsServerCtxYaml(
+      factory_context_, "async_all", "", "", rsa_stat, ecdsa_stat);
+  const std::string client_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_params:
+      tls_minimum_protocol_version: TLSv1_3
+      tls_maximum_protocol_version: TLSv1_3
+      signature_algorithms:
+      - ecdsa_secp256r1_sha256
+)EOF";
+  TestUtilOptions test_options(client_ctx_yaml, server_ctx_yaml, true, version_);
+  testUtil(test_options.setExpectedServerStats(ecdsa_stat).setNotExpectedServerStats(rsa_stat));
+}
+
 // The OCSP response of a selected certificate is stapled as part of its credential if the selector
 // asks for it.
 BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsStapleOcspResponse) {
@@ -2744,6 +2766,65 @@ BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsOcspStapleOmitted) {
                .setExpectedOcspResponse("")
                .setExpectedServerStats("ssl.ocsp_staple_omitted")
                .setNotExpectedServerStats("ssl.ocsp_staple_responses"));
+}
+
+// With the runtime guard, OCSP stapling is counted once, by the listener, for any certificate
+// selector, also for a context without credentials, whose certificate is applied by switching to
+// its SSL_CTX. The default selector staples the response; the test selector doesn't.
+BORINGSSL_TEST_P(SslSocketTest, CertificateSelectionOcspStatsWithoutCredentials) {
+  TestScopedRuntime scoped_runtime;
+  setCertificateSelectionV2Enabled(scoped_runtime, true);
+  // signature_algorithms keeps the certificate from getting credentials.
+  const std::string common_tls_context = R"EOF(
+  common_tls_context:
+    tls_params:
+      signature_algorithms:
+      - rsa_pss_rsae_sha256
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/good_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/good_key.pem"
+      ocsp_staple:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/good_ocsp_resp.der"
+)EOF";
+  const std::string test_selector = R"EOF(
+    custom_tls_certificate_selector:
+      name: test-tls-context-provider
+      typed_config:
+        "@type": type.googleapis.com/google.protobuf.StringValue
+        value: sync
+)EOF";
+  const std::string ocsp_policy = R"EOF(
+  ocsp_staple_policy: lenient_stapling
+)EOF";
+  const std::string response = TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
+      "{{ test_rundir }}/test/common/tls/ocsp/test_data/good_ocsp_resp.der"));
+  struct TestCase {
+    std::string description;
+    std::string server_ctx_yaml;
+    std::string expected_response;
+    std::string outcome_stat;
+    std::string other_outcome_stat;
+  };
+  const std::vector<TestCase> test_cases = {
+      {"default selector", absl::StrCat(common_tls_context, ocsp_policy), response,
+       "ssl.ocsp_staple_responses", "ssl.ocsp_staple_omitted"},
+      {"test selector", absl::StrCat(common_tls_context, test_selector, ocsp_policy), "",
+       "ssl.ocsp_staple_omitted", "ssl.ocsp_staple_responses"},
+  };
+  for (const TestCase& test_case : test_cases) {
+    for (const std::string& stat :
+         {std::string("ssl.ocsp_staple_requests"), test_case.outcome_stat}) {
+      SCOPED_TRACE(absl::StrCat(test_case.description, " ", stat));
+      TestUtilOptions test_options("common_tls_context: {}", test_case.server_ctx_yaml, true,
+                                   version_);
+      testUtil(test_options.enableOcspStapling()
+                   .setExpectedOcspResponse(test_case.expected_response)
+                   .setExpectedServerStats(stat)
+                   .setNotExpectedServerStats(test_case.other_outcome_stat));
+    }
+  }
 }
 
 // A credential can sign with a private key provider.

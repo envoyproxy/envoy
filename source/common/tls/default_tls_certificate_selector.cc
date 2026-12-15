@@ -171,9 +171,8 @@ DefaultTlsCertificateSelector::selectTlsContext(const SSL_CLIENT_HELLO& ssl_clie
   const bool client_ocsp_capable = isClientOcspCapable(ssl_client_hello);
   const bool selection_v2 = selectionV2Enabled();
   // The handshaker applies a selection as credentials, so the TLS library can select from several
-  // certificates, and counts whether it staples the OCSP response of the one it selects.
-  const bool credentials = selection_v2 && hasCredentials();
-  if (credentials && same_tls_params_) {
+  // certificates.
+  if (selection_v2 && hasCredentials() && same_tls_params_) {
     return selectCertificates(sni, client_ocsp_capable);
   }
 
@@ -187,19 +186,19 @@ DefaultTlsCertificateSelector::selectTlsContext(const SSL_CLIENT_HELLO& ssl_clie
 
   auto stats = server_ctx_.stats();
   // With envoy.reloadable_features.tls_certificate_selection_v2, the server context counts the
-  // requests.
+  // requests and the handshaker whether the response is stapled, for any selector.
   if (client_ocsp_capable && !selection_v2) {
     stats.ocsp_staple_requests_.inc();
   }
 
   switch (ocsp_staple_action) {
   case Ssl::OcspStapleAction::Staple:
-    if (!credentials) {
+    if (!selection_v2) {
       stats.ocsp_staple_responses_.inc();
     }
     break;
   case Ssl::OcspStapleAction::NoStaple:
-    if (!credentials) {
+    if (!selection_v2) {
       stats.ocsp_staple_omitted_.inc();
     }
     break;
@@ -218,7 +217,7 @@ DefaultTlsCertificateSelector::selectTlsContext(const SSL_CLIENT_HELLO& ssl_clie
 Ssl::SelectionResult DefaultTlsCertificateSelector::selectCertificates(absl::string_view sni,
                                                                        bool client_ocsp_capable) {
   const SelectionOrder& order = key_preference_order_;
-  std::vector<Ssl::SelectedCertificate> certificates;
+  Ssl::SelectedCertificates certificates;
 
   // Selects `ctx` if it adheres to the OCSP policy.
   const auto select = [&](const Ssl::TlsContext& ctx) {

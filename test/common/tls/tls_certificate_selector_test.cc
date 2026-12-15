@@ -113,7 +113,7 @@ public:
 
   void selectTlsContextAsync() {
     ENVOY_LOG_MISC(info, "debug: select cert async done");
-    cb_->onCertificateSelectionResult(getTlsContext(), false);
+    cb_->onCertificateSelectionResult({{&getTlsContext(), false}});
   }
 
   const Ssl::TlsContext& getTlsContext() {
