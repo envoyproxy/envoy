@@ -82,6 +82,17 @@ std::string generateRcDetails(absl::string_view filter_name, absl::string_view e
                               absl::string_view error_detail) {
   return absl::StrCat(filter_name, "_", error_type, "{", error_detail, "}");
 }
+
+// Only the result from the first and the last message is kept: the first one is kept and every
+// later one overwrites the second.
+void keepFirstAndLast(ExtractedMessageMetadata data,
+                      std::vector<ExtractedMessageMetadata>& results) {
+  if (results.size() < 2) {
+    results.push_back(std::move(data));
+  } else {
+    results[1] = std::move(data);
+  }
+}
 } // namespace
 
 void Filter::rejectRequest(Envoy::Grpc::Status::GrpcStatus grpc_status, absl::string_view error_msg,
@@ -136,20 +147,13 @@ Envoy::Http::FilterHeadersStatus Filter::decodeHeaders(Envoy::Http::RequestHeade
     return Envoy::Http::FilterHeadersStatus::StopIteration;
   }
 
-  const auto* extractor = filter_config_.findExtractor(*proto_path);
-  if (!extractor) {
+  extractor_ = filter_config_.findExtractor(*proto_path);
+  if (!extractor_) {
     ENVOY_STREAM_LOG(debug,
                      "gRPC method `{}` isn't configured for Proto Message Extraction filter ",
                      *decoder_callbacks_, *proto_path);
     return Envoy::Http::FilterHeadersStatus::Continue;
   }
-
-  // Cast away const for necessary modifications in a controlled context.
-  extractor_ = const_cast<Extractor*>(extractor);
-
-  // The extractor is created per proto path. In case the of previously received proto path, clear
-  // any cached result from the extractor.
-  extractor_->ClearResult();
 
   auto cord_message_data_factory = std::make_unique<CreateMessageDataFunc>(
       []() { return std::make_unique<Protobuf::field_extraction::CordMessageData>(); });
@@ -218,14 +222,9 @@ Filter::HandleDataStatus Filter::handleDecodeData(Envoy::Buffer::Instance& data,
     // Set the request_extraction_done_ to true since we have received a message for extraction.
     request_extraction_done_ = true;
 
-    extractor_->processRequest(*message_data->message());
-
-    const ExtractedMessageResult& result = extractor_->GetResult();
-
-    if (result.request_data.empty()) {
-      return HandleDataStatus(Envoy::Http::FilterDataStatus::StopIterationNoBuffer);
-    }
-    handleRequestExtractionResult(result.request_data);
+    keepFirstAndLast(extractor_->processRequest(*message_data->message()),
+                     extraction_result_.request_data);
+    handleRequestExtractionResult(extraction_result_.request_data);
 
     auto buf_convert_status = request_msg_converter_->convertBackToBuffer(std::move(message_data));
     // The message_data is not modified, ConvertBack should return OK.
@@ -334,14 +333,9 @@ Filter::HandleDataStatus Filter::handleEncodeData(Envoy::Buffer::Instance& data,
     // Set the response_extraction_done_ to true since we have received a message for extraction.
     response_extraction_done_ = true;
 
-    extractor_->processResponse(*stream_message->message());
-
-    const ExtractedMessageResult& result = extractor_->GetResult();
-
-    if (result.response_data.empty()) {
-      return HandleDataStatus(Envoy::Http::FilterDataStatus::StopIterationNoBuffer);
-    }
-    handleResponseExtractionResult(result.response_data);
+    keepFirstAndLast(extractor_->processResponse(*stream_message->message()),
+                     extraction_result_.response_data);
+    handleResponseExtractionResult(extraction_result_.response_data);
 
     auto buf_convert_status =
         response_msg_converter_->convertBackToBuffer(std::move(stream_message));
