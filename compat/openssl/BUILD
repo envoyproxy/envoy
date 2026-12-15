@@ -804,6 +804,7 @@ mapping_func_filegroup(
         "SSL_get_signature_algorithm_name",
         "SSL_get_signature_algorithm_used",
         "SSL_get_SSL_CTX",
+        "SSL_get_tlsext_status_type",
         "SSL_get_verify_result",
         "SSL_get_version",
         "SSL_get_wbio",
