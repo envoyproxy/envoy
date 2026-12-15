@@ -1,4 +1,4 @@
-#include "source/extensions/filters/listener/tls_inspector/ja4_fingerprint.h"
+#include "source/common/tls/ja4_fingerprint.h"
 
 #include "source/common/common/hex.h"
 #include "source/common/runtime/runtime_features.h"
@@ -12,8 +12,8 @@
 
 namespace Envoy {
 namespace Extensions {
-namespace ListenerFilters {
-namespace TlsInspector {
+namespace TransportSockets {
+namespace Tls {
 
 namespace {
 // Google GREASE values as defined in RFC 8701
@@ -341,7 +341,7 @@ std::string JA4Fingerprinter::create(const SSL_CLIENT_HELLO* ssl_client_hello, P
       getJA4ExtensionHash(ssl_client_hello));
 }
 
-} // namespace TlsInspector
-} // namespace ListenerFilters
+} // namespace Tls
+} // namespace TransportSockets
 } // namespace Extensions
 } // namespace Envoy

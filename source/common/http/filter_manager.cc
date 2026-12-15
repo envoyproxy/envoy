@@ -820,13 +820,12 @@ void FilterManager::decodeHeaders(ActiveStreamDecoderFilter* filter, RequestHead
       (*entry)->processed_headers_ = true;
       (*entry)->commonHandleAfterHeadersCallback(status, end_stream);
       if ((*entry)->end_stream_ && !state_.destroyed_) {
+        ASSERT(!(state_.filter_call_state_ & FilterCallState::DecodeComplete));
+        state_.filter_call_state_ |= FilterCallState::DecodeComplete;
         (*entry)->handle_->decodeComplete();
+        state_.filter_call_state_ &= ~FilterCallState::DecodeComplete;
       }
-      executeLocalReplyIfPrepared();
-      if (end_stream && !state_.destroyed_ &&
-          !filter_manager_callbacks_.responseHeaders().has_value()) {
-        disarmRequestTimeout();
-      }
+      finishAbortedDecode(end_stream);
       return;
     }
 
@@ -852,7 +851,17 @@ void FilterManager::decodeHeaders(ActiveStreamDecoderFilter* filter, RequestHead
 
     // If this filter ended the stream, decodeComplete() should be called for it.
     if ((*entry)->end_stream_ && !state_.destroyed_) {
+      ASSERT(!(state_.filter_call_state_ & FilterCallState::DecodeComplete));
+      state_.filter_call_state_ |= FilterCallState::DecodeComplete;
       (*entry)->handle_->decodeComplete();
+      state_.filter_call_state_ &= ~FilterCallState::DecodeComplete;
+      if (state_.decoder_filter_chain_aborted_) {
+        ENVOY_STREAM_LOG(trace,
+                         "decodeComplete filter iteration aborted due to local reply: filter={}",
+                         *this, (*entry)->filter_context_.config_name);
+        finishAbortedDecode(end_stream);
+        return;
+      }
     }
 
     // Skip processing metadata after sending local reply
@@ -987,24 +996,22 @@ void FilterManager::decodeData(ActiveStreamDecoderFilter* filter, Buffer::Instan
     // is replayed to it with end_stream false, and that delivery must not retract the marker.
     (*entry)->observed_end_stream_ |= (*entry)->end_stream_;
     FilterDataStatus status = (*entry)->handle_->decodeData(data, (*entry)->end_stream_);
-    // Run decodeComplete() inside the call state so an abort it triggers stops the iteration.
-    if ((*entry)->end_stream_ && !state_.destroyed_) {
-      (*entry)->handle_->decodeComplete();
-    }
     state_.filter_call_state_ &= ~FilterCallState::DecodeData;
     if (end_stream) {
       state_.filter_call_state_ &= ~FilterCallState::EndOfStream;
+    }
+    if ((*entry)->end_stream_ && !state_.destroyed_) {
+      ASSERT(!(state_.filter_call_state_ & FilterCallState::DecodeComplete));
+      state_.filter_call_state_ |= FilterCallState::DecodeComplete;
+      (*entry)->handle_->decodeComplete();
+      state_.filter_call_state_ &= ~FilterCallState::DecodeComplete;
     }
     ENVOY_STREAM_LOG(trace, "decode data called: filter={} status={}", *this,
                      (*entry)->filter_context_.config_name, static_cast<uint64_t>(status));
     if (state_.decoder_filter_chain_aborted_) {
       ENVOY_STREAM_LOG(trace, "decodeData filter iteration aborted due to local reply: filter={}",
                        *this, (*entry)->filter_context_.config_name);
-      executeLocalReplyIfPrepared();
-      if (end_stream && !state_.destroyed_ &&
-          !filter_manager_callbacks_.responseHeaders().has_value()) {
-        disarmRequestTimeout();
-      }
+      finishAbortedDecode(end_stream);
       return;
     }
 
@@ -1119,13 +1126,15 @@ void FilterManager::decodeTrailers(ActiveStreamDecoderFilter* filter, RequestTra
     ASSERT(!(state_.filter_call_state_ & FilterCallState::DecodeTrailers));
     state_.filter_call_state_ |= FilterCallState::DecodeTrailers;
     FilterTrailersStatus status = (*entry)->handle_->decodeTrailers(trailers);
+    state_.filter_call_state_ &= ~FilterCallState::DecodeTrailers;
     request_trailers_state_.processed_ = true;
     (*entry)->end_stream_ = true;
-    // Run decodeComplete() inside the call state so an abort it triggers stops the iteration.
     if (!state_.destroyed_) {
+      ASSERT(!(state_.filter_call_state_ & FilterCallState::DecodeComplete));
+      state_.filter_call_state_ |= FilterCallState::DecodeComplete;
       (*entry)->handle_->decodeComplete();
+      state_.filter_call_state_ &= ~FilterCallState::DecodeComplete;
     }
-    state_.filter_call_state_ &= ~FilterCallState::DecodeTrailers;
     ENVOY_STREAM_LOG(trace, "decode trailers called: filter={} status={}", *this,
                      (*entry)->filter_context_.config_name, static_cast<uint64_t>(status));
     if (state_.decoder_filter_chain_aborted_) {
@@ -1134,10 +1143,7 @@ void FilterManager::decodeTrailers(ActiveStreamDecoderFilter* filter, RequestTra
                        "decodeTrailers filter iteration aborted due to local reply: filter={}",
                        *this, (*entry)->filter_context_.config_name);
       (*entry)->commonHandleAfterTrailersCallback(status);
-      executeLocalReplyIfPrepared();
-      if (!state_.destroyed_ && !filter_manager_callbacks_.responseHeaders().has_value()) {
-        disarmRequestTimeout();
-      }
+      finishAbortedDecode(/*end_stream=*/true);
       return;
     }
 
@@ -1162,7 +1168,9 @@ void FilterManager::forwardRequestTrailers() {
   // adds from its trailers callback. Nothing is forwarded once the terminal filter has seen the end
   // of stream, a local reply aborted the chain or the filters were destroyed, e.g. by a 413 that
   // ended the stream.
-  if (holder == nullptr || (state_.filter_call_state_ & FilterCallState::DecodeTrailers) ||
+  if (holder == nullptr ||
+      (state_.filter_call_state_ &
+       (FilterCallState::DecodeTrailers | FilterCallState::DecodeComplete)) ||
       !filter_manager_callbacks_.requestTrailers().has_value() || stopDecoderFilterChain() ||
       state_.decoder_filter_chain_complete_ || state_.destroyed_) {
     return;
@@ -1676,7 +1684,16 @@ void FilterManager::encodeHeaders(ActiveStreamEncoderFilter* filter, ResponseHea
 
     // If this filter ended the stream, encodeComplete() should be called for it.
     if ((*entry)->end_stream_ && !state_.destroyed_) {
+      ASSERT(!(state_.filter_call_state_ & FilterCallState::EncodeComplete));
+      state_.filter_call_state_ |= FilterCallState::EncodeComplete;
       (*entry)->handle_->encodeComplete();
+      state_.filter_call_state_ &= ~FilterCallState::EncodeComplete;
+      if (state_.encoder_filter_chain_aborted_) {
+        ENVOY_STREAM_LOG(trace,
+                         "encodeComplete filter iteration aborted due to local reply: filter={}",
+                         *this, (*entry)->filter_context_.config_name);
+        return;
+      }
     }
 
     if (!continue_iteration) {
@@ -1887,17 +1904,20 @@ void FilterManager::encodeData(ActiveStreamEncoderFilter* filter, Buffer::Instan
     // is replayed to it with end_stream false, and that delivery must not retract the marker.
     (*entry)->observed_end_stream_ |= (*entry)->end_stream_;
     FilterDataStatus status = (*entry)->handle_->encodeData(data, (*entry)->end_stream_);
+    state_.filter_call_state_ &= ~FilterCallState::EncodeData;
+    if (end_stream) {
+      state_.filter_call_state_ &= ~FilterCallState::EndOfStream;
+    }
+    if ((*entry)->end_stream_ && !state_.destroyed_) {
+      ASSERT(!(state_.filter_call_state_ & FilterCallState::EncodeComplete));
+      state_.filter_call_state_ |= FilterCallState::EncodeComplete;
+      (*entry)->handle_->encodeComplete();
+      state_.filter_call_state_ &= ~FilterCallState::EncodeComplete;
+    }
     if (state_.encoder_filter_chain_aborted_) {
       ENVOY_STREAM_LOG(trace, "encodeData filter iteration aborted due to local reply: filter={}",
                        *this, (*entry)->filter_context_.config_name);
       status = FilterDataStatus::StopIterationNoBuffer;
-    }
-    if ((*entry)->end_stream_ && !state_.destroyed_) {
-      (*entry)->handle_->encodeComplete();
-    }
-    state_.filter_call_state_ &= ~FilterCallState::EncodeData;
-    if (end_stream) {
-      state_.filter_call_state_ &= ~FilterCallState::EndOfStream;
     }
     ENVOY_STREAM_LOG(trace, "encode data called: filter={} status={}", *this,
                      (*entry)->filter_context_.config_name, static_cast<uint64_t>(status));
@@ -1956,20 +1976,23 @@ void FilterManager::encodeTrailers(ActiveStreamEncoderFilter* filter, ResponseTr
     ASSERT(!(state_.filter_call_state_ & FilterCallState::EncodeTrailers));
     state_.filter_call_state_ |= FilterCallState::EncodeTrailers;
     FilterTrailersStatus status = (*entry)->handle_->encodeTrailers(trailers);
+    state_.filter_call_state_ &= ~FilterCallState::EncodeTrailers;
     response_trailers_state_.processed_ = true;
+    (*entry)->end_stream_ = true;
+    if (!state_.destroyed_) {
+      ASSERT(!(state_.filter_call_state_ & FilterCallState::EncodeComplete));
+      state_.filter_call_state_ |= FilterCallState::EncodeComplete;
+      (*entry)->handle_->encodeComplete();
+      state_.filter_call_state_ &= ~FilterCallState::EncodeComplete;
+    }
+    ENVOY_STREAM_LOG(trace, "encode trailers called: filter={} status={}", *this,
+                     (*entry)->filter_context_.config_name, static_cast<uint64_t>(status));
     if (state_.encoder_filter_chain_aborted_) {
       ENVOY_STREAM_LOG(trace,
                        "encodeTrailers filter iteration aborted due to local reply: filter={}",
                        *this, (*entry)->filter_context_.config_name);
       status = FilterTrailersStatus::StopIteration;
     }
-    if (!state_.destroyed_) {
-      (*entry)->handle_->encodeComplete();
-    }
-    (*entry)->end_stream_ = true;
-    state_.filter_call_state_ &= ~FilterCallState::EncodeTrailers;
-    ENVOY_STREAM_LOG(trace, "encode trailers called: filter={} status={}", *this,
-                     (*entry)->filter_context_.config_name, static_cast<uint64_t>(status));
     if (!(*entry)->commonHandleAfterTrailersCallback(status)) {
       return;
     }
@@ -1991,7 +2014,9 @@ void FilterManager::forwardResponseTrailers() {
   // downstream reset itself, so check them here. A local reply raised outside a filter callback
   // (e.g. the 500 for a response over the buffer limit) does not abort the chain but completes
   // it, and may already have destroyed the filters.
-  if (holder == nullptr || (state_.filter_call_state_ & FilterCallState::EncodeTrailers) ||
+  if (holder == nullptr ||
+      (state_.filter_call_state_ &
+       (FilterCallState::EncodeTrailers | FilterCallState::EncodeComplete)) ||
       !filter_manager_callbacks_.responseTrailers().has_value() || stopEncoderFilterChain() ||
       state_.encoder_filter_chain_complete_ || streamDestroyedOrReset()) {
     return;
@@ -2249,8 +2274,6 @@ FilterManager::createFilterChain(const FilterChainFactory& filter_chain_factory)
       (*iter)->entry_ = iter;
     }
   });
-
-  // TODO(wbpcode): reserve memory for filters to avoid frequent reallocation.
 
   OptRef<DownstreamStreamFilterCallbacks> downstream_callbacks =
       filter_manager_callbacks_.downstreamCallbacks();
@@ -2601,6 +2624,14 @@ void FilterManager::resetStream(StreamResetReason reason,
 
 bool FilterManager::isTerminalDecoderFilter(const ActiveStreamDecoderFilter& filter) const {
   return !decoder_filters_.entries_.empty() && decoder_filters_.entries_.back().get() == &filter;
+}
+
+void FilterManager::finishAbortedDecode(bool end_stream) {
+  executeLocalReplyIfPrepared();
+  if (end_stream && !state_.destroyed_ &&
+      !filter_manager_callbacks_.responseHeaders().has_value()) {
+    disarmRequestTimeout();
+  }
 }
 
 void ActiveStreamFilterBase::resetStream(Http::StreamResetReason reset_reason,
