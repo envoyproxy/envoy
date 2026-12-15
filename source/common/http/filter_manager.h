@@ -1378,6 +1378,9 @@ private:
 
   bool isTerminalDecoderFilter(const ActiveStreamDecoderFilter& filter) const;
 
+  // Executes any prepared local reply and disarms the request timeout on an aborted decode path.
+  void finishAbortedDecode(bool end_stream);
+
   /**
    * Called before local reply is made by the filter manager.
    * @param data the data associated with the local reply.
@@ -1511,10 +1514,15 @@ private:
     // 2. The filter manager is in [En|De]codeHeaders and is processing a
     //    header-only request or response.
     static constexpr uint32_t EndOfStream = 0x200;
+    static constexpr uint32_t DecodeComplete = 0x400;
+    static constexpr uint32_t EncodeComplete = 0x800;
 
     // Masks for filter call state.
-    static constexpr uint32_t IsDecodingMask = DecodeHeaders | DecodeData | DecodeMetadata | DecodeTrailers;
-    static constexpr uint32_t IsEncodingMask = EncodeHeaders | Encode1xxHeaders | EncodeData | EncodeMetadata | EncodeTrailers;
+    static constexpr uint32_t IsDecodingMask =
+        DecodeHeaders | DecodeData | DecodeMetadata | DecodeTrailers | DecodeComplete;
+    static constexpr uint32_t IsEncodingMask =
+        EncodeHeaders | Encode1xxHeaders | EncodeData | EncodeMetadata | EncodeTrailers |
+        EncodeComplete;
   };
   // clang-format on
 
