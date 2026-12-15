@@ -17466,24 +17466,73 @@ fn test_resource_monitor_refresh_factory_is_optional() {
 fn new_synchronous_feedback_config_ptr(
   monitor: Box<dyn resource_monitor::SynchronousFeedbackResourceMonitor>,
 ) -> *const std::ffi::c_void {
-  wrap_into_c_void_ptr!(resource_monitor::ModuleResourceMonitor::SynchronousFeedback(monitor))
+  wrap_into_c_void_ptr!(resource_monitor::ModuleResourceMonitor::new_synchronous_feedback(monitor))
 }
 
 #[test]
-fn test_resource_monitor_get_resource_usage_recovers_from_panic() {
-  struct PanicMonitor;
-  impl resource_monitor::SynchronousFeedbackResourceMonitor for PanicMonitor {
+fn test_resource_monitor_get_resource_usage_keeps_last_pressure_on_panic() {
+  // Each call takes the next outcome, where `None` panics.
+  struct ScriptedMonitor(std::sync::Mutex<std::collections::VecDeque<Option<f64>>>);
+  impl resource_monitor::SynchronousFeedbackResourceMonitor for ScriptedMonitor {
     fn resource_usage(&self) -> f64 {
-      panic!("intentional panic in resource_usage");
+      let outcome = self.0.lock().unwrap().pop_front().unwrap();
+      outcome.expect("intentional panic in resource_usage")
     }
   }
 
-  let config_ptr = new_synchronous_feedback_config_ptr(Box::new(PanicMonitor));
+  // A panic before any call returned reports 0, a later panic reports the last returned pressure,
+  // and every returned pressure replaces the one a panic reports.
+  let steps = [
+    (None, 0.0),
+    (Some(0.6), 0.6),
+    (None, 0.6),
+    (None, 0.6),
+    (Some(0.3), 0.3),
+    (None, 0.3),
+  ];
+  let config_ptr = new_synchronous_feedback_config_ptr(Box::new(ScriptedMonitor(
+    std::sync::Mutex::new(steps.iter().map(|(outcome, _)| *outcome).collect()),
+  )));
+  for (index, (outcome, expected_pressure)) in steps.iter().enumerate() {
+    let pressure = unsafe {
+      resource_monitor::envoy_dynamic_module_on_resource_monitor_get_resource_usage(config_ptr)
+    };
+    assert_eq!(pressure, *expected_pressure, "step {index}: {outcome:?}");
+  }
   unsafe {
-    assert_eq!(
-      resource_monitor::envoy_dynamic_module_on_resource_monitor_get_resource_usage(config_ptr),
-      0.0
-    );
+    resource_monitor::envoy_dynamic_module_on_resource_monitor_config_destroy(config_ptr);
+  }
+}
+
+#[test]
+fn test_resource_monitor_get_resource_usage_keeps_main_thread_pressure_on_panic() {
+  // Each call takes the next outcome, where `None` panics.
+  struct ScriptedMonitor(std::sync::Mutex<std::collections::VecDeque<Option<f64>>>);
+  impl resource_monitor::SynchronousFeedbackResourceMonitor for ScriptedMonitor {
+    fn resource_usage(&self) -> f64 {
+      let outcome = self.0.lock().unwrap().pop_front().unwrap();
+      outcome.expect("intentional panic in resource_usage")
+    }
+  }
+
+  // The test thread creates the monitor, so it stands for Envoy's main thread.
+  let config_ptr = new_synchronous_feedback_config_ptr(Box::new(ScriptedMonitor(
+    std::sync::Mutex::new([Some(0.6), Some(0.9), None].into_iter().collect()),
+  )));
+  let get_resource_usage = |config_ptr: usize| unsafe {
+    resource_monitor::envoy_dynamic_module_on_resource_monitor_get_resource_usage(
+      config_ptr as *const std::ffi::c_void,
+    )
+  };
+  assert_eq!(get_resource_usage(config_ptr as usize), 0.6);
+  let worker_config_ptr = config_ptr as usize;
+  let worker_pressure = std::thread::spawn(move || get_resource_usage(worker_config_ptr))
+    .join()
+    .unwrap();
+  assert_eq!(worker_pressure, 0.9);
+  // A pressure returned on another thread does not replace the one a panic reports.
+  assert_eq!(get_resource_usage(config_ptr as usize), 0.6);
+  unsafe {
     resource_monitor::envoy_dynamic_module_on_resource_monitor_config_destroy(config_ptr);
   }
 }
