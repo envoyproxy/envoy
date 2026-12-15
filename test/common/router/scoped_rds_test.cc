@@ -2513,6 +2513,82 @@ key:
   EXPECT_EQ(1UL, on_demand_scopes_.value());
 }
 
+// Requests that stopped waiting (their stream ended, or the on_demand filter gave up after its
+// timeout) are not kept for a route table that may never come, and are not resumed when it does.
+TEST_F(ScopedRdsTest, OnDemandUpdateExpiredRequestersAreDropped) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  const std::string lazy_resource = R"EOF(
+name: foo_scope
+route_configuration_name: foo_routes
+on_demand: true
+key:
+  fragments:
+    - string_key: x-foo-key
+)EOF";
+  srdsUpdateWithYaml({lazy_resource}, "1");
+
+  // More requests than the prune threshold, so the queue is scanned while it fills up. Every
+  // third one is still waiting when the route table comes.
+  std::vector<Http::RouteConfigUpdatedCallbackSharedPtr> waiting;
+  const int total = static_cast<int>(MinOnDemandPruneThreshold) * 3;
+  for (int i = 0; i < total; i++) {
+    ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
+        TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
+    auto requester = std::make_shared<Http::RouteConfigUpdatedCallback>([](bool) {});
+    getScopedRdsProvider()->onDemandRdsUpdate(
+        std::move(scope_key), event_dispatcher_, [](bool) {},
+        std::weak_ptr<Http::RouteConfigUpdatedCallback>(requester));
+    if (i % 3 == 0) {
+      waiting.push_back(std::move(requester));
+    }
+  }
+  EXPECT_EQ(static_cast<size_t>(total / 3), waiting.size());
+
+  // Only the requests that are still waiting are resumed.
+  EXPECT_CALL(event_dispatcher_, post(_)).Times(waiting.size());
+  pushRdsConfig({"foo_routes"}, "111");
+}
+
+// A request that expires while it waits is not resumed when the route table comes, while one
+// without a requester (not tracked) and one that is still waiting are.
+TEST_F(ScopedRdsTest, OnDemandUpdateExpiredRequesterIsNotResumed) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  const std::string lazy_resource = R"EOF(
+name: foo_scope
+route_configuration_name: foo_routes
+on_demand: true
+key:
+  fragments:
+    - string_key: x-foo-key
+)EOF";
+  srdsUpdateWithYaml({lazy_resource}, "1");
+
+  auto key = [this]() {
+    return scope_key_builder_->computeScopeKey(
+        TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
+  };
+  // Not tracked.
+  getScopedRdsProvider()->onDemandRdsUpdate(key(), event_dispatcher_, [](bool) {});
+  // Still waiting.
+  auto waiting = std::make_shared<Http::RouteConfigUpdatedCallback>([](bool) {});
+  getScopedRdsProvider()->onDemandRdsUpdate(
+      key(), event_dispatcher_, [](bool) {},
+      std::weak_ptr<Http::RouteConfigUpdatedCallback>(waiting));
+  // Gave up.
+  auto gave_up = std::make_shared<Http::RouteConfigUpdatedCallback>([](bool) {});
+  getScopedRdsProvider()->onDemandRdsUpdate(
+      key(), event_dispatcher_, [](bool) {},
+      std::weak_ptr<Http::RouteConfigUpdatedCallback>(gave_up));
+  gave_up.reset();
+
+  EXPECT_CALL(event_dispatcher_, post(_)).Times(2);
+  pushRdsConfig({"foo_routes"}, "111");
+}
+
 // A delta RDS removal of a route table fetched on demand unloads it: the scope
 // goes back to its never-fetched state, Envoy unsubscribes from the table, and
 // the next matching request fetches it again. An eager scope keeps its table,

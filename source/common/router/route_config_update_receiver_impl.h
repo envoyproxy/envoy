@@ -36,6 +36,9 @@ private:
   ProtobufMessage::ValidationVisitor& validator_;
 };
 
+// The size at which the queue of on-demand requests is first scanned for expired ones.
+constexpr size_t MinOnDemandCallbacksPruneThreshold = 64;
+
 struct UpdateOnDemandCallback {
   const std::string alias_;
   Event::Dispatcher& thread_local_dispatcher_;
@@ -147,6 +150,11 @@ private:
   // the server has answered each of them in a published update.
   absl::flat_hash_map<std::string, bool> requested_vhds_resource_ids_;
   std::list<UpdateOnDemandCallback> config_update_callbacks_;
+  // Requests whose stream is gone, or that gave up after the on_demand filter's timeout, stay in
+  // the list until their alias is answered, which may be never. They are dropped when the list
+  // reaches this size, which then doubles, so queueing stays amortized O(1).
+  void pruneExpiredOnDemandCallbacks();
+  size_t config_update_callbacks_prune_threshold_{MinOnDemandCallbacksPruneThreshold};
   // A flag used to determine if this instance of RouteConfigUpdateReceiverImpl hasn't been
   // deallocated. Please also see a comment in requestVirtualHostsUpdate() method implementation.
   std::shared_ptr<bool> still_alive_{std::make_shared<bool>(true)};

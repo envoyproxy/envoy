@@ -56,8 +56,11 @@ void RdsRouteConfigUpdateRequester::requestSrdsUpdate(
               (*cb)(scope_exist&& route_cache.hasCachedRoute());
             }
           });
-  scoped_route_config_provider_->onDemandRdsUpdate(std::move(scope_key), thread_local_dispatcher,
-                                                   std::move(scoped_route_config_updated_cb));
+  // The weak pointer also tells the provider when the request stopped waiting (the stream ended,
+  // or the on_demand filter gave up on its timeout), so it can drop the queued request.
+  scoped_route_config_provider_->onDemandRdsUpdate(
+      std::move(scope_key), thread_local_dispatcher, std::move(scoped_route_config_updated_cb),
+      std::weak_ptr<Http::RouteConfigUpdatedCallback>(route_config_updated_cb));
 }
 
 REGISTER_FACTORY(RdsRouteConfigUpdateRequesterFactory, RouteConfigUpdateRequesterFactory);

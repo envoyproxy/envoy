@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "envoy/common/callback.h"
@@ -24,6 +25,14 @@
 
 namespace Envoy {
 namespace Router {
+
+// Identifies the stream waiting for an on-demand scope update, so that a request that stopped
+// waiting (the stream ended, or gave up after its on-demand timeout) does not stay queued.
+using OnDemandRequester = std::optional<std::weak_ptr<Http::RouteConfigUpdatedCallback>>;
+
+// The queue of requests waiting for a scope's route configuration is scanned for expired ones when
+// it reaches this size, then each time it doubles.
+constexpr size_t MinOnDemandPruneThreshold = 64;
 
 // Scoped routing configuration utilities.
 namespace ScopedRoutesConfigProviderUtil {
@@ -133,7 +142,8 @@ public:
   onDemandRdsUpdate(std::shared_ptr<Router::ScopeKey> scope_key,
                     Event::Dispatcher& thread_local_dispatcher,
                     Http::RouteConfigUpdatedCallback&& route_config_updated_cb,
-                    std::weak_ptr<Envoy::Config::ConfigSubscriptionCommonBase> weak_subscription);
+                    std::weak_ptr<Envoy::Config::ConfigSubscriptionCommonBase> weak_subscription,
+                    OnDemandRequester requester = std::nullopt);
 
 private:
   // A helper class that takes care of the life cycle management of a RDS route provider and the
@@ -162,7 +172,11 @@ private:
     }
     ConfigConstSharedPtr routeConfig() { return route_provider_->configCast(); }
 
-    void addOnDemandUpdateCallback(std::function<void()> callback);
+    // If `requester` is set, the callback is dropped without running once it expires, e.g. because
+    // the stream that asked for it is gone or gave up waiting, instead of staying queued until the
+    // route configuration arrives, which may be never.
+    void addOnDemandUpdateCallback(std::function<void()> callback,
+                                   OnDemandRequester requester = std::nullopt);
 
     // Runs all the callback from worker thread to continue filter chain.
     void runOnDemandUpdateCallback();
@@ -197,7 +211,17 @@ private:
     // destructs, the handle is deleted as well.
     Common::CallbackHandlePtr rds_update_callback_handle_;
     Common::CallbackHandlePtr rds_removal_callback_handle_;
-    std::vector<std::function<void()>> on_demand_update_callbacks_;
+    struct PendingOnDemandUpdate {
+      std::function<void()> callback_;
+      OnDemandRequester requester_;
+      bool expired() const { return requester_.has_value() && requester_->expired(); }
+    };
+    // Drops the expired entries. Only does the scan when the queue has doubled since the last one,
+    // so queueing stays amortized O(1).
+    void pruneExpiredOnDemandUpdates();
+
+    std::vector<PendingOnDemandUpdate> on_demand_update_callbacks_;
+    size_t on_demand_prune_threshold_{MinOnDemandPruneThreshold};
   };
 
   using RdsRouteConfigProviderHelperPtr = std::unique_ptr<RdsRouteConfigProviderHelper>;
@@ -279,10 +303,12 @@ public:
   }
   void onDemandRdsUpdate(std::shared_ptr<Router::ScopeKey> scope_key,
                          Event::Dispatcher& thread_local_dispatcher,
-                         Http::RouteConfigUpdatedCallback&& route_config_updated_cb) const {
+                         Http::RouteConfigUpdatedCallback&& route_config_updated_cb,
+                         OnDemandRequester requester = std::nullopt) const {
     subscription().onDemandRdsUpdate(
         std::move(scope_key), thread_local_dispatcher, std::move(route_config_updated_cb),
-        std::weak_ptr<Envoy::Config::ConfigSubscriptionCommonBase>(subscription_));
+        std::weak_ptr<Envoy::Config::ConfigSubscriptionCommonBase>(subscription_),
+        std::move(requester));
   }
 };
 

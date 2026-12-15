@@ -44,6 +44,7 @@ envoy_extension_cc_test(
         "//source/common/protobuf:utility_lib",
         "//source/extensions/filters/http/on_demand:on_demand_update_lib",
         "//test/common/stats:stat_test_utility_lib",
+        "//test/mocks/event:event_mocks",
         "//test/mocks/http:http_mocks",
         "//test/mocks/router:router_mocks",
         "//test/mocks/upstream:upstream_mocks",

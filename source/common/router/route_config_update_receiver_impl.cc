@@ -1,5 +1,6 @@
 #include "source/common/router/route_config_update_receiver_impl.h"
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <utility>
@@ -329,9 +330,19 @@ void RouteConfigUpdateReceiverImpl::requestVirtualHostsUpdate(
           return;
         }
         updateOnDemand(alias);
+        if (config_update_callbacks_.size() >= config_update_callbacks_prune_threshold_) {
+          pruneExpiredOnDemandCallbacks();
+        }
         config_update_callbacks_.push_back(
             {alias, thread_local_dispatcher, route_config_updated_cb});
       });
+}
+
+void RouteConfigUpdateReceiverImpl::pruneExpiredOnDemandCallbacks() {
+  std::erase_if(config_update_callbacks_,
+                [](const UpdateOnDemandCallback& callback) { return callback.cb_.expired(); });
+  config_update_callbacks_prune_threshold_ =
+      std::max(MinOnDemandCallbacksPruneThreshold, 2 * config_update_callbacks_.size());
 }
 
 void RouteConfigUpdateReceiverImpl::onVhdsConfigPublished() {

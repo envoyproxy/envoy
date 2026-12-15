@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 
+#include "envoy/event/timer.h"
 #include "envoy/extensions/filters/http/on_demand/v3/on_demand.pb.h"
 #include "envoy/extensions/filters/http/on_demand/v3/on_demand.pb.validate.h"
 #include "envoy/http/filter.h"
@@ -27,6 +28,7 @@ namespace OnDemand {
   COUNTER(route_discovery_requested)                                                               \
   COUNTER(route_discovery_found)                                                                   \
   COUNTER(route_discovery_not_found)                                                               \
+  COUNTER(route_discovery_timeout)                                                                 \
   COUNTER(route_discovery_cancelled)                                                               \
   COUNTER(cluster_discovery_requested)                                                             \
   COUNTER(cluster_discovery_available)                                                             \
@@ -51,7 +53,8 @@ struct OnDemandFilterStats {
  * (%FILTER_STATE(envoy.filters.http.on_demand.discovery:FIELD:<field>)%) and other filters. It only
  * exists if a discovery started; unset fields read as absent. Fields: host, vhost
  * ("<route config>/<domain>" for VHDS), cluster, route_status, cluster_status and
- * {route,cluster}_discovery_duration_us (set for every outcome).
+ * {route,cluster}_discovery_duration_us (set for every outcome, so a timed out discovery shows how
+ * long the request waited).
  */
 class DiscoveryState : public StreamInfo::FilterState::Object {
 public:
@@ -60,6 +63,10 @@ public:
   void routePending() { route_status_ = Pending; }
   void routeFinished(bool found, int64_t duration_us) {
     route_status_ = found ? Found : NotFound;
+    route_duration_us_ = duration_us;
+  }
+  void routeTimedOut(int64_t duration_us) {
+    route_status_ = Timeout;
     route_duration_us_ = duration_us;
   }
   void routeCancelled() { route_status_ = Cancelled; }
@@ -189,6 +196,12 @@ public:
 
   DecodeHeadersBehavior& decodeHeadersBehavior() const { return *behavior_; }
 
+  // How long a request may wait for route discovery (VHDS, S/RDS); unset means forever. Only the
+  // filter-level config has it: the route is not known while the discovery is in flight.
+  std::optional<std::chrono::milliseconds> routeDiscoveryTimeout() const {
+    return route_discovery_timeout_;
+  }
+
   // Only the filter-level config has stats; per-route configs only override the behavior.
   OptRef<OnDemandFilterStats> stats() {
     return stats_.has_value() ? OptRef<OnDemandFilterStats>(*stats_) : std::nullopt;
@@ -199,6 +212,7 @@ private:
 
   DecodeHeadersBehaviorPtr behavior_;
   std::optional<OnDemandFilterStats> stats_;
+  std::optional<std::chrono::milliseconds> route_discovery_timeout_;
 };
 
 using OnDemandFilterConfigSharedPtr = std::shared_ptr<OnDemandFilterConfig>;
@@ -244,6 +258,8 @@ private:
   DiscoveryState& discoveryState();
   void startRouteDiscovery(MonotonicTime start);
   void finishRouteDiscovery(bool route_exists);
+  // The route discovery did not complete in time: resume the request as if no route was found.
+  void onRouteDiscoveryTimeout();
   // Records which virtual host the route discovery resolved to, if any.
   void recordVirtualHost();
   void startClusterDiscovery(MonotonicTime start, absl::string_view cluster_name);
@@ -252,6 +268,8 @@ private:
   OnDemandFilterConfigSharedPtr config_;
   Http::StreamDecoderFilterCallbacks* callbacks_{};
   Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_callback_;
+  // Only armed while a route discovery is in flight and the filter has a route discovery timeout.
+  Event::TimerPtr route_discovery_timer_;
   Upstream::ClusterDiscoveryCallbackHandlePtr cluster_discovery_handle_;
   Envoy::Http::FilterHeadersStatus filter_iteration_state_{Http::FilterHeadersStatus::Continue};
   bool decode_headers_active_{false};

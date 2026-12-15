@@ -109,6 +109,75 @@ key:
   cleanupUpstreamAndDownstream();
 }
 
+// An on-demand scope whose route table never arrives does not hold the request forever: the route
+// discovery timeout resumes it as if the route was not found. The table that arrives late is still
+// applied and serves the next request.
+TEST_P(OnDemandScopedRdsIntegrationTest, OnDemandUpdateTimesOutAndLateRouteConfigIsApplied) {
+  config_helper_.prependFilter(R"EOF(
+    name: envoy.filters.http.on_demand
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.on_demand.v3.OnDemand
+      route_discovery_timeout: 0.2s
+    )EOF");
+  const std::string scope_route1 = R"EOF(
+name: foo_scope1
+route_configuration_name: foo_route1
+on_demand: true
+key:
+  fragments:
+    - string_key: foo
+)EOF";
+  on_server_init_function_ = [this, &scope_route1]() {
+    createScopedRdsStream();
+    sendSrdsResponse({scope_route1}, {scope_route1}, {}, "1");
+  };
+  initialize();
+  registerTestServerPorts({"http"});
+
+  constexpr absl::string_view route_config_tmpl = R"EOF(
+      name: {}
+      virtual_hosts:
+      - name: integration
+        domains: ["*"]
+        routes:
+        - match: {{ prefix: "/" }}
+          route: {{ cluster: {} }}
+)EOF";
+  codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
+  const Http::TestRequestHeaderMapImpl request_headers{{":method", "GET"},
+                                                       {":path", "/meh"},
+                                                       {":authority", "sni.lyft.com"},
+                                                       {":scheme", "http"},
+                                                       {"Addr", "x-foo-key=foo"}};
+  // The request matches the lazily loaded scope and triggers the on-demand loading of its route
+  // table, which the management server does not answer.
+  auto response = codec_client_->makeHeaderOnlyRequest(request_headers);
+  createRdsStream("foo_route1");
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("404", response->headers().getStatusValue());
+  test_server_->waitForCounter("http.config_test.on_demand.route_discovery_timeout", Eq(1));
+  test_server_->waitForGauge("http.config_test.on_demand.route_discovery_pending", Eq(0));
+  EXPECT_EQ(0, test_server_->counter("http.config_test.on_demand.route_discovery_found")->value());
+  EXPECT_EQ(0,
+            test_server_->counter("http.config_test.on_demand.route_discovery_not_found")->value());
+
+  // The route table arrives late: it is applied, and the next request does not wait.
+  sendRdsResponse(fmt::format(route_config_tmpl, "foo_route1", "cluster_0"), "1");
+  test_server_->waitForCounter("http.config_test.rds.foo_route1.update_success", Ge(1));
+
+  auto second_response = codec_client_->makeHeaderOnlyRequest(request_headers);
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  second_response->waitForHeaders();
+  EXPECT_EQ("200", second_response->headers().getStatusValue());
+  // The late route table did not resume the request that timed out, nor count as a timeout again.
+  EXPECT_EQ(1,
+            test_server_->counter("http.config_test.on_demand.route_discovery_timeout")->value());
+
+  cleanupUpstreamAndDownstream();
+}
+
 // With on demand update filter configured, scope not match should still return 404
 TEST_P(OnDemandScopedRdsIntegrationTest, OnDemandUpdateScopeNotMatch) {
 
@@ -1058,6 +1127,94 @@ TEST_P(OnDemandVhdsIntegrationTest, VhdsOnDemandUpdateWithTrailersOnly) {
   ASSERT_TRUE(response->waitForEndStream());
   EXPECT_EQ("200", response->headers().getStatusValue());
   cleanupUpstreamAndDownstream();
+}
+
+// VHDS on-demand updates with a route discovery timeout.
+class OnDemandVhdsRouteTimeoutIntegrationTest : public VhdsIntegrationTest {
+  void initialize() override {
+    config_helper_.prependFilter(R"EOF(
+    name: envoy.filters.http.on_demand
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.on_demand.v3.OnDemand
+      route_discovery_timeout: 0.2s
+    )EOF");
+    VhdsIntegrationTest::initialize();
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersionsClientType, OnDemandVhdsRouteTimeoutIntegrationTest,
+                         VHDS_INTEGRATION_PARAMS, vhdsTestParamsToString);
+
+// tests a scenario when:
+//  - Upstream makes a request to an unknown host
+//  - the management server never answers the discovery request
+//  - the route discovery timeout expires: the client gets a 404 and the timeout is reported
+//  - the management server answers late: the answer is applied and serves the next request
+TEST_P(OnDemandVhdsRouteTimeoutIntegrationTest, VhdsOnDemandUpdateTimesOutAndLateAnswerIsApplied) {
+  access_log_name_ = TestEnvironment::temporaryPath(TestUtility::uniqueFilename());
+  addDiscoveryAccessLog(config_helper_, access_log_name_);
+  useRdsWithVhosts();
+
+  testRouterHeaderOnlyRequestAndResponse(nullptr, 1);
+  cleanupUpstreamAndDownstream();
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+
+  codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
+  Http::TestRequestHeaderMapImpl request_headers{{":method", "GET"},
+                                                 {":path", "/"},
+                                                 {":scheme", "http"},
+                                                 {":authority", "vhost_1"},
+                                                 {"x-lyft-user-id", "123"}};
+  IntegrationStreamDecoderPtr response = codec_client_->makeHeaderOnlyRequest(request_headers);
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost,
+                                           {vhdsRequestResourceName("vhost_1")}, {},
+                                           vhds_stream_.get()));
+  test_server_->waitForGauge("http.config_test.on_demand.route_discovery_pending", Eq(1));
+
+  // No answer: the timeout resumes the request and the router replies with a 404, like for a
+  // host that does not exist.
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("404", response->headers().getStatusValue());
+
+  test_server_->waitForCounter("http.config_test.on_demand.route_discovery_timeout", Eq(1));
+  test_server_->waitForGauge("http.config_test.on_demand.route_discovery_pending", Eq(0));
+  EXPECT_EQ(0, test_server_->counter("http.config_test.on_demand.route_discovery_found")->value());
+  EXPECT_EQ(0,
+            test_server_->counter("http.config_test.on_demand.route_discovery_not_found")->value());
+  EXPECT_EQ(0,
+            test_server_->counter("http.config_test.on_demand.route_discovery_cancelled")->value());
+
+  // The late answer is not delivered to the finished request, but the virtual host is applied.
+  const uint64_t reloads_before = test_server_->counter("vhds.my_route.config_reload")->value();
+  const uint64_t rds_reloads_before =
+      test_server_->counter("http.config_test.rds.my_route.config_reload")->value();
+  vhds_stream_->sendGrpcMessage(createDeltaDiscoveryResponseWithResourceNameUsedAsAlias());
+  test_server_->waitForCounter("vhds.my_route.config_reload", Ge(reloads_before + 1));
+  test_server_->waitForCounter("http.config_test.rds.my_route.config_reload",
+                               Ge(rds_reloads_before + 1));
+  // Nothing is waiting any more, and the late answer did not count as a discovery outcome.
+  EXPECT_EQ(0, test_server_->counter("http.config_test.on_demand.route_discovery_found")->value());
+  EXPECT_EQ(1,
+            test_server_->counter("http.config_test.on_demand.route_discovery_timeout")->value());
+
+  cleanupUpstreamAndDownstream();
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+
+  codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
+  IntegrationStreamDecoderPtr second_response =
+      codec_client_->makeHeaderOnlyRequest(request_headers);
+  waitForNextUpstreamRequest(1);
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  second_response->waitForHeaders();
+  EXPECT_EQ("200", second_response->headers().getStatusValue());
+  cleanupUpstreamAndDownstream();
+
+  // The 404 shows the timeout and how long the request waited; the request that followed the late
+  // answer did not have to wait.
+  const std::vector<std::string> entries = waitForAccessLogEntries(access_log_name_, nullptr, 3);
+  EXPECT_THAT(entries[1],
+              ContainsRegex("^route=timeout host=vhost_1 vhost=- cluster=- route_us=[0-9]+$"));
+  EXPECT_EQ("route=- host=- vhost=- cluster=- route_us=-", entries[2]);
 }
 
 // Test class for VHDS on-demand updates with request bodies
