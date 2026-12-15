@@ -1185,13 +1185,24 @@ TEST_P(OnDemandVhdsRouteTimeoutIntegrationTest, VhdsOnDemandUpdateTimesOutAndLat
             test_server_->counter("http.config_test.on_demand.route_discovery_cancelled")->value());
 
   // The late answer is not delivered to the finished request, but the virtual host is applied.
-  const uint64_t reloads_before = test_server_->counter("vhds.my_route.config_reload")->value();
-  const uint64_t rds_reloads_before =
-      test_server_->counter("http.config_test.rds.my_route.config_reload")->value();
+  // The stats of the VHDS subscription and of the route configuration it updates are named after
+  // the way the route configuration is delivered. A counter that was never created reads as 0.
+  const bool rds = routeConfigType() == RouteConfigType::Rds;
+  const std::string vhds_reloads =
+      rds ? "http.config_test.rds.vhds.my_route.config_reload" : "vhds.my_route.config_reload";
+  const std::string route_reloads = "http.config_test.rds.my_route.config_reload";
+  auto counter_value = [this](const std::string& name) -> uint64_t {
+    const auto counter = test_server_->counter(name);
+    return counter == nullptr ? 0 : counter->value();
+  };
+  const uint64_t vhds_reloads_before = counter_value(vhds_reloads);
+  const uint64_t route_reloads_before = counter_value(route_reloads);
   vhds_stream_->sendGrpcMessage(createDeltaDiscoveryResponseWithResourceNameUsedAsAlias());
-  test_server_->waitForCounter("vhds.my_route.config_reload", Ge(reloads_before + 1));
-  test_server_->waitForCounter("http.config_test.rds.my_route.config_reload",
-                               Ge(rds_reloads_before + 1));
+  test_server_->waitForCounter(vhds_reloads, Ge(vhds_reloads_before + 1));
+  if (rds) {
+    test_server_->waitForCounter(route_reloads, Ge(route_reloads_before + 1));
+  }
+  test_server_->waitForWorkerThreads();
   // Nothing is waiting any more, and the late answer did not count as a discovery outcome.
   EXPECT_EQ(0, test_server_->counter("http.config_test.on_demand.route_discovery_found")->value());
   EXPECT_EQ(1,
