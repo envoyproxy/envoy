@@ -1282,6 +1282,27 @@ matcher:
   EXPECT_EQ(output_.front(), "2 1");
 }
 
+// A hot restart parent waits for the filter's sessions to end before reporting it has drained.
+TEST_F(UdpProxyFilterTest, IsDrainedWithoutSessions) {
+  setup(readConfig(R"EOF(
+stat_prefix: foo
+matcher:
+  on_no_match:
+    action:
+      name: route
+      typed_config:
+        '@type': type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.v3.Route
+        cluster: fake_cluster
+  )EOF"));
+  EXPECT_TRUE(filter_->isDrained());
+  expectSessionCreate(upstream_address_);
+  test_sessions_[0].expectWriteToUpstream("hello", 0, nullptr, true);
+  recvDataFromDownstream("10.0.0.1:1000", "10.0.0.2:80", "hello");
+  EXPECT_FALSE(filter_->isDrained());
+  test_sessions_[0].idle_timer_->invokeCallback();
+  EXPECT_TRUE(filter_->isDrained());
+}
+
 class TestHotRestartSessionHandle : public Network::UdpHotRestartSessionHandle {
 public:
   explicit TestHotRestartSessionHandle(bool& destroyed) : destroyed_(destroyed) {}

@@ -267,10 +267,9 @@ void ActiveQuicListener::shutdownListener(const Network::ExtraShutdownListenerOp
   quic_dispatcher_->StopAcceptingNewConnections();
   if (options.check_hot_restart_drain_) {
     check_hot_restart_drain_ = true;
-  }
-  if (options.check_hot_restart_drain_ && quic_dispatcher_->flushWriter() &&
-      quic_dispatcher_->isDrained()) {
-    hot_restart_drain_tracker_.reset();
+    if (quic_dispatcher_->flushWriter() && quic_dispatcher_->isDrained()) {
+      hot_restart_drain_tracker_.reset();
+    }
   }
 }
 

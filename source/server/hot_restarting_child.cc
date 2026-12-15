@@ -346,12 +346,14 @@ bool HotRestartingChild::parentReadyToTerminate() {
     return false;
   }
 
-  HotRestartMessage wrapped_request;
+  bool stop_udp_listeners;
   {
     absl::MutexLock lock(registry_mu_);
-    wrapped_request.mutable_request()->mutable_drain_status()->set_stop_udp_listeners(
-        parent_drained_);
+    stop_udp_listeners = parent_drained_;
   }
+  HotRestartMessage wrapped_request;
+  wrapped_request.mutable_request()->mutable_drain_status()->set_stop_udp_listeners(
+      stop_udp_listeners);
   if (!main_rpc_stream_.sendHotRestartMessage(parent_address_, wrapped_request)) {
     onParentUnreachable("the drain status request could not be sent");
     return false;
@@ -369,8 +371,10 @@ bool HotRestartingChild::parentReadyToTerminate() {
     return false;
   }
   const HotRestartMessage::Reply::DrainStatus& status = wrapped_reply->reply().drain_status();
-  if (status.udp_listeners_drained()) {
+  if (status.udp_listeners_drained() && !stop_udp_listeners) {
     allDrainsImplicitlyComplete();
+    // Now that we read the inherited UDP sockets, ask the parent to stop reading them.
+    return parentReadyToTerminate();
   }
   // Deliver the packets the parent forwarded before it replied.
   return status.ready_to_terminate() && onSocketEventUdpForwarding().ok();
