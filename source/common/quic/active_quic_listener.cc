@@ -257,7 +257,7 @@ void ActiveQuicListener::resumeListening() {
 
 void ActiveQuicListener::shutdownListener(const Network::ExtraShutdownListenerOptions& options) {
   if (options.stop_udp_reading_) {
-    // See ActiveRawUdpListener::shutdownListener().
+    // See `ActiveRawUdpListener::shutdownListener()`.
     udp_listener_->disable();
     listen_socket_.close();
     return;

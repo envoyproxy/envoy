@@ -319,6 +319,8 @@ function check_terminate_drained_parent() {
     SERVER_1_PID=$BACKGROUND_PID
     # Longer than termination takes with the option.
     sleep 30
+    # The child must still be up, or a parent that outlived a failed child would prove nothing.
+    check grep -qs '^State:\s*[^Z]' "/proc/${SERVER_1_PID}/status"
     check grep -qs '^State:\s*[^Z]' "/proc/${SERVER_0_PID}/status"
     kill "${SERVER_1_PID}" "${SERVER_0_PID}"
     wait "${SERVER_1_PID}" "${SERVER_0_PID}"
