@@ -3,28 +3,41 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
+#include "envoy/common/optref.h"
+#include "envoy/config/grpc_mux.h"
 #include "envoy/config/listener/v3/listener_components.pb.h"
 #include "envoy/config/typed_metadata.h"
+#include "envoy/event/dispatcher_thread_deletable.h"
+#include "envoy/event/schedulable_cb.h"
 #include "envoy/matcher/matcher.h"
 #include "envoy/network/drain_decision.h"
 #include "envoy/network/filter.h"
 #include "envoy/registry/registry.h"
 #include "envoy/server/filter_config.h"
 #include "envoy/server/instance.h"
+#include "envoy/server/listener_manager.h"
 #include "envoy/server/options.h"
 #include "envoy/server/transport_socket_config.h"
+#include "envoy/singleton/instance.h"
 #include "envoy/thread_local/thread_local.h"
 
+#include "source/common/common/hash.h"
 #include "source/common/common/logger.h"
 #include "source/common/config/metadata.h"
+#include "source/common/config/resource_type_helper.h"
 #include "source/common/init/manager_impl.h"
+#include "source/common/listener_manager/fcds_api.h"
 #include "source/common/listener_manager/filter_chain_factory_context_callback.h"
 #include "source/common/network/cidr_range.h"
 #include "source/common/network/lc_trie.h"
 #include "source/server/factory_context_impl.h"
+#include "source/server/generic_factory_context.h"
+#include "source/server/transport_socket_config_impl.h"
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/inlined_vector.h"
 
 namespace Envoy {
 namespace Server {
@@ -64,10 +77,12 @@ public:
   Network::DrainDecision& drainDecision() override;
   Init::Manager& initManager() override;
   Stats::Scope& scope() override;
-  const Network::ListenerInfo& listenerInfo() const override;
+  Stats::Scope& prefixedScope() override;
   ProtobufMessage::ValidationVisitor& messageValidationVisitor() override;
   Configuration::ServerFactoryContext& serverFactoryContext() override;
-  Stats::Scope& listenerScope() override;
+  envoy::config::core::v3::TrafficDirection direction() const override;
+  bool isQuic() const override;
+  bool shouldBypassOverloadManager() const override;
 
   void startDraining() override { is_draining_.store(true); }
 
@@ -75,14 +90,35 @@ private:
   Configuration::FactoryContext& parent_context_;
   // The scope that has empty prefix.
   Stats::ScopeSharedPtr scope_;
-  // filter_chain_scope_ has the same prefix as listener owners scope.
-  Stats::ScopeSharedPtr filter_chain_scope_;
+  Stats::ScopeSharedPtr prefixed_scope_;
   Init::Manager& init_manager_;
   std::atomic<bool> is_draining_{false};
 };
 
-using FilterChainActionFactoryContext = Configuration::ServerFactoryContext;
+// Forward-declare FCDS-related definitions.
+class FcdsSharedFilterChainManager;
+class FcdsSubscriptionHandle;
+class FcdsClientCallbacks;
+
 using FilterChainsByName = absl::flat_hash_map<std::string, Network::DrainableFilterChainSharedPtr>;
+
+using FcdsSubscriptionHandleSharedPtr = std::shared_ptr<FcdsSubscriptionHandle>;
+
+struct FilterChainActionFactoryContext {
+  absl::flat_hash_map<std::string, Matcher::ActionConstSharedPtr>
+      actions_by_name_; // de-duplicates action objects.
+  Configuration::ServerFactoryContext& server_;
+  const FilterChainsByName& filter_chains_by_name_;
+  std::shared_ptr<FcdsSharedFilterChainManager> fcds_manager_;
+  FcdsClientCallbacks& fcds_callbacks_;
+  const envoy::config::core::v3::ConfigSource& fcds_config_source_;
+  Init::Manager& init_manager_;
+  // Optional sink: each FCDS subscription handle created while building the matcher is recorded
+  // here so the owning FilterChainManagerImpl can report its (routable) FCDS chains by name. Null
+  // when unused (e.g. no FCDS).
+  std::vector<FcdsSubscriptionHandleSharedPtr>* fcds_handles_sink_ = nullptr;
+};
+
 using FilterChainsByMatcher = absl::node_hash_map<envoy::config::listener::v3::FilterChainMatch,
                                                   std::string, MessageUtil, MessageUtil>;
 
@@ -173,9 +209,6 @@ class FilterChainManagerImpl : public Network::FilterChainManager,
                                public FilterChainFactoryContextCreator,
                                Logger::Loggable<Logger::Id::config> {
 public:
-  using FcContextMap =
-      absl::flat_hash_map<envoy::config::listener::v3::FilterChain,
-                          Network::DrainableFilterChainSharedPtr, MessageUtil, MessageUtil>;
   FilterChainManagerImpl(const std::vector<Network::Address::InstanceConstSharedPtr>& addresses,
                          Configuration::FactoryContext& factory_context,
                          Init::Manager& init_manager)
@@ -192,6 +225,7 @@ public:
   // Network::FilterChainManager
   const Network::FilterChain* findFilterChain(const Network::ConnectionSocket& socket,
                                               const StreamInfo::StreamInfo& info) const override;
+  std::vector<absl::string_view> filterChainNames() const override;
 
   // Add all filter chains into this manager. During the lifetime of FilterChainManagerImpl this
   // should be called at most once.
@@ -200,7 +234,10 @@ public:
       absl::Span<const envoy::config::listener::v3::FilterChain* const> filter_chain_span,
       const envoy::config::listener::v3::FilterChain* default_filter_chain,
       FilterChainFactoryBuilder& filter_chain_factory_builder,
-      FilterChainFactoryContextCreator& context_creator);
+      FilterChainFactoryContextCreator& context_creator,
+      std::shared_ptr<FcdsSharedFilterChainManager> fcds_manager,
+      const envoy::config::core::v3::ConfigSource& fcds_config_source,
+      FcdsClientCallbacks& fcds_callbacks);
 
   static bool isWildcardServerName(const std::string& name);
 
@@ -208,16 +245,11 @@ public:
     return draining_filter_chains_;
   }
 
-  // Return the current view of filter chains, keyed by filter chain message. Used by the owning
-  // listener to calculate the intersection of filter chains with another listener.
-  const FcContextMap& filterChainsByMessage() const { return fc_contexts_; }
-  const absl::optional<envoy::config::listener::v3::FilterChain>&
-  defaultFilterChainMessage() const {
-    return default_filter_chain_message_;
-  }
   const Network::DrainableFilterChainSharedPtr& defaultFilterChain() const {
     return default_filter_chain_;
   }
+
+  const std::vector<FcdsSubscriptionHandleSharedPtr>& fcdsHandles() const { return fcds_handles_; }
 
 private:
   absl::Status convertIPsToTries();
@@ -273,9 +305,13 @@ private:
                           FilterChainsByName& filter_chains_by_name,
                           const envoy::config::listener::v3::FilterChain& filter_chain,
                           const Network::DrainableFilterChainSharedPtr& filter_chain_impl);
-  void maybeConstructMatcher(const xds::type::matcher::v3::Matcher* filter_chain_matcher,
-                             const FilterChainsByName& filter_chains_by_name,
-                             Configuration::FactoryContext& parent_context);
+  absl::Status
+  maybeConstructMatcher(const xds::type::matcher::v3::Matcher* filter_chain_matcher,
+                        FilterChainsByName&& filter_chains_by_name,
+                        Configuration::FactoryContext& parent_context,
+                        std::shared_ptr<FcdsSharedFilterChainManager> fcds_manager,
+                        const envoy::config::core::v3::ConfigSource& fcds_config_source,
+                        FcdsClientCallbacks& fcds_callbacks);
 
   absl::Status addFilterChainForDestinationPorts(
       DestinationPortsMap& destination_ports_map, uint16_t destination_port,
@@ -356,16 +392,32 @@ private:
   findFilterChainForSourceIpAndPort(const SourceIPsTrie& source_ips_trie,
                                     const Network::ConnectionSocket& socket) const;
 
-  const FilterChainManagerImpl* getOriginFilterChainManager() { return origin_.value(); }
-  // Duplicate the inherent factory context if any.
-  Network::DrainableFilterChainSharedPtr
-  findExistingFilterChain(const envoy::config::listener::v3::FilterChain& filter_chain_message);
+  // A filter chain with MessageUtil::hash() of its message.
+  struct FcContext {
+    std::size_t message_hash{};
+    Network::DrainableFilterChainSharedPtr filter_chain;
+  };
+  using FcContextMap = absl::flat_hash_map<std::string, FcContext>;
+  // The origin filter chains by MessageUtil::hash(), to find equal messages that serialize
+  // differently. Filter chains that differ can share a hash, so each hash keeps all of them.
+  using FcContextsByMessageHash =
+      absl::flat_hash_map<std::size_t, absl::InlinedVector<const FcContextMap::value_type*, 1>>;
 
-  // Mapping from filter chain message to filter chain. This is used by LDS response handler to
-  // detect the filter chains in the intersection of existing listener and new listener.
+  const FilterChainManagerImpl* getOriginFilterChainManager() { return origin_.value(); }
+  // Returns the context of an origin filter chain that serializes to the same bytes as the message
+  // or is equal to it. On a miss, the returned context has the hash of the message and no filter
+  // chain.
+  FcContext
+  findExistingFilterChain(const envoy::config::listener::v3::FilterChain& filter_chain_message,
+                          const std::string& serialized_message,
+                          const FcContextsByMessageHash& origin_fc_contexts);
+
+  // Mapping from the deterministic serialization of filter chain messages to filter chains. This is
+  // used by LDS response handler to detect the filter chains in the intersection of existing
+  // listener and new listener.
   FcContextMap fc_contexts_;
 
-  absl::optional<envoy::config::listener::v3::FilterChain> default_filter_chain_message_;
+  std::optional<envoy::config::listener::v3::FilterChain> default_filter_chain_message_;
   // The optional fallback filter chain if destination_ports_map_ does not find a matched filter
   // chain.
   Network::DrainableFilterChainSharedPtr default_filter_chain_;
@@ -377,11 +429,10 @@ private:
   const std::vector<Network::Address::InstanceConstSharedPtr>& addresses_;
   // This is the reference to a factory context which all the generations of listener share.
   Configuration::FactoryContext& parent_context_;
-  std::list<std::shared_ptr<Configuration::FilterChainFactoryContext>> factory_contexts_;
 
   // Reference to the previous generation of filter chain manager to share the filter chains.
   // Caution: only during warm up could the optional have value.
-  absl::optional<const FilterChainManagerImpl*> origin_{nullptr};
+  std::optional<const FilterChainManagerImpl*> origin_{nullptr};
 
   // For FilterChainFactoryContextCreator
   // init manager owned by the corresponding listener. The reference is valid when building the
@@ -390,6 +441,11 @@ private:
 
   // Matcher selecting the filter chain name.
   Matcher::MatchTreePtr<Network::MatchingData> matcher_;
+
+  // FCDS subscription handles created for matcher_ (one per matcher-referenced FCDS chain). A chain
+  // is routable via this listener only if its name is here (the matcher references it); used by
+  // filterChainNames() to report active, routable FCDS chains.
+  std::vector<FcdsSubscriptionHandleSharedPtr> fcds_handles_;
 
   // Index filter chains by name, used by the matcher actions.
   FilterChainsByName filter_chains_by_name_;
@@ -401,6 +457,183 @@ private:
 namespace FilterChain {
 DECLARE_FACTORY(FilterChainNameActionFactory);
 }
+
+class ListenerFilterChainFactoryBuilder : public FilterChainFactoryBuilder {
+public:
+  ListenerFilterChainFactoryBuilder(
+      bool is_quic, ProtobufMessage::ValidationVisitor& validator,
+      ListenerComponentFactory& listener_component_factory,
+      Server::Configuration::TransportSocketFactoryContext& factory_context);
+
+  absl::StatusOr<Network::DrainableFilterChainSharedPtr>
+  buildFilterChain(const envoy::config::listener::v3::FilterChain& filter_chain,
+                   FilterChainFactoryContextCreator& context_creator,
+                   bool added_via_api) const override;
+
+private:
+  absl::StatusOr<Network::DrainableFilterChainSharedPtr> buildFilterChainInternal(
+      const envoy::config::listener::v3::FilterChain& filter_chain,
+      Configuration::FilterChainFactoryContextPtr&& filter_chain_factory_context,
+      bool added_via_api) const;
+
+  const bool is_quic_;
+  ProtobufMessage::ValidationVisitor& validator_;
+  ListenerComponentFactory& listener_component_factory_;
+  Configuration::TransportSocketFactoryContext& factory_context_;
+};
+
+class FcdsClientCallbacks {
+public:
+  virtual ~FcdsClientCallbacks() = default;
+  virtual void drainFilterChain(Network::DrainableFilterChainSharedPtr draining) PURE;
+  // Callbacks with the same key drain the same connections, so a replaced or removed chain drains
+  // through one of them, in no defined order, and every callback without a key is called. A
+  // listener returns its tag, which each version of a listener updated in place keeps.
+  virtual std::optional<uint64_t> fcdsDrainKey() const { return std::nullopt; }
+};
+
+// The listener manager that the FcdsSharedFilterChainManager reports its filter chains to.
+class FcdsListenerManagerCallbacks {
+public:
+  virtual ~FcdsListenerManagerCallbacks() = default;
+  // Called with the name of a filter chain that was added or updated, once it is posted to the
+  // workers.
+  virtual void notifyFilterChainUpdateCallbacks(absl::string_view filter_chain_name) PURE;
+};
+
+class FcdsSubscriptionHandle {
+public:
+  virtual ~FcdsSubscriptionHandle() = default;
+  virtual const Network::FilterChain* filterChain() PURE;
+  virtual FcdsClientCallbacks& callbacks() PURE;
+  // Name of the FCDS filter chain this handle subscribes to.
+  virtual absl::string_view filterChainName() const PURE;
+  // True when the subscribed chain is committed (active) in the shared manager, using the same
+  // active-state test that publishes the worker TLS set.
+  virtual bool isActive() const PURE;
+  // The committed chain that this handle subscribes to, or nullptr.
+  virtual Network::DrainableFilterChainSharedPtr activeFilterChain() const PURE;
+};
+using FcdsSubscriptionHandleSharedPtr = std::shared_ptr<FcdsSubscriptionHandle>;
+
+// The subscription of a local caller that provides the filter chain of a name instead of FCDS. Like
+// the subscription of a listener, it keeps the name until it is destroyed.
+class FcdsLocalSubscriptionHandle {
+public:
+  virtual ~FcdsLocalSubscriptionHandle() = default;
+  // Adds or updates the filter chain, which has the name of the subscription, as an FCDS update
+  // does. Returns false when it equals the version added last, or an error when it cannot be built.
+  virtual absl::StatusOr<bool> update(const FilterChainProto& filter_chain) PURE;
+  // Removes the filter chain as an FCDS update does.
+  virtual void remove() PURE;
+};
+using FcdsLocalSubscriptionHandleSharedPtr = std::shared_ptr<FcdsLocalSubscriptionHandle>;
+
+class FcdsContextCreator : public FilterChainFactoryContextCreator {
+public:
+  FcdsContextCreator(Server::Configuration::ServerFactoryContext& server_context,
+                     const ::envoy::config::listener::v3::FilterChain* const filter_chain);
+
+  // FilterChainFactoryContextCreator
+  Configuration::FilterChainFactoryContextPtr createFilterChainFactoryContext(
+      const ::envoy::config::listener::v3::FilterChain* const filter_chain) override;
+
+  void initialize(std::function<void()> completion);
+
+  Configuration::TransportSocketFactoryContext& transportSocketFactoryContext() {
+    return saved_context_->transportSocketFactoryContext();
+  }
+
+private:
+  std::unique_ptr<FcdsFilterChainFactoryContextImpl> context_;
+  FcdsFilterChainFactoryContextImpl* saved_context_;
+};
+
+class FcdsSharedFilterChainManager
+    : public Singleton::Instance,
+      public std::enable_shared_from_this<FcdsSharedFilterChainManager>,
+      public FilterChainUpdateCallbacks,
+      public Logger::Loggable<Logger::Id::config> {
+public:
+  FcdsSharedFilterChainManager(Server::Configuration::ServerFactoryContext& server_context,
+                               ListenerComponentFactory& listener_component_factory,
+                               FcdsListenerManagerCallbacks& listener_manager);
+  const Network::FilterChain* findThreadLocalFilterChain(const std::string& name) const;
+
+  // Subscribes a listener to a filter chain name, through FCDS when the config source is set and to
+  // a local filter chain otherwise. A name of the other kind is rejected. The init manager, if
+  // any, waits for the filter chain.
+  absl::StatusOr<FcdsSubscriptionHandleSharedPtr>
+  subscribe(const envoy::config::core::v3::ConfigSource& config_source,
+            const std::string& filter_chain_name, FcdsClientCallbacks& callbacks,
+            OptRef<Init::Manager> init_manager);
+
+  // Subscribes a local caller that provides the filter chain of the name. A name that FCDS
+  // discovers is rejected. Main-thread only.
+  absl::StatusOr<FcdsLocalSubscriptionHandleSharedPtr>
+  subscribeLocal(const std::string& filter_chain_name);
+
+  // Unsubscribes a listener from FCDS distribution.
+  void unsubscribe(const std::string& filter_chain_name, FcdsSubscriptionHandle& handle);
+
+  // True if the named subscription's committed (active) filter chain is present, using the same
+  // active-state test that updateTlsState() publishes to workers. Main-thread only.
+  bool isFilterChainActive(const std::string& filter_chain_name) const;
+
+  // The committed filter chain of the named subscription, or nullptr. Main-thread only.
+  Network::DrainableFilterChainSharedPtr
+  activeFilterChain(const std::string& filter_chain_name) const;
+
+  // FilterChainUpdateCallbacks
+  absl::Status onFilterChainUpdated(const FilterChainProto& proto) override;
+  void onFilterChainRemoved(Network::DrainableFilterChainSharedPtr&& draining) override;
+
+private:
+  friend class FcdsSharedFilterChainManagerPeer;
+  friend class FcdsLocalSubscriptionHandleImpl;
+
+  // The subscriptions of local callers drain nothing, since a local caller has no connections.
+  struct LocalCallerCallbacks : public FcdsClientCallbacks {
+    void drainFilterChain(Network::DrainableFilterChainSharedPtr) override {}
+  };
+
+  struct ThreadLocalState : public ThreadLocal::ThreadLocalObject,
+                            public Event::DispatcherThreadDeletable {
+    absl::flat_hash_map<std::string, Network::DrainableFilterChainSharedPtr> filter_chains_;
+  };
+  Server::Configuration::ServerFactoryContext& server_context_;
+  ListenerComponentFactory& listener_component_factory_;
+  ThreadLocal::TypedSlotPtr<ThreadLocalState> tls_slot_;
+  Stats::ScopeSharedPtr scope_;
+  // Shared by all FCDS subscriptions so the resource decoder is built once.
+  const Config::ResourceTypeHelper<FilterChainProto> resource_type_helper_;
+  struct SubscriptionState {
+    std::unique_ptr<FcdsApiImpl> api_;
+    absl::flat_hash_set<FcdsSubscriptionHandle*> handles_;
+    Network::DrainableFilterChainSharedPtr warming_filter_chain_;
+  };
+  absl::flat_hash_map<std::string, std::unique_ptr<SubscriptionState>> subscriptions_;
+
+  void onFilterChainWarmed(Network::DrainableFilterChainSharedPtr filter_chain);
+  void drainOncePerListener(SubscriptionState& state,
+                            const Network::DrainableFilterChainSharedPtr& draining);
+  void updateTlsState();
+  void scheduleTlsUpdate();
+  // Called by the handle of a local caller, whose subscription keeps the state of the name.
+  absl::StatusOr<bool> updateLocalFilterChain(const FilterChainProto& filter_chain);
+  void removeLocalFilterChain(absl::string_view filter_chain_name);
+
+  FcdsListenerManagerCallbacks& listener_manager_;
+  LocalCallerCallbacks local_caller_callbacks_;
+  // The filter chains committed since the last thread local publish.
+  absl::flat_hash_set<std::string> committed_filter_chain_names_;
+
+  // Coalesces thread local filter chain updates within a single event loop iteration.
+  Event::SchedulableCallbackPtr tls_update_cb_;
+
+  // Pauses filter chain discovery requests while a thread local publish is pending.
+  Config::ScopedResume xds_pause_;
+};
 
 } // namespace Server
 } // namespace Envoy

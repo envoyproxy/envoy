@@ -22,7 +22,7 @@ using google::api::expr::runtime::CelValue;
 
 class TestContext : public Context {
 public:
-  TestContext(absl::optional<proxy_wasm::AbiVersion> mock_abi_version = {}) {
+  TestContext(std::optional<proxy_wasm::AbiVersion> mock_abi_version = {}) {
     if (mock_abi_version.has_value()) {
       abi_version_ = mock_abi_version.value();
     }
@@ -57,10 +57,10 @@ public:
 
 class MockCelMap : public CelMap {
 public:
-  absl::optional<CelValue> operator[](CelValue index) const override {
+  std::optional<CelValue> operator[](CelValue index) const override {
     return MockIndexOperator(index);
   }
-  MOCK_METHOD(absl::optional<CelValue>, MockIndexOperator, (CelValue), (const));
+  MOCK_METHOD(std::optional<CelValue>, MockIndexOperator, (CelValue), (const));
   using CelMap::ListKeys;
   MOCK_METHOD(absl::StatusOr<const CelList*>, ListKeys, (), (const, override));
   MOCK_METHOD(int, size, (), (const, override));
@@ -203,13 +203,13 @@ TEST_F(ContextTest, SerializeValueMapTest) {
   CelValue value = CelValue::CreateMap(&mock_cel_map_);
   EXPECT_CALL(mock_cel_map_, ListKeys())
       .WillOnce(testing::Return(absl::UnimplementedError("CelMap::ListKeys is not implemented")));
-  EXPECT_EQ(serializeValue(value, &result), WasmResult::SerializationFailure);
+  EXPECT_EQ(serializeValue(value, &result, false), WasmResult::SerializationFailure);
 
   EXPECT_CALL(mock_cel_list_, MockIndexOperator(_))
       .WillOnce(testing::Return(CelValue::CreateNull()));
   EXPECT_CALL(mock_cel_map_, size()).WillRepeatedly(testing::Return(1));
   EXPECT_CALL(mock_cel_map_, ListKeys()).WillOnce(testing::Return(&mock_cel_list_));
-  EXPECT_EQ(serializeValue(value, &result), WasmResult::SerializationFailure);
+  EXPECT_EQ(serializeValue(value, &result, false), WasmResult::SerializationFailure);
 
   EXPECT_CALL(mock_cel_list_, MockIndexOperator(_))
       .Times(2)
@@ -217,7 +217,7 @@ TEST_F(ContextTest, SerializeValueMapTest) {
   EXPECT_CALL(mock_cel_map_, ListKeys()).WillOnce(testing::Return(&mock_cel_list_));
   EXPECT_CALL(mock_cel_map_, MockIndexOperator(_))
       .WillOnce(testing::Return(CelValue::CreateNull()));
-  EXPECT_EQ(serializeValue(value, &result), WasmResult::SerializationFailure);
+  EXPECT_EQ(serializeValue(value, &result, false), WasmResult::SerializationFailure);
 
   EXPECT_CALL(mock_cel_list_, MockIndexOperator(_))
       .Times(2)
@@ -225,7 +225,7 @@ TEST_F(ContextTest, SerializeValueMapTest) {
   EXPECT_CALL(mock_cel_map_, ListKeys()).WillOnce(testing::Return(&mock_cel_list_));
   EXPECT_CALL(mock_cel_map_, MockIndexOperator(_))
       .WillOnce(testing::Return(CelValue::CreateStringView("test")));
-  EXPECT_EQ(serializeValue(value, &result), WasmResult::Ok);
+  EXPECT_EQ(serializeValue(value, &result, false), WasmResult::Ok);
 }
 
 TEST_F(ContextTest, SerializeValueListTest) {
@@ -235,12 +235,12 @@ TEST_F(ContextTest, SerializeValueListTest) {
   EXPECT_CALL(mock_cel_list_, MockIndexOperator(_))
       .WillOnce(testing::Return(CelValue::CreateNull()));
   EXPECT_CALL(mock_cel_list_, size()).WillRepeatedly(testing::Return(1));
-  EXPECT_EQ(serializeValue(value, &result), WasmResult::SerializationFailure);
+  EXPECT_EQ(serializeValue(value, &result, false), WasmResult::SerializationFailure);
 
   EXPECT_CALL(mock_cel_list_, MockIndexOperator(_))
       .Times(1)
       .WillRepeatedly(testing::Return(CelValue::CreateStringView("test")));
-  EXPECT_EQ(serializeValue(value, &result), WasmResult::Ok);
+  EXPECT_EQ(serializeValue(value, &result, false), WasmResult::Ok);
 }
 
 TEST_F(ContextTest, FindValueTest) {
@@ -303,7 +303,7 @@ TEST_F(ContextTest, ClearRouteCacheDoesNothingInUpstreamConfiguration) {
 
   Http::MockStreamDecoderFilterCallbacks decoder_callbacks;
   EXPECT_CALL(decoder_callbacks, downstreamCallbacks())
-      .WillRepeatedly(testing::Return(absl::nullopt));
+      .WillRepeatedly(testing::Return(std::nullopt));
   test_ctx.setDecoderFilterCallbacksPtr(&decoder_callbacks);
 
   Http::TestRequestHeaderMapImpl request_headers{{":path", "/123"}};

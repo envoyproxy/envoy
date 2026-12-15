@@ -6,8 +6,8 @@
 #include "source/extensions/filters/http/rbac/config.h"
 #include "source/extensions/filters/http/rbac/rbac_filter.h"
 
+#include "test/extensions/filters/common/rbac/extension_input.h"
 #include "test/mocks/server/factory_context.h"
-#include "test/mocks/server/instance.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -44,7 +44,7 @@ TEST(RoleBasedAccessControlFilterConfigFactoryTest, ValidMatcherProto) {
   xds::type::matcher::v3::Matcher matcher;
   auto matcher_action = matcher.mutable_on_no_match()->mutable_action();
   matcher_action->set_name("action");
-  matcher_action->mutable_typed_config()->PackFrom(action);
+  std::ignore = matcher_action->mutable_typed_config()->PackFrom(action);
   envoy::extensions::filters::http::rbac::v3::RBAC config;
   *config.mutable_matcher() = matcher;
 
@@ -58,14 +58,17 @@ TEST(RoleBasedAccessControlFilterConfigFactoryTest, ValidMatcherProto) {
 
 TEST(RoleBasedAccessControlFilterConfigFactoryTest, EmptyProto) {
   RoleBasedAccessControlFilterConfigFactory factory;
-  EXPECT_NE(nullptr, dynamic_cast<envoy::extensions::filters::http::rbac::v3::RBAC*>(
-                         factory.createEmptyConfigProto().get()));
+  EXPECT_NE(nullptr,
+            Envoy::Protobuf::DynamicCastMessage<envoy::extensions::filters::http::rbac::v3::RBAC>(
+                factory.createEmptyConfigProto().get()));
 }
 
 TEST(RoleBasedAccessControlFilterConfigFactoryTest, EmptyRouteProto) {
   RoleBasedAccessControlFilterConfigFactory factory;
-  EXPECT_NE(nullptr, dynamic_cast<envoy::extensions::filters::http::rbac::v3::RBACPerRoute*>(
-                         factory.createEmptyRouteConfigProto().get()));
+  EXPECT_NE(
+      nullptr,
+      Envoy::Protobuf::DynamicCastMessage<envoy::extensions::filters::http::rbac::v3::RBACPerRoute>(
+          factory.createEmptyRouteConfigProto().get()));
 }
 
 TEST(RoleBasedAccessControlFilterConfigFactoryTest, InvalidMatcherProto) {
@@ -93,17 +96,42 @@ matcher_tree:
 
   Stats::IsolatedStoreImpl store;
   NiceMock<Server::Configuration::MockServerFactoryContext> context;
-  EXPECT_THROW(std::make_shared<RoleBasedAccessControlFilterConfig>(
+  EXPECT_THROW(std::ignore = std::make_shared<RoleBasedAccessControlFilterConfig>(
                    config, "test", *store.rootScope(), context,
                    ProtobufMessage::getStrictValidationVisitor()),
                Envoy::EnvoyException);
 
   config.clear_matcher();
   *config.mutable_shadow_matcher() = matcher_proto;
-  EXPECT_THROW(std::make_shared<RoleBasedAccessControlFilterConfig>(
+  EXPECT_THROW(std::ignore = std::make_shared<RoleBasedAccessControlFilterConfig>(
                    config, "test", *store.rootScope(), context,
                    ProtobufMessage::getStrictValidationVisitor()),
                Envoy::EnvoyException);
+}
+
+TEST(RoleBasedAccessControlFilterConfigFactoryTest, ExtensionInput) {
+  envoy::extensions::filters::http::rbac::v3::RBAC config{};
+  *config.mutable_matcher() = Filters::Common::RBAC::extensionInputMatcher("foo");
+
+  Stats::IsolatedStoreImpl store;
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  {
+    Filters::Common::RBAC::TestExtensionInputFactory input_factory(
+        Envoy::Matcher::DataInputStage::Unknown);
+    EXPECT_THROW_WITH_REGEX(std::ignore = std::make_shared<RoleBasedAccessControlFilterConfig>(
+                                config, "test", *store.rootScope(), context,
+                                ProtobufMessage::getStrictValidationVisitor()),
+                            Envoy::EnvoyException,
+                            "RBAC HTTP filter cannot match on "
+                            "'type.googleapis.com/google.protobuf.StringValue'");
+  }
+  for (const auto stage : {Envoy::Matcher::DataInputStage::Connection,
+                           Envoy::Matcher::DataInputStage::RequestHeaders}) {
+    Filters::Common::RBAC::TestExtensionInputFactory input_factory(stage);
+    EXPECT_NO_THROW(std::ignore = std::make_shared<RoleBasedAccessControlFilterConfig>(
+                        config, "test", *store.rootScope(), context,
+                        ProtobufMessage::getStrictValidationVisitor()));
+  }
 }
 
 TEST(RoleBasedAccessControlFilterConfigFactoryTest, RouteSpecificConfig) {
@@ -130,8 +158,10 @@ TEST(RoleBasedAccessControlFilterConfigFactoryTest, ValidProtoWithServerContext)
 
   NiceMock<Server::Configuration::MockServerFactoryContext> context;
   RoleBasedAccessControlFilterConfigFactory factory;
+  Server::Configuration::ExtraFactoryContext extra_context{context.messageValidationVisitor(),
+                                                           "stats"};
   Http::FilterFactoryCb cb =
-      factory.createFilterFactoryFromProtoWithServerContext(config, "stats", context);
+      factory.createHttpFilterFactoryFromProto(config, context, extra_context).value();
   Http::MockFilterChainFactoryCallbacks filter_callbacks;
   EXPECT_CALL(filter_callbacks, addStreamDecoderFilter(_));
   cb(filter_callbacks);

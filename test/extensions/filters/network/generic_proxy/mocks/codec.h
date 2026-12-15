@@ -14,12 +14,12 @@ using testing::_;
 class MockServerCodecCallbacks : public ServerCodecCallbacks {
 public:
   MockServerCodecCallbacks() {
-    ON_CALL(*this, writeToConnection(_))
-        .WillByDefault(
-            testing::Invoke([](Buffer::Instance& buffer) { buffer.drain(buffer.length()); }));
+    ON_CALL(*this, writeToConnection(_)).WillByDefault([](Buffer::Instance& buffer) {
+      buffer.drain(buffer.length());
+    });
   }
 
-  MOCK_METHOD(void, onDecodingSuccess, (RequestHeaderFramePtr, absl::optional<StartTime>));
+  MOCK_METHOD(void, onDecodingSuccess, (RequestHeaderFramePtr, std::optional<StartTime>));
   MOCK_METHOD(void, onDecodingSuccess, (RequestCommonFramePtr));
   MOCK_METHOD(void, onDecodingFailure, (absl::string_view));
   MOCK_METHOD(void, writeToConnection, (Buffer::Instance&));
@@ -30,12 +30,12 @@ public:
 class MockClientCodecCallbacks : public ClientCodecCallbacks {
 public:
   MockClientCodecCallbacks() {
-    ON_CALL(*this, writeToConnection(_))
-        .WillByDefault(
-            testing::Invoke([](Buffer::Instance& buffer) { buffer.drain(buffer.length()); }));
+    ON_CALL(*this, writeToConnection(_)).WillByDefault([](Buffer::Instance& buffer) {
+      buffer.drain(buffer.length());
+    });
   }
 
-  MOCK_METHOD(void, onDecodingSuccess, (ResponseHeaderFramePtr, absl::optional<StartTime>));
+  MOCK_METHOD(void, onDecodingSuccess, (ResponseHeaderFramePtr, std::optional<StartTime>));
   MOCK_METHOD(void, onDecodingSuccess, (ResponseCommonFramePtr));
   MOCK_METHOD(void, onDecodingFailure, (absl::string_view));
   MOCK_METHOD(void, writeToConnection, (Buffer::Instance & buffer));

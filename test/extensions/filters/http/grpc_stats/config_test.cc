@@ -71,6 +71,23 @@ protected:
   Stats::Scope& scope_{*stats_store_.rootScope()};
 };
 
+TEST_F(GrpcStatsFilterConfigTest, UpstreamFactoryCreatesFilter) {
+  auto* factory =
+      Registry::FactoryRegistry<Server::Configuration::UpstreamHttpFilterConfigFactory>::getFactory(
+          "envoy.filters.http.grpc_stats");
+  ASSERT_NE(nullptr, factory);
+
+  NiceMock<Server::Configuration::MockUpstreamFactoryContext> context;
+  config_.mutable_stats_for_all_methods()->set_value(true);
+  auto callback =
+      Server::Configuration::createHttpFilterFactory(*factory, config_, "stats", context);
+  ASSERT_TRUE(callback.ok()) << callback.status();
+
+  Http::MockFilterChainFactoryCallbacks filter_callback;
+  EXPECT_CALL(filter_callback, addStreamFilter(_));
+  callback.value()(filter_callback);
+}
+
 TEST_F(GrpcStatsFilterConfigTest, StatsHttp2HeaderOnlyResponse) {
   config_.mutable_stats_for_all_methods()->set_value(true);
   initialize();
@@ -170,9 +187,9 @@ TEST_F(GrpcStatsFilterConfigTest, StatsConnectUnaryBodies) {
 
   const auto* data =
       stream_info_.filterState()->getDataReadOnly<GrpcStatsObject>("envoy.filters.http.grpc_stats");
-  auto filter_object =
-      *dynamic_cast<envoy::extensions::filters::http::grpc_stats::v3::FilterObject*>(
-          data->serializeAsProto().get());
+  auto filter_object = *Envoy::Protobuf::DynamicCastMessage<
+      envoy::extensions::filters::http::grpc_stats::v3::FilterObject>(
+      data->serializeAsProto().get());
   EXPECT_EQ(1U, data->request_message_count);
   EXPECT_EQ(1U, data->response_message_count);
   EXPECT_EQ(1U, filter_object.request_message_count());
@@ -394,6 +411,30 @@ TEST_F(GrpcStatsFilterConfigTest, StatsAllowlistMatch) {
                      .value());
 }
 
+// Test that replace_dots_in_grpc_service_name is applied to allowlisted methods.
+TEST_F(GrpcStatsFilterConfigTest, StatsAllowlistMatchReplaceDotsInGrpcServiceName) {
+  auto* service = config_.mutable_individual_method_stats_allowlist()->mutable_services()->Add();
+  service->set_name("lyft.users.BadCompanions");
+  *service->mutable_method_names()->Add() = "GetBadCompanions";
+  config_.set_replace_dots_in_grpc_service_name(true);
+  initialize();
+
+  Http::TestRequestHeaderMapImpl request_headers{
+      {"content-type", "application/grpc"},
+      {":path", "/lyft.users.BadCompanions/GetBadCompanions"}};
+
+  doRequestResponse(request_headers);
+
+  EXPECT_EQ(1UL, decoder_callbacks_.clusterInfo()
+                     ->statsScope()
+                     .counterFromString("grpc.lyft_users_BadCompanions.GetBadCompanions.success")
+                     .value());
+  EXPECT_EQ(1UL, decoder_callbacks_.clusterInfo()
+                     ->statsScope()
+                     .counterFromString("grpc.lyft_users_BadCompanions.GetBadCompanions.total")
+                     .value());
+}
+
 // Test that an allowlist method mismatch results in going to the generic stat.
 TEST_F(GrpcStatsFilterConfigTest, StatsAllowlistMismatchMethod) {
   addAllowlistEntry();
@@ -570,9 +611,9 @@ TEST_F(GrpcStatsFilterConfigTest, MessageCounts) {
   EXPECT_EQ(2U, data->request_message_count);
   EXPECT_EQ(3U, data->response_message_count);
 
-  auto filter_object =
-      *dynamic_cast<envoy::extensions::filters::http::grpc_stats::v3::FilterObject*>(
-          data->serializeAsProto().get());
+  auto filter_object = *Envoy::Protobuf::DynamicCastMessage<
+      envoy::extensions::filters::http::grpc_stats::v3::FilterObject>(
+      data->serializeAsProto().get());
   EXPECT_EQ(2U, filter_object.request_message_count());
   EXPECT_EQ(3U, filter_object.response_message_count());
   EXPECT_EQ("2,3", data->serializeAsString().value());
@@ -625,6 +666,70 @@ TEST_F(GrpcStatsFilterConfigTest, UpstreamStatsWithTrailersOnly) {
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
   Http::TestResponseHeaderMapImpl response_headers{{":status", "500"}};
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers, true));
+}
+
+TEST_F(GrpcStatsFilterConfigTest, StatsConnectStreamingDirectResponse) {
+  config_.mutable_stats_for_all_methods()->set_value(true);
+  initialize();
+
+  EXPECT_CALL(decoder_callbacks_, clusterInfoSharedPtr()).WillRepeatedly(testing::Return(nullptr));
+
+  Http::TestRequestHeaderMapImpl request_headers{
+      {"content-type", "application/connect+proto"},
+      {":path", "/lyft.users.BadCompanions/GetBadCompanions"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
+
+  Buffer::OwnedImpl req_buffer{"{}"};
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(req_buffer, true));
+
+  Http::TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers, false));
+  Buffer::OwnedImpl resp_buffer{"{}"};
+  Grpc::Encoder().prependFrameHeader(Envoy::Grpc::CONNECT_FH_EOS, resp_buffer);
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->encodeData(resp_buffer, true));
+}
+
+TEST_F(GrpcStatsFilterConfigTest, StatsConnectUnaryDirectResponse) {
+  config_.mutable_stats_for_all_methods()->set_value(true);
+  config_.set_emit_filter_state(true);
+  initialize();
+
+  EXPECT_CALL(decoder_callbacks_, clusterInfoSharedPtr()).WillRepeatedly(testing::Return(nullptr));
+
+  Http::TestRequestHeaderMapImpl request_headers{
+      {"content-type", "application/proto"},
+      {"connect-protocol-version", "1"},
+      {":path", "/lyft.users.BadCompanions/GetBadCompanions"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
+  Buffer::OwnedImpl buffer{"{}"};
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, true));
+  Http::TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers, false));
+  buffer = {"{}"};
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->encodeData(buffer, true));
+}
+
+TEST_F(GrpcStatsFilterConfigTest, StatsGrpcDirectResponse) {
+  config_.mutable_stats_for_all_methods()->set_value(true);
+  config_.set_emit_filter_state(true);
+  initialize();
+
+  EXPECT_CALL(decoder_callbacks_, clusterInfoSharedPtr()).WillRepeatedly(testing::Return(nullptr));
+
+  Http::TestRequestHeaderMapImpl request_headers{
+      {"content-type", "application/grpc"},
+      {":path", "/lyft.users.BadCompanions/GetBadCompanions"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
+
+  Protobuf::Value v1;
+  v1.set_string_value("v1");
+  auto b1 = Grpc::Common::serializeToGrpcFrame(v1);
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(*b1, true));
+
+  Http::TestResponseHeaderMapImpl response_headers{{"content-type", "application/grpc"},
+                                                   {":status", "200"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers, false));
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->encodeData(*b1, true));
 }
 
 } // namespace

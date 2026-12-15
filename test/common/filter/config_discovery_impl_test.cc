@@ -1,4 +1,5 @@
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -8,6 +9,7 @@
 #include "envoy/service/discovery/v3/discovery.pb.h"
 #include "envoy/stats/scope.h"
 
+#include "source/common/config/ecds_subscription_registry.h"
 #include "source/common/config/utility.h"
 #include "source/common/filter/config_discovery_impl.h"
 #include "source/common/json/json_loader.h"
@@ -15,16 +17,18 @@
 
 #include "test/integration/filters/add_body_filter.pb.h"
 #include "test/mocks/init/mocks.h"
-#include "test/mocks/local_info/mocks.h"
+#include "test/mocks/network/mocks.h"
 #include "test/mocks/protobuf/mocks.h"
 #include "test/mocks/server/mocks.h"
-#include "test/mocks/thread_local/mocks.h"
 #include "test/mocks/upstream/mocks.h"
 #include "test/test_common/printers.h"
 #include "test/test_common/registry.h"
 #include "test/test_common/simulated_time_system.h"
+#include "test/test_common/status_utility.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/strip.h"
 #include "absl/strings/substitute.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -50,15 +54,17 @@ class TestHttpFilterFactory : public TestFilterFactory,
                               public Server::Configuration::UpstreamHttpFilterConfigFactory {
 public:
   absl::StatusOr<Http::FilterFactoryCb>
-  createFilterFactoryFromProto(const Protobuf::Message&, const std::string&,
+  createFilterFactoryFromProto(const Protobuf::Message&, const std::string& stat_prefix,
                                Server::Configuration::FactoryContext&) override {
     created_ = true;
+    stat_prefix_ = stat_prefix;
     return [](Http::FilterChainFactoryCallbacks&) -> void {};
   }
   absl::StatusOr<Http::FilterFactoryCb>
-  createFilterFactoryFromProto(const Protobuf::Message&, const std::string&,
+  createFilterFactoryFromProto(const Protobuf::Message&, const std::string& stat_prefix,
                                Server::Configuration::UpstreamFactoryContext&) override {
     created_ = true;
+    stat_prefix_ = stat_prefix;
     return [](Http::FilterChainFactoryCallbacks&) -> void {};
   }
   ProtobufTypes::MessagePtr createEmptyConfigProto() override {
@@ -69,6 +75,8 @@ public:
                                Server::Configuration::ServerFactoryContext&) override {
     return true;
   }
+
+  std::string stat_prefix_;
 };
 
 class TestNetworkFilterFactory
@@ -77,8 +85,11 @@ class TestNetworkFilterFactory
       public Server::Configuration::NamedUpstreamNetworkFilterConfigFactory {
 public:
   absl::StatusOr<Network::FilterFactoryCb>
-  createFilterFactoryFromProto(const Protobuf::Message&,
+  createFilterFactoryFromProto(const Protobuf::Message& message,
                                Server::Configuration::FactoryContext&) override {
+    if (on_create_) {
+      return on_create_(message);
+    }
     created_ = true;
     return [](Network::FilterManager&) -> void {};
   }
@@ -96,6 +107,7 @@ public:
                                Server::Configuration::ServerFactoryContext&) override {
     return true;
   }
+  std::function<absl::StatusOr<Network::FilterFactoryCb>(const Protobuf::Message&)> on_create_;
 };
 
 class TestListenerFilterFactory : public TestFilterFactory,
@@ -172,12 +184,12 @@ public:
         .WillByDefault(ReturnRef(validation_context_));
     ON_CALL(validation_context_, dynamicValidationVisitor())
         .WillByDefault(ReturnRef(validation_visitor_));
-    ON_CALL(init_manager_, add(_)).WillByDefault(Invoke([this](const Init::Target& target) {
+    ON_CALL(init_manager_, add(_)).WillByDefault([this](const Init::Target& target) {
       init_target_handle_ = target.createHandle("test");
-    }));
-    ON_CALL(init_manager_, initialize(_))
-        .WillByDefault(Invoke(
-            [this](const Init::Watcher& watcher) { init_target_handle_->initialize(watcher); }));
+    });
+    ON_CALL(init_manager_, initialize(_)).WillByDefault([this](const Init::Watcher& watcher) {
+      init_target_handle_->initialize(watcher);
+    });
   }
   virtual ~FilterConfigDiscoveryTestBase() {
     server_factory_context_.thread_local_.shutdownThread();
@@ -204,7 +216,7 @@ public:
     ON_CALL(factory_context_, serverFactoryContext())
         .WillByDefault(ReturnRef(server_factory_context_));
     ON_CALL(factory_context_, initManager()).WillByDefault(ReturnRef(init_manager_));
-    filter_config_provider_manager_ = std::make_unique<CfgProviderMgrImpl>();
+    filter_config_provider_manager_ = std::make_shared<CfgProviderMgrImpl>();
   }
 
   // Create listener filter config provider callbacks.
@@ -219,13 +231,13 @@ public:
     config_source.set_apply_default_config_without_warming(!warm);
     if (default_configuration || !warm) {
       Protobuf::StringValue default_config;
-      config_source.mutable_default_config()->PackFrom(default_config);
+      std::ignore = config_source.mutable_default_config()->PackFrom(default_config);
     }
 
     return filter_config_provider_manager_->createDynamicFilterConfigProvider(
         config_source, name, server_factory_context_, factory_context_,
-        server_factory_context_.cluster_manager_, last_filter_config, getFilterType(),
-        getMatcher());
+        server_factory_context_.cluster_manager_, last_filter_config, getFilterType(), getMatcher(),
+        "parent.");
   }
 
   void setup(bool warm = true, bool default_configuration = false, bool last_filter_config = true) {
@@ -240,14 +252,16 @@ public:
   }
 
   // Create a discovery response.
-  envoy::service::discovery::v3::DiscoveryResponse createResponse(std::string version,
-                                                                  std::string name) {
+  envoy::service::discovery::v3::DiscoveryResponse
+  createResponse(std::string version, std::string name, const std::string& value = "") {
     envoy::service::discovery::v3::DiscoveryResponse response;
     response.set_version_info(version);
     envoy::config::core::v3::TypedExtensionConfig extension_config;
     extension_config.set_name(name);
-    extension_config.mutable_typed_config()->set_type_url("type.googleapis.com/" + getTypeUrl());
-    response.add_resources()->PackFrom(extension_config);
+    Protobuf::StringValue config;
+    config.set_value(value);
+    std::ignore = extension_config.mutable_typed_config()->PackFrom(config);
+    std::ignore = response.add_resources()->PackFrom(extension_config);
     return response;
   }
 
@@ -258,16 +272,15 @@ public:
         TestUtility::decodeResources<envoy::config::core::v3::TypedExtensionConfig>(response);
 
     EXPECT_CALL(init_watcher_, ready());
-    ASSERT_TRUE(
-        callbacks_->onConfigUpdate(decoded_resources.refvec_, response.version_info()).ok());
-    EXPECT_NE(absl::nullopt, provider_->config());
+    ASSERT_OK(callbacks_->onConfigUpdate(decoded_resources.refvec_, response.version_info()));
+    EXPECT_NE(std::nullopt, provider_->config());
     EXPECT_EQ(1UL, store_.counter(getConfigReloadCounter()).value());
     EXPECT_EQ(0UL, store_.counter(getConfigFailCounter()).value());
 
     // Ensure that we honor resource removals.
     Protobuf::RepeatedPtrField<std::string> remove;
     *remove.Add() = "foo";
-    ASSERT_TRUE(callbacks_->onConfigUpdate({}, remove, "1").ok());
+    ASSERT_OK(callbacks_->onConfigUpdate({}, remove, "1"));
     EXPECT_EQ(2UL, store_.counter(getConfigReloadCounter()).value());
     EXPECT_EQ(0UL, store_.counter(getConfigFailCounter()).value());
   }
@@ -282,8 +295,7 @@ public:
   NiceMock<MockFactoryCtx> factory_context_;
   FilterFactory filter_factory_;
   Registry::InjectFactory<FilterCategory> inject_factory_;
-  std::unique_ptr<FilterConfigProviderManager<FactoryCb, FactoryCtx>>
-      filter_config_provider_manager_;
+  std::shared_ptr<CfgProviderMgrImpl> filter_config_provider_manager_;
   DynamicFilterConfigProviderPtr<FactoryCb> provider_;
   Config::SubscriptionCallbacks* callbacks_{};
 };
@@ -449,12 +461,54 @@ TYPED_TEST(FilterConfigDiscoveryImplTestParameter, DestroyReady) {
   EXPECT_CALL(config_discovery_test.init_watcher_, ready());
 }
 
+TYPED_TEST(FilterConfigDiscoveryImplTestParameter, AdsFilterNamesPreventExclusiveSubscriptions) {
+  TypeParam test;
+  test.setup();
+  auto registry =
+      Config::EcdsSubscriptionRegistry::get(test.server_factory_context_.singletonManager());
+  EXPECT_FALSE(registry->reserve("foo", Config::EcdsSubscriptionRegistry::Sharing::Exclusive).ok());
+  EXPECT_CALL(test.init_watcher_, ready());
+  test.provider_.reset();
+  EXPECT_OK(registry->reserve("foo", Config::EcdsSubscriptionRegistry::Sharing::Exclusive));
+}
+
+TYPED_TEST(FilterConfigDiscoveryImplTestParameter, AdsFiltersRefuseExclusiveNames) {
+  TypeParam test;
+  auto reservation =
+      Config::EcdsSubscriptionRegistry::get(test.server_factory_context_.singletonManager())
+          ->reserve("foo", Config::EcdsSubscriptionRegistry::Sharing::Exclusive);
+  ASSERT_OK(reservation);
+  envoy::config::core::v3::ExtensionConfigSource source;
+  source.mutable_config_source()->mutable_ads();
+  source.add_type_urls(test.getTypeUrl());
+  EXPECT_CALL(test.init_manager_, add(_)).Times(0);
+  EXPECT_THROW_WITH_REGEX(test.filter_config_provider_manager_->createDynamicFilterConfigProvider(
+                              source, "foo", test.server_factory_context_, test.factory_context_,
+                              test.server_factory_context_.cluster_manager_, true,
+                              test.getFilterType(), test.getMatcher(), "parent."),
+                          EnvoyException, "already has a bootstrap module subscription");
+}
+
+TYPED_TEST(FilterConfigDiscoveryImplTestParameter, PathFilterNamesDoNotReserveSharedStreams) {
+  TypeParam test;
+  const std::string name = "xdstp://invalid";
+  envoy::config::core::v3::ExtensionConfigSource source;
+  source.mutable_config_source()->set_path("unused.yaml");
+  source.add_type_urls(test.getTypeUrl());
+  EXPECT_CALL(test.init_manager_, add(_));
+  auto provider = test.filter_config_provider_manager_->createDynamicFilterConfigProvider(
+      source, name, test.server_factory_context_, test.factory_context_,
+      test.server_factory_context_.cluster_manager_, true, test.getFilterType(), test.getMatcher(),
+      "parent.");
+  EXPECT_EQ(provider->name(), name);
+}
+
 TYPED_TEST(FilterConfigDiscoveryImplTestParameter, Basic) {
   InSequence s;
   TypeParam config_discovery_test;
   config_discovery_test.setup();
   EXPECT_EQ("foo", config_discovery_test.provider_->name());
-  EXPECT_EQ(absl::nullopt, config_discovery_test.provider_->config());
+  EXPECT_EQ(std::nullopt, config_discovery_test.provider_->config());
 
   // Initial request.
   {
@@ -462,14 +516,12 @@ TYPED_TEST(FilterConfigDiscoveryImplTestParameter, Basic) {
     const auto decoded_resources =
         TestUtility::decodeResources<envoy::config::core::v3::TypedExtensionConfig>(response);
 
-    EXPECT_CALL(config_discovery_test.init_watcher_, ready())
-        .WillOnce(Invoke([&config_discovery_test]() {
-          EXPECT_TRUE(config_discovery_test.filter_factory_.created_);
-        }));
-    ASSERT_TRUE(config_discovery_test.callbacks_
-                    ->onConfigUpdate(decoded_resources.refvec_, response.version_info())
-                    .ok());
-    EXPECT_NE(absl::nullopt, config_discovery_test.provider_->config());
+    EXPECT_CALL(config_discovery_test.init_watcher_, ready()).WillOnce([&config_discovery_test]() {
+      EXPECT_TRUE(config_discovery_test.filter_factory_.created_);
+    });
+    ASSERT_OK(config_discovery_test.callbacks_->onConfigUpdate(decoded_resources.refvec_,
+                                                               response.version_info()));
+    EXPECT_NE(std::nullopt, config_discovery_test.provider_->config());
     EXPECT_EQ(1UL,
               config_discovery_test.store_.counter(config_discovery_test.getConfigReloadCounter())
                   .value());
@@ -483,9 +535,8 @@ TYPED_TEST(FilterConfigDiscoveryImplTestParameter, Basic) {
     const auto response = config_discovery_test.createResponse("2", "foo");
     const auto decoded_resources =
         TestUtility::decodeResources<envoy::config::core::v3::TypedExtensionConfig>(response);
-    ASSERT_TRUE(config_discovery_test.callbacks_
-                    ->onConfigUpdate(decoded_resources.refvec_, response.version_info())
-                    .ok());
+    ASSERT_OK(config_discovery_test.callbacks_->onConfigUpdate(decoded_resources.refvec_,
+                                                               response.version_info()));
 
     EXPECT_EQ(1UL,
               config_discovery_test.store_.counter(config_discovery_test.getConfigReloadCounter())
@@ -511,6 +562,144 @@ TYPED_TEST(FilterConfigDiscoveryImplTestParameter, ConfigFailed) {
       config_discovery_test.store_.counter(config_discovery_test.getConfigFailCounter()).value());
 }
 
+TYPED_TEST(FilterConfigDiscoveryImplTestParameter, InitialRemovalWaitsForResource) {
+  for (bool with_default : {false, true}) {
+    SCOPED_TRACE(with_default);
+    TypeParam test;
+    test.setup(true, with_default);
+    auto& reloads = test.store_.counter(test.getConfigReloadCounter());
+    Protobuf::RepeatedPtrField<std::string> removed;
+    removed.Add("foo");
+    EXPECT_CALL(test.init_watcher_, ready()).Times(0);
+    ASSERT_OK(test.callbacks_->onConfigUpdate({}, removed, "1"));
+    EXPECT_EQ(with_default, test.provider_->config().has_value());
+    EXPECT_EQ(1, reloads.value());
+
+    const auto decoded =
+        TestUtility::decodeResources<envoy::config::core::v3::TypedExtensionConfig>(
+            test.createResponse("2", "foo"));
+    EXPECT_CALL(test.init_watcher_, ready());
+    ASSERT_OK(test.callbacks_->onConfigUpdate(decoded.refvec_, "2"));
+    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(&test.init_watcher_));
+    EXPECT_TRUE(test.provider_->config().has_value());
+    EXPECT_EQ(2, reloads.value());
+  }
+}
+
+TEST(FilterConfigDiscoveryTest, SubscriptionOutlivesLastProviderReleasedDuringWarming) {
+  for (bool accepted : {true, false}) {
+    SCOPED_TRACE(accepted ? "accepted update" : "fetch timeout");
+    NetworkFilterConfigDiscoveryImplTest test;
+    test.setup();
+    const auto subscription =
+        static_cast<FilterConfigSubscription&>(*test.callbacks_).weak_from_this();
+    EXPECT_CALL(test.init_watcher_, ready()).WillOnce([&] { test.provider_.reset(); });
+    if (accepted) {
+      const auto decoded =
+          TestUtility::decodeResources<envoy::config::core::v3::TypedExtensionConfig>(
+              test.createResponse("1", "foo"));
+      ASSERT_OK(test.callbacks_->onConfigUpdate(decoded.refvec_, "1"));
+    } else {
+      test.callbacks_->onConfigUpdateFailed(Config::ConfigUpdateFailureReason::FetchTimedout,
+                                            nullptr);
+    }
+    EXPECT_EQ(nullptr, test.provider_);
+    EXPECT_FALSE(subscription.expired());
+    test.server_factory_context_.dispatcher_.clearDeferredDeleteList();
+    EXPECT_TRUE(subscription.expired());
+  }
+}
+
+TEST(FilterConfigDiscoveryTest, IgnoresRemovalForAnotherResource) {
+  NetworkFilterConfigDiscoveryImplTest test;
+  test.setup();
+  auto& reloads = test.store_.counter(test.getConfigReloadCounter());
+  Protobuf::RepeatedPtrField<std::string> removed;
+  removed.Add("bar");
+
+  EXPECT_CALL(test.init_watcher_, ready()).Times(0);
+  ASSERT_OK(test.callbacks_->onConfigUpdate({}, removed, "1"));
+  EXPECT_FALSE(test.provider_->config().has_value());
+  EXPECT_EQ(0, reloads.value());
+
+  const auto decoded = TestUtility::decodeResources<envoy::config::core::v3::TypedExtensionConfig>(
+      test.createResponse("2", "foo", "discovered"));
+  EXPECT_CALL(test.init_watcher_, ready());
+  ASSERT_OK(test.callbacks_->onConfigUpdate(decoded.refvec_, "2"));
+  EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(&test.init_watcher_));
+  ASSERT_TRUE(test.provider_->config().has_value());
+  ASSERT_EQ(1, reloads.value());
+
+  ASSERT_OK(test.callbacks_->onConfigUpdate({}, removed, "3"));
+  EXPECT_TRUE(test.provider_->config().has_value());
+  EXPECT_TRUE(test.createProvider("foo", true, false)->config().has_value());
+  EXPECT_EQ(1, reloads.value());
+}
+
+TEST(FilterConfigDiscoveryTest, RejectedSharedNetworkFilterChangeKeepsLastAcceptedResource) {
+  // Both resource updates and removals prepare one factory per subscriber. A removal selects
+  // each subscriber's default and can fail when constructing one of those defaults.
+  for (bool removing : {false, true}) {
+    SCOPED_TRACE(removing);
+    std::string active_value;
+    size_t rejected_attempts = 0;
+    std::function<absl::Status()> reject;
+    NetworkFilterConfigDiscoveryImplTest test;
+    test.filter_factory_.on_create_ =
+        [&](const Protobuf::Message& message) -> absl::StatusOr<Network::FilterFactoryCb> {
+      // Fail on the second factory regardless of the order of subscribers.
+      if (reject && ++rejected_attempts % 2 == 0) {
+        return reject();
+      }
+      return [&, value = dynamic_cast<const Protobuf::StringValue&>(message).value()](
+                 Network::FilterManager&) { active_value = value; };
+    };
+    test.setup(true, true);
+    const auto second = test.createProvider("foo", true, true);
+    auto& reloads = test.store_.counter(test.getConfigReloadCounter());
+    const auto good = TestUtility::decodeResources<envoy::config::core::v3::TypedExtensionConfig>(
+        test.createResponse("1", "foo", "good"));
+    EXPECT_CALL(test.init_watcher_, ready());
+    ASSERT_OK(test.callbacks_->onConfigUpdate(good.refvec_, "1"));
+
+    NiceMock<Network::MockFilterManager> manager;
+    auto expectServesGoodConfig = [&](const auto& provider) {
+      auto factory = provider->config();
+      ASSERT_TRUE(factory.has_value());
+      active_value.clear();
+      (*factory)(manager);
+      EXPECT_EQ("good", active_value);
+    };
+    const auto bad = TestUtility::decodeResources<envoy::config::core::v3::TypedExtensionConfig>(
+        test.createResponse("2", "foo", "bad"));
+    Protobuf::RepeatedPtrField<std::string> removed;
+    removed.Add("foo");
+    auto applyChange = [&] {
+      return removing ? test.callbacks_->onConfigUpdate({}, removed, "2")
+                      : test.callbacks_->onConfigUpdate(bad.refvec_, "2");
+    };
+    auto verifyLastAccepted = [&] {
+      expectServesGoodConfig(test.provider_);
+      expectServesGoodConfig(second);
+      EXPECT_EQ(1, reloads.value());
+      reject = nullptr;
+      expectServesGoodConfig(test.createProvider("foo", true, false));
+    };
+
+    const auto error = absl::InvalidArgumentError("second subscriber rejected config");
+    reject = [&] { return error; };
+    EXPECT_EQ(error, applyChange());
+    verifyLastAccepted();
+
+    // Retry the identical change with a factory that reports rejection by throwing.
+    reject = []() -> absl::Status { throw EnvoyException("second subscriber threw"); };
+    EXPECT_THROW_WITH_MESSAGE(applyChange().IgnoreError(), EnvoyException,
+                              "second subscriber threw");
+    verifyLastAccepted();
+    EXPECT_EQ(4, rejected_attempts);
+  }
+}
+
 TYPED_TEST(FilterConfigDiscoveryImplTestParameter, TooManyResources) {
   InSequence s;
   TypeParam config_discovery_test;
@@ -520,7 +709,7 @@ TYPED_TEST(FilterConfigDiscoveryImplTestParameter, TooManyResources) {
   extension_config.set_name("foo");
   extension_config.mutable_typed_config()->set_type_url("type.googleapis.com/" +
                                                         config_discovery_test.getTypeUrl());
-  response.add_resources()->PackFrom(extension_config);
+  std::ignore = response.add_resources()->PackFrom(extension_config);
   const auto decoded_resources =
       TestUtility::decodeResources<envoy::config::core::v3::TypedExtensionConfig>(response);
   EXPECT_CALL(config_discovery_test.init_watcher_, ready());
@@ -558,7 +747,7 @@ TYPED_TEST(FilterConfigDiscoveryImplTestParameter, IncrementalWithOutDefault) {
   config_discovery_test.setup();
   config_discovery_test.incrementalTest();
   // Verify the provider config is empty.
-  EXPECT_EQ(absl::nullopt, config_discovery_test.provider_->config());
+  EXPECT_EQ(std::nullopt, config_discovery_test.provider_->config());
 }
 
 // With default config.
@@ -569,7 +758,7 @@ TYPED_TEST(FilterConfigDiscoveryImplTestParameter, IncrementalWithDefault) {
   config_discovery_test.setup(true, true);
   config_discovery_test.incrementalTest();
   // Verify the provider config is not empty since the default config is there.
-  EXPECT_NE(absl::nullopt, config_discovery_test.provider_->config());
+  EXPECT_NE(std::nullopt, config_discovery_test.provider_->config());
 }
 
 TYPED_TEST(FilterConfigDiscoveryImplTestParameter, ApplyWithoutWarming) {
@@ -577,7 +766,7 @@ TYPED_TEST(FilterConfigDiscoveryImplTestParameter, ApplyWithoutWarming) {
   TypeParam config_discovery_test;
   config_discovery_test.setup(false);
   EXPECT_EQ("foo", config_discovery_test.provider_->name());
-  EXPECT_NE(absl::nullopt, config_discovery_test.provider_->config());
+  EXPECT_NE(std::nullopt, config_discovery_test.provider_->config());
   EXPECT_EQ(
       0UL,
       config_discovery_test.store_.counter(config_discovery_test.getConfigReloadCounter()).value());
@@ -592,16 +781,15 @@ TYPED_TEST(FilterConfigDiscoveryImplTestParameter, DualProviders) {
   config_discovery_test.setup();
   const auto provider2 = config_discovery_test.createProvider("foo", true, false);
   EXPECT_EQ("foo", provider2->name());
-  EXPECT_EQ(absl::nullopt, provider2->config());
+  EXPECT_EQ(std::nullopt, provider2->config());
   const auto response = config_discovery_test.createResponse("1", "foo");
   const auto decoded_resources =
       TestUtility::decodeResources<envoy::config::core::v3::TypedExtensionConfig>(response);
   EXPECT_CALL(config_discovery_test.init_watcher_, ready());
-  ASSERT_TRUE(config_discovery_test.callbacks_
-                  ->onConfigUpdate(decoded_resources.refvec_, response.version_info())
-                  .ok());
-  EXPECT_NE(absl::nullopt, config_discovery_test.provider_->config());
-  EXPECT_NE(absl::nullopt, provider2->config());
+  ASSERT_OK(config_discovery_test.callbacks_->onConfigUpdate(decoded_resources.refvec_,
+                                                             response.version_info()));
+  EXPECT_NE(std::nullopt, config_discovery_test.provider_->config());
+  EXPECT_NE(std::nullopt, provider2->config());
   EXPECT_EQ(
       1UL,
       config_discovery_test.store_.counter(config_discovery_test.getConfigReloadCounter()).value());
@@ -618,10 +806,10 @@ TYPED_TEST(FilterConfigDiscoveryImplTestParameter, DualProvidersInvalid) {
   add_body_filter_config.set_body_size(10);
   envoy::config::core::v3::TypedExtensionConfig extension_config;
   extension_config.set_name("foo");
-  extension_config.mutable_typed_config()->PackFrom(add_body_filter_config);
+  std::ignore = extension_config.mutable_typed_config()->PackFrom(add_body_filter_config);
   envoy::service::discovery::v3::DiscoveryResponse response;
   response.set_version_info("1");
-  response.add_resources()->PackFrom(extension_config);
+  std::ignore = response.add_resources()->PackFrom(extension_config);
 
   const auto decoded_resources =
       TestUtility::decodeResources<envoy::config::core::v3::TypedExtensionConfig>(response);
@@ -650,7 +838,7 @@ TYPED_TEST(FilterConfigDiscoveryImplTestParameter, WrongDefaultConfig) {
           config_source, "foo", config_discovery_test.server_factory_context_,
           config_discovery_test.factory_context_,
           config_discovery_test.server_factory_context_.cluster_manager_, true,
-          config_discovery_test.getFilterType(), config_discovery_test.getMatcher()),
+          config_discovery_test.getFilterType(), config_discovery_test.getMatcher(), "parent."),
       EnvoyException,
       "Error: cannot find filter factory foo for default filter "
       "configuration with type URL "
@@ -682,9 +870,8 @@ TYPED_TEST(FilterConfigDiscoveryImplTestParameter, TerminalFilterInvalid) {
   if (config_discovery_test.getFilterType() == "listener" ||
       config_discovery_test.getFilterType() == "upstream_network" ||
       config_discovery_test.getFilterType() == "udp_session") {
-    ASSERT_TRUE(config_discovery_test.callbacks_
-                    ->onConfigUpdate(decoded_resources.refvec_, response.version_info())
-                    .ok());
+    ASSERT_OK(config_discovery_test.callbacks_->onConfigUpdate(decoded_resources.refvec_,
+                                                               response.version_info()));
     return;
   }
 
@@ -731,6 +918,96 @@ TEST_F(TcpListenerFilterConfigMatcherTest, TcpListenerFilterAnyMatcher) {
   setup();
   EXPECT_EQ(provider_->getListenerFilterMatcher(), matcher);
   EXPECT_CALL(init_watcher_, ready());
+}
+
+class FilterConfigDiscoveryShutdownTest : public testing::Test,
+                                          public HttpFilterConfigDiscoveryImplTest {};
+
+// This test deterministically simulates the condition where the
+// FilterConfigProviderManager is destroyed while an ECDS configuration update is in-flight.
+TEST_F(FilterConfigDiscoveryShutdownTest, ShutdownDuringInFlightUpdate) {
+  // Initialize the provider and subscription
+  setup();
+
+  EXPECT_CALL(init_watcher_, ready());
+
+  // Intercept runOnAllThreads and capture the main thread completion callback
+  std::function<void()> pending_completion_callback;
+  EXPECT_CALL(server_factory_context_.thread_local_, runOnAllThreads(_, _))
+      .WillOnce([&](std::function<void()>, std::function<void()> completion_cb) {
+        pending_completion_callback = completion_cb;
+      })
+      .WillRepeatedly(Invoke(&server_factory_context_.thread_local_,
+                             &ThreadLocal::MockInstance::runOnAllThreads2));
+
+  // Send the ECDS configuration update to trigger the update
+  const auto response = createResponse("1", "foo");
+  const auto decoded_resources =
+      TestUtility::decodeResources<envoy::config::core::v3::TypedExtensionConfig>(response);
+  ASSERT_OK(callbacks_->onConfigUpdate(decoded_resources.refvec_, response.version_info()));
+
+  // Ensure that the completion callback was successfully captured (update is in-flight)
+  ASSERT_NE(pending_completion_callback, nullptr);
+
+  // Destroy the provider and the provider manager (simulating server shutdown)
+  provider_.reset();
+  filter_config_provider_manager_.reset();
+
+  // Invoke the completion callback (simulating worker threads finishing the update)
+  // This will destruct the Cleanup object, which drops the subscription's reference count to 0,
+  // invoking ~FilterConfigSubscription().
+  // Ensure clean exit because the manager is kept alive by the subscription's shared_ptr.
+  pending_completion_callback();
+}
+
+// HTTP filter stats prefix test.
+template <typename HttpFilterConfigDiscoveryTestType>
+class HttpFilterConfigStatPrefixTest : public testing::Test {};
+
+using HttpFilterConfigDiscoveryTestTypes =
+    ::testing::Types<HttpFilterConfigDiscoveryImplTest, HttpUpstreamFilterConfigDiscoveryImplTest>;
+
+TYPED_TEST_SUITE(HttpFilterConfigStatPrefixTest, HttpFilterConfigDiscoveryTestTypes);
+
+// The filter factory uses the stats prefix of the parent and the subscription keeps using the
+// ECDS stats prefix.
+TYPED_TEST(HttpFilterConfigStatPrefixTest, ParentStatPrefix) {
+  TypeParam config_discovery_test;
+  config_discovery_test.setup();
+
+  const auto response = config_discovery_test.createResponse("1", "foo");
+  const auto decoded_resources =
+      TestUtility::decodeResources<envoy::config::core::v3::TypedExtensionConfig>(response);
+  EXPECT_CALL(config_discovery_test.init_watcher_, ready());
+  ASSERT_OK(config_discovery_test.callbacks_->onConfigUpdate(decoded_resources.refvec_,
+                                                             response.version_info()));
+
+  EXPECT_EQ("parent.", config_discovery_test.filter_factory_.stat_prefix_);
+  EXPECT_EQ(
+      1UL,
+      config_discovery_test.store_.counter(config_discovery_test.getConfigReloadCounter()).value());
+}
+
+// The filter factory uses the ECDS stats prefix if the runtime guard is disabled.
+TYPED_TEST(HttpFilterConfigStatPrefixTest, ParentStatPrefixDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.ecds_filter_use_parent_stats_prefix", "false"}});
+
+  TypeParam config_discovery_test;
+  config_discovery_test.setup();
+
+  const auto response = config_discovery_test.createResponse("1", "foo");
+  const auto decoded_resources =
+      TestUtility::decodeResources<envoy::config::core::v3::TypedExtensionConfig>(response);
+  EXPECT_CALL(config_discovery_test.init_watcher_, ready());
+  ASSERT_OK(config_discovery_test.callbacks_->onConfigUpdate(decoded_resources.refvec_,
+                                                             response.version_info()));
+
+  const std::string reload_counter = config_discovery_test.getConfigReloadCounter();
+  EXPECT_EQ(absl::StripSuffix(reload_counter, "config_reload"),
+            config_discovery_test.filter_factory_.stat_prefix_);
+  EXPECT_EQ(1UL, config_discovery_test.store_.counter(reload_counter).value());
 }
 
 } // namespace

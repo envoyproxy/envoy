@@ -11,10 +11,10 @@ To support these use cases, Envoy allows :ref:`configuring a formatting scheme f
 <envoy_v3_api_field_config.core.v3.Http1ProtocolOptions.header_key_format>`, which will have Envoy
 transform the header keys during serialization.
 
-To configure this formatting on response headers, specify the format in the
+To configure this formatting on upstream request headers, specify the format in the
 :ref:`http_protocol_options
 <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.http_protocol_options>`.
-To configure this for upstream request headers, specify the formatting in
+To configure this for downstream response headers, specify the formatting in
 :ref:`http_protocol_options <envoy_v3_api_msg_extensions.upstreams.http.v3.HttpProtocolOptions>` in
 the cluster's
 :ref:`extension_protocol_options<envoy_v3_api_field_config.cluster.v3.Cluster.typed_extension_protocol_options>`.
@@ -47,5 +47,12 @@ The following is an example configuration which will preserve HTTP/1 header case
 
    When Stateful formatters are used, headers added internally by Envoy or by filters (e.g. the Lua filter) will still be lowercased.
 
-.. literalinclude:: _include/preserve-case.yaml
-    :language: yaml
+.. yamlinclude:: _include/preserve-case.yaml
+    :path: static_resources
+    :emphasize:
+       listeners[0]
+          filter_chains[0]
+          filters[name=envoy.filters.network.http_connection_manager]
+          typed_config.http_protocol_options.header_key_format
+       clusters[name=service_foo]
+          typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions".explicit_http_config.http_protocol_options.header_key_format

@@ -13,7 +13,6 @@
 #include "gtest/gtest.h"
 
 using testing::_;
-using testing::Invoke;
 
 namespace Envoy {
 namespace Extensions {
@@ -23,8 +22,8 @@ namespace {
 
 class TestCustomCommandParser : public Formatter::CommandParser {
 public:
-  Formatter::FormatterProviderPtr parse(absl::string_view command, absl::string_view,
-                                        absl::optional<size_t>) const override {
+  absl::StatusOr<Formatter::FormatterProviderPtr>
+  parse(absl::string_view command, absl::string_view, std::optional<size_t>) const override {
     if (command == "TEST_CUSTOM") {
       return std::make_unique<Formatter::PlainStringFormatter>("custom-value");
     }
@@ -55,9 +54,9 @@ public:
     if (cluster_name == good_cluster) {
       EXPECT_CALL(context_.server_factory_context_.cluster_manager_.async_client_manager_,
                   factoryForGrpcService(_, _, _))
-          .WillOnce(Invoke([](const envoy::config::core::v3::GrpcService&, Stats::Scope&, bool) {
+          .WillOnce([](const envoy::config::core::v3::GrpcService&, Stats::Scope&, bool) {
             return std::make_unique<NiceMock<Grpc::MockAsyncClientFactory>>();
-          }));
+          });
       AccessLog::InstanceSharedPtr instance =
           factory_->createAccessLogInstance(*message_, std::move(filter_), context_);
       EXPECT_NE(nullptr, instance);
@@ -91,9 +90,9 @@ TEST_F(TcpGrpcAccessLogConfigTest, CustomTagFormatterRespectsCommandParsers) {
 
   EXPECT_CALL(context_.server_factory_context_.cluster_manager_.async_client_manager_,
               factoryForGrpcService(_, _, _))
-      .WillOnce(Invoke([](const envoy::config::core::v3::GrpcService&, Stats::Scope&, bool) {
+      .WillOnce([](const envoy::config::core::v3::GrpcService&, Stats::Scope&, bool) {
         return std::make_unique<NiceMock<Grpc::MockAsyncClientFactory>>();
-      }));
+      });
 
   std::vector<Formatter::CommandParserPtr> command_parsers;
   command_parsers.push_back(std::make_unique<TestCustomCommandParser>());
@@ -127,7 +126,7 @@ TEST(TcpGrpcAccessLog, TlsLifetimeCheck) {
                          common_config,
                      Common::GrpcAccessLoggerType type) {
           // This is a part of the actual getOrCreateLogger code path and shouldn't crash.
-          std::make_pair(MessageUtil::hash(common_config), type);
+          std::ignore = std::make_pair(MessageUtil::hash(common_config), type);
           return nullptr;
         });
     // Set tls callback in the TcpGrpcAccessLog constructor,

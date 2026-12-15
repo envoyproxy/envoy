@@ -28,6 +28,7 @@
 #include "test/mocks/common.h"
 #include "test/mocks/network/mocks.h"
 #include "test/test_common/network_utility.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 
@@ -37,7 +38,6 @@
 using testing::_;
 using testing::ByMove;
 using testing::InSequence;
-using testing::Invoke;
 using testing::MockFunction;
 using testing::NiceMock;
 using testing::Return;
@@ -45,6 +45,7 @@ using testing::ReturnPointee;
 using testing::ReturnRef;
 using testing::ReturnRefOfCopy;
 using testing::SaveArg;
+using testing::Sequence;
 
 namespace Envoy {
 namespace Server {
@@ -58,6 +59,11 @@ public:
                Runtime::Loader& runtime, Random::RandomGenerator& random,
                const Network::ListenerConfig& listener_config,
                Server::ThreadLocalOverloadStateOptRef overload_state));
+};
+
+class DrainAwareMockListener : public Network::MockListener {
+public:
+  MOCK_METHOD(void, onDrain, (), (override));
 };
 
 class ConnectionHandlerTest : public testing::Test,
@@ -126,6 +132,7 @@ public:
         return *iter->second;
       }
       const envoy::config::listener::v3::UdpListenerConfig& config() override { return config_; }
+      Envoy::Quic::QuicPacketWriterFactory* quicPacketWriterFactory() override { return nullptr; }
 
       const envoy::config::listener::v3::UdpListenerConfig config_;
       std::unique_ptr<Network::ActiveUdpListenerFactory> listener_factory_;
@@ -204,7 +211,7 @@ public:
     std::unique_ptr<Init::Manager> init_manager_;
     const bool ignore_global_conn_limit_;
     envoy::config::core::v3::TrafficDirection direction_;
-    absl::flat_hash_map<std::string, Network::UdpListenerCallbacks*> udp_listener_callback_map_{};
+    absl::flat_hash_map<std::string, Network::UdpListenerCallbacks*> udp_listener_callback_map_;
     Network::ListenerInfoConstSharedPtr listener_info_;
   };
 
@@ -303,6 +310,8 @@ public:
     Event::MockDispatcher dispatcher_;
   };
 
+  // Note: for Datagram sockets `listener` cannot be injected and is deleted immediately since
+  // #29692. The created ActiveRawUdpListener builds a real UdpListenerImpl internally.
   TestListener* addListener(
       uint64_t tag, bool bind_to_port, bool hand_off_restored_destination_connections,
       const std::string& name, Network::Listener* listener,
@@ -343,16 +352,15 @@ public:
         .WillOnce(Return(listeners_.back()->sockets_[0]));
     if (socket_type == Network::Socket::Type::Stream) {
       EXPECT_CALL(*handler_, createListener(_, _, _, _, _, _))
-          .WillOnce(
-              Invoke([listener, listener_callbacks](
-                         Network::SocketSharedPtr&&, Network::TcpListenerCallbacks& cb,
-                         Runtime::Loader&, Random::RandomGenerator&, const Network::ListenerConfig&,
-                         Server::ThreadLocalOverloadStateOptRef) -> Network::ListenerPtr {
-                if (listener_callbacks != nullptr) {
-                  *listener_callbacks = &cb;
-                }
-                return std::unique_ptr<Network::Listener>(listener);
-              }));
+          .WillOnce([listener, listener_callbacks](
+                        Network::SocketSharedPtr&&, Network::TcpListenerCallbacks& cb,
+                        Runtime::Loader&, Random::RandomGenerator&, const Network::ListenerConfig&,
+                        Server::ThreadLocalOverloadStateOptRef) -> Network::ListenerPtr {
+            if (listener_callbacks != nullptr) {
+              *listener_callbacks = &cb;
+            }
+            return std::unique_ptr<Network::Listener>(listener);
+          });
     } else {
       delete listener;
       if (address == nullptr) {
@@ -396,6 +404,8 @@ public:
     listeners_.emplace_back(std::move(test_listener));
 
     EXPECT_CALL(listeners_.back()->socketFactory(0), socketType()).WillOnce(Return(socket_type));
+    // The listener of each address is the mock listener at the same index.
+    Sequence create_listener_sequence;
     for (std::vector<Network::Listener*>::size_type i = 0; i < mock_listeners.size(); i++) {
       EXPECT_CALL(listeners_.back()->socketFactory(i), localAddress())
           .WillRepeatedly(ReturnRef(addresses[i]));
@@ -405,17 +415,18 @@ public:
 
       if (socket_type == Network::Socket::Type::Stream) {
         EXPECT_CALL(*handler_, createListener(_, _, _, _, _, _))
-            .WillOnce(Invoke([i, &mock_listeners, &listener_callbacks_map](
-                                 Network::SocketSharedPtr&& socket,
-                                 Network::TcpListenerCallbacks& cb, Runtime::Loader&,
-                                 Random::RandomGenerator&, const Network::ListenerConfig&,
-                                 Server::ThreadLocalOverloadStateOptRef) -> Network::ListenerPtr {
+            .InSequence(create_listener_sequence)
+            .WillOnce([i, &mock_listeners, &listener_callbacks_map](
+                          Network::SocketSharedPtr&& socket, Network::TcpListenerCallbacks& cb,
+                          Runtime::Loader&, Random::RandomGenerator&,
+                          const Network::ListenerConfig&,
+                          Server::ThreadLocalOverloadStateOptRef) -> Network::ListenerPtr {
               auto listener_callbacks_iter = listener_callbacks_map.find(
                   socket->connectionInfoProvider().localAddress()->asString());
               EXPECT_NE(listener_callbacks_iter, listener_callbacks_map.end());
               *listener_callbacks_iter->second = &cb;
               return std::unique_ptr<Network::Listener>(mock_listeners[i]);
-            }))
+            })
             .RetiresOnSaturation();
       } else {
         listeners_.back()->udp_listener_config_->listener_worker_router_map_.emplace(
@@ -442,22 +453,22 @@ public:
         *Network::Utility::getIpv4AnyAddress(), normal_address->ip()->port());
     EXPECT_CALL(test_listener->socketFactory(), localAddress())
         .WillRepeatedly(ReturnRef(any_address));
-    handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+    handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
     Network::MockListenerFilter* test_filter = new Network::MockListenerFilter();
     Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
     EXPECT_CALL(factory_, createListenerFilterChain(_))
-        .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+        .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
           // Insert the Mock filter.
           manager.addAcceptFilter(listener_filter_matcher_,
                                   Network::ListenerFilterPtr{test_filter});
           return true;
-        }));
+        });
     EXPECT_CALL(*test_filter, onAccept(_))
-        .WillOnce(Invoke([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
+        .WillOnce([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
           cb.socket().connectionInfoProvider().restoreLocalAddress(original_dst_address);
           return Network::FilterStatus::Continue;
-        }));
+        });
     EXPECT_CALL(*test_filter, destroy_());
     EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(filter_chain_.get()));
     auto* connection = new NiceMock<Network::MockServerConnection>();
@@ -474,6 +485,8 @@ public:
   Network::Address::InstanceConstSharedPtr local_address_{
       new Network::Address::Ipv4Instance("127.0.0.1", 10001)};
   NiceMock<Event::MockDispatcher> dispatcher_{"test"};
+  // A worker thread's dispatcher, for the handler of PerWorkerListenerStatsAreTagged.
+  NiceMock<Event::MockDispatcher> worker_dispatcher_{"worker_1"};
   std::list<TestListenerPtr> listeners_;
   std::unique_ptr<MockConnectionHandlerImpl> handler_;
   NiceMock<Network::MockFilterChainManager> manager_;
@@ -507,7 +520,7 @@ TEST_F(ConnectionHandlerTest, RemoveListenerDuringRebalance) {
   TestListener* test_listener =
       addListener(1, true, false, "test_listener", listener, &listener_callbacks, nullptr,
                   connection_balancer, &current_handler);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   // Fake a balancer posting a connection to us.
   Event::PostCb post_cb;
@@ -515,7 +528,8 @@ TEST_F(ConnectionHandlerTest, RemoveListenerDuringRebalance) {
     post_cb = std::move(cb);
   });
   Network::MockConnectionSocket* connection = new NiceMock<Network::MockConnectionSocket>();
-  current_handler->incNumConnections();
+  current_handler->preIncNumConnections();
+  current_handler->postIncNumConnections();
 #ifndef NDEBUG
   EXPECT_CALL(*access_log_, log(_, _));
 #endif
@@ -550,7 +564,7 @@ TEST_F(ConnectionHandlerTest, ListenerConnectionLimitEnforced) {
                                              &listener_callbacks1, normal_address);
   // Only allow a single connection on this listener.
   test_listener1->setMaxConnections(1);
-  handler_->addListener(absl::nullopt, *test_listener1, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener1, runtime_, random_);
 
   auto listener2 = new NiceMock<Network::MockListener>();
   Network::TcpListenerCallbacks* listener_callbacks2;
@@ -560,21 +574,21 @@ TEST_F(ConnectionHandlerTest, ListenerConnectionLimitEnforced) {
       addListener(2, false, false, "test_listener2", listener2, &listener_callbacks2, alt_address);
   // Do not allow any connections on this listener.
   test_listener2->setMaxConnections(0);
-  handler_->addListener(absl::nullopt, *test_listener2, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener2, runtime_, random_);
 
   EXPECT_CALL(manager_, findFilterChain(_, _)).WillRepeatedly(Return(filter_chain_.get()));
   EXPECT_CALL(factory_, createNetworkFilterChain(_, _)).WillRepeatedly(Return(true));
   Network::MockListenerFilter* test_filter = new Network::MockListenerFilter();
   EXPECT_CALL(*test_filter, destroy_());
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         manager.addAcceptFilter(listener_filter_matcher_, Network::ListenerFilterPtr{test_filter});
         return true;
-      }));
+      });
   EXPECT_CALL(*test_filter, onAccept(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterCallbacks&) -> Network::FilterStatus {
+      .WillRepeatedly([&](Network::ListenerFilterCallbacks&) -> Network::FilterStatus {
         return Network::FilterStatus::Continue;
-      }));
+      });
 
   // For listener 2, verify its connection limit is independent of listener 1.
 
@@ -629,7 +643,7 @@ TEST_F(ConnectionHandlerTest, RemoveListener) {
   auto listener = new NiceMock<Network::MockListener>();
   TestListener* test_listener =
       addListener(1, true, false, "test_listener", listener, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   Network::MockConnectionSocket* connection = new NiceMock<Network::MockConnectionSocket>();
   EXPECT_CALL(*access_log_, log(_, _));
@@ -675,7 +689,7 @@ TEST_F(ConnectionHandlerTest, RemoveListenerWithMultiAddrs) {
   TestMultiAddressesListener* test_listener =
       addMultiAddrsListener(1, true, false, "test_listener", mock_listeners, addresses,
                             connection_balancers, listener_callbacks_map);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   Network::MockConnectionSocket* connection = new NiceMock<Network::MockConnectionSocket>();
   EXPECT_CALL(*access_log_, log(_, _));
@@ -705,7 +719,7 @@ TEST_F(ConnectionHandlerTest, DisableListener) {
   auto listener = new NiceMock<Network::MockListener>();
   TestListener* test_listener =
       addListener(1, false, false, "test_listener", listener, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   EXPECT_CALL(*listener, disable());
   EXPECT_CALL(*listener, onDestroy());
@@ -735,7 +749,7 @@ TEST_F(ConnectionHandlerTest, DisableListenerWithMultiAddrs) {
   TestMultiAddressesListener* test_listener =
       addMultiAddrsListener(1, false, false, "test_listener", mock_listeners, addresses,
                             connection_balancers, listener_callbacks_map);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   EXPECT_CALL(*listener1, disable());
   EXPECT_CALL(*listener2, disable());
@@ -782,7 +796,7 @@ TEST_F(ConnectionHandlerTest, RebalanceWithMultiAddressListener) {
   TestMultiAddressesListener* test_listener =
       addMultiAddrsListener(1, false, false, "test_listener", mock_listeners, addresses,
                             connection_balancers, listener_callbacks_map);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   // Send connection to the first listener, expect mock_connection_balancer1 will be called.
   // then mock_connection_balancer1 will balance the connection to the same listener.
@@ -791,7 +805,8 @@ TEST_F(ConnectionHandlerTest, RebalanceWithMultiAddressListener) {
   EXPECT_CALL(*access_log_, log(_, _));
   EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(nullptr));
 
-  current_handler1->incNumConnections();
+  current_handler1->preIncNumConnections();
+  current_handler1->postIncNumConnections();
   listener_callbacks1->onAccept(std::make_unique<NiceMock<Network::MockConnectionSocket>>());
 
   // Send connection to the second listener, expect mock_connection_balancer2 will be called.
@@ -801,7 +816,8 @@ TEST_F(ConnectionHandlerTest, RebalanceWithMultiAddressListener) {
   EXPECT_CALL(*access_log_, log(_, _));
   EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(nullptr));
 
-  current_handler2->incNumConnections();
+  current_handler2->preIncNumConnections();
+  current_handler2->postIncNumConnections();
   listener_callbacks2->onAccept(std::make_unique<NiceMock<Network::MockConnectionSocket>>());
 
   EXPECT_CALL(*mock_connection_balancer1, unregisterHandler(_));
@@ -818,7 +834,7 @@ TEST_F(ConnectionHandlerTest, StopAndDisableStoppedListener) {
   auto listener = new NiceMock<Network::MockListener>();
   TestListener* test_listener =
       addListener(1, false, false, "test_listener", listener, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   EXPECT_CALL(*listener, onDestroy());
   handler_->stopListeners(1, {});
@@ -841,7 +857,7 @@ TEST_F(ConnectionHandlerTest, AddDisabledListener) {
   EXPECT_CALL(*listener, onDestroy());
 
   handler_->disableListeners();
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 }
 
 TEST_F(ConnectionHandlerTest, AddDisabledListenerWithMultiAddrs) {
@@ -870,7 +886,7 @@ TEST_F(ConnectionHandlerTest, AddDisabledListenerWithMultiAddrs) {
   EXPECT_CALL(*listener2, onDestroy());
 
   handler_->disableListeners();
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 }
 
 TEST_F(ConnectionHandlerTest, SetListenerRejectFraction) {
@@ -880,7 +896,7 @@ TEST_F(ConnectionHandlerTest, SetListenerRejectFraction) {
   auto listener = new NiceMock<Network::MockListener>();
   TestListener* test_listener =
       addListener(1, false, false, "test_listener", listener, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   EXPECT_CALL(*listener, setRejectFraction(UnitFloat(0.1234f)));
   EXPECT_CALL(*listener, onDestroy());
@@ -899,7 +915,7 @@ TEST_F(ConnectionHandlerTest, AddListenerSetRejectFraction) {
   EXPECT_CALL(*listener, onDestroy());
 
   handler_->setListenerRejectFraction(UnitFloat(0.12345f));
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 }
 
 TEST_F(ConnectionHandlerTest, SetsTransportSocketConnectTimeout) {
@@ -910,7 +926,7 @@ TEST_F(ConnectionHandlerTest, SetsTransportSocketConnectTimeout) {
   TestListener* test_listener =
       addListener(1, false, false, "test_listener", listener, &listener_callbacks);
 
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   auto server_connection = new NiceMock<Network::MockServerConnection>();
 
@@ -934,7 +950,7 @@ TEST_F(ConnectionHandlerTest, DestroyCloseConnections) {
   auto listener = new NiceMock<Network::MockListener>();
   TestListener* test_listener =
       addListener(1, true, false, "test_listener", listener, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   Network::MockConnectionSocket* connection = new NiceMock<Network::MockConnectionSocket>();
   EXPECT_CALL(*access_log_, log(_, _));
@@ -953,7 +969,7 @@ TEST_F(ConnectionHandlerTest, CloseDuringFilterChainCreate) {
   auto listener = new NiceMock<Network::MockListener>();
   TestListener* test_listener =
       addListener(1, true, false, "test_listener", listener, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(filter_chain_.get()));
   auto* connection = new NiceMock<Network::MockServerConnection>();
@@ -976,7 +992,7 @@ TEST_F(ConnectionHandlerTest, CloseConnectionOnEmptyFilterChain) {
   auto listener = new NiceMock<Network::MockListener>();
   TestListener* test_listener =
       addListener(1, true, false, "test_listener", listener, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(filter_chain_.get()));
   auto* connection = new NiceMock<Network::MockServerConnection>();
@@ -999,7 +1015,7 @@ TEST_F(ConnectionHandlerTest, NormalRedirect) {
       new Network::Address::Ipv4Instance("127.0.0.1", 10001));
   TestListener* test_listener1 =
       addListener(1, true, true, "test_listener1", listener1, &listener_callbacks1, normal_address);
-  handler_->addListener(absl::nullopt, *test_listener1, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener1, runtime_, random_);
 
   Network::TcpListenerCallbacks* listener_callbacks2;
   auto listener2 = new NiceMock<Network::MockListener>();
@@ -1007,26 +1023,26 @@ TEST_F(ConnectionHandlerTest, NormalRedirect) {
       new Network::Address::Ipv4Instance("127.0.0.2", 20002));
   TestListener* test_listener2 =
       addListener(2, false, false, "test_listener2", listener2, &listener_callbacks2, alt_address);
-  handler_->addListener(absl::nullopt, *test_listener2, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener2, runtime_, random_);
 
   auto* test_filter = new NiceMock<Network::MockListenerFilter>();
   EXPECT_CALL(*test_filter, destroy_());
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   bool redirected = false;
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         // Insert the Mock filter.
         if (!redirected) {
           manager.addAcceptFilter(nullptr, Network::ListenerFilterPtr{test_filter});
           redirected = true;
         }
         return true;
-      }));
+      });
   EXPECT_CALL(*test_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
         cb.socket().connectionInfoProvider().restoreLocalAddress(alt_address);
         return Network::FilterStatus::Continue;
-      }));
+      });
   EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(filter_chain_.get()));
   auto* connection = new NiceMock<Network::MockServerConnection>();
   EXPECT_CALL(dispatcher_, createServerConnection_(_)).WillOnce(Return(connection));
@@ -1041,9 +1057,9 @@ TEST_F(ConnectionHandlerTest, NormalRedirect) {
   EXPECT_EQ(1UL, TestUtility::findGauge(stats_store_, "test.downstream_cx_active")->value());
 
   EXPECT_CALL(*access_log_, log(_, _))
-      .WillOnce(Invoke([&](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+      .WillOnce([&](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
         EXPECT_EQ(alt_address, stream_info.downstreamAddressProvider().localAddress());
-      }));
+      });
   connection->close(Network::ConnectionCloseType::NoFlush);
   dispatcher_.clearDeferredDeleteList();
   EXPECT_EQ(0UL, TestUtility::findGauge(stats_store_, "downstream_cx_active")->value());
@@ -1075,26 +1091,26 @@ TEST_F(ConnectionHandlerTest, NormalRedirectWithMultiAddrs) {
   TestMultiAddressesListener* test_listener1 =
       addMultiAddrsListener(1, true, true, "test_listener1", mock_listeners, addresses,
                             connection_balancers, listener_callbacks_map);
-  handler_->addListener(absl::nullopt, *test_listener1, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener1, runtime_, random_);
 
   auto* test_filter = new NiceMock<Network::MockListenerFilter>();
   EXPECT_CALL(*test_filter, destroy_());
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   bool redirected = false;
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         // Insert the Mock filter.
         if (!redirected) {
           manager.addAcceptFilter(nullptr, Network::ListenerFilterPtr{test_filter});
           redirected = true;
         }
         return true;
-      }));
+      });
   EXPECT_CALL(*test_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
         cb.socket().connectionInfoProvider().restoreLocalAddress(alt_address);
         return Network::FilterStatus::Continue;
-      }));
+      });
   EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(filter_chain_.get()));
   auto* connection = new NiceMock<Network::MockServerConnection>();
   EXPECT_CALL(dispatcher_, createServerConnection_(_)).WillOnce(Return(connection));
@@ -1109,9 +1125,9 @@ TEST_F(ConnectionHandlerTest, NormalRedirectWithMultiAddrs) {
   EXPECT_EQ(1UL, TestUtility::findGauge(stats_store_, "test.downstream_cx_active")->value());
 
   EXPECT_CALL(*access_log_, log(_, _))
-      .WillOnce(Invoke([&](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+      .WillOnce([&](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
         EXPECT_EQ(alt_address, stream_info.downstreamAddressProvider().localAddress());
-      }));
+      });
   connection->close(Network::ConnectionCloseType::NoFlush);
   dispatcher_.clearDeferredDeleteList();
   EXPECT_EQ(0UL, TestUtility::findGauge(stats_store_, "downstream_cx_active")->value());
@@ -1131,7 +1147,7 @@ TEST_F(ConnectionHandlerTest, MatchLatestListener) {
   auto listener1 = new NiceMock<Network::MockListener>();
   TestListener* test_listener1 =
       addListener(1, true, true, "test_listener1", listener1, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener1, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener1, runtime_, random_);
 
   // Listener2 will be replaced by Listener3.
   auto listener2_overridden_filter_chain_manager =
@@ -1143,7 +1159,7 @@ TEST_F(ConnectionHandlerTest, MatchLatestListener) {
       addListener(2, false, false, "test_listener2", listener2, nullptr, listener2_address, nullptr,
                   nullptr, Network::Socket::Type::Stream, std::chrono::milliseconds(15000), false,
                   listener2_overridden_filter_chain_manager);
-  handler_->addListener(absl::nullopt, *test_listener2, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener2, runtime_, random_);
 
   // Listener3 will replace the listener2.
   auto listener3_overridden_filter_chain_manager =
@@ -1160,14 +1176,14 @@ TEST_F(ConnectionHandlerTest, MatchLatestListener) {
   // add the new listener.
   EXPECT_CALL(*listener2, onDestroy());
   handler_->stopListeners(2, {});
-  handler_->addListener(absl::nullopt, *test_listener3, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener3, runtime_, random_);
 
   Network::MockListenerFilter* test_filter = new Network::MockListenerFilter();
   EXPECT_CALL(*test_filter, destroy_());
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   bool redirected = false;
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         // Insert the Mock filter.
         if (!redirected) {
           manager.addAcceptFilter(listener_filter_matcher_,
@@ -1175,15 +1191,15 @@ TEST_F(ConnectionHandlerTest, MatchLatestListener) {
           redirected = true;
         }
         return true;
-      }));
+      });
   // This is the address of listener2 and listener3.
   Network::Address::InstanceConstSharedPtr alt_address(
       new Network::Address::Ipv4Instance("127.0.0.1", 10002, nullptr));
   EXPECT_CALL(*test_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
         cb.socket().connectionInfoProvider().restoreLocalAddress(alt_address);
         return Network::FilterStatus::Continue;
-      }));
+      });
   // Ensure the request is going to the listener3.
   EXPECT_CALL(*listener3_overridden_filter_chain_manager, findFilterChain(_, _))
       .WillOnce(Return(filter_chain_.get()));
@@ -1208,7 +1224,7 @@ TEST_F(ConnectionHandlerTest, EnsureNotMatchStoppedListener) {
   auto listener1 = new NiceMock<Network::MockListener>();
   TestListener* test_listener1 =
       addListener(1, true, true, "test_listener1", listener1, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener1, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener1, runtime_, random_);
 
   auto listener2_overridden_filter_chain_manager =
       std::make_shared<NiceMock<Network::MockFilterChainManager>>();
@@ -1219,7 +1235,7 @@ TEST_F(ConnectionHandlerTest, EnsureNotMatchStoppedListener) {
       addListener(2, false, false, "test_listener2", listener2, nullptr, listener2_address, nullptr,
                   nullptr, Network::Socket::Type::Stream, std::chrono::milliseconds(15000), false,
                   listener2_overridden_filter_chain_manager);
-  handler_->addListener(absl::nullopt, *test_listener2, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener2, runtime_, random_);
 
   // Stop the listener2.
   EXPECT_CALL(*listener2, onDestroy());
@@ -1230,7 +1246,7 @@ TEST_F(ConnectionHandlerTest, EnsureNotMatchStoppedListener) {
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   bool redirected = false;
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         // Insert the Mock filter.
         if (!redirected) {
           manager.addAcceptFilter(listener_filter_matcher_,
@@ -1238,15 +1254,15 @@ TEST_F(ConnectionHandlerTest, EnsureNotMatchStoppedListener) {
           redirected = true;
         }
         return true;
-      }));
+      });
   // This is the address of listener2.
   Network::Address::InstanceConstSharedPtr alt_address(
       new Network::Address::Ipv4Instance("127.0.0.1", 10002, nullptr));
   EXPECT_CALL(*test_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
         cb.socket().connectionInfoProvider().restoreLocalAddress(alt_address);
         return Network::FilterStatus::Continue;
-      }));
+      });
   // Ensure the request isn't going to the listener2.
   EXPECT_CALL(*listener2_overridden_filter_chain_manager, findFilterChain(_, _)).Times(0);
   // Ensure the request is going to the listener1.
@@ -1268,7 +1284,7 @@ TEST_F(ConnectionHandlerTest, EnsureNotMatchStoppedAnyAddressListener) {
   auto listener1 = new NiceMock<Network::MockListener>();
   TestListener* test_listener1 =
       addListener(1, true, true, "test_listener1", listener1, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener1, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener1, runtime_, random_);
 
   auto listener2_overridden_filter_chain_manager =
       std::make_shared<NiceMock<Network::MockFilterChainManager>>();
@@ -1279,7 +1295,7 @@ TEST_F(ConnectionHandlerTest, EnsureNotMatchStoppedAnyAddressListener) {
       addListener(2, false, false, "test_listener2", listener2, nullptr, listener2_address, nullptr,
                   nullptr, Network::Socket::Type::Stream, std::chrono::milliseconds(15000), false,
                   listener2_overridden_filter_chain_manager);
-  handler_->addListener(absl::nullopt, *test_listener2, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener2, runtime_, random_);
 
   // Stop the listener2.
   EXPECT_CALL(*listener2, onDestroy());
@@ -1290,7 +1306,7 @@ TEST_F(ConnectionHandlerTest, EnsureNotMatchStoppedAnyAddressListener) {
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   bool redirected = false;
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         // Insert the Mock filter.
         if (!redirected) {
           manager.addAcceptFilter(listener_filter_matcher_,
@@ -1298,15 +1314,15 @@ TEST_F(ConnectionHandlerTest, EnsureNotMatchStoppedAnyAddressListener) {
           redirected = true;
         }
         return true;
-      }));
+      });
   // This is the address of listener2.
   Network::Address::InstanceConstSharedPtr alt_address(
       new Network::Address::Ipv4Instance("127.0.0.1", 10002, nullptr));
   EXPECT_CALL(*test_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
         cb.socket().connectionInfoProvider().restoreLocalAddress(alt_address);
         return Network::FilterStatus::Continue;
-      }));
+      });
   // Ensure the request isn't going to the listener2.
   EXPECT_CALL(*listener2_overridden_filter_chain_manager, findFilterChain(_, _)).Times(0);
   // Ensure the request is going to the listener1.
@@ -1329,21 +1345,21 @@ TEST_F(ConnectionHandlerTest, FallbackToWildcardListener) {
       new Network::Address::Ipv4Instance("127.0.0.1", 10001));
   TestListener* test_listener1 =
       addListener(1, true, true, "test_listener1", listener1, &listener_callbacks1, normal_address);
-  handler_->addListener(absl::nullopt, *test_listener1, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener1, runtime_, random_);
 
   Network::TcpListenerCallbacks* listener_callbacks2;
   auto listener2 = new NiceMock<Network::MockListener>();
   Network::Address::InstanceConstSharedPtr any_address = Network::Utility::getIpv4AnyAddress();
   TestListener* test_listener2 =
       addListener(2, false, false, "test_listener2", listener2, &listener_callbacks2, any_address);
-  handler_->addListener(absl::nullopt, *test_listener2, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener2, runtime_, random_);
 
   Network::MockListenerFilter* test_filter = new Network::MockListenerFilter();
   EXPECT_CALL(*test_filter, destroy_());
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   bool redirected = false;
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         // Insert the Mock filter.
         if (!redirected) {
           manager.addAcceptFilter(listener_filter_matcher_,
@@ -1351,15 +1367,15 @@ TEST_F(ConnectionHandlerTest, FallbackToWildcardListener) {
           redirected = true;
         }
         return true;
-      }));
+      });
   // Zero port to match the port of AnyAddress
   Network::Address::InstanceConstSharedPtr alt_address(
       new Network::Address::Ipv4Instance("127.0.0.2", 0, nullptr));
   EXPECT_CALL(*test_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
         cb.socket().connectionInfoProvider().restoreLocalAddress(alt_address);
         return Network::FilterStatus::Continue;
-      }));
+      });
   EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(filter_chain_.get()));
   auto* connection = new NiceMock<Network::MockServerConnection>();
   EXPECT_CALL(dispatcher_, createServerConnection_(_)).WillOnce(Return(connection));
@@ -1379,7 +1395,7 @@ TEST_F(ConnectionHandlerTest, MatchIPv6WildcardListener) {
       new Network::Address::Ipv4Instance("127.0.0.1", 10001));
   TestListener* test_listener1 =
       addListener(1, true, true, "test_listener1", listener1, &listener_callbacks1, normal_address);
-  handler_->addListener(absl::nullopt, *test_listener1, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener1, runtime_, random_);
 
   auto ipv4_overridden_filter_chain_manager =
       std::make_shared<NiceMock<Network::MockFilterChainManager>>();
@@ -1391,7 +1407,7 @@ TEST_F(ConnectionHandlerTest, MatchIPv6WildcardListener) {
       2, false, false, "ipv4_any_test_listener", listener2, &ipv4_any_listener_callbacks,
       any_address, nullptr, nullptr, Network::Socket::Type::Stream,
       std::chrono::milliseconds(15000), false, ipv4_overridden_filter_chain_manager);
-  handler_->addListener(absl::nullopt, *ipv4_any_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *ipv4_any_listener, runtime_, random_);
 
   auto ipv6_overridden_filter_chain_manager =
       std::make_shared<NiceMock<Network::MockFilterChainManager>>();
@@ -1403,14 +1419,14 @@ TEST_F(ConnectionHandlerTest, MatchIPv6WildcardListener) {
       3, false, false, "ipv6_any_test_listener", listener3, &ipv6_any_listener_callbacks,
       any_address_ipv6, nullptr, nullptr, Network::Socket::Type::Stream,
       std::chrono::milliseconds(15000), false, ipv6_overridden_filter_chain_manager);
-  handler_->addListener(absl::nullopt, *ipv6_any_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *ipv6_any_listener, runtime_, random_);
 
   Network::MockListenerFilter* test_filter = new Network::MockListenerFilter();
   EXPECT_CALL(*test_filter, destroy_());
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   bool redirected = false;
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         // Insert the Mock filter.
         if (!redirected) {
           manager.addAcceptFilter(listener_filter_matcher_,
@@ -1418,15 +1434,15 @@ TEST_F(ConnectionHandlerTest, MatchIPv6WildcardListener) {
           redirected = true;
         }
         return true;
-      }));
+      });
 
   Network::Address::InstanceConstSharedPtr alt_address(
       new Network::Address::Ipv6Instance("::2", 80, nullptr));
   EXPECT_CALL(*test_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
         cb.socket().connectionInfoProvider().restoreLocalAddress(alt_address);
         return Network::FilterStatus::Continue;
-      }));
+      });
   EXPECT_CALL(manager_, findFilterChain(_, _)).Times(0);
   EXPECT_CALL(*ipv4_overridden_filter_chain_manager, findFilterChain(_, _)).Times(0);
   EXPECT_CALL(*ipv6_overridden_filter_chain_manager, findFilterChain(_, _))
@@ -1455,7 +1471,7 @@ TEST_F(ConnectionHandlerTest, MatchIPv6WildcardListenerWithAnyAddressAndIpv4Comp
       new Network::Address::Ipv4Instance("127.0.0.1", 10001));
   TestListener* test_listener1 =
       addListener(1, true, true, "test_listener1", listener1, &listener_callbacks1, normal_address);
-  handler_->addListener(absl::nullopt, *test_listener1, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener1, runtime_, random_);
 
   auto ipv6_overridden_filter_chain_manager =
       std::make_shared<NiceMock<Network::MockFilterChainManager>>();
@@ -1468,14 +1484,14 @@ TEST_F(ConnectionHandlerTest, MatchIPv6WildcardListenerWithAnyAddressAndIpv4Comp
       2, false, false, "ipv6_any_test_listener", listener2, &ipv6_any_listener_callbacks,
       any_address_ipv6, nullptr, nullptr, Network::Socket::Type::Stream,
       std::chrono::milliseconds(15000), false, ipv6_overridden_filter_chain_manager);
-  handler_->addListener(absl::nullopt, *ipv6_any_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *ipv6_any_listener, runtime_, random_);
 
   Network::MockListenerFilter* test_filter = new Network::MockListenerFilter();
   EXPECT_CALL(*test_filter, destroy_());
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   bool redirected = false;
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         // Insert the Mock filter.
         if (!redirected) {
           manager.addAcceptFilter(listener_filter_matcher_,
@@ -1483,15 +1499,15 @@ TEST_F(ConnectionHandlerTest, MatchIPv6WildcardListenerWithAnyAddressAndIpv4Comp
           redirected = true;
         }
         return true;
-      }));
+      });
 
   Network::Address::InstanceConstSharedPtr alt_address(
       new Network::Address::Ipv4Instance("127.0.0.2", 80, nullptr));
   EXPECT_CALL(*test_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
         cb.socket().connectionInfoProvider().restoreLocalAddress(alt_address);
         return Network::FilterStatus::Continue;
-      }));
+      });
   // The listener1 will balance the request to listener2.
   EXPECT_CALL(manager_, findFilterChain(_, _)).Times(0);
   // The listener2 gets the connection.
@@ -1520,7 +1536,7 @@ TEST_F(ConnectionHandlerTest, MatchhIpv4CompatiableIPv6ListenerWithIpv4CompatFla
       new Network::Address::Ipv4Instance("127.0.0.1", 10001));
   TestListener* test_listener1 =
       addListener(1, true, true, "test_listener1", listener1, &listener_callbacks1, normal_address);
-  handler_->addListener(absl::nullopt, *test_listener1, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener1, runtime_, random_);
 
   auto ipv6_overridden_filter_chain_manager =
       std::make_shared<NiceMock<Network::MockFilterChainManager>>();
@@ -1533,14 +1549,14 @@ TEST_F(ConnectionHandlerTest, MatchhIpv4CompatiableIPv6ListenerWithIpv4CompatFla
       addListener(2, false, false, "ipv6_test_listener", listener2, &ipv6_listener_callbacks,
                   ipv4_mapped_ipv6_address, nullptr, nullptr, Network::Socket::Type::Stream,
                   std::chrono::milliseconds(15000), false, ipv6_overridden_filter_chain_manager);
-  handler_->addListener(absl::nullopt, *ipv6_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *ipv6_listener, runtime_, random_);
 
   Network::MockListenerFilter* test_filter = new Network::MockListenerFilter();
   EXPECT_CALL(*test_filter, destroy_());
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   bool redirected = false;
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         // Insert the Mock filter.
         if (!redirected) {
           manager.addAcceptFilter(listener_filter_matcher_,
@@ -1548,15 +1564,15 @@ TEST_F(ConnectionHandlerTest, MatchhIpv4CompatiableIPv6ListenerWithIpv4CompatFla
           redirected = true;
         }
         return true;
-      }));
+      });
 
   Network::Address::InstanceConstSharedPtr alt_address(
       new Network::Address::Ipv4Instance("192.168.0.1", 80, nullptr));
   EXPECT_CALL(*test_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
         cb.socket().connectionInfoProvider().restoreLocalAddress(alt_address);
         return Network::FilterStatus::Continue;
-      }));
+      });
   // The listener1 will balance the request to listener2.
   EXPECT_CALL(manager_, findFilterChain(_, _)).Times(0);
   // The listener2 gets the connection.
@@ -1585,7 +1601,7 @@ TEST_F(ConnectionHandlerTest, NotMatchIPv6WildcardListenerWithoutIpv4CompatFlag)
       new Network::Address::Ipv4Instance("127.0.0.1", 10001));
   TestListener* test_listener1 =
       addListener(1, true, true, "test_listener1", listener1, &listener_callbacks1, normal_address);
-  handler_->addListener(absl::nullopt, *test_listener1, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener1, runtime_, random_);
 
   auto ipv6_overridden_filter_chain_manager =
       std::make_shared<NiceMock<Network::MockFilterChainManager>>();
@@ -1598,14 +1614,14 @@ TEST_F(ConnectionHandlerTest, NotMatchIPv6WildcardListenerWithoutIpv4CompatFlag)
       2, false, false, "ipv6_any_test_listener", listener2, &ipv6_any_listener_callbacks,
       any_address_ipv6, nullptr, nullptr, Network::Socket::Type::Stream,
       std::chrono::milliseconds(15000), false, ipv6_overridden_filter_chain_manager);
-  handler_->addListener(absl::nullopt, *ipv6_any_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *ipv6_any_listener, runtime_, random_);
 
   Network::MockListenerFilter* test_filter = new Network::MockListenerFilter();
   EXPECT_CALL(*test_filter, destroy_());
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   bool redirected = false;
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         // Insert the Mock filter.
         if (!redirected) {
           manager.addAcceptFilter(listener_filter_matcher_,
@@ -1613,15 +1629,15 @@ TEST_F(ConnectionHandlerTest, NotMatchIPv6WildcardListenerWithoutIpv4CompatFlag)
           redirected = true;
         }
         return true;
-      }));
+      });
 
   Network::Address::InstanceConstSharedPtr alt_address(
       new Network::Address::Ipv4Instance("127.0.0.2", 80, nullptr));
   EXPECT_CALL(*test_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
         cb.socket().connectionInfoProvider().restoreLocalAddress(alt_address);
         return Network::FilterStatus::Continue;
-      }));
+      });
   // The listener1 gets the connection.
   EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(filter_chain_.get()));
   // The listener2 doesn't get the connection.
@@ -1647,7 +1663,7 @@ TEST_F(ConnectionHandlerTest, MatchhIpv4WhenBothIpv4AndIPv6WithIpv4CompatFlag) {
       new Network::Address::Ipv4Instance("127.0.0.1", 10001));
   TestListener* test_listener1 =
       addListener(1, true, true, "test_listener1", listener1, &listener_callbacks1, normal_address);
-  handler_->addListener(absl::nullopt, *test_listener1, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener1, runtime_, random_);
 
   // Listener2 is listening on an ipv4-mapped ipv6 address.
   auto ipv6_overridden_filter_chain_manager =
@@ -1661,7 +1677,7 @@ TEST_F(ConnectionHandlerTest, MatchhIpv4WhenBothIpv4AndIPv6WithIpv4CompatFlag) {
       addListener(2, false, false, "ipv6_test_listener", listener2, &ipv6_any_listener_callbacks,
                   ipv6_any_address, nullptr, nullptr, Network::Socket::Type::Stream,
                   std::chrono::milliseconds(15000), false, ipv6_overridden_filter_chain_manager);
-  handler_->addListener(absl::nullopt, *ipv6_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *ipv6_listener, runtime_, random_);
 
   // Listener3 is listening on an ipv4 address.
   auto ipv4_overridden_filter_chain_manager =
@@ -1674,14 +1690,14 @@ TEST_F(ConnectionHandlerTest, MatchhIpv4WhenBothIpv4AndIPv6WithIpv4CompatFlag) {
       addListener(3, false, false, "ipv4_test_listener", listener3, &ipv4_listener_callbacks,
                   ipv4_address, nullptr, nullptr, Network::Socket::Type::Stream,
                   std::chrono::milliseconds(15000), false, ipv4_overridden_filter_chain_manager);
-  handler_->addListener(absl::nullopt, *ipv4_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *ipv4_listener, runtime_, random_);
 
   Network::MockListenerFilter* test_filter = new Network::MockListenerFilter();
   EXPECT_CALL(*test_filter, destroy_());
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   bool redirected = false;
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         // Insert the Mock filter.
         if (!redirected) {
           manager.addAcceptFilter(listener_filter_matcher_,
@@ -1689,15 +1705,15 @@ TEST_F(ConnectionHandlerTest, MatchhIpv4WhenBothIpv4AndIPv6WithIpv4CompatFlag) {
           redirected = true;
         }
         return true;
-      }));
+      });
 
   Network::Address::InstanceConstSharedPtr alt_address(
       new Network::Address::Ipv4Instance("192.168.0.1", 80, nullptr));
   EXPECT_CALL(*test_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
         cb.socket().connectionInfoProvider().restoreLocalAddress(alt_address);
         return Network::FilterStatus::Continue;
-      }));
+      });
   // The listener1 will balance the request to listener2.
   EXPECT_CALL(manager_, findFilterChain(_, _)).Times(0);
   // The listener2 won't get the connection.
@@ -1727,7 +1743,7 @@ TEST_F(ConnectionHandlerTest, MatchhIpv4WhenBothIpv4AndIPv6WithIpv4CompatFlag2) 
       new Network::Address::Ipv4Instance("127.0.0.1", 10001));
   TestListener* test_listener1 =
       addListener(1, true, true, "test_listener1", listener1, &listener_callbacks1, normal_address);
-  handler_->addListener(absl::nullopt, *test_listener1, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener1, runtime_, random_);
 
   // Listener3 is listening on an ipv4 address.
   auto ipv4_overridden_filter_chain_manager =
@@ -1740,7 +1756,7 @@ TEST_F(ConnectionHandlerTest, MatchhIpv4WhenBothIpv4AndIPv6WithIpv4CompatFlag2) 
       addListener(3, false, false, "ipv4_test_listener", listener3, &ipv4_listener_callbacks,
                   ipv4_address, nullptr, nullptr, Network::Socket::Type::Stream,
                   std::chrono::milliseconds(15000), false, ipv4_overridden_filter_chain_manager);
-  handler_->addListener(absl::nullopt, *ipv4_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *ipv4_listener, runtime_, random_);
 
   // Listener2 is listening on an ipv4-mapped ipv6 address.
   auto ipv6_overridden_filter_chain_manager =
@@ -1754,14 +1770,14 @@ TEST_F(ConnectionHandlerTest, MatchhIpv4WhenBothIpv4AndIPv6WithIpv4CompatFlag2) 
       addListener(2, false, false, "ipv6_test_listener", listener2, &ipv6_any_listener_callbacks,
                   ipv4_mapped_ipv6_address, nullptr, nullptr, Network::Socket::Type::Stream,
                   std::chrono::milliseconds(15000), false, ipv6_overridden_filter_chain_manager);
-  handler_->addListener(absl::nullopt, *ipv6_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *ipv6_listener, runtime_, random_);
 
   Network::MockListenerFilter* test_filter = new Network::MockListenerFilter();
   EXPECT_CALL(*test_filter, destroy_());
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   bool redirected = false;
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         // Insert the Mock filter.
         if (!redirected) {
           manager.addAcceptFilter(listener_filter_matcher_,
@@ -1769,15 +1785,15 @@ TEST_F(ConnectionHandlerTest, MatchhIpv4WhenBothIpv4AndIPv6WithIpv4CompatFlag2) 
           redirected = true;
         }
         return true;
-      }));
+      });
 
   Network::Address::InstanceConstSharedPtr alt_address(
       new Network::Address::Ipv4Instance("192.168.0.1", 80, nullptr));
   EXPECT_CALL(*test_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
         cb.socket().connectionInfoProvider().restoreLocalAddress(alt_address);
         return Network::FilterStatus::Continue;
-      }));
+      });
   // The listener1 will balance the request to listener2.
   EXPECT_CALL(manager_, findFilterChain(_, _)).Times(0);
   // The listener2 won't get the connection.
@@ -1807,7 +1823,7 @@ TEST_F(ConnectionHandlerTest, UpdateIpv4MappedListener) {
       new Network::Address::Ipv4Instance("127.0.0.1", 10001));
   TestListener* test_listener1 =
       addListener(1, true, true, "test_listener1", listener1, &listener_callbacks1, normal_address);
-  handler_->addListener(absl::nullopt, *test_listener1, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener1, runtime_, random_);
 
   // Listener2 is listening on an Ipv4-mapped Ipv6 address.
   auto listener2_overridden_filter_chain_manager =
@@ -1821,7 +1837,7 @@ TEST_F(ConnectionHandlerTest, UpdateIpv4MappedListener) {
       2, false, false, "ipv4_mapped_test_listener", listener2, &listener2_listener_callbacks,
       ipv4_mapped_ipv6_address, nullptr, nullptr, Network::Socket::Type::Stream,
       std::chrono::milliseconds(15000), false, listener2_overridden_filter_chain_manager);
-  handler_->addListener(absl::nullopt, *origin_ipv4_mapped_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *origin_ipv4_mapped_listener, runtime_, random_);
 
   // Listener3 is an update of listener2.
   auto listener3_overridden_filter_chain_manager =
@@ -1832,14 +1848,14 @@ TEST_F(ConnectionHandlerTest, UpdateIpv4MappedListener) {
       3, false, false, "ipv4_mapped_test_listener", listener3, &listener3_any_listener_callbacks,
       ipv4_mapped_ipv6_address, nullptr, nullptr, Network::Socket::Type::Stream,
       std::chrono::milliseconds(15000), false, listener3_overridden_filter_chain_manager);
-  handler_->addListener(absl::nullopt, *updated_ipv4_mapped_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *updated_ipv4_mapped_listener, runtime_, random_);
 
   Network::MockListenerFilter* test_filter = new Network::MockListenerFilter();
   EXPECT_CALL(*test_filter, destroy_());
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   bool redirected = false;
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         // Insert the Mock filter.
         if (!redirected) {
           manager.addAcceptFilter(listener_filter_matcher_,
@@ -1847,15 +1863,15 @@ TEST_F(ConnectionHandlerTest, UpdateIpv4MappedListener) {
           redirected = true;
         }
         return true;
-      }));
+      });
 
   Network::Address::InstanceConstSharedPtr alt_address(
       new Network::Address::Ipv4Instance("192.168.0.1", 80, nullptr));
   EXPECT_CALL(*test_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
         cb.socket().connectionInfoProvider().restoreLocalAddress(alt_address);
         return Network::FilterStatus::Continue;
-      }));
+      });
 
   // The listener1 will balance the request to listener2.
   EXPECT_CALL(manager_, findFilterChain(_, _)).Times(0);
@@ -1904,17 +1920,17 @@ TEST_F(ConnectionHandlerTest, WildcardListenerWithNoOriginalDst) {
       *Network::Utility::getIpv4AnyAddress(), normal_address->ip()->port());
   TestListener* test_listener1 =
       addListener(1, true, true, "test_listener1", listener1, &listener_callbacks1, any_address);
-  handler_->addListener(absl::nullopt, *test_listener1, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener1, runtime_, random_);
 
   Network::MockListenerFilter* test_filter = new Network::MockListenerFilter();
   EXPECT_CALL(*test_filter, destroy_());
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         // Insert the Mock filter.
         manager.addAcceptFilter(listener_filter_matcher_, Network::ListenerFilterPtr{test_filter});
         return true;
-      }));
+      });
   EXPECT_CALL(*test_filter, onAccept(_)).WillOnce(Return(Network::FilterStatus::Continue));
   EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(filter_chain_.get()));
   auto* connection = new NiceMock<Network::MockServerConnection>();
@@ -1932,7 +1948,7 @@ TEST_F(ConnectionHandlerTest, TransportProtocolDefault) {
   auto listener = new NiceMock<Network::MockListener>();
   TestListener* test_listener =
       addListener(1, true, false, "test_listener", listener, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   EXPECT_CALL(*accepted_socket, detectedTransportProtocol())
@@ -1950,21 +1966,21 @@ TEST_F(ConnectionHandlerTest, TransportProtocolCustom) {
   auto listener = new NiceMock<Network::MockListener>();
   TestListener* test_listener =
       addListener(1, true, false, "test_listener", listener, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   Network::MockListenerFilter* test_filter = new Network::MockListenerFilter();
   EXPECT_CALL(*test_filter, destroy_());
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         manager.addAcceptFilter(listener_filter_matcher_, Network::ListenerFilterPtr{test_filter});
         return true;
-      }));
+      });
   absl::string_view dummy = "dummy";
   EXPECT_CALL(*test_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
         cb.socket().setDetectedTransportProtocol(dummy);
         return Network::FilterStatus::Continue;
-      }));
+      });
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   EXPECT_CALL(*accepted_socket, setDetectedTransportProtocol(dummy));
   EXPECT_CALL(*accepted_socket, detectedTransportProtocol()).WillOnce(Return(dummy));
@@ -1983,23 +1999,22 @@ TEST_F(ConnectionHandlerTest, ListenerFilterTimeout) {
   auto listener = new NiceMock<Network::MockListener>();
   TestListener* test_listener =
       addListener(1, true, false, "test_listener", listener, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   Network::MockListenerFilter* test_filter = new Network::MockListenerFilter(512);
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         manager.addAcceptFilter(listener_filter_matcher_, Network::ListenerFilterPtr{test_filter});
         return true;
-      }));
+      });
   EXPECT_CALL(*test_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks&) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks&) -> Network::FilterStatus {
         return Network::FilterStatus::StopIteration;
-      }));
+      });
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   Network::MockIoHandle io_handle;
-  EXPECT_CALL(*accepted_socket, ioHandle()).WillOnce(ReturnRef(io_handle)).RetiresOnSaturation();
+  ON_CALL(*accepted_socket, ioHandle()).WillByDefault(ReturnRef(io_handle));
   EXPECT_CALL(io_handle, isOpen()).WillOnce(Return(true));
-  EXPECT_CALL(*accepted_socket, ioHandle()).WillOnce(ReturnRef(io_handle)).RetiresOnSaturation();
   EXPECT_CALL(io_handle,
               createFileEvent_(_, _, Event::PlatformDefaultTriggerType,
                                Event::FileReadyType::Read | Event::FileReadyType::Closed));
@@ -2035,24 +2050,23 @@ TEST_F(ConnectionHandlerTest, ContinueOnListenerFilterTimeout) {
   TestListener* test_listener =
       addListener(1, true, false, "test_listener", listener, &listener_callbacks, nullptr, nullptr,
                   nullptr, Network::Socket::Type::Stream, std::chrono::milliseconds(15000), true);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   Network::MockListenerFilter* test_filter = new NiceMock<Network::MockListenerFilter>(128);
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         manager.addAcceptFilter(listener_filter_matcher_, Network::ListenerFilterPtr{test_filter});
         return true;
-      }));
+      });
 
   std::string data = "test";
   EXPECT_CALL(*test_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks&) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks&) -> Network::FilterStatus {
         return Network::FilterStatus::StopIteration;
-      }));
+      });
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   Network::IoSocketHandleImpl io_handle{42};
-  EXPECT_CALL(*accepted_socket, ioHandle()).WillOnce(ReturnRef(io_handle)).RetiresOnSaturation();
-  EXPECT_CALL(*accepted_socket, ioHandle()).WillOnce(ReturnRef(io_handle)).RetiresOnSaturation();
+  ON_CALL(*accepted_socket, ioHandle()).WillByDefault(ReturnRef(io_handle));
   Event::FileEvent* file_event = new NiceMock<Event::MockFileEvent>();
   EXPECT_CALL(dispatcher_, createFileEvent_(_, _, _, _)).WillOnce(Return(file_event));
 
@@ -2095,23 +2109,22 @@ TEST_F(ConnectionHandlerTest, ListenerFilterTimeoutResetOnSuccess) {
   auto listener = new NiceMock<Network::MockListener>();
   TestListener* test_listener =
       addListener(1, true, false, "test_listener", listener, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
   size_t max_size = 10;
   Network::MockListenerFilter* test_filter = new Network::MockListenerFilter(max_size);
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         manager.addAcceptFilter(listener_filter_matcher_, Network::ListenerFilterPtr{test_filter});
         return true;
-      }));
+      });
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   EXPECT_CALL(*test_filter, onAccept(_))
-      .WillOnce(Invoke([](Network::ListenerFilterCallbacks&) -> Network::FilterStatus {
+      .WillOnce([](Network::ListenerFilterCallbacks&) -> Network::FilterStatus {
         return Network::FilterStatus::StopIteration;
-      }));
+      });
   Network::MockIoHandle io_handle;
-  EXPECT_CALL(*accepted_socket, ioHandle()).WillOnce(ReturnRef(io_handle));
+  ON_CALL(*accepted_socket, ioHandle()).WillByDefault(ReturnRef(io_handle));
   EXPECT_CALL(io_handle, isOpen()).WillOnce(Return(true));
-  EXPECT_CALL(*accepted_socket, ioHandle()).WillOnce(ReturnRef(io_handle));
 
   Event::FileReadyCb file_event_callback;
   EXPECT_CALL(io_handle,
@@ -2127,16 +2140,16 @@ TEST_F(ConnectionHandlerTest, ListenerFilterTimeoutResetOnSuccess) {
   EXPECT_CALL(io_handle, recv(_, _, _))
       .WillOnce(Return(ByMove(Api::IoCallUint64Result(max_size, Api::IoError::none()))));
   EXPECT_CALL(*test_filter, onData(_))
-      .WillOnce(Invoke([](Network::ListenerFilterBuffer&) -> Network::FilterStatus {
+      .WillOnce([](Network::ListenerFilterBuffer&) -> Network::FilterStatus {
         return Network::FilterStatus::Continue;
-      }));
+      });
   EXPECT_CALL(io_handle, resetFileEvents());
   EXPECT_CALL(*test_filter, destroy_());
   EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(nullptr));
   EXPECT_CALL(*access_log_, log(_, _));
   EXPECT_CALL(*timeout, disableTimer());
 
-  ASSERT_TRUE(file_event_callback(Event::FileReadyType::Read).ok());
+  ASSERT_OK(file_event_callback(Event::FileReadyType::Read));
 
   EXPECT_CALL(io_handle, createFileEvent_(_, _, _, _));
   EXPECT_CALL(*listener, onDestroy());
@@ -2157,23 +2170,22 @@ TEST_F(ConnectionHandlerTest, ListenerFilterDisabledTimeout) {
   TestListener* test_listener =
       addListener(1, true, false, "test_listener", listener, &listener_callbacks, nullptr, nullptr,
                   nullptr, Network::Socket::Type::Stream, std::chrono::milliseconds());
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   Network::MockListenerFilter* test_filter = new Network::MockListenerFilter(512);
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         manager.addAcceptFilter(listener_filter_matcher_, Network::ListenerFilterPtr{test_filter});
         return true;
-      }));
+      });
   EXPECT_CALL(*test_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks&) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks&) -> Network::FilterStatus {
         return Network::FilterStatus::StopIteration;
-      }));
+      });
   Network::MockIoHandle io_handle;
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
-  EXPECT_CALL(*accepted_socket, ioHandle()).WillOnce(ReturnRef(io_handle)).RetiresOnSaturation();
+  ON_CALL(*accepted_socket, ioHandle()).WillByDefault(ReturnRef(io_handle));
   EXPECT_CALL(io_handle, isOpen()).WillOnce(Return(true));
-  EXPECT_CALL(*accepted_socket, ioHandle()).WillOnce(ReturnRef(io_handle)).RetiresOnSaturation();
   EXPECT_CALL(io_handle,
               createFileEvent_(_, _, Event::PlatformDefaultTriggerType,
                                Event::FileReadyType::Read | Event::FileReadyType::Closed));
@@ -2193,22 +2205,22 @@ TEST_F(ConnectionHandlerTest, ListenerFilterReportError) {
   auto listener = new NiceMock<Network::MockListener>();
   TestListener* test_listener =
       addListener(1, true, false, "test_listener", listener, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   Network::MockListenerFilter* first_filter = new Network::MockListenerFilter();
   Network::MockListenerFilter* last_filter = new Network::MockListenerFilter();
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         manager.addAcceptFilter(listener_filter_matcher_, Network::ListenerFilterPtr{first_filter});
         manager.addAcceptFilter(listener_filter_matcher_, Network::ListenerFilterPtr{last_filter});
         return true;
-      }));
+      });
   // The first filter close the socket
   EXPECT_CALL(*first_filter, onAccept(_))
-      .WillOnce(Invoke([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
+      .WillOnce([&](Network::ListenerFilterCallbacks& cb) -> Network::FilterStatus {
         cb.socket().close();
         return Network::FilterStatus::StopIteration;
-      }));
+      });
   EXPECT_CALL(*access_log_, log(_, _));
   // The last filter won't be invoked
   EXPECT_CALL(*last_filter, onAccept(_)).Times(0);
@@ -2244,15 +2256,17 @@ TEST_F(ConnectionHandlerTest, UdpListenerNoFilter) {
           .find(local_address_->asString())
           ->second.get());
   EXPECT_CALL(*udp_listener_worker_router, registerWorkerForListener(_))
-      .WillOnce(Invoke([&](Network::UdpListenerCallbacks& cb) {
+      .WillOnce([&](Network::UdpListenerCallbacks& cb) {
         EXPECT_CALL(*udp_listener_worker_router, unregisterWorkerForListener(_));
         callbacks = &cb;
-      }));
+      });
 
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   // Make sure these calls don't crash.
   Network::UdpRecvData data;
+  data.addresses_.local_ = local_address_;
+  data.addresses_.peer_ = std::make_shared<Network::Address::Ipv4Instance>("127.0.0.2", 20000);
   callbacks->onData(std::move(data));
   callbacks->onReceiveError(Api::IoError::IoErrorCode::UnknownError);
 }
@@ -2288,7 +2302,7 @@ TEST_F(ConnectionHandlerTest, UdpListenerWorkerRouterWithMultipleAddresses) {
   EXPECT_CALL(*udp_listener_worker_router1, registerWorkerForListener(_));
   EXPECT_CALL(*udp_listener_worker_router2, registerWorkerForListener(_));
 
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   EXPECT_CALL(*udp_listener_worker_router1, unregisterWorkerForListener(_));
   EXPECT_CALL(*udp_listener_worker_router2, unregisterWorkerForListener(_));
@@ -2311,7 +2325,7 @@ TEST_F(ConnectionHandlerTest, TcpListenerInplaceUpdate) {
   TestListener* old_test_listener =
       addListener(old_listener_tag, true, false, "test_listener", old_listener,
                   &old_listener_callbacks, nullptr, mock_connection_balancer, &current_handler);
-  handler_->addListener(absl::nullopt, *old_test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *old_test_listener, runtime_, random_);
   ASSERT_NE(old_test_listener, nullptr);
 
   Network::TcpListenerCallbacks* new_listener_callbacks = nullptr;
@@ -2328,7 +2342,8 @@ TEST_F(ConnectionHandlerTest, TcpListenerInplaceUpdate) {
       << "new listener should be inplace added and callback should not change";
 
   Network::MockConnectionSocket* connection = new NiceMock<Network::MockConnectionSocket>();
-  current_handler->incNumConnections();
+  current_handler->preIncNumConnections();
+  current_handler->postIncNumConnections();
 
   EXPECT_CALL(*mock_connection_balancer, pickTargetHandler(_))
       .WillOnce(ReturnRef(*current_handler));
@@ -2341,6 +2356,592 @@ TEST_F(ConnectionHandlerTest, TcpListenerInplaceUpdate) {
   EXPECT_CALL(*old_listener, onDestroy());
 }
 
+// An in place update adds listeners for the addresses that the existing listener does not listen
+// on, and keeps the listeners of the other addresses.
+TEST_F(ConnectionHandlerTest, TcpListenerInplaceUpdateAddsNewAddresses) {
+  Network::TcpListenerCallbacks* listener_callbacks1;
+  auto listener1 = new NiceMock<Network::MockListener>();
+  Network::Address::InstanceConstSharedPtr address1(
+      new Network::Address::Ipv4Instance("127.0.0.1", 10001));
+  TestListener* old_test_listener =
+      addListener(1, true, false, "test_listener", listener1, &listener_callbacks1, address1);
+  handler_->addListener(std::nullopt, *old_test_listener, runtime_, random_);
+
+  Network::Address::InstanceConstSharedPtr address2(
+      new Network::Address::Ipv4Instance("127.0.0.2", 10001));
+  absl::flat_hash_map<std::string, Network::ConnectionBalancerSharedPtr> connection_balancers{
+      {address2->asString(), std::make_shared<Network::NopConnectionBalancerImpl>()}};
+  auto new_filter_chain_manager = std::make_shared<NiceMock<Network::MockFilterChainManager>>();
+  auto* new_test_listener = new TestMultiAddressesListener(
+      *this, 1, true, false, "test_listener", Network::Socket::Type::Stream,
+      std::chrono::milliseconds(15000), false, access_log_, connection_balancers,
+      new_filter_chain_manager, ENVOY_TCP_BACKLOG_SIZE, false, 2);
+  listeners_.emplace_back(new_test_listener);
+  EXPECT_CALL(new_test_listener->socketFactory(0), localAddress())
+      .WillRepeatedly(ReturnRef(address1));
+  EXPECT_CALL(new_test_listener->socketFactory(1), localAddress())
+      .WillRepeatedly(ReturnRef(address2));
+  EXPECT_CALL(new_test_listener->socketFactory(1), getListenSocket(_))
+      .WillOnce(Return(new_test_listener->sockets_[1]));
+  Network::TcpListenerCallbacks* listener_callbacks2;
+  auto listener2 = new NiceMock<Network::MockListener>();
+  EXPECT_CALL(*handler_, createListener(_, _, _, _, _, _))
+      .WillOnce([&listener_callbacks2, listener2](
+                    Network::SocketSharedPtr&&, Network::TcpListenerCallbacks& cb, Runtime::Loader&,
+                    Random::RandomGenerator&, const Network::ListenerConfig&,
+                    Server::ThreadLocalOverloadStateOptRef) -> Network::ListenerPtr {
+        listener_callbacks2 = &cb;
+        return std::unique_ptr<Network::Listener>(listener2);
+      });
+  handler_->addListener(1, *new_test_listener, runtime_, random_);
+  EXPECT_TRUE(handler_->getBalancedHandlerByAddress(*address2).has_value());
+
+  // Both the kept and the added address use the new config.
+  EXPECT_CALL(manager_, findFilterChain(_, _)).Times(0);
+  EXPECT_CALL(*new_filter_chain_manager, findFilterChain(_, _)).Times(2);
+  EXPECT_CALL(*access_log_, log(_, _)).Times(2);
+  listener_callbacks1->onAccept(
+      Network::ConnectionSocketPtr{new NiceMock<Network::MockConnectionSocket>()});
+  listener_callbacks2->onAccept(
+      Network::ConnectionSocketPtr{new NiceMock<Network::MockConnectionSocket>()});
+
+  EXPECT_CALL(*listener1, onDestroy());
+  EXPECT_CALL(*listener2, onDestroy());
+}
+
+// An in place update keeps the listener of an address when the new config binds its socket factory
+// to another port, like a filter chain only update of a port 0 address that gets new sockets.
+TEST_F(ConnectionHandlerTest, TcpListenerInplaceUpdateKeepsListenerOfReboundAddress) {
+  auto listener = new NiceMock<Network::MockListener>();
+  TestListener* old_test_listener = addListener(1, true, false, "test_listener", listener);
+  handler_->addListener(std::nullopt, *old_test_listener, runtime_, random_);
+
+  TestListener* new_test_listener = addListener(1, true, false, "test_listener", nullptr);
+  EXPECT_CALL(new_test_listener->socketFactory(), localAddress())
+      .WillRepeatedly(ReturnRefOfCopy(Network::Address::InstanceConstSharedPtr(
+          new Network::Address::Ipv4Instance("127.0.0.1", 10002))));
+  handler_->addListener(1, *new_test_listener, runtime_, random_);
+  EXPECT_TRUE(handler_->getBalancedHandlerByAddress(*local_address_).has_value());
+
+  EXPECT_CALL(*listener, onDestroy());
+}
+
+// The listener of a stopped address no longer accepts connections, and its connections are drained
+// with the drain of the stopped addresses and kept until the address is removed.
+TEST_F(ConnectionHandlerTest, TcpListenerStopListenerAddresses) {
+  auto listener1 = new NiceMock<Network::MockListener>();
+  auto listener2 = new NiceMock<Network::MockListener>();
+  std::vector<Network::Listener*> mock_listeners{listener1, listener2};
+  Network::Address::InstanceConstSharedPtr address1(
+      new Network::Address::Ipv4Instance("127.0.0.1", 10001));
+  Network::Address::InstanceConstSharedPtr address2(
+      new Network::Address::Ipv4Instance("127.0.0.2", 10001));
+  std::vector<Network::Address::InstanceConstSharedPtr> addresses{address1, address2};
+  Network::TcpListenerCallbacks* listener_callbacks1;
+  Network::TcpListenerCallbacks* listener_callbacks2;
+  absl::flat_hash_map<std::string, Network::TcpListenerCallbacks**> listener_callbacks_map{
+      {address1->asString(), &listener_callbacks1}, {address2->asString(), &listener_callbacks2}};
+  absl::flat_hash_map<std::string, Network::ConnectionBalancerSharedPtr> connection_balancers;
+  TestMultiAddressesListener* test_listener =
+      addMultiAddrsListener(1, true, false, "test_listener", mock_listeners, addresses,
+                            connection_balancers, listener_callbacks_map);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
+
+  EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(filter_chain_.get()));
+  auto* server_connection = new NiceMock<Network::MockServerConnection>();
+  EXPECT_CALL(dispatcher_, createServerConnection_(_)).WillOnce(Return(server_connection));
+  EXPECT_CALL(factory_, createNetworkFilterChain(_, _)).WillOnce(Return(true));
+  listener_callbacks2->onAccept(
+      Network::ConnectionSocketPtr{new NiceMock<Network::MockConnectionSocket>()});
+  EXPECT_EQ(1UL, handler_->numConnections());
+
+  MockFunction<void()> stopped;
+  {
+    InSequence s;
+    EXPECT_CALL(*listener2, onDestroy());
+    EXPECT_CALL(stopped, Call());
+  }
+  handler_->stopListenerAddresses(*test_listener, {address2});
+  stopped.Call();
+  EXPECT_FALSE(handler_->getBalancedHandlerByAddress(*address2).has_value());
+  EXPECT_TRUE(handler_->getBalancedHandlerByAddress(*address1).has_value());
+  EXPECT_EQ(1UL, handler_->numConnections());
+
+  // Only the drain of the addresses stopped for the given listener notifies the connection, and a
+  // later one does not notify it again.
+  NiceMock<Network::MockListenerConfig> other_listener;
+  ON_CALL(other_listener, listenerTag()).WillByDefault(Return(1));
+  const Network::ConnectionDrainEvent drain_event{MonotonicTime(std::chrono::seconds(1)),
+                                                  Server::DrainStrategy::Immediate};
+  Network::ConnectionDrainEvent notified_drain_event;
+  EXPECT_CALL(*server_connection, onDrain(_)).WillOnce(SaveArg<0>(&notified_drain_event));
+  handler_->onFilterChainDrain(1, {}, Network::ConnectionDrainEvent{});
+  handler_->onListenerAddressesDrain(other_listener, Network::ConnectionDrainEvent{});
+  handler_->onListenerAddressesDrain(*test_listener, drain_event);
+  handler_->onListenerAddressesDrain(*test_listener, Network::ConnectionDrainEvent{});
+  EXPECT_EQ(drain_event.start_time, notified_drain_event.start_time);
+  EXPECT_EQ(Server::DrainStrategy::Immediate, notified_drain_event.strategy);
+
+  // Only the addresses stopped for the given listener are removed.
+  handler_->removeListenerAddresses(other_listener);
+  EXPECT_EQ(1UL, handler_->numConnections());
+
+  EXPECT_CALL(*access_log_, log(_, _));
+  EXPECT_CALL(dispatcher_, clearDeferredDeleteList());
+  handler_->removeListenerAddresses(*test_listener);
+  EXPECT_EQ(0UL, handler_->numConnections());
+
+  EXPECT_CALL(dispatcher_, clearDeferredDeleteList());
+  EXPECT_CALL(*listener1, onDestroy());
+  handler_.reset();
+}
+
+// The listener of a stopped address keeps the config of the replaced listener when the listener is
+// updated in place again.
+TEST_F(ConnectionHandlerTest, TcpListenerStoppedAddressKeepsConfig) {
+  auto listener1 = new NiceMock<Network::MockListener>();
+  auto listener2 = new NiceMock<Network::MockListener>();
+  std::vector<Network::Listener*> mock_listeners{listener1, listener2};
+  Network::Address::InstanceConstSharedPtr address1(
+      new Network::Address::Ipv4Instance("127.0.0.1", 10001));
+  Network::Address::InstanceConstSharedPtr address2(
+      new Network::Address::Ipv4Instance("127.0.0.2", 10001));
+  std::vector<Network::Address::InstanceConstSharedPtr> addresses{address1, address2};
+  Network::TcpListenerCallbacks* listener_callbacks1;
+  Network::TcpListenerCallbacks* listener_callbacks2;
+  absl::flat_hash_map<std::string, Network::TcpListenerCallbacks**> listener_callbacks_map{
+      {address1->asString(), &listener_callbacks1}, {address2->asString(), &listener_callbacks2}};
+  absl::flat_hash_map<std::string, Network::ConnectionBalancerSharedPtr> connection_balancers;
+  TestMultiAddressesListener* test_listener =
+      addMultiAddrsListener(1, true, false, "test_listener", mock_listeners, addresses,
+                            connection_balancers, listener_callbacks_map);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
+
+  EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(filter_chain_.get()));
+  auto* server_connection = new NiceMock<Network::MockServerConnection>();
+  EXPECT_CALL(dispatcher_, createServerConnection_(_)).WillOnce(Return(server_connection));
+  EXPECT_CALL(factory_, createNetworkFilterChain(_, _)).WillOnce(Return(true));
+  listener_callbacks2->onAccept(
+      Network::ConnectionSocketPtr{new NiceMock<Network::MockConnectionSocket>()});
+  EXPECT_EQ(1UL, test_listener->open_connections_.count());
+
+  EXPECT_CALL(*listener2, onDestroy());
+  handler_->stopListenerAddresses(*test_listener, {address2});
+  TestListener* new_test_listener = addListener(1, true, false, "test_listener", nullptr);
+  handler_->addListener(1, *new_test_listener, runtime_, random_);
+
+  EXPECT_CALL(*access_log_, log(_, _));
+  server_connection->close(Network::ConnectionCloseType::NoFlush);
+  dispatcher_.clearDeferredDeleteList();
+  EXPECT_EQ(0UL, handler_->numConnections());
+  EXPECT_EQ(0UL, test_listener->open_connections_.count());
+
+  EXPECT_CALL(*listener1, onDestroy());
+}
+
+// An address that is stopped and added back by an in place update gets a new listener.
+TEST_F(ConnectionHandlerTest, TcpListenerInplaceUpdateAddsBackStoppedAddress) {
+  auto listener1 = new NiceMock<Network::MockListener>();
+  auto listener2 = new NiceMock<Network::MockListener>();
+  std::vector<Network::Listener*> mock_listeners{listener1, listener2};
+  Network::Address::InstanceConstSharedPtr address1(
+      new Network::Address::Ipv4Instance("127.0.0.1", 10001));
+  Network::Address::InstanceConstSharedPtr address2(
+      new Network::Address::Ipv4Instance("127.0.0.2", 10001));
+  std::vector<Network::Address::InstanceConstSharedPtr> addresses{address1, address2};
+  Network::TcpListenerCallbacks* listener_callbacks1;
+  Network::TcpListenerCallbacks* listener_callbacks2;
+  absl::flat_hash_map<std::string, Network::TcpListenerCallbacks**> listener_callbacks_map{
+      {address1->asString(), &listener_callbacks1}, {address2->asString(), &listener_callbacks2}};
+  absl::flat_hash_map<std::string, Network::ConnectionBalancerSharedPtr> connection_balancers;
+  TestMultiAddressesListener* test_listener =
+      addMultiAddrsListener(1, true, false, "test_listener", mock_listeners, addresses,
+                            connection_balancers, listener_callbacks_map);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
+
+  EXPECT_CALL(*listener2, onDestroy());
+  handler_->stopListenerAddresses(*test_listener, {address2});
+  EXPECT_FALSE(handler_->getBalancedHandlerByAddress(*address2).has_value());
+
+  auto* new_test_listener = new TestMultiAddressesListener(
+      *this, 1, true, false, "test_listener", Network::Socket::Type::Stream,
+      std::chrono::milliseconds(15000), false, access_log_, connection_balancers, nullptr,
+      ENVOY_TCP_BACKLOG_SIZE, false, 2);
+  listeners_.emplace_back(new_test_listener);
+  EXPECT_CALL(new_test_listener->socketFactory(0), localAddress())
+      .WillRepeatedly(ReturnRef(address1));
+  EXPECT_CALL(new_test_listener->socketFactory(1), localAddress())
+      .WillRepeatedly(ReturnRef(address2));
+  EXPECT_CALL(new_test_listener->socketFactory(1), getListenSocket(_))
+      .WillOnce(Return(new_test_listener->sockets_[1]));
+  auto listener3 = new NiceMock<Network::MockListener>();
+  EXPECT_CALL(*handler_, createListener(_, _, _, _, _, _))
+      .WillOnce([listener3](Network::SocketSharedPtr&&, Network::TcpListenerCallbacks&,
+                            Runtime::Loader&, Random::RandomGenerator&,
+                            const Network::ListenerConfig&,
+                            Server::ThreadLocalOverloadStateOptRef) -> Network::ListenerPtr {
+        return std::unique_ptr<Network::Listener>(listener3);
+      });
+  handler_->addListener(1, *new_test_listener, runtime_, random_);
+  EXPECT_TRUE(handler_->getBalancedHandlerByAddress(*address2).has_value());
+
+  // Removing the stopped address does not affect the new listener of the address.
+  EXPECT_CALL(dispatcher_, clearDeferredDeleteList());
+  handler_->removeListenerAddresses(*test_listener);
+  EXPECT_TRUE(handler_->getBalancedHandlerByAddress(*address2).has_value());
+
+  EXPECT_CALL(dispatcher_, clearDeferredDeleteList()).Times(2);
+  EXPECT_CALL(*listener1, onDestroy());
+  EXPECT_CALL(*listener3, onDestroy());
+  handler_.reset();
+}
+
+// Removing filter chains also closes the connections of the stopped addresses that use them.
+TEST_F(ConnectionHandlerTest, TcpListenerRemoveFilterChainsOfStoppedAddresses) {
+  auto listener1 = new NiceMock<Network::MockListener>();
+  auto listener2 = new NiceMock<Network::MockListener>();
+  std::vector<Network::Listener*> mock_listeners{listener1, listener2};
+  Network::Address::InstanceConstSharedPtr address1(
+      new Network::Address::Ipv4Instance("127.0.0.1", 10001));
+  Network::Address::InstanceConstSharedPtr address2(
+      new Network::Address::Ipv4Instance("127.0.0.2", 10001));
+  std::vector<Network::Address::InstanceConstSharedPtr> addresses{address1, address2};
+  Network::TcpListenerCallbacks* listener_callbacks1;
+  Network::TcpListenerCallbacks* listener_callbacks2;
+  absl::flat_hash_map<std::string, Network::TcpListenerCallbacks**> listener_callbacks_map{
+      {address1->asString(), &listener_callbacks1}, {address2->asString(), &listener_callbacks2}};
+  absl::flat_hash_map<std::string, Network::ConnectionBalancerSharedPtr> connection_balancers;
+  TestMultiAddressesListener* test_listener =
+      addMultiAddrsListener(1, true, false, "test_listener", mock_listeners, addresses,
+                            connection_balancers, listener_callbacks_map);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
+
+  EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(filter_chain_.get()));
+  auto* server_connection = new NiceMock<Network::MockServerConnection>();
+  EXPECT_CALL(dispatcher_, createServerConnection_(_)).WillOnce(Return(server_connection));
+  EXPECT_CALL(factory_, createNetworkFilterChain(_, _)).WillOnce(Return(true));
+  listener_callbacks2->onAccept(
+      Network::ConnectionSocketPtr{new NiceMock<Network::MockConnectionSocket>()});
+
+  EXPECT_CALL(*listener2, onDestroy());
+  handler_->stopListenerAddresses(*test_listener, {address2});
+
+  EXPECT_CALL(*access_log_, log(_, _));
+  const std::list<const Network::FilterChain*> filter_chains{filter_chain_.get()};
+  handler_->removeFilterChains(1, filter_chains, []() {});
+  dispatcher_.clearDeferredDeleteList();
+  EXPECT_EQ(0UL, handler_->numConnections());
+
+  // Removing a listener also removes the listeners of its stopped addresses.
+  EXPECT_CALL(*listener1, onDestroy());
+  handler_->stopListeners(1, {});
+  EXPECT_CALL(dispatcher_, clearDeferredDeleteList()).Times(2);
+  handler_->removeListeners(1);
+
+  // Stopping or removing the addresses of a removed listener does nothing.
+  handler_->stopListenerAddresses(*test_listener, {address1});
+  handler_->removeListenerAddresses(*test_listener);
+}
+
+// Stopping an address removes the entries of the address and of its IPv4 aliases, unless they
+// belong to another listener.
+TEST_F(ConnectionHandlerTest, TcpListenerStopListenerAddressesWithIpv4Aliases) {
+  auto listener1 = new NiceMock<Network::MockListener>();
+  auto listener2 = new NiceMock<Network::MockListener>();
+  std::vector<Network::Listener*> mock_listeners{listener1, listener2};
+  Network::Address::InstanceConstSharedPtr any_address(
+      new Network::Address::Ipv6Instance("::", 80, nullptr, false));
+  Network::Address::InstanceConstSharedPtr mapped_address(
+      new Network::Address::Ipv6Instance("::FFFF:192.168.0.1", 80, nullptr, false));
+  std::vector<Network::Address::InstanceConstSharedPtr> addresses{any_address, mapped_address};
+  Network::TcpListenerCallbacks* listener_callbacks1;
+  Network::TcpListenerCallbacks* listener_callbacks2;
+  absl::flat_hash_map<std::string, Network::TcpListenerCallbacks**> listener_callbacks_map{
+      {any_address->asString(), &listener_callbacks1},
+      {mapped_address->asString(), &listener_callbacks2}};
+  absl::flat_hash_map<std::string, Network::ConnectionBalancerSharedPtr> connection_balancers;
+  TestMultiAddressesListener* test_listener =
+      addMultiAddrsListener(1, true, false, "test_listener", mock_listeners, addresses,
+                            connection_balancers, listener_callbacks_map);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
+
+  // A later listener takes over the entry of the IPv4 address of the mapped address.
+  Network::Address::InstanceConstSharedPtr ipv4_address(
+      new Network::Address::Ipv4Instance("192.168.0.1", 80));
+  auto listener3 = new NiceMock<Network::MockListener>();
+  TestListener* test_listener2 =
+      addListener(2, true, false, "test_listener2", listener3, nullptr, ipv4_address);
+  handler_->addListener(std::nullopt, *test_listener2, runtime_, random_);
+
+  EXPECT_CALL(*listener1, onDestroy());
+  EXPECT_CALL(*listener2, onDestroy());
+  handler_->stopListenerAddresses(*test_listener, addresses);
+  EXPECT_FALSE(handler_->getBalancedHandlerByAddress(*any_address).has_value());
+  EXPECT_FALSE(handler_->getBalancedHandlerByAddress(*mapped_address).has_value());
+  EXPECT_FALSE(handler_->getBalancedHandlerByAddress(Network::Address::Ipv4Instance("10.0.0.1", 80))
+                   .has_value());
+  EXPECT_TRUE(handler_->getBalancedHandlerByAddress(*ipv4_address).has_value());
+
+  // No entry keeps the listeners of the stopped addresses alive once they are removed.
+  MockFunction<void()> removed;
+  {
+    InSequence s;
+    EXPECT_CALL(dispatcher_, clearDeferredDeleteList()).Times(2);
+    EXPECT_CALL(removed, Call());
+  }
+  handler_->removeListenerAddresses(*test_listener);
+  removed.Call();
+
+  EXPECT_CALL(dispatcher_, clearDeferredDeleteList());
+  EXPECT_CALL(*listener3, onDestroy());
+  handler_.reset();
+}
+
+// Stopping an address gives its IPv4 entry back to a remaining dual stack address.
+TEST_F(ConnectionHandlerTest, TcpListenerStopListenerAddressesRestoresIpv4Alias) {
+  auto listener1 = new NiceMock<Network::MockListener>();
+  auto listener2 = new NiceMock<Network::MockListener>();
+  std::vector<Network::Listener*> mock_listeners{listener1, listener2};
+  Network::Address::InstanceConstSharedPtr any_address(
+      new Network::Address::Ipv6Instance("::", 80, nullptr, false));
+  Network::Address::InstanceConstSharedPtr ipv4_any_address(new Network::Address::Ipv4Instance(80));
+  std::vector<Network::Address::InstanceConstSharedPtr> addresses{any_address, ipv4_any_address};
+  Network::TcpListenerCallbacks* listener_callbacks1;
+  Network::TcpListenerCallbacks* listener_callbacks2;
+  absl::flat_hash_map<std::string, Network::TcpListenerCallbacks**> listener_callbacks_map{
+      {any_address->asString(), &listener_callbacks1},
+      {ipv4_any_address->asString(), &listener_callbacks2}};
+  absl::flat_hash_map<std::string, Network::ConnectionBalancerSharedPtr> connection_balancers;
+  TestMultiAddressesListener* test_listener =
+      addMultiAddrsListener(1, true, false, "test_listener", mock_listeners, addresses,
+                            connection_balancers, listener_callbacks_map);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
+
+  EXPECT_CALL(*listener2, onDestroy());
+  handler_->stopListenerAddresses(*test_listener, {ipv4_any_address});
+  auto balanced_handler =
+      handler_->getBalancedHandlerByAddress(Network::Address::Ipv4Instance("10.0.0.1", 80));
+  ASSERT_TRUE(balanced_handler.has_value());
+  EXPECT_EQ(dynamic_cast<Network::BalancedConnectionHandler*>(listener_callbacks1),
+            &balanced_handler.ref());
+
+  EXPECT_CALL(*listener1, onDestroy());
+}
+
+// Stopping an IPv4-mapped address gives its entry back to the remaining IPv4 address.
+TEST_F(ConnectionHandlerTest, TcpListenerStopListenerAddressesRestoresOwnEntry) {
+  auto listener1 = new NiceMock<Network::MockListener>();
+  auto listener2 = new NiceMock<Network::MockListener>();
+  std::vector<Network::Listener*> mock_listeners{listener1, listener2};
+  Network::Address::InstanceConstSharedPtr ipv4_address(
+      new Network::Address::Ipv4Instance("192.168.0.1", 80));
+  Network::Address::InstanceConstSharedPtr mapped_address(
+      new Network::Address::Ipv6Instance("::FFFF:192.168.0.1", 80, nullptr, false));
+  std::vector<Network::Address::InstanceConstSharedPtr> addresses{ipv4_address, mapped_address};
+  Network::TcpListenerCallbacks* listener_callbacks1;
+  Network::TcpListenerCallbacks* listener_callbacks2;
+  absl::flat_hash_map<std::string, Network::TcpListenerCallbacks**> listener_callbacks_map{
+      {ipv4_address->asString(), &listener_callbacks1},
+      {mapped_address->asString(), &listener_callbacks2}};
+  absl::flat_hash_map<std::string, Network::ConnectionBalancerSharedPtr> connection_balancers;
+  TestMultiAddressesListener* test_listener =
+      addMultiAddrsListener(1, true, false, "test_listener", mock_listeners, addresses,
+                            connection_balancers, listener_callbacks_map);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
+
+  EXPECT_CALL(*listener2, onDestroy());
+  handler_->stopListenerAddresses(*test_listener, {mapped_address});
+  auto balanced_handler = handler_->getBalancedHandlerByAddress(*ipv4_address);
+  ASSERT_TRUE(balanced_handler.has_value());
+  EXPECT_EQ(dynamic_cast<Network::BalancedConnectionHandler*>(listener_callbacks1),
+            &balanced_handler.ref());
+
+  EXPECT_CALL(*listener1, onDestroy());
+}
+
+// A remaining address whose own entry another listener took over does not get an IPv4 entry back,
+// so that its listener does not outlive the listener config.
+TEST_F(ConnectionHandlerTest, TcpListenerStopListenerAddressesSkipsIpv4AliasOfTakenOverAddress) {
+  auto listener1 = new NiceMock<Network::MockListener>();
+  auto listener2 = new NiceMock<Network::MockListener>();
+  std::vector<Network::Listener*> mock_listeners{listener1, listener2};
+  Network::Address::InstanceConstSharedPtr any_address(
+      new Network::Address::Ipv6Instance("::", 80, nullptr, false));
+  Network::Address::InstanceConstSharedPtr ipv4_any_address(new Network::Address::Ipv4Instance(80));
+  std::vector<Network::Address::InstanceConstSharedPtr> addresses{any_address, ipv4_any_address};
+  Network::TcpListenerCallbacks* listener_callbacks1;
+  Network::TcpListenerCallbacks* listener_callbacks2;
+  absl::flat_hash_map<std::string, Network::TcpListenerCallbacks**> listener_callbacks_map{
+      {any_address->asString(), &listener_callbacks1},
+      {ipv4_any_address->asString(), &listener_callbacks2}};
+  absl::flat_hash_map<std::string, Network::ConnectionBalancerSharedPtr> connection_balancers;
+  TestMultiAddressesListener* test_listener =
+      addMultiAddrsListener(1, true, false, "test_listener", mock_listeners, addresses,
+                            connection_balancers, listener_callbacks_map);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
+
+  // A later listener takes over the entry of the dual stack address, like one in another network
+  // namespace.
+  auto listener3 = new NiceMock<Network::MockListener>();
+  TestListener* test_listener2 =
+      addListener(2, true, false, "test_listener2", listener3, nullptr, any_address);
+  handler_->addListener(std::nullopt, *test_listener2, runtime_, random_);
+
+  EXPECT_CALL(*listener2, onDestroy());
+  handler_->stopListenerAddresses(*test_listener, {ipv4_any_address});
+  EXPECT_FALSE(handler_->getBalancedHandlerByAddress(Network::Address::Ipv4Instance("10.0.0.1", 80))
+                   .has_value());
+
+  MockFunction<void()> listener_removed;
+  {
+    InSequence s;
+    EXPECT_CALL(*listener1, onDestroy());
+    EXPECT_CALL(listener_removed, Call());
+  }
+  handler_->removeListeners(1);
+  listener_removed.Call();
+
+  EXPECT_CALL(*listener3, onDestroy());
+}
+
+// Stopping an address does not give the IPv4 entry of another listener to a remaining address.
+TEST_F(ConnectionHandlerTest, TcpListenerStopListenerAddressesKeepsIpv4EntryOfOtherListener) {
+  auto listener1 = new NiceMock<Network::MockListener>();
+  auto listener2 = new NiceMock<Network::MockListener>();
+  std::vector<Network::Listener*> mock_listeners{listener1, listener2};
+  Network::Address::InstanceConstSharedPtr mapped_address(
+      new Network::Address::Ipv6Instance("::FFFF:192.168.0.1", 80, nullptr, false));
+  Network::Address::InstanceConstSharedPtr other_address(
+      new Network::Address::Ipv4Instance("127.0.0.2", 80));
+  std::vector<Network::Address::InstanceConstSharedPtr> addresses{mapped_address, other_address};
+  Network::TcpListenerCallbacks* listener_callbacks1;
+  Network::TcpListenerCallbacks* listener_callbacks2;
+  absl::flat_hash_map<std::string, Network::TcpListenerCallbacks**> listener_callbacks_map{
+      {mapped_address->asString(), &listener_callbacks1},
+      {other_address->asString(), &listener_callbacks2}};
+  absl::flat_hash_map<std::string, Network::ConnectionBalancerSharedPtr> connection_balancers;
+  TestMultiAddressesListener* test_listener =
+      addMultiAddrsListener(1, true, false, "test_listener", mock_listeners, addresses,
+                            connection_balancers, listener_callbacks_map);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
+
+  // A later listener takes over the entry of the IPv4 address of the mapped address.
+  Network::Address::InstanceConstSharedPtr ipv4_address(
+      new Network::Address::Ipv4Instance("192.168.0.1", 80));
+  Network::TcpListenerCallbacks* listener_callbacks3;
+  auto listener3 = new NiceMock<Network::MockListener>();
+  TestListener* test_listener2 =
+      addListener(2, true, false, "test_listener2", listener3, &listener_callbacks3, ipv4_address);
+  handler_->addListener(std::nullopt, *test_listener2, runtime_, random_);
+
+  EXPECT_CALL(*listener2, onDestroy());
+  handler_->stopListenerAddresses(*test_listener, {other_address});
+  auto balanced_handler = handler_->getBalancedHandlerByAddress(*ipv4_address);
+  ASSERT_TRUE(balanced_handler.has_value());
+  EXPECT_EQ(dynamic_cast<Network::BalancedConnectionHandler*>(listener_callbacks3),
+            &balanced_handler.ref());
+
+  EXPECT_CALL(*listener1, onDestroy());
+  EXPECT_CALL(*listener3, onDestroy());
+}
+
+TEST_F(ConnectionHandlerTest, TcpListenerDrainFilterChainsNotifiesConnections) {
+  InSequence s;
+  uint64_t listener_tag = 1;
+  Network::TcpListenerCallbacks* listener_callbacks;
+  auto listener = new NiceMock<DrainAwareMockListener>();
+  TestListener* test_listener =
+      addListener(listener_tag, true, false, "test_listener", listener, &listener_callbacks);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
+
+  Network::MockConnectionSocket* connection = new NiceMock<Network::MockConnectionSocket>();
+  EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(filter_chain_.get()));
+  auto* server_connection = new NiceMock<Network::MockServerConnection>();
+  EXPECT_CALL(dispatcher_, createServerConnection_(_)).WillOnce(Return(server_connection));
+  EXPECT_CALL(factory_, createNetworkFilterChain(_, _)).WillOnce(Return(true));
+
+  listener_callbacks->onAccept(Network::ConnectionSocketPtr{connection});
+  EXPECT_EQ(1UL, handler_->numConnections());
+
+  const std::list<const Network::FilterChain*> filter_chains{filter_chain_.get()};
+  // onFilterChainDrain must call onDrain() on every connection owned by the listed filter chains
+  // without closing them.
+  EXPECT_CALL(*listener, onDrain()).Times(0);
+  EXPECT_CALL(*server_connection, onDrain(_));
+  handler_->onFilterChainDrain(listener_tag, filter_chains, Network::ConnectionDrainEvent{});
+  // Connection remains tracked; only when filter chains are actually removed does it close.
+  EXPECT_EQ(1UL, handler_->numConnections());
+
+  EXPECT_CALL(*access_log_, log(_, _));
+  handler_->removeFilterChains(listener_tag, filter_chains, []() {});
+  dispatcher_.clearDeferredDeleteList();
+
+  EXPECT_CALL(dispatcher_, clearDeferredDeleteList());
+  EXPECT_CALL(*listener, onDestroy());
+  handler_.reset();
+}
+
+TEST_F(ConnectionHandlerTest, TcpListenerDrainListenersNotifiesAllConnections) {
+  InSequence s;
+  uint64_t listener_tag = 1;
+  Network::TcpListenerCallbacks* listener_callbacks;
+  auto listener = new NiceMock<DrainAwareMockListener>();
+  TestListener* test_listener =
+      addListener(listener_tag, true, false, "test_listener", listener, &listener_callbacks);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
+
+  Network::MockConnectionSocket* connection = new NiceMock<Network::MockConnectionSocket>();
+  EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(filter_chain_.get()));
+  auto* server_connection = new NiceMock<Network::MockServerConnection>();
+  EXPECT_CALL(dispatcher_, createServerConnection_(_)).WillOnce(Return(server_connection));
+  EXPECT_CALL(factory_, createNetworkFilterChain(_, _)).WillOnce(Return(true));
+  listener_callbacks->onAccept(Network::ConnectionSocketPtr{connection});
+
+  // The listener is notified before accepted connections so it can stop initiating new ones.
+  EXPECT_CALL(*listener, onDrain());
+  EXPECT_CALL(*server_connection, onDrain(_));
+  handler_->onListenerDrain(listener_tag, Network::ConnectionDrainEvent{});
+  EXPECT_EQ(1UL, handler_->numConnections());
+
+  // The first event wins: a second notification (a server drain escalating from InboundOnly to
+  // All re-notifies inbound listeners) is dropped rather than fanned out again, since every
+  // connection has already been notified of the first event.
+  EXPECT_CALL(*server_connection, onDrain(_)).Times(0);
+  handler_->onListenerDrain(listener_tag, Network::ConnectionDrainEvent{});
+
+  // Cleanup.
+  EXPECT_CALL(*access_log_, log(_, _));
+  const std::list<const Network::FilterChain*> filter_chains{filter_chain_.get()};
+  handler_->removeFilterChains(listener_tag, filter_chains, []() {});
+  dispatcher_.clearDeferredDeleteList();
+  EXPECT_CALL(dispatcher_, clearDeferredDeleteList());
+  EXPECT_CALL(*listener, onDestroy());
+  handler_.reset();
+}
+
+TEST_F(ConnectionHandlerTest, TcpListenerDrainWithoutConnections) {
+  auto listener = new NiceMock<DrainAwareMockListener>();
+  TestListener* test_listener = addListener(1, true, false, "test_listener", listener);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
+  EXPECT_EQ(0UL, handler_->numConnections());
+
+  // A reverse listener can have pending dials even before it accepts its first connection.
+  EXPECT_CALL(*listener, onDrain());
+  handler_->onListenerDrain(1, Network::ConnectionDrainEvent{});
+  handler_->onListenerDrain(1, Network::ConnectionDrainEvent{});
+}
+
+TEST_F(ConnectionHandlerTest, TcpListenerDrainAfterStop) {
+  auto listener = new NiceMock<DrainAwareMockListener>();
+  TestListener* test_listener = addListener(1, true, false, "test_listener", listener);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
+
+  EXPECT_CALL(*listener, onDrain()).Times(0);
+  EXPECT_CALL(*listener, onDestroy());
+  handler_->stopListeners(1, {});
+  handler_->onListenerDrain(1, Network::ConnectionDrainEvent{});
+}
+
 TEST_F(ConnectionHandlerTest, TcpListenerRemoveFilterChain) {
   InSequence s;
   uint64_t listener_tag = 1;
@@ -2348,7 +2949,7 @@ TEST_F(ConnectionHandlerTest, TcpListenerRemoveFilterChain) {
   auto listener = new NiceMock<Network::MockListener>();
   TestListener* test_listener =
       addListener(listener_tag, true, false, "test_listener", listener, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   Network::MockConnectionSocket* connection = new NiceMock<Network::MockConnectionSocket>();
   EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(filter_chain_.get()));
@@ -2395,7 +2996,7 @@ TEST_F(ConnectionHandlerTest, TcpListenerRemoveFilterChainCalledAfterListenerIsR
   auto listener = new NiceMock<Network::MockListener>();
   TestListener* test_listener =
       addListener(listener_tag, true, false, "test_listener", listener, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   Network::MockConnectionSocket* connection = new NiceMock<Network::MockConnectionSocket>();
   EXPECT_CALL(manager_, findFilterChain(_, _)).WillOnce(Return(filter_chain_.get()));
@@ -2456,7 +3057,7 @@ TEST_F(ConnectionHandlerTest, TcpListenerRemoveListener) {
   auto listener = new NiceMock<Network::MockListener>();
   TestListener* test_listener =
       addListener(1, true, false, "test_listener", listener, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   Network::MockConnectionSocket* connection = new NiceMock<Network::MockConnectionSocket>();
   EXPECT_CALL(*access_log_, log(_, _));
@@ -2488,7 +3089,7 @@ TEST_F(ConnectionHandlerTest, TcpListenerRemoveIpv6AnyAddressWithIpv4CompatListe
       new Network::Address::Ipv6Instance("::", 80, nullptr, false));
   TestListener* test_listener =
       addListener(1, true, false, "test_listener", listener, &listener_callbacks, any_address_ipv6);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   Network::MockConnectionSocket* connection = new NiceMock<Network::MockConnectionSocket>();
   EXPECT_CALL(*access_log_, log(_, _));
@@ -2517,7 +3118,7 @@ TEST_F(ConnectionHandlerTest, TcpListenerRemoveIpv4CompatAddressListener) {
       new Network::Address::Ipv6Instance("::FFFF:192.168.0.1", 80, nullptr, false));
   TestListener* test_listener =
       addListener(1, true, false, "test_listener", listener, &listener_callbacks, address_ipv6);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   Network::MockConnectionSocket* connection = new NiceMock<Network::MockConnectionSocket>();
   EXPECT_CALL(*access_log_, log(_, _));
@@ -2546,7 +3147,7 @@ TEST_F(ConnectionHandlerTest, TcpListenerRemoveWithBothIpv4AnyAndIpv6Any) {
       new Network::Address::Ipv6Instance("::", 80, nullptr, false));
   TestListener* test_listener =
       addListener(1, true, false, "test_listener", listener, &listener_callbacks, address_ipv6);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   Network::TcpListenerCallbacks* listener_callbacks2;
   auto listener2 = new NiceMock<Network::MockListener>();
@@ -2554,7 +3155,7 @@ TEST_F(ConnectionHandlerTest, TcpListenerRemoveWithBothIpv4AnyAndIpv6Any) {
       new Network::Address::Ipv4Instance("0.0.0.0", 80, nullptr));
   TestListener* test_listener2 =
       addListener(2, true, false, "test_listener2", listener2, &listener_callbacks2, address_ipv4);
-  handler_->addListener(absl::nullopt, *test_listener2, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener2, runtime_, random_);
 
   Network::MockConnectionSocket* connection = new NiceMock<Network::MockConnectionSocket>();
   EXPECT_CALL(*access_log_, log(_, _));
@@ -2592,7 +3193,7 @@ TEST_F(ConnectionHandlerTest, TcpListenerGlobalCxLimitReject) {
   auto listener = new NiceMock<Network::MockListener>();
   TestListener* test_listener =
       addListener(1, true, false, "test_listener", listener, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   listener_callbacks->onReject(Network::TcpListenerCallbacks::RejectCause::GlobalCxLimit);
 
@@ -2606,7 +3207,7 @@ TEST_F(ConnectionHandlerTest, TcpListenerOverloadActionReject) {
   auto listener = new NiceMock<Network::MockListener>();
   TestListener* test_listener =
       addListener(1, true, false, "test_listener", listener, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   listener_callbacks->onReject(Network::TcpListenerCallbacks::RejectCause::OverloadAction);
 
@@ -2621,18 +3222,18 @@ TEST_F(ConnectionHandlerTest, ListenerFilterWorks) {
   auto listener = new NiceMock<Network::MockListener>();
   TestListener* test_listener =
       addListener(1, true, false, "test_listener", listener, &listener_callbacks);
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
 
   auto all_matcher = std::make_shared<Network::MockListenerFilterMatcher>();
   auto* disabled_listener_filter = new Network::MockListenerFilter();
   auto* enabled_filter = new Network::MockListenerFilter();
   EXPECT_CALL(factory_, createListenerFilterChain(_))
-      .WillRepeatedly(Invoke([&](Network::ListenerFilterManager& manager) -> bool {
+      .WillRepeatedly([&](Network::ListenerFilterManager& manager) -> bool {
         manager.addAcceptFilter(all_matcher, Network::ListenerFilterPtr{disabled_listener_filter});
         manager.addAcceptFilter(listener_filter_matcher_,
                                 Network::ListenerFilterPtr{enabled_filter});
         return true;
-      }));
+      });
 
   // The all matcher matches any incoming traffic and disables the listener filter.
   EXPECT_CALL(*all_matcher, matches(_)).WillOnce(Return(true));
@@ -2660,17 +3261,105 @@ TEST_F(ConnectionHandlerTest, ShutdownUdpListener) {
   auto filter = std::make_unique<NiceMock<MockUpstreamUdpFilter>>(*this, dummy_callbacks);
 
   EXPECT_CALL(factory_, createUdpListenerFilterChain(_, _))
-      .WillOnce(Invoke([&](Network::UdpListenerFilterManager& udp_listener,
-                           Network::UdpReadFilterCallbacks&) -> bool {
+      .WillOnce([&](Network::UdpListenerFilterManager& udp_listener,
+                    Network::UdpReadFilterCallbacks&) -> bool {
         udp_listener.addReadFilter(std::move(filter));
         return true;
-      }));
+      });
   EXPECT_CALL(test_listener->socketFactory(), localAddress())
       .WillRepeatedly(ReturnRef(local_address_));
   EXPECT_CALL(dummy_callbacks.udp_listener_, onDestroy());
 
-  handler_->addListener(absl::nullopt, *test_listener, runtime_, random_);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
   handler_->stopListeners();
+}
+
+// Shutdown with a hot restart packet forwarding handler keeps the udp listener alive and
+// forwards packets of unregistered sessions instead of delivering them locally.
+TEST_F(ConnectionHandlerTest, HotRestartShutdownUdpListenerKeepsListening) {
+  Network::MockUdpReadFilterCallbacks dummy_callbacks;
+  auto listener = new NiceMock<MockUpstreamUdpListener>(*this);
+  TestListener* test_listener =
+      addListener(1, true, false, "test_listener", listener, nullptr, nullptr, nullptr, nullptr,
+                  Network::Socket::Type::Datagram, std::chrono::milliseconds(), false, nullptr);
+  auto filter = std::make_unique<NiceMock<MockUpstreamUdpFilter>>(*this, dummy_callbacks);
+  auto* filter_ptr = filter.get();
+
+  EXPECT_CALL(factory_, createUdpListenerFilterChain(_, _))
+      .WillOnce([&](Network::UdpListenerFilterManager& udp_listener,
+                    Network::UdpReadFilterCallbacks&) -> bool {
+        udp_listener.addReadFilter(std::move(filter));
+        return true;
+      });
+  EXPECT_CALL(test_listener->socketFactory(), localAddress())
+      .WillRepeatedly(ReturnRef(local_address_));
+  EXPECT_CALL(dummy_callbacks.udp_listener_, onDestroy());
+
+  Network::UdpListenerCallbacks* callbacks = nullptr;
+  auto udp_listener_worker_router = static_cast<Network::MockUdpListenerWorkerRouter*>(
+      test_listener->udp_listener_config_->listener_worker_router_map_
+          .find(local_address_->asString())
+          ->second.get());
+  EXPECT_CALL(*udp_listener_worker_router, registerWorkerForListener(_))
+      .WillOnce([&](Network::UdpListenerCallbacks& cb) {
+        EXPECT_CALL(*udp_listener_worker_router, unregisterWorkerForListener(_));
+        callbacks = &cb;
+      });
+
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
+
+  Network::MockNonDispatchedUdpPacketHandler packet_handler;
+  Network::ExtraShutdownListenerOptions options;
+  options.non_dispatched_udp_packet_handler_ = packet_handler;
+  handler_->stopListeners(1, options);
+
+  // A packet of an unregistered session is forwarded instead of being dropped by a shut down
+  // listener or delivered locally.
+  EXPECT_CALL(packet_handler, handle(0, _, _));
+  EXPECT_CALL(*filter_ptr, onData(_)).Times(0);
+  Network::UdpRecvData data;
+  data.addresses_.local_ = local_address_;
+  data.addresses_.peer_ = std::make_shared<Network::Address::Ipv4Instance>("127.0.0.2", 20000);
+  callbacks->onData(std::move(data));
+}
+
+TEST_F(ConnectionHandlerTest, WorkerId) {
+  EXPECT_EQ(handler_->workerId(), 0);
+  EXPECT_FALSE(MockConnectionHandlerImpl(dispatcher_, std::nullopt).workerId().has_value());
+}
+
+TEST_F(ConnectionHandlerTest, PerWorkerListenerStatsAreTagged) {
+  const auto tags_of = [](const Stats::Metric& metric) {
+    std::vector<std::pair<std::string, std::string>> tags;
+    for (const Stats::Tag& tag : metric.tags()) {
+      tags.emplace_back(tag.name_, tag.value_);
+    }
+    return tags;
+  };
+
+  handler_ = std::make_unique<MockConnectionHandlerImpl>(worker_dispatcher_, 1);
+  auto listener = new NiceMock<Network::MockListener>();
+  TestListener* test_listener = addListener(1, true, false, "test_listener", listener);
+  handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
+
+  const Stats::CounterSharedPtr cx_total =
+      TestUtility::findCounter(stats_store_, "worker_1.downstream_cx_total");
+  ASSERT_NE(cx_total, nullptr);
+  EXPECT_EQ("worker.downstream_cx_total", cx_total->tagExtractedName());
+  EXPECT_THAT(tags_of(*cx_total),
+              testing::UnorderedElementsAre(testing::Pair("envoy.worker_id", "1")));
+  const Stats::GaugeSharedPtr cx_active =
+      TestUtility::findGauge(stats_store_, "worker_1.downstream_cx_active");
+  ASSERT_NE(cx_active, nullptr);
+  EXPECT_EQ("worker.downstream_cx_active", cx_active->tagExtractedName());
+  EXPECT_THAT(tags_of(*cx_active),
+              testing::UnorderedElementsAre(testing::Pair("envoy.worker_id", "1")));
+
+  // The stats of the listener itself are untouched.
+  const Stats::CounterSharedPtr listener_cx_total =
+      TestUtility::findCounter(stats_store_, "downstream_cx_total");
+  ASSERT_NE(listener_cx_total, nullptr);
+  EXPECT_TRUE(listener_cx_total->tags().empty());
 }
 
 } // namespace

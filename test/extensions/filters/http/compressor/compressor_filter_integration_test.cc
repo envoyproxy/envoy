@@ -2,6 +2,7 @@
 #include "envoy/extensions/compression/brotli/compressor/v3/brotli.pb.h"
 #include "envoy/extensions/compression/gzip/compressor/v3/gzip.pb.h"
 #include "envoy/extensions/filters/http/compressor/v3/compressor.pb.h"
+#include "envoy/extensions/filters/http/router/v3/router.pb.h"
 
 #include "source/common/protobuf/protobuf.h"
 #include "source/extensions/compression/brotli/decompressor/brotli_decompressor_impl.h"
@@ -120,6 +121,53 @@ public:
     EXPECT_EQ(response->body(), std::string(content_length, 'a'));
   }
 
+  void doEmptyRequestAndResponseWithoutContentLength(bool with_trailers) {
+    setDownstreamProtocol(Http::CodecType::HTTP2);
+    setUpstreamProtocol(Http::CodecType::HTTP2);
+    initializeFullFilter();
+    Http::TestRequestHeaderMapImpl request_headers{{":method", "POST"},
+                                                   {":path", "/test"},
+                                                   {":scheme", "http"},
+                                                   {":authority", "host"},
+                                                   {"content-type", "application/json"},
+                                                   {"accept-encoding", "gzip"}};
+    auto encoder_decoder = codec_client_->startRequest(request_headers);
+    auto response = std::move(encoder_decoder.second);
+    if (with_trailers) {
+      codec_client_->sendTrailers(encoder_decoder.first,
+                                  Http::TestRequestTrailerMapImpl{{"x-test-trailer", "request"}});
+    } else {
+      Buffer::OwnedImpl empty;
+      codec_client_->sendData(encoder_decoder.first, empty, true);
+    }
+    waitForNextUpstreamRequest();
+    EXPECT_EQ(0, upstream_request_->bodyLength());
+    EXPECT_TRUE(
+        upstream_request_->headers().get(Http::CustomHeaders::get().ContentEncoding).empty());
+    if (with_trailers) {
+      ASSERT_NE(nullptr, upstream_request_->trailers());
+      EXPECT_THAT(*upstream_request_->trailers(), ContainsHeader("x-test-trailer", "request"));
+    }
+
+    upstream_request_->encodeHeaders(
+        Http::TestResponseHeaderMapImpl{{":status", "200"}, {"content-type", "application/json"}},
+        false);
+    if (with_trailers) {
+      upstream_request_->encodeTrailers(
+          Http::TestResponseTrailerMapImpl{{"x-test-trailer", "response"}});
+    } else {
+      upstream_request_->encodeData(0, true);
+    }
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    EXPECT_TRUE(response->headers().get(Http::CustomHeaders::get().ContentEncoding).empty());
+    EXPECT_TRUE(response->body().empty());
+    if (with_trailers) {
+      ASSERT_NE(nullptr, response->trailers());
+      EXPECT_THAT(*response->trailers(), ContainsHeader("x-test-trailer", "response"));
+    }
+  }
+
   const std::string full_config{R"EOF(
       name: compressor
       typed_config:
@@ -132,9 +180,9 @@ public:
               default_value: true
               runtime_key: foo_key
             min_content_length: 100
-            content_type:
-              - text/html
-              - application/json
+            content_type_matcher:
+              - exact: text/html
+              - exact: application/json
           uncompressible_response_codes:
             - 206
         request_direction_config:
@@ -143,9 +191,9 @@ public:
               default_value: true
               runtime_key: enable_requests
             min_content_length: 100
-            content_type:
-              - text/html
-              - application/json
+            content_type_matcher:
+              - exact: text/html
+              - exact: application/json
         compressor_library:
           name: testlib
           typed_config:
@@ -169,9 +217,9 @@ public:
               default_value: true
               runtime_key: foo_key
             min_content_length: 100
-            content_type:
-              - text/html
-              - application/json
+            content_type_matcher:
+              - exact: text/html
+              - exact: application/json
           uncompressible_response_codes:
             - 206
         request_direction_config:
@@ -180,9 +228,9 @@ public:
               default_value: true
               runtime_key: enable_requests
             min_content_length: 100
-            content_type:
-              - text/html
-              - application/json
+            content_type_matcher:
+              - exact: text/html
+              - exact: application/json
         compressor_library:
           name: testlib
           typed_config:
@@ -341,6 +389,40 @@ TEST_P(CompressorIntegrationTest, NotEnoughContentLength) {
   EXPECT_EQ("200", response->headers().getStatusValue());
   ASSERT_TRUE(response->headers().get(Http::CustomHeaders::get().ContentEncoding).empty());
   EXPECT_EQ(10U, response->body().size());
+}
+
+TEST_P(CompressorIntegrationTest, NonEmptyBodyWithoutContentLength) {
+  initializeFullFilter();
+  Http::TestRequestHeaderMapImpl request_headers{{":method", "POST"},
+                                                 {":path", "/test"},
+                                                 {":scheme", "http"},
+                                                 {":authority", "host"},
+                                                 {"content-type", "application/json"},
+                                                 {"accept-encoding", "gzip"}};
+  Http::TestResponseHeaderMapImpl response_headers{{":status", "200"},
+                                                   {"content-type", "application/json"}};
+  auto response = sendRequestAndWaitForResponse(request_headers, 128, response_headers, 128);
+  EXPECT_THAT(upstream_request_->headers(), ContainsHeader("content-encoding", "gzip"));
+  Extensions::Compression::Gzip::Decompressor::ZlibDecompressorImpl request_decompressor(
+      *stats_store_.rootScope(), "request", 4096, 100);
+  request_decompressor.init(window_bits);
+  Buffer::OwnedImpl compressed_request(upstream_request_->body());
+  Buffer::OwnedImpl decompressed_request;
+  request_decompressor.decompress(compressed_request, decompressed_request);
+  EXPECT_EQ(std::string(128, 'a'), decompressed_request.toString());
+  EXPECT_THAT(response->headers(), ContainsHeader("content-encoding", "gzip"));
+  Buffer::OwnedImpl compressed_response(response->body());
+  Buffer::OwnedImpl decompressed_response;
+  decompressor_.decompress(compressed_response, decompressed_response);
+  EXPECT_EQ(std::string(128, 'a'), decompressed_response.toString());
+}
+
+TEST_P(CompressorIntegrationTest, EmptyBodyWithoutContentLength) {
+  doEmptyRequestAndResponseWithoutContentLength(false);
+}
+
+TEST_P(CompressorIntegrationTest, EmptyBodyWithTrailersWithoutContentLength) {
+  doEmptyRequestAndResponseWithoutContentLength(true);
 }
 
 /**
@@ -516,9 +598,9 @@ TEST_P(CompressorIntegrationTest, PerRouteDisable) {
               enabled:
                 default_value: true
                 runtime_key: foo_key
-              content_type:
-                - text/html
-                - application/json
+              content_type_matcher:
+                - exact: text/html
+                - exact: application/json
       )EOF");
   } else {
     initializeFilter(R"EOF(
@@ -534,9 +616,9 @@ TEST_P(CompressorIntegrationTest, PerRouteDisable) {
                 enabled:
                   default_value: true
                   runtime_key: foo_key
-                content_type:
-                  - text/html
-                  - application/json
+                content_type_matcher:
+                  - exact: text/html
+                  - exact: application/json
         )EOF");
   }
   doRequestAndNoCompression(Http::TestRequestHeaderMapImpl{{":method", "GET"},
@@ -581,8 +663,8 @@ TEST_P(CompressorIntegrationTest, PerRouteEnable) {
               enabled:
                 default_value: false
                 runtime_key: foo_key
-              content_type:
-                - text/xml
+              content_type_matcher:
+                - exact: text/xml
       )EOF");
   } else {
     initializeFilter(R"EOF(
@@ -598,8 +680,8 @@ TEST_P(CompressorIntegrationTest, PerRouteEnable) {
             enabled:
               default_value: false
               runtime_key: foo_key
-            content_type:
-              - text/xml
+            content_type_matcher:
+              - exact: text/xml
     )EOF");
   }
 
@@ -629,7 +711,7 @@ TEST_P(CompressorIntegrationTest, PerRouteCompressorLibraryOverride) {
         compressor_lib->set_name("brotli");
         compressor_lib->mutable_typed_config()->set_type_url(
             "type.googleapis.com/envoy.extensions.compression.brotli.compressor.v3.Brotli");
-        compressor_lib->mutable_typed_config()->set_value("{}");
+        compressor_lib->mutable_typed_config()->set_value("");
 
         Any cfg_any;
         ASSERT_TRUE(cfg_any.PackFrom(per_route));
@@ -650,9 +732,9 @@ TEST_P(CompressorIntegrationTest, PerRouteCompressorLibraryOverride) {
             common_config:
               enabled:
                 default_value: true
-              content_type:
-                - text/html
-                - application/json
+              content_type_matcher:
+                - exact: text/html
+                - exact: application/json
     )EOF");
   } else {
     initializeFilter(R"EOF(
@@ -667,9 +749,9 @@ TEST_P(CompressorIntegrationTest, PerRouteCompressorLibraryOverride) {
             common_config:
               enabled:
                 default_value: true
-              content_type:
-                - text/html
-                - application/json
+              content_type_matcher:
+                - exact: text/html
+                - exact: application/json
     )EOF");
   }
 
@@ -901,6 +983,146 @@ TEST_P(CompressorIntegrationTestWithStatusHeader, EnvoyCompressionStatusCompress
                 .get(Http::Headers::get().EnvoyCompressionStatus)[0]
                 ->value()
                 .getStringView());
+}
+
+class CompressorUpstreamIntegrationTest
+    : public Event::SimulatedTimeSystem,
+      public HttpIntegrationTest,
+      public testing::TestWithParam<Network::Address::IpVersion> {
+public:
+  CompressorUpstreamIntegrationTest() : HttpIntegrationTest(Http::CodecType::HTTP1, GetParam()) {}
+
+  void SetUp() override { decompressor_.init(window_bits); }
+  void TearDown() override { cleanupUpstreamAndDownstream(); }
+
+  void addUpstreamCompressorFilter(const std::string& config_yaml) {
+    config_helper_.addConfigModifier(
+        [config_yaml](
+            envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+                hcm) -> void {
+          auto& router_filter = *hcm.mutable_http_filters()->rbegin();
+          ASSERT_EQ(router_filter.name(), "envoy.filters.http.router");
+          envoy::extensions::filters::http::router::v3::Router router_config;
+          if (router_filter.has_typed_config()) {
+            std::ignore = router_filter.typed_config().UnpackTo(&router_config);
+          }
+          auto* upstream_filter = router_config.add_upstream_http_filters();
+          TestUtility::loadFromYaml(config_yaml, *upstream_filter);
+
+          auto* codec_filter = router_config.add_upstream_http_filters();
+          codec_filter->set_name("envoy.filters.http.upstream_codec");
+          envoy::extensions::filters::http::upstream_codec::v3::UpstreamCodec codec_config;
+          std::ignore = codec_filter->mutable_typed_config()->PackFrom(codec_config);
+
+          std::ignore = router_filter.mutable_typed_config()->PackFrom(router_config);
+        });
+  }
+
+  void initializeFilter(const std::string& config_yaml) {
+    addUpstreamCompressorFilter(config_yaml);
+    initialize();
+    codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
+  }
+
+  const std::string default_upstream_config{R"EOF(
+    name: envoy.filters.http.compressor
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.compressor.v3.Compressor
+      compressor_library:
+        name: testlib
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip
+  )EOF"};
+
+  const std::string request_compression_config{R"EOF(
+    name: envoy.filters.http.compressor
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.compressor.v3.Compressor
+      request_direction_config:
+        common_config:
+          enabled:
+            default_value: true
+      compressor_library:
+        name: testlib
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip
+  )EOF"};
+
+  const uint64_t window_bits{15 | 16};
+  Stats::IsolatedStoreImpl stats_store_;
+  Extensions::Compression::Gzip::Decompressor::ZlibDecompressorImpl decompressor_{
+      *stats_store_.rootScope(), "test", 4096, 100};
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, CompressorUpstreamIntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+TEST_P(CompressorUpstreamIntegrationTest, UpstreamResponseCompression) {
+  initializeFilter(default_upstream_config);
+
+  Http::TestRequestHeaderMapImpl request_headers{{":method", "GET"},
+                                                 {":path", "/test/long/url"},
+                                                 {":scheme", "http"},
+                                                 {":authority", "host"},
+                                                 {"accept-encoding", "gzip"}};
+
+  Http::TestResponseHeaderMapImpl response_headers{
+      {":status", "200"}, {"content-length", "4400"}, {"content-type", "text/html"}};
+
+  const Buffer::OwnedImpl expected_response{std::string(4400, 'a')};
+
+  auto response = sendRequestAndWaitForResponse(request_headers, 0, response_headers, 4400);
+
+  EXPECT_TRUE(upstream_request_->complete());
+  EXPECT_EQ(0U, upstream_request_->bodyLength());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+
+  Http::HeaderMap::GetResult content_encoding =
+      response->headers().get(Http::CustomHeaders::get().ContentEncoding);
+  ASSERT_FALSE(content_encoding.empty());
+  EXPECT_EQ(Http::CustomHeaders::get().ContentEncodingValues.Gzip,
+            content_encoding[0]->value().getStringView());
+
+  Buffer::OwnedImpl decompressed_response{};
+  const Buffer::OwnedImpl compressed_response{response->body()};
+  decompressor_.decompress(compressed_response, decompressed_response);
+  ASSERT_EQ(4400, decompressed_response.length());
+  EXPECT_TRUE(TestUtility::buffersEqual(expected_response, decompressed_response));
+}
+
+TEST_P(CompressorUpstreamIntegrationTest, UpstreamRequestCompression) {
+  initializeFilter(request_compression_config);
+
+  Http::TestRequestHeaderMapImpl request_headers{{":method", "POST"},
+                                                 {":path", "/test/long/url"},
+                                                 {":scheme", "http"},
+                                                 {":authority", "host"},
+                                                 {"content-length", "1024"}};
+
+  Http::TestResponseHeaderMapImpl response_headers{
+      {":status", "200"}, {"content-length", "10"}, {"content-type", "text/html"}};
+
+  auto response = sendRequestAndWaitForResponse(request_headers, 1024, response_headers, 10);
+
+  EXPECT_TRUE(upstream_request_->complete());
+
+  EXPECT_EQ(Http::CustomHeaders::get().ContentEncodingValues.Gzip,
+            upstream_request_->headers()
+                .get(Http::CustomHeaders::get().ContentEncoding)[0]
+                ->value()
+                .getStringView());
+
+  const Buffer::OwnedImpl expected_request{std::string(1024, 'a')};
+  Buffer::OwnedImpl decompressed_request{};
+  const Buffer::OwnedImpl compressed_request{upstream_request_->body()};
+  decompressor_.decompress(compressed_request, decompressed_request);
+  ASSERT_EQ(1024, decompressed_request.length());
+  EXPECT_TRUE(TestUtility::buffersEqual(expected_request, decompressed_request));
+
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
 }
 
 } // namespace Envoy

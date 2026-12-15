@@ -23,6 +23,9 @@ TEST(ReleaseAssertDeathTest, AssertIncludesStackTrace) {
 #ifdef NDEBUG
   GTEST_SKIP() << "optimized build inlines functions so the stack trace won't be reliable";
 #endif
+#ifdef _WIN32
+  GTEST_SKIP() << "Windows inlines releaseAssertInAFunction even in debug builds.";
+#endif
 #if defined(__has_feature)
 #if __has_feature(memory_sanitizer)
   GTEST_SKIP() << "memory sanitizer build inlines functions so the stack trace won't be reliable";
@@ -90,6 +93,63 @@ TEST(EnvoyBugStackTrace, TestStackTrace) {
   st.capture();
   EXPECT_LOG_CONTAINS("error", "stacktrace for envoy bug", st.logStackTrace());
   EXPECT_LOG_CONTAINS("error", "#0 ", st.logStackTrace());
+}
+
+TEST(EnvoyBugStackTrace, TestStackTraceSingleEntry) {
+  const bool saved = Assert::EnvoyBugStackTrace::singleLine();
+  Assert::EnvoyBugStackTrace::setSingleLine(true);
+  Assert::EnvoyBugStackTrace st;
+  st.capture();
+  {
+    LogLevelSetter save_levels(spdlog::level::trace);
+    StartStopRecording recording(GetLogSink());
+    st.logStackTrace();
+    auto messages = recording.messages();
+    ASSERT_EQ(1, messages.size());
+    EXPECT_THAT(messages[0], testing::HasSubstr("stacktrace for envoy bug"));
+    EXPECT_THAT(messages[0], testing::HasSubstr("#0"));
+  }
+  Assert::EnvoyBugStackTrace::setSingleLine(saved);
+}
+
+TEST(EnvoyBugStackTrace, TestStackTraceSingleEntryWithMessage) {
+  const bool saved = Assert::EnvoyBugStackTrace::singleLine();
+  Assert::EnvoyBugStackTrace::setSingleLine(true);
+  Assert::EnvoyBugStackTrace st;
+  st.capture();
+  {
+    LogLevelSetter save_levels(spdlog::level::trace);
+    StartStopRecording recording(GetLogSink());
+    st.logStackTrace("envoy bug failure: some_condition. Details: something went wrong");
+    auto messages = recording.messages();
+    ASSERT_EQ(1, messages.size());
+    EXPECT_THAT(
+        messages[0],
+        testing::HasSubstr("envoy bug failure: some_condition. Details: something went wrong"));
+    EXPECT_THAT(messages[0], testing::HasSubstr("#0"));
+    EXPECT_THAT(messages[0], testing::Not(testing::HasSubstr("stacktrace for envoy bug")));
+  }
+  Assert::EnvoyBugStackTrace::setSingleLine(saved);
+}
+
+TEST(EnvoyBugDeathTest, SingleEntryIncludesMessage) {
+#if !defined(NDEBUG) && !defined(ENVOY_CONFIG_COVERAGE)
+  GTEST_SKIP() << "ENVOY_BUG aborts in debug mode, cannot verify log entry count";
+#endif
+  const bool saved = Assert::EnvoyBugStackTrace::singleLine();
+  Assert::EnvoyBugStackTrace::setSingleLine(true);
+  Assert::resetEnvoyBugCountersForTest();
+  auto envoy_bug_action_registration = Assert::addEnvoyBugFailureRecordAction([](const char*) {});
+  {
+    LogLevelSetter save_levels(spdlog::level::trace);
+    StartStopRecording recording(GetLogSink());
+    ENVOY_BUG(false, "test details");
+    auto messages = recording.messages();
+    ASSERT_EQ(1, messages.size());
+    EXPECT_THAT(messages[0], testing::HasSubstr("envoy bug failure: false. Details: test details"));
+    EXPECT_THAT(messages[0], testing::HasSubstr("#0"));
+  }
+  Assert::EnvoyBugStackTrace::setSingleLine(saved);
 }
 
 TEST(EnvoyBugDeathTest, VariousLogs) {

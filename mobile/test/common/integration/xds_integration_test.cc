@@ -31,10 +31,9 @@ void XdsIntegrationTest::initialize() {
   // For server TLS.
   Extensions::TransportSockets::Tls::forceRegisterServerContextFactoryImpl();
 
-  if (sotw_or_delta_ == Grpc::SotwOrDelta::UnifiedSotw ||
-      sotw_or_delta_ == Grpc::SotwOrDelta::UnifiedDelta) {
-    config_helper_.addRuntimeOverride("envoy.reloadable_features.unified_mux", "true");
-  }
+  const bool use_unified_mux = sotw_or_delta_ == Grpc::SotwOrDelta::UnifiedSotw ||
+                               sotw_or_delta_ == Grpc::SotwOrDelta::UnifiedDelta;
+  builder_.addRuntimeGuard("unified_mux", use_unified_mux);
 
   // xDS upstream is created separately in the test infra, and there's only one non-xDS cluster.
   setUpstreamCount(1);
@@ -88,9 +87,9 @@ XdsIntegrationTest::createSingleEndpointClusterConfig(const std::string& cluster
   // Set the protocol options.
   envoy::extensions::upstreams::http::v3::HttpProtocolOptions options;
   options.mutable_explicit_http_config()->mutable_http2_protocol_options();
-  (*config.mutable_typed_extension_protocol_options())
-      ["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
-          .PackFrom(options);
+  std::ignore = (*config.mutable_typed_extension_protocol_options())
+                    ["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
+                        .PackFrom(options);
   return config;
 }
 

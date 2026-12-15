@@ -9,6 +9,7 @@
 #include "source/common/signal/signal_action.h"
 
 #include "test/common/memory/memory_test_utility.h"
+#include "test/test_common/thread_factory_for_test.h"
 #include "test/test_common/utility.h"
 
 namespace Envoy {
@@ -70,6 +71,15 @@ public:
   }
   bool isAsyncSignalSafe() const override { return false; }
 };
+
+TEST(SignalsTest, SignalDescription) {
+  EXPECT_STREQ(SignalAction::signalDescription(SIGSEGV), "Segmentation fault");
+  EXPECT_STREQ(SignalAction::signalDescription(SIGBUS), "Bus error");
+  EXPECT_STREQ(SignalAction::signalDescription(SIGFPE), "Floating point exception");
+  EXPECT_STREQ(SignalAction::signalDescription(SIGILL), "Illegal instruction");
+  EXPECT_STREQ(SignalAction::signalDescription(SIGABRT), "Aborted");
+  EXPECT_STREQ(SignalAction::signalDescription(12345), "Unknown signal");
+}
 
 // Death tests that expect a particular output are disabled under address sanitizer.
 // The sanitizer does its own special signal handling and prints messages that are
@@ -203,7 +213,9 @@ TEST(SignalsDeathTest, IllegalStackAccessDeathTest) {
 
 TEST(Signals, LegalTest) {
   // Don't do anything wrong.
-  { SignalAction actions; }
+  {
+    SignalAction actions;
+  }
   // Nothing should happen...
 }
 

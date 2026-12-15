@@ -2,11 +2,15 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "envoy/common/pure.h"
 #include "envoy/stats/refcount_ptr.h"
 #include "envoy/stats/stats.h"
+
+#include "absl/strings/string_view.h"
 
 namespace Envoy {
 namespace Stats {
@@ -30,7 +34,7 @@ public:
    * version of the histogram).
    * @return An optional override for the number of bins.
    */
-  virtual absl::optional<uint32_t> bins(absl::string_view stat_name) const PURE;
+  virtual std::optional<uint32_t> bins(absl::string_view stat_name) const PURE;
 };
 
 using HistogramSettingsConstPtr = std::unique_ptr<const HistogramSettings>;
@@ -95,6 +99,22 @@ public:
   virtual double sampleSum() const PURE;
 
   /**
+   * Returns a lower bound of the minimum value during the period: the lower bound of the lowest
+   * non-empty bin of the histogram. It is never greater than the actual minimum, it is exact for
+   * values below 100 and it is otherwise at most one bin width (about 10% of the value) below it.
+   * Returns 0 if there are no values.
+   */
+  virtual double sampleMin() const PURE;
+
+  /**
+   * Returns an upper bound of the maximum value during the period: the largest integer the highest
+   * non-empty bin of the histogram can hold. It is never less than the actual maximum, it is exact
+   * for values below 100 and it is otherwise at most one bin width (about 10% of the value) above
+   * it. Returns 0 if there are no values.
+   */
+  virtual double sampleMax() const PURE;
+
+  /**
    * Returns the count of values which are out of the boundaries of the histogram bins.
    * I.e., the count of values in the (bound_of_last_bucket, +inf) bucket.
    */
@@ -121,6 +141,7 @@ public:
                  // anything.
     Unspecified, // Measured quantity does not require a unit, e.g. "items".
     Bytes,
+    Nanoseconds,
     Microseconds,
     Milliseconds,
     Percent, // A percent value stored as fixed-point, where the stored value is divided by

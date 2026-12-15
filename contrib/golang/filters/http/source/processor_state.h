@@ -101,8 +101,9 @@ public:
   }
   bool isProcessingHeader() { return filterState() == FilterState::ProcessingHeader; }
 
+  // Only safe on the worker thread: this dereferences the filter callbacks, which are owned by the
+  // stream. Code that may run on a Go thread must use Filter::isThreadSafe() instead.
   bool isThreadSafe() { return getFilterCallbacks()->dispatcher().isThreadSafe(); };
-  Event::Dispatcher& getDispatcher() { return getFilterCallbacks()->dispatcher(); }
 
   /* data buffer */
   // add data to state buffer
@@ -123,9 +124,11 @@ public:
     Buffer::OwnedImpl data_to_write;
     doDataList.moveOut(data_to_write);
 
-    ENVOY_LOG(debug, "golang filter injecting data to filter chain, end_stream: {}",
-              do_end_stream_);
-    injectDataToFilterChain(data_to_write, do_end_stream_);
+    // Data followed by trailers never ends the stream. do_end_stream_ is true while processing
+    // the trailers, when buffered data can still be pending.
+    const bool end_stream = do_end_stream_ && trailers == nullptr;
+    ENVOY_LOG(debug, "golang filter injecting data to filter chain, end_stream: {}", end_stream);
+    injectDataToFilterChain(data_to_write, end_stream);
   }
 
   void processHeader(bool end_stream) {
@@ -219,8 +222,8 @@ public:
     decoder_callbacks_->addDecodedData(data, is_streaming);
   }
 
-  void setUpstreamOverrideHost(std::pair<std::string, bool> host_and_strict) {
-    decoder_callbacks_->setUpstreamOverrideHost(host_and_strict);
+  void setUpstreamOverrideHost(Upstream::LoadBalancerContext::OverrideHost host_and_strict) {
+    decoder_callbacks_->setUpstreamOverrideHost(std::move(host_and_strict));
   }
 
 private:

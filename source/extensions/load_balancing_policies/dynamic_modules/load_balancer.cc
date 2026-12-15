@@ -1,5 +1,7 @@
 #include "source/extensions/load_balancing_policies/dynamic_modules/load_balancer.h"
 
+#include "source/common/common/cleanup.h"
+
 namespace Envoy {
 namespace Extensions {
 namespace LoadBalancingPolicies {
@@ -8,8 +10,7 @@ namespace DynamicModules {
 DynamicModuleLoadBalancer::DynamicModuleLoadBalancer(DynamicModuleLbConfigSharedPtr config,
                                                      const Upstream::PrioritySet& priority_set,
                                                      const std::string& cluster_name)
-    : config_(std::move(config)), priority_set_(priority_set), cluster_name_(cluster_name),
-      in_module_lb_(nullptr) {
+    : config_(std::move(config)), priority_set_(priority_set), cluster_name_(cluster_name) {
   // Create the in-module load balancer instance.
   in_module_lb_ = config_->on_lb_new_(config_->in_module_config_, this);
   if (in_module_lb_ == nullptr) {
@@ -22,10 +23,14 @@ DynamicModuleLoadBalancer::DynamicModuleLoadBalancer(DynamicModuleLbConfigShared
       [this](const Upstream::HostVector& hosts_added, const Upstream::HostVector& hosts_removed) {
         hosts_added_ = &hosts_added;
         hosts_removed_ = &hosts_removed;
+        in_callback_ = true;
+        Cleanup cleanup([this]() {
+          in_callback_ = false;
+          hosts_added_ = nullptr;
+          hosts_removed_ = nullptr;
+        });
         config_->on_host_membership_update_(this, in_module_lb_, hosts_added.size(),
                                             hosts_removed.size());
-        hosts_added_ = nullptr;
-        hosts_removed_ = nullptr;
       });
 }
 
@@ -38,10 +43,12 @@ DynamicModuleLoadBalancer::~DynamicModuleLoadBalancer() {
 
 Upstream::HostSelectionResponse
 DynamicModuleLoadBalancer::chooseHost(Upstream::LoadBalancerContext* context) {
-  if (in_module_lb_ == nullptr) {
+  if (in_module_lb_ == nullptr || in_callback_) {
     return {nullptr};
   }
 
+  in_callback_ = true;
+  Cleanup cleanup([this]() { in_callback_ = false; });
   // Call the module's chooseHost function.
   uint32_t priority = 0;
   uint32_t host_index = 0;
@@ -80,10 +87,10 @@ DynamicModuleLoadBalancer::lifetimeCallbacks() {
   return {};
 }
 
-absl::optional<Upstream::SelectedPoolAndConnection>
+std::optional<Upstream::SelectedPoolAndConnection>
 DynamicModuleLoadBalancer::selectExistingConnection(Upstream::LoadBalancerContext*,
                                                     const Upstream::Host&, std::vector<uint8_t>&) {
-  return absl::nullopt;
+  return std::nullopt;
 }
 
 bool DynamicModuleLoadBalancer::setHostData(uint32_t priority, size_t index, uintptr_t data) {

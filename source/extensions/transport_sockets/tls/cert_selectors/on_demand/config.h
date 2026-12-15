@@ -10,6 +10,7 @@
 #include "source/common/ssl/tls_certificate_config_impl.h"
 #include "source/common/tls/client_context_impl.h"
 #include "source/common/tls/server_context_impl.h"
+#include "source/extensions/transport_sockets/tls/cert_selectors/common/async_context.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -29,12 +30,6 @@ struct CertSelectionStats {
 };
 using CertSelectionStatsSharedPtr = std::shared_ptr<CertSelectionStats>;
 
-class AsyncContext;
-using AsyncContextConstSharedPtr = std::shared_ptr<const AsyncContext>;
-using AsyncContextFactory = absl::AnyInvocable<AsyncContextConstSharedPtr(
-    Stats::Scope&, Server::Configuration::ServerFactoryContext&, const Ssl::TlsCertificateConfig&,
-    absl::Status&)>;
-
 using ConfigProto =
     envoy::extensions::transport_sockets::tls::cert_selectors::on_demand_secret::v3::Config;
 using UpdateCb = std::function<absl::Status(absl::string_view, const Ssl::TlsCertificateConfig&)>;
@@ -46,14 +41,14 @@ public:
                      Server::Configuration::ServerFactoryContext& factory_context,
                      const envoy::config::core::v3::ConfigSource& config_source,
                      OptRef<Init::Manager> init_manager, UpdateCb update_cb, RemoveCb remove_cb);
-  const absl::optional<Ssl::TlsCertificateConfigImpl>& certConfig() const { return cert_config_; }
+  const std::optional<Ssl::TlsCertificateConfigImpl>& certConfig() const { return cert_config_; }
 
 private:
   absl::Status loadCert();
 
   Server::Configuration::ServerFactoryContext& factory_context_;
   const std::string cert_name_;
-  absl::optional<Ssl::TlsCertificateConfigImpl> cert_config_;
+  std::optional<Ssl::TlsCertificateConfigImpl> cert_config_;
   const Secret::TlsCertificateConfigProviderSharedPtr cert_provider_;
   UpdateCb update_cb_;
   const Common::CallbackHandlePtr update_cb_handle_;
@@ -61,71 +56,6 @@ private:
   const Common::CallbackHandlePtr remove_cb_handle_;
 };
 using AsyncContextConfigConstPtr = std::unique_ptr<AsyncContextConfig>;
-
-class AsyncContext {
-public:
-  virtual ~AsyncContext() = default;
-
-  explicit AsyncContext(Stats::Scope& scope) : scope_(scope.createScope("")) {}
-
-  /**
-   * @return OCSP policy for the certificate, only needed by the server TLS context.
-   */
-  virtual Ssl::ServerContextConfig::OcspStaplePolicy ocspStaplePolicy() const PURE;
-
-  /**
-   * @return the low-level TLS context stored in this context.
-   */
-  virtual const Ssl::TlsContext& tlsContext() const PURE;
-
-  /**
-   * @return certificate-specific stats scope.
-   */
-  Stats::Scope& certScope() const { return *scope_; }
-
-private:
-  Stats::ScopeSharedPtr scope_;
-};
-
-class ServerAsyncContext : public AsyncContext,
-                           public Extensions::TransportSockets::Tls::ServerContextImpl {
-public:
-  ServerAsyncContext(Stats::Scope& scope,
-                     Server::Configuration::ServerFactoryContext& factory_context,
-                     const Ssl::ServerContextConfig& tls_config,
-                     const Ssl::TlsCertificateConfig& cert_config, absl::Status& creation_status)
-      : AsyncContext(scope),
-        ServerContextImpl(
-            certScope(), tls_config,
-            std::vector<std::reference_wrapper<const Ssl::TlsCertificateConfig>>{cert_config},
-            false, factory_context, /** used by quic */ nullptr, creation_status) {}
-
-  Ssl::ServerContextConfig::OcspStaplePolicy ocspStaplePolicy() const override {
-    return ocsp_staple_policy_;
-  }
-  const Ssl::TlsContext& tlsContext() const override;
-};
-
-class ClientAsyncContext : public AsyncContext,
-                           public Extensions::TransportSockets::Tls::ClientContextImpl {
-public:
-  ClientAsyncContext(Stats::Scope& scope,
-                     Server::Configuration::ServerFactoryContext& factory_context,
-                     const Ssl::ClientContextConfig& tls_config,
-                     const Ssl::TlsCertificateConfig& cert_config, absl::Status& creation_status)
-      : AsyncContext(scope),
-        ClientContextImpl(
-            certScope(), tls_config,
-            std::vector<std::reference_wrapper<const Ssl::TlsCertificateConfig>>{cert_config},
-            false, factory_context, creation_status) {}
-
-  Ssl::ServerContextConfig::OcspStaplePolicy ocspStaplePolicy() const override {
-    // This is unused but we must return something.
-    return Ssl::ServerContextConfig::OcspStaplePolicy::LenientStapling;
-  }
-
-  const Ssl::TlsContext& tlsContext() const override;
-};
 
 class Handle : public Ssl::SelectionHandle {
 public:
@@ -200,7 +130,7 @@ public:
   /**
    * Retrieve the thread local certificate.
    */
-  absl::optional<AsyncContextConstSharedPtr> getContext(absl::string_view secret_name) const;
+  std::optional<AsyncContextConstSharedPtr> getContext(absl::string_view secret_name) const;
 
   /**
    * Start fetching the certificate via a subscription.

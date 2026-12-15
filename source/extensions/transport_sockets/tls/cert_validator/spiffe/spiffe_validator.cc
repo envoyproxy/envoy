@@ -20,8 +20,9 @@
 #include "source/common/config/utility.h"
 #include "source/common/json/json_loader.h"
 #include "source/common/protobuf/message_validator_impl.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/symbol_table.h"
-#include "source/common/tls/aws_lc_compat.h"
+#include "source/common/tls/cert_validator/default_validator.h"
 #include "source/common/tls/cert_validator/factory.h"
 #include "source/common/tls/stats.h"
 #include "source/common/tls/utility.h"
@@ -92,7 +93,7 @@ parseTrustBundles(absl::string_view trust_bundle_mapping_str) {
                 return false;
               }
               const auto& certs = key->getStringArray("x5c");
-              if (!certs.ok() || (*certs).size() == 0) {
+              if (!certs.ok() || (*certs).empty()) {
                 parsing_status = absl::InvalidArgumentError(fmt::format(
                     "missing or empty 'x5c' field found in keys for domain: '{}'", domain_name));
                 return false;
@@ -141,18 +142,15 @@ parseTrustBundles(absl::string_view trust_bundle_mapping_str) {
 SINGLETON_MANAGER_REGISTRATION(spiffe_trust_bundles);
 
 SPIFFEValidator::SPIFFEValidator(const Envoy::Ssl::CertificateValidationContextConfig* config,
-                                 SslStats& stats,
+                                 const SPIFFEConfig& message, SslStats& stats,
                                  Server::Configuration::CommonFactoryContext& context,
                                  Stats::Scope& scope, absl::Status& creation_status)
-    : stats_(stats), time_source_(context.timeSource()) {
+    : allow_optional_client_certificate_(message.allow_optional_client_certificate()),
+      stats_(stats), time_source_(context.timeSource()) {
   ASSERT(config != nullptr);
+  ca_cert_name_ = config->caCertName();
   allow_expired_certificate_ = config->allowExpiredCertificate();
-
-  SPIFFEConfig message;
-  SET_AND_RETURN_IF_NOT_OK(Config::Utility::translateOpaqueConfig(
-                               config->customValidatorConfig().value().typed_config(),
-                               ProtobufMessage::getStrictValidationVisitor(), message),
-                           creation_status);
+  suppress_client_ca_list_ = config->suppressClientCaList();
 
   if (!config->subjectAltNameMatchers().empty()) {
     for (const auto& matcher : config->subjectAltNameMatchers()) {
@@ -162,7 +160,10 @@ SPIFFEValidator::SPIFFEValidator(const Envoy::Ssl::CertificateValidationContextC
         // SAN types. See the discussion: https://github.com/envoyproxy/envoy/issues/15392
         // TODO(pradeepcrao): Throw an exception when a non-URI matcher is encountered after the
         // deprecated field match_subject_alt_names is removed
-        subject_alt_name_matchers_.emplace_back(createStringSanMatcher(matcher, context));
+        auto status_or_matcher = createStringSanMatcher(matcher, context);
+        SET_AND_RETURN_IF_NOT_OK(status_or_matcher.status(), creation_status);
+
+        subject_alt_name_matchers_.emplace_back(std::move(*status_or_matcher));
       }
     }
   }
@@ -179,13 +180,21 @@ SPIFFEValidator::SPIFFEValidator(const Envoy::Ssl::CertificateValidationContextC
     auto provider_status = bundle_map_->getOrCreate(message.trust_bundles());
     SET_AND_RETURN_IF_NOT_OK(provider_status.status(), creation_status);
     bundle_provider_ = *std::move(provider_status);
-    initializeCertExpirationStats(scope, config->caCertName());
+    initializeCertExpirationStats(scope);
     return;
   }
 
   // User configured "trust_domains", not "trust_bundles"
   spiffe_data_ = std::make_shared<SpiffeData>();
   spiffe_data_->trust_bundle_stores_.reserve(message.trust_domains().size());
+  // Trust bundles are parsed through a process-wide cache so that identical PEM
+  // content - the common case when many trust domains or many clusters reference
+  // the same bundle - is parsed and materialized in memory only once. Each entry
+  // is shared with every other cert validator using the same content, including
+  // the default validator.
+  std::shared_ptr<CaCertCache> ca_cert_cache = getCaCertCache(context.singletonManager());
+  const bool reject_empty_trust_bundle = Runtime::runtimeFeatureEnabled(
+      "envoy.reloadable_features.spiffe_validator_reject_empty_trust_bundle");
   for (auto& domain : message.trust_domains()) {
     if (auto it = spiffe_data_->trust_bundle_stores_.find(domain.name());
         it != spiffe_data_->trust_bundle_stores_.end()) {
@@ -200,52 +209,100 @@ SPIFFEValidator::SPIFFEValidator(const Envoy::Ssl::CertificateValidationContextC
 
     auto cert = Config::DataSource::read(domain.trust_bundle(), true, config->api());
     SET_AND_RETURN_IF_NOT_OK(cert.status(), creation_status);
-    bssl::UniquePtr<BIO> bio(BIO_new_mem_buf(const_cast<char*>(cert->data()), cert->size()));
-    RELEASE_ASSERT(bio != nullptr, "");
-    bssl::UniquePtr<STACK_OF(X509_INFO)> list(
-        PEM_X509_INFO_read_bio(bio.get(), nullptr, nullptr, nullptr));
-    if (list == nullptr || sk_X509_INFO_num(list.get()) == 0) {
-      creation_status = absl::InvalidArgumentError(
-          absl::StrCat("Failed to load trusted CA certificate for ", domain.name()));
-      return;
+
+    absl::StatusOr<CaCertListSharedPtr> ca_cert_list = ca_cert_cache->getOrCreate(
+        *cert, [&]() { return parseCaCertList(*cert, domain.trust_bundle().filename()); });
+    if (!ca_cert_list.ok()) {
+      // The cache rejects a bundle that cannot be parsed as well as one that
+      // parses but carries no certificate, and reports both with a path-based
+      // message. Keep reporting the trust domain instead, which is what
+      // identifies the offending entry in a SPIFFE configuration.
+      if (reject_empty_trust_bundle) {
+        creation_status = absl::InvalidArgumentError(
+            absl::StrCat("Failed to load trusted CA certificate for ", domain.name()));
+        return;
+      }
+      // Legacy behavior, retained until the runtime guard above is removed: a
+      // bundle holding PEM objects but no certificate (for example only a CRL)
+      // was accepted and produced a trust bundle store with no trust anchors, so
+      // every handshake for this trust domain failed at verification time
+      // instead of the configuration being rejected here.
+      bssl::UniquePtr<BIO> bio(BIO_new_mem_buf(const_cast<char*>(cert->data()), cert->size()));
+      RELEASE_ASSERT(bio != nullptr, "");
+      bssl::UniquePtr<STACK_OF(X509_INFO)> list(
+          PEM_X509_INFO_read_bio(bio.get(), nullptr, nullptr, nullptr));
+      if (list == nullptr || sk_X509_INFO_num(list.get()) == 0) {
+        creation_status = absl::InvalidArgumentError(
+            absl::StrCat("Failed to load trusted CA certificate for ", domain.name()));
+        return;
+      }
+      // The cache only fails with a non-empty list when no certificate parsed
+      // out of it, so there is nothing but CRLs to load here.
+      auto legacy_store = X509StorePtr(X509_STORE_new());
+      bool legacy_has_crl = false;
+      for (const X509_INFO* item : list.get()) {
+        if (item->crl) {
+          legacy_has_crl = true;
+          X509_STORE_add_crl(legacy_store.get(), item->crl);
+        }
+      }
+      if (legacy_has_crl) {
+        X509_STORE_set_flags(legacy_store.get(), X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
+      }
+      spiffe_data_->trust_bundle_stores_[domain.name()][domain.workload_trust_domain()] =
+          std::move(legacy_store);
+      continue;
     }
 
     auto store = X509StorePtr(X509_STORE_new());
-    bool has_crl = false;
     bool ca_loaded = false;
-    for (const X509_INFO* item : list.get()) {
-      if (item->x509) {
-        X509_STORE_add_cert(store.get(), item->x509);
-        spiffe_data_->ca_certs_.push_back(bssl::UniquePtr<X509>(item->x509));
-        X509_up_ref(item->x509);
-        if (!ca_loaded) {
-          // TODO: With the current interface, we cannot return the multiple
-          // cert information on getCaCertInformation method.
-          // So temporarily we return the first CA's info here.
-          ca_loaded = true;
-          ca_file_name_ = absl::StrCat(domain.name(), ": ",
-                                       domain.trust_bundle().filename().empty()
-                                           ? "<inline>"
-                                           : domain.trust_bundle().filename());
-        }
-      }
-
-      if (item->crl) {
-        has_crl = true;
-        X509_STORE_add_crl(store.get(), item->crl);
+    for (const auto& ca_cert : (*ca_cert_list)->certs) {
+      // X509_STORE_add_cert takes its own reference, so the shared certificate
+      // stays valid for this store's lifetime independently of the cache.
+      X509_STORE_add_cert(store.get(), ca_cert.get());
+      spiffe_data_->ca_certs_.push_back(bssl::UpRef(ca_cert));
+      if (!ca_loaded) {
+        // TODO: With the current interface, we cannot return the multiple
+        // cert information on getCaCertInformation method.
+        // So temporarily we return the first CA's info here.
+        ca_loaded = true;
+        ca_file_name_ = absl::StrCat(domain.name(), ": ",
+                                     domain.trust_bundle().filename().empty()
+                                         ? "<inline>"
+                                         : domain.trust_bundle().filename());
       }
     }
-    if (has_crl) {
+
+    // A trust bundle is allowed to carry CRLs alongside the certificates.
+    for (const auto& crl : (*ca_cert_list)->crls) {
+      X509_STORE_add_crl(store.get(), crl.get());
+    }
+    if (!(*ca_cert_list)->crls.empty()) {
       X509_STORE_set_flags(store.get(), X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
     }
+
+    spiffe_data_->ca_cert_lists_.push_back(*std::move(ca_cert_list));
     spiffe_data_->trust_bundle_stores_[domain.name()][domain.workload_trust_domain()] =
         std::move(store);
   }
 
-  initializeCertExpirationStats(scope, config->caCertName());
+  initializeCertExpirationStats(scope);
 }
 
-absl::Status SPIFFEValidator::addClientValidationContext(SSL_CTX* ctx, bool) {
+absl::Status SPIFFEValidator::addClientValidationContext(SSL_CTX* ctx, bool require_client_cert) {
+  require_client_certificate_ = !allow_optional_client_certificate_ || require_client_cert;
+  if (!require_client_certificate_) {
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+  }
+
+  // When suppressed, CAs are still used for validation (loaded via the trust bundle
+  // in initializeSslContexts) but their names are not advertised in the TLS
+  // CertificateRequest. Skip building the name stack entirely — this is the common
+  // case for deployments with very large CA sets.
+  if (suppress_client_ca_list_) {
+    return absl::OkStatus();
+  }
+
   // Use a generic lambda to be compatible with BoringSSL before and after
   // https://boringssl-review.googlesource.com/c/boringssl/+/56190
   bssl::UniquePtr<STACK_OF(X509_NAME)> list(
@@ -282,6 +339,23 @@ void SPIFFEValidator::updateDigestForSessionId(bssl::ScopedEVP_MD_CTX& md,
     rc = EVP_DigestUpdate(md.get(), hash_buffer, hash_length);
     RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
   }
+  // Only hash when the flag is enabled, so session IDs for existing deployments
+  // (where the flag defaults to false) stay byte-identical to pre-feature behavior.
+  if (suppress_client_ca_list_) {
+    bool suppress = true;
+    rc = EVP_DigestUpdate(md.get(), &suppress, sizeof(suppress));
+    RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+  }
+  // Hash the effective requirement so anonymous sessions cannot resume where certificates are
+  // required. Keep the digest unchanged for existing deployments that have not opted in.
+  if (allow_optional_client_certificate_) {
+    constexpr absl::string_view option = "allow_optional_client_certificate";
+    rc = EVP_DigestUpdate(md.get(), option.data(), option.size());
+    RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+    rc = EVP_DigestUpdate(md.get(), &require_client_certificate_,
+                          sizeof(require_client_certificate_));
+    RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+  }
 }
 
 absl::StatusOr<int> SPIFFEValidator::initializeSslContexts(std::vector<SSL_CTX*>, bool,
@@ -289,11 +363,10 @@ absl::StatusOr<int> SPIFFEValidator::initializeSslContexts(std::vector<SSL_CTX*>
   return SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
 }
 
-bool SPIFFEValidator::verifyCertChainUsingTrustBundleStore(X509& leaf_cert,
-                                                           STACK_OF(X509)* cert_chain,
-                                                           X509_VERIFY_PARAM* verify_param,
-                                                           absl::string_view workload_trust_domain,
-                                                           std::string& error_details) {
+bool SPIFFEValidator::verifyCertChainUsingTrustBundleStore(
+    X509& leaf_cert, STACK_OF(X509)* cert_chain, X509_VERIFY_PARAM* verify_param,
+    absl::string_view workload_trust_domain, absl::Span<const std::string> verify_san_list,
+    std::string& error_details, std::vector<bssl::UniquePtr<X509>>& validated_chain) {
   if (!SPIFFEValidator::certificatePrecheck(&leaf_cert)) {
     error_details = "verify cert failed: cert precheck";
     stats_.fail_verify_error_.inc();
@@ -326,13 +399,35 @@ bool SPIFFEValidator::verifyCertChainUsingTrustBundleStore(X509& leaf_cert,
     return false;
   }
 
-  // Do SAN matching.
-  const bool san_match = subject_alt_name_matchers_.empty() ? true : matchSubjectAltName(leaf_cert);
-  if (!san_match) {
-    error_details = "verify cert failed: SAN match";
-    stats_.fail_verify_san_.inc();
+  // Capture the validated chain built by X509_verify_cert.
+  STACK_OF(X509)* verified_chain = X509_STORE_CTX_get0_chain(new_store_ctx.get());
+  if (verified_chain != nullptr) {
+    for (size_t i = 0; i < sk_X509_num(verified_chain); i++) {
+      X509* cert = sk_X509_value(verified_chain, i);
+      validated_chain.emplace_back(bssl::UpRef(cert));
+    }
   }
-  return san_match;
+
+  // Do SAN matching.
+  if (!verify_san_list.empty()) {
+    bool san_match = DefaultCertValidator::verifySubjectAltName(&leaf_cert, verify_san_list);
+    if (!san_match) {
+      error_details =
+          absl::StrCat("verify cert failed: URI SAN peer identity mismatches, expected SANs: ",
+                       absl::StrJoin(verify_san_list, ", "));
+      stats_.fail_verify_san_.inc();
+      return false;
+    }
+  }
+  if (!subject_alt_name_matchers_.empty()) {
+    bool san_match = matchSubjectAltName(leaf_cert);
+    if (!san_match) {
+      error_details = "verify cert failed: SAN match";
+      stats_.fail_verify_san_.inc();
+      return false;
+    }
+  }
+  return true;
 }
 
 constexpr absl::string_view WorkloadTrustDomainKey =
@@ -346,11 +441,12 @@ ValidationResults SPIFFEValidator::doVerifyCertChain(
   if (sk_X509_num(&cert_chain) == 0) {
     stats_.fail_verify_error_.inc();
     return {ValidationResults::ValidationStatus::Failed,
-            Envoy::Ssl::ClientValidationStatus::NotValidated, absl::nullopt,
+            Envoy::Ssl::ClientValidationStatus::NotValidated, std::nullopt,
             "verify cert failed: empty cert chain"};
   }
   X509* leaf_cert = sk_X509_value(&cert_chain, 0);
   const Router::StringAccessor* obj = nullptr;
+  absl::Span<const std::string> verify_san_list;
   if (is_server) {
     if (auto* cb = validation_context.callbacks; cb) {
       const StreamInfo::StreamInfo& info = cb->connection().streamInfo();
@@ -364,17 +460,23 @@ ValidationResults SPIFFEValidator::doVerifyCertChain(
           break;
         }
       }
+      if (Runtime::runtimeFeatureEnabled(
+              "envoy.reloadable_features.spiffe_validator_use_upstream_subject_alt_names")) {
+        verify_san_list = transport_socket_options->verifySubjectAltNameListOverride();
+      }
     }
   }
   absl::string_view workload_trust_domain = obj ? obj->asString() : "";
   std::string error_details;
+  std::vector<bssl::UniquePtr<X509>> validated_chain;
   bool verified = verifyCertChainUsingTrustBundleStore(
-      *leaf_cert, &cert_chain, SSL_CTX_get0_param(&ssl_ctx), workload_trust_domain, error_details);
+      *leaf_cert, &cert_chain, SSL_CTX_get0_param(&ssl_ctx), workload_trust_domain, verify_san_list,
+      error_details, validated_chain);
   return verified ? ValidationResults{ValidationResults::ValidationStatus::Successful,
-                                      Envoy::Ssl::ClientValidationStatus::Validated, absl::nullopt,
-                                      absl::nullopt}
+                                      Envoy::Ssl::ClientValidationStatus::Validated, std::nullopt,
+                                      std::nullopt, std::move(validated_chain)}
                   : ValidationResults{ValidationResults::ValidationStatus::Failed,
-                                      Envoy::Ssl::ClientValidationStatus::Failed, absl::nullopt,
+                                      Envoy::Ssl::ClientValidationStatus::Failed, std::nullopt,
                                       error_details};
 }
 
@@ -458,37 +560,38 @@ std::string SPIFFEValidator::extractTrustDomain(const std::string& san) {
   return "";
 }
 
-void SPIFFEValidator::initializeCertExpirationStats(Stats::Scope& scope,
-                                                    const std::string& cert_name) {
+std::string SPIFFEValidator::caCertName(size_t idx) const {
+  // The underscore between the name and the index avoids collisions.
+  return absl::StrCat(ca_cert_name_, "_", idx);
+}
+
+void SPIFFEValidator::initializeCertExpirationStats(Stats::Scope& scope) {
   // TODO(peterl328): Due to current interface, we only receive one cert name.
   // Since we may have multiple certificates here, we will use the provided cert name and append
   // an index to it. Assumes the order in the ca_certs_ vector doesn't change.
-  int idx = 0;
+  size_t idx = 0;
   OptRef<SpiffeData> spiffe_data = getSpiffeData();
   if (!spiffe_data) {
     return;
   }
   for (bssl::UniquePtr<X509>& cert : spiffe_data->ca_certs_) {
-    // Add underscore between cert name and index to avoid collisions
-    std::string cert_name_with_idx = absl::StrCat(cert_name, "_", idx);
-
-    Stats::Gauge& expiration_gauge = createCertificateExpirationGauge(scope, cert_name_with_idx);
+    Stats::Gauge& expiration_gauge = createCertificateExpirationGauge(scope, caCertName(idx));
     expiration_gauge.set(Utility::getExpirationUnixTime(cert.get()).count());
 
     idx++;
   }
 }
 
-absl::optional<uint32_t> SPIFFEValidator::daysUntilFirstCertExpires() const {
+std::optional<uint32_t> SPIFFEValidator::daysUntilFirstCertExpires() const {
   auto spiffe_data = getSpiffeData();
   if (spiffe_data->ca_certs_.empty()) {
-    return absl::make_optional(std::numeric_limits<uint32_t>::max());
+    return std::make_optional(std::numeric_limits<uint32_t>::max());
   }
-  absl::optional<uint32_t> ret = absl::make_optional(std::numeric_limits<uint32_t>::max());
+  std::optional<uint32_t> ret = std::make_optional(std::numeric_limits<uint32_t>::max());
   for (auto& cert : spiffe_data->ca_certs_) {
-    const absl::optional<uint32_t> tmp = Utility::getDaysUntilExpiration(cert.get(), time_source_);
+    const std::optional<uint32_t> tmp = Utility::getDaysUntilExpiration(cert.get(), time_source_);
     if (!tmp.has_value()) {
-      return absl::nullopt;
+      return std::nullopt;
     } else if (tmp.value() < ret.value()) {
       ret = tmp;
     }
@@ -496,15 +599,14 @@ absl::optional<uint32_t> SPIFFEValidator::daysUntilFirstCertExpires() const {
   return ret;
 }
 
-Envoy::Ssl::CertificateDetailsPtr SPIFFEValidator::getCaCertInformation() const {
+std::vector<Envoy::Ssl::CertificateDetailsPtr> SPIFFEValidator::getCaCertInformation() const {
   auto spiffe_data = getSpiffeData();
-  if (spiffe_data->ca_certs_.empty()) {
-    return nullptr;
+  std::vector<Envoy::Ssl::CertificateDetailsPtr> ca_details;
+  for (const auto& cert : spiffe_data->ca_certs_) {
+    ca_details.push_back(Utility::certificateDetails(cert.get(), getCaFileName(), time_source_));
+    ca_details.back()->set_name(caCertName(ca_details.size() - 1));
   }
-  // TODO(mathetake): With the current interface, we cannot pass the multiple cert information.
-  // So temporarily we return the first CA's info here.
-  return Utility::certificateDetails(spiffe_data->ca_certs_[0].get(), getCaFileName(),
-                                     time_source_);
+  return ca_details;
 };
 
 class SPIFFEValidatorFactory : public CertValidatorFactory {
@@ -513,9 +615,14 @@ public:
   createCertValidator(const Envoy::Ssl::CertificateValidationContextConfig* config, SslStats& stats,
                       Server::Configuration::CommonFactoryContext& context,
                       Stats::Scope& scope) override {
+    ASSERT(config != nullptr);
+    SPIFFEConfig message;
+    RETURN_IF_NOT_OK(Config::Utility::translateOpaqueConfig(
+        config->customValidatorConfig().value().typed_config(),
+        ProtobufMessage::getStrictValidationVisitor(), message));
     absl::Status creation_status = absl::OkStatus();
     auto validator =
-        std::make_unique<SPIFFEValidator>(config, stats, context, scope, creation_status);
+        std::make_unique<SPIFFEValidator>(config, message, stats, context, scope, creation_status);
     RETURN_IF_NOT_OK(creation_status);
     return validator;
   }

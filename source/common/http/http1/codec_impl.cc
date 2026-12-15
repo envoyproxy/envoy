@@ -25,6 +25,7 @@
 #include "source/common/http/http1/legacy_parser_impl.h"
 #include "source/common/http/utility.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/common/websocket/handshake.h"
 
 #include "absl/container/fixed_array.h"
 #include "absl/strings/ascii.h"
@@ -41,6 +42,7 @@ struct Http1ResponseCodeDetailValues {
   const absl::string_view HeadersTooLarge = "http1.headers_too_large";
   const absl::string_view HttpCodecError = "http1.codec_error";
   const absl::string_view InvalidCharacters = "http1.invalid_characters";
+  const absl::string_view ObsoleteLineFolding = "http1.obsolete_line_folding";
   const absl::string_view ConnectionHeaderSanitization = "http1.connection_header_rejected";
   const absl::string_view InvalidUrl = "http1.invalid_url";
   const absl::string_view InvalidTransferEncoding = "http1.invalid_transfer_encoding";
@@ -51,6 +53,7 @@ struct Http1ResponseCodeDetailValues {
   const absl::string_view ChunkedContentLength = "http1.content_length_and_chunked_not_allowed";
   const absl::string_view HttpsInPlaintext = "http1.https_url_on_plaintext_connection";
   const absl::string_view InvalidScheme = "http1.invalid_scheme";
+  const absl::string_view InvalidWebsocketHandshake = "http1.invalid_websocket_handshake";
 };
 
 struct Http1HeaderTypesValues {
@@ -91,6 +94,12 @@ StatefulHeaderKeyFormatterPtr statefulFormatterFromSettings(const Http::Http1Set
   return nullptr;
 }
 
+bool hasValidWebsocketHandshake(const ResponseHeaderMap& headers, absl::string_view websocket_key) {
+  const auto accept_headers = headers.get(Http::Headers::get().SecWebSocketAccept);
+  return Utility::isWebSocketUpgradeRequest(headers) && accept_headers.size() == 1 &&
+         accept_headers[0]->value().getStringView() == WebSocket::computeAccept(websocket_key);
+}
+
 constexpr size_t CRLF_SIZE = 2;
 
 } // namespace
@@ -104,9 +113,7 @@ static constexpr absl::string_view COLON_SPACE = ": ";
 
 StreamEncoderImpl::StreamEncoderImpl(ConnectionImpl& connection,
                                      StreamInfo::BytesMeterSharedPtr&& bytes_meter)
-    : connection_(connection), disable_chunk_encoding_(false), chunk_encoding_(true),
-      connect_request_(false), is_tcp_tunneling_(false), is_response_to_head_request_(false),
-      is_response_to_connect_request_(false), bytes_meter_(std::move(bytes_meter)) {
+    : connection_(connection), bytes_meter_(std::move(bytes_meter)) {
   if (!bytes_meter_) {
     bytes_meter_ = std::make_shared<StreamInfo::BytesMeter>();
   }
@@ -143,8 +150,9 @@ void ResponseEncoderImpl::encode1xxHeaders(const ResponseHeaderMap& headers) {
 }
 
 void StreamEncoderImpl::encodeHeadersBase(const RequestOrResponseHeaderMap& headers,
-                                          absl::optional<uint64_t> status, bool end_stream,
-                                          bool bodiless_request) {
+                                          std::optional<uint64_t> status, bool end_stream,
+                                          bool bodiless_request,
+                                          absl::string_view generated_websocket_key) {
   HeaderKeyFormatterOptConstRef formatter(headers.formatter());
   if (!formatter.has_value()) {
     formatter = connection_.formatter();
@@ -171,6 +179,10 @@ void StreamEncoderImpl::encodeHeadersBase(const RequestOrResponseHeaderMap& head
 
         return HeaderMap::Iterate::Continue;
       });
+
+  if (!generated_websocket_key.empty()) {
+    encodeFormattedHeader(header_values.SecWebSocketKey.get(), generated_websocket_key, formatter);
+  }
 
   if (headers.ContentLength()) {
     saw_content_length = true;
@@ -439,7 +451,7 @@ void ResponseEncoderImpl::encodeHeaders(const ResponseHeaderMap& headers, bool e
     is_response_to_connect_request_ = false;
   }
 
-  encodeHeadersBase(headers, absl::make_optional<uint64_t>(numeric_status), end_stream, false);
+  encodeHeadersBase(headers, std::make_optional<uint64_t>(numeric_status), end_stream, false, {});
 }
 
 static constexpr absl::string_view REQUEST_POSTFIX = " HTTP/1.1\r\n";
@@ -456,15 +468,15 @@ Status RequestEncoderImpl::encodeHeaders(const RequestHeaderMap& headers, bool e
   RETURN_IF_ERROR(HeaderUtility::checkValidRequestHeaders(headers));
 #endif
 
-  const HeaderEntry* method = headers.Method();
-  const HeaderEntry* path = headers.Path();
-  const HeaderEntry* host = headers.Host();
+  const absl::string_view method = headers.getMethodValue();
+  const absl::string_view path = headers.getPathValue();
+  const absl::string_view host = headers.getHostValue();
   bool is_connect = HeaderUtility::isConnect(headers);
   const Http::HeaderValues& header_values = Http::Headers::get();
 
-  if (method->value() == header_values.MethodValues.Head) {
+  if (method == header_values.MethodValues.Head) {
     head_request_ = true;
-  } else if (method->value() == header_values.MethodValues.Connect) {
+  } else if (method == header_values.MethodValues.Connect) {
     disableChunkEncoding();
     connection_.connection().enableHalfClose(true);
     connect_request_ = true;
@@ -476,6 +488,15 @@ Status RequestEncoderImpl::encodeHeaders(const RequestHeaderMap& headers, bool e
     // protocol stream. This will likely cause the server to disconnect, since it will be unable to
     // parse the protocol.
     disableChunkEncoding();
+
+    // RFC 6455 requires a Sec-WebSocket-Key on HTTP/1.1 upgrades, but requests may arrive without
+    // one, e.g. when converted from an RFC 8441 extended CONNECT (which has no key).
+    if (Utility::isWebSocketUpgradeRequest(headers) &&
+        headers.get(header_values.SecWebSocketKey).empty() &&
+        Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.http1_synthesize_websocket_key")) {
+      generated_websocket_key_ = WebSocket::generateKey();
+    }
   }
 
   if (connection_.sendFullyQualifiedUrl() && !is_connect) {
@@ -484,32 +505,21 @@ Status RequestEncoderImpl::encodeHeaders(const RequestHeaderMap& headers, bool e
       return absl::InvalidArgumentError(
           absl::StrCat("missing required header: ", Envoy::Http::Headers::get().Scheme.get()));
     }
-    if (!host) {
+    if (headers.Host() == nullptr) {
       return absl::InvalidArgumentError(
-          absl::StrCat("missing required header: ", Envoy::Http::Headers::get().Host.get()));
+          absl::StrCat("missing required header: ", header_values.Host.get()));
     }
-    ASSERT(path);
-    ASSERT(host);
 
-    std::string url = absl::StrCat(scheme->value().getStringView(), "://",
-                                   host->value().getStringView(), path->value().getStringView());
+    std::string url = absl::StrCat(scheme->value().getStringView(), "://", host, path);
     ENVOY_CONN_LOG(trace, "Sending fully qualified URL: {}", connection_.connection(), url);
-    connection_.buffer().addFragments(
-        {method->value().getStringView(), SPACE, url, REQUEST_POSTFIX});
+    connection_.buffer().addFragments({method, SPACE, url, REQUEST_POSTFIX});
   } else {
-    absl::string_view host_or_path_view;
-    if (is_connect) {
-      host_or_path_view = host->value().getStringView();
-    } else {
-      host_or_path_view = path->value().getStringView();
-    }
-
-    connection_.buffer().addFragments(
-        {method->value().getStringView(), SPACE, host_or_path_view, REQUEST_POSTFIX});
+    const absl::string_view host_or_path_view = is_connect ? host : path;
+    connection_.buffer().addFragments({method, SPACE, host_or_path_view, REQUEST_POSTFIX});
   }
 
-  encodeHeadersBase(headers, absl::nullopt, end_stream,
-                    HeaderUtility::requestShouldHaveNoBody(headers));
+  encodeHeadersBase(headers, std::nullopt, end_stream,
+                    HeaderUtility::requestShouldHaveNoBody(headers), generated_websocket_key_);
   return okStatus();
 }
 
@@ -535,11 +545,10 @@ ConnectionImpl::ConnectionImpl(Network::Connection& connection, CodecStats& stat
                                uint32_t max_headers_kb, const uint32_t max_headers_count)
     : connection_(connection), stats_(stats), codec_settings_(settings),
       encode_only_header_key_formatter_(encodeOnlyFormatterFromSettings(settings)),
-      processing_trailers_(false), handling_upgrade_(false), reset_stream_called_(false),
-      deferred_end_stream_headers_(false), dispatching_(false), max_headers_kb_(max_headers_kb),
-      max_headers_count_(max_headers_count) {
+      max_headers_kb_(max_headers_kb), max_headers_count_(max_headers_count) {
   parser_ = std::make_unique<BalsaParser>(type, this, max_headers_kb_ * 1024, enableTrailers(),
-                                          codec_settings_.allow_custom_methods_);
+                                          codec_settings_.allow_custom_methods_,
+                                          codec_settings_.reject_obsolete_line_folding_);
 }
 
 Status ConnectionImpl::completeCurrentHeader() {
@@ -720,6 +729,8 @@ Envoy::StatusOr<size_t> ConnectionImpl::dispatchSlice(const char* slice, size_t 
       error = Http1ResponseCodeDetails::get().HeadersTooLarge;
     } else if (parser_->errorMessage() == "header value contains invalid chars") {
       error = Http1ResponseCodeDetails::get().InvalidCharacters;
+    } else if (parser_->errorMessage() == "obsolete line folding") {
+      error = Http1ResponseCodeDetails::get().ObsoleteLineFolding;
     }
 
     RETURN_IF_ERROR(sendProtocolError(error));
@@ -1061,7 +1072,7 @@ void ClientConnectionImpl::dumpAdditionalState(std::ostream& os, int indent_leve
   os << spaces << "Dumping corresponding downstream request:";
   if (pending_response_.has_value()) {
     os << '\n';
-    const ResponseDecoder* decoder = pending_response_.value().decoder_;
+    const ResponseDecoder* decoder = pending_response_.value().decoder_handle_->get().ptr();
     DUMP_DETAILS(decoder);
   } else {
     os << " null\n";
@@ -1250,7 +1261,11 @@ Envoy::StatusOr<CallbackResult> ServerConnectionImpl::onHeadersCompleteBase() {
     if (parser_->isChunked() ||
         (parser_->contentLength().has_value() && parser_->contentLength().value() > 0) ||
         handling_upgrade_) {
-      active_request_->request_decoder_->decodeHeaders(std::move(headers), false);
+      RequestDecoder* decoder = active_request_->request_decoder_handle_->get().ptr();
+      ENVOY_BUG(decoder != nullptr, "RequestDecoder is null in onHeadersCompleteBase");
+      if (decoder) {
+        decoder->decodeHeaders(std::move(headers), false);
+      }
 
       // If the connection has been closed (or is closing) after decoding headers, pause the parser
       // so we return control to the caller.
@@ -1269,7 +1284,8 @@ Status ServerConnectionImpl::onMessageBeginBase() {
   if (!resetStreamCalled()) {
     ASSERT(active_request_ == nullptr);
     active_request_ = std::make_unique<ActiveRequest>(*this, std::move(bytes_meter_before_stream_));
-    active_request_->request_decoder_ = &callbacks_.newStream(active_request_->response_encoder_);
+    active_request_->request_decoder_handle_ =
+        callbacks_.newStream(active_request_->response_encoder_).getRequestDecoderHandle();
 
     // Check for pipelined request flood as we prepare to accept a new request.
     // Parse errors that happen prior to onMessageBegin result in stream termination, it is not
@@ -1293,7 +1309,11 @@ void ServerConnectionImpl::onBody(Buffer::Instance& data) {
   ASSERT(!deferred_end_stream_headers_);
   if (active_request_) {
     ENVOY_CONN_LOG(trace, "body size={}", connection_, data.length());
-    active_request_->request_decoder_->decodeData(data, false);
+    RequestDecoder* decoder = active_request_->request_decoder_handle_->get().ptr();
+    ENVOY_BUG(decoder != nullptr, "RequestDecoder is null in onBody");
+    if (decoder) {
+      decoder->decodeData(data, false);
+    }
   }
 }
 
@@ -1329,19 +1349,25 @@ CallbackResult ServerConnectionImpl::onMessageCompleteBase() {
   if (active_request_) {
 
     // The request_decoder should be non-null after we've called the newStream on callbacks.
-    ASSERT(active_request_->request_decoder_);
+    RequestDecoder* decoder = active_request_->request_decoder_handle_->get().ptr();
+    ENVOY_BUG(decoder != nullptr, "request_decoder_handle_ is null in onMessageCompleteBase");
     active_request_->remote_complete_ = true;
 
     if (deferred_end_stream_headers_) {
-      active_request_->request_decoder_->decodeHeaders(
-          std::move(absl::get<RequestHeaderMapPtr>(headers_or_trailers_)), true);
+      if (decoder) {
+        decoder->decodeHeaders(std::move(absl::get<RequestHeaderMapPtr>(headers_or_trailers_)),
+                               true);
+      }
       deferred_end_stream_headers_ = false;
     } else if (processing_trailers_) {
-      active_request_->request_decoder_->decodeTrailers(
-          std::move(absl::get<RequestTrailerMapPtr>(headers_or_trailers_)));
+      if (decoder) {
+        decoder->decodeTrailers(std::move(absl::get<RequestTrailerMapPtr>(headers_or_trailers_)));
+      }
     } else {
       Buffer::OwnedImpl buffer;
-      active_request_->request_decoder_->decodeData(buffer, true);
+      if (decoder) {
+        decoder->decodeData(buffer, true);
+      }
     }
 
     // Reset to ensure no information from one requests persists to the next.
@@ -1386,8 +1412,12 @@ Status ServerConnectionImpl::sendProtocolError(absl::string_view details) {
 
   active_request_->response_encoder_.setDetails(details);
   if (!active_request_->response_encoder_.startedResponse()) {
-    active_request_->request_decoder_->sendLocalReply(
-        error_code_, CodeUtility::toString(error_code_), nullptr, absl::nullopt, details);
+    RequestDecoder* decoder = active_request_->request_decoder_handle_->get().ptr();
+    ENVOY_BUG(decoder != nullptr, "RequestDecoder is null in sendProtocolError");
+    if (decoder) {
+      decoder->sendLocalReply(error_code_, CodeUtility::toString(error_code_), nullptr,
+                              std::nullopt, details);
+    }
   }
   return okStatus();
 }
@@ -1447,7 +1477,7 @@ void ServerConnectionImpl::ActiveRequest::dumpState(std::ostream& os, int indent
 
 ClientConnectionImpl::ClientConnectionImpl(Network::Connection& connection, CodecStats& stats,
                                            ConnectionCallbacks&, const Http1Settings& settings,
-                                           absl::optional<uint16_t> max_response_headers_kb,
+                                           std::optional<uint16_t> max_response_headers_kb,
                                            const uint32_t max_response_headers_count,
                                            bool passing_through_proxy)
     : ConnectionImpl(connection, stats, settings, MessageType::Response,
@@ -1457,9 +1487,7 @@ ClientConnectionImpl::ClientConnectionImpl(Network::Connection& connection, Code
           [&]() -> void { this->onBelowLowWatermark(); },
           [&]() -> void { this->onAboveHighWatermark(); },
           []() -> void { /* TODO(adisuissa): handle overflow watermark */ })),
-      passing_through_proxy_(passing_through_proxy),
-      force_reset_on_premature_upstream_half_close_(Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.allow_multiplexed_upstream_half_close")) {
+      passing_through_proxy_(passing_through_proxy) {
   owned_output_buffer_->setWatermarks(connection.bufferLimit());
   // Inform parent
   output_buffer_ = owned_output_buffer_.get();
@@ -1487,7 +1515,8 @@ RequestEncoder& ClientConnectionImpl::newStream(ResponseDecoder& response_decode
 
   ASSERT(!pending_response_.has_value());
   ASSERT(pending_response_done_);
-  pending_response_.emplace(*this, std::move(bytes_meter_before_stream_), &response_decoder);
+  pending_response_.emplace(*this, std::move(bytes_meter_before_stream_),
+                            response_decoder.createResponseDecoderHandle());
   pending_response_done_ = false;
   return pending_response_.value().encoder_;
 }
@@ -1515,6 +1544,19 @@ Envoy::StatusOr<CallbackResult> ClientConnectionImpl::onHeadersCompleteBase() {
     auto& headers = absl::get<ResponseHeaderMapPtr>(headers_or_trailers_);
     ENVOY_CONN_LOG(trace, "Client: onHeadersComplete size={}", connection_, headers->size());
     headers->setStatus(enumToInt(parser_->statusCode()));
+
+    const absl::string_view generated_websocket_key =
+        pending_response_.value().encoder_.generatedWebsocketKey();
+    if (!generated_websocket_key.empty() &&
+        parser_->statusCode() == Http::Code::SwitchingProtocols) {
+      if (!hasValidWebsocketHandshake(*headers, generated_websocket_key)) {
+        RETURN_IF_ERROR(
+            sendProtocolError(Http1ResponseCodeDetails::get().InvalidWebsocketHandshake));
+        return codecProtocolError("http/1.1 protocol error: invalid websocket handshake");
+      }
+      // The accept is derived from a key the downstream never sent, so it must not be forwarded.
+      headers->remove(Http::Headers::get().SecWebSocketAccept);
+    }
 
     if (parser_->statusCode() >= Http::Code::OK &&
         parser_->statusCode() < Http::Code::MultipleChoices &&
@@ -1544,12 +1586,16 @@ Envoy::StatusOr<CallbackResult> ClientConnectionImpl::onHeadersCompleteBase() {
       }
     }
 
-    if (HeaderUtility::isSpecial1xx(*headers)) {
-      pending_response_.value().decoder_->decode1xxHeaders(std::move(headers));
-    } else if (cannotHaveBody() && !handling_upgrade_) {
-      deferred_end_stream_headers_ = true;
-    } else {
-      pending_response_.value().decoder_->decodeHeaders(std::move(headers), false);
+    ResponseDecoder* decoder = pending_response_.value().decoder_handle_->get().ptr();
+    ENVOY_BUG(decoder != nullptr, "ResponseDecoder is null in onHeadersCompleteBase");
+    if (decoder) {
+      if (HeaderUtility::isSpecial1xx(*headers)) {
+        decoder->decode1xxHeaders(std::move(headers));
+      } else if (cannotHaveBody() && !handling_upgrade_) {
+        deferred_end_stream_headers_ = true;
+      } else {
+        decoder->decodeHeaders(std::move(headers), false);
+      }
     }
 
     // http-parser treats 1xx headers as their own complete response. Swallow the spurious
@@ -1580,7 +1626,11 @@ void ClientConnectionImpl::onBody(Buffer::Instance& data) {
   ASSERT(!deferred_end_stream_headers_);
   if (pending_response_.has_value()) {
     ASSERT(!pending_response_done_);
-    pending_response_.value().decoder_->decodeData(data, false);
+    ResponseDecoder* decoder = pending_response_.value().decoder_handle_->get().ptr();
+    ENVOY_BUG(decoder != nullptr, "ResponseDecoder is null in onBody");
+    if (decoder) {
+      decoder->decodeData(data, false);
+    }
   }
 }
 
@@ -1598,26 +1648,19 @@ CallbackResult ClientConnectionImpl::onMessageCompleteBase() {
     // be reset just yet. Preserve the state in pending_response_done_ instead.
     pending_response_done_ = true;
 
-    if (deferred_end_stream_headers_) {
-      response.decoder_->decodeHeaders(
-          std::move(absl::get<ResponseHeaderMapPtr>(headers_or_trailers_)), true);
-      deferred_end_stream_headers_ = false;
-    } else if (processing_trailers_) {
-      response.decoder_->decodeTrailers(
-          std::move(absl::get<ResponseTrailerMapPtr>(headers_or_trailers_)));
-    } else {
-      Buffer::OwnedImpl buffer;
-      response.decoder_->decodeData(buffer, true);
-    }
-
-    if (force_reset_on_premature_upstream_half_close_ && !encode_complete_) {
-      // H/1 connections are always reset if upstream is done before downstream.
-      // When the allow_multiplexed_upstream_half_close is enabled the router filter does not
-      // reset streams where upstream half closed before downstream. In this case the H/1 codec
-      // has to reset the stream.
-      ENVOY_CONN_LOG(trace, "Resetting stream due to premature H/1 upstream close.", connection_);
-      response.encoder_.runResetCallbacks(StreamResetReason::Http1PrematureUpstreamHalfClose,
-                                          absl::string_view());
+    ResponseDecoder* decoder = response.decoder_handle_->get().ptr();
+    ENVOY_BUG(decoder != nullptr, "ResponseDecoder is null in onMessageCompleteBase");
+    if (decoder) {
+      if (deferred_end_stream_headers_) {
+        decoder->decodeHeaders(std::move(absl::get<ResponseHeaderMapPtr>(headers_or_trailers_)),
+                               true);
+        deferred_end_stream_headers_ = false;
+      } else if (processing_trailers_) {
+        decoder->decodeTrailers(std::move(absl::get<ResponseTrailerMapPtr>(headers_or_trailers_)));
+      } else {
+        Buffer::OwnedImpl buffer;
+        decoder->decodeData(buffer, true);
+      }
     }
 
     // Reset to ensure no information from one requests persists to the next.
@@ -1632,7 +1675,8 @@ CallbackResult ClientConnectionImpl::onMessageCompleteBase() {
 void ClientConnectionImpl::onResetStream(StreamResetReason reason) {
   // Only raise reset if we did not already dispatch a complete response.
   if (pending_response_.has_value() && !pending_response_done_) {
-    pending_response_.value().encoder_.runResetCallbacks(reason, absl::string_view());
+    pending_response_.value().encoder_.runResetCallbacks(
+        reason, Utility::connectionResetDetails(connection_, reason));
     pending_response_done_ = true;
     pending_response_.reset();
   }

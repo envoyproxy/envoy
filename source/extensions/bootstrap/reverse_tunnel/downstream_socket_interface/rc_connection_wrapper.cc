@@ -1,15 +1,12 @@
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/rc_connection_wrapper.h"
 
+#include <optional>
+
 #include "envoy/network/address.h"
 #include "envoy/network/connection.h"
 
-#include "source/common/buffer/buffer_impl.h"
+#include "source/common/common/assert.h"
 #include "source/common/common/logger.h"
-#include "source/common/http/header_map_impl.h"
-#include "source/common/http/utility.h"
-#include "source/common/network/address_impl.h"
-#include "source/common/network/connection_socket_impl.h"
-#include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_connection_io_handle.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_tunnel_initiator_extension.h"
 
@@ -25,7 +22,7 @@ RCConnectionWrapper::RCConnectionWrapper(ReverseConnectionIOHandle& parent,
                                          const std::string& cluster_name)
     : parent_(parent), connection_(std::move(connection)), host_(std::move(host)),
       cluster_name_(cluster_name) {
-  ENVOY_LOG(debug, "RCConnectionWrapper: Using HTTP handshake for reverse connections");
+  ENVOY_LOG(debug, "RCConnectionWrapper: created for reverse connections");
 }
 
 // RCConnectionWrapper destructor implementation.
@@ -37,171 +34,180 @@ RCConnectionWrapper::~RCConnectionWrapper() {
 }
 
 void RCConnectionWrapper::onEvent(Network::ConnectionEvent event) {
-  if (event == Network::ConnectionEvent::RemoteClose) {
-    if (!connection_) {
-      ENVOY_LOG(debug, "RCConnectionWrapper: connection is null, skipping event handling");
-      return;
-    }
-
-    // Store connection info before it gets invalidated.
-    const std::string connectionKey =
-        connection_->connectionInfoProvider().localAddress()->asString();
-    const uint64_t connectionId = connection_->id();
-
-    ENVOY_LOG(debug, "RCConnectionWrapper: connection: {}, found connection {} remote closed",
-              connectionId, connectionKey);
-
-    // Don't call shutdown() here as it may cause cleanup during event processing
-    // Instead, just notify parent of closure.
-    parent_.onConnectionDone("Connection closed", this, true);
+  // Any close before the handshake completes is terminal for this attempt. A successful handshake
+  // removes these callbacks, so a close seen here always means the peer or local stack dropped the
+  // connection first.
+  if (event != Network::ConnectionEvent::RemoteClose &&
+      event != Network::ConnectionEvent::LocalClose) {
+    return;
   }
+  // The parent already handled this attempt's terminal outcome and dropped the wrapper.
+  if (handshake_terminal_) {
+    return;
+  }
+  if (!connection_) {
+    ENVOY_LOG(debug, "RCConnectionWrapper: connection is null, skipping event handling");
+    return;
+  }
+
+  // Store connection info before it gets invalidated.
+  const std::string connection_key =
+      connection_->connectionInfoProvider().localAddress()->asString();
+  const uint64_t connection_id = connection_->id();
+
+  ENVOY_LOG(debug, "RCConnectionWrapper: connection: {}, connection {} closed before handshake",
+            connection_id, connection_key);
+
+  // Do not call shutdown() here, as that may trigger cleanup during event processing. Notify the
+  // parent instead, which treats the premature close as a terminal handshake failure.
+  disarmHandshakeTimer();
+  parent_.onConnectionDone(HandshakeOutcome::failure("Connection closed"), this, true);
 }
 
-// SimpleConnReadFilter::onData implementation.
-Network::FilterStatus SimpleConnReadFilter::onData(Buffer::Instance& buffer, bool end_stream) {
-  if (parent_ == nullptr) {
-    return Network::FilterStatus::StopIteration;
+Network::FilterStatus SimpleConnReadFilter::onData(Buffer::Instance& buffer, bool) {
+  if (parent_ != nullptr) {
+    parent_->onHandshakeData(buffer);
   }
-
-  // Cast parent_ back to RCConnectionWrapper.
-  RCConnectionWrapper* wrapper = static_cast<RCConnectionWrapper*>(parent_);
-
-  wrapper->dispatchHttp1(buffer);
-  UNREFERENCED_PARAMETER(end_stream);
   return Network::FilterStatus::StopIteration;
 }
 
-std::string RCConnectionWrapper::connect(const std::string& src_tenant_id,
-                                         const std::string& src_cluster_id,
-                                         const std::string& src_node_id) {
+absl::Status RCConnectionWrapper::connect(const std::string& src_tenant_id,
+                                          const std::string& src_cluster_id,
+                                          const std::string& src_node_id,
+                                          std::optional<int64_t> initiation_time_ms) {
+  src_tenant_id_ = src_tenant_id;
+  src_cluster_id_ = src_cluster_id;
+  src_node_id_ = src_node_id;
+
   // Register connection callbacks.
   ENVOY_LOG(debug, "RCConnectionWrapper: connection: {}, adding connection callbacks",
             connection_->id());
   connection_->addConnectionCallbacks(*this);
   connection_->connect();
 
-  // Use HTTP handshake.
   ENVOY_LOG(debug,
             "RCConnectionWrapper: connection: {}, sending reverse connection creation "
             "request through HTTP",
             connection_->id());
 
-  // Create HTTP/1 codec to parse the response.
-  Http::Http1Settings http1_settings = host_->cluster().httpProtocolOptions().http1Settings();
-  http1_client_codec_ = std::make_unique<Http::Http1::ClientConnectionImpl>(
-      *connection_, host_->cluster().http1CodecStats(), *this, http1_settings,
-      host_->cluster().maxResponseHeadersKb(), host_->cluster().maxResponseHeadersCount());
-  http1_parse_connection_ = http1_client_codec_.get();
-
-  // Add a tiny read filter to feed bytes into the codec for response parsing.
-  connection_->addReadFilter(Network::ReadFilterSharedPtr{new SimpleConnReadFilter(this)});
-
-  // Build HTTP handshake headers with identifiers.
-  absl::string_view tenant_id = src_tenant_id;
-  absl::string_view cluster_id = src_cluster_id;
-  absl::string_view node_id = src_node_id;
-  std::string host_value;
-  const auto& remote_address = connection_->connectionInfoProvider().remoteAddress();
-  // This is used when reverse connections need to be established through a HTTP proxy.
-  // The reverse connection listener connects to an internal cluster, to which an
-  // internal listener listens. This internal listener has tunneling configuration
-  // to tcp proxy the reverse connection requests over HTTP/1 CONNECT to the remote
-  // proxy.
-  if (remote_address->type() == Network::Address::Type::EnvoyInternal) {
-    const auto& internal_address =
-        std::dynamic_pointer_cast<const Network::Address::EnvoyInternalInstance>(remote_address);
-    ENVOY_LOG(debug,
-              "RCConnectionWrapper: connection: {}, remote address is internal "
-              "listener {}, using endpoint ID in host header",
-              connection_->id(), internal_address->envoyInternalAddress()->addressId());
-    host_value = internal_address->envoyInternalAddress()->endpointId();
-  } else {
-    host_value = remote_address->asString();
-    ENVOY_LOG(debug,
-              "RCConnectionWrapper: connection: {}, remote address is external, "
-              "using address as host header",
-              connection_->id());
-  }
-  const Http::LowerCaseString& node_hdr =
-      ::Envoy::Extensions::Bootstrap::ReverseConnection::reverseTunnelNodeIdHeader();
-  const Http::LowerCaseString& cluster_hdr =
-      ::Envoy::Extensions::Bootstrap::ReverseConnection::reverseTunnelClusterIdHeader();
-  const Http::LowerCaseString& tenant_hdr =
-      ::Envoy::Extensions::Bootstrap::ReverseConnection::reverseTunnelTenantIdHeader();
-  const Http::LowerCaseString& upstream_cluster_hdr =
-      ::Envoy::Extensions::Bootstrap::ReverseConnection::reverseTunnelUpstreamClusterNameHeader();
-
-  auto headers = Http::createHeaderMap<Http::RequestHeaderMapImpl>(
-      {{Http::Headers::get().Method, Http::Headers::get().MethodValues.Get},
-       {Http::Headers::get().Path, parent_.requestPath()},
-       {Http::Headers::get().Host, host_value}});
-  headers->addCopy(node_hdr, std::string(node_id));
-  headers->addCopy(cluster_hdr, std::string(cluster_id));
-  headers->addCopy(tenant_hdr, std::string(tenant_id));
-  headers->addCopy(upstream_cluster_hdr, cluster_name_);
-  headers->setContentLength(0);
-
-  // Encode via HTTP/1 codec.
-  Http::RequestEncoder& request_encoder = http1_client_codec_->newStream(*this);
-  const Http::Status encode_status = request_encoder.encodeHeaders(*headers, true);
-  if (!encode_status.ok()) {
-    ENVOY_LOG(error, "RCConnectionWrapper: encodeHeaders failed: {}", encode_status.message());
-    onHandshakeFailure(HandshakeFailureReason::encodeError());
+  const InitiatorHandshakeConfigurator* configurator = parent_.handshakeConfigurator();
+  if (configurator == nullptr) {
+    IS_ENVOY_BUG("reverse_tunnel: socket config carries no handshake configurator");
+    onHandshakeDone(HandshakeOutcome::failure("No handshake configurator"), std::nullopt);
+    return absl::InternalError("no handshake configurator");
   }
 
-  return connection_->connectionInfoProvider().localAddress()->asString();
+  // Feed every read into the handshake until it completes or is cancelled.
+  connection_->addReadFilter(read_filter_);
+
+  handshake_ = configurator->createHandshake(*this);
+  const absl::Status start_status = handshake_->start(initiation_time_ms);
+  if (handshake_terminal_) {
+    // The attempt already ended inside start(), and a success has released the connection.
+    handshake_->cancel();
+    if (start_status.ok()) {
+      IS_ENVOY_BUG("reverse_tunnel: handshake reported a terminal outcome but start() returned ok");
+      return absl::InternalError("handshake finished during start");
+    }
+    return start_status;
+  }
+  if (!start_status.ok()) {
+    IS_ENVOY_BUG("reverse_tunnel: start() failed without reporting a terminal outcome");
+    handshake_->cancel();
+    onHandshakeDone(HandshakeOutcome::failure(start_status.message()), std::nullopt);
+    return start_status;
+  }
+
+  // Arm the handshake response deadline so a peer that completes TCP and TLS but never answers
+  // cannot hold the attempt open forever.
+  handshake_timer_ = connection_->dispatcher().createTimer([this]() { onHandshakeTimeout(); });
+  handshake_timer_->enableTimer(parent_.handshakeTimeout());
+
+  return absl::OkStatus();
 }
 
-void RCConnectionWrapper::decodeHeaders(Http::ResponseHeaderMapPtr&& headers, bool) {
-  const uint64_t status = Http::Utility::getResponseStatus(*headers);
-  if (status == 200) {
-    ENVOY_LOG(debug, "Received HTTP 200 OK response");
-    onHandshakeSuccess();
-  } else {
-    ENVOY_LOG(error, "Received non-200 HTTP response: {}", status);
-    onHandshakeFailure(HandshakeFailureReason::httpStatusError(absl::StrCat(status)));
+void RCConnectionWrapper::onHandshakeTimeout() {
+  ENVOY_LOG(debug, "RCConnectionWrapper: connection {} handshake timed out",
+            connection_ ? connection_->id() : 0);
+  if (handshake_terminal_) {
+    return;
+  }
+  handshake_->cancel();
+  onHandshakeDone(HandshakeOutcome::failure(HandshakeFailureReason::timeout()), std::nullopt);
+}
+
+void RCConnectionWrapper::disarmHandshakeTimer() {
+  if (handshake_timer_ != nullptr) {
+    handshake_timer_->disableTimer();
   }
 }
 
-void RCConnectionWrapper::dispatchHttp1(Buffer::Instance& buffer) {
-  if (http1_parse_connection_ != nullptr) {
-    const Http::Status status = http1_parse_connection_->dispatch(buffer);
-    if (!status.ok()) {
-      ENVOY_LOG(debug, "RCConnectionWrapper: HTTP/1 codec dispatch error: {}", status.message());
+void RCConnectionWrapper::onHandshakeDone(HandshakeOutcome outcome,
+                                          std::optional<std::chrono::milliseconds> retry_after) {
+  if (handshake_terminal_) {
+    return;
+  }
+  handshake_terminal_ = true;
+  disarmHandshakeTimer();
+
+  if (outcome.accepted) {
+    ENVOY_LOG(debug, "handshake succeeded");
+    auto* ext = getDownstreamExtension();
+    if (ext) {
+      ext->incrementHandshakeStats(cluster_name_, true, "");
+    }
+  } else if (outcome.failure_reason.has_value()) {
+    ENVOY_LOG(debug, "RCConnectionWrapper: connection {} to cluster '{}' handshake failed: {}",
+              connection_ != nullptr ? connection_->id() : 0, cluster_name_, outcome.message);
+    // Track handshake failure stats.
+    auto* ext = getDownstreamExtension();
+    if (ext) {
+      ext->incrementHandshakeStats(cluster_name_, false, outcome.failure_reason->getNameForStats());
     }
   }
+
+  parent_.onConnectionDone(outcome, this, false, retry_after);
 }
 
 ReverseTunnelInitiatorExtension* RCConnectionWrapper::getDownstreamExtension() const {
   return parent_.getDownstreamExtension();
 }
 
-void RCConnectionWrapper::onHandshakeSuccess() {
-  std::string message = "reverse connection accepted";
-  ENVOY_LOG(debug, "handshake succeeded: {}", message);
+Network::ClientConnection& RCConnectionWrapper::connection() { return *connection_; }
 
-  // Track handshake success stats.
-  auto* extension = getDownstreamExtension();
-  if (extension) {
-    extension->incrementHandshakeStats(cluster_name_, true, "");
+Upstream::HostDescriptionConstSharedPtr RCConnectionWrapper::host() { return host_; }
+
+const std::string& RCConnectionWrapper::clusterName() { return cluster_name_; }
+
+Network::ClientConnectionPtr RCConnectionWrapper::releaseConnection() {
+  if (!connection_) {
+    return nullptr;
   }
 
-  parent_.onConnectionDone(message, this, false);
+  connection_->removeConnectionCallbacks(*this);
+  connection_->removeReadFilter(read_filter_);
+  // Disarm the deadline so it cannot fire on a connection that is no longer ours, then detach the
+  // handshake without a terminal outcome; any residual it captured stays readable via
+  // takeHandshakeResidual(). The handshake is absent when the connection is released pre-connect.
+  disarmHandshakeTimer();
+  if (handshake_ != nullptr) {
+    handshake_->cancel();
+  }
+  return std::move(connection_);
 }
 
-void RCConnectionWrapper::onHandshakeFailure(const HandshakeFailureReason& reason) {
-  const std::string error_message = reason.getDetailedName();
-  const std::string stats_failure_reason = reason.getNameForStats();
-
-  ENVOY_LOG(trace, "handshake failed: {}", error_message);
-
-  // Track handshake failure stats.
-  auto* extension = getDownstreamExtension();
-  if (extension) {
-    extension->incrementHandshakeStats(cluster_name_, false, stats_failure_reason);
+void RCConnectionWrapper::onHandshakeData(Buffer::Instance& buffer) {
+  // Reads stop at the terminal outcome.
+  if (handshake_ != nullptr && !handshake_terminal_) {
+    handshake_->onData(buffer);
   }
+}
 
-  parent_.onConnectionDone(error_message, this, false);
+Buffer::InstancePtr RCConnectionWrapper::takeHandshakeResidual() {
+  if (!handshake_) {
+    return nullptr;
+  }
+  return handshake_->takeResidual();
 }
 
 void RCConnectionWrapper::shutdown() {
@@ -211,9 +217,18 @@ void RCConnectionWrapper::shutdown() {
   }
   shutdown_called_ = true;
 
+  // Stop the handshake deadline and reads before tearing down the connection.
+  handshake_timer_.reset();
+  read_filter_->clearParent();
+
   if (!connection_) {
-    ENVOY_LOG(error, "RCConnectionWrapper: Connection already null, nothing to shutdown");
+    ENVOY_LOG(debug, "RCConnectionWrapper: Connection already null, nothing to shutdown");
     return;
+  }
+
+  // The handshake is absent when the wrapper is torn down before connect() ran.
+  if (handshake_ != nullptr) {
+    handshake_->cancel();
   }
 
   // Get connection info for logging.
@@ -222,27 +237,17 @@ void RCConnectionWrapper::shutdown() {
   ENVOY_LOG(debug, "RCConnectionWrapper: Shutting down connection ID: {}, state: {}", connection_id,
             static_cast<int>(state));
 
-  // Remove connection callbacks first to prevent recursive calls during shutdown.
-  if (state != Network::Connection::State::Closed) {
-    connection_->removeConnectionCallbacks(*this);
-    ENVOY_LOG(debug, "Connection callbacks removed");
-  }
+  connection_->removeConnectionCallbacks(*this);
+  connection_->removeReadFilter(read_filter_);
 
-  // Close the connection if it's still open.
-  state = connection_->state();
-  if (state == Network::Connection::State::Open) {
-    ENVOY_LOG(debug, "Closing open connection gracefully");
-    connection_->close(Network::ConnectionCloseType::FlushWrite);
-  } else if (state == Network::Connection::State::Closing) {
-    ENVOY_LOG(debug, "Connection already closing");
-  } else {
-    ENVOY_LOG(debug, "Connection already closed");
+  // Close before deferred-delete so ConnectionImpl is not destroyed with an open socket.
+  if (connection_->state() == Network::Connection::State::Open) {
+    if (connection_->getSocket()) {
+      connection_->getSocket()->ioHandle().resetFileEvents();
+    }
+    connection_->close(Network::ConnectionCloseType::NoFlush);
   }
-
-  // Clear the connection pointer after shutdown.
-  connection_.reset();
-  ENVOY_LOG(debug, "RCConnectionWrapper: Connection cleared after shutdown");
-  ENVOY_LOG(debug, "RCConnectionWrapper: Shutdown completed");
+  connection_->dispatcher().deferredDelete(std::move(connection_));
 }
 
 } // namespace ReverseConnection

@@ -57,8 +57,10 @@ AsyncClientImpl::AsyncClientImpl(const envoy::config::core::v3::GrpcService& con
                                  absl::Status& creation_status)
     : max_recv_message_length_(
           PROTOBUF_GET_WRAPPED_OR_DEFAULT(config.envoy_grpc(), max_receive_message_length, 0)),
-      skip_envoy_headers_(config.envoy_grpc().skip_envoy_headers()), cm_(context.clusterManager()),
-      remote_cluster_name_(config.envoy_grpc().cluster_name()),
+      skip_envoy_headers_(config.envoy_grpc().skip_envoy_headers()),
+      per_stream_buffer_limit_bytes_(
+          PROTOBUF_GET_OPTIONAL_WRAPPED(config.envoy_grpc(), per_stream_buffer_limit_bytes)),
+      cm_(context.clusterManager()), remote_cluster_name_(config.envoy_grpc().cluster_name()),
       host_name_(config.envoy_grpc().authority()), time_source_(context.timeSource()) {
   auto parser_or_error = Router::HeaderParser::configure(
       config.initial_metadata(),
@@ -130,6 +132,11 @@ AsyncStreamImpl::AsyncStreamImpl(AsyncClientImpl& parent, absl::string_view serv
     options_.setRetryPolicy(parent_.retryPolicy());
   }
 
+  // Apply parent per-stream buffer limit from configuration, if the caller did not set one.
+  if (!options.buffer_limit_.has_value() && parent_.per_stream_buffer_limit_bytes_.has_value()) {
+    options_.setBufferLimit(*parent_.per_stream_buffer_limit_bytes_);
+  }
+
   // Apply parent `skip_envoy_headers_` setting from configuration, if no per-stream
   // override. (i.e., no override of default stream option from true to false)
   if (options.send_internal) {
@@ -137,6 +144,11 @@ AsyncStreamImpl::AsyncStreamImpl(AsyncClientImpl& parent, absl::string_view serv
   }
   if (options.send_xff) {
     options_.setSendXff(!parent_.skip_envoy_headers_);
+  }
+
+  // Internal gRPC async clients use HTTP/2 by default.
+  if (!options_.protocol.has_value()) {
+    options_.setProtocol(Http::Protocol::Http2);
   }
 
   // Configure the maximum frame length
@@ -173,8 +185,10 @@ AsyncStreamImpl::~AsyncStreamImpl() {
 void AsyncStreamImpl::initialize(bool buffer_body_for_retry) {
   const auto thread_local_cluster = parent_.cm_.getThreadLocalCluster(parent_.remote_cluster_name_);
   if (thread_local_cluster == nullptr) {
-    notifyRemoteClose(Status::WellKnownGrpcStatus::Unavailable, "Cluster not available");
+    // Mark the stream as reset before notifying so that a re-entrant resetStream()/cleanup() from
+    // the callback does not attempt to reset the (still null) underlying stream.
     http_reset_ = true;
+    notifyRemoteClose(Status::WellKnownGrpcStatus::Unavailable, "Cluster not available");
     return;
   }
 
@@ -183,8 +197,13 @@ void AsyncStreamImpl::initialize(bool buffer_body_for_retry) {
   dispatcher_ = &http_async_client.dispatcher();
   stream_ = http_async_client.start(*this, options_.setBufferBodyForRetry(buffer_body_for_retry));
   if (stream_ == nullptr) {
-    notifyRemoteClose(Status::WellKnownGrpcStatus::Unavailable, EMPTY_STRING);
-    http_reset_ = true;
+    // Http::AsyncClient::start() may synchronously invokes onReset() on stream creation failure,
+    // which already notifies remote close and sets http_reset_. Guard against notifying (and
+    // finishing the span) a second time here.
+    if (!http_reset_) {
+      http_reset_ = true;
+      notifyRemoteClose(Status::WellKnownGrpcStatus::Unavailable, EMPTY_STRING);
+    }
     return;
   }
 
@@ -210,10 +229,24 @@ void AsyncStreamImpl::initialize(bool buffer_body_for_retry) {
                                             true                             // async_client_span_
   );
   current_span_->injectContext(trace_context, upstream_context);
-  callbacks_.onCreateInitialMetadata(headers_message_->headers());
+  if (callbacks_.has_value()) {
+    callbacks_->onCreateInitialMetadata(headers_message_->headers());
+  }
   // base64 encode on "-bin" metadata.
   base64EscapeBinHeaders(headers_message_->headers());
   stream_->sendHeaders(headers_message_->headers(), false);
+}
+
+bool AsyncStreamImpl::checkWaitingToDeletedOnRemoteClose() {
+  // It is expected that the server only sends trailers or closed the stream
+  // when the client is waiting for a half-close. If we got headers or data,
+  // then reset the stream.
+  if (waiting_to_delete_on_remote_close_) {
+    waiting_to_delete_on_remote_close_ = false;
+    resetStream();
+    return true;
+  }
+  return false;
 }
 
 // TODO(htuch): match Google gRPC base64 encoding behavior for *-bin headers, see
@@ -221,6 +254,10 @@ void AsyncStreamImpl::initialize(bool buffer_body_for_retry) {
 // Pending on https://github.com/envoyproxy/envoy/issues/39054, we are not doing "-bin" decoding
 // right now.
 void AsyncStreamImpl::onHeaders(Http::ResponseHeaderMapPtr&& headers, bool end_stream) {
+  if (checkWaitingToDeletedOnRemoteClose()) {
+    return;
+  }
+
   const auto http_response_status = Http::Utility::getResponseStatus(*headers);
   const auto grpc_status = Common::getGrpcStatus(*headers);
 
@@ -229,13 +266,17 @@ void AsyncStreamImpl::onHeaders(Http::ResponseHeaderMapPtr&& headers, bool end_s
     // grpc-status be used if available.
     if (end_stream && grpc_status) {
       // Trailers-only response.
-      callbacks_.onReceiveInitialMetadata(Http::ResponseHeaderMapImpl::create());
+      if (callbacks_.has_value()) {
+        callbacks_->onReceiveInitialMetadata(Http::ResponseHeaderMapImpl::create());
+      }
       // Due to headers/trailers type differences we need to copy here. This is an uncommon case but
       // we can potentially optimize in the future.
       onTrailers(Http::createHeaderMap<Http::ResponseTrailerMapImpl>(*headers));
       return;
     }
-    callbacks_.onReceiveInitialMetadata(Http::ResponseHeaderMapImpl::create());
+    if (callbacks_.has_value()) {
+      callbacks_->onReceiveInitialMetadata(Http::ResponseHeaderMapImpl::create());
+    }
     // Status is translated via Utility::httpToGrpcStatus per
     // https://github.com/grpc/grpc/blob/master/doc/http-grpc-status-mapping.md
     streamError(Utility::httpToGrpcStatus(http_response_status));
@@ -243,20 +284,26 @@ void AsyncStreamImpl::onHeaders(Http::ResponseHeaderMapPtr&& headers, bool end_s
   }
   if (end_stream) {
     // Trailers-only response.
-    callbacks_.onReceiveInitialMetadata(Http::ResponseHeaderMapImpl::create());
+    if (callbacks_.has_value()) {
+      callbacks_->onReceiveInitialMetadata(Http::ResponseHeaderMapImpl::create());
+    }
     // Due to headers/trailers type differences we need to copy here. This is an uncommon case but
     // we can potentially optimize in the future.
     onTrailers(Http::createHeaderMap<Http::ResponseTrailerMapImpl>(*headers));
     return;
   }
   // Normal response headers/Server initial metadata.
-  if (!waiting_to_delete_on_remote_close_) {
-    callbacks_.onReceiveInitialMetadata(end_stream ? Http::ResponseHeaderMapImpl::create()
-                                                   : std::move(headers));
+  if (callbacks_.has_value()) {
+    callbacks_->onReceiveInitialMetadata(end_stream ? Http::ResponseHeaderMapImpl::create()
+                                                    : std::move(headers));
   }
 }
 
 void AsyncStreamImpl::onData(Buffer::Instance& data, bool end_stream) {
+  if (checkWaitingToDeletedOnRemoteClose()) {
+    return;
+  }
+
   decoded_frames_.clear();
   auto status = decoder_.decode(data, decoded_frames_);
 
@@ -278,10 +325,15 @@ void AsyncStreamImpl::onData(Buffer::Instance& data, bool end_stream) {
       streamError(Status::WellKnownGrpcStatus::Internal);
       return;
     }
-    if (!waiting_to_delete_on_remote_close_ &&
-        !callbacks_.onReceiveMessageRaw(frame.data_ ? std::move(frame.data_)
-                                                    : std::make_unique<Buffer::OwnedImpl>())) {
-      streamError(Status::WellKnownGrpcStatus::Internal);
+    if (callbacks_.has_value()) {
+      if (!callbacks_->onReceiveMessageRaw(frame.data_ ? std::move(frame.data_)
+                                                       : std::make_unique<Buffer::OwnedImpl>())) {
+        streamError(Status::WellKnownGrpcStatus::Internal);
+        return;
+      }
+    }
+    // If the HTTP stream has already been reset, we can return early.
+    if (http_reset_) {
       return;
     }
   }
@@ -298,8 +350,8 @@ void AsyncStreamImpl::onData(Buffer::Instance& data, bool end_stream) {
 void AsyncStreamImpl::onTrailers(Http::ResponseTrailerMapPtr&& trailers) {
   auto grpc_status = Common::getGrpcStatus(*trailers);
   const std::string grpc_message = Common::getGrpcMessage(*trailers);
-  if (!waiting_to_delete_on_remote_close_) {
-    callbacks_.onReceiveTrailingMetadata(std::move(trailers));
+  if (callbacks_.has_value()) {
+    callbacks_->onReceiveTrailingMetadata(std::move(trailers));
   }
   if (!grpc_status) {
     grpc_status = Status::WellKnownGrpcStatus::Unknown;
@@ -309,8 +361,8 @@ void AsyncStreamImpl::onTrailers(Http::ResponseTrailerMapPtr&& trailers) {
 }
 
 void AsyncStreamImpl::streamError(Status::GrpcStatus grpc_status, const std::string& message) {
-  if (!waiting_to_delete_on_remote_close_) {
-    callbacks_.onReceiveTrailingMetadata(Http::ResponseTrailerMapImpl::create());
+  if (callbacks_.has_value()) {
+    callbacks_->onReceiveTrailingMetadata(Http::ResponseTrailerMapImpl::create());
   }
   notifyRemoteClose(grpc_status, message);
   resetStream();
@@ -318,13 +370,16 @@ void AsyncStreamImpl::streamError(Status::GrpcStatus grpc_status, const std::str
 
 void AsyncStreamImpl::notifyRemoteClose(Grpc::Status::GrpcStatus status,
                                         const std::string& message) {
-  current_span_->setTag(Tracing::Tags::get().GrpcStatusCode, std::to_string(status));
-  if (status != Grpc::Status::WellKnownGrpcStatus::Ok) {
-    current_span_->setTag(Tracing::Tags::get().Error, Tracing::Tags::get().True);
+  if (!span_finished_) {
+    current_span_->setTag(Tracing::Tags::get().GrpcStatusCode, std::to_string(status));
+    if (status != Grpc::Status::WellKnownGrpcStatus::Ok) {
+      current_span_->setTag(Tracing::Tags::get().Error, Tracing::Tags::get().True);
+    }
+    span_finished_ = true;
+    current_span_->finishSpan();
   }
-  current_span_->finishSpan();
-  if (!waiting_to_delete_on_remote_close_) {
-    callbacks_.onRemoteClose(status, enhancedGrpcMessage(message, stream_));
+  if (callbacks_.has_value()) {
+    callbacks_->onRemoteClose(status, enhancedGrpcMessage(message, stream_));
   }
 }
 
@@ -347,25 +402,40 @@ void AsyncStreamImpl::sendMessageRaw(Buffer::InstancePtr&& buffer, bool end_stre
 }
 
 void AsyncStreamImpl::closeStream() {
-  Buffer::OwnedImpl empty_buffer;
-  stream_->sendData(empty_buffer, true);
-  current_span_->setTag(Tracing::Tags::get().Status, Tracing::Tags::get().Canceled);
-  current_span_->finishSpan();
+  // The underlying stream may never have been established (e.g. cluster missing or stream creation
+  // failed), in which case there is nothing to half-close. Note we intentionally do not reset
+  // callbacks_ here: this is a client-side half-close and the server may still deliver a response.
+  if (stream_ != nullptr) {
+    Buffer::OwnedImpl empty_buffer;
+    stream_->sendData(empty_buffer, true);
+  }
+  if (!span_finished_) {
+    current_span_->setTag(Tracing::Tags::get().Status, Tracing::Tags::get().Canceled);
+    span_finished_ = true;
+    current_span_->finishSpan();
+  }
 }
 
 void AsyncStreamImpl::resetStream() { cleanup(); }
 
 void AsyncStreamImpl::cleanup() {
+  // No further callbacks may be invoked on a cleaned-up stream. Reset the reference so any
+  // re-entrant or subsequent delivery (e.g. a redundant remote close) becomes a no-op.
+  callbacks_.reset();
+
   // Unsubscribe the side stream watermark callbacks, if hasn't done so.
   if (options_.sidestream_watermark_callbacks != nullptr) {
-    stream_->removeWatermarkCallbacks();
+    if (stream_ != nullptr) {
+      stream_->removeWatermarkCallbacks();
+    }
     options_.sidestream_watermark_callbacks = nullptr;
   }
 
-  // Do not reset if the stream is being cleaning up after server has half-closed.
-  if (!http_reset_ && !waiting_to_delete_on_remote_close_) {
+  if (!http_reset_) {
     http_reset_ = true;
-    stream_->reset();
+    if (stream_ != nullptr) {
+      stream_->reset();
+    }
   }
 
   // This will destroy us, but only do so if we are actually in a list. This does not happen in
@@ -381,6 +451,11 @@ void AsyncStreamImpl::cleanup() {
 void AsyncStreamImpl::waitForRemoteCloseAndDelete() {
   if (!waiting_to_delete_on_remote_close_) {
     waiting_to_delete_on_remote_close_ = true;
+
+    // The owner is detaching: per the contract, no further callbacks may be invoked. The callbacks
+    // object may be destroyed by the owner while this stream lives on awaiting remote close, so
+    // drop the reference to avoid use-after-free.
+    callbacks_.reset();
 
     if (options_.sidestream_watermark_callbacks != nullptr) {
       stream_->removeWatermarkCallbacks();

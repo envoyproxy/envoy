@@ -44,8 +44,12 @@ constexpr absl::string_view LocalReplyFilterStateKey =
     "envoy.filters.network.http_connection_manager.local_reply_owner";
 class LocalReplyOwnerObject : public StreamInfo::FilterState::Object {
 public:
-  LocalReplyOwnerObject(const std::string& filter_config_name)
+  // The filter_config_name is expected to outlive the LocalReplyOwnerObject, as it typically
+  // comes from the filter configuration.
+  LocalReplyOwnerObject(absl::string_view filter_config_name)
       : filter_config_name_(filter_config_name) {}
+
+  absl::string_view filterConfigName() const { return filter_config_name_; }
 
   ProtobufTypes::MessagePtr serializeAsProto() const override {
     auto message = std::make_unique<Protobuf::StringValue>();
@@ -53,10 +57,74 @@ public:
     return message;
   }
 
-  absl::optional<std::string> serializeAsString() const override { return filter_config_name_; }
+  std::optional<std::string> serializeAsString() const override {
+    return std::string(filter_config_name_);
+  }
 
 private:
-  const std::string filter_config_name_;
+  const absl::string_view filter_config_name_;
+};
+
+// Per-filter buffer of the filter manager.
+class PerFilterBuffer;
+
+// Applies the stream buffer limit to the total bytes held by all per-filter buffers of one
+// direction, with the same hysteresis as Buffer::WatermarkBuffer: the high callback fires once the
+// total exceeds the limit, and the low callback fires once it drops back to half the limit.
+class PerFilterBufferTracker {
+public:
+  PerFilterBufferTracker(uint64_t limit, absl::AnyInvocable<void()> above_high_watermark,
+                         absl::AnyInvocable<void()> below_low_watermark)
+      : above_high_watermark_(std::move(above_high_watermark)),
+        below_low_watermark_(std::move(below_low_watermark)) {
+    setLimitOnly(limit);
+  }
+
+  // Updates the limit, firing any callback triggered by the change.
+  void setLimit(uint64_t limit) {
+    setLimitOnly(limit);
+    check();
+  }
+
+  // The filter whose processing is changing the buffers, or nullptr if none. Used as the owner of
+  // a local reply sent because the limit was exceeded.
+  ActiveStreamFilterBase* activeFilter() const { return active_filter_; }
+
+  // RAII recorder of the active filter, defined in filter_manager.cc.
+  class ActiveFilterScope;
+
+private:
+  friend class PerFilterBuffer;
+
+  // Accounts for the length change of the buffer since its last report.
+  void update(PerFilterBuffer& buffer);
+  // Removes the bytes of a destroyed buffer without firing callbacks, as a destroyed
+  // WatermarkBuffer does.
+  void release(uint64_t length) {
+    ASSERT(total_ >= length);
+    total_ -= length;
+  }
+  // Hold the threshold checks while bytes move between two buffers of this tracker, so the
+  // source being drained and the destination being filled are seen as one net change.
+  void deferChecks() { defer_depth_++; }
+  void resumeChecks() {
+    defer_depth_--;
+    check();
+  }
+  void setLimitOnly(uint64_t limit) {
+    high_watermark_ = limit;
+    low_watermark_ = limit / 2;
+  }
+  void check();
+
+  absl::AnyInvocable<void()> above_high_watermark_;
+  absl::AnyInvocable<void()> below_low_watermark_;
+  ActiveStreamFilterBase* active_filter_{};
+  uint64_t total_{};
+  uint64_t high_watermark_{};
+  uint64_t low_watermark_{};
+  uint32_t defer_depth_{};
+  bool above_high_watermark_called_{};
 };
 
 // TODO(wbpcode): Rather than allocating every filter with an unique pointer, we could
@@ -118,7 +186,8 @@ struct ActiveStreamFilterBase : public virtual StreamFilterCallbacks,
   bool commonHandleAfter1xxHeadersCallback(Filter1xxHeadersStatus status);
   bool commonHandleAfterHeadersCallback(FilterHeadersStatus status, bool& end_stream);
   bool commonHandleAfterDataCallback(FilterDataStatus status, Buffer::Instance& provided_data,
-                                     bool& buffer_was_streaming);
+                                     bool& buffer_was_streaming,
+                                     bool provided_data_nonempty_before_callback);
   bool commonHandleAfterTrailersCallback(FilterTrailersStatus status);
 
   // Buffers provided_data.
@@ -131,12 +200,28 @@ struct ActiveStreamFilterBase : public virtual StreamFilterCallbacks,
   void commonContinue();
   virtual bool canContinue() PURE;
   virtual Buffer::InstancePtr createBuffer() PURE;
+  // Buffer that body data stopped at this filter is buffered into, and that
+  // decodingBuffer()/encodingBuffer(), addDecodedData()/addEncodedData() and
+  // modifyDecodingBuffer()/modifyEncodingBuffer() operate on. This is the stream-level buffer
+  // shared by all filters. With per-filter buffer enabled, it is the filter's own buffer, which
+  // only holds the data stopped at this filter, so a filter never sees, changes or replays the
+  // data held by other filters.
   virtual Buffer::InstancePtr& bufferedData() PURE;
-  virtual bool observedEndStream() PURE;
+  // Whether the end of the stream has been observed, used for the end_stream flag when resuming
+  // iteration. With per-filter observed end stream enabled, this is whether the end-of-stream
+  // marker has reached this filter's position: an end-stream-carrying frame was either delivered
+  // to this filter or parked at this position while iteration is stopped. Otherwise it is the
+  // stream-level observed_[de|en]code_end_stream_ flag.
+  bool observedEndStream() const;
+  // Whether the filter manager has observed the end of the stream in this direction, no matter
+  // which filter positions the end-of-stream marker has reached.
+  virtual bool streamObservedEndStream() const PURE;
   virtual bool has1xxHeaders() PURE;
   virtual void do1xxHeaders() PURE;
   virtual void doHeaders(bool end_stream) PURE;
   virtual void doData(bool end_stream) PURE;
+  // Continues the trailers of this direction. With held trailers forwarding, they are forwarded
+  // from the filter holding them, if any. See FilterManager::TrailersState.
   virtual void doTrailers() PURE;
   virtual bool hasTrailers() PURE;
   virtual void doMetadata() PURE;
@@ -146,10 +231,12 @@ struct ActiveStreamFilterBase : public virtual StreamFilterCallbacks,
   // Http::StreamFilterCallbacks
   OptRef<const Network::Connection> connection() override;
   Event::Dispatcher& dispatcher() override;
-  Router::RouteConstSharedPtr route() override;
+  OptRef<const Router::Route> route() override;
+  Router::RouteConstSharedPtr routeSharedPtr() override;
   void resetStream(Http::StreamResetReason reset_reason,
                    absl::string_view transport_failure_reason) override;
-  Upstream::ClusterInfoConstSharedPtr clusterInfo() override;
+  OptRef<const Upstream::ClusterInfo> clusterInfo() override;
+  Upstream::ClusterInfoConstSharedPtr clusterInfoSharedPtr() override;
   uint64_t streamId() const override;
   StreamInfo::StreamInfo& streamInfo() override;
   Tracing::Span& activeSpan() override;
@@ -194,11 +281,12 @@ struct ActiveStreamFilterBase : public virtual StreamFilterCallbacks,
     return saved_response_metadata_.get();
   }
 
-  Router::RouteConstSharedPtr getRoute() const;
+  Router::RouteConstSharedPtr getRouteSharedPtr() const;
+  OptRef<const Router::Route> getRoute() const;
 
   void sendLocalReply(Code code, absl::string_view body,
                       std::function<void(ResponseHeaderMap& headers)> modify_headers,
-                      const absl::optional<Grpc::Status::GrpcStatus> grpc_status,
+                      const std::optional<Grpc::Status::GrpcStatus> grpc_status,
                       absl::string_view details);
 
   // A vector to save metadata when the current filter's [de|en]codeMetadata() can not be called,
@@ -221,6 +309,12 @@ struct ActiveStreamFilterBase : public virtual StreamFilterCallbacks,
 
   const FilterContext filter_context_;
 
+  // Created on demand and only used with per-filter buffer enabled. See bufferedData().
+  // TODO(wbpcode): add new filter callback methods that take advantage of the per-filter buffer
+  // (e.g. access to the replayed frame and to the filter's own buffer separately), so filters
+  // do not need to rely on the legacy decodingBuffer()/addDecodedData() semantics.
+  Buffer::InstancePtr buffered_data_;
+
   // If the filter resumes iteration from a StopAllBuffer/Watermark state, the current filter
   // hasn't parsed data and trailers. As a result, the filter iteration should start with the
   // current filter instead of the next one. If true, filter iteration starts with the current
@@ -232,6 +326,12 @@ struct ActiveStreamFilterBase : public virtual StreamFilterCallbacks,
   bool end_stream_{};
   // If true, the filter has processed headers.
   bool processed_headers_{};
+  // True once the end-of-stream marker has reached this filter's position. Unlike end_stream_,
+  // which is set only when the terminal frame is actually delivered to the filter's callback,
+  // this is also set when that frame parks at this position without the filter being invoked.
+  // Frame deliveries latch this flag (|=) and never clear it; only the data injection APIs,
+  // which author the marker rather than record its arrival, may retract it.
+  bool observed_end_stream_{};
 };
 
 /**
@@ -249,7 +349,7 @@ struct ActiveStreamDecoderFilter : public ActiveStreamFilterBase,
   bool canContinue() override;
   Buffer::InstancePtr createBuffer() override;
   Buffer::InstancePtr& bufferedData() override;
-  bool observedEndStream() override;
+  bool streamObservedEndStream() const override;
   bool has1xxHeaders() override { return false; }
   void do1xxHeaders() override { IS_ENVOY_BUG("unexpected 1xx headers"); }
   void doHeaders(bool end_stream) override;
@@ -267,8 +367,10 @@ struct ActiveStreamDecoderFilter : public ActiveStreamFilterBase,
   void handleMetadataAfterHeadersCallback() override;
 
   // Http::StreamDecoderFilterCallbacks
+  OptRef<WebTransportSession> webTransportSession() override;
   void addDecodedData(Buffer::Instance& data, bool streaming) override;
   void injectDecodedDataToFilterChain(Buffer::Instance& data, bool end_stream) override;
+  void injectDecodedHeadersToFilterChain(bool end_stream) override;
   RequestTrailerMap& addDecodedTrailers() override;
   MetadataMapVector& addDecodedMetadata() override;
   void continueDecoding() override;
@@ -278,7 +380,7 @@ struct ActiveStreamDecoderFilter : public ActiveStreamFilterBase,
 
   void sendLocalReply(Code code, absl::string_view body,
                       std::function<void(ResponseHeaderMap& headers)> modify_headers,
-                      const absl::optional<Grpc::Status::GrpcStatus> grpc_status,
+                      const std::optional<Grpc::Status::GrpcStatus> grpc_status,
                       absl::string_view details) override;
   void encode1xxHeaders(ResponseHeaderMapPtr&& headers) override;
   void encodeHeaders(ResponseHeaderMapPtr&& headers, bool end_stream,
@@ -291,6 +393,12 @@ struct ActiveStreamDecoderFilter : public ActiveStreamFilterBase,
   void addDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks& watermark_callbacks) override;
   void
   removeDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks& watermark_callbacks) override;
+  void addSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& watermark_callbacks) override;
+  void
+  removeSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& watermark_callbacks) override;
+  bool downstreamAboveHighWatermark() const override;
+  void addUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks& watermark_callbacks) override;
+  void removeUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks& watermark_callbacks) override;
   bool recreateStream(const Http::ResponseHeaderMap* original_response_headers) override;
 
   void addUpstreamSocketOptions(const Network::Socket::OptionsSharedPtr& options) override;
@@ -298,7 +406,7 @@ struct ActiveStreamDecoderFilter : public ActiveStreamFilterBase,
   Network::Socket::OptionsSharedPtr getUpstreamSocketOptions() const override;
   Buffer::BufferMemoryAccountSharedPtr account() const override;
   void setUpstreamOverrideHost(Upstream::LoadBalancerContext::OverrideHost) override;
-  absl::optional<Upstream::LoadBalancerContext::OverrideHost> upstreamOverrideHost() const override;
+  OptRef<const Upstream::LoadBalancerContext::OverrideHost> upstreamOverrideHost() const override;
   bool shouldLoadShed() const override;
   void sendGoAwayAndClose(bool graceful = false) override;
 
@@ -311,8 +419,6 @@ struct ActiveStreamDecoderFilter : public ActiveStreamFilterBase,
     return status;
   }
 
-  void requestDataTooLarge();
-  void requestDataDrained();
   // Encoding end_stream by a non-terminal filters (i.e. cache filter) always causes the decoding to
   // be stopped even if independent half-close is enabled. For simplicity, independent half-close is
   // enabled only when the terminal filter is encoding the response.
@@ -339,7 +445,7 @@ struct ActiveStreamEncoderFilter : public ActiveStreamFilterBase,
   bool canContinue() override;
   Buffer::InstancePtr createBuffer() override;
   Buffer::InstancePtr& bufferedData() override;
-  bool observedEndStream() override;
+  bool streamObservedEndStream() const override;
   bool has1xxHeaders() override;
   void do1xxHeaders() override;
   void doHeaders(bool end_stream) override;
@@ -358,6 +464,7 @@ struct ActiveStreamEncoderFilter : public ActiveStreamFilterBase,
   // Http::StreamEncoderFilterCallbacks
   void addEncodedData(Buffer::Instance& data, bool streaming) override;
   void injectEncodedDataToFilterChain(Buffer::Instance& data, bool end_stream) override;
+  void injectEncodedHeadersToFilterChain(bool end_stream) override;
   ResponseTrailerMap& addEncodedTrailers() override;
   void addEncodedMetadata(MetadataMapPtr&& metadata_map) override;
   void onEncoderFilterAboveWriteBufferHighWatermark() override;
@@ -367,11 +474,9 @@ struct ActiveStreamEncoderFilter : public ActiveStreamFilterBase,
   void modifyEncodingBuffer(std::function<void(Buffer::Instance&)> callback) override;
   void sendLocalReply(Code code, absl::string_view body,
                       std::function<void(ResponseHeaderMap& headers)> modify_headers,
-                      const absl::optional<Grpc::Status::GrpcStatus> grpc_status,
+                      const std::optional<Grpc::Status::GrpcStatus> grpc_status,
                       absl::string_view details) override;
 
-  void responseDataTooLarge();
-  void responseDataDrained();
   StreamEncoderFilters::Iterator entry() const { return entry_; }
 
   StreamEncoderFilterSharedPtr handle_;
@@ -384,6 +489,13 @@ struct ActiveStreamEncoderFilter : public ActiveStreamFilterBase,
 class FilterManagerCallbacks {
 public:
   virtual ~FilterManagerCallbacks() = default;
+
+  /**
+   * @return the WebTransport session of the codec stream this filter manager is bound to, if any.
+   * The downstream HTTP connection manager returns the downstream codec stream's session; the
+   * default empty OptRef applies elsewhere.
+   */
+  virtual OptRef<WebTransportSession> webTransportSession() { return {}; }
 
   /**
    * Called when the provided headers have been encoded by all the filters in the chain.
@@ -529,7 +641,13 @@ public:
   /**
    * Returns the cluster info for the current route entry.
    */
-  virtual Upstream::ClusterInfoConstSharedPtr clusterInfo() PURE;
+  virtual OptRef<const Upstream::ClusterInfo> clusterInfo() PURE;
+
+  /**
+   * @return ClusterInfoConstSharedPtr the cluster info for the current route entry, extended to
+   * allow a caller to extend or transfer ownership.
+   */
+  virtual Upstream::ClusterInfoConstSharedPtr clusterInfoSharedPtr() PURE;
 
   /**
    * Returns the current active span.
@@ -634,10 +752,10 @@ public:
   const std::vector<std::string>& requestedApplicationProtocols() const override {
     return StreamInfoImpl::downstreamAddressProvider().requestedApplicationProtocols();
   }
-  absl::optional<uint64_t> connectionID() const override {
+  std::optional<uint64_t> connectionID() const override {
     return StreamInfoImpl::downstreamAddressProvider().connectionID();
   }
-  absl::optional<absl::string_view> interfaceName() const override {
+  std::optional<absl::string_view> interfaceName() const override {
     return StreamInfoImpl::downstreamAddressProvider().interfaceName();
   }
   Ssl::ConnectionInfoConstSharedPtr sslConnection() const override {
@@ -658,7 +776,7 @@ public:
   absl::string_view ja4Hash() const override {
     return StreamInfoImpl::downstreamAddressProvider().ja4Hash();
   }
-  const absl::optional<std::chrono::milliseconds>& roundTripTime() const override {
+  const std::optional<std::chrono::milliseconds>& roundTripTime() const override {
     return StreamInfoImpl::downstreamAddressProvider().roundTripTime();
   }
   OptRef<const Network::FilterChainInfo> filterChainInfo() const override {
@@ -684,11 +802,37 @@ public:
                 uint64_t buffer_limit)
       : filter_manager_callbacks_(filter_manager_callbacks), dispatcher_(dispatcher),
         connection_(connection), stream_id_(stream_id), account_(std::move(account)),
-        proxy_100_continue_(proxy_100_continue), buffer_limit_(buffer_limit) {}
+        proxy_100_continue_(proxy_100_continue),
+        per_filter_buffer_(ENVOY_RUNTIME_FEATURE_ENABLED(
+            "envoy.reloadable_features.filter_manager_per_filter_buffer")),
+        inject_data_with_state_update_(ENVOY_RUNTIME_FEATURE_ENABLED(
+            "envoy.reloadable_features.ext_proc_inject_data_with_state_update")),
+        request_buffer_tracker_(
+            buffer_limit,
+            [this]() -> void { requestDataTooLarge(request_buffer_tracker_.activeFilter()); },
+            [this]() -> void { requestDataDrained(); }),
+        response_buffer_tracker_(
+            buffer_limit,
+            [this]() -> void { responseDataTooLarge(response_buffer_tracker_.activeFilter()); },
+            [this]() -> void { responseDataDrained(); }),
+        forward_held_trailers_(Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.filter_manager_forward_held_trailers")),
+        grpc_local_reply_requires_post_(Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.grpc_local_reply_requires_post")),
+        buffer_limit_(buffer_limit) {}
 
   ~FilterManager() override {
     ASSERT(state_.destroyed_);
     ASSERT(state_.filter_call_state_ == 0);
+    ASSERT(state_.defer_local_reply_depth_ == 0);
+    ASSERT(prepared_local_reply_ == nullptr,
+           "Filter Manager destroyed without executing prepared local reply");
+  }
+
+  // Returns the WebTransport session of the codec stream this filter manager is bound to, if any.
+  // Delegates to the FilterManagerCallbacks (e.g. the HTTP connection manager's ActiveStream).
+  OptRef<WebTransportSession> webTransportSession() {
+    return filter_manager_callbacks_.webTransportSession();
   }
 
   // ScopeTrackedObject
@@ -699,6 +843,7 @@ public:
        << DUMP_MEMBER(state_.decoder_filter_chain_complete_)
        << DUMP_MEMBER(state_.encoder_filter_chain_complete_)
        << DUMP_MEMBER(state_.observed_decode_end_stream_)
+       << DUMP_MEMBER(state_.decoder_injection_pending_)
        << DUMP_MEMBER(state_.observed_encode_end_stream_) << "\n";
 
     DUMP_DETAILS(filter_manager_callbacks_.requestHeaders());
@@ -747,6 +892,11 @@ public:
    */
   void decodeData(Buffer::Instance& data, bool end_stream) {
     state_.observed_decode_end_stream_ = end_stream;
+    if (end_stream) {
+      // The client's end of stream overrides an earlier injection, as it does for the stream-level
+      // flag when that flag is rewritten by injection.
+      state_.decoder_injection_pending_ = false;
+    }
     decodeData(nullptr, data, end_stream, FilterIterationStartState::CanStartFromCurrent);
   }
 
@@ -756,6 +906,8 @@ public:
    */
   void decodeTrailers(RequestTrailerMap& trailers) {
     state_.observed_decode_end_stream_ = true;
+    // See decodeData() above.
+    state_.decoder_injection_pending_ = false;
     decodeTrailers(nullptr, trailers);
   }
 
@@ -784,16 +936,10 @@ public:
 
   virtual void sendLocalReply(Code code, absl::string_view body,
                               const std::function<void(ResponseHeaderMap& headers)>& modify_headers,
-                              const absl::optional<Grpc::Status::GrpcStatus> grpc_status,
-                              absl::string_view details) PURE;
+                              const std::optional<Grpc::Status::GrpcStatus> grpc_status,
+                              absl::string_view details);
 
   void resetStream(StreamResetReason reason, absl::string_view transport_failure_reason);
-
-  /**
-   * Executes a prepared, but not yet propagated, local reply.
-   * Prepared local replies can occur in the decoder filter chain iteration.
-   */
-  virtual void executeLocalReplyIfPrepared() PURE;
 
   // Possibly increases buffer_limit_ to the value of limit.
   void setBufferLimit(uint64_t limit);
@@ -806,20 +952,39 @@ public:
   /**
    * @return bool whether any above high watermark triggers are currently active
    */
-  bool aboveHighWatermark() { return high_watermark_count_ != 0; }
+  bool aboveHighWatermark() const {
+    return downstream_high_watermark_count_ > 0 || encoder_filter_high_watermark_count_ > 0;
+  }
+  bool downstreamAboveHighWatermark() const { return downstream_high_watermark_count_ > 0; }
 
   // Pass on watermark callbacks to watermark subscribers. This boils down to passing watermark
-  // events for this stream and the downstream connection to the router filter.
+  // events for this stream and the downstream connection to the router filter and side-streams.
   void callHighWatermarkCallbacks();
   void callLowWatermarkCallbacks();
 
+  // Pass on encoder filter watermark callbacks to downstream watermark subscribers (excluding
+  // side-streams).
+  void callEncoderFilterHighWatermarkCallbacks();
+  void callEncoderFilterLowWatermarkCallbacks();
+
+  // Pass on upstream-request watermark callbacks to subscribers. These are driven by the aggregate
+  // back-pressure raised toward the request source via onDecoderFilterAboveWriteBufferHighWatermark
+  // (notably by the router's UpstreamRequest), and let a filter that produces request data of its
+  // own pause/resume in step with the upstream.
+  void callUpstreamHighWatermarkCallbacks();
+  void callUpstreamLowWatermarkCallbacks();
+
   void requestHeadersInitialized() {
-    if (Http::Headers::get().MethodValues.Head ==
-        filter_manager_callbacks_.requestHeaders()->getMethodValue()) {
+    const RequestHeaderMap& headers = filter_manager_callbacks_.requestHeaders().ref();
+    if (Http::Headers::get().MethodValues.Head == headers.getMethodValue()) {
       state_.is_head_request_ = true;
     }
-    state_.is_grpc_request_ =
-        Grpc::Common::isGrpcRequestHeaders(filter_manager_callbacks_.requestHeaders().ref());
+    // Only a POST request can be a gRPC request. A GET or HEAD request that carries a gRPC
+    // content type gets an ordinary HTTP local reply instead of a trailers-only 200 that an HTTP
+    // cache could store (https://github.com/envoyproxy/envoy/issues/48070).
+    state_.is_grpc_request_ = grpc_local_reply_requires_post_
+                                  ? Grpc::Common::isGrpcPostRequestHeaders(headers)
+                                  : Grpc::Common::isGrpcRequestHeaders(headers);
   }
 
   /**
@@ -840,6 +1005,27 @@ public:
    * Whether remote processing has been marked as complete.
    */
   virtual bool decoderObservedEndStream() const { return state_.observed_decode_end_stream_; }
+
+  /**
+   * Whether a decoder filter is expected to inject more request data. The last writer wins, as
+   * for the stream-level end-of-stream flag when it is rewritten by injection: a request data
+   * injection sets this to the inverse of its end_stream, and the client's end of stream (last
+   * data or trailers) clears it. Cases not handled:
+   * - More than one filter injecting: an earlier filter injecting end_stream clears this while a
+   *   later injecting filter may still hold the body.
+   * - The client's end of stream arriving while a filter still holds data to inject clears this
+   *   early.
+   * - A filter that stops injecting without ever injecting end_stream (e.g. it gives up and
+   *   continues decoding instead), or a request with trailers (e.g. ext_proc in STREAMED mode
+   *   injects every chunk without end_stream and forwards the trailers afterwards), when the
+   *   client's end of stream arrived before the last injection. This stays true for the rest of
+   *   the stream.
+   * TODO(wbpcode): handle these cases. They are not introduced by
+   * envoy.reloadable_features.filter_manager_per_filter_buffer: with it disabled and
+   * envoy.reloadable_features.ext_proc_inject_data_with_state_update enabled, the stream-level
+   * end-of-stream flag ends up in the same state in each of them.
+   */
+  bool decoderInjectionPending() const { return state_.decoder_injection_pending_; }
 
   /**
    * Instructs the FilterManager to not create a filter chain. This makes it possible to issue
@@ -898,7 +1084,9 @@ public:
   uint64_t streamId() const { return stream_id_; }
   Buffer::BufferMemoryAccountSharedPtr account() const { return account_; }
 
-  Buffer::InstancePtr& bufferedRequestData() { return buffered_request_data_; }
+  // Drains all request body buffered in the filter chain, in original stream order. Used to proxy
+  // the already-received body when the stream is recreated.
+  Buffer::InstancePtr takeBufferedRequestData();
 
   void contextOnContinue(ScopeTrackedObjectStack& tracked_object_stack);
 
@@ -908,10 +1096,12 @@ public:
   virtual bool shouldLoadShed() { return false; };
 
   void sendGoAwayAndClose(bool graceful = false) {
-    // Stop filter chain iteration by checking encoder or decoder chain.
-    if (state_.filter_call_state_ & FilterCallState::IsDecodingMask) {
+    // Stop filter chain iteration for any active decoder or encoder callbacks.
+    if ((state_.filter_call_state_ & FilterCallState::IsDecodingMask) ||
+        state_.defer_local_reply_depth_ > 0) {
       state_.decoder_filter_chain_aborted_ = true;
-    } else if (state_.filter_call_state_ & FilterCallState::IsEncodingMask) {
+    }
+    if (state_.filter_call_state_ & FilterCallState::IsEncodingMask) {
       state_.encoder_filter_chain_aborted_ = true;
     }
     filter_manager_callbacks_.sendGoAwayAndClose(graceful);
@@ -921,6 +1111,7 @@ protected:
   struct State {
     State() = default;
     uint32_t filter_call_state_{0};
+    uint32_t defer_local_reply_depth_{0};
 
     // Set after decoder filter chain has completed iteration. Prevents further calls to decoder
     // filters. This flag is used to determine stream completion when the independent half-close is
@@ -936,6 +1127,10 @@ protected:
     // client) before iteration of the decoder filter chain begins. This flag is used for setting
     // end_stream value when resuming decoder filter chain iteration.
     bool observed_decode_end_stream_{};
+    // Set to the inverse of end_stream by a request data injection and cleared by the client's end
+    // of stream. Only set with per-filter buffer, where injection leaves
+    // observed_decode_end_stream_ untouched.
+    bool decoder_injection_pending_{};
     // Set `true` when the filter manager observes end stream on the encoder path (from upstream
     // server or Envoy's local reply) before iteration of the encoder filter chain begins. This flag
     // is used for setting end_stream value when resuming encoder filter chain iteration.
@@ -952,12 +1147,17 @@ protected:
     bool non_100_response_headers_encoded_{};
     // True under the stack of onLocalReply, false otherwise.
     bool under_on_local_reply_{};
-    // True when the filter chain iteration was aborted with local reply.
+    // True when a local reply or stream reset aborts filter iteration.
     bool decoder_filter_chain_aborted_{};
     bool encoder_filter_chain_aborted_{};
     bool saw_downstream_reset_{};
+    bool saw_local_reset_{};
     // True when the stream was recreated.
     bool recreated_stream_{};
+    // Whether the buffer high watermark of the direction applied backpressure (as opposed to
+    // sending a local reply), so the low watermark only releases backpressure that was applied.
+    bool request_buffer_backpressure_applied_{};
+    bool response_buffer_backpressure_applied_{};
 
     // The following 3 members are booleans rather than part of the space-saving bitfield as they
     // are passed as arguments to functions expecting bools. Extend State using the bitfield
@@ -965,6 +1165,14 @@ protected:
     bool encoder_filters_streaming_{true};
     bool decoder_filters_streaming_{true};
     bool destroyed_{false};
+
+    // Set true when a filter calls addDecodedData()/addEncodedData() during its own
+    // decodeData()/encodeData() callback. Reset immediately before each data callback. Combined
+    // with a frame that went from non-empty to empty across the callback, this signals the filter
+    // drained the current frame into the filter-manager buffer, so commonHandleAfterDataCallback()
+    // must forward the buffered data instead of the now-empty frame. See
+    // https://github.com/envoyproxy/envoy/issues/46841.
+    bool filter_added_data_in_data_callback_{false};
 
     // Result of filter chain creation.
     CreateChainResult create_chain_result_;
@@ -974,7 +1182,47 @@ protected:
     ActiveStreamDecoderFilter* latest_data_decoding_filter_{};
   };
 
+  // This scope defers a local reply sent during an out-of-band filter callback, such as
+  // onHostSelected(), until the outermost scope exits. Unlike setting a FilterCallState bit, it
+  // allows the callback to call continueDecoding().
+  class DeferredLocalReplyScope {
+  public:
+    explicit DeferredLocalReplyScope(FilterManager& manager) : manager_(manager) {
+      ++manager_.state_.defer_local_reply_depth_;
+    }
+    ~DeferredLocalReplyScope() {
+      ASSERT(manager_.state_.defer_local_reply_depth_ > 0);
+      if (--manager_.state_.defer_local_reply_depth_ == 0) {
+        manager_.executeLocalReplyIfPrepared();
+      }
+    }
+
+  private:
+    FilterManager& manager_;
+  };
+
   State& state() { return state_; }
+  bool streamDestroyedOrReset() const {
+    return state_.destroyed_ || state_.saw_downstream_reset_ || state_.saw_local_reset_;
+  }
+
+  // Called by sendLocalReply() before the local reply is built, for example to create the filter
+  // chain so that the local reply is access logged. The default implementation does nothing.
+  virtual void onBeforeLocalReply() {}
+  // Returns the StreamInfo where local reply metadata (response code details and the
+  // LocalReplyOwner filter state) is recorded. The default implementation returns streamInfo().
+  virtual StreamInfo::StreamInfo& localReplyStreamInfo() { return streamInfo(); }
+  // Finalizes the headers of a local reply before they are encoded. Called before the
+  // `modify_headers` callback passed to sendLocalReply(), if any, is applied. The default
+  // implementation does nothing.
+  virtual void finalizeLocalReplyHeaders(ResponseHeaderMap& /*headers*/) {}
+  // This hook rewrites a local reply before encoding. The default implementation sets `:status`
+  // from `code` so `modify_headers` cannot leave an invalid status behind. Only
+  // `DownstreamFilterManager` applies `local_reply_config` mappers and formatters. Upstream local
+  // replies skip them so downstream mappers do not run before retry evaluation or format against
+  // downstream `StreamInfo` on retried attempts.
+  virtual void rewriteLocalReply(ResponseHeaderMap& response_headers, Code& code, std::string& body,
+                                 absl::string_view& content_type);
 
 private:
   friend class DownstreamFilterManager;
@@ -1016,10 +1264,10 @@ private:
 
     void setFilterConfigName(absl::string_view name) override { filter_config_name_ = name; }
 
-    OptRef<const Router::Route> route() const override { return makeOptRefFromPtr(route_.get()); }
+    OptRef<const Router::Route> route() const override { return route_; }
 
-    absl::optional<bool> filterDisabled(absl::string_view config_name) const override {
-      return route_ != nullptr ? route_->filterDisabled(config_name) : absl::nullopt;
+    std::optional<bool> filterDisabled(absl::string_view config_name) const override {
+      return route_ ? route_->filterDisabled(config_name) : std::nullopt;
     }
 
     const StreamInfo::StreamInfo& streamInfo() const override { return manager_.streamInfo(); }
@@ -1031,11 +1279,19 @@ private:
   private:
     FilterManager& manager_;
     absl::string_view filter_config_name_;
-    Router::RouteConstSharedPtr route_;
+    // Reference here is safe because the callbacks are only used during filter chain creation,
+    // at which point the route cannot change.
+    OptRef<const Router::Route> route_;
   };
 
   // Indicates which filter to start the iteration with.
-  enum class FilterIterationStartState { AlwaysStartFromNext, CanStartFromCurrent };
+  enum class FilterIterationStartState {
+    AlwaysStartFromNext,
+    // Starts from the current filter if it is resuming from stopping all iteration.
+    CanStartFromCurrent,
+    // Starts from the current filter, e.g. one that trailers are held at but have not reached.
+    AlwaysStartFromCurrent,
+  };
 
   UpgradeResult createUpgradeFilterChain(const FilterChainFactory& filter_chain_factory,
                                          FilterChainFactoryCallbacksImpl& callbacks);
@@ -1059,7 +1315,11 @@ private:
   // filter to start the iteration with.
   void decodeData(ActiveStreamDecoderFilter* filter, Buffer::Instance& data, bool end_stream,
                   FilterIterationStartState filter_iteration_start_state);
-  void decodeTrailers(ActiveStreamDecoderFilter* filter, RequestTrailerMap& trailers);
+  void decodeTrailers(ActiveStreamDecoderFilter* filter, RequestTrailerMap& trailers,
+                      FilterIterationStartState filter_iteration_start_state =
+                          FilterIterationStartState::CanStartFromCurrent);
+  // Forwards the request trailers from the filter holding them.
+  void forwardRequestTrailers();
   void decodeMetadata(ActiveStreamDecoderFilter* filter, MetadataMap& metadata_map);
   void addEncodedData(ActiveStreamEncoderFilter& filter, Buffer::Instance& data, bool streaming);
   ResponseTrailerMap& addEncodedTrailers();
@@ -1075,17 +1335,30 @@ private:
   // to update stats, do end stream bookkeeping, and send the data to encoder.
   void encodeData(ActiveStreamEncoderFilter* filter, Buffer::Instance& data, bool end_stream,
                   FilterIterationStartState filter_iteration_start_state);
-  void encodeTrailers(ActiveStreamEncoderFilter* filter, ResponseTrailerMap& trailers);
+  void encodeTrailers(ActiveStreamEncoderFilter* filter, ResponseTrailerMap& trailers,
+                      FilterIterationStartState filter_iteration_start_state =
+                          FilterIterationStartState::CanStartFromCurrent);
+  // See forwardRequestTrailers().
+  void forwardResponseTrailers();
   void encodeMetadata(ActiveStreamEncoderFilter* filter, MetadataMapPtr&& metadata_map_ptr);
+  bool hasSavedResponseMetadata() const;
+  void encodeSavedResponseMetadataToCodec();
 
   // Returns true if new metadata is decoded. Otherwise, returns false.
   bool processNewlyAddedMetadata();
+
+  // Watermark callbacks of the request and response body buffers. The local reply for a too large
+  // body is sent on behalf of the owner filter, or by the filter manager itself if it is null.
+  void requestDataTooLarge(ActiveStreamFilterBase* owner);
+  void requestDataDrained();
+  void responseDataTooLarge(ActiveStreamFilterBase* owner);
+  void responseDataDrained();
 
   // Returns true if filter has stopped iteration for all frame types. Otherwise, returns false.
   // filter_streaming is the variable to indicate if stream is streaming, and its value may be
   // changed by the function.
   bool handleDataIfStopAll(ActiveStreamFilterBase& filter, Buffer::Instance& data,
-                           bool& filter_streaming);
+                           bool& filter_streaming, bool end_stream);
 
   MetadataMapVector* getRequestMetadataMapVector() {
     if (request_metadata_map_vector_ == nullptr) {
@@ -1105,6 +1378,46 @@ private:
 
   bool isTerminalDecoderFilter(const ActiveStreamDecoderFilter& filter) const;
 
+  /**
+   * Called before local reply is made by the filter manager.
+   * @param data the data associated with the local reply.
+   */
+  void onLocalReply(StreamFilterBase::LocalReplyData& data);
+
+  /**
+   * Sends a local reply by constructing a response and passing it through all the encoder
+   * filters. The resulting response will be passed out via the FilterManagerCallbacks.
+   * This will be deprecated in favor of prepareLocalReplyViaFilterChain.
+   */
+  void sendLocalReplyViaFilterChain(
+      bool is_grpc_request, Code code, absl::string_view body,
+      const std::function<void(ResponseHeaderMap& headers)>& modify_headers, bool is_head_request,
+      const std::optional<Grpc::Status::GrpcStatus> grpc_status, absl::string_view details);
+
+  /**
+   * Prepares a local reply that will be sent along the encoder filters in
+   * executeLocalReplyIfPrepared.
+   */
+  void prepareLocalReplyViaFilterChain(
+      bool is_grpc_request, Code code, absl::string_view body,
+      const std::function<void(ResponseHeaderMap& headers)>& modify_headers, bool is_head_request,
+      const std::optional<Grpc::Status::GrpcStatus> grpc_status, absl::string_view details);
+
+  /**
+   * Executes a prepared, but not yet propagated, local reply.
+   * Prepared local replies can occur in the decoder filter chain iteration.
+   */
+  void executeLocalReplyIfPrepared();
+
+  /**
+   * Sends a local reply by constructing a response and skipping the encoder filters. The
+   * resulting response will be passed out via the FilterManagerCallbacks.
+   */
+  void sendDirectLocalReply(Code code, absl::string_view body,
+                            const std::function<void(ResponseHeaderMap& headers)>& modify_headers,
+                            bool is_head_request,
+                            const std::optional<Grpc::Status::GrpcStatus> grpc_status);
+
   FilterManagerCallbacks& filter_manager_callbacks_;
   Event::Dispatcher& dispatcher_;
   // This is unset if there is no downstream connection, e.g. for health check or
@@ -1113,10 +1426,42 @@ private:
   const uint64_t stream_id_;
   Buffer::BufferMemoryAccountSharedPtr account_;
   const bool proxy_100_continue_;
+  // Runtime flags latched when the filter manager is created, so the end_stream handling stays
+  // consistent for the lifetime of the stream.
+  const bool per_filter_buffer_;
+  const bool inject_data_with_state_update_;
+  // Apply the buffer limit across the per-filter buffers. Declared before the filters so they
+  // outlive the buffers that report to them. The local reply for a too large body is owned by the
+  // filter whose processing exceeded the limit, if any.
+  // TODO(wbpcode): the streaming flag is stream-level and the limit is latched like a single
+  // WatermarkBuffer, so once a streaming filter raises the watermark, a later buffering filter
+  // growing past the limit is never escalated to a local reply. Same as the shared buffer path.
+  PerFilterBufferTracker request_buffer_tracker_;
+  PerFilterBufferTracker response_buffer_tracker_;
+  // Runtime flag latched when the filter manager is created, so the trailers handling stays
+  // consistent for the lifetime of the stream.
+  const bool forward_held_trailers_;
+  // Runtime flag latched when the filter manager is created: whether a request must use the POST
+  // method to be treated as gRPC when formatting local replies.
+  const bool grpc_local_reply_requires_post_;
 
   StreamDecoderFilters decoder_filters_;
   StreamEncoderFilters encoder_filters_;
   std::vector<StreamFilterBase*> filters_;
+
+  // The single position holding the trailers of a direction. Trailers are held by the filter that
+  // added them, then by each filter they reach while being forwarded, until they leave the chain.
+  // They are forwarded from the holder only while it is iterating, and forwarding updates the
+  // holder before any callback runs, so whichever path forwards them first (the end of a data
+  // pass, or commonContinue()) is the only one.
+  template <class Filter> struct TrailersState {
+    Filter* filter_{};
+    // Whether filter_ added or processed the trailers, so they continue after it. Otherwise they
+    // are parked before filter_, which stopped all iteration, and continue from it.
+    bool processed_{};
+  };
+  TrailersState<ActiveStreamDecoderFilter> request_trailers_state_;
+  TrailersState<ActiveStreamEncoderFilter> response_trailers_state_;
   AccessLog::InstanceSharedPtrVector access_log_handlers_;
 
   // Stores metadata added in the decoding filter that is being processed. Will be cleared before
@@ -1126,11 +1471,16 @@ private:
   Buffer::InstancePtr buffered_response_data_;
   Buffer::InstancePtr buffered_request_data_;
   uint64_t buffer_limit_{0};
-  uint32_t high_watermark_count_{0};
+  uint32_t downstream_high_watermark_count_{0};
+  uint32_t encoder_filter_high_watermark_count_{0};
   std::list<DownstreamWatermarkCallbacks*> watermark_callbacks_;
-  Network::Socket::OptionsSharedPtr upstream_options_ =
-      std::make_shared<Network::Socket::Options>();
-  std::pair<std::string, bool> upstream_override_host_;
+  std::list<DownstreamWatermarkCallbacks*> sidestream_watermark_callbacks_;
+  // Upstream-request watermark subscribers and the count of outstanding high watermarks, so a
+  // filter subscribing mid-stream is brought up to the current back-pressure state.
+  uint32_t upstream_high_watermark_count_{0};
+  std::list<UpstreamWatermarkCallbacks*> upstream_watermark_callbacks_;
+  Network::Socket::OptionsSharedPtr upstream_options_;
+  Upstream::LoadBalancerContext::OverrideHost upstream_override_host_;
 
   // TODO(snowp): Once FM has been moved to its own file we'll make these private classes of FM,
   // at which point they no longer need to be friends.
@@ -1142,38 +1492,40 @@ private:
    * Flags that keep track of which filter calls are currently in progress.
    */
   // clang-format off
-    struct FilterCallState {
-      static constexpr uint32_t DecodeHeaders   = 0x01;
-      static constexpr uint32_t DecodeData      = 0x02;
-      static constexpr uint32_t DecodeMetadata  = 0x04;
-      static constexpr uint32_t DecodeTrailers  = 0x08;
-      static constexpr uint32_t EncodeHeaders   = 0x10;
-      static constexpr uint32_t EncodeData      = 0x20;
-      static constexpr uint32_t EncodeMetadata  = 0x40;
-      static constexpr uint32_t EncodeTrailers  = 0x80;
-      // Encode1xxHeaders is a bit of a special state as 1xx
-      // headers may be sent during request processing. This state is only used
-      // to verify we do not encode1xx headers more than once per
-      // filter.
-      static constexpr uint32_t Encode1xxHeaders  = 0x100;
-      // Used to indicate that one of the following conditions is true:
-      // 1. The filter manager is processing the final [En|De]codeData frame.
-      // 2. The filter manager is in [En|De]codeHeaders and is processing a
-      //    header-only request or response.
-      static constexpr uint32_t EndOfStream = 0x200;
+  struct FilterCallState {
+    static constexpr uint32_t DecodeHeaders   = 0x01;
+    static constexpr uint32_t DecodeData      = 0x02;
+    static constexpr uint32_t DecodeMetadata  = 0x04;
+    static constexpr uint32_t DecodeTrailers  = 0x08;
+    static constexpr uint32_t EncodeHeaders   = 0x10;
+    static constexpr uint32_t EncodeData      = 0x20;
+    static constexpr uint32_t EncodeMetadata  = 0x40;
+    static constexpr uint32_t EncodeTrailers  = 0x80;
+    // Encode1xxHeaders is a bit of a special state as 1xx
+    // headers may be sent during request processing. This state is only used
+    // to verify we do not encode1xx headers more than once per
+    // filter.
+    static constexpr uint32_t Encode1xxHeaders  = 0x100;
+    // Used to indicate that one of the following conditions is true:
+    // 1. The filter manager is processing the final [En|De]codeData frame.
+    // 2. The filter manager is in [En|De]codeHeaders and is processing a
+    //    header-only request or response.
+    static constexpr uint32_t EndOfStream = 0x200;
 
-      // Masks for filter call state.
-      static constexpr uint32_t IsDecodingMask = DecodeHeaders | DecodeData | DecodeMetadata | DecodeTrailers;
-      static constexpr uint32_t IsEncodingMask = EncodeHeaders | Encode1xxHeaders | EncodeData | EncodeMetadata | EncodeTrailers;
-    };
+    // Masks for filter call state.
+    static constexpr uint32_t IsDecodingMask = DecodeHeaders | DecodeData | DecodeMetadata | DecodeTrailers;
+    static constexpr uint32_t IsEncodingMask = EncodeHeaders | Encode1xxHeaders | EncodeData | EncodeMetadata | EncodeTrailers;
+  };
   // clang-format on
 
   State state_;
+  Utility::PreparedLocalReplyPtr prepared_local_reply_{nullptr};
 };
 
-// The DownstreamFilterManager has explicit handling to send local replies.
-// The UpstreamFilterManager will not, and will instead defer local reply
-// management to the DownstreamFilterManager.
+// The DownstreamFilterManager customizes the FilterManager local reply hooks for the downstream
+// stream: it rewrites local replies with the configured LocalReply::LocalReply, creates the filter
+// chain before a local reply so that it is access logged, and supports downstream filter load
+// shedding.
 class DownstreamFilterManager : public FilterManager {
 public:
   DownstreamFilterManager(FilterManagerCallbacks& filter_manager_callbacks,
@@ -1198,10 +1550,6 @@ public:
         "LoadShedPoint envoy.load_shed_points.http_downstream_filter_check is not found. "
         "Is it configured?");
   }
-  ~DownstreamFilterManager() override {
-    ASSERT(prepared_local_reply_ == nullptr,
-           "Filter Manager destroyed without executing prepared local reply");
-  }
 
   // TODO(snowp): This should probably return a StreamInfo instead of the impl.
   StreamInfo::StreamInfoImpl& streamInfo() override { return stream_info_; }
@@ -1213,22 +1561,6 @@ public:
   }
 
   CreateChainResult createDownstreamFilterChain();
-
-  /**
-   * Called before local reply is made by the filter manager.
-   * @param data the data associated with the local reply.
-   */
-  void onLocalReply(StreamFilterBase::LocalReplyData& data);
-
-  void sendLocalReply(Code code, absl::string_view body,
-                      const std::function<void(ResponseHeaderMap& headers)>& modify_headers,
-                      const absl::optional<Grpc::Status::GrpcStatus> grpc_status,
-                      absl::string_view details) override;
-
-  /**
-   * Whether downstream has observed end_stream.
-   */
-  bool decoderObservedEndStream() const override { return state_.observed_decode_end_stream_; }
 
   /**
    * Return true if the timestamp of the downstream end_stream was recorded.
@@ -1245,45 +1577,21 @@ public:
            downstream_filter_load_shed_point_->shouldShedLoad();
   }
 
-private:
-  /**
-   * Sends a local reply by constructing a response and passing it through all the encoder
-   * filters. The resulting response will be passed out via the FilterManagerCallbacks.
-   * This will be deprecated in favor of prepareLocalReplyViaFilterChain.
-   */
-  void sendLocalReplyViaFilterChain(
-      bool is_grpc_request, Code code, absl::string_view body,
-      const std::function<void(ResponseHeaderMap& headers)>& modify_headers, bool is_head_request,
-      const absl::optional<Grpc::Status::GrpcStatus> grpc_status, absl::string_view details);
-
-  /**
-   * Prepares a local reply that will be sent along the encoder filters in
-   * executeLocalReplyViaFilterChain.
-   */
-  void prepareLocalReplyViaFilterChain(
-      bool is_grpc_request, Code code, absl::string_view body,
-      const std::function<void(ResponseHeaderMap& headers)>& modify_headers, bool is_head_request,
-      const absl::optional<Grpc::Status::GrpcStatus> grpc_status, absl::string_view details);
-
-  /**
-   * Executes a prepared local reply along the encoder filters.
-   */
-  void executeLocalReplyIfPrepared() override;
-
-  /**
-   * Sends a local reply by constructing a response and skipping the encoder filters. The
-   * resulting response will be passed out via the FilterManagerCallbacks.
-   */
-  void sendDirectLocalReply(Code code, absl::string_view body,
-                            const std::function<void(ResponseHeaderMap& headers)>& modify_headers,
-                            bool is_head_request,
-                            const absl::optional<Grpc::Status::GrpcStatus> grpc_status);
+protected:
+  void onBeforeLocalReply() override {
+    // For early error handling, do a best-effort attempt to create a filter chain
+    // to ensure access logging. If the filter chain already exists this will be
+    // a no-op.
+    createDownstreamFilterChain();
+  }
+  void finalizeLocalReplyHeaders(ResponseHeaderMap& headers) override;
+  void rewriteLocalReply(ResponseHeaderMap& response_headers, Code& code, std::string& body,
+                         absl::string_view& content_type) override;
 
 private:
   OverridableRemoteConnectionInfoSetterStreamInfo stream_info_;
   const LocalReply::LocalReply& local_reply_;
   const FilterChainFactory& filter_chain_factory_;
-  Utility::PreparedLocalReplyPtr prepared_local_reply_{nullptr};
   Server::LoadShedPoint* downstream_filter_load_shed_point_{nullptr};
 };
 

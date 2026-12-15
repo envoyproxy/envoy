@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <concepts>
 #include <cstdint>
 #include <cstring>
 #include <iosfwd>
@@ -85,9 +86,7 @@ public:
   operator absl::string_view() const { return string_; }
 
 private:
-  void lower() {
-    std::transform(string_.begin(), string_.end(), string_.begin(), absl::ascii_tolower);
-  }
+  void lower() { absl::AsciiStrToLower(&string_); }
   bool valid() const { return validHeaderString(string_); }
 
   std::string string_;
@@ -646,14 +645,14 @@ public:
    * Fetch the handle for a registered inline header. May only be called after finalized().
    */
   template <Type type>
-  static absl::optional<Handle<type>> getInlineHeader(const LowerCaseString& header_name) {
+  static std::optional<Handle<type>> getInlineHeader(const LowerCaseString& header_name) {
     ASSERT(mutableFinalized<type>());
     auto& map = mutableRegistrationMap<type>();
     auto entry = map.find(header_name);
     if (entry != map.end()) {
       return Handle<type>(entry);
     }
-    return absl::nullopt;
+    return std::nullopt;
   }
 
   /**
@@ -821,6 +820,15 @@ public:
    * Matches headers validating each value individually.
    */
   virtual bool matchesHeadersIndividually(const HeaderMap& headers) const PURE;
+
+  /**
+   * Matches headers using the matching mode selected when the matcher was created.
+   * Implementations typically latch the `envoy.reloadable_features.match_headers_individually`
+   * runtime feature at construction time; the default matches each value individually.
+   */
+  virtual bool matches(const HeaderMap& headers) const {
+    return matchesHeadersIndividually(headers);
+  }
 };
 
 using HeaderMatcherSharedPtr = std::shared_ptr<HeaderMatcher>;
@@ -839,3 +847,34 @@ struct formatter<
     std::enable_if_t<std::is_base_of<::Envoy::Http::HeaderMap, HeaderMapType>::value, char>>
     : ostream_formatter {};
 } // namespace fmt
+
+namespace std {
+// Allow std::format to use operator << defined in HeaderMap and LowerCaseString
+template <> struct formatter<::Envoy::Http::LowerCaseString, char> {
+  template <class ParseContext> constexpr ParseContext::iterator parse(ParseContext& ctx) {
+    return ctx.begin();
+  }
+
+  template <class FmtContext>
+  FmtContext::iterator format(const ::Envoy::Http::LowerCaseString& s, FmtContext& ctx) const {
+    std::ostringstream out;
+    out << s;
+    return std::ranges::copy(std::move(out).str(), ctx.out()).out;
+  }
+};
+
+template <std::derived_from<::Envoy::Http::HeaderMap> HeaderMapType>
+struct formatter<HeaderMapType, char> {
+  template <class ParseContext> constexpr ParseContext::iterator parse(ParseContext& ctx) {
+    return ctx.begin();
+  }
+
+  template <class FmtContext>
+  FmtContext::iterator format(const HeaderMapType& header_map, FmtContext& ctx) const {
+    std::ostringstream out;
+    out << header_map;
+    return std::ranges::copy(std::move(out).str(), ctx.out()).out;
+  }
+};
+
+} // namespace std

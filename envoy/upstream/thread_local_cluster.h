@@ -31,6 +31,16 @@ public:
   bool hasActiveConnections() const { return pool_->hasActiveConnections(); };
 
   /**
+   * See documentation of Http::ConnectionPool::Instance, which says what a refusal counts and why
+   * this object is fetched immediately before the call and not kept past it, since fetching another
+   * pool for the host can destroy this one at once. Unlike newStream(), this does not run the
+   * cluster's preconnect for an incoming stream.
+   */
+  Http::ConnectionPool::OpenIdleConnectionResult openIdleConnection() {
+    return pool_->openIdleConnection();
+  }
+
+  /**
    * See documentation of Envoy::ConnectionPool::Instance.
    */
   void addIdleCallback(ConnectionPool::Instance::IdleCb cb) { pool_->addIdleCallback(cb); };
@@ -118,9 +128,9 @@ public:
    *        valid until newConnection is called on the pool (if it is to be called).
    * @return the connection pool data or nullopt if there is no host available in the cluster.
    */
-  virtual absl::optional<HttpPoolData>
+  virtual std::optional<HttpPoolData>
   httpConnPool(HostConstSharedPtr host, ResourcePriority priority,
-               absl::optional<Http::Protocol> downstream_protocol,
+               std::optional<Http::Protocol> downstream_protocol,
                LoadBalancerContext* context) PURE;
 
   /**
@@ -133,13 +143,12 @@ public:
    *        valid until newConnection is called on the pool (if it is to be called).
    * @return the connection pool data or nullopt if there is no host available in the cluster.
    */
-  virtual absl::optional<TcpPoolData> tcpConnPool(HostConstSharedPtr host,
-                                                  ResourcePriority priority,
-                                                  LoadBalancerContext* context) PURE;
+  virtual std::optional<TcpPoolData> tcpConnPool(HostConstSharedPtr host, ResourcePriority priority,
+                                                 LoadBalancerContext* context) PURE;
 
   /* a legacy API which synchronously chooses a host and creates a conn pool*/
-  virtual absl::optional<TcpPoolData> tcpConnPool(ResourcePriority priority,
-                                                  LoadBalancerContext* context) PURE;
+  virtual std::optional<TcpPoolData> tcpConnPool(ResourcePriority priority,
+                                                 LoadBalancerContext* context) PURE;
 
   /**
    * Allocate a load balanced TCP connection for a cluster. The created connection is already
@@ -189,7 +198,7 @@ public:
   virtual void setDropCategory(absl::string_view drop_category) PURE;
 };
 
-using ThreadLocalClusterOptRef = absl::optional<std::reference_wrapper<ThreadLocalCluster>>;
+using ThreadLocalClusterOptRef = OptRef<ThreadLocalCluster>;
 
 } // namespace Upstream
 } // namespace Envoy

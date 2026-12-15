@@ -18,11 +18,8 @@
 #include "source/extensions/tracers/datadog/tracer.h"
 
 #include "test/mocks/http/mocks.h"
-#include "test/mocks/local_info/mocks.h"
-#include "test/mocks/runtime/mocks.h"
 #include "test/mocks/server/tracer_factory.h"
 #include "test/mocks/server/tracer_factory_context.h"
-#include "test/mocks/stats/mocks.h"
 #include "test/mocks/thread_local/mocks.h"
 #include "test/mocks/tracing/mocks.h"
 #include "test/mocks/upstream/cluster_manager.h"
@@ -153,6 +150,39 @@ TEST_F(DatadogConfigTest, ConfigureViaFactory) {
       configuration.http(), ProtobufMessage::getStrictValidationVisitor(), factory);
   auto datadog_tracer = factory.createTracerDriver(*message, context);
   EXPECT_NE(nullptr, datadog_tracer);
+}
+
+TEST_F(DatadogConfigTest, ServiceNameOverrideTagViaFactory) {
+  NiceMock<Server::Configuration::MockTracerFactoryContext> context;
+  context.server_factory_context_.cluster_manager_.initializeClusters({"fake_cluster"}, {});
+
+  auto configuration = makeConfig<envoy::config::trace::v3::Tracing>(R"EOF(
+  http:
+    name: datadog
+    typed_config:
+      "@type": type.googleapis.com/envoy.config.trace.v3.DatadogConfig
+      collector_cluster: fake_cluster
+      service_name: fake_file
+      service_name_override_tag: dd.service
+   )EOF");
+
+  DatadogTracerFactory factory;
+  auto message = Config::Utility::translateToFactoryConfig(
+      configuration.http(), ProtobufMessage::getStrictValidationVisitor(), factory);
+  auto datadog_tracer = factory.createTracerDriver(*message, context);
+  ASSERT_NE(nullptr, datadog_tracer);
+
+  Tracing::Decision decision;
+  decision.reason = Tracing::Reason::Sampling;
+  decision.traced = true;
+  Tracing::SpanPtr span =
+      datadog_tracer->startSpan(config_, request_headers_, stream_info_, operation_name_, decision);
+  span->setTag("dd.service", "overridden");
+  const auto* dd_span = dynamic_cast<Span*>(span.get());
+  ASSERT_NE(nullptr, dd_span);
+  ASSERT_TRUE(dd_span->impl());
+  EXPECT_EQ("overridden", dd_span->impl()->service_name());
+  span->finishSpan();
 }
 
 TEST_F(DatadogConfigTest, AllowCollectorClusterToBeAddedViaApi) {

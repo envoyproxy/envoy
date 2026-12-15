@@ -1,11 +1,18 @@
 #include "source/common/listener_manager/filter_chain_manager_impl.h"
 
 #include "envoy/config/listener/v3/listener_components.pb.h"
+#include "envoy/config/listener/v3/listener_components.pb.validate.h"
+#include "envoy/config/xds_manager.h"
+#include "envoy/event/dispatcher.h"
+#include "envoy/extensions/transport_sockets/raw_buffer/v3/raw_buffer.pb.h"
 
 #include "source/common/common/cleanup.h"
 #include "source/common/common/empty_string.h"
 #include "source/common/common/fmt.h"
+#include "source/common/common/thread.h"
+#include "source/common/config/resource_name.h"
 #include "source/common/config/utility.h"
+#include "source/common/listener_manager/fcds_api.h"
 #include "source/common/matcher/matcher.h"
 #include "source/common/network/matching/data_impl.h"
 #include "source/common/network/matching/inputs.h"
@@ -14,46 +21,90 @@
 #include "source/common/protobuf/utility.h"
 #include "source/server/configuration_impl.h"
 
+#ifdef ENVOY_ENABLE_QUIC
+#include "source/common/quic/quic_server_transport_socket_factory.h"
+#endif
+
+#include "absl/container/flat_hash_set.h"
 #include "absl/container/node_hash_map.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 
 namespace Envoy {
 namespace Server {
-
 namespace FilterChain {
 
 // Return a fake address for use when either the source or destination is unix domain socket.
 // This address will only match the fallback matcher of 0.0.0.0/0, which is the default
 // when no IP matcher is configured.
-Network::Address::InstanceConstSharedPtr fakeAddress() {
+const Network::Address::InstanceConstSharedPtr& fakeAddress() {
   CONSTRUCT_ON_FIRST_USE(Network::Address::InstanceConstSharedPtr,
                          Network::Utility::parseInternetAddressNoThrow("255.255.255.255"));
 }
 
-struct FilterChainNameAction
+struct StaticFilterChainAction
     : public Matcher::ActionBase<Protobuf::StringValue, Configuration::FilterChainBaseAction> {
-  explicit FilterChainNameAction(const std::string& name) : name_(name) {}
-  const Network::FilterChain* get(const FilterChainsByName& filter_chains_by_name,
+  explicit StaticFilterChainAction(const Network::FilterChain* chain) : chain_(chain) {
+    ASSERT(chain != nullptr);
+  }
+  const Network::FilterChain* get(const FilterChainsByName&,
                                   const StreamInfo::StreamInfo&) const override {
-    const auto chain_match = filter_chains_by_name.find(name_);
-    if (chain_match != filter_chains_by_name.end()) {
-      return chain_match->second.get();
-    }
+    return chain_;
+  }
+  const Network::FilterChain* chain_;
+};
+
+struct DynamicFilterChainAction
+    : public Matcher::ActionBase<Protobuf::StringValue, Configuration::FilterChainBaseAction> {
+  explicit DynamicFilterChainAction(FcdsSubscriptionHandleSharedPtr&& fcds_handle)
+      : fcds_handle_(std::move(fcds_handle)) {}
+  const Network::FilterChain* get(const FilterChainsByName&,
+                                  const StreamInfo::StreamInfo&) const override {
+    return fcds_handle_->filterChain();
+  }
+  FcdsSubscriptionHandleSharedPtr fcds_handle_;
+};
+
+struct NoopFilterChainAction
+    : public Matcher::ActionBase<Protobuf::StringValue, Configuration::FilterChainBaseAction> {
+  const Network::FilterChain* get(const FilterChainsByName&,
+                                  const StreamInfo::StreamInfo&) const override {
     return nullptr;
   }
-  const std::string name_;
 };
 
 class FilterChainNameActionFactory : public Matcher::ActionFactory<FilterChainActionFactoryContext>,
                                      Logger::Loggable<Logger::Id::config> {
 public:
   std::string name() const override { return "filter-chain-name"; }
+  Matcher::ActionConstSharedPtr createNewAction(const std::string& name,
+                                                FilterChainActionFactoryContext& context) {
+    if (auto it = context.filter_chains_by_name_.find(name);
+        it != context.filter_chains_by_name_.end()) {
+      return std::make_shared<StaticFilterChainAction>(it->second.get());
+    } else if (auto& fcds_manager = context.fcds_manager_; fcds_manager != nullptr) {
+      auto handle_or_error = fcds_manager->subscribe(
+          context.fcds_config_source_, name, context.fcds_callbacks_, context.init_manager_);
+      THROW_IF_NOT_OK(handle_or_error.status());
+      auto handle = std::move(handle_or_error).value();
+      // Record the handle so the owning manager can report this listener's routable FCDS chains.
+      if (context.fcds_handles_sink_ != nullptr) {
+        context.fcds_handles_sink_->push_back(handle);
+      }
+      return std::make_shared<DynamicFilterChainAction>(std::move(handle));
+    }
+    return std::make_shared<NoopFilterChainAction>();
+  }
   Matcher::ActionConstSharedPtr createAction(const Protobuf::Message& config,
-                                             FilterChainActionFactoryContext&,
+                                             FilterChainActionFactoryContext& context,
                                              ProtobufMessage::ValidationVisitor&) override {
-    return std::make_shared<FilterChainNameAction>(
-        dynamic_cast<const Protobuf::StringValue&>(config).value());
+    const std::string& name =
+        Envoy::Protobuf::DynamicCastMessage<Protobuf::StringValue>(config).value();
+    auto action_it = context.actions_by_name_.find(name);
+    if (action_it == context.actions_by_name_.end()) {
+      action_it = context.actions_by_name_.emplace(name, createNewAction(name, context)).first;
+    }
+    return action_it->second;
   }
   ProtobufTypes::MessagePtr createEmptyConfigProto() override {
     return std::make_unique<Protobuf::StringValue>();
@@ -77,7 +128,7 @@ public:
 PerFilterChainFactoryContextImpl::PerFilterChainFactoryContextImpl(
     Configuration::FactoryContext& parent_context, Init::Manager& init_manager)
     : parent_context_(parent_context), scope_(parent_context_.scope().createScope("")),
-      filter_chain_scope_(parent_context_.listenerScope().createScope("")),
+      prefixed_scope_(parent_context_.prefixedScope().createScope("")),
       init_manager_(init_manager) {}
 
 bool PerFilterChainFactoryContextImpl::drainClose(Network::DrainDirection scope) const {
@@ -88,21 +139,24 @@ Network::DrainDecision& PerFilterChainFactoryContextImpl::drainDecision() { retu
 
 Init::Manager& PerFilterChainFactoryContextImpl::initManager() { return init_manager_; }
 
-const Network::ListenerInfo& PerFilterChainFactoryContextImpl::listenerInfo() const {
-  return parent_context_.listenerInfo();
-}
-
 ProtobufMessage::ValidationVisitor& PerFilterChainFactoryContextImpl::messageValidationVisitor() {
   return parent_context_.messageValidationVisitor();
 }
 
 Stats::Scope& PerFilterChainFactoryContextImpl::scope() { return *scope_; }
+Stats::Scope& PerFilterChainFactoryContextImpl::prefixedScope() { return *prefixed_scope_; }
 
 Configuration::ServerFactoryContext& PerFilterChainFactoryContextImpl::serverFactoryContext() {
   return parent_context_.serverFactoryContext();
 }
 
-Stats::Scope& PerFilterChainFactoryContextImpl::listenerScope() { return *filter_chain_scope_; }
+envoy::config::core::v3::TrafficDirection PerFilterChainFactoryContextImpl::direction() const {
+  return parent_context_.direction();
+}
+bool PerFilterChainFactoryContextImpl::isQuic() const { return parent_context_.isQuic(); }
+bool PerFilterChainFactoryContextImpl::shouldBypassOverloadManager() const {
+  return parent_context_.shouldBypassOverloadManager();
+}
 
 FilterChainManagerImpl::FilterChainManagerImpl(
     const std::vector<Network::Address::InstanceConstSharedPtr>& addresses,
@@ -115,46 +169,81 @@ bool FilterChainManagerImpl::isWildcardServerName(const std::string& name) {
   return absl::StartsWith(name, "*.");
 }
 
+namespace {
+
+// Returns true if the filter chain messages serialize to the same bytes or are equal. The bytes are
+// compared first, so that the reflection-based comparison only runs for messages that change or
+// serialize differently.
+bool filterChainMessagesEqual(const envoy::config::listener::v3::FilterChain& lhs,
+                              const envoy::config::listener::v3::FilterChain& rhs) {
+  return MessageUtil::serializeDeterministically(lhs) ==
+             MessageUtil::serializeDeterministically(rhs) ||
+         Protobuf::util::MessageDifferencer::Equals(lhs, rhs);
+}
+
+} // namespace
+
 absl::Status FilterChainManagerImpl::addFilterChains(
     const xds::type::matcher::v3::Matcher* filter_chain_matcher,
     absl::Span<const envoy::config::listener::v3::FilterChain* const> filter_chain_span,
     const envoy::config::listener::v3::FilterChain* default_filter_chain,
     FilterChainFactoryBuilder& filter_chain_factory_builder,
-    FilterChainFactoryContextCreator& context_creator) {
-  Cleanup cleanup([this]() { origin_ = absl::nullopt; });
+    FilterChainFactoryContextCreator& context_creator,
+    std::shared_ptr<FcdsSharedFilterChainManager> fcds_manager,
+    const envoy::config::core::v3::ConfigSource& fcds_config_source,
+    FcdsClientCallbacks& fcds_callbacks) {
+  Cleanup cleanup([this]() { origin_ = std::nullopt; });
   FilterChainsByMatcher filter_chains;
   uint32_t new_filter_chain_size = 0;
   FilterChainsByName filter_chains_by_name;
+  const auto* origin = getOriginFilterChainManager();
 
+  FcContextsByMessageHash origin_fc_contexts;
+  if (origin != nullptr) {
+    origin_fc_contexts.reserve(origin->fc_contexts_.size());
+    for (const auto& origin_fc_context : origin->fc_contexts_) {
+      origin_fc_contexts[origin_fc_context.second.message_hash].push_back(&origin_fc_context);
+    }
+  }
+
+  fc_contexts_.reserve(filter_chain_span.size());
   for (const auto& filter_chain : filter_chain_span) {
     RETURN_IF_NOT_OK(verifyNoDuplicateMatchers(filter_chain_matcher, filter_chains, *filter_chain));
 
     // Reuse created filter chain if possible.
     // FilterChainManager maintains the lifetime of FilterChainFactoryContext
     // ListenerImpl maintains the dependencies of FilterChainFactoryContext
-    auto filter_chain_impl = findExistingFilterChain(*filter_chain);
-    if (filter_chain_impl == nullptr) {
+    std::string serialized_message = MessageUtil::serializeDeterministically(*filter_chain);
+    FcContext fc_context =
+        findExistingFilterChain(*filter_chain, serialized_message, origin_fc_contexts);
+    if (fc_context.filter_chain == nullptr) {
       auto filter_chain_or_error =
           filter_chain_factory_builder.buildFilterChain(*filter_chain, context_creator, false);
       RETURN_IF_NOT_OK(filter_chain_or_error.status());
-      filter_chain_impl = filter_chain_or_error.value();
+      fc_context.filter_chain = filter_chain_or_error.value();
       ++new_filter_chain_size;
     }
 
     RETURN_IF_NOT_OK(setupFilterChainMatcher(filter_chain_matcher, filter_chains_by_name,
-                                             *filter_chain, filter_chain_impl));
-    fc_contexts_[*filter_chain] = filter_chain_impl;
+                                             *filter_chain, fc_context.filter_chain));
+    fc_contexts_[std::move(serialized_message)] = std::move(fc_context);
   }
   RETURN_IF_NOT_OK(convertIPsToTries());
   RETURN_IF_NOT_OK(copyOrRebuildDefaultFilterChain(default_filter_chain,
                                                    filter_chain_factory_builder, context_creator));
-  maybeConstructMatcher(filter_chain_matcher, filter_chains_by_name, parent_context_);
+  RETURN_IF_NOT_OK(maybeConstructMatcher(filter_chain_matcher, std::move(filter_chains_by_name),
+                                         parent_context_, fcds_manager, fcds_config_source,
+                                         fcds_callbacks));
 
-  const auto* origin = getOriginFilterChainManager();
   if (origin != nullptr) {
-    for (const auto& message_and_filter_chain : origin->fc_contexts_) {
-      if (fc_contexts_.find(message_and_filter_chain.first) == fc_contexts_.end()) {
-        origin->draining_filter_chains_.push_back(message_and_filter_chain.second);
+    absl::flat_hash_set<const Network::DrainableFilterChain*> current_filter_chains;
+    current_filter_chains.reserve(fc_contexts_.size());
+    for (const auto& [serialized_message, fc_context] : fc_contexts_) {
+      current_filter_chains.insert(fc_context.filter_chain.get());
+    }
+    for (const auto& [serialized_message, fc_context] : origin->fc_contexts_) {
+      if (!current_filter_chains.contains(fc_context.filter_chain.get())) {
+        origin->draining_filter_chains_.push_back(fc_context.filter_chain);
       }
     }
   }
@@ -273,19 +362,48 @@ absl::Status FilterChainManagerImpl::setupFilterChainMatcher(
   return absl::OkStatus();
 }
 
-void FilterChainManagerImpl::maybeConstructMatcher(
+absl::Status FilterChainManagerImpl::maybeConstructMatcher(
     const xds::type::matcher::v3::Matcher* filter_chain_matcher,
-    const FilterChainsByName& filter_chains_by_name,
-    Configuration::FactoryContext& parent_context) {
-  // Construct matcher if it is present in the listener configuration.
-  if (filter_chain_matcher) {
-    filter_chains_by_name_ = filter_chains_by_name;
-    FilterChain::FilterChainNameActionValidationVisitor validation_visitor;
-    Matcher::MatchTreeFactory<Network::MatchingData, FilterChainActionFactoryContext> factory(
-        parent_context.serverFactoryContext(), parent_context.serverFactoryContext(),
-        validation_visitor);
-    matcher_ = factory.create(*filter_chain_matcher)();
+    FilterChainsByName&& filter_chains_by_name, Configuration::FactoryContext& parent_context,
+    std::shared_ptr<FcdsSharedFilterChainManager> fcds_manager,
+    const envoy::config::core::v3::ConfigSource& fcds_config_source,
+    FcdsClientCallbacks& fcds_callbacks) {
+  if (fcds_manager) {
+    if (!filter_chain_matcher) {
+      return absl::InvalidArgumentError("FCDS requires a filter chain matcher.");
+    }
+    if (parent_context.isQuic()) {
+      return absl::InvalidArgumentError("FCDS does not support QUIC filter chains");
+    }
   }
+  // Construct matcher if it is present in the listener configuration.
+  // Discover FCDS filter chain names by filtering inlined names from the actions.
+  if (filter_chain_matcher) {
+    filter_chains_by_name_ = std::move(filter_chains_by_name);
+    fcds_handles_.clear();
+    FilterChain::FilterChainNameActionValidationVisitor validation_visitor;
+    FilterChainActionFactoryContext action_factory_context{
+        .server_ = parent_context.serverFactoryContext(),
+        .filter_chains_by_name_ = filter_chains_by_name_,
+        // Below fields are used for FCDS subscription construction.
+        .fcds_manager_ = fcds_manager,
+        .fcds_callbacks_ = fcds_callbacks,
+        .fcds_config_source_ = fcds_config_source,
+        .init_manager_ = init_manager_,
+        .fcds_handles_sink_ = &fcds_handles_,
+    };
+    // MatchTreeFactory::create doesn't have an exception-free variant.
+    TRY_NEEDS_AUDIT {
+      Matcher::MatchTreeFactory<Network::MatchingData, FilterChainActionFactoryContext> factory(
+          action_factory_context, parent_context.serverFactoryContext(), validation_visitor);
+      matcher_ = factory.create(*filter_chain_matcher)();
+    }
+    END_TRY CATCH(const EnvoyException& e, {
+      return absl::InvalidArgumentError(
+          absl::StrCat("cannot create a filter chain matcher: ", e.what()));
+    });
+  }
+  return absl::OkStatus();
 }
 
 absl::Status FilterChainManagerImpl::copyOrRebuildDefaultFilterChain(
@@ -299,7 +417,7 @@ absl::Status FilterChainManagerImpl::copyOrRebuildDefaultFilterChain(
   if (default_filter_chain == nullptr) {
     return absl::OkStatus();
   }
-  default_filter_chain_message_ = absl::make_optional(*default_filter_chain);
+  default_filter_chain_message_ = std::make_optional(*default_filter_chain);
 
   // Origin filter chain manager could be empty if the current is the ancestor.
   const auto* origin = getOriginFilterChainManager();
@@ -313,9 +431,9 @@ absl::Status FilterChainManagerImpl::copyOrRebuildDefaultFilterChain(
 
   // Copy from original filter chain manager, or build new filter chain if the default filter chain
   // is not equivalent to the one in the original filter chain manager.
-  MessageUtil eq;
   if (origin->default_filter_chain_message_.has_value() &&
-      eq(origin->default_filter_chain_message_.value(), *default_filter_chain)) {
+      filterChainMessagesEqual(origin->default_filter_chain_message_.value(),
+                               *default_filter_chain)) {
     default_filter_chain_ = origin->default_filter_chain_;
   } else {
     auto filter_chain_or_error = filter_chain_factory_builder.buildFilterChain(
@@ -336,7 +454,7 @@ absl::Status FilterChainManagerImpl::addFilterChainForDestinationPorts(
     const std::vector<std::string>& source_ips,
     const absl::Span<const Protobuf::uint32> source_ports,
     const Network::FilterChainSharedPtr& filter_chain) {
-  if (destination_ports_map.find(destination_port) == destination_ports_map.end()) {
+  if (!destination_ports_map.contains(destination_port)) {
     destination_ports_map[destination_port] =
         std::make_pair<DestinationIPsMap, DestinationIPsTriePtr>(DestinationIPsMap{}, nullptr);
   }
@@ -539,6 +657,28 @@ makeCidrListEntry(const std::string& cidr, const T& data, absl::Status& creation
 
 }; // namespace
 
+std::vector<absl::string_view> FilterChainManagerImpl::filterChainNames() const {
+  std::vector<absl::string_view> names;
+  names.reserve(fc_contexts_.size() + fcds_handles_.size() + 1);
+  for (const auto& [serialized_message, fc_context] : fc_contexts_) {
+    if (!fc_context.filter_chain->name().empty()) {
+      names.push_back(fc_context.filter_chain->name());
+    }
+  }
+  if (default_filter_chain_ != nullptr && !default_filter_chain_->name().empty()) {
+    names.push_back(default_filter_chain_->name());
+  }
+  // FCDS chains this listener's matcher references. Report a name only when its subscription is
+  // committed (active): the chain is then both routable via this listener and active, matching the
+  // inline-chain invariant so a pod is not observed ready before its netns routing is installed.
+  for (const auto& handle : fcds_handles_) {
+    if (handle->isActive()) {
+      names.push_back(handle->filterChainName());
+    }
+  }
+  return names;
+}
+
 const Network::FilterChain*
 FilterChainManagerImpl::findFilterChain(const Network::ConnectionSocket& socket,
                                         const StreamInfo::StreamInfo& info) const {
@@ -590,16 +730,16 @@ FilterChainManagerImpl::findFilterChainUsingMatcher(const Network::ConnectionSoc
 
 const Network::FilterChain* FilterChainManagerImpl::findFilterChainForDestinationIP(
     const DestinationIPsTrie& destination_ips_trie, const Network::ConnectionSocket& socket) const {
-  auto address = socket.connectionInfoProvider().localAddress();
-  if (address->type() != Network::Address::Type::Ip) {
-    address = FilterChain::fakeAddress();
-  }
+  const auto& socket_address = socket.connectionInfoProvider().localAddress();
+  const auto& address = socket_address->type() == Network::Address::Type::Ip
+                            ? socket_address
+                            : FilterChain::fakeAddress();
 
   // Match on both: exact IP and wider CIDR ranges using LcTrie.
-  const auto& data = destination_ips_trie.getData(address);
-  if (!data.empty()) {
-    ASSERT(data.size() == 1);
-    return findFilterChainForServerName(*data.back(), socket);
+  const auto data = destination_ips_trie.getDataSet(address);
+  if (data.has_value()) {
+    ASSERT(data->size() == 1);
+    return findFilterChainForServerName(**data->begin(), socket);
   }
 
   return nullptr;
@@ -679,15 +819,15 @@ const Network::FilterChain* FilterChainManagerImpl::findFilterChainForApplicatio
 const Network::FilterChain* FilterChainManagerImpl::findFilterChainForDirectSourceIP(
     const DirectSourceIPsTrie& direct_source_ips_trie,
     const Network::ConnectionSocket& socket) const {
-  auto address = socket.connectionInfoProvider().directRemoteAddress();
-  if (address->type() != Network::Address::Type::Ip) {
-    address = FilterChain::fakeAddress();
-  }
+  const auto& socket_address = socket.connectionInfoProvider().directRemoteAddress();
+  const auto& address = socket_address->type() == Network::Address::Type::Ip
+                            ? socket_address
+                            : FilterChain::fakeAddress();
 
-  const auto& data = direct_source_ips_trie.getData(address);
-  if (!data.empty()) {
-    ASSERT(data.size() == 1);
-    return findFilterChainForSourceTypes(*data.back(), socket);
+  const auto data = direct_source_ips_trie.getDataSet(address);
+  if (data.has_value()) {
+    ASSERT(data->size() == 1);
+    return findFilterChainForSourceTypes(**data->begin(), socket);
   }
 
   return nullptr;
@@ -729,19 +869,19 @@ const Network::FilterChain* FilterChainManagerImpl::findFilterChainForSourceType
 
 const Network::FilterChain* FilterChainManagerImpl::findFilterChainForSourceIpAndPort(
     const SourceIPsTrie& source_ips_trie, const Network::ConnectionSocket& socket) const {
-  auto address = socket.connectionInfoProvider().remoteAddress();
-  if (address->type() != Network::Address::Type::Ip) {
-    address = FilterChain::fakeAddress();
-  }
+  const auto& socket_address = socket.connectionInfoProvider().remoteAddress();
+  const auto& address = socket_address->type() == Network::Address::Type::Ip
+                            ? socket_address
+                            : FilterChain::fakeAddress();
 
   // Match on both: exact IP and wider CIDR ranges using LcTrie.
-  const auto& data = source_ips_trie.getData(address);
-  if (data.empty()) {
+  const auto data = source_ips_trie.getDataSet(address);
+  if (!data.has_value()) {
     return nullptr;
   }
 
-  ASSERT(data.size() == 1);
-  const auto& source_ports_map = *data.back();
+  ASSERT(data->size() == 1);
+  const auto& source_ports_map = **data->begin();
   const uint32_t source_port = address->ip()->port();
   const auto port_match = source_ports_map.find(source_port);
 
@@ -824,20 +964,30 @@ absl::Status FilterChainManagerImpl::convertIPsToTries() {
   return absl::OkStatus();
 }
 
-Network::DrainableFilterChainSharedPtr FilterChainManagerImpl::findExistingFilterChain(
-    const envoy::config::listener::v3::FilterChain& filter_chain_message) {
+FilterChainManagerImpl::FcContext FilterChainManagerImpl::findExistingFilterChain(
+    const envoy::config::listener::v3::FilterChain& filter_chain_message,
+    const std::string& serialized_message, const FcContextsByMessageHash& origin_fc_contexts) {
   // Origin filter chain manager could be empty if the current is the ancestor.
   const auto* origin = getOriginFilterChainManager();
-  if (origin == nullptr) {
-    return nullptr;
+  if (origin != nullptr) {
+    const auto iter = origin->fc_contexts_.find(serialized_message);
+    if (iter != origin->fc_contexts_.end()) {
+      return iter->second;
+    }
   }
-  auto iter = origin->fc_contexts_.find(filter_chain_message);
-  if (iter != origin->fc_contexts_.end()) {
-    // copy the context to this filter chain manager.
-    fc_contexts_.emplace(filter_chain_message, iter->second);
-    return iter->second;
+  const std::size_t message_hash = MessageUtil::hash(filter_chain_message);
+  const auto iter = origin_fc_contexts.find(message_hash);
+  if (iter != origin_fc_contexts.end()) {
+    for (const auto* origin_fc_context : iter->second) {
+      // A message that fails to parse back has its filter chain rebuilt.
+      envoy::config::listener::v3::FilterChain origin_message;
+      if (origin_message.ParseFromString(origin_fc_context->first) &&
+          Protobuf::util::MessageDifferencer::Equals(origin_message, filter_chain_message)) {
+        return origin_fc_context->second;
+      }
+    }
   }
-  return nullptr;
+  return {message_hash, nullptr};
 }
 
 Configuration::FilterChainFactoryContextPtr FilterChainManagerImpl::createFilterChainFactoryContext(
@@ -845,6 +995,414 @@ Configuration::FilterChainFactoryContextPtr FilterChainManagerImpl::createFilter
   // TODO(lambdai): add stats
   UNREFERENCED_PARAMETER(filter_chain);
   return std::make_unique<PerFilterChainFactoryContextImpl>(parent_context_, init_manager_);
+}
+
+ListenerFilterChainFactoryBuilder::ListenerFilterChainFactoryBuilder(
+    bool is_quic, ProtobufMessage::ValidationVisitor& validator,
+    ListenerComponentFactory& listener_component_factory,
+    Server::Configuration::TransportSocketFactoryContext& factory_context)
+    : is_quic_(is_quic), validator_(validator),
+      listener_component_factory_(listener_component_factory), factory_context_(factory_context) {}
+
+absl::StatusOr<Network::DrainableFilterChainSharedPtr>
+ListenerFilterChainFactoryBuilder::buildFilterChain(
+    const envoy::config::listener::v3::FilterChain& filter_chain,
+    FilterChainFactoryContextCreator& context_creator, bool added_via_api) const {
+  return buildFilterChainInternal(
+      filter_chain, context_creator.createFilterChainFactoryContext(&filter_chain), added_via_api);
+}
+
+absl::StatusOr<Network::DrainableFilterChainSharedPtr>
+ListenerFilterChainFactoryBuilder::buildFilterChainInternal(
+    const envoy::config::listener::v3::FilterChain& filter_chain,
+    Configuration::FilterChainFactoryContextPtr&& filter_chain_factory_context,
+    bool added_via_api) const {
+  // If the cluster doesn't have transport socket configured, then use the default "raw_buffer"
+  // transport socket or BoringSSL-based "tls" transport socket if TLS settings are configured.
+  // We copy by value first then override if necessary.
+  auto transport_socket = filter_chain.transport_socket();
+  if (!filter_chain.has_transport_socket()) {
+    envoy::extensions::transport_sockets::raw_buffer::v3::RawBuffer raw_buffer;
+    std::ignore = transport_socket.mutable_typed_config()->PackFrom(raw_buffer);
+    transport_socket.set_name("envoy.transport_sockets.raw_buffer");
+  }
+
+  auto& config_factory = Config::Utility::getAndCheckFactory<
+      Server::Configuration::DownstreamTransportSocketConfigFactory>(transport_socket);
+#if defined(ENVOY_ENABLE_QUIC)
+  if (is_quic_ &&
+      dynamic_cast<Quic::QuicServerTransportSocketConfigFactory*>(&config_factory) == nullptr) {
+    return absl::InvalidArgumentError(
+        fmt::format("error building filter chain for quic listener: wrong "
+                    "transport socket config specified for quic transport socket: "
+                    "{}. \nUse QuicDownstreamTransport instead.",
+                    transport_socket.DebugString()));
+  }
+  const std::string hcm_str =
+      "type.googleapis.com/"
+      "envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager";
+  if (is_quic_ &&
+      (filter_chain.filters().empty() ||
+       filter_chain.filters(filter_chain.filters().size() - 1).typed_config().type_url() !=
+           hcm_str)) {
+    return absl::InvalidArgumentError(
+        fmt::format("error building network filter chain for quic listener: requires "
+                    "http_connection_manager filter to be last in the chain."));
+  }
+#else
+  // When QUIC is compiled out it should not be possible to configure either the QUIC transport
+  // socket or the QUIC listener and get to this point.
+  ASSERT(!is_quic_);
+#endif
+  ProtobufTypes::MessagePtr message =
+      Config::Utility::translateToFactoryConfig(transport_socket, validator_, config_factory);
+
+  std::vector<std::string> server_names(filter_chain.filter_chain_match().server_names().begin(),
+                                        filter_chain.filter_chain_match().server_names().end());
+
+  auto factory_or_error = config_factory.createTransportSocketFactory(*message, factory_context_,
+                                                                      std::move(server_names));
+  RETURN_IF_NOT_OK(factory_or_error.status());
+  auto factory_list_or_error = listener_component_factory_.createNetworkFilterFactoryList(
+      filter_chain.filters(), *filter_chain_factory_context);
+  RETURN_IF_NOT_OK(factory_list_or_error.status());
+
+  auto filter_chain_res = std::make_shared<FilterChainImpl>(
+      std::move(factory_or_error.value()), std::move(*factory_list_or_error),
+      std::chrono::milliseconds(
+          PROTOBUF_GET_MS_OR_DEFAULT(filter_chain, transport_socket_connect_timeout, 0)),
+      added_via_api, filter_chain);
+
+  filter_chain_res->setFilterChainFactoryContext(std::move(filter_chain_factory_context));
+  return filter_chain_res;
+}
+
+const Network::FilterChain*
+FcdsSharedFilterChainManager::findThreadLocalFilterChain(const std::string& name) const {
+  auto state = tls_slot_->get();
+  if (state.has_value()) {
+    auto iter = state->filter_chains_.find(name);
+    if (iter != state->filter_chains_.end()) {
+      return iter->second.get();
+    }
+  }
+  return nullptr;
+}
+
+FcdsContextCreator::FcdsContextCreator(
+    Server::Configuration::ServerFactoryContext& server_context,
+    const ::envoy::config::listener::v3::FilterChain* const filter_chain)
+    : context_(std::make_unique<FcdsFilterChainFactoryContextImpl>(server_context, *filter_chain)),
+      saved_context_(context_.get()) {}
+
+Configuration::FilterChainFactoryContextPtr FcdsContextCreator::createFilterChainFactoryContext(
+    const ::envoy::config::listener::v3::FilterChain* const) {
+  return std::move(context_);
+}
+
+void FcdsContextCreator::initialize(std::function<void()> completion) {
+  saved_context_->initialize(completion);
+}
+
+FcdsSharedFilterChainManager::FcdsSharedFilterChainManager(
+    Server::Configuration::ServerFactoryContext& server_context,
+    ListenerComponentFactory& listener_component_factory,
+    FcdsListenerManagerCallbacks& listener_manager)
+    : server_context_(server_context), listener_component_factory_(listener_component_factory),
+      tls_slot_(ThreadLocal::TypedSlot<ThreadLocalState>::makeUnique(server_context.threadLocal())),
+      scope_(server_context_.scope().createScope("filter_chain_manager.")),
+      resource_type_helper_(server_context.messageValidationContext().dynamicValidationVisitor(),
+                            "name"),
+      listener_manager_(listener_manager),
+      tls_update_cb_(server_context.mainThreadDispatcher().createSchedulableCallback(
+          [this]() { updateTlsState(); })) {
+  tls_slot_->set([](Event::Dispatcher&) { return std::make_shared<ThreadLocalState>(); });
+}
+
+class FcdsSubscriptionHandleImpl : public FcdsSubscriptionHandle {
+public:
+  FcdsSubscriptionHandleImpl(std::shared_ptr<FcdsSharedFilterChainManager> shared_manager,
+                             const std::string& filter_chain_name, FcdsClientCallbacks& callbacks)
+      : shared_manager_(std::move(shared_manager)), filter_chain_name_(filter_chain_name),
+        callbacks_(callbacks) {}
+
+  const Network::FilterChain* filterChain() override {
+    return shared_manager_->findThreadLocalFilterChain(filter_chain_name_);
+  }
+
+  absl::string_view filterChainName() const override { return filter_chain_name_; }
+
+  bool isActive() const override {
+    return shared_manager_->isFilterChainActive(filter_chain_name_);
+  }
+
+  Network::DrainableFilterChainSharedPtr activeFilterChain() const override {
+    return shared_manager_->activeFilterChain(filter_chain_name_);
+  }
+
+  ~FcdsSubscriptionHandleImpl() override {
+    shared_manager_->unsubscribe(filter_chain_name_, *this);
+  }
+
+  FcdsClientCallbacks& callbacks() override { return callbacks_; }
+
+private:
+  const std::shared_ptr<FcdsSharedFilterChainManager> shared_manager_;
+  const std::string filter_chain_name_;
+  FcdsClientCallbacks& callbacks_;
+};
+
+absl::StatusOr<FcdsSubscriptionHandleSharedPtr>
+FcdsSharedFilterChainManager::subscribe(const envoy::config::core::v3::ConfigSource& config_source,
+                                        const std::string& filter_chain_name,
+                                        FcdsClientCallbacks& callbacks,
+                                        OptRef<Init::Manager> init_manager) {
+  auto iter = subscriptions_.find(filter_chain_name);
+  const bool has_config_source =
+      config_source.config_source_specifier_case() !=
+      envoy::config::core::v3::ConfigSource::CONFIG_SOURCE_SPECIFIER_NOT_SET;
+  // Assume config_source is the same for the same filter chain name. This would be the case for
+  // xdstp names.
+  if (iter == subscriptions_.end()) {
+    std::unique_ptr<FcdsApiImpl> api;
+    if (!has_config_source) {
+      // Without a config source, a local caller provides the filter chain.
+      api = std::make_unique<FcdsApiImpl>(filter_chain_name, *this);
+    } else {
+      absl::Status creation_status;
+      api = std::make_unique<FcdsApiImpl>(config_source, filter_chain_name, *this,
+                                          server_context_.clusterManager(), *scope_,
+                                          resource_type_helper_, creation_status);
+      RETURN_IF_NOT_OK(creation_status);
+    }
+    auto state = std::make_unique<SubscriptionState>();
+    state->api_ = std::move(api);
+    iter = subscriptions_.emplace(filter_chain_name, std::move(state)).first;
+  } else if (has_config_source != iter->second->api_->hasSubscription()) {
+    return absl::AlreadyExistsError(
+        has_config_source
+            ? fmt::format("filter chain {} is added or awaited locally", filter_chain_name)
+            : fmt::format("filter chain {} is discovered through FCDS", filter_chain_name));
+  }
+  SubscriptionState& state = *iter->second;
+  if (init_manager.has_value()) {
+    init_manager->add(state.api_->initTarget());
+  }
+  auto result = std::make_shared<FcdsSubscriptionHandleImpl>(shared_from_this(), filter_chain_name,
+                                                             callbacks);
+  state.handles_.insert(result.get());
+  return result;
+}
+
+void FcdsSharedFilterChainManager::unsubscribe(const std::string& filter_chain_name,
+                                               FcdsSubscriptionHandle& handle) {
+  auto iter = subscriptions_.find(filter_chain_name);
+  if (iter != subscriptions_.end()) {
+    SubscriptionState& state = *iter->second;
+    state.handles_.erase(&handle);
+    if (state.handles_.empty()) {
+      const bool had_active_filter_chain = state.api_->filterChain() != nullptr;
+      subscriptions_.erase(iter);
+      if (had_active_filter_chain) {
+        scheduleTlsUpdate();
+      }
+    }
+  }
+}
+
+// A local caller holds a subscription like a listener does, so the state of a name lives while any
+// listener or local caller uses it.
+class FcdsLocalSubscriptionHandleImpl : public FcdsLocalSubscriptionHandle {
+public:
+  FcdsLocalSubscriptionHandleImpl(std::shared_ptr<FcdsSharedFilterChainManager>&& shared_manager,
+                                  FcdsSubscriptionHandleSharedPtr&& subscription)
+      : shared_manager_(std::move(shared_manager)), subscription_(std::move(subscription)) {}
+
+  absl::StatusOr<bool> update(const FilterChainProto& filter_chain) override {
+    ASSERT(filter_chain.name() == subscription_->filterChainName());
+    return shared_manager_->updateLocalFilterChain(filter_chain);
+  }
+
+  void remove() override {
+    shared_manager_->removeLocalFilterChain(subscription_->filterChainName());
+  }
+
+private:
+  const std::shared_ptr<FcdsSharedFilterChainManager> shared_manager_;
+  const FcdsSubscriptionHandleSharedPtr subscription_;
+};
+
+absl::StatusOr<FcdsLocalSubscriptionHandleSharedPtr>
+FcdsSharedFilterChainManager::subscribeLocal(const std::string& filter_chain_name) {
+  // A local caller subscribes like a listener without a config source, but it waits for nothing.
+  absl::StatusOr<FcdsSubscriptionHandleSharedPtr> subscription_or_error =
+      subscribe(envoy::config::core::v3::ConfigSource(), filter_chain_name, local_caller_callbacks_,
+                std::nullopt);
+  RETURN_IF_NOT_OK(subscription_or_error.status());
+  return std::make_shared<FcdsLocalSubscriptionHandleImpl>(
+      shared_from_this(), std::move(subscription_or_error).value());
+}
+
+absl::StatusOr<bool>
+FcdsSharedFilterChainManager::updateLocalFilterChain(const FilterChainProto& filter_chain) {
+  if (committed_filter_chain_names_.contains(filter_chain.name())) {
+    // The listener manager only learns the name, so the committed version is published before this
+    // update.
+    tls_update_cb_->cancel();
+    updateTlsState();
+  }
+  // The listeners that the update warms can go away inside it, while the subscription of the local
+  // caller keeps the state.
+  FcdsApiImpl& api = *subscriptions_.find(filter_chain.name())->second->api_;
+  absl::StatusOr<bool> updated;
+  // Building a filter chain can throw.
+  TRY_ASSERT_MAIN_THREAD { updated = api.update(filter_chain); }
+  END_TRY
+  CATCH(const EnvoyException& e, { updated = absl::InvalidArgumentError(e.what()); });
+  return updated;
+}
+
+void FcdsSharedFilterChainManager::removeLocalFilterChain(absl::string_view filter_chain_name) {
+  // The listeners that the removal readies can go away inside it, while the subscription of the
+  // local caller keeps the state.
+  SubscriptionState& state = *subscriptions_.find(filter_chain_name)->second;
+  // A filter chain that still warms is not committed once removed.
+  state.warming_filter_chain_ = nullptr;
+  state.api_->remove();
+  // The removal readied the listeners that waited, and the later ones wait for the next update.
+  state.api_ = std::make_unique<FcdsApiImpl>(std::string(filter_chain_name), *this);
+}
+
+absl::Status FcdsSharedFilterChainManager::onFilterChainUpdated(const FilterChainProto& proto) {
+  auto state_iter = subscriptions_.find(proto.name());
+  if (state_iter == subscriptions_.end()) {
+    return absl::NotFoundError(
+        fmt::format("no subscription found for filter chain {}", proto.name()));
+  }
+  SubscriptionState& state = *state_iter->second;
+  FcdsContextCreator context(server_context_, &proto);
+  ListenerFilterChainFactoryBuilder builder(false, server_context_.messageValidationVisitor(),
+                                            listener_component_factory_,
+                                            context.transportSocketFactoryContext());
+  auto filter_chain_or_error = builder.buildFilterChain(proto, context, true);
+  RETURN_IF_NOT_OK(filter_chain_or_error.status());
+  Network::DrainableFilterChainSharedPtr filter_chain = std::move(filter_chain_or_error).value();
+  state.warming_filter_chain_ = filter_chain;
+
+  context.initialize(
+      [weak_that = std::weak_ptr<FcdsSharedFilterChainManager>(shared_from_this()),
+       weak_filter_chain = std::weak_ptr<Network::DrainableFilterChain>(filter_chain)]() {
+        auto that = weak_that.lock();
+        auto filter_chain = weak_filter_chain.lock();
+        if (that && filter_chain) {
+          that->onFilterChainWarmed(filter_chain);
+        }
+      });
+  return absl::OkStatus();
+}
+
+void FcdsSharedFilterChainManager::onFilterChainWarmed(
+    Network::DrainableFilterChainSharedPtr filter_chain) {
+  auto iter = subscriptions_.find(filter_chain->name());
+  if (iter == subscriptions_.end()) {
+    return;
+  }
+  SubscriptionState& state = *iter->second;
+  if (state.warming_filter_chain_ != filter_chain) {
+    return;
+  }
+  committed_filter_chain_names_.insert(iter->first);
+
+  Network::DrainableFilterChainSharedPtr draining = state.api_->filterChain();
+  ENVOY_LOG(debug, "FCDS: updating warmed shared filter chain name={}", filter_chain->name());
+
+  state.api_->setFilterChain(std::move(filter_chain));
+  scheduleTlsUpdate();
+
+  if (draining) {
+    drainOncePerListener(state, draining);
+  }
+  state.warming_filter_chain_ = nullptr;
+}
+
+void FcdsSharedFilterChainManager::onFilterChainRemoved(
+    Network::DrainableFilterChainSharedPtr&& draining) {
+  auto state_iter = subscriptions_.find(draining->name());
+  if (state_iter == subscriptions_.end()) {
+    return;
+  }
+  SubscriptionState& state = *state_iter->second;
+  ENVOY_LOG(debug, "FCDS: removing shared filter chain name={}", draining->name());
+
+  scheduleTlsUpdate();
+
+  drainOncePerListener(state, draining);
+}
+
+void FcdsSharedFilterChainManager::drainOncePerListener(
+    SubscriptionState& state, const Network::DrainableFilterChainSharedPtr& draining) {
+  absl::flat_hash_set<uint64_t> drained_keys;
+  for (auto* handle : state.handles_) {
+    if (const auto key = handle->callbacks().fcdsDrainKey();
+        key.has_value() && !drained_keys.insert(*key).second) {
+      continue;
+    }
+    handle->callbacks().drainFilterChain(draining);
+  }
+}
+
+void FcdsSharedFilterChainManager::scheduleTlsUpdate() {
+  if (server_context_.threadLocal().isShutdown()) {
+    return;
+  }
+  // Skip rearming when a publish is already queued for this iteration.
+  if (!tls_update_cb_->enabled()) {
+    // Pause filter chain discovery until the coalesced publish is posted to workers.
+    xds_pause_ = server_context_.xdsManager().pause(
+        Config::getTypeUrl<envoy::config::listener::v3::FilterChain>());
+    tls_update_cb_->scheduleCallbackCurrentIteration();
+  }
+}
+
+void FcdsSharedFilterChainManager::updateTlsState() {
+  // A worker can drop the last reference to a replaced filter chain, whose filters own objects of
+  // the main thread, so the main thread deletes the state.
+  std::shared_ptr<ThreadLocalState> filter_chains(
+      new ThreadLocalState(),
+      [&dispatcher = server_context_.mainThreadDispatcher()](ThreadLocalState* state) {
+        if (Thread::MainThread::isMainOrTestThread()) {
+          delete state;
+        } else {
+          dispatcher.deleteInDispatcherThread(Event::DispatcherThreadDeletableConstPtr(state));
+        }
+      });
+  filter_chains->filter_chains_.reserve(subscriptions_.size());
+  for (const auto& name_and_state : subscriptions_) {
+    const auto& active_chain = name_and_state.second->api_->filterChain();
+    if (active_chain != nullptr) {
+      filter_chains->filter_chains_[name_and_state.first] = active_chain;
+    }
+  }
+  tls_slot_->set([filter_chains](Event::Dispatcher&) { return filter_chains; });
+  // Resume filter chain discovery now that the update is posted to workers.
+  xds_pause_.reset();
+  for (const std::string& name : std::exchange(committed_filter_chain_names_, {})) {
+    if (filter_chains->filter_chains_.contains(name)) {
+      listener_manager_.notifyFilterChainUpdateCallbacks(name);
+    }
+  }
+}
+
+bool FcdsSharedFilterChainManager::isFilterChainActive(const std::string& filter_chain_name) const {
+  // A subscription's committed chain is non-null exactly when it is active (same test
+  // updateTlsState() uses to publish the active set to workers).
+  return activeFilterChain(filter_chain_name) != nullptr;
+}
+
+Network::DrainableFilterChainSharedPtr
+FcdsSharedFilterChainManager::activeFilterChain(const std::string& filter_chain_name) const {
+  auto it = subscriptions_.find(filter_chain_name);
+  return it != subscriptions_.end() ? it->second->api_->filterChain() : nullptr;
 }
 
 } // namespace Server

@@ -7,6 +7,7 @@
 #include "test/mocks/api/mocks.h"
 #include "test/test_common/environment.h"
 #include "test/test_common/network_utility.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 #include "test/test_common/utility.h"
 
@@ -15,7 +16,6 @@
 
 using testing::_;
 using testing::Eq;
-using testing::Invoke;
 using testing::NiceMock;
 using testing::Return;
 
@@ -69,6 +69,52 @@ TEST(IoSocketHandleImpl, TestIoSocketError) {
   EXPECT_EQ(errorDetails(123), error10->getErrorDetails());
 }
 
+// A socket that the kernel aborted, such as by SOCK_DESTROY or bpf_sock_destroy(), reports
+// ECONNABORTED, and the error is a reset like ECONNRESET.
+TEST(IoSocketHandleImpl, ConnectionAbortedIsConnectionReset) {
+  Api::IoErrorPtr error = IoSocketError::create(SOCKET_ERROR_CONNABORTED);
+  EXPECT_EQ(IoSocketError::IoErrorCode::ConnectionReset, error->getErrorCode());
+  EXPECT_EQ(SOCKET_ERROR_CONNABORTED, error->getSystemErrorCode());
+  EXPECT_EQ(errorDetails(SOCKET_ERROR_CONNABORTED), error->getErrorDetails());
+}
+
+TEST(IoSocketHandleImpl, ConnectionAbortedIsUnknownErrorWhenGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.report_connection_aborted_as_reset", "false"}});
+  EXPECT_EQ(IoSocketError::IoErrorCode::UnknownError,
+            IoSocketError::create(SOCKET_ERROR_CONNABORTED)->getErrorCode());
+}
+
+TEST(IoSocketHandleImpl, CloseWithSendRstTrueSetsLingerZeroAndCloses) {
+  NiceMock<Envoy::Api::MockOsSysCalls> os_sys_calls;
+  auto os_calls =
+      std::make_unique<Envoy::TestThreadsafeSingletonInjector<Envoy::Api::OsSysCallsImpl>>(
+          &os_sys_calls);
+
+  os_fd_t test_fd = 42;
+  IoSocketHandleImpl io_handle(test_fd);
+
+#if ENVOY_PLATFORM_ENABLE_SEND_RST
+  EXPECT_CALL(os_sys_calls, setsockopt_(test_fd, SOL_SOCKET, SO_LINGER, _, sizeof(struct linger)))
+      .WillOnce([](os_fd_t, int, int, const void* optval, socklen_t) -> int {
+        const auto* l = static_cast<const struct linger*>(optval);
+        EXPECT_EQ(1, l->l_onoff);
+        EXPECT_EQ(0, l->l_linger);
+        return 0;
+      });
+#else
+  // Abortive close is not supported on this platform, so SO_LINGER is left alone.
+  EXPECT_CALL(os_sys_calls, setsockopt_(_, _, _, _, _)).Times(0);
+#endif
+  EXPECT_CALL(os_sys_calls, close(test_fd)).WillOnce(Return(Api::SysCallIntResult{0, 0}));
+
+  io_handle.setAbortiveClose();
+  auto res = io_handle.close();
+  EXPECT_EQ(0, res.return_value_);
+  EXPECT_FALSE(io_handle.isOpen());
+}
+
 TEST(IoSocketHandleImpl, LastRoundTripTimeReturnsEmptyOptionalIfGetSocketFails) {
   NiceMock<Envoy::Api::MockOsSysCalls> os_sys_calls;
   auto os_calls =
@@ -79,7 +125,7 @@ TEST(IoSocketHandleImpl, LastRoundTripTimeReturnsEmptyOptionalIfGetSocketFails) 
       .WillOnce(Return(Api::SysCallBoolResult{false, -1}));
 
   IoSocketHandleImpl io_handle;
-  EXPECT_THAT(io_handle.lastRoundTripTime(), Eq(absl::optional<std::chrono::microseconds>{}));
+  EXPECT_THAT(io_handle.lastRoundTripTime(), Eq(std::optional<std::chrono::microseconds>{}));
 }
 
 TEST(IoSocketHandleImpl, LastRoundTripTimeReturnsRttIfSuccessful) {
@@ -90,11 +136,10 @@ TEST(IoSocketHandleImpl, LastRoundTripTimeReturnsRttIfSuccessful) {
           &os_sys_calls);
 
   EXPECT_CALL(os_sys_calls, socketTcpInfo(_, _))
-      .WillOnce(
-          Invoke([rtt](os_fd_t /*sockfd*/, Api::EnvoyTcpInfo* tcp_info) -> Api::SysCallBoolResult {
-            tcp_info->tcpi_rtt = rtt;
-            return {true, 0};
-          }));
+      .WillOnce([rtt](os_fd_t /*sockfd*/, Api::EnvoyTcpInfo* tcp_info) -> Api::SysCallBoolResult {
+        tcp_info->tcpi_rtt = rtt;
+        return {true, 0};
+      });
 
   IoSocketHandleImpl io_handle;
   EXPECT_THAT(io_handle.lastRoundTripTime(),
@@ -139,14 +184,12 @@ TEST(IoSocketHandleImpl, NullptrIfaddrs) {
 
   EXPECT_CALL(os_sys_calls, supportsGetifaddrs()).WillRepeatedly(Return(true));
   EXPECT_CALL(os_sys_calls, getsockname(_, _, _))
-      .WillOnce(
-          Invoke([&](os_fd_t sockfd, sockaddr* addr, socklen_t* addrlen) -> Api::SysCallIntResult {
-            os_syscalls_singleton.getsockname(sockfd, addr, addrlen);
-            return {0, 0};
-          }));
+      .WillOnce([&](os_fd_t sockfd, sockaddr* addr, socklen_t* addrlen) -> Api::SysCallIntResult {
+        os_syscalls_singleton.getsockname(sockfd, addr, addrlen);
+        return {0, 0};
+      });
   EXPECT_CALL(os_sys_calls, getifaddrs(_))
-      .WillOnce(
-          Invoke([&](Api::InterfaceAddressVector&) -> Api::SysCallIntResult { return {0, 0}; }));
+      .WillOnce([&](Api::InterfaceAddressVector&) -> Api::SysCallIntResult { return {0, 0}; });
 
   const auto maybe_interface_name = socket->ioHandle().interfaceName();
   EXPECT_FALSE(maybe_interface_name.has_value());
@@ -162,20 +205,21 @@ TEST(IoSocketHandleImpl, ErrnoIfaddrs) {
 
   EXPECT_CALL(os_sys_calls, supportsGetifaddrs()).WillRepeatedly(Return(true));
   EXPECT_CALL(os_sys_calls, getsockname(_, _, _))
-      .WillOnce(
-          Invoke([&](os_fd_t sockfd, sockaddr* addr, socklen_t* addrlen) -> Api::SysCallIntResult {
-            os_syscalls_singleton.getsockname(sockfd, addr, addrlen);
-            return {0, 0};
-          }));
+      .WillOnce([&](os_fd_t sockfd, sockaddr* addr, socklen_t* addrlen) -> Api::SysCallIntResult {
+        os_syscalls_singleton.getsockname(sockfd, addr, addrlen);
+        return {0, 0};
+      });
   EXPECT_CALL(os_sys_calls, getifaddrs(_))
-      .WillOnce(Invoke([&](Api::InterfaceAddressVector&) -> Api::SysCallIntResult {
+      .WillOnce([&](Api::InterfaceAddressVector&) -> Api::SysCallIntResult {
         return {/*return_value=*/-1, /*errno=*/19};
-      }));
+      });
 
   const auto maybe_interface_name = socket->ioHandle().interfaceName();
   EXPECT_FALSE(maybe_interface_name.has_value());
 }
 
+// These control-message tests require the platform's receive-queue overflow option.
+#ifdef SO_RXQ_OVFL
 TEST(IoSocketHandleImpl, DroppedUdpDatagramsMsg) {
   NiceMock<Envoy::Api::MockOsSysCalls> os_sys_calls;
   auto os_calls =
@@ -183,7 +227,7 @@ TEST(IoSocketHandleImpl, DroppedUdpDatagramsMsg) {
           &os_sys_calls);
 
   EXPECT_CALL(os_sys_calls, recvmsg(_, _, _))
-      .WillRepeatedly(Invoke([](int /*fd*/, msghdr* msg_hdr, int /*flags*/) {
+      .WillRepeatedly([](int /*fd*/, msghdr* msg_hdr, int /*flags*/) {
         msg_hdr->msg_iovlen = 1;
         msg_hdr->msg_flags = 0;
 
@@ -203,7 +247,7 @@ TEST(IoSocketHandleImpl, DroppedUdpDatagramsMsg) {
         msg_hdr->msg_controllen = cmsg->cmsg_len;
 
         return Api::SysCallSizeResult{1, 0};
-      }));
+      });
 
   uint32_t dropped_packets = 0;
 
@@ -232,8 +276,8 @@ TEST(IoSocketHandleImpl, DroppedUdpDatagramsMmsg) {
           &os_sys_calls);
 
   EXPECT_CALL(os_sys_calls, recvmmsg(_, _, _, _, _))
-      .WillRepeatedly(Invoke([](int /*fd*/, mmsghdr* mmsg_hdr, unsigned int /*num*/, int /*flags*/,
-                                timespec* /*tp*/) {
+      .WillRepeatedly([](int /*fd*/, mmsghdr* mmsg_hdr, unsigned int /*num*/, int /*flags*/,
+                         timespec* /*tp*/) {
         mmsg_hdr[0].msg_len = 100;
         mmsg_hdr[0].msg_hdr.msg_flags = 0;
 
@@ -253,7 +297,7 @@ TEST(IoSocketHandleImpl, DroppedUdpDatagramsMmsg) {
         mmsg_hdr[0].msg_hdr.msg_controllen = cmsg->cmsg_len;
 
         return Api::SysCallIntResult{1, 0};
-      }));
+      });
 
   uint32_t dropped_packets = 0;
 
@@ -276,6 +320,171 @@ TEST(IoSocketHandleImpl, DroppedUdpDatagramsMmsg) {
   // Since the SO_RXQ_OVFL control message represents the number of dropped datagrams since socket
   // creation It's expected to see the same value after the second recvmmsg call.
   EXPECT_EQ(dropped_packets, 5);
+}
+
+#endif
+
+TEST(IoSocketHandleImpl, SendEmptyPayloadCallsSend) {
+  NiceMock<Api::MockOsSysCalls> os_sys_calls;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_sys_calls);
+
+  uint8_t empty_payload = 0;
+  EXPECT_CALL(os_sys_calls, send(_, _, 0, 0))
+      .WillOnce([&](os_fd_t, void* buffer, size_t, int) -> Api::SysCallSizeResult {
+        EXPECT_EQ(&empty_payload, buffer);
+        return {0, 0};
+      });
+
+  IoSocketHandleImpl io_handle;
+  const Api::IoCallUint64Result result = io_handle.send(&empty_payload, 0);
+  EXPECT_TRUE(result.ok());
+  EXPECT_EQ(0, result.return_value_);
+}
+
+TEST(IoSocketHandleImpl, SendmsgEmptyPayloadUsesDummyIovec) {
+  NiceMock<Api::MockOsSysCalls> os_sys_calls;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_sys_calls);
+
+  EXPECT_CALL(os_sys_calls, sendmsg(_, _, 0))
+      .WillOnce([](os_fd_t, const msghdr* message, int) -> Api::SysCallSizeResult {
+        EXPECT_NE(nullptr, message->msg_name);
+        EXPECT_EQ(1, message->msg_iovlen);
+        EXPECT_NE(nullptr, message->msg_iov);
+        if (message->msg_iov != nullptr && message->msg_iovlen == 1) {
+          EXPECT_NE(nullptr, message->msg_iov[0].iov_base);
+          EXPECT_EQ(0, message->msg_iov[0].iov_len);
+        }
+        return {0, 0};
+      });
+
+  const Address::Ipv4Instance peer_address("127.0.0.1", 1234);
+  IoSocketHandleImpl io_handle;
+  const Api::IoCallUint64Result result = io_handle.sendmsg(nullptr, 0, 0, nullptr, peer_address);
+  EXPECT_TRUE(result.ok());
+  EXPECT_EQ(0, result.return_value_);
+}
+
+class SendmsgAddressTest : public testing::Test {
+protected:
+  void checkDestination(std::optional<int> domain, bool v6only, const Address::InstanceBase& peer,
+                        bool mapped, const Address::Ip* source = nullptr, bool empty = false) {
+    testing::StrictMock<Api::MockOsSysCalls> syscalls;
+    TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> injector(&syscalls);
+    EXPECT_CALL(syscalls, sendmsg(_, _, 0))
+        .WillOnce([&](os_fd_t, const msghdr* message, int) -> Api::SysCallSizeResult {
+          const auto* destination = static_cast<const sockaddr*>(message->msg_name);
+          EXPECT_EQ(mapped ? AF_INET6 : peer.sockAddr()->sa_family, destination->sa_family);
+          if (mapped) {
+            EXPECT_EQ(sizeof(sockaddr_in6), message->msg_namelen);
+            // A regression must fail the contract without reading an IPv4 buffer as IPv6.
+            if (destination->sa_family != AF_INET6 ||
+                message->msg_namelen != sizeof(sockaddr_in6)) {
+              return {empty ? 0 : 1, 0};
+            }
+            const auto* v6 = reinterpret_cast<const sockaddr_in6*>(destination);
+            const auto expected = Network::Test::getV6SockAddr("::ffff:127.0.0.1", 1234);
+            const auto* expected_v6 = reinterpret_cast<const sockaddr_in6*>(&expected);
+            EXPECT_EQ(0, memcmp(&v6->sin6_addr, &expected_v6->sin6_addr, sizeof(in6_addr)));
+            EXPECT_EQ(expected_v6->sin6_port, v6->sin6_port);
+            EXPECT_EQ(0, v6->sin6_flowinfo);
+            EXPECT_EQ(0, v6->sin6_scope_id);
+          } else {
+            EXPECT_EQ(peer.sockAddrLen(), message->msg_namelen);
+            EXPECT_EQ(0, memcmp(peer.sockAddr(), destination, peer.sockAddrLen()));
+          }
+          EXPECT_EQ(1, message->msg_iovlen);
+          EXPECT_NE(nullptr, message->msg_iov[0].iov_base);
+          EXPECT_EQ(empty ? 0 : 1, message->msg_iov[0].iov_len);
+          if (source != nullptr) {
+            const auto* cmsg = CMSG_FIRSTHDR(message);
+            EXPECT_NE(nullptr, cmsg);
+            if (cmsg != nullptr) {
+              EXPECT_EQ(IPPROTO_IP, cmsg->cmsg_level);
+#ifdef IP_SENDSRCADDR
+              EXPECT_EQ(IP_SENDSRCADDR, cmsg->cmsg_type);
+              EXPECT_EQ(CMSG_LEN(sizeof(in_addr)), cmsg->cmsg_len);
+              EXPECT_EQ(source->ipv4()->address(),
+                        reinterpret_cast<const in_addr*>(CMSG_DATA(cmsg))->s_addr);
+#else
+              EXPECT_EQ(IP_PKTINFO, cmsg->cmsg_type);
+              EXPECT_EQ(CMSG_LEN(sizeof(in_pktinfo)), cmsg->cmsg_len);
+              const auto* info = reinterpret_cast<const in_pktinfo*>(CMSG_DATA(cmsg));
+              EXPECT_EQ(0, info->ipi_ifindex);
+#ifdef WIN32
+              EXPECT_EQ(source->ipv4()->address(), info->ipi_addr.s_addr);
+#else
+              EXPECT_EQ(source->ipv4()->address(), info->ipi_spec_dst.s_addr);
+#endif
+#endif
+            }
+          } else {
+            EXPECT_EQ(nullptr, message->msg_control);
+            EXPECT_EQ(0, message->msg_controllen);
+          }
+          return {empty ? 0 : 1, 0};
+        });
+    IoSocketHandleImpl handle(INVALID_SOCKET, v6only, domain);
+    char payload = 'x';
+    Buffer::RawSlice slice{&payload, 1};
+    const auto result = handle.sendmsg(empty ? nullptr : &slice, empty ? 0 : 1, 0, source, peer);
+    EXPECT_TRUE(result.ok());
+    EXPECT_EQ(empty ? 0 : 1, result.return_value_);
+    // Conversion must not change the address used by session lookup and logging.
+    EXPECT_EQ(peer.ip()->version() == Address::IpVersion::v4 ? AF_INET : AF_INET6,
+              peer.sockAddr()->sa_family);
+  }
+
+#if defined(__APPLE__)
+  static constexpr bool MapsIpv4 = true;
+#else
+  static constexpr bool MapsIpv4 = false;
+#endif
+  const Address::Ipv4Instance ipv4_peer_{"127.0.0.1", 1234};
+};
+
+TEST_F(SendmsgAddressTest, DualStackIpv4DestinationMatchesPlatformContract) {
+  checkDestination(AF_INET6, false, ipv4_peer_, MapsIpv4);
+}
+
+TEST_F(SendmsgAddressTest, Ipv4SocketKeepsIpv4Destination) {
+  checkDestination(AF_INET, false, ipv4_peer_, false);
+}
+
+TEST_F(SendmsgAddressTest, Ipv6SocketKeepsIpv6Destination) {
+  const Address::Ipv6Instance peer("::1", 1234);
+  checkDestination(AF_INET6, false, peer, false);
+}
+
+TEST_F(SendmsgAddressTest, V6OnlySocketDoesNotMapIpv4Destination) {
+  checkDestination(AF_INET6, true, ipv4_peer_, false);
+}
+
+TEST_F(SendmsgAddressTest, UnknownDomainDoesNotMapIpv4Destination) {
+  checkDestination(std::nullopt, false, ipv4_peer_, false);
+}
+
+TEST_F(SendmsgAddressTest, DualStackIpv4ReplyPreservesSourcePacketInfo) {
+  const Address::Ipv4Instance source("127.0.0.1");
+  checkDestination(AF_INET6, false, ipv4_peer_, MapsIpv4, source.ip());
+}
+
+TEST_F(SendmsgAddressTest, DualStackIpv4EmptyDatagramUsesDummyIovec) {
+  checkDestination(AF_INET6, false, ipv4_peer_, MapsIpv4, nullptr, true);
+}
+
+TEST(IoSocketHandleImpl, WritevEmptyPayloadRemainsNoOp) {
+  NiceMock<Api::MockOsSysCalls> os_sys_calls;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_sys_calls);
+
+  EXPECT_CALL(os_sys_calls, send(_, _, _, _)).Times(0);
+  EXPECT_CALL(os_sys_calls, writev(_, _, _)).Times(0);
+
+  uint8_t empty_payload = 0;
+  const Buffer::RawSlice slice{&empty_payload, 0};
+  IoSocketHandleImpl io_handle;
+  const Api::IoCallUint64Result result = io_handle.writev(&slice, 1);
+  EXPECT_TRUE(result.ok());
+  EXPECT_EQ(0, result.return_value_);
 }
 
 class IoSocketHandleImplTest : public testing::TestWithParam<Network::Address::IpVersion> {};
@@ -304,7 +513,7 @@ TEST_P(IoSocketHandleImplTest, InterfaceNameForLoopback) {
 class IoSocketHandleImplTestWrapper {
 public:
   void runGetAddressTests(const int cache_size) {
-    IoSocketHandleImpl io_handle(-1, false, absl::nullopt, cache_size);
+    IoSocketHandleImpl io_handle(-1, false, std::nullopt, cache_size);
 
     // New address.
     sockaddr_storage ss = Test::getV6SockAddr("2001:DB8::1234", 51234);

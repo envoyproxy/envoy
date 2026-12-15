@@ -1,22 +1,33 @@
 #pragma once
 
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
 #include <vector>
 
 #include "envoy/admin/v3/config_dump.pb.h"
+#include "envoy/common/pure.h"
 #include "envoy/config/core/v3/config_source.pb.h"
 #include "envoy/config/listener/v3/listener.pb.h"
 #include "envoy/config/listener/v3/listener_components.pb.h"
 #include "envoy/filter/config_provider_manager.h"
+#include "envoy/network/address.h"
+#include "envoy/network/connection_handler.h"
+#include "envoy/network/drain_decision.h"
 #include "envoy/network/filter.h"
-#include "envoy/network/listen_socket.h"
 #include "envoy/network/listener.h"
+#include "envoy/network/socket.h"
 #include "envoy/network/socket_interface.h"
 #include "envoy/server/api_listener.h"
 #include "envoy/server/drain_manager.h"
-#include "envoy/server/filter_config.h"
+#include "envoy/server/factory_context.h"
 #include "envoy/server/guarddog.h"
 
 #include "source/common/protobuf/protobuf.h"
+
+#include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 
 namespace Envoy {
 namespace Filter {
@@ -46,6 +57,24 @@ public:
    * @param listener_name is the name of the removed listener.
    */
   virtual void onListenerRemoval(const std::string& listener_name) PURE;
+
+  /**
+   * onListenerListenFailure is called when a listener fails to listen or to set a socket option
+   * after listening. It must not add, update or remove listeners.
+   * @param listener_name is the name of the listener.
+   * @param removed is true when onListenerRemoval() follows, and false when the active listener
+   * keeps serving.
+   */
+  virtual void onListenerListenFailure(absl::string_view /*listener_name*/, bool /*removed*/) {}
+
+  /**
+   * onFilterChainAddOrUpdate is called once a filter chain that the listeners with fcds_config
+   * find by name is added or updated, and is posted to the workers. Envoy can call this inside
+   * addOrUpdateFilterChain() for a version that was added earlier. It must not add, update or
+   * remove listeners or filter chains.
+   * @param filter_chain_name is the name of the filter chain.
+   */
+  virtual void onFilterChainAddOrUpdate(absl::string_view /*filter_chain_name*/) {}
 };
 
 /**
@@ -276,6 +305,20 @@ public:
                              const Network::ExtraShutdownListenerOptions& options) PURE;
 
   /**
+   * Notify the connections of active listeners that a server-wide drain sequence has begun, so that
+   * connection-level drain logic (Network::Connection::onDrain()) can react. Only listeners whose
+   * traffic direction is covered by the drain direction are notified: an InboundOnly drain notifies
+   * only inbound listeners, while an All drain notifies every listener. Does not stop listeners or
+   * close connections.
+   * @param direction the direction of the server drain.
+   * @param drain_event the drain sequence to notify the connections of. The caller supplies it so
+   *        that every connection covered by one drain shares a single, consistent timeline, and so
+   *        that a caller which drains on terms of its own.
+   */
+  virtual void onServerDrainStart(Network::DrainDirection direction,
+                                  Network::ConnectionDrainEvent drain_event) PURE;
+
+  /**
    * Stop all threaded workers from running. When this routine returns all worker threads will
    * have exited.
    */
@@ -302,6 +345,12 @@ public:
    */
   virtual ApiListenerOptRef apiListener() PURE;
 
+  /**
+   * @return the server's API Listener by name if it exists, nullopt if it does
+   * not.
+   */
+  virtual ApiListenerOptRef apiListener(absl::string_view) { return apiListener(); }
+
   /*
    * @return TRUE if the worker has started or FALSE if not.
    */
@@ -317,12 +366,44 @@ public:
    */
   virtual ListenerUpdateCallbacksHandlePtr
   addListenerUpdateCallbacks(ListenerUpdateCallbacks& callbacks) PURE;
+
+  /**
+   * Add or update a filter chain that the listeners with fcds_config find by name, as FCDS would
+   * deliver it. A listener whose fcds_config has no config_source waits, without a timeout, until
+   * the filter chains that it finds by name are added and finished warming, and removing a filter
+   * chain that still warms ends the wait. The wait can hold server initialization. A filter chain
+   * name is either discovered through FCDS or added here, and Envoy rejects a listener that
+   * requests a name of the other kind. A listener keeps its names until it is removed and has
+   * finished draining. The caller must use names that no other caller writes. This call can warm
+   * listeners and start the workers, and the callbacks that run inside it must not add, update or
+   * remove filter chains.
+   * @param filter_chain supplies the configuration of the filter chain.
+   * @return TRUE if the filter chain was added or updated or FALSE if it equals the version added
+   *         last, which can still warm. This routine will return an error if the filter chain
+   *         cannot be built, and an AlreadyExists error if a listener requests its name through
+   *         FCDS.
+   */
+  virtual absl::StatusOr<bool>
+  addOrUpdateFilterChain(const envoy::config::listener::v3::FilterChain& /*filter_chain*/) {
+    return absl::UnimplementedError("filter chains are not supported");
+  }
+
+  /**
+   * Remove a filter chain that addOrUpdateFilterChain() added. The listeners drain its connections.
+   * Like addOrUpdateFilterChain(), this call can warm listeners and start the workers, and the
+   * callbacks that run inside it must not add, update or remove filter chains.
+   * @param name supplies the name of the filter chain.
+   * @return TRUE if the filter chain was found and removed.
+   */
+  virtual bool removeFilterChain(absl::string_view /*name*/) { return false; }
 };
 
 // overload operator| to allow ListenerManager::listeners(ListenerState) to be called using a
 // combination of flags, such as listeners(ListenerState::WARMING|ListenerState::ACTIVE)
 constexpr ListenerManager::ListenerState operator|(const ListenerManager::ListenerState lhs,
                                                    const ListenerManager::ListenerState rhs) {
+  // Bitmask combinations intentionally produce intermediate values that are not named enumerators.
+  // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
   return static_cast<ListenerManager::ListenerState>(static_cast<uint8_t>(lhs) |
                                                      static_cast<uint8_t>(rhs));
 }

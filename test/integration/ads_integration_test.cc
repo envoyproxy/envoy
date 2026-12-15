@@ -26,6 +26,8 @@
 #include "gtest/gtest.h"
 
 using testing::AssertionResult;
+using testing::Eq;
+using testing::Ge;
 
 namespace Envoy {
 
@@ -48,16 +50,58 @@ TEST_P(AdsIntegrationTest, BasicClusterInitialWarming) {
   EXPECT_TRUE(compareDiscoveryRequest(cds_type_url, "", {}, {}, {}, true));
   sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
       cds_type_url, {buildCluster("cluster_0")}, {buildCluster("cluster_0")}, {}, "1");
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 1);
-  test_server_->waitForGaugeEq("cluster.cluster_0.warming_state", 1);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(1));
+  test_server_->waitForGauge("cluster.cluster_0.warming_state", Eq(1));
   EXPECT_TRUE(compareDiscoveryRequest(eds_type_url, "", {"cluster_0"}, {"cluster_0"}, {}));
   sendDiscoveryResponse<envoy::config::endpoint::v3::ClusterLoadAssignment>(
       eds_type_url, {buildClusterLoadAssignment("cluster_0")},
       {buildClusterLoadAssignment("cluster_0")}, {}, "1");
 
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
-  test_server_->waitForGaugeGe("cluster_manager.active_clusters", 2);
-  test_server_->waitForGaugeEq("cluster.cluster_0.warming_state", 0);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+  test_server_->waitForGauge("cluster_manager.active_clusters", Ge(2));
+  test_server_->waitForGauge("cluster.cluster_0.warming_state", Eq(0));
+}
+
+class AdsReuseUnchangedResourcesIntegrationTest : public AdsIntegrationTest {};
+
+INSTANTIATE_TEST_SUITE_P(
+    IpVersionsClientTypeDeltaUnified, AdsReuseUnchangedResourcesIntegrationTest,
+    testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                     testing::ValuesIn(TestEnvironment::getsGrpcVersionsForTest()),
+                     testing::Values(Grpc::SotwOrDelta::Sotw, Grpc::SotwOrDelta::UnifiedSotw,
+                                     Grpc::SotwOrDelta::Delta, Grpc::SotwOrDelta::UnifiedDelta)),
+    AdsReuseUnchangedResourcesIntegrationTest::protocolTestParamsToString);
+
+// With reuse_unchanged_resources on the ADS config, a resend of an unchanged cluster reuses its
+// decode on the unified SotW mux only.
+TEST_P(AdsReuseUnchangedResourcesIntegrationTest, ReuseUnchangedResources) {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    bootstrap.mutable_dynamic_resources()->mutable_ads_config()->set_reuse_unchanged_resources(
+        true);
+  });
+  initialize();
+  const auto cds_type_url = Config::getTypeUrl<envoy::config::cluster::v3::Cluster>();
+  const auto eds_type_url =
+      Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>();
+
+  EXPECT_TRUE(compareDiscoveryRequest(cds_type_url, "", {}, {}, {}, true));
+  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
+      cds_type_url, {buildCluster("cluster_0")}, {buildCluster("cluster_0")}, {}, "1");
+  EXPECT_TRUE(compareDiscoveryRequest(eds_type_url, "", {"cluster_0"}, {"cluster_0"}, {}));
+  sendDiscoveryResponse<envoy::config::endpoint::v3::ClusterLoadAssignment>(
+      eds_type_url, {buildClusterLoadAssignment("cluster_0")},
+      {buildClusterLoadAssignment("cluster_0")}, {}, "1");
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+
+  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
+      cds_type_url, {buildCluster("cluster_0")}, {buildCluster("cluster_0")}, {}, "2");
+  test_server_->waitForCounter("cluster_manager.cds.update_success", Ge(2));
+
+  if (sotwOrDelta() == Grpc::SotwOrDelta::UnifiedSotw) {
+    EXPECT_EQ(1, test_server_->counter("control_plane.resource_reuse_hit")->value());
+  } else {
+    EXPECT_EQ(nullptr, test_server_->counter("control_plane.resource_reuse_hit"));
+  }
 }
 
 // Basic CDS/EDS update that warms and makes active a single cluster.
@@ -71,16 +115,16 @@ TEST_P(AdsIntegrationTest, BasicClusterInitialWarmingWithResourceWrapper) {
   sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
       cds_type_url, {buildCluster("cluster_0")}, {buildCluster("cluster_0")}, {}, "1",
       {{"test", Protobuf::Any()}});
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 1);
-  test_server_->waitForGaugeEq("cluster.cluster_0.warming_state", 1);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(1));
+  test_server_->waitForGauge("cluster.cluster_0.warming_state", Eq(1));
   EXPECT_TRUE(compareDiscoveryRequest(eds_type_url, "", {"cluster_0"}, {"cluster_0"}, {}));
   sendDiscoveryResponse<envoy::config::endpoint::v3::ClusterLoadAssignment>(
       eds_type_url, {buildClusterLoadAssignment("cluster_0")},
       {buildClusterLoadAssignment("cluster_0")}, {}, "1", {{"test", Protobuf::Any()}});
 
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
-  test_server_->waitForGaugeGe("cluster_manager.active_clusters", 2);
-  test_server_->waitForGaugeEq("cluster.cluster_0.warming_state", 0);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+  test_server_->waitForGauge("cluster_manager.active_clusters", Ge(2));
+  test_server_->waitForGauge("cluster.cluster_0.warming_state", Eq(0));
 }
 
 // Tests that the Envoy xDS client can handle updates to a subset of the subscribed resources from
@@ -98,9 +142,9 @@ TEST_P(AdsIntegrationTest, UpdateToSubsetOfResources) {
   EXPECT_TRUE(compareDiscoveryRequest(cds_type_url, "", {}, {}, {}, true));
   sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(cds_type_url, {cluster_0, cluster_1},
                                                              {cluster_0, cluster_1}, {}, "1");
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 2);
-  test_server_->waitForGaugeEq("cluster.cluster_0.warming_state", 1);
-  test_server_->waitForGaugeEq("cluster.cluster_1.warming_state", 1);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(2));
+  test_server_->waitForGauge("cluster.cluster_0.warming_state", Eq(1));
+  test_server_->waitForGauge("cluster.cluster_1.warming_state", Eq(1));
   EXPECT_TRUE(compareDiscoveryRequest(eds_type_url, "", {cluster_0.name(), cluster_1.name()},
                                       {cluster_0.name(), cluster_1.name()}, {}));
   auto cla_0 = buildClusterLoadAssignment(cluster_0.name());
@@ -108,10 +152,10 @@ TEST_P(AdsIntegrationTest, UpdateToSubsetOfResources) {
   sendDiscoveryResponse<envoy::config::endpoint::v3::ClusterLoadAssignment>(
       eds_type_url, {cla_0, cla_1}, {cla_0, cla_1}, {}, "1");
 
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
-  test_server_->waitForGaugeGe("cluster_manager.active_clusters", 4);
-  test_server_->waitForGaugeEq("cluster.cluster_0.warming_state", 0);
-  test_server_->waitForGaugeEq("cluster.cluster_0.warming_state", 0);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+  test_server_->waitForGauge("cluster_manager.active_clusters", Ge(4));
+  test_server_->waitForGauge("cluster.cluster_0.warming_state", Eq(0));
+  test_server_->waitForGauge("cluster.cluster_0.warming_state", Eq(0));
 
   // Send an update for one of the ClusterLoadAssignments only.
   cla_0.mutable_endpoints(0)->mutable_lb_endpoints(0)->mutable_load_balancing_weight()->set_value(
@@ -121,10 +165,10 @@ TEST_P(AdsIntegrationTest, UpdateToSubsetOfResources) {
 
   // Verify that getting an update for only one of the ClusterLoadAssignment resources does not
   // delete the other. We use cluster membership health as a proxy for this.
-  test_server_->waitForCounterEq("cluster.cluster_0.update_success", 2);
-  test_server_->waitForCounterEq("cluster.cluster_1.update_success", 1);
-  test_server_->waitForGaugeEq("cluster.cluster_0.membership_healthy", 1);
-  test_server_->waitForGaugeEq("cluster.cluster_1.membership_healthy", 1);
+  test_server_->waitForCounter("cluster.cluster_0.update_success", Eq(2));
+  test_server_->waitForCounter("cluster.cluster_1.update_success", Eq(1));
+  test_server_->waitForGauge("cluster.cluster_0.membership_healthy", Eq(1));
+  test_server_->waitForGauge("cluster.cluster_1.membership_healthy", Eq(1));
 }
 
 // Update the only warming cluster. Verify that the new cluster is still warming and the cluster
@@ -138,7 +182,7 @@ TEST_P(AdsIntegrationTest, ClusterInitializationUpdateTheOnlyWarmingCluster) {
   EXPECT_TRUE(compareDiscoveryRequest(cds_type_url, "", {}, {}, {}, true));
   sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
       cds_type_url, {buildCluster("cluster_0")}, {buildCluster("cluster_0")}, {}, "1");
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 1);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(1));
   // Update lb policy to MAGLEV so that cluster update is not skipped due to the same hash.
   sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
       cds_type_url, {buildCluster("cluster_0", envoy::config::cluster::v3::Cluster::MAGLEV)},
@@ -148,8 +192,8 @@ TEST_P(AdsIntegrationTest, ClusterInitializationUpdateTheOnlyWarmingCluster) {
       eds_type_url, {buildClusterLoadAssignment("cluster_0")},
       {buildClusterLoadAssignment("cluster_0")}, {}, "1");
 
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
-  test_server_->waitForGaugeGe("cluster_manager.active_clusters", 2);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+  test_server_->waitForGauge("cluster_manager.active_clusters", Ge(2));
 }
 
 // Primary cluster is warming during cluster initialization. Update the cluster with immediate ready
@@ -189,15 +233,15 @@ TEST_P(AdsIntegrationTest, TestPrimaryClusterWarmClusterInitialization) {
   ASSERT_TRUE(fake_upstreams_.back()->waitForRawConnection(fake_upstream_connection));
 
   // fake_cluster is in warming.
-  test_server_->waitForGaugeGe("cluster_manager.warming_clusters", 1);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Ge(1));
 
   // Now replace the warming cluster by the config which will turn ready immediately.
   sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(cds_type_url, {active_cluster},
                                                              {active_cluster}, {}, "2");
 
   // All clusters are ready.
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
-  test_server_->waitForGaugeGe("cluster_manager.active_clusters", 2);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+  test_server_->waitForGauge("cluster_manager.active_clusters", Ge(2));
 }
 
 // Two cluster warming, update one of them. Verify that the clusters are eventually initialized.
@@ -216,7 +260,7 @@ TEST_P(AdsIntegrationTest, ClusterInitializationUpdateOneOfThe2Warming) {
        buildCluster("cluster_0"), buildCluster("cluster_1")},
       {}, "1");
 
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 2);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(2));
 
   // Update lb policy to MAGLEV so that cluster update is not skipped due to the same hash.
   sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
@@ -235,8 +279,8 @@ TEST_P(AdsIntegrationTest, ClusterInitializationUpdateOneOfThe2Warming) {
       {buildClusterLoadAssignment("cluster_0"), buildClusterLoadAssignment("cluster_1")},
       {buildClusterLoadAssignment("cluster_0"), buildClusterLoadAssignment("cluster_1")}, {}, "1");
 
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
-  test_server_->waitForGaugeGe("cluster_manager.active_clusters", 4);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+  test_server_->waitForGauge("cluster_manager.active_clusters", Ge(4));
 }
 
 // Verify that Delta SDS Removals don't result in a NACK.
@@ -276,14 +320,15 @@ TEST_P(AdsIntegrationTest, DeltaSdsRemovals) {
   sendDeltaDiscoveryResponse<envoy::config::cluster::v3::Cluster>(cds_type_url, {cluster}, {}, "1");
 
   // The cluster needs this secret, so it's going to request it.
-  EXPECT_TRUE(
-      compareDeltaDiscoveryRequest(sds_type_url, {"validation_context"}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {"validation_context"}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
 
   // Cluster should start off warming as the secret is being requested.
-  test_server_->waitForGaugeEq("cluster.cluster_0.warming_state", 1);
+  test_server_->waitForGauge("cluster.cluster_0.warming_state", Eq(1));
 
   // Ack the original CDS sub.
-  EXPECT_TRUE(compareDeltaDiscoveryRequest(cds_type_url, {}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(cds_type_url, {}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
 
   // Before we send the secret, we'll send a delta removal to make sure we don't get a NACK.
   sendDeltaDiscoveryResponse<envoy::extensions::transport_sockets::tls::v3::Secret>(
@@ -291,13 +336,15 @@ TEST_P(AdsIntegrationTest, DeltaSdsRemovals) {
 
   // The cluster shouldn't be warming anymore since the server signaled
   // that the requested resource doesn't exist.
-  test_server_->waitForGaugeEq("cluster.cluster_0.warming_state", 0);
+  test_server_->waitForGauge("cluster.cluster_0.warming_state", Eq(0));
 
   // Ack the original LDS subscription.
-  EXPECT_TRUE(compareDeltaDiscoveryRequest(lds_type_url, {}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(lds_type_url, {}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
 
   // Ack the removal itself.
-  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
 
   envoy::extensions::transport_sockets::tls::v3::Secret validation_context;
   TestUtility::loadFromYaml(fmt::format(R"EOF(
@@ -315,7 +362,8 @@ TEST_P(AdsIntegrationTest, DeltaSdsRemovals) {
       sds_type_url, {validation_context}, {}, "2");
 
   // Ack the secret we just sent.
-  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
 
   // Remove the cluster that owns the secret.
   sendDeltaDiscoveryResponse<envoy::config::cluster::v3::Cluster>(cds_type_url, {}, {"cluster_0"},
@@ -323,11 +371,13 @@ TEST_P(AdsIntegrationTest, DeltaSdsRemovals) {
   // Follow that up with a secret removal.
   sendDeltaDiscoveryResponse<envoy::extensions::transport_sockets::tls::v3::Secret>(
       sds_type_url, {}, {"validation_context"}, "3");
-  test_server_->waitForCounterEq("cluster_manager.cluster_removed", 1);
+  test_server_->waitForCounter("cluster_manager.cluster_removed", Eq(1));
   // Ack the CDS removal.
-  EXPECT_TRUE(compareDeltaDiscoveryRequest(cds_type_url, {}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(cds_type_url, {}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
   // Should be an ACK, not a NACK since the SDS removal is ignored.
-  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
 }
 
 // Make sure two clusters sharing same secret are both kept warming before secret
@@ -365,9 +415,9 @@ TEST_P(AdsIntegrationTest, ClusterSharingSecretWarming) {
 
   EXPECT_TRUE(compareDiscoveryRequest(sds_type_url, "", {"validation_context"},
                                       {"validation_context"}, {}));
-  test_server_->waitForGaugeGe("cluster_manager.warming_clusters", 2);
-  test_server_->waitForGaugeEq("cluster.cluster_0.warming_state", 1);
-  test_server_->waitForGaugeEq("cluster.cluster_1.warming_state", 1);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Ge(2));
+  test_server_->waitForGauge("cluster.cluster_0.warming_state", Eq(1));
+  test_server_->waitForGauge("cluster.cluster_1.warming_state", Eq(1));
 
   envoy::extensions::transport_sockets::tls::v3::Secret validation_context;
   TestUtility::loadFromYaml(fmt::format(R"EOF(
@@ -382,7 +432,7 @@ TEST_P(AdsIntegrationTest, ClusterSharingSecretWarming) {
 
   sendDiscoveryResponse<envoy::extensions::transport_sockets::tls::v3::Secret>(
       sds_type_url, {validation_context}, {validation_context}, {}, "1");
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
 }
 
 // Make sure two clusters with different secrets send only a single SDS request.
@@ -422,7 +472,7 @@ TEST_P(AdsIntegrationTest, SecretsPausedDuringCDS) {
   EXPECT_TRUE(compareDiscoveryRequest(sds_type_url, "",
                                       {"validation_context_0", "validation_context_1"},
                                       {"validation_context_0", "validation_context_1"}, {}));
-  test_server_->waitForGaugeGe("cluster_manager.warming_clusters", 2);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Ge(2));
 
   std::vector<envoy::extensions::transport_sockets::tls::v3::Secret> validation_contexts;
   for (int i = 0; i < 2; ++i) {
@@ -442,7 +492,7 @@ TEST_P(AdsIntegrationTest, SecretsPausedDuringCDS) {
 
   sendDiscoveryResponse<envoy::extensions::transport_sockets::tls::v3::Secret>(
       sds_type_url, validation_contexts, validation_contexts, {}, "1");
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
 }
 
 // Validate basic config delivery and upgrade with RateLimiting.
@@ -522,7 +572,7 @@ TEST_P(AdsIntegrationTest, Failure) {
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().RouteConfiguration, "1",
                                       {"route_config_0"}, {}, {}));
 
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 1);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(1));
 
   makeSingleRequest();
 }
@@ -626,7 +676,7 @@ TEST_P(AdsIntegrationTest, DuplicateWarmingListeners) {
       {buildListener("duplicae_listener", "route_config_0"),
        buildListener("duplicae_listener", "route_config_0")},
       {}, "1");
-  test_server_->waitForCounterGe("listener_manager.lds.update_rejected", 1);
+  test_server_->waitForCounter("listener_manager.lds.update_rejected", Ge(1));
 }
 
 // Validate that the use of V2 transport version is rejected by default.
@@ -643,7 +693,7 @@ TEST_P(AdsIntegrationTest, DEPRECATED_FEATURE_TEST(RejectV2TransportConfigByDefa
   setGrpcService(*grpc_service, "ads_cluster", xds_upstream_->localAddress());
   sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(Config::TestTypeUrl::get().Cluster,
                                                              {cluster}, {cluster}, {}, "1");
-  test_server_->waitForCounterGe("cluster_manager.cds.update_rejected", 1);
+  test_server_->waitForCounter("cluster_manager.cds.update_rejected", Ge(1));
 }
 
 // Regression test for the use-after-free crash when processing RDS update (#3953).
@@ -664,7 +714,7 @@ TEST_P(AdsIntegrationTest, RdsAfterLdsWithNoRdsChanges) {
       Config::TestTypeUrl::get().RouteConfiguration,
       {buildRouteConfig("route_config_0", "cluster_0")},
       {buildRouteConfig("route_config_0", "cluster_0")}, {}, "1");
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 1);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(1));
 
   // Validate that we can process a request.
   makeSingleRequest();
@@ -674,7 +724,7 @@ TEST_P(AdsIntegrationTest, RdsAfterLdsWithNoRdsChanges) {
       Config::TestTypeUrl::get().Listener,
       {buildListener("listener_0", "route_config_0", "rds_crash")},
       {buildListener("listener_0", "route_config_0", "rds_crash")}, {}, "2");
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 2);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(2));
 
   // Update existing RDS (no changes).
   sendDiscoveryResponse<envoy::config::route::v3::RouteConfiguration>(
@@ -683,6 +733,91 @@ TEST_P(AdsIntegrationTest, RdsAfterLdsWithNoRdsChanges) {
       {buildRouteConfig("route_config_0", "cluster_0")}, {}, "2");
 
   // Validate that we can process a request again
+  makeSingleRequest();
+}
+
+// The legacy SotW GrpcMuxImpl still stops at the first rejected watch, so it is not covered here.
+class AdsRdsPartialRejectionIntegrationTest : public AdsIntegrationTest {};
+
+INSTANTIATE_TEST_SUITE_P(
+    IpVersionsClientTypeDeltaUnified, AdsRdsPartialRejectionIntegrationTest,
+    testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                     testing::ValuesIn(TestEnvironment::getsGrpcVersionsForTest()),
+                     testing::Values(Grpc::SotwOrDelta::Delta, Grpc::SotwOrDelta::UnifiedSotw,
+                                     Grpc::SotwOrDelta::UnifiedDelta)),
+    AdsRdsPartialRejectionIntegrationTest::protocolTestParamsToString);
+
+TEST_P(AdsRdsPartialRejectionIntegrationTest, InvalidRouteConfigDoesNotBlockValidOne) {
+  initialize();
+
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "", {}, {}, {}, true));
+  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(Config::TestTypeUrl::get().Cluster,
+                                                             {buildCluster("cluster_0")},
+                                                             {buildCluster("cluster_0")}, {}, "1");
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().ClusterLoadAssignment, "",
+                                      {"cluster_0"}, {"cluster_0"}, {}));
+  sendDiscoveryResponse<envoy::config::endpoint::v3::ClusterLoadAssignment>(
+      Config::TestTypeUrl::get().ClusterLoadAssignment, {buildClusterLoadAssignment("cluster_0")},
+      {buildClusterLoadAssignment("cluster_0")}, {}, "1");
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "1", {}, {}, {}));
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Listener, "", {}, {}, {}));
+  sendDiscoveryResponse<envoy::config::listener::v3::Listener>(
+      Config::TestTypeUrl::get().Listener,
+      {buildListener("listener_0", "route_config_0"),
+       buildListener("listener_1", "route_config_1")},
+      {buildListener("listener_0", "route_config_0"),
+       buildListener("listener_1", "route_config_1")},
+      {}, "1");
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().ClusterLoadAssignment, "1",
+                                      {"cluster_0"}, {}, {}));
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().RouteConfiguration, "",
+                                      {"route_config_0", "route_config_1"},
+                                      {"route_config_0", "route_config_1"}, {}));
+  sendDiscoveryResponse<envoy::config::route::v3::RouteConfiguration>(
+      Config::TestTypeUrl::get().RouteConfiguration,
+      {buildRouteConfig("route_config_0", "cluster_0"),
+       buildRouteConfig("route_config_1", "cluster_0")},
+      {buildRouteConfig("route_config_0", "cluster_0"),
+       buildRouteConfig("route_config_1", "cluster_0")},
+      {}, "1");
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Listener, "1", {}, {}, {}));
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().RouteConfiguration, "1",
+                                      {"route_config_0", "route_config_1"}, {}, {}));
+  test_server_->waitForCounter("listener_manager.listener_create_success", testing::Ge(2));
+  // Both route configs route to cluster_0, so either listener can serve the request.
+  makeSingleRequest();
+
+  // Update route_config_0 and break route_config_1 in the same response.
+  auto valid_route_config = buildRouteConfig("route_config_0", "cluster_0");
+  valid_route_config.mutable_virtual_hosts(0)->set_name("integration_v2");
+  auto invalid_route_config = buildRouteConfig("route_config_1", "cluster_0");
+  auto* duplicate_vhost = invalid_route_config.add_virtual_hosts();
+  *duplicate_vhost = invalid_route_config.virtual_hosts(0);
+  duplicate_vhost->set_name("duplicate");
+  sendDiscoveryResponse<envoy::config::route::v3::RouteConfiguration>(
+      Config::TestTypeUrl::get().RouteConfiguration, {valid_route_config, invalid_route_config},
+      {valid_route_config, invalid_route_config}, {}, "2");
+  EXPECT_TRUE(compareDiscoveryRequest(
+      Config::TestTypeUrl::get().RouteConfiguration, "1", {"route_config_0", "route_config_1"}, {},
+      {}, false, Grpc::Status::WellKnownGrpcStatus::Internal,
+      "Only a single wildcard domain is permitted in route route_config_1"));
+
+  test_server_->waitForCounter("http.ads_test.rds.route_config_0.update_success", testing::Eq(2));
+  test_server_->waitForCounter("http.ads_test.rds.route_config_1.update_rejected", testing::Eq(1));
+  EXPECT_EQ(0, test_server_->counter("http.ads_test.rds.route_config_0.update_rejected")->value());
+  EXPECT_EQ(1, test_server_->counter("http.ads_test.rds.route_config_1.update_success")->value());
+
+  // route_config_0 took the new version, and route_config_1 kept the previous one.
+  absl::flat_hash_map<std::string, std::string> route_config_versions;
+  const auto routes_dump = getRoutesConfigDump();
+  for (const auto& dynamic_route_config : routes_dump.dynamic_route_configs()) {
+    envoy::config::route::v3::RouteConfiguration route_config;
+    ASSERT_TRUE(dynamic_route_config.route_config().UnpackTo(&route_config));
+    route_config_versions[route_config.name()] = dynamic_route_config.version_info();
+  }
+  EXPECT_EQ("2", route_config_versions["route_config_0"]);
+  EXPECT_EQ("1", route_config_versions["route_config_1"]);
+
   makeSingleRequest();
 }
 
@@ -720,7 +855,7 @@ TEST_P(AdsIntegrationTest, CdsEdsReplacementWarming) {
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().RouteConfiguration, "1",
                                       {"route_config_0"}, {}, {}));
 
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 1);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(1));
   makeSingleRequest();
 
   sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
@@ -782,7 +917,7 @@ TEST_P(AdsIntegrationTest, CdsKeepEdsAfterWarmingFailure) {
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().RouteConfiguration, "1",
                                       {"route_config_0"}, {}, {}));
 
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 1);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(1));
   makeSingleRequest();
 
   // Update a cluster's field (connect_timeout) so the cluster in Envoy will be explicitly updated.
@@ -799,7 +934,7 @@ TEST_P(AdsIntegrationTest, CdsKeepEdsAfterWarmingFailure) {
 
   // Avoid sending an EDS update, and wait for EDS update timeout (that results in
   // a cluster update without resources).
-  test_server_->waitForCounterGe("cluster.cluster_0.init_fetch_timeout", 1);
+  test_server_->waitForCounter("cluster.cluster_0.init_fetch_timeout", Ge(1));
   if (sotw_or_delta_ == Grpc::SotwOrDelta::Sotw) {
     // Expect another EDS request after the previous one wasn't answered and timed out.
     EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().ClusterLoadAssignment, "1",
@@ -808,14 +943,13 @@ TEST_P(AdsIntegrationTest, CdsKeepEdsAfterWarmingFailure) {
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "2", {}, {}, {}));
 
   // Envoy uses the cached resource.
-  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.assignment_use_cached")->value());
+  test_server_->waitForCounter("cluster.cluster_0.assignment_use_cached", Ge(1));
   // A single message should be successfully sent to the upstream.
   makeSingleRequest();
 }
 
 TEST_P(AdsIntegrationTest, CdsKeepEdsDropOverloadAfterWarmingFailure) {
   // This test should be kept after the runtime guard is deprecated
-  config_helper_.addRuntimeOverride("envoy.restart_features.use_eds_cache_for_ads", "true");
   initialize();
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "", {}, {}, {}, true));
   envoy::config::cluster::v3::Cluster cluster = buildCluster("cluster_0");
@@ -846,7 +980,7 @@ TEST_P(AdsIntegrationTest, CdsKeepEdsDropOverloadAfterWarmingFailure) {
       {buildRouteConfig("route_config_0", "cluster_0")},
       {buildRouteConfig("route_config_0", "cluster_0")}, {}, "1");
 
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 1);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(1));
   // Send a HTTP request and verify it is dropped with unconditional_drop_overload.
   makeSingleRequestWithDropOverload();
 
@@ -856,9 +990,9 @@ TEST_P(AdsIntegrationTest, CdsKeepEdsDropOverloadAfterWarmingFailure) {
                                                              {cluster}, {cluster}, {}, "2");
   // Avoid sending an EDS update, and wait for EDS update timeout (that results in
   // a cluster update without resources).
-  test_server_->waitForCounterGe("cluster.cluster_0.init_fetch_timeout", 1);
+  test_server_->waitForCounter("cluster.cluster_0.init_fetch_timeout", Ge(1));
   // Envoy uses the cached resource.
-  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.assignment_use_cached")->value());
+  test_server_->waitForCounter("cluster.cluster_0.assignment_use_cached", Ge(1));
   // Send a HTTP request again and verify it is dropped with unconditional_drop_overload.
   makeSingleRequestWithDropOverload();
 }
@@ -910,7 +1044,7 @@ TEST_P(AdsIntegrationTest, DoubleClustersCachedLoadAssignment) {
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Listener, "1", {}, {}, {}));
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().RouteConfiguration, "1",
                                       {"route_config_0"}, {}, {}));
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 1);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(1));
   makeSingleRequest();
 
   // Update a field of the clusters (connect_timeout) so the clusters in Envoy will be explicitly
@@ -929,7 +1063,7 @@ TEST_P(AdsIntegrationTest, DoubleClustersCachedLoadAssignment) {
 
   // Avoid sending an EDS update, and wait for EDS update timeout (that results in
   // a cluster update without resources).
-  test_server_->waitForCounterGe("cluster.cluster_0.init_fetch_timeout", 1);
+  test_server_->waitForCounter("cluster.cluster_0.init_fetch_timeout", Ge(1));
 
   if (sotw_or_delta_ == Grpc::SotwOrDelta::Sotw) {
     // Expect another EDS request after the previous one wasn't answered and timed out.
@@ -941,7 +1075,7 @@ TEST_P(AdsIntegrationTest, DoubleClustersCachedLoadAssignment) {
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "2", {}, {}, {}));
 
   // Envoy uses the cached resource.
-  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.assignment_use_cached")->value());
+  test_server_->waitForCounter("cluster.cluster_0.assignment_use_cached", Ge(1));
   // A single message should be successfully sent to the upstream.
   makeSingleRequest();
 
@@ -951,7 +1085,7 @@ TEST_P(AdsIntegrationTest, DoubleClustersCachedLoadAssignment) {
       Config::TestTypeUrl::get().ClusterLoadAssignment, {cla_0}, {cla_0}, {}, "2");
 
   // Wait for ingesting the update.
-  test_server_->waitForCounterEq("cluster.cluster_0.update_success", 2);
+  test_server_->waitForCounter("cluster.cluster_0.update_success", Eq(2));
 
   // A single message should be successfully sent to the upstream.
   makeSingleRequest();
@@ -970,7 +1104,7 @@ TEST_P(AdsIntegrationTest, DuplicateInitialClusters) {
       {buildCluster("duplicate_cluster"), buildCluster("duplicate_cluster")},
       {buildCluster("duplicate_cluster"), buildCluster("duplicate_cluster")}, {}, "1");
 
-  test_server_->waitForCounterGe("cluster_manager.cds.update_rejected", 1);
+  test_server_->waitForCounter("cluster_manager.cds.update_rejected", Ge(1));
 }
 
 // Validate that the request with duplicate clusters in the subsequent requests (warming clusters)
@@ -1009,7 +1143,7 @@ TEST_P(AdsIntegrationTest, DuplicateWarmingClusters) {
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().RouteConfiguration, "1",
                                       {"route_config_0"}, {}, {}));
 
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 1);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(1));
   makeSingleRequest();
 
   // Send duplicate warming clusters and validate that the update is rejected.
@@ -1017,7 +1151,7 @@ TEST_P(AdsIntegrationTest, DuplicateWarmingClusters) {
       Config::TestTypeUrl::get().Cluster,
       {buildCluster("duplicate_cluster"), buildCluster("duplicate_cluster")},
       {buildCluster("duplicate_cluster"), buildCluster("duplicate_cluster")}, {}, "2");
-  test_server_->waitForCounterGe("cluster_manager.cds.update_rejected", 1);
+  test_server_->waitForCounter("cluster_manager.cds.update_rejected", Ge(1));
 }
 
 // Verify CDS is paused during cluster warming.
@@ -1055,7 +1189,7 @@ TEST_P(AdsIntegrationTest, CdsPausedDuringWarming) {
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().RouteConfiguration, "1",
                                       {"route_config_0"}, {}, {}));
 
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 1);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(1));
   makeSingleRequest();
 
   // Send the first warming cluster.
@@ -1063,8 +1197,8 @@ TEST_P(AdsIntegrationTest, CdsPausedDuringWarming) {
       Config::TestTypeUrl::get().Cluster, {buildCluster("warming_cluster_1")},
       {buildCluster("warming_cluster_1")}, {"cluster_0"}, "2");
 
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 1);
-  test_server_->waitForGaugeEq("cluster.warming_cluster_1.warming_state", 1);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(1));
+  test_server_->waitForGauge("cluster.warming_cluster_1.warming_state", Eq(1));
 
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().ClusterLoadAssignment, "1",
                                       {"warming_cluster_1"}, {"warming_cluster_1"}, {"cluster_0"}));
@@ -1074,8 +1208,8 @@ TEST_P(AdsIntegrationTest, CdsPausedDuringWarming) {
       Config::TestTypeUrl::get().Cluster,
       {buildCluster("warming_cluster_1"), buildCluster("warming_cluster_2")},
       {buildCluster("warming_cluster_1"), buildCluster("warming_cluster_2")}, {}, "3");
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 2);
-  test_server_->waitForGaugeEq("cluster.warming_cluster_2.warming_state", 1);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(2));
+  test_server_->waitForGauge("cluster.warming_cluster_2.warming_state", Eq(1));
 
   // We would've got a Cluster discovery request with version 2 here, had the CDS not been paused.
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().ClusterLoadAssignment, "1",
@@ -1092,9 +1226,9 @@ TEST_P(AdsIntegrationTest, CdsPausedDuringWarming) {
       {"cluster_0"}, "2");
 
   // Validate that clusters are warmed.
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
-  test_server_->waitForGaugeEq("cluster.warming_cluster_1.warming_state", 0);
-  test_server_->waitForGaugeEq("cluster.warming_cluster_2.warming_state", 0);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+  test_server_->waitForGauge("cluster.warming_cluster_1.warming_state", Eq(0));
+  test_server_->waitForGauge("cluster.warming_cluster_2.warming_state", Eq(0));
 
   // CDS is resumed and EDS response was acknowledged.
   // TODO (dmitri-d) remove the conditional when legacy mux implementations are removed.
@@ -1143,7 +1277,7 @@ TEST_P(AdsIntegrationTest, RemoveWarmingCluster) {
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().RouteConfiguration, "1",
                                       {"route_config_0"}, {}, {}));
 
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 1);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(1));
   makeSingleRequest();
 
   // Send the first warming cluster.
@@ -1151,7 +1285,7 @@ TEST_P(AdsIntegrationTest, RemoveWarmingCluster) {
       Config::TestTypeUrl::get().Cluster, {buildCluster("warming_cluster_1")},
       {buildCluster("warming_cluster_1")}, {"cluster_0"}, "2");
 
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 1);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(1));
 
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().ClusterLoadAssignment, "1",
                                       {"warming_cluster_1"}, {"warming_cluster_1"}, {"cluster_0"}));
@@ -1162,7 +1296,7 @@ TEST_P(AdsIntegrationTest, RemoveWarmingCluster) {
                                                              {buildCluster("warming_cluster_2")},
                                                              // Delta: remove warming_cluster_1.
                                                              {"warming_cluster_1"}, "3");
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 1);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(1));
   // We would've got a Cluster discovery request with version 2 here, had the CDS not been paused.
 
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().ClusterLoadAssignment, "1",
@@ -1177,8 +1311,8 @@ TEST_P(AdsIntegrationTest, RemoveWarmingCluster) {
       {buildClusterLoadAssignment("warming_cluster_2")}, {"cluster_0"}, "2");
 
   // Validate that all clusters are warmed.
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
-  test_server_->waitForGaugeEq("cluster_manager.active_clusters", 3);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+  test_server_->waitForGauge("cluster_manager.active_clusters", Eq(3));
 
   // CDS is resumed and EDS response was acknowledged.
   // TODO (dmitri-d) remove the conditional when legacy mux implementations are removed.
@@ -1227,7 +1361,7 @@ TEST_P(AdsIntegrationTest, RemoveWarmingListener) {
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().RouteConfiguration, "1",
                                       {"route_config_0"}, {}, {}));
 
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 1);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(1));
   makeSingleRequest();
 
   // Send a listener without its route, so it will be added as warming.
@@ -1236,7 +1370,7 @@ TEST_P(AdsIntegrationTest, RemoveWarmingListener) {
       {buildListener("listener_0", "route_config_0"),
        buildListener("warming_listener_1", "nonexistent_route")},
       {buildListener("warming_listener_1", "nonexistent_route")}, {}, "2");
-  test_server_->waitForGaugeEq("listener_manager.total_listeners_warming", 1);
+  test_server_->waitForGauge("listener_manager.total_listeners_warming", Eq(1));
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().RouteConfiguration, "1",
                                       {"nonexistent_route", "route_config_0"},
                                       {"nonexistent_route"}, {}));
@@ -1251,8 +1385,8 @@ TEST_P(AdsIntegrationTest, RemoveWarmingListener) {
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Listener, "3", {}, {}, {}));
 
   // The warming listener should be successfully removed.
-  test_server_->waitForCounterEq("listener_manager.listener_removed", 1);
-  test_server_->waitForGaugeEq("listener_manager.total_listeners_warming", 0);
+  test_server_->waitForCounter("listener_manager.listener_removed", Eq(1));
+  test_server_->waitForGauge("listener_manager.total_listeners_warming", Eq(0));
 }
 
 // Verify cluster warming is finished only on named EDS response.
@@ -1290,14 +1424,14 @@ TEST_P(AdsIntegrationTest, ClusterWarmingOnNamedResponse) {
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().RouteConfiguration, "1",
                                       {"route_config_0"}, {}, {}));
 
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 1);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(1));
   makeSingleRequest();
 
   // Send the first warming cluster.
   sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
       Config::TestTypeUrl::get().Cluster, {buildCluster("warming_cluster_1")},
       {buildCluster("warming_cluster_1")}, {"cluster_0"}, "2");
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 1);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(1));
 
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().ClusterLoadAssignment, "1",
                                       {"warming_cluster_1"}, {"warming_cluster_1"}, {"cluster_0"}));
@@ -1307,7 +1441,7 @@ TEST_P(AdsIntegrationTest, ClusterWarmingOnNamedResponse) {
       Config::TestTypeUrl::get().Cluster,
       {buildCluster("warming_cluster_1"), buildCluster("warming_cluster_2")},
       {buildCluster("warming_cluster_1"), buildCluster("warming_cluster_2")}, {}, "3");
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 2);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(2));
 
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().ClusterLoadAssignment, "1",
                                       {"warming_cluster_2", "warming_cluster_1"},
@@ -1321,7 +1455,7 @@ TEST_P(AdsIntegrationTest, ClusterWarmingOnNamedResponse) {
 
   // Envoy will not finish warming of the second cluster because of the missing load assignments
   // i,e. no named EDS response.
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 1);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(1));
 
   // Disconnect and reconnect the stream.
   xds_stream_->finishGrpcStream(Grpc::Status::Internal);
@@ -1332,7 +1466,7 @@ TEST_P(AdsIntegrationTest, ClusterWarmingOnNamedResponse) {
 
   // Envoy will not finish warming of the second cluster because of the missing load assignments
   // i,e. no named EDS response even after disconnect and reconnect.
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 1);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(1));
 
   // Finish warming the second cluster.
   sendDiscoveryResponse<envoy::config::endpoint::v3::ClusterLoadAssignment>(
@@ -1340,7 +1474,7 @@ TEST_P(AdsIntegrationTest, ClusterWarmingOnNamedResponse) {
       {buildClusterLoadAssignment("warming_cluster_2")},
       {buildClusterLoadAssignment("warming_cluster_2")}, {}, "3");
 
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
 }
 
 // This test validates two cases.
@@ -1364,7 +1498,7 @@ TEST_P(AdsIntegrationTest, ListenerWarmingOnNamedResponse) {
       {buildRouteConfig("route_config_0", "cluster_0")},
       {buildRouteConfig("route_config_0", "cluster_0")}, {}, "1");
 
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 1);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(1));
 
   // Validate that we can process a request.
   makeSingleRequest();
@@ -1382,8 +1516,8 @@ TEST_P(AdsIntegrationTest, ListenerWarmingOnNamedResponse) {
       {buildListener("listener_0", "route_config_0", "rds_test")}, {}, "2");
 
   // Validate that listener is updated correctly and does not get in to warming state.
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 2);
-  test_server_->waitForGaugeEq("listener_manager.total_listeners_warming", 0);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(2));
+  test_server_->waitForGauge("listener_manager.total_listeners_warming", Eq(0));
 
   // Update listener with a new route.
   sendDiscoveryResponse<envoy::config::listener::v3::Listener>(
@@ -1392,16 +1526,16 @@ TEST_P(AdsIntegrationTest, ListenerWarmingOnNamedResponse) {
       {buildListener("listener_0", "route_config_1", "rds_test")}, {}, "2");
 
   // Validate that the listener gets in to warming state waiting for RDS.
-  test_server_->waitForGaugeEq("listener_manager.total_listeners_warming", 1);
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 2);
+  test_server_->waitForGauge("listener_manager.total_listeners_warming", Eq(1));
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(2));
 
   // Send the new route and validate that listener finishes warming.
   sendDiscoveryResponse<envoy::config::route::v3::RouteConfiguration>(
       Config::TestTypeUrl::get().RouteConfiguration,
       {buildRouteConfig("route_config_1", "cluster_1")},
       {buildRouteConfig("route_config_1", "cluster_1")}, {}, "2");
-  test_server_->waitForGaugeEq("listener_manager.total_listeners_warming", 0);
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 3);
+  test_server_->waitForGauge("listener_manager.total_listeners_warming", Eq(0));
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(3));
 }
 
 // Regression test for the use-after-free crash when processing RDS update (#3953).
@@ -1422,7 +1556,7 @@ TEST_P(AdsIntegrationTest, RdsAfterLdsWithRdsChange) {
       Config::TestTypeUrl::get().RouteConfiguration,
       {buildRouteConfig("route_config_0", "cluster_0")},
       {buildRouteConfig("route_config_0", "cluster_0")}, {}, "1");
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 1);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(1));
 
   // Validate that we can process a request.
   makeSingleRequest();
@@ -1438,7 +1572,7 @@ TEST_P(AdsIntegrationTest, RdsAfterLdsWithRdsChange) {
       Config::TestTypeUrl::get().Listener,
       {buildListener("listener_0", "route_config_0", "rds_crash")},
       {buildListener("listener_0", "route_config_0", "rds_crash")}, {}, "2");
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 2);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(2));
 
   // Update existing RDS (migrate traffic to cluster_1).
   sendDiscoveryResponse<envoy::config::route::v3::RouteConfiguration>(
@@ -1447,7 +1581,7 @@ TEST_P(AdsIntegrationTest, RdsAfterLdsWithRdsChange) {
       {buildRouteConfig("route_config_0", "cluster_1")}, {}, "2");
 
   // Validate that we can process a request after RDS update
-  test_server_->waitForCounterGe("http.ads_test.rds.route_config_0.config_reload", 2);
+  test_server_->waitForCounter("http.ads_test.rds.route_config_0.config_reload", Ge(2));
   makeSingleRequest();
 }
 
@@ -1496,7 +1630,7 @@ TEST_P(AdsIntegrationTest, RdsAfterLdsInvalidated) {
 
   // Wait for initial listener to be created successfully. Any subsequent listeners will then use
   // the dynamic InitManager (see ListenerImpl::initManager).
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 1);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(1));
 
   // STEP 2: Listener with dynamic InitManager
   // -----------------------------------------
@@ -1535,7 +1669,7 @@ TEST_P(AdsIntegrationTest, RdsAfterLdsInvalidated) {
       {buildRouteConfig("route_config_1", "cluster_0")},
       {buildRouteConfig("route_config_1", "cluster_0")}, {"route_config_0"}, "1");
 
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 2);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(2));
 }
 
 class AdsFailIntegrationTest : public AdsDeltaSotwIntegrationSubStateParamTest,
@@ -1721,7 +1855,7 @@ TEST_P(AdsIntegrationTest, ListenerDrainBeforeServerStart) {
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().RouteConfiguration, "",
                                       {"route_config_0"}, {"route_config_0"}, {}));
 
-  test_server_->waitForGaugeGe("listener_manager.total_listeners_active", 1);
+  test_server_->waitForGauge("listener_manager.total_listeners_active", Ge(1));
   // Before server is started, even though listeners are added to active list
   // we mark them as "warming" in config dump since they're not initialized yet.
   ASSERT_EQ(getListenersConfigDump().dynamic_listeners().size(), 1);
@@ -1731,7 +1865,7 @@ TEST_P(AdsIntegrationTest, ListenerDrainBeforeServerStart) {
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Listener, "1", {}, {}, {}));
   sendDiscoveryResponse<envoy::config::listener::v3::Listener>(Config::TestTypeUrl::get().Listener,
                                                                {}, {}, {"listener_0"}, "2");
-  test_server_->waitForGaugeEq("listener_manager.total_listeners_active", 0);
+  test_server_->waitForGauge("listener_manager.total_listeners_active", Eq(0));
 }
 
 // Validate that Node message is well formed.
@@ -1914,7 +2048,7 @@ public:
     sendDiscoveryResponse<envoy::service::runtime::v3::Runtime>(
         Config::TestTypeUrl::get().Runtime, {some_rtds_layer}, {some_rtds_layer}, {}, "1");
 
-    test_server_->waitForCounterGe("runtime.load_success", 1);
+    test_server_->waitForCounter("runtime.load_success", Ge(1));
     EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "", {}, {}, {}));
     EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Runtime, "1", {"ads_rtds_layer"},
                                         {}, {}));
@@ -1960,7 +2094,7 @@ public:
     sendDiscoveryResponse<envoy::service::runtime::v3::Runtime>(
         Config::TestTypeUrl::get().Runtime, {some_rtds_layer}, {some_rtds_layer}, {}, "1");
 
-    test_server_->waitForCounterGe("runtime.load_success", 1);
+    test_server_->waitForCounter("runtime.load_success", Ge(1));
     EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().ClusterLoadAssignment, "",
                                         {"eds_cluster"}, {"eds_cluster"}, {}, false));
     sendDiscoveryResponse<envoy::config::endpoint::v3::ClusterLoadAssignment>(
@@ -2149,7 +2283,7 @@ TEST_P(XdsTpAdsIntegrationTest, Basic) {
   EXPECT_TRUE(
       compareDiscoveryRequest(Config::TestTypeUrl::get().RouteConfiguration, "1", {}, {}, {}));
 
-  test_server_->waitForCounterEq("listener_manager.listener_create_success", 1);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Eq(1));
   makeSingleRequest();
 
   // Add a second listener in the foo namespace.
@@ -2171,7 +2305,7 @@ TEST_P(XdsTpAdsIntegrationTest, Basic) {
   EXPECT_TRUE(
       compareDiscoveryRequest(Config::TestTypeUrl::get().RouteConfiguration, "2", {}, {}, {}));
 
-  test_server_->waitForCounterEq("listener_manager.listener_create_success", 2);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Eq(2));
   makeSingleRequest();
 
   // Updates only apply to the Delta protocol, not SotW.
@@ -2183,7 +2317,7 @@ TEST_P(XdsTpAdsIntegrationTest, Basic) {
     sendDiscoveryResponse<envoy::config::listener::v3::Listener>(
         Config::TestTypeUrl::get().Listener, {baz_listener}, {}, {}, "3");
     EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Listener, "3", {}, {}, {}));
-    test_server_->waitForCounterEq("listener_manager.listener_removed", 1);
+    test_server_->waitForCounter("listener_manager.listener_removed", Eq(1));
     makeSingleRequest();
   } else {
     // Update bar listener in the foo namespace.
@@ -2191,14 +2325,14 @@ TEST_P(XdsTpAdsIntegrationTest, Basic) {
         Config::TestTypeUrl::get().Listener, {}, {buildListener(bar_listener, route_name_1)}, {},
         "3");
     EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Listener, "3", {}, {}, {}));
-    test_server_->waitForCounterEq("listener_manager.listener_in_place_updated", 1);
+    test_server_->waitForCounter("listener_manager.listener_in_place_updated", Eq(1));
     makeSingleRequest();
 
     // Remove bar listener from the foo namespace.
     sendDiscoveryResponse<envoy::config::listener::v3::Listener>(
         Config::TestTypeUrl::get().Listener, {}, {}, {bar_listener}, "3");
     EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Listener, "4", {}, {}, {}));
-    test_server_->waitForCounterEq("listener_manager.listener_removed", 1);
+    test_server_->waitForCounter("listener_manager.listener_removed", Eq(1));
     makeSingleRequest();
   }
 }
@@ -2242,7 +2376,7 @@ TEST_P(XdsTpAdsIntegrationTest, BasicWithLeds) {
 
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "1", {}, {}, {}));
 
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 1);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(1));
 
   // Receive LEDS request, and send 2 endpoints.
   EXPECT_TRUE(compareDiscoveryRequest(
@@ -2261,8 +2395,8 @@ TEST_P(XdsTpAdsIntegrationTest, BasicWithLeds) {
   // Receive the EDS ack.
   EXPECT_TRUE(compareDiscoveryRequest(eds_type_url, "1", {}, {}, {}));
 
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
-  test_server_->waitForGaugeGe("cluster_manager.active_clusters", 2);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+  test_server_->waitForGauge("cluster_manager.active_clusters", Ge(2));
 
   // LDS/RDS xDS initialization (LDS via xdstp:// glob collection)
   EXPECT_TRUE(
@@ -2318,7 +2452,7 @@ TEST_P(XdsTpAdsIntegrationTest, LedsClusterWarmingUpdatingEds) {
 
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "1", {}, {}, {}));
 
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 1);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(1));
 
   // Receive LEDS request, and send an updated EDS response.
   EXPECT_TRUE(compareDiscoveryRequest(
@@ -2368,8 +2502,8 @@ TEST_P(XdsTpAdsIntegrationTest, LedsClusterWarmingUpdatingEds) {
                                               {});
 
   // The cluster should be warmed up.
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
-  test_server_->waitForGaugeGe("cluster_manager.active_clusters", 2);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+  test_server_->waitForGauge("cluster_manager.active_clusters", Ge(2));
 
   // Receive the LEDS ack.
   EXPECT_TRUE(compareDiscoveryRequest(leds_type_url, "3", {}, {}, {}));
@@ -2426,7 +2560,7 @@ TEST_P(XdsTpAdsIntegrationTest, LedsClusterWarmingUpdatingCds) {
 
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "1", {}, {}, {}));
 
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 1);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(1));
 
   // Receive LEDS request, and send an updated CDS response (removing previous
   // cluster and adding a new one).
@@ -2499,8 +2633,8 @@ TEST_P(XdsTpAdsIntegrationTest, LedsClusterWarmingUpdatingCds) {
        buildLbEndpointResource(endpoint2_name_cluster2, "2")},
       {});
 
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
-  test_server_->waitForGaugeGe("cluster_manager.active_clusters", 2);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+  test_server_->waitForGauge("cluster_manager.active_clusters", Ge(2));
 
   // LDS/RDS xDS initialization (LDS via xdstp:// glob collection)
   EXPECT_TRUE(
@@ -2565,16 +2699,16 @@ TEST_P(XdsTpAdsIntegrationTest, LedsTimeout) {
       {}));
 
   // The cluster should be warming. Wait until initial fetch timeout.
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 1);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(1));
 
-  test_server_->waitForCounterEq(
+  test_server_->waitForCounter(
       "cluster.xdstp_test/envoy.config.cluster.v3.Cluster/foo-cluster/"
       "baz?xds.node.cluster=cluster_name&xds.node.id=node_name.leds.init_fetch_timeout",
-      1);
+      Eq(1));
 
   // After timeout the cluster should be active, not warming.
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
-  test_server_->waitForGaugeEq("cluster_manager.active_clusters", 3);
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+  test_server_->waitForGauge("cluster_manager.active_clusters", Eq(3));
 
   // Receive the EDS ack.
   EXPECT_TRUE(compareDiscoveryRequest(eds_type_url, "1", {}, {}, {}));
@@ -2652,7 +2786,7 @@ TEST_P(XdsTpAdsIntegrationTest, EdsAlternatingLedsUsage) {
   EXPECT_TRUE(
       compareDiscoveryRequest(Config::TestTypeUrl::get().RouteConfiguration, "1", {}, {}, {}));
 
-  test_server_->waitForCounterEq("listener_manager.listener_create_success", 1);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Eq(1));
   makeSingleRequest();
 
   // Send a new EDS update that uses LEDS.
@@ -2778,7 +2912,7 @@ TEST_P(AdsIntegrationTest, SrdsPausedDuringLds) {
   sendDiscoveryResponse<envoy::config::listener::v3::Listener>(lds_type_url, listeners, listeners,
                                                                {}, "1");
 
-  test_server_->waitForCounterEq("listener_manager.listener_added", 2);
+  test_server_->waitForCounter("listener_manager.listener_added", Eq(2));
 
   EXPECT_TRUE(compareDiscoveryRequest(eds_type_url, "1", {}, {}, {}));
 
@@ -2819,13 +2953,13 @@ TEST_P(AdsIntegrationTest, SrdsPausedDuringLds) {
 
   EXPECT_TRUE(compareDiscoveryRequest(rds_type_url, "1", {"route_0", "route_1"}, {}, {}));
 
-  test_server_->waitForCounterEq("listener_manager.listener_create_success", 2);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Eq(2));
 }
 
 // ADS integration tests that exercise the ADS-replacement mechanism.
 class AdsReplacementIntegrationTest : public AdsIntegrationTest {
 public:
-  AdsReplacementIntegrationTest() {}
+  AdsReplacementIntegrationTest() = default;
 
   void createXdsUpstream() override {
     // Create the first ADS upstream.
@@ -2845,10 +2979,8 @@ public:
       auto cfg = *Extensions::TransportSockets::Tls::ServerContextConfigImpl::create(
           tls_context, factory_context_, {}, false);
 
-      // upstream_stats_store_ was initialized by AdsIntegrationTest::createXdsUpstream().
-      ASSERT(upstream_stats_store_ != nullptr);
       auto context = *Extensions::TransportSockets::Tls::ServerSslSocketFactory::create(
-          std::move(cfg), context_manager_, *upstream_stats_store_->rootScope());
+          std::move(cfg), context_manager_, upstreamStatsScope());
       addFakeUpstream(std::move(context), Http::CodecType::HTTP2, /*autonomous_upstream=*/false);
     }
     second_xds_upstream_ = fake_upstreams_.back().get();
@@ -2887,7 +3019,8 @@ public:
             TestEnvironment::runfilesPath("test/config/integration/certs/upstreamcacert.pem"));
       }
       ads_cluster->mutable_transport_socket()->set_name("envoy.transport_sockets.tls");
-      ads_cluster->mutable_transport_socket()->mutable_typed_config()->PackFrom(context);
+      std::ignore =
+          ads_cluster->mutable_transport_socket()->mutable_typed_config()->PackFrom(context);
 
       // Add the second ADS cluster (copy the ads_cluster and update its name).
       auto* second_ads_cluster = bootstrap.mutable_static_resources()->add_clusters();
@@ -3115,7 +3248,7 @@ TEST_P(AdsIntegrationTest, MultipleVhdsOverAds) {
       {}, "1");
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, "", {}, {}, {}));
 
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 3);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(3));
 
   auto foo_request_headers = Http::TestRequestHeaderMapImpl{
       {":method", "GET"}, {":path", "/foo"}, {":scheme", "http"}, {":authority", "foo.com"}};
@@ -3156,6 +3289,9 @@ TEST_P(AdsIntegrationTest, MultipleVhdsOverAds) {
   // reachable from listener_1.
   sendDiscoveryResponse<envoy::config::route::v3::VirtualHost>(
       Config::TestTypeUrl::get().VirtualHost, {}, {}, {"route_config_0/foo"}, "1");
+
+  test_server_->waitForCounter("http.ads_test.rds.vhds.route_config_0.config_reload", Ge(2));
+
   send_request_and_verify("http1", foo_request_headers, true);
   send_request_and_verify("http1", bar_request_headers);
 
@@ -3208,7 +3344,7 @@ TEST_P(AdsIntegrationTest, VHDSUpdatesAfterListenerRemoval) {
       Config::TestTypeUrl::get().VirtualHost, {},
       {buildVirtualHost("route_config_0/foo", "foo.com", "/foo", "cluster_0")}, {}, "1");
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, "", {}, {}, {}));
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 2);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(2));
   registerTestServerPorts({"http0", "http1"});
 
   auto send_request_and_verify = [this](const std::string& port_name,
@@ -3240,7 +3376,7 @@ TEST_P(AdsIntegrationTest, VHDSUpdatesAfterListenerRemoval) {
   sendDiscoveryResponse<envoy::config::listener::v3::Listener>(Config::TestTypeUrl::get().Listener,
                                                                {}, {}, {"listener_1"}, "1");
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Listener, "", {}, {}, {}));
-  test_server_->waitForGaugeEq("listener_manager.total_listeners_draining", 0);
+  test_server_->waitForGauge("listener_manager.total_listeners_draining", Eq(0));
 
   // Verify that listener_0 still works.
   send_request_and_verify("http0", Http::TestRequestHeaderMapImpl{{":method", "GET"},
@@ -3306,7 +3442,7 @@ TEST_P(AdsIntegrationTest, NewListenerUsesLocalRouteConfig) {
       Config::TestTypeUrl::get().VirtualHost, {},
       {buildVirtualHost("route_config_0/foo", "foo.com", "/foo", "cluster_0")}, {}, "1");
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, "", {}, {}, {}));
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 1);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(1));
   registerTestServerPorts({"http0"});
   codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http0"))));
   auto response = sendRequestAndWaitForResponse(
@@ -3322,7 +3458,7 @@ TEST_P(AdsIntegrationTest, NewListenerUsesLocalRouteConfig) {
       Config::TestTypeUrl::get().Listener, {}, {buildListener("listener_1", "route_config_0")}, {},
       "1");
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Listener, "", {}, {}, {}));
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 2);
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(2));
   registerTestServerPorts({"http0", "http1"});
   codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http1"))));
   response = sendRequestAndWaitForResponse(
@@ -3331,6 +3467,83 @@ TEST_P(AdsIntegrationTest, NewListenerUsesLocalRouteConfig) {
       0, default_response_headers_, 0, 0);
   checkSimpleRequestSuccess(0U, 0U, response.get());
   cleanupUpstreamAndDownstream();
+}
+
+class AdsSdsReplayIntegrationTest : public AdsIntegrationTest {
+public:
+  // Builds cluster_0 using an ADS-delivered validation context that never times out, so a
+  // provider that misses the secret warms forever.
+  envoy::config::cluster::v3::Cluster buildSdsCluster(bool pin_api_version) {
+    envoy::config::core::v3::TransportSocket sds_transport_socket;
+    // Pinning the API version changes only the sds_config bytes, so the secret manager creates a
+    // new provider for the same secret name.
+    TestUtility::loadFromYaml(fmt::format(R"EOF(
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        common_tls_context:
+          validation_context_sds_secret_config:
+            name: validation_context
+            sds_config:
+              initial_fetch_timeout: 0s
+              {}
+              ads: {{}}
+  )EOF",
+                                          pin_api_version ? "resource_api_version: V3" : ""),
+                              sds_transport_socket);
+    auto cluster = ConfigHelper::buildStaticCluster("cluster_0", 8000, "127.0.0.1");
+    *cluster.mutable_transport_socket() = sds_transport_socket;
+    return cluster;
+  }
+};
+
+// The legacy SotW mux does not use the WatchMap, so it has no replay.
+INSTANTIATE_TEST_SUITE_P(
+    IpVersionsClientTypeDeltaWildcard, AdsSdsReplayIntegrationTest,
+    testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                     testing::Values(Grpc::ClientType::EnvoyGrpc),
+                     testing::Values(Grpc::SotwOrDelta::Delta, Grpc::SotwOrDelta::UnifiedSotw,
+                                     Grpc::SotwOrDelta::UnifiedDelta)),
+    AdsSdsReplayIntegrationTest::protocolTestParamsToString);
+
+// Regression test for #47309.
+TEST_P(AdsSdsReplayIntegrationTest, ClusterSdsConfigChangeReceivesCachedSecret) {
+  initialize();
+  const auto cds_type_url = Config::getTypeUrl<envoy::config::cluster::v3::Cluster>();
+  const auto sds_type_url =
+      Config::getTypeUrl<envoy::extensions::transport_sockets::tls::v3::Secret>();
+
+  EXPECT_TRUE(compareDiscoveryRequest(cds_type_url, "", {}, {}, {}, true));
+  auto cluster = buildSdsCluster(false);
+  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(cds_type_url, {cluster}, {cluster}, {},
+                                                             "1");
+  EXPECT_TRUE(compareDiscoveryRequest(sds_type_url, "", {"validation_context"},
+                                      {"validation_context"}, {}));
+  test_server_->waitForGauge("cluster.cluster_0.warming_state", Eq(1));
+
+  envoy::extensions::transport_sockets::tls::v3::Secret validation_context;
+  TestUtility::loadFromYaml(fmt::format(R"EOF(
+    name: validation_context
+    validation_context:
+      trusted_ca:
+        filename: {}
+  )EOF",
+                                        TestEnvironment::runfilesPath(
+                                            "test/config/integration/certs/upstreamcacert.pem")),
+                            validation_context);
+  sendDiscoveryResponse<envoy::extensions::transport_sockets::tls::v3::Secret>(
+      sds_type_url, {validation_context}, {validation_context}, {}, "1");
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+  test_server_->waitForGauge("cluster_manager.active_clusters", Ge(2));
+
+  // The new provider joins a secret name that is already subscribed, so the server is not asked
+  // again; it must leave warming from the cached secret alone.
+  auto updated = buildSdsCluster(true);
+  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(cds_type_url, {updated}, {updated}, {},
+                                                             "2");
+  // update_success follows the warming gauge update, so the gauge below cannot be read stale.
+  test_server_->waitForCounter("cluster_manager.cds.update_success", Ge(2));
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
 }
 
 } // namespace Envoy

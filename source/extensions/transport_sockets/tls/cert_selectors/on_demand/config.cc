@@ -40,9 +40,6 @@ absl::Status AsyncContextConfig::loadCert() {
   return absl::OkStatus();
 }
 
-const Ssl::TlsContext& ServerAsyncContext::tlsContext() const { return tls_contexts_[0]; }
-const Ssl::TlsContext& ClientAsyncContext::tlsContext() const { return tls_contexts_[0]; }
-
 void Handle::notify(AsyncContextConstSharedPtr cert_ctx) {
   ASSERT(cb_);
   bool staple = false;
@@ -120,7 +117,7 @@ absl::Status SecretManager::updateCertificate(absl::string_view secret_name,
   CacheEntry& entry = cache_[secret_name];
   entry.cert_context_ = cert_context;
   size_t notify_count = 0;
-  for (auto fetch_handle : entry.callbacks_) {
+  for (const auto& fetch_handle : entry.callbacks_) {
     if (auto handle = fetch_handle.lock(); handle) {
       handle->notify(cert_context);
       notify_count++;
@@ -168,7 +165,7 @@ void SecretManager::doRemoveCertificateConfig(absl::string_view secret_name) {
     return;
   }
   size_t notify_count = 0;
-  for (auto fetch_handle : it->second.callbacks_) {
+  for (const auto& fetch_handle : it->second.callbacks_) {
     if (auto handle = fetch_handle.lock(); handle) {
       handle->notify(nullptr);
       notify_count++;
@@ -214,7 +211,7 @@ void SecretManager::setContext(absl::string_view secret_name, AsyncContextConstS
       [stats_scope = stats_scope_, stats = stats_] { stats->cert_updated_.inc(); });
 }
 
-absl::optional<AsyncContextConstSharedPtr>
+std::optional<AsyncContextConstSharedPtr>
 SecretManager::getContext(absl::string_view secret_name) const {
   OptRef<ThreadLocalCerts> current = cert_contexts_.get();
   if (current) {
@@ -229,6 +226,12 @@ SecretManager::getContext(absl::string_view secret_name) const {
 Ssl::SelectionResult
 BaseAsyncSelector::doSelectTlsContext(const std::string& name, const bool client_ocsp_capable,
                                       Ssl::CertificateSelectionCallbackPtr cb) {
+  if (name.empty()) {
+    ENVOY_LOG(debug, "Rejecting empty on-demand certificate name");
+    return Ssl::SelectionResult{
+        .status = Ssl::SelectionResult::SelectionStatus::Failed,
+    };
+  }
   auto current_context = secret_manager_->getContext(name);
   if (current_context) {
     ENVOY_LOG(trace, "Using an existing certificate '{}'", name);

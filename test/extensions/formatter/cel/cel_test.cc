@@ -1,12 +1,15 @@
 #include "envoy/config/core/v3/substitution_format_string.pb.validate.h"
+#include "envoy/data/ai/v3/token_usage.pb.h"
 
 #include "source/common/formatter/substitution_format_string.h"
 #include "source/common/formatter/substitution_formatter.h"
 #include "source/common/router/string_accessor_impl.h"
 #include "source/extensions/formatter/cel/cel.h"
 
+#include "test/common/formatter/formatter_test_utility.h"
 #include "test/mocks/server/factory_context.h"
 #include "test/mocks/stream_info/mocks.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
 
 #include "fmt/format.h"
@@ -16,6 +19,9 @@
 namespace Envoy {
 namespace Extensions {
 namespace Formatter {
+
+using ::Envoy::StatusHelpers::HasStatus;
+using ::testing::HasSubstr;
 
 class CELFormatterTest : public ::testing::Test {
 public:
@@ -88,228 +94,258 @@ public:
 #ifdef USE_CEL_PARSER
 TEST_F(CELFormatterTest, TestNodeId) {
   auto cel_parser = std::make_unique<CELFormatterCommandParser>();
-  absl::optional<size_t> max_length = absl::nullopt;
-  auto formatter = cel_parser->parse("CEL", "xds.node.id", max_length);
-  EXPECT_THAT(formatter->formatValue(formatter_context_, stream_info_),
+  std::optional<size_t> max_length = std::nullopt;
+  auto formatter = cel_parser->parse("CEL", "xds.node.id", max_length).value();
+  EXPECT_THAT(Envoy::Formatter::formatValueForTest(*formatter, formatter_context_, stream_info_),
               ProtoEq(ValueUtil::stringValue("node_name")));
 
-  auto typed_formatter = cel_parser->parse("TYPED_CEL", "xds.node.id", max_length);
-  EXPECT_THAT(typed_formatter->formatValue(formatter_context_, stream_info_),
-              ProtoEq(ValueUtil::stringValue("node_name")));
+  auto typed_formatter = cel_parser->parse("TYPED_CEL", "xds.node.id", max_length).value();
+  EXPECT_THAT(
+      Envoy::Formatter::formatValueForTest(*typed_formatter, formatter_context_, stream_info_),
+      ProtoEq(ValueUtil::stringValue("node_name")));
 }
 
 TEST_F(CELFormatterTest, Testformat) {
   auto cel_parser = std::make_unique<CELFormatterCommandParser>();
-  absl::optional<size_t> max_length = absl::nullopt;
-  auto formatter = cel_parser->parse("CEL", "xds.node.id", max_length);
-  EXPECT_THAT(formatter->format(formatter_context_, stream_info_), "node_name");
+  std::optional<size_t> max_length = std::nullopt;
+  auto formatter = cel_parser->parse("CEL", "xds.node.id", max_length).value();
+  EXPECT_THAT(Envoy::Formatter::formatForTest(*formatter, formatter_context_, stream_info_),
+              "node_name");
 
-  auto typed_formatter = cel_parser->parse("TYPED_CEL", "xds.node.id", max_length);
-  EXPECT_THAT(typed_formatter->format(formatter_context_, stream_info_), "node_name");
+  auto typed_formatter = cel_parser->parse("TYPED_CEL", "xds.node.id", max_length).value();
+  EXPECT_THAT(Envoy::Formatter::formatForTest(*typed_formatter, formatter_context_, stream_info_),
+              "node_name");
 }
 
 TEST_F(CELFormatterTest, TestFormatStringValue) {
   auto cel_parser = std::make_unique<CELFormatterCommandParser>();
-  absl::optional<size_t> max_length = absl::nullopt;
-  auto formatter = cel_parser->parse("CEL", "request.headers[':method']", max_length);
-  EXPECT_THAT(formatter->formatValue(formatter_context_, stream_info_),
+  std::optional<size_t> max_length = std::nullopt;
+  auto formatter = cel_parser->parse("CEL", "request.headers[':method']", max_length).value();
+  EXPECT_THAT(Envoy::Formatter::formatValueForTest(*formatter, formatter_context_, stream_info_),
               ProtoEq(ValueUtil::stringValue("GET")));
 
-  auto typed_formatter = cel_parser->parse("TYPED_CEL", "request.headers[':method']", max_length);
-  EXPECT_THAT(typed_formatter->formatValue(formatter_context_, stream_info_),
-              ProtoEq(ValueUtil::stringValue("GET")));
+  auto typed_formatter =
+      cel_parser->parse("TYPED_CEL", "request.headers[':method']", max_length).value();
+  EXPECT_THAT(
+      Envoy::Formatter::formatValueForTest(*typed_formatter, formatter_context_, stream_info_),
+      ProtoEq(ValueUtil::stringValue("GET")));
 }
 
 TEST_F(CELFormatterTest, TestFormatNumberValue) {
   auto cel_parser = std::make_unique<CELFormatterCommandParser>();
-  absl::optional<size_t> max_length = absl::nullopt;
-  auto formatter = cel_parser->parse("CEL", "request.headers[':method'].size()", max_length);
-  EXPECT_THAT(formatter->formatValue(formatter_context_, stream_info_),
+  std::optional<size_t> max_length = std::nullopt;
+  auto formatter =
+      cel_parser->parse("CEL", "request.headers[':method'].size()", max_length).value();
+  EXPECT_THAT(Envoy::Formatter::formatValueForTest(*formatter, formatter_context_, stream_info_),
               ProtoEq(ValueUtil::stringValue("3")));
 
   auto typed_formatter =
-      cel_parser->parse("TYPED_CEL", "request.headers[':method'].size()", max_length);
-  EXPECT_THAT(typed_formatter->formatValue(formatter_context_, stream_info_),
-              ProtoEq(ValueUtil::numberValue(3)));
+      cel_parser->parse("TYPED_CEL", "request.headers[':method'].size()", max_length).value();
+  EXPECT_THAT(
+      Envoy::Formatter::formatValueForTest(*typed_formatter, formatter_context_, stream_info_),
+      ProtoEq(ValueUtil::numberValue(3)));
 }
 
 TEST_F(CELFormatterTest, TestFormatNullValue) {
   auto cel_parser = std::make_unique<CELFormatterCommandParser>();
-  absl::optional<size_t> max_length = absl::nullopt;
-  auto formatter = cel_parser->parse("CEL", "request.headers.nope", max_length);
-  EXPECT_THAT(formatter->formatValue(formatter_context_, stream_info_),
+  std::optional<size_t> max_length = std::nullopt;
+  auto formatter = cel_parser->parse("CEL", "request.headers.nope", max_length).value();
+  EXPECT_THAT(Envoy::Formatter::formatValueForTest(*formatter, formatter_context_, stream_info_),
               ProtoEq(ValueUtil::nullValue()));
 
-  auto typed_formatter = cel_parser->parse("TYPED_CEL", "request.headers.nope", max_length);
-  EXPECT_THAT(typed_formatter->formatValue(formatter_context_, stream_info_),
-              ProtoEq(ValueUtil::nullValue()));
+  auto typed_formatter = cel_parser->parse("TYPED_CEL", "request.headers.nope", max_length).value();
+  EXPECT_THAT(
+      Envoy::Formatter::formatValueForTest(*typed_formatter, formatter_context_, stream_info_),
+      ProtoEq(ValueUtil::nullValue()));
 }
 
 TEST_F(CELFormatterTest, TestFormatNoHeaders) {
   Envoy::Formatter::Context formatter_context;
 
   auto cel_parser = std::make_unique<CELFormatterCommandParser>();
-  absl::optional<size_t> max_length = absl::nullopt;
+  std::optional<size_t> max_length = std::nullopt;
 
   {
-    auto formatter = cel_parser->parse("CEL", "request.headers.nope", max_length);
-    EXPECT_THAT(formatter->formatValue(formatter_context, stream_info_),
+    auto formatter = cel_parser->parse("CEL", "request.headers.nope", max_length).value();
+    EXPECT_THAT(Envoy::Formatter::formatValueForTest(*formatter, formatter_context, stream_info_),
                 ProtoEq(ValueUtil::nullValue()));
 
-    auto typed_formatter = cel_parser->parse("TYPED_CEL", "request.headers.nope", max_length);
-    EXPECT_THAT(typed_formatter->formatValue(formatter_context, stream_info_),
-                ProtoEq(ValueUtil::nullValue()));
+    auto typed_formatter =
+        cel_parser->parse("TYPED_CEL", "request.headers.nope", max_length).value();
+    EXPECT_THAT(
+        Envoy::Formatter::formatValueForTest(*typed_formatter, formatter_context, stream_info_),
+        ProtoEq(ValueUtil::nullValue()));
   }
 
   {
-    auto formatter = cel_parser->parse("CEL", "response.headers.nope", max_length);
-    EXPECT_THAT(formatter->formatValue(formatter_context, stream_info_),
+    auto formatter = cel_parser->parse("CEL", "response.headers.nope", max_length).value();
+    EXPECT_THAT(Envoy::Formatter::formatValueForTest(*formatter, formatter_context, stream_info_),
                 ProtoEq(ValueUtil::nullValue()));
 
-    auto typed_formatter = cel_parser->parse("TYPED_CEL", "response.headers.nope", max_length);
-    EXPECT_THAT(typed_formatter->formatValue(formatter_context, stream_info_),
-                ProtoEq(ValueUtil::nullValue()));
+    auto typed_formatter =
+        cel_parser->parse("TYPED_CEL", "response.headers.nope", max_length).value();
+    EXPECT_THAT(
+        Envoy::Formatter::formatValueForTest(*typed_formatter, formatter_context, stream_info_),
+        ProtoEq(ValueUtil::nullValue()));
   }
 
   {
-    auto formatter = cel_parser->parse("CEL", "response.trailers.nope", max_length);
-    EXPECT_THAT(formatter->formatValue(formatter_context, stream_info_),
+    auto formatter = cel_parser->parse("CEL", "response.trailers.nope", max_length).value();
+    EXPECT_THAT(Envoy::Formatter::formatValueForTest(*formatter, formatter_context, stream_info_),
                 ProtoEq(ValueUtil::nullValue()));
 
-    auto typed_formatter = cel_parser->parse("TYPED_CEL", "response.trailers.nope", max_length);
-    EXPECT_THAT(typed_formatter->formatValue(formatter_context, stream_info_),
-                ProtoEq(ValueUtil::nullValue()));
+    auto typed_formatter =
+        cel_parser->parse("TYPED_CEL", "response.trailers.nope", max_length).value();
+    EXPECT_THAT(
+        Envoy::Formatter::formatValueForTest(*typed_formatter, formatter_context, stream_info_),
+        ProtoEq(ValueUtil::nullValue()));
   }
 }
 
 TEST_F(CELFormatterTest, TestFormatBoolValue) {
   auto cel_parser = std::make_unique<CELFormatterCommandParser>();
-  absl::optional<size_t> max_length = absl::nullopt;
-  auto formatter = cel_parser->parse("CEL", "request.headers[':method'] == 'GET'", max_length);
-  EXPECT_THAT(formatter->formatValue(formatter_context_, stream_info_),
+  std::optional<size_t> max_length = std::nullopt;
+  auto formatter =
+      cel_parser->parse("CEL", "request.headers[':method'] == 'GET'", max_length).value();
+  EXPECT_THAT(Envoy::Formatter::formatValueForTest(*formatter, formatter_context_, stream_info_),
               ProtoEq(ValueUtil::stringValue("true")));
 
   auto typed_formatter =
-      cel_parser->parse("TYPED_CEL", "request.headers[':method'] == 'GET'", max_length);
-  EXPECT_THAT(typed_formatter->formatValue(formatter_context_, stream_info_),
-              ProtoEq(ValueUtil::boolValue(true)));
+      cel_parser->parse("TYPED_CEL", "request.headers[':method'] == 'GET'", max_length).value();
+  EXPECT_THAT(
+      Envoy::Formatter::formatValueForTest(*typed_formatter, formatter_context_, stream_info_),
+      ProtoEq(ValueUtil::boolValue(true)));
 }
 
 TEST_F(CELFormatterTest, TestFormatDurationValue) {
   auto cel_parser = std::make_unique<CELFormatterCommandParser>();
-  absl::optional<size_t> max_length = absl::nullopt;
-  auto formatter = cel_parser->parse("CEL", "duration(\"1h30m\")", max_length);
-  EXPECT_THAT(formatter->formatValue(formatter_context_, stream_info_),
+  std::optional<size_t> max_length = std::nullopt;
+  auto formatter = cel_parser->parse("CEL", "duration(\"1h30m\")", max_length).value();
+  EXPECT_THAT(Envoy::Formatter::formatValueForTest(*formatter, formatter_context_, stream_info_),
               ProtoEq(ValueUtil::stringValue("1h30m")));
 
-  auto typed_formatter = cel_parser->parse("TYPED_CEL", "duration(\"1h30m\")", max_length);
-  EXPECT_THAT(typed_formatter->formatValue(formatter_context_, stream_info_),
-              ProtoEq(ValueUtil::stringValue("5400s")));
+  auto typed_formatter = cel_parser->parse("TYPED_CEL", "duration(\"1h30m\")", max_length).value();
+  EXPECT_THAT(
+      Envoy::Formatter::formatValueForTest(*typed_formatter, formatter_context_, stream_info_),
+      ProtoEq(ValueUtil::stringValue("5400s")));
 }
 
 TEST_F(CELFormatterTest, TestFormatTimestampValue) {
   auto cel_parser = std::make_unique<CELFormatterCommandParser>();
-  absl::optional<size_t> max_length = absl::nullopt;
-  auto formatter = cel_parser->parse("CEL", "timestamp(\"2023-08-26T12:39:00-07:00\")", max_length);
-  EXPECT_THAT(formatter->formatValue(formatter_context_, stream_info_),
+  std::optional<size_t> max_length = std::nullopt;
+  auto formatter =
+      cel_parser->parse("CEL", "timestamp(\"2023-08-26T12:39:00-07:00\")", max_length).value();
+  EXPECT_THAT(Envoy::Formatter::formatValueForTest(*formatter, formatter_context_, stream_info_),
               ProtoEq(ValueUtil::stringValue("2023-08-26T19:39:00+00:00")));
 
   auto typed_formatter =
-      cel_parser->parse("TYPED_CEL", "timestamp(\"2023-08-26T12:39:00-07:00\")", max_length);
-  EXPECT_THAT(typed_formatter->formatValue(formatter_context_, stream_info_),
-              ProtoEq(ValueUtil::stringValue("2023-08-26T19:39:00Z")));
+      cel_parser->parse("TYPED_CEL", "timestamp(\"2023-08-26T12:39:00-07:00\")", max_length)
+          .value();
+  EXPECT_THAT(
+      Envoy::Formatter::formatValueForTest(*typed_formatter, formatter_context_, stream_info_),
+      ProtoEq(ValueUtil::stringValue("2023-08-26T19:39:00Z")));
 }
 
 TEST_F(CELFormatterTest, TestFormatBytesValue) {
   auto cel_parser = std::make_unique<CELFormatterCommandParser>();
-  absl::optional<size_t> max_length = absl::nullopt;
-  auto formatter = cel_parser->parse("CEL", "bytes(\"hello\")", max_length);
-  EXPECT_THAT(formatter->formatValue(formatter_context_, stream_info_),
+  std::optional<size_t> max_length = std::nullopt;
+  auto formatter = cel_parser->parse("CEL", "bytes(\"hello\")", max_length).value();
+  EXPECT_THAT(Envoy::Formatter::formatValueForTest(*formatter, formatter_context_, stream_info_),
               ProtoEq(ValueUtil::stringValue("hello")));
 
-  auto typed_formatter = cel_parser->parse("TYPED_CEL", "bytes(\"hello\")", max_length);
-  EXPECT_THAT(typed_formatter->formatValue(formatter_context_, stream_info_),
-              ProtoEq(ValueUtil::stringValue("aGVsbG8=")));
+  auto typed_formatter = cel_parser->parse("TYPED_CEL", "bytes(\"hello\")", max_length).value();
+  EXPECT_THAT(
+      Envoy::Formatter::formatValueForTest(*typed_formatter, formatter_context_, stream_info_),
+      ProtoEq(ValueUtil::stringValue("aGVsbG8=")));
 }
 
 TEST_F(CELFormatterTest, TestFormatListValue) {
   auto cel_parser = std::make_unique<CELFormatterCommandParser>();
-  absl::optional<size_t> max_length = absl::nullopt;
-  auto formatter = cel_parser->parse("CEL", "[\"foo\", 42, true]", max_length);
-  EXPECT_THAT(formatter->formatValue(formatter_context_, stream_info_),
+  std::optional<size_t> max_length = std::nullopt;
+  auto formatter = cel_parser->parse("CEL", "[\"foo\", 42, true]", max_length).value();
+  EXPECT_THAT(Envoy::Formatter::formatValueForTest(*formatter, formatter_context_, stream_info_),
               ProtoEq(ValueUtil::stringValue("CelList value")));
 
-  auto typed_formatter = cel_parser->parse("TYPED_CEL", "[\"foo\", 42, true]", max_length);
+  auto typed_formatter = cel_parser->parse("TYPED_CEL", "[\"foo\", 42, true]", max_length).value();
   EXPECT_THAT(
-      typed_formatter->formatValue(formatter_context_, stream_info_),
+      Envoy::Formatter::formatValueForTest(*typed_formatter, formatter_context_, stream_info_),
       ProtoEq(ValueUtil::listValue({ValueUtil::stringValue("foo"), ValueUtil::numberValue(42),
                                     ValueUtil::boolValue(true)})));
 }
 
 TEST_F(CELFormatterTest, TestFormatMapValue) {
   auto cel_parser = std::make_unique<CELFormatterCommandParser>();
-  absl::optional<size_t> max_length = absl::nullopt;
-  auto formatter = cel_parser->parse("CEL", "{\"foo\": \"42\"}", max_length);
-  EXPECT_THAT(formatter->formatValue(formatter_context_, stream_info_),
+  std::optional<size_t> max_length = std::nullopt;
+  auto formatter = cel_parser->parse("CEL", "{\"foo\": \"42\"}", max_length).value();
+  EXPECT_THAT(Envoy::Formatter::formatValueForTest(*formatter, formatter_context_, stream_info_),
               ProtoEq(ValueUtil::stringValue("CelMap value")));
 
-  auto typed_formatter = cel_parser->parse("TYPED_CEL", "{\"foo\": \"42\"}", max_length);
-  EXPECT_THAT(typed_formatter->formatValue(formatter_context_, stream_info_),
-              ProtoEq(ValueUtil::structValue(MessageUtil::keyValueStruct("foo", "42"))));
+  auto typed_formatter = cel_parser->parse("TYPED_CEL", "{\"foo\": \"42\"}", max_length).value();
+  EXPECT_THAT(
+      Envoy::Formatter::formatValueForTest(*typed_formatter, formatter_context_, stream_info_),
+      ProtoEq(ValueUtil::structValue(MessageUtil::keyValueStruct("foo", "42"))));
 
   // Test something that fails to format. For whatever reason,
   // ExportAsProtoValue will not tolerate boolean keys.
-  auto invalid_typed_formatter = cel_parser->parse("TYPED_CEL", "{true: \"42\"}", max_length);
-  EXPECT_THAT(invalid_typed_formatter->formatValue(formatter_context_, stream_info_),
+  auto invalid_typed_formatter =
+      cel_parser->parse("TYPED_CEL", "{true: \"42\"}", max_length).value();
+  EXPECT_THAT(Envoy::Formatter::formatValueForTest(*invalid_typed_formatter, formatter_context_,
+                                                   stream_info_),
               ProtoEq(ValueUtil::nullValue()));
 }
 
 TEST_F(CELFormatterTest, TestTruncation) {
   auto cel_parser = std::make_unique<CELFormatterCommandParser>();
-  absl::optional<size_t> max_length = 2;
-  auto formatter = cel_parser->parse("CEL", "request.headers[':method']", max_length);
-  EXPECT_THAT(formatter->formatValue(formatter_context_, stream_info_),
+  std::optional<size_t> max_length = 2;
+  auto formatter = cel_parser->parse("CEL", "request.headers[':method']", max_length).value();
+  EXPECT_THAT(Envoy::Formatter::formatValueForTest(*formatter, formatter_context_, stream_info_),
               ProtoEq(ValueUtil::stringValue("GE")));
 
-  auto typed_formatter = cel_parser->parse("TYPED_CEL", "request.headers[':method']", max_length);
-  EXPECT_THAT(typed_formatter->formatValue(formatter_context_, stream_info_),
-              ProtoEq(ValueUtil::stringValue("GE")));
+  auto typed_formatter =
+      cel_parser->parse("TYPED_CEL", "request.headers[':method']", max_length).value();
+  EXPECT_THAT(
+      Envoy::Formatter::formatValueForTest(*typed_formatter, formatter_context_, stream_info_),
+      ProtoEq(ValueUtil::stringValue("GE")));
 }
 
 TEST_F(CELFormatterTest, TestParseFail) {
   auto cel_parser = std::make_unique<CELFormatterCommandParser>();
-  absl::optional<size_t> max_length = absl::nullopt;
-  EXPECT_EQ(nullptr,
-            cel_parser->parse("INVALID_CMD", "requests.headers['missing_headers']", max_length));
+  std::optional<size_t> max_length = std::nullopt;
+  EXPECT_EQ(
+      nullptr,
+      cel_parser->parse("INVALID_CMD", "requests.headers['missing_headers']", max_length).value());
 }
 
 TEST_F(CELFormatterTest, TestNullFormatValue) {
   auto cel_parser = std::make_unique<CELFormatterCommandParser>();
-  absl::optional<size_t> max_length = absl::nullopt;
-  auto formatter = cel_parser->parse("CEL", "requests.headers['missing_headers']", max_length);
-  EXPECT_THAT(formatter->formatValue(formatter_context_, stream_info_),
+  std::optional<size_t> max_length = std::nullopt;
+  auto formatter =
+      cel_parser->parse("CEL", "requests.headers['missing_headers']", max_length).value();
+  EXPECT_THAT(Envoy::Formatter::formatValueForTest(*formatter, formatter_context_, stream_info_),
               ProtoEq(ValueUtil::nullValue()));
 }
 
 TEST_F(CELFormatterTest, TestFormatConversionV1AlphaToDevCel) {
   auto cel_parser = std::make_unique<CELFormatterCommandParser>();
-  absl::optional<size_t> max_length = absl::nullopt;
+  std::optional<size_t> max_length = std::nullopt;
 
   // Test with a basic path expression
-  auto formatter1 = cel_parser->parse("CEL", "request.path", max_length);
-  EXPECT_THAT(formatter1->formatValue(formatter_context_, stream_info_),
+  auto formatter1 = cel_parser->parse("CEL", "request.path", max_length).value();
+  EXPECT_THAT(Envoy::Formatter::formatValueForTest(*formatter1, formatter_context_, stream_info_),
               ProtoEq(ValueUtil::stringValue("/request/path?secret=parameter")));
 
   // Test with a more complex expression
-  auto formatter2 = cel_parser->parse("CEL", "request.headers[':method'] == 'GET'", max_length);
+  auto formatter2 =
+      cel_parser->parse("CEL", "request.headers[':method'] == 'GET'", max_length).value();
   // The formatter returns boolean expressions as strings
-  EXPECT_THAT(formatter2->formatValue(formatter_context_, stream_info_),
+  EXPECT_THAT(Envoy::Formatter::formatValueForTest(*formatter2, formatter_context_, stream_info_),
               ProtoEq(ValueUtil::stringValue("true")));
 
   // Test with string operations
-  auto formatter3 = cel_parser->parse("CEL", "request.path.startsWith('/request')", max_length);
+  auto formatter3 =
+      cel_parser->parse("CEL", "request.path.startsWith('/request')", max_length).value();
   // The formatter returns boolean expressions as strings
-  EXPECT_THAT(formatter3->formatValue(formatter_context_, stream_info_),
+  EXPECT_THAT(Envoy::Formatter::formatValueForTest(*formatter3, formatter_context_, stream_info_),
               ProtoEq(ValueUtil::stringValue("true")));
 }
 
@@ -327,6 +363,24 @@ TEST_F(CELFormatterTest, TestRequestHeaderWithLegacyConfiguration) {
   auto formatter =
       *Envoy::Formatter::SubstitutionFormatStringUtils::fromProtoConfig(config_, context_);
   EXPECT_EQ("GET", formatter->format(formatter_context_, stream_info_));
+}
+
+TEST_F(CELFormatterTest, TestCelConfigEnablesStringFunctions) {
+  const std::string yaml = R"EOF(
+  text_format_source:
+    inline_string: "%CEL(request.headers['x-envoy-original-path'].replace('/original', '/mutated'))%"
+  formatters:
+    - name: envoy.formatter.cel
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.formatter.cel.v3.Cel
+        cel_config:
+          enable_string_functions: true
+)EOF";
+  TestUtility::loadFromYaml(yaml, config_);
+
+  auto formatter =
+      *Envoy::Formatter::SubstitutionFormatStringUtils::fromProtoConfig(config_, context_);
+  EXPECT_EQ("/mutated/path?secret=parameter", formatter->format(formatter_context_, stream_info_));
 }
 
 TEST_F(CELFormatterTest, TestRequestHeader) {
@@ -508,8 +562,7 @@ TEST_F(CELFormatterTest, TestFilterStateConditionalWithKey) {
 
   // Add the filter state key to simulate it being set by previous filters
   stream_info_.filter_state_->setData(
-      kFilterStateKey, std::make_unique<Router::StringAccessorImpl>("192.168.1.100:9443"),
-      StreamInfo::FilterState::StateType::ReadOnly);
+      kFilterStateKey, std::make_unique<Router::StringAccessorImpl>("192.168.1.100:9443"));
 
   auto formatter =
       *Envoy::Formatter::SubstitutionFormatStringUtils::fromProtoConfig(config_, context_);
@@ -588,9 +641,9 @@ TEST_F(CELFormatterTest, TestUntypedInvalidExpression) {
 )EOF";
   TestUtility::loadFromYaml(yaml, config_);
 
-  EXPECT_THROW_WITH_REGEX(
-      *Envoy::Formatter::SubstitutionFormatStringUtils::fromProtoConfig(config_, context_),
-      EnvoyException, "Not able to parse expression: .*");
+  EXPECT_THAT(
+      Envoy::Formatter::SubstitutionFormatStringUtils::fromProtoConfig(config_, context_),
+      HasStatus(absl::StatusCode::kInvalidArgument, HasSubstr("Not able to parse expression:")));
 }
 
 TEST_F(CELFormatterTest, TestTypedInvalidExpression) {
@@ -600,9 +653,9 @@ TEST_F(CELFormatterTest, TestTypedInvalidExpression) {
 )EOF";
   TestUtility::loadFromYaml(yaml, config_);
 
-  EXPECT_THROW_WITH_REGEX(
-      *Envoy::Formatter::SubstitutionFormatStringUtils::fromProtoConfig(config_, context_),
-      EnvoyException, "Not able to parse expression: .*");
+  EXPECT_THAT(
+      Envoy::Formatter::SubstitutionFormatStringUtils::fromProtoConfig(config_, context_),
+      HasStatus(absl::StatusCode::kInvalidArgument, HasSubstr("Not able to parse expression:")));
 }
 
 TEST_F(CELFormatterTest, TestInvalidSemanticExpression) {
@@ -669,6 +722,38 @@ TEST_F(CELFormatterTest, TestTypedJsonFormat) {
   auto formatter =
       *Envoy::Formatter::SubstitutionFormatStringUtils::fromProtoConfig(config_, context_);
   EXPECT_EQ("{\"methodSize\":3,\"missingHeaderUnusedMaxLength\":null,\"shortMethod\":\"GE\"}\n",
+            formatter->format(formatter_context_, stream_info_));
+}
+
+TEST_F(CELFormatterTest, TestTypedFilterMetadata) {
+  envoy::data::ai::v3::TokenUsage usage;
+  usage.set_model("gpt-4o");
+  usage.mutable_input_tokens()->set_value(12);
+  usage.mutable_output_tokens()->set_value(30);
+  usage.set_extraction_status(envoy::data::ai::v3::TokenUsage::COMPLETE);
+  ASSERT_TRUE(
+      (*stream_info_.metadata_.mutable_typed_filter_metadata())["envoy.ai.token_usage"].PackFrom(
+          usage));
+  EXPECT_CALL(testing::Const(stream_info_), dynamicMetadata()).Times(testing::AnyNumber());
+
+  const std::string yaml = R"EOF(
+  json_format:
+    model: "%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.token_usage'].model)%"
+    inputTokens: "%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.token_usage'].input_tokens)%"
+    cachedTokens: "%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.token_usage'].input_token_details.cached_tokens)%"
+    totalTokens: "%TYPED_CEL(has(metadata.typed_filter_metadata['envoy.ai.token_usage'].total_tokens) ? metadata.typed_filter_metadata['envoy.ai.token_usage'].total_tokens : null)%"
+    status: "%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.token_usage'].extraction_status)%"
+    otherNamespace: "%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.other'].model)%"
+    record: "%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.token_usage'])%"
+)EOF";
+  TestUtility::loadFromYaml(yaml, config_);
+
+  auto formatter =
+      *Envoy::Formatter::SubstitutionFormatStringUtils::fromProtoConfig(config_, context_);
+  // Unset wrapper fields read as zero unless guarded with has().
+  EXPECT_EQ("{\"cachedTokens\":0,\"inputTokens\":12,\"model\":\"gpt-4o\",\"otherNamespace\":null,"
+            "\"record\":{\"extraction_status\":\"COMPLETE\",\"input_tokens\":\"12\",\"model\":"
+            "\"gpt-4o\",\"output_tokens\":\"30\"},\"status\":1,\"totalTokens\":null}\n",
             formatter->format(formatter_context_, stream_info_));
 }
 #endif

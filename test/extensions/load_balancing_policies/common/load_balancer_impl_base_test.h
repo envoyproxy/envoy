@@ -40,9 +40,8 @@ public:
   static const std::chrono::milliseconds& slowStartWindow(EdfLoadBalancerBase& edf_lb) {
     return edf_lb.slow_start_window_;
   }
-  static const std::chrono::milliseconds latestHostAddedTime(EdfLoadBalancerBase& edf_lb) {
-    return std::chrono::time_point_cast<std::chrono::milliseconds>(edf_lb.latest_host_added_time_)
-        .time_since_epoch();
+  static MonotonicTime latestHostAddedTime(EdfLoadBalancerBase& edf_lb) {
+    return edf_lb.latest_host_added_time_;
   }
   static double slowStartMinWeightPercent(const EdfLoadBalancerBase& edf_lb) {
     return edf_lb.slow_start_min_weight_percent_;
@@ -54,13 +53,17 @@ public:
   TestZoneAwareLoadBalancer(const PrioritySet& priority_set, ClusterLbStats& lb_stats,
                             Runtime::Loader& runtime, Random::RandomGenerator& random,
                             uint32_t healthy_panic_threshold,
-                            absl::optional<LocalityLbConfig> locality_config)
+                            std::optional<LocalityLbConfig> locality_config)
       : ZoneAwareLoadBalancerBase(priority_set, nullptr, lb_stats, runtime, random,
                                   healthy_panic_threshold, locality_config) {}
   void runInvalidLocalitySourceType() {
+    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
     localitySourceType(static_cast<LoadBalancerBase::HostAvailability>(123));
   }
-  void runInvalidSourceType() { sourceType(static_cast<LoadBalancerBase::HostAvailability>(123)); }
+  void runInvalidSourceType() {
+    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+    sourceType(static_cast<LoadBalancerBase::HostAvailability>(123));
+  }
   HostConstSharedPtr chooseHostOnce(LoadBalancerContext*) override { PANIC("not implemented"); }
   HostConstSharedPtr peekAnotherHost(LoadBalancerContext*) override { PANIC("not implemented"); }
 };

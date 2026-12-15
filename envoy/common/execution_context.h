@@ -41,8 +41,9 @@ public:
     if (!isEnabled() || !info.has_value()) {
       return nullptr;
     }
-    const auto* const_context = info->filterState().getDataReadOnly<ExecutionContext>(
-        kConnectionExecutionContextFilterStateName);
+    const auto* const_context =
+        info->filterState()
+            .getIndexedDataReadOnly<StreamInfo::FilterStateIndex::ConnectionExecutionContext>();
     return const_cast<ExecutionContext*>(const_context);
   }
 
@@ -70,7 +71,7 @@ private:
 // ScopedExecutionContext is a stack-only RAII object to call ExecutionContext::activate on
 // construction and ExecutionContext::deactivate on destruction.
 //
-// ScopedExecutionContext is intened to be used in a simple c++ scope:
+// ScopedExecutionContext is intended to be used in a simple c++ scope:
 //   {
 //     ExecutionContext context;
 //     // context.activate() called here.

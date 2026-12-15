@@ -28,10 +28,19 @@ envoy_cc_mock(
 )
 
 envoy_cc_mock(
+    name = "webtransport_mocks",
+    srcs = ["webtransport.cc"],
+    hdrs = ["webtransport.h"],
+    deps = [
+        "//envoy/http:codec_interface",
+        "@quiche//:quiche_web_transport_web_transport_lib",
+    ],
+)
+
+envoy_cc_mock(
     name = "conn_pool_mocks",
     srcs = ["conn_pool.cc"],
     hdrs = ["conn_pool.h"],
-    rbe_pool = "6gig",
     deps = [
         "//envoy/http:conn_pool_interface",
         "//test/mocks:common_lib",
@@ -52,7 +61,10 @@ envoy_cc_mock(
     name = "http_mocks",
     srcs = ["mocks.cc"],
     hdrs = ["mocks.h"],
-    rbe_pool = "6gig",
+    rbe_pool = {
+        "asan": {"build": "linux_x64_small"},
+        "gcc": {"build": "linux_x64_small"},
+    },
     deps = [
         ":conn_pool_mocks",
         ":session_idle_list_mock",
@@ -123,7 +135,10 @@ envoy_cc_mock(
 envoy_cc_test(
     name = "http_mocks_test",
     srcs = ["mocks_test.cc"],
-    rbe_pool = "6gig",
+    rbe_pool = {
+        "gcc": {"build": "linux_x64_small"},
+        "coverage": {"link": "linux_x64_small"},
+    },
     deps = [
         ":http_mocks",
         "//envoy/http:header_map_interface",

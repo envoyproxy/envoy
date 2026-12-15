@@ -14,7 +14,6 @@
 #include "gmock/gmock.h"
 
 using testing::_;
-using testing::Invoke;
 
 namespace Envoy {
 namespace Http {
@@ -36,15 +35,15 @@ public:
   Http1Harness(const Http1Settings& server_settings, const Http1Settings& client_settings)
       : server_settings_(server_settings), client_settings_(client_settings) {
     ON_CALL(mock_server_callbacks_, newStream(_, _))
-        .WillByDefault(Invoke(
-            [&](ResponseEncoder&, bool) -> RequestDecoder& { return orphan_request_decoder_; }));
+        .WillByDefault(
+            [&](ResponseEncoder&, bool) -> RequestDecoder& { return orphan_request_decoder_; });
   }
 
   void fuzzResponse(Buffer::Instance& payload) {
     client_ = std::make_unique<Http1::ClientConnectionImpl>(
         mock_client_connection_,
         Http1::CodecStats::atomicGet(http1_stats_, *stats_store_.rootScope()),
-        mock_client_callbacks_, client_settings_, absl::nullopt, Http::DEFAULT_MAX_HEADERS_COUNT);
+        mock_client_callbacks_, client_settings_, std::nullopt, Http::DEFAULT_MAX_HEADERS_COUNT);
     Status status = client_->dispatch(payload);
   }
 

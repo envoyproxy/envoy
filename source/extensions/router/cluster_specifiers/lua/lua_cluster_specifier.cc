@@ -8,8 +8,11 @@ namespace Extensions {
 namespace Router {
 namespace Lua {
 
-PerLuaCodeSetup::PerLuaCodeSetup(const std::string& lua_code, ThreadLocal::SlotAllocator& tls)
-    : lua_state_(lua_code, tls) {
+PerLuaCodeSetup::PerLuaCodeSetup(const std::string& lua_code, ThreadLocal::SlotAllocator& tls,
+                                 absl::Status& creation_status)
+    : lua_state_(lua_code, Filters::Common::Lua::PackagePaths{}, tls, creation_status) {
+  RETURN_ONLY_IF_NOT_OK_REF(creation_status);
+
   lua_state_.registerType<HeaderMapWrapper>();
   lua_state_.registerType<RouteHandleWrapper>();
   lua_state_.registerType<ClusterWrapper>();
@@ -18,16 +21,19 @@ PerLuaCodeSetup::PerLuaCodeSetup(const std::string& lua_code, ThreadLocal::SlotA
 
   cluster_function_slot_ = lua_state_.registerGlobal("envoy_on_route", initializers);
   if (lua_state_.getGlobalRef(cluster_function_slot_) == LUA_REFNIL) {
-    throw EnvoyException(
-        "envoy_on_route() function not found. Lua will not hook cluster specifier.");
+    SET_AND_RETURN(absl::InvalidArgumentError(
+                       "envoy_on_route() function not found. Lua will not hook cluster specifier."),
+                   creation_status);
   }
 }
 
-int HeaderMapWrapper::luaGet(lua_State* state) {
-  absl::string_view key = Filters::Common::Lua::getStringViewFromLuaString(state, 2);
+absl::StatusOr<int> HeaderMapWrapper::luaGet(lua_State* state) {
+  const absl::StatusOr<absl::string_view> key =
+      Filters::Common::Lua::checkStringOrError(state, 2, "get");
+  RETURN_IF_NOT_OK_REF(key.status());
   const Envoy::Http::HeaderUtility::GetAllOfHeaderAsStringResult value =
       Envoy::Http::HeaderUtility::getAllOfHeaderAsString(headers_,
-                                                         Envoy::Http::LowerCaseString(key));
+                                                         Envoy::Http::LowerCaseString(*key));
   if (value.result().has_value()) {
     lua_pushlstring(state, value.result().value().data(), value.result().value().size());
     return 1;
@@ -36,7 +42,7 @@ int HeaderMapWrapper::luaGet(lua_State* state) {
   }
 }
 
-int ClusterWrapper::luaNumConnections(lua_State* state) {
+absl::StatusOr<int> ClusterWrapper::luaNumConnections(lua_State* state) {
   uint64_t count =
       cluster_->resourceManager(Upstream::ResourcePriority::Default).connections().count() +
       cluster_->resourceManager(Upstream::ResourcePriority::High).connections().count();
@@ -44,7 +50,7 @@ int ClusterWrapper::luaNumConnections(lua_State* state) {
   return 1;
 }
 
-int ClusterWrapper::luaNumRequests(lua_State* state) {
+absl::StatusOr<int> ClusterWrapper::luaNumRequests(lua_State* state) {
   uint64_t count =
       cluster_->resourceManager(Upstream::ResourcePriority::Default).requests().count() +
       cluster_->resourceManager(Upstream::ResourcePriority::High).requests().count();
@@ -52,7 +58,7 @@ int ClusterWrapper::luaNumRequests(lua_State* state) {
   return 1;
 }
 
-int ClusterWrapper::luaNumPendingRequests(lua_State* state) {
+absl::StatusOr<int> ClusterWrapper::luaNumPendingRequests(lua_State* state) {
   uint64_t count =
       cluster_->resourceManager(Upstream::ResourcePriority::Default).pendingRequests().count() +
       cluster_->resourceManager(Upstream::ResourcePriority::High).pendingRequests().count();
@@ -60,7 +66,7 @@ int ClusterWrapper::luaNumPendingRequests(lua_State* state) {
   return 1;
 }
 
-int RouteHandleWrapper::luaHeaders(lua_State* state) {
+absl::StatusOr<int> RouteHandleWrapper::luaHeaders(lua_State* state) {
   if (headers_wrapper_.get() != nullptr) {
     headers_wrapper_.pushStack();
   } else {
@@ -69,11 +75,11 @@ int RouteHandleWrapper::luaHeaders(lua_State* state) {
   return 1;
 }
 
-int RouteHandleWrapper::luaGetCluster(lua_State* state) {
-  size_t cluster_name_len = 0;
-  const char* cluster_name = luaL_checklstring(state, 2, &cluster_name_len);
-  Upstream::ThreadLocalCluster* cluster =
-      cm_.getThreadLocalCluster(absl::string_view(cluster_name, cluster_name_len));
+absl::StatusOr<int> RouteHandleWrapper::luaGetCluster(lua_State* state) {
+  const absl::StatusOr<absl::string_view> cluster_name =
+      Filters::Common::Lua::checkStringOrError(state, 2, "getCluster");
+  RETURN_IF_NOT_OK_REF(cluster_name.status());
+  Upstream::ThreadLocalCluster* cluster = cm_.getThreadLocalCluster(*cluster_name);
   if (cluster == nullptr) {
     return 0;
   }
@@ -89,36 +95,36 @@ LuaClusterSpecifierConfig::LuaClusterSpecifierConfig(
     : cm_(context.clusterManager()), default_cluster_(config.default_cluster()) {
   const std::string code_str = THROW_OR_RETURN_VALUE(
       Config::DataSource::read(config.source_code(), true, context.api()), std::string);
-  per_lua_code_setup_ptr_ = std::make_unique<PerLuaCodeSetup>(code_str, context.threadLocal());
+  absl::Status creation_status = absl::OkStatus();
+  per_lua_code_setup_ptr_ =
+      std::make_unique<PerLuaCodeSetup>(code_str, context.threadLocal(), creation_status);
+  THROW_IF_NOT_OK_REF(creation_status);
 }
 
+// The config constructor fails unless the code parses and defines envoy_on_route(), so by the time
+// a plugin is built the setup exists and its function reference is valid.
 LuaClusterSpecifierPlugin::LuaClusterSpecifierPlugin(LuaClusterSpecifierConfigSharedPtr config)
-    : config_(config),
-      function_ref_(config_->perLuaCodeSetup() ? config_->perLuaCodeSetup()->clusterFunctionRef()
-                                               : LUA_REFNIL) {}
+    : config_(config), function_ref_(config_->perLuaCodeSetup()->clusterFunctionRef()) {}
 
 std::string LuaClusterSpecifierPlugin::startLua(const Http::HeaderMap& headers) const {
-  if (function_ref_ == LUA_REFNIL) {
-    return config_->defaultCluster();
-  }
   Filters::Common::Lua::CoroutinePtr coroutine = config_->perLuaCodeSetup()->createCoroutine();
 
   RouteHandleRef handle;
   handle.reset(
       RouteHandleWrapper::create(coroutine->luaState(), headers, config_->clusterManager()), true);
 
-  TRY_NEEDS_AUDIT {
-    coroutine->start(function_ref_, 1, []() {});
-  }
-  END_TRY catch (const Filters::Common::Lua::LuaException& e) {
-    ENVOY_LOG(error, "script log: {}, use default cluster", e.what());
+  const absl::Status status = coroutine->start(function_ref_, 1, []() { return absl::OkStatus(); });
+  if (!status.ok()) {
+    ENVOY_LOG(error, "script log: {}, use default cluster", status.message());
     return config_->defaultCluster();
   }
-  if (!lua_isstring(coroutine->luaState(), -1)) {
+  const absl::StatusOr<absl::string_view> cluster = Filters::Common::Lua::coercibleStringOrError(
+      coroutine->luaState(), -1, "cluster specifier return value");
+  if (!cluster.ok()) {
     ENVOY_LOG(error, "script log: return value is not string, use default cluster");
     return config_->defaultCluster();
   }
-  return std::string(Filters::Common::Lua::getStringViewFromLuaString(coroutine->luaState(), -1));
+  return std::string(*cluster);
 }
 
 Envoy::Router::RouteConstSharedPtr

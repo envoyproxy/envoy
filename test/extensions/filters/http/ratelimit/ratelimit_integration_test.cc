@@ -1,3 +1,6 @@
+#include <string>
+#include <utility>
+
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/listener/v3/listener_components.pb.h"
 #include "envoy/config/route/v3/route_components.pb.h"
@@ -19,6 +22,7 @@
 
 #include "gtest/gtest.h"
 
+using testing::Ge;
 namespace Envoy {
 namespace {
 
@@ -27,8 +31,7 @@ class RatelimitIntegrationTest : public Grpc::GrpcClientIntegrationParamTest,
                                  public HttpIntegrationTest {
 public:
   RatelimitIntegrationTest() : HttpIntegrationTest(Http::CodecClient::Type::HTTP2, ipVersion()) {
-    // TODO(ggreenway): add tag extraction rules.
-    skip_tag_extraction_rule_check_ = true;
+    skip_tag_extraction_rule_check_ = false;
   }
 
   void createUpstreams() override {
@@ -60,24 +63,17 @@ public:
                      "ratelimit_cluster", fake_upstreams_.back()->localAddress());
       proto_config_.mutable_rate_limit_service()->set_transport_api_version(
           envoy::config::core::v3::ApiVersion::V3);
+      if (proto_config_.rate_limits().empty()) {
+        auto* rate_limit = proto_config_.add_rate_limits();
+        rate_limit->add_actions()->mutable_destination_cluster();
+        rate_limit->set_x_ratelimit_option(per_descriptor_x_ratelimit_option_);
+      }
 
       envoy::config::listener::v3::Filter ratelimit_filter;
       ratelimit_filter.set_name("envoy.filters.http.ratelimit");
-      ratelimit_filter.mutable_typed_config()->PackFrom(proto_config_);
+      std::ignore = ratelimit_filter.mutable_typed_config()->PackFrom(proto_config_);
       config_helper_.prependFilter(MessageUtil::getJsonStringFromMessageOrError(ratelimit_filter));
     });
-    config_helper_.addConfigModifier(
-        [this](
-            envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
-                hcm) {
-          auto* rate_limit = hcm.mutable_route_config()
-                                 ->mutable_virtual_hosts(0)
-                                 ->mutable_routes(0)
-                                 ->mutable_route()
-                                 ->add_rate_limits();
-          rate_limit->add_actions()->mutable_destination_cluster();
-          rate_limit->set_x_ratelimit_option(per_descriptor_x_ratelimit_option_);
-        });
     HttpIntegrationTest::initialize();
   }
 
@@ -96,10 +92,21 @@ public:
   }
 
   void waitForRatelimitRequest() {
+    envoy::service::ratelimit::v3::RateLimitRequest expected_request_msg;
+    expected_request_msg.set_domain("some_domain");
+    auto* entry = expected_request_msg.add_descriptors()->add_entries();
+    entry->set_key("destination_cluster");
+    entry->set_value("cluster_0");
+    waitForRatelimitRequest(expected_request_msg);
+  }
 
-    AssertionResult result =
-        fake_upstreams_[1]->waitForHttpConnection(*dispatcher_, fake_ratelimit_connection_);
-    RELEASE_ASSERT(result, result.message());
+  void waitForRatelimitRequest(
+      const envoy::service::ratelimit::v3::RateLimitRequest& expected_request_msg) {
+    if (fake_ratelimit_connection_ == nullptr) {
+      AssertionResult result =
+          fake_upstreams_[1]->waitForHttpConnection(*dispatcher_, fake_ratelimit_connection_);
+      RELEASE_ASSERT(result, result.message());
+    }
     for (int i = 0; i < num_requests_; i++) {
       AssertionResult result =
           fake_ratelimit_connection_->waitForNewStream(*dispatcher_, ratelimit_requests_[i]);
@@ -114,11 +121,6 @@ public:
                 ratelimit_requests_[i]->headers().getPathValue());
       EXPECT_EQ("application/grpc", ratelimit_requests_[i]->headers().getContentTypeValue());
 
-      envoy::service::ratelimit::v3::RateLimitRequest expected_request_msg;
-      expected_request_msg.set_domain("some_domain");
-      auto* entry = expected_request_msg.add_descriptors()->add_entries();
-      entry->set_key("destination_cluster");
-      entry->set_value("cluster_0");
       EXPECT_EQ(expected_request_msg.DebugString(), request_msg.DebugString());
     }
   }
@@ -174,6 +176,10 @@ public:
   void cleanup() {
     if (fake_ratelimit_connection_ != nullptr) {
       AssertionResult result = fake_ratelimit_connection_->close();
+      RELEASE_ASSERT(result, result.message());
+      // close() only flushes: wait for the disconnect so that the fake upstream thread is not still
+      // draining the write buffer, and releasing outbound frames, when the codec is destroyed.
+      result = fake_ratelimit_connection_->waitForDisconnect();
       RELEASE_ASSERT(result, result.message());
     }
     cleanupUpstreamAndDownstream();
@@ -259,6 +265,28 @@ INSTANTIATE_TEST_SUITE_P(IpVersionsClientType,
 TEST_P(RatelimitIntegrationTest, Ok) {
   initialize();
   basicFlow();
+}
+
+TEST_P(RatelimitIntegrationTest, ShadowModeDescriptor) {
+  initialize();
+  initiateClientConnection();
+  waitForRatelimitRequest();
+
+  ratelimit_requests_[0]->startGrpcStream();
+  envoy::service::ratelimit::v3::RateLimitResponse response_msg;
+  response_msg.set_overall_code(envoy::service::ratelimit::v3::RateLimitResponse::OK);
+  auto* descriptor_status = response_msg.add_statuses();
+  descriptor_status->set_code(envoy::service::ratelimit::v3::RateLimitResponse::OK);
+  descriptor_status->set_shadow_over_limit(true);
+  ratelimit_requests_[0]->sendGrpcMessage(response_msg);
+  ratelimit_requests_[0]->finishGrpcStream(Grpc::Status::Ok);
+
+  waitForSuccessfulUpstreamResponse(0);
+  cleanup();
+
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.ratelimit.ok")->value());
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.ratelimit.shadow_over_limit")->value());
+  EXPECT_EQ(nullptr, test_server_->counter("cluster.cluster_0.ratelimit.over_limit"));
 }
 
 TEST_P(RatelimitIntegrationTest, OkWithHeaders) {
@@ -354,8 +382,8 @@ TEST_P(RatelimitIntegrationTest, Timeout) {
   waitForRatelimitRequest();
   switch (clientType()) {
   case Grpc::ClientType::EnvoyGrpc:
-    test_server_->waitForCounterGe("cluster.ratelimit_cluster.upstream_rq_timeout", 1);
-    test_server_->waitForCounterGe("cluster.ratelimit_cluster.upstream_rq_504", 1);
+    test_server_->waitForCounter("cluster.ratelimit_cluster.upstream_rq_timeout", Ge(1));
+    test_server_->waitForCounter("cluster.ratelimit_cluster.upstream_rq_504", Ge(1));
     EXPECT_EQ(1, test_server_->counter("cluster.ratelimit_cluster.upstream_rq_timeout")->value());
     EXPECT_EQ(1, test_server_->counter("cluster.ratelimit_cluster.upstream_rq_504")->value());
     break;
@@ -665,6 +693,246 @@ TEST_P(RatelimitIntegrationTest, OverLimitResponseHeadersToAdd) {
   EXPECT_EQ(nullptr, test_server_->counter("cluster.cluster_0.ratelimit.ok"));
   EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.ratelimit.over_limit")->value());
   EXPECT_EQ(nullptr, test_server_->counter("cluster.cluster_0.ratelimit.error"));
+}
+
+TEST_P(RatelimitIntegrationTest, ClusterMetadata) {
+  config_helper_.addClusterFilterMetadata(R"EOF(
+envoy.xxx:
+  test: foo
+)EOF");
+
+  base_filter_config_ = R"EOF(
+    domain: some_domain
+    timeout: 0.5s
+    rate_limits:
+    - actions:
+      - metadata:
+          descriptor_key: cluster_metadata
+          metadata_key:
+            key: envoy.xxx
+            path:
+            - key: test
+          source: CLUSTER_ENTRY
+    - actions:
+      - destination_cluster: {}
+  )EOF";
+
+  initialize();
+  initiateClientConnection();
+
+  AssertionResult result =
+      fake_upstreams_[1]->waitForHttpConnection(*dispatcher_, fake_ratelimit_connection_);
+  RELEASE_ASSERT(result, result.message());
+  AssertionResult result2 =
+      fake_ratelimit_connection_->waitForNewStream(*dispatcher_, ratelimit_requests_[0]);
+  RELEASE_ASSERT(result2, result2.message());
+  envoy::service::ratelimit::v3::RateLimitRequest request_msg;
+  result = ratelimit_requests_[0]->waitForGrpcMessage(*dispatcher_, request_msg);
+  RELEASE_ASSERT(result, result.message());
+  result = ratelimit_requests_[0]->waitForEndStream(*dispatcher_);
+  RELEASE_ASSERT(result, result.message());
+
+  envoy::service::ratelimit::v3::RateLimitRequest expected_request_msg;
+  expected_request_msg.set_domain("some_domain");
+  // Verify that descriptor created from cluster metadata is present
+  auto* descriptor = expected_request_msg.add_descriptors();
+  auto* entry = descriptor->add_entries();
+  entry->set_key("cluster_metadata");
+  entry->set_value("foo");
+
+  descriptor = expected_request_msg.add_descriptors();
+  entry = descriptor->add_entries();
+  entry->set_key("destination_cluster");
+  entry->set_value("cluster_0");
+
+  EXPECT_TRUE(TestUtility::protoEqual(expected_request_msg, request_msg));
+
+  sendRateLimitResponse(envoy::service::ratelimit::v3::RateLimitResponse::OK, {},
+                        Http::TestResponseHeaderMapImpl{}, Http::TestRequestHeaderMapImpl{}, 0);
+  waitForSuccessfulUpstreamResponse(0);
+  cleanup();
+
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.ratelimit.ok")->value());
+}
+
+TEST_P(RatelimitIntegrationTest, ClusterLocalityEntry) {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* locality = bootstrap.mutable_static_resources()
+                         ->mutable_clusters(0)
+                         ->mutable_load_assignment()
+                         ->mutable_endpoints(0);
+
+    const std::string metadata_yaml = R"EOF(
+      filter_metadata:
+        envoy.xxx:
+          test: foo
+    )EOF";
+    TestUtility::loadFromYaml(metadata_yaml, *locality->mutable_metadata());
+  });
+
+  // Applied when the stream is complete so the host is available to get locality metadata.
+  base_filter_config_ = R"EOF(
+    domain: some_domain
+    timeout: 0.5s
+    rate_limits:
+    - actions:
+      - metadata:
+          descriptor_key: cluster_locality_metadata
+          metadata_key:
+            key: envoy.xxx
+            path:
+            - key: test
+          source: CLUSTER_LOCALITY_ENTRY
+      apply_on_stream_done: true
+    - actions:
+      - destination_cluster: {}
+  )EOF";
+
+  initialize();
+  initiateClientConnection();
+
+  envoy::service::ratelimit::v3::RateLimitRequest expected_request_msg;
+  expected_request_msg.set_domain("some_domain");
+  auto* descriptor = expected_request_msg.add_descriptors();
+  auto* entry = descriptor->add_entries();
+  entry->set_key("destination_cluster");
+  entry->set_value("cluster_0");
+  waitForRatelimitRequest(expected_request_msg);
+  sendRateLimitResponse(envoy::service::ratelimit::v3::RateLimitResponse::OK, {},
+                        Http::TestResponseHeaderMapImpl{}, Http::TestRequestHeaderMapImpl{}, 0);
+
+  // Safe stream for the first rate limit request to prevent race condition between destroying it
+  // and receiving new rate limit request.
+  FakeStreamPtr first_stream = std::move(ratelimit_requests_[0]);
+
+  // The cluster locality entry should be added to the rate limit request sent
+  // on the response path.
+  expected_request_msg.mutable_descriptors()->Clear();
+  descriptor = expected_request_msg.add_descriptors();
+  entry = descriptor->add_entries();
+  entry->set_key("cluster_locality_metadata");
+  entry->set_value("foo");
+  waitForRatelimitRequest(expected_request_msg);
+
+  sendRateLimitResponse(envoy::service::ratelimit::v3::RateLimitResponse::OK, {},
+                        Http::TestResponseHeaderMapImpl{}, Http::TestRequestHeaderMapImpl{}, 0);
+  waitForSuccessfulUpstreamResponse(0);
+  cleanup();
+
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.ratelimit.ok")->value());
+}
+
+// End-to-end: a stream-done descriptor whose hits_addend is a %RESP() substitution resolves the
+// value from the upstream response header. This is the response-based rate limiting path that
+// previously required a dynamic-metadata hop.
+TEST_P(RatelimitIntegrationTest, ResponseHeaderHitsAddendOnStreamDone) {
+  base_filter_config_ = R"EOF(
+    domain: some_domain
+    timeout: 0.5s
+    rate_limits:
+    - actions:
+      - generic_key:
+          descriptor_value: on-request
+    - actions:
+      - generic_key:
+          descriptor_value: on-stream-done
+      hits_addend:
+        format: "%RESP(x-actual-cost)%"
+      apply_on_stream_done: true
+  )EOF";
+
+  initialize();
+
+  // The upstream response carries the cost header the stream-done descriptor reads via %RESP().
+  reinterpret_cast<AutonomousUpstream*>(fake_upstreams_.front().get())
+      ->setResponseHeaders(std::make_unique<Http::TestResponseHeaderMapImpl>(
+          Http::TestResponseHeaderMapImpl({{":status", "200"}, {"x-actual-cost", "7"}})));
+
+  initiateClientConnection();
+
+  // Request-path descriptor.
+  envoy::service::ratelimit::v3::RateLimitRequest expected_request_msg;
+  expected_request_msg.set_domain("some_domain");
+  auto* entry = expected_request_msg.add_descriptors()->add_entries();
+  entry->set_key("generic_key");
+  entry->set_value("on-request");
+  waitForRatelimitRequest(expected_request_msg);
+  sendRateLimitResponse(envoy::service::ratelimit::v3::RateLimitResponse::OK, {},
+                        Http::TestResponseHeaderMapImpl{}, Http::TestRequestHeaderMapImpl{}, 0);
+
+  // Keep the request-path stream alive to avoid a race between destroying it and receiving the
+  // stream-done request.
+  FakeStreamPtr first_stream = std::move(ratelimit_requests_[0]);
+
+  // Stream-done descriptor: populated on the response path with hits_addend resolved from the
+  // x-actual-cost response header.
+  expected_request_msg.mutable_descriptors()->Clear();
+  auto* descriptor = expected_request_msg.add_descriptors();
+  entry = descriptor->add_entries();
+  entry->set_key("generic_key");
+  entry->set_value("on-stream-done");
+  descriptor->mutable_hits_addend()->set_value(7);
+  waitForRatelimitRequest(expected_request_msg);
+  sendRateLimitResponse(envoy::service::ratelimit::v3::RateLimitResponse::OK, {},
+                        Http::TestResponseHeaderMapImpl{}, Http::TestRequestHeaderMapImpl{}, 0);
+
+  waitForSuccessfulUpstreamResponse(0);
+  cleanup();
+
+  // Only the request-path call bumps the ok counter; the stream-done call uses the detached
+  // callback which does not touch filter stats.
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.ratelimit.ok")->value());
+}
+
+// Backward-compat: when the response header referenced by %RESP() is absent, the stream-done
+// descriptor resolves to an empty (non-numeric) value and is dropped, so no stream-done rate limit
+// request is issued. Only the request-path call reaches the rate limit service.
+TEST_P(RatelimitIntegrationTest, ResponseHeaderHitsAddendMissingOnStreamDone) {
+  base_filter_config_ = R"EOF(
+    domain: some_domain
+    timeout: 0.5s
+    rate_limits:
+    - actions:
+      - generic_key:
+          descriptor_value: on-request
+    - actions:
+      - generic_key:
+          descriptor_value: on-stream-done
+      hits_addend:
+        format: "%RESP(x-actual-cost)%"
+      apply_on_stream_done: true
+  )EOF";
+
+  initialize();
+  initiateClientConnection();
+
+  // Request-path descriptor still reaches the rate limit service.
+  envoy::service::ratelimit::v3::RateLimitRequest expected_request_msg;
+  expected_request_msg.set_domain("some_domain");
+  auto* entry = expected_request_msg.add_descriptors()->add_entries();
+  entry->set_key("generic_key");
+  entry->set_value("on-request");
+  waitForRatelimitRequest(expected_request_msg);
+  sendRateLimitResponse(envoy::service::ratelimit::v3::RateLimitResponse::OK, {},
+                        Http::TestResponseHeaderMapImpl{}, Http::TestRequestHeaderMapImpl{}, 0);
+
+  waitForSuccessfulUpstreamResponse(0);
+  cleanup();
+
+  // The stream-done descriptor was dropped (no x-actual-cost header), so only the single
+  // request-path rate limit request was sent over the wire. The RLS request counter is
+  // client-type specific (EnvoyGrpc routes through the cluster manager; GoogleGrpc does not).
+  switch (clientType()) {
+  case Grpc::ClientType::EnvoyGrpc:
+    EXPECT_EQ(1, test_server_->counter("cluster.ratelimit_cluster.upstream_rq_total")->value());
+    break;
+  case Grpc::ClientType::GoogleGrpc:
+    EXPECT_EQ(1, test_server_->counter("grpc.ratelimit_cluster.streams_total")->value());
+    break;
+  default:
+    PANIC("reached unexpected code");
+  }
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.ratelimit.ok")->value());
 }
 
 } // namespace

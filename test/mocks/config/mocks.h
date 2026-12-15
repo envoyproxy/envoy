@@ -6,6 +6,8 @@
 #include "envoy/config/grpc_mux.h"
 #include "envoy/config/subscription.h"
 #include "envoy/config/typed_config.h"
+#include "envoy/config/xds_config_tracker.h"
+#include "envoy/config/xds_resources_delegate.h"
 #include "envoy/service/discovery/v3/discovery.pb.h"
 
 #include "source/common/common/callback_impl.h"
@@ -35,13 +37,80 @@ public:
               (Envoy::Config::ConfigUpdateFailureReason reason, const EnvoyException* e));
 };
 
+class MockXdsConfigTracker : public XdsConfigTracker {
+public:
+  MockXdsConfigTracker();
+  ~MockXdsConfigTracker() override;
+
+  bool enabled() const override { return enabled_; }
+
+  MOCK_METHOD(void, onConfigAccepted,
+              (const absl::string_view type_url, const std::vector<DecodedResourcePtr>& resources),
+              (override));
+  MOCK_METHOD(void, onConfigAccepted,
+              (const absl::string_view type_url,
+               absl::Span<const envoy::service::discovery::v3::Resource* const> added_resources,
+               const Protobuf::RepeatedPtrField<std::string>& removed_resources),
+              (override));
+  MOCK_METHOD(void, onConfigRejected,
+              (const envoy::service::discovery::v3::DiscoveryResponse& message,
+               const absl::string_view error_detail),
+              (override));
+  MOCK_METHOD(void, onConfigRejected,
+              (const envoy::service::discovery::v3::DeltaDiscoveryResponse& message,
+               const absl::string_view error_detail),
+              (override));
+  MOCK_METHOD(void, onResourceUnsubscribed,
+              (const absl::string_view type_url, absl::string_view resource), (override));
+
+  bool enabled_{true};
+};
+
+class MockXdsConfigTrackerFactory : public XdsConfigTrackerFactory {
+public:
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::Empty>();
+  }
+
+  std::string name() const override { return "envoy.xds_config_tracker.mock"; };
+
+  XdsConfigTrackerPtr createXdsConfigTracker(const Protobuf::Any&,
+                                             ProtobufMessage::ValidationVisitor&, Api::Api&,
+                                             Event::Dispatcher&) override {
+    return std::make_unique<testing::NiceMock<MockXdsConfigTracker>>();
+  }
+};
+
+class MockXdsResourcesDelegate : public XdsResourcesDelegate {
+public:
+  MockXdsResourcesDelegate();
+  ~MockXdsResourcesDelegate() override;
+
+  MOCK_METHOD(std::vector<envoy::service::discovery::v3::Resource>, getResources,
+              (const XdsSourceId& source_id,
+               const absl::flat_hash_set<std::string>& resource_names),
+              (const, override));
+  MOCK_METHOD(void, onConfigUpdated,
+              (const XdsSourceId& source_id, const std::vector<DecodedResourceRef>& resources),
+              (override));
+  MOCK_METHOD(void, onResourceLoadFailed,
+              (const XdsSourceId& source_id, const std::string& resource_name,
+               const std::optional<EnvoyException>& exception),
+              (override));
+};
+
 class MockOpaqueResourceDecoder : public OpaqueResourceDecoder {
 public:
   MockOpaqueResourceDecoder();
   ~MockOpaqueResourceDecoder() override;
 
-  MOCK_METHOD(ProtobufTypes::MessagePtr, decodeResource, (const Protobuf::Any& resource));
+  MOCK_METHOD(Protobuf::Arena::UniquePtr<Protobuf::Message>, decodeResource,
+              (const Protobuf::Any& resource, Protobuf::Arena& arena));
   MOCK_METHOD(std::string, resourceName, (const Protobuf::Message& resource));
+  MOCK_METHOD(const Protobuf::ArenaOptions&, arenaOptions, (), (const));
+  MOCK_METHOD(bool, isDeterministic, (), (const));
+
+  Protobuf::ArenaOptions arena_options_;
 };
 
 class MockUntypedConfigUpdateCallbacks : public UntypedConfigUpdateCallbacks {
@@ -71,6 +140,23 @@ public:
               (const absl::flat_hash_set<std::string>& update_to_these_names));
   MOCK_METHOD(void, requestOnDemandUpdate,
               (const absl::flat_hash_set<std::string>& add_these_names));
+  MOCK_METHOD(void, update,
+              (const absl::flat_hash_set<std::string>& add_these_names,
+               const absl::flat_hash_set<std::string>& remove_these_names));
+  MOCK_METHOD(void, accept, (const absl::flat_hash_set<std::string>& patterns));
+};
+
+class MockSingletonSubscription : public SingletonSubscription {
+public:
+  MOCK_METHOD(void, start, ());
+};
+
+class MockSingletonSubscriptionCallbacks : public SingletonSubscriptionCallbacks {
+public:
+  MOCK_METHOD(absl::Status, onResourceUpdate,
+              (const DecodedResource& resource, const std::string& version_info));
+  MOCK_METHOD(void, onResourceRemoved, ());
+  MOCK_METHOD(void, onFailure, (ConfigUpdateFailureReason reason, const EnvoyException* e));
 };
 
 class MockSubscriptionFactory : public SubscriptionFactory {
@@ -81,6 +167,12 @@ public:
   MOCK_METHOD(absl::StatusOr<SubscriptionPtr>, subscriptionFromConfigSource,
               (const envoy::config::core::v3::ConfigSource& config, absl::string_view type_url,
                Stats::Scope& scope, SubscriptionCallbacks& callbacks,
+               OpaqueResourceDecoderSharedPtr resource_decoder,
+               const SubscriptionOptions& options));
+  MOCK_METHOD(absl::StatusOr<std::unique_ptr<SingletonSubscription>>, subscriptionFromConfigSource,
+              (const envoy::config::core::v3::ConfigSource& config, absl::string_view type_url,
+               Stats::Scope& scope, absl::string_view resource_name,
+               SingletonSubscriptionCallbacks& callbacks,
                OpaqueResourceDecoderSharedPtr resource_decoder,
                const SubscriptionOptions& options));
   MOCK_METHOD(absl::StatusOr<SubscriptionPtr>, subscriptionOverAdsGrpcMux,
@@ -97,6 +189,9 @@ public:
 
   MockSubscription* subscription_{};
   SubscriptionCallbacks* callbacks_{};
+  OpaqueResourceDecoderSharedPtr resource_decoder_;
+  MockSingletonSubscription* singleton_subscription_{};
+  SingletonSubscriptionCallbacks* singleton_callbacks_{};
 };
 
 class MockGrpcMuxWatch : public GrpcMuxWatch {
@@ -128,10 +223,6 @@ public:
                SubscriptionCallbacks& callbacks, OpaqueResourceDecoderSharedPtr resource_decoder,
                const SubscriptionOptions& options));
 
-  MOCK_METHOD(void, requestOnDemandUpdate,
-              (const std::string& type_url,
-               const absl::flat_hash_set<std::string>& add_these_names));
-
   MOCK_METHOD(bool, paused, (const std::string& type_url), (const));
 
   MOCK_METHOD(EdsResourcesCacheOptRef, edsResourcesCache, ());
@@ -139,11 +230,13 @@ public:
   MOCK_METHOD(Upstream::LoadStatsReporter*, loadStatsReporter, (), (const, override));
   MOCK_METHOD(Upstream::LoadStatsReporter*, maybeCreateLoadStatsReporter, (), (override));
 
-  MOCK_METHOD(absl::Status, updateMuxSource,
-              (Grpc::RawAsyncClientSharedPtr && primary_async_client,
-               Grpc::RawAsyncClientSharedPtr&& failover_async_client, Stats::Scope& scope,
-               BackOffStrategyPtr&& backoff_strategy,
-               const envoy::config::core::v3::ApiConfigSource& ads_config_source));
+  MOCK_METHOD(
+      absl::Status, updateMuxSource,
+      (Grpc::RawAsyncClientSharedPtr && primary_async_client,
+       Grpc::RawAsyncClientSharedPtr&& failover_async_client, Stats::Scope& scope,
+       BackOffStrategyPtr&& backoff_strategy,
+       const envoy::config::core::v3::ApiConfigSource& ads_config_source,
+       std::function<std::unique_ptr<Upstream::LoadStatsReporter>()> load_stats_reporter_factory));
 };
 
 class MockGrpcStreamCallbacks
@@ -155,7 +248,7 @@ public:
   MOCK_METHOD(void, onStreamEstablished, ());
   MOCK_METHOD(void, onEstablishmentFailure, (bool));
   MOCK_METHOD(void, onDiscoveryResponse,
-              (std::unique_ptr<envoy::service::discovery::v3::DiscoveryResponse> && message,
+              (ResponseProtoPtr<envoy::service::discovery::v3::DiscoveryResponse> && message,
                ControlPlaneStats& control_plane_stats));
   MOCK_METHOD(void, onWriteable, ());
 };

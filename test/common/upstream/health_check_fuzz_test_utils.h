@@ -32,12 +32,14 @@ class TestHttpHealthCheckerImpl : public HttpHealthCheckerImpl {
 public:
   using HttpHealthCheckerImpl::HttpHealthCheckerImpl;
 
-  Http::CodecClient* createCodecClient(Upstream::Host::CreateConnectionData& conn_data) override {
-    return createCodecClient_(conn_data);
+  Http::CodecClient* createCodecClient(Upstream::Host::CreateConnectionData& conn_data,
+                                       Http::CodecType codec_type) override {
+    return createCodecClient_(conn_data, codec_type);
   };
 
   // HttpHealthCheckerImpl
-  MOCK_METHOD(Http::CodecClient*, createCodecClient_, (Upstream::Host::CreateConnectionData&));
+  MOCK_METHOD(Http::CodecClient*, createCodecClient_,
+              (Upstream::Host::CreateConnectionData&, Http::CodecType));
 
   Http::CodecType codecClientType() { return codec_client_type_; }
 };
@@ -61,19 +63,17 @@ public:
                           const envoy::config::endpoint::v3::Endpoint::HealthCheckConfig>;
 
   void expectSessionCreate(const HostWithHealthCheckMap& health_check_map);
-
-  void expectClientCreate(size_t index, const HostWithHealthCheckMap& health_check_map);
-
-  void expectStreamCreate(size_t index);
-
   void expectSessionCreate();
-  void expectClientCreate(size_t index);
+
+  // Installs the connection and codec client factories for the session at `index`. The mocks they
+  // hand out are created on demand, when the health checker actually asks for them, so the harness
+  // never has to predict whether a timer callback will create a client. Anything created is owned
+  // by the health checker (or its dispatcher's deferred delete list) and cannot leak.
+  void setupClientCreate(size_t index, const HostWithHealthCheckMap& health_check_map);
 
   std::vector<TestSessionPtr> test_sessions_;
   std::shared_ptr<TestHttpHealthCheckerImpl> health_checker_;
-  std::list<uint32_t> connection_index_{};
-  std::list<uint32_t> codec_index_{};
-  const HostWithHealthCheckMap health_checker_map_{};
+  const HostWithHealthCheckMap health_checker_map_;
 };
 
 // TODO(zasweq): This class here isn't currently being used in the unit test class.
@@ -84,7 +84,8 @@ public:
 class TcpHealthCheckerImplTestBase : public HealthCheckerTestBase {
 public:
   void expectSessionCreate();
-  void expectClientCreate();
+  // See HttpHealthCheckerImplTestBase::setupClientCreate().
+  void setupClientCreate();
 
   std::shared_ptr<TcpHealthCheckerImpl> health_checker_;
   Network::MockClientConnection* connection_{};
@@ -131,8 +132,8 @@ public:
 
   std::vector<TestSessionPtr> test_sessions_;
   std::shared_ptr<TestGrpcHealthCheckerImpl> health_checker_;
-  std::list<uint32_t> connection_index_{};
-  std::list<uint32_t> codec_index_{};
+  std::list<uint32_t> connection_index_;
+  std::list<uint32_t> codec_index_;
 };
 
 } // namespace Upstream

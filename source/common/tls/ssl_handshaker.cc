@@ -57,6 +57,10 @@ void SslExtendedSocketInfoImpl::setCertificateValidationStatus(
   certificate_validation_status_ = validated;
 }
 
+void SslExtendedSocketInfoImpl::setValidatedCertChain(std::vector<bssl::UniquePtr<X509>> chain) {
+  ssl_handshaker_.setValidatedCertChain(std::move(chain));
+}
+
 Envoy::Ssl::ClientValidationStatus SslExtendedSocketInfoImpl::certificateValidationStatus() const {
   return certificate_validation_status_;
 }
@@ -94,8 +98,26 @@ void SslExtendedSocketInfoImpl::onCertificateSelectionCompleted(
     // This will only return NULL if memory allocation fails.
     RELEASE_ASSERT(SSL_set_SSL_CTX(ssl_handshaker_.ssl(), selected_ctx->ssl_ctx_.get()) != nullptr,
                    "");
+    // QUIC selects certs via ProofSource::GetProof(), not cert_cb, so tls_params_ never applies
+    // there.
+    bool params_ok = true;
+    if (selected_ctx->tls_params_.has_value()) {
+      if (absl::Status s = Utility::applyTlsParamsToSsl(
+              *selected_ctx->tls_params_, selected_ctx->provides_ciphers_and_curves_,
+              selected_ctx->provides_sigalgs_, ssl_handshaker_.ssl());
+          !s.ok()) {
+        ENVOY_LOG_MISC(warn, "Failed to apply per-certificate tls_params: {}", s.message());
+        cert_selection_result_ = Ssl::CertificateSelectionStatus::Failed;
+        params_ok = false;
+      }
+    }
 
-    if (staple) {
+    // Upstream client certificates, which are also selected here, have no counter.
+    if (params_ok && selected_ctx->selected_counter_ != nullptr) {
+      selected_ctx->selected_counter_->inc();
+    }
+
+    if (params_ok && staple) {
       // We avoid setting the OCSP response if the client didn't request it, but doing so is safe.
       RELEASE_ASSERT(selected_ctx->ocsp_response_,
                      "OCSP response must be present under OcspStapleAction::Staple");
@@ -135,9 +157,34 @@ bool SslHandshakerImpl::peerCertificateValidated() const {
          Envoy::Ssl::ClientValidationStatus::Validated;
 }
 
+namespace {
+bool sawBytesFromDownstream(SSL* ssl) {
+  if (ssl == nullptr) {
+    return false;
+  }
+  if (!SSL_is_server(ssl)) {
+    return false;
+  }
+  auto* rbio = SSL_get_rbio(ssl);
+  if (rbio == nullptr) {
+    return false;
+  }
+  return BIO_number_read(rbio) > 0;
+}
+} // namespace
+
 Network::PostIoAction SslHandshakerImpl::doHandshake() {
   ASSERT(state_ != Ssl::SocketState::HandshakeComplete && state_ != Ssl::SocketState::ShutdownSent);
+
   int rc = SSL_do_handshake(ssl());
+
+  // On the server side, record the downstream handshake start the first time we actually consume
+  // bytes from the wire, i.e. when the ClientHello has been received.
+  if (sawBytesFromDownstream(ssl())) {
+    handshake_callbacks_->connection().streamInfo().downstreamTiming().onDownstreamHandshakeStart(
+        handshake_callbacks_->connection().dispatcher().timeSource());
+  }
+
   if (rc == 1) {
     state_ = Ssl::SocketState::HandshakeComplete;
     handshake_callbacks_->onSuccess(ssl());
@@ -153,12 +200,13 @@ Network::PostIoAction SslHandshakerImpl::doHandshake() {
     switch (err) {
     case SSL_ERROR_WANT_READ:
     case SSL_ERROR_WANT_WRITE:
+      state_ = Ssl::SocketState::HandshakeWaitingForConnectionData;
       return PostIoAction::KeepOpen;
     case SSL_ERROR_PENDING_CERTIFICATE:
     case SSL_ERROR_WANT_PRIVATE_KEY_OPERATION:
     case SSL_ERROR_WANT_CERTIFICATE_VERIFY:
     case SSL_ERROR_WANT_X509_LOOKUP:
-      state_ = Ssl::SocketState::HandshakeInProgress;
+      state_ = Ssl::SocketState::HandshakeBlockedOnAsyncOperation;
       return PostIoAction::KeepOpen;
     default:
       handshake_callbacks_->onFailure();

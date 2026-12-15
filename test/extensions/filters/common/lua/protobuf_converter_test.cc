@@ -14,9 +14,12 @@ namespace {
 
 class LuaProtobufConverterTest : public testing::Test {
 public:
-  LuaProtobufConverterTest()
-      : tls_(std::make_shared<NiceMock<ThreadLocal::MockInstance>>()),
-        state_(std::make_unique<ThreadLocalState>("function dummy() end", *tls_)) {}
+  LuaProtobufConverterTest() : tls_(std::make_shared<NiceMock<ThreadLocal::MockInstance>>()) {
+    absl::Status creation_status = absl::OkStatus();
+    state_ = std::make_unique<ThreadLocalState>("function dummy() end", PackagePaths{}, *tls_,
+                                                creation_status);
+    THROW_IF_NOT_OK_REF(creation_status);
+  }
 
 protected:
   void SetUp() override {
@@ -1149,10 +1152,11 @@ TEST_F(LuaProtobufConverterTest, TypeURLEndingWithSlash) {
   lua_pushnil(lua_state_);
   lua_pushstring(lua_state_, "test.filter");
 
-  int result = ProtobufConverterUtils::processDynamicTypedMetadataFromLuaCall(lua_state_,
-                                                                              typed_metadata_map);
+  const absl::StatusOr<int> result = ProtobufConverterUtils::processDynamicTypedMetadataFromLuaCall(
+      lua_state_, typed_metadata_map, "dynamicTypedMetadata");
 
-  EXPECT_EQ(result, 1);
+  ASSERT_TRUE(result.ok());
+  EXPECT_EQ(*result, 1);
   EXPECT_TRUE(lua_isnil(lua_state_, -1));
   lua_pop(lua_state_, 3); // Pop result + the 2 values we pushed
 }
@@ -1171,10 +1175,11 @@ TEST_F(LuaProtobufConverterTest, PrototypeNotFound) {
   lua_pushnil(lua_state_);
   lua_pushstring(lua_state_, "test.filter");
 
-  int result = ProtobufConverterUtils::processDynamicTypedMetadataFromLuaCall(lua_state_,
-                                                                              typed_metadata_map);
+  const absl::StatusOr<int> result = ProtobufConverterUtils::processDynamicTypedMetadataFromLuaCall(
+      lua_state_, typed_metadata_map, "dynamicTypedMetadata");
 
-  EXPECT_EQ(result, 1);
+  ASSERT_TRUE(result.ok());
+  EXPECT_EQ(*result, 1);
   EXPECT_TRUE(lua_isnil(lua_state_, -1));
   lua_pop(lua_state_, 3); // Pop result + the 2 values we pushed
 }

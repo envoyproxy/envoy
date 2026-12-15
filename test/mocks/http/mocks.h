@@ -49,6 +49,7 @@ public:
   // Http::ConnectionCallbacks
   MOCK_METHOD(void, onGoAway, (GoAwayErrorCode error_code));
   MOCK_METHOD(void, onSettings, (ReceivedSettings & settings));
+  MOCK_METHOD(void, onMetadata, (MetadataMapPtr && metadata_map));
 };
 
 class MockFilterManagerCallbacks : public FilterManagerCallbacks {
@@ -93,11 +94,13 @@ public:
   MOCK_METHOD(void, resetStream,
               (Http::StreamResetReason reset_reason, absl::string_view transport_failure_reason));
   MOCK_METHOD(const Router::RouteEntry::UpgradeMap*, upgradeMap, ());
-  MOCK_METHOD(Upstream::ClusterInfoConstSharedPtr, clusterInfo, ());
-  MOCK_METHOD(Router::RouteConstSharedPtr, route, (const Router::RouteCallback& cb));
+  MOCK_METHOD(OptRef<const Upstream::ClusterInfo>, clusterInfo, ());
+  MOCK_METHOD(Upstream::ClusterInfoConstSharedPtr, clusterInfoSharedPtr, ());
+  MOCK_METHOD(OptRef<const Router::Route>, route, (const Router::RouteCallback& cb));
+  MOCK_METHOD(Router::RouteConstSharedPtr, routeSharedPtr, (const Router::RouteCallback& cb));
   MOCK_METHOD(void, setRoute, (Router::RouteConstSharedPtr));
   MOCK_METHOD(void, clearRouteCache, ());
-  MOCK_METHOD(absl::optional<Router::ConfigConstSharedPtr>, routeConfig, ());
+  MOCK_METHOD(std::optional<Router::ConfigConstSharedPtr>, routeConfig, ());
   MOCK_METHOD(void, requestRouteConfigUpdate, (Http::RouteConfigUpdatedCallbackSharedPtr));
   MOCK_METHOD(Tracing::Span&, activeSpan, ());
   MOCK_METHOD(void, onResponseDataTooLarge, ());
@@ -157,6 +160,7 @@ public:
   MOCK_METHOD(void, goAway, ());
   MOCK_METHOD(Protocol, protocol, ());
   MOCK_METHOD(void, shutdownNotice, ());
+  MOCK_METHOD(void, encodeMetadata, (const MetadataMapVector& metadata_map_vector));
   MOCK_METHOD(bool, wantsToWrite, ());
   MOCK_METHOD(void, onUnderlyingConnectionAboveWriteBufferHighWatermark, ());
   MOCK_METHOD(void, onUnderlyingConnectionBelowWriteBufferLowWatermark, ());
@@ -174,6 +178,7 @@ public:
   MOCK_METHOD(void, goAway, ());
   MOCK_METHOD(Protocol, protocol, ());
   MOCK_METHOD(void, shutdownNotice, ());
+  MOCK_METHOD(void, encodeMetadata, (const MetadataMapVector& metadata_map_vector));
   MOCK_METHOD(bool, wantsToWrite, ());
   MOCK_METHOD(void, onUnderlyingConnectionAboveWriteBufferHighWatermark, ());
   MOCK_METHOD(void, onUnderlyingConnectionBelowWriteBufferLowWatermark, ());
@@ -195,7 +200,7 @@ public:
   MOCK_METHOD(absl::string_view, filterConfigName, (), (const));
   MOCK_METHOD(void, setFilterConfigName, (absl::string_view name));
   MOCK_METHOD(OptRef<const Router::Route>, route, (), (const));
-  MOCK_METHOD(absl::optional<bool>, filterDisabled, (absl::string_view filter_name), (const));
+  MOCK_METHOD(std::optional<bool>, filterDisabled, (absl::string_view filter_name), (const));
   MOCK_METHOD(const StreamInfo::StreamInfo&, streamInfo, (), (const));
   MOCK_METHOD(RequestHeaderMapOptRef, requestHeaders, (), (const));
 };
@@ -225,13 +230,46 @@ class MockDownstreamStreamFilterCallbacks : public DownstreamStreamFilterCallbac
 public:
   ~MockDownstreamStreamFilterCallbacks() override = default;
 
-  MOCK_METHOD(Router::RouteConstSharedPtr, route, (const Router::RouteCallback&));
+  MOCK_METHOD(OptRef<const Router::Route>, route, (const Router::RouteCallback&));
+  MOCK_METHOD(Router::RouteConstSharedPtr, routeSharedPtr, (const Router::RouteCallback&));
   MOCK_METHOD(void, setRoute, (Router::RouteConstSharedPtr));
   MOCK_METHOD(void, requestRouteConfigUpdate, (Http::RouteConfigUpdatedCallbackSharedPtr));
   MOCK_METHOD(void, clearRouteCache, ());
+  MOCK_METHOD(void, refreshRouteConfigSnapshot, ());
   MOCK_METHOD(void, refreshRouteCluster, ());
+  MOCK_METHOD(void, recreateClusterInfo, ());
+  MOCK_METHOD(void, enableHalfClose, ());
 
   std::shared_ptr<Router::MockRoute> route_;
+};
+
+class MockUpstreamStreamFilterCallbacks : public UpstreamStreamFilterCallbacks {
+public:
+  MockUpstreamStreamFilterCallbacks();
+  ~MockUpstreamStreamFilterCallbacks() override;
+
+  MOCK_METHOD(StreamInfo::StreamInfo&, upstreamStreamInfo, ());
+  MOCK_METHOD(StreamInfo::StreamInfo&, downstreamStreamInfo, ());
+  MOCK_METHOD(StreamInfo::StreamInfo&, localReplyStreamInfo, ());
+  MOCK_METHOD(OptRef<WebTransportSession>, downstreamWebTransportSession, ());
+  MOCK_METHOD(OptRef<Router::GenericUpstream>, upstream, ());
+  MOCK_METHOD(void, dumpState, (std::ostream & os, int indent_level), (const));
+  MOCK_METHOD(bool, pausedForConnect, (), (const));
+  MOCK_METHOD(void, setPausedForConnect, (bool value));
+  MOCK_METHOD(bool, pausedForWebsocketUpgrade, (), (const));
+  MOCK_METHOD(void, setPausedForWebsocketUpgrade, (bool value));
+  MOCK_METHOD(bool, pausedForGenericUpgrade, (), (const));
+  MOCK_METHOD(void, setPausedForGenericUpgrade, (bool value));
+  MOCK_METHOD(void, disableRouteTimeoutForWebsocketUpgrade, ());
+  MOCK_METHOD(void, disablePerTryTimeoutForWebsocketUpgrade, ());
+  MOCK_METHOD(const ConnectionPool::Instance::StreamOptions&, upstreamStreamOptions, (), (const));
+  MOCK_METHOD(void, addUpstreamCallbacks, (UpstreamCallbacks & callbacks));
+  MOCK_METHOD(void, setUpstreamToDownstream,
+              (Router::UpstreamToDownstream & upstream_to_downstream_interface));
+
+  testing::NiceMock<StreamInfo::MockStreamInfo> upstream_stream_info_;
+  testing::NiceMock<StreamInfo::MockStreamInfo> downstream_stream_info_;
+  ConnectionPool::Instance::StreamOptions stream_options_;
 };
 
 class MockSidestreamWatermarkCallbacks : public SidestreamWatermarkCallbacks {
@@ -256,9 +294,11 @@ public:
   MOCK_METHOD(void, resetStream,
               (Http::StreamResetReason reset_reason, absl::string_view transport_failure_reason));
   MOCK_METHOD(void, resetIdleTimer, ());
-  MOCK_METHOD(Upstream::ClusterInfoConstSharedPtr, clusterInfo, ());
-  MOCK_METHOD(Router::RouteConstSharedPtr, route, ());
-  MOCK_METHOD(absl::optional<Router::ConfigConstSharedPtr>, routeConfig, ());
+  MOCK_METHOD(OptRef<const Upstream::ClusterInfo>, clusterInfo, ());
+  MOCK_METHOD(Upstream::ClusterInfoConstSharedPtr, clusterInfoSharedPtr, ());
+  MOCK_METHOD(OptRef<const Router::Route>, route, ());
+  MOCK_METHOD(Router::RouteConstSharedPtr, routeSharedPtr, ());
+  MOCK_METHOD(std::optional<Router::ConfigConstSharedPtr>, routeConfig, ());
   MOCK_METHOD(uint64_t, streamId, (), (const));
   MOCK_METHOD(StreamInfo::StreamInfo&, streamInfo, ());
   MOCK_METHOD(Tracing::Span&, activeSpan, ());
@@ -269,6 +309,11 @@ public:
   MOCK_METHOD(void, onDecoderFilterBelowWriteBufferLowWatermark, ());
   MOCK_METHOD(void, addDownstreamWatermarkCallbacks, (DownstreamWatermarkCallbacks&));
   MOCK_METHOD(void, removeDownstreamWatermarkCallbacks, (DownstreamWatermarkCallbacks&));
+  MOCK_METHOD(void, addSidestreamWatermarkCallbacks, (DownstreamWatermarkCallbacks&));
+  MOCK_METHOD(void, removeSidestreamWatermarkCallbacks, (DownstreamWatermarkCallbacks&));
+  MOCK_METHOD(bool, downstreamAboveHighWatermark, (), (const));
+  MOCK_METHOD(void, addUpstreamWatermarkCallbacks, (UpstreamWatermarkCallbacks&));
+  MOCK_METHOD(void, removeUpstreamWatermarkCallbacks, (UpstreamWatermarkCallbacks&));
   MOCK_METHOD(void, setBufferLimit, (uint64_t));
   MOCK_METHOD(uint64_t, bufferLimit, ());
   MOCK_METHOD(bool, recreateStream, (const ResponseHeaderMap* headers));
@@ -291,7 +336,7 @@ public:
   // NOLINTNEXTLINE(readability-identifier-naming)
   void sendLocalReply_(Code code, absl::string_view body,
                        std::function<void(ResponseHeaderMap& headers)> modify_headers,
-                       const absl::optional<Grpc::Status::GrpcStatus> grpc_status,
+                       std::optional<Grpc::Status::GrpcStatus> grpc_status,
                        absl::string_view details);
 
   void encode1xxHeaders(ResponseHeaderMapPtr&& headers) override { encode1xxHeaders_(*headers); }
@@ -314,6 +359,7 @@ public:
   MOCK_METHOD(void, continueDecoding, ());
   MOCK_METHOD(void, addDecodedData, (Buffer::Instance & data, bool streaming));
   MOCK_METHOD(void, injectDecodedDataToFilterChain, (Buffer::Instance & data, bool end_stream));
+  MOCK_METHOD(void, injectDecodedHeadersToFilterChain, (bool end_stream));
   MOCK_METHOD(RequestTrailerMap&, addDecodedTrailers, ());
   MOCK_METHOD(MetadataMapVector&, addDecodedMetadata, ());
   MOCK_METHOD(const Buffer::Instance*, decodingBuffer, ());
@@ -326,16 +372,17 @@ public:
   MOCK_METHOD(void, sendLocalReply,
               (Code code, absl::string_view body,
                std::function<void(ResponseHeaderMap& headers)> modify_headers,
-               const absl::optional<Grpc::Status::GrpcStatus> grpc_status,
+               const std::optional<Grpc::Status::GrpcStatus> grpc_status,
                absl::string_view details));
   MOCK_METHOD(Buffer::BufferMemoryAccountSharedPtr, account, (), (const));
   MOCK_METHOD(void, setUpstreamOverrideHost, (Upstream::LoadBalancerContext::OverrideHost));
-  MOCK_METHOD(absl::optional<Upstream::LoadBalancerContext::OverrideHost>, upstreamOverrideHost, (),
+  MOCK_METHOD(OptRef<const Upstream::LoadBalancerContext::OverrideHost>, upstreamOverrideHost, (),
               (const));
   MOCK_METHOD(bool, shouldLoadShed, (), (const));
 
   Buffer::InstancePtr buffer_;
   std::list<DownstreamWatermarkCallbacks*> callbacks_;
+  std::list<DownstreamWatermarkCallbacks*> sidestream_callbacks_;
   testing::NiceMock<MockDownstreamStreamFilterCallbacks> downstream_callbacks_;
   testing::NiceMock<Tracing::MockSpan> active_span_;
   testing::NiceMock<Tracing::MockConfig> tracing_config_;
@@ -343,7 +390,6 @@ public:
   bool is_grpc_request_{};
   bool is_head_request_{false};
   bool stream_destroyed_{};
-  NiceMock<Event::MockDispatcher> dispatcher_;
 };
 
 class MockStreamEncoderFilterCallbacks : public StreamEncoderFilterCallbacks,
@@ -358,8 +404,10 @@ public:
   MOCK_METHOD(void, resetStream,
               (Http::StreamResetReason reset_reason, absl::string_view transport_failure_reason));
   MOCK_METHOD(void, resetIdleTimer, ());
-  MOCK_METHOD(Upstream::ClusterInfoConstSharedPtr, clusterInfo, ());
-  MOCK_METHOD(Router::RouteConstSharedPtr, route, ());
+  MOCK_METHOD(OptRef<const Upstream::ClusterInfo>, clusterInfo, ());
+  MOCK_METHOD(Upstream::ClusterInfoConstSharedPtr, clusterInfoSharedPtr, ());
+  MOCK_METHOD(OptRef<const Router::Route>, route, ());
+  MOCK_METHOD(Router::RouteConstSharedPtr, routeSharedPtr, ());
   MOCK_METHOD(bool, canRequestRouteConfigUpdate, ());
   MOCK_METHOD(uint64_t, streamId, (), (const));
   MOCK_METHOD(StreamInfo::StreamInfo&, streamInfo, ());
@@ -386,6 +434,7 @@ public:
   // Http::StreamEncoderFilterCallbacks
   MOCK_METHOD(void, addEncodedData, (Buffer::Instance & data, bool streaming));
   MOCK_METHOD(void, injectEncodedDataToFilterChain, (Buffer::Instance & data, bool end_stream));
+  MOCK_METHOD(void, injectEncodedHeadersToFilterChain, (bool end_stream));
   MOCK_METHOD(ResponseTrailerMap&, addEncodedTrailers, ());
   MOCK_METHOD(void, addEncodedMetadata, (Http::MetadataMapPtr&&));
   MOCK_METHOD(void, continueEncoding, ());
@@ -394,7 +443,7 @@ public:
   MOCK_METHOD(void, sendLocalReply,
               (Code code, absl::string_view body,
                std::function<void(ResponseHeaderMap& headers)> modify_headers,
-               const absl::optional<Grpc::Status::GrpcStatus> grpc_status,
+               const std::optional<Grpc::Status::GrpcStatus> grpc_status,
                absl::string_view details));
 
   Buffer::InstancePtr buffer_;
@@ -425,7 +474,7 @@ public:
   MOCK_METHOD(void, sendLocalReply,
               (Code code, absl::string_view body,
                const std::function<void(ResponseHeaderMap& headers)>& modify_headers,
-               bool is_head_request, const absl::optional<Grpc::Status::GrpcStatus> grpc_status,
+               bool is_head_request, const std::optional<Grpc::Status::GrpcStatus> grpc_status,
                absl::string_view details));
 
   Http::StreamDecoderFilterCallbacks* callbacks_{};
@@ -557,6 +606,7 @@ public:
   ~MockAsyncClientRequest() override;
 
   MOCK_METHOD(void, cancel, ());
+  MOCK_METHOD(OptRef<AsyncClient::RequestContext>, context, (), (const));
 
   MockAsyncClient* client_;
 };
@@ -582,7 +632,7 @@ public:
   MOCK_METHOD(StreamInfo::StreamInfo&, streamInfo, (), (override));
 
 private:
-  absl::optional<AsyncClient::StreamDestructorCallbacks> destructor_callback_;
+  std::optional<AsyncClient::StreamDestructorCallbacks> destructor_callback_;
 };
 
 class MockAsyncClientOngoingRequest : public virtual AsyncClient::OngoingRequest,
@@ -597,6 +647,12 @@ public:
 };
 
 class MockDownstreamWatermarkCallbacks : public DownstreamWatermarkCallbacks {
+public:
+  MOCK_METHOD(void, onAboveWriteBufferHighWatermark, ());
+  MOCK_METHOD(void, onBelowWriteBufferLowWatermark, ());
+};
+
+class MockUpstreamWatermarkCallbacks : public UpstreamWatermarkCallbacks {
 public:
   MOCK_METHOD(void, onAboveWriteBufferHighWatermark, ());
   MOCK_METHOD(void, onBelowWriteBufferLowWatermark, ());
@@ -630,7 +686,7 @@ public:
   MOCK_METHOD(const AccessLog::InstanceSharedPtrVector&, accessLogs, ());
   MOCK_METHOD(bool, flushAccessLogOnNewRequest, ());
   MOCK_METHOD(bool, flushAccessLogOnTunnelSuccessfullyEstablished, (), (const));
-  MOCK_METHOD(const absl::optional<std::chrono::milliseconds>&, accessLogFlushInterval, ());
+  MOCK_METHOD(const std::optional<std::chrono::milliseconds>&, accessLogFlushInterval, ());
   MOCK_METHOD(ServerConnection*, createCodec_,
               (Network::Connection&, const Buffer::Instance&, ServerConnectionCallbacks&,
                Server::OverloadManager&));
@@ -642,13 +698,13 @@ public:
   MOCK_METHOD(bool, alwaysSetRequestIdInResponse, (), (const));
   MOCK_METHOD(uint32_t, maxRequestHeadersKb, (), (const));
   MOCK_METHOD(uint32_t, maxRequestHeadersCount, (), (const));
-  MOCK_METHOD(absl::optional<std::chrono::milliseconds>, idleTimeout, (), (const));
+  MOCK_METHOD(std::optional<std::chrono::milliseconds>, idleTimeout, (), (const));
   MOCK_METHOD(bool, isRoutable, (), (const));
-  MOCK_METHOD(absl::optional<std::chrono::milliseconds>, maxConnectionDuration, (), (const));
+  MOCK_METHOD(std::optional<std::chrono::milliseconds>, maxConnectionDuration, (), (const));
   MOCK_METHOD(bool, http1SafeMaxConnectionDuration, (), (const));
-  MOCK_METHOD(absl::optional<std::chrono::milliseconds>, maxStreamDuration, (), (const));
+  MOCK_METHOD(std::optional<std::chrono::milliseconds>, maxStreamDuration, (), (const));
   MOCK_METHOD(std::chrono::milliseconds, streamIdleTimeout, (), (const));
-  MOCK_METHOD(absl::optional<std::chrono::milliseconds>, streamFlushTimeout, (), (const));
+  MOCK_METHOD(std::optional<std::chrono::milliseconds>, streamFlushTimeout, (), (const));
   MOCK_METHOD(std::chrono::milliseconds, requestTimeout, (), (const));
   MOCK_METHOD(std::chrono::milliseconds, requestHeadersTimeout, (), (const));
   MOCK_METHOD(std::chrono::milliseconds, delayedCloseTimeout, (), (const));
@@ -658,7 +714,7 @@ public:
   MOCK_METHOD(const std::string&, serverName, (), (const));
   MOCK_METHOD(HttpConnectionManagerProto::ServerHeaderTransformation, serverHeaderTransformation,
               (), (const));
-  MOCK_METHOD(const absl::optional<std::string>&, schemeToSet, (), (const));
+  MOCK_METHOD(const std::optional<std::string>&, schemeToSet, (), (const));
   MOCK_METHOD(bool, shouldSchemeMatchUpstream, (), (const));
   MOCK_METHOD(ConnectionManagerStats&, stats, ());
   MOCK_METHOD(ConnectionManagerTracingStats&, tracingStats, ());
@@ -674,10 +730,11 @@ public:
   MOCK_METHOD(Http::ForwardClientCertType, forwardClientCert, (), (const));
   MOCK_METHOD(const std::vector<Http::ClientCertDetailsType>&, setCurrentClientCertDetails, (),
               (const));
+  MOCK_METHOD(Http::ClientCertFormat, clientCertFormat, (), (const));
   MOCK_METHOD(const Matcher::MatchTreePtr<HttpMatchingData>&, forwardClientCertMatcher, (),
               (const));
   MOCK_METHOD(const Network::Address::Instance&, localAddress, ());
-  MOCK_METHOD(const absl::optional<std::string>&, userAgent, ());
+  MOCK_METHOD(const std::optional<std::string>&, userAgent, ());
   MOCK_METHOD(const Http::TracingConnectionManagerConfig*, tracingConfig, ());
   MOCK_METHOD(Tracing::TracerSharedPtr, tracer, ());
   MOCK_METHOD(ConnectionManagerListenerStats&, listenerStats, ());
@@ -687,6 +744,7 @@ public:
   MOCK_METHOD(bool, shouldNormalizePath, (), (const));
   MOCK_METHOD(bool, shouldMergeSlashes, (), (const));
   MOCK_METHOD(bool, shouldStripTrailingHostDot, (), (const));
+  MOCK_METHOD(bool, recordRouteResolutionStats, (), (const));
   MOCK_METHOD(Http::StripPortType, stripPortType, (), (const));
   MOCK_METHOD(envoy::config::core::v3::HttpProtocolOptions::HeadersWithUnderscoresAction,
               headersWithUnderscoresAction, (), (const));
@@ -718,7 +776,7 @@ public:
   std::unique_ptr<Http::InternalAddressConfig> internal_address_config_ =
       std::make_unique<AllowInternalAddressConfig>();
   std::vector<Http::EarlyHeaderMutationPtr> early_header_mutation_extensions_;
-  absl::optional<std::string> scheme_;
+  std::optional<std::string> scheme_;
   bool scheme_match_upstream_;
   absl::flat_hash_set<uint32_t> https_destination_ports_;
   absl::flat_hash_set<uint32_t> http_destination_ports_;
@@ -729,9 +787,9 @@ public:
   MockReceivedSettings();
   ~MockReceivedSettings() override = default;
 
-  MOCK_METHOD(const absl::optional<uint32_t>&, maxConcurrentStreams, (), (const));
+  MOCK_METHOD(const std::optional<uint32_t>&, maxConcurrentStreams, (), (const));
 
-  absl::optional<uint32_t> max_concurrent_streams_;
+  std::optional<uint32_t> max_concurrent_streams_;
 };
 
 } // namespace Http

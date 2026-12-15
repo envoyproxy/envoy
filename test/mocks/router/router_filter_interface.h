@@ -42,12 +42,13 @@ public:
   MOCK_METHOD(Upstream::ClusterInfoConstSharedPtr, cluster, ());
   MOCK_METHOD(FilterConfig&, config, ());
   MOCK_METHOD(TimeoutData, timeout, ());
-  MOCK_METHOD(absl::optional<std::chrono::milliseconds>, dynamicMaxStreamDuration, (), (const));
+  MOCK_METHOD(std::optional<std::chrono::milliseconds>, dynamicMaxStreamDuration, (), (const));
   MOCK_METHOD(Envoy::Http::RequestHeaderMap*, downstreamHeaders, ());
   MOCK_METHOD(Envoy::Http::RequestTrailerMap*, downstreamTrailers, ());
   MOCK_METHOD(bool, downstreamResponseStarted, (), (const));
   MOCK_METHOD(bool, downstreamEndStream, (), (const));
   MOCK_METHOD(uint32_t, attemptCount, (), (const));
+  MOCK_METHOD(bool, routeUpstreamLocalReplyThroughFilterChain, (), (const));
 
   NiceMock<Envoy::Http::MockStreamDecoderFilterCallbacks> callbacks_;
   NiceMock<Network::MockClientConnection> client_connection_;

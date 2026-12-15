@@ -3,6 +3,7 @@
 #include "envoy/common/callback.h"
 #include "envoy/upstream/load_balancer.h"
 
+#include "source/common/common/cleanup.h"
 #include "source/common/common/logger.h"
 #include "source/extensions/load_balancing_policies/dynamic_modules/lb_config.h"
 
@@ -26,7 +27,7 @@ public:
   Upstream::HostSelectionResponse chooseHost(Upstream::LoadBalancerContext* context) override;
   Upstream::HostConstSharedPtr peekAnotherHost(Upstream::LoadBalancerContext* context) override;
   OptRef<Envoy::Http::ConnectionPool::ConnectionLifetimeCallbacks> lifetimeCallbacks() override;
-  absl::optional<Upstream::SelectedPoolAndConnection>
+  std::optional<Upstream::SelectedPoolAndConnection>
   selectExistingConnection(Upstream::LoadBalancerContext* context, const Upstream::Host& host,
                            std::vector<uint8_t>& hash_key) override;
 
@@ -42,11 +43,16 @@ public:
   const Upstream::HostVector* hostsAdded() const { return hosts_added_; }
   const Upstream::HostVector* hostsRemoved() const { return hosts_removed_; }
 
+  [[nodiscard]] Cleanup setInCallbackForTest() {
+    in_callback_ = true;
+    return Cleanup([this]() { in_callback_ = false; });
+  }
+
 private:
   DynamicModuleLbConfigSharedPtr config_;
   const Upstream::PrioritySet& priority_set_;
   std::string cluster_name_;
-  envoy_dynamic_module_type_lb_module_ptr in_module_lb_;
+  envoy_dynamic_module_type_lb_module_ptr in_module_lb_{nullptr};
 
   // Handle for the member update callback registration. Automatically unregisters on destruction.
   Envoy::Common::CallbackHandlePtr member_update_cb_;
@@ -54,6 +60,9 @@ private:
   // Temporary pointers to host vectors, valid only during on_host_membership_update callback.
   const Upstream::HostVector* hosts_added_{};
   const Upstream::HostVector* hosts_removed_{};
+
+  // Guard against re-entrant calls into choose_host or membership update.
+  bool in_callback_{false};
 
   // Per-host data storage keyed by (priority, index). This is per-LB-instance (per-worker).
   absl::flat_hash_map<std::pair<uint32_t, size_t>, uintptr_t> per_host_data_;

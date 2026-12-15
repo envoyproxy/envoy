@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include "envoy/common/pure.h"
 #include "envoy/event/deferred_deletable.h"
 #include "envoy/upstream/upstream.h"
@@ -54,6 +56,9 @@ enum class DrainBehavior {
   DrainExistingNonMigratableConnections,
 };
 
+class Instance;
+using DrainConnectionsPoolPredicate = std::function<bool(Instance&)>;
+
 /**
  * An instance of a generic connection pool.
  */
@@ -88,6 +93,12 @@ public:
   virtual Upstream::HostDescriptionConstSharedPtr host() const PURE;
 
   /**
+   * @return const Network::ConnectionSocket::OptionsSharedPtr& the socket
+   * options used to configure connections in this pool.
+   */
+  virtual const Network::ConnectionSocket::OptionsSharedPtr& socketOptions() PURE;
+
+  /**
    * Creates an upstream connection, if existing connections do not meet both current and
    * anticipated load.
    *
@@ -106,6 +117,27 @@ enum class PoolFailureReason {
   // A timeout occurred while creating a new connection.
   Timeout,
 };
+
+/**
+ * The outcome of a request to open one idle connection in a pool. NotSupported is first, so a
+ * value-initialized result reads as a refusal.
+ */
+enum class OpenIdleConnectionResult {
+  // The pool does not open idle connections on request.
+  NotSupported,
+  // The pool created a new connection, which is connecting when the call returns.
+  Opened,
+  // The pool is draining for deletion or is queued for deferred deletion.
+  Draining,
+  // The per-host or the cluster connection circuit breaker is at its limit.
+  Overflow,
+  // The overload manager's connection pool load shed point refused the connection.
+  LoadShed,
+  // The pool could not create the connection.
+  ConnectionFailure,
+};
+static_assert(OpenIdleConnectionResult{} == OpenIdleConnectionResult::NotSupported,
+              "a value-initialized OpenIdleConnectionResult must be a refusal");
 
 } // namespace ConnectionPool
 } // namespace Envoy

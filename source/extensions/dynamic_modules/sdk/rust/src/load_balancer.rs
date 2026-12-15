@@ -1,9 +1,12 @@
 use crate::{
   abi,
+  bytes_to_module_buffer,
   drop_wrapped_c_void_ptr,
+  ffi_export,
   str_to_module_buffer,
   strs_to_module_buffers,
   wrap_into_c_void_ptr,
+  EnvoyBuffer,
   EnvoyCounterId,
   EnvoyCounterVecId,
   EnvoyGaugeId,
@@ -12,6 +15,7 @@ use crate::{
   EnvoyHistogramVecId,
   NEW_LOAD_BALANCER_CONFIG_FUNCTION,
 };
+#[cfg(any(test, feature = "mock"))]
 use mockall::*;
 use std::sync::Arc;
 
@@ -20,10 +24,10 @@ use std::sync::Arc;
 /// This trait provides access to both cluster/host information and request context.
 /// The cluster/host methods are always available, while the context methods are only
 /// valid during the [`LoadBalancer::choose_host`] callback.
-#[automock]
+#[cfg_attr(any(test, feature = "mock"), automock)]
 pub trait EnvoyLoadBalancer {
-  /// Returns the cluster name.
-  fn get_cluster_name(&self) -> String;
+  /// Returns the cluster name, or `None` if the name is empty.
+  fn get_cluster_name<'a>(&'a self) -> Option<EnvoyBuffer<'a>>;
 
   /// Returns the number of all hosts at a given priority.
   fn get_hosts_count(&self, priority: u32) -> usize;
@@ -38,10 +42,21 @@ pub trait EnvoyLoadBalancer {
   fn get_priority_set_size(&self) -> usize;
 
   /// Returns the address of a healthy host by index at a given priority.
-  fn get_healthy_host_address(&self, priority: u32, index: usize) -> Option<String>;
+  fn get_healthy_host_address<'a>(&'a self, priority: u32, index: usize)
+    -> Option<EnvoyBuffer<'a>>;
 
   /// Returns the weight of a healthy host by index at a given priority.
   fn get_healthy_host_weight(&self, priority: u32, index: usize) -> u32;
+
+  /// Returns the value of a per-host stat for a host by index within the healthy hosts at a given
+  /// priority, the index space of `HostSelection::index`. Returns 0 when the priority or index is
+  /// out of range, which reads the same as a stat of 0.
+  fn get_healthy_host_stat(
+    &self,
+    priority: u32,
+    index: usize,
+    stat: abi::envoy_dynamic_module_type_host_stat,
+  ) -> u64;
 
   /// Returns the health status of a host by index within all hosts at a given priority.
   fn get_host_health(
@@ -51,8 +66,8 @@ pub trait EnvoyLoadBalancer {
   ) -> abi::envoy_dynamic_module_type_host_health;
 
   /// Looks up a host by its address string across all priorities and returns its health status.
-  /// This provides O(1) lookup by address using the cross-priority host map, instead of requiring
-  /// iteration through all hosts by index.
+  /// This uses the cross-priority host map internally instead of requiring iteration through all
+  /// hosts by index.
   ///
   /// The address must match the format "ip:port" (e.g., "10.0.0.1:8080").
   fn get_host_health_by_address(
@@ -61,7 +76,7 @@ pub trait EnvoyLoadBalancer {
   ) -> Option<abi::envoy_dynamic_module_type_host_health>;
 
   /// Returns the address of a host by index within all hosts at a given priority.
-  fn get_host_address(&self, priority: u32, index: usize) -> Option<String>;
+  fn get_host_address<'a>(&'a self, priority: u32, index: usize) -> Option<EnvoyBuffer<'a>>;
 
   /// Returns the weight of a host by index within all hosts at a given priority.
   fn get_host_weight(&self, priority: u32, index: usize) -> u32;
@@ -77,7 +92,11 @@ pub trait EnvoyLoadBalancer {
 
   /// Returns the locality information (region, zone, sub_zone) for a host by index within all
   /// hosts at a given priority. This enables zone-aware and locality-aware load balancing.
-  fn get_host_locality(&self, priority: u32, index: usize) -> Option<(String, String, String)>;
+  fn get_host_locality<'a>(
+    &'a self,
+    priority: u32,
+    index: usize,
+  ) -> Option<(EnvoyBuffer<'a>, EnvoyBuffer<'a>, EnvoyBuffer<'a>)>;
 
   /// Stores an opaque value on a host identified by priority and index. This data is stored per
   /// load balancer instance (per worker thread) and can be used for per-host state such as moving
@@ -164,15 +183,23 @@ pub trait EnvoyLoadBalancer {
   /// Only valid during choose_host callback.
   fn context_get_downstream_headers_size(&self) -> usize;
 
-  /// Returns all downstream request headers as a vector of (key, value) pairs.
+  /// Returns all downstream request headers as a vector of borrowed (key, value) pairs.
+  ///
+  /// Returns an empty vector if no headers are available.
   /// Only valid during choose_host callback.
-  fn context_get_downstream_headers(&self) -> Option<Vec<(String, String)>>;
+  fn context_get_downstream_headers<'a>(&'a self) -> Vec<(EnvoyBuffer<'a>, EnvoyBuffer<'a>)>;
 
   /// Returns a downstream request header value by key and index.
-  /// Since a header can have multiple values, the index is used to get the specific value.
-  /// Returns the value and optionally the total number of values for the key.
+  ///
+  /// Since a header key can have multiple values, the `index` parameter selects a specific value.
+  /// Returns `Some((value, total_count))` where `total_count` is the number of values for the key,
+  /// or `None` if the header was not found at the given index.
   /// Only valid during choose_host callback.
-  fn context_get_downstream_header(&self, key: &str, index: usize) -> Option<(String, usize)>;
+  fn context_get_downstream_header<'a>(
+    &'a self,
+    key: &str,
+    index: usize,
+  ) -> Option<(EnvoyBuffer<'a>, usize)>;
 
   /// Returns the maximum number of times host selection should be retried if the chosen host
   /// is rejected by [`context_should_select_another_host`]. Built-in load balancers use this
@@ -191,7 +218,7 @@ pub trait EnvoyLoadBalancer {
   /// Returns `Some((address, strict))` if an override host is set, `None` otherwise. When
   /// `strict` is true, the load balancer should return no host if the override is not valid.
   /// Only valid during choose_host callback.
-  fn context_get_override_host(&self) -> Option<(String, bool)>;
+  fn context_get_override_host<'a>(&'a self) -> Option<(EnvoyBuffer<'a>, bool)>;
 }
 
 /// Implementation of EnvoyLoadBalancer that calls into the Envoy ABI.
@@ -214,7 +241,7 @@ impl EnvoyLoadBalancerImpl {
 }
 
 impl EnvoyLoadBalancer for EnvoyLoadBalancerImpl {
-  fn get_cluster_name(&self) -> String {
+  fn get_cluster_name(&self) -> Option<EnvoyBuffer<'_>> {
     let mut result = abi::envoy_dynamic_module_type_envoy_buffer {
       ptr: std::ptr::null(),
       length: 0,
@@ -222,13 +249,12 @@ impl EnvoyLoadBalancer for EnvoyLoadBalancerImpl {
     unsafe {
       abi::envoy_dynamic_module_callback_lb_get_cluster_name(self.lb_ptr, &mut result);
       if !result.ptr.is_null() && result.length > 0 {
-        std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-          result.ptr as *const _,
+        Some(EnvoyBuffer::new_from_raw(
+          result.ptr as *const u8,
           result.length,
         ))
-        .to_string()
       } else {
-        String::new()
+        None
       }
     }
   }
@@ -249,7 +275,7 @@ impl EnvoyLoadBalancer for EnvoyLoadBalancerImpl {
     unsafe { abi::envoy_dynamic_module_callback_lb_get_priority_set_size(self.lb_ptr) }
   }
 
-  fn get_healthy_host_address(&self, priority: u32, index: usize) -> Option<String> {
+  fn get_healthy_host_address(&self, priority: u32, index: usize) -> Option<EnvoyBuffer<'_>> {
     let mut result = abi::envoy_dynamic_module_type_envoy_buffer {
       ptr: std::ptr::null(),
       length: 0,
@@ -263,15 +289,7 @@ impl EnvoyLoadBalancer for EnvoyLoadBalancerImpl {
       )
     };
     if found && !result.ptr.is_null() && result.length > 0 {
-      unsafe {
-        Some(
-          std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-            result.ptr as *const _,
-            result.length,
-          ))
-          .to_string(),
-        )
-      }
+      Some(unsafe { EnvoyBuffer::new_from_raw(result.ptr as *const u8, result.length) })
     } else {
       None
     }
@@ -280,6 +298,22 @@ impl EnvoyLoadBalancer for EnvoyLoadBalancerImpl {
   fn get_healthy_host_weight(&self, priority: u32, index: usize) -> u32 {
     unsafe {
       abi::envoy_dynamic_module_callback_lb_get_healthy_host_weight(self.lb_ptr, priority, index)
+    }
+  }
+
+  fn get_healthy_host_stat(
+    &self,
+    priority: u32,
+    index: usize,
+    stat: abi::envoy_dynamic_module_type_host_stat,
+  ) -> u64 {
+    unsafe {
+      abi::envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+        self.lb_ptr,
+        priority,
+        index,
+        stat,
+      )
     }
   }
 
@@ -315,7 +349,7 @@ impl EnvoyLoadBalancer for EnvoyLoadBalancerImpl {
     }
   }
 
-  fn get_host_address(&self, priority: u32, index: usize) -> Option<String> {
+  fn get_host_address(&self, priority: u32, index: usize) -> Option<EnvoyBuffer<'_>> {
     let mut result = abi::envoy_dynamic_module_type_envoy_buffer {
       ptr: std::ptr::null(),
       length: 0,
@@ -329,15 +363,7 @@ impl EnvoyLoadBalancer for EnvoyLoadBalancerImpl {
       )
     };
     if found && !result.ptr.is_null() && result.length > 0 {
-      unsafe {
-        Some(
-          std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-            result.ptr as *const _,
-            result.length,
-          ))
-          .to_string(),
-        )
-      }
+      Some(unsafe { EnvoyBuffer::new_from_raw(result.ptr as *const u8, result.length) })
     } else {
       None
     }
@@ -358,7 +384,11 @@ impl EnvoyLoadBalancer for EnvoyLoadBalancerImpl {
     }
   }
 
-  fn get_host_locality(&self, priority: u32, index: usize) -> Option<(String, String, String)> {
+  fn get_host_locality(
+    &self,
+    priority: u32,
+    index: usize,
+  ) -> Option<(EnvoyBuffer<'_>, EnvoyBuffer<'_>, EnvoyBuffer<'_>)> {
     let mut region = abi::envoy_dynamic_module_type_envoy_buffer {
       ptr: std::ptr::null(),
       length: 0,
@@ -381,38 +411,16 @@ impl EnvoyLoadBalancer for EnvoyLoadBalancerImpl {
         &mut sub_zone,
       )
     };
-    if !found {
-      return None;
-    }
-    unsafe {
-      let region_str = if !region.ptr.is_null() && region.length > 0 {
-        std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-          region.ptr as *const _,
-          region.length,
-        ))
-        .to_string()
-      } else {
-        String::new()
-      };
-      let zone_str = if !zone.ptr.is_null() && zone.length > 0 {
-        std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-          zone.ptr as *const _,
-          zone.length,
-        ))
-        .to_string()
-      } else {
-        String::new()
-      };
-      let sub_zone_str = if !sub_zone.ptr.is_null() && sub_zone.length > 0 {
-        std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-          sub_zone.ptr as *const _,
-          sub_zone.length,
-        ))
-        .to_string()
-      } else {
-        String::new()
-      };
-      Some((region_str, zone_str, sub_zone_str))
+    if found {
+      Some(unsafe {
+        (
+          EnvoyBuffer::new_from_raw(region.ptr as *const u8, region.length),
+          EnvoyBuffer::new_from_raw(zone.ptr as *const u8, zone.length),
+          EnvoyBuffer::new_from_raw(sub_zone.ptr as *const u8, sub_zone.length),
+        )
+      })
+    } else {
+      None
     }
   }
 
@@ -466,11 +474,8 @@ impl EnvoyLoadBalancer for EnvoyLoadBalancerImpl {
     if found && !result.ptr.is_null() && result.length > 0 {
       unsafe {
         Some(
-          std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-            result.ptr as *const _,
-            result.length,
-          ))
-          .to_string(),
+          crate::ffi_helpers::str_lossy_from_raw(result.ptr as *const u8, result.length)
+            .into_owned(),
         )
       }
     } else {
@@ -580,11 +585,8 @@ impl EnvoyLoadBalancer for EnvoyLoadBalancerImpl {
     if found && !result.ptr.is_null() && result.length > 0 {
       unsafe {
         Some(
-          std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-            result.ptr as *const _,
-            result.length,
-          ))
-          .to_string(),
+          crate::ffi_helpers::str_lossy_from_raw(result.ptr as *const u8, result.length)
+            .into_owned(),
         )
       }
     } else {
@@ -617,11 +619,7 @@ impl EnvoyLoadBalancer for EnvoyLoadBalancerImpl {
     };
     if found && !result.ptr.is_null() && result.length > 0 {
       Some(unsafe {
-        std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-          result.ptr as *const _,
-          result.length,
-        ))
-        .to_string()
+        crate::ffi_helpers::str_lossy_from_raw(result.ptr as *const u8, result.length).into_owned()
       })
     } else {
       None
@@ -656,54 +654,26 @@ impl EnvoyLoadBalancer for EnvoyLoadBalancerImpl {
     }
   }
 
-  fn context_get_downstream_headers(&self) -> Option<Vec<(String, String)>> {
+  fn context_get_downstream_headers(&self) -> Vec<(EnvoyBuffer<'_>, EnvoyBuffer<'_>)> {
     if self.context_ptr.is_null() {
-      return None;
+      return Vec::default();
     }
-    let size = self.context_get_downstream_headers_size();
-    if size == 0 {
-      return Some(Vec::new());
-    }
-    let mut headers = vec![
-      abi::envoy_dynamic_module_type_envoy_http_header {
-        key_ptr: std::ptr::null(),
-        key_length: 0,
-        value_ptr: std::ptr::null(),
-        value_length: 0,
-      };
-      size
-    ];
-    let success = unsafe {
-      abi::envoy_dynamic_module_callback_lb_context_get_downstream_headers(
-        self.context_ptr,
-        headers.as_mut_ptr(),
-      )
-    };
-    if !success {
-      return None;
-    }
-    Some(
-      headers
-        .iter()
-        .map(|h| unsafe {
-          (
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-              h.key_ptr as *const _,
-              h.key_length,
-            ))
-            .to_string(),
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-              h.value_ptr as *const _,
-              h.value_length,
-            ))
-            .to_string(),
-          )
-        })
-        .collect(),
+    crate::utility::collect_headers(
+      || self.context_get_downstream_headers_size(),
+      |headers| unsafe {
+        abi::envoy_dynamic_module_callback_lb_context_get_downstream_headers(
+          self.context_ptr,
+          headers,
+        )
+      },
     )
   }
 
-  fn context_get_downstream_header(&self, key: &str, index: usize) -> Option<(String, usize)> {
+  fn context_get_downstream_header(
+    &self,
+    key: &str,
+    index: usize,
+  ) -> Option<(EnvoyBuffer<'_>, usize)> {
     if self.context_ptr.is_null() {
       return None;
     }
@@ -726,16 +696,10 @@ impl EnvoyLoadBalancer for EnvoyLoadBalancerImpl {
       )
     };
     if found {
-      unsafe {
-        Some((
-          std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-            result.ptr as *const _,
-            result.length,
-          ))
-          .to_string(),
-          count,
-        ))
-      }
+      Some((
+        unsafe { EnvoyBuffer::new_from_raw(result.ptr as *const u8, result.length) },
+        count,
+      ))
     } else {
       None
     }
@@ -764,7 +728,7 @@ impl EnvoyLoadBalancer for EnvoyLoadBalancerImpl {
     }
   }
 
-  fn context_get_override_host(&self) -> Option<(String, bool)> {
+  fn context_get_override_host(&self) -> Option<(EnvoyBuffer<'_>, bool)> {
     if self.context_ptr.is_null() {
       return None;
     }
@@ -781,18 +745,32 @@ impl EnvoyLoadBalancer for EnvoyLoadBalancerImpl {
       )
     };
     if found {
-      unsafe {
-        Some((
-          std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-            address.ptr as *const _,
-            address.length,
-          ))
-          .to_string(),
-          strict,
-        ))
-      }
+      Some((
+        unsafe { EnvoyBuffer::new_from_raw(address.ptr as *const u8, address.length) },
+        strict,
+      ))
     } else {
       None
+    }
+  }
+}
+
+/// The initialization mode for [`EnvoyLbConfig::schedule_on_server_initialized`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InitMode {
+  /// Initialization finishes synchronously inline with on_server_initialized.
+  /// Dynamic clusters unblock warming immediately when the hook returns.
+  Inline,
+  /// Initialization is pending asynchronous completion. Dynamic clusters hold warming
+  /// (`warming_state = 1`) until [`EnvoyLbConfig::signal_init_complete`] is called.
+  AsyncPending,
+}
+
+impl From<InitMode> for abi::envoy_dynamic_module_type_lb_config_init_mode {
+  fn from(mode: InitMode) -> Self {
+    match mode {
+      InitMode::Inline => abi::envoy_dynamic_module_type_lb_config_init_mode::Inline,
+      InitMode::AsyncPending => abi::envoy_dynamic_module_type_lb_config_init_mode::AsyncPending,
     }
   }
 }
@@ -800,10 +778,13 @@ impl EnvoyLoadBalancer for EnvoyLoadBalancerImpl {
 /// Trait for defining and recording custom metrics for load balancer modules.
 ///
 /// An implementation of this trait is passed to the user's config creation function for defining
-/// metrics. It can also be stored by the user and used at runtime (e.g., during host selection)
-/// to record metric values. The raw pointer is safe to store and use from any thread because the
-/// underlying C++ `DynamicModuleLbConfig` is thread-safe for metric operations.
-#[automock]
+/// metrics. It can also be stored by the user and used at runtime, such as during host
+/// selection, to record metric values from any thread, since the underlying C++
+/// `DynamicModuleLbConfig` is thread-safe for metric operations. The callout, timer,
+/// `schedule_on_server_initialized`, and `signal_init_complete` methods must run on the main
+/// thread. Elsewhere a debug build aborts and other builds refuse the call. Load balancer configs
+/// do not provide a worker-to-main thread scheduler yet.
+#[cfg_attr(any(test, feature = "mock"), automock)]
 #[allow(clippy::needless_lifetimes)]
 pub trait EnvoyLbConfig: Send + Sync {
   // -------------------------------------------------------------------------
@@ -820,7 +801,7 @@ pub trait EnvoyLbConfig: Send + Sync {
   fn define_counter_vec<'a>(
     &self,
     name: &str,
-    labels: &[&'a str],
+    label_names: &[&'a str],
   ) -> Result<EnvoyCounterVecId, abi::envoy_dynamic_module_type_metrics_result>;
 
   /// Define a new gauge with the given name and no labels.
@@ -833,7 +814,7 @@ pub trait EnvoyLbConfig: Send + Sync {
   fn define_gauge_vec<'a>(
     &self,
     name: &str,
-    labels: &[&'a str],
+    label_names: &[&'a str],
   ) -> Result<EnvoyGaugeVecId, abi::envoy_dynamic_module_type_metrics_result>;
 
   /// Define a new histogram with the given name and no labels.
@@ -846,7 +827,7 @@ pub trait EnvoyLbConfig: Send + Sync {
   fn define_histogram_vec<'a>(
     &self,
     name: &str,
-    labels: &[&'a str],
+    label_names: &[&'a str],
   ) -> Result<EnvoyHistogramVecId, abi::envoy_dynamic_module_type_metrics_result>;
 
   // -------------------------------------------------------------------------
@@ -864,7 +845,7 @@ pub trait EnvoyLbConfig: Send + Sync {
   fn increment_counter_vec<'a>(
     &self,
     id: EnvoyCounterVecId,
-    labels: &[&'a str],
+    label_values: &[&'a str],
     value: u64,
   ) -> Result<(), abi::envoy_dynamic_module_type_metrics_result>;
 
@@ -879,7 +860,7 @@ pub trait EnvoyLbConfig: Send + Sync {
   fn set_gauge_vec<'a>(
     &self,
     id: EnvoyGaugeVecId,
-    labels: &[&'a str],
+    label_values: &[&'a str],
     value: u64,
   ) -> Result<(), abi::envoy_dynamic_module_type_metrics_result>;
 
@@ -894,7 +875,7 @@ pub trait EnvoyLbConfig: Send + Sync {
   fn increase_gauge_vec<'a>(
     &self,
     id: EnvoyGaugeVecId,
-    labels: &[&'a str],
+    label_values: &[&'a str],
     value: u64,
   ) -> Result<(), abi::envoy_dynamic_module_type_metrics_result>;
 
@@ -909,7 +890,7 @@ pub trait EnvoyLbConfig: Send + Sync {
   fn decrease_gauge_vec<'a>(
     &self,
     id: EnvoyGaugeVecId,
-    labels: &[&'a str],
+    label_values: &[&'a str],
     value: u64,
   ) -> Result<(), abi::envoy_dynamic_module_type_metrics_result>;
 
@@ -924,14 +905,82 @@ pub trait EnvoyLbConfig: Send + Sync {
   fn record_histogram_value_vec<'a>(
     &self,
     id: EnvoyHistogramVecId,
-    labels: &[&'a str],
+    label_values: &[&'a str],
     value: u64,
   ) -> Result<(), abi::envoy_dynamic_module_type_metrics_result>;
+
+  /// Main-thread HTTP callout. Requires `:method`, `:path`, and `host`.
+  /// The callout id is valid only on `Success`; otherwise it is `0`.
+  /// Delivers the response even when `on_http_callout_done` keeps its empty default.
+  /// Off the main thread a debug build aborts, and other builds return `CannotCreateRequest`.
+  /// Returns `ClusterNotFound` before the server init manager starts after initial cluster warm-up.
+  /// Setting `timeout_milliseconds: 0` sets no timeout of its own. Callouts in flight when the
+  /// configuration is destroyed are cancelled without calling `on_http_callout_done`.
+  /// A callout to a cluster that uses this load balancer can run its `choose_host` before
+  /// returning, so locks must not be held across this call that `choose_host` takes. A callout
+  /// to a new cluster's own name before it is active returns `ClusterNotFound`, and on an
+  /// in-place update reaches the version it replaces, which can reset the callout when the update
+  /// lands.
+  fn send_http_callout<'a>(
+    &self,
+    cluster_name: &'a str,
+    headers: &[(&'a str, &'a [u8])],
+    body: Option<&'a [u8]>,
+    timeout_milliseconds: u64,
+  ) -> (abi::envoy_dynamic_module_type_http_callout_init_result, u64);
+
+  /// Arms a main-thread timer that calls [`LoadBalancerConfig::on_timer`] and re-arms until
+  /// [`EnvoyLbConfig::disable_timer`]. Must be called on the main thread.
+  /// Off the main thread a debug build aborts, and other builds do nothing.
+  /// An interval of 0 re-arms at zero, firing on every main loop iteration.
+  /// Timers outlive a cluster update until all in-flight connections and requests on that cluster
+  /// version end. Fires even when `on_timer` keeps its default empty implementation.
+  fn enable_timer(&self, interval_milliseconds: u64);
+
+  /// Stops the timer. Main thread. Off the main thread a debug build aborts, and other builds do
+  /// nothing.
+  fn disable_timer(&self);
+
+  /// Opts in to [`LoadBalancerConfig::on_server_initialized`]. Call from config creation.
+  ///
+  /// Only a cluster's own direct load balancing policy holds cluster warming. Configurations
+  /// built before the server init manager starts (including the initial CDS response) never hold
+  /// cluster warming, and nested policies (such as under subset) run inline without holding
+  /// warming.
+  ///
+  /// In [`InitMode::Inline`] mode, dynamic clusters unblock warming when the hook returns.
+  /// In [`InitMode::AsyncPending`] mode, dynamic clusters hold warming until
+  /// [`EnvoyLbConfig::signal_init_complete`] is called. Envoy does not time out the wait.
+  ///
+  /// Must be called on the main thread; off the main thread a debug build aborts. Returns
+  /// `true` if scheduled, or `false` if called after config creation, off the main thread in
+  /// release builds, for an unknown mode, or when the hook is not implemented.
+  fn schedule_on_server_initialized(&self, mode: InitMode) -> bool;
+
+  /// Signals that the module's initial routing state is ready.
+  ///
+  /// For dynamic clusters in [`InitMode::AsyncPending`], this unblocks cluster warming in a
+  /// posted event. Envoy never times the hold out, and under ADS it also pauses CDS; a module
+  /// should bound the wait with its own timer and decide whether to signal or keep warming.
+  ///
+  /// Calling this before the hook runs returns `true` and records the signal for when it runs,
+  /// even where warming is not held. Calling this on configurations built before the server init
+  /// manager starts, or when mode is Inline, returns `false`.
+  ///
+  /// Must be called on the main thread; off the main thread a debug build aborts, and other
+  /// builds return `false`.
+  fn signal_init_complete(&self) -> bool;
 }
 
 /// Implementation of [`EnvoyLbConfig`] that calls into the Envoy ABI.
 pub struct EnvoyLbConfigImpl {
   raw: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+}
+
+impl EnvoyLbConfigImpl {
+  pub(crate) fn new(raw: abi::envoy_dynamic_module_type_lb_config_envoy_ptr) -> Self {
+    Self { raw }
+  }
 }
 
 // The raw pointer references C++ DynamicModuleLbConfig which is safe for metric operations
@@ -971,16 +1020,16 @@ impl EnvoyLbConfig for EnvoyLbConfigImpl {
   fn define_counter_vec(
     &self,
     name: &str,
-    labels: &[&str],
+    label_names: &[&str],
   ) -> Result<EnvoyCounterVecId, abi::envoy_dynamic_module_type_metrics_result> {
-    let mut label_bufs = strs_to_module_buffers(labels);
+    let mut label_names = strs_to_module_buffers(label_names);
     let mut id: usize = 0;
     Result::from(unsafe {
       abi::envoy_dynamic_module_callback_lb_config_define_counter(
         self.raw,
         str_to_module_buffer(name),
-        label_bufs.as_mut_ptr(),
-        labels.len(),
+        label_names.as_mut_ptr(),
+        label_names.len(),
         &mut id,
       )
     })?;
@@ -1007,16 +1056,16 @@ impl EnvoyLbConfig for EnvoyLbConfigImpl {
   fn define_gauge_vec(
     &self,
     name: &str,
-    labels: &[&str],
+    label_names: &[&str],
   ) -> Result<EnvoyGaugeVecId, abi::envoy_dynamic_module_type_metrics_result> {
-    let mut label_bufs = strs_to_module_buffers(labels);
+    let mut label_names = strs_to_module_buffers(label_names);
     let mut id: usize = 0;
     Result::from(unsafe {
       abi::envoy_dynamic_module_callback_lb_config_define_gauge(
         self.raw,
         str_to_module_buffer(name),
-        label_bufs.as_mut_ptr(),
-        labels.len(),
+        label_names.as_mut_ptr(),
+        label_names.len(),
         &mut id,
       )
     })?;
@@ -1043,16 +1092,16 @@ impl EnvoyLbConfig for EnvoyLbConfigImpl {
   fn define_histogram_vec(
     &self,
     name: &str,
-    labels: &[&str],
+    label_names: &[&str],
   ) -> Result<EnvoyHistogramVecId, abi::envoy_dynamic_module_type_metrics_result> {
-    let mut label_bufs = strs_to_module_buffers(labels);
+    let mut label_names = strs_to_module_buffers(label_names);
     let mut id: usize = 0;
     Result::from(unsafe {
       abi::envoy_dynamic_module_callback_lb_config_define_histogram(
         self.raw,
         str_to_module_buffer(name),
-        label_bufs.as_mut_ptr(),
-        labels.len(),
+        label_names.as_mut_ptr(),
+        label_names.len(),
         &mut id,
       )
     })?;
@@ -1079,17 +1128,17 @@ impl EnvoyLbConfig for EnvoyLbConfigImpl {
   fn increment_counter_vec(
     &self,
     id: EnvoyCounterVecId,
-    labels: &[&str],
+    label_values: &[&str],
     value: u64,
   ) -> Result<(), abi::envoy_dynamic_module_type_metrics_result> {
     let EnvoyCounterVecId(id) = id;
-    let mut label_bufs = strs_to_module_buffers(labels);
+    let mut label_values = strs_to_module_buffers(label_values);
     metric_result_to_rust(unsafe {
       abi::envoy_dynamic_module_callback_lb_config_increment_counter(
         self.raw,
         id,
-        label_bufs.as_mut_ptr(),
-        labels.len(),
+        label_values.as_mut_ptr(),
+        label_values.len(),
         value,
       )
     })
@@ -1115,17 +1164,17 @@ impl EnvoyLbConfig for EnvoyLbConfigImpl {
   fn set_gauge_vec(
     &self,
     id: EnvoyGaugeVecId,
-    labels: &[&str],
+    label_values: &[&str],
     value: u64,
   ) -> Result<(), abi::envoy_dynamic_module_type_metrics_result> {
     let EnvoyGaugeVecId(id) = id;
-    let mut label_bufs = strs_to_module_buffers(labels);
+    let mut label_values = strs_to_module_buffers(label_values);
     metric_result_to_rust(unsafe {
       abi::envoy_dynamic_module_callback_lb_config_set_gauge(
         self.raw,
         id,
-        label_bufs.as_mut_ptr(),
-        labels.len(),
+        label_values.as_mut_ptr(),
+        label_values.len(),
         value,
       )
     })
@@ -1151,17 +1200,17 @@ impl EnvoyLbConfig for EnvoyLbConfigImpl {
   fn increase_gauge_vec(
     &self,
     id: EnvoyGaugeVecId,
-    labels: &[&str],
+    label_values: &[&str],
     value: u64,
   ) -> Result<(), abi::envoy_dynamic_module_type_metrics_result> {
     let EnvoyGaugeVecId(id) = id;
-    let mut label_bufs = strs_to_module_buffers(labels);
+    let mut label_values = strs_to_module_buffers(label_values);
     metric_result_to_rust(unsafe {
       abi::envoy_dynamic_module_callback_lb_config_increment_gauge(
         self.raw,
         id,
-        label_bufs.as_mut_ptr(),
-        labels.len(),
+        label_values.as_mut_ptr(),
+        label_values.len(),
         value,
       )
     })
@@ -1187,17 +1236,17 @@ impl EnvoyLbConfig for EnvoyLbConfigImpl {
   fn decrease_gauge_vec(
     &self,
     id: EnvoyGaugeVecId,
-    labels: &[&str],
+    label_values: &[&str],
     value: u64,
   ) -> Result<(), abi::envoy_dynamic_module_type_metrics_result> {
     let EnvoyGaugeVecId(id) = id;
-    let mut label_bufs = strs_to_module_buffers(labels);
+    let mut label_values = strs_to_module_buffers(label_values);
     metric_result_to_rust(unsafe {
       abi::envoy_dynamic_module_callback_lb_config_decrement_gauge(
         self.raw,
         id,
-        label_bufs.as_mut_ptr(),
-        labels.len(),
+        label_values.as_mut_ptr(),
+        label_values.len(),
         value,
       )
     })
@@ -1223,20 +1272,84 @@ impl EnvoyLbConfig for EnvoyLbConfigImpl {
   fn record_histogram_value_vec(
     &self,
     id: EnvoyHistogramVecId,
-    labels: &[&str],
+    label_values: &[&str],
     value: u64,
   ) -> Result<(), abi::envoy_dynamic_module_type_metrics_result> {
     let EnvoyHistogramVecId(id) = id;
-    let mut label_bufs = strs_to_module_buffers(labels);
+    let mut label_values = strs_to_module_buffers(label_values);
     metric_result_to_rust(unsafe {
       abi::envoy_dynamic_module_callback_lb_config_record_histogram_value(
         self.raw,
         id,
-        label_bufs.as_mut_ptr(),
-        labels.len(),
+        label_values.as_mut_ptr(),
+        label_values.len(),
         value,
       )
     })
+  }
+
+  fn send_http_callout<'a>(
+    &self,
+    cluster_name: &'a str,
+    headers: &[(&'a str, &'a [u8])],
+    body: Option<&'a [u8]>,
+    timeout_milliseconds: u64,
+  ) -> (abi::envoy_dynamic_module_type_http_callout_init_result, u64) {
+    let module_headers: Vec<abi::envoy_dynamic_module_type_module_http_header> = headers
+      .iter()
+      .map(|(k, v)| abi::envoy_dynamic_module_type_module_http_header {
+        key_ptr: k.as_ptr() as *const _,
+        key_length: k.len(),
+        value_ptr: v.as_ptr() as *const _,
+        value_length: v.len(),
+      })
+      .collect();
+
+    let mut callout_id: u64 = 0;
+
+    let result = unsafe {
+      abi::envoy_dynamic_module_callback_lb_config_http_callout(
+        self.raw,
+        &mut callout_id as *mut u64,
+        str_to_module_buffer(cluster_name),
+        module_headers.as_ptr() as *mut _,
+        module_headers.len(),
+        body.map_or(
+          abi::envoy_dynamic_module_type_module_buffer {
+            ptr: std::ptr::null(),
+            length: 0,
+          },
+          bytes_to_module_buffer,
+        ),
+        timeout_milliseconds,
+      )
+    };
+    (result, callout_id)
+  }
+
+  fn enable_timer(&self, interval_milliseconds: u64) {
+    unsafe {
+      abi::envoy_dynamic_module_callback_lb_config_enable_timer(self.raw, interval_milliseconds);
+    }
+  }
+
+  fn disable_timer(&self) {
+    unsafe {
+      abi::envoy_dynamic_module_callback_lb_config_disable_timer(self.raw);
+    }
+  }
+
+  fn schedule_on_server_initialized(&self, mode: InitMode) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
+        self.raw,
+        mode.into(),
+      )
+    }
+  }
+
+  fn signal_init_complete(&self) -> bool {
+    unsafe { abi::envoy_dynamic_module_callback_lb_config_signal_init_complete(self.raw) }
   }
 }
 
@@ -1250,6 +1363,36 @@ pub trait LoadBalancerConfig: Sync {
   /// This is called once per worker thread when the thread is initialized.
   /// The `envoy_lb` provides access to cluster information (context methods are not available).
   fn new_load_balancer(&self, envoy_lb: &dyn EnvoyLoadBalancer) -> Box<dyn LoadBalancer>;
+
+  /// Main-thread HTTP callout result. Default is a no-op.
+  /// If a timeout or connection failure occurs before upstream response headers arrive, Envoy
+  /// generates a local reply: `result` is `Success` with an HTTP status indicating the error
+  /// (504 for request timeout, 503 for connection failure or no healthy hosts).
+  fn on_http_callout_done(
+    &self,
+    _envoy_config: &dyn EnvoyLbConfig,
+    _callout_id: u64,
+    _result: abi::envoy_dynamic_module_type_http_callout_result,
+    _response_headers: Option<&[(EnvoyBuffer, EnvoyBuffer)]>,
+    _response_body: Option<&[EnvoyBuffer]>,
+  ) {
+  }
+
+  /// Main-thread timer fire. Default is a no-op.
+  fn on_timer(&self, _envoy_config: &dyn EnvoyLbConfig) {}
+
+  /// Called at most once on the main thread, and only if
+  /// [`EnvoyLbConfig::schedule_on_server_initialized`] ran during config creation.
+  ///
+  /// When configured directly as a cluster's own policy added after startup, this runs once the
+  /// cluster's init manager starts (for EDS, after the first endpoint assignment or fetch timeout).
+  /// In [`InitMode::AsyncPending`] mode, cluster warming is held until
+  /// [`EnvoyLbConfig::signal_init_complete`] is called.
+  ///
+  /// Warming is never held for configurations built before the server's init manager starts
+  /// (including initial CDS responses) or for nested policies (such as under subset), which run
+  /// inline during configuration. Default is a no-op.
+  fn on_server_initialized(&self, _envoy_config: &dyn EnvoyLbConfig) {}
 }
 
 /// Represents the result of a host selection decision, containing the priority level
@@ -1307,116 +1450,210 @@ pub trait LoadBalancer {
   }
 }
 
-/// # Safety
-///
-/// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
-/// by the Envoy dynamic module ABI.
-#[no_mangle]
-pub unsafe extern "C" fn envoy_dynamic_module_on_lb_config_new(
-  lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
-  name: abi::envoy_dynamic_module_type_envoy_buffer,
-  config: abi::envoy_dynamic_module_type_envoy_buffer,
-) -> abi::envoy_dynamic_module_type_lb_config_module_ptr {
-  let name_str = std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-    name.ptr as *const _,
-    name.length,
-  ));
-  let config_slice = std::slice::from_raw_parts(config.ptr as *const _, config.length);
-  let new_config_fn = NEW_LOAD_BALANCER_CONFIG_FUNCTION
-    .get()
-    .expect("NEW_LOAD_BALANCER_CONFIG_FUNCTION must be set");
-  let envoy_lb_config: Arc<dyn EnvoyLbConfig> = Arc::new(EnvoyLbConfigImpl {
-    raw: lb_config_envoy_ptr,
-  });
-  match new_config_fn(name_str, config_slice, envoy_lb_config) {
-    Some(config) => wrap_into_c_void_ptr!(config),
-    None => std::ptr::null(),
+ffi_export! {
+  /// # Safety
+  ///
+  /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
+  /// by the Envoy dynamic module ABI.
+  unsafe fn envoy_dynamic_module_on_lb_config_new(
+    lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+    name: abi::envoy_dynamic_module_type_envoy_buffer,
+    config: abi::envoy_dynamic_module_type_envoy_buffer,
+  ) -> abi::envoy_dynamic_module_type_lb_config_module_ptr {
+    let name_str =
+      unsafe { crate::ffi_helpers::str_lossy_from_raw(name.ptr as *const u8, name.length) };
+    let config_slice = unsafe {
+      crate::ffi_helpers::slice_from_raw_or_empty(config.ptr as *const u8, config.length)
+    };
+    let new_config_fn = NEW_LOAD_BALANCER_CONFIG_FUNCTION
+      .get()
+      .expect("NEW_LOAD_BALANCER_CONFIG_FUNCTION must be set");
+    let envoy_lb_config: Arc<dyn EnvoyLbConfig> =
+      Arc::new(EnvoyLbConfigImpl::new(lb_config_envoy_ptr));
+    match new_config_fn(name_str.as_ref(), config_slice, envoy_lb_config) {
+      Some(config) => wrap_into_c_void_ptr!(config),
+      None => std::ptr::null(),
+    }
+  }
+  on_panic = std::ptr::null()
+}
+
+ffi_export! {
+  /// # Safety
+  ///
+  /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
+  /// by the Envoy dynamic module ABI.
+  unsafe fn envoy_dynamic_module_on_lb_config_destroy(
+    config_ptr: abi::envoy_dynamic_module_type_lb_config_module_ptr,
+  ) {
+    drop_wrapped_c_void_ptr!(config_ptr, LoadBalancerConfig);
   }
 }
 
-/// # Safety
-///
-/// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
-/// by the Envoy dynamic module ABI.
-#[no_mangle]
-pub unsafe extern "C" fn envoy_dynamic_module_on_lb_config_destroy(
-  config_ptr: abi::envoy_dynamic_module_type_lb_config_module_ptr,
-) {
-  drop_wrapped_c_void_ptr!(config_ptr, LoadBalancerConfig);
+ffi_export! {
+  /// # Safety
+  ///
+  /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
+  /// by the Envoy dynamic module ABI.
+  unsafe fn envoy_dynamic_module_on_lb_new(
+    config_ptr: abi::envoy_dynamic_module_type_lb_config_module_ptr,
+    lb_envoy_ptr: abi::envoy_dynamic_module_type_lb_envoy_ptr,
+  ) -> abi::envoy_dynamic_module_type_lb_module_ptr {
+    // During new_load_balancer, context is not available.
+    let envoy_lb = EnvoyLoadBalancerImpl::new(lb_envoy_ptr, std::ptr::null_mut());
+    let lb_config = {
+      let raw = config_ptr as *const *const dyn LoadBalancerConfig;
+      &**raw
+    };
+    let lb = lb_config.new_load_balancer(&envoy_lb);
+    wrap_into_c_void_ptr!(lb)
+  }
+  on_panic = std::ptr::null()
 }
 
-/// # Safety
-///
-/// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
-/// by the Envoy dynamic module ABI.
-#[no_mangle]
-pub unsafe extern "C" fn envoy_dynamic_module_on_lb_new(
-  config_ptr: abi::envoy_dynamic_module_type_lb_config_module_ptr,
-  lb_envoy_ptr: abi::envoy_dynamic_module_type_lb_envoy_ptr,
-) -> abi::envoy_dynamic_module_type_lb_module_ptr {
-  // During new_load_balancer, context is not available.
-  let envoy_lb = EnvoyLoadBalancerImpl::new(lb_envoy_ptr, std::ptr::null_mut());
-  let lb_config = {
-    let raw = config_ptr as *const *const dyn LoadBalancerConfig;
-    &**raw
-  };
-  let lb = lb_config.new_load_balancer(&envoy_lb);
-  wrap_into_c_void_ptr!(lb)
+ffi_export! {
+  /// # Safety
+  ///
+  /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
+  /// by the Envoy dynamic module ABI.
+  unsafe fn envoy_dynamic_module_on_lb_choose_host(
+    lb_envoy_ptr: abi::envoy_dynamic_module_type_lb_envoy_ptr,
+    lb_module_ptr: abi::envoy_dynamic_module_type_lb_module_ptr,
+    context_envoy_ptr: abi::envoy_dynamic_module_type_lb_context_envoy_ptr,
+    result_priority: *mut u32,
+    result_index: *mut u32,
+  ) -> bool {
+    let envoy_lb = EnvoyLoadBalancerImpl::new(lb_envoy_ptr, context_envoy_ptr);
+    let lb = {
+      let raw = lb_module_ptr as *mut *mut dyn LoadBalancer;
+      &mut **raw
+    };
+    match lb.choose_host(&envoy_lb) {
+      Some(selection) => {
+        *result_priority = selection.priority;
+        *result_index = selection.index;
+        true
+      },
+      None => false,
+    }
+  }
+  // Fail-closed: return `false` so Envoy treats this as "no host selected"
+  // rather than reading the (uninitialised) out parameters.
+  on_panic = false
 }
 
-/// # Safety
-///
-/// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
-/// by the Envoy dynamic module ABI.
-#[no_mangle]
-pub unsafe extern "C" fn envoy_dynamic_module_on_lb_choose_host(
-  lb_envoy_ptr: abi::envoy_dynamic_module_type_lb_envoy_ptr,
-  lb_module_ptr: abi::envoy_dynamic_module_type_lb_module_ptr,
-  context_envoy_ptr: abi::envoy_dynamic_module_type_lb_context_envoy_ptr,
-  result_priority: *mut u32,
-  result_index: *mut u32,
-) -> bool {
-  let envoy_lb = EnvoyLoadBalancerImpl::new(lb_envoy_ptr, context_envoy_ptr);
-  let lb = {
-    let raw = lb_module_ptr as *mut *mut dyn LoadBalancer;
-    &mut **raw
-  };
-  match lb.choose_host(&envoy_lb) {
-    Some(selection) => {
-      *result_priority = selection.priority;
-      *result_index = selection.index;
-      true
-    },
-    None => false,
+ffi_export! {
+  /// # Safety
+  ///
+  /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
+  /// by the Envoy dynamic module ABI.
+  unsafe fn envoy_dynamic_module_on_lb_on_host_membership_update(
+    lb_envoy_ptr: abi::envoy_dynamic_module_type_lb_envoy_ptr,
+    lb_module_ptr: abi::envoy_dynamic_module_type_lb_module_ptr,
+    num_hosts_added: usize,
+    num_hosts_removed: usize,
+  ) {
+    let envoy_lb = EnvoyLoadBalancerImpl::new(lb_envoy_ptr, std::ptr::null_mut());
+    let lb = {
+      let raw = lb_module_ptr as *mut *mut dyn LoadBalancer;
+      &mut **raw
+    };
+    lb.on_host_membership_update(&envoy_lb, num_hosts_added, num_hosts_removed);
   }
 }
 
-/// # Safety
-///
-/// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
-/// by the Envoy dynamic module ABI.
-#[no_mangle]
-pub unsafe extern "C" fn envoy_dynamic_module_on_lb_on_host_membership_update(
-  lb_envoy_ptr: abi::envoy_dynamic_module_type_lb_envoy_ptr,
-  lb_module_ptr: abi::envoy_dynamic_module_type_lb_module_ptr,
-  num_hosts_added: usize,
-  num_hosts_removed: usize,
-) {
-  let envoy_lb = EnvoyLoadBalancerImpl::new(lb_envoy_ptr, std::ptr::null_mut());
-  let lb = {
-    let raw = lb_module_ptr as *mut *mut dyn LoadBalancer;
-    &mut **raw
-  };
-  lb.on_host_membership_update(&envoy_lb, num_hosts_added, num_hosts_removed);
+ffi_export! {
+  /// # Safety
+  ///
+  /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
+  /// by the Envoy dynamic module ABI.
+  unsafe fn envoy_dynamic_module_on_lb_destroy(
+    lb_module_ptr: abi::envoy_dynamic_module_type_lb_module_ptr,
+  ) {
+    drop_wrapped_c_void_ptr!(lb_module_ptr, LoadBalancer);
+  }
 }
 
-/// # Safety
-///
-/// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
-/// by the Envoy dynamic module ABI.
-#[no_mangle]
-pub unsafe extern "C" fn envoy_dynamic_module_on_lb_destroy(
-  lb_module_ptr: abi::envoy_dynamic_module_type_lb_module_ptr,
-) {
-  drop_wrapped_c_void_ptr!(lb_module_ptr, LoadBalancer);
+ffi_export! {
+  /// # Safety
+  ///
+  /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
+  /// by the Envoy dynamic module ABI.
+  unsafe fn envoy_dynamic_module_on_lb_config_http_callout_done(
+    lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+    lb_config_module_ptr: abi::envoy_dynamic_module_type_lb_config_module_ptr,
+    callout_id: u64,
+    result: abi::envoy_dynamic_module_type_http_callout_result,
+    headers: *const abi::envoy_dynamic_module_type_envoy_http_header,
+    headers_size: usize,
+    body_chunks: *const abi::envoy_dynamic_module_type_envoy_buffer,
+    body_chunks_size: usize,
+  ) {
+    let lb_config = {
+      let raw = lb_config_module_ptr as *const *const dyn LoadBalancerConfig;
+      &**raw
+    };
+    let envoy_config = EnvoyLbConfigImpl::new(lb_config_envoy_ptr);
+
+    let response_headers = if headers_size > 0 {
+      Some(crate::ffi_helpers::slice_from_raw_or_empty(
+        headers as *const (EnvoyBuffer, EnvoyBuffer),
+        headers_size,
+      ))
+    } else {
+      None
+    };
+    let response_body = if body_chunks_size > 0 {
+      Some(crate::ffi_helpers::slice_from_raw_or_empty(
+        body_chunks as *const EnvoyBuffer,
+        body_chunks_size,
+      ))
+    } else {
+      None
+    };
+
+    lb_config.on_http_callout_done(
+      &envoy_config,
+      callout_id,
+      result,
+      response_headers,
+      response_body,
+    );
+  }
+}
+
+ffi_export! {
+  /// # Safety
+  ///
+  /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
+  /// by the Envoy dynamic module ABI.
+  unsafe fn envoy_dynamic_module_on_lb_config_timer(
+    lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+    lb_config_module_ptr: abi::envoy_dynamic_module_type_lb_config_module_ptr,
+  ) {
+    let lb_config = {
+      let raw = lb_config_module_ptr as *const *const dyn LoadBalancerConfig;
+      &**raw
+    };
+    let envoy_config = EnvoyLbConfigImpl::new(lb_config_envoy_ptr);
+    lb_config.on_timer(&envoy_config);
+  }
+}
+
+ffi_export! {
+  /// # Safety
+  ///
+  /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
+  /// by the Envoy dynamic module ABI.
+  unsafe fn envoy_dynamic_module_on_lb_config_server_initialized(
+    lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+    lb_config_module_ptr: abi::envoy_dynamic_module_type_lb_config_module_ptr,
+  ) {
+    let lb_config = {
+      let raw = lb_config_module_ptr as *const *const dyn LoadBalancerConfig;
+      &**raw
+    };
+    let envoy_config = EnvoyLbConfigImpl::new(lb_config_envoy_ptr);
+    lb_config.on_server_initialized(&envoy_config);
+  }
 }

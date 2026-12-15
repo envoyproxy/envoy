@@ -65,19 +65,19 @@ public:
       GrpcStreamCallbacks<ResponseType>* stream_callbacks)>;
 
   GrpcMuxFailover(GrpcStreamCreator primary_stream_creator,
-                  absl::optional<GrpcStreamCreator> failover_stream_creator,
+                  std::optional<GrpcStreamCreator> failover_stream_creator,
                   GrpcStreamCallbacks<ResponseType>& grpc_mux_callbacks,
                   Event::Dispatcher& dispatcher)
       : grpc_mux_callbacks_(grpc_mux_callbacks), primary_callbacks_(*this),
         primary_grpc_stream_(std::move(primary_stream_creator(&primary_callbacks_))),
-        connection_state_(ConnectionState::None), ever_connected_to_primary_(false),
-        previously_connected_to_(ConnectedTo::None) {
+        connection_state_(ConnectionState::None), previously_connected_to_(ConnectedTo::None) {
     ASSERT(primary_grpc_stream_ != nullptr);
     if (failover_stream_creator.has_value()) {
       ENVOY_LOG(warn, "Using xDS-Failover. Note that the implementation is currently considered "
                       "experimental and may be modified in future Envoy versions!");
       // Only create the retry timer if failover is supported.
       complete_retry_timer_ = dispatcher.createTimer([this]() -> void { retryConnections(); });
+      failover_connect_timer_ = dispatcher.createTimer([this]() -> void { connectToFailover(); });
       failover_callbacks_ = std::make_unique<FailoverGrpcStreamCallbacks>(*this);
       GrpcStreamCreator& failover_stream_creator_ref = failover_stream_creator.value();
       failover_grpc_stream_ = std::move(failover_stream_creator_ref(failover_callbacks_.get()));
@@ -85,7 +85,7 @@ public:
     }
   }
 
-  virtual ~GrpcMuxFailover() = default;
+  ~GrpcMuxFailover() override = default;
 
   // Attempts to establish a new stream to the either the primary or failover source.
   void establishNewStream() override {
@@ -94,6 +94,7 @@ public:
     // is already established or in the process of being established.
     if (complete_retry_timer_) {
       complete_retry_timer_->disableTimer();
+      failover_connect_timer_->disableTimer();
     }
     // If already connected to one of the source, return.
     if (connection_state_ == ConnectionState::ConnectedToPrimary ||
@@ -180,7 +181,7 @@ public:
   }
 
   // Returns the close status for testing purposes only.
-  absl::optional<Grpc::Status::GrpcStatus> getCloseStatusForTest() {
+  std::optional<Grpc::Status::GrpcStatus> getCloseStatusForTest() {
     if (connectingToOrConnectedToFailover()) {
       return failover_grpc_stream_->getCloseStatusForTest();
     }
@@ -204,6 +205,12 @@ public:
     ENVOY_LOG(trace, "Expired timer, retrying to reconnect to the primary xDS server.");
     connection_state_ = ConnectionState::ConnectingToPrimary;
     primary_grpc_stream_->establishNewStream();
+  }
+
+  // Connects to the failover, after the primary failed to establish a connection.
+  void connectToFailover() {
+    ASSERT(connection_state_ == ConnectionState::ConnectingToFailover);
+    failover_grpc_stream_->establishNewStream();
   }
 
 private:
@@ -249,7 +256,10 @@ private:
             parent_.grpc_mux_callbacks_.onEstablishmentFailure(parent_.previously_connected_to_ ==
                                                                ConnectedTo::Failover);
             parent_.connection_state_ = ConnectionState::ConnectingToFailover;
-            parent_.failover_grpc_stream_->establishNewStream();
+            // The failover stream is established from a timer, and not from this callback of
+            // the primary stream: the primary stream can be closed where a stream cannot be
+            // created, e.g. when its connection is closed as the server shuts down.
+            parent_.failover_connect_timer_->enableTimer(std::chrono::milliseconds(0));
             return;
           }
         }
@@ -396,7 +406,7 @@ private:
   // the class will no longer need to extend the interface, and these can be removed.
   void onCreateInitialMetadata(Http::RequestHeaderMap&) override { PANIC("not implemented"); }
   void onReceiveInitialMetadata(Http::ResponseHeaderMapPtr&&) override { PANIC("not implemented"); }
-  void onReceiveMessage(std::unique_ptr<ResponseType>&&) override { PANIC("not implemented"); }
+  void onReceiveMessage(Grpc::ResponsePtr<ResponseType>&&) override { PANIC("not implemented"); }
   void onReceiveTrailingMetadata(Http::ResponseTrailerMapPtr&&) override {
     PANIC("not implemented");
   }
@@ -409,6 +419,7 @@ private:
       primary_grpc_stream_->closeStream();
     } else if (connectingToOrConnectedToFailover()) {
       ENVOY_LOG_MISC(debug, "Intentionally closing the failover gRPC stream");
+      failover_connect_timer_->disableTimer();
       failover_grpc_stream_->closeStream();
     }
   }
@@ -429,6 +440,11 @@ private:
   // connect again after both primary and failover attempts failed. Only
   // initialized when failover is supported.
   Event::TimerPtr complete_retry_timer_{nullptr};
+
+  // A timer that is used to connect to the failover after the primary failed,
+  // so that it is not done from a callback of the primary stream. Only
+  // initialized when failover is supported.
+  Event::TimerPtr failover_connect_timer_{nullptr};
 
   enum class ConnectionState {
     None,

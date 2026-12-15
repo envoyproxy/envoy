@@ -6,6 +6,8 @@
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/stream_info/filter_state.h"
 
+#include "absl/strings/string_view.h"
+
 namespace Envoy {
 namespace Extensions {
 namespace IoSocket {
@@ -29,6 +31,19 @@ public:
    */
   virtual void mergeInto(envoy::config::core::v3::Metadata& metadata,
                          StreamInfo::FilterState& filter_state) PURE;
+
+  /**
+   * Record why this side closed the connection, so that the peer can report the reason after it
+   * observes the close. Called by the closing side while closing; the peer handles the close in a
+   * later event loop iteration on the same dispatcher, so the details are always recorded before
+   * the peer reads them.
+   */
+  virtual void setCloseDetails(absl::string_view close_details) PURE;
+
+  /**
+   * @return the details recorded by setCloseDetails(), or empty if none were recorded.
+   */
+  virtual absl::string_view closeDetails() const PURE;
 };
 
 using PassthroughStateSharedPtr = std::shared_ptr<PassthroughState>;
@@ -45,6 +60,11 @@ public:
    * Called by the peer to indicate that it will not send any more data.
    */
   virtual void setEof() PURE;
+
+  /**
+   * Called by the peer to indicate that the connection was reset.
+   */
+  virtual void setRst() PURE;
 
   /**
    * @return true if the peer has indicated that it will not send any more data.
@@ -73,10 +93,10 @@ public:
   virtual bool canReceiveData() const PURE;
 
   /**
-   * @return true if the peer is valid and its receive buffer can accept more data. This means that
-   * write() calls to this handle will not block.
+   * @return true if the peer is valid and its receive buffer can accept more data, or if the peer
+   * is no longer open for reads. Either means that write() calls to this handle will not block.
    */
-  virtual bool isWritable() const PURE;
+  virtual bool isWriteUnblocked() const PURE;
 
   /**
    * Raised by the peer when its receive buffer switches from high watermark to low watermark.

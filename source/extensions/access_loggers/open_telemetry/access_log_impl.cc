@@ -41,7 +41,7 @@ AccessLog::AccessLog(
     : Common::ImplBase(std::move(filter)), tls_slot_(tls.allocateSlot()),
       access_logger_cache_(std::move(access_logger_cache)),
       filter_state_objects_to_log_(getFilterStateObjectsToLog(config)),
-      custom_tags_(getCustomTags(config)) {
+      custom_tags_(getCustomTags(config, commands)) {
 
   THROW_IF_NOT_OK(Envoy::Config::Utility::checkTransportVersion(config.common_config()));
   tls_slot_->set([this, config](Event::Dispatcher&) {
@@ -52,9 +52,11 @@ AccessLog::AccessLog(
   // Packing the body "AnyValue" to a "KeyValueList" only if it's not empty, otherwise the
   // formatter would fail to parse it.
   if (config.body().value_case() != ::opentelemetry::proto::common::v1::AnyValue::VALUE_NOT_SET) {
-    body_formatter_ = std::make_unique<OpenTelemetryFormatter>(packBody(config.body()), commands);
+    body_formatter_ = std::make_unique<OpenTelemetryFormatter>(packBody(config.body()), commands,
+                                                               config.max_formatted_value_length());
   }
-  attributes_formatter_ = std::make_unique<OpenTelemetryFormatter>(config.attributes(), commands);
+  attributes_formatter_ = std::make_unique<OpenTelemetryFormatter>(
+      config.attributes(), commands, config.max_formatted_value_length());
 }
 
 void AccessLog::emitLog(const Formatter::Context& log_context,

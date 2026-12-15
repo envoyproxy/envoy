@@ -23,7 +23,6 @@
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/grpc/mocks.h"
 #include "test/mocks/local_info/mocks.h"
-#include "test/mocks/runtime/mocks.h"
 #include "test/mocks/upstream/load_stats_reporter.h"
 #include "test/test_common/logging.h"
 #include "test/test_common/resources.h"
@@ -36,15 +35,19 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+using ::Envoy::StatusHelpers::IsOk;
 using testing::_;
 using testing::AtLeast;
 using testing::InSequence;
-using testing::Invoke;
 using testing::IsSubstring;
 using testing::NiceMock;
+using ::testing::Not;
 using testing::Return;
 using testing::ReturnRef;
 using testing::SaveArg;
+
+using testing::Contains;
+using testing::UnorderedElementsAre;
 
 namespace Envoy {
 namespace Config {
@@ -82,8 +85,12 @@ public:
         /*rate_limit_settings_=*/custom_rate_limit_settings,
         /*scope_=*/*stats_.rootScope(),
         /*config_validators_=*/std::move(config_validators_),
-        /*xds_resources_delegate_=*/XdsResourcesDelegateOptRef(),
-        /*xds_config_tracker_=*/XdsConfigTrackerOptRef(),
+        /*xds_resources_delegate_=*/
+        use_resources_delegate_ ? makeOptRefFromPtr<XdsResourcesDelegate>(&resources_delegate_)
+                                : XdsResourcesDelegateOptRef(),
+        /*xds_config_tracker_=*/
+        use_config_tracker_ ? makeOptRefFromPtr<XdsConfigTracker>(&config_tracker_)
+                            : XdsConfigTrackerOptRef(),
         /*backoff_strategy_=*/
         std::make_unique<JitteredExponentialBackOffStrategy>(
             SubscriptionFactory::RetryInitialDelayMs, SubscriptionFactory::RetryMaxDelayMs,
@@ -139,6 +146,10 @@ public:
   Stats::Gauge& control_plane_connected_state_;
   Stats::Gauge& control_plane_pending_requests_;
   MockEdsResourcesCache* eds_resources_cache_{nullptr};
+  NiceMock<MockXdsConfigTracker> config_tracker_;
+  NiceMock<MockXdsResourcesDelegate> resources_delegate_;
+  bool use_config_tracker_{false};
+  bool use_resources_delegate_{false};
 };
 
 class GrpcMuxImplTest : public GrpcMuxImplTestBase {
@@ -180,13 +191,13 @@ TEST_P(GrpcMuxImplTest, DynamicContextParameters) {
   expectSendMessage("bar", {}, "");
   grpc_mux_->start();
   // Unknown type, shouldn't do anything.
-  EXPECT_TRUE(local_info_.context_provider_.update_cb_handler_.runCallbacks("baz").ok());
+  EXPECT_OK(local_info_.context_provider_.update_cb_handler_.runCallbacks("baz"));
   // Update to foo type should resend Node.
   expectSendMessage("foo", {"x", "y"}, "", true);
-  EXPECT_TRUE(local_info_.context_provider_.update_cb_handler_.runCallbacks("foo").ok());
+  EXPECT_OK(local_info_.context_provider_.update_cb_handler_.runCallbacks("foo"));
   // Update to bar type should resend Node.
   expectSendMessage("bar", {}, "", true);
-  EXPECT_TRUE(local_info_.context_provider_.update_cb_handler_.runCallbacks("bar").ok());
+  EXPECT_OK(local_info_.context_provider_.update_cb_handler_.runCallbacks("bar"));
   // Adding a new foo resource to the watch shouldn't send Node.
   expectSendMessage("foo", {"z", "x", "y"}, "");
   auto foo_z_sub = grpc_mux_->addWatch("foo", {"z"}, callbacks_, resource_decoder_, {});
@@ -327,7 +338,7 @@ TEST_P(GrpcMuxImplTest, ReconnectionResetsNonceAndAcks) {
     envoy::config::endpoint::v3::ClusterLoadAssignment cla;
     cla.set_cluster_name(name);
     auto res = response.add_resources();
-    res->PackFrom(cla);
+    std::ignore = res->PackFrom(cla);
   };
   add_response_resource("x", *response);
   add_response_resource("y", *response);
@@ -337,8 +348,7 @@ TEST_P(GrpcMuxImplTest, ReconnectionResetsNonceAndAcks) {
     // Send the reply.
     grpc_mux_->grpcStreamForTest().onReceiveMessage(std::move(response));
     // Now disconnect, gRPC stream retry timer will kick in and reconnection will happen.
-    EXPECT_CALL(*grpc_stream_retry_timer, enableTimer(_, _))
-        .WillOnce(Invoke(grpc_stream_retry_timer_cb));
+    EXPECT_CALL(*grpc_stream_retry_timer, enableTimer(_, _)).WillOnce(grpc_stream_retry_timer_cb);
     EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
     grpc_mux_->grpcStreamForTest().onRemoteClose(Grpc::Status::WellKnownGrpcStatus::Canceled, "");
 
@@ -407,11 +417,11 @@ TEST_P(GrpcMuxImplTest, TypeUrlMismatch) {
     invalid_response->set_version_info("foo-version");
     invalid_response->mutable_resources()->Add()->set_type_url("bar");
     EXPECT_CALL(callbacks_, onConfigUpdateFailed(_, _))
-        .WillOnce(Invoke([](Envoy::Config::ConfigUpdateFailureReason, const EnvoyException* e) {
+        .WillOnce([](Envoy::Config::ConfigUpdateFailureReason, const EnvoyException* e) {
           EXPECT_TRUE(IsSubstring(
               "", "", "bar does not match the message-wide type URL foo in DiscoveryResponse",
               e->what()));
-        }));
+        });
 
     expectSendMessage(
         "foo", {"x", "y"}, "", false, "", Grpc::Status::WellKnownGrpcStatus::Internal,
@@ -438,14 +448,14 @@ TEST_P(GrpcMuxImplTest, RpcErrorMessageTruncated) {
     invalid_response->set_version_info("invalid");
     invalid_response->mutable_resources()->Add()->set_type_url(very_large_type_url);
     EXPECT_CALL(callbacks_, onConfigUpdateFailed(_, _))
-        .WillOnce(Invoke([&very_large_type_url](Envoy::Config::ConfigUpdateFailureReason,
-                                                const EnvoyException* e) {
+        .WillOnce([&very_large_type_url](Envoy::Config::ConfigUpdateFailureReason,
+                                         const EnvoyException* e) {
           EXPECT_TRUE(IsSubstring(
               "", "",
               fmt::format("{} does not match the message-wide type URL foo in DiscoveryResponse",
                           very_large_type_url), // Local error message is not truncated.
               e->what()));
-        }));
+        });
     expectSendMessage("foo", {"x", "y"}, "", false, "", Grpc::Status::WellKnownGrpcStatus::Internal,
                       fmt::format("{}...(truncated)", std::string(4096, 'A')));
     grpc_mux_->grpcStreamForTest().onReceiveMessage(std::move(invalid_response));
@@ -467,7 +477,7 @@ envoy::service::discovery::v3::Resource
 resourceWithTtl(std::chrono::milliseconds ttl,
                 envoy::config::endpoint::v3::ClusterLoadAssignment& cla) {
   envoy::service::discovery::v3::Resource resource;
-  resource.mutable_resource()->PackFrom(cla);
+  std::ignore = resource.mutable_resource()->PackFrom(cla);
   resource.mutable_ttl()->CopyFrom(Protobuf::util::TimeUtil::MillisecondsToDuration(ttl.count()));
 
   resource.set_name(cla.cluster_name());
@@ -500,13 +510,13 @@ TEST_P(GrpcMuxImplTest, ResourceTTL) {
     load_assignment.set_cluster_name("x");
 
     auto wrapped_resource = resourceWithTtl(std::chrono::milliseconds(1000), load_assignment);
-    response->add_resources()->PackFrom(wrapped_resource);
+    std::ignore = response->add_resources()->PackFrom(wrapped_resource);
 
     EXPECT_CALL(callbacks_, onConfigUpdate(_, "1"))
-        .WillOnce(Invoke([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
+        .WillOnce([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
           EXPECT_EQ(1, resources.size());
           return absl::OkStatus();
-        }));
+        });
     EXPECT_CALL(*ttl_timer, enabled());
     EXPECT_CALL(*ttl_timer, enableTimer(std::chrono::milliseconds(1000), _));
     expectSendMessage(type_url, {"x"}, "1");
@@ -521,13 +531,13 @@ TEST_P(GrpcMuxImplTest, ResourceTTL) {
     envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
     load_assignment.set_cluster_name("x");
     auto wrapped_resource = resourceWithTtl(std::chrono::milliseconds(10000), load_assignment);
-    response->add_resources()->PackFrom(wrapped_resource);
+    std::ignore = response->add_resources()->PackFrom(wrapped_resource);
 
     EXPECT_CALL(callbacks_, onConfigUpdate(_, "1"))
-        .WillOnce(Invoke([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
+        .WillOnce([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
           EXPECT_EQ(1, resources.size());
           return absl::OkStatus();
-        }));
+        });
     EXPECT_CALL(*ttl_timer, enabled());
     EXPECT_CALL(*ttl_timer, enableTimer(std::chrono::milliseconds(10000), _));
     // No update, just a change in TTL.
@@ -541,7 +551,7 @@ TEST_P(GrpcMuxImplTest, ResourceTTL) {
     response->set_type_url(type_url);
     response->set_version_info("1");
     auto wrapped_resource = heartbeatResource(std::chrono::milliseconds(10000), "x");
-    response->add_resources()->PackFrom(wrapped_resource);
+    std::ignore = response->add_resources()->PackFrom(wrapped_resource);
 
     EXPECT_CALL(*ttl_timer, enabled());
 
@@ -557,13 +567,13 @@ TEST_P(GrpcMuxImplTest, ResourceTTL) {
     response->set_version_info("1");
     envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
     load_assignment.set_cluster_name("x");
-    response->add_resources()->PackFrom(load_assignment);
+    std::ignore = response->add_resources()->PackFrom(load_assignment);
 
     EXPECT_CALL(callbacks_, onConfigUpdate(_, "1"))
-        .WillOnce(Invoke([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
+        .WillOnce([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
           EXPECT_EQ(1, resources.size());
           return absl::OkStatus();
-        }));
+        });
     EXPECT_CALL(*ttl_timer, disableTimer());
     expectSendMessage(type_url, {"x"}, "1");
     grpc_mux_->grpcStreamForTest().onReceiveMessage(std::move(response));
@@ -577,13 +587,13 @@ TEST_P(GrpcMuxImplTest, ResourceTTL) {
     envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
     load_assignment.set_cluster_name("x");
     auto wrapped_resource = resourceWithTtl(std::chrono::milliseconds(10000), load_assignment);
-    response->add_resources()->PackFrom(wrapped_resource);
+    std::ignore = response->add_resources()->PackFrom(wrapped_resource);
 
     EXPECT_CALL(callbacks_, onConfigUpdate(_, "1"))
-        .WillOnce(Invoke([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
+        .WillOnce([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
           EXPECT_EQ(1, resources.size());
           return absl::OkStatus();
-        }));
+        });
     EXPECT_CALL(*ttl_timer, enabled());
     EXPECT_CALL(*ttl_timer, enableTimer(std::chrono::milliseconds(10000), _));
     // No update, just a change in TTL.
@@ -592,12 +602,11 @@ TEST_P(GrpcMuxImplTest, ResourceTTL) {
   }
 
   time_system_.setSystemTime(std::chrono::seconds(11));
-  EXPECT_CALL(callbacks_, onConfigUpdate(_, _, ""))
-      .WillOnce(Invoke([](auto, const auto& removed, auto) {
-        EXPECT_EQ(1, removed.size());
-        EXPECT_EQ("x", removed.Get(0));
-        return absl::OkStatus();
-      }));
+  EXPECT_CALL(callbacks_, onConfigUpdate(_, _, "")).WillOnce([](auto, const auto& removed, auto) {
+    EXPECT_EQ(1, removed.size());
+    EXPECT_EQ("x", removed.Get(0));
+    return absl::OkStatus();
+  });
   // Fire the TTL timer.
   EXPECT_CALL(*ttl_timer, disableTimer());
   ttl_timer->invokeCallback();
@@ -659,17 +668,16 @@ TEST_P(GrpcMuxImplTest, WildcardWatch) {
     response->set_version_info("1");
     envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
     load_assignment.set_cluster_name("x");
-    response->add_resources()->PackFrom(load_assignment);
+    std::ignore = response->add_resources()->PackFrom(load_assignment);
     EXPECT_CALL(callbacks_, onConfigUpdate(_, "1"))
-        .WillOnce(Invoke([&load_assignment](const std::vector<DecodedResourceRef>& resources,
-                                            const std::string&) {
+        .WillOnce([&load_assignment](const std::vector<DecodedResourceRef>& resources,
+                                     const std::string&) {
           EXPECT_EQ(1, resources.size());
-          const auto& expected_assignment =
-              dynamic_cast<const envoy::config::endpoint::v3::ClusterLoadAssignment&>(
-                  resources[0].get().resource());
+          const auto& expected_assignment = Envoy::Protobuf::DynamicCastMessage<
+              envoy::config::endpoint::v3::ClusterLoadAssignment>(resources[0].get().resource());
           EXPECT_TRUE(TestUtility::protoEqual(expected_assignment, load_assignment));
           return absl::OkStatus();
-        }));
+        });
     expectSendMessage(type_url, {}, "1");
     grpc_mux_->grpcStreamForTest().onReceiveMessage(std::move(response));
   }
@@ -698,18 +706,17 @@ TEST_P(GrpcMuxImplTest, WatchDemux) {
     response->set_version_info("1");
     envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
     load_assignment.set_cluster_name("x");
-    response->add_resources()->PackFrom(load_assignment);
+    std::ignore = response->add_resources()->PackFrom(load_assignment);
     EXPECT_CALL(bar_callbacks, onConfigUpdate(_, "1")).Times(0);
     EXPECT_CALL(foo_callbacks, onConfigUpdate(_, "1"))
-        .WillOnce(Invoke([&load_assignment](const std::vector<DecodedResourceRef>& resources,
-                                            const std::string&) {
+        .WillOnce([&load_assignment](const std::vector<DecodedResourceRef>& resources,
+                                     const std::string&) {
           EXPECT_EQ(1, resources.size());
-          const auto& expected_assignment =
-              dynamic_cast<const envoy::config::endpoint::v3::ClusterLoadAssignment&>(
-                  resources[0].get().resource());
+          const auto& expected_assignment = Envoy::Protobuf::DynamicCastMessage<
+              envoy::config::endpoint::v3::ClusterLoadAssignment>(resources[0].get().resource());
           EXPECT_TRUE(TestUtility::protoEqual(expected_assignment, load_assignment));
           return absl::OkStatus();
-        }));
+        });
     expectSendMessage(type_url, {"y", "z", "x"}, "1");
     grpc_mux_->grpcStreamForTest().onReceiveMessage(std::move(response));
   }
@@ -720,41 +727,37 @@ TEST_P(GrpcMuxImplTest, WatchDemux) {
     response->set_version_info("2");
     envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment_x;
     load_assignment_x.set_cluster_name("x");
-    response->add_resources()->PackFrom(load_assignment_x);
+    std::ignore = response->add_resources()->PackFrom(load_assignment_x);
     envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment_y;
     load_assignment_y.set_cluster_name("y");
-    response->add_resources()->PackFrom(load_assignment_y);
+    std::ignore = response->add_resources()->PackFrom(load_assignment_y);
     envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment_z;
     load_assignment_z.set_cluster_name("z");
-    response->add_resources()->PackFrom(load_assignment_z);
+    std::ignore = response->add_resources()->PackFrom(load_assignment_z);
     EXPECT_CALL(bar_callbacks, onConfigUpdate(_, "2"))
-        .WillOnce(Invoke([&load_assignment_y, &load_assignment_z](
-                             const std::vector<DecodedResourceRef>& resources, const std::string&) {
+        .WillOnce([&load_assignment_y, &load_assignment_z](
+                      const std::vector<DecodedResourceRef>& resources, const std::string&) {
           EXPECT_EQ(2, resources.size());
-          const auto& expected_assignment =
-              dynamic_cast<const envoy::config::endpoint::v3::ClusterLoadAssignment&>(
-                  resources[0].get().resource());
+          const auto& expected_assignment = Envoy::Protobuf::DynamicCastMessage<
+              envoy::config::endpoint::v3::ClusterLoadAssignment>(resources[0].get().resource());
           EXPECT_TRUE(TestUtility::protoEqual(expected_assignment, load_assignment_y));
-          const auto& expected_assignment_1 =
-              dynamic_cast<const envoy::config::endpoint::v3::ClusterLoadAssignment&>(
-                  resources[1].get().resource());
+          const auto& expected_assignment_1 = Envoy::Protobuf::DynamicCastMessage<
+              envoy::config::endpoint::v3::ClusterLoadAssignment>(resources[1].get().resource());
           EXPECT_TRUE(TestUtility::protoEqual(expected_assignment_1, load_assignment_z));
           return absl::OkStatus();
-        }));
+        });
     EXPECT_CALL(foo_callbacks, onConfigUpdate(_, "2"))
-        .WillOnce(Invoke([&load_assignment_x, &load_assignment_y](
-                             const std::vector<DecodedResourceRef>& resources, const std::string&) {
+        .WillOnce([&load_assignment_x, &load_assignment_y](
+                      const std::vector<DecodedResourceRef>& resources, const std::string&) {
           EXPECT_EQ(2, resources.size());
-          const auto& expected_assignment =
-              dynamic_cast<const envoy::config::endpoint::v3::ClusterLoadAssignment&>(
-                  resources[0].get().resource());
+          const auto& expected_assignment = Envoy::Protobuf::DynamicCastMessage<
+              envoy::config::endpoint::v3::ClusterLoadAssignment>(resources[0].get().resource());
           EXPECT_TRUE(TestUtility::protoEqual(expected_assignment, load_assignment_x));
-          const auto& expected_assignment_1 =
-              dynamic_cast<const envoy::config::endpoint::v3::ClusterLoadAssignment&>(
-                  resources[1].get().resource());
+          const auto& expected_assignment_1 = Envoy::Protobuf::DynamicCastMessage<
+              envoy::config::endpoint::v3::ClusterLoadAssignment>(resources[1].get().resource());
           EXPECT_TRUE(TestUtility::protoEqual(expected_assignment_1, load_assignment_y));
           return absl::OkStatus();
-        }));
+        });
     expectSendMessage(type_url, {"y", "z", "x"}, "2");
     grpc_mux_->grpcStreamForTest().onReceiveMessage(std::move(response));
   }
@@ -802,10 +805,10 @@ TEST_P(GrpcMuxImplTest, SingleWatcherWithEmptyUpdates) {
   response->set_version_info("1");
   // Validate that onConfigUpdate is called with empty resources.
   EXPECT_CALL(foo_callbacks, onConfigUpdate(_, "1"))
-      .WillOnce(Invoke([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
+      .WillOnce([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
         EXPECT_TRUE(resources.empty());
         return absl::OkStatus();
-      }));
+      });
   expectSendMessage(type_url, {}, "1");
   grpc_mux_->grpcStreamForTest().onReceiveMessage(std::move(response));
 }
@@ -1027,7 +1030,7 @@ TEST_P(GrpcMuxImplTest, UnwatchedTypeRejectsResources) {
 
   envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
   load_assignment.set_cluster_name("x");
-  response->add_resources()->PackFrom(load_assignment);
+  std::ignore = response->add_resources()->PackFrom(load_assignment);
 
   // The message should be rejected.
   expectSendMessage(type_url, {}, "", false, "bar");
@@ -1126,13 +1129,13 @@ TEST_P(GrpcMuxImplTest, CacheEdsResource) {
     response->set_version_info("1");
     envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
     load_assignment.set_cluster_name("x");
-    response->add_resources()->PackFrom(load_assignment);
+    std::ignore = response->add_resources()->PackFrom(load_assignment);
 
     EXPECT_CALL(callbacks_, onConfigUpdate(_, "1"))
-        .WillOnce(Invoke([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
+        .WillOnce([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
           EXPECT_EQ(1, resources.size());
           return absl::OkStatus();
-        }));
+        });
     EXPECT_CALL(*eds_resources_cache_, setResource("x", ProtoEq(load_assignment)));
     expectSendMessage(type_url, {"x"}, "1");
     grpc_mux_->grpcStreamForTest().onReceiveMessage(std::move(response));
@@ -1168,13 +1171,13 @@ TEST_P(GrpcMuxImplTest, UpdateCacheEdsResource) {
     response->set_version_info("1");
     envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
     load_assignment.set_cluster_name("x");
-    response->add_resources()->PackFrom(load_assignment);
+    std::ignore = response->add_resources()->PackFrom(load_assignment);
 
     EXPECT_CALL(callbacks_, onConfigUpdate(_, "1"))
-        .WillOnce(Invoke([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
+        .WillOnce([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
           EXPECT_EQ(1, resources.size());
           return absl::OkStatus();
-        }));
+        });
     EXPECT_CALL(*eds_resources_cache_, setResource("x", ProtoEq(load_assignment)));
     expectSendMessage(type_url, {"x"}, "1");
     grpc_mux_->grpcStreamForTest().onReceiveMessage(std::move(response));
@@ -1218,14 +1221,13 @@ TEST_P(GrpcMuxImplTest, AddRemoveSubscriptions) {
       response->set_version_info("1");
       envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
       load_assignment.set_cluster_name("x");
-      response->add_resources()->PackFrom(load_assignment);
+      std::ignore = response->add_resources()->PackFrom(load_assignment);
 
       EXPECT_CALL(callbacks_, onConfigUpdate(_, "1"))
-          .WillOnce(
-              Invoke([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
-                EXPECT_EQ(1, resources.size());
-                return absl::OkStatus();
-              }));
+          .WillOnce([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
+            EXPECT_EQ(1, resources.size());
+            return absl::OkStatus();
+          });
       EXPECT_CALL(*eds_resources_cache_, setResource("x", ProtoEq(load_assignment)));
       expectSendMessage(type_url, {"x"}, "1"); // Ack.
       grpc_mux_->grpcStreamForTest().onReceiveMessage(std::move(response));
@@ -1249,14 +1251,13 @@ TEST_P(GrpcMuxImplTest, AddRemoveSubscriptions) {
       response->set_version_info("2");
       envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
       load_assignment.set_cluster_name("y");
-      response->add_resources()->PackFrom(load_assignment);
+      std::ignore = response->add_resources()->PackFrom(load_assignment);
 
       EXPECT_CALL(callbacks_, onConfigUpdate(_, "2"))
-          .WillOnce(
-              Invoke([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
-                EXPECT_EQ(1, resources.size());
-                return absl::OkStatus();
-              }));
+          .WillOnce([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
+            EXPECT_EQ(1, resources.size());
+            return absl::OkStatus();
+          });
       EXPECT_CALL(*eds_resources_cache_, setResource("y", ProtoEq(load_assignment)));
       expectSendMessage(type_url, {"y"}, "2"); // Ack.
       grpc_mux_->grpcStreamForTest().onReceiveMessage(std::move(response));
@@ -1296,13 +1297,13 @@ TEST_P(GrpcMuxImplTest, RemoveCachedResourceOnLastSubscription) {
     response->set_version_info("1");
     envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
     load_assignment.set_cluster_name("x");
-    response->add_resources()->PackFrom(load_assignment);
+    std::ignore = response->add_resources()->PackFrom(load_assignment);
 
     EXPECT_CALL(eds_sub1_callbacks, onConfigUpdate(_, "1"))
-        .WillOnce(Invoke([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
+        .WillOnce([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
           EXPECT_EQ(1, resources.size());
           return absl::OkStatus();
-        }));
+        });
     EXPECT_CALL(*eds_resources_cache_, setResource("x", ProtoEq(load_assignment)));
     expectSendMessage(type_url, {"x"}, "1"); // Ack.
     grpc_mux_->grpcStreamForTest().onReceiveMessage(std::move(response));
@@ -1321,21 +1322,21 @@ TEST_P(GrpcMuxImplTest, RemoveCachedResourceOnLastSubscription) {
     response->set_version_info("2");
     envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
     load_assignment.set_cluster_name("x");
-    response->add_resources()->PackFrom(load_assignment);
+    std::ignore = response->add_resources()->PackFrom(load_assignment);
 
     // Both subscriptions should receive the update for the resource, and each
     // will store the resource in the cache.
     EXPECT_CALL(eds_sub2_callbacks, onConfigUpdate(_, "2"))
-        .WillOnce(Invoke([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
+        .WillOnce([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
           EXPECT_EQ(1, resources.size());
           return absl::OkStatus();
-        }));
+        });
     EXPECT_CALL(*eds_resources_cache_, setResource("x", ProtoEq(load_assignment)));
     EXPECT_CALL(eds_sub1_callbacks, onConfigUpdate(_, "2"))
-        .WillOnce(Invoke([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
+        .WillOnce([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
           EXPECT_EQ(1, resources.size());
           return absl::OkStatus();
-        }));
+        });
     EXPECT_CALL(*eds_resources_cache_, setResource("x", ProtoEq(load_assignment)));
     expectSendMessage(type_url, {"x"}, "2"); // Ack.
     grpc_mux_->grpcStreamForTest().onReceiveMessage(std::move(response));
@@ -1358,6 +1359,10 @@ TEST_P(GrpcMuxImplTest, RemoveCachedResourceOnLastSubscription) {
 
 // Updating the mux object while being connected sends the correct requests.
 TEST_P(GrpcMuxImplTest, MuxDynamicReplacementWhenConnected) {
+  TestScopedRuntime scoped_runtime;
+  // This is needed to validate that the LRS-factory is updated.
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.enable_lrs_server_self_ads", "true"}});
+
   replaced_async_client_ = new Grpc::MockAsyncClient();
   setup();
   InSequence s;
@@ -1382,6 +1387,12 @@ TEST_P(GrpcMuxImplTest, MuxDynamicReplacementWhenConnected) {
                     "", &replaced_async_stream_);
   expectSendMessage("type_url_bar", {}, "", false, "", Grpc::Status::WellKnownGrpcStatus::Ok, "",
                     &replaced_async_stream_);
+  bool factory_called = false;
+  auto lrs_factory = [&]() -> std::unique_ptr<Upstream::LoadStatsReporter> {
+    factory_called = true;
+    return std::make_unique<Upstream::MockLoadStatsReporter>();
+  };
+
   EXPECT_OK(grpc_mux_->updateMuxSource(
       /*primary_async_client=*/std::unique_ptr<Grpc::MockAsyncClient>(replaced_async_client_),
       /*failover_async_client=*/nullptr,
@@ -1389,7 +1400,12 @@ TEST_P(GrpcMuxImplTest, MuxDynamicReplacementWhenConnected) {
       /*backoff_strategy=*/
       std::make_unique<JitteredExponentialBackOffStrategy>(
           SubscriptionFactory::RetryInitialDelayMs, SubscriptionFactory::RetryMaxDelayMs, random_),
-      empty_ads_config));
+      empty_ads_config, lrs_factory));
+
+  // Verify that the factory is stored and used.
+  EXPECT_FALSE(factory_called);
+  grpc_mux_->maybeCreateLoadStatsReporter();
+  EXPECT_TRUE(factory_called);
   // Ending test, removing subscriptions for type_url_foo.
   expectSendMessage("type_url_foo", {}, "", false, "", Grpc::Status::WellKnownGrpcStatus::Ok, "",
                     &replaced_async_stream_);
@@ -1417,17 +1433,16 @@ TEST_P(GrpcMuxImplTest, MuxDynamicReplacementFetchingResources) {
     response->set_version_info("1");
     envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
     load_assignment.set_cluster_name("x");
-    response->add_resources()->PackFrom(load_assignment);
+    std::ignore = response->add_resources()->PackFrom(load_assignment);
     EXPECT_CALL(callbacks_, onConfigUpdate(_, "1"))
-        .WillOnce(Invoke([&load_assignment](const std::vector<DecodedResourceRef>& resources,
-                                            const std::string&) {
+        .WillOnce([&load_assignment](const std::vector<DecodedResourceRef>& resources,
+                                     const std::string&) {
           EXPECT_EQ(1, resources.size());
-          const auto& expected_assignment =
-              dynamic_cast<const envoy::config::endpoint::v3::ClusterLoadAssignment&>(
-                  resources[0].get().resource());
+          const auto& expected_assignment = Envoy::Protobuf::DynamicCastMessage<
+              envoy::config::endpoint::v3::ClusterLoadAssignment>(resources[0].get().resource());
           EXPECT_TRUE(TestUtility::protoEqual(expected_assignment, load_assignment));
           return absl::OkStatus();
-        }));
+        });
     expectSendMessage(type_url, {"x", "y"}, "1");
     grpc_mux_->grpcStreamForTest().onReceiveMessage(std::move(response));
   }
@@ -1458,17 +1473,16 @@ TEST_P(GrpcMuxImplTest, MuxDynamicReplacementFetchingResources) {
     response->set_version_info("2");
     envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
     load_assignment.set_cluster_name("y");
-    response->add_resources()->PackFrom(load_assignment);
+    std::ignore = response->add_resources()->PackFrom(load_assignment);
     EXPECT_CALL(callbacks_, onConfigUpdate(_, "2"))
-        .WillOnce(Invoke([&load_assignment](const std::vector<DecodedResourceRef>& resources,
-                                            const std::string&) {
+        .WillOnce([&load_assignment](const std::vector<DecodedResourceRef>& resources,
+                                     const std::string&) {
           EXPECT_EQ(1, resources.size());
-          const auto& expected_assignment =
-              dynamic_cast<const envoy::config::endpoint::v3::ClusterLoadAssignment&>(
-                  resources[0].get().resource());
+          const auto& expected_assignment = Envoy::Protobuf::DynamicCastMessage<
+              envoy::config::endpoint::v3::ClusterLoadAssignment>(resources[0].get().resource());
           EXPECT_TRUE(TestUtility::protoEqual(expected_assignment, load_assignment));
           return absl::OkStatus();
-        }));
+        });
     expectSendMessage(type_url, {"x", "y"}, "2", false, "", Grpc::Status::WellKnownGrpcStatus::Ok,
                       "", &replaced_async_stream_);
     grpc_mux_->grpcStreamForTest().onReceiveMessage(std::move(response));
@@ -1502,18 +1516,17 @@ TEST_P(GrpcMuxImplTest, RejectMuxDynamicReplacementRateLimitSettingsError) {
   // No disconnect and replacement of the original async_client.
   EXPECT_CALL(async_stream_, resetStream()).Times(0);
   EXPECT_CALL(*replaced_async_client_, startRaw(_, _, _, _)).Times(0);
-  EXPECT_FALSE(grpc_mux_
-                   ->updateMuxSource(
-                       /*primary_async_client=*/std::unique_ptr<Grpc::MockAsyncClient>(
-                           replaced_async_client_),
-                       /*failover_async_client=*/nullptr,
-                       /*scope=*/*stats_.rootScope(),
-                       /*backoff_strategy=*/
-                       std::make_unique<JitteredExponentialBackOffStrategy>(
-                           SubscriptionFactory::RetryInitialDelayMs,
-                           SubscriptionFactory::RetryMaxDelayMs, random_),
-                       ads_config_wrong_settings)
-                   .ok());
+  EXPECT_THAT(
+      grpc_mux_->updateMuxSource(
+          /*primary_async_client=*/std::unique_ptr<Grpc::MockAsyncClient>(replaced_async_client_),
+          /*failover_async_client=*/nullptr,
+          /*scope=*/*stats_.rootScope(),
+          /*backoff_strategy=*/
+          std::make_unique<JitteredExponentialBackOffStrategy>(
+              SubscriptionFactory::RetryInitialDelayMs, SubscriptionFactory::RetryMaxDelayMs,
+              random_),
+          ads_config_wrong_settings),
+      Not(IsOk()));
   // Ending test, removing subscriptions for type_url_foo.
   expectSendMessage("type_url_foo", {}, "", false, "", Grpc::Status::WellKnownGrpcStatus::Ok, "",
                     &async_stream_);
@@ -1567,6 +1580,27 @@ TEST_P(GrpcMuxImplTest, MaybeCreateLoadStatsReporter) {
   factory_called = false;
   EXPECT_EQ(reporter, grpc_mux_->maybeCreateLoadStatsReporter());
   EXPECT_FALSE(factory_called);
+
+  // Updating the mux source when the reporter already exists recreates it using the new factory.
+  replaced_async_client_ = new Grpc::MockAsyncClient();
+  EXPECT_CALL(*replaced_async_client_, startRaw(_, _, _, _))
+      .WillOnce(Return(&replaced_async_stream_));
+  bool new_factory_called = false;
+  auto new_lrs_factory = [&]() -> std::unique_ptr<Upstream::LoadStatsReporter> {
+    new_factory_called = true;
+    return std::make_unique<Upstream::MockLoadStatsReporter>();
+  };
+  envoy::config::core::v3::ApiConfigSource empty_ads_config;
+  EXPECT_OK(grpc_mux_->updateMuxSource(
+      /*primary_async_client=*/std::unique_ptr<Grpc::MockAsyncClient>(replaced_async_client_),
+      /*failover_async_client=*/nullptr,
+      /*scope=*/*stats_.rootScope(),
+      /*backoff_strategy=*/
+      std::make_unique<JitteredExponentialBackOffStrategy>(
+          SubscriptionFactory::RetryInitialDelayMs, SubscriptionFactory::RetryMaxDelayMs, random_),
+      empty_ads_config, new_lrs_factory));
+  EXPECT_TRUE(new_factory_called);
+  EXPECT_NE(nullptr, grpc_mux_->loadStatsReporter());
 }
 
 // Ensures that the load-stats-reporter is not created if disabled.
@@ -1628,11 +1662,6 @@ TEST_F(NullGrpcMuxImplTest, PauseMultipleArgsImplemented) {
   EXPECT_NO_THROW(scoped = null_mux_.pause(params));
 }
 
-TEST_F(NullGrpcMuxImplTest, RequestOnDemandNotImplemented) {
-  EXPECT_ENVOY_BUG(null_mux_.requestOnDemandUpdate("type_url", {"for_update"}),
-                   "unexpected request for on demand update");
-}
-
 TEST_F(NullGrpcMuxImplTest, AddWatchRaisesException) {
   NiceMock<MockSubscriptionCallbacks> callbacks;
   OpaqueResourceDecoderSharedPtr resource_decoder(
@@ -1680,8 +1709,242 @@ TEST(GrpcMuxFactoryTest, InvalidRateLimit) {
       std::numeric_limits<double>::quiet_NaN());
   EXPECT_THROW(factory->create(std::make_unique<Grpc::MockAsyncClient>(), nullptr, dispatcher,
                                random, scope, ads_config, local_info, nullptr, nullptr,
-                               absl::nullopt, absl::nullopt, nullptr),
+                               std::nullopt, std::nullopt, nullptr),
                EnvoyException);
+}
+
+TEST_P(GrpcMuxImplTest, XdsConfigTrackerSkipsUnsubscriptionsWhileDisabled) {
+  use_config_tracker_ = true;
+  config_tracker_.enabled_ = false;
+  setup();
+
+  auto watch = grpc_mux_->addWatch("type", {"x", "y", "z"}, callbacks_, resource_decoder_, {});
+  EXPECT_CALL(config_tracker_, onResourceUnsubscribed(_, _)).Times(0);
+  watch->update({"y", "z"});
+  testing::Mock::VerifyAndClearExpectations(&config_tracker_);
+
+  config_tracker_.enabled_ = true;
+  EXPECT_CALL(config_tracker_, onResourceUnsubscribed("type", "y"));
+  watch->update({"z"});
+  testing::Mock::VerifyAndClearExpectations(&config_tracker_);
+
+  config_tracker_.enabled_ = false;
+  EXPECT_CALL(config_tracker_, onResourceUnsubscribed(_, _)).Times(0);
+  watch.reset();
+}
+
+TEST_P(GrpcMuxImplTest, XdsConfigTrackerOnConfigAccepted) {
+  use_config_tracker_ = true;
+  resource_decoder_ = std::make_shared<TestUtility::TestOpaqueResourceDecoderImpl<
+      envoy::config::endpoint::v3::ClusterLoadAssignment>>("cluster_name");
+  setup();
+
+  const std::string& type_url = Config::TestTypeUrl::get().ClusterLoadAssignment;
+  auto foo_sub = grpc_mux_->addWatch(type_url, {"x"}, callbacks_, resource_decoder_, {});
+
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage(type_url, {"x"}, "", true);
+  grpc_mux_->start();
+
+  // Sets up a normal, valid response for cluster "x".
+  auto response = std::make_unique<envoy::service::discovery::v3::DiscoveryResponse>();
+  response->set_type_url(type_url);
+  response->set_version_info("1");
+  envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
+  load_assignment.set_cluster_name("x");
+  std::ignore = response->add_resources()->PackFrom(load_assignment);
+
+  EXPECT_CALL(callbacks_, onConfigUpdate(_, "1")).WillOnce(Return(absl::OkStatus()));
+  expectSendMessage(type_url, {"x"}, "1");
+
+  // Verify onConfigAccepted is called with correct type_url and resources.
+  EXPECT_CALL(config_tracker_, onConfigAccepted(type_url, _))
+      .WillOnce([](const absl::string_view, const std::vector<DecodedResourcePtr>& resources) {
+        EXPECT_EQ(1, resources.size());
+        EXPECT_EQ("x", resources[0]->name());
+      });
+
+  grpc_mux_->grpcStreamForTest().onReceiveMessage(std::move(response));
+
+  grpc_mux_->shutdown();
+}
+
+TEST_P(GrpcMuxImplTest, XdsConfigTrackerOnConfigRejected) {
+  use_config_tracker_ = true;
+  resource_decoder_ = std::make_shared<TestUtility::TestOpaqueResourceDecoderImpl<
+      envoy::config::endpoint::v3::ClusterLoadAssignment>>("cluster_name");
+  setup();
+
+  const std::string& type_url = "foo";
+  auto foo_sub = grpc_mux_->addWatch(type_url, {"x"}, callbacks_, resource_decoder_, {});
+
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage(type_url, {"x"}, "", true);
+  grpc_mux_->start();
+
+  // Sets up an invalid response for cluster "x".
+  auto response = std::make_unique<envoy::service::discovery::v3::DiscoveryResponse>();
+  response->set_type_url(type_url);
+  response->set_version_info("1");
+  // Invalid resource type to trigger exception in fromResource
+  response->mutable_resources()->Add()->set_type_url("bar");
+
+  std::string response_debug_string = response->DebugString();
+
+  EXPECT_CALL(callbacks_, onConfigUpdateFailed(_, _));
+  expectSendMessage(
+      type_url, {"x"}, "", false, "", Grpc::Status::WellKnownGrpcStatus::Internal,
+      fmt::format("bar does not match the message-wide type URL foo in DiscoveryResponse {}",
+                  response_debug_string));
+
+  // Verify onConfigRejected is called
+  EXPECT_CALL(
+      config_tracker_,
+      onConfigRejected(testing::An<const envoy::service::discovery::v3::DiscoveryResponse&>(), _))
+      .WillOnce([type_url](const envoy::service::discovery::v3::DiscoveryResponse& msg,
+                           const absl::string_view error) {
+        EXPECT_EQ(type_url, msg.type_url());
+        EXPECT_TRUE(absl::StrContains(error, "bar does not match the message-wide type URL foo"));
+      });
+
+  grpc_mux_->grpcStreamForTest().onReceiveMessage(std::move(response));
+
+  grpc_mux_->shutdown();
+}
+
+TEST_P(GrpcMuxImplTest, XdsResourcesDelegateGetResources) {
+  use_resources_delegate_ = true;
+  resource_decoder_ = std::make_shared<TestUtility::TestOpaqueResourceDecoderImpl<
+      envoy::config::endpoint::v3::ClusterLoadAssignment>>("cluster_name");
+  setup();
+
+  const std::string& type_url = Config::TestTypeUrl::get().ClusterLoadAssignment;
+  auto foo_sub = grpc_mux_->addWatch(type_url, {"x"}, callbacks_, resource_decoder_, {});
+
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage(type_url, {"x"}, "", true);
+  grpc_mux_->start();
+
+  // Trigger connection failure to force fallback loading
+  EXPECT_CALL(callbacks_, onConfigUpdateFailed(_, _));
+
+  // Expect delegate to be called to get resources.
+  // authority is empty, so key is "+type_url"
+  const std::string expected_key = "+" + type_url;
+  EXPECT_CALL(resources_delegate_, getResources(_, _))
+      .WillOnce([expected_key](const XdsSourceId& source_id,
+                               const absl::flat_hash_set<std::string>& names) {
+        EXPECT_EQ(expected_key, source_id.toKey());
+        EXPECT_THAT(names, UnorderedElementsAre("x"));
+        return std::vector<envoy::service::discovery::v3::Resource>{};
+      });
+
+  grpc_mux_->grpcStreamForTest().onRemoteClose(Grpc::Status::WellKnownGrpcStatus::Canceled, "");
+
+  grpc_mux_->shutdown();
+}
+
+TEST_P(GrpcMuxImplTest, XdsResourcesDelegateOnConfigUpdated) {
+  use_resources_delegate_ = true;
+  resource_decoder_ = std::make_shared<TestUtility::TestOpaqueResourceDecoderImpl<
+      envoy::config::endpoint::v3::ClusterLoadAssignment>>("cluster_name");
+  setup();
+
+  const std::string& type_url = Config::TestTypeUrl::get().ClusterLoadAssignment;
+  auto foo_sub = grpc_mux_->addWatch(type_url, {"x"}, callbacks_, resource_decoder_, {});
+
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage(type_url, {"x"}, "", true);
+  grpc_mux_->start();
+
+  // Sets up a normal, valid response for cluster "x".
+  auto response = std::make_unique<envoy::service::discovery::v3::DiscoveryResponse>();
+  response->set_type_url(type_url);
+  response->set_version_info("1");
+  envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
+  load_assignment.set_cluster_name("x");
+  std::ignore = response->add_resources()->PackFrom(load_assignment);
+
+  EXPECT_CALL(callbacks_, onConfigUpdate(_, "1")).WillOnce(Return(absl::OkStatus()));
+  expectSendMessage(type_url, {"x"}, "1");
+
+  // Verify onConfigUpdated is called
+  const std::string expected_key = "+" + type_url;
+  EXPECT_CALL(resources_delegate_, onConfigUpdated(_, _))
+      .WillOnce([expected_key](const XdsSourceId& source_id,
+                               const std::vector<DecodedResourceRef>& resources) {
+        EXPECT_EQ(expected_key, source_id.toKey());
+        EXPECT_EQ(1, resources.size());
+        EXPECT_EQ("x", resources[0].get().name());
+      });
+
+  grpc_mux_->grpcStreamForTest().onReceiveMessage(std::move(response));
+
+  grpc_mux_->shutdown();
+}
+
+TEST_P(GrpcMuxImplTest, XdsResourcesDelegateOnResourceLoadFailed) {
+  use_resources_delegate_ = true;
+  resource_decoder_ = std::make_shared<TestUtility::TestOpaqueResourceDecoderImpl<
+      envoy::config::endpoint::v3::ClusterLoadAssignment>>("cluster_name");
+  setup();
+
+  const std::string& type_url = Config::TestTypeUrl::get().ClusterLoadAssignment;
+  auto foo_sub = grpc_mux_->addWatch(type_url, {"x"}, callbacks_, resource_decoder_, {});
+
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage(type_url, {"x"}, "", true);
+  grpc_mux_->start();
+
+  // Trigger connection failure to force fallback loading
+  EXPECT_CALL(callbacks_, onConfigUpdateFailed(_, _));
+
+  // Prepare an invalid resource to return from delegate
+  envoy::service::discovery::v3::Resource invalid_resource;
+  invalid_resource.set_name("x");
+  invalid_resource.set_version("1");
+  invalid_resource.mutable_resource()->set_type_url(type_url);
+  invalid_resource.mutable_resource()->set_value("invalid_protobuf_data");
+
+  EXPECT_CALL(resources_delegate_, getResources(_, _))
+      .WillOnce(Return(std::vector<envoy::service::discovery::v3::Resource>{invalid_resource}));
+
+  // Expect onResourceLoadFailed to be called
+  const std::string expected_key = "+" + type_url;
+  EXPECT_CALL(resources_delegate_, onResourceLoadFailed(_, "x", _))
+      .WillOnce([expected_key](const XdsSourceId& source_id, const std::string& name,
+                               const std::optional<EnvoyException>& exception) {
+        EXPECT_EQ(expected_key, source_id.toKey());
+        EXPECT_EQ("x", name);
+        EXPECT_TRUE(exception.has_value());
+        EXPECT_TRUE(absl::StrContains(exception->what(), "invalid_protobuf_data"));
+      });
+
+  grpc_mux_->grpcStreamForTest().onRemoteClose(Grpc::Status::WellKnownGrpcStatus::Canceled, "");
+
+  grpc_mux_->shutdown();
+}
+
+TEST_P(GrpcMuxImplTest, ShutdownPreventsSending) {
+  setup();
+  InSequence s;
+  auto foo_sub = grpc_mux_->addWatch("foo", {"x", "y"}, callbacks_, resource_decoder_, {});
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage("foo", {"x", "y"}, "", true);
+  grpc_mux_->start();
+
+  grpc_mux_->shutdown();
+
+  // We do not expect any messages to be sent here as the mux has been shutdown.
+  EXPECT_CALL(async_stream_, sendMessageRaw_(_, _)).Times(0);
+  auto bar_sub = grpc_mux_->addWatch("bar", {"z"}, callbacks_, resource_decoder_, {});
+}
+
+TEST_P(GrpcMuxImplTest, IncrementalWatchUpdateDoesNothing) {
+  setup();
+  auto foo_sub = grpc_mux_->addWatch("foo", {"x"}, callbacks_, resource_decoder_, {});
+  // Should not throw or crash on the legacy SOTW mux.
+  foo_sub->update({"z"}, {"y"});
 }
 
 } // namespace

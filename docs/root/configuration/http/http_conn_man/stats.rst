@@ -28,7 +28,9 @@ statistics:
    ``downstream_cx_upgrades_active``, Gauge, Total active upgraded connections. These are also counted as active http1/http2 connections.
    ``downstream_cx_http1_soft_drain``, Gauge, Total active HTTP/1.x connections waiting for another downstream request to safely close the connection.
    ``downstream_cx_http2_active``, Gauge, Total active HTTP/2 connections
+   ``downstream_cx_http2_idle``, Gauge, Total idle HTTP/2 connections
    ``downstream_cx_http3_active``, Gauge, Total active HTTP/3 connections
+   ``downstream_cx_http3_idle``, Gauge, Total idle HTTP/3 connections
    ``downstream_cx_protocol_error``, Counter, Total protocol errors
    ``downstream_cx_length_ms``, Histogram, Connection length milliseconds
    ``downstream_cx_rx_bytes_total``, Counter, Total bytes received
@@ -126,7 +128,7 @@ HTTP/3 statistics with the form of ``http3.downstream.<stat_prefix>.``:
    :widths: 1, 1, 2
 
    ``<tx/rx>.quic_connection_close_error_code_<error_code>``, Counter, A collection of counters that are lazily initialized to record each quic connection close error code that's present.
-   ``<tx/rx>.quic_reset_stream_error_code_<error_code>``, Counter, A collection of counters that that lazily initialized to record quic stream reset error codes.
+   ``<tx/rx>.quic_reset_stream_error_code_<error_code>``, Counter, A collection of counters that are lazily initialized to record quic stream reset error codes.
 
 
 .. _config_http_conn_man_stats_per_codec:
@@ -149,6 +151,7 @@ On the upstream side all http1 statistics are rooted at ``cluster.<name>.http1.`
 
    ``dropped_headers_with_underscores``, Counter, Total number of dropped headers with names containing underscores. This action is configured by setting the :ref:`headers_with_underscores_action config setting <envoy_v3_api_field_config.core.v3.HttpProtocolOptions.headers_with_underscores_action>`.
    ``metadata_not_supported_error``, Counter, Total number of metadata dropped during HTTP/1 encoding
+   ``obsolete_line_folding``, Counter, Total number of messages in which the HTTP/1 parser found obsolete line folding in the headers or trailers. It counts whether or not :ref:`reject_obsolete_line_folding <envoy_v3_api_field_config.core.v3.Http1ProtocolOptions.reject_obsolete_line_folding>` rejected them.
    ``response_flood``, Counter, Total number of connections closed due to response flooding
    ``requests_rejected_with_underscores_in_headers``, Counter, Total numbers of rejected requests due to header names containing underscores. This action is configured by setting the :ref:`headers_with_underscores_action config setting <envoy_v3_api_field_config.core.v3.HttpProtocolOptions.headers_with_underscores_action>`.
 
@@ -163,14 +166,20 @@ On the upstream side all http2 statistics are rooted at ``cluster.<name>.http2.`
    :header: Name, Type, Description
    :widths: 1, 1, 2
 
+   ``cookie_count``, Histogram, Number of individial ``cookie`` headers. Enabled by setting the ``envoy.reloadable_features.http2_record_histograms`` to ``true``.
+   ``cookie_size``, Histogram, Byte size of the re-assebled ``cookie`` header. Enabled by setting the ``envoy.reloadable_features.http2_record_histograms`` to ``true``.
+   ``cookies_total_bytes_too_large``, Counter, Total number of streams reset due to the re-assembled ``cookie`` header exceeding the ``envoy.reloadable_features.http2_max_cookies_size_in_kb`` runtime value.
    ``dropped_headers_with_underscores``, Counter, Total number of dropped headers with names containing underscores. This action is configured by setting the :ref:`headers_with_underscores_action config setting <envoy_v3_api_field_config.core.v3.HttpProtocolOptions.headers_with_underscores_action>`.
    ``goaway_sent``, Counter, Total number ``GOAWAY`` frames that have been submitted to the codec to send.
    ``header_overflow``, Counter, Total number of connections reset due to the headers being larger than the :ref:`configured value <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.max_request_headers_kb>`.
    ``headers_cb_no_stream``, Counter, Total number of errors where a header callback is called without an associated stream. This tracks an unexpected occurrence due to an as yet undiagnosed bug
+   ``header_count``, Histogram, Number of headers including individual ``cookie`` headers. Enabled by setting the ``envoy.reloadable_features.http2_record_histograms`` to ``true``.
+   ``header_list_size``, Histogram, Byte size of all headers including ``cookie`` headers. Enabled by setting the ``envoy.reloadable_features.http2_record_histograms`` to ``true``.
    ``inbound_empty_frames_flood``, Counter, Total number of connections terminated for exceeding the limit on consecutive inbound frames with an empty payload and no end stream flag. The limit is configured by setting the :ref:`max_consecutive_inbound_frames_with_empty_payload config setting <envoy_v3_api_field_config.core.v3.Http2ProtocolOptions.max_consecutive_inbound_frames_with_empty_payload>`.
    ``inbound_priority_frames_flood``, Counter, Total number of connections terminated for exceeding the limit on inbound frames of type PRIORITY. The limit is configured by setting the :ref:`max_inbound_priority_frames_per_stream config setting <envoy_v3_api_field_config.core.v3.Http2ProtocolOptions.max_inbound_priority_frames_per_stream>`.
    ``inbound_window_update_frames_flood``, Counter, Total number of connections terminated for exceeding the limit on inbound frames of type WINDOW_UPDATE. The limit is configured by setting the :ref:`max_inbound_window_updateframes_per_data_frame_sent config setting <envoy_v3_api_field_config.core.v3.Http2ProtocolOptions.max_inbound_window_update_frames_per_data_frame_sent>`.
    ``keepalive_timeout``, Counter, Total number of connections closed due to :ref:`keepalive timeout <envoy_v3_api_field_config.core.v3.KeepaliveSettings.timeout>`
+   ``metadata_dropped``, Counter, Total number of outbound metadata maps dropped because ``allow_metadata`` is not enabled on the connection.
    ``metadata_empty_frames``, Counter, Total number of metadata frames that were received and contained empty maps.
    ``outbound_control_frames_active``, Gauge, "Total outbound control frames that are active."
    ``outbound_control_flood``, Counter, "Total number of connections terminated for exceeding the limit on outbound frames of types PING, SETTINGS and RST_STREAM. The limit is configured by setting the :ref:`max_outbound_control_frames config setting <envoy_v3_api_field_config.core.v3.Http2ProtocolOptions.max_outbound_control_frames>`."

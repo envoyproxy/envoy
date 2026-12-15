@@ -1,5 +1,7 @@
+#include <atomic>
 #include <chrono>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -27,6 +29,7 @@
 #include "test/mocks/stats/mocks.h"
 #include "test/mocks/thread_local/mocks.h"
 #include "test/test_common/logging.h"
+#include "test/test_common/thread_factory_for_test.h"
 #include "test/test_common/utility.h"
 
 #include "absl/strings/str_split.h"
@@ -34,6 +37,7 @@
 #include "gtest/gtest.h"
 
 using testing::_;
+using testing::ElementsAre;
 using testing::HasSubstr;
 using testing::InSequence;
 using testing::NiceMock;
@@ -49,6 +53,23 @@ const uint64_t MaxStatNameLength = 127;
 
 class ThreadLocalStoreTestingPeer {
 public:
+  static size_t numCachedCounters(ThreadLocalStoreImpl& store) {
+    size_t count = 0;
+    for (const auto& [id, entry] : store.tlsCache().scope_cache_) {
+      count += entry.counters_.size();
+    }
+    return count;
+  }
+
+  static TlsHistogramSharedPtr findTlsHistogram(ThreadLocalStoreImpl& store, StatName name) {
+    for (const auto& entry : store.tlsCache().tls_histogram_cache_) {
+      if (entry.second->statName() == name) {
+        return entry.second;
+      }
+    }
+    return nullptr;
+  }
+
   // Calculates the number of TLS histograms across all threads. This requires
   // dispatching to all threads and blocking on their completion, and is exposed
   // as a testing peer to enable tests that ensure that TLS histograms don't
@@ -212,7 +233,7 @@ public:
   }
 
   void expectCallAndAccumulate(Histogram& histogram, uint64_t record_value) {
-    EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), record_value));
+    EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), record_value, _));
     histogram.recordValue(record_value);
 
     if (histogram.name() == "h1") {
@@ -244,6 +265,19 @@ public:
       h2_interval_values_;
 };
 
+// setUseExplicitTags() can be enabled at any time, even after scopes have been created in legacy
+// mode. Such scopes have no prefix_tags_ and fall back to use the full prefix as the prefix of
+// stats.
+TEST_F(StatsThreadLocalStoreTest, SetUseExplicitTagsWithPreExistingLegacyScope) {
+  ScopeSharedPtr legacy_scope = store_->rootScope()->createScope("cluster.foo");
+
+  store_->setUseExplicitTags(true);
+  EXPECT_TRUE(store_->useExplicitTags());
+
+  Counter& c = legacy_scope->counterFromString("rq");
+  EXPECT_EQ("cluster.foo.rq", c.name());
+}
+
 TEST_F(StatsThreadLocalStoreTest, NoTls) {
   InSequence s;
 
@@ -254,10 +288,10 @@ TEST_F(StatsThreadLocalStoreTest, NoTls) {
 
   auto found_counter = scope_.findCounter(c1_name.statName());
   ASSERT_TRUE(found_counter.has_value());
-  EXPECT_EQ(&c1, &found_counter->get());
-  EXPECT_EQ(100, found_counter->get().value());
+  EXPECT_EQ(&c1, &found_counter.ref());
+  EXPECT_EQ(100, found_counter->value());
   c1.add(100);
-  EXPECT_EQ(200, found_counter->get().value());
+  EXPECT_EQ(200, found_counter->value());
 
   Gauge& g1 = scope_.gaugeFromString("g1", Gauge::ImportMode::Accumulate);
   EXPECT_EQ(&g1, &scope_.gaugeFromString("g1", Gauge::ImportMode::Accumulate));
@@ -266,10 +300,10 @@ TEST_F(StatsThreadLocalStoreTest, NoTls) {
 
   auto found_gauge = scope_.findGauge(g1_name.statName());
   ASSERT_TRUE(found_gauge.has_value());
-  EXPECT_EQ(&g1, &found_gauge->get());
-  EXPECT_EQ(100, found_gauge->get().value());
+  EXPECT_EQ(&g1, &found_gauge.ref());
+  EXPECT_EQ(100, found_gauge->value());
   g1.set(0);
-  EXPECT_EQ(0, found_gauge->get().value());
+  EXPECT_EQ(0, found_gauge->value());
 
   Histogram& h1 = scope_.histogramFromString("h1", Histogram::Unit::Unspecified);
   EXPECT_EQ(&h1, &scope_.histogramFromString("h1", Histogram::Unit::Unspecified));
@@ -277,16 +311,16 @@ TEST_F(StatsThreadLocalStoreTest, NoTls) {
 
   auto found_histogram = scope_.findHistogram(h1_name.statName());
   ASSERT_TRUE(found_histogram.has_value());
-  EXPECT_EQ(&h1, &found_histogram->get());
+  EXPECT_EQ(&h1, &found_histogram.ref());
   TextReadout& t1 = scope_.textReadoutFromString("t1");
   EXPECT_EQ(&t1, &scope_.textReadoutFromString("t1"));
 
   auto found_text_readout = scope_.findTextReadout(t1.statName());
   ASSERT_TRUE(found_text_readout.has_value());
-  EXPECT_EQ(&t1, &found_text_readout->get());
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200));
+  EXPECT_EQ(&t1, &found_text_readout.ref());
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200, _));
   h1.recordValue(200);
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100, _));
   store_->deliverHistogramToSinks(h1, 100);
 
   EXPECT_EQ(1UL, store_->counters().size());
@@ -312,10 +346,10 @@ TEST_F(StatsThreadLocalStoreTest, Tls) {
   c1.add(100);
   auto found_counter = scope_.findCounter(c1_name.statName());
   ASSERT_TRUE(found_counter.has_value());
-  EXPECT_EQ(&c1, &found_counter->get());
-  EXPECT_EQ(100, found_counter->get().value());
+  EXPECT_EQ(&c1, &found_counter.ref());
+  EXPECT_EQ(100, found_counter->value());
   c1.add(100);
-  EXPECT_EQ(200, found_counter->get().value());
+  EXPECT_EQ(200, found_counter->value());
 
   Gauge& g1 = scope_.gaugeFromString("g1", Gauge::ImportMode::Accumulate);
   EXPECT_EQ(&g1, &scope_.gaugeFromString("g1", Gauge::ImportMode::Accumulate));
@@ -323,17 +357,17 @@ TEST_F(StatsThreadLocalStoreTest, Tls) {
   g1.set(100);
   auto found_gauge = scope_.findGauge(g1_name.statName());
   ASSERT_TRUE(found_gauge.has_value());
-  EXPECT_EQ(&g1, &found_gauge->get());
-  EXPECT_EQ(100, found_gauge->get().value());
+  EXPECT_EQ(&g1, &found_gauge.ref());
+  EXPECT_EQ(100, found_gauge->value());
   g1.set(0);
-  EXPECT_EQ(0, found_gauge->get().value());
+  EXPECT_EQ(0, found_gauge->value());
 
   Histogram& h1 = scope_.histogramFromString("h1", Histogram::Unit::Unspecified);
   EXPECT_EQ(&h1, &scope_.histogramFromString("h1", Histogram::Unit::Unspecified));
   StatNameManagedStorage h1_name("h1", symbol_table_);
   auto found_histogram = scope_.findHistogram(h1_name.statName());
   ASSERT_TRUE(found_histogram.has_value());
-  EXPECT_EQ(&h1, &found_histogram->get());
+  EXPECT_EQ(&h1, &found_histogram.ref());
 
   TextReadout& t1 = scope_.textReadoutFromString("t1");
   EXPECT_EQ(&t1, &scope_.textReadoutFromString("t1"));
@@ -364,6 +398,52 @@ TEST_F(StatsThreadLocalStoreTest, Tls) {
   EXPECT_EQ(2L, store_->textReadouts().front().use_count());
 }
 
+// counterFromMergedStatName/gaugeFromMergedStatName honor fully-resolved components on the
+// legacy scope: the flat name is the cache key, and the supplied tag metadata is retained
+// rather than re-derived from the name. Without tags they fall back to name-derived creation.
+TEST_F(StatsThreadLocalStoreTest, MergedStatNameHonorsSuppliedTags) {
+  StatNamePool pool(symbol_table_);
+  const StatNameTagVector tags{{pool.add("source"), pool.add("svc-a")}};
+  Counter& counter =
+      scope_.counterFromMergedStatName(pool.add("custom.requests_total.source.svc-a"),
+                                       pool.add("custom.requests_total"), StatNameTagSpan(tags));
+  EXPECT_EQ("custom.requests_total.source.svc-a", counter.name());
+  EXPECT_EQ("custom.requests_total", counter.tagExtractedName());
+  ASSERT_EQ(1, counter.tags().size());
+  EXPECT_EQ("source", counter.tags()[0].name_);
+  EXPECT_EQ("svc-a", counter.tags()[0].value_);
+  // Merged re-creation counts as programmatic tags, so a subsequent hot restart (this process
+  // becoming the parent) still exports the tag metadata.
+  EXPECT_TRUE(counter.noTagExtraction());
+
+  Gauge& gauge = scope_.gaugeFromMergedStatName(pool.add("custom.active.source.svc-a"),
+                                                pool.add("custom.active"), StatNameTagSpan(tags),
+                                                Gauge::ImportMode::Accumulate);
+  EXPECT_EQ("custom.active.source.svc-a", gauge.name());
+  EXPECT_EQ("custom.active", gauge.tagExtractedName());
+  ASSERT_EQ(1, gauge.tags().size());
+  EXPECT_TRUE(gauge.noTagExtraction());
+
+  // A caller creating the same stat with programmatic tags resolves to the same object: the
+  // flat names (cache keys) match.
+  const StatNameTagVector tags2{{pool.add("source"), pool.add("svc-a")}};
+  Counter& tagged = scope_.counterFromStatNameWithTags(pool.add("custom.requests_total"), tags2);
+  EXPECT_EQ(&tagged, &counter);
+
+  // Without tags, creation falls back to the name-derived path keyed by the flat name.
+  Counter& untagged = scope_.counterFromMergedStatName(pool.add("plain.counter"),
+                                                       pool.add("plain.counter"), std::nullopt);
+  EXPECT_EQ("plain.counter", untagged.name());
+  EXPECT_TRUE(untagged.tags().empty());
+  EXPECT_FALSE(untagged.noTagExtraction());
+  Gauge& untagged_gauge =
+      scope_.gaugeFromMergedStatName(pool.add("plain.gauge"), pool.add("plain.gauge"), std::nullopt,
+                                     Gauge::ImportMode::Accumulate);
+  EXPECT_EQ("plain.gauge", untagged_gauge.name());
+  EXPECT_TRUE(untagged_gauge.tags().empty());
+  EXPECT_FALSE(untagged_gauge.noTagExtraction());
+}
+
 TEST_F(StatsThreadLocalStoreTest, BasicScope) {
   InSequence s;
   store_->initializeThreading(main_thread_dispatcher_, tls_);
@@ -376,11 +456,11 @@ TEST_F(StatsThreadLocalStoreTest, BasicScope) {
   StatNameManagedStorage c1_name("c1", symbol_table_);
   auto found_counter = scope_.findCounter(c1_name.statName());
   ASSERT_TRUE(found_counter.has_value());
-  EXPECT_EQ(&c1, &found_counter->get());
+  EXPECT_EQ(&c1, &found_counter.ref());
   StatNameManagedStorage c2_name("scope1.c2", symbol_table_);
   auto found_counter2 = scope1->findCounter(c2_name.statName());
   ASSERT_TRUE(found_counter2.has_value());
-  EXPECT_EQ(&c2, &found_counter2->get());
+  EXPECT_EQ(&c2, &found_counter2.ref());
 
   Gauge& g1 = scope_.gaugeFromString("g1", Gauge::ImportMode::Accumulate);
   Gauge& g2 = scope1->gaugeFromString("g2", Gauge::ImportMode::Accumulate);
@@ -389,28 +469,28 @@ TEST_F(StatsThreadLocalStoreTest, BasicScope) {
   StatNameManagedStorage g1_name("g1", symbol_table_);
   auto found_gauge = scope_.findGauge(g1_name.statName());
   ASSERT_TRUE(found_gauge.has_value());
-  EXPECT_EQ(&g1, &found_gauge->get());
+  EXPECT_EQ(&g1, &found_gauge.ref());
   StatNameManagedStorage g2_name("scope1.g2", symbol_table_);
   auto found_gauge2 = scope1->findGauge(g2_name.statName());
   ASSERT_TRUE(found_gauge2.has_value());
-  EXPECT_EQ(&g2, &found_gauge2->get());
+  EXPECT_EQ(&g2, &found_gauge2.ref());
 
   Histogram& h1 = scope_.histogramFromString("h1", Histogram::Unit::Unspecified);
   Histogram& h2 = scope1->histogramFromString("h2", Histogram::Unit::Unspecified);
   EXPECT_EQ("h1", h1.name());
   EXPECT_EQ("scope1.h2", h2.name());
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100, _));
   h1.recordValue(100);
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 200, _));
   h2.recordValue(200);
   StatNameManagedStorage h1_name("h1", symbol_table_);
   auto found_histogram = scope_.findHistogram(h1_name.statName());
   ASSERT_TRUE(found_histogram.has_value());
-  EXPECT_EQ(&h1, &found_histogram->get());
+  EXPECT_EQ(&h1, &found_histogram.ref());
   StatNameManagedStorage h2_name("scope1.h2", symbol_table_);
   auto found_histogram2 = scope1->findHistogram(h2_name.statName());
   ASSERT_TRUE(found_histogram2.has_value());
-  EXPECT_EQ(&h2, &found_histogram2->get());
+  EXPECT_EQ(&h2, &found_histogram2.ref());
 
   TextReadout& t1 = scope_.textReadoutFromString("t1");
   TextReadout& t2 = scope1->textReadoutFromString("t2");
@@ -425,25 +505,29 @@ TEST_F(StatsThreadLocalStoreTest, BasicScope) {
 
   {
     StatNameManagedStorage storage("c3", symbol_table_);
-    Counter& counter = scope1->counterFromStatNameWithTags(StatName(storage.statName()), tags);
+    Counter& counter =
+        scope1->counterFromTaggedName(StatName(storage.statName()), StatNameTagSpan(tags), {});
     EXPECT_EQ(expectedTags, counter.tags());
-    EXPECT_EQ(&counter, &scope1->counterFromStatNameWithTags(StatName(storage.statName()), tags));
+    EXPECT_EQ(&counter, &scope1->counterFromTaggedName(StatName(storage.statName()),
+                                                       StatNameTagSpan(tags), {}));
   }
   {
     StatNameManagedStorage storage("g3", symbol_table_);
-    Gauge& gauge = scope1->gaugeFromStatNameWithTags(StatName(storage.statName()), tags,
-                                                     Gauge::ImportMode::Accumulate);
+    Gauge& gauge = scope1->gaugeFromTaggedName(StatName(storage.statName()), StatNameTagSpan(tags),
+                                               {}, Gauge::ImportMode::Accumulate);
     EXPECT_EQ(expectedTags, gauge.tags());
-    EXPECT_EQ(&gauge, &scope1->gaugeFromStatNameWithTags(StatName(storage.statName()), tags,
-                                                         Gauge::ImportMode::Accumulate));
+    EXPECT_EQ(&gauge,
+              &scope1->gaugeFromTaggedName(StatName(storage.statName()), StatNameTagSpan(tags), {},
+                                           Gauge::ImportMode::Accumulate));
   }
   {
     StatNameManagedStorage storage("h3", symbol_table_);
-    Histogram& histogram = scope1->histogramFromStatNameWithTags(StatName(storage.statName()), tags,
-                                                                 Histogram::Unit::Unspecified);
+    Histogram& histogram = scope1->histogramFromTaggedName(
+        StatName(storage.statName()), StatNameTagSpan(tags), {}, Histogram::Unit::Unspecified);
     EXPECT_EQ(expectedTags, histogram.tags());
-    EXPECT_EQ(&histogram, &scope1->histogramFromStatNameWithTags(StatName(storage.statName()), tags,
-                                                                 Histogram::Unit::Unspecified));
+    EXPECT_EQ(&histogram,
+              &scope1->histogramFromTaggedName(StatName(storage.statName()), StatNameTagSpan(tags),
+                                               {}, Histogram::Unit::Unspecified));
   }
 
   tls_.shutdownGlobalThreading();
@@ -478,14 +562,14 @@ TEST_F(StatsThreadLocalStoreTest, HistogramScopeOverlap) {
 
   // The histogram was created in scope1, which can now be destroyed. But the
   // histogram is kept alive by scope2.
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 100, _));
   histogram.recordValue(100);
   EXPECT_EQ(1, store_->histograms().size());
   EXPECT_EQ(1, numTlsHistograms());
   scope1.reset();
   EXPECT_EQ(1, store_->histograms().size());
   EXPECT_EQ(1, numTlsHistograms());
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 200, _));
   histogram.recordValue(200);
   EXPECT_EQ(&histogram, &scope2->histogramFromString("histogram", Histogram::Unit::Unspecified));
   scope2.reset();
@@ -531,11 +615,12 @@ TEST_F(StatsThreadLocalStoreTest, StatsNumLimitsWithEviction) {
     // c1, g1, h1 are used.
     c1.inc();
     g1.set(1);
-    EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1));
+    EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1, _));
     h1.recordValue(1);
     store_->mergeHistograms([]() -> void {});
 
     // First eviction marks stats as unused.
+    g1.sub(1); // Make value 0 so it can be marked unused
     store_->evictUnused();
     EXPECT_FALSE(c1.used());
     EXPECT_FALSE(g1.used());
@@ -679,6 +764,127 @@ TEST_F(StatsThreadLocalStoreTest, ScopeDelete) {
   tls_.shutdownThread();
 }
 
+TEST_F(StatsThreadLocalStoreTest, CleanupCallback) {
+  InSequence s;
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+
+  bool called = false;
+  {
+    ScopeSharedPtr scope = store_->createScope("scope.");
+    scope->setCleanupCallback([&called]() { called = true; });
+  }
+  EXPECT_TRUE(called);
+
+  tls_.shutdownGlobalThreading();
+  store_->shutdownThreading();
+  tls_.shutdownThread();
+}
+
+TEST_F(StatsThreadLocalStoreTest, EvictionGenerationWithoutThreading) {
+  EXPECT_EQ(0, store_->evictionGeneration());
+  store_->evictUnused();
+  EXPECT_EQ(0, store_->evictionGeneration());
+  store_->shutdownThreading();
+  EXPECT_EQ(std::numeric_limits<uint64_t>::max(), store_->evictionGeneration());
+}
+
+TEST_F(StatsThreadLocalStoreTest, EvictionGenerationBeforeTlsInitialization) {
+  tls_.defer_data_ = true;
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+  EXPECT_EQ(0, store_->evictionGeneration());
+  tls_.call();
+  EXPECT_EQ(0, store_->evictionGeneration());
+}
+
+TEST_F(StatsThreadLocalStoreTest, EvictionGeneration) {
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+  EXPECT_EQ(0, store_->evictionGeneration());
+  ScopeSharedPtr scope = store_->createScope("scope.", true);
+  scope->counterFromString("counter").add(7);
+
+  // Marking a used metric unused does not clear any cache entries.
+  store_->evictUnused();
+  EXPECT_EQ(0, store_->evictionGeneration());
+  store_->evictUnused();
+  EXPECT_EQ(1, store_->evictionGeneration());
+  EXPECT_TRUE(store_->counters().empty());
+
+  store_->evictUnused();
+  EXPECT_EQ(1, store_->evictionGeneration());
+  EXPECT_EQ(0, scope->counterFromString("counter").value());
+  store_->evictUnused();
+  EXPECT_EQ(2, store_->evictionGeneration());
+
+  tls_.shutdownGlobalThreading();
+  store_->shutdownThreading();
+  // Shutdown must not move the generation back to a value seen earlier, such as zero.
+  EXPECT_EQ(std::numeric_limits<uint64_t>::max(), store_->evictionGeneration());
+  tls_.shutdownThread();
+  EXPECT_EQ(std::numeric_limits<uint64_t>::max(), store_->evictionGeneration());
+}
+
+class StatsEvictionGenerationThreadTest : public ThreadLocalRealThreadsMixin, public testing::Test {
+public:
+  StatsEvictionGenerationThreadTest() : ThreadLocalRealThreadsMixin(2) {}
+};
+
+TEST_F(StatsEvictionGenerationThreadTest, AdvancesBeforeMetricsAreReleased) {
+  ScopeSharedPtr scope = store_->createScope("evictable.", true);
+  Counter* counter = nullptr;
+  runOnMainBlocking([&]() {
+    counter = &scope->counterFromString("counter");
+    counter->add(7);
+    EXPECT_EQ(0, store_->evictionGeneration());
+  });
+  runOnAllWorkersBlocking([&]() {
+    EXPECT_EQ(counter, &scope->counterFromString("counter"));
+    EXPECT_EQ(0, store_->evictionGeneration());
+  });
+
+  runOnMainBlocking([&]() {
+    store_->evictUnused();
+    EXPECT_EQ(0, store_->evictionGeneration());
+  });
+  runOnAllWorkersBlocking([&]() { EXPECT_EQ(0, store_->evictionGeneration()); });
+
+  runOnMainBlocking([&]() {
+    store_->evictUnused();
+    EXPECT_EQ(1, store_->evictionGeneration());
+    // Block the main dispatcher until all worker checks finish. The eviction completion cannot
+    // release its owning references while this callback is running. Workers only hold raw pointers.
+    runOnAllWorkersBlocking([&]() {
+      EXPECT_EQ(1, store_->evictionGeneration());
+      EXPECT_EQ(0, ThreadLocalStoreTestingPeer::numCachedCounters(*store_));
+      EXPECT_EQ(7, counter->value());
+      EXPECT_EQ(1, counter->use_count());
+    });
+  });
+  mainDispatchBlock();
+  EXPECT_TRUE(store_->counters().empty());
+
+  // With the evicted counter destroyed, every thread must resolve a new, zero-valued counter.
+  runOnAllWorkersBlocking([&]() {
+    EXPECT_EQ(1, store_->evictionGeneration());
+    EXPECT_EQ(0, scope->counterFromString("counter").value());
+  });
+  runOnMainBlocking([&]() {
+    EXPECT_EQ(0, scope->counterFromString("counter").value());
+    store_->evictUnused();
+    EXPECT_EQ(2, store_->evictionGeneration());
+  });
+  runOnAllWorkersBlocking([&]() { EXPECT_EQ(2, store_->evictionGeneration()); });
+  mainDispatchBlock();
+  runOnMainBlocking([&]() {
+    store_->evictUnused();
+    EXPECT_EQ(2, store_->evictionGeneration());
+  });
+  runOnAllWorkersBlocking([&]() { EXPECT_EQ(2, store_->evictionGeneration()); });
+  runOnMainBlocking([&]() { scope.reset(); });
+  shutdownThreading();
+  runOnAllWorkersBlocking(
+      [&]() { EXPECT_EQ(std::numeric_limits<uint64_t>::max(), store_->evictionGeneration()); });
+}
+
 TEST_F(StatsThreadLocalStoreTest, Eviction) {
   InSequence s;
   store_->initializeThreading(main_thread_dispatcher_, tls_);
@@ -701,11 +907,12 @@ TEST_F(StatsThreadLocalStoreTest, Eviction) {
     EXPECT_TRUE(t1.used());
 
     Histogram& h1 = scope->histogramFromString("h1", Histogram::Unit::Unspecified);
-    EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1));
+    EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1, _));
     h1.recordValue(1);
     store_->mergeHistograms([]() -> void {});
 
     // Eviction only marks unused but does not remove the counters.
+    g1.set(0); // Make value 0 so it can be marked unused
     store_->evictUnused();
 
     EXPECT_EQ(&c1, &scope->counterFromString("c1"));
@@ -716,7 +923,7 @@ TEST_F(StatsThreadLocalStoreTest, Eviction) {
     EXPECT_EQ(&g1, &scope->gaugeFromString("g1", Gauge::ImportMode::Accumulate));
     EXPECT_EQ(&g1, &scope1->gaugeFromString("g1", Gauge::ImportMode::Accumulate));
     EXPECT_FALSE(g1.used());
-    EXPECT_EQ(5, g1.value());
+    EXPECT_EQ(0, g1.value());
     EXPECT_EQ(1UL, store_->gauges().size());
 
     EXPECT_EQ(&t1, &scope->textReadoutFromString("t1"));
@@ -730,6 +937,8 @@ TEST_F(StatsThreadLocalStoreTest, Eviction) {
     EXPECT_FALSE(h1.used());
     EXPECT_EQ(1UL, store_->histograms().size());
   }
+
+  // Gauge value was already made zero above
 
   // Eviction removes here.
   EXPECT_CALL(tls_, runOnAllThreads(_, _)).Times(testing::AtLeast(1));
@@ -748,7 +957,7 @@ TEST_F(StatsThreadLocalStoreTest, Eviction) {
     scope->textReadoutFromString("t1").set("hello");
     scope1->textReadoutFromString("t1").set("hello");
     Histogram& h1 = scope->histogramFromString("h1", Histogram::Unit::Unspecified);
-    EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1));
+    EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1, _));
     h1.recordValue(1);
     Histogram& h2 = scope1->histogramFromString("h1", Histogram::Unit::Unspecified);
     EXPECT_EQ(&h1, &h2);
@@ -778,6 +987,7 @@ TEST_F(StatsThreadLocalStoreTest, EvictionGaugesInterleavedOperations) {
   // 2. MarkUnused / Evict
   // First pass marks unused. Note that evictUnused() only removes if it was ALREADY unused.
   // Since we just used it (g1.add(10)), the first call will only mark it as unused.
+  g1.sub(10); // Make value 0 so it can be marked unused
   store_->evictUnused();
   EXPECT_FALSE(g1.used());
   EXPECT_EQ(1UL, store_->gauges().size());
@@ -795,7 +1005,7 @@ TEST_F(StatsThreadLocalStoreTest, EvictionGaugesInterleavedOperations) {
 
   // 3. Interleaved PAIRED_ADD (add) on the held reference
   g1_ref->add(5);
-  EXPECT_EQ(15, g1_ref->value());
+  EXPECT_EQ(5, g1_ref->value());
   EXPECT_TRUE(g1_ref->used());
 
   // 4. Re-resolve and PAIRED_SUBTRACT (sub)
@@ -805,11 +1015,65 @@ TEST_F(StatsThreadLocalStoreTest, EvictionGaugesInterleavedOperations) {
   EXPECT_EQ(g1_ref.get(), &g1_resurrected);
 
   // Value should be preserved
-  EXPECT_EQ(15, g1_resurrected.value());
+  EXPECT_EQ(5, g1_resurrected.value());
 
   // Perform subtract
-  g1_resurrected.sub(15);
+  g1_resurrected.sub(5);
   EXPECT_EQ(0, g1_resurrected.value());
+
+  tls_.shutdownGlobalThreading();
+  store_->shutdownThreading();
+  tls_.shutdownThread();
+}
+
+TEST_F(StatsThreadLocalStoreTest, EvictionGauges) {
+  InSequence s;
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+
+  ScopeSharedPtr scope = store_->rootScope()->createScope("scope.", /*evictable=*/true);
+
+  // 1. Create gauge and add to make it non-zero
+  Gauge& g1 = scope->gaugeFromString("g1", Gauge::ImportMode::Accumulate);
+  g1.add(10);
+  EXPECT_EQ(10, g1.value());
+  EXPECT_TRUE(g1.used());
+
+  // First pass marks unused. Note that evictUnused() only removes if it was ALREADY unused.
+  store_->evictUnused();
+  EXPECT_TRUE(g1.used()); // Value was non-zero, it should stay used.
+  EXPECT_EQ(1UL, store_->gauges().size());
+
+  // Second pass would normally evict from scope cache if it was zero, but since it's non-zero,
+  // it should stay.
+  store_->evictUnused();
+
+  // Verify STILL in scope
+  StatNameManagedStorage g1_name("scope.g1", symbol_table_);
+  auto found_gauge = scope->findGauge(g1_name.statName());
+  ASSERT_TRUE(found_gauge.has_value());
+  EXPECT_EQ(&g1, &(found_gauge.value().get()));
+
+  // Verify still in store (allocator)
+  EXPECT_EQ(1UL, store_->gauges().size());
+
+  // 2. Now subtract to make it zero and evict
+  g1.sub(10);
+  EXPECT_EQ(0, g1.value());
+
+  // First pass marks unused
+  store_->evictUnused();
+  main_thread_dispatcher_.run(Event::Dispatcher::RunType::NonBlock);
+
+  // Second pass actually evicts it here
+  EXPECT_CALL(tls_, runOnAllThreads(_, _)).Times(testing::AtLeast(1));
+  store_->evictUnused();
+  main_thread_dispatcher_.run(Event::Dispatcher::RunType::NonBlock);
+
+  // Verify removed from scope
+  EXPECT_FALSE(scope->findGauge(g1_name.statName()).has_value());
+
+  // Verify removed from store
+  EXPECT_EQ(0UL, store_->gauges().size());
 
   tls_.shutdownGlobalThreading();
   store_->shutdownThreading();
@@ -826,7 +1090,7 @@ TEST_F(StatsThreadLocalStoreTest, NestedScopes) {
   StatNameManagedStorage c1_name("scope1.foo.bar", symbol_table_);
   auto found_counter = scope1->findCounter(c1_name.statName());
   ASSERT_TRUE(found_counter.has_value());
-  EXPECT_EQ(&c1, &found_counter->get());
+  EXPECT_EQ(&c1, &found_counter.ref());
 
   ScopeSharedPtr scope2 = scope1->createScope("foo.");
   Counter& c2 = scope2->counterFromString("bar");
@@ -991,6 +1255,401 @@ TEST_F(StatsThreadLocalStoreTest, SharedScopes) {
   tls_.shutdownThread();
 }
 
+class CountingTagProducer : public TagProducer {
+public:
+  CountingTagProducer() : producer_(TagProducerImpl::createTagProducer({}, {}).value()) {}
+
+  std::string produceTags(absl::string_view name, TagVector& tags) const override {
+    ++calls_;
+    return producer_->produceTags(name, tags);
+  }
+
+  const TagVector& fixedTags() const override { return producer_->fixedTags(); }
+
+  mutable std::atomic<uint64_t> calls_{0};
+  const TagProducerPtr producer_;
+};
+
+class StatsThreadLocalStoreTagExtractionTest : public StatsThreadLocalStoreTest,
+                                               public testing::WithParamInterface<bool> {
+public:
+  StatsThreadLocalStoreTagExtractionTest() {
+    auto producer = std::make_unique<CountingTagProducer>();
+    producer_ = producer.get();
+    store_->setTagProducer(std::move(producer));
+    if (GetParam()) {
+      store_->initializeThreading(main_thread_dispatcher_, tls_);
+    }
+  }
+
+  CountingTagProducer* producer_;
+};
+
+INSTANTIATE_TEST_SUITE_P(WithAndWithoutTls, StatsThreadLocalStoreTagExtractionTest,
+                         testing::Bool());
+
+TEST_P(StatsThreadLocalStoreTagExtractionTest, ExistingNamesSkipTagExtraction) {
+  auto first = store_->createScope("vhost.foo.");
+  Counter& counter = first->counterFromString("vcluster.bar.c");
+  Gauge& gauge = first->gaugeFromString("vcluster.bar.g", Gauge::ImportMode::Uninitialized);
+  TextReadout& text = first->textReadoutFromString("vcluster.bar.t");
+  EXPECT_EQ(3, producer_->calls_);
+  counter.inc();
+  gauge.set(7);
+  text.set("value");
+
+  auto second = store_->createScope("vhost.foo.");
+  for (uint32_t i = 0; i < 2; ++i) {
+    EXPECT_EQ(&counter, &second->counterFromString("vcluster.bar.c"));
+    EXPECT_EQ(&gauge, &second->gaugeFromString("vcluster.bar.g", Gauge::ImportMode::Accumulate));
+    EXPECT_EQ(&text, &second->textReadoutFromString("vcluster.bar.t"));
+    EXPECT_EQ(3, producer_->calls_);
+  }
+  EXPECT_EQ(Gauge::ImportMode::Accumulate, gauge.importMode());
+  EXPECT_EQ(1, counter.value());
+  EXPECT_EQ(7, gauge.value());
+  EXPECT_EQ("value", text.value());
+  EXPECT_EQ("vhost.vcluster.c", counter.tagExtractedName());
+  EXPECT_EQ("vhost.vcluster.g", gauge.tagExtractedName());
+  EXPECT_EQ("vhost.vcluster.t", text.tagExtractedName());
+  for (const Metric* stat : {static_cast<Metric*>(&counter), static_cast<Metric*>(&gauge),
+                             static_cast<Metric*>(&text)}) {
+    EXPECT_THAT(stat->tags(), UnorderedElementsAre(Tag{"envoy.virtual_host", "foo"},
+                                                   Tag{"envoy.virtual_cluster", "bar"}));
+    EXPECT_FALSE(stat->noTagExtraction());
+  }
+
+  Counter& new_counter = second->counterFromString("vcluster.baz.c");
+  Gauge& new_gauge = second->gaugeFromString("vcluster.baz.g", Gauge::ImportMode::NeverImport);
+  TextReadout& new_text = second->textReadoutFromString("vcluster.baz.t");
+  EXPECT_EQ(6, producer_->calls_);
+  EXPECT_EQ("vhost.vcluster.c", new_counter.tagExtractedName());
+  EXPECT_EQ("vhost.vcluster.g", new_gauge.tagExtractedName());
+  EXPECT_EQ("vhost.vcluster.t", new_text.tagExtractedName());
+  for (const Metric* stat : {static_cast<Metric*>(&new_counter), static_cast<Metric*>(&new_gauge),
+                             static_cast<Metric*>(&new_text)}) {
+    EXPECT_THAT(stat->tags(), UnorderedElementsAre(Tag{"envoy.virtual_host", "foo"},
+                                                   Tag{"envoy.virtual_cluster", "baz"}));
+  }
+}
+
+class CountingHistogramSettings : public HistogramSettings {
+public:
+  ConstSupportedBuckets& buckets(absl::string_view) const override {
+    ++bucket_calls_;
+    return alternate_ ? alternate_buckets_ : original_buckets_;
+  }
+  std::optional<uint32_t> bins(absl::string_view) const override {
+    ++bin_calls_;
+    return alternate_ ? 200 : 100;
+  }
+
+  ConstSupportedBuckets original_buckets_{1, 10, 100};
+  ConstSupportedBuckets alternate_buckets_{2, 20, 200};
+  bool alternate_{false};
+  mutable uint64_t bucket_calls_{0};
+  mutable uint64_t bin_calls_{0};
+};
+
+TEST_P(StatsThreadLocalStoreTagExtractionTest, ExistingHistogramsSkipTagExtraction) {
+  auto settings = std::make_unique<CountingHistogramSettings>();
+  auto& counting = *settings;
+  store_->setHistogramSettings(std::move(settings));
+  auto first = store_->createScope("vhost.foo.");
+  Histogram& histogram = first->histogramFromString("vcluster.bar.h", Histogram::Unit::Bytes);
+  ASSERT_EQ(1, producer_->calls_);
+  EXPECT_EQ(1, counting.bucket_calls_);
+  EXPECT_EQ(1, counting.bin_calls_);
+  counting.alternate_ = true;
+  auto second = store_->createScope("vhost.foo.");
+  for (uint32_t i = 0; i < 2; ++i) {
+    EXPECT_EQ(&histogram,
+              &second->histogramFromString("vcluster.bar.h", Histogram::Unit::Milliseconds));
+  }
+  EXPECT_EQ(1, producer_->calls_);
+  EXPECT_EQ(1, counting.bucket_calls_);
+  EXPECT_EQ(1, counting.bin_calls_);
+  EXPECT_EQ(Histogram::Unit::Bytes, histogram.unit());
+  EXPECT_EQ("vhost.vcluster.h", histogram.tagExtractedName());
+  EXPECT_THAT(histogram.tags(), UnorderedElementsAre(Tag{"envoy.virtual_host", "foo"},
+                                                     Tag{"envoy.virtual_cluster", "bar"}));
+  auto& parent = dynamic_cast<ParentHistogramImpl&>(histogram);
+  EXPECT_EQ(100, parent.bins());
+  EXPECT_EQ(counting.original_buckets_, parent.cumulativeStatistics().supportedBuckets());
+
+  Histogram& fresh = second->histogramFromString("vcluster.baz.h", Histogram::Unit::Milliseconds);
+  EXPECT_EQ(2, producer_->calls_);
+  EXPECT_EQ(2, counting.bucket_calls_);
+  EXPECT_EQ(2, counting.bin_calls_);
+  EXPECT_EQ(Histogram::Unit::Milliseconds, fresh.unit());
+  EXPECT_EQ("vhost.vcluster.h", fresh.tagExtractedName());
+  EXPECT_THAT(fresh.tags(), UnorderedElementsAre(Tag{"envoy.virtual_host", "foo"},
+                                                 Tag{"envoy.virtual_cluster", "baz"}));
+  auto& fresh_parent = dynamic_cast<ParentHistogramImpl&>(fresh);
+  EXPECT_EQ(200, fresh_parent.bins());
+  EXPECT_EQ(counting.alternate_buckets_, fresh_parent.cumulativeStatistics().supportedBuckets());
+  first.reset();
+  EXPECT_EQ(&histogram, &second->histogramFromString("vcluster.bar.h", Histogram::Unit::Bytes));
+  EXPECT_EQ(2, producer_->calls_);
+}
+
+TEST_P(StatsThreadLocalStoreTagExtractionTest, ExplicitModeWithoutTagsReusesHistogram) {
+  store_->setUseExplicitTags(true);
+  auto first = store_->createScope("vhost.foo.");
+  Histogram& histogram = first->histogramFromString("vcluster.bar.h", Histogram::Unit::Bytes);
+  ASSERT_EQ(1, producer_->calls_);
+  auto second = store_->createScope("vhost.foo.");
+  EXPECT_EQ(&histogram, &second->histogramFromString("vcluster.bar.h", Histogram::Unit::Bytes));
+  EXPECT_EQ(1, producer_->calls_);
+  EXPECT_EQ("vhost.vcluster.h", histogram.tagExtractedName());
+  EXPECT_THAT(histogram.tags(), UnorderedElementsAre(Tag{"envoy.virtual_host", "foo"},
+                                                     Tag{"envoy.virtual_cluster", "bar"}));
+  EXPECT_NE(&histogram, &second->histogramFromString("vcluster.baz.h", Histogram::Unit::Bytes));
+  EXPECT_EQ(2, producer_->calls_);
+}
+
+TEST_P(StatsThreadLocalStoreTagExtractionTest, HistogramsAfterShutdownStayOutOfRegistry) {
+  auto first = store_->createScope("vhost.foo.");
+  Histogram& original = first->histogramFromString("h", Histogram::Unit::Bytes);
+  ASSERT_EQ(1, producer_->calls_);
+  ASSERT_EQ(1, store_->histograms().size());
+  tls_.shutdownGlobalThreading();
+  store_->shutdownThreading();
+  ASSERT_TRUE(store_->histograms().empty());
+
+  auto second = store_->createScope("vhost.foo.");
+  Histogram& histogram = second->histogramFromString("h", Histogram::Unit::Milliseconds);
+  EXPECT_NE(&original, &histogram);
+  EXPECT_EQ(Histogram::Unit::Milliseconds, histogram.unit());
+  EXPECT_EQ(original.tags(), histogram.tags());
+  EXPECT_EQ(original.tagExtractedStatName(), histogram.tagExtractedStatName());
+  EXPECT_EQ(2, producer_->calls_);
+  EXPECT_TRUE(store_->histograms().empty());
+  EXPECT_EQ(&histogram, &second->histogramFromString("h", Histogram::Unit::Milliseconds));
+  EXPECT_EQ(2, producer_->calls_);
+  EXPECT_TRUE(store_->histograms().empty());
+}
+
+TEST_P(StatsThreadLocalStoreTagExtractionTest, HistogramFirstRecordReusesParentTags) {
+  Histogram& histogram =
+      scope_.histogramFromString("vhost.foo.vcluster.bar.h", Histogram::Unit::Milliseconds);
+  ASSERT_EQ(1, producer_->calls_);
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 42, _));
+  histogram.recordValue(42);
+  EXPECT_EQ(1, producer_->calls_);
+  if (GetParam()) {
+    const auto local = ThreadLocalStoreTestingPeer::findTlsHistogram(*store_, histogram.statName());
+    ASSERT_NE(nullptr, local);
+    EXPECT_EQ(histogram.tagExtractedStatName(), local->tagExtractedStatName());
+    EXPECT_EQ(histogram.tags(), local->tags());
+    EXPECT_EQ(histogram.unit(), local->unit());
+  }
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 43, _));
+  histogram.recordValue(43);
+  EXPECT_EQ(1, producer_->calls_);
+}
+
+TEST_P(StatsThreadLocalStoreTagExtractionTest, ExplicitHistogramTagsReusedOnFirstRecord) {
+  StatNamePool pool(symbol_table_);
+  const StatNameTagVector tags{{pool.add("source"), pool.add("service")}};
+  for (bool explicit_tags : {false, true}) {
+    store_->setUseExplicitTags(explicit_tags);
+    auto first = store_->createScope(explicit_tags ? "explicit" : "legacy");
+    auto second = store_->createScope(explicit_tags ? "explicit" : "legacy");
+    Histogram& histogram =
+        first->histogramFromStatNameWithTags(pool.add("h"), tags, Histogram::Unit::Bytes);
+    EXPECT_EQ(&histogram,
+              &second->histogramFromStatNameWithTags(pool.add("h"), tags, Histogram::Unit::Bytes));
+    EXPECT_THAT(histogram.tags(), UnorderedElementsAre(Tag{"source", "service"}));
+    const auto name = histogram.tagExtractedStatName();
+    EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 42, _))
+        .WillOnce([&](const Histogram& delivered, uint64_t, TagSpan) {
+          EXPECT_EQ(name, delivered.tagExtractedStatName());
+          EXPECT_THAT(delivered.tags(), UnorderedElementsAre(Tag{"source", "service"}));
+        });
+    histogram.recordValue(42);
+    EXPECT_EQ(0, producer_->calls_);
+    if (GetParam()) {
+      const auto local =
+          ThreadLocalStoreTestingPeer::findTlsHistogram(*store_, histogram.statName());
+      ASSERT_NE(nullptr, local);
+      EXPECT_EQ(name, local->tagExtractedStatName());
+      EXPECT_EQ(histogram.tags(), local->tags());
+    }
+  }
+}
+
+TEST_P(StatsThreadLocalStoreTagExtractionTest, HistogramLimitOnlyRejectsNewRegistryNames) {
+  auto first = store_->createScope("scope.");
+  Histogram& existing = first->histogramFromString("existing", Histogram::Unit::Bytes);
+  auto limited = store_->createScope("scope.", true, {{}, {}, 1});
+  Histogram& admitted = limited->histogramFromString("admitted", Histogram::Unit::Bytes);
+  ASSERT_FALSE(admitted.name().empty());
+  ASSERT_EQ(2, producer_->calls_);
+  const auto overflow = TestUtility::findCounter(*store_, "server.stats_overflow.histogram");
+  ASSERT_NE(nullptr, overflow);
+  const uint64_t before = overflow->value();
+  EXPECT_EQ(&existing, &limited->histogramFromString("existing", Histogram::Unit::Bytes));
+  EXPECT_EQ(before, overflow->value());
+  EXPECT_EQ(2, producer_->calls_);
+  for (uint64_t i = 1; i <= 2; ++i) {
+    EXPECT_TRUE(limited->histogramFromString("new", Histogram::Unit::Bytes).name().empty());
+    EXPECT_EQ(before + i, overflow->value());
+  }
+}
+
+TEST_P(StatsThreadLocalStoreTagExtractionTest, ExplicitTagsPreservedAcrossScopes) {
+  StatNamePool pool(symbol_table_);
+  const StatNameTagVector tags{{pool.add("source"), pool.add("service")}};
+  for (bool explicit_tags : {false, true}) {
+    store_->setUseExplicitTags(explicit_tags);
+    auto first = store_->createScope(explicit_tags ? "explicit" : "legacy");
+    auto second = store_->createScope(explicit_tags ? "explicit" : "legacy");
+    auto make_stats = [&](Scope& scope) -> std::vector<Metric*> {
+      return {&scope.counterFromStatNameWithTags(pool.add("c"), tags),
+              &scope.gaugeFromStatNameWithTags(pool.add("g"), tags, Gauge::ImportMode::NeverImport),
+              &scope.textReadoutFromStatNameWithTags(pool.add("t"), tags)};
+    };
+    auto original = make_stats(*first);
+    EXPECT_EQ(original, make_stats(*second));
+    for (const auto* stat : original) {
+      EXPECT_THAT(stat->tags(), UnorderedElementsAre(Tag{"source", "service"}));
+      EXPECT_TRUE(stat->noTagExtraction());
+    }
+    EXPECT_EQ(0, producer_->calls_);
+  }
+}
+
+TEST_P(StatsThreadLocalStoreTagExtractionTest, MatcherRejectsBeforeAllocatorLookup) {
+  scope_.counterFromString("c.rejected");
+  scope_.gaugeFromString("g.rejected", Gauge::ImportMode::NeverImport);
+  scope_.textReadoutFromString("t.rejected");
+  scope_.histogramFromString("h.rejected", Histogram::Unit::Bytes);
+  ASSERT_EQ(4, producer_->calls_);
+
+  envoy::config::metrics::v3::StatsConfig config;
+  config.mutable_stats_matcher()->mutable_exclusion_list()->add_patterns()->set_suffix("rejected");
+  auto matcher = std::make_shared<StatsMatcherImpl>(config, symbol_table_, context_);
+  auto rejecting = scope_.createScope("", false, {}, matcher);
+  for (uint32_t i = 0; i < 2; ++i) {
+    EXPECT_TRUE(rejecting->counterFromString("c.rejected").name().empty());
+    EXPECT_TRUE(
+        rejecting->gaugeFromString("g.rejected", Gauge::ImportMode::NeverImport).name().empty());
+    EXPECT_TRUE(rejecting->textReadoutFromString("t.rejected").name().empty());
+    EXPECT_TRUE(rejecting->counterFromString("new.rejected").name().empty());
+    EXPECT_TRUE(
+        rejecting->histogramFromString("h.rejected", Histogram::Unit::Bytes).name().empty());
+    EXPECT_TRUE(
+        rejecting->histogramFromString("new.rejected", Histogram::Unit::Bytes).name().empty());
+  }
+  EXPECT_EQ(4, producer_->calls_);
+}
+
+TEST_P(StatsThreadLocalStoreTagExtractionTest, CounterLimitRejectsExistingAllocatorName) {
+  auto first = store_->createScope("scope.");
+  Counter& existing = first->counterFromString("existing");
+  existing.add(7);
+  auto limited = store_->createScope("scope.", true, {1, {}, {}});
+  Counter& admitted = limited->counterFromString("admitted");
+  admitted.inc();
+  ASSERT_EQ("scope.existing", existing.name());
+  ASSERT_EQ("scope.admitted", admitted.name());
+  ASSERT_EQ(2, producer_->calls_);
+  const auto overflow = TestUtility::findCounter(*store_, "server.stats_overflow.counter");
+  ASSERT_NE(nullptr, overflow.get());
+  const uint64_t initial_overflow = overflow->value();
+  const size_t initial_counters = store_->counters().size();
+
+  for (uint64_t i = 1; i <= 2; ++i) {
+    Counter& rejected = limited->counterFromString("existing");
+    EXPECT_EQ(&store_->nullCounter(), &rejected);
+    EXPECT_TRUE(rejected.name().empty());
+    EXPECT_EQ(initial_overflow + i, overflow->value());
+    EXPECT_FALSE(limited->findCounter(existing.statName()));
+    EXPECT_EQ(initial_counters, store_->counters().size());
+    size_t scope_counters = 0;
+    limited->iterate(IterateFn<Counter>([&](const CounterSharedPtr& counter) {
+      EXPECT_EQ(&admitted, counter.get());
+      ++scope_counters;
+      return true;
+    }));
+    EXPECT_EQ(1, scope_counters);
+    EXPECT_EQ(&admitted, &limited->counterFromString("admitted"));
+    EXPECT_EQ(1, admitted.value());
+    EXPECT_EQ(&existing, &first->counterFromString("existing"));
+    EXPECT_EQ(7, existing.value());
+    EXPECT_EQ(2, producer_->calls_);
+  }
+}
+
+TEST_F(StatsThreadLocalStoreTest, DeletedStatsExtractTagsAgain) {
+  auto producer = std::make_unique<CountingTagProducer>();
+  const auto& counting = *producer;
+  store_->setTagProducer(std::move(producer));
+  Counter& counter = scope_.counterFromString("vhost.foo.c");
+  Gauge& gauge = scope_.gaugeFromString("vhost.foo.g", Gauge::ImportMode::NeverImport);
+  TextReadout& text = scope_.textReadoutFromString("vhost.foo.t");
+  Histogram& histogram = scope_.histogramFromString("vhost.foo.h", Histogram::Unit::Bytes);
+  ASSERT_EQ(4, counting.calls_);
+  counter.inc();
+  gauge.set(7);
+  text.set("deleted");
+
+  envoy::config::metrics::v3::StatsConfig config;
+  config.mutable_stats_matcher()->set_reject_all(true);
+  store_->setStatsMatcher(std::make_unique<StatsMatcherImpl>(config, symbol_table_, context_));
+  auto fresh = store_->createScope("");
+  EXPECT_TRUE(fresh->counterFromString("vhost.foo.c").name().empty());
+  EXPECT_EQ(4, counting.calls_);
+  store_->setStatsMatcher(std::make_unique<StatsMatcherImpl>());
+
+  Counter& new_counter = fresh->counterFromString("vhost.foo.c");
+  Gauge& new_gauge = fresh->gaugeFromString("vhost.foo.g", Gauge::ImportMode::NeverImport);
+  TextReadout& new_text = fresh->textReadoutFromString("vhost.foo.t");
+  Histogram& new_histogram = fresh->histogramFromString("vhost.foo.h", Histogram::Unit::Bytes);
+  EXPECT_EQ(8, counting.calls_);
+  EXPECT_NE(&histogram, &new_histogram);
+  EXPECT_EQ(histogram.tags(), new_histogram.tags());
+  EXPECT_EQ(histogram.tagExtractedStatName(), new_histogram.tagExtractedStatName());
+  EXPECT_NE(&counter, &new_counter);
+  EXPECT_NE(&gauge, &new_gauge);
+  EXPECT_NE(&text, &new_text);
+  EXPECT_EQ(counter.tags(), new_counter.tags());
+  EXPECT_EQ(gauge.tags(), new_gauge.tags());
+  EXPECT_EQ(text.tags(), new_text.tags());
+  EXPECT_EQ(0, new_counter.value());
+  EXPECT_EQ(0, new_gauge.value());
+  EXPECT_TRUE(new_text.value().empty());
+}
+
+TEST_F(StatsThreadLocalStoreTest, DeletedHistogramsExtractTagsAgainWithTls) {
+  auto producer = std::make_unique<CountingTagProducer>();
+  const auto& counting = *producer;
+  store_->setTagProducer(std::move(producer));
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+  Histogram& original = scope_.histogramFromString("vhost.foo.h", Histogram::Unit::Bytes);
+  ASSERT_EQ(1, counting.calls_);
+
+  envoy::config::metrics::v3::StatsConfig config;
+  config.mutable_stats_matcher()->set_reject_all(true);
+  store_->setStatsMatcher(std::make_unique<StatsMatcherImpl>(config, symbol_table_, context_));
+  EXPECT_TRUE(store_->histograms().empty());
+  auto fresh = store_->createScope("");
+  EXPECT_TRUE(fresh->histogramFromString("vhost.foo.h", Histogram::Unit::Bytes).name().empty());
+  EXPECT_EQ(1, counting.calls_);
+  store_->setStatsMatcher(std::make_unique<StatsMatcherImpl>());
+
+  Histogram& histogram = fresh->histogramFromString("vhost.foo.h", Histogram::Unit::Bytes);
+  EXPECT_NE(&original, &histogram);
+  EXPECT_EQ(original.tags(), histogram.tags());
+  EXPECT_EQ(original.tagExtractedStatName(), histogram.tagExtractedStatName());
+  EXPECT_EQ(2, counting.calls_);
+  EXPECT_EQ(&histogram, &fresh->histogramFromString("vhost.foo.h", Histogram::Unit::Bytes));
+  EXPECT_EQ(2, counting.calls_);
+  ASSERT_EQ(1, store_->histograms().size());
+  EXPECT_EQ(&histogram, store_->histograms()[0].get());
+}
+
 TEST_F(StatsThreadLocalStoreTest, ExtractAndAppendTagsFixedValue) {
   store_->initializeThreading(main_thread_dispatcher_, tls_);
 
@@ -1006,12 +1665,53 @@ TEST_F(StatsThreadLocalStoreTest, ExtractAndAppendTagsFixedValue) {
   StatNameTagVector tags{{pool.add("a"), pool.add("b")}};
   store_->extractAndAppendTags(pool.add("c1"), pool, tags);
 
-  ASSERT_EQ(2, tags.size());
+  // Fixed values are fixed tags of the store, not extracted into each stat.
+  ASSERT_EQ(1, tags.size());
   EXPECT_EQ("a", symbol_table_.toString(tags[0].first));
   EXPECT_EQ("b", symbol_table_.toString(tags[0].second));
-  EXPECT_EQ("foo", symbol_table_.toString(tags[1].first));
-  EXPECT_EQ("bar", symbol_table_.toString(tags[1].second));
-  EXPECT_THAT(store_->fixedTags(), UnorderedElementsAre(Tag{"foo", "bar"}));
+  EXPECT_THAT(store_->fixedTags(), ElementsAre(Tag{"foo", "bar"}));
+}
+
+TEST_F(StatsThreadLocalStoreTest, FixedTagsAreNotStoredInStats) {
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+  store_->setTagProducer(TagProducerImpl::createTagProducer(
+                             envoy::config::metrics::v3::StatsConfig(), {{"cli_tag", "cli_value"}})
+                             .value());
+
+  Counter& legacy = scope_.counterFromString("cluster.foo.c1");
+  EXPECT_THAT(legacy.tags(), ElementsAre(Tag{"envoy.cluster_name", "foo"}));
+
+  StatNamePool pool(symbol_table_);
+  const StatNameTagVector explicit_tags{{pool.add("k"), pool.add("v")}};
+  Counter& with_tags = scope_.counterFromStatNameWithTags(pool.add("c2"), explicit_tags);
+  EXPECT_THAT(with_tags.tags(), ElementsAre(Tag{"k", "v"}));
+
+  EXPECT_THAT(store_->fixedTags(), ElementsAre(Tag{"cli_tag", "cli_value"}));
+}
+
+TEST_F(StatsThreadLocalStoreTest, FixedTagsDeliveredWithHistogramSample) {
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+  store_->setTagProducer(TagProducerImpl::createTagProducer(
+                             envoy::config::metrics::v3::StatsConfig(), {{"cli_tag", "cli_value"}})
+                             .value());
+
+  Histogram& h1 = scope_.histogramFromString("h1", Histogram::Unit::Unspecified);
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 7, _))
+      .WillOnce([](const Histogram&, uint64_t, TagSpan fixed_tags) {
+        EXPECT_THAT(fixed_tags, ElementsAre(Tag{"cli_tag", "cli_value"}));
+      });
+  h1.recordValue(7);
+}
+
+TEST_F(StatsThreadLocalStoreTest, FixedTagsReplacedWithTagProducer) {
+  store_->setTagProducer(TagProducerImpl::createTagProducer(
+                             envoy::config::metrics::v3::StatsConfig(), {{"a", "1"}, {"b", "2"}})
+                             .value());
+  EXPECT_EQ(2, store_->fixedTags().size());
+
+  store_->setTagProducer(
+      TagProducerImpl::createTagProducer(envoy::config::metrics::v3::StatsConfig(), {}).value());
+  EXPECT_TRUE(store_->fixedTags().empty());
 }
 
 TEST_F(StatsThreadLocalStoreTest, ExtractAndAppendTagsRegexValueNoMatch) {
@@ -1787,7 +2487,7 @@ TEST_F(StatsThreadLocalStoreTest, RemoveRejectedStats) {
   // However, referencing the previously allocated stats will not crash.
   counter.inc();
   gauge.inc();
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 42));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 42, _));
   histogram.recordValue(42);
   textReadout.set("fortytwo");
   tls_.shutdownGlobalThreading();
@@ -1907,7 +2607,9 @@ TEST_F(StatsThreadLocalStoreTestNoFixture, MemoryWithTlsRealSymbolTable) {
   TestUtil::forEachSampleStat(
       100, true, [this](absl::string_view name) { scope_.counterFromString(std::string(name)); });
   EXPECT_MEMORY_EQ(memory_test.consumedBytes(), 827616); // Sep 25, 2020
-  EXPECT_MEMORY_LE(memory_test.consumedBytes(), 0.99 * million_);
+  // The well-known stat names occupy the lowest symbols, shifting these stats
+  // to slightly longer encodings.
+  EXPECT_MEMORY_LE(memory_test.consumedBytes(), 1.02 * million_);
 }
 
 TEST_F(StatsThreadLocalStoreTest, ShuttingDown) {
@@ -1949,7 +2651,7 @@ TEST_F(StatsThreadLocalStoreTest, MergeDuringShutDown) {
   Histogram& h1 = scope_.histogramFromString("h1", Histogram::Unit::Unspecified);
   EXPECT_EQ("h1", h1.name());
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1, _));
   h1.recordValue(1);
 
   tls_.shutdownGlobalThreading();
@@ -1965,6 +2667,30 @@ TEST_F(StatsThreadLocalStoreTest, MergeDuringShutDown) {
   tls_.shutdownThread();
 }
 
+TEST_F(StatsThreadLocalStoreTest, HistogramDestructionShutdownRace) {
+  InSequence s;
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+
+  {
+    ScopeSharedPtr scope1 = store_->createScope("scope1.");
+    scope1->histogramFromString("h1", Histogram::Unit::Unspecified);
+  }
+
+  // Execute posted tasks to run clearScopesFromCaches on the main thread.
+  // This will destroy scope1 and in turn destroy the histogram h1 (since there are no other
+  // references). Destroying the histogram will call releaseHistogramCrossThread and post
+  // clearHistogramsFromCaches to the dispatcher.
+  main_thread_dispatcher_.run(Event::Dispatcher::RunType::NonBlock);
+
+  // Now, without executing the newly posted clearHistogramsFromCaches task, we initiate shutdown.
+  tls_.shutdownGlobalThreading();
+  store_->shutdownThreading();
+
+  // ThreadLocalStore should destruct cleanly without any histograms_to_cleanup_.empty() assert
+  // failure.
+  tls_.shutdownThread();
+}
+
 TEST(ThreadLocalStoreThreadTest, ConstructDestruct) {
   SymbolTableImpl symbol_table;
   Api::ApiPtr api = Api::createApiForTest();
@@ -1974,7 +2700,9 @@ TEST(ThreadLocalStoreThreadTest, ConstructDestruct) {
   ThreadLocalStoreImpl store(alloc);
 
   store.initializeThreading(*dispatcher, tls);
-  { ScopeSharedPtr scope1 = store.createScope("scope1."); }
+  {
+    ScopeSharedPtr scope1 = store.createScope("scope1.");
+  }
   tls.shutdownGlobalThreading();
   store.shutdownThreading();
   tls.shutdownThread();
@@ -2127,7 +2855,7 @@ TEST_F(HistogramTest, BasicHistogramUsed) {
   EXPECT_EQ("h1", h1.name());
   EXPECT_EQ("scope1.h2", h2.name());
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1, _));
   h1.recordValue(1);
 
   NameHistogramMap name_histogram_map = makeHistogramMap(store_->histograms());
@@ -2138,7 +2866,7 @@ TEST_F(HistogramTest, BasicHistogramUsed) {
   store_->mergeHistograms([]() -> void {});
   EXPECT_TRUE(name_histogram_map["h1"]->used());
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 2));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 2, _));
   h2.recordValue(2);
   EXPECT_FALSE(name_histogram_map["h2"]->used());
 
@@ -2158,7 +2886,7 @@ TEST_F(HistogramTest, ParentHistogramBucketSummaryAndDetail) {
   ParentHistogramSharedPtr parent_histogram = store_->histograms()[0];
   EXPECT_EQ("No recorded values", parent_histogram->bucketSummary());
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 10));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 10, _));
   histogram.recordValue(10);
   store_->mergeHistograms([]() -> void {});
   EXPECT_EQ("B0.5(0,0) B1(0,0) B5(0,0) B10(1,1) B25(1,1) B50(1,1) B100(1,1) "
@@ -2290,8 +3018,8 @@ TEST_F(HistogramTest, UnsinkedHistogramsAreMerged) {
 
   EXPECT_EQ("h1", h1.name());
   EXPECT_EQ("h2", h2.name());
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 5));
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 5));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 5, _));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 5, _));
 
   h1.recordValue(5);
   h2.recordValue(5);
@@ -2463,6 +3191,7 @@ TEST_F(ClusterShutdownCleanupStarvationTest, TwelveThreadsWithoutBlockade) {
 
 class HistogramThreadTest : public ThreadLocalRealThreadsMixin, public testing::Test {
 protected:
+  using Bucket = ParentHistogram::Bucket;
   static constexpr uint32_t NumThreads = 10;
 
   HistogramThreadTest() : ThreadLocalRealThreadsMixin(NumThreads) {}
@@ -2495,6 +3224,29 @@ protected:
   }
 };
 
+TEST_F(HistogramThreadTest, FirstRecordOnEachWorkerSkipsTagExtraction) {
+  auto producer = std::make_unique<CountingTagProducer>();
+  const auto& counting = *producer;
+  store_->setTagProducer(std::move(producer));
+  Histogram* histogram = nullptr;
+  runOnMainBlocking([&]() {
+    histogram = &scope_.histogramFromString("vhost.foo.vcluster.bar.h", Histogram::Unit::Bytes);
+  });
+  ASSERT_EQ(1, counting.calls_);
+  foreachThread([&]() {
+    histogram->recordValue(42);
+    const auto local =
+        ThreadLocalStoreTestingPeer::findTlsHistogram(*store_, histogram->statName());
+    ASSERT_NE(nullptr, local);
+    EXPECT_EQ(histogram->tagExtractedStatName(), local->tagExtractedStatName());
+    EXPECT_EQ(histogram->tags(), local->tags());
+  });
+  EXPECT_EQ(1, counting.calls_);
+  mergeHistograms();
+  ASSERT_EQ(1, store_->histograms().size());
+  EXPECT_EQ(NumThreads, store_->histograms()[0]->cumulativeStatistics().sampleCount());
+}
+
 TEST_F(HistogramThreadTest, MakeHistogramsAndRecordValues) {
   foreachThread([this]() {
     Histogram& histogram = scope_.histogramFromString("my_hist", Histogram::Unit::Unspecified);
@@ -2508,6 +3260,40 @@ TEST_F(HistogramThreadTest, MakeHistogramsAndRecordValues) {
   ParentHistogramSharedPtr hist = histograms[0];
   EXPECT_THAT(hist->bucketSummary(),
               HasSubstr(absl::StrCat(" B25(0,0) B50(", NumThreads, ",", NumThreads, ") ")));
+}
+
+TEST_F(HistogramThreadTest, MergeWithMostlyEmptyTlsHistograms) {
+  std::atomic<uint32_t> recorded{0};
+  foreachThread([this, &recorded]() {
+    Histogram& histogram = scope_.histogramFromString("my_hist", Histogram::Unit::Unspecified);
+    if (recorded.fetch_add(1) == 0) {
+      histogram.recordValue(42);
+    }
+  });
+
+  mergeHistograms();
+
+  auto histograms = store_->histograms();
+  ASSERT_EQ(1, histograms.size());
+  EXPECT_THAT(histograms[0]->bucketSummary(), HasSubstr(" B50(1,1) "));
+}
+
+TEST_F(HistogramThreadTest, MergeDisjointBucketsAcrossTlsHistograms) {
+  std::atomic<uint32_t> thread_index{0};
+  foreachThread([this, &thread_index]() {
+    Histogram& histogram = scope_.histogramFromString("my_hist", Histogram::Unit::Unspecified);
+    const uint32_t index = thread_index.fetch_add(1);
+    if (index < 2) {
+      histogram.recordValue(index == 0 ? 42 : 100);
+    }
+  });
+
+  mergeHistograms();
+
+  auto histograms = store_->histograms();
+  ASSERT_EQ(1, histograms.size());
+  EXPECT_THAT(histograms[0]->detailedIntervalBuckets(),
+              UnorderedElementsAre(Bucket{42, 1, 1}, Bucket{100, 10, 1}));
 }
 
 TEST_F(HistogramThreadTest, ScopeOverlap) {
@@ -2630,5 +3416,484 @@ TEST_F(StatsThreadLocalStoreTest, SetSinkPredicates) {
   });
   EXPECT_EQ(expected_sinked_stats, num_sinked_text_readouts);
 }
+
+TEST(ThreadLocalStoreTagsModeTest, DottedClusterNameAndResponseCodeInEachMode) {
+  for (const bool explicit_tags : {false, true}) {
+    SymbolTableImpl symbol_table;
+    Allocator alloc(symbol_table);
+    ThreadLocalStoreImpl store(alloc);
+    store.setTagProducer(TagProducerImpl::createTagProducer({}, {}).value());
+    store.setUseExplicitTags(explicit_tags);
+    ScopeSharedPtr scope = store.createScopeWithTaggedName(
+        "cluster", {TagStringView{"envoy.cluster_name", "backend.default.svc"}},
+        "cluster.backend.default.svc.");
+    Counter& cx_total = scope->counterFromString("upstream_cx_total");
+    Counter& rq_503 = scope->counterFromString("upstream_rq_503");
+    EXPECT_EQ("cluster.backend.default.svc.upstream_cx_total", cx_total.name());
+    EXPECT_EQ("cluster.backend.default.svc.upstream_rq_503", rq_503.name());
+    if (explicit_tags) {
+      EXPECT_EQ("cluster.upstream_cx_total", cx_total.tagExtractedName());
+      EXPECT_THAT(cx_total.tags(), ElementsAre(Tag{"envoy.cluster_name", "backend.default.svc"}));
+      // No regex runs on a stat with scope tags, so the response code stays in the name.
+      EXPECT_EQ("cluster.upstream_rq_503", rq_503.tagExtractedName());
+      EXPECT_THAT(rq_503.tags(), ElementsAre(Tag{"envoy.cluster_name", "backend.default.svc"}));
+    } else {
+      EXPECT_EQ("cluster.default.svc.upstream_cx_total", cx_total.tagExtractedName());
+      EXPECT_THAT(cx_total.tags(), ElementsAre(Tag{"envoy.cluster_name", "backend"}));
+      EXPECT_EQ("cluster.default.svc.upstream_rq", rq_503.tagExtractedName());
+      EXPECT_THAT(rq_503.tags(), UnorderedElementsAre(Tag{"envoy.cluster_name", "backend"},
+                                                      Tag{"envoy.response_code", "503"}));
+    }
+  }
+}
+
+// Exercises the explicit-tags logic of the thread-local store, enabled via setUseExplicitTags().
+class ThreadLocalStoreExplicitTagsTest : public testing::Test {
+public:
+  ThreadLocalStoreExplicitTagsTest()
+      : alloc_(symbol_table_), store_(std::make_unique<ThreadLocalStoreImpl>(alloc_)),
+        pool_(symbol_table_), scope_(*store_->rootScope()) {
+    store_->setUseExplicitTags(true);
+  }
+  ~ThreadLocalStoreExplicitTagsTest() override {
+    tls_.shutdownGlobalThreading();
+    store_->shutdownThreading();
+    tls_.shutdownThread();
+  }
+
+  StatName makeStatName(absl::string_view name) { return pool_.add(name); }
+
+  SymbolTableImpl symbol_table_;
+  NiceMock<ThreadLocal::MockInstance> tls_;
+  Allocator alloc_;
+  ThreadLocalStoreImplPtr store_;
+  StatNamePool pool_;
+  Scope& scope_;
+};
+
+// The explicit `tagged_name` controls the flat stat name while name_tags are still recorded;
+// `name` yields the tag-extracted name.
+TEST_F(ThreadLocalStoreExplicitTagsTest, CounterNameAndNameTags) {
+  StatNameTagVector name_tags{{makeStatName("cluster_name"), makeStatName("foo")}};
+  Counter& c =
+      scope_.counterFromTaggedName(makeStatName("cluster.upstream_rq"), StatNameTagSpan(name_tags),
+                                   makeStatName("cluster.foo.up"));
+  EXPECT_EQ("cluster.foo.up", c.name());
+  EXPECT_EQ("cluster.upstream_rq", c.tagExtractedName());
+  ASSERT_EQ(1, c.tags().size());
+  EXPECT_EQ("cluster_name", c.tags()[0].name_);
+  EXPECT_EQ("foo", c.tags()[0].value_);
+
+  // The flat name is the cache key: looking it up returns the same counter.
+  CounterOptConstRef found = scope_.findCounter(c.statName());
+  ASSERT_TRUE(found.has_value());
+  EXPECT_EQ(&c, &found.ref());
+}
+
+// A child scope created with name_tags + an explicit tagged_name propagates the tag to child stats
+// and interleaves the tag value without double-counting.
+TEST_F(ThreadLocalStoreExplicitTagsTest, ScopeTagsPropagate) {
+  StatNameTagVector name_tags{{makeStatName("cluster_name"), makeStatName("foo")}};
+  ScopeSharedPtr cluster_scope = scope_.scopeFromTaggedName(
+      makeStatName("cluster"), StatNameTagSpan(name_tags), makeStatName("cluster.foo"));
+  EXPECT_EQ("cluster.foo", symbol_table_.toString(cluster_scope->prefix()));
+
+  Counter& c = cluster_scope->counterFromStatName(makeStatName("upstream_rq"));
+  EXPECT_EQ("cluster.foo.upstream_rq", c.name());
+  EXPECT_EQ("cluster.upstream_rq", c.tagExtractedName());
+  ASSERT_EQ(1, c.tags().size());
+  EXPECT_EQ("cluster_name", c.tags()[0].name_);
+  EXPECT_EQ("foo", c.tags()[0].value_);
+
+  Gauge& g = cluster_scope->gaugeFromTaggedName(makeStatName("active"), std::nullopt, StatName(),
+                                                Gauge::ImportMode::Accumulate);
+  EXPECT_EQ("cluster.foo.active", g.name());
+  EXPECT_EQ("cluster.active", g.tagExtractedName());
+  ASSERT_EQ(1, g.tags().size());
+}
+
+// The legacy createScope/counter APIs still work on a explicit-tags scope.
+TEST_F(ThreadLocalStoreExplicitTagsTest, LegacyScopeApiStillWorks) {
+  ScopeSharedPtr child = scope_.createScope("a.b");
+  Counter& c = child->counterFromString("c");
+  EXPECT_EQ("a.b.c", c.name());
+  EXPECT_EQ("a.b.c", c.tagExtractedName());
+  EXPECT_EQ(0, c.tags().size());
+}
+
+// The string_view createScope interns its name_tags and tagged_name and propagates the tag to child
+// stats, exercising the TagStringViewSpan path.
+TEST_F(ThreadLocalStoreExplicitTagsTest, CreateScopeWithTagStringViews) {
+  std::vector<TagStringView> name_tags{{"cluster_name", "foo"}};
+  ScopeSharedPtr cluster_scope =
+      scope_.createScopeWithTaggedName("cluster", name_tags, "cluster.foo");
+  EXPECT_EQ("cluster.foo", symbol_table_.toString(cluster_scope->prefix()));
+
+  Counter& c = cluster_scope->counterFromString("upstream_rq");
+  EXPECT_EQ("cluster.foo.upstream_rq", c.name());
+  EXPECT_EQ("cluster.upstream_rq", c.tagExtractedName());
+  ASSERT_EQ(1, c.tags().size());
+  EXPECT_EQ("cluster_name", c.tags()[0].name_);
+  EXPECT_EQ("foo", c.tags()[0].value_);
+}
+
+// The merged-stat creation methods on a tag-aware scope route through the tag-aware API and
+// retain the supplied metadata, including the explicit flat name as the cache key.
+TEST_F(ThreadLocalStoreExplicitTagsTest, MergedStatNameHonorsSuppliedTags) {
+  StatNameTagVector tags{{makeStatName("source"), makeStatName("svc-a")}};
+  Counter& counter = scope_.counterFromMergedStatName(
+      makeStatName("custom.rq.source.svc-a"), makeStatName("custom.rq"), StatNameTagSpan(tags));
+  EXPECT_EQ("custom.rq.source.svc-a", counter.name());
+  EXPECT_EQ("custom.rq", counter.tagExtractedName());
+  ASSERT_EQ(1, counter.tags().size());
+  EXPECT_EQ("source", counter.tags()[0].name_);
+  EXPECT_EQ("svc-a", counter.tags()[0].value_);
+  EXPECT_TRUE(counter.noTagExtraction());
+
+  Gauge& gauge = scope_.gaugeFromMergedStatName(
+      makeStatName("custom.active.source.svc-a"), makeStatName("custom.active"),
+      StatNameTagSpan(tags), Gauge::ImportMode::Accumulate);
+  EXPECT_EQ("custom.active.source.svc-a", gauge.name());
+  EXPECT_EQ("custom.active", gauge.tagExtractedName());
+  ASSERT_EQ(1, gauge.tags().size());
+  EXPECT_TRUE(gauge.noTagExtraction());
+
+  // Empty tags fall back to name-derived creation keyed by the flat name.
+  Counter& untagged = scope_.counterFromMergedStatName(makeStatName("plain.counter"),
+                                                       makeStatName("plain.counter"), std::nullopt);
+  EXPECT_EQ("plain.counter", untagged.name());
+  EXPECT_TRUE(untagged.tags().empty());
+  EXPECT_FALSE(untagged.noTagExtraction());
+  Gauge& untagged_gauge =
+      scope_.gaugeFromMergedStatName(makeStatName("plain.gauge"), makeStatName("plain.gauge"),
+                                     std::nullopt, Gauge::ImportMode::Accumulate);
+  EXPECT_EQ("plain.gauge", untagged_gauge.name());
+}
+
+// Covers histogramFromStatName and textReadoutFromStatName in explicit-tags mode when the scope
+// carries inherited tags: the tag propagates as metadata and the prefix interleaves the value.
+TEST_F(ThreadLocalStoreExplicitTagsTest, HistogramAndTextReadoutTagsPropagate) {
+  StatNameTagVector name_tags{{makeStatName("cluster_name"), makeStatName("foo")}};
+  ScopeSharedPtr cluster_scope = scope_.scopeFromTaggedName(
+      makeStatName("cluster"), StatNameTagSpan(name_tags), makeStatName("cluster.foo"));
+
+  Histogram& h = cluster_scope->histogramFromTaggedName(makeStatName("rq_time"), std::nullopt,
+                                                        StatName(), Histogram::Unit::Unspecified);
+  EXPECT_EQ("cluster.foo.rq_time", h.name());
+  EXPECT_EQ("cluster.rq_time", h.tagExtractedName());
+  ASSERT_EQ(1, h.tags().size());
+  EXPECT_EQ("foo", h.tags()[0].value_);
+
+  TextReadout& t =
+      cluster_scope->textReadoutFromTaggedName(makeStatName("version"), std::nullopt, StatName());
+  EXPECT_EQ("cluster.foo.version", t.name());
+  EXPECT_EQ("cluster.version", t.tagExtractedName());
+  ASSERT_EQ(1, t.tags().size());
+  EXPECT_EQ("foo", t.tags()[0].value_);
+}
+
+// Exercises the backward-compat branches in the legacy ScopeImpl (use_explicit_tags=false): when
+// the new explicit-tags createScope / scopeFromStatName / *FromStatName APIs are called with
+// non-empty `tagged_name`, the legacy path uses `tagged_name` as the scope/stat name and drops the
+// tags.
+TEST_F(StatsThreadLocalStoreTest, LegacyScopeBackwardCompatWithExplicitArgs) {
+  StatNamePool pool(symbol_table_);
+
+  // Counter: explicit `tagged_name` overrides `name`; tag metadata is dropped.
+  StatNameTagVector tags{{pool.add("cluster_name"), pool.add("foo")}};
+  Counter& c = scope_.counterFromTaggedName(pool.add("upstream_rq"), StatNameTagSpan(tags),
+                                            pool.add("upstream_rq.cluster_name.foo"));
+  EXPECT_EQ("upstream_rq.cluster_name.foo", c.name());
+  // Tag extraction runs against the flat name on the legacy path; well-known tags may still match.
+  EXPECT_EQ(0, c.tags().size());
+
+  // Gauge/histogram/text-readout behave the same as counter on the legacy path: a non-empty
+  // tagged_name overrides `name` and the tags are dropped. Covers the backward-compat branch of
+  // each *FromTaggedName method.
+  Gauge& g = scope_.gaugeFromTaggedName(pool.add("active"), StatNameTagSpan(tags),
+                                        pool.add("active.cluster_name.foo"),
+                                        Gauge::ImportMode::Accumulate);
+  EXPECT_EQ("active.cluster_name.foo", g.name());
+  EXPECT_EQ(0, g.tags().size());
+
+  Histogram& h = scope_.histogramFromTaggedName(pool.add("latency"), StatNameTagSpan(tags),
+                                                pool.add("latency.cluster_name.foo"),
+                                                Histogram::Unit::Milliseconds);
+  EXPECT_EQ("latency.cluster_name.foo", h.name());
+  EXPECT_EQ(0, h.tags().size());
+
+  TextReadout& t = scope_.textReadoutFromTaggedName(pool.add("version"), StatNameTagSpan(tags),
+                                                    pool.add("version.cluster_name.foo"));
+  EXPECT_EQ("version.cluster_name.foo", t.name());
+  EXPECT_EQ(0, t.tags().size());
+
+  // createScope: explicit (non-empty) tagged_name overrides `name`; tags are dropped.
+  std::vector<TagStringView> sv_tags{{"cluster_name", "foo"}};
+  ScopeSharedPtr child = scope_.createScopeWithTaggedName("cluster", sv_tags, "svc.foo");
+  Counter& c2 = child->counterFromString("rq");
+  EXPECT_EQ("svc.foo.rq", c2.name());
+  EXPECT_EQ(0, c2.tags().size());
+
+  // scopeFromStatName: explicit tagged_name overrides `name`; tags are dropped.
+  StatNameTagVector sn_tags{{pool.add("name"), pool.add("foo")}};
+  ScopeSharedPtr child2 =
+      scope_.scopeFromTaggedName(pool.add("svc"), StatNameTagSpan(sn_tags), pool.add("svc2.foo"));
+  Counter& c3 = child2->counterFromString("rq");
+  EXPECT_EQ("svc2.foo.rq", c3.name());
+  EXPECT_EQ(0, c3.tags().size());
+}
+
+// Legacy ScopeImpl stat-creation matrix. For (with/without name_tags) x (with/without tagged_name),
+// verify the resulting stat name, tagExtractedName, and tags. The legacy scope:
+// - When tagged_name is empty: joins parent prefix + name (+ tag values, if name_tags present).
+// - When tagged_name is non-empty: uses tagged_name as both flat and canonical name; drops tags.
+TEST_F(StatsThreadLocalStoreTest, LegacyStatCreationMatrix) {
+  StatNamePool pool(symbol_table_);
+  ScopeSharedPtr child = scope_.createScope("svc");
+
+  // No name_tags, no tagged_name. The flat name is parent_prefix + name; tag extraction runs on
+  // the flat name (no well-known match here, so tagExtractedName == name).
+  Counter& c1 = child->counterFromTaggedName(pool.add("rq"), std::nullopt, StatName());
+  EXPECT_EQ("svc.rq", c1.name());
+  EXPECT_EQ("svc.rq", c1.tagExtractedName());
+  EXPECT_EQ(0, c1.tags().size());
+
+  // With name_tags, no tagged_name. The flat name appends ".<tag_name>.<tag_value>"; the explicit
+  // name_tags are recorded as metadata (no re-extraction).
+  StatNameTagVector tags{{pool.add("k"), pool.add("v")}};
+  Counter& c2 = child->counterFromTaggedName(pool.add("active"), StatNameTagSpan(tags), StatName());
+  EXPECT_EQ("svc.active.k.v", c2.name());
+  EXPECT_EQ("svc.active", c2.tagExtractedName());
+  ASSERT_EQ(1, c2.tags().size());
+  EXPECT_EQ("k", c2.tags()[0].name_);
+  EXPECT_EQ("v", c2.tags()[0].value_);
+
+  // No name_tags, with tagged_name. The legacy backward-compat shim treats tagged_name as both
+  // canonical and flat; tag extraction then runs on the flat name.
+  Counter& c3 =
+      child->counterFromTaggedName(pool.add("rx"), std::nullopt, pool.add("rx.with.dots"));
+  EXPECT_EQ("svc.rx.with.dots", c3.name());
+  EXPECT_EQ("svc.rx.with.dots", c3.tagExtractedName());
+  EXPECT_EQ(0, c3.tags().size());
+
+  // With name_tags + tagged_name. The shim drops the tags; tagged_name wins.
+  Counter& c4 =
+      child->counterFromTaggedName(pool.add("tx"), StatNameTagSpan(tags), pool.add("tx.flat"));
+  EXPECT_EQ("svc.tx.flat", c4.name());
+  EXPECT_EQ("svc.tx.flat", c4.tagExtractedName());
+  EXPECT_EQ(0, c4.tags().size());
+}
+
+// Legacy ScopeImpl scope-creation matrix. The legacy scope only knows about a flat prefix:
+// tagged_name (when non-empty) replaces `name`; name_tags are always dropped.
+TEST_F(StatsThreadLocalStoreTest, LegacyScopeCreationMatrix) {
+  StatNamePool pool(symbol_table_);
+
+  // No name_tags, no tagged_name: name is used directly as the child scope prefix.
+  ScopeSharedPtr s1 = scope_.scopeFromTaggedName(pool.add("a"), StatNameTagSpan{}, StatName());
+  EXPECT_EQ("a", symbol_table_.toString(s1->prefix()));
+  EXPECT_EQ("a.c", s1->counterFromString("c").name());
+
+  // With name_tags, no tagged_name: tags are dropped, name is used as the prefix.
+  StatNameTagVector tags{{pool.add("k"), pool.add("v")}};
+  ScopeSharedPtr s2 = scope_.scopeFromTaggedName(pool.add("b"), StatNameTagSpan(tags), StatName());
+  EXPECT_EQ("b", symbol_table_.toString(s2->prefix()));
+  Counter& s2c = s2->counterFromString("c");
+  EXPECT_EQ("b.c", s2c.name());
+  EXPECT_EQ(0, s2c.tags().size());
+
+  // No name_tags, with tagged_name: tagged_name replaces name, becomes the child prefix.
+  ScopeSharedPtr s3 = scope_.scopeFromTaggedName(pool.add("d"), StatNameTagSpan{}, pool.add("d.x"));
+  EXPECT_EQ("d.x", symbol_table_.toString(s3->prefix()));
+  EXPECT_EQ("d.x.c", s3->counterFromString("c").name());
+
+  // With name_tags + tagged_name: same as above, tags dropped.
+  ScopeSharedPtr s4 =
+      scope_.scopeFromTaggedName(pool.add("e"), StatNameTagSpan(tags), pool.add("e.y"));
+  EXPECT_EQ("e.y", symbol_table_.toString(s4->prefix()));
+  EXPECT_EQ("e.y.c", s4->counterFromString("c").name());
+}
+
+// Explicit-tags stat-creation matrix on the root scope (no inherited tags). Per-stat name_tags are
+// honored. tagged_name, when name_tags are present, supplies the flat name verbatim; when
+// name_tags are empty, tagged_name is ignored and `name` is used.
+TEST_F(ThreadLocalStoreExplicitTagsTest, TagStatCreationMatrixOnPlainScope) {
+  // No name_tags, no tagged_name.
+  Counter& c1 = scope_.counterFromTaggedName(makeStatName("rq"), std::nullopt, StatName());
+  EXPECT_EQ("rq", c1.name());
+  EXPECT_EQ("rq", c1.tagExtractedName());
+  EXPECT_EQ(0, c1.tags().size());
+
+  // With name_tags, no tagged_name -> tag values appended to canonical name.
+  StatNameTagVector tags{{makeStatName("k"), makeStatName("v")}};
+  Counter& c2 =
+      scope_.counterFromTaggedName(makeStatName("active"), StatNameTagSpan(tags), StatName());
+  EXPECT_EQ("active.k.v", c2.name());
+  EXPECT_EQ("active", c2.tagExtractedName());
+  ASSERT_EQ(1, c2.tags().size());
+  EXPECT_EQ("k", c2.tags()[0].name_);
+  EXPECT_EQ("v", c2.tags()[0].value_);
+
+  // No name_tags, with tagged_name -> tagged_name is ignored when there are no tags.
+  Counter& c3 =
+      scope_.counterFromTaggedName(makeStatName("rx"), std::nullopt, makeStatName("rx.ignored"));
+  EXPECT_EQ("rx", c3.name());
+  EXPECT_EQ("rx", c3.tagExtractedName());
+  EXPECT_EQ(0, c3.tags().size());
+
+  // With name_tags + tagged_name -> caller-supplied tagged_name wins for the flat name; the
+  // canonical name and tags still come from `name` / `name_tags`.
+  Counter& c4 = scope_.counterFromTaggedName(makeStatName("cluster.tx"), StatNameTagSpan(tags),
+                                             makeStatName("cluster.v.tx"));
+  EXPECT_EQ("cluster.v.tx", c4.name());
+  EXPECT_EQ("cluster.tx", c4.tagExtractedName());
+  ASSERT_EQ(1, c4.tags().size());
+}
+
+// Explicit-tags scope-creation matrix. For each variation of (name_tags, tagged_name) creating a
+// child scope, verify the child's prefix and the names/tag metadata of stats created in the child.
+TEST_F(ThreadLocalStoreExplicitTagsTest, ExplicitTagsScopeCreationMatrix) {
+  // No name_tags, no tagged_name -> child has flat == canonical == "a".
+  ScopeSharedPtr s1 = scope_.scopeFromTaggedName(makeStatName("a"), StatNameTagSpan{}, StatName());
+  EXPECT_EQ("a", symbol_table_.toString(s1->prefix()));
+  Counter& s1c = s1->counterFromStatName(makeStatName("c"));
+  EXPECT_EQ("a.c", s1c.name());
+  EXPECT_EQ("a.c", s1c.tagExtractedName());
+  EXPECT_EQ(0, s1c.tags().size());
+
+  // No name_tags, with tagged_name -> tagged_name is ignored; child prefix == "b".
+  ScopeSharedPtr s2 =
+      scope_.scopeFromTaggedName(makeStatName("b"), StatNameTagSpan{}, makeStatName("b.ignored"));
+  EXPECT_EQ("b", symbol_table_.toString(s2->prefix()));
+  EXPECT_EQ("b.c", s2->counterFromStatName(makeStatName("c")).name());
+
+  // With name_tags, no tagged_name -> child prefix is derived: "d.k.v".
+  StatNameTagVector tags{{makeStatName("k"), makeStatName("v")}};
+  ScopeSharedPtr s3 =
+      scope_.scopeFromTaggedName(makeStatName("d"), StatNameTagSpan(tags), StatName());
+  EXPECT_EQ("d.k.v", symbol_table_.toString(s3->prefix()));
+  Counter& s3c = s3->counterFromStatName(makeStatName("c"));
+  EXPECT_EQ("d.k.v.c", s3c.name());
+  EXPECT_EQ("d.c", s3c.tagExtractedName());
+  ASSERT_EQ(1, s3c.tags().size());
+  EXPECT_EQ("k", s3c.tags()[0].name_);
+
+  // With name_tags + tagged_name -> child uses caller-supplied tagged_name; tags propagate.
+  ScopeSharedPtr s4 = scope_.scopeFromTaggedName(makeStatName("e"), StatNameTagSpan(tags),
+                                                 makeStatName("e.custom"));
+  EXPECT_EQ("e.custom", symbol_table_.toString(s4->prefix()));
+  Counter& s4c = s4->counterFromStatName(makeStatName("c"));
+  EXPECT_EQ("e.custom.c", s4c.name());
+  EXPECT_EQ("e.c", s4c.tagExtractedName());
+  ASSERT_EQ(1, s4c.tags().size());
+  EXPECT_EQ("k", s4c.tags()[0].name_);
+  EXPECT_EQ("v", s4c.tags()[0].value_);
+}
+
+// Explicit-tags stat-creation matrix on a scope that already carries inherited tags. The inherited
+// scope tag must show up in every child stat regardless of whether the stat itself supplies tags
+// or a tagged_name.
+TEST_F(ThreadLocalStoreExplicitTagsTest, TagStatCreationMatrixOnTaggedScope) {
+  StatNameTagVector prefix_tags{{makeStatName("cluster_name"), makeStatName("foo")}};
+  ScopeSharedPtr cluster = scope_.scopeFromTaggedName(
+      makeStatName("cluster"), StatNameTagSpan(prefix_tags), makeStatName("cluster.foo"));
+
+  // No name_tags, no tagged_name. Inherited tag still propagates; flat name reuses tagged prefix.
+  Counter& c1 = cluster->counterFromTaggedName(makeStatName("rq"), std::nullopt, StatName());
+  EXPECT_EQ("cluster.foo.rq", c1.name());
+  EXPECT_EQ("cluster.rq", c1.tagExtractedName());
+  ASSERT_EQ(1, c1.tags().size());
+  EXPECT_EQ("cluster_name", c1.tags()[0].name_);
+
+  // No name_tags, with tagged_name. tagged_name is ignored when there are no own tags; inherited
+  // tag still propagates.
+  Counter& c2 =
+      cluster->counterFromTaggedName(makeStatName("rx"), std::nullopt, makeStatName("rx.ignored"));
+  EXPECT_EQ("cluster.foo.rx", c2.name());
+  EXPECT_EQ("cluster.rx", c2.tagExtractedName());
+  ASSERT_EQ(1, c2.tags().size());
+
+  // With own name_tags, no tagged_name. Own tag is appended to flat name; both tags propagate as
+  // metadata. The inherited scope tag is NOT duplicated in the flat name.
+  StatNameTagVector own{{makeStatName("method"), makeStatName("get")}};
+  Counter& c3 =
+      cluster->counterFromTaggedName(makeStatName("calls"), StatNameTagSpan(own), StatName());
+  EXPECT_EQ("cluster.foo.calls.method.get", c3.name());
+  EXPECT_EQ("cluster.calls", c3.tagExtractedName());
+  ASSERT_EQ(2, c3.tags().size());
+
+  // With own name_tags + tagged_name. tagged_name wins for the flat name; canonical and tags
+  // (inherited + own) are still derived from `name` / `name_tags`.
+  Counter& c4 = cluster->counterFromTaggedName(makeStatName("tx"), StatNameTagSpan(own),
+                                               makeStatName("tx.with.method.get"));
+  EXPECT_EQ("cluster.foo.tx.with.method.get", c4.name());
+  EXPECT_EQ("cluster.tx", c4.tagExtractedName());
+  ASSERT_EQ(2, c4.tags().size());
+}
+
+// Regression test for shutdownThreading() setting shutting_down_ before
+// marking/clearing histogram_set_: if central_cache_entries_to_cleanup_.clear()
+// drops the last reference to a ParentHistogramImpl, decHistogramRefCount()
+// observes shutting_down_ == true, skips erasing from histogram_set_, and frees
+// the histogram before the subsequent histogram_set_ loop calls setShuttingDown().
+TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingPendingScopeHistogramRelease) {
+  std::vector<Event::PostCb> posted_callbacks;
+  ON_CALL(main_thread_dispatcher_, post(_)).WillByDefault([&](Event::PostCb cb) {
+    posted_callbacks.push_back(std::move(cb));
+  });
+
+  // Create a histogram in a temporary scope before initializeThreading() so its
+  // sole reference is held by the scope's CentralCacheEntry (not in TLS cache).
+  ScopeSharedPtr temp_scope = store_->createScope("pending_shutdown.");
+  temp_scope->histogramFromString("h", Histogram::Unit::Unspecified);
+  ASSERT_EQ(1, store_->histograms().size());
+
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+
+  // Dropping temp_scope queues its CentralCacheEntry in
+  // central_cache_entries_to_cleanup_ and posts clearScopesFromCaches(), which
+  // has not run yet when shutdownThreading() executes.
+  temp_scope.reset();
+  ASSERT_EQ(1, posted_callbacks.size());
+
+  tls_.shutdownGlobalThreading();
+  store_->shutdownThreading();
+  tls_.shutdownThread();
+}
+
+// Regression test verifying that a worker releasing the final reference to a
+// ParentHistogramImpl while shutdownThreading() is paused just before acquiring
+// hist_mutex_ cannot observe shutting_down_ == true and free the histogram
+// without removing it from histogram_set_.
+TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingConcurrentHistogramRelease) {
+  ON_CALL(main_thread_dispatcher_, post(_)).WillByDefault([](Event::PostCb) {});
+
+  ParentHistogramSharedPtr sole_histogram;
+  {
+    ScopeSharedPtr temp_scope = store_->createScope("concurrent_shutdown.");
+    temp_scope->histogramFromString("h", Histogram::Unit::Unspecified);
+    ASSERT_EQ(1, store_->histograms().size());
+    sole_histogram = store_->histograms()[0];
+  }
+  ASSERT_EQ(1, sole_histogram.use_count());
+
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+  tls_.shutdownGlobalThreading();
+
+  store_->sync().enable();
+  store_->sync().waitOn(ThreadLocalStoreImpl::ShutdownThreadingSync);
+
+  Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
+  Thread::ThreadPtr worker = thread_factory.createThread([&]() {
+    store_->sync().barrierOn(ThreadLocalStoreImpl::ShutdownThreadingSync);
+    sole_histogram.reset();
+    store_->sync().signal(ThreadLocalStoreImpl::ShutdownThreadingSync);
+  });
+
+  store_->shutdownThreading();
+  worker->join();
+  tls_.shutdownThread();
+}
+
 } // namespace Stats
 } // namespace Envoy

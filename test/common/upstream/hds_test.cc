@@ -13,20 +13,19 @@
 #include "source/extensions/health_checkers/common/health_checker_base_impl.h"
 #include "source/extensions/transport_sockets/raw_buffer/config.h"
 
-#include "test/mocks/access_log/mocks.h"
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/grpc/mocks.h"
-#include "test/mocks/local_info/mocks.h"
 #include "test/mocks/network/mocks.h"
-#include "test/mocks/protobuf/mocks.h"
 #include "test/mocks/server/admin.h"
-#include "test/mocks/server/instance.h"
+#include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/upstream/cluster_info.h"
 #include "test/mocks/upstream/cluster_info_factory.h"
 #include "test/mocks/upstream/cluster_manager.h"
 #include "test/mocks/upstream/mocks.h"
 #include "test/test_common/environment.h"
 #include "test/test_common/simulated_time_system.h"
+#include "test/test_common/status_utility.h"
+#include "test/test_common/struct_matchers.h"
 #include "test/test_common/utility.h"
 
 #include "absl/strings/str_format.h"
@@ -35,8 +34,8 @@
 
 using testing::_;
 using testing::AtLeast;
+using testing::Contains;
 using testing::InSequence;
-using testing::Invoke;
 using testing::NiceMock;
 using testing::Return;
 using testing::ReturnRef;
@@ -51,11 +50,16 @@ public:
   void processPrivateMessage(
       HdsDelegate& hd,
       std::unique_ptr<envoy::service::health::v3::HealthCheckSpecifier>&& message) {
-    ASSERT_TRUE(hd.processMessage(std::move(message)).ok());
+    ASSERT_OK(hd.processMessage(std::move(message)));
   };
   HdsDelegateStats getStats(HdsDelegate& hd) { return hd.stats_; };
   static void swapFactory(HdsDelegate& hd, std::unique_ptr<ClusterInfoFactory>&& factory) {
     hd.info_factory_ = std::move(factory);
+  }
+  envoy::config::cluster::v3::Cluster
+  createClusterConfig(HdsDelegate& hd,
+                      const envoy::service::health::v3::ClusterHealthCheck& cluster_health_check) {
+    return hd.createClusterConfig(cluster_health_check);
   }
 };
 
@@ -82,18 +86,18 @@ protected:
   void createHdsDelegate() {
     InSequence s;
     EXPECT_CALL(server_context_.dispatcher_, createTimer_(_))
-        .WillOnce(Invoke([this](Event::TimerCb timer_cb) {
+        .WillOnce([this](Event::TimerCb timer_cb) {
           retry_timer_cb_ = timer_cb;
           return retry_timer_;
-        }));
+        });
     // First call will set up the response timer for assertions, all other future calls
     // just return a new timer that we won't keep track of.
     EXPECT_CALL(server_context_.dispatcher_, createTimer_(_))
         .Times(AtLeast(1))
-        .WillOnce(Invoke([this](Event::TimerCb timer_cb) {
+        .WillOnce([this](Event::TimerCb timer_cb) {
           server_response_timer_cb_ = timer_cb;
           return server_response_timer_;
-        }))
+        })
         .WillRepeatedly(testing::ReturnNew<NiceMock<Event::MockTimer>>());
 
     hds_delegate_ = std::make_unique<HdsDelegate>(server_context_, *stats_store_.rootScope(),
@@ -107,18 +111,17 @@ protected:
   void expectCreateClientConnection() {
     // Create a new mock connection for each call to createClientConnection.
     EXPECT_CALL(server_context_.dispatcher_, createClientConnection_(_, _, _, _))
-        .WillRepeatedly(Invoke(
-            [](Network::Address::InstanceConstSharedPtr, Network::Address::InstanceConstSharedPtr,
-               Network::TransportSocketPtr&, const Network::ConnectionSocket::OptionsSharedPtr&) {
-              Network::MockClientConnection* connection =
-                  new NiceMock<Network::MockClientConnection>();
+        .WillRepeatedly([](Network::Address::InstanceConstSharedPtr,
+                           Network::Address::InstanceConstSharedPtr, Network::TransportSocketPtr&,
+                           const Network::ConnectionSocket::OptionsSharedPtr&) {
+          Network::MockClientConnection* connection = new NiceMock<Network::MockClientConnection>();
 
-              // pretend our endpoint was connected to.
-              connection->raiseEvent(Network::ConnectionEvent::Connected);
+          // pretend our endpoint was connected to.
+          connection->raiseEvent(Network::ConnectionEvent::Connected);
 
-              // return this new, connected endpoint.
-              return connection;
-            }));
+          // return this new, connected endpoint.
+          return connection;
+        });
   }
 
   // Creates a HealthCheckSpecifier message that contains one endpoint and one
@@ -276,6 +279,27 @@ TEST_F(HdsTest, HealthCheckRequest) {
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
   EXPECT_CALL(async_stream_, sendMessageRaw_(Grpc::ProtoBufferEq(request), false));
   createHdsDelegate();
+}
+
+// Test that a reconnect sends the node as it is then, not as it was at construction.
+TEST_F(HdsTest, ReconnectSendsCurrentNode) {
+  envoy::service::health::v3::HealthCheckRequestOrEndpointHealthResponse request;
+  request.mutable_health_check_request()->mutable_node()->set_id("hds-node-v2");
+  request.mutable_health_check_request()->mutable_capability()->add_health_check_protocols(
+      envoy::service::health::v3::Capability::HTTP);
+  request.mutable_health_check_request()->mutable_capability()->add_health_check_protocols(
+      envoy::service::health::v3::Capability::TCP);
+
+  EXPECT_CALL(server_context_.local_info_, node()).WillRepeatedly(ReturnRef(node_));
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _))
+      .WillOnce(Return(nullptr))
+      .WillOnce(Return(&async_stream_));
+  EXPECT_CALL(*retry_timer_, enableTimer(_, _));
+  EXPECT_CALL(async_stream_, sendMessageRaw_(Grpc::ProtoBufferEq(request), false));
+
+  createHdsDelegate(); // The first stream fails to start.
+  node_.set_id("hds-node-v2");
+  retry_timer_cb_();
 }
 
 // Test if processMessage processes endpoints from a HealthCheckSpecifier
@@ -505,6 +529,56 @@ TEST_F(HdsTest, TestProcessMessageInvalidFieldsWithFallback) {
   EXPECT_EQ(hds_delegate_friend_.getStats(*hds_delegate_).requests_.value(), 2);
 }
 
+// Test if processMessage exits gracefully upon receiving an invalid log path.
+TEST_F(HdsTest, TestProcessMessageUnwritableEventLogPath) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  EXPECT_CALL(async_stream_, sendMessageRaw_(_, _));
+  createHdsDelegate();
+
+  message.reset(createSimpleMessage());
+  auto* health_check = message->mutable_cluster_health_checks(0)->mutable_health_checks(0);
+  // Make the specifier invalid by using a log path that will fail.
+  health_check->set_event_log_path("/path/to/unwritable/event.log");
+
+  EXPECT_CALL(*test_factory_, createClusterInfo(_)).WillOnce(Return(cluster_info_));
+  EXPECT_CALL(server_context_.access_log_manager_,
+              createAccessLog(Filesystem::FilePathAndType{Filesystem::DestinationType::File,
+                                                          "/path/to/unwritable/event.log"}))
+      .WillOnce(Return(testing::ByMove(absl::StatusOr<AccessLog::AccessLogFileSharedPtr>(
+          absl::InvalidArgumentError("unable to open file '/path/to/unwritable/event.log'")))));
+
+  hds_delegate_->onReceiveMessage(std::move(message));
+
+  EXPECT_FALSE(server_response_timer_->enabled_);
+  EXPECT_TRUE(hds_delegate_->hdsClusters().empty());
+  EXPECT_EQ(hds_delegate_friend_.getStats(*hds_delegate_).errors_.value(), 1);
+  EXPECT_EQ(hds_delegate_friend_.getStats(*hds_delegate_).requests_.value(), 1);
+}
+
+// Test if processMessage exits gracefully upon receiving an invalid socket address.
+TEST_F(HdsTest, TestProcessMessageUnresolvableEndpointAddress) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  EXPECT_CALL(async_stream_, sendMessageRaw_(_, _));
+  createHdsDelegate();
+
+  message.reset(createSimpleMessage());
+  message->mutable_cluster_health_checks(0)
+      ->mutable_locality_endpoints(0)
+      ->mutable_endpoints(0)
+      ->mutable_address()
+      ->mutable_socket_address()
+      ->set_address("malformed");
+
+  EXPECT_CALL(*test_factory_, createClusterInfo(_)).WillOnce(Return(cluster_info_));
+
+  hds_delegate_->onReceiveMessage(std::move(message));
+
+  EXPECT_FALSE(server_response_timer_->enabled_);
+  EXPECT_TRUE(hds_delegate_->hdsClusters().empty());
+  EXPECT_EQ(hds_delegate_friend_.getStats(*hds_delegate_).errors_.value(), 1);
+  EXPECT_EQ(hds_delegate_friend_.getStats(*hds_delegate_).requests_.value(), 1);
+}
+
 // Test if sendResponse() retains the structure of all endpoints ingested in the specifier
 // from onReceiveMessage(). This verifies that all endpoints are grouped by the correct
 // cluster and the correct locality.
@@ -532,14 +606,14 @@ TEST_F(HdsTest, TestSendResponseMultipleEndpoints) {
   // Carry over cluster name on a call to createClusterInfo,
   // in the same way that the prod factory does.
   EXPECT_CALL(*test_factory_, createClusterInfo(_))
-      .WillRepeatedly(Invoke([](const ClusterInfoFactory::CreateClusterInfoParams& params) {
+      .WillRepeatedly([](const ClusterInfoFactory::CreateClusterInfoParams& params) {
         std::shared_ptr<Upstream::MockClusterInfo> cluster_info{
             new NiceMock<Upstream::MockClusterInfo>()};
         // copy name for use in sendResponse() in HdsCluster
 
         cluster_info->name_ = params.cluster_.name();
         return cluster_info;
-      }));
+      });
   EXPECT_CALL(server_context_.dispatcher_, deferredDelete_(_))
       .Times(NumClusters * NumLocalities * NumEndpoints);
 
@@ -583,6 +657,43 @@ TEST_F(HdsTest, TestSendResponseMultipleEndpoints) {
   EXPECT_EQ(response.endpoints_health_size(), NumClusters * NumLocalities * NumEndpoints);
 }
 
+TEST_F(HdsTest, TestSendResponseSkipsEmptyLocality) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  EXPECT_CALL(async_stream_, sendMessageRaw_(_, _));
+  createHdsDelegate();
+
+  message = createComplexSpecifier(1, 2, 1);
+  // HDS retains locality groups with no endpoints as empty host buckets.
+  message->mutable_cluster_health_checks(0)->add_locality_endpoints()->mutable_locality()->set_zone(
+      "empty");
+  expectCreateClientConnection();
+
+  EXPECT_CALL(*server_response_timer_, enableTimer(_, _)).Times(2);
+  EXPECT_CALL(async_stream_, sendMessageRaw_(_, false));
+  EXPECT_CALL(*test_factory_, createClusterInfo(_))
+      .WillRepeatedly([](const ClusterInfoFactory::CreateClusterInfoParams& params) {
+        std::shared_ptr<Upstream::MockClusterInfo> cluster_info{
+            new NiceMock<Upstream::MockClusterInfo>()};
+        cluster_info->name_ = params.cluster_.name();
+        return cluster_info;
+      });
+  EXPECT_CALL(server_context_.dispatcher_, deferredDelete_(_)).Times(2);
+  hds_delegate_->onReceiveMessage(std::move(message));
+
+  const auto& host_set = *hds_delegate_->hdsClusters()[0]->prioritySet().hostSetsPerPriority()[0];
+  const auto& localities = host_set.hostsPerLocality().get();
+  ASSERT_EQ(localities.size(), 3);
+  EXPECT_TRUE(localities[2].empty());
+
+  const auto response = hds_delegate_->sendResponse().endpoint_health_response();
+  ASSERT_EQ(response.cluster_endpoints_health_size(), 1);
+  const auto& cluster_response = response.cluster_endpoints_health(0);
+  ASSERT_EQ(cluster_response.locality_endpoints_health_size(), 2);
+  EXPECT_EQ(cluster_response.locality_endpoints_health(0).locality().zone(), "zone0");
+  EXPECT_EQ(cluster_response.locality_endpoints_health(1).locality().zone(), "zone1");
+  EXPECT_EQ(response.endpoints_health_size(), 2);
+}
+
 // Tests OnReceiveMessage given a minimal HealthCheckSpecifier message
 TEST_F(HdsTest, TestMinimalOnReceiveMessage) {
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
@@ -617,7 +728,7 @@ TEST_F(HdsTest, TestSocketContext) {
   // would match the expected socket.
   std::unique_ptr<TransportSocketMatcherImpl> socket_matcher;
   EXPECT_CALL(*test_factory_, createClusterInfo(_))
-      .WillRepeatedly(Invoke([&](const ClusterInfoFactory::CreateClusterInfoParams& params) {
+      .WillRepeatedly([&](const ClusterInfoFactory::CreateClusterInfoParams& params) {
         // Build scope, factory_context as does ProdClusterInfoFactory.
         Envoy::Stats::ScopeSharedPtr scope =
             params.stats_.createScope(fmt::format("cluster.{}.", params.cluster_.name()));
@@ -636,7 +747,7 @@ TEST_F(HdsTest, TestSocketContext) {
 
         // But still use the fake cluster_info_.
         return cluster_info_;
-      }));
+      });
 
   EXPECT_CALL(*connection, setBufferLimits(_));
   EXPECT_CALL(server_context_.dispatcher_, deferredDelete_(_));
@@ -1106,7 +1217,7 @@ TEST_F(HdsTest, TestUpdateSocketContext) {
   // would match the expected socket.
   std::vector<std::unique_ptr<TransportSocketMatcherImpl>> socket_matchers;
   EXPECT_CALL(*test_factory_, createClusterInfo(_))
-      .WillRepeatedly(Invoke([&](const ClusterInfoFactory::CreateClusterInfoParams& params) {
+      .WillRepeatedly([&](const ClusterInfoFactory::CreateClusterInfoParams& params) {
         // Build scope, factory_context as does ProdClusterInfoFactory.
         Envoy::Stats::ScopeSharedPtr scope =
             params.stats_.createScope(fmt::format("cluster.{}.", params.cluster_.name()));
@@ -1125,7 +1236,7 @@ TEST_F(HdsTest, TestUpdateSocketContext) {
 
         // But still use the fake cluster_info_.
         return cluster_info_;
-      }));
+      });
   EXPECT_CALL(server_context_.dispatcher_, deferredDelete_(_)).Times(AtLeast(1));
   EXPECT_CALL(*server_response_timer_, enableTimer(_, _)).Times(AtLeast(1));
 
@@ -1259,7 +1370,8 @@ TEST_F(HdsTest, TestCustomHealthCheckPortWhenUpdate) {
 
   // Process message
   EXPECT_CALL(*test_factory_, createClusterInfo(_)).WillOnce(Return(cluster_info_));
-  hds_delegate_friend_.processPrivateMessage(*hds_delegate_, std::move(message));
+  auto message_copy = std::make_unique<envoy::service::health::v3::HealthCheckSpecifier>(*message);
+  hds_delegate_friend_.processPrivateMessage(*hds_delegate_, std::move(message_copy));
 
   for (int i = 0; i < 3; i++) {
     auto& host =
@@ -1286,6 +1398,222 @@ TEST_F(HdsTest, TestCustomHealthCheckPortWhenUpdate) {
     EXPECT_EQ(host->address()->ip()->port(), 1234 + i);
     EXPECT_EQ(host->healthCheckAddress()->ip()->port(), 4321 + i);
   }
+}
+
+// Test that sendResponse includes health_metadata with http_status_code
+// when setHealthCheckMetadata has been called on a host.
+TEST_F(HdsTest, TestSendResponseWithHealthMetadata) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  EXPECT_CALL(async_stream_, sendMessageRaw_(_, _));
+  createHdsDelegate();
+
+  // Create Message
+  message.reset(createSimpleMessage());
+
+  Network::MockClientConnection* connection_ = new NiceMock<Network::MockClientConnection>();
+  EXPECT_CALL(server_context_.dispatcher_, createClientConnection_(_, _, _, _))
+      .WillRepeatedly(Return(connection_));
+  EXPECT_CALL(*server_response_timer_, enableTimer(_, _)).Times(2);
+  EXPECT_CALL(async_stream_, sendMessageRaw_(_, false));
+  EXPECT_CALL(*test_factory_, createClusterInfo(_)).WillOnce(Return(cluster_info_));
+  EXPECT_CALL(*connection_, setBufferLimits(_));
+  EXPECT_CALL(server_context_.dispatcher_, deferredDelete_(_));
+
+  // Process message
+  hds_delegate_->onReceiveMessage(std::move(message));
+  connection_->raiseEvent(Network::ConnectionEvent::Connected);
+
+  // Set the HTTP response code on the host to simulate a health check result.
+  auto& host = hds_delegate_->hdsClusters()[0]->prioritySet().hostSetsPerPriority()[0]->hosts()[0];
+  host->setLastHealthCheckHttpStatus(200);
+
+  // Send Response
+  auto msg = hds_delegate_->sendResponse();
+
+  // Verify health_metadata contains the HTTP status code in the legacy flat list.
+  const auto& endpoint_health = msg.endpoint_health_response().endpoints_health(0);
+  ASSERT_TRUE(endpoint_health.has_health_metadata());
+  const auto& fields = endpoint_health.health_metadata().fields();
+  auto it = fields.find("http_status_code");
+  ASSERT_NE(it, fields.end());
+  EXPECT_EQ(it->second.number_value(), 200.0);
+
+  // Also verify the structured (cluster-based) response.
+  const auto& cluster_endpoint =
+      msg.endpoint_health_response().cluster_endpoints_health(0).locality_endpoints_health(0);
+  const auto& structured_endpoint = cluster_endpoint.endpoints_health(0);
+  ASSERT_TRUE(structured_endpoint.has_health_metadata());
+  EXPECT_THAT(structured_endpoint.health_metadata().fields(),
+              Contains(IsStructNumber("http_status_code", 200.0)));
+}
+
+// Test that sendResponse forwards the string metadata a health checker attached to the host,
+// alongside the HTTP status code.
+TEST_F(HdsTest, TestSendResponseIncludesHealthCheckMetadata) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  EXPECT_CALL(async_stream_, sendMessageRaw_(_, _));
+  createHdsDelegate();
+
+  message.reset(createSimpleMessage());
+
+  Network::MockClientConnection* connection_ = new NiceMock<Network::MockClientConnection>();
+  EXPECT_CALL(server_context_.dispatcher_, createClientConnection_(_, _, _, _))
+      .WillRepeatedly(Return(connection_));
+  EXPECT_CALL(*server_response_timer_, enableTimer(_, _)).Times(2);
+  EXPECT_CALL(async_stream_, sendMessageRaw_(_, false));
+  EXPECT_CALL(*test_factory_, createClusterInfo(_)).WillOnce(Return(cluster_info_));
+  EXPECT_CALL(*connection_, setBufferLimits(_));
+  EXPECT_CALL(server_context_.dispatcher_, deferredDelete_(_));
+
+  hds_delegate_->onReceiveMessage(std::move(message));
+  connection_->raiseEvent(Network::ConnectionEvent::Connected);
+
+  auto& host = hds_delegate_->hdsClusters()[0]->prioritySet().hostSetsPerPriority()[0]->hosts()[0];
+  host->setLastHealthCheckHttpStatus(503);
+  host->setHealthCheckMetadata({{"probe", "ok"}, {"region", "us-east-1"}});
+
+  auto msg = hds_delegate_->sendResponse();
+
+  const auto& legacy_fields =
+      msg.endpoint_health_response().endpoints_health(0).health_metadata().fields();
+  EXPECT_EQ(legacy_fields.size(), 3);
+  EXPECT_THAT(legacy_fields, Contains(IsStructString("probe", "ok")));
+  EXPECT_THAT(legacy_fields, Contains(IsStructString("region", "us-east-1")));
+  EXPECT_THAT(legacy_fields, Contains(IsStructNumber("http_status_code", 503.0)));
+
+  const auto& structured_fields = msg.endpoint_health_response()
+                                      .cluster_endpoints_health(0)
+                                      .locality_endpoints_health(0)
+                                      .endpoints_health(0)
+                                      .health_metadata()
+                                      .fields();
+  EXPECT_THAT(structured_fields, Contains(IsStructString("probe", "ok")));
+  EXPECT_THAT(structured_fields, Contains(IsStructString("region", "us-east-1")));
+}
+
+// Test that sendResponse does not include health_metadata when no metadata
+// has been set on the host (default empty Struct).
+TEST_F(HdsTest, TestSendResponseNoHealthMetadataByDefault) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  EXPECT_CALL(async_stream_, sendMessageRaw_(_, _));
+  createHdsDelegate();
+
+  // Create Message
+  message.reset(createSimpleMessage());
+
+  Network::MockClientConnection* connection_ = new NiceMock<Network::MockClientConnection>();
+  EXPECT_CALL(server_context_.dispatcher_, createClientConnection_(_, _, _, _))
+      .WillRepeatedly(Return(connection_));
+  EXPECT_CALL(*server_response_timer_, enableTimer(_, _)).Times(2);
+  EXPECT_CALL(async_stream_, sendMessageRaw_(_, false));
+  EXPECT_CALL(*test_factory_, createClusterInfo(_)).WillOnce(Return(cluster_info_));
+  EXPECT_CALL(*connection_, setBufferLimits(_));
+  EXPECT_CALL(server_context_.dispatcher_, deferredDelete_(_));
+
+  // Process message (do NOT set any health metadata on host)
+  hds_delegate_->onReceiveMessage(std::move(message));
+  connection_->raiseEvent(Network::ConnectionEvent::Connected);
+
+  // Send Response
+  auto msg = hds_delegate_->sendResponse();
+
+  // Verify health_metadata is absent when no metadata has been set.
+  EXPECT_FALSE(msg.endpoint_health_response().endpoints_health(0).has_health_metadata());
+}
+
+// Test that createClusterConfig sets http2_protocol_options when a gRPC health check is present.
+TEST_F(HdsTest, TestCreateClusterConfigGrpcHealthCheckEnablesHttp2) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  EXPECT_CALL(async_stream_, sendMessageRaw_(_, _));
+  createHdsDelegate();
+
+  // Build a ClusterHealthCheck with only a gRPC health check (no HTTP).
+  envoy::service::health::v3::ClusterHealthCheck cluster_health_check;
+  cluster_health_check.set_cluster_name("test-grpc-cluster");
+  auto* hc = cluster_health_check.add_health_checks();
+  hc->mutable_timeout()->set_seconds(1);
+  hc->mutable_interval()->set_seconds(1);
+  hc->mutable_unhealthy_threshold()->set_value(2);
+  hc->mutable_healthy_threshold()->set_value(2);
+  hc->mutable_grpc_health_check();
+
+  auto* locality_endpoints = cluster_health_check.add_locality_endpoints();
+  auto* socket_address =
+      locality_endpoints->add_endpoints()->mutable_address()->mutable_socket_address();
+  socket_address->set_address("127.0.0.1");
+  socket_address->set_port_value(9090);
+
+  auto cluster_config =
+      hds_delegate_friend_.createClusterConfig(*hds_delegate_, cluster_health_check);
+
+  // The cluster config should have http2_protocol_options set for gRPC.
+  EXPECT_TRUE(cluster_config.has_http2_protocol_options());
+}
+
+// Test that createClusterConfig does NOT set http2_protocol_options for HTTP-only health checks.
+TEST_F(HdsTest, TestCreateClusterConfigHttpHealthCheckNoHttp2) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  EXPECT_CALL(async_stream_, sendMessageRaw_(_, _));
+  createHdsDelegate();
+
+  // Build a ClusterHealthCheck with only an HTTP health check.
+  envoy::service::health::v3::ClusterHealthCheck cluster_health_check;
+  cluster_health_check.set_cluster_name("test-http-cluster");
+  auto* hc = cluster_health_check.add_health_checks();
+  hc->mutable_timeout()->set_seconds(1);
+  hc->mutable_interval()->set_seconds(1);
+  hc->mutable_unhealthy_threshold()->set_value(2);
+  hc->mutable_healthy_threshold()->set_value(2);
+  hc->mutable_http_health_check()->set_path("/healthcheck");
+
+  auto* locality_endpoints = cluster_health_check.add_locality_endpoints();
+  auto* socket_address =
+      locality_endpoints->add_endpoints()->mutable_address()->mutable_socket_address();
+  socket_address->set_address("127.0.0.1");
+  socket_address->set_port_value(8080);
+
+  auto cluster_config =
+      hds_delegate_friend_.createClusterConfig(*hds_delegate_, cluster_health_check);
+
+  // The cluster config should NOT have http2_protocol_options for HTTP-only.
+  EXPECT_FALSE(cluster_config.has_http2_protocol_options());
+}
+
+// Test that createClusterConfig sets http2_protocol_options when mixed health checks include gRPC.
+TEST_F(HdsTest, TestCreateClusterConfigMixedHealthChecksWithGrpcEnablesHttp2) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  EXPECT_CALL(async_stream_, sendMessageRaw_(_, _));
+  createHdsDelegate();
+
+  // Build a ClusterHealthCheck with both HTTP and gRPC health checks.
+  envoy::service::health::v3::ClusterHealthCheck cluster_health_check;
+  cluster_health_check.set_cluster_name("test-mixed-cluster");
+
+  auto* hc_http = cluster_health_check.add_health_checks();
+  hc_http->mutable_timeout()->set_seconds(1);
+  hc_http->mutable_interval()->set_seconds(1);
+  hc_http->mutable_unhealthy_threshold()->set_value(2);
+  hc_http->mutable_healthy_threshold()->set_value(2);
+  hc_http->mutable_http_health_check()->set_path("/healthcheck");
+
+  auto* hc_grpc = cluster_health_check.add_health_checks();
+  hc_grpc->mutable_timeout()->set_seconds(1);
+  hc_grpc->mutable_interval()->set_seconds(1);
+  hc_grpc->mutable_unhealthy_threshold()->set_value(2);
+  hc_grpc->mutable_healthy_threshold()->set_value(2);
+  hc_grpc->mutable_grpc_health_check();
+
+  auto* locality_endpoints = cluster_health_check.add_locality_endpoints();
+  auto* socket_address =
+      locality_endpoints->add_endpoints()->mutable_address()->mutable_socket_address();
+  socket_address->set_address("127.0.0.1");
+  socket_address->set_port_value(8080);
+
+  auto cluster_config =
+      hds_delegate_friend_.createClusterConfig(*hds_delegate_, cluster_health_check);
+
+  // The cluster config should have http2_protocol_options because gRPC is present.
+  EXPECT_TRUE(cluster_config.has_http2_protocol_options());
 }
 
 } // namespace Upstream

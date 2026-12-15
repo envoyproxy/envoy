@@ -19,14 +19,15 @@
 #include "test/integration/clusters/cluster_factory_config.pb.validate.h"
 #include "test/integration/clusters/custom_static_cluster.h"
 #include "test/mocks/common.h"
-#include "test/mocks/local_info/mocks.h"
 #include "test/mocks/network/mocks.h"
-#include "test/mocks/protobuf/mocks.h"
 #include "test/mocks/server/admin.h"
-#include "test/mocks/server/instance.h"
 #include "test/mocks/server/options.h"
+#include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/ssl/mocks.h"
+#include "test/test_common/registry.h"
+#include "test/test_common/status_utility.h"
 
+using ::Envoy::StatusHelpers::HasStatusMessage;
 using testing::NiceMock;
 
 namespace Envoy {
@@ -38,14 +39,15 @@ class TestStaticClusterFactory : public Event::TestUsingSimulatedTime,
                                  public ClusterFactoryImplBase {
 
 public:
-  TestStaticClusterFactory() : ClusterFactoryImplBase("envoy.clusters.test_static") {}
+  TestStaticClusterFactory() : TestStaticClusterFactory("envoy.clusters.test_static") {}
+  explicit TestStaticClusterFactory(const std::string& name) : ClusterFactoryImplBase(name) {}
 
   absl::StatusOr<std::pair<ClusterImplBaseSharedPtr, ThreadAwareLoadBalancerPtr>>
   createClusterImpl(const envoy::config::cluster::v3::Cluster& cluster,
                     ClusterFactoryContext& context) override {
     absl::Status creation_status = absl::OkStatus();
     return std::make_pair(std::make_shared<CustomStaticCluster>(cluster, context, 1, "127.0.0.1",
-                                                                80, creation_status),
+                                                                80, false, creation_status),
                           nullptr);
   }
 };
@@ -211,10 +213,9 @@ TEST_F(TestStaticClusterImplTest, UnsupportedClusterName) {
   const envoy::config::cluster::v3::Cluster cluster_config = parseClusterFromV3Yaml(yaml);
   auto create_result = ClusterFactoryImplBase::create(
       cluster_config, server_context_, dns_resolver_fn_, std::move(outlier_event_logger_), false);
-  EXPECT_FALSE(create_result.ok());
-  EXPECT_EQ(create_result.status().message(),
-            "Didn't find a registered cluster factory implementation for name: "
-            "'envoy.clusters.bad_cluster_name'");
+  EXPECT_THAT(create_result,
+              HasStatusMessage("Didn't find a registered cluster factory implementation for name: "
+                               "'envoy.clusters.bad_cluster_name'"));
 }
 
 TEST_F(TestStaticClusterImplTest, UnsupportedClusterType) {
@@ -239,10 +240,9 @@ TEST_F(TestStaticClusterImplTest, UnsupportedClusterType) {
   const envoy::config::cluster::v3::Cluster cluster_config = parseClusterFromV3Yaml(yaml);
   auto create_result = ClusterFactoryImplBase::create(
       cluster_config, server_context_, dns_resolver_fn_, std::move(outlier_event_logger_), false);
-  EXPECT_FALSE(create_result.ok());
-  EXPECT_EQ(create_result.status().message(),
-            "Didn't find a registered cluster factory implementation for type: "
-            "'envoy.config.cluster.v3.Cluster'");
+  EXPECT_THAT(create_result,
+              HasStatusMessage("Didn't find a registered cluster factory implementation for type: "
+                               "'envoy.config.cluster.v3.Cluster'"));
 }
 
 TEST_F(TestStaticClusterImplTest, HostnameWithoutDNS) {
@@ -268,10 +268,111 @@ TEST_F(TestStaticClusterImplTest, HostnameWithoutDNS) {
   const envoy::config::cluster::v3::Cluster cluster_config = parseClusterFromV3Yaml(yaml);
   auto create_result = ClusterFactoryImplBase::create(
       cluster_config, server_context_, dns_resolver_fn_, std::move(outlier_event_logger_), false);
-  EXPECT_FALSE(create_result.ok());
-  EXPECT_EQ(create_result.status().message(),
-            "Cannot use hostname for consistent hashing loadbalancing for cluster of type: "
-            "'envoy.clusters.custom_static'");
+  EXPECT_THAT(create_result,
+              HasStatusMessage(
+                  "Cannot use hostname for consistent hashing loadbalancing for cluster of type: "
+                  "'envoy.clusters.custom_static'"));
+}
+
+TEST_F(TestStaticClusterImplTest, HostnameForHashingStaticCluster) {
+  const std::string yaml = R"EOF(
+      name: staticcluster
+      type: STATIC
+      connect_timeout: 0.25s
+      lb_policy: ROUND_ROBIN
+      common_lb_config:
+        consistent_hashing_lb_config:
+          use_hostname_for_hashing: true
+      load_assignment:
+        endpoints:
+          - lb_endpoints:
+            - endpoint:
+                hostname: foo.example.com
+                address:
+                  socket_address:
+                    address: 10.0.0.1
+                    port_value: 443
+    )EOF";
+
+  TestStaticClusterFactory factory("envoy.cluster.static");
+  Registry::InjectFactory<ClusterFactory> registered_factory(factory);
+
+  const envoy::config::cluster::v3::Cluster cluster_config = parseClusterFromV3Yaml(yaml);
+  auto create_result = ClusterFactoryImplBase::create(
+      cluster_config, server_context_, dns_resolver_fn_, std::move(outlier_event_logger_), false);
+  EXPECT_TRUE(create_result.ok());
+}
+
+TEST_F(TestStaticClusterImplTest, HostnameForHashingEdsCluster) {
+  const std::string yaml = R"EOF(
+      name: edscluster
+      type: EDS
+      connect_timeout: 0.25s
+      lb_policy: ROUND_ROBIN
+      common_lb_config:
+        consistent_hashing_lb_config:
+          use_hostname_for_hashing: true
+    )EOF";
+
+  TestStaticClusterFactory factory("envoy.cluster.eds");
+  Registry::InjectFactory<ClusterFactory> registered_factory(factory);
+
+  const envoy::config::cluster::v3::Cluster cluster_config = parseClusterFromV3Yaml(yaml);
+  auto create_result = ClusterFactoryImplBase::create(
+      cluster_config, server_context_, dns_resolver_fn_, std::move(outlier_event_logger_), false);
+  EXPECT_TRUE(create_result.ok());
+}
+
+TEST_F(TestStaticClusterImplTest, HostnameForHashingLogicalDnsClusterRejected) {
+  const std::string yaml = R"EOF(
+      name: logicaldnscluster
+      type: LOGICAL_DNS
+      connect_timeout: 0.25s
+      lb_policy: ROUND_ROBIN
+      common_lb_config:
+        consistent_hashing_lb_config:
+          use_hostname_for_hashing: true
+      load_assignment:
+        endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: foo.example.com
+                    port_value: 443
+    )EOF";
+
+  TestStaticClusterFactory factory("envoy.cluster.logical_dns");
+  Registry::InjectFactory<ClusterFactory> registered_factory(factory);
+
+  const envoy::config::cluster::v3::Cluster cluster_config = parseClusterFromV3Yaml(yaml);
+  auto create_result = ClusterFactoryImplBase::create(
+      cluster_config, server_context_, dns_resolver_fn_, std::move(outlier_event_logger_), false);
+  EXPECT_THAT(create_result,
+              HasStatusMessage(
+                  "Cannot use hostname for consistent hashing loadbalancing for cluster of type: "
+                  "'envoy.cluster.logical_dns'"));
+}
+
+TEST_F(TestStaticClusterImplTest, HostnameForHashingEdsClusterByClusterTypeName) {
+  const std::string yaml = R"EOF(
+      name: edscluster
+      connect_timeout: 0.25s
+      lb_policy: ROUND_ROBIN
+      common_lb_config:
+        consistent_hashing_lb_config:
+          use_hostname_for_hashing: true
+      cluster_type:
+        name: envoy.cluster.eds
+    )EOF";
+
+  TestStaticClusterFactory factory("envoy.cluster.eds");
+  Registry::InjectFactory<ClusterFactory> registered_factory(factory);
+
+  const envoy::config::cluster::v3::Cluster cluster_config = parseClusterFromV3Yaml(yaml);
+  auto create_result = ClusterFactoryImplBase::create(
+      cluster_config, server_context_, dns_resolver_fn_, std::move(outlier_event_logger_), false);
+  EXPECT_TRUE(create_result.ok());
 }
 
 } // namespace

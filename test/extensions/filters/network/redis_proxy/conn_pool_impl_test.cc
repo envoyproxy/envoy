@@ -35,12 +35,15 @@ using testing::ByMove;
 using testing::DoAll;
 using testing::Eq;
 using testing::InSequence;
-using testing::Invoke;
 using testing::Ref;
 using testing::Return;
 using testing::ReturnNew;
 using testing::ReturnRef;
 using testing::SaveArg;
+
+using testing::Contains;
+using testing::Key;
+using testing::UnorderedElementsAre;
 
 namespace Envoy {
 namespace Extensions {
@@ -52,7 +55,9 @@ class RedisConnPoolImplTest : public testing::Test, public Common::Redis::Client
 public:
   void setup(bool cluster_exists = true, bool hashtagging = true, uint32_t max_unknown_conns = 100,
              const Extensions::Common::DynamicForwardProxy::DnsCacheSharedPtr dns_cache = nullptr,
-             uint32_t redis_cx_rate_limit_per_sec = 100) {
+             uint32_t redis_cx_rate_limit_per_sec = 100,
+             Common::Redis::RespProtocolVersion protocol_version =
+                 Common::Redis::RespProtocolVersion::Resp2) {
     EXPECT_CALL(cm_, addThreadLocalClusterUpdateCallbacks_(_))
         .WillOnce(DoAll(SaveArgAddress(&update_callbacks_),
                         ReturnNew<Upstream::MockClusterUpdateCallbacksHandle>()));
@@ -63,32 +68,30 @@ public:
     upstream_cx_drained_.value_ = 0;
     ON_CALL(store_, counter(Eq("upstream_cx_drained")))
         .WillByDefault(ReturnRef(upstream_cx_drained_));
-    ON_CALL(upstream_cx_drained_, value()).WillByDefault(Invoke([&]() -> uint64_t {
+    ON_CALL(upstream_cx_drained_, value()).WillByDefault([&]() -> uint64_t {
       return upstream_cx_drained_.value_;
-    }));
-    ON_CALL(upstream_cx_drained_, inc()).WillByDefault(Invoke([&]() {
-      upstream_cx_drained_.value_++;
-    }));
+    });
+    ON_CALL(upstream_cx_drained_, inc()).WillByDefault([&]() { upstream_cx_drained_.value_++; });
 
     max_upstream_unknown_connections_reached_.value_ = 0;
     ON_CALL(store_, counter(Eq("max_upstream_unknown_connections_reached")))
         .WillByDefault(ReturnRef(max_upstream_unknown_connections_reached_));
-    ON_CALL(max_upstream_unknown_connections_reached_, value())
-        .WillByDefault(
-            Invoke([&]() -> uint64_t { return max_upstream_unknown_connections_reached_.value_; }));
-    ON_CALL(max_upstream_unknown_connections_reached_, inc()).WillByDefault(Invoke([&]() {
+    ON_CALL(max_upstream_unknown_connections_reached_, value()).WillByDefault([&]() -> uint64_t {
+      return max_upstream_unknown_connections_reached_.value_;
+    });
+    ON_CALL(max_upstream_unknown_connections_reached_, inc()).WillByDefault([&]() {
       max_upstream_unknown_connections_reached_.value_++;
-    }));
+    });
 
     connection_rate_limited_.value_ = 0;
     ON_CALL(store_, counter(Eq("connection_rate_limited")))
         .WillByDefault(ReturnRef(connection_rate_limited_));
-    ON_CALL(connection_rate_limited_, value()).WillByDefault(Invoke([&]() -> uint64_t {
+    ON_CALL(connection_rate_limited_, value()).WillByDefault([&]() -> uint64_t {
       return connection_rate_limited_.value_;
-    }));
-    ON_CALL(connection_rate_limited_, inc()).WillByDefault(Invoke([&]() {
+    });
+    ON_CALL(connection_rate_limited_, inc()).WillByDefault([&]() {
       connection_rate_limited_.value_++;
-    }));
+    });
 
     cluster_refresh_manager_ =
         std::make_shared<NiceMock<Extensions::Common::Redis::MockClusterRefreshManager>>();
@@ -99,7 +102,7 @@ public:
         Common::Redis::Client::createConnPoolSettings(20, hashtagging, true, max_unknown_conns,
                                                       read_policy_, redis_cx_rate_limit_per_sec),
         api_, store_.rootScope(), redis_command_stats, cluster_refresh_manager_, dns_cache,
-        absl::nullopt, absl::nullopt);
+        std::nullopt, std::nullopt, /*local_zone=*/"", protocol_version);
     conn_pool_impl->init();
     // Set the authentication password for this connection pool.
     conn_pool_impl->tls_->getTyped<InstanceImpl::ThreadLocalPool>().auth_username_ = auth_username_;
@@ -116,8 +119,7 @@ public:
       };
     };
 
-    EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
-        .WillOnce(Invoke(expectHash(hash_value)));
+    EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_)).WillOnce(expectHash(hash_value));
     if (create_client) {
       client_ = new NiceMock<Common::Redis::Client::MockClient>();
       EXPECT_CALL(*this, create_(_)).WillOnce(Return(client_));
@@ -129,12 +131,12 @@ public:
     EXPECT_CALL(*cm_.thread_local_cluster_.lb_.host_, address())
         .WillRepeatedly(Return(test_address_));
     EXPECT_CALL(*client_, makeRequest_(Ref(*value), _))
-        .WillOnce(Invoke(
+        .WillOnce(
             [&](const Common::Redis::RespValue&, Common::Redis::Client::ClientCallbacks& callbacks)
                 -> Common::Redis::Client::PoolRequest* {
               client_callbacks.push_back(&callbacks);
               return &active_request;
-            }));
+            });
     Common::Redis::Client::PoolRequest* request =
         conn_pool_->makeRequest(hash_key, value, callbacks, transaction_);
     EXPECT_NE(nullptr, request);
@@ -149,13 +151,12 @@ public:
                    Common::Redis::Client::MockPoolRequest& active_request,
                    bool create_client = true) {
     EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
-        .WillOnce(
-            Invoke([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
-              EXPECT_EQ(context->computeHashKey().value(), MurmurHash::murmurHash2("hash_key"));
-              EXPECT_EQ(context->metadataMatchCriteria(), nullptr);
-              EXPECT_EQ(context->downstreamConnection(), nullptr);
-              return this->cm_.thread_local_cluster_.lb_.host_;
-            }));
+        .WillOnce([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
+          EXPECT_EQ(context->computeHashKey().value(), MurmurHash::murmurHash2("hash_key"));
+          EXPECT_EQ(context->metadataMatchCriteria(), nullptr);
+          EXPECT_EQ(context->downstreamConnection(), nullptr);
+          return this->cm_.thread_local_cluster_.lb_.host_;
+        });
     if (create_client) {
       EXPECT_CALL(*this, create_(_)).WillOnce(Return(client));
     }
@@ -234,18 +235,35 @@ public:
     return conn_pool_impl->redis_cluster_stats_.connection_rate_limited_;
   }
 
+  Stats::Counter& upstreamResp3HelloFailure() {
+    InstanceImpl* conn_pool_impl = dynamic_cast<InstanceImpl*>(conn_pool_.get());
+    return conn_pool_impl->redis_cluster_stats_.upstream_resp3_hello_failure_;
+  }
+
   // Common::Redis::Client::ClientFactory
-  Common::Redis::Client::ClientPtr create(
-      Upstream::HostConstSharedPtr host, Event::Dispatcher&,
-      const Common::Redis::Client::ConfigSharedPtr&,
-      const Common::Redis::RedisCommandStatsSharedPtr&, Stats::Scope&, const std::string& username,
-      const std::string& password, bool,
-      absl::optional<envoy::extensions::filters::network::redis_proxy::v3::AwsIam>,
-      absl::optional<Common::Redis::AwsIamAuthenticator::AwsIamAuthenticatorSharedPtr>) override {
+  Common::Redis::Client::ClientPtr
+  create(Upstream::HostConstSharedPtr host, Event::Dispatcher&,
+         const Common::Redis::Client::ConfigSharedPtr&,
+         const Common::Redis::RedisCommandStatsSharedPtr&, Stats::Scope&,
+         const std::string& username, const std::string& password, bool is_transaction_client,
+         std::optional<envoy::extensions::filters::network::redis_proxy::v3::AwsIam>,
+         std::optional<Common::Redis::AwsIamAuthenticator::AwsIamAuthenticatorSharedPtr>,
+         Common::Redis::RespProtocolVersion upstream_protocol_version,
+         OptRef<Stats::Counter> upstream_resp3_hello_failure) override {
     EXPECT_EQ(auth_username_, username);
     EXPECT_EQ(auth_password_, password);
+    last_upstream_protocol_version_ = upstream_protocol_version;
+    last_upstream_resp3_hello_failure_ = upstream_resp3_hello_failure.ptr();
+    last_is_transaction_client_ = is_transaction_client;
     return Common::Redis::Client::ClientPtr{create_(host)};
   }
+
+  // Captured args from the most recent create() call — used by the plumbing-pin tests below
+  // to assert the conn pool forwards the right values to the client factory.
+  Common::Redis::RespProtocolVersion last_upstream_protocol_version_{
+      Common::Redis::RespProtocolVersion::Resp2};
+  bool last_is_transaction_client_{false};
+  Stats::Counter* last_upstream_resp3_hello_failure_{nullptr};
 
   void testReadPolicy(
       envoy::extensions::filters::network::redis_proxy::v3::RedisProxy::ConnPoolSettings::ReadPolicy
@@ -262,16 +280,14 @@ public:
     Common::Redis::Client::MockClient* client = new NiceMock<Common::Redis::Client::MockClient>();
 
     EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
-        .WillOnce(
-            Invoke([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
-              EXPECT_EQ(context->computeHashKey().value(), MurmurHash::murmurHash2("hash_key"));
-              EXPECT_EQ(context->metadataMatchCriteria(), nullptr);
-              EXPECT_EQ(context->downstreamConnection(), nullptr);
-              auto redis_context =
-                  dynamic_cast<Clusters::Redis::RedisLoadBalancerContext*>(context);
-              EXPECT_EQ(redis_context->readPolicy(), expected_read_policy);
-              return {cm_.thread_local_cluster_.lb_.host_};
-            }));
+        .WillOnce([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
+          EXPECT_EQ(context->computeHashKey().value(), MurmurHash::murmurHash2("hash_key"));
+          EXPECT_EQ(context->metadataMatchCriteria(), nullptr);
+          EXPECT_EQ(context->downstreamConnection(), nullptr);
+          auto redis_context = dynamic_cast<Clusters::Redis::RedisLoadBalancerContext*>(context);
+          EXPECT_EQ(redis_context->readPolicy(), expected_read_policy);
+          return {cm_.thread_local_cluster_.lb_.host_};
+        });
     EXPECT_CALL(*this, create_(_)).WillOnce(Return(client));
     EXPECT_CALL(*cm_.thread_local_cluster_.lb_.host_, address())
         .WillRepeatedly(Return(test_address_));
@@ -349,12 +365,12 @@ TEST_F(RedisConnPoolImplTest, Basic) {
   Common::Redis::Client::MockClient* client = new NiceMock<Common::Redis::Client::MockClient>();
 
   EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
-      .WillOnce(Invoke([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
+      .WillOnce([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
         EXPECT_EQ(context->computeHashKey().value(), MurmurHash::murmurHash2("hash_key"));
         EXPECT_EQ(context->metadataMatchCriteria(), nullptr);
         EXPECT_EQ(context->downstreamConnection(), nullptr);
         return {cm_.thread_local_cluster_.lb_.host_};
-      }));
+      });
   EXPECT_CALL(*this, create_(_)).WillOnce(Return(client));
   EXPECT_CALL(*cm_.thread_local_cluster_.lb_.host_, address())
       .WillRepeatedly(Return(test_address_));
@@ -370,6 +386,13 @@ TEST_F(RedisConnPoolImplTest, Basic) {
 };
 
 TEST_F(RedisConnPoolImplTest, ShardSize) {
+  envoy::config::cluster::v3::Cluster::CustomClusterType cluster_type;
+  cluster_type.set_name("envoy.clusters.redis");
+
+  EXPECT_CALL(*cm_.thread_local_cluster_.cluster_.info_, clusterType())
+      .WillOnce(Return(
+          makeOptRef<const envoy::config::cluster::v3::Cluster::CustomClusterType>(cluster_type)));
+
   InSequence s;
 
   setup();
@@ -380,16 +403,14 @@ TEST_F(RedisConnPoolImplTest, ShardSize) {
 
   uint16_t shard_size = 3;
   EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
-      .WillRepeatedly(
-          Invoke([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
-            EXPECT_EQ(context->metadataMatchCriteria(), nullptr);
-            EXPECT_EQ(context->downstreamConnection(), nullptr);
-            std::cout << (context->computeHashKey().value()) << std::endl;
-            if (context->computeHashKey() < shard_size) {
-              return cm_.thread_local_cluster_.lb_.host_;
-            }
-            return nullptr;
-          }));
+      .WillRepeatedly([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
+        EXPECT_EQ(context->metadataMatchCriteria(), nullptr);
+        EXPECT_EQ(context->downstreamConnection(), nullptr);
+        if (context->computeHashKey() < shard_size) {
+          return cm_.thread_local_cluster_.lb_.host_;
+        }
+        return nullptr;
+      });
   EXPECT_CALL(*this, create_(_)).WillRepeatedly(Return(client));
   EXPECT_CALL(*cm_.thread_local_cluster_.lb_.host_, address())
       .WillRepeatedly(Return(test_address_));
@@ -415,12 +436,12 @@ TEST_F(RedisConnPoolImplTest, ShardHost) {
   Common::Redis::Client::MockClient* client = new NiceMock<Common::Redis::Client::MockClient>();
 
   EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
-      .WillOnce(Invoke([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
+      .WillOnce([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
         EXPECT_EQ(context->computeHashKey().value(), 0);
         EXPECT_EQ(context->metadataMatchCriteria(), nullptr);
         EXPECT_EQ(context->downstreamConnection(), nullptr);
         return cm_.thread_local_cluster_.lb_.host_;
-      }));
+      });
   EXPECT_CALL(*this, create_(_)).WillOnce(Return(client));
   EXPECT_CALL(*cm_.thread_local_cluster_.lb_.host_, address())
       .WillRepeatedly(Return(test_address_));
@@ -444,12 +465,12 @@ TEST_F(RedisConnPoolImplTest, ShardNoHost) {
   MockPoolCallbacks callbacks;
 
   EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
-      .WillOnce(Invoke([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
+      .WillOnce([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
         EXPECT_EQ(context->computeHashKey().value(), 0);
         EXPECT_EQ(context->metadataMatchCriteria(), nullptr);
         EXPECT_EQ(context->downstreamConnection(), nullptr);
         return nullptr;
-      }));
+      });
   EXPECT_CALL(*cm_.thread_local_cluster_.lb_.host_, address())
       .WillRepeatedly(Return(test_address_));
   Common::Redis::Client::PoolRequest* request =
@@ -460,6 +481,13 @@ TEST_F(RedisConnPoolImplTest, ShardNoHost) {
 };
 
 TEST_F(RedisConnPoolImplTest, ShardSizeDuplicateHosts) {
+  envoy::config::cluster::v3::Cluster::CustomClusterType cluster_type;
+  cluster_type.set_name("envoy.clusters.redis");
+
+  EXPECT_CALL(*cm_.thread_local_cluster_.cluster_.info_, clusterType())
+      .WillOnce(Return(
+          makeOptRef<const envoy::config::cluster::v3::Cluster::CustomClusterType>(cluster_type)));
+
   InSequence s;
 
   setup();
@@ -475,15 +503,45 @@ TEST_F(RedisConnPoolImplTest, ShardSizeDuplicateHosts) {
 
   uint16_t call_count = 0;
   EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
-      .WillRepeatedly(
-          Invoke([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
-            EXPECT_EQ(context->metadataMatchCriteria(), nullptr);
-            EXPECT_EQ(context->downstreamConnection(), nullptr);
-            return mock_hosts[call_count++ % max_hosts];
-          }));
+      .WillRepeatedly([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
+        EXPECT_EQ(context->metadataMatchCriteria(), nullptr);
+        EXPECT_EQ(context->downstreamConnection(), nullptr);
+        return mock_hosts[call_count++ % max_hosts];
+      });
   // shardSize() should only count max_hosts, ignoring duplicates
   EXPECT_EQ(conn_pool_->shardSize(), max_hosts);
   EXPECT_GT(call_count, max_hosts);
+
+  tls_.shutdownThread();
+};
+
+TEST_F(RedisConnPoolImplTest, ShardSizeGenericLoadBalancer) {
+  InSequence s;
+
+  setup();
+
+  std::vector<Upstream::HostSharedPtr> hosts;
+  for (uint16_t i = 0; i < 3; i++) {
+    hosts.push_back(std::make_shared<NiceMock<Upstream::MockHost>>());
+  }
+  cm_.thread_local_cluster_.cluster_.priority_set_.getMockHostSet(0)->healthy_hosts_ = hosts;
+  cm_.thread_local_cluster_.cluster_.priority_set_.getMockHostSet(0)->hosts_ = hosts;
+
+  // A generic load balancer is never consulted: the shard count is the number of
+  // configured healthy hosts.
+  EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_)).Times(0);
+  EXPECT_EQ(conn_pool_->shardSize(), 3);
+
+  tls_.shutdownThread();
+};
+
+TEST_F(RedisConnPoolImplTest, ShardSizeGenericLoadBalancerNoHealthyHosts) {
+  InSequence s;
+
+  setup();
+
+  EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_)).Times(0);
+  EXPECT_EQ(conn_pool_->shardSize(), 0);
 
   tls_.shutdownThread();
 };
@@ -499,12 +557,12 @@ TEST_F(RedisConnPoolImplTest, BasicRespVariant) {
   Common::Redis::Client::MockClient* client = new NiceMock<Common::Redis::Client::MockClient>();
 
   EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
-      .WillOnce(Invoke([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
+      .WillOnce([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
         EXPECT_EQ(context->computeHashKey().value(), MurmurHash::murmurHash2("hash_key"));
         EXPECT_EQ(context->metadataMatchCriteria(), nullptr);
         EXPECT_EQ(context->downstreamConnection(), nullptr);
         return {cm_.thread_local_cluster_.lb_.host_};
-      }));
+      });
   EXPECT_CALL(*this, create_(_)).WillOnce(Return(client));
   EXPECT_CALL(*cm_.thread_local_cluster_.lb_.host_, address())
       .WillRepeatedly(Return(test_address_));
@@ -529,12 +587,12 @@ TEST_F(RedisConnPoolImplTest, ShardRequestFailed) {
   Common::Redis::Client::MockClient* client = new NiceMock<Common::Redis::Client::MockClient>();
 
   EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
-      .WillOnce(Invoke([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
+      .WillOnce([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
         EXPECT_EQ(context->computeHashKey().value(), 0);
         EXPECT_EQ(context->metadataMatchCriteria(), nullptr);
         EXPECT_EQ(context->downstreamConnection(), nullptr);
         return cm_.thread_local_cluster_.lb_.host_;
-      }));
+      });
   EXPECT_CALL(*this, create_(_)).WillOnce(Return(client));
   EXPECT_CALL(*cm_.thread_local_cluster_.lb_.host_, address())
       .WillRepeatedly(Return(test_address_));
@@ -558,12 +616,12 @@ TEST_F(RedisConnPoolImplTest, ClientRequestFailed) {
   Common::Redis::Client::MockClient* client = new NiceMock<Common::Redis::Client::MockClient>();
 
   EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
-      .WillOnce(Invoke([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
+      .WillOnce([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
         EXPECT_EQ(context->computeHashKey().value(), MurmurHash::murmurHash2("hash_key"));
         EXPECT_EQ(context->metadataMatchCriteria(), nullptr);
         EXPECT_EQ(context->downstreamConnection(), nullptr);
         return {cm_.thread_local_cluster_.lb_.host_};
-      }));
+      });
   EXPECT_CALL(*this, create_(_)).WillOnce(Return(client));
   EXPECT_CALL(*cm_.thread_local_cluster_.lb_.host_, address())
       .WillRepeatedly(Return(test_address_));
@@ -587,12 +645,12 @@ TEST_F(RedisConnPoolImplTest, RedisConnectionRateLimited) {
   MockPoolCallbacks callbacks;
   Common::Redis::Client::MockClient* client = new NiceMock<Common::Redis::Client::MockClient>();
   EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
-      .WillOnce(Invoke([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
+      .WillOnce([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
         EXPECT_EQ(context->computeHashKey().value(), MurmurHash::murmurHash2("hash_key"));
         EXPECT_EQ(context->metadataMatchCriteria(), nullptr);
         EXPECT_EQ(context->downstreamConnection(), nullptr);
         return {cm_.thread_local_cluster_.lb_.host_};
-      }));
+      });
   EXPECT_CALL(*this, create_(_)).WillOnce(Return(client));
   EXPECT_CALL(*cm_.thread_local_cluster_.lb_.host_, address())
       .WillRepeatedly(Return(test_address_));
@@ -606,12 +664,12 @@ TEST_F(RedisConnPoolImplTest, RedisConnectionRateLimited) {
   client->raiseEvent(Network::ConnectionEvent::LocalClose);
 
   EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
-      .WillOnce(Invoke([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
+      .WillOnce([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
         EXPECT_EQ(context->computeHashKey().value(), MurmurHash::murmurHash2("hash_key"));
         EXPECT_EQ(context->metadataMatchCriteria(), nullptr);
         EXPECT_EQ(context->downstreamConnection(), nullptr);
         return {cm_.thread_local_cluster_.lb_.host_};
-      }));
+      });
   EXPECT_CALL(*this, create_(_)).Times(0);
   EXPECT_CALL(*cm_.thread_local_cluster_.lb_.host_, address())
       .WillRepeatedly(Return(test_address_));
@@ -626,12 +684,12 @@ TEST_F(RedisConnPoolImplTest, RedisConnectionRateLimited) {
   MockPoolCallbacks new_callbacks;
   Common::Redis::Client::MockClient* new_client = new NiceMock<Common::Redis::Client::MockClient>();
   EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
-      .WillOnce(Invoke([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
+      .WillOnce([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
         EXPECT_EQ(context->computeHashKey().value(), MurmurHash::murmurHash2("hash_key"));
         EXPECT_EQ(context->metadataMatchCriteria(), nullptr);
         EXPECT_EQ(context->downstreamConnection(), nullptr);
         return {cm_.thread_local_cluster_.lb_.host_};
-      }));
+      });
   EXPECT_CALL(*this, create_(_)).WillOnce(Return(new_client));
   EXPECT_CALL(*cm_.thread_local_cluster_.lb_.host_, address())
       .WillRepeatedly(Return(test_address_));
@@ -679,17 +737,16 @@ TEST_F(RedisConnPoolImplTest, Hashtagging) {
     };
   };
 
-  EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_)).WillOnce(Invoke(expectHashKey("foo")));
+  EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_)).WillOnce(expectHashKey("foo"));
   conn_pool_->makeRequest("{foo}.bar", value, callbacks, transaction_);
 
-  EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
-      .WillOnce(Invoke(expectHashKey("foo{}{bar}")));
+  EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_)).WillOnce(expectHashKey("foo{}{bar}"));
   conn_pool_->makeRequest("foo{}{bar}", value, callbacks, transaction_);
 
-  EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_)).WillOnce(Invoke(expectHashKey("{bar")));
+  EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_)).WillOnce(expectHashKey("{bar"));
   conn_pool_->makeRequest("foo{{bar}}zap", value, callbacks, transaction_);
 
-  EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_)).WillOnce(Invoke(expectHashKey("bar")));
+  EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_)).WillOnce(expectHashKey("bar"));
   conn_pool_->makeRequest("foo{bar}{zap}", value, callbacks, transaction_);
 
   tls_.shutdownThread();
@@ -710,20 +767,18 @@ TEST_F(RedisConnPoolImplTest, HashtaggingNotEnabled) {
     };
   };
 
-  EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
-      .WillOnce(Invoke(expectHashKey("{foo}.bar")));
+  EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_)).WillOnce(expectHashKey("{foo}.bar"));
   conn_pool_->makeRequest("{foo}.bar", value, callbacks, transaction_);
 
-  EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
-      .WillOnce(Invoke(expectHashKey("foo{}{bar}")));
+  EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_)).WillOnce(expectHashKey("foo{}{bar}"));
   conn_pool_->makeRequest("foo{}{bar}", value, callbacks, transaction_);
 
   EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
-      .WillOnce(Invoke(expectHashKey("foo{{bar}}zap")));
+      .WillOnce(expectHashKey("foo{{bar}}zap"));
   conn_pool_->makeRequest("foo{{bar}}zap", value, callbacks, transaction_);
 
   EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
-      .WillOnce(Invoke(expectHashKey("foo{bar}{zap}")));
+      .WillOnce(expectHashKey("foo{bar}{zap}"));
   conn_pool_->makeRequest("foo{bar}{zap}", value, callbacks, transaction_);
 
   tls_.shutdownThread();
@@ -1085,9 +1140,7 @@ TEST_F(RedisConnPoolImplTest, HostsAddedAndRemovedWithDraining) {
   EXPECT_EQ(host_address_map.size(), 2); // host1 and host2 have been created.
   EXPECT_EQ(host_address_map[host1->address()->asString()], host1);
   EXPECT_EQ(host_address_map[host2->address()->asString()], host2);
-  EXPECT_EQ(clientMap().size(), 2);
-  EXPECT_NE(clientMap().find(host1), clientMap().end());
-  EXPECT_NE(clientMap().find(host2), clientMap().end());
+  EXPECT_THAT(clientMap(), UnorderedElementsAre(Key(host1), Key(host2)));
   void* host1_active_client = clientMap(host1);
   EXPECT_EQ(createdViaRedirectHosts().size(), 2);
   EXPECT_EQ(clientsToDrain().size(), 0);
@@ -1184,9 +1237,7 @@ TEST_F(RedisConnPoolImplTest, HostsAddedAndEndWithNoDraining) {
   EXPECT_EQ(host_address_map.size(), 2); // host1 and host2 have been created.
   EXPECT_EQ(host_address_map[host1->address()->asString()], host1);
   EXPECT_EQ(host_address_map[host2->address()->asString()], host2);
-  EXPECT_EQ(clientMap().size(), 2);
-  EXPECT_NE(clientMap().find(host1), clientMap().end());
-  EXPECT_NE(clientMap().find(host2), clientMap().end());
+  EXPECT_THAT(clientMap(), UnorderedElementsAre(Key(host1), Key(host2)));
   EXPECT_EQ(createdViaRedirectHosts().size(), 2);
   EXPECT_EQ(clientsToDrain().size(), 0);
   EXPECT_EQ(drainTimer()->enabled(), false);
@@ -1262,9 +1313,7 @@ TEST_F(RedisConnPoolImplTest, HostsAddedAndEndWithClusterRemoval) {
   EXPECT_EQ(host_address_map.size(), 2); // host1 and host2 have been created.
   EXPECT_EQ(host_address_map[host1->address()->asString()], host1);
   EXPECT_EQ(host_address_map[host2->address()->asString()], host2);
-  EXPECT_EQ(clientMap().size(), 2);
-  EXPECT_NE(clientMap().find(host1), clientMap().end());
-  EXPECT_NE(clientMap().find(host2), clientMap().end());
+  EXPECT_THAT(clientMap(), UnorderedElementsAre(Key(host1), Key(host2)));
   EXPECT_EQ(createdViaRedirectHosts().size(), 2);
   EXPECT_EQ(clientsToDrain().size(), 0);
   EXPECT_EQ(drainTimer()->enabled(), false);
@@ -1401,13 +1450,13 @@ TEST_F(RedisConnPoolImplTest, MovedRedirectionSuccessWithDNSEntryCached) {
   auto host_info = std::make_shared<Extensions::Common::DynamicForwardProxy::MockDnsHostInfo>();
   host_info->address_ = Network::Utility::parseInternetAddressNoThrow("1.2.3.4", 6379);
   EXPECT_CALL(*dns_cache, loadDnsCacheEntry_(Eq("foo:6379"), 6379, false, _))
-      .WillOnce(Invoke([&](absl::string_view, uint16_t, bool,
-                           Extensions::Common::DynamicForwardProxy::DnsCache::
-                               LoadDnsCacheEntryCallbacks&) {
+      .WillOnce([&](absl::string_view, uint16_t, bool,
+                    Extensions::Common::DynamicForwardProxy::DnsCache::
+                        LoadDnsCacheEntryCallbacks&) {
         return Extensions::Common::DynamicForwardProxy::MockDnsCache::MockLoadDnsCacheEntryResult{
             Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryStatus::InCache,
             nullptr, host_info};
-      }));
+      });
   EXPECT_CALL(*host_info, address()).Times(2);
 
   EXPECT_CALL(*this, create_(_)).WillOnce(DoAll(SaveArg<0>(&host1), Return(client2)));
@@ -1444,13 +1493,13 @@ TEST_F(RedisConnPoolImplTest, MovedRedirectionFailedWithDNSOverflow) {
 
   // DNS lookup cannot be performed.
   EXPECT_CALL(*dns_cache, loadDnsCacheEntry_(Eq("foo:6379"), 6379, false, _))
-      .WillOnce(Invoke([&](absl::string_view, uint16_t, bool,
-                           Extensions::Common::DynamicForwardProxy::DnsCache::
-                               LoadDnsCacheEntryCallbacks&) {
+      .WillOnce([&](absl::string_view, uint16_t, bool,
+                    Extensions::Common::DynamicForwardProxy::DnsCache::
+                        LoadDnsCacheEntryCallbacks&) {
         return Extensions::Common::DynamicForwardProxy::MockDnsCache::MockLoadDnsCacheEntryResult{
             Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryStatus::Overflow,
-            nullptr, absl::nullopt};
-      }));
+            nullptr, std::nullopt};
+      });
 
   EXPECT_CALL(callbacks, onResponse_(_));
   EXPECT_CALL(*cm_.thread_local_cluster_.lb_.host_, cluster());
@@ -1488,19 +1537,18 @@ TEST_F(RedisConnPoolImplTest, MovedRedirectionSuccessWithDNSEntryViaCallback) {
   // DNS entry is not cached.
   Extensions::Common::DynamicForwardProxy::MockLoadDnsCacheEntryHandle* handle =
       new Extensions::Common::DynamicForwardProxy::MockLoadDnsCacheEntryHandle();
-  absl::optional<std::reference_wrapper<
-      Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryCallbacks>>
+  OptRef<Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryCallbacks>
       saved_callbacks;
 
   EXPECT_CALL(*dns_cache, loadDnsCacheEntry_(Eq("foo:6379"), 6379, false, _))
-      .WillOnce(Invoke([&](absl::string_view, uint16_t, bool,
-                           Extensions::Common::DynamicForwardProxy::DnsCache::
-                               LoadDnsCacheEntryCallbacks& callbacks) {
+      .WillOnce([&](absl::string_view, uint16_t, bool,
+                    Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryCallbacks&
+                        callbacks) {
         saved_callbacks = callbacks;
         return Extensions::Common::DynamicForwardProxy::MockDnsCache::MockLoadDnsCacheEntryResult{
             Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryStatus::Loading,
-            handle, absl::nullopt};
-      }));
+            handle, std::nullopt};
+      });
 
   client->client_callbacks_.back()->onRedirection(std::move(moved_response), "foo:6379", false);
 
@@ -1514,7 +1562,7 @@ TEST_F(RedisConnPoolImplTest, MovedRedirectionSuccessWithDNSEntryViaCallback) {
   EXPECT_CALL(*client2, makeRequest_(Ref(*request_value), _)).WillOnce(Return(&active_request2));
   EXPECT_CALL(*cm_.thread_local_cluster_.lb_.host_, cluster());
 
-  saved_callbacks.value().get().onLoadDnsCacheComplete(host_info);
+  saved_callbacks->onLoadDnsCacheComplete(host_info);
 
   EXPECT_EQ(host1->address()->asString(), "1.2.3.4:6379");
   EXPECT_EQ(1UL, cm_.thread_local_cluster_.lb_.host_->cluster_.stats_store_
@@ -1549,19 +1597,18 @@ TEST_F(RedisConnPoolImplTest, MovedRedirectionFailedWithDNSEntryViaCallback) {
   // DNS entry is not cached.
   Extensions::Common::DynamicForwardProxy::MockLoadDnsCacheEntryHandle* handle =
       new Extensions::Common::DynamicForwardProxy::MockLoadDnsCacheEntryHandle();
-  absl::optional<std::reference_wrapper<
-      Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryCallbacks>>
+  OptRef<Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryCallbacks>
       saved_callbacks;
 
   EXPECT_CALL(*dns_cache, loadDnsCacheEntry_(Eq("foo:6379"), 6379, false, _))
-      .WillOnce(Invoke([&](absl::string_view, uint16_t, bool,
-                           Extensions::Common::DynamicForwardProxy::DnsCache::
-                               LoadDnsCacheEntryCallbacks& callbacks) {
+      .WillOnce([&](absl::string_view, uint16_t, bool,
+                    Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryCallbacks&
+                        callbacks) {
         saved_callbacks = callbacks;
         return Extensions::Common::DynamicForwardProxy::MockDnsCache::MockLoadDnsCacheEntryResult{
             Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryStatus::Loading,
-            handle, absl::nullopt};
-      }));
+            handle, std::nullopt};
+      });
 
   client->client_callbacks_.back()->onRedirection(std::move(moved_response), "foo:6379", false);
 
@@ -1569,7 +1616,7 @@ TEST_F(RedisConnPoolImplTest, MovedRedirectionFailedWithDNSEntryViaCallback) {
   EXPECT_CALL(callbacks, onResponse_(_));
   EXPECT_CALL(*cm_.thread_local_cluster_.lb_.host_, cluster());
 
-  saved_callbacks.value().get().onLoadDnsCacheComplete(nullptr);
+  saved_callbacks->onLoadDnsCacheComplete(nullptr);
 
   EXPECT_EQ(1UL, cm_.thread_local_cluster_.lb_.host_->cluster_.stats_store_
                      .counter("upstream_internal_redirect_failed_total")
@@ -1725,8 +1772,8 @@ TEST_F(RedisConnPoolImplTest, MakeRequestAndRedirectFollowedByDelete) {
   conn_pool_ = std::make_shared<InstanceImpl>(
       cluster_name_, cm_, *this, tls_,
       Common::Redis::Client::createConnPoolSettings(20, true, true, 100, read_policy_), api_,
-      store_.rootScope(), redis_command_stats, cluster_refresh_manager_, nullptr, absl::nullopt,
-      absl::nullopt);
+      store_.rootScope(), redis_command_stats, cluster_refresh_manager_, nullptr, std::nullopt,
+      std::nullopt, /*local_zone=*/"", Common::Redis::RespProtocolVersion::Resp2);
   conn_pool_->init();
 
   auto& local_pool = threadLocalPool();
@@ -1738,12 +1785,12 @@ TEST_F(RedisConnPoolImplTest, MakeRequestAndRedirectFollowedByDelete) {
   Common::Redis::Client::MockPoolRequest active_request;
   MockPoolCallbacks callbacks;
   EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
-      .WillOnce(Invoke([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
+      .WillOnce([&](Upstream::LoadBalancerContext* context) -> Upstream::HostConstSharedPtr {
         EXPECT_EQ(context->computeHashKey().value(), MurmurHash::murmurHash2("hash_key"));
         EXPECT_EQ(context->metadataMatchCriteria(), nullptr);
         EXPECT_EQ(context->downstreamConnection(), nullptr);
         return this->cm_.thread_local_cluster_.lb_.host_;
-      }));
+      });
   EXPECT_CALL(*this, create_(_)).WillOnce(Return(client));
   EXPECT_CALL(*cm_.thread_local_cluster_.lb_.host_, address())
       .WillRepeatedly(Return(this->test_address_));
@@ -1771,6 +1818,89 @@ TEST_F(RedisConnPoolImplTest, MakeRequestAndRedirectFollowedByDelete) {
   client2->client_callbacks_.back()->onResponse(std::make_unique<Common::Redis::RespValue>());
 
   EXPECT_CALL(*client, close());
+  tls_.shutdownThread();
+}
+
+// Plumbing pin (normal request path): the filter-level RESP version handed to InstanceImpl's
+// ctor must flow through ThreadLocalPool::upstream_protocol_version_ into
+// client_factory_.create() so ClientImpl can drive the RESP3 init pipeline. The test exercises
+// the full propagation — ctor → ThreadLocalPool → factory.create — rather than poking the TLS
+// pool's protocol field directly. Client-side HELLO 3 callback contracts (success, failure,
+// redirection) live in client_impl_test.cc; the conn pool's only obligation is forwarding.
+TEST_F(RedisConnPoolImplTest, ClientFactoryReceivesResp3OnNormalRequestPath) {
+  InSequence s;
+  setup(/*cluster_exists=*/true, /*hashtagging=*/true, /*max_unknown_conns=*/100,
+        /*dns_cache=*/nullptr, /*redis_cx_rate_limit_per_sec=*/100,
+        Common::Redis::RespProtocolVersion::Resp3);
+
+  Common::Redis::RespValueSharedPtr value = std::make_shared<Common::Redis::RespValue>();
+  Common::Redis::Client::MockPoolRequest active_request;
+  MockPoolCallbacks callbacks;
+  Common::Redis::Client::MockClient* client = new NiceMock<Common::Redis::Client::MockClient>();
+
+  EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
+      .WillOnce(Return(Upstream::HostSelectionResponse{cm_.thread_local_cluster_.lb_.host_}));
+  EXPECT_CALL(*this, create_(_)).WillOnce(Return(client));
+  EXPECT_CALL(*cm_.thread_local_cluster_.lb_.host_, address())
+      .WillRepeatedly(Return(test_address_));
+  EXPECT_CALL(*client, makeRequest_(Ref(*value), _)).WillOnce(Return(&active_request));
+  Common::Redis::Client::PoolRequest* request =
+      conn_pool_->makeRequest("hash_key", value, callbacks, transaction_);
+  EXPECT_NE(nullptr, request);
+
+  EXPECT_EQ(Common::Redis::RespProtocolVersion::Resp3, last_upstream_protocol_version_);
+  EXPECT_FALSE(last_is_transaction_client_);
+  // The counter handed to the client factory must be the cluster's
+  // upstream_resp3_hello_failure counter (same object, not just non-null).
+  EXPECT_EQ(&upstreamResp3HelloFailure(), last_upstream_resp3_hello_failure_);
+
+  EXPECT_CALL(active_request, cancel());
+  EXPECT_CALL(callbacks, onFailure_());
+  EXPECT_CALL(*client, close());
+  tls_.shutdownThread();
+}
+
+// Plumbing pin (transaction client path): conn_pool_impl.cc has a second
+// client_factory_.create() call inside makeRequestToHost when the request carries an active
+// Transaction. A copy-paste regression that left this path on the cluster-level proto enum or
+// hard-coded RESP2 would let upstream RESP3 silently break inside MULTI/EXEC; this test pins
+// the propagation against the same InstanceImpl ctor argument as the normal path above.
+TEST_F(RedisConnPoolImplTest, ClientFactoryReceivesResp3OnTransactionClientPath) {
+  InSequence s;
+  setup(/*cluster_exists=*/true, /*hashtagging=*/true, /*max_unknown_conns=*/100,
+        /*dns_cache=*/nullptr, /*redis_cx_rate_limit_per_sec=*/100,
+        Common::Redis::RespProtocolVersion::Resp3);
+
+  Common::Redis::RespValueSharedPtr value = std::make_shared<Common::Redis::RespValue>();
+  Common::Redis::Client::MockPoolRequest active_request;
+  MockPoolCallbacks callbacks;
+  Common::Redis::Client::MockClient* client = new NiceMock<Common::Redis::Client::MockClient>();
+
+  // Drive the transaction-client branch: active_ true, connection_established_ false, one slot.
+  Common::Redis::Client::Transaction transaction(nullptr);
+  transaction.start();
+  transaction.clients_.resize(1);
+
+  EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
+      .WillOnce(Return(Upstream::HostSelectionResponse{cm_.thread_local_cluster_.lb_.host_}));
+  EXPECT_CALL(*this, create_(_)).WillOnce(Return(client));
+  EXPECT_CALL(*cm_.thread_local_cluster_.lb_.host_, address())
+      .WillRepeatedly(Return(test_address_));
+  EXPECT_CALL(*client, makeRequest_(Ref(*value), _)).WillOnce(Return(&active_request));
+  Common::Redis::Client::PoolRequest* request =
+      conn_pool_->makeRequest("hash_key", value, callbacks, transaction);
+  EXPECT_NE(nullptr, request);
+
+  EXPECT_EQ(Common::Redis::RespProtocolVersion::Resp3, last_upstream_protocol_version_);
+  EXPECT_TRUE(last_is_transaction_client_);
+  // The counter handed to the client factory must be the cluster's
+  // upstream_resp3_hello_failure counter (same object, not just non-null).
+  EXPECT_EQ(&upstreamResp3HelloFailure(), last_upstream_resp3_hello_failure_);
+
+  EXPECT_CALL(active_request, cancel());
+  EXPECT_CALL(callbacks, onFailure_());
+  // The transaction owns the created client; closing the transaction releases it cleanly.
+  transaction.close();
   tls_.shutdownThread();
 }
 

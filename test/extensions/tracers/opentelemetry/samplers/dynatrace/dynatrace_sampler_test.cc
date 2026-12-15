@@ -53,7 +53,7 @@ public:
     timer_ = new NiceMock<Event::MockTimer>(
         &tracer_factory_context_.server_factory_context_.dispatcher_);
     ON_CALL(tracer_factory_context_.server_factory_context_.dispatcher_, createTimer_(_))
-        .WillByDefault(Invoke([this](Event::TimerCb) { return timer_; }));
+        .WillByDefault([this](Event::TimerCb) { return timer_; });
     sampler_ =
         std::make_unique<DynatraceSampler>(proto_config_, tracer_factory_context_, std::move(scf));
   }
@@ -81,7 +81,7 @@ TEST_F(DynatraceSamplerTest, TestGetDescription) {
 // Verify sampler being invoked with an invalid/empty span context
 TEST_F(DynatraceSamplerTest, TestWithoutParentContext) {
   auto sampling_result =
-      sampler_->shouldSample(stream_info_, absl::nullopt, trace_id, "operation_name",
+      sampler_->shouldSample(stream_info_, std::nullopt, trace_id, "operation_name",
                              ::opentelemetry::proto::trace::v1::Span::SPAN_KIND_SERVER, {}, {});
   EXPECT_EQ(sampling_result.decision, Decision::RecordAndSample);
   EXPECT_EQ(sampling_result.attributes->size(), 2);

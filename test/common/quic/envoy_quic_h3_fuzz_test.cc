@@ -124,9 +124,9 @@ struct Harness {
     ON_CALL(writer_, WritePacket(_, _, _, _, _, _))
         .WillByDefault(testing::Return(quic::WriteResult(quic::WRITE_STATUS_OK, 0)));
     ON_CALL(http_connection_callbacks_, newStream(_, _))
-        .WillByDefault(Invoke([&](Http::ResponseEncoder&, bool) -> Http::RequestDecoder& {
+        .WillByDefault([&](Http::ResponseEncoder&, bool) -> Http::RequestDecoder& {
           return orphan_request_decoder_;
-        }));
+        });
   }
 
   void fuzz(const test::common::quic::QuicH3FuzzCase& input) {
@@ -196,7 +196,7 @@ struct Harness {
   Http::Http3::CodecStats http3_stats_;
 
   quic::QuicConfig quic_config_;
-  envoy::config::core::v3::Http3ProtocolOptions http3_options_{};
+  envoy::config::core::v3::Http3ProtocolOptions http3_options_;
   quic::DeterministicConnectionIdGenerator generator_{quic::kQuicDefaultConnectionIdLength};
   quic::QuicCompressedCertsCache compressed_certs_cache_{100};
   EnvoyQuicTestCryptoServerStreamFactory crypto_stream_factory_;

@@ -24,27 +24,31 @@ public:
 
   void evaluateHeaders(Http::HeaderMap& headers, const Formatter::Context& context,
                        const StreamInfo::StreamInfo& stream_info) const override {
-    const std::string value = formatter_->format(context, stream_info);
+    if ((append_action_ == HeaderValueOption::ADD_IF_ABSENT &&
+         !headers.get(header_name_).empty()) ||
+        (append_action_ == HeaderValueOption::OVERWRITE_IF_EXISTS &&
+         headers.get(header_name_).empty())) {
+      return;
+    }
+    std::string value_buffer;
+    absl::string_view value;
+    if (formatter_ != nullptr) {
+      formatter_->formatTo(value_buffer, context, stream_info);
+      value = value_buffer;
+    } else {
+      // The configured value contains no substitution command, so no formatter was built for it
+      // and it evaluates to itself.
+      value = original_value_;
+    }
 
     if (!value.empty() || add_if_empty_) {
       switch (append_action_) {
         PANIC_ON_PROTO_ENUM_SENTINEL_VALUES;
       case HeaderValueOption::APPEND_IF_EXISTS_OR_ADD:
-        headers.addReferenceKey(header_name_, value);
-        return;
-      case HeaderValueOption::ADD_IF_ABSENT: {
-        auto header = headers.get(header_name_);
-        if (!header.empty()) {
-          return;
-        }
+      case HeaderValueOption::ADD_IF_ABSENT:
         headers.addReferenceKey(header_name_, value);
         break;
-      }
       case HeaderValueOption::OVERWRITE_IF_EXISTS:
-        if (headers.get(header_name_).empty()) {
-          return;
-        }
-        FALLTHRU;
       case HeaderValueOption::OVERWRITE_IF_EXISTS_OR_ADD:
         headers.setReferenceKey(header_name_, value);
         break;

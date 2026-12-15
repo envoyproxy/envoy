@@ -1,3 +1,6 @@
+#include "source/common/tls/server_context_config_impl.h"
+#include "source/common/tls/server_ssl_socket.h"
+
 #include "test/integration/http_integration.h"
 
 namespace Envoy {
@@ -11,7 +14,7 @@ public:
   void initialize() override {
     upstream_tls_ = true;
     config_helper_.configureUpstreamTls(
-        true /* use alpn */, false /* http3 */, absl::nullopt,
+        true /* use alpn */, false /* http3 */, std::nullopt,
         [this](envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext& ctx) {
           ctx.set_auto_host_sni(auto_host_sni_);
           ctx.set_auto_sni_san_validation(auto_sni_san_validation_);
@@ -35,10 +38,9 @@ public:
 
       upstream_http_options->set_auto_sni(auto_sni_);
       upstream_http_options->set_auto_san_validation(auto_san_validation_);
-
-      (*cluster->mutable_typed_extension_protocol_options())
-          ["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
-              .PackFrom(protocol_options);
+      std::ignore = (*cluster->mutable_typed_extension_protocol_options())
+                        ["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
+                            .PackFrom(protocol_options);
     });
 
     HttpIntegrationTest::initialize();
@@ -73,7 +75,7 @@ public:
     EXPECT_EQ("503", response->headers().getStatusValue());
     codec_client_->close();
 
-    test_server_->waitForCounterEq("cluster.cluster_0.ssl.fail_verify_san", 1);
+    test_server_->waitForCounter("cluster.cluster_0.ssl.fail_verify_san", testing::Eq(1));
   }
 
   void expectCertValidationSuccess() { testSni(); }
@@ -161,6 +163,145 @@ TEST_P(SslUpstreamIntegrationTest, BothAutoValidationPreferenceSuccess) {
   auto_sni_san_validation_ = true;
   auto_san_validation_ = true;
   expectCertValidationSuccess();
+}
+
+class SslUpstreamNulSanIntegrationTest : public SslUpstreamIntegrationTest {
+public:
+  Network::DownstreamTransportSocketFactoryPtr
+  createCustomUpstreamTlsContext(const FakeUpstreamConfig& /*upstream_config*/) {
+    envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+    const std::string rundir = TestEnvironment::runfilesDirectory();
+
+    tls_context.mutable_common_tls_context()
+        ->mutable_validation_context()
+        ->mutable_trusted_ca()
+        ->set_filename(rundir + "/test/config/integration/certs/upstreamcacert.pem");
+
+    auto* certs = tls_context.mutable_common_tls_context()->add_tls_certificates();
+    certs->mutable_certificate_chain()->set_filename(
+        rundir + "/test/config/integration/certs/san_nul_servercert.pem");
+    certs->mutable_private_key()->set_filename(rundir +
+                                               "/test/config/integration/certs/upstreamkey.pem");
+
+    tls_context.mutable_common_tls_context()->add_alpn_protocols("http/1.1");
+
+    auto cfg_or_error = Extensions::TransportSockets::Tls::ServerContextConfigImpl::create(
+        tls_context, factory_context_, {}, false);
+    RELEASE_ASSERT(cfg_or_error.ok(), std::string(cfg_or_error.status().message()));
+    auto factory_or_error = Extensions::TransportSockets::Tls::ServerSslSocketFactory::create(
+        std::move(*cfg_or_error), BaseIntegrationTest::context_manager_, upstreamStatsScope());
+    RELEASE_ASSERT(factory_or_error.ok(), std::string(factory_or_error.status().message()));
+    return std::move(*factory_or_error);
+  }
+
+  void createUpstreams() override {
+    for (uint32_t i = 0; i < fake_upstreams_count_; ++i) {
+      auto endpoint = upstream_address_fn_(i);
+      FakeUpstreamConfig config = upstreamConfig();
+      Network::DownstreamTransportSocketFactoryPtr factory = createCustomUpstreamTlsContext(config);
+      fake_upstreams_.emplace_back(std::make_unique<AutonomousUpstream>(
+          std::move(factory), endpoint, config, autonomous_allow_incomplete_streams_));
+    }
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, SslUpstreamNulSanIntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+TEST_P(SslUpstreamNulSanIntegrationTest, EmbeddedNulSanValidation) {
+  auto_sni_ = true;
+  auto_san_validation_ = true;
+  sni_header_ = "example.com";
+  expectCertValidationFailure();
+}
+
+// The upstream rejects the client certificate that Envoy presents. With TLS 1.3, Envoy completes
+// its handshake before the upstream validates the client certificate, so the rejection is reported
+// as a reset after the connection is established rather than as a connection failure.
+class SslUpstreamClientCertRejectedIntegrationTest
+    : public testing::TestWithParam<Network::Address::IpVersion>,
+      public HttpIntegrationTest {
+public:
+  SslUpstreamClientCertRejectedIntegrationTest()
+      : HttpIntegrationTest(Http::CodecType::HTTP1, GetParam()) {
+    setUpstreamProtocol(Http::CodecType::HTTP1);
+  }
+
+  void initialize() override {
+    config_helper_.configureUpstreamTls(
+        false /* use alpn */, false /* http3 */, std::nullopt,
+        [](envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext& ctx) {
+          auto* tls_cert = ctx.mutable_common_tls_context()->add_tls_certificates();
+          tls_cert->mutable_certificate_chain()->set_filename(
+              TestEnvironment::runfilesPath("test/config/integration/certs/clientcert.pem"));
+          tls_cert->mutable_private_key()->set_filename(
+              TestEnvironment::runfilesPath("test/config/integration/certs/clientkey.pem"));
+        });
+    HttpIntegrationTest::initialize();
+  }
+
+  // The upstream requires a client certificate, but trusts a CA that didn't sign Envoy's.
+  Network::DownstreamTransportSocketFactoryPtr createCustomUpstreamTlsContext() {
+    envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+    tls_context.mutable_require_client_certificate()->set_value(true);
+    auto* common_tls_context = tls_context.mutable_common_tls_context();
+    auto* tls_cert = common_tls_context->add_tls_certificates();
+    tls_cert->mutable_certificate_chain()->set_filename(
+        TestEnvironment::runfilesPath("test/config/integration/certs/upstreamcert.pem"));
+    tls_cert->mutable_private_key()->set_filename(
+        TestEnvironment::runfilesPath("test/config/integration/certs/upstreamkey.pem"));
+    common_tls_context->mutable_validation_context()->mutable_trusted_ca()->set_filename(
+        TestEnvironment::runfilesPath("test/config/integration/certs/upstreamcacert.pem"));
+
+    auto cfg_or_error = Extensions::TransportSockets::Tls::ServerContextConfigImpl::create(
+        tls_context, factory_context_, {}, false);
+    RELEASE_ASSERT(cfg_or_error.ok(), std::string(cfg_or_error.status().message()));
+    auto factory_or_error = Extensions::TransportSockets::Tls::ServerSslSocketFactory::create(
+        std::move(*cfg_or_error), BaseIntegrationTest::context_manager_, upstreamStatsScope());
+    RELEASE_ASSERT(factory_or_error.ok(), std::string(factory_or_error.status().message()));
+    return std::move(*factory_or_error);
+  }
+
+  void createUpstreams() override {
+    for (uint32_t i = 0; i < fake_upstreams_count_; ++i) {
+      fake_upstreams_.emplace_back(std::make_unique<AutonomousUpstream>(
+          createCustomUpstreamTlsContext(), upstream_address_fn_(i), upstreamConfig(),
+          autonomous_allow_incomplete_streams_));
+    }
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, SslUpstreamClientCertRejectedIntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+// A client certificate rejected with TLS 1.3 is retried by the `reset` retry policy, but isn't
+// counted as a connection failure.
+TEST_P(SslUpstreamClientCertRejectedIntegrationTest, RetryOnReset) {
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        auto* retry_policy = hcm.mutable_route_config()
+                                 ->mutable_virtual_hosts(0)
+                                 ->mutable_routes(0)
+                                 ->mutable_route()
+                                 ->mutable_retry_policy();
+        retry_policy->set_retry_on("reset");
+        retry_policy->mutable_num_retries()->set_value(1);
+      });
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("503", response->headers().getStatusValue());
+  codec_client_->close();
+
+  // Both the request and its retry negotiated TLS 1.3 and were rejected after the handshake.
+  test_server_->waitForCounter("cluster.cluster_0.ssl.versions.TLSv1.3", testing::Eq(2));
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.upstream_rq_retry")->value());
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.upstream_cx_connect_fail")->value());
 }
 
 } // namespace Ssl

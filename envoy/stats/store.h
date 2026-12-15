@@ -1,27 +1,21 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <vector>
 
 #include "envoy/common/optref.h"
 #include "envoy/common/pure.h"
+#include "envoy/event/dispatcher.h"
 #include "envoy/stats/histogram.h"
 #include "envoy/stats/scope.h"
 #include "envoy/stats/stats.h"
 #include "envoy/stats/stats_matcher.h"
 #include "envoy/stats/tag_producer.h"
+#include "envoy/thread_local/thread_local.h"
 
 namespace Envoy {
-namespace Event {
-
-class Dispatcher;
-}
-
-namespace ThreadLocal {
-class Instance;
-}
-
 namespace Stats {
 
 class Sink;
@@ -123,6 +117,21 @@ public:
   virtual void evictUnused() PURE;
 
   /**
+   * Returns the calling thread's eviction generation. It advances after that thread's scope
+   * caches have been cleared by an eviction pass, before the pass releases its metrics on the
+   * main thread. Passes that evict no metrics do not advance the generation.
+   *
+   * Thread-local consumers can compare this value before using cached metric pointers and discard
+   * their cache when it changes. References held across dispatcher callbacks still require owning
+   * pointers. Generations are local to each thread and must not be compared across threads.
+   *
+   * @return uint64_t the generation, or zero for stores without eviction notifications and before
+   * threading is initialized. After threading shuts down it returns the maximum uint64_t value, so
+   * a thread's generation never decreases and caches filled before shutdown are discarded.
+   */
+  virtual uint64_t evictionGeneration() const { return 0; }
+
+  /**
    * @return a null counter that will ignore increments and always return 0.
    */
   virtual Counter& nullCounter() PURE;
@@ -177,10 +186,17 @@ public:
   /**
    * @return a scope of the given name.
    */
-  ScopeSharedPtr createScope(const std::string& name, bool evictable = false,
+  ScopeSharedPtr createScope(absl::string_view name, bool evictable = false,
                              const ScopeStatsLimitSettings& limits = {},
                              StatsMatcherSharedPtr matcher = nullptr) {
     return rootScope()->createScope(name, evictable, limits, std::move(matcher));
+  }
+  ScopeSharedPtr createScopeWithTaggedName(absl::string_view base_name, TagStringViewSpan name_tags,
+                                           absl::string_view tagged_name, bool evictable = false,
+                                           const ScopeStatsLimitSettings& limits = {},
+                                           StatsMatcherSharedPtr matcher = nullptr) {
+    return rootScope()->createScopeWithTaggedName(base_name, name_tags, tagged_name, evictable,
+                                                  limits, std::move(matcher));
   }
 
   /**
@@ -204,9 +220,11 @@ public:
                                     StatNameTagVector& stat_tags) PURE;
 
   /**
-   * Returns the configured fixed tags (which don't depend on the name of the stat).
+   * Returns the configured fixed tags (which don't depend on the name of the stat). These are
+   * not stored in the individual metrics; exporters add them to every metric they emit. The
+   * returned reference stays valid until the tag producer is replaced.
    */
-  virtual const TagVector& fixedTags() PURE;
+  virtual const TagVector& fixedTags() const PURE;
 };
 
 using StorePtr = std::unique_ptr<Store>;
@@ -243,6 +261,14 @@ public:
    * according to some ruleset.
    */
   virtual void setHistogramSettings(HistogramSettingsConstPtr&& histogram_settings) PURE;
+
+  /**
+   * Selects whether scopes created by this store use the explicit-tags logic, which propagates
+   * scope-level tags onto every stat. Must be called during single-threaded startup, before
+   * scopes other than the root scope are created and before initializeThreading(); flipping it
+   * afterwards is unsupported.
+   */
+  virtual void setUseExplicitTags(bool use_explicit_tags) PURE;
 
   /**
    * Initialize the store for threading. This will be called once after all worker threads have

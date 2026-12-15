@@ -1,5 +1,6 @@
 #include "source/extensions/filters/http/file_server/filter.h"
 
+#include <algorithm>
 #include <memory>
 #include <utility>
 
@@ -7,6 +8,7 @@
 
 #include "source/common/http/codes.h"
 #include "source/common/http/headers.h"
+#include "source/common/http/path_utility.h"
 #include "source/common/http/utility.h"
 #include "source/extensions/filters/http/file_server/filter_config.h"
 
@@ -54,6 +56,18 @@ std::pair<uint64_t, uint64_t> parseRangeHeader(const Http::RequestHeaderMap& hea
   // Add one because range headers use [start, end] and programmers use [start, end)
   return {start, end + 1};
 }
+
+// Routing and any path-based authorization ahead of this filter matched the undecoded path, so
+// decoding must not introduce a character that changes how the path splits into segments.
+bool decodingAddsPathDelimiter(absl::string_view encoded, absl::string_view decoded) {
+  for (const char delimiter : {'/', '\\', '?', '\0'}) {
+    if (std::count(encoded.begin(), encoded.end(), delimiter) !=
+        std::count(decoded.begin(), decoded.end(), delimiter)) {
+      return true;
+    }
+  }
+  return false;
+}
 } // namespace
 
 const std::string& FileServerFilter::filterName() {
@@ -79,36 +93,44 @@ Http::FilterHeadersStatus FileServerFilter::decodeHeaders(RequestHeaderMap& head
   if (!config) {
     config = file_server_config_.get();
   }
-  const std::string path = PercentEncoding::decode(headers.Path()->value().getStringView());
+  const absl::string_view encoded_path =
+      Http::PathUtil::removeQueryAndFragment(headers.getPathValue());
+  const std::string path = PercentEncoding::decode(encoded_path);
   std::shared_ptr<const ProtoFileServerConfig::PathMapping> mapping = config->pathMapping(path);
   if (!mapping) {
     // If the request didn't match a mapping, skip this filter.
     return Http::FilterHeadersStatus::Continue;
   }
-  absl::optional<std::filesystem::path> file_path = config->applyPathMapping(path, *mapping);
+  if (decodingAddsPathDelimiter(encoded_path, path)) {
+    decoder_callbacks_->sendLocalReply(Http::Code::BadRequest,
+                                       CodeUtility::toString(Http::Code::BadRequest), nullptr,
+                                       std::nullopt, "file_server_rejected_encoded_path_delimiter");
+    return Http::FilterHeadersStatus::StopIteration;
+  }
+  std::optional<std::filesystem::path> file_path = config->applyPathMapping(path, *mapping);
   if (!file_path) {
     decoder_callbacks_->sendLocalReply(Http::Code::BadRequest,
                                        CodeUtility::toString(Http::Code::BadRequest), nullptr,
-                                       absl::nullopt, "file_server_rejected_non_normalized_path");
+                                       std::nullopt, "file_server_rejected_non_normalized_path");
     return Http::FilterHeadersStatus::StopIteration;
   }
   if (!headers.Method()) {
     decoder_callbacks_->sendLocalReply(Http::Code::BadRequest,
                                        CodeUtility::toString(Http::Code::BadRequest), nullptr,
-                                       absl::nullopt, "file_server_rejected_missing_method");
+                                       std::nullopt, "file_server_rejected_missing_method");
     return Http::FilterHeadersStatus::StopIteration;
   }
   if (headers.Method()->value() != Http::Headers::get().MethodValues.Head &&
       headers.Method()->value() != Http::Headers::get().MethodValues.Get) {
     decoder_callbacks_->sendLocalReply(Http::Code::MethodNotAllowed,
                                        CodeUtility::toString(Http::Code::MethodNotAllowed), nullptr,
-                                       absl::nullopt, "file_server_rejected_method");
+                                       std::nullopt, "file_server_rejected_method");
     return Http::FilterHeadersStatus::StopIteration;
   }
   if (!end_stream) {
     decoder_callbacks_->sendLocalReply(Http::Code::BadRequest,
                                        CodeUtility::toString(Http::Code::BadRequest), nullptr,
-                                       absl::nullopt, "file_server_rejected_not_end_stream");
+                                       std::nullopt, "file_server_rejected_not_end_stream");
     return Http::FilterHeadersStatus::StopIteration;
   }
   // Parse range header, if present, into start and end (otherwise or on error, 0,0)
@@ -132,7 +154,7 @@ void FileServerFilter::bodyChunkFromFile(Buffer::InstancePtr buffer, bool end_st
 
 void FileServerFilter::errorFromFile(Http::Code code, absl::string_view log_message) {
   if (!headers_sent_) {
-    decoder_callbacks_->sendLocalReply(code, CodeUtility::toString(code), nullptr, absl::nullopt,
+    decoder_callbacks_->sendLocalReply(code, CodeUtility::toString(code), nullptr, std::nullopt,
                                        log_message);
   } else {
     decoder_callbacks_->streamInfo().setResponseCodeDetails(log_message);

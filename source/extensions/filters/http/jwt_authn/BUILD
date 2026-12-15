@@ -17,7 +17,9 @@ envoy_cc_library(
         "//envoy/runtime:runtime_interface",
         "//source/common/http:header_utility_lib",
         "//source/common/http:utility_lib",
+        "//source/common/runtime:runtime_features_lib",
         "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/strings",
         "@envoy_api//envoy/extensions/filters/http/jwt_authn/v3:pkg_cc_proto",
     ],
 )
@@ -35,8 +37,8 @@ envoy_cc_library(
     srcs = ["jwks_async_fetcher.cc"],
     hdrs = ["jwks_async_fetcher.h"],
     deps = [
-        ":stats_lib",
         "//envoy/server:factory_context_interface",
+        "//envoy/stats:stats_interface",
         "//source/common/common:minimal_logger_lib",
         "//source/common/init:target_lib",
         "//source/common/jwt:jwt_lib",
@@ -54,9 +56,11 @@ envoy_cc_library(
     deps = [
         "jwks_async_fetcher_lib",
         ":jwt_cache_lib",
+        ":stats_lib",
         "//source/common/config:datasource_lib",
         "//source/common/jwt:jwt_lib",
         "//source/common/router:retry_policy_lib",
+        "@abseil-cpp//absl/container:flat_hash_set",
         "@envoy_api//envoy/extensions/filters/http/jwt_authn/v3:pkg_cc_proto",
     ],
 )
@@ -132,8 +136,10 @@ envoy_cc_library(
     srcs = ["filter_config.cc"],
     hdrs = ["filter_config.h"],
     deps = [
+        ":extractor_lib",
         ":jwks_cache_lib",
         ":matchers_lib",
+        ":stats_lib",
         "//envoy/router:string_accessor_interface",
         "//envoy/server:filter_config_interface",
         "//envoy/stats:stats_macros",

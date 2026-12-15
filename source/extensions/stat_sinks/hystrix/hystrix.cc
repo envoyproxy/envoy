@@ -340,7 +340,8 @@ Http::Code HystrixSink::handlerHystrixEventStream(Http::ResponseHeaderMap& respo
   return Http::Code::OK;
 }
 
-void HystrixSink::flush(Stats::MetricSnapshot& snapshot) {
+// Hystrix events don't carry tags, so the fixed tags are not used.
+void HystrixSink::flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan) {
   if (callbacks_list_.empty()) {
     return;
   }
@@ -352,7 +353,7 @@ void HystrixSink::flush(Stats::MetricSnapshot& snapshot) {
   absl::node_hash_map<std::string, QuantileLatencyMap> time_histograms;
   for (const auto& histogram : snapshot.histograms()) {
     if (histogram.get().tagExtractedStatName() == cluster_upstream_rq_time_) {
-      absl::optional<Stats::StatName> value =
+      std::optional<Stats::StatName> value =
           Stats::Utility::findTag(histogram.get(), cluster_name_);
       // Make sure we found the cluster name tag
       ASSERT(value);

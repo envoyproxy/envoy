@@ -1,10 +1,16 @@
+#include <atomic>
+#include <thread>
+
 #include "envoy/extensions/load_balancing_policies/dynamic_modules/v3/dynamic_modules.pb.h"
 
+#include "source/common/upstream/host_utility.h"
 #include "source/common/upstream/upstream_impl.h"
+#include "source/extensions/dynamic_modules/dynamic_modules.h"
 #include "source/extensions/load_balancing_policies/dynamic_modules/config.h"
 #include "source/extensions/load_balancing_policies/dynamic_modules/load_balancer.h"
 
 #include "test/extensions/dynamic_modules/util.h"
+#include "test/mocks/init/mocks.h"
 #include "test/mocks/server/factory_context.h"
 #include "test/mocks/upstream/cluster_info.h"
 #include "test/mocks/upstream/host.h"
@@ -12,8 +18,10 @@
 #include "test/mocks/upstream/load_balancer_context.h"
 #include "test/mocks/upstream/priority_set.h"
 #include "test/test_common/environment.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/str_cat.h"
 #include "gtest/gtest.h"
 
 namespace Envoy {
@@ -22,14 +30,71 @@ namespace LoadBalancingPolicies {
 namespace DynamicModules {
 namespace {
 
+using ::Envoy::StatusHelpers::HasStatusMessage;
+using ::Envoy::StatusHelpers::IsOk;
+using ::Envoy::StatusHelpers::IsOkAndHolds;
+using ::testing::_;
 using ::testing::NiceMock;
+using ::testing::Not;
+using ::testing::NotNull;
 using ::testing::Return;
 using ::testing::ReturnRef;
+
+using ::Envoy::Extensions::DynamicModules::failureCounter;
+using ::Envoy::Extensions::DynamicModules::newDynamicModule;
+using ::Envoy::Extensions::DynamicModules::testSharedObjectPath;
 
 class DynamicModulesLoadBalancerConfigTest : public testing::Test {
 protected:
   DynamicModulesLoadBalancerConfigTest() {
     Envoy::Extensions::DynamicModules::DynamicModulesTestEnvironment::setModulesSearchPath();
+  }
+
+  template <typename FunctionType>
+  FunctionType moduleFunction(const std::string& module_name, const std::string& symbol) {
+    // RTLD_NODELETE so the returned function pointer stays mapped after this handle is closed.
+    auto module = newDynamicModule(testSharedObjectPath(module_name, "c"), true);
+    return module.value()->getFunctionPointer<FunctionType>(symbol).value();
+  }
+
+  void resetModuleCounter(const std::string& module_name, const std::string& reset_symbol) {
+    moduleFunction<void (*)()>(module_name, reset_symbol)();
+  }
+
+  int moduleCounter(const std::string& module_name, const std::string& called_symbol) {
+    return moduleFunction<int (*)()>(module_name, called_symbol)();
+  }
+
+  absl::StatusOr<Upstream::LoadBalancerConfigPtr> loadLbConfig(const std::string& module_name) {
+    envoy::extensions::load_balancing_policies::dynamic_modules::v3::
+        DynamicModulesLoadBalancerConfig config;
+    config.mutable_dynamic_module_config()->set_name(module_name);
+    config.set_lb_policy_name("test_lb");
+    Factory factory;
+    return factory.loadConfig(factory_context_, config);
+  }
+
+  absl::StatusOr<Upstream::LoadBalancerConfigPtr>
+  loadLbConfigWithUpstreamContext(Server::Configuration::UpstreamFactoryContext& context,
+                                  const std::string& module_name) {
+    envoy::extensions::load_balancing_policies::dynamic_modules::v3::
+        DynamicModulesLoadBalancerConfig config;
+    config.mutable_dynamic_module_config()->set_name(module_name);
+    config.set_lb_policy_name("test_lb");
+    Factory factory;
+    return factory.createLoadBalancerConfig(context, config);
+  }
+
+  absl::StatusOr<Upstream::LoadBalancerConfigPtr>
+  loadLbConfigWithClusterInit(Init::Manager& cluster_init_manager, const std::string& module_name) {
+    NiceMock<Server::Configuration::MockUpstreamFactoryContext> upstream_context;
+    ON_CALL(upstream_context, serverFactoryContext()).WillByDefault(ReturnRef(factory_context_));
+    ON_CALL(upstream_context, initManager()).WillByDefault(ReturnRef(cluster_init_manager));
+    return loadLbConfigWithUpstreamContext(upstream_context, module_name);
+  }
+
+  DynamicModuleLbConfig* abiConfig(Upstream::LoadBalancerConfig& config) {
+    return static_cast<TypedDynamicModuleLbConfig&>(config).config().get();
   }
 
   NiceMock<Server::Configuration::MockServerFactoryContext> factory_context_;
@@ -52,8 +117,232 @@ TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigSuccess) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  EXPECT_TRUE(lb_config_or_error.ok());
-  EXPECT_NE(lb_config_or_error.value(), nullptr);
+  EXPECT_THAT(lb_config_or_error, IsOkAndHolds(::testing::NotNull()));
+
+  // The happy path emits no load-failure counters.
+  EXPECT_EQ(0U, failureCounter(factory_context_.serverScope(), "module_load_error", "test_lb"));
+  EXPECT_EQ(0U, failureCounter(factory_context_.serverScope(), "config_init_error", "test_lb"));
+}
+
+TEST_F(DynamicModulesLoadBalancerConfigTest, ServerInitializedWithoutScheduleDoesNothing) {
+  resetModuleCounter("lb_server_initialized_no_schedule",
+                     "lb_server_initialized_no_schedule_reset");
+  ON_CALL(factory_context_.init_manager_, state())
+      .WillByDefault(Return(Init::Manager::State::Uninitialized));
+  EXPECT_CALL(factory_context_.init_manager_, add(_)).Times(0);
+
+  auto lb_config_or_error = loadLbConfig("lb_server_initialized_no_schedule");
+  EXPECT_THAT(lb_config_or_error, IsOkAndHolds(NotNull()));
+  EXPECT_EQ(0, moduleCounter("lb_server_initialized_no_schedule",
+                             "lb_server_initialized_no_schedule_called"));
+}
+
+TEST_F(DynamicModulesLoadBalancerConfigTest, ServerInitializedRunsHookBeforeReady) {
+  resetModuleCounter("lb_server_initialized_test", "lb_server_initialized_test_reset");
+  ON_CALL(factory_context_.init_manager_, state())
+      .WillByDefault(Return(Init::Manager::State::Uninitialized));
+  Init::TargetHandlePtr init_target_handle;
+  EXPECT_CALL(factory_context_.init_manager_, add(_)).WillOnce([&](const Init::Target& target) {
+    EXPECT_EQ(target.name(), "target dynamic_modules_lb_config");
+    init_target_handle = target.createHandle("test");
+  });
+
+  auto lb_config_or_error = loadLbConfig("lb_server_initialized_test");
+  EXPECT_THAT(lb_config_or_error, IsOkAndHolds(NotNull()));
+  EXPECT_EQ(0, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+
+  Init::ExpectableWatcherImpl watcher;
+  watcher.expectReady().WillOnce([&]() {
+    EXPECT_EQ(1, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+  });
+  ASSERT_TRUE(init_target_handle->initialize(watcher));
+  EXPECT_EQ(1, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+
+  // The startup target already ran and set the state, so a later signal returns false.
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_signal_init_complete(
+      abiConfig(*lb_config_or_error.value())));
+}
+
+TEST_F(DynamicModulesLoadBalancerConfigTest, ServerInitializedPendingUntilSignaled) {
+  resetModuleCounter("lb_server_initialized_test", "lb_server_initialized_test_reset");
+  auto set_signal = moduleFunction<void (*)(int)>("lb_server_initialized_test",
+                                                  "lb_server_initialized_test_set_signal_on_init");
+  set_signal(0);
+
+  // Server is already initialized (simulating runtime CDS).
+  ON_CALL(factory_context_.init_manager_, state())
+      .WillByDefault(Return(Init::Manager::State::Initialized));
+
+  NiceMock<Init::MockManager> cluster_init_manager;
+  ON_CALL(cluster_init_manager, state()).WillByDefault(Return(Init::Manager::State::Uninitialized));
+  EXPECT_CALL(factory_context_.init_manager_, add(_)).Times(0);
+  Init::TargetHandlePtr init_target_handle;
+  EXPECT_CALL(cluster_init_manager, add(_)).WillOnce([&](const Init::Target& target) {
+    EXPECT_EQ(target.name(), "target dynamic_modules_lb_config");
+    init_target_handle = target.createHandle("test");
+  });
+
+  auto lb_config_or_error =
+      loadLbConfigWithClusterInit(cluster_init_manager, "lb_server_initialized_test");
+  EXPECT_THAT(lb_config_or_error, IsOkAndHolds(NotNull()));
+  EXPECT_EQ(0, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+
+  // Target remains pending until explicitly signaled.
+  Init::ExpectableWatcherImpl watcher;
+  EXPECT_CALL(watcher, ready()).Times(0);
+  ASSERT_TRUE(init_target_handle->initialize(watcher));
+  EXPECT_EQ(1, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+
+  watcher.expectReady();
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_config_signal_init_complete(
+      abiConfig(*lb_config_or_error.value())));
+
+  // Subsequent call returns false because it was already signaled.
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_signal_init_complete(
+      abiConfig(*lb_config_or_error.value())));
+
+  set_signal(0);
+}
+
+TEST_F(DynamicModulesLoadBalancerConfigTest, ServerInitializedEarlySignalUnblocks) {
+  resetModuleCounter("lb_server_initialized_test", "lb_server_initialized_test_reset");
+  ON_CALL(factory_context_.init_manager_, state())
+      .WillByDefault(Return(Init::Manager::State::Initialized));
+
+  NiceMock<Init::MockManager> cluster_init_manager;
+  ON_CALL(cluster_init_manager, state()).WillByDefault(Return(Init::Manager::State::Uninitialized));
+  EXPECT_CALL(factory_context_.init_manager_, add(_)).Times(0);
+  Init::TargetHandlePtr init_target_handle;
+  EXPECT_CALL(cluster_init_manager, add(_)).WillOnce([&](const Init::Target& target) {
+    EXPECT_EQ(target.name(), "target dynamic_modules_lb_config");
+    init_target_handle = target.createHandle("test");
+  });
+
+  auto lb_config_or_error =
+      loadLbConfigWithClusterInit(cluster_init_manager, "lb_server_initialized_test");
+  EXPECT_THAT(lb_config_or_error, IsOkAndHolds(NotNull()));
+
+  // Early signal before target runs: records signal and returns true.
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_config_signal_init_complete(
+      abiConfig(*lb_config_or_error.value())));
+
+  // Calling again returns false (already signaled).
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_signal_init_complete(
+      abiConfig(*lb_config_or_error.value())));
+  EXPECT_EQ(0, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+
+  // When the target later runs, on_server_initialized is NOT skipped and ready is called.
+  Init::ExpectableWatcherImpl watcher;
+  watcher.expectReady();
+  ASSERT_TRUE(init_target_handle->initialize(watcher));
+  EXPECT_EQ(1, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+}
+
+TEST_F(DynamicModulesLoadBalancerConfigTest, ServerInitializedInlineModeUnblocks) {
+  resetModuleCounter("lb_server_initialized_test", "lb_server_initialized_test_reset");
+  auto set_init_mode = moduleFunction<void (*)(int)>("lb_server_initialized_test",
+                                                     "lb_server_initialized_test_set_init_mode");
+  set_init_mode(envoy_dynamic_module_type_lb_config_init_mode_Inline);
+
+  ON_CALL(factory_context_.init_manager_, state())
+      .WillByDefault(Return(Init::Manager::State::Initialized));
+
+  NiceMock<Init::MockManager> cluster_init_manager;
+  ON_CALL(cluster_init_manager, state()).WillByDefault(Return(Init::Manager::State::Uninitialized));
+  EXPECT_CALL(factory_context_.init_manager_, add(_)).Times(0);
+  Init::TargetHandlePtr init_target_handle;
+  EXPECT_CALL(cluster_init_manager, add(_)).WillOnce([&](const Init::Target& target) {
+    EXPECT_EQ(target.name(), "target dynamic_modules_lb_config");
+    init_target_handle = target.createHandle("test");
+  });
+
+  auto lb_config_or_error =
+      loadLbConfigWithClusterInit(cluster_init_manager, "lb_server_initialized_test");
+  EXPECT_THAT(lb_config_or_error, IsOkAndHolds(NotNull()));
+  EXPECT_EQ(0, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+
+  // Target unblocks immediately on initialize because mode is Inline.
+  Init::ExpectableWatcherImpl watcher;
+  watcher.expectReady();
+  ASSERT_TRUE(init_target_handle->initialize(watcher));
+  EXPECT_EQ(1, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+
+  // Calling signal_init_complete returns false because mode is Inline.
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_signal_init_complete(
+      abiConfig(*lb_config_or_error.value())));
+
+  set_init_mode(envoy_dynamic_module_type_lb_config_init_mode_AsyncPending);
+}
+
+TEST_F(DynamicModulesLoadBalancerConfigTest, ServerInitializedRunsHookInlineWhenInitializing) {
+  resetModuleCounter("lb_server_initialized_test", "lb_server_initialized_test_reset");
+  ON_CALL(factory_context_.init_manager_, state())
+      .WillByDefault(Return(Init::Manager::State::Initializing));
+  EXPECT_CALL(factory_context_.init_manager_, add(_)).Times(0);
+
+  auto lb_config_or_error = loadLbConfig("lb_server_initialized_test");
+  EXPECT_THAT(lb_config_or_error, IsOkAndHolds(NotNull()));
+  EXPECT_EQ(1, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_signal_init_complete(
+      abiConfig(*lb_config_or_error.value())));
+}
+
+TEST_F(DynamicModulesLoadBalancerConfigTest, ServerInitializedRunsHookInlineWhenInitialized) {
+  resetModuleCounter("lb_server_initialized_test", "lb_server_initialized_test_reset");
+  ON_CALL(factory_context_.init_manager_, state())
+      .WillByDefault(Return(Init::Manager::State::Initialized));
+  EXPECT_CALL(factory_context_.init_manager_, add(_)).Times(0);
+
+  auto lb_config_or_error = loadLbConfig("lb_server_initialized_test");
+  EXPECT_THAT(lb_config_or_error, IsOkAndHolds(NotNull()));
+  EXPECT_EQ(1, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_signal_init_complete(
+      abiConfig(*lb_config_or_error.value())));
+}
+
+TEST_F(DynamicModulesLoadBalancerConfigTest, NestedCompositeDoesNotHoldWarming) {
+  resetModuleCounter("lb_server_initialized_test", "lb_server_initialized_test_reset");
+  // Simulate post-startup cluster creation where composite policies call loadConfig(server_context,
+  // ...).
+  ON_CALL(factory_context_.init_manager_, state())
+      .WillByDefault(Return(Init::Manager::State::Initialized));
+  EXPECT_CALL(factory_context_.init_manager_, add(_)).Times(0);
+
+  auto lb_config_or_error = loadLbConfig("lb_server_initialized_test");
+  EXPECT_THAT(lb_config_or_error, IsOkAndHolds(NotNull()));
+  EXPECT_EQ(1, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_signal_init_complete(
+      abiConfig(*lb_config_or_error.value())));
+}
+
+// Load the module via the ``module.local.filename`` data source instead of by name.
+TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigSuccessWithLocalFile) {
+  envoy::extensions::load_balancing_policies::dynamic_modules::v3::DynamicModulesLoadBalancerConfig
+      config;
+  config.mutable_dynamic_module_config()->mutable_module()->mutable_local()->set_filename(
+      Envoy::Extensions::DynamicModules::testSharedObjectPath("lb_round_robin", "c"));
+  config.set_lb_policy_name("test_lb");
+
+  Factory factory;
+  auto lb_config_or_error = factory.loadConfig(factory_context_, config);
+  EXPECT_THAT(lb_config_or_error, IsOkAndHolds(::testing::NotNull()));
+}
+
+// Remote module sources are not supported for load balancing policies (no init manager is wired
+// up).
+TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigRemoteSourceRejected) {
+  envoy::extensions::load_balancing_policies::dynamic_modules::v3::DynamicModulesLoadBalancerConfig
+      config;
+  auto* remote = config.mutable_dynamic_module_config()->mutable_module()->mutable_remote();
+  remote->mutable_http_uri()->set_uri("https://example.com/module.so");
+  remote->mutable_http_uri()->set_cluster("cluster_1");
+  remote->mutable_http_uri()->mutable_timeout()->set_seconds(5);
+  remote->set_sha256("abc123");
+  config.set_lb_policy_name("test_lb");
+
+  Factory factory;
+  auto lb_config_or_error = factory.loadConfig(factory_context_, config);
+  EXPECT_THAT(lb_config_or_error, Not(IsOk()));
 }
 
 TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigModuleNotFound) {
@@ -64,8 +353,9 @@ TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigModuleNotFound) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  EXPECT_FALSE(lb_config_or_error.ok());
-  EXPECT_THAT(lb_config_or_error.status().message(), testing::HasSubstr("failed to load"));
+  EXPECT_THAT(lb_config_or_error,
+              HasStatusMessage(testing::HasSubstr("Failed to load dynamic module")));
+  EXPECT_EQ(1U, failureCounter(factory_context_.serverScope(), "module_load_error", "test_lb"));
 }
 
 TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigModuleConfigNewFails) {
@@ -76,9 +366,31 @@ TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigModuleConfigNewFails) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  EXPECT_FALSE(lb_config_or_error.ok());
-  EXPECT_THAT(lb_config_or_error.status().message(),
-              testing::HasSubstr("failed to create load balancer config"));
+  EXPECT_THAT(lb_config_or_error,
+              HasStatusMessage(testing::HasSubstr("failed to create load balancer config")));
+
+  // The module loads fine but its config creation fails, so this is counted as config_init_error.
+  EXPECT_EQ(1U, failureCounter(factory_context_.serverScope(), "config_init_error", "test_lb"));
+  EXPECT_EQ(0U, failureCounter(factory_context_.serverScope(), "module_load_error", "test_lb"));
+}
+
+TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigMalformedLbPolicyConfig) {
+  // The module loads fine but the lb_policy_config Any cannot be unpacked, counted as
+  // config_init_error. A malformed Any must be built programmatically.
+  envoy::extensions::load_balancing_policies::dynamic_modules::v3::DynamicModulesLoadBalancerConfig
+      config;
+  config.mutable_dynamic_module_config()->set_name("lb_round_robin");
+  config.set_lb_policy_name("test_lb");
+  auto* any = config.mutable_lb_policy_config();
+  any->set_type_url("type.googleapis.com/google.protobuf.StringValue");
+  any->set_value("invalid_binary_data_that_cannot_be_unpacked_as_string_value");
+
+  Factory factory;
+  auto lb_config_or_error = factory.loadConfig(factory_context_, config);
+  EXPECT_THAT(lb_config_or_error, Not(IsOk()));
+
+  EXPECT_EQ(1U, failureCounter(factory_context_.serverScope(), "config_init_error", "test_lb"));
+  EXPECT_EQ(0U, failureCounter(factory_context_.serverScope(), "module_load_error", "test_lb"));
 }
 
 TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigModuleMissingSymbol) {
@@ -90,9 +402,8 @@ TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigModuleMissingSymbol) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  EXPECT_FALSE(lb_config_or_error.ok());
-  EXPECT_THAT(lb_config_or_error.status().message(),
-              testing::HasSubstr("envoy_dynamic_module_on_lb_choose_host"));
+  EXPECT_THAT(lb_config_or_error,
+              HasStatusMessage(testing::HasSubstr("envoy_dynamic_module_on_lb_choose_host")));
 }
 
 TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigWithStringValueConfig) {
@@ -104,11 +415,11 @@ TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigWithStringValueConfig) {
   // Set up a StringValue config.
   Protobuf::StringValue string_value;
   string_value.set_value("test_config_value");
-  config.mutable_lb_policy_config()->PackFrom(string_value);
+  std::ignore = config.mutable_lb_policy_config()->PackFrom(string_value);
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  EXPECT_TRUE(lb_config_or_error.ok());
+  EXPECT_OK(lb_config_or_error);
 }
 
 TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigWithBytesValueConfig) {
@@ -120,11 +431,11 @@ TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigWithBytesValueConfig) {
   // Set up a BytesValue config.
   Protobuf::BytesValue bytes_value;
   bytes_value.set_value("binary_config_data");
-  config.mutable_lb_policy_config()->PackFrom(bytes_value);
+  std::ignore = config.mutable_lb_policy_config()->PackFrom(bytes_value);
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  EXPECT_TRUE(lb_config_or_error.ok());
+  EXPECT_OK(lb_config_or_error);
 }
 
 TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigWithStructConfig) {
@@ -136,11 +447,11 @@ TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigWithStructConfig) {
   // Set up a Struct config.
   Protobuf::Struct struct_value;
   (*struct_value.mutable_fields())["key"].set_string_value("value");
-  config.mutable_lb_policy_config()->PackFrom(struct_value);
+  std::ignore = config.mutable_lb_policy_config()->PackFrom(struct_value);
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  EXPECT_TRUE(lb_config_or_error.ok());
+  EXPECT_OK(lb_config_or_error);
 }
 
 // =============================================================================
@@ -155,7 +466,7 @@ TEST_F(DynamicModulesLoadBalancerConfigTest, CreateThreadAwareLoadBalancer) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
@@ -163,7 +474,7 @@ TEST_F(DynamicModulesLoadBalancerConfigTest, CreateThreadAwareLoadBalancer) {
   EXPECT_NE(thread_aware_lb, nullptr);
 
   // Initialize and get the factory.
-  EXPECT_TRUE(thread_aware_lb->initialize().ok());
+  EXPECT_OK(thread_aware_lb->initialize());
   auto lb_factory = thread_aware_lb->factory();
   EXPECT_NE(lb_factory, nullptr);
 }
@@ -217,6 +528,11 @@ protected:
         .WillByDefault(ReturnRef(priority_set_.host_sets_));
   }
 
+  // Re-opens stat creation so tests can call `define_*` from the test thread.
+  static void unfreezeStatCreation(DynamicModuleLbConfig& config) {
+    config.stat_creation_frozen_ = false;
+  }
+
   NiceMock<Server::Configuration::MockServerFactoryContext> factory_context_;
   NiceMock<Upstream::MockClusterInfo> cluster_info_;
   NiceMock<Upstream::MockPrioritySet> priority_set_;
@@ -239,13 +555,13 @@ TEST_F(DynamicModulesLoadBalancerTest, RoundRobinHostSelection) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   // Create a worker LB.
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
@@ -263,6 +579,41 @@ TEST_F(DynamicModulesLoadBalancerTest, RoundRobinHostSelection) {
   EXPECT_EQ(response3.host, host1_);
 }
 
+TEST_F(DynamicModulesLoadBalancerTest, ChooseHostReentrancyReturnsNullptr) {
+  envoy::extensions::load_balancing_policies::dynamic_modules::v3::DynamicModulesLoadBalancerConfig
+      config;
+  config.mutable_dynamic_module_config()->set_name("lb_round_robin");
+  config.set_lb_policy_name("test_lb");
+
+  Factory factory;
+  auto lb_config_or_error = factory.loadConfig(factory_context_, config);
+  ASSERT_OK(lb_config_or_error);
+
+  auto thread_aware_lb =
+      factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
+                     cluster_info_, priority_set_, runtime_, random_, time_source_);
+  ASSERT_NE(thread_aware_lb, nullptr);
+  ASSERT_OK(thread_aware_lb->initialize());
+
+  Upstream::LoadBalancerParams params{priority_set_, nullptr};
+  auto lb = thread_aware_lb->factory()->create(params);
+  ASSERT_NE(lb, nullptr);
+  auto* lb_ptr = static_cast<DynamicModuleLoadBalancer*>(lb.get());
+
+  auto response = lb_ptr->chooseHost(nullptr);
+  EXPECT_NE(response.host, nullptr);
+
+  // When a re-entrant callback is in progress, chooseHost returns nullptr without re-entering.
+  {
+    auto guard = lb_ptr->setInCallbackForTest();
+    auto reentrant_response = lb_ptr->chooseHost(nullptr);
+    EXPECT_EQ(reentrant_response.host, nullptr);
+  }
+
+  auto normal_response = lb_ptr->chooseHost(nullptr);
+  EXPECT_NE(normal_response.host, nullptr);
+}
+
 TEST_F(DynamicModulesLoadBalancerTest, ChooseHostWithContext) {
   envoy::extensions::load_balancing_policies::dynamic_modules::v3::DynamicModulesLoadBalancerConfig
       config;
@@ -271,13 +622,13 @@ TEST_F(DynamicModulesLoadBalancerTest, ChooseHostWithContext) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -287,7 +638,7 @@ TEST_F(DynamicModulesLoadBalancerTest, ChooseHostWithContext) {
   NiceMock<Upstream::MockLoadBalancerContext> context;
   Http::TestRequestHeaderMapImpl headers{{":method", "GET"}, {"x-test-header", "test-value"}};
   ON_CALL(context, downstreamHeaders()).WillByDefault(Return(&headers));
-  ON_CALL(context, computeHashKey()).WillByDefault(Return(absl::optional<uint64_t>(12345)));
+  ON_CALL(context, computeHashKey()).WillByDefault(Return(std::optional<uint64_t>(12345)));
 
   auto response = lb->chooseHost(&context);
   EXPECT_NE(response.host, nullptr);
@@ -306,13 +657,13 @@ TEST_F(DynamicModulesLoadBalancerTest, ChooseHostNoHealthyHosts) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -335,13 +686,13 @@ TEST_F(DynamicModulesLoadBalancerTest, ChooseHostEmptyHostSets) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -360,13 +711,13 @@ TEST_F(DynamicModulesLoadBalancerTest, LbNewFails) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -386,13 +737,13 @@ TEST_F(DynamicModulesLoadBalancerTest, ChooseHostInvalidIndex) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -413,13 +764,13 @@ TEST_F(DynamicModulesLoadBalancerTest, ChooseHostInvalidPriority) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -439,13 +790,13 @@ TEST_F(DynamicModulesLoadBalancerTest, PeekAnotherHost) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -463,13 +814,13 @@ TEST_F(DynamicModulesLoadBalancerTest, LifetimeCallbacks) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -487,13 +838,13 @@ TEST_F(DynamicModulesLoadBalancerTest, SelectExistingConnection) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -558,6 +909,9 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksWithNullPointers) {
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
                 nullptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTotal),
             0);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                nullptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTotal),
+            0);
 }
 
 TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksWithInvalidPriority) {
@@ -568,13 +922,13 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksWithInvalidPriority) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -604,6 +958,9 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksWithInvalidPriority) {
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
                 lb_ptr, 999, 0, envoy_dynamic_module_type_host_stat_RqTotal),
             0);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 999, 0, envoy_dynamic_module_type_host_stat_RqTotal),
+            0);
 }
 
 TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksWithInvalidHostIndex) {
@@ -614,13 +971,13 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksWithInvalidHostIndex) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -645,6 +1002,9 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksWithInvalidHostIndex) {
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
                 lb_ptr, 0, 999, envoy_dynamic_module_type_host_stat_RqTotal),
             0);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 999, envoy_dynamic_module_type_host_stat_RqTotal),
+            0);
 }
 
 TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksSuccessfulCases) {
@@ -655,13 +1015,13 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksSuccessfulCases) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -717,6 +1077,12 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksSuccessfulCases) {
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
                 lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxActive),
             0);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqActive),
+            0);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxActive),
+            0);
 
   // Test locality callback.
   envoy_dynamic_module_type_envoy_buffer region_result = {nullptr, 0};
@@ -744,10 +1110,18 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksHostStatsAndLocality) {
   host1_->stats().cx_connect_fail_.inc();
   host1_->stats().cx_connect_fail_.inc();
   host1_->stats().cx_total_.add(100);
-  host1_->stats().rq_error_.add(3);
-  host1_->stats().rq_success_.add(42);
+  for (int i = 0; i < 3; ++i) {
+    Upstream::HostUtility::chargeRequestError(*host1_);
+  }
+  for (int i = 0; i < 42; ++i) {
+    Upstream::HostUtility::chargeRequestSuccess(*host1_);
+  }
   host1_->stats().rq_timeout_.inc();
-  host1_->stats().rq_total_.add(46);
+  for (int i = 0; i < 46; ++i) {
+    Upstream::HostUtility::chargeRequestIssued(*host1_);
+  }
+  // Restore active request count after charging issued requests above.
+  host1_->stats().rq_active_.set(5);
 
   envoy::extensions::load_balancing_policies::dynamic_modules::v3::DynamicModulesLoadBalancerConfig
       config;
@@ -756,13 +1130,13 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksHostStatsAndLocality) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -778,11 +1152,27 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksHostStatsAndLocality) {
                 lb_ptr, 0, 1, envoy_dynamic_module_type_host_stat_RqActive),
             10);
 
+  // Verify active requests via get_healthy_host_stat.
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqActive),
+            5);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 1, envoy_dynamic_module_type_host_stat_RqActive),
+            10);
+
   // Verify active connections via get_host_stat.
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
                 lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxActive),
             3);
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
+                lb_ptr, 0, 1, envoy_dynamic_module_type_host_stat_CxActive),
+            7);
+
+  // Verify active connections via get_healthy_host_stat.
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxActive),
+            3);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
                 lb_ptr, 0, 1, envoy_dynamic_module_type_host_stat_CxActive),
             7);
 
@@ -825,6 +1215,38 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksHostStatsAndLocality) {
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
                 lb_ptr, 0, 1, envoy_dynamic_module_type_host_stat_RqTotal),
             0);
+
+  // Verify healthy host stats (counters).
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxConnectFail),
+            2);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxTotal),
+            100);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqError),
+            3);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqSuccess),
+            42);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTimeout),
+            1);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTotal),
+            46);
+
+  // host3_ is in hosts_ (index 2) but excluded from healthy_hosts_ (size 2).
+  host3_->stats().rq_active_.set(9);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 2, envoy_dynamic_module_type_host_stat_RqActive),
+            0);
+
+  // Healthy index 0 names a different host than index 0 within all hosts.
+  priority_set_.getMockHostSet(0)->healthy_hosts_ = {host2_};
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqActive),
+            10);
 }
 
 TEST_F(DynamicModulesLoadBalancerTest, HostHealthByAddressSuccess) {
@@ -833,7 +1255,8 @@ TEST_F(DynamicModulesLoadBalancerTest, HostHealthByAddressSuccess) {
   host_map->insert({"10.0.0.1:8080", host1_});
   host_map->insert({"10.0.0.2:8080", host2_});
   host_map->insert({"10.0.0.3:8080", host3_});
-  ON_CALL(priority_set_, crossPriorityHostMap()).WillByDefault(Return(host_map));
+  ON_CALL(priority_set_, crossPriorityHostMap())
+      .WillByDefault(Return(std::make_shared<Upstream::FlatHostLookupMap>(host_map)));
 
   envoy::extensions::load_balancing_policies::dynamic_modules::v3::DynamicModulesLoadBalancerConfig
       config;
@@ -842,13 +1265,13 @@ TEST_F(DynamicModulesLoadBalancerTest, HostHealthByAddressSuccess) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -886,13 +1309,13 @@ TEST_F(DynamicModulesLoadBalancerTest, HostHealthByAddressNullInputs) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -928,13 +1351,13 @@ TEST_F(DynamicModulesLoadBalancerTest, ContextCallbacksSuccessfulCases) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -945,7 +1368,7 @@ TEST_F(DynamicModulesLoadBalancerTest, ContextCallbacksSuccessfulCases) {
   Http::TestRequestHeaderMapImpl headers{
       {":method", "GET"}, {":path", "/"}, {"x-custom-header", "custom-value"}};
   ON_CALL(context, downstreamHeaders()).WillByDefault(Return(&headers));
-  ON_CALL(context, computeHashKey()).WillByDefault(Return(absl::optional<uint64_t>(42)));
+  ON_CALL(context, computeHashKey()).WillByDefault(Return(std::optional<uint64_t>(42)));
 
   auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
 
@@ -1000,7 +1423,7 @@ TEST_F(DynamicModulesLoadBalancerTest, ContextCallbacksSuccessfulCases) {
 
 TEST_F(DynamicModulesLoadBalancerTest, ContextCallbacksNoHashKey) {
   NiceMock<Upstream::MockLoadBalancerContext> context;
-  ON_CALL(context, computeHashKey()).WillByDefault(Return(absl::nullopt));
+  ON_CALL(context, computeHashKey()).WillByDefault(Return(std::nullopt));
 
   auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
 
@@ -1073,13 +1496,13 @@ TEST_F(DynamicModulesLoadBalancerTest, ShouldSelectAnotherHostAccepted) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -1104,13 +1527,13 @@ TEST_F(DynamicModulesLoadBalancerTest, ShouldSelectAnotherHostRejected) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -1135,13 +1558,13 @@ TEST_F(DynamicModulesLoadBalancerTest, ShouldSelectAnotherHostInvalidPriority) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -1167,9 +1590,10 @@ TEST_F(DynamicModulesLoadBalancerTest, ShouldSelectAnotherHostInvalidPriority) {
 
 TEST_F(DynamicModulesLoadBalancerTest, OverrideHostPresent) {
   NiceMock<Upstream::MockLoadBalancerContext> context;
+  Upstream::LoadBalancerContext::OverrideHost override_host{"10.0.0.1:8080", true};
   ON_CALL(context, overrideHostToSelect())
-      .WillByDefault(Return(
-          absl::optional<Upstream::LoadBalancerContext::OverrideHost>({"10.0.0.1:8080", true})));
+      .WillByDefault(
+          Return(OptRef<const Upstream::LoadBalancerContext::OverrideHost>(override_host)));
 
   auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
 
@@ -1183,9 +1607,10 @@ TEST_F(DynamicModulesLoadBalancerTest, OverrideHostPresent) {
 
 TEST_F(DynamicModulesLoadBalancerTest, OverrideHostPresentNonStrict) {
   NiceMock<Upstream::MockLoadBalancerContext> context;
+  Upstream::LoadBalancerContext::OverrideHost override_host{"10.0.0.2:9090", false};
   ON_CALL(context, overrideHostToSelect())
-      .WillByDefault(Return(
-          absl::optional<Upstream::LoadBalancerContext::OverrideHost>({"10.0.0.2:9090", false})));
+      .WillByDefault(
+          Return(OptRef<const Upstream::LoadBalancerContext::OverrideHost>(override_host)));
 
   auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
 
@@ -1199,7 +1624,8 @@ TEST_F(DynamicModulesLoadBalancerTest, OverrideHostPresentNonStrict) {
 
 TEST_F(DynamicModulesLoadBalancerTest, OverrideHostNotSet) {
   NiceMock<Upstream::MockLoadBalancerContext> context;
-  ON_CALL(context, overrideHostToSelect()).WillByDefault(Return(absl::nullopt));
+  ON_CALL(context, overrideHostToSelect())
+      .WillByDefault(Return(OptRef<const Upstream::LoadBalancerContext::OverrideHost>()));
 
   auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
 
@@ -1211,9 +1637,10 @@ TEST_F(DynamicModulesLoadBalancerTest, OverrideHostNotSet) {
 
 TEST_F(DynamicModulesLoadBalancerTest, OverrideHostNullOutputs) {
   NiceMock<Upstream::MockLoadBalancerContext> context;
+  Upstream::LoadBalancerContext::OverrideHost override_host_null_test{"10.0.0.1:8080", true};
   ON_CALL(context, overrideHostToSelect())
       .WillByDefault(Return(
-          absl::optional<Upstream::LoadBalancerContext::OverrideHost>({"10.0.0.1:8080", true})));
+          OptRef<const Upstream::LoadBalancerContext::OverrideHost>(override_host_null_test)));
 
   auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
 
@@ -1240,13 +1667,13 @@ TEST_F(DynamicModulesLoadBalancerTest, PerHostDataSetAndGet) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -1307,13 +1734,13 @@ TEST_F(DynamicModulesLoadBalancerTest, HostMetadataTypedAccessSuccess) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -1368,13 +1795,13 @@ TEST_F(DynamicModulesLoadBalancerTest, HostMetadataNotFound) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -1448,13 +1875,13 @@ TEST_F(DynamicModulesLoadBalancerTest, LocalityCallbacksSuccess) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -1493,13 +1920,13 @@ TEST_F(DynamicModulesLoadBalancerTest, LocalityCallbacksEdgeCases) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -1565,13 +1992,13 @@ TEST_F(DynamicModulesLoadBalancerTest, CallbacksTestModuleExercisesNewCallbacks)
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -1581,7 +2008,7 @@ TEST_F(DynamicModulesLoadBalancerTest, CallbacksTestModuleExercisesNewCallbacks)
   NiceMock<Upstream::MockLoadBalancerContext> context;
   Http::TestRequestHeaderMapImpl headers{{":method", "GET"}, {"x-test-header", "test-value"}};
   ON_CALL(context, downstreamHeaders()).WillByDefault(Return(&headers));
-  ON_CALL(context, computeHashKey()).WillByDefault(Return(absl::optional<uint64_t>(12345)));
+  ON_CALL(context, computeHashKey()).WillByDefault(Return(std::optional<uint64_t>(12345)));
 
   auto response = lb->chooseHost(&context);
   EXPECT_NE(response.host, nullptr);
@@ -1599,13 +2026,13 @@ TEST_F(DynamicModulesLoadBalancerTest, HostMembershipUpdateNotifiesModule) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -1634,13 +2061,13 @@ TEST_F(DynamicModulesLoadBalancerTest, HostMembershipUpdateEmptyVectors) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -1664,13 +2091,13 @@ TEST_F(DynamicModulesLoadBalancerTest, HostMembershipUpdateCallbackAddress) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -1703,13 +2130,13 @@ TEST_F(DynamicModulesLoadBalancerTest, LbNewFailDoesNotRegisterCallback) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto thread_aware_lb =
       factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
                      cluster_info_, priority_set_, runtime_, random_, time_source_);
   ASSERT_NE(thread_aware_lb, nullptr);
-  ASSERT_TRUE(thread_aware_lb->initialize().ok());
+  ASSERT_OK(thread_aware_lb->initialize());
 
   Upstream::LoadBalancerParams params{priority_set_, nullptr};
   auto lb = thread_aware_lb->factory()->create(params);
@@ -1737,13 +2164,14 @@ TEST_F(DynamicModulesLoadBalancerTest, MetricsCounterDefineAndIncrement) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto* typed_config =
       dynamic_cast<const TypedDynamicModuleLbConfig*>(lb_config_or_error.value().get());
   ASSERT_NE(typed_config, nullptr);
   auto lb_config = typed_config->config();
   auto* config_ptr = static_cast<void*>(lb_config.get());
+  unfreezeStatCreation(*lb_config);
 
   // Define a counter (no labels).
   envoy_dynamic_module_type_module_buffer name = {.ptr = "test_counter", .length = 12};
@@ -1779,12 +2207,13 @@ TEST_F(DynamicModulesLoadBalancerTest, MetricsGaugeDefineAndManipulate) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto* typed_config =
       dynamic_cast<const TypedDynamicModuleLbConfig*>(lb_config_or_error.value().get());
   auto lb_config = typed_config->config();
   auto* config_ptr = static_cast<void*>(lb_config.get());
+  unfreezeStatCreation(*lb_config);
 
   // Define a gauge (no labels).
   envoy_dynamic_module_type_module_buffer name = {.ptr = "test_gauge", .length = 10};
@@ -1823,12 +2252,13 @@ TEST_F(DynamicModulesLoadBalancerTest, MetricsHistogramDefineAndRecord) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto* typed_config =
       dynamic_cast<const TypedDynamicModuleLbConfig*>(lb_config_or_error.value().get());
   auto lb_config = typed_config->config();
   auto* config_ptr = static_cast<void*>(lb_config.get());
+  unfreezeStatCreation(*lb_config);
 
   // Define a histogram (no labels).
   envoy_dynamic_module_type_module_buffer name = {.ptr = "test_histogram", .length = 14};
@@ -1852,12 +2282,13 @@ TEST_F(DynamicModulesLoadBalancerTest, MetricsInvalidId) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto* typed_config =
       dynamic_cast<const TypedDynamicModuleLbConfig*>(lb_config_or_error.value().get());
   auto lb_config = typed_config->config();
   auto* config_ptr = static_cast<void*>(lb_config.get());
+  unfreezeStatCreation(*lb_config);
 
   // Using invalid IDs should return MetricNotFound (no labels).
   EXPECT_EQ(
@@ -1905,12 +2336,13 @@ TEST_F(DynamicModulesLoadBalancerTest, MetricsMultipleCounters) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto* typed_config =
       dynamic_cast<const TypedDynamicModuleLbConfig*>(lb_config_or_error.value().get());
   auto lb_config = typed_config->config();
   auto* config_ptr = static_cast<void*>(lb_config.get());
+  unfreezeStatCreation(*lb_config);
 
   // Define two counters.
   envoy_dynamic_module_type_module_buffer name1 = {.ptr = "counter_a", .length = 9};
@@ -1947,12 +2379,13 @@ TEST_F(DynamicModulesLoadBalancerTest, MetricsCounterVecWithLabels) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto* typed_config =
       dynamic_cast<const TypedDynamicModuleLbConfig*>(lb_config_or_error.value().get());
   auto lb_config = typed_config->config();
   auto* config_ptr = static_cast<void*>(lb_config.get());
+  unfreezeStatCreation(*lb_config);
 
   // Define a counter vec with two labels.
   envoy_dynamic_module_type_module_buffer name = {.ptr = "req_total", .length = 9};
@@ -1993,12 +2426,13 @@ TEST_F(DynamicModulesLoadBalancerTest, MetricsGaugeVecWithLabels) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto* typed_config =
       dynamic_cast<const TypedDynamicModuleLbConfig*>(lb_config_or_error.value().get());
   auto lb_config = typed_config->config();
   auto* config_ptr = static_cast<void*>(lb_config.get());
+  unfreezeStatCreation(*lb_config);
 
   // Define a gauge vec with one label.
   envoy_dynamic_module_type_module_buffer name = {.ptr = "active_conns", .length = 12};
@@ -2035,12 +2469,13 @@ TEST_F(DynamicModulesLoadBalancerTest, MetricsHistogramVecWithLabels) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto* typed_config =
       dynamic_cast<const TypedDynamicModuleLbConfig*>(lb_config_or_error.value().get());
   auto lb_config = typed_config->config();
   auto* config_ptr = static_cast<void*>(lb_config.get());
+  unfreezeStatCreation(*lb_config);
 
   // Define a histogram vec with one label.
   envoy_dynamic_module_type_module_buffer name = {.ptr = "latency", .length = 7};
@@ -2078,12 +2513,13 @@ TEST_F(DynamicModulesLoadBalancerTest, MetricsVecScalarIdConflictErrors) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto* typed_config =
       dynamic_cast<const TypedDynamicModuleLbConfig*>(lb_config_or_error.value().get());
   auto lb_config = typed_config->config();
   auto* config_ptr = static_cast<void*>(lb_config.get());
+  unfreezeStatCreation(*lb_config);
 
   // Define a counter vec (ID 1 in vec space).
   envoy_dynamic_module_type_module_buffer counter_name = {.ptr = "cv", .length = 2};
@@ -2138,12 +2574,13 @@ TEST_F(DynamicModulesLoadBalancerTest, MetricsVecWrongLabelCount) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto* typed_config =
       dynamic_cast<const TypedDynamicModuleLbConfig*>(lb_config_or_error.value().get());
   auto lb_config = typed_config->config();
   auto* config_ptr = static_cast<void*>(lb_config.get());
+  unfreezeStatCreation(*lb_config);
 
   // Define a gauge vec with one label.
   envoy_dynamic_module_type_module_buffer gauge_name = {.ptr = "gwl", .length = 3};
@@ -2175,12 +2612,13 @@ TEST_F(DynamicModulesLoadBalancerTest, MetricsVecNotFoundWithLabels) {
 
   Factory factory;
   auto lb_config_or_error = factory.loadConfig(factory_context_, config);
-  ASSERT_TRUE(lb_config_or_error.ok());
+  ASSERT_OK(lb_config_or_error);
 
   auto* typed_config =
       dynamic_cast<const TypedDynamicModuleLbConfig*>(lb_config_or_error.value().get());
   auto lb_config = typed_config->config();
   auto* config_ptr = static_cast<void*>(lb_config.get());
+  unfreezeStatCreation(*lb_config);
 
   // Using non-existent vec IDs with labels should return MetricNotFound.
   envoy_dynamic_module_type_module_buffer label_val = {.ptr = "val", .length = 3};
@@ -2190,6 +2628,127 @@ TEST_F(DynamicModulesLoadBalancerTest, MetricsVecNotFoundWithLabels) {
   EXPECT_EQ(
       envoy_dynamic_module_type_metrics_result_MetricNotFound,
       envoy_dynamic_module_callback_lb_config_decrement_gauge(config_ptr, 999, &label_val, 1, 5));
+}
+
+// Verifies the factory auto-freezes stat creation so `define_*` returns `Frozen` after init.
+TEST_F(DynamicModulesLoadBalancerTest, MetricsFrozenAfterInit) {
+  envoy::extensions::load_balancing_policies::dynamic_modules::v3::DynamicModulesLoadBalancerConfig
+      config;
+  config.mutable_dynamic_module_config()->set_name("lb_round_robin");
+  config.set_lb_policy_name("test_lb");
+
+  Factory factory;
+  auto lb_config_or_error = factory.loadConfig(factory_context_, config);
+  ASSERT_OK(lb_config_or_error);
+
+  auto* typed_config =
+      dynamic_cast<const TypedDynamicModuleLbConfig*>(lb_config_or_error.value().get());
+  ASSERT_NE(typed_config, nullptr);
+  auto lb_config = typed_config->config();
+  auto* config_ptr = static_cast<void*>(lb_config.get());
+  EXPECT_TRUE(lb_config->stat_creation_frozen_);
+
+  envoy_dynamic_module_type_module_buffer name = {.ptr = "frozen_counter", .length = 14};
+  envoy_dynamic_module_type_module_buffer label_name = {.ptr = "label", .length = 5};
+  size_t out_id = 0;
+  EXPECT_EQ(envoy_dynamic_module_type_metrics_result_Frozen,
+            envoy_dynamic_module_callback_lb_config_define_counter(config_ptr, name, nullptr, 0,
+                                                                   &out_id));
+  EXPECT_EQ(envoy_dynamic_module_type_metrics_result_Frozen,
+            envoy_dynamic_module_callback_lb_config_define_counter(config_ptr, name, &label_name, 1,
+                                                                   &out_id));
+  EXPECT_EQ(
+      envoy_dynamic_module_type_metrics_result_Frozen,
+      envoy_dynamic_module_callback_lb_config_define_gauge(config_ptr, name, nullptr, 0, &out_id));
+  EXPECT_EQ(envoy_dynamic_module_type_metrics_result_Frozen,
+            envoy_dynamic_module_callback_lb_config_define_gauge(config_ptr, name, &label_name, 1,
+                                                                 &out_id));
+  EXPECT_EQ(envoy_dynamic_module_type_metrics_result_Frozen,
+            envoy_dynamic_module_callback_lb_config_define_histogram(config_ptr, name, nullptr, 0,
+                                                                     &out_id));
+  EXPECT_EQ(envoy_dynamic_module_type_metrics_result_Frozen,
+            envoy_dynamic_module_callback_lb_config_define_histogram(config_ptr, name, &label_name,
+                                                                     1, &out_id));
+}
+
+// Drives concurrent labeled increments from multiple threads to verify no data race in the
+// registry's shared stat name pool. Run under `--config=tsan` to verify.
+TEST_F(DynamicModulesLoadBalancerTest, MetricsConcurrentIncrementCounterVecNoRace) {
+  envoy::extensions::load_balancing_policies::dynamic_modules::v3::DynamicModulesLoadBalancerConfig
+      config;
+  config.mutable_dynamic_module_config()->set_name("lb_round_robin");
+  config.set_lb_policy_name("test_lb");
+
+  Factory factory;
+  auto lb_config_or_error = factory.loadConfig(factory_context_, config);
+  ASSERT_OK(lb_config_or_error);
+
+  auto* typed_config =
+      dynamic_cast<const TypedDynamicModuleLbConfig*>(lb_config_or_error.value().get());
+  ASSERT_NE(typed_config, nullptr);
+  auto lb_config = typed_config->config();
+  auto* config_ptr = static_cast<void*>(lb_config.get());
+  unfreezeStatCreation(*lb_config);
+
+  envoy_dynamic_module_type_module_buffer name = {.ptr = "race_counter", .length = 12};
+  std::string label_name_str = "status";
+  envoy_dynamic_module_type_module_buffer label_names[1] = {
+      {.ptr = const_cast<char*>(label_name_str.data()), .length = label_name_str.size()}};
+  size_t counter_id = 0;
+  ASSERT_EQ(envoy_dynamic_module_type_metrics_result_Success,
+            envoy_dynamic_module_callback_lb_config_define_counter(config_ptr, name, label_names, 1,
+                                                                   &counter_id));
+
+  constexpr int kNumThreads = 8;
+  constexpr int kIncrementsPerThread = 2000;
+
+  // Pre-warm the test scope's counter cache so workers only hit the cache. `TestScope` uses an
+  // unsynchronized map for counter caching that would otherwise race independently of the path
+  // under test.
+  for (int t = 0; t < kNumThreads; ++t) {
+    const std::string label_value_str = absl::StrCat("worker_", t);
+    envoy_dynamic_module_type_module_buffer label_value = {
+        .ptr = const_cast<char*>(label_value_str.data()), .length = label_value_str.size()};
+    ASSERT_EQ(envoy_dynamic_module_type_metrics_result_Success,
+              envoy_dynamic_module_callback_lb_config_increment_counter(config_ptr, counter_id,
+                                                                        &label_value, 1, 0));
+  }
+
+  std::vector<std::thread> threads;
+  threads.reserve(kNumThreads);
+  std::atomic<int> ready{0};
+  std::atomic<bool> go{false};
+  for (int t = 0; t < kNumThreads; ++t) {
+    threads.emplace_back([&, t]() {
+      const std::string label_value_str = absl::StrCat("worker_", t);
+      envoy_dynamic_module_type_module_buffer label_value = {
+          .ptr = const_cast<char*>(label_value_str.data()), .length = label_value_str.size()};
+      ready.fetch_add(1, std::memory_order_relaxed);
+      while (!go.load(std::memory_order_acquire)) {
+      }
+      for (int i = 0; i < kIncrementsPerThread; ++i) {
+        ASSERT_EQ(envoy_dynamic_module_type_metrics_result_Success,
+                  envoy_dynamic_module_callback_lb_config_increment_counter(config_ptr, counter_id,
+                                                                            &label_value, 1, 1));
+      }
+    });
+  }
+  while (ready.load(std::memory_order_acquire) < kNumThreads) {
+  }
+  go.store(true, std::memory_order_release);
+  for (auto& th : threads) {
+    th.join();
+  }
+
+  uint64_t total = 0;
+  for (int t = 0; t < kNumThreads; ++t) {
+    auto counter = TestUtility::findCounter(
+        factory_context_.store_,
+        absl::StrCat("dynamicmodulescustom.race_counter.status.worker_", t));
+    ASSERT_NE(nullptr, counter) << "missing counter for worker_" << t;
+    total += counter->value();
+  }
+  EXPECT_EQ(static_cast<uint64_t>(kNumThreads) * kIncrementsPerThread, total);
 }
 
 } // namespace

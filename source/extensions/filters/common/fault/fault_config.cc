@@ -1,5 +1,6 @@
 #include "source/extensions/filters/common/fault/fault_config.h"
 
+#include "envoy/common/exception.h"
 #include "envoy/extensions/filters/common/fault/v3/fault.pb.h"
 #include "envoy/extensions/filters/http/fault/v3/fault.pb.h"
 
@@ -36,16 +37,24 @@ HeaderPercentageProvider::percentage(const Http::RequestHeaderMap* request_heade
 }
 
 FaultAbortConfig::FaultAbortConfig(
-    const envoy::extensions::filters::http::fault::v3::FaultAbort& abort_config) {
+    const envoy::extensions::filters::http::fault::v3::FaultAbort& abort_config)
+    : response_body_(abort_config.response_body()), dry_run_(abort_config.dry_run()) {
   switch (abort_config.error_type_case()) {
   case envoy::extensions::filters::http::fault::v3::FaultAbort::ErrorTypeCase::kHttpStatus:
     provider_ =
         std::make_unique<FixedAbortProvider>(static_cast<Http::Code>(abort_config.http_status()),
-                                             absl::nullopt, abort_config.percentage());
+                                             std::nullopt, abort_config.percentage());
     break;
   case envoy::extensions::filters::http::fault::v3::FaultAbort::ErrorTypeCase::kGrpcStatus:
+    for (const auto& header : abort_config.response_headers_to_add()) {
+      if (Http::LowerCaseString(header.header().key()) == Http::Headers::get().GrpcStatus) {
+        throwEnvoyExceptionOrPanic(
+            "grpc-status cannot be set in response_headers_to_add when abort.grpc_status is "
+            "configured");
+      }
+    }
     provider_ = std::make_unique<FixedAbortProvider>(
-        absl::nullopt, static_cast<Grpc::Status::GrpcStatus>(abort_config.grpc_status()),
+        std::nullopt, static_cast<Grpc::Status::GrpcStatus>(abort_config.grpc_status()),
         abort_config.percentage());
     break;
   case envoy::extensions::filters::http::fault::v3::FaultAbort::ErrorTypeCase::kHeaderAbort:
@@ -54,11 +63,14 @@ FaultAbortConfig::FaultAbortConfig(
   case envoy::extensions::filters::http::fault::v3::FaultAbort::ErrorTypeCase::ERROR_TYPE_NOT_SET:
     PANIC("not set");
   }
+  response_headers_parser_ =
+      THROW_OR_RETURN_VALUE(Router::HeaderParser::configure(abort_config.response_headers_to_add()),
+                            Router::HeaderParserPtr);
 }
 
-absl::optional<Http::Code> FaultAbortConfig::HeaderAbortProvider::httpStatusCode(
+std::optional<Http::Code> FaultAbortConfig::HeaderAbortProvider::httpStatusCode(
     const Http::RequestHeaderMap* request_headers) const {
-  absl::optional<Http::Code> ret = absl::nullopt;
+  std::optional<Http::Code> ret = std::nullopt;
   auto header = request_headers->get(Filters::Common::Fault::HeaderNames::get().AbortRequest);
   if (header.empty()) {
     return ret;
@@ -78,18 +90,18 @@ absl::optional<Http::Code> FaultAbortConfig::HeaderAbortProvider::httpStatusCode
   return ret;
 }
 
-absl::optional<Grpc::Status::GrpcStatus> FaultAbortConfig::HeaderAbortProvider::grpcStatusCode(
+std::optional<Grpc::Status::GrpcStatus> FaultAbortConfig::HeaderAbortProvider::grpcStatusCode(
     const Http::RequestHeaderMap* request_headers) const {
   auto header = request_headers->get(Filters::Common::Fault::HeaderNames::get().AbortGrpcRequest);
   if (header.empty()) {
-    return absl::nullopt;
+    return std::nullopt;
   }
 
   uint64_t code;
   // This is an implicitly untrusted header, so per the API documentation only the first
   // value is used.
   if (!absl::SimpleAtoi(header[0]->value().getStringView(), &code)) {
-    return absl::nullopt;
+    return std::nullopt;
   }
 
   return static_cast<Grpc::Status::GrpcStatus>(code);
@@ -114,18 +126,18 @@ FaultDelayConfig::FaultDelayConfig(
   }
 }
 
-absl::optional<std::chrono::milliseconds> FaultDelayConfig::HeaderDelayProvider::duration(
+std::optional<std::chrono::milliseconds> FaultDelayConfig::HeaderDelayProvider::duration(
     const Http::RequestHeaderMap* request_headers) const {
   const auto header = request_headers->get(HeaderNames::get().DelayRequest);
   if (header.empty()) {
-    return absl::nullopt;
+    return std::nullopt;
   }
 
   uint64_t value;
   // This is an implicitly untrusted header, so per the API documentation only the first
   // value is used.
   if (!absl::SimpleAtoi(header[0]->value().getStringView(), &value)) {
-    return absl::nullopt;
+    return std::nullopt;
   }
 
   return std::chrono::milliseconds(value);
@@ -147,22 +159,22 @@ FaultRateLimitConfig::FaultRateLimitConfig(
   }
 }
 
-absl::optional<uint64_t> FaultRateLimitConfig::HeaderRateLimitProvider::rateKbps(
+std::optional<uint64_t> FaultRateLimitConfig::HeaderRateLimitProvider::rateKbps(
     const Http::RequestHeaderMap* request_headers) const {
   const auto header = request_headers->get(HeaderNames::get().ThroughputResponse);
   if (header.empty()) {
-    return absl::nullopt;
+    return std::nullopt;
   }
 
   uint64_t value;
   // This is an implicitly untrusted header, so per the API documentation only the first
   // value is used.
   if (!absl::SimpleAtoi(header[0]->value().getStringView(), &value)) {
-    return absl::nullopt;
+    return std::nullopt;
   }
 
   if (value == 0) {
-    return absl::nullopt;
+    return std::nullopt;
   }
 
   return value;

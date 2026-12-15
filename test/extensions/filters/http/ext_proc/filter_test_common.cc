@@ -1,9 +1,13 @@
+// Changing the default behavior of ext_proc is generally not allowed. While you may add tests, you
+// generally should not change or remove existing tests.
+
 #include "test/extensions/filters/http/ext_proc/filter_test_common.h"
 
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -28,10 +32,10 @@
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/router/mocks.h"
 #include "test/test_common/simulated_time_system.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
 
 #include "absl/strings/string_view.h"
-#include "absl/types/optional.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -66,15 +70,16 @@ static constexpr uint32_t BufferSize = 100000;
 
 void HttpFilterTest::initialize(std::string&& yaml, bool is_upstream_filter) {
   scoped_runtime_.mergeValues(
-      {{"envoy.reloadable_features.ext_proc_stream_close_optimization", "true"}});
-  scoped_runtime_.mergeValues(
       {{"envoy.reloadable_features.ext_proc_inject_data_with_state_update", "true"}});
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.ext_proc_return_stop_iteration", "true"}});
   client_ = std::make_unique<MockClient>();
   route_ = std::make_shared<NiceMock<Router::MockRoute>>();
   EXPECT_CALL(*client_, start(_, _, _, _)).WillOnce(Invoke(this, &HttpFilterTest::doStart));
   EXPECT_CALL(encoder_callbacks_, dispatcher()).WillRepeatedly(ReturnRef(dispatcher_));
   EXPECT_CALL(decoder_callbacks_, dispatcher()).WillRepeatedly(ReturnRef(dispatcher_));
-  EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(Return(route_));
+  EXPECT_CALL(decoder_callbacks_, route())
+      .WillRepeatedly(Return(makeOptRefFromPtr<const Router::Route>(route_.get())));
   EXPECT_CALL(decoder_callbacks_, streamInfo()).WillRepeatedly(ReturnRef(stream_info_));
   EXPECT_CALL(encoder_callbacks_, streamInfo()).WillRepeatedly(ReturnRef(stream_info_));
   EXPECT_CALL(stream_info_, dynamicMetadata()).WillRepeatedly(ReturnRef(dynamic_metadata_));
@@ -91,19 +96,17 @@ void HttpFilterTest::initialize(std::string&& yaml, bool is_upstream_filter) {
   test_time_ = new Envoy::Event::SimulatedTimeSystem();
   dispatcher_.time_system_.reset(test_time_);
 
-  EXPECT_CALL(dispatcher_, createTimer_(_))
-      .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](Unused) {
-        // Create a mock timer that we can check at destruction time to see if
-        // all timers were disabled no matter what. MockTimer has default
-        // actions that we just have to enable properly here.
-        auto* timer = new Event::MockTimer();
-        EXPECT_CALL(*timer, enableTimer(_, _)).Times(AnyNumber());
-        EXPECT_CALL(*timer, disableTimer()).Times(AnyNumber());
-        EXPECT_CALL(*timer, enabled()).Times(AnyNumber());
-        timers_.push_back(timer);
-        return timer;
-      }));
+  EXPECT_CALL(dispatcher_, createTimer_(_)).Times(AnyNumber()).WillRepeatedly([this](Unused) {
+    // Create a mock timer that we can check at destruction time to see if
+    // all timers were disabled no matter what. MockTimer has default
+    // actions that we just have to enable properly here.
+    auto* timer = new Event::MockTimer();
+    EXPECT_CALL(*timer, enableTimer(_, _)).Times(AnyNumber());
+    EXPECT_CALL(*timer, disableTimer()).Times(AnyNumber());
+    EXPECT_CALL(*timer, enabled()).Times(AnyNumber());
+    timers_.push_back(timer);
+    return timer;
+  });
   EXPECT_CALL(decoder_callbacks_, filterConfigName()).WillRepeatedly(Return(filter_config_name));
 
   envoy::extensions::filters::http::ext_proc::v3::ExternalProcessor proto_config{};
@@ -113,8 +116,11 @@ void HttpFilterTest::initialize(std::string&& yaml, bool is_upstream_filter) {
   auto builder_ptr = Envoy::Extensions::Filters::Common::Expr::createBuilder({});
   builder_ = std::make_shared<Envoy::Extensions::Filters::Common::Expr::BuilderInstance>(
       std::move(builder_ptr));
+  absl::Status creation_status = absl::OkStatus();
   config_ = std::make_shared<FilterConfig>(proto_config, 200ms, 10000, *stats_store_.rootScope(),
-                                           "", is_upstream_filter, builder_, factory_context_);
+                                           "", is_upstream_filter, builder_, factory_context_,
+                                           creation_status);
+  ASSERT_OK(creation_status);
   filter_ = std::make_unique<Filter>(config_, std::move(client_));
   filter_->setEncoderFilterCallbacks(encoder_callbacks_);
   EXPECT_CALL(encoder_callbacks_, bufferLimit()).WillRepeatedly(Return(BufferSize));
@@ -187,54 +193,52 @@ HttpFilterTest::doStart(ExternalProcessorCallbacks& callbacks,
 void HttpFilterTest::setUpDecodingBuffering(Buffer::Instance& buf, bool expect_modification) {
   EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(&buf));
   EXPECT_CALL(decoder_callbacks_, addDecodedData(_, false))
-      .WillRepeatedly(Invoke([&buf](Buffer::Instance& new_chunk, Unused) { buf.add(new_chunk); }));
+      .WillRepeatedly([&buf](Buffer::Instance& new_chunk, Unused) { buf.add(new_chunk); });
   if (expect_modification) {
     EXPECT_CALL(decoder_callbacks_, modifyDecodingBuffer(_))
-        .WillOnce(
-            Invoke([&buf](std::function<void(Buffer::Instance&)> callback) { callback(buf); }));
+        .WillOnce([&buf](std::function<void(Buffer::Instance&)> callback) { callback(buf); });
   }
 }
 
 void HttpFilterTest::setUpEncodingBuffering(Buffer::Instance& buf, bool expect_modification) {
   EXPECT_CALL(encoder_callbacks_, encodingBuffer()).WillRepeatedly(Return(&buf));
   EXPECT_CALL(encoder_callbacks_, addEncodedData(_, false))
-      .WillRepeatedly(Invoke([&buf](Buffer::Instance& new_chunk, Unused) { buf.add(new_chunk); }));
+      .WillRepeatedly([&buf](Buffer::Instance& new_chunk, Unused) { buf.add(new_chunk); });
   if (expect_modification) {
     EXPECT_CALL(encoder_callbacks_, modifyEncodingBuffer(_))
-        .WillOnce(
-            Invoke([&buf](std::function<void(Buffer::Instance&)> callback) { callback(buf); }));
+        .WillOnce([&buf](std::function<void(Buffer::Instance&)> callback) { callback(buf); });
   }
 }
 
 void HttpFilterTest::setUpDecodingWatermarking(bool& watermarked) {
   EXPECT_CALL(decoder_callbacks_, onDecoderFilterAboveWriteBufferHighWatermark())
-      .WillRepeatedly(Invoke([&watermarked]() {
+      .WillRepeatedly([&watermarked]() {
         EXPECT_FALSE(watermarked);
         watermarked = true;
-      }));
+      });
   EXPECT_CALL(decoder_callbacks_, onDecoderFilterBelowWriteBufferLowWatermark())
-      .WillRepeatedly(Invoke([&watermarked]() {
+      .WillRepeatedly([&watermarked]() {
         EXPECT_TRUE(watermarked);
         watermarked = false;
-      }));
+      });
 }
 
 void HttpFilterTest::setUpEncodingWatermarking(bool& watermarked) {
   EXPECT_CALL(encoder_callbacks_, onEncoderFilterAboveWriteBufferHighWatermark())
-      .WillRepeatedly(Invoke([&watermarked]() {
+      .WillRepeatedly([&watermarked]() {
         EXPECT_FALSE(watermarked);
         watermarked = true;
-      }));
+      });
   EXPECT_CALL(encoder_callbacks_, onEncoderFilterBelowWriteBufferLowWatermark())
-      .WillRepeatedly(Invoke([&watermarked]() {
+      .WillRepeatedly([&watermarked]() {
         EXPECT_TRUE(watermarked);
         watermarked = false;
-      }));
+      });
 }
 
 void HttpFilterTest::processRequestHeaders(
     bool buffering_data,
-    absl::optional<std::function<void(const HttpHeaders&, ProcessingResponse&, HeadersResponse&)>>
+    std::optional<std::function<void(const HttpHeaders&, ProcessingResponse&, HeadersResponse&)>>
         cb) {
   ASSERT_TRUE(last_request_.has_request_headers());
   const auto& headers = last_request_.request_headers();
@@ -260,7 +264,7 @@ void HttpFilterTest::processRequestHeaders(
 
 void HttpFilterTest::processResponseHeaders(
     bool buffering_data,
-    absl::optional<std::function<void(const HttpHeaders&, ProcessingResponse&, HeadersResponse&)>>
+    std::optional<std::function<void(const HttpHeaders&, ProcessingResponse&, HeadersResponse&)>>
         cb) {
   ASSERT_TRUE(last_request_.has_response_headers());
   const auto& headers = last_request_.response_headers();
@@ -284,7 +288,7 @@ void HttpFilterTest::processResponseHeaders(
 }
 
 void HttpFilterTest::processResponseHeadersAfterTrailer(
-    absl::optional<std::function<void(const HttpHeaders&, ProcessingResponse&, HeadersResponse&)>>
+    std::optional<std::function<void(const HttpHeaders&, ProcessingResponse&, HeadersResponse&)>>
         cb) {
   HttpHeaders headers;
   auto response = std::make_unique<ProcessingResponse>();
@@ -297,7 +301,7 @@ void HttpFilterTest::processResponseHeadersAfterTrailer(
 }
 
 void HttpFilterTest::processRequestBody(
-    absl::optional<std::function<void(const HttpBody&, ProcessingResponse&, BodyResponse&)>> cb,
+    std::optional<std::function<void(const HttpBody&, ProcessingResponse&, BodyResponse&)>> cb,
     bool should_continue, const std::chrono::microseconds latency) {
   ASSERT_TRUE(last_request_.has_request_body());
 
@@ -321,7 +325,7 @@ void HttpFilterTest::processRequestBody(
 }
 
 void HttpFilterTest::processResponseBody(
-    absl::optional<std::function<void(const HttpBody&, ProcessingResponse&, BodyResponse&)>> cb,
+    std::optional<std::function<void(const HttpBody&, ProcessingResponse&, BodyResponse&)>> cb,
     bool should_continue) {
   ASSERT_TRUE(last_request_.has_response_body());
 
@@ -371,7 +375,7 @@ void HttpFilterTest::processResponseBodyStreamedAfterTrailer(
 }
 
 void HttpFilterTest::processRequestTrailers(
-    absl::optional<std::function<void(const HttpTrailers&, ProcessingResponse&, TrailersResponse&)>>
+    std::optional<std::function<void(const HttpTrailers&, ProcessingResponse&, TrailersResponse&)>>
         cb,
     bool should_continue) {
   ASSERT_TRUE(last_request_.has_request_trailers());
@@ -396,7 +400,7 @@ void HttpFilterTest::processRequestTrailers(
 }
 
 void HttpFilterTest::processResponseTrailers(
-    absl::optional<std::function<void(const HttpTrailers&, ProcessingResponse&, TrailersResponse&)>>
+    std::optional<std::function<void(const HttpTrailers&, ProcessingResponse&, TrailersResponse&)>>
         cb,
     bool should_continue) {
   ASSERT_TRUE(last_request_.has_response_trailers());
@@ -494,7 +498,7 @@ void HttpFilterTest::sendChunkRequestData(const uint32_t chunk_number, const boo
     Buffer::OwnedImpl req_data("foo");
     EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(req_data, false));
     if (send_grpc) {
-      processRequestBody(absl::nullopt, false);
+      processRequestBody(std::nullopt, false);
     }
   }
 }
@@ -504,7 +508,7 @@ void HttpFilterTest::sendChunkResponseData(const uint32_t chunk_number, const bo
     Buffer::OwnedImpl resp_data("bar");
     EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(resp_data, false));
     if (send_grpc) {
-      processResponseBody(absl::nullopt, false);
+      processResponseBody(std::nullopt, false);
     }
   }
 }
@@ -537,8 +541,8 @@ void HttpFilterTest::streamingSmallChunksWithBodyMutation(bool empty_last_chunk,
   Buffer::OwnedImpl want_response_body;
   Buffer::OwnedImpl got_response_body;
   EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, _))
-      .WillRepeatedly(Invoke(
-          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); }));
+      .WillRepeatedly(
+          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); });
   uint32_t chunk_number = 3;
   for (uint32_t i = 0; i < chunk_number; i++) {
     Buffer::OwnedImpl resp_data(std::to_string(i));
@@ -569,7 +573,7 @@ void HttpFilterTest::streamingSmallChunksWithBodyMutation(bool empty_last_chunk,
         },
         true);
   } else {
-    processResponseBody(absl::nullopt, true);
+    processResponseBody(std::nullopt, true);
     want_response_body.add(last_chunk_str);
   }
 

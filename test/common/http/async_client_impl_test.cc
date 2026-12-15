@@ -1,6 +1,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "envoy/config/core/v3/base.pb.h"
@@ -13,6 +14,7 @@
 #include "source/common/http/headers.h"
 #include "source/common/http/utility.h"
 #include "source/common/router/context_impl.h"
+#include "source/common/router/router.h"
 #include "source/common/router/upstream_codec_filter.h"
 #include "source/common/stream_info/filter_state_impl.h"
 
@@ -25,17 +27,19 @@
 #include "test/mocks/stats/mocks.h"
 #include "test/mocks/upstream/cluster_manager.h"
 #include "test/test_common/printers.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
 
-#include "absl/types/optional.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+using ::Envoy::StatusHelpers::IsOk;
 using testing::_;
 using testing::AnyNumber;
 using testing::Eq;
-using testing::Invoke;
+using testing::InSequence;
 using testing::NiceMock;
+using ::testing::Not;
 using testing::Return;
 using testing::ReturnRef;
 using testing::StrictMock;
@@ -48,9 +52,14 @@ class AsyncClientImplTest : public testing::Test {
 public:
   AsyncClientImplTest()
       : http_context_(stats_store_.symbolTable()), router_context_(stats_store_.symbolTable()),
-        client_(cm_.thread_local_cluster_.cluster_.info_, stats_store_, dispatcher_, cm_,
-                factory_context_, Router::ShadowWriterPtr{new NiceMock<Router::MockShadowWriter>()},
-                http_context_, router_context_) {
+        router_config_(std::make_shared<Router::FilterConfig>(
+            factory_context_, *stats_store_.rootScope(), http_context_.asyncClientStatPrefix(),
+            *stats_store_.rootScope(), cm_, factory_context_.runtime(),
+            factory_context_.api().randomGenerator(),
+            Router::ShadowWriterPtr{new NiceMock<Router::MockShadowWriter>()}, true, false, false,
+            false, false, false, false, Protobuf::RepeatedPtrField<std::string>{},
+            dispatcher_.timeSource(), http_context_, router_context_)),
+        client_(cm_.thread_local_cluster_.cluster_.info_, dispatcher_, router_config_) {
     message_->headers().setMethod("GET");
     message_->headers().setHost("host");
     message_->headers().setPath("/");
@@ -58,29 +67,29 @@ public:
         .WillByDefault(ReturnRef(envoy::config::core::v3::Locality().default_instance()));
     cm_.initializeThreadLocalClusters({"fake_cluster"});
     HttpTestUtility::addDefaultHeaders(headers_);
-    ON_CALL(cm_.thread_local_cluster_, chooseHost(_)).WillByDefault(Invoke([this] {
+    ON_CALL(cm_.thread_local_cluster_, chooseHost(_)).WillByDefault([this] {
       return Upstream::HostSelectionResponse{cm_.thread_local_cluster_.lb_.host_};
-    }));
+    });
   }
 
   virtual void expectSuccess(AsyncClient::Request* sent_request, uint64_t code) {
     EXPECT_CALL(callbacks_, onBeforeFinalizeUpstreamSpan(_, _));
     EXPECT_CALL(callbacks_, onSuccess_(_, _))
-        .WillOnce(Invoke([sent_request, code](const AsyncClient::Request& request,
-                                              ResponseMessage* response) -> void {
+        .WillOnce([sent_request, code](const AsyncClient::Request& request,
+                                       ResponseMessage* response) -> void {
           // Verify that callback is called with the same request handle as returned by
           // AsyncClient::send().
           EXPECT_EQ(sent_request, &request);
           EXPECT_EQ(code, Utility::getResponseStatus(response->headers()));
-        }));
+        });
   }
 
   void expectResponseHeaders(MockAsyncClientStreamCallbacks& callbacks, uint64_t code,
                              bool end_stream) {
     EXPECT_CALL(callbacks, onHeaders_(_, end_stream))
-        .WillOnce(Invoke([code](ResponseHeaderMap& headers, bool) -> void {
+        .WillOnce([code](ResponseHeaderMap& headers, bool) -> void {
           EXPECT_EQ(std::to_string(code), headers.getStatusValue());
-        }));
+        });
   }
 
   TestRequestHeaderMapImpl headers_{};
@@ -96,6 +105,7 @@ public:
   NiceMock<Event::MockDispatcher>& dispatcher_{factory_context_.dispatcher_};
   Http::ContextImpl http_context_;
   Router::ContextImpl router_context_;
+  Router::FilterConfigSharedPtr router_config_;
   AsyncClientImpl client_;
   NiceMock<StreamInfo::MockStreamInfo> stream_info_;
 };
@@ -103,9 +113,7 @@ public:
 class AsyncClientImplTracingTest : public AsyncClientImplTest {
 public:
   AsyncClientImplTracingTest() {
-    ON_CALL(stream_info_, upstreamClusterInfo())
-        .WillByDefault(Return(absl::make_optional<Upstream::ClusterInfoConstSharedPtr>(
-            cm_.thread_local_cluster_.cluster_.info_)));
+    stream_info_.upstream_cluster_info_ = cm_.thread_local_cluster_.cluster_.info_;
   }
 
   Tracing::MockSpan parent_span_;
@@ -113,18 +121,18 @@ public:
 
   void expectSuccess(AsyncClient::Request* sent_request, uint64_t code) override {
     EXPECT_CALL(callbacks_, onBeforeFinalizeUpstreamSpan(_, _))
-        .WillOnce(Invoke([](Tracing::Span& span, const Http::ResponseHeaderMap* response_headers) {
+        .WillOnce([](Tracing::Span& span, const Http::ResponseHeaderMap* response_headers) {
           span.setTag("onBeforeFinalizeUpstreamSpan", "called");
           ASSERT_NE(nullptr, response_headers);
-        }));
+        });
     EXPECT_CALL(callbacks_, onSuccess_(_, _))
-        .WillOnce(Invoke([sent_request, code](const AsyncClient::Request& request,
-                                              ResponseMessage* response) -> void {
+        .WillOnce([sent_request, code](const AsyncClient::Request& request,
+                                       ResponseMessage* response) -> void {
           // Verify that callback is called with the same request handle as returned by
           // AsyncClient::send().
           EXPECT_EQ(sent_request, &request);
           EXPECT_EQ(code, Utility::getResponseStatus(response->headers()));
-        }));
+        });
   }
 };
 
@@ -132,7 +140,7 @@ TEST_F(AsyncClientImplTest, BasicStream) {
   Buffer::InstancePtr body{new Buffer::OwnedImpl("test body")};
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             // The backing object of 'decoder' should also implemented the
@@ -147,7 +155,7 @@ TEST_F(AsyncClientImplTest, BasicStream) {
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   TestRequestHeaderMapImpl headers;
   HttpTestUtility::addDefaultHeaders(headers);
@@ -174,6 +182,7 @@ TEST_F(AsyncClientImplTest, BasicStream) {
     filter_callbacks->continueDecoding(); // No-op.
     Buffer::OwnedImpl buffer;
     filter_callbacks->injectDecodedDataToFilterChain(buffer, true);   // No-op.
+    filter_callbacks->injectDecodedHeadersToFilterChain(true);        // No-op.
     filter_callbacks->modifyDecodingBuffer([](Buffer::Instance&) {}); // No-op.
     filter_callbacks->encodeMetadata(nullptr);                        // No-op.
     EXPECT_EQ(false, filter_callbacks->recreateStream(nullptr));      // No-op.
@@ -210,7 +219,7 @@ TEST_F(AsyncClientImplTest, BasicStreamWithInternalHeadersDisabled) {
   Buffer::InstancePtr body{new Buffer::OwnedImpl("test body")};
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             // The backing object of 'decoder' should also implemented the
@@ -225,7 +234,7 @@ TEST_F(AsyncClientImplTest, BasicStreamWithInternalHeadersDisabled) {
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   // Create the headers without x-envoy-internal and x-forwarded-for.
   TestRequestHeaderMapImpl headers;
@@ -264,14 +273,14 @@ TEST_F(AsyncClientImplTest, Basic) {
   Buffer::Instance& data = message_->body();
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   TestRequestHeaderMapImpl copy(message_->headers());
   copy.addCopy("x-envoy-internal", "true");
@@ -303,14 +312,14 @@ TEST_F(AsyncClientImplTest, NoResponseBodyBuffering) {
   Buffer::Instance& data = message_->body();
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   TestRequestHeaderMapImpl copy(message_->headers());
   copy.addCopy("x-envoy-internal", "true");
@@ -326,10 +335,10 @@ TEST_F(AsyncClientImplTest, NoResponseBodyBuffering) {
 
   EXPECT_CALL(callbacks_, onBeforeFinalizeUpstreamSpan(_, _));
   EXPECT_CALL(callbacks_, onSuccess_(_, _))
-      .WillOnce(Invoke([](const AsyncClient::Request&, ResponseMessage* response) -> void {
+      .WillOnce([](const AsyncClient::Request&, ResponseMessage* response) -> void {
         // Verify that there is zero response body.
         EXPECT_EQ(response->body().length(), 0);
-      }));
+      });
   ResponseHeaderMapPtr response_headers(new TestResponseHeaderMapImpl{{":status", "200"}});
   response_decoder_->decodeHeaders(std::move(response_headers), false);
   response_decoder_->decodeData(data, true);
@@ -347,14 +356,14 @@ TEST_F(AsyncClientImplTest, LargeResponseBody) {
   Buffer::Instance& data = message_->body();
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   TestRequestHeaderMapImpl copy(message_->headers());
   copy.addCopy("x-envoy-internal", "true");
@@ -385,14 +394,14 @@ TEST_F(AsyncClientImplTest, LargeResponseBodyMultipleRead) {
   Buffer::Instance& data = message_->body();
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   TestRequestHeaderMapImpl copy(message_->headers());
   copy.addCopy("x-envoy-internal", "true");
@@ -434,14 +443,14 @@ TEST_F(AsyncClientImplTest, BasicOngoingRequest) {
   const TestRequestTrailerMapImpl trailers_copy = *trailers;
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   headers_copy.addCopy("x-envoy-internal", "true");
   headers_copy.addCopy("x-forwarded-for", "127.0.0.1");
@@ -473,6 +482,10 @@ TEST_F(AsyncClientImplTest, BasicOngoingRequest) {
 }
 
 TEST_F(AsyncClientImplTest, OngoingRequestWithWatermarking) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.async_client_downstream_flow_control2", "true"}});
+
   auto headers = std::make_unique<TestRequestHeaderMapImpl>();
   HttpTestUtility::addDefaultHeaders(*headers);
   TestRequestHeaderMapImpl headers_copy = *headers;
@@ -483,7 +496,7 @@ TEST_F(AsyncClientImplTest, OngoingRequestWithWatermarking) {
   const Buffer::OwnedImpl data_copy(data.toString());
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
@@ -492,7 +505,7 @@ TEST_F(AsyncClientImplTest, OngoingRequestWithWatermarking) {
             dynamic_cast<MockStream&>(stream_encoder_.getStream()).runHighWatermarkCallbacks();
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&headers_copy), false));
 
@@ -523,17 +536,22 @@ TEST_F(AsyncClientImplTest, OngoingRequestWithWatermarking) {
   EXPECT_CALL(watermark_callbacks, onSidestreamAboveHighWatermark());
   request->setWatermarkCallbacks(watermark_callbacks);
 
-  EXPECT_CALL(stream_encoder_, encodeData(BufferStringEqual(""), true));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferString(""), true));
   Buffer::OwnedImpl empty;
   request->sendData(empty, true);
 
   ResponseHeaderMapPtr response_headers(new TestResponseHeaderMapImpl{{":status", "200"}});
-  // On request end, we expect to run the low watermark callbacks.
+  // On request end, we expect to run the low watermark callbacks. Downstream watermark callbacks
+  // were never added because onPoolReady ran before setWatermarkCallbacks.
   EXPECT_CALL(watermark_callbacks, onSidestreamBelowLowWatermark());
   response_decoder_->decodeHeaders(std::move(response_headers), true);
 }
 
 TEST_F(AsyncClientImplTest, OngoingRequestWithWatermarkingAndReset) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.async_client_downstream_flow_control2", "true"}});
+
   auto headers = std::make_unique<TestRequestHeaderMapImpl>();
   HttpTestUtility::addDefaultHeaders(*headers);
   TestRequestHeaderMapImpl headers_copy = *headers;
@@ -544,14 +562,14 @@ TEST_F(AsyncClientImplTest, OngoingRequestWithWatermarkingAndReset) {
   const Buffer::OwnedImpl data_copy(data.toString());
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&headers_copy), false));
 
@@ -568,7 +586,6 @@ TEST_F(AsyncClientImplTest, OngoingRequestWithWatermarkingAndReset) {
   EXPECT_CALL(watermark_callbacks, onSidestreamAboveHighWatermark());
   dynamic_cast<MockStream&>(stream_encoder_.getStream()).runHighWatermarkCallbacks();
 
-  // Reset the stream, which will call the low watermark callbacks.
   EXPECT_CALL(watermark_callbacks, onSidestreamBelowLowWatermark());
   expectSuccess(request, 503);
   stream_encoder_.getStream().resetStream(StreamResetReason::RemoteReset);
@@ -583,14 +600,14 @@ TEST_F(AsyncClientImplTest, OngoingRequestWithResetAfterCompletion) {
   const Buffer::OwnedImpl data_copy(data.toString());
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   headers_copy.addCopy("x-envoy-internal", "true");
   headers_copy.addCopy("x-forwarded-for", "127.0.0.1");
@@ -624,14 +641,14 @@ TEST_F(AsyncClientImplTracingTest, Basic) {
   Buffer::Instance& data = message_->body();
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   TestRequestHeaderMapImpl copy(message_->headers());
   copy.addCopy("x-envoy-internal", "true");
@@ -676,14 +693,14 @@ TEST_F(AsyncClientImplTracingTest, BasicNamedChildSpan) {
   Buffer::Instance& data = message_->body();
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   TestRequestHeaderMapImpl copy(message_->headers());
   copy.addCopy("x-envoy-internal", "true");
@@ -728,14 +745,14 @@ TEST_F(AsyncClientImplTracingTest, BasicNamedChildSpanKeepParentSampling) {
   Buffer::Instance& data = message_->body();
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   TestRequestHeaderMapImpl copy(message_->headers());
   copy.addCopy("x-envoy-internal", "true");
@@ -747,7 +764,7 @@ TEST_F(AsyncClientImplTracingTest, BasicNamedChildSpanKeepParentSampling) {
   AsyncClient::RequestOptions options = AsyncClient::RequestOptions()
                                             .setParentSpan(parent_span_)
                                             .setChildSpanName(child_span_name_)
-                                            .setSampled(absl::nullopt);
+                                            .setSampled(std::nullopt);
   EXPECT_CALL(*child_span, setSampled(_)).Times(0);
   EXPECT_CALL(*child_span, injectContext(_, _));
 
@@ -779,22 +796,22 @@ TEST_F(AsyncClientImplTest, BasicHashPolicy) {
   Buffer::Instance& data = message_->body();
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
   EXPECT_CALL(cm_.thread_local_cluster_, httpConnPool(_, _, _, _))
-      .WillOnce(Invoke([&](Upstream::HostConstSharedPtr, Upstream::ResourcePriority, auto,
-                           Upstream::LoadBalancerContext* context) {
+      .WillOnce([&](Upstream::HostConstSharedPtr, Upstream::ResourcePriority, auto,
+                    Upstream::LoadBalancerContext* context) {
         // this is the hash of :path header value "/"
         // the hash stability across releases is expected, so test the hash value directly here.
         EXPECT_EQ(16761507700594825962UL, context->computeHashKey().value());
         return Upstream::HttpPoolData([]() {}, &cm_.thread_local_cluster_.conn_pool_);
-      }));
+      });
 
   TestRequestHeaderMapImpl copy(message_->headers());
   copy.addCopy("x-envoy-internal", "true");
@@ -824,21 +841,21 @@ TEST_F(AsyncClientImplTest, WithoutMetadata) {
   Buffer::Instance& data = message_->body();
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(cm_.thread_local_cluster_, httpConnPool(_, _, _, _))
-      .WillOnce(Invoke([&](Upstream::HostConstSharedPtr, Upstream::ResourcePriority,
-                           absl::optional<Http::Protocol>, Upstream::LoadBalancerContext* context) {
+      .WillOnce([&](Upstream::HostConstSharedPtr, Upstream::ResourcePriority,
+                    std::optional<Http::Protocol>, Upstream::LoadBalancerContext* context) {
         EXPECT_EQ(context->metadataMatchCriteria(), nullptr);
         return Upstream::HttpPoolData([]() {}, &cm_.thread_local_cluster_.conn_pool_);
-      }));
+      });
 
   TestRequestHeaderMapImpl copy(message_->headers());
   copy.addCopy("x-envoy-internal", "true");
@@ -868,23 +885,23 @@ TEST_F(AsyncClientImplTest, WithMetadata) {
   Buffer::Instance& data = message_->body();
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(cm_.thread_local_cluster_, httpConnPool(_, _, _, _))
-      .WillOnce(Invoke([&](Upstream::HostConstSharedPtr, Upstream::ResourcePriority,
-                           absl::optional<Http::Protocol>, Upstream::LoadBalancerContext* context) {
+      .WillOnce([&](Upstream::HostConstSharedPtr, Upstream::ResourcePriority,
+                    std::optional<Http::Protocol>, Upstream::LoadBalancerContext* context) {
         EXPECT_NE(context->metadataMatchCriteria(), nullptr);
         EXPECT_EQ(context->metadataMatchCriteria()->metadataMatchCriteria().at(0)->name(),
                   "fake_test_key");
         return Upstream::HttpPoolData([]() {}, &cm_.thread_local_cluster_.conn_pool_);
-      }));
+      });
 
   TestRequestHeaderMapImpl copy(message_->headers());
   copy.addCopy("x-envoy-internal", "true");
@@ -925,25 +942,25 @@ TEST_F(AsyncClientImplTest, WithFilterState) {
   Buffer::Instance& data = message_->body();
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(cm_.thread_local_cluster_, httpConnPool(_, _, _, _))
-      .WillOnce(Invoke([&](Upstream::HostConstSharedPtr, Upstream::ResourcePriority,
-                           absl::optional<Http::Protocol>, Upstream::LoadBalancerContext* context) {
+      .WillOnce([&](Upstream::HostConstSharedPtr, Upstream::ResourcePriority,
+                    std::optional<Http::Protocol>, Upstream::LoadBalancerContext* context) {
         StreamInfo::FilterStateSharedPtr filter_state = context->requestStreamInfo()->filterState();
         const TestStateObject* state =
             filter_state->getDataReadOnly<TestStateObject>("test-filter");
         EXPECT_NE(state, nullptr);
         EXPECT_EQ(state->value(), "stored-test-state");
         return Upstream::HttpPoolData([]() {}, &cm_.thread_local_cluster_.conn_pool_);
-      }));
+      });
 
   TestRequestHeaderMapImpl copy(message_->headers());
   copy.addCopy("x-envoy-internal", "true");
@@ -956,7 +973,7 @@ TEST_F(AsyncClientImplTest, WithFilterState) {
   auto state_object = std::make_shared<TestStateObject>("stored-test-state");
   auto filter_state =
       std::make_shared<StreamInfo::FilterStateImpl>(StreamInfo::FilterState::LifeSpan::FilterChain);
-  filter_state->setData("test-filter", state_object, StreamInfo::FilterState::StateType::Mutable);
+  filter_state->setData("test-filter", state_object);
   options.setFilterState(filter_state);
 
   auto* request = client_.send(std::move(message_), callbacks_, options);
@@ -978,14 +995,14 @@ TEST_F(AsyncClientImplTest, Retry) {
   Buffer::Instance& data = message_->body();
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&message_->headers()), false));
   EXPECT_CALL(stream_encoder_, encodeData(BufferEqual(&data), true));
@@ -1002,14 +1019,14 @@ TEST_F(AsyncClientImplTest, Retry) {
 
   // Retry request.
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&message_copy->headers()), false));
   EXPECT_CALL(stream_encoder_, encodeData(BufferEqual(&data), true));
@@ -1021,149 +1038,25 @@ TEST_F(AsyncClientImplTest, Retry) {
   response_decoder_->decodeHeaders(std::move(response_headers2), true);
 }
 
-TEST_F(AsyncClientImplTest, RetryWithStreamWithLegacyLogic) {
-  // Remove this test when the runtime flag is removed.
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.http_async_client_retry_respect_buffer_limits", "false"}});
-
-  ON_CALL(factory_context_.runtime_loader_.snapshot_, featureEnabled("upstream.use_retry", 100))
-      .WillByDefault(Return(true));
-  Buffer::InstancePtr body{new Buffer::OwnedImpl("test body")};
-
-  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
-          [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
-              const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
-            callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
-                                  stream_info_, {});
-            response_decoder_ = &decoder;
-            return nullptr;
-          }));
-
-  TestRequestHeaderMapImpl headers;
-  HttpTestUtility::addDefaultHeaders(headers);
-  EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&headers), false));
-  EXPECT_CALL(stream_encoder_, encodeData(BufferEqual(body.get()), true));
-
-  headers.setReferenceEnvoyRetryOn(Headers::get().EnvoyRetryOnValues._5xx);
-  AsyncClient::Stream* stream =
-      client_.start(stream_callbacks_, AsyncClient::StreamOptions().setBufferBodyForRetry(true));
-  stream->sendHeaders(headers, false);
-  stream->sendData(*body, true);
-
-  // Expect retry and retry timer create.
-  timer_ = new NiceMock<Event::MockTimer>(&dispatcher_);
-  ResponseHeaderMapPtr response_headers(new TestResponseHeaderMapImpl{{":status", "503"}});
-  response_decoder_->decodeHeaders(std::move(response_headers), true);
-
-  // Retry request.
-  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
-          [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
-              const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
-            callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
-                                  stream_info_, {});
-            response_decoder_ = &decoder;
-            return nullptr;
-          }));
-
-  EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&headers), false));
-  EXPECT_CALL(stream_encoder_, encodeData(BufferEqual(body.get()), true));
-  timer_->invokeCallback();
-
-  // Normal response.
-  expectResponseHeaders(stream_callbacks_, 200, true);
-  EXPECT_CALL(stream_callbacks_, onComplete());
-  ResponseHeaderMapPtr response_headers2(new TestResponseHeaderMapImpl{{":status", "200"}});
-  response_decoder_->decodeHeaders(std::move(response_headers2), true);
-  dispatcher_.clearDeferredDeleteList();
-}
-
-TEST_F(AsyncClientImplTest, DataBufferForRetryOverflowWithLegacyLogic) {
-  // Remove this test when the runtime flag is removed.
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.http_async_client_retry_respect_buffer_limits", "false"}});
-
-  ON_CALL(factory_context_.runtime_loader_.snapshot_, featureEnabled("upstream.use_retry", 100))
-      .WillByDefault(Return(true));
-
-  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
-          [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
-              const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
-            callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
-                                  stream_info_, {});
-            response_decoder_ = &decoder;
-            return nullptr;
-          }));
-
-  TestRequestHeaderMapImpl headers;
-  HttpTestUtility::addDefaultHeaders(headers);
-  EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&headers), false));
-
-  // large body must be > 64KB
-  Buffer::InstancePtr large_body{new Buffer::OwnedImpl(std::string((1 << 16) + 1, 'a'))};
-
-  EXPECT_CALL(stream_encoder_, encodeData(BufferEqual(large_body.get()), true));
-
-  headers.setReferenceEnvoyRetryOn(Headers::get().EnvoyRetryOnValues._5xx);
-  AsyncClient::Stream* stream =
-      client_.start(stream_callbacks_, AsyncClient::StreamOptions().setBufferBodyForRetry(true));
-  stream->sendHeaders(headers, false);
-  stream->sendData(*large_body, true);
-
-  // Expect retry and retry timer create.
-  timer_ = new NiceMock<Event::MockTimer>(&dispatcher_);
-  ResponseHeaderMapPtr response_headers(new TestResponseHeaderMapImpl{{":status", "503"}});
-  response_decoder_->decodeHeaders(std::move(response_headers), true);
-
-  // Retry request.
-  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
-          [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
-              const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
-            callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
-                                  stream_info_, {});
-            response_decoder_ = &decoder;
-            return nullptr;
-          }));
-
-  EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&headers), false));
-
-  // On retry, data will be empty because it was larger than > 64KB
-  Buffer::InstancePtr empty_buffer{new Buffer::OwnedImpl("")};
-  EXPECT_CALL(stream_encoder_, encodeData(BufferEqual(empty_buffer.get()), true));
-  timer_->invokeCallback();
-
-  // Normal response.
-  expectResponseHeaders(stream_callbacks_, 200, true);
-  EXPECT_CALL(stream_callbacks_, onComplete());
-  ResponseHeaderMapPtr response_headers2(new TestResponseHeaderMapImpl{{":status", "200"}});
-  response_decoder_->decodeHeaders(std::move(response_headers2), true);
-  dispatcher_.clearDeferredDeleteList();
-}
-
 TEST_F(AsyncClientImplTest, RetryWithStream) {
   ON_CALL(factory_context_.runtime_loader_.snapshot_, featureEnabled("upstream.use_retry", 100))
       .WillByDefault(Return(true));
   Buffer::InstancePtr body{new Buffer::OwnedImpl("test body")};
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   TestRequestHeaderMapImpl headers;
   HttpTestUtility::addDefaultHeaders(headers);
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&headers), false));
-  EXPECT_CALL(stream_encoder_, encodeData(BufferStringEqual("test body"), true));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferString("test body"), true));
 
   headers.setReferenceEnvoyRetryOn(Headers::get().EnvoyRetryOnValues._5xx);
   AsyncClient::Stream* stream = client_.start(stream_callbacks_, {});
@@ -1177,17 +1070,17 @@ TEST_F(AsyncClientImplTest, RetryWithStream) {
 
   // Retry request.
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&headers), false));
-  EXPECT_CALL(stream_encoder_, encodeData(BufferStringEqual("test body"), true));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferString("test body"), true));
   timer_->invokeCallback();
 
   // Normal response.
@@ -1203,14 +1096,14 @@ TEST_F(AsyncClientImplTest, DataBufferForRetryOverflow) {
       .WillByDefault(Return(true));
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   TestRequestHeaderMapImpl headers;
   HttpTestUtility::addDefaultHeaders(headers);
@@ -1222,7 +1115,7 @@ TEST_F(AsyncClientImplTest, DataBufferForRetryOverflow) {
   const std::string body_str((1 << 16) + 1, 'a');
   Buffer::InstancePtr large_body{new Buffer::OwnedImpl(body_str)};
 
-  EXPECT_CALL(stream_encoder_, encodeData(BufferStringEqual(body_str), true));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferString(body_str), true));
 
   headers.setReferenceEnvoyRetryOn(Headers::get().EnvoyRetryOnValues._5xx);
   AsyncClient::Stream* stream = client_.start(stream_callbacks_, {});
@@ -1249,14 +1142,14 @@ TEST_F(AsyncClientImplTest, DataBufferForRetryWithLargerBufferLimit) {
       .WillByDefault(Return(true));
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   TestRequestHeaderMapImpl headers;
   HttpTestUtility::addDefaultHeaders(headers);
@@ -1268,7 +1161,7 @@ TEST_F(AsyncClientImplTest, DataBufferForRetryWithLargerBufferLimit) {
   const std::string body_str((1 << 16) + 1, 'a');
   Buffer::InstancePtr large_body{new Buffer::OwnedImpl(body_str)};
 
-  EXPECT_CALL(stream_encoder_, encodeData(BufferStringEqual(body_str), true));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferString(body_str), true));
 
   headers.setReferenceEnvoyRetryOn(Headers::get().EnvoyRetryOnValues._5xx);
   // Set buffer limit to larger than body size.
@@ -1284,17 +1177,17 @@ TEST_F(AsyncClientImplTest, DataBufferForRetryWithLargerBufferLimit) {
 
   // Retry request.
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&headers), false));
-  EXPECT_CALL(stream_encoder_, encodeData(BufferStringEqual(body_str), true));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferString(body_str), true));
   timer_->invokeCallback();
 
   // Normal response.
@@ -1310,14 +1203,14 @@ TEST_F(AsyncClientImplTest, MultipleStreams) {
   Buffer::InstancePtr body{new Buffer::OwnedImpl("test body")};
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   TestRequestHeaderMapImpl headers(message_->headers());
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&headers), false));
@@ -1338,14 +1231,14 @@ TEST_F(AsyncClientImplTest, MultipleStreams) {
   MockAsyncClientStreamCallbacks stream_callbacks2;
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder2, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder2 = &decoder;
             return nullptr;
-          }));
+          });
 
   TestRequestHeaderMapImpl headers2(message_->headers());
   EXPECT_CALL(stream_encoder2, encodeHeaders(HeaderMapEqualRef(&headers2), false));
@@ -1375,14 +1268,14 @@ TEST_F(AsyncClientImplTest, MultipleRequests) {
   Buffer::Instance& data = message_->body();
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&message_->headers()), false));
   EXPECT_CALL(stream_encoder_, encodeData(BufferEqual(&data), true));
@@ -1397,14 +1290,14 @@ TEST_F(AsyncClientImplTest, MultipleRequests) {
   ResponseDecoder* response_decoder2{};
   MockAsyncClientCallbacks callbacks2;
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder2, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder2 = &decoder;
             return nullptr;
-          }));
+          });
   EXPECT_CALL(stream_encoder2, encodeHeaders(HeaderMapEqualRef(&message2->headers()), true));
 
   auto* request2 = client_.send(std::move(message2), callbacks2, AsyncClient::RequestOptions());
@@ -1417,14 +1310,14 @@ TEST_F(AsyncClientImplTest, MultipleRequests) {
   ResponseDecoder* response_decoder3{};
   MockAsyncClientCallbacks callbacks3;
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder3, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder3 = &decoder;
             return nullptr;
-          }));
+          });
   EXPECT_CALL(stream_encoder3, encodeHeaders(HeaderMapEqualRef(&message3->headers()), true));
 
   auto* request3 = client_.send(std::move(message3), callbacks3, AsyncClient::RequestOptions());
@@ -1434,13 +1327,12 @@ TEST_F(AsyncClientImplTest, MultipleRequests) {
   ResponseHeaderMapPtr response_headers2(new TestResponseHeaderMapImpl{{":status", "503"}});
   EXPECT_CALL(callbacks2, onBeforeFinalizeUpstreamSpan(_, _));
   EXPECT_CALL(callbacks2, onSuccess_(_, _))
-      .WillOnce(Invoke(
-          [request2](const AsyncClient::Request& request, ResponseMessage* response) -> void {
-            // Verify that callback is called with the same request handle as returned by
-            // AsyncClient::send().
-            EXPECT_EQ(request2, &request);
-            EXPECT_EQ(503, Utility::getResponseStatus(response->headers()));
-          }));
+      .WillOnce([request2](const AsyncClient::Request& request, ResponseMessage* response) -> void {
+        // Verify that callback is called with the same request handle as returned by
+        // AsyncClient::send().
+        EXPECT_EQ(request2, &request);
+        EXPECT_EQ(503, Utility::getResponseStatus(response->headers()));
+      });
   response_decoder2->decodeHeaders(std::move(response_headers2), true);
 
   // Finish request 1.
@@ -1453,13 +1345,12 @@ TEST_F(AsyncClientImplTest, MultipleRequests) {
   ResponseHeaderMapPtr response_headers3(new TestResponseHeaderMapImpl{{":status", "500"}});
   EXPECT_CALL(callbacks3, onBeforeFinalizeUpstreamSpan(_, _));
   EXPECT_CALL(callbacks3, onSuccess_(_, _))
-      .WillOnce(Invoke(
-          [request3](const AsyncClient::Request& request, ResponseMessage* response) -> void {
-            // Verify that callback is called with the same request handle as returned by
-            // AsyncClient::send().
-            EXPECT_EQ(request3, &request);
-            EXPECT_EQ(500, Utility::getResponseStatus(response->headers()));
-          }));
+      .WillOnce([request3](const AsyncClient::Request& request, ResponseMessage* response) -> void {
+        // Verify that callback is called with the same request handle as returned by
+        // AsyncClient::send().
+        EXPECT_EQ(request3, &request);
+        EXPECT_EQ(500, Utility::getResponseStatus(response->headers()));
+      });
   response_decoder3->decodeHeaders(std::move(response_headers3), true);
 }
 
@@ -1469,14 +1360,14 @@ TEST_F(AsyncClientImplTest, StreamAndRequest) {
   Buffer::Instance& data = message_->body();
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&message_->headers()), false));
   EXPECT_CALL(stream_encoder_, encodeData(BufferEqual(&data), true));
@@ -1490,14 +1381,14 @@ TEST_F(AsyncClientImplTest, StreamAndRequest) {
   ResponseDecoder* response_decoder2{};
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder2, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder2 = &decoder;
             return nullptr;
-          }));
+          });
 
   TestRequestHeaderMapImpl headers;
   HttpTestUtility::addDefaultHeaders(headers);
@@ -1531,14 +1422,14 @@ TEST_F(AsyncClientImplTest, StreamWithTrailers) {
   TestRequestTrailerMapImpl trailers{{"some", "request_trailer"}};
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&headers), false));
   EXPECT_CALL(stream_encoder_, encodeData(BufferEqual(body.get()), false));
@@ -1567,14 +1458,14 @@ TEST_F(AsyncClientImplTest, Trailers) {
   Buffer::Instance& data = message_->body();
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&message_->headers()), false));
   EXPECT_CALL(stream_encoder_, encodeData(BufferEqual(&data), true));
@@ -1592,13 +1483,13 @@ TEST_F(AsyncClientImplTest, Trailers) {
 
 TEST_F(AsyncClientImplTest, ImmediateReset) {
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&message_->headers()), true));
 
@@ -1617,14 +1508,14 @@ TEST_F(AsyncClientImplTest, LocalResetAfterStreamStart) {
   Buffer::InstancePtr body{new Buffer::OwnedImpl("test body")};
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   TestRequestHeaderMapImpl headers;
   HttpTestUtility::addDefaultHeaders(headers);
@@ -1656,14 +1547,14 @@ TEST_F(AsyncClientImplTest, SendDataAfterRemoteClosure) {
   Buffer::InstancePtr body{new Buffer::OwnedImpl("test body")};
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   TestRequestHeaderMapImpl headers;
   HttpTestUtility::addDefaultHeaders(headers);
@@ -1694,14 +1585,14 @@ TEST_F(AsyncClientImplTest, SendTrailersRemoteClosure) {
   Buffer::InstancePtr body{new Buffer::OwnedImpl("test body")};
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   TestRequestHeaderMapImpl headers;
   HttpTestUtility::addDefaultHeaders(headers);
@@ -1737,13 +1628,13 @@ TEST_F(AsyncClientImplTest, ResetInOnHeaders) {
   Buffer::InstancePtr body{new Buffer::OwnedImpl("test body")};
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             return nullptr;
-          }));
+          });
 
   TestRequestHeaderMapImpl headers;
   HttpTestUtility::addDefaultHeaders(headers);
@@ -1758,7 +1649,7 @@ TEST_F(AsyncClientImplTest, ResetInOnHeaders) {
 
   TestResponseHeaderMapImpl expected_headers{{":status", "200"}};
   EXPECT_CALL(stream_callbacks_, onHeaders_(HeaderMapEqualRef(&expected_headers), false))
-      .WillOnce(Invoke([&stream](HeaderMap&, bool) { stream->reset(); }));
+      .WillOnce([&stream](HeaderMap&, bool) { stream->reset(); });
   EXPECT_CALL(stream_callbacks_, onData(_, _)).Times(0);
   EXPECT_CALL(stream_callbacks_, onReset());
 
@@ -1776,14 +1667,14 @@ TEST_F(AsyncClientImplTest, RemoteResetAfterStreamStart) {
   Buffer::InstancePtr body{new Buffer::OwnedImpl("test body")};
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   TestRequestHeaderMapImpl headers;
   HttpTestUtility::addDefaultHeaders(headers);
@@ -1813,14 +1704,14 @@ TEST_F(AsyncClientImplTest, RemoteResetAfterStreamStart) {
 
 TEST_F(AsyncClientImplTest, ResetAfterResponseStart) {
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&message_->headers()), true));
 
   auto* request = client_.send(std::move(message_), callbacks_, AsyncClient::RequestOptions());
@@ -1828,13 +1719,13 @@ TEST_F(AsyncClientImplTest, ResetAfterResponseStart) {
 
   EXPECT_CALL(callbacks_, onBeforeFinalizeUpstreamSpan(_, _));
   EXPECT_CALL(callbacks_, onFailure(_, _))
-      .WillOnce(Invoke([sent_request = request](const AsyncClient::Request& request,
-                                                AsyncClient::FailureReason reason) {
+      .WillOnce([sent_request = request](const AsyncClient::Request& request,
+                                         AsyncClient::FailureReason reason) {
         // Verify that callback is called with the same request handle as returned by
         // AsyncClient::send().
         EXPECT_EQ(&request, sent_request);
         EXPECT_EQ(reason, AsyncClient::FailureReason::Reset);
-      }));
+      });
 
   ResponseHeaderMapPtr response_headers(new TestResponseHeaderMapImpl{{":status", "200"}});
   response_decoder_->decodeHeaders(std::move(response_headers), false);
@@ -1843,13 +1734,13 @@ TEST_F(AsyncClientImplTest, ResetAfterResponseStart) {
 
 TEST_F(AsyncClientImplTest, ResetStream) {
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&message_->headers()), true));
   EXPECT_CALL(stream_encoder_.stream_, resetStream(_));
@@ -1862,13 +1753,13 @@ TEST_F(AsyncClientImplTest, ResetStream) {
 
 TEST_F(AsyncClientImplTest, CancelRequest) {
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&message_->headers()), true));
   EXPECT_CALL(stream_encoder_.stream_, resetStream(_));
@@ -1876,19 +1767,20 @@ TEST_F(AsyncClientImplTest, CancelRequest) {
   EXPECT_CALL(callbacks_, onBeforeFinalizeUpstreamSpan(_, _));
   AsyncClient::Request* request =
       client_.send(std::move(message_), callbacks_, AsyncClient::RequestOptions());
+  EXPECT_FALSE(request->context().has_value());
   request->cancel();
 }
 
 TEST_F(AsyncClientImplTracingTest, CancelRequest) {
   Tracing::MockSpan* child_span{new Tracing::MockSpan()};
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(parent_span_, spawnChild_(_, "async fake_cluster egress", _))
       .WillOnce(Return(child_span));
@@ -1897,11 +1789,11 @@ TEST_F(AsyncClientImplTracingTest, CancelRequest) {
   EXPECT_CALL(*child_span, setSampled(true));
   EXPECT_CALL(*child_span, injectContext(_, _));
   EXPECT_CALL(callbacks_, onBeforeFinalizeUpstreamSpan(_, _))
-      .WillOnce(Invoke([](Tracing::Span& span, const Http::ResponseHeaderMap* response_headers) {
+      .WillOnce([](Tracing::Span& span, const Http::ResponseHeaderMap* response_headers) {
         span.setTag("onBeforeFinalizeUpstreamSpan", "called");
         // Since this is  a failure, we expect no response headers.
         ASSERT_EQ(nullptr, response_headers);
-      }));
+      });
   AsyncClient::Request* request = client_.send(std::move(message_), callbacks_, options);
 
   EXPECT_CALL(*child_span, setTag(Eq("onBeforeFinalizeUpstreamSpan"), Eq("called")));
@@ -1927,13 +1819,13 @@ TEST_F(AsyncClientImplTracingTest, CancelRequest) {
 TEST_F(AsyncClientImplTracingTest, CancelRequestAfterComplete) {
   Tracing::MockSpan* child_span{new Tracing::MockSpan()};
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(parent_span_, spawnChild_(_, "async fake_cluster egress", _))
       .WillOnce(Return(child_span));
@@ -1942,11 +1834,11 @@ TEST_F(AsyncClientImplTracingTest, CancelRequestAfterComplete) {
   EXPECT_CALL(*child_span, setSampled(true));
   EXPECT_CALL(*child_span, injectContext(_, _));
   EXPECT_CALL(callbacks_, onBeforeFinalizeUpstreamSpan(_, _))
-      .WillOnce(Invoke([](Tracing::Span& span, const Http::ResponseHeaderMap* response_headers) {
+      .WillOnce([](Tracing::Span& span, const Http::ResponseHeaderMap* response_headers) {
         span.setTag("onBeforeFinalizeUpstreamSpan", "called");
         // Since this is  a failure, we expect no response headers.
         ASSERT_EQ(nullptr, response_headers);
-      }));
+      });
   AsyncClient::Request* request = client_.send(std::move(message_), callbacks_, options);
 
   EXPECT_CALL(*child_span, setTag(Eq("onBeforeFinalizeUpstreamSpan"), Eq("called")));
@@ -1970,13 +1862,13 @@ TEST_F(AsyncClientImplTracingTest, CancelRequestAfterComplete) {
 
 TEST_F(AsyncClientImplTest, DestroyWithActiveStream) {
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&message_->headers()), false));
   EXPECT_CALL(stream_encoder_.stream_, resetStream(_));
@@ -1987,13 +1879,13 @@ TEST_F(AsyncClientImplTest, DestroyWithActiveStream) {
 
 TEST_F(AsyncClientImplTest, DestroyWithActiveRequest) {
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             return nullptr;
-          }));
+          });
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&message_->headers()), true));
 
   auto* request = client_.send(std::move(message_), callbacks_, AsyncClient::RequestOptions());
@@ -2002,25 +1894,25 @@ TEST_F(AsyncClientImplTest, DestroyWithActiveRequest) {
   EXPECT_CALL(stream_encoder_.stream_, resetStream(_));
   EXPECT_CALL(callbacks_, onBeforeFinalizeUpstreamSpan(_, _));
   EXPECT_CALL(callbacks_, onFailure(_, _))
-      .WillOnce(Invoke([sent_request = request](const AsyncClient::Request& request,
-                                                AsyncClient::FailureReason reason) {
+      .WillOnce([sent_request = request](const AsyncClient::Request& request,
+                                         AsyncClient::FailureReason reason) {
         // Verify that callback is called with the same request handle as returned by
         // AsyncClient::send().
         EXPECT_EQ(&request, sent_request);
         EXPECT_EQ(reason, AsyncClient::FailureReason::Reset);
-      }));
+      });
 }
 
 TEST_F(AsyncClientImplTracingTest, DestroyWithActiveRequest) {
   Tracing::MockSpan* child_span{new Tracing::MockSpan()};
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(parent_span_, spawnChild_(_, "async fake_cluster egress", _))
       .WillOnce(Return(child_span));
@@ -2034,13 +1926,13 @@ TEST_F(AsyncClientImplTracingTest, DestroyWithActiveRequest) {
 
   EXPECT_CALL(callbacks_, onBeforeFinalizeUpstreamSpan(_, _));
   EXPECT_CALL(callbacks_, onFailure(_, _))
-      .WillOnce(Invoke([sent_request = request](const AsyncClient::Request& request,
-                                                AsyncClient::FailureReason reason) {
+      .WillOnce([sent_request = request](const AsyncClient::Request& request,
+                                         AsyncClient::FailureReason reason) {
         // Verify that callback is called with the same request handle as returned by
         // AsyncClient::send().
         EXPECT_EQ(&request, sent_request);
         EXPECT_EQ(reason, AsyncClient::FailureReason::Reset);
-      }));
+      });
   EXPECT_CALL(*child_span,
               setTag(Eq(Tracing::Tags::get().Component), Eq(Tracing::Tags::get().Proxy)));
   EXPECT_CALL(*child_span, setTag(Eq(Tracing::Tags::get().HttpProtocol), Eq("HTTP/1.1")));
@@ -2059,22 +1951,22 @@ TEST_F(AsyncClientImplTracingTest, DestroyWithActiveRequest) {
 
 TEST_F(AsyncClientImplTest, PoolFailure) {
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolFailure(ConnectionPool::PoolFailureReason::Overflow,
                                     absl::string_view(), nullptr);
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(callbacks_, onBeforeFinalizeUpstreamSpan(_, _));
   EXPECT_CALL(callbacks_, onSuccess_(_, _))
-      .WillOnce(Invoke([](const AsyncClient::Request& request, ResponseMessage* response) -> void {
+      .WillOnce([](const AsyncClient::Request& request, ResponseMessage* response) -> void {
         // The callback gets called before AsyncClient::send() completes, which means that we don't
         // have a request handle to compare to.
         EXPECT_NE(nullptr, &request);
         EXPECT_EQ(503, Utility::getResponseStatus(response->headers()));
-      }));
+      });
 
   EXPECT_EQ(nullptr, client_.send(std::move(message_), callbacks_, AsyncClient::RequestOptions()));
 
@@ -2085,22 +1977,22 @@ TEST_F(AsyncClientImplTest, PoolFailure) {
 
 TEST_F(AsyncClientImplTest, PoolFailureWithBody) {
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolFailure(ConnectionPool::PoolFailureReason::Overflow,
                                     absl::string_view(), nullptr);
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(callbacks_, onBeforeFinalizeUpstreamSpan(_, _));
   EXPECT_CALL(callbacks_, onSuccess_(_, _))
-      .WillOnce(Invoke([](const AsyncClient::Request& request, ResponseMessage* response) -> void {
+      .WillOnce([](const AsyncClient::Request& request, ResponseMessage* response) -> void {
         // The callback gets called before AsyncClient::send() completes, which means that we don't
         // have a request handle to compare to.
         EXPECT_NE(nullptr, &request);
         EXPECT_EQ(503, Utility::getResponseStatus(response->headers()));
-      }));
+      });
   message_->body().add("hello");
   EXPECT_EQ(nullptr, client_.send(std::move(message_), callbacks_, AsyncClient::RequestOptions()));
 
@@ -2109,15 +2001,164 @@ TEST_F(AsyncClientImplTest, PoolFailureWithBody) {
       cm_.thread_local_cluster_.cluster_.info_->stats_store_.counter("upstream_rq_503").value());
 }
 
-TEST_F(AsyncClientImplTest, StreamTimeout) {
+class MockRequestContext : public AsyncClient::RequestContext {
+public:
+  ~MockRequestContext() override { onDestroy(); }
+  MOCK_METHOD(void, onDestroy, ());
+};
+
+TEST_F(AsyncClientImplTest, ContextSuccess) {
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
+          [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
+              const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
+            callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
+                                  stream_info_, {});
+            response_decoder_ = &decoder;
+            return nullptr;
+          });
+  EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&message_->headers()), true));
+
+  StrictMock<MockAsyncClientCallbacks> callbacks;
+  auto context = std::make_shared<StrictMock<MockRequestContext>>();
+  MockRequestContext& context_ref = *context;
+  AsyncClient::Request* request = client_.send(
+      std::move(message_), callbacks, AsyncClient::RequestOptions().setContext(std::move(context)));
+  ASSERT_NE(nullptr, request);
+  EXPECT_EQ(&context_ref, request->context().ptr());
+
+  EXPECT_CALL(callbacks, onBeforeFinalizeUpstreamSpan(_, _));
+  EXPECT_CALL(callbacks, onSuccess_(_, _))
+      .WillOnce([&](const AsyncClient::Request& inner_request, ResponseMessage*) {
+        EXPECT_EQ(&context_ref, inner_request.context().ptr());
+      });
+  response_decoder_->decodeHeaders(
+      ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "200"}}), true);
+
+  // The request is the last owner of the context and is deferred deleted.
+  EXPECT_CALL(context_ref, onDestroy());
+  dispatcher_.clearDeferredDeleteList();
+}
+
+TEST_F(AsyncClientImplTest, ContextCancel) {
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce(
           [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             return nullptr;
-          }));
+          });
+  EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&message_->headers()), true));
+  EXPECT_CALL(stream_encoder_.stream_, resetStream(_));
+
+  StrictMock<MockAsyncClientCallbacks> callbacks;
+  auto context = std::make_shared<StrictMock<MockRequestContext>>();
+  MockRequestContext& context_ref = *context;
+  AsyncClient::Request* request = client_.send(
+      std::move(message_), callbacks, AsyncClient::RequestOptions().setContext(std::move(context)));
+  ASSERT_NE(nullptr, request);
+
+  EXPECT_CALL(callbacks, onBeforeFinalizeUpstreamSpan(_, _));
+  request->cancel();
+
+  EXPECT_CALL(context_ref, onDestroy());
+  dispatcher_.clearDeferredDeleteList();
+}
+
+TEST_F(AsyncClientImplTest, ContextOngoingRequestReset) {
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce(
+          [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
+              const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
+            callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
+                                  stream_info_, {});
+            return nullptr;
+          });
+  EXPECT_CALL(stream_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(stream_encoder_.stream_, resetStream(_));
+
+  auto headers = std::make_unique<TestRequestHeaderMapImpl>();
+  HttpTestUtility::addDefaultHeaders(*headers);
+  StrictMock<MockAsyncClientCallbacks> callbacks;
+  auto context = std::make_shared<StrictMock<MockRequestContext>>();
+  MockRequestContext& context_ref = *context;
+  AsyncClient::OngoingRequest* request = client_.startRequest(
+      std::move(headers), callbacks, AsyncClient::RequestOptions().setContext(std::move(context)));
+  ASSERT_NE(nullptr, request);
+
+  EXPECT_CALL(callbacks, onBeforeFinalizeUpstreamSpan(_, _));
+  EXPECT_CALL(callbacks, onFailure(_, AsyncClient::FailureReason::Reset))
+      .WillOnce([&](const AsyncClient::Request& inner_request, AsyncClient::FailureReason) {
+        EXPECT_EQ(&context_ref, inner_request.context().ptr());
+      });
+  request->reset();
+
+  EXPECT_CALL(context_ref, onDestroy());
+  dispatcher_.clearDeferredDeleteList();
+}
+
+// The request fails while it is being started and is destroyed before send() returns.
+TEST_F(AsyncClientImplTest, ContextImmediateFailure) {
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce(
+          [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
+              const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
+            callbacks.onPoolFailure(ConnectionPool::PoolFailureReason::Overflow,
+                                    absl::string_view(), nullptr);
+            return nullptr;
+          });
+
+  StrictMock<MockAsyncClientCallbacks> callbacks;
+  auto context = std::make_shared<StrictMock<MockRequestContext>>();
+  MockRequestContext& context_ref = *context;
+  AsyncClient::RequestOptions options;
+  options.setContext(std::move(context));
+  {
+    InSequence s;
+    EXPECT_CALL(callbacks, onBeforeFinalizeUpstreamSpan(_, _));
+    EXPECT_CALL(callbacks, onSuccess_(_, _))
+        .WillOnce([&](const AsyncClient::Request& inner_request, ResponseMessage* response) {
+          EXPECT_EQ(&context_ref, inner_request.context().ptr());
+          EXPECT_EQ(503, Utility::getResponseStatus(response->headers()));
+        });
+  }
+  EXPECT_EQ(nullptr, client_.send(std::move(message_), callbacks, options));
+
+  // The options are now the last owner of the context.
+  EXPECT_CALL(context_ref, onDestroy());
+  options.setContext(nullptr);
+}
+
+// The request cannot be created: the callbacks are not called and the context is released.
+TEST_F(AsyncClientImplTest, ContextCreationFailure) {
+  envoy::config::route::v3::RetryPolicy retry_policy;
+  TestUtility::loadFromYaml(R"EOF(
+retry_back_off:
+  base_interval: 10s
+  max_interval: 3s
+)EOF",
+                            retry_policy);
+  StrictMock<MockAsyncClientCallbacks> callbacks;
+  auto context = std::make_shared<StrictMock<MockRequestContext>>();
+  MockRequestContext& context_ref = *context;
+  AsyncClient::RequestOptions options;
+  options.setRetryPolicy(retry_policy).setContext(std::move(context));
+  EXPECT_EQ(nullptr, client_.send(std::move(message_), callbacks, options));
+
+  EXPECT_CALL(context_ref, onDestroy());
+  options.setContext(nullptr);
+}
+
+TEST_F(AsyncClientImplTest, StreamTimeout) {
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce(
+          [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
+              const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
+            callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
+                                  stream_info_, {});
+            return nullptr;
+          });
 
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&message_->headers()), true));
   timer_ = new NiceMock<Event::MockTimer>(&dispatcher_);
@@ -2146,13 +2187,13 @@ TEST_F(AsyncClientImplTest, StreamTimeout) {
 
 TEST_F(AsyncClientImplTest, StreamTimeoutHeadReply) {
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             return nullptr;
-          }));
+          });
 
   RequestMessagePtr message{new RequestMessageImpl()};
   message->headers().setMethod("HEAD");
@@ -2175,13 +2216,13 @@ TEST_F(AsyncClientImplTest, StreamTimeoutHeadReply) {
 
 TEST_F(AsyncClientImplTest, RequestTimeout) {
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&message_->headers()), true));
   timer_ = new NiceMock<Event::MockTimer>(&dispatcher_);
@@ -2208,13 +2249,13 @@ TEST_F(AsyncClientImplTest, RequestTimeout) {
 TEST_F(AsyncClientImplTracingTest, RequestTimeout) {
   Tracing::MockSpan* child_span{new Tracing::MockSpan()};
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&message_->headers()), true));
 
@@ -2254,13 +2295,13 @@ TEST_F(AsyncClientImplTracingTest, RequestTimeout) {
 
 TEST_F(AsyncClientImplTest, DisableTimer) {
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&message_->headers()), true));
   timer_ = new NiceMock<Event::MockTimer>(&dispatcher_);
@@ -2276,13 +2317,13 @@ TEST_F(AsyncClientImplTest, DisableTimer) {
 
 TEST_F(AsyncClientImplTest, DisableTimerWithStream) {
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             return nullptr;
-          }));
+          });
 
   EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&message_->headers()), true));
   timer_ = new NiceMock<Event::MockTimer>(&dispatcher_);
@@ -2302,14 +2343,14 @@ TEST_F(AsyncClientImplTest, MultipleDataStream) {
   Buffer::InstancePtr body2{new Buffer::OwnedImpl("test body2")};
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
               const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
             callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                                   stream_info_, {});
             response_decoder_ = &decoder;
             return nullptr;
-          }));
+          });
 
   TestRequestHeaderMapImpl headers;
   HttpTestUtility::addDefaultHeaders(headers);
@@ -2349,17 +2390,114 @@ TEST_F(AsyncClientImplTest, MultipleDataStream) {
 
 TEST_F(AsyncClientImplTest, WatermarkCallbacks) {
   AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  StrictMock<MockSidestreamWatermarkCallbacks> watermark_callbacks;
+  stream->setWatermarkCallbacks(watermark_callbacks);
   stream->sendHeaders(headers_, false);
   Http::StreamDecoderFilterCallbacks* filter_callbacks =
       dynamic_cast<Http::AsyncStreamImpl*>(stream);
+  EXPECT_CALL(watermark_callbacks, onSidestreamAboveHighWatermark()).Times(2);
   filter_callbacks->onDecoderFilterAboveWriteBufferHighWatermark();
   EXPECT_TRUE(stream->isAboveWriteBufferHighWatermark());
   filter_callbacks->onDecoderFilterAboveWriteBufferHighWatermark();
   EXPECT_TRUE(stream->isAboveWriteBufferHighWatermark());
+  EXPECT_CALL(watermark_callbacks, onSidestreamBelowLowWatermark()).Times(2);
   filter_callbacks->onDecoderFilterBelowWriteBufferLowWatermark();
   EXPECT_TRUE(stream->isAboveWriteBufferHighWatermark());
   filter_callbacks->onDecoderFilterBelowWriteBufferLowWatermark();
   EXPECT_FALSE(stream->isAboveWriteBufferHighWatermark());
+  EXPECT_CALL(stream_callbacks_, onReset());
+}
+
+TEST_F(AsyncClientImplTest, DownstreamWatermarkCallbacks) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.async_client_downstream_flow_control2", "true"}});
+
+  StrictMock<MockSidestreamWatermarkCallbacks> sidestream_watermark_callbacks;
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  stream->setWatermarkCallbacks(sidestream_watermark_callbacks);
+  stream->sendHeaders(headers_, false);
+  StrictMock<MockDownstreamWatermarkCallbacks> downstream_watermark_callbacks;
+  Http::StreamDecoderFilterCallbacks* filter_callbacks =
+      dynamic_cast<Http::AsyncStreamImpl*>(stream);
+  EXPECT_CALL(sidestream_watermark_callbacks, addDownstreamWatermarkCallbacks);
+  filter_callbacks->addDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+  EXPECT_CALL(sidestream_watermark_callbacks, removeDownstreamWatermarkCallbacks);
+  filter_callbacks->removeDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+  EXPECT_CALL(stream_callbacks_, onReset());
+}
+
+TEST_F(AsyncClientImplTest, RemoveWatermarkCallbacks) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.async_client_downstream_flow_control2", "true"}});
+
+  StrictMock<MockSidestreamWatermarkCallbacks> sidestream_watermark_callbacks;
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  stream->setWatermarkCallbacks(sidestream_watermark_callbacks);
+  stream->sendHeaders(headers_, false);
+  StrictMock<MockDownstreamWatermarkCallbacks> downstream_watermark_callbacks;
+  Http::StreamDecoderFilterCallbacks* filter_callbacks =
+      dynamic_cast<Http::AsyncStreamImpl*>(stream);
+  EXPECT_CALL(sidestream_watermark_callbacks, addDownstreamWatermarkCallbacks);
+  filter_callbacks->addDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+  EXPECT_CALL(sidestream_watermark_callbacks, removeDownstreamWatermarkCallbacks);
+  stream->removeWatermarkCallbacks();
+  EXPECT_CALL(stream_callbacks_, onReset());
+}
+
+// Verify that AsyncStreamImpl forwards downstream watermark registration and removal directly.
+TEST_F(AsyncClientImplTest, DownstreamWatermarkCallbacksDirectForwarding) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.async_client_downstream_flow_control2", "true"}});
+
+  StrictMock<MockSidestreamWatermarkCallbacks> sidestream_watermark_callbacks;
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  stream->setWatermarkCallbacks(sidestream_watermark_callbacks);
+  stream->sendHeaders(headers_, false);
+
+  StrictMock<MockDownstreamWatermarkCallbacks> downstream_watermark_callbacks;
+  Http::StreamDecoderFilterCallbacks* filter_callbacks =
+      dynamic_cast<Http::AsyncStreamImpl*>(stream);
+
+  EXPECT_CALL(sidestream_watermark_callbacks,
+              addDownstreamWatermarkCallbacks(testing::Ref(downstream_watermark_callbacks)));
+  filter_callbacks->addDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+
+  EXPECT_CALL(sidestream_watermark_callbacks,
+              removeDownstreamWatermarkCallbacks(testing::Ref(downstream_watermark_callbacks)));
+  stream->removeWatermarkCallbacks();
+
+  // Subsequent teardown removal after removeWatermarkCallbacks() is a no-op.
+  filter_callbacks->removeDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+  EXPECT_CALL(stream_callbacks_, onReset());
+}
+
+// Verify flipping async_client_downstream_flow_control2 off mid-stream still unregisters cleanly.
+TEST_F(AsyncClientImplTest, RemoveDownstreamWatermarkCallbacksAfterRuntimeFlagFlippedOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.async_client_downstream_flow_control2", "true"}});
+
+  StrictMock<MockSidestreamWatermarkCallbacks> sidestream_watermark_callbacks;
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  stream->setWatermarkCallbacks(sidestream_watermark_callbacks);
+  stream->sendHeaders(headers_, false);
+
+  StrictMock<MockDownstreamWatermarkCallbacks> downstream_watermark_callbacks;
+  Http::StreamDecoderFilterCallbacks* filter_callbacks =
+      dynamic_cast<Http::AsyncStreamImpl*>(stream);
+
+  EXPECT_CALL(sidestream_watermark_callbacks, addDownstreamWatermarkCallbacks(_));
+  filter_callbacks->addDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+
+  // Flip flag off mid-stream.
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.async_client_downstream_flow_control2", "false"}});
+
+  EXPECT_CALL(sidestream_watermark_callbacks, removeDownstreamWatermarkCallbacks(_));
+  filter_callbacks->removeDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
   EXPECT_CALL(stream_callbacks_, onReset());
 }
 
@@ -2369,18 +2507,18 @@ TEST_F(AsyncClientImplTest, RdsGettersTest) {
   Http::StreamDecoderFilterCallbacks* filter_callbacks =
       dynamic_cast<Http::AsyncStreamImpl*>(stream);
   auto route = filter_callbacks->route();
-  ASSERT_NE(nullptr, route);
+  ASSERT_TRUE(route.has_value());
   auto route_entry = route->routeEntry();
   ASSERT_NE(nullptr, route_entry);
   auto& path_match_criterion = route_entry->pathMatchCriterion();
   EXPECT_EQ("", path_match_criterion.matcher());
   EXPECT_EQ(Router::PathMatchType::None, path_match_criterion.matchType());
-  const auto& route_config = route->virtualHost()->routeConfig();
+  const auto& route_config = route->virtualHost().routeConfig();
   EXPECT_EQ("", route_config.name());
   EXPECT_EQ(0, route_config.internalOnlyHeaders().size());
   auto cluster_info = filter_callbacks->clusterInfo();
-  ASSERT_NE(nullptr, cluster_info);
-  EXPECT_EQ(cm_.thread_local_cluster_.cluster_.info_, cluster_info);
+  ASSERT_TRUE(cluster_info.has_value());
+  EXPECT_EQ(cm_.thread_local_cluster_.cluster_.info_.get(), cluster_info.ptr());
   EXPECT_CALL(stream_callbacks_, onReset());
 }
 
@@ -2411,7 +2549,6 @@ TEST_F(AsyncClientImplTest, ParentStreamInfo) {
 
 TEST_F(AsyncClientImplTest, MetadataMatchCriteriaWithNullRoute) {
   NiceMock<StreamInfo::MockStreamInfo> parent_stream_info;
-  EXPECT_CALL(parent_stream_info, route()).WillRepeatedly(Return(nullptr));
 
   auto options = AsyncClient::StreamOptions();
   options.parent_context.stream_info = &parent_stream_info;
@@ -2430,7 +2567,7 @@ TEST_F(AsyncClientImplTest, MetadataMatchCriteriaWithNullRoute) {
 TEST_F(AsyncClientImplTest, MetadataMatchCriteriaWithNullRouteEntry) {
   NiceMock<StreamInfo::MockStreamInfo> parent_stream_info;
   const auto route = std::make_shared<NiceMock<Router::MockRoute>>();
-  EXPECT_CALL(parent_stream_info, route()).WillRepeatedly(Return(route));
+  parent_stream_info.route_ = route;
 
   EXPECT_CALL(*route, routeEntry()).WillRepeatedly(Return(nullptr));
 
@@ -2451,7 +2588,7 @@ TEST_F(AsyncClientImplTest, MetadataMatchCriteriaWithNullRouteEntry) {
 TEST_F(AsyncClientImplTest, MetadataMatchCriteriaWithValidRouteEntry) {
   NiceMock<StreamInfo::MockStreamInfo> parent_stream_info;
   const auto route = std::make_shared<NiceMock<Router::MockRoute>>();
-  EXPECT_CALL(parent_stream_info, route()).WillRepeatedly(Return(route));
+  parent_stream_info.route_ = route;
 
   NiceMock<Router::MockRouteEntry> route_entry;
   const auto metadata_criteria =
@@ -2476,6 +2613,103 @@ TEST_F(AsyncClientImplTest, MetadataMatchCriteriaWithValidRouteEntry) {
             metadata_criteria.get());
 }
 
+TEST_F(AsyncClientImplTest, StreamOptionsProtocol) {
+  AsyncClient::Stream* stream = client_.start(
+      stream_callbacks_, AsyncClient::StreamOptions().setProtocol(Http::Protocol::Http2));
+  EXPECT_EQ(stream->streamInfo().protocol(), Http::Protocol::Http2);
+
+  EXPECT_CALL(stream_callbacks_, onReset());
+}
+
+TEST_F(AsyncClientImplTest, StreamOptionsEquality) {
+  AsyncClient::StreamOptions opts1;
+  AsyncClient::StreamOptions opts2;
+  EXPECT_EQ(opts1, opts2);
+
+  opts1.setProtocol(Http::Protocol::Http2);
+  EXPECT_NE(opts1, opts2);
+
+  opts2.setProtocol(Http::Protocol::Http2);
+  EXPECT_EQ(opts1, opts2);
+}
+
+TEST_F(AsyncClientImplTest, GrpcStreamSetsHttp2Protocol) {
+  Buffer::InstancePtr body{new Buffer::OwnedImpl("test body")};
+
+  EXPECT_CALL(cm_.thread_local_cluster_,
+              httpConnPool(_, _, Eq(std::make_optional(Http::Protocol::Http2)), _));
+
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce(
+          [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
+              const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
+            callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
+                                  stream_info_, {});
+            response_decoder_ = &decoder;
+            return nullptr;
+          });
+
+  TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  headers.setContentType("application/grpc");
+
+  EXPECT_CALL(stream_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferEqual(body.get()), true));
+
+  expectResponseHeaders(stream_callbacks_, 200, false);
+  EXPECT_CALL(stream_callbacks_, onData(BufferEqual(body.get()), true));
+  EXPECT_CALL(stream_callbacks_, onComplete());
+
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  EXPECT_EQ(stream->streamInfo().protocol(), Http::Protocol::Http11);
+
+  stream->sendHeaders(headers, false);
+  EXPECT_EQ(stream->streamInfo().protocol(), Http::Protocol::Http2);
+  stream->sendData(*body, true);
+
+  response_decoder_->decodeHeaders(
+      ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "200"}}), false);
+  response_decoder_->decodeData(*body, true);
+}
+
+TEST_F(AsyncClientImplTest, NonGrpcStreamRetainsHttp11Protocol) {
+  Buffer::InstancePtr body{new Buffer::OwnedImpl("test body")};
+
+  EXPECT_CALL(cm_.thread_local_cluster_,
+              httpConnPool(_, _, Eq(std::make_optional(Http::Protocol::Http11)), _));
+
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce(
+          [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
+              const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
+            callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
+                                  stream_info_, {});
+            response_decoder_ = &decoder;
+            return nullptr;
+          });
+
+  TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+
+  EXPECT_CALL(stream_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferEqual(body.get()), true));
+
+  expectResponseHeaders(stream_callbacks_, 200, false);
+  EXPECT_CALL(stream_callbacks_, onData(BufferEqual(body.get()), true));
+  EXPECT_CALL(stream_callbacks_, onComplete());
+
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  EXPECT_EQ(stream->streamInfo().protocol(), Http::Protocol::Http11);
+
+  stream->sendHeaders(headers, false);
+  EXPECT_EQ(stream->streamInfo().protocol(), Http::Protocol::Http11);
+  stream->sendData(*body, true);
+
+  response_decoder_->decodeHeaders(
+      ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "200"}}), false);
+  response_decoder_->decodeData(*body, true);
+}
+
 } // namespace
 
 // Must not be in anonymous namespace for friend to work.
@@ -2490,7 +2724,7 @@ public:
     EXPECT_TRUE(retry_policy_.get());
 
     route_impl_ = *NullRouteImpl::create(
-        client_.cluster_->name(), retry_policy_, regex_engine_, absl::nullopt,
+        client_.cluster_->name(), retry_policy_, regex_engine_, std::nullopt,
         Protobuf::RepeatedPtrField<envoy::config::route::v3::RouteAction::HashPolicy>());
   }
 
@@ -2548,19 +2782,19 @@ TEST_F(AsyncClientImplUnitTest, NullRouteImplInitTest) {
   EXPECT_EQ(nullptr, route_entry.metadataMatchCriteria());
   EXPECT_TRUE(route_entry.rateLimitPolicy().empty());
   EXPECT_TRUE(route_entry.rateLimitPolicy().getApplicableRateLimit(0).empty());
-  EXPECT_EQ(absl::nullopt, route_entry.idleTimeout());
-  EXPECT_EQ(absl::nullopt, route_entry.grpcTimeoutOffset());
+  EXPECT_EQ(std::nullopt, route_entry.idleTimeout());
+  EXPECT_EQ(std::nullopt, route_entry.grpcTimeoutOffset());
   EXPECT_TRUE(route_entry.opaqueConfig().empty());
   EXPECT_TRUE(route_entry.includeVirtualHostRateLimits());
   EXPECT_EQ(nullptr, route_impl_->typedMetadata().get<Config::TypedMetadata::Object>("bar"));
   EXPECT_TRUE(route_entry.upgradeMap().empty());
   EXPECT_EQ(false, route_entry.internalRedirectPolicy().enabled());
   EXPECT_TRUE(route_entry.shadowPolicies().empty());
-  EXPECT_TRUE(route_impl_->virtualHost()->rateLimitPolicy().empty());
-  EXPECT_EQ(nullptr, route_impl_->virtualHost()->corsPolicy());
-  EXPECT_FALSE(route_impl_->virtualHost()->includeAttemptCountInRequest());
-  EXPECT_FALSE(route_impl_->virtualHost()->includeAttemptCountInResponse());
-  EXPECT_FALSE(route_impl_->virtualHost()->routeConfig().usesVhds());
+  EXPECT_TRUE(route_impl_->virtualHost().rateLimitPolicy().empty());
+  EXPECT_EQ(nullptr, route_impl_->virtualHost().corsPolicy());
+  EXPECT_FALSE(route_impl_->virtualHost().includeAttemptCountInRequest());
+  EXPECT_FALSE(route_impl_->virtualHost().includeAttemptCountInResponse());
+  EXPECT_FALSE(route_impl_->virtualHost().routeConfig().usesVhds());
   EXPECT_EQ(nullptr, route_entry.tlsContextMatchCriteria());
 }
 
@@ -2603,7 +2837,7 @@ retry_back_off:
 
   absl::StatusOr<std::unique_ptr<AsyncStreamImpl>> stream_or_error = Http::AsyncStreamImpl::create(
       client_, stream_callbacks_, AsyncClient::StreamOptions().setRetryPolicy(retry_policy));
-  EXPECT_FALSE(stream_or_error.ok());
+  EXPECT_THAT(stream_or_error, Not(IsOk()));
 }
 
 TEST_F(AsyncClientImplUnitTest, AsyncStreamImplInitTestWithRetryPolicy) {
@@ -2639,35 +2873,35 @@ TEST_F(AsyncClientImplTest, UpstreamOverrideHost) {
   Upstream::LoadBalancerContext::OverrideHost override_host{"192.168.1.100:8080", true};
 
   EXPECT_CALL(cm_.thread_local_cluster_, httpConnPool(_, _, _, _))
-      .WillOnce(Invoke([&](Upstream::HostConstSharedPtr, Upstream::ResourcePriority,
-                           absl::optional<Http::Protocol>, Upstream::LoadBalancerContext* context) {
+      .WillOnce([&](Upstream::HostConstSharedPtr, Upstream::ResourcePriority,
+                    std::optional<Http::Protocol>, Upstream::LoadBalancerContext* context) {
         // Verify that the upstream override host is passed through the load balancer context
         auto retrieved_override = context->overrideHostToSelect();
         EXPECT_TRUE(retrieved_override.has_value());
-        EXPECT_EQ(retrieved_override->first, "192.168.1.100:8080");
-        EXPECT_EQ(retrieved_override->second, true);
+        EXPECT_EQ(retrieved_override->host, "192.168.1.100:8080");
+        EXPECT_EQ(retrieved_override->strict, true);
         return Upstream::HttpPoolData([]() {}, &cm_.thread_local_cluster_.conn_pool_);
-      }));
+      });
 
   // Verify that the load balancer queries for the upstream override host
   EXPECT_CALL(cm_.thread_local_cluster_, chooseHost(_))
-      .WillOnce(Invoke([&](Upstream::LoadBalancerContext* context) {
+      .WillOnce([&](Upstream::LoadBalancerContext* context) {
         // The load balancer should call overrideHostToSelect() to get the override
         auto retrieved_override = context->overrideHostToSelect();
         EXPECT_TRUE(retrieved_override.has_value());
-        EXPECT_EQ(retrieved_override->first, "192.168.1.100:8080");
-        EXPECT_EQ(retrieved_override->second, true);
+        EXPECT_EQ(retrieved_override->host, "192.168.1.100:8080");
+        EXPECT_EQ(retrieved_override->strict, true);
         return Upstream::HostSelectionResponse{cm_.thread_local_cluster_.lb_.host_};
-      }));
+      });
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke([&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
-                           const ConnectionPool::Instance::StreamOptions&) {
+      .WillOnce([&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
+                    const ConnectionPool::Instance::StreamOptions&) {
         callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                               stream_info_, {});
         response_decoder_ = &decoder;
         return nullptr;
-      }));
+      });
 
   TestRequestHeaderMapImpl headers;
   HttpTestUtility::addDefaultHeaders(headers);
@@ -2695,35 +2929,35 @@ TEST_F(AsyncClientImplTest, UpstreamOverrideHostNotStrict) {
   Upstream::LoadBalancerContext::OverrideHost override_host{"example.com:8080", false};
 
   EXPECT_CALL(cm_.thread_local_cluster_, httpConnPool(_, _, _, _))
-      .WillOnce(Invoke([&](Upstream::HostConstSharedPtr, Upstream::ResourcePriority,
-                           absl::optional<Http::Protocol>, Upstream::LoadBalancerContext* context) {
+      .WillOnce([&](Upstream::HostConstSharedPtr, Upstream::ResourcePriority,
+                    std::optional<Http::Protocol>, Upstream::LoadBalancerContext* context) {
         // Verify that the non-strict upstream override host is passed correctly
         auto retrieved_override = context->overrideHostToSelect();
         EXPECT_TRUE(retrieved_override.has_value());
-        EXPECT_EQ(retrieved_override->first, "example.com:8080");
-        EXPECT_EQ(retrieved_override->second, false);
+        EXPECT_EQ(retrieved_override->host, "example.com:8080");
+        EXPECT_EQ(retrieved_override->strict, false);
         return Upstream::HttpPoolData([]() {}, &cm_.thread_local_cluster_.conn_pool_);
-      }));
+      });
 
   // Verify that the load balancer queries for the non-strict upstream override host
   EXPECT_CALL(cm_.thread_local_cluster_, chooseHost(_))
-      .WillOnce(Invoke([&](Upstream::LoadBalancerContext* context) {
+      .WillOnce([&](Upstream::LoadBalancerContext* context) {
         // The load balancer should call overrideHostToSelect() to get the override
         auto retrieved_override = context->overrideHostToSelect();
         EXPECT_TRUE(retrieved_override.has_value());
-        EXPECT_EQ(retrieved_override->first, "example.com:8080");
-        EXPECT_EQ(retrieved_override->second, false);
+        EXPECT_EQ(retrieved_override->host, "example.com:8080");
+        EXPECT_EQ(retrieved_override->strict, false);
         return Upstream::HostSelectionResponse{cm_.thread_local_cluster_.lb_.host_};
-      }));
+      });
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke([&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
-                           const ConnectionPool::Instance::StreamOptions&) {
+      .WillOnce([&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
+                    const ConnectionPool::Instance::StreamOptions&) {
         callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                               stream_info_, {});
         response_decoder_ = &decoder;
         return nullptr;
-      }));
+      });
 
   TestRequestHeaderMapImpl headers;
   HttpTestUtility::addDefaultHeaders(headers);
@@ -2750,31 +2984,31 @@ TEST_F(AsyncClientImplTest, NoUpstreamOverrideHost) {
   Buffer::InstancePtr body{new Buffer::OwnedImpl("test body")};
 
   EXPECT_CALL(cm_.thread_local_cluster_, httpConnPool(_, _, _, _))
-      .WillOnce(Invoke([&](Upstream::HostConstSharedPtr, Upstream::ResourcePriority,
-                           absl::optional<Http::Protocol>, Upstream::LoadBalancerContext* context) {
+      .WillOnce([&](Upstream::HostConstSharedPtr, Upstream::ResourcePriority,
+                    std::optional<Http::Protocol>, Upstream::LoadBalancerContext* context) {
         // Verify that no upstream override host is set when not specified
         auto retrieved_override = context->overrideHostToSelect();
         EXPECT_FALSE(retrieved_override.has_value());
         return Upstream::HttpPoolData([]() {}, &cm_.thread_local_cluster_.conn_pool_);
-      }));
+      });
 
   // Verify that the load balancer queries for override host and gets nullopt
   EXPECT_CALL(cm_.thread_local_cluster_, chooseHost(_))
-      .WillOnce(Invoke([&](Upstream::LoadBalancerContext* context) {
+      .WillOnce([&](Upstream::LoadBalancerContext* context) {
         // The load balancer should call overrideHostToSelect() but get nullopt
         auto retrieved_override = context->overrideHostToSelect();
         EXPECT_FALSE(retrieved_override.has_value());
         return Upstream::HostSelectionResponse{cm_.thread_local_cluster_.lb_.host_};
-      }));
+      });
 
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
-      .WillOnce(Invoke([&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
-                           const ConnectionPool::Instance::StreamOptions&) {
+      .WillOnce([&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
+                    const ConnectionPool::Instance::StreamOptions&) {
         callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
                               stream_info_, {});
         response_decoder_ = &decoder;
         return nullptr;
-      }));
+      });
 
   TestRequestHeaderMapImpl headers;
   HttpTestUtility::addDefaultHeaders(headers);

@@ -100,6 +100,12 @@ public:
    * Called when accepting a chunk header.
    */
   virtual void onChunkHeader(bool) PURE;
+
+  /**
+   * Called once for each message in which the parser finds obsolete line folding in the headers
+   * or trailers, whether or not the parser rejects the message for it. Only BalsaParser calls it.
+   */
+  virtual void onObsoleteLineFolding() {}
 };
 
 // ParserStatus represents the internal state of the parser.
@@ -118,7 +124,7 @@ public:
 
   // Executes the parser.
   // @return the number of parsed bytes.
-  virtual size_t execute(const char* slice, int len) PURE;
+  virtual size_t execute(const char* slice, size_t len) PURE;
 
   // Unpauses the parser.
   virtual void resume() PURE;
@@ -136,8 +142,8 @@ public:
   // Returns whether HTTP version is 1.1.
   virtual bool isHttp11() const PURE;
 
-  // Returns the number of bytes in the body. absl::nullopt if no Content-Length header
-  virtual absl::optional<uint64_t> contentLength() const PURE;
+  // Returns the number of bytes in the body. std::nullopt if no Content-Length header
+  virtual std::optional<uint64_t> contentLength() const PURE;
 
   // Returns whether headers are chunked.
   virtual bool isChunked() const PURE;

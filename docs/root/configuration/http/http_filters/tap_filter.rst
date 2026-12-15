@@ -28,14 +28,12 @@ Example configuration
 
 Example filter configuration:
 
-.. code-block:: yaml
-
-  name: envoy.filters.http.tap
-  typed_config:
-    "@type": type.googleapis.com/envoy.extensions.filters.http.tap.v3.Tap
-    common_config:
-      admin_config:
-        config_id: test_config_id
+.. yamlinclude:: _include/tap-filter-admin.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.tap]
 
 The previous snippet configures the filter for control via the :http:post:`/tap` admin handler.
 See the following section for more details.
@@ -169,9 +167,9 @@ conditions are met, the request will be tapped and streamed out to the admin end
 
 .. attention::
 
-  Searching for patterns in HTTP body is potentially cpu intensive. For each specified pattern, http body is scanned byte by byte to find a match.
+  Searching for patterns in HTTP body is potentially cpu intensive. For each specified pattern, HTTP body is scanned byte by byte to find a match.
   If multiple patterns are specified, the process is repeated for each pattern. If location of a pattern is known, ``bytes_limit`` should be specified
-  to scan only part of the http body.
+  to scan only part of the HTTP body.
 
 Output format
 -------------
@@ -260,25 +258,12 @@ format should be used.
 
 An static filter configuration to enable streaming output looks like:
 
-.. code-block:: yaml
-
-  name: envoy.filters.http.tap
-  typed_config:
-    "@type": type.googleapis.com/envoy.extensions.filters.http.tap.v3.Tap
-    common_config:
-      static_config:
-        match:
-          http_response_headers_match:
-            headers:
-              - name: bar
-                string_match:
-                  exact: baz
-        output_config:
-          streaming: true
-          sinks:
-            - format: PROTO_BINARY_LENGTH_DELIMITED
-              file_per_tap:
-                path_prefix: /tmp/
+.. yamlinclude:: _include/tap-filter-streaming.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.tap]
 
 The previous configuration will match response headers, and as such will buffer request headers,
 body, and trailers until a match can be determined (buffered data limits still apply as described
@@ -304,6 +289,36 @@ might look like this:
 
 Etc.
 
+Sampling
+--------
+
+Configure :ref:`tap_enabled
+<envoy_v3_api_field_config.tap.v3.TapConfig.tap_enabled>` to sample a
+fraction of requests at the tap filter:
+
+.. yamlinclude:: _include/tap-filter-sampling.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.tap]
+       typed_config.common_config.static_config.tap_enabled
+
+When sampling is configured, only the configured fraction of requests
+proceeds to match-predicate evaluation. The remainder is short-circuited
+before any match state is allocated. Sampled-out requests increment the
+``rq_sampled_out`` filter stat. Sampling applies to whichever tap
+configuration is active, whether installed statically or through the
+``/tap`` admin endpoint.
+
+The configured sampling rate is recorded on
+:ref:`configured_sample_rate
+<envoy_v3_api_field_data.tap.v3.TraceWrapper.configured_sample_rate>` of the
+first emitted ``TraceWrapper`` segment of each tap trace. When a
+runtime override of ``runtime_key`` is active, the effective rate may
+differ from the recorded value. The :ref:`tap transport socket
+<operations_traffic_tapping>` supports the same per-connection sampling.
+
 Statistics
 ----------
 
@@ -315,4 +330,5 @@ comes from the owning HTTP connection manager.
   :header: Name, Type, Description
   :widths: 1, 1, 2
 
+  rq_sampled_out, Counter, Total requests short-circuited by ``tap_enabled`` sampling before match evaluation
   rq_tapped, Counter, Total requests that matched and were tapped

@@ -5,6 +5,8 @@
 #include "envoy/filter/config_provider_manager.h"
 #include "envoy/server/filter_config.h"
 
+#include "source/common/config/well_known_names.h"
+#include "source/common/stats/utility.h"
 #include "source/extensions/filters/udp/udp_proxy/udp_proxy_filter.h"
 
 namespace Envoy {
@@ -56,7 +58,7 @@ public:
     return target_host_formatter_->format({}, stream_info);
   }
 
-  const absl::optional<uint32_t>& proxyPort() const override { return proxy_port_; };
+  const std::optional<uint32_t>& proxyPort() const override { return proxy_port_; };
   uint32_t defaultTargetPort() const override { return target_port_; };
   bool usePost() const override { return use_post_; };
   const std::string& postPath() const override { return post_path_; }
@@ -74,9 +76,9 @@ public:
       return;
     }
 
-    filter_state->setData(
-        TunnelResponseHeaders::key(), std::make_shared<TunnelResponseHeaders>(std::move(headers)),
-        StreamInfo::FilterState::StateType::Mutable, StreamInfo::FilterState::LifeSpan::Connection);
+    filter_state->setData(TunnelResponseHeaders::key(),
+                          std::make_shared<TunnelResponseHeaders>(std::move(headers)),
+                          StreamInfo::FilterState::LifeSpan::Connection);
   }
 
   void
@@ -88,14 +90,13 @@ public:
 
     filter_state->setData(TunnelResponseTrailers::key(),
                           std::make_shared<TunnelResponseTrailers>(std::move(trailers)),
-                          StreamInfo::FilterState::StateType::ReadOnly,
                           StreamInfo::FilterState::LifeSpan::Connection);
   }
 
 private:
   std::unique_ptr<Envoy::Router::HeaderParser> header_parser_;
   Formatter::FormatterPtr proxy_host_formatter_;
-  absl::optional<uint32_t> proxy_port_;
+  std::optional<uint32_t> proxy_port_;
   Formatter::FormatterPtr target_host_formatter_;
   const uint32_t target_port_;
   bool use_post_;
@@ -141,6 +142,9 @@ public:
   const Network::ResolvedUdpSocketConfig& upstreamSocketConfig() const override {
     return upstream_socket_config_;
   }
+  Network::UdpPacketWriterFactory* upstreamPacketWriterFactory() const override {
+    return upstream_packet_writer_factory_.get();
+  }
   const AccessLog::InstanceSharedPtrVector& sessionAccessLogs() const override {
     return session_access_logs_;
   }
@@ -153,7 +157,7 @@ public:
   bool flushAccessLogOnTunnelConnected() const override {
     return flush_access_log_on_tunnel_connected_;
   }
-  const absl::optional<std::chrono::milliseconds>& accessLogFlushInterval() const override {
+  const std::optional<std::chrono::milliseconds>& accessLogFlushInterval() const override {
     return access_log_flush_interval_;
   }
   Random::RandomGenerator& randomGenerator() const override { return random_generator_; }
@@ -176,9 +180,13 @@ public:
 private:
   static UdpProxyDownstreamStats generateStats(const std::string& stat_prefix,
                                                Stats::Scope& scope) {
-    const auto final_prefix = absl::StrCat("udp.", stat_prefix);
-    return {ALL_UDP_PROXY_DOWNSTREAM_STATS(POOL_COUNTER_PREFIX(scope, final_prefix),
-                                           POOL_GAUGE_PREFIX(scope, final_prefix))};
+    // udp.(<stat_prefix>.)*: the stat prefix is a tag of the stats.
+    const Stats::TagStringView tag{Envoy::Config::TagNames::get().UDP_PREFIX, stat_prefix};
+    Stats::LiteScopeHelper helper(scope, "udp",
+                                  stat_prefix.empty() ? Stats::TagStringViewSpan()
+                                                      : Stats::TagStringViewSpan{tag},
+                                  absl::StrCat("udp.", stat_prefix), /*sanitize=*/false);
+    return {ALL_UDP_PROXY_DOWNSTREAM_STATS(POOL_COUNTER(helper), POOL_GAUGE(helper))};
   }
 
   std::shared_ptr<UdpSessionFilterConfigProviderManager>
@@ -192,10 +200,11 @@ private:
   const bool use_original_src_ip_;
   const bool use_per_packet_load_balancing_;
   bool flush_access_log_on_tunnel_connected_;
-  absl::optional<std::chrono::milliseconds> access_log_flush_interval_;
+  std::optional<std::chrono::milliseconds> access_log_flush_interval_;
   std::unique_ptr<const HashPolicyImpl> hash_policy_;
   mutable UdpProxyDownstreamStats stats_;
   const Network::ResolvedUdpSocketConfig upstream_socket_config_;
+  Network::UdpPacketWriterFactoryPtr upstream_packet_writer_factory_;
   AccessLog::InstanceSharedPtrVector session_access_logs_;
   AccessLog::InstanceSharedPtrVector proxy_access_logs_;
   UdpTunnelingConfigPtr tunneling_config_;

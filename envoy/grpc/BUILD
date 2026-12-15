@@ -20,7 +20,6 @@ envoy_cc_library(
         "//envoy/tracing:tracer_interface",
         "//source/common/common:assert_lib",
         "//source/common/protobuf",
-        "@abseil-cpp//absl/types:optional",
     ],
 )
 
@@ -30,6 +29,8 @@ envoy_cc_library(
     deps = [
         ":async_client_interface",
         "//envoy/stats:stats_interface",
+        "//source/common/common:hash_lib",
+        "//source/common/protobuf:utility_lib",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
     ],
 )

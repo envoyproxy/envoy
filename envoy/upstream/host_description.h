@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <string>
@@ -24,6 +25,8 @@ class StreamInfo;
 } // namespace StreamInfo
 namespace Upstream {
 
+class HostUtility;
+
 using OrcaLoadReport = xds::data::orca::v3::OrcaLoadReport;
 
 using MetadataConstSharedPtr = std::shared_ptr<const envoy::config::core::v3::Metadata>;
@@ -35,33 +38,61 @@ using MetadataConstSharedPtr = std::shared_ptr<const envoy::config::core::v3::Me
  * envoy.api.v2.endpoint.UpstreamLocalityStats for the definitions of success/error. These are
  * latched by LoadStatsReporter interface implementations, independent of the normal stats sink
  * flushing.
-
+ *
+ * The stats are split into public and private groups. Updates to `rq_error_`,
+ * `rq_success_` and `rq_total_` must be made using helper methods in
+ * Envoy::Upstream::HostUtility, to keep track of clusters that have load to
+ * report.
  */
-#define ALL_HOST_STATS(COUNTER, GAUGE)                                                             \
+#define ALL_PUBLIC_HOST_STATS_1(COUNTER, GAUGE)                                                    \
   COUNTER(cx_connect_fail)                                                                         \
-  COUNTER(cx_total)                                                                                \
+  COUNTER(cx_total)
+
+#define ALL_PRIVATE_HOST_STATS_1(COUNTER)                                                          \
   COUNTER(rq_error)                                                                                \
-  COUNTER(rq_success)                                                                              \
+  COUNTER(rq_success)
+
+#define ALL_PUBLIC_HOST_STATS_2(COUNTER, GAUGE)                                                    \
   COUNTER(rq_timeout)                                                                              \
-  COUNTER(rq_total)                                                                                \
   GAUGE(cx_active)                                                                                 \
-  GAUGE(rq_active)
+  GAUGE(rq_active)                                                                                 \
+  GAUGE(rq_pending_active)
+
+#define ALL_PRIVATE_HOST_STATS_2(COUNTER) COUNTER(rq_total)
 
 /**
  * All per host stats defined. @see stats_macros.h
  */
 struct HostStats {
-  ALL_HOST_STATS(GENERATE_PRIMITIVE_COUNTER_STRUCT, GENERATE_PRIMITIVE_GAUGE_STRUCT);
-
-  // Provide access to name,counter pairs.
+  ALL_PUBLIC_HOST_STATS_1(GENERATE_PRIMITIVE_COUNTER_STRUCT, GENERATE_PRIMITIVE_GAUGE_STRUCT);
+  ALL_PUBLIC_HOST_STATS_2(GENERATE_PRIMITIVE_COUNTER_STRUCT, GENERATE_PRIMITIVE_GAUGE_STRUCT);
+  // Provide access to name,counter pairs, sorted by name.
   std::vector<std::pair<absl::string_view, Stats::PrimitiveCounterReference>> counters() {
-    return {ALL_HOST_STATS(PRIMITIVE_COUNTER_NAME_AND_REFERENCE, IGNORE_PRIMITIVE_GAUGE)};
+    return std::vector<std::pair<absl::string_view, Stats::PrimitiveCounterReference>>{
+        ALL_PUBLIC_HOST_STATS_1(PRIMITIVE_COUNTER_NAME_AND_REFERENCE, IGNORE_PRIMITIVE_GAUGE)
+            ALL_PRIVATE_HOST_STATS_1(PRIMITIVE_COUNTER_NAME_AND_REFERENCE) ALL_PUBLIC_HOST_STATS_2(
+                PRIMITIVE_COUNTER_NAME_AND_REFERENCE, IGNORE_PRIMITIVE_GAUGE)
+                ALL_PRIVATE_HOST_STATS_2(PRIMITIVE_COUNTER_NAME_AND_REFERENCE)};
   }
 
   // Provide access to name,gauge pairs.
   std::vector<std::pair<absl::string_view, Stats::PrimitiveGaugeReference>> gauges() {
-    return {ALL_HOST_STATS(IGNORE_PRIMITIVE_COUNTER, PRIMITIVE_GAUGE_NAME_AND_REFERENCE)};
+    return {
+        ALL_PUBLIC_HOST_STATS_1(IGNORE_PRIMITIVE_COUNTER, PRIMITIVE_GAUGE_NAME_AND_REFERENCE)
+            ALL_PUBLIC_HOST_STATS_2(IGNORE_PRIMITIVE_COUNTER, PRIMITIVE_GAUGE_NAME_AND_REFERENCE)};
   }
+
+  // Read-only accessors for private load-reporting request counters. Mutations must go through
+  // Envoy::Upstream::HostUtility so ClusterInfo::hostLoadUpdates() stays consistent.
+  const Stats::PrimitiveCounter& rqError() const { return rq_error_; }
+  const Stats::PrimitiveCounter& rqSuccess() const { return rq_success_; }
+  const Stats::PrimitiveCounter& rqTotal() const { return rq_total_; }
+
+  friend class HostUtility;
+
+private:
+  ALL_PRIVATE_HOST_STATS_1(GENERATE_PRIMITIVE_COUNTER_STRUCT);
+  ALL_PRIVATE_HOST_STATS_2(GENERATE_PRIMITIVE_COUNTER_STRUCT);
 };
 
 /**
@@ -102,16 +133,22 @@ public:
   virtual ~HostLbPolicyData() = default;
 
   /**
+   * @return true if this host data wants router ORCA callbacks.
+   */
+  virtual bool receivesOrcaLoadReport() const PURE;
+
+  /**
    * Invoked when a new orca report is received for this upstream host to
    * update the host lb policy data.
    * NOTE: this method may be called concurrently from multiple threads.
    * Please ensure that the implementation is thread-safe.
    *
    * @param report supplies the ORCA load report of this upstream host.
-   * @param stream_info supplies the downstream stream info.
+   * @param stream_info carries the downstream stream info for in-band reports and is empty for
+   *        out-of-band (OOB) reports.
    */
   virtual absl::Status onOrcaLoadReport(const OrcaLoadReport& /*report*/,
-                                        const StreamInfo::StreamInfo& /*stream_info*/) {
+                                        OptRef<const StreamInfo::StreamInfo> /*stream_info*/) {
     return absl::OkStatus();
   }
 };
@@ -146,7 +183,8 @@ public:
   virtual MetadataConstSharedPtr metadata() const PURE;
 
   /**
-   * @return the cached hash of the metadata associated with this host, or 0 if no metadata.
+   * @return the hash of the metadata associated with this host, or 0 if no metadata. The first call
+   * after the metadata is set computes the hash, and later calls return the cached value.
    */
   virtual std::size_t metadataHash() const PURE;
 
@@ -201,6 +239,15 @@ public:
    * Empty string "" indicates that hostname is not a DNS name.
    */
   virtual const std::string& hostname() const PURE;
+
+  /**
+   * @return the observability name associated with the host. Used in per-endpoint stats and other
+   * observability surfaces. This is configured with
+   * :ref:`stat_name <envoy_v3_api_field_config.endpoint.v3.Endpoint.stat_name>`. If this method
+   * returns an empty string view, then the host's address should be used as fallback for the
+   * observability name.
+   */
+  virtual absl::string_view observabilityName() const PURE;
 
   /**
    * @return the transport socket factory responsible for this host.
@@ -259,6 +306,12 @@ public:
   virtual Network::Address::InstanceConstSharedPtr healthCheckAddress() const PURE;
 
   /**
+   * @return the address used to dial ORCA out-of-band load reporting streams
+   *         (xds.service.orca.v3.OpenRcaService).
+   */
+  virtual Network::Address::InstanceConstSharedPtr orcaReportingAddress() const PURE;
+
+  /**
    * @return the priority of the host.
    */
   virtual uint32_t priority() const PURE;
@@ -272,7 +325,7 @@ public:
    * @return timestamp of when host has transitioned from unhealthy to
    *         healthy state via an active healthchecking.
    */
-  virtual absl::optional<MonotonicTime> lastHcPassTime() const PURE;
+  virtual std::optional<MonotonicTime> lastHcPassTime() const PURE;
 
   /**
    * Set the timestamp of when the host has transitioned from unhealthy to healthy state via an
@@ -294,27 +347,39 @@ public:
       Network::TransportSocketOptionsConstSharedPtr transport_socket_options = nullptr) const PURE;
 
   /**
-   * Set load balancing policy related data to the host.
+   * Add load balancing policy related data to the host.
    * NOTE: this method should only be called at main thread before the host is used
    * across worker threads.
    */
-  virtual void setLbPolicyData(HostLbPolicyDataPtr lb_policy_data) PURE;
+  virtual void addLbPolicyData(HostLbPolicyDataPtr lb_policy_data) PURE;
 
   /**
-   * Get the load balancing policy related data of the host.
-   * @return the optional reference to the load balancing policy related data of the host.
+   * @return the number of load balancing policy data entries on the host.
+   */
+  virtual size_t lbPolicyDataCount() const PURE;
+
+  /**
+   * Get a load balancing policy related data entry by index.
+   * @return the optional reference to the indexed load balancing policy related data.
    * Non-const reference is returned to allow the caller to modify the data if needed.
    * NOTE: the update to the data may be done at multiple threads concurrently and the caller
    * should ensure the thread safety of the data.
    */
-  virtual OptRef<HostLbPolicyData> lbPolicyData() const PURE;
+  virtual OptRef<HostLbPolicyData> lbPolicyDataAt(size_t index) const PURE;
 
   /**
    * Get the typed load balancing policy related data of the host.
    * @return the optional reference to the typed load balancing policy related data of the host.
    */
   template <class HostLbPolicyDataType> OptRef<HostLbPolicyDataType> typedLbPolicyData() const {
-    return makeOptRefFromPtr(dynamic_cast<HostLbPolicyDataType*>(lbPolicyData().ptr()));
+    for (size_t i = 0; i < lbPolicyDataCount(); ++i) {
+      auto data = lbPolicyDataAt(i);
+      if (auto* typed_data = dynamic_cast<HostLbPolicyDataType*>(data.ptr());
+          typed_data != nullptr) {
+        return makeOptRefFromPtr(typed_data);
+      }
+    }
+    return {};
   }
 };
 
@@ -369,6 +434,12 @@ public:
    *         transport socket resolution must be done per-connection with transport_socket_options.
    */
   virtual bool usesFilterState() const PURE;
+
+  /**
+   * @return the names of the transport socket matches configured on this matcher. The returned
+   * views point at matcher-owned storage and are valid only for the duration of this call.
+   */
+  virtual std::vector<absl::string_view> matchNames() const PURE;
 };
 
 using TransportSocketMatcherPtr = std::unique_ptr<TransportSocketMatcher>;

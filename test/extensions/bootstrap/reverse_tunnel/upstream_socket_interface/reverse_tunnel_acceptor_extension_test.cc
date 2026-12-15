@@ -2,6 +2,8 @@
 
 #include "envoy/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/v3/upstream_reverse_connection_socket_interface.pb.h"
 
+#include "source/common/common/assert.h"
+#include "source/common/network/socket_interface.h"
 #include "source/common/network/utility.h"
 #include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
 #include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/reverse_tunnel_acceptor.h"
@@ -18,6 +20,8 @@
 #include "test/test_common/registry.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 #include "fmt/format.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -26,6 +30,8 @@ using testing::_;
 using testing::NiceMock;
 using testing::Return;
 using testing::ReturnRef;
+
+using testing::HasSubstr;
 
 namespace Envoy {
 namespace Extensions {
@@ -47,8 +53,7 @@ protected:
   }
 
   void setupThreadLocalSlot() {
-    thread_local_registry_ =
-        std::make_shared<UpstreamSocketThreadLocal>(dispatcher_, extension_.get());
+    thread_local_registry_ = std::make_shared<UpstreamSocketThreadLocal>(dispatcher_, *extension_);
     tls_slot_ = ThreadLocal::TypedSlot<UpstreamSocketThreadLocal>::makeUnique(thread_local_);
     thread_local_.setDispatcher(&dispatcher_);
     tls_slot_->set([registry = thread_local_registry_](Event::Dispatcher&) { return registry; });
@@ -58,7 +63,17 @@ protected:
 
   void setupAnotherThreadLocalSlot() {
     another_thread_local_registry_ =
-        std::make_shared<UpstreamSocketThreadLocal>(another_dispatcher_, extension_.get());
+        std::make_shared<UpstreamSocketThreadLocal>(another_dispatcher_, *extension_);
+  }
+
+  ReverseTunnelAcceptor& globalAcceptor() {
+    auto* socket_if =
+        Network::socketInterface("envoy.bootstrap.reverse_tunnel.upstream_socket_interface");
+    RELEASE_ASSERT(socket_if, "");
+    auto* acceptor =
+        dynamic_cast<ReverseTunnelAcceptor*>(const_cast<Network::SocketInterface*>(socket_if));
+    RELEASE_ASSERT(acceptor, "");
+    return *acceptor;
   }
 
   void TearDown() override {
@@ -74,7 +89,7 @@ protected:
 
     auto* reporter_config = custom_config.mutable_reporter_config();
     reporter_config->set_name(MOCK_REPORTER);
-    reporter_config->mutable_typed_config()->PackFrom(Protobuf::StringValue{});
+    std::ignore = reporter_config->mutable_typed_config()->PackFrom(Protobuf::StringValue{});
 
     return custom_config;
   }
@@ -97,6 +112,7 @@ protected:
 
   NiceMock<Event::MockDispatcher> another_dispatcher_{"worker_1"};
   std::shared_ptr<UpstreamSocketThreadLocal> another_thread_local_registry_;
+  ReverseTunnelAcceptorExtension* saved_global_extension_{nullptr};
 
   // Set log level to debug for this test class.
   LogLevelSetter log_level_setter_ = LogLevelSetter(spdlog::level::debug);
@@ -116,12 +132,53 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, InitializeWithCustomStatPrefix) {
   EXPECT_EQ(extension_->statPrefix(), "reverse_connections");
 }
 
+TEST_F(ReverseTunnelAcceptorExtensionTest, IdleCloseCountersCreatedAtZero) {
+  envoy::extensions::bootstrap::reverse_tunnel::upstream_socket_interface::v3::
+      UpstreamReverseConnectionSocketInterface empty_config;
+  auto default_prefix_extension =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, empty_config);
+
+  // The names operators read, spelled out rather than built from the close reason constants.
+  std::vector<std::string> expected;
+  for (absl::string_view prefix : {"reverse_connections", "reverse_tunnel_acceptor"}) {
+    for (absl::string_view reason :
+         {"idle_peer_close", "idle_read_error", "idle_ping_write_failure", "idle_ping_timeout",
+          "idle_unexpected_data"}) {
+      expected.push_back(absl::StrCat("test_scope.", prefix, ".idle_close.", reason));
+    }
+  }
+
+  std::vector<std::string> idle_close_counters;
+  for (const auto& counter : stats_store_.counters()) {
+    if (absl::StrContains(counter->name(), ".idle_close.")) {
+      idle_close_counters.push_back(counter->name());
+      EXPECT_EQ(counter->value(), 0) << counter->name();
+    }
+  }
+  EXPECT_THAT(idle_close_counters, testing::UnorderedElementsAreArray(expected));
+}
+
 TEST_F(ReverseTunnelAcceptorExtensionTest, GetStatsScope) {
   EXPECT_EQ(&extension_->getStatsScope(), stats_scope_.get());
 }
 
 TEST_F(ReverseTunnelAcceptorExtensionTest, OnWorkerThreadInitialized) {
   extension_->onWorkerThreadInitialized();
+  auto* registry = extension_->getLocalRegistry();
+  EXPECT_NE(registry, nullptr);
+
+  extension_->onServerInitialized(server_);
+  EXPECT_EQ(extension_->getLocalRegistry(), registry);
+  EXPECT_EQ(socket_interface_->getExtension(), extension_.get());
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, DestructorClearsSocketInterfaceExtension) {
+  auto socket_interface = std::make_unique<ReverseTunnelAcceptor>(context_);
+  auto extension =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface, context_, config_);
+  EXPECT_EQ(socket_interface->getExtension(), extension.get());
+  extension.reset();
+  EXPECT_EQ(socket_interface->getExtension(), nullptr);
 }
 
 TEST_F(ReverseTunnelAcceptorExtensionTest, OnServerInitializedSetsExtensionReference) {
@@ -166,7 +223,7 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, GetPerWorkerStatMapSingleThread) {
   EXPECT_EQ(stat_map["test_scope.reverse_connections.worker_0.cluster.cluster2"], 2);
 
   for (const auto& [stat_name, value] : stat_map) {
-    EXPECT_TRUE(stat_name.find("worker_0") != std::string::npos);
+    EXPECT_THAT(stat_name, HasSubstr("worker_0"));
   }
 
   extension_->updateConnectionStats("node1", "cluster1", true, false);
@@ -206,7 +263,7 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, UpdateConnectionStatsWithDetailedStat
 
   // Set up thread local slot so aggregate metrics can be initialized.
   auto no_stats_registry =
-      std::make_shared<UpstreamSocketThreadLocal>(dispatcher_, no_stats_extension.get());
+      std::make_shared<UpstreamSocketThreadLocal>(dispatcher_, *no_stats_extension);
   auto no_stats_tls_slot =
       ThreadLocal::TypedSlot<UpstreamSocketThreadLocal>::makeUnique(thread_local_);
   thread_local_.setDispatcher(&dispatcher_);
@@ -464,9 +521,9 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, CreateEmptyConfigProto) {
   auto proto = socket_interface_->createEmptyConfigProto();
   EXPECT_NE(proto, nullptr);
 
-  auto* typed_proto =
-      dynamic_cast<envoy::extensions::bootstrap::reverse_tunnel::upstream_socket_interface::v3::
-                       UpstreamReverseConnectionSocketInterface*>(proto.get());
+  auto* typed_proto = Protobuf::DynamicCastMessage<
+      envoy::extensions::bootstrap::reverse_tunnel::upstream_socket_interface::v3::
+          UpstreamReverseConnectionSocketInterface>(proto.get());
   EXPECT_NE(typed_proto, nullptr);
 }
 
@@ -476,7 +533,7 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, MissThresholdOneMarksDeadOnFirstInval
       UpstreamReverseConnectionSocketInterface cfg;
   cfg.set_stat_prefix("test_prefix");
   cfg.mutable_ping_failure_threshold()->set_value(1);
-  extension_.reset(new ReverseTunnelAcceptorExtension(*socket_interface_, context_, cfg));
+  extension_ = std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, cfg);
 
   // Provide dispatcher to thread local and set expectations for timers/file events.
   thread_local_.setDispatcher(&dispatcher_);
@@ -516,16 +573,201 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, MissThresholdOneMarksDeadOnFirstInval
   NiceMock<Network::MockIoHandle> mock_read_handle;
   EXPECT_CALL(mock_read_handle, fdDoNotUse()).WillRepeatedly(testing::Return(123));
   EXPECT_CALL(mock_read_handle, read(testing::_, testing::_))
-      .WillOnce(testing::Invoke([](Buffer::Instance& buffer, absl::optional<uint64_t>) {
+      .WillOnce([](Buffer::Instance& buffer, std::optional<uint64_t>) {
         buffer.add("XXXXX"); // 5 bytes, not RPING
         return Api::IoCallUint64Result{5, Api::IoError::none()};
-      }));
+      });
 
   socket_manager->onPingResponse(mock_read_handle);
 
   // With threshold=1, the socket should be marked dead immediately.
   auto retrieved = socket_manager->getConnectionSocket(node_id);
   EXPECT_EQ(retrieved, nullptr);
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeFollowsTheIdlePool) {
+  thread_local_.setDispatcher(&dispatcher_);
+  EXPECT_CALL(dispatcher_, createTimer_(_))
+      .WillRepeatedly(testing::ReturnNew<NiceMock<Event::MockTimer>>());
+  EXPECT_CALL(dispatcher_, createFileEvent_(_, _, _, _))
+      .WillRepeatedly(testing::ReturnNew<NiceMock<Event::MockFileEvent>>());
+  setupThreadLocalSlot();
+  auto* socket_manager = extension_->getLocalRegistry()->socketManager();
+  const auto add_socket = [socket_manager](int fd, const std::string& cluster,
+                                           const std::string& node = "n1",
+                                           const std::string& tenant = "") {
+    auto socket = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
+    auto io_handle = std::make_unique<NiceMock<Network::MockIoHandle>>();
+    EXPECT_CALL(*io_handle, fdDoNotUse()).WillRepeatedly(testing::Return(fd));
+    EXPECT_CALL(*socket, ioHandle()).WillRepeatedly(testing::ReturnRef(*io_handle));
+    socket->io_handle_ = std::move(io_handle);
+    socket->connection_info_provider_->setLocalAddress(
+        Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 10000));
+    socket->connection_info_provider_->setRemoteAddress(
+        Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 10000 + fd));
+    socket_manager->addConnectionSocket(node, cluster, std::move(socket), std::chrono::seconds(30),
+                                        false /* rebalanced */, tenant);
+  };
+  const auto idle_gauge = [this](const std::string& cluster) {
+    return TestUtility::findGauge(
+        stats_store_, "test_scope.reverse_connections.worker_0.idle.cluster." + cluster);
+  };
+  const auto idle = [&](const std::string& cluster) { return idle_gauge(cluster)->value(); };
+
+  // Node n1 registers its first socket under c1, then one under c2. Requests for c1 reach all of
+  // n1's sockets and requests for c2 reach none, so every socket counts under c1.
+  add_socket(201, "c1");
+  add_socket(202, "c2");
+  add_socket(203, "c1");
+  add_socket(204, "c1");
+  EXPECT_EQ(idle("c1"), 4);
+  EXPECT_EQ(idle_gauge("c2"), nullptr);
+
+  // A request takes the oldest idle socket, 201, then 202.
+  ASSERT_NE(socket_manager->getConnectionSocket("n1"), nullptr);
+  EXPECT_EQ(idle("c1"), 3);
+  ASSERT_NE(socket_manager->getConnectionSocket("n1"), nullptr);
+  EXPECT_EQ(idle("c1"), 2);
+
+  // An idle socket dies.
+  socket_manager->markSocketDead(203);
+  EXPECT_EQ(idle("c1"), 1);
+
+  // The taken socket closing leaves the idle count alone.
+  socket_manager->markSocketDead(201);
+  EXPECT_EQ(idle("c1"), 1);
+
+  // The last idle socket dying leaves the gauge at 0.
+  socket_manager->markSocketDead(204);
+  EXPECT_EQ(idle("c1"), 0);
+
+  // An idle socket registered under c2 dies, and its count leaves c1.
+  add_socket(205, "c2");
+  EXPECT_EQ(idle("c1"), 1);
+  socket_manager->markSocketDead(205);
+  EXPECT_EQ(idle("c1"), 0);
+  EXPECT_EQ(idle_gauge("c2"), nullptr);
+}
+
+// A skip_detailed_stats socket never touches the per-cluster idle gauge, so ephemeral nodes do
+// not create one gauge each, and a mixed node's count covers only its normal sockets.
+TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeSkipsSkipDetailedStatsSockets) {
+  thread_local_.setDispatcher(&dispatcher_);
+  EXPECT_CALL(dispatcher_, createTimer_(_))
+      .WillRepeatedly(testing::ReturnNew<NiceMock<Event::MockTimer>>());
+  EXPECT_CALL(dispatcher_, createFileEvent_(_, _, _, _))
+      .WillRepeatedly(testing::ReturnNew<NiceMock<Event::MockFileEvent>>());
+  setupThreadLocalSlot();
+  auto* socket_manager = extension_->getLocalRegistry()->socketManager();
+  const auto add_socket = [socket_manager](int fd, const std::string& node, bool skip) {
+    auto socket = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
+    auto io_handle = std::make_unique<NiceMock<Network::MockIoHandle>>();
+    EXPECT_CALL(*io_handle, fdDoNotUse()).WillRepeatedly(testing::Return(fd));
+    EXPECT_CALL(*socket, ioHandle()).WillRepeatedly(testing::ReturnRef(*io_handle));
+    socket->io_handle_ = std::move(io_handle);
+    socket->connection_info_provider_->setLocalAddress(
+        Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 10000));
+    socket->connection_info_provider_->setRemoteAddress(
+        Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 10000 + fd));
+    socket_manager->addConnectionSocket(node, node, std::move(socket), std::chrono::seconds(30),
+                                        true /* rebalanced */, "", "", "",
+                                        false /* counted_for_rebalancing */, skip);
+  };
+  const auto idle_gauge = [this](const std::string& cluster) {
+    return TestUtility::findGauge(
+        stats_store_, "test_scope.reverse_connections.worker_0.idle.cluster." + cluster);
+  };
+
+  add_socket(301, "eph", true);
+  add_socket(302, "eph", true);
+  EXPECT_EQ(idle_gauge("eph"), nullptr);
+  ASSERT_NE(socket_manager->getConnectionSocket("eph"), nullptr);
+  socket_manager->markSocketDead(302);
+  socket_manager->markSocketDead(301);
+  EXPECT_EQ(idle_gauge("eph"), nullptr);
+
+  add_socket(311, "mixed", true);
+  add_socket(312, "mixed", false);
+  add_socket(313, "mixed", true);
+  EXPECT_EQ(idle_gauge("mixed")->value(), 1);
+  // Taking or killing a skip socket leaves the normal socket's count at 1.
+  ASSERT_NE(socket_manager->getConnectionSocket("mixed"), nullptr);
+  EXPECT_EQ(idle_gauge("mixed")->value(), 1);
+  socket_manager->markSocketDead(313);
+  EXPECT_EQ(idle_gauge("mixed")->value(), 1);
+  ASSERT_NE(socket_manager->getConnectionSocket("mixed"), nullptr);
+  EXPECT_EQ(idle_gauge("mixed")->value(), 0);
+  socket_manager->markSocketDead(311);
+  socket_manager->markSocketDead(312);
+  EXPECT_EQ(idle_gauge("mixed")->value(), 0);
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeSumsTenantsOfACluster) {
+  thread_local_.setDispatcher(&dispatcher_);
+  EXPECT_CALL(dispatcher_, createTimer_(_))
+      .WillRepeatedly(testing::ReturnNew<NiceMock<Event::MockTimer>>());
+  EXPECT_CALL(dispatcher_, createFileEvent_(_, _, _, _))
+      .WillRepeatedly(testing::ReturnNew<NiceMock<Event::MockFileEvent>>());
+  setupThreadLocalSlot();
+  auto* socket_manager = extension_->getLocalRegistry()->socketManager();
+  socket_manager->setTenantIsolationEnabled(true);
+  const auto add_socket = [socket_manager](int fd, const std::string& tenant) {
+    auto socket = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
+    auto io_handle = std::make_unique<NiceMock<Network::MockIoHandle>>();
+    EXPECT_CALL(*io_handle, fdDoNotUse()).WillRepeatedly(testing::Return(fd));
+    EXPECT_CALL(*socket, ioHandle()).WillRepeatedly(testing::ReturnRef(*io_handle));
+    socket->io_handle_ = std::move(io_handle);
+    socket->connection_info_provider_->setLocalAddress(
+        Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 10000));
+    socket->connection_info_provider_->setRemoteAddress(
+        Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 10000 + fd));
+    socket_manager->addConnectionSocket("n1", "c1", std::move(socket), std::chrono::seconds(30),
+                                        false /* rebalanced */, tenant);
+  };
+  const auto idle = [this]() {
+    return TestUtility::findGauge(stats_store_,
+                                  "test_scope.reverse_connections.worker_0.idle.cluster.c1")
+        ->value();
+  };
+
+  // The same node and cluster under two tenants: one gauge for the cluster counts both.
+  add_socket(301, "t1");
+  add_socket(302, "t2");
+  EXPECT_EQ(idle(), 2);
+
+  // A request takes only its own tenant's socket.
+  const std::string t1_node = ReverseConnectionUtility::buildTenantScopedIdentifier("t1", "n1");
+  ASSERT_NE(socket_manager->getConnectionSocket(t1_node), nullptr);
+  EXPECT_EQ(idle(), 1);
+  EXPECT_EQ(socket_manager->getConnectionSocket(t1_node), nullptr);
+  EXPECT_EQ(idle(), 1);
+
+  // The other tenant's idle socket, its node's last, dies.
+  socket_manager->markSocketDead(302);
+  EXPECT_EQ(idle(), 0);
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeNeedsDetailedStats) {
+  envoy::extensions::bootstrap::reverse_tunnel::upstream_socket_interface::v3::
+      UpstreamReverseConnectionSocketInterface no_stats_config;
+  no_stats_config.set_stat_prefix("reverse_connections");
+  no_stats_config.set_enable_detailed_stats(false);
+  auto no_stats_extension = std::make_unique<ReverseTunnelAcceptorExtension>(
+      *socket_interface_, context_, no_stats_config);
+  auto no_stats_registry =
+      std::make_shared<UpstreamSocketThreadLocal>(dispatcher_, *no_stats_extension);
+  auto no_stats_tls_slot =
+      ThreadLocal::TypedSlot<UpstreamSocketThreadLocal>::makeUnique(thread_local_);
+  thread_local_.setDispatcher(&dispatcher_);
+  no_stats_tls_slot->set([registry = no_stats_registry](Event::Dispatcher&) { return registry; });
+  no_stats_extension->setTestOnlyTLSRegistry(std::move(no_stats_tls_slot));
+
+  no_stats_extension->updateIdleSocketStats("c1", true /* increment */);
+
+  EXPECT_EQ(TestUtility::findGauge(stats_store_,
+                                   "test_scope.reverse_connections.worker_0.idle.cluster.c1"),
+            nullptr);
+  EXPECT_TRUE(no_stats_registry->idle_socket_gauges_.empty());
 }
 
 TEST_F(ReverseTunnelAcceptorExtensionTest, PingFailureThresholdConfiguration) {
@@ -579,11 +821,11 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, InitializeWithReporterConfig) {
   EXPECT_CALL(context_, messageValidationVisitor())
       .WillRepeatedly(ReturnRef(ProtobufMessage::getStrictValidationVisitor()));
 
-  EXPECT_CALL(reporter_factory, createReporter()).WillOnce(Invoke([]() {
+  EXPECT_CALL(reporter_factory, createReporter()).WillOnce([]() {
     auto reporter = std::make_unique<NiceMock<MockReverseTunnelReporter>>();
     EXPECT_CALL(*reporter, onServerInitialized());
     return reporter;
-  }));
+  });
 
   extension_ =
       std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config);
@@ -614,18 +856,19 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, ValidateConnectionReporting) {
 
   EXPECT_CALL(reporter_factory, createReporter())
       .Times(1)
-      .WillOnce(Invoke([&node_id, &cluster_id, &tenant_id]() {
+      .WillOnce([&node_id, &cluster_id, &tenant_id]() {
         auto reporter = std::make_unique<NiceMock<MockReverseTunnelReporter>>();
 
-        EXPECT_CALL(*reporter, reportConnectionEvent(testing::Eq(node_id), testing::Eq(cluster_id),
-                                                     testing::Eq(tenant_id)));
+        EXPECT_CALL(*reporter,
+                    reportConnectionEvent(testing::Eq(node_id), testing::Eq(cluster_id),
+                                          testing::Eq(tenant_id), testing::_, testing::Eq(200)));
 
         return reporter;
-      }));
+      });
 
   extension_ =
       std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config);
-  extension_->reportConnection(node_id, cluster_id, tenant_id);
+  extension_->reportConnection(node_id, cluster_id, tenant_id, 0, 200);
 }
 
 TEST_F(ReverseTunnelAcceptorExtensionTest, ValidateDisconnectionReporting) {
@@ -641,20 +884,51 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, ValidateDisconnectionReporting) {
   EXPECT_CALL(context_, messageValidationVisitor())
       .WillRepeatedly(ReturnRef(ProtobufMessage::getStrictValidationVisitor()));
 
-  EXPECT_CALL(reporter_factory, createReporter())
-      .Times(1)
-      .WillOnce(Invoke([&node_id, &cluster_id]() {
-        auto reporter = std::make_unique<NiceMock<MockReverseTunnelReporter>>();
+  EXPECT_CALL(reporter_factory, createReporter()).WillOnce([&node_id, &cluster_id]() {
+    auto reporter = std::make_unique<NiceMock<MockReverseTunnelReporter>>();
 
-        EXPECT_CALL(*reporter,
-                    reportDisconnectionEvent(testing::Eq(node_id), testing::Eq(cluster_id)));
+    EXPECT_CALL(*reporter, reportDisconnectionEvent(testing::Eq(node_id), testing::Eq(cluster_id),
+                                                    testing::Eq(123)));
 
-        return reporter;
-      }));
+    return reporter;
+  });
 
   extension_ =
       std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config);
-  extension_->reportDisconnection(node_id, cluster_id);
+  extension_->reportDisconnection(node_id, cluster_id, 123);
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, ValidateGoAwayReporting) {
+  auto config = getConfigWithReporter();
+
+  std::string node_id = "node";
+  std::string cluster_id = "cluster";
+
+  NiceMock<MockReporterFactory> reporter_factory;
+
+  Registry::InjectFactory<ReverseTunnelReporterFactory> reporter_injector(reporter_factory);
+
+  EXPECT_CALL(context_, messageValidationVisitor())
+      .WillRepeatedly(ReturnRef(ProtobufMessage::getStrictValidationVisitor()));
+
+  EXPECT_CALL(reporter_factory, createReporter()).WillOnce([&node_id, &cluster_id]() {
+    auto reporter = std::make_unique<NiceMock<MockReverseTunnelReporter>>();
+
+    EXPECT_CALL(*reporter,
+                reportGoAwayEvent(testing::Eq(node_id), testing::Eq(cluster_id), testing::Eq(123)));
+
+    return reporter;
+  });
+
+  extension_ =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config);
+  extension_->reportGoAway(node_id, cluster_id, 123);
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, ReportGoAwayWithoutReporter) {
+  extension_ =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config_);
+  extension_->reportGoAway("node", "cluster", 123);
 }
 
 // Helper function to get aggregate metric values from stats store.
@@ -816,13 +1090,234 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, ExtensionTenantIsolationPropagatedToS
   extension_ =
       std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config_);
 
-  extension_->onServerInitialized(server_);
+  extension_->onWorkerThreadInitialized();
 
   auto* registry = extension_->getLocalRegistry();
   ASSERT_NE(registry, nullptr);
   auto* socket_manager = registry->socketManager();
   ASSERT_NE(socket_manager, nullptr);
   EXPECT_TRUE(socket_manager->tenantIsolationEnabled());
+}
+
+// reachableTunnels() reconstructs the (tenant, cluster, node, count) tuples from the composite
+// gauges, aggregated across workers.
+TEST_F(ReverseTunnelAcceptorExtensionTest, ReachableTunnels) {
+  setupThreadLocalSlot();
+
+  extension_->updateConnectionStats("node1", "cluster1", true, false);
+  extension_->updateConnectionStats("node1", "cluster1", true, false);
+  extension_->updateConnectionStats("node2", "cluster2", true, false);
+
+  auto tunnels = extension_->reachableTunnels();
+  ASSERT_EQ(2, tunnels.size());
+
+  absl::flat_hash_map<std::string, ReverseTunnelAcceptorExtension::ReachableTunnel> by_node;
+  for (const auto& tunnel : tunnels) {
+    by_node[tunnel.node_id] = tunnel;
+  }
+
+  ASSERT_TRUE(by_node.contains("node1"));
+  EXPECT_EQ("cluster1", by_node["node1"].cluster_id);
+  EXPECT_EQ(2, by_node["node1"].connection_count);
+
+  ASSERT_TRUE(by_node.contains("node2"));
+  EXPECT_EQ("cluster2", by_node["node2"].cluster_id);
+  EXPECT_EQ(1, by_node["node2"].connection_count);
+}
+
+// A tunnel whose connection count drops to zero is no longer reported.
+TEST_F(ReverseTunnelAcceptorExtensionTest, ReachableTunnelsRemovedAtZero) {
+  setupThreadLocalSlot();
+
+  extension_->updateConnectionStats("node1", "cluster1", true, false);
+  EXPECT_EQ(1, extension_->reachableTunnels().size());
+
+  extension_->updateConnectionStats("node1", "cluster1", false, false);
+  EXPECT_TRUE(extension_->reachableTunnels().empty());
+}
+
+// With tenant isolation, the reported node id is the tenant-scoped identifier (the host key).
+TEST_F(ReverseTunnelAcceptorExtensionTest, ReachableTunnelsTenantScoped) {
+  setupThreadLocalSlot();
+
+  const std::string node_id =
+      ReverseConnection::ReverseConnectionUtility::buildTenantScopedIdentifier("tenant-a", "node1");
+  const std::string cluster_id =
+      ReverseConnection::ReverseConnectionUtility::buildTenantScopedIdentifier("tenant-a",
+                                                                               "cluster1");
+  extension_->updateConnectionStats(node_id, cluster_id, true, true);
+
+  auto tunnels = extension_->reachableTunnels();
+  ASSERT_EQ(1, tunnels.size());
+  EXPECT_EQ("tenant-a:node1", tunnels[0].node_id);
+  EXPECT_EQ("tenant-a:cluster1", tunnels[0].cluster_id);
+  EXPECT_EQ(1, tunnels[0].connection_count);
+}
+
+// reachableTunnels() returns nothing when detailed stats are disabled (no composite gauges exist).
+TEST_F(ReverseTunnelAcceptorExtensionTest, ReachableTunnelsEmptyWithoutDetailedStats) {
+  envoy::extensions::bootstrap::reverse_tunnel::upstream_socket_interface::v3::
+      UpstreamReverseConnectionSocketInterface no_stats_config;
+  no_stats_config.set_stat_prefix("reverse_connections");
+  no_stats_config.set_enable_detailed_stats(false);
+  auto no_stats_extension = std::make_unique<ReverseTunnelAcceptorExtension>(
+      *socket_interface_, context_, no_stats_config);
+
+  no_stats_extension->updateConnectionStats("node1", "cluster1", true, false);
+  EXPECT_TRUE(no_stats_extension->reachableTunnels().empty());
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, HistogramsCreatedInTLS) {
+  setupThreadLocalSlot();
+
+  auto* registry = extension_->getLocalRegistry();
+  ASSERT_NE(registry, nullptr);
+
+  EXPECT_NE(registry->cx_upgrade_time_, nullptr);
+  EXPECT_NE(registry->cx_idle_expire_time_, nullptr);
+  EXPECT_NE(registry->cx_post_upgrade_lifetime_, nullptr);
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, UpdateUpgradeTimeRecordsCorrectValue) {
+  setupThreadLocalSlot();
+
+  NiceMock<Stats::MockHistogram> mock_histogram;
+  auto* registry = extension_->getLocalRegistry();
+  ASSERT_NE(registry, nullptr);
+  registry->cx_upgrade_time_ = &mock_histogram;
+
+  MonotonicTime start(std::chrono::milliseconds(100));
+  MonotonicTime end(std::chrono::milliseconds(200));
+
+  EXPECT_CALL(mock_histogram, recordValue(100));
+  extension_->updateUpgradeTime(start, end);
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, UpdateIdleExpireTimeRecordsCorrectValue) {
+  setupThreadLocalSlot();
+
+  NiceMock<Stats::MockHistogram> mock_histogram;
+  auto* registry = extension_->getLocalRegistry();
+  ASSERT_NE(registry, nullptr);
+  registry->cx_idle_expire_time_ = &mock_histogram;
+
+  MonotonicTime start(std::chrono::milliseconds(100));
+  MonotonicTime end(std::chrono::milliseconds(350));
+
+  EXPECT_CALL(mock_histogram, recordValue(250));
+  extension_->updateIdleExpireTime(start, end);
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, UpdateMethodsNoOpWithoutTLS) {
+  MonotonicTime start(std::chrono::milliseconds(0));
+  MonotonicTime end(std::chrono::milliseconds(100));
+
+  extension_->updateUpgradeTime(start, end);
+  extension_->updateIdleExpireTime(start, end);
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, GetThreadLocalSocketManagerReturnsNullWithoutTls) {
+  EXPECT_EQ(nullptr, ReverseTunnelAcceptorExtension::getThreadLocalSocketManager());
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, GetThreadLocalSocketManagerReturnsNullWithoutExtension) {
+  saved_global_extension_ = globalAcceptor().extension_;
+  globalAcceptor().extension_ = nullptr;
+  EXPECT_EQ(nullptr, ReverseTunnelAcceptorExtension::getThreadLocalSocketManager());
+  globalAcceptor().extension_ = saved_global_extension_;
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, GetThreadLocalSocketManagerReturnsManagerWhenWired) {
+  saved_global_extension_ = globalAcceptor().extension_;
+  globalAcceptor().extension_ = extension_.get();
+  setupThreadLocalSlot();
+  EXPECT_EQ(thread_local_registry_->socketManager(),
+            ReverseTunnelAcceptorExtension::getThreadLocalSocketManager());
+  globalAcceptor().extension_ = saved_global_extension_;
+}
+
+namespace {
+
+constexpr absl::string_view kUpstreamSocketInterfaceName =
+    "envoy.bootstrap.reverse_tunnel.upstream_socket_interface";
+
+class NonSocketInterfaceFactory : public Server::Configuration::BootstrapExtensionFactory {
+public:
+  std::string name() const override { return std::string(kUpstreamSocketInterfaceName); }
+  Server::BootstrapExtensionCreationResult
+  createBootstrapExtension(const Protobuf::Message&,
+                           Server::Configuration::ServerFactoryContext&) override {
+    return nullptr;
+  }
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::Struct>();
+  }
+};
+
+class NonAcceptorSocketInterface : public Network::SocketInterfaceBase {
+public:
+  std::string name() const override { return std::string(kUpstreamSocketInterfaceName); }
+  Network::IoHandlePtr socket(Network::Socket::Type, Network::Address::Type,
+                              Network::Address::IpVersion, bool,
+                              const Network::SocketCreationOptions&) const override {
+    return nullptr;
+  }
+  Network::IoHandlePtr socket(Network::Socket::Type, const Network::Address::InstanceConstSharedPtr,
+                              const Network::SocketCreationOptions&) const override {
+    return nullptr;
+  }
+  bool ipFamilySupported(int) override { return false; }
+  Server::BootstrapExtensionCreationResult
+  createBootstrapExtension(const Protobuf::Message&,
+                           Server::Configuration::ServerFactoryContext&) override {
+    return nullptr;
+  }
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::Struct>();
+  }
+};
+
+} // namespace
+
+TEST(GetThreadLocalSocketManager, ReturnsNullWhenInterfaceMissing) {
+  NonSocketInterfaceFactory factory;
+  Registry::InjectFactory<Server::Configuration::BootstrapExtensionFactory> inject(factory);
+  EXPECT_EQ(nullptr, ReverseTunnelAcceptorExtension::getThreadLocalSocketManager());
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, UpdateConnectionStatsHonorsEmitDetailedStatsFalse) {
+  setupThreadLocalSlot();
+
+  // Normal cluster emits detailed per-node/per-cluster gauges.
+  extension_->updateConnectionStats("cluster-node", "cluster-a", true, false, true);
+  // Ephemeral node skips detailed gauges while still updating per-worker aggregate totals.
+  extension_->updateConnectionStats("eph-node", "eph-node", true, false, false);
+
+  auto find_gauge = [&](const std::string& suffix) -> Stats::GaugeOptConstRef {
+    for (const auto& gauge : stats_store_.gauges()) {
+      if (gauge->name().find(suffix) != std::string::npos) {
+        return *gauge;
+      }
+    }
+    return std::nullopt;
+  };
+
+  ASSERT_TRUE(find_gauge("reverse_connections.nodes.cluster-node").has_value());
+  EXPECT_EQ(find_gauge("reverse_connections.nodes.cluster-node")->value(), 1);
+  EXPECT_FALSE(find_gauge("eph-node").has_value());
+  EXPECT_EQ(thread_local_registry_->total_nodes_gauge_->value(), 2);
+  EXPECT_EQ(thread_local_registry_->total_clusters_gauge_->value(), 2);
+
+  extension_->updateConnectionStats("eph-node", "eph-node", false, false, false);
+  EXPECT_FALSE(find_gauge("eph-node").has_value());
+  EXPECT_EQ(thread_local_registry_->total_nodes_gauge_->value(), 1);
+  EXPECT_EQ(thread_local_registry_->total_clusters_gauge_->value(), 1);
+}
+
+TEST(GetThreadLocalSocketManager, ReturnsNullWhenFactoryIsNotAcceptor) {
+  NonAcceptorSocketInterface factory;
+  Registry::InjectFactory<Server::Configuration::BootstrapExtensionFactory> inject(factory);
+  EXPECT_EQ(nullptr, ReverseTunnelAcceptorExtension::getThreadLocalSocketManager());
 }
 
 } // namespace ReverseConnection

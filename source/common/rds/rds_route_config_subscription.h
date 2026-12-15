@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "envoy/config/core/v3/config_source.pb.h"
@@ -10,13 +11,13 @@
 #include "envoy/server/factory_context.h"
 #include "envoy/stats/scope.h"
 
+#include "source/common/common/callback_impl.h"
+#include "source/common/config/worker_config_update_tracker.h"
 #include "source/common/grpc/common.h"
 #include "source/common/init/manager_impl.h"
 #include "source/common/init/target_impl.h"
 #include "source/common/init/watcher_impl.h"
 #include "source/common/rds/route_config_provider_manager.h"
-
-#include "absl/types/optional.h"
 
 namespace Envoy {
 namespace Rds {
@@ -26,6 +27,7 @@ namespace Rds {
  */
 #define ALL_RDS_STATS(COUNTER, GAUGE)                                                              \
   COUNTER(config_reload)                                                                           \
+  COUNTER(config_reload_worker_complete)                                                           \
   COUNTER(update_empty)                                                                            \
   GAUGE(config_reload_time_ms, NeverImport)
 
@@ -41,6 +43,7 @@ struct RdsStats {
  * RDS config providers.
  */
 class RdsRouteConfigSubscription : Envoy::Config::SubscriptionCallbacks,
+                                   RouteConfigUpdateObserver,
                                    protected Logger::Loggable<Logger::Id::rds> {
 public:
   static absl::StatusOr<std::unique_ptr<RdsRouteConfigSubscription>>
@@ -59,6 +62,20 @@ public:
   RouteConfigUpdatePtr& routeConfigUpdate() { return config_update_info_; }
 
   const Init::Target& initTarget() { return parent_init_target_; }
+
+  /**
+   * Registers a callback for a delta xDS update that removes this
+   * subscription's RouteConfiguration. Nothing is published on removal: the
+   * configuration a provider already holds stays in place, since a listener
+   * cannot run without a route table. The callback lets an owner that can live
+   * without one, such as a scoped-RDS scope whose route table was fetched on
+   * demand, drop the provider and fetch the configuration again when it is next
+   * needed. Without a callback a removal is ignored, as before.
+   */
+  ABSL_MUST_USE_RESULT Envoy::Common::CallbackHandlePtr
+  addRemovalCallback(std::function<absl::Status()> callback) {
+    return removal_callback_manager_.add(callback);
+  }
 
 protected:
   RdsRouteConfigSubscription(RouteConfigUpdatePtr&& config_update,
@@ -83,10 +100,20 @@ private:
   void onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason reason,
                             const EnvoyException*) override;
 
-  virtual absl::Status beforeProviderUpdate(std::unique_ptr<Init::ManagerImpl>&,
-                                            std::unique_ptr<Cleanup>&) {
-    return absl::OkStatus();
-  }
+  // Rds::RouteConfigUpdateObserver
+  // Called by the receiver when the route configuration that it built is warmed up. Publishes the
+  // new route configuration and signals that this subscription is ready.
+  void onConfigWarmed() override;
+
+  // Hooks that a derived subscription uses to react to a warmed up route configuration being
+  // published.
+  //
+  // NOTE: a non-OK status returned by either hook does NOT affect xDS configuration loading. By
+  // the time these run the route configuration has been warmed up and is published regardless, and
+  // the call is not necessarily on the xDS update call stack - an update that warms up
+  // asynchronously completes long after the xDS response was accepted - so there is nothing left
+  // to reject. A failure is only logged as a warning.
+  virtual absl::Status beforeProviderUpdate() { return absl::OkStatus(); }
   virtual absl::Status afterProviderUpdate() { return absl::OkStatus(); }
 
 protected:
@@ -112,6 +139,8 @@ protected:
   RouteConfigProvider* route_config_provider_{nullptr};
   RouteConfigUpdatePtr config_update_info_;
   Envoy::Config::OpaqueResourceDecoderSharedPtr resource_decoder_;
+  Envoy::Common::CallbackManager<absl::Status> removal_callback_manager_;
+  Envoy::Config::WorkerConfigUpdateTrackerPtr worker_config_update_tracker_;
 };
 
 using RdsRouteConfigSubscriptionSharedPtr = std::shared_ptr<RdsRouteConfigSubscription>;

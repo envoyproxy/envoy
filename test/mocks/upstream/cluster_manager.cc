@@ -28,10 +28,16 @@ MockClusterManager::MockClusterManager()
   ON_CALL(*this, subscriptionFactory()).WillByDefault(ReturnRef(subscription_factory_));
   ON_CALL(*this, allocateOdCdsApi(_, _, _, _))
       .WillByDefault(
-          Invoke([](OdCdsCreationFunction, const envoy::config::core::v3::ConfigSource&,
-                    OptRef<xds::core::v3::ResourceLocator>,
-                    ProtobufMessage::ValidationVisitor&) { return MockOdCdsApiHandle::create(); }));
+          [](OdCdsCreationFunction, const envoy::config::core::v3::ConfigSource&,
+             OptRef<xds::core::v3::ResourceLocator>,
+             ProtobufMessage::ValidationVisitor&) { return MockOdCdsApiHandle::create(); });
   ON_CALL(*this, addOrUpdateCluster(_, _, _)).WillByDefault(Return(false));
+  ON_CALL(*this, forEachActiveCluster(_))
+      .WillByDefault([this](std::function<void(const Cluster&)> cb) {
+        for (const auto& [unused_name, cluster_ref] : clusters().active_clusters_) {
+          cb(cluster_ref.get());
+        }
+      });
   ON_CALL(*this, hasActiveClusters()).WillByDefault(Return(false));
 }
 
@@ -56,28 +62,32 @@ void MockClusterManager::initializeClusters(const std::vector<std::string>& acti
   }
 
   ON_CALL(*this, clusters()).WillByDefault(Return(info_map));
+  ON_CALL(*this, forEachActiveCluster(_))
+      .WillByDefault([this](std::function<void(const Cluster&)> cb) {
+        for (const auto& [unused_name, cluster] : active_clusters_) {
+          cb(*cluster);
+        }
+      });
   ON_CALL(*this, getActiveCluster(_))
-      .WillByDefault(Invoke([this](const std::string& cluster_name) -> OptRef<const Cluster> {
+      .WillByDefault([this](absl::string_view cluster_name) -> OptRef<const Cluster> {
         if (const auto& it = active_clusters_.find(cluster_name); it != active_clusters_.end()) {
           return *it->second;
         }
-        return absl::nullopt;
-      }));
+        return std::nullopt;
+      });
   ON_CALL(*this, getActiveOrWarmingCluster(_))
-      .WillByDefault(Invoke([this](const std::string& cluster_name) -> OptRef<const Cluster> {
+      .WillByDefault([this](absl::string_view cluster_name) -> OptRef<const Cluster> {
         if (const auto& it = active_clusters_.find(cluster_name); it != active_clusters_.end()) {
           return *it->second;
         }
         if (const auto& it = warming_clusters_.find(cluster_name); it != warming_clusters_.end()) {
           return *it->second;
         }
-        return absl::nullopt;
-      }));
-  ON_CALL(*this, hasCluster(_))
-      .WillByDefault(Invoke([this](const std::string& cluster_name) -> bool {
-        return active_clusters_.find(cluster_name) != active_clusters_.end() ||
-               warming_clusters_.find(cluster_name) != warming_clusters_.end();
-      }));
+        return std::nullopt;
+      });
+  ON_CALL(*this, hasCluster(_)).WillByDefault([this](absl::string_view cluster_name) -> bool {
+    return active_clusters_.contains(cluster_name) || warming_clusters_.contains(cluster_name);
+  });
   ON_CALL(*this, hasActiveClusters()).WillByDefault(Return(!active_cluster_names.empty()));
 }
 

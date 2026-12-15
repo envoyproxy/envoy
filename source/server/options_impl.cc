@@ -40,12 +40,23 @@ OptionsImpl::OptionsImpl(int argc, const char* const* argv,
                          spdlog::level::level_enum default_log_level)
     : OptionsImpl(toArgsVector(argc, argv), hot_restart_version_cb, default_log_level) {}
 
+OptionsImpl::OptionsImpl(int argc, const char* const* argv,
+                         const HotRestartVersionCb& hot_restart_version_cb,
+                         Logger::Levels default_log_level)
+    : OptionsImpl(toArgsVector(argc, argv), hot_restart_version_cb, default_log_level) {}
+
 OptionsImpl::OptionsImpl(std::vector<std::string> args,
                          const HotRestartVersionCb& hot_restart_version_cb,
-                         spdlog::level::level_enum default_log_level) {
+                         spdlog::level::level_enum default_log_level)
+    : OptionsImpl(args, hot_restart_version_cb, static_cast<Logger::Levels>(default_log_level)) {}
+
+OptionsImpl::OptionsImpl(std::vector<std::string> args,
+                         const HotRestartVersionCb& hot_restart_version_cb,
+                         Logger::Levels default_log_level) {
   std::string log_levels_string = fmt::format("Log levels: {}", allowedLogLevels());
   log_levels_string +=
-      fmt::format("\nDefault is [{}]", spdlog::level::level_string_views[default_log_level]);
+      fmt::format("\nDefault is [{}]",
+                  spdlog::level::level_string_views[static_cast<uint32_t>(default_log_level)]);
 
   const std::string component_log_level_string =
       "Comma-separated list of component log levels. For example upstream:debug,config:trace";
@@ -103,6 +114,11 @@ OptionsImpl::OptionsImpl(std::vector<std::string> args,
       "", "skip-deprecated-logs",
       "Skips the logging of deprecated field warnings during Protobuf message validation", cmd,
       false);
+  TCLAP::SwitchArg log_stacktrace_single_entry(
+      "", "log-stacktrace-single-entry",
+      "Emit the entire stack trace in a single log entry instead of one "
+      "log call per frame. Useful for log aggregation systems.",
+      cmd, false);
 
   TCLAP::ValueArg<std::string> admin_address_path("", "admin-address-path", "Admin address path",
                                                   false, "", "string", cmd);
@@ -112,7 +128,8 @@ OptionsImpl::OptionsImpl(std::vector<std::string> args,
                                                         false, "v4", "string", cmd);
   TCLAP::ValueArg<std::string> log_level(
       "l", "log-level", log_levels_string, false,
-      spdlog::level::level_string_views[default_log_level].data(), "string", cmd);
+      spdlog::level::level_string_views[static_cast<uint32_t>(default_log_level)].data(), "string",
+      cmd);
   TCLAP::ValueArg<std::string> component_log_level(
       "", "component-log-level", component_log_level_string, false, "", "string", cmd);
   TCLAP::ValueArg<std::string> log_format("", "log-format", log_format_string, false,
@@ -141,6 +158,10 @@ OptionsImpl::OptionsImpl(std::vector<std::string> args,
   TCLAP::ValueArg<uint32_t> file_flush_min_size_kb("", "file-flush-min-size-kb",
                                                    "Minimum size in KB for log flushing", false, 64,
                                                    "uint32_t", cmd);
+  TCLAP::ValueArg<uint64_t> file_buffer_max_size_kb(
+      "", "file-buffer-max-size-kb",
+      "Maximum size in KB of the buffer of each log file, 0 for unlimited", false, 0, "uint64_t",
+      cmd);
   TCLAP::ValueArg<uint32_t> drain_time_s("", "drain-time-s",
                                          "Hot restart and LDS removal drain time in seconds", false,
                                          600, "uint32_t", cmd);
@@ -215,7 +236,7 @@ OptionsImpl::OptionsImpl(std::vector<std::string> args,
     }
     log_level_ = status_or_error.value();
   } else {
-    log_level_ = default_log_level;
+    log_level_ = static_cast<spdlog::level::level_enum>(default_log_level);
   }
 
   log_format_ = log_format.getValue();
@@ -263,13 +284,15 @@ OptionsImpl::OptionsImpl(std::vector<std::string> args,
     throw MalformedArgvException(message);
   }
 
-  if (!concurrency.isSet() && cpuset_threads_) {
-    // The 'concurrency' command line option wasn't set but the 'cpuset-threads'
-    // option was set. Use the number of CPUs assigned to the process cpuset, if
-    // that can be known.
+  if (!concurrency.isSet()) {
+    // Default to the platform CPU count, regardless of --cpuset-threads. On Linux this is the
+    // min of hardware threads, CPU affinity, and cgroup CPU limit; hardware threads elsewhere.
+    if (cpuset_threads.isSet() && !skip_deprecated_logs.getValue()) {
+      ENVOY_LOG(warn, "--cpuset-threads is now the default behavior and no longer required.");
+    }
     concurrency_ = OptionsImplPlatform::getCpuCount();
   } else {
-    if (concurrency.isSet() && cpuset_threads_ && cpuset_threads.isSet()) {
+    if (cpuset_threads.isSet()) {
       ENVOY_LOG(warn, "Both --concurrency and --cpuset-threads options are set; not applying "
                       "--cpuset-threads.");
     }
@@ -289,6 +312,7 @@ OptionsImpl::OptionsImpl(std::vector<std::string> args,
   reject_unknown_dynamic_fields_ = reject_unknown_dynamic_fields.getValue();
   ignore_unknown_dynamic_fields_ = ignore_unknown_dynamic_fields.getValue();
   skip_deprecated_logs_ = skip_deprecated_logs.getValue();
+  log_stacktrace_single_entry_ = log_stacktrace_single_entry.getValue();
   admin_address_path_ = admin_address_path.getValue();
   log_path_ = log_path.getValue();
   service_cluster_ = service_cluster.getValue();
@@ -296,6 +320,13 @@ OptionsImpl::OptionsImpl(std::vector<std::string> args,
   service_zone_ = service_zone.getValue();
   file_flush_interval_msec_ = std::chrono::milliseconds(file_flush_interval_msec.getValue());
   file_flush_min_size_kb_ = file_flush_min_size_kb.getValue();
+  file_buffer_max_size_kb_ = file_buffer_max_size_kb.getValue();
+  if (file_buffer_max_size_kb_ > 0 && file_buffer_max_size_kb_ <= file_flush_min_size_kb_) {
+    throw MalformedArgvException(
+        fmt::format("error: --file-buffer-max-size-kb ({}) must be 0 (unlimited) or greater than "
+                    "--file-flush-min-size-kb ({})",
+                    file_buffer_max_size_kb_, file_flush_min_size_kb_));
+  }
   drain_time_ = std::chrono::seconds(drain_time_s.getValue());
   parent_shutdown_time_ = std::chrono::seconds(parent_shutdown_time_s.getValue());
   socket_path_ = socket_path.getValue();
@@ -412,6 +443,7 @@ Server::CommandLineOptionsPtr OptionsImpl::toCommandLineOptions() const {
   command_line_options->set_reject_unknown_dynamic_fields(reject_unknown_dynamic_fields_);
   command_line_options->set_ignore_unknown_dynamic_fields(ignore_unknown_dynamic_fields_);
   command_line_options->set_skip_deprecated_logs(skip_deprecated_logs_);
+  command_line_options->set_log_stacktrace_single_entry(log_stacktrace_single_entry_);
   command_line_options->set_admin_address_path(adminAddressPath());
   command_line_options->set_component_log_level(component_log_level_str_);
   command_line_options->set_log_level(spdlog::level::to_string_view(logLevel()).data(),
@@ -437,6 +469,8 @@ Server::CommandLineOptionsPtr OptionsImpl::toCommandLineOptions() const {
   }
   command_line_options->mutable_file_flush_interval()->MergeFrom(
       Protobuf::util::TimeUtil::MillisecondsToDuration(fileFlushIntervalMsec().count()));
+  command_line_options->set_file_flush_min_size(fileFlushMinSizeKB());
+  command_line_options->set_file_buffer_max_size(fileBufferMaxSizeKB());
 
   command_line_options->mutable_drain_time()->MergeFrom(
       Protobuf::util::TimeUtil::SecondsToDuration(drainTime().count()));
@@ -469,4 +503,11 @@ OptionsImpl::OptionsImpl(const std::string& service_cluster, const std::string& 
   setServiceZone(service_zone);
 }
 
+OptionsImpl::OptionsImpl(const std::string& service_cluster, const std::string& service_node,
+                         const std::string& service_zone, Logger::Levels log_level) {
+  setLogLevel(log_level);
+  setServiceClusterName(service_cluster);
+  setServiceNodeName(service_node);
+  setServiceZone(service_zone);
+}
 } // namespace Envoy

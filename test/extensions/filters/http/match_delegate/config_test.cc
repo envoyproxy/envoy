@@ -86,17 +86,17 @@ xds_matcher:
 
   // Delegating filter will be created for this match wrapper.
   EXPECT_CALL(factory_callbacks, addStreamDecoderFilter(_))
-      .WillOnce(Invoke([](Envoy::Http::StreamDecoderFilterSharedPtr filter) {
+      .WillOnce([](Envoy::Http::StreamDecoderFilterSharedPtr filter) {
         EXPECT_NE(nullptr, dynamic_cast<DelegatingStreamFilter*>(filter.get()));
-      }));
+      });
   EXPECT_CALL(factory_callbacks, addStreamEncoderFilter(_))
-      .WillOnce(Invoke([](Envoy::Http::StreamEncoderFilterSharedPtr filter) {
+      .WillOnce([](Envoy::Http::StreamEncoderFilterSharedPtr filter) {
         EXPECT_NE(nullptr, dynamic_cast<DelegatingStreamFilter*>(filter.get()));
-      }));
+      });
   EXPECT_CALL(factory_callbacks, addStreamFilter(_))
-      .WillOnce(Invoke([](Envoy::Http::StreamFilterSharedPtr filter) {
+      .WillOnce([](Envoy::Http::StreamFilterSharedPtr filter) {
         EXPECT_NE(nullptr, dynamic_cast<DelegatingStreamFilter*>(filter.get()));
-      }));
+      });
   EXPECT_CALL(factory_callbacks, addAccessLogHandler(testing::IsNull()));
   cb(factory_callbacks);
 }
@@ -240,17 +240,17 @@ matcher:
 
   // Delegating filter will be created for this match wrapper.
   EXPECT_CALL(factory_callbacks, addStreamDecoderFilter(_))
-      .WillOnce(Invoke([](Envoy::Http::StreamDecoderFilterSharedPtr filter) {
+      .WillOnce([](Envoy::Http::StreamDecoderFilterSharedPtr filter) {
         EXPECT_NE(nullptr, dynamic_cast<DelegatingStreamFilter*>(filter.get()));
-      }));
+      });
   EXPECT_CALL(factory_callbacks, addStreamEncoderFilter(_))
-      .WillOnce(Invoke([](Envoy::Http::StreamEncoderFilterSharedPtr filter) {
+      .WillOnce([](Envoy::Http::StreamEncoderFilterSharedPtr filter) {
         EXPECT_NE(nullptr, dynamic_cast<DelegatingStreamFilter*>(filter.get()));
-      }));
+      });
   EXPECT_CALL(factory_callbacks, addStreamFilter(_))
-      .WillOnce(Invoke([](Envoy::Http::StreamFilterSharedPtr filter) {
+      .WillOnce([](Envoy::Http::StreamFilterSharedPtr filter) {
         EXPECT_NE(nullptr, dynamic_cast<DelegatingStreamFilter*>(filter.get()));
-      }));
+      });
   EXPECT_CALL(factory_callbacks, addAccessLogHandler(testing::IsNull()));
   cb(factory_callbacks);
 }
@@ -367,7 +367,7 @@ template <class InputType, class ActionType>
 Matcher::MatchTreeSharedPtr<Envoy::Http::HttpMatchingData>
 createMatchingTree(const std::string& name, const std::string& value) {
   auto tree = *Matcher::ExactMapMatcher<Envoy::Http::HttpMatchingData>::create(
-      std::make_unique<InputType>(name), absl::nullopt);
+      std::make_unique<InputType>(name), std::nullopt);
 
   tree->addChild(value, Matcher::OnMatch<Envoy::Http::HttpMatchingData>{
                             std::make_shared<ActionType>(), nullptr, false});
@@ -378,7 +378,7 @@ createMatchingTree(const std::string& name, const std::string& value) {
 Matcher::MatchTreeSharedPtr<Envoy::Http::HttpMatchingData> createRequestAndResponseMatchingTree() {
   auto tree = *Matcher::ExactMapMatcher<Envoy::Http::HttpMatchingData>::create(
       std::make_unique<Envoy::Http::Matching::HttpResponseHeadersDataInput>("match-header"),
-      absl::nullopt);
+      std::nullopt);
 
   tree->addChild(
       "match",
@@ -606,35 +606,43 @@ TEST(DelegatingFilterTest, MatchTreeSkipActionRequestAndResponseHeaders) {
   EXPECT_CALL(*filter, setEncoderFilterCallbacks(_));
 
   EXPECT_CALL(*filter, decodeHeaders(_, true))
-      .WillOnce(Invoke([&](auto&, bool) -> Envoy::Http::FilterHeadersStatus {
+      .WillOnce([&](auto&, bool) -> Envoy::Http::FilterHeadersStatus {
         Envoy::Http::ResponseHeaderMapPtr headers{new Envoy::Http::TestResponseHeaderMapImpl{
             {":status", "200"}, {"match-header", "match"}, {"content-type", "application/grpc"}}};
         filter->decoder_callbacks_->encodeHeaders(std::move(headers), false, "details");
         Buffer::OwnedImpl empty_buffer;
         filter->decoder_callbacks_->encodeData(empty_buffer, false);
 
+        filter->decoder_callbacks_->encodeMetadata(std::make_unique<Envoy::Http::MetadataMap>());
+
         Envoy::Http::ResponseTrailerMapPtr trailers{
             new Envoy::Http::TestResponseTrailerMapImpl{{"test", "test"}}};
         filter->decoder_callbacks_->encodeTrailers(std::move(trailers));
 
         return Envoy::Http::FilterHeadersStatus::StopIteration;
-      }));
+      });
   EXPECT_CALL(decoder_callbacks, encodeHeaders_(_, _))
-      .WillOnce(Invoke([&](Envoy::Http::ResponseHeaderMap& headers, bool end_stream) {
+      .WillOnce([&](Envoy::Http::ResponseHeaderMap& headers, bool end_stream) {
         // All the following encoding callbacks will be skipped.
         EXPECT_CALL(*filter, encodeHeaders(_, _)).Times(0);
         delegating_filter->encodeHeaders(headers, end_stream);
-      }));
+      });
   EXPECT_CALL(decoder_callbacks, encodeData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance& data, bool end_stream) {
+      .WillOnce([&](Buffer::Instance& data, bool end_stream) {
         EXPECT_CALL(*filter, encodeData(_, _)).Times(0);
         delegating_filter->encodeData(data, end_stream);
-      }));
+      });
+  EXPECT_CALL(decoder_callbacks, encodeMetadata_(_))
+      .WillOnce([&](Envoy::Http::MetadataMapPtr metadata) {
+        // All the following encoding callbacks will be skipped.
+        EXPECT_CALL(*filter, encodeMetadata(_)).Times(0);
+        delegating_filter->encodeMetadata(*metadata);
+      });
   EXPECT_CALL(decoder_callbacks, encodeTrailers_(_))
-      .WillOnce(Invoke([&](Envoy::Http::ResponseTrailerMap& trailers) {
+      .WillOnce([&](Envoy::Http::ResponseTrailerMap& trailers) {
         EXPECT_CALL(*filter, encodeTrailers(_)).Times(0);
         delegating_filter->encodeTrailers(trailers);
-      }));
+      });
   // The decodeComplete will be skipped because the match tree is evaluated.
   EXPECT_CALL(*filter, decodeComplete()).Times(0);
 
@@ -740,35 +748,43 @@ TEST(DelegatingFilterTest, MatchTreeFilterActionEncodingTrailers) {
   EXPECT_CALL(*filter, setEncoderFilterCallbacks(_));
 
   EXPECT_CALL(*filter, decodeHeaders(_, true))
-      .WillOnce(Invoke([&](auto&, bool) -> Envoy::Http::FilterHeadersStatus {
+      .WillOnce([&](auto&, bool) -> Envoy::Http::FilterHeadersStatus {
         Envoy::Http::ResponseHeaderMapPtr headers{new Envoy::Http::TestResponseHeaderMapImpl{
             {":status", "200"}, {"content-type", "application/grpc"}}};
         filter->decoder_callbacks_->encodeHeaders(std::move(headers), false, "details");
         Buffer::OwnedImpl empty_buffer;
         filter->decoder_callbacks_->encodeData(empty_buffer, false);
 
+        filter->decoder_callbacks_->encodeMetadata(std::make_unique<Envoy::Http::MetadataMap>());
+
         Envoy::Http::ResponseTrailerMapPtr trailers{
             new Envoy::Http::TestResponseTrailerMapImpl{{"match-trailer", "match"}}};
         filter->decoder_callbacks_->encodeTrailers(std::move(trailers));
 
         return Envoy::Http::FilterHeadersStatus::StopIteration;
-      }));
+      });
   EXPECT_CALL(decoder_callbacks, encodeHeaders_(_, _))
-      .WillOnce(Invoke([&](Envoy::Http::ResponseHeaderMap& headers, bool end_stream) {
+      .WillOnce([&](Envoy::Http::ResponseHeaderMap& headers, bool end_stream) {
         EXPECT_CALL(*filter, encodeHeaders(_, _));
         delegating_filter->encodeHeaders(headers, end_stream);
-      }));
+      });
   EXPECT_CALL(decoder_callbacks, encodeData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance& data, bool end_stream) {
+      .WillOnce([&](Buffer::Instance& data, bool end_stream) {
         EXPECT_CALL(*filter, encodeData(_, _));
         delegating_filter->encodeData(data, end_stream);
-      }));
+      });
+  EXPECT_CALL(decoder_callbacks, encodeMetadata_(_))
+      .WillOnce([&](Envoy::Http::MetadataMapPtr metadata) {
+        // All the following encoding callbacks will be skipped.
+        EXPECT_CALL(*filter, encodeMetadata(_));
+        delegating_filter->encodeMetadata(*metadata);
+      });
   EXPECT_CALL(decoder_callbacks, encodeTrailers_(_))
-      .WillOnce(Invoke([&](Envoy::Http::ResponseTrailerMap& trailers) {
+      .WillOnce([&](Envoy::Http::ResponseTrailerMap& trailers) {
         EXPECT_CALL(*filter, onMatchCallback(_));
         EXPECT_CALL(*filter, encodeTrailers(_));
         delegating_filter->encodeTrailers(trailers);
-      }));
+      });
   EXPECT_CALL(*filter, decodeComplete());
 
   Envoy::Http::RequestHeaderMapPtr request_headers{

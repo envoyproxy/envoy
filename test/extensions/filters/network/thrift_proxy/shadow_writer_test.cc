@@ -14,7 +14,6 @@
 #include "test/mocks/server/factory_context.h"
 #include "test/mocks/upstream/host.h"
 #include "test/test_common/printers.h"
-#include "test/test_common/registry.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -60,26 +59,25 @@ public:
     EXPECT_CALL(cluster_, tcpConnPool(_, _))
         .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
     EXPECT_CALL(conn_pool_, newConnection(_))
-        .WillOnce(Invoke(
+        .WillOnce(
             [&](Tcp::ConnectionPool::Callbacks& callbacks) -> Tcp::ConnectionPool::Cancellable* {
               auto data =
                   std::make_unique<NiceMock<Envoy::Tcp::ConnectionPool::MockConnectionData>>();
               EXPECT_CALL(*data, connectionState())
-                  .WillRepeatedly(Invoke([&]() -> Tcp::ConnectionPool::ConnectionState* {
-                    return conn_state_.get();
-                  }));
+                  .WillRepeatedly(
+                      [&]() -> Tcp::ConnectionPool::ConnectionState* { return conn_state_.get(); });
               EXPECT_CALL(*data, setConnectionState_(_))
-                  .WillOnce(Invoke([&](Tcp::ConnectionPool::ConnectionStatePtr& cs) -> void {
+                  .WillOnce([&](Tcp::ConnectionPool::ConnectionStatePtr& cs) -> void {
                     conn_state_.swap(cs);
-                  }));
+                  });
               EXPECT_CALL(*data, connection()).WillRepeatedly(ReturnRef(connection));
               callbacks.onPoolReady(std::move(data), host_);
               return nullptr;
-            }));
+            });
 
     auto router_handle = shadow_writer_->submit("shadow_cluster", metadata_, TransportType::Framed,
                                                 ProtocolType::Binary);
-    EXPECT_NE(absl::nullopt, router_handle);
+    EXPECT_NE(std::nullopt, router_handle);
     EXPECT_CALL(connection, write(_, false));
 
     auto& request_owner = router_handle->requestOwner();
@@ -91,10 +89,10 @@ public:
     if (!oneway) {
       auto& shadow_router = *(shadow_writer_->tls_->activeRouters().front());
       shadow_router.dispatcher();
-      EXPECT_CALL(connection, close(_)).WillRepeatedly(Invoke([&](Network::ConnectionCloseType) {
+      EXPECT_CALL(connection, close(_)).WillRepeatedly([&](Network::ConnectionCloseType) {
         // Simulate that router is destroyed.
         shadow_router.router_destroyed_ = router_destroyed;
-      }));
+      });
       ;
     }
 
@@ -116,23 +114,22 @@ public:
     EXPECT_CALL(cluster_, tcpConnPool(_, _))
         .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
     EXPECT_CALL(conn_pool_, newConnection(_))
-        .WillOnce(Invoke(
+        .WillOnce(
             [&](Tcp::ConnectionPool::Callbacks& callbacks) -> Tcp::ConnectionPool::Cancellable* {
               auto data =
                   std::make_unique<NiceMock<Envoy::Tcp::ConnectionPool::MockConnectionData>>();
               EXPECT_CALL(*data, connectionState())
-                  .WillRepeatedly(Invoke([&]() -> Tcp::ConnectionPool::ConnectionState* {
-                    return conn_state_.get();
-                  }));
+                  .WillRepeatedly(
+                      [&]() -> Tcp::ConnectionPool::ConnectionState* { return conn_state_.get(); });
               EXPECT_CALL(*data, setConnectionState_(_))
-                  .WillOnce(Invoke([&](Tcp::ConnectionPool::ConnectionStatePtr& cs) -> void {
+                  .WillOnce([&](Tcp::ConnectionPool::ConnectionStatePtr& cs) -> void {
                     conn_state_.swap(cs);
-                  }));
+                  });
 
               EXPECT_CALL(*data, connection()).WillRepeatedly(ReturnRef(connection));
               callbacks.onPoolReady(std::move(data), host_);
               return nullptr;
-            }));
+            });
 
     ShadowRouterImpl shadow_router(*shadow_writer_, "shadow_cluster", metadata_,
                                    TransportType::Framed, ProtocolType::Binary);
@@ -295,7 +292,7 @@ TEST_F(ShadowWriterTest, SubmitClusterNotFound) {
   EXPECT_CALL(cm_, getThreadLocalCluster(_)).WillOnce(Return(nullptr));
   auto router_handle = shadow_writer_->submit("shadow_cluster", metadata_, TransportType::Framed,
                                               ProtocolType::Binary);
-  EXPECT_EQ(absl::nullopt, router_handle);
+  EXPECT_EQ(std::nullopt, router_handle);
   EXPECT_EQ(1U, context_.scope().counterFromString("test.shadow_request_submit_failure").value());
 }
 
@@ -306,7 +303,7 @@ TEST_F(ShadowWriterTest, SubmitClusterInMaintenance) {
   EXPECT_CALL(cm_, getThreadLocalCluster(_)).WillOnce(Return(cluster.get()));
   auto router_handle = shadow_writer_->submit("shadow_cluster", metadata_, TransportType::Framed,
                                               ProtocolType::Binary);
-  EXPECT_EQ(absl::nullopt, router_handle);
+  EXPECT_EQ(std::nullopt, router_handle);
   EXPECT_EQ(1U, context_.scope().counterFromString("test.shadow_request_submit_failure").value());
 }
 
@@ -317,10 +314,10 @@ TEST_F(ShadowWriterTest, SubmitNoHealthyUpstream) {
       std::make_shared<NiceMock<Upstream::MockThreadLocalCluster>>();
   EXPECT_CALL(cm_, getThreadLocalCluster(_)).WillOnce(Return(cluster.get()));
   EXPECT_CALL(*cluster->cluster_.info_, maintenanceMode()).WillOnce(Return(false));
-  EXPECT_CALL(*cluster, tcpConnPool(_, _)).WillOnce(Return(absl::nullopt));
+  EXPECT_CALL(*cluster, tcpConnPool(_, _)).WillOnce(Return(std::nullopt));
   auto router_handle = shadow_writer_->submit("shadow_cluster", metadata_, TransportType::Framed,
                                               ProtocolType::Binary);
-  EXPECT_EQ(absl::nullopt, router_handle);
+  EXPECT_EQ(std::nullopt, router_handle);
   EXPECT_EQ(1U, context_.scope().counterFromString("test.shadow_request_submit_failure").value());
 
   // We still count the request, even if it didn't go through.
@@ -336,12 +333,12 @@ TEST_F(ShadowWriterTest, SubmitConnectionNotReady) {
       .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
   EXPECT_CALL(cancellable_, cancel(_));
   EXPECT_CALL(conn_pool_, newConnection(_))
-      .WillOnce(Invoke([&](Tcp::ConnectionPool::Callbacks&) -> Tcp::ConnectionPool::Cancellable* {
+      .WillOnce([&](Tcp::ConnectionPool::Callbacks&) -> Tcp::ConnectionPool::Cancellable* {
         return &cancellable_;
-      }));
+      });
   auto router_handle = shadow_writer_->submit("shadow_cluster", metadata_, TransportType::Framed,
                                               ProtocolType::Binary);
-  EXPECT_NE(absl::nullopt, router_handle);
+  EXPECT_NE(std::nullopt, router_handle);
   EXPECT_TRUE(router_handle->waitingForConnection());
 
   EXPECT_EQ(
@@ -366,15 +363,14 @@ TEST_F(ShadowWriterTest, ShadowRequestWriteBeforePoolReady) {
   EXPECT_CALL(cluster_, tcpConnPool(_, _))
       .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
   EXPECT_CALL(conn_pool_, newConnection(_))
-      .WillOnce(
-          Invoke([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
-            callbacks = &cb;
-            return &cancellable_;
-          }));
+      .WillOnce([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
+        callbacks = &cb;
+        return &cancellable_;
+      });
 
   auto router_handle = shadow_writer_->submit("shadow_cluster", metadata_, TransportType::Framed,
                                               ProtocolType::Binary);
-  EXPECT_NE(absl::nullopt, router_handle);
+  EXPECT_NE(std::nullopt, router_handle);
 
   // Write before connection is ready.
   auto& request_owner = router_handle->requestOwner();
@@ -384,11 +380,9 @@ TEST_F(ShadowWriterTest, ShadowRequestWriteBeforePoolReady) {
   auto data = std::make_unique<NiceMock<Envoy::Tcp::ConnectionPool::MockConnectionData>>();
   EXPECT_CALL(*data, connection()).WillRepeatedly(ReturnRef(connection));
   EXPECT_CALL(*data, connectionState())
-      .WillRepeatedly(
-          Invoke([&]() -> Tcp::ConnectionPool::ConnectionState* { return conn_state_.get(); }));
+      .WillRepeatedly([&]() -> Tcp::ConnectionPool::ConnectionState* { return conn_state_.get(); });
   EXPECT_CALL(*data, setConnectionState_(_))
-      .WillOnce(Invoke(
-          [&](Tcp::ConnectionPool::ConnectionStatePtr& cs) -> void { conn_state_.swap(cs); }));
+      .WillOnce([&](Tcp::ConnectionPool::ConnectionStatePtr& cs) -> void { conn_state_.swap(cs); });
 
   EXPECT_CALL(connection, write(_, false));
   callbacks->onPoolReady(std::move(data), host_);
@@ -407,17 +401,17 @@ TEST_F(ShadowWriterTest, ShadowRequestPoolFailure) {
   EXPECT_CALL(cluster_, tcpConnPool(_, _))
       .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
   EXPECT_CALL(conn_pool_, newConnection(_))
-      .WillOnce(Invoke([&](Tcp::ConnectionPool::Callbacks& callbacks)
-                           -> Tcp::ConnectionPool::Cancellable* {
+      .WillOnce([&](Tcp::ConnectionPool::Callbacks& callbacks)
+                    -> Tcp::ConnectionPool::Cancellable* {
         auto data = std::make_unique<NiceMock<Envoy::Tcp::ConnectionPool::MockConnectionData>>();
         EXPECT_CALL(*data, connection()).Times(0);
         callbacks.onPoolFailure(ConnectionPool::PoolFailureReason::Overflow, "failure", nullptr);
         return nullptr;
-      }));
+      });
 
   auto router_handle = shadow_writer_->submit("shadow_cluster", metadata_, TransportType::Framed,
                                               ProtocolType::Binary);
-  EXPECT_NE(absl::nullopt, router_handle);
+  EXPECT_NE(std::nullopt, router_handle);
   router_handle->requestOwner().messageEnd();
 }
 
@@ -485,18 +479,18 @@ TEST_F(ShadowWriterTest, NullResponseDecoderExceptionHandling) {
   auto decoder_ptr = std::make_unique<MockOnDataNullResponseDecoder>(*transport_ptr, *protocol_ptr);
 
   {
-    EXPECT_CALL(*decoder_ptr, onData()).WillOnce(Invoke([&]() -> bool {
+    EXPECT_CALL(*decoder_ptr, onData()).WillOnce([&]() -> bool {
       throw EnvoyException("exception");
-    }));
+    });
 
     Buffer::OwnedImpl buffer;
     EXPECT_EQ(ThriftFilters::ResponseStatus::Reset, decoder_ptr->upstreamData(buffer));
   }
 
   {
-    EXPECT_CALL(*decoder_ptr, onData()).WillOnce(Invoke([&]() -> bool {
+    EXPECT_CALL(*decoder_ptr, onData()).WillOnce([&]() -> bool {
       throw AppException(AppExceptionType::InternalError, "exception");
-    }));
+    });
 
     Buffer::OwnedImpl buffer;
     EXPECT_EQ(ThriftFilters::ResponseStatus::Reset, decoder_ptr->upstreamData(buffer));

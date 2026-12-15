@@ -158,7 +158,7 @@ TEST_F(CacheFilterTest, PassThroughIfCacheabilityIsNo) {
 
 TEST_F(CacheFilterTest, NoRouteShouldLocalReply) {
   CacheFilterSharedPtr filter = makeFilter(mock_cache_);
-  EXPECT_CALL(decoder_callbacks_, route()).WillOnce(Return(nullptr));
+  EXPECT_CALL(decoder_callbacks_, route()).WillOnce(Return(OptRef<const Router::Route>{}));
   EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::NotFound, _, _, _, "cache_no_route"));
   EXPECT_THAT(filter->decodeHeaders(request_headers_, true),
               Eq(Http::FilterHeadersStatus::StopIteration));
@@ -236,15 +236,22 @@ TEST_F(CacheFilterTest, FilterDestroyedBeforeLookupCompletesAbortsTheLookupCallb
   captured_lookup_callback_(nullptr);
 }
 
-TEST_F(CacheFilterTest, ResetDuringLookupResetsDownstream) {
-  CacheFilterSharedPtr filter = makeFilter(mock_cache_);
-  EXPECT_CALL(*mock_cache_, lookup);
-  EXPECT_THAT(filter->decodeHeaders(request_headers_, true),
-              Eq(Http::FilterHeadersStatus::StopIteration));
-  EXPECT_CALL(decoder_callbacks_, resetStream);
-  captured_lookup_callback_(std::make_unique<ActiveLookupResult>(
-      ActiveLookupResult{nullptr, CacheEntryStatus::LookupError}));
-  EXPECT_THAT(decoder_callbacks_.details(), Eq("cache.aborted_lookup"));
+TEST_F(CacheFilterTest, ResetDuringLookupCountsUpstreamResetAndResetsDownstream) {
+  for (CacheEntryStatus status : {CacheEntryStatus::LookupError, CacheEntryStatus::UpstreamReset}) {
+    SCOPED_TRACE(cacheEntryStatusString(status));
+    CacheFilterSharedPtr filter = makeFilter(mock_cache_);
+    EXPECT_CALL(*mock_cache_, lookup);
+    EXPECT_THAT(filter->decodeHeaders(request_headers_, true),
+                Eq(Http::FilterHeadersStatus::StopIteration));
+    {
+      testing::InSequence sequence;
+      EXPECT_CALL(stats(), incForStatus(CacheEntryStatus::UpstreamReset));
+      EXPECT_CALL(decoder_callbacks_, resetStream);
+    }
+    captured_lookup_callback_(
+        std::make_unique<ActiveLookupResult>(ActiveLookupResult{nullptr, status}));
+    EXPECT_THAT(decoder_callbacks_.details(), Eq("cache.aborted_lookup"));
+  }
 }
 
 TEST_F(CacheFilterTest, ResetDuringGetHeadersResetsDownstream) {
@@ -405,8 +412,8 @@ TEST_F(CacheFilterTest, GetBodyAdvancesRequestRange) {
   captured_lookup_callback_(std::make_unique<ActiveLookupResult>(
       ActiveLookupResult{std::move(mock_http_source_), CacheEntryStatus::Miss}));
   EXPECT_CALL(decoder_callbacks_, encodeHeaders_(IsSupersetOfHeaders(response_headers_), false));
-  EXPECT_CALL(decoder_callbacks_, encodeData(BufferStringEqual("hello"), false));
-  EXPECT_CALL(decoder_callbacks_, encodeData(BufferStringEqual(" world!"), true));
+  EXPECT_CALL(decoder_callbacks_, encodeData(BufferString("hello"), false));
+  EXPECT_CALL(decoder_callbacks_, encodeData(BufferString(" world!"), true));
   captured_get_headers_callback_(createHeaderMap<Http::ResponseHeaderMapImpl>(response_headers_),
                                  EndStream::More);
   captured_get_body_callback_(std::make_unique<Buffer::OwnedImpl>("hello"), EndStream::More);
@@ -426,8 +433,8 @@ TEST_F(CacheFilterTest, GetBodyReturningNullBufferAndEndStreamCompletes) {
   captured_lookup_callback_(std::make_unique<ActiveLookupResult>(
       ActiveLookupResult{std::move(mock_http_source_), CacheEntryStatus::Hit}));
   EXPECT_CALL(decoder_callbacks_, encodeHeaders_(IsSupersetOfHeaders(response_headers_), false));
-  EXPECT_CALL(decoder_callbacks_, encodeData(BufferStringEqual("hello"), false));
-  EXPECT_CALL(decoder_callbacks_, encodeData(BufferStringEqual(""), true));
+  EXPECT_CALL(decoder_callbacks_, encodeData(BufferString("hello"), false));
+  EXPECT_CALL(decoder_callbacks_, encodeData(BufferString(""), true));
   captured_get_headers_callback_(createHeaderMap<Http::ResponseHeaderMapImpl>(response_headers_),
                                  EndStream::More);
   captured_get_body_callback_(std::make_unique<Buffer::OwnedImpl>("hello"), EndStream::More);
@@ -448,7 +455,7 @@ TEST_F(CacheFilterTest, GetBodyReturningNullBufferAndNoEndStreamGoesOnToTrailers
   captured_lookup_callback_(std::make_unique<ActiveLookupResult>(
       ActiveLookupResult{std::move(mock_http_source_), CacheEntryStatus::Hit}));
   EXPECT_CALL(decoder_callbacks_, encodeHeaders_(IsSupersetOfHeaders(response_headers_), false));
-  EXPECT_CALL(decoder_callbacks_, encodeData(BufferStringEqual("hello"), false));
+  EXPECT_CALL(decoder_callbacks_, encodeData(BufferString("hello"), false));
   EXPECT_CALL(decoder_callbacks_, encodeTrailers_(IsSupersetOfHeaders(response_trailers_)));
   captured_get_headers_callback_(createHeaderMap<Http::ResponseHeaderMapImpl>(response_headers_),
                                  EndStream::More);
@@ -494,7 +501,7 @@ TEST_F(CacheFilterTest, EndOfRequestedRangeEndsStreamWhenUpstreamDoesNot) {
   captured_lookup_callback_(std::make_unique<ActiveLookupResult>(
       ActiveLookupResult{std::move(mock_http_source_), CacheEntryStatus::Hit}));
   EXPECT_CALL(decoder_callbacks_, encodeHeaders_(IsSupersetOfHeaders(response_headers_), false));
-  EXPECT_CALL(decoder_callbacks_, encodeData(BufferStringEqual("hello"), true));
+  EXPECT_CALL(decoder_callbacks_, encodeData(BufferString("hello"), true));
   captured_get_headers_callback_(createHeaderMap<Http::ResponseHeaderMapImpl>(response_headers_),
                                  EndStream::More);
   captured_get_body_callback_(std::make_unique<Buffer::OwnedImpl>("hello"), EndStream::More);
@@ -515,7 +522,7 @@ TEST_F(CacheFilterTest, EndOfRequestedRangeEndsTraileredStreamWithoutSendingTrai
   captured_lookup_callback_(std::make_unique<ActiveLookupResult>(
       ActiveLookupResult{std::move(mock_http_source_), CacheEntryStatus::Hit}));
   EXPECT_CALL(decoder_callbacks_, encodeHeaders_(IsSupersetOfHeaders(response_headers_), false));
-  EXPECT_CALL(decoder_callbacks_, encodeData(BufferStringEqual("beep"), true));
+  EXPECT_CALL(decoder_callbacks_, encodeData(BufferString("beep"), true));
   captured_get_headers_callback_(createHeaderMap<Http::ResponseHeaderMapImpl>(response_headers_),
                                  EndStream::More);
   // More here, at the end of the source data, indicates that trailers exist.
@@ -534,8 +541,9 @@ TEST_F(CacheFilterTest, FilterDestroyedDuringEncodeDataPreventsFurtherRequests) 
   captured_lookup_callback_(std::make_unique<ActiveLookupResult>(
       ActiveLookupResult{std::move(mock_http_source_), CacheEntryStatus::Hit}));
   EXPECT_CALL(decoder_callbacks_, encodeHeaders_(IsSupersetOfHeaders(response_headers_), false));
-  EXPECT_CALL(decoder_callbacks_, encodeData(BufferStringEqual("hello"), false))
-      .WillOnce([&filter]() { filter->onDestroy(); });
+  EXPECT_CALL(decoder_callbacks_, encodeData(BufferString("hello"), false)).WillOnce([&filter]() {
+    filter->onDestroy();
+  });
   captured_get_headers_callback_(createHeaderMap<Http::ResponseHeaderMapImpl>(response_headers_),
                                  EndStream::More);
   captured_get_body_callback_(std::make_unique<Buffer::OwnedImpl>("hello"), EndStream::More);
@@ -554,7 +562,7 @@ TEST_F(CacheFilterTest, WatermarkDelaysUpstreamRequestingMore) {
   captured_lookup_callback_(std::make_unique<ActiveLookupResult>(
       ActiveLookupResult{std::move(mock_http_source_), CacheEntryStatus::Hit}));
   EXPECT_CALL(decoder_callbacks_, encodeHeaders_(IsSupersetOfHeaders(response_headers_), false));
-  EXPECT_CALL(decoder_callbacks_, encodeData(BufferStringEqual("hello"), false));
+  EXPECT_CALL(decoder_callbacks_, encodeData(BufferString("hello"), false));
   captured_get_headers_callback_(createHeaderMap<Http::ResponseHeaderMapImpl>(response_headers_),
                                  EndStream::More);
   filter->onAboveWriteBufferHighWatermark();
@@ -573,7 +581,7 @@ TEST_F(CacheFilterTest, WatermarkDelaysUpstreamRequestingMore) {
   // Unwatermarking back to zero should release the request.
   filter->onBelowWriteBufferLowWatermark();
   EXPECT_THAT(captured_get_body_callback_, NotNull());
-  EXPECT_CALL(decoder_callbacks_, encodeData(BufferStringEqual("world"), true));
+  EXPECT_CALL(decoder_callbacks_, encodeData(BufferString("world"), true));
   captured_get_body_callback_(std::make_unique<Buffer::OwnedImpl>("world"), EndStream::End);
   EXPECT_THAT(decoder_callbacks_.details(), Eq("cache.response_from_cache_filter"));
 }
@@ -602,8 +610,8 @@ TEST_F(CacheFilterTest, DeepRecursionOfGetBodyDoesntOverflowStack) {
   captured_lookup_callback_(std::make_unique<ActiveLookupResult>(
       ActiveLookupResult{std::move(mock_http_source_), CacheEntryStatus::Hit}));
   EXPECT_CALL(decoder_callbacks_, encodeHeaders_(IsSupersetOfHeaders(response_headers_), false));
-  EXPECT_CALL(decoder_callbacks_, encodeData(BufferStringEqual("a"), false)).Times(max_depth - 1);
-  EXPECT_CALL(decoder_callbacks_, encodeData(BufferStringEqual("a"), true));
+  EXPECT_CALL(decoder_callbacks_, encodeData(BufferString("a"), false)).Times(max_depth - 1);
+  EXPECT_CALL(decoder_callbacks_, encodeData(BufferString("a"), true));
   captured_get_headers_callback_(createHeaderMap<Http::ResponseHeaderMapImpl>(response_headers_),
                                  EndStream::More);
   EXPECT_THAT(decoder_callbacks_.details(), Eq("cache.response_from_cache_filter"));
@@ -650,6 +658,19 @@ TEST_F(CacheFilterTest, FilterResetDuringEncodeTrailersResetsDownstream) {
   captured_get_body_callback_(nullptr, EndStream::More);
   captured_get_trailers_callback_(nullptr, EndStream::Reset);
   EXPECT_THAT(decoder_callbacks_.details(), Eq("cache.aborted_trailers"));
+}
+
+TEST_F(CacheFilterTest, LowWatermarkWithoutHighIsEnvoyBug) {
+  auto filter = makeFilter(mock_cache_);
+  EXPECT_ENVOY_BUG(filter->onBelowWriteBufferLowWatermark(),
+                   "low watermark not preceded by high watermark should not happen");
+}
+
+TEST_F(CacheFilterTest, ConfigVaryAllowListIsAccessible) {
+  auto config =
+      std::make_shared<CacheFilterConfig>(config_, mock_cache_, context_.server_factory_context_);
+  const VaryAllowList& vary = config->varyAllowList();
+  EXPECT_FALSE(vary.allowsValue("anything"));
 }
 
 } // namespace

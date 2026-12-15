@@ -47,11 +47,22 @@ envoy_cc_test(
 )
 
 envoy_cc_test(
+    name = "struct_utils_test",
+    srcs = ["struct_utils_test.cc"],
+    deps = [
+        "//source/common/jwt:jwt_lib",
+        "//source/common/protobuf",
+        "//test/test_common:utility_lib",
+    ],
+)
+
+envoy_cc_test(
     name = "simple_lru_cache_test",
     srcs = ["simple_lru_cache_test.cc"],
     deps = [
         "//source/common/jwt:simple_lru_cache_lib",
         "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/time",
     ],
 )
 
@@ -121,6 +132,7 @@ envoy_cc_test(
     deps = [
         ":test_common_lib",
         "//source/common/jwt:jwt_lib",
+        "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
     ],
 )

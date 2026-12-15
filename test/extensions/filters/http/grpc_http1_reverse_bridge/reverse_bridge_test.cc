@@ -10,9 +10,8 @@
 #include "source/extensions/filters/http/grpc_http1_reverse_bridge/filter.h"
 
 #include "test/mocks/http/mocks.h"
-#include "test/mocks/runtime/mocks.h"
-#include "test/mocks/stats/mocks.h"
 #include "test/test_common/printers.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
@@ -49,9 +48,11 @@ TEST_F(ReverseBridgeTest, InvalidGrpcRequest) {
   decoder_callbacks_.is_grpc_request_ = true;
 
   {
-    EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(testing::Return(nullptr));
+    EXPECT_CALL(decoder_callbacks_, route())
+        .WillRepeatedly(testing::Return(OptRef<const Router::Route>()));
     EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
     Http::TestRequestHeaderMapImpl headers({{"content-type", "application/grpc"},
+                                            {":method", "POST"},
                                             {"content-length", "25"},
                                             {":path", "/testing.ExampleService/SendData"}});
     EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
@@ -68,13 +69,90 @@ TEST_F(ReverseBridgeTest, InvalidGrpcRequest) {
     Envoy::Buffer::OwnedImpl buffer;
     buffer.add("abc", 3);
     EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _));
-    EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, _)).WillOnce(Invoke([](auto& headers, auto) {
+    EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, _)).WillOnce([](auto& headers, auto) {
       EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().Status, "200"));
       EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().GrpcStatus, "2"));
       EXPECT_THAT(headers,
                   ContainsHeader(Http::Headers::get().GrpcMessage,
                                  Http::Utility::PercentEncoding::encode("invalid request body")));
-    }));
+    });
+    EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(buffer, false));
+    EXPECT_EQ(decoder_callbacks_.details(), "grpc_bridge_data_too_small");
+  }
+}
+
+// Verifies that a request with a gRPC content type but a method other than POST is not bridged:
+// its body passes through untouched and a plain HTTP local reply (for example a router 503) passes
+// through the encoder path unchanged. See https://github.com/envoyproxy/envoy/issues/48070.
+TEST_F(ReverseBridgeTest, NonPostGrpcRequestNotBridged) {
+  initialize();
+
+  {
+    EXPECT_CALL(decoder_callbacks_, route())
+        .WillRepeatedly(testing::Return(OptRef<const Router::Route>()));
+    EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache()).Times(0);
+    Http::TestRequestHeaderMapImpl headers({{":method", "GET"},
+                                            {"content-type", "application/grpc"},
+                                            {"content-length", "25"},
+                                            {":path", "/testing.ExampleService/SendData"}});
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
+
+    EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().ContentType, "application/grpc"));
+    EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().ContentLength, "25"));
+    EXPECT_TRUE(headers.get(Http::CustomHeaders::get().Accept).empty());
+  }
+
+  {
+    // A body too small to hold a gRPC frame is not rejected because the request is not bridged.
+    EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+    Envoy::Buffer::OwnedImpl buffer;
+    buffer.add("abc", 3);
+    EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, false));
+    EXPECT_EQ("abc", buffer.toString());
+  }
+
+  {
+    // A plain HTTP local reply, as the router sends when no upstream is healthy, is not rewritten.
+    Http::TestResponseHeaderMapImpl headers({{":status", "503"}, {"content-type", "text/plain"}});
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(headers, false));
+    EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().Status, "503"));
+    EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().ContentType, "text/plain"));
+  }
+}
+
+// Verifies that with the grpc_local_reply_requires_post runtime guard disabled the bridge keeps its
+// previous behavior and bridges any request with a gRPC content type.
+TEST_F(ReverseBridgeTest, NonPostGrpcRequestBridgedWhenPostNotRequired) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.grpc_local_reply_requires_post", "false"}});
+  initialize();
+  // With the guard disabled the connection manager also classifies the request as gRPC.
+  decoder_callbacks_.is_grpc_request_ = true;
+
+  {
+    EXPECT_CALL(decoder_callbacks_, route())
+        .WillRepeatedly(testing::Return(OptRef<const Router::Route>()));
+    EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
+    Http::TestRequestHeaderMapImpl headers({{":method", "GET"},
+                                            {"content-type", "application/grpc"},
+                                            {"content-length", "25"},
+                                            {":path", "/testing.ExampleService/SendData"}});
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
+
+    EXPECT_THAT(headers,
+                ContainsHeader(Http::Headers::get().ContentType, "application/x-protobuf"));
+    EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().ContentLength, "20"));
+  }
+
+  {
+    Envoy::Buffer::OwnedImpl buffer;
+    buffer.add("abc", 3);
+    EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _));
+    EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, _)).WillOnce([](auto& headers, auto) {
+      EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().Status, "200"));
+      EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().GrpcStatus, "2"));
+    });
     EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(buffer, false));
     EXPECT_EQ(decoder_callbacks_.details(), "grpc_bridge_data_too_small");
   }
@@ -87,6 +165,7 @@ TEST_F(ReverseBridgeTest, HeaderOnlyGrpcRequest) {
 
   {
     Http::TestRequestHeaderMapImpl headers({{"content-type", "application/grpc"},
+                                            {":method", "POST"},
                                             {"content-length", "25"},
                                             {":path", "/testing.ExampleService/SendData"}});
     EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, true));
@@ -98,7 +177,7 @@ TEST_F(ReverseBridgeTest, HeaderOnlyGrpcRequest) {
 
   // Verify no modification on encoding path as well.
   Http::TestResponseHeaderMapImpl headers(
-      {{"content-type", "application/grpc"}, {"content-length", "20"}});
+      {{"content-type", "application/grpc"}, {":method", "POST"}, {"content-length", "20"}});
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(headers, true));
   // Ensure we didn't mutate content type or length.
   EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().ContentType, "application/grpc"));
@@ -116,7 +195,8 @@ TEST_F(ReverseBridgeTest, NoGrpcRequest) {
   initialize();
 
   {
-    EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(testing::Return(nullptr));
+    EXPECT_CALL(decoder_callbacks_, route())
+        .WillRepeatedly(testing::Return(OptRef<const Router::Route>()));
     Http::TestRequestHeaderMapImpl headers(
         {{"content-type", "application/json"}, {"content-length", "10"}});
     EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
@@ -151,7 +231,7 @@ TEST_F(ReverseBridgeTest, NoGrpcRequest) {
 
   // Verify no modification on encoding path as well.
   Http::TestResponseHeaderMapImpl headers(
-      {{"content-type", "application/grpc"}, {"content-length", "20"}});
+      {{"content-type", "application/grpc"}, {":method", "POST"}, {"content-length", "20"}});
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(headers, true));
   // Ensure we didn't mutate content type or length.
   EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().ContentType, "application/grpc"));
@@ -165,9 +245,11 @@ TEST_F(ReverseBridgeTest, GrpcRequestNoManageFrameHeader) {
   decoder_callbacks_.is_grpc_request_ = true;
 
   {
-    EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(testing::Return(nullptr));
+    EXPECT_CALL(decoder_callbacks_, route())
+        .WillRepeatedly(testing::Return(OptRef<const Router::Route>()));
     EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
     Http::TestRequestHeaderMapImpl headers({{"content-type", "application/grpc"},
+                                            {":method", "POST"},
                                             {"content-length", "25"},
                                             {":path", "/testing.ExampleService/SendData"}});
     EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
@@ -221,15 +303,18 @@ TEST_F(ReverseBridgeTest, GrpcRequestNoManageFrameHeader) {
 }
 
 // Tests that a gRPC is downgraded to application/x-protobuf and upgraded back
-// to gRPC.
+// to gRPC. When the upstream provides Content-Length, the response is streamed
+// instead of buffered.
 TEST_F(ReverseBridgeTest, GrpcRequest) {
   initialize();
   decoder_callbacks_.is_grpc_request_ = true;
 
   {
-    EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(testing::Return(nullptr));
+    EXPECT_CALL(decoder_callbacks_, route())
+        .WillRepeatedly(testing::Return(OptRef<const Router::Route>()));
     EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
     Http::TestRequestHeaderMapImpl headers({{"content-type", "application/grpc"},
+                                            {":method", "POST"},
                                             {"content-length", "25"},
                                             {":path", "/testing.ExampleService/SendData"}});
     EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
@@ -263,42 +348,38 @@ TEST_F(ReverseBridgeTest, GrpcRequest) {
   }
 
   Http::TestResponseHeaderMapImpl headers(
-      {{":status", "200"}, {"content-length", "30"}, {"content-type", "application/x-protobuf"}});
+      {{":status", "200"}, {"content-length", "12"}, {"content-type", "application/x-protobuf"}});
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(headers, false));
   EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().ContentType, "application/grpc"));
-  EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().ContentLength, "35"));
+  EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().ContentLength, "17"));
 
   {
-    // First few calls should drain the buffer
+    // With Content-Length available, the response is streamed. The first chunk gets the gRPC
+    // frame header prepended.
     Envoy::Buffer::OwnedImpl buffer;
     buffer.add("abc", 4);
-    EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_->encodeData(buffer, false));
-    EXPECT_EQ(0, buffer.length());
+    EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->encodeData(buffer, false));
+    // 5 byte gRPC frame header + 4 bytes of data
+    EXPECT_EQ(9, buffer.length());
   }
   {
-    // First few calls should drain the buffer
+    // Subsequent chunks are streamed through without modification.
     Envoy::Buffer::OwnedImpl buffer;
     buffer.add("def", 4);
-    EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_->encodeData(buffer, false));
-    EXPECT_EQ(0, buffer.length());
+    EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->encodeData(buffer, false));
+    EXPECT_EQ(4, buffer.length());
   }
   {
-    // Last call should prefix the buffer with the size and insert the gRPC status into trailers.
+    // Last call inserts gRPC status into trailers. Data passes through since we already sent
+    // the gRPC frame header.
     Http::TestResponseTrailerMapImpl trailers;
     EXPECT_CALL(encoder_callbacks_, addEncodedTrailers()).WillOnce(ReturnRef(trailers));
 
     Envoy::Buffer::OwnedImpl buffer;
     buffer.add("ghj", 4);
     EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->encodeData(buffer, true));
-    EXPECT_EQ(17, buffer.length());
+    EXPECT_EQ(4, buffer.length());
     EXPECT_THAT(trailers, ContainsHeader(Http::Headers::get().GrpcStatus, "0"));
-
-    Grpc::Decoder decoder;
-    std::vector<Grpc::Frame> frames;
-    std::ignore = decoder.decode(buffer, frames);
-
-    EXPECT_EQ(1, frames.size());
-    EXPECT_EQ(12, frames[0].length_);
   }
 }
 
@@ -310,10 +391,12 @@ TEST_F(ReverseBridgeTest, GrpcRequestNoContentLength) {
   decoder_callbacks_.is_grpc_request_ = true;
 
   {
-    EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(testing::Return(nullptr));
+    EXPECT_CALL(decoder_callbacks_, route())
+        .WillRepeatedly(testing::Return(OptRef<const Router::Route>()));
     EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
-    Http::TestRequestHeaderMapImpl headers(
-        {{"content-type", "application/grpc"}, {":path", "/testing.ExampleService/SendData"}});
+    Http::TestRequestHeaderMapImpl headers({{"content-type", "application/grpc"},
+                                            {":method", "POST"},
+                                            {":path", "/testing.ExampleService/SendData"}});
     EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
 
     EXPECT_THAT(headers,
@@ -394,9 +477,11 @@ TEST_F(ReverseBridgeTest, GrpcRequestHeaderOnlyResponse) {
   decoder_callbacks_.is_grpc_request_ = true;
 
   {
-    EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(testing::Return(nullptr));
+    EXPECT_CALL(decoder_callbacks_, route())
+        .WillRepeatedly(testing::Return(OptRef<const Router::Route>()));
     EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
     Http::TestRequestHeaderMapImpl headers({{"content-type", "application/grpc"},
+                                            {":method", "POST"},
                                             {"content-length", "25"},
                                             {":path", "/testing.ExampleService/SendData"}});
     EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
@@ -450,10 +535,12 @@ TEST_F(ReverseBridgeTest, GrpcRequestInternalError) {
   decoder_callbacks_.is_grpc_request_ = true;
 
   {
-    EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(testing::Return(nullptr));
+    EXPECT_CALL(decoder_callbacks_, route())
+        .WillRepeatedly(testing::Return(OptRef<const Router::Route>()));
     EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
-    Http::TestRequestHeaderMapImpl headers(
-        {{"content-type", "application/grpc"}, {":path", "/testing.ExampleService/SendData"}});
+    Http::TestRequestHeaderMapImpl headers({{"content-type", "application/grpc"},
+                                            {":method", "POST"},
+                                            {":path", "/testing.ExampleService/SendData"}});
     EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
     EXPECT_THAT(headers,
                 ContainsHeader(Http::Headers::get().ContentType, "application/x-protobuf"));
@@ -528,10 +615,12 @@ TEST_F(ReverseBridgeTest, GrpcRequestBadResponseNoContentType) {
   decoder_callbacks_.is_grpc_request_ = true;
 
   {
-    EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(testing::Return(nullptr));
+    EXPECT_CALL(decoder_callbacks_, route())
+        .WillRepeatedly(testing::Return(OptRef<const Router::Route>()));
     EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
-    Http::TestRequestHeaderMapImpl headers(
-        {{"content-type", "application/grpc"}, {":path", "/testing.ExampleService/SendData"}});
+    Http::TestRequestHeaderMapImpl headers({{"content-type", "application/grpc"},
+                                            {":method", "POST"},
+                                            {":path", "/testing.ExampleService/SendData"}});
     EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
     EXPECT_THAT(headers,
                 ContainsHeader(Http::Headers::get().ContentType, "application/x-protobuf"));
@@ -564,7 +653,7 @@ TEST_F(ReverseBridgeTest, GrpcRequestBadResponseNoContentType) {
       sendLocalReply(
           Http::Code::OK,
           "envoy reverse bridge: upstream responded with no content-type header, status code 400",
-          _, absl::make_optional(static_cast<Grpc::Status::GrpcStatus>(Grpc::Status::Unknown)), _));
+          _, std::make_optional(static_cast<Grpc::Status::GrpcStatus>(Grpc::Status::Unknown)), _));
   EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, _));
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->encodeHeaders(headers, false));
 }
@@ -576,10 +665,12 @@ TEST_F(ReverseBridgeTest, GrpcRequestBadResponse) {
   decoder_callbacks_.is_grpc_request_ = true;
 
   {
-    EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(testing::Return(nullptr));
+    EXPECT_CALL(decoder_callbacks_, route())
+        .WillRepeatedly(testing::Return(OptRef<const Router::Route>()));
     EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
-    Http::TestRequestHeaderMapImpl headers(
-        {{"content-type", "application/grpc"}, {":path", "/testing.ExampleService/SendData"}});
+    Http::TestRequestHeaderMapImpl headers({{"content-type", "application/grpc"},
+                                            {":method", "POST"},
+                                            {":path", "/testing.ExampleService/SendData"}});
     EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
     EXPECT_THAT(headers,
                 ContainsHeader(Http::Headers::get().ContentType, "application/x-protobuf"));
@@ -614,7 +705,7 @@ TEST_F(ReverseBridgeTest, GrpcRequestBadResponse) {
           Http::Code::OK,
           "envoy reverse bridge: upstream responded with unsupported "
           "content-type application/json, status code 400",
-          _, absl::make_optional(static_cast<Grpc::Status::GrpcStatus>(Grpc::Status::Unknown)), _));
+          _, std::make_optional(static_cast<Grpc::Status::GrpcStatus>(Grpc::Status::Unknown)), _));
   EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, _));
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->encodeHeaders(headers, false));
 }
@@ -636,6 +727,7 @@ TEST_F(ReverseBridgeTest, FilterConfigPerRouteDisabled) {
   EXPECT_CALL(decoder_callbacks_, route()).Times(2);
 
   Http::TestRequestHeaderMapImpl headers({{"content-type", "application/grpc"},
+                                          {":method", "POST"},
                                           {"content-length", "25"},
                                           {":path", "/testing.ExampleService/SendData"}});
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
@@ -665,6 +757,7 @@ TEST_F(ReverseBridgeTest, FilterConfigPerRouteEnabled) {
     EXPECT_CALL(decoder_callbacks_, route()).Times(2);
     EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
     Http::TestRequestHeaderMapImpl headers({{"content-type", "application/grpc"},
+                                            {":method", "POST"},
                                             {"content-length", "25"},
                                             {":path", "/testing.ExampleService/SendData"}});
     EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
@@ -698,42 +791,35 @@ TEST_F(ReverseBridgeTest, FilterConfigPerRouteEnabled) {
   }
 
   Http::TestResponseHeaderMapImpl headers(
-      {{":status", "200"}, {"content-length", "30"}, {"content-type", "application/x-protobuf"}});
+      {{":status", "200"}, {"content-length", "12"}, {"content-type", "application/x-protobuf"}});
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(headers, false));
   EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().ContentType, "application/grpc"));
-  EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().ContentLength, "35"));
+  EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().ContentLength, "17"));
 
   {
-    // First few calls should drain the buffer
+    // With Content-Length, the response is streamed. First chunk gets gRPC frame header.
     Envoy::Buffer::OwnedImpl buffer;
     buffer.add("abc", 4);
-    EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_->encodeData(buffer, false));
-    EXPECT_EQ(0, buffer.length());
+    EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->encodeData(buffer, false));
+    EXPECT_EQ(9, buffer.length());
   }
   {
-    // First few calls should drain the buffer
+    // Subsequent chunks pass through.
     Envoy::Buffer::OwnedImpl buffer;
     buffer.add("def", 4);
-    EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_->encodeData(buffer, false));
-    EXPECT_EQ(0, buffer.length());
+    EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->encodeData(buffer, false));
+    EXPECT_EQ(4, buffer.length());
   }
   {
-    // Last call should prefix the buffer with the size and insert the gRPC status into trailers.
+    // Last call inserts gRPC status trailers.
     Http::TestResponseTrailerMapImpl trailers;
     EXPECT_CALL(encoder_callbacks_, addEncodedTrailers()).WillOnce(ReturnRef(trailers));
 
     Envoy::Buffer::OwnedImpl buffer;
     buffer.add("ghj", 4);
     EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->encodeData(buffer, true));
-    EXPECT_EQ(17, buffer.length());
+    EXPECT_EQ(4, buffer.length());
     EXPECT_THAT(trailers, ContainsHeader(Http::Headers::get().GrpcStatus, "0"));
-
-    Grpc::Decoder decoder;
-    std::vector<Grpc::Frame> frames;
-    std::ignore = decoder.decode(buffer, frames);
-
-    EXPECT_EQ(1, frames.size());
-    EXPECT_EQ(12, frames[0].length_);
   }
 }
 
@@ -753,6 +839,7 @@ TEST_F(ReverseBridgeTest, RouteWithTrailers) {
     EXPECT_CALL(decoder_callbacks_, route()).Times(2);
     EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
     Http::TestRequestHeaderMapImpl headers({{"content-type", "application/grpc"},
+                                            {":method", "POST"},
                                             {"content-length", "25"},
                                             {":path", "/testing.ExampleService/SendData"}});
     EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
@@ -783,36 +870,27 @@ TEST_F(ReverseBridgeTest, RouteWithTrailers) {
   EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().ContentLength, "35"));
 
   {
-    // First few calls should drain the buffer
+    // With Content-Length, the response is streamed. First chunk gets gRPC frame header.
     Envoy::Buffer::OwnedImpl buffer;
     buffer.add("abc", 4);
-    EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_->encodeData(buffer, false));
-    EXPECT_EQ(0, buffer.length());
+    EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->encodeData(buffer, false));
+    EXPECT_EQ(9, buffer.length());
   }
   {
-    // First few calls should drain the buffer
+    // Subsequent chunks pass through.
     Envoy::Buffer::OwnedImpl buffer;
     buffer.add("def", 4);
-    EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_->encodeData(buffer, false));
-    EXPECT_EQ(0, buffer.length());
+    EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->encodeData(buffer, false));
+    EXPECT_EQ(4, buffer.length());
   }
 
   {
-    // Last call should prefix the buffer with the size and insert the gRPC status into trailers.
-    Envoy::Buffer::OwnedImpl buffer;
-    EXPECT_CALL(encoder_callbacks_, addEncodedData(_, false))
-        .WillOnce(Invoke([&](Envoy::Buffer::Instance& buf, bool) -> void { buffer.move(buf); }));
+    // When trailers arrive with content_length_from_header_ set, the filter should NOT
+    // prepend buffered data (since data was streamed). Just set grpc-status.
     Http::TestResponseTrailerMapImpl trailers({{"foo", "bar"}, {"one", "two"}, {"three", "four"}});
     EXPECT_EQ(Http::FilterTrailersStatus::Continue, filter_->encodeTrailers(trailers));
     EXPECT_THAT(trailers, ContainsHeader(Http::Headers::get().GrpcStatus, "0"));
-
-    Grpc::Decoder decoder;
-    std::vector<Grpc::Frame> frames;
-    std::ignore = decoder.decode(buffer, frames);
-
     EXPECT_EQ(4, trailers.size());
-    EXPECT_EQ(1, frames.size());
-    EXPECT_EQ(8, frames[0].length_);
   }
 }
 
@@ -823,9 +901,11 @@ TEST_F(ReverseBridgeTest, WithholdGrpcStreamResponse) {
   decoder_callbacks_.is_grpc_request_ = true;
 
   {
-    EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(testing::Return(nullptr));
+    EXPECT_CALL(decoder_callbacks_, route())
+        .WillRepeatedly(testing::Return(OptRef<const Router::Route>()));
     EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
     Http::TestRequestHeaderMapImpl headers({{"content-type", "application/grpc"},
+                                            {":method", "POST"},
                                             {"content-length", "25"},
                                             {":path", "/testing.ExampleService/SendData"}});
     EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
@@ -896,10 +976,12 @@ TEST_F(ReverseBridgeTest, WithholdGrpcStreamResponseNoContentLength) {
   decoder_callbacks_.is_grpc_request_ = true;
 
   {
-    EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(testing::Return(nullptr));
+    EXPECT_CALL(decoder_callbacks_, route())
+        .WillRepeatedly(testing::Return(OptRef<const Router::Route>()));
     EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
-    Http::TestRequestHeaderMapImpl headers(
-        {{"content-type", "application/grpc"}, {":path", "/testing.ExampleService/SendData"}});
+    Http::TestRequestHeaderMapImpl headers({{"content-type", "application/grpc"},
+                                            {":method", "POST"},
+                                            {":path", "/testing.ExampleService/SendData"}});
     EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
     EXPECT_THAT(headers,
                 ContainsHeader(Http::Headers::get().ContentType, "application/x-protobuf"));
@@ -928,11 +1010,11 @@ TEST_F(ReverseBridgeTest, WithholdGrpcStreamResponseNoContentLength) {
 
   Http::TestResponseHeaderMapImpl headers(
       {{":status", "200"}, {"content-type", "application/x-protobuf"}});
-  EXPECT_CALL(
-      decoder_callbacks_,
-      sendLocalReply(
-          Http::Code::OK, "envoy reverse bridge: upstream did not set content length", _,
-          absl::make_optional(static_cast<Grpc::Status::GrpcStatus>(Grpc::Status::Internal)), _));
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(
+                  Http::Code::OK, "envoy reverse bridge: upstream did not set content length", _,
+                  std::make_optional(static_cast<Grpc::Status::GrpcStatus>(Grpc::Status::Internal)),
+                  _));
   EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, _));
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->encodeHeaders(headers, false));
 }
@@ -944,10 +1026,12 @@ TEST_F(ReverseBridgeTest, WithholdGrpcStreamResponseWrongContentLength) {
   decoder_callbacks_.is_grpc_request_ = true;
 
   {
-    EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(testing::Return(nullptr));
+    EXPECT_CALL(decoder_callbacks_, route())
+        .WillRepeatedly(testing::Return(OptRef<const Router::Route>()));
     EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
-    Http::TestRequestHeaderMapImpl headers(
-        {{"content-type", "application/grpc"}, {":path", "/testing.ExampleService/SendData"}});
+    Http::TestRequestHeaderMapImpl headers({{"content-type", "application/grpc"},
+                                            {":method", "POST"},
+                                            {":path", "/testing.ExampleService/SendData"}});
     EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
     EXPECT_THAT(headers,
                 ContainsHeader(Http::Headers::get().ContentType, "application/x-protobuf"));
@@ -1005,12 +1089,160 @@ TEST_F(ReverseBridgeTest, WithholdGrpcStreamResponseWrongContentLength) {
         encoder_callbacks_,
         sendLocalReply(
             Http::Code::OK, "envoy reverse bridge: upstream set incorrect content length", _,
-            absl::make_optional(static_cast<Grpc::Status::GrpcStatus>(Grpc::Status::Internal)), _));
+            std::make_optional(static_cast<Grpc::Status::GrpcStatus>(Grpc::Status::Internal)), _));
     EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(buffer, true));
     EXPECT_EQ(4, buffer.length());
     EXPECT_THAT(trailers, ContainsHeader(Http::Headers::get().GrpcStatus, "0"));
   }
 }
+// Verifies that when withhold_grpc_frames is true and response_size_header is NOT configured,
+// the filter uses the Content-Length from upstream response headers to stream the response
+// instead of buffering the entire body. This prevents large responses from overwhelming the
+// H2 codec with too many frames at once.
+TEST_F(ReverseBridgeTest, WithholdGrpcFramesStreamsWithContentLength) {
+  initialize();
+  decoder_callbacks_.is_grpc_request_ = true;
+
+  {
+    EXPECT_CALL(decoder_callbacks_, route())
+        .WillRepeatedly(testing::Return(OptRef<const Router::Route>{}));
+    EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
+    Http::TestRequestHeaderMapImpl headers({{"content-type", "application/grpc"},
+                                            {":method", "POST"},
+                                            {"content-length", "25"},
+                                            {":path", "/testing.ExampleService/SendData"}});
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
+  }
+
+  {
+    Envoy::Buffer::OwnedImpl buffer;
+    buffer.add("abcdefgh", 8);
+    EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, false));
+    EXPECT_EQ("fgh", buffer.toString());
+  }
+
+  // Upstream response with Content-Length: the filter should stream instead of buffer.
+  Http::TestResponseHeaderMapImpl headers(
+      {{":status", "200"}, {"content-length", "12"}, {"content-type", "application/x-protobuf"}});
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(headers, false));
+  EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().ContentType, "application/grpc"));
+  // Content-Length should be adjusted: 12 + 5 (gRPC frame header) = 17.
+  EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().ContentLength, "17"));
+
+  {
+    // First chunk: gRPC frame header is prepended, data streams through.
+    Envoy::Buffer::OwnedImpl buffer;
+    buffer.add("abcd", 4);
+    EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->encodeData(buffer, false));
+    // 5 byte gRPC frame header + 4 bytes payload
+    EXPECT_EQ(9, buffer.length());
+  }
+  {
+    // Middle chunk: streams through without modification.
+    Envoy::Buffer::OwnedImpl buffer;
+    buffer.add("efgh", 4);
+    EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->encodeData(buffer, false));
+    EXPECT_EQ(4, buffer.length());
+  }
+  {
+    // Final chunk with end_stream: validates content-length and adds trailers.
+    Http::TestResponseTrailerMapImpl trailers;
+    EXPECT_CALL(encoder_callbacks_, addEncodedTrailers()).WillOnce(ReturnRef(trailers));
+
+    Envoy::Buffer::OwnedImpl buffer;
+    buffer.add("ijkl", 4);
+    EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->encodeData(buffer, true));
+    EXPECT_EQ(4, buffer.length());
+    EXPECT_THAT(trailers, ContainsHeader(Http::Headers::get().GrpcStatus, "0"));
+  }
+}
+
+// Verifies that when Content-Length from upstream doesn't match actual bytes sent, an error is
+// returned (content_length_from_header_ path).
+TEST_F(ReverseBridgeTest, WithholdGrpcFramesContentLengthMismatch) {
+  initialize();
+  decoder_callbacks_.is_grpc_request_ = true;
+
+  {
+    EXPECT_CALL(decoder_callbacks_, route())
+        .WillRepeatedly(testing::Return(OptRef<const Router::Route>{}));
+    EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
+    Http::TestRequestHeaderMapImpl headers({{"content-type", "application/grpc"},
+                                            {":method", "POST"},
+                                            {"content-length", "25"},
+                                            {":path", "/testing.ExampleService/SendData"}});
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
+  }
+
+  {
+    Envoy::Buffer::OwnedImpl buffer;
+    buffer.add("abcdefgh", 8);
+    EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, false));
+  }
+
+  // Upstream claims Content-Length: 100 but will only send 8 bytes.
+  Http::TestResponseHeaderMapImpl headers(
+      {{":status", "200"}, {"content-length", "100"}, {"content-type", "application/x-protobuf"}});
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(headers, false));
+  EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().ContentLength, "105"));
+
+  {
+    Envoy::Buffer::OwnedImpl buffer;
+    buffer.add("abcd", 4);
+    EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->encodeData(buffer, false));
+  }
+  {
+    // end_stream with only 8 bytes sent, but Content-Length claimed 100.
+    Http::TestResponseTrailerMapImpl trailers;
+    EXPECT_CALL(encoder_callbacks_, addEncodedTrailers()).WillOnce(ReturnRef(trailers));
+    EXPECT_CALL(
+        encoder_callbacks_,
+        sendLocalReply(
+            Http::Code::OK, "envoy reverse bridge: upstream set incorrect content length", _,
+            std::make_optional(static_cast<Grpc::Status::GrpcStatus>(Grpc::Status::Internal)), _));
+
+    Envoy::Buffer::OwnedImpl buffer;
+    buffer.add("efgh", 4);
+    EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(buffer, true));
+  }
+}
+
+// Verify that a Content-Length exceeding uint32_t max is rejected with a local reply
+// (a single protobuf message cannot exceed 2GB).
+TEST_F(ReverseBridgeTest, WithholdGrpcFramesContentLengthTooLarge) {
+  initialize();
+  decoder_callbacks_.is_grpc_request_ = true;
+
+  {
+    EXPECT_CALL(decoder_callbacks_, route())
+        .WillRepeatedly(testing::Return(OptRef<const Router::Route>{}));
+    EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
+    Http::TestRequestHeaderMapImpl headers({{"content-type", "application/grpc"},
+                                            {":method", "POST"},
+                                            {"content-length", "25"},
+                                            {":path", "/testing.ExampleService/SendData"}});
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
+  }
+
+  {
+    Envoy::Buffer::OwnedImpl buffer;
+    buffer.add("abcdefgh", 8);
+    EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, false));
+  }
+
+  // Upstream claims Content-Length larger than uint32_t max.
+  EXPECT_CALL(
+      decoder_callbacks_,
+      sendLocalReply(
+          Http::Code::OK, "envoy reverse bridge: upstream response too large for gRPC frame", _,
+          std::make_optional(static_cast<Grpc::Status::GrpcStatus>(Grpc::Status::Internal)), _));
+
+  Http::TestResponseHeaderMapImpl headers({{":status", "200"},
+                                           {"content-length", "5000000000"},
+                                           {"content-type", "application/x-protobuf"}});
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->encodeHeaders(headers, false));
+}
+
 } // namespace
 } // namespace GrpcHttp1ReverseBridge
 } // namespace HttpFilters

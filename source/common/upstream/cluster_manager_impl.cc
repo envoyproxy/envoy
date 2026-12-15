@@ -21,10 +21,13 @@
 #include "envoy/upstream/load_balancer.h"
 #include "envoy/upstream/upstream.h"
 
+#include "source/common/access_log/access_log_impl.h"
 #include "source/common/common/assert.h"
 #include "source/common/common/enum_to_int.h"
 #include "source/common/common/fmt.h"
+#include "source/common/common/hash.h"
 #include "source/common/common/utility.h"
+#include "source/common/config/dependent_type_urls.h"
 #include "source/common/config/null_grpc_mux_impl.h"
 #include "source/common/config/utility.h"
 #include "source/common/config/xds_resource.h"
@@ -35,14 +38,18 @@
 #include "source/common/http/mixed_conn_pool.h"
 #include "source/common/network/utility.h"
 #include "source/common/protobuf/utility.h"
+#include "source/common/router/router.h"
 #include "source/common/router/shadow_writer_impl.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/common/stats/prefix_utility.h"
+#include "source/common/stats/utility.h"
 #include "source/common/tcp/conn_pool.h"
 #include "source/common/upstream/cds_api_impl.h"
 #include "source/common/upstream/cluster_factory_impl.h"
 #include "source/common/upstream/load_balancer_context_base.h"
 #include "source/common/upstream/load_stats_reporter_impl.h"
 #include "source/common/upstream/priority_conn_pool_map_impl.h"
+#include "source/server/generic_factory_context.h"
 
 #include "absl/hash/hash.h"
 #include "absl/status/status.h"
@@ -56,6 +63,13 @@
 namespace Envoy {
 namespace Upstream {
 namespace {
+
+// The factory a cluster's main-thread priority set creates host sets with, so its worker copies
+// create the same type. Null for clusters whose priority set is not a PrioritySetImpl.
+HostSetFactory hostSetFactoryOf(const Cluster& cluster) {
+  const auto* priority_set = dynamic_cast<const PrioritySetImpl*>(&cluster.prioritySet());
+  return priority_set != nullptr ? priority_set->hostSetFactory() : nullptr;
+}
 
 void addOptionsIfNotNull(Network::Socket::OptionsSharedPtr& options,
                          const Network::Socket::OptionsSharedPtr& to_add) {
@@ -76,14 +90,14 @@ bool contains(const std::vector<Http::Protocol>& protocols,
   return true;
 }
 
-absl::optional<Http::HttpServerPropertiesCache::Origin>
+std::optional<Http::HttpServerPropertiesCache::Origin>
 getOrigin(const Network::TransportSocketOptionsConstSharedPtr& options, HostConstSharedPtr host) {
   std::string sni = std::string(host->transportSocketFactory().defaultServerNameIndication());
   if (options && options->serverNameOverride().has_value()) {
     sni = options->serverNameOverride().value();
   }
   if (sni.empty() || !host->address() || !host->address()->ip()) {
-    return absl::nullopt;
+    return std::nullopt;
   }
   return {{"https", sni, host->address()->ip()->port()}};
 }
@@ -225,14 +239,9 @@ void ClusterManagerInitHelper::maybeFinishInitialize() {
   if (!secondary_init_clusters_.empty()) {
     if (!started_secondary_initialize_) {
       ENVOY_LOG(info, "cm init: initializing secondary clusters");
-      // If the first CDS response doesn't have any primary cluster, ClusterLoadAssignment
-      // should be already paused by CdsApiImpl::onConfigUpdate(). Need to check that to
-      // avoid double pause ClusterLoadAssignment.
-      const std::vector<std::string> paused_xds_types{
-          Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>(),
-          Config::getTypeUrl<envoy::config::endpoint::v3::LbEndpoint>(),
-          Config::getTypeUrl<envoy::extensions::transport_sockets::tls::v3::Secret>()};
-      Config::ScopedResume resume_eds_leds_sds = xds_manager_.pause(paused_xds_types);
+      // Secondary cluster initialization may create EDS, LEDS, and SDS subscriptions.
+      const auto cluster_type_url = Config::getTypeUrl<envoy::config::cluster::v3::Cluster>();
+      Config::ScopedResume resume = xds_manager_.pause(Config::dependentTypeUrls(cluster_type_url));
       initializeSecondaryClusters();
     }
     return;
@@ -312,9 +321,10 @@ ClusterManagerImpl::ClusterManagerImpl(const envoy::config::bootstrap::v3::Boots
       xds_manager_(context.xdsManager()), random_(context.api().randomGenerator()),
       deferred_cluster_creation_(bootstrap.cluster_manager().enable_deferred_cluster_creation()),
       bind_config_(bootstrap.cluster_manager().has_upstream_bind_config()
-                       ? absl::make_optional(bootstrap.cluster_manager().upstream_bind_config())
-                       : absl::nullopt),
+                       ? std::make_optional(bootstrap.cluster_manager().upstream_bind_config())
+                       : std::nullopt),
       local_info_(context.localInfo()), cm_stats_(generateStats(*stats_.rootScope())),
+      odcds_discovery_stats_(generateOdCdsDiscoveryStats(*stats_.rootScope())),
       init_helper_(xds_manager_,
                    [this](ClusterManagerCluster& cluster) { return onClusterInit(cluster); }),
       time_source_(context.timeSource()), dispatcher_(context.mainThreadDispatcher()),
@@ -332,6 +342,15 @@ ClusterManagerImpl::ClusterManagerImpl(const envoy::config::bootstrap::v3::Boots
               const envoy::config::cluster::v3::Cluster::CommonLbConfig, MessageUtil, MessageUtil>>(
               dispatcher_)),
       shutdown_(false) {
+  // The router filter config used by async clients depends on server-wide state only, so build a
+  // single instance here and share it with the async client of every cluster on every worker
+  // thread. This must happen on the main thread, before any worker can call httpAsyncClient().
+  async_client_router_config_ = std::make_shared<Router::FilterConfig>(
+      context_, *stats_.rootScope(), http_context_.asyncClientStatPrefix(), *stats_.rootScope(),
+      *this, runtime_, random_, std::make_unique<Router::ShadowWriterImpl>(*this), true, false,
+      false, false, false, false, false, Protobuf::RepeatedPtrField<std::string>{}, time_source_,
+      http_context_, router_context_);
+
   if (auto admin = context.admin(); admin.has_value()) {
     config_tracker_entry_ = admin->getConfigTracker().add(
         "clusters", [this](const Matchers::StringMatcher& name_matcher) {
@@ -397,8 +416,9 @@ ClusterManagerImpl::initialize(const envoy::config::bootstrap::v3::Bootstrap& bo
       // include a conditional ads_mux_->start() call, if other uses cases for "post-cluster-init"
       // functionality pops up.
       auto status_or_cluster =
-          loadCluster(cluster, MessageUtil::hash(cluster), "", /*added_via_api=*/false,
-                      required_for_ads, active_clusters_);
+          loadCluster(cluster, MessageUtil::hash(cluster),
+                      HashUtil::xxHash64(MessageUtil::serializeDeterministically(cluster)), "",
+                      /*added_via_api=*/false, required_for_ads, active_clusters_);
       RETURN_IF_NOT_OK_REF(status_or_cluster.status());
     }
   }
@@ -416,8 +436,9 @@ ClusterManagerImpl::initialize(const envoy::config::bootstrap::v3::Bootstrap& bo
       // Passing "false" for required_for_ads because an ADS cluster cannot be
       // defined using EDS (or non-primary cluster).
       auto status_or_cluster =
-          loadCluster(cluster, MessageUtil::hash(cluster), "", /*added_via_api=*/false,
-                      /*required_for_ads=*/false, active_clusters_);
+          loadCluster(cluster, MessageUtil::hash(cluster),
+                      HashUtil::xxHash64(MessageUtil::serializeDeterministically(cluster)), "",
+                      /*added_via_api=*/false, /*required_for_ads=*/false, active_clusters_);
       if (!status_or_cluster.status().ok()) {
         return status_or_cluster.status();
       }
@@ -427,7 +448,7 @@ ClusterManagerImpl::initialize(const envoy::config::bootstrap::v3::Bootstrap& bo
   cm_stats_.cluster_added_.add(bootstrap.static_resources().clusters().size());
   updateClusterCounts();
 
-  absl::optional<ThreadLocalClusterManagerImpl::LocalClusterParams> local_cluster_params;
+  std::optional<ThreadLocalClusterManagerImpl::LocalClusterParams> local_cluster_params;
   if (local_cluster_name_) {
     auto local_cluster = active_clusters_.find(local_cluster_name_.value());
     if (local_cluster == active_clusters_.end()) {
@@ -437,6 +458,7 @@ ClusterManagerImpl::initialize(const envoy::config::bootstrap::v3::Bootstrap& bo
     local_cluster_params.emplace();
     local_cluster_params->info_ = local_cluster->second->cluster().info();
     local_cluster_params->load_balancer_factory_ = local_cluster->second->loadBalancerFactory();
+    local_cluster_params->host_set_factory_ = hostSetFactoryOf(local_cluster->second->cluster());
     local_cluster->second->setAddedOrUpdated();
   }
 
@@ -445,6 +467,36 @@ ClusterManagerImpl::initialize(const envoy::config::bootstrap::v3::Bootstrap& bo
   tls_.set([this, local_cluster_params](Event::Dispatcher& dispatcher) {
     return std::make_shared<ThreadLocalClusterManagerImpl>(*this, dispatcher, local_cluster_params);
   });
+
+  struct AsyncClientAccessLog : public AccessLog::Instance {
+    AsyncClientAccessLog(AccessLog::InstanceSharedPtr log, ThreadLocal::Instance& tls)
+        : log_(std::move(log)), tls_(tls) {}
+    void log(const AccessLog::LogContext& context, const StreamInfo::StreamInfo& info) override {
+      // Async streams can outlive the TLS slots used by formatters and extension filters.
+      if (!tls_.isShutdown()) {
+        log_->log(context, info);
+      }
+    }
+    const AccessLog::InstanceSharedPtr log_;
+    ThreadLocal::Instance& tls_;
+  };
+
+  // Formatters and extension filters may depend on static clusters and thread local state.
+  // gRPC/OTLP sinks are excluded because they would log their own async client exports.
+  Server::GenericFactoryContextImpl generic_context(context_, context_.messageValidationVisitor());
+  for (const auto& log : bootstrap.cluster_manager().async_client_upstream_log()) {
+    const std::string type = Config::Utility::getFactoryType(log.typed_config());
+    if (type != "envoy.extensions.access_loggers.file.v3.FileAccessLog" &&
+        type != "envoy.extensions.access_loggers.stream.v3.StdoutAccessLog" &&
+        type != "envoy.extensions.access_loggers.stream.v3.StderrAccessLog") {
+      return absl::InvalidArgumentError(
+          fmt::format("async_client_upstream_log: unsupported access logger type '{}'; only file "
+                      "and stdout/stderr access loggers are supported",
+                      type));
+    }
+    async_client_router_config_->upstream_logs_.push_back(std::make_shared<AsyncClientAccessLog>(
+        AccessLog::AccessLogFactory::fromProto(log, generic_context), context_.threadLocal()));
+  }
 
   const auto& dyn_resources = bootstrap.dynamic_resources();
   // We can now potentially create the CDS API once the backing cluster exists.
@@ -540,11 +592,19 @@ ClusterManagerStats ClusterManagerImpl::generateStats(Stats::Scope& scope) {
                                     POOL_GAUGE_PREFIX(scope, final_prefix))};
 }
 
+OdCdsDiscoveryStats ClusterManagerImpl::generateOdCdsDiscoveryStats(Stats::Scope& scope) {
+  return {ALL_ODCDS_DISCOVERY_STATS(POOL_COUNTER_PREFIX(scope, "cluster_manager.odcds."))};
+}
+
 ThreadLocalClusterManagerStats
 ClusterManagerImpl::ThreadLocalClusterManagerImpl::generateStats(Stats::Scope& scope,
                                                                  const std::string& thread_name) {
-  const std::string final_prefix = absl::StrCat("thread_local_cluster_manager.", thread_name);
-  return {ALL_THREAD_LOCAL_CLUSTER_MANAGER_STATS(POOL_GAUGE_PREFIX(scope, final_prefix))};
+  // thread_local_cluster_manager.(worker_<id>.)*: a worker thread contributes the
+  // envoy.worker_id tag; any other thread name (the main thread) stays a plain segment.
+  const auto prefix =
+      Stats::workerStatPrefix(scope.symbolTable(), "thread_local_cluster_manager.", thread_name);
+  Stats::LiteScopeHelper helper(scope, prefix.baseName(), prefix.tags(), prefix.name());
+  return {ALL_THREAD_LOCAL_CLUSTER_MANAGER_STATS(POOL_GAUGE(helper))};
 }
 
 absl::Status ClusterManagerImpl::onClusterInit(ClusterManagerCluster& cm_cluster) {
@@ -559,6 +619,7 @@ absl::Status ClusterManagerImpl::onClusterInit(ClusterManagerCluster& cm_cluster
   // cluster. So we must have this prevention logic here.
   if (cluster_data != warming_clusters_.end()) {
     clusterWarmingToActive(cluster.info()->name());
+    cds_pauses_.erase(cluster.info()->name());
     updateClusterCounts();
   }
   cluster_data = active_clusters_.find(cluster.info()->name());
@@ -567,11 +628,33 @@ absl::Status ClusterManagerImpl::onClusterInit(ClusterManagerCluster& cm_cluster
     RETURN_IF_NOT_OK(cluster_data->second->thread_aware_lb_->initialize());
   }
 
+  // When enabled, per-priority updates that arrive during a main-thread batch host update are
+  // accumulated and posted to the worker threads as a single batched update at the end of the
+  // batch (see the callbacks below). This is captured once here so the member and priority update
+  // callbacks agree, and so it stays consistent with the thread-aware load balancer, which reads
+  // the same flag in its initialize() above.
+  const bool batch_aware_update =
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.enable_batch_aware_update");
+  ClusterData& cluster_data_ref = *cluster_data->second;
+
   // Now setup for cross-thread updates.
   // This is used by cluster types such as EDS clusters to drain the connection pools of removed
   // hosts.
   cluster_data->second->member_update_cb_ = cluster.prioritySet().addMemberUpdateCb(
-      [&cluster, this](const HostVector&, const HostVector& hosts_removed) {
+      [&cluster, &cluster_data_ref, this](const HostVector&, const HostVector& hosts_removed) {
+        // If per-priority updates were accumulated during a main-thread batch host update (see the
+        // priority update callback below), post them to the worker threads now as a single batched
+        // update. This MemberUpdateCb fires once at the end of the batch, after the thread-aware
+        // load balancer's own end-of-batch callback (registered earlier) has rebuilt its factory,
+        // so workers never snapshot a stale factory. Posting here, before the connection draining
+        // below, preserves the membership-update-then-drain ordering of the non-batch path.
+        auto& pending = cluster_data_ref.pending_update_params_;
+        if (!pending.per_priority_update_params_.empty()) {
+          cm_stats_.cluster_updated_.inc();
+          postThreadLocalClusterUpdate(cluster_data_ref, std::move(pending));
+          pending.per_priority_update_params_.clear();
+        }
+
         if (cluster.info()->lbConfig().close_connections_on_host_set_change()) {
           for (const auto& host_set : cluster.prioritySet().hostSetsPerPriority()) {
             // This will drain all tcp and http connection pools.
@@ -593,8 +676,8 @@ absl::Status ClusterManagerImpl::onClusterInit(ClusterManagerCluster& cm_cluster
   // This is used by cluster types such as EDS clusters to update the cluster
   // without draining the cluster.
   cluster_data->second->priority_update_cb_ = cluster.prioritySet().addPriorityUpdateCb(
-      [&cm_cluster, this](uint32_t priority, const HostVector& hosts_added,
-                          const HostVector& hosts_removed) {
+      [&cm_cluster, &cluster, &cluster_data_ref, batch_aware_update,
+       this](uint32_t priority, const HostVector& hosts_added, const HostVector& hosts_removed) {
         // This fires when a cluster is about to have an updated member set. We need to send this
         // out to all of the thread local configurations.
 
@@ -613,6 +696,35 @@ absl::Status ClusterManagerImpl::onClusterInit(ClusterManagerCluster& cm_cluster
         bool scheduled = false;
         const auto merge_timeout = PROTOBUF_GET_MS_OR_DEFAULT(
             cm_cluster.cluster().info()->lbConfig(), update_merge_window, 1000);
+
+        // If batch-aware updates are enabled, accumulate this per-priority update instead of
+        // posting it now. The whole batch is posted to the worker threads as a single update at the
+        // end of the batch, from the member update callback above. This avoids one cross-thread
+        // post per priority and, paired with the thread-aware load balancer deferring its factory
+        // rebuild to the end of the batch, ensures workers never observe a partially-updated
+        // cluster.
+        if (batch_aware_update) {
+          // If there are any hosts added or removed, or if the cluster is currently in a batch
+          // update, we cannot merge this update with any other updates.
+          const bool is_mergeable = hosts_added.empty() && hosts_removed.empty() &&
+                                    !cluster.prioritySet().batchUpdateActive();
+
+          if (merge_timeout > 0) {
+            scheduled = scheduleUpdate(cm_cluster, priority, is_mergeable, merge_timeout);
+          }
+
+          if (!scheduled) {
+            // If this update was not scheduled for later, then we push it to the pending update
+            // params so that it will be delivered to the worker threads at the following member
+            // update callback. If we are in a batch update, the member update callback will be
+            // called at the end of the batch. If we are not in a batch update, the member update
+            // callback will be called after the priority update callback.
+            cluster_data_ref.pending_update_params_.per_priority_update_params_.emplace_back(
+                priority, hosts_added, hosts_removed);
+          }
+          return;
+        }
+
         // Remember: we only merge updates with no adds/removes — just hc/weight/metadata changes.
         const bool is_mergeable = hosts_added.empty() && hosts_removed.empty();
 
@@ -725,7 +837,7 @@ void ClusterManagerImpl::applyUpdates(ClusterManagerCluster& cluster, uint32_t p
 
 absl::StatusOr<bool>
 ClusterManagerImpl::addOrUpdateCluster(const envoy::config::cluster::v3::Cluster& cluster,
-                                       const std::string& version_info,
+                                       absl::string_view version_info,
                                        const bool avoid_cds_removal) {
   // First we need to see if this new config is new or an update to an existing dynamic cluster.
   // We don't allow updates to statically configured clusters in the main configuration. We check
@@ -734,19 +846,46 @@ ClusterManagerImpl::addOrUpdateCluster(const envoy::config::cluster::v3::Cluster
   const std::string& cluster_name = cluster.name();
   const auto existing_active_cluster = active_clusters_.find(cluster_name);
   const auto existing_warming_cluster = warming_clusters_.find(cluster_name);
-  const uint64_t new_hash = MessageUtil::hash(cluster);
+  // Each check below compares the serialized config first, so MessageUtil::hash() only runs for a
+  // new config or one whose bytes differ from the cluster it is compared with.
+  const uint64_t serialized_hash =
+      HashUtil::xxHash64(MessageUtil::serializeDeterministically(cluster));
+  std::optional<uint64_t> new_hash;
+  const auto block_update = [&cluster, serialized_hash, &new_hash](ClusterData& cluster_data) {
+    if (cluster_data.serialized_config_hash_ == serialized_hash) {
+      return true;
+    }
+    if (!new_hash.has_value()) {
+      new_hash = MessageUtil::hash(cluster);
+    }
+    if (!cluster_data.blockUpdate(*new_hash)) {
+      return false;
+    }
+    // Storing the hash of these bytes lets the next push of the same bytes skip
+    // MessageUtil::hash(). A blocked update brings new bytes when the cluster is static, or when
+    // MessageUtil::hash() finds the config equal although its bytes differ, for example on a
+    // full-proto build when the sender re-encodes an Any payload with its map entries in another
+    // order after a restart or an upgrade. Without this, every later push of these bytes would pay
+    // for both hashes, which costs more than MessageUtil::hash() alone. A sender that re-encodes on
+    // every push pays for both anyway.
+    cluster_data.serialized_config_hash_ = serialized_hash;
+    return true;
+  };
   if (existing_warming_cluster != warming_clusters_.end()) {
     // If the cluster is the same as the warming cluster of the same name, block the update.
-    if (existing_warming_cluster->second->blockUpdate(new_hash)) {
+    if (block_update(*existing_warming_cluster->second)) {
       return false;
     }
     // NB: https://github.com/envoyproxy/envoy/issues/14598
     // Always proceed if the cluster is different from the existing warming cluster.
   } else if (existing_active_cluster != active_clusters_.end() &&
-             existing_active_cluster->second->blockUpdate(new_hash)) {
+             block_update(*existing_active_cluster->second)) {
     // If there's no warming cluster of the same name, and if the cluster is the same as the active
     // cluster of the same name, block the update.
     return false;
+  }
+  if (!new_hash.has_value()) {
+    new_hash = MessageUtil::hash(cluster);
   }
 
   if (existing_active_cluster != active_clusters_.end() ||
@@ -776,7 +915,8 @@ ClusterManagerImpl::addOrUpdateCluster(const envoy::config::cluster::v3::Cluster
   // Preserve the previous cluster data to avoid early destroy. The same cluster should be added
   // before destroy to avoid early initialization complete.
   auto status_or_cluster =
-      loadCluster(cluster, new_hash, version_info, /*added_via_api=*/true,
+      loadCluster(cluster, *new_hash, serialized_hash, std::string(version_info),
+                  /*added_via_api=*/true,
                   /*required_for_ads=*/false, warming_clusters_, avoid_cds_removal);
   RETURN_IF_NOT_OK_REF(status_or_cluster.status());
   const ClusterDataPtr previous_cluster = std::move(status_or_cluster.value());
@@ -807,11 +947,15 @@ void ClusterManagerImpl::clusterWarmingToActive(const std::string& cluster_name)
   // Otherwise, applyUpdates() will fire with a dangling cluster reference.
   updates_map_.erase(cluster_name);
 
-  active_clusters_[cluster_name] = std::move(warming_it->second);
+  // Move the new ClusterData into active and erase from warming before destroying the old
+  // active ClusterData.
+  ClusterDataPtr new_data = std::move(warming_it->second);
   warming_clusters_.erase(warming_it);
+  ClusterDataPtr old_active = std::exchange(active_clusters_[cluster_name], std::move(new_data));
+  // old_active is destroyed here, after both maps are consistent.
 }
 
-bool ClusterManagerImpl::removeCluster(const std::string& cluster_name, const bool remove_ignored) {
+bool ClusterManagerImpl::removeCluster(absl::string_view cluster_name, const bool remove_ignored) {
   bool removed = false;
   auto existing_active_cluster = active_clusters_.find(cluster_name);
   if (existing_active_cluster != active_clusters_.end() &&
@@ -822,7 +966,8 @@ bool ClusterManagerImpl::removeCluster(const std::string& cluster_name, const bo
     active_clusters_.erase(existing_active_cluster);
 
     ENVOY_LOG(debug, "removing cluster {}", cluster_name);
-    tls_.runOnAllThreads([cluster_name](OptRef<ThreadLocalClusterManagerImpl> cluster_manager) {
+    tls_.runOnAllThreads([cluster_name = std::string(cluster_name)](
+                             OptRef<ThreadLocalClusterManagerImpl> cluster_manager) {
       ASSERT(cluster_manager->thread_local_clusters_.contains(cluster_name) ||
              cluster_manager->thread_local_deferred_clusters_.contains(cluster_name));
       ENVOY_LOG(debug, "removing TLS cluster {}", cluster_name);
@@ -849,6 +994,7 @@ bool ClusterManagerImpl::removeCluster(const std::string& cluster_name, const bo
     removed = true;
     init_helper_.removeCluster(*existing_warming_cluster->second);
     warming_clusters_.erase(existing_warming_cluster);
+    cds_pauses_.erase(cluster_name);
     ENVOY_LOG(info, "removing warming cluster {}", cluster_name);
   }
 
@@ -862,17 +1008,16 @@ bool ClusterManagerImpl::removeCluster(const std::string& cluster_name, const bo
   return removed;
 }
 
-absl::StatusOr<ClusterManagerImpl::ClusterDataPtr>
-ClusterManagerImpl::loadCluster(const envoy::config::cluster::v3::Cluster& cluster,
-                                const uint64_t cluster_hash, const std::string& version_info,
-                                bool added_via_api, const bool required_for_ads,
-                                ClusterMap& cluster_map, const bool avoid_cds_removal) {
+absl::StatusOr<ClusterManagerImpl::ClusterDataPtr> ClusterManagerImpl::loadCluster(
+    const envoy::config::cluster::v3::Cluster& cluster, const uint64_t cluster_hash,
+    const uint64_t serialized_cluster_hash, const std::string& version_info, bool added_via_api,
+    const bool required_for_ads, ClusterMap& cluster_map, const bool avoid_cds_removal) {
   absl::StatusOr<std::pair<ClusterSharedPtr, ThreadAwareLoadBalancerPtr>>
       new_cluster_pair_or_error =
           factory_.clusterFromProto(cluster, outlier_event_logger_, added_via_api);
 
   if (!new_cluster_pair_or_error.ok()) {
-    return absl::InvalidArgumentError(std::string(new_cluster_pair_or_error.status().message()));
+    return absl::InvalidArgumentError(new_cluster_pair_or_error.status().message());
   }
   auto& new_cluster = new_cluster_pair_or_error->first;
   auto& lb = new_cluster_pair_or_error->second;
@@ -926,20 +1071,23 @@ ClusterManagerImpl::loadCluster(const envoy::config::cluster::v3::Cluster& clust
       }
     });
   }
+  Protobuf::Any cluster_any;
+  MessageUtil::packFrom(cluster_any, cluster);
   ClusterDataPtr result;
   auto cluster_entry_it = cluster_map.find(cluster_info->name());
   if (cluster_entry_it != cluster_map.end()) {
-    result = std::exchange(cluster_entry_it->second,
-                           std::make_unique<ClusterData>(
-                               cluster, cluster_hash, version_info, added_via_api, required_for_ads,
-                               std::move(new_cluster), time_source_, avoid_cds_removal));
+    result = std::exchange(
+        cluster_entry_it->second,
+        std::make_unique<ClusterData>(std::move(cluster_any), cluster_hash, serialized_cluster_hash,
+                                      version_info, added_via_api, required_for_ads,
+                                      std::move(new_cluster), time_source_, avoid_cds_removal));
   } else {
     bool inserted = false;
     std::tie(cluster_entry_it, inserted) = cluster_map.emplace(
         cluster_info->name(),
-        std::make_unique<ClusterData>(cluster, cluster_hash, version_info, added_via_api,
-                                      required_for_ads, std::move(new_cluster), time_source_,
-                                      avoid_cds_removal));
+        std::make_unique<ClusterData>(std::move(cluster_any), cluster_hash, serialized_cluster_hash,
+                                      version_info, added_via_api, required_for_ads,
+                                      std::move(new_cluster), time_source_, avoid_cds_removal));
     ASSERT(inserted);
   }
 
@@ -951,32 +1099,38 @@ ClusterManagerImpl::loadCluster(const envoy::config::cluster::v3::Cluster& clust
                                 cluster_reference.prioritySet(), runtime_, random_, time_source_);
   }
 
+  updateCdsPause(*cluster_entry_it->second);
   updateClusterCounts();
   return result;
 }
 
-void ClusterManagerImpl::updateClusterCounts() {
-  // This if/else block implements a control flow mechanism that can be used by an ADS
-  // implementation to properly sequence CDS and RDS updates. It is not enforcing on ADS. ADS can
-  // use it to detect when a previously sent cluster becomes warm before sending routes that depend
-  // on it. This can improve incidence of HTTP 503 responses from Envoy when a route is used before
-  // it's supporting cluster is ready.
-  //
-  // We achieve that by leaving CDS in the paused state as long as there is at least
-  // one cluster in the warming state. This prevents CDS ACK from being sent to ADS.
-  // Once cluster is warmed up, CDS is resumed, and ACK is sent to ADS, providing a
-  // signal to ADS to proceed with RDS updates.
-  // If we're in the middle of shutting down (ads_mux_ already gone) then this is irrelevant.
-  const bool all_clusters_initialized =
-      init_helper_.state() == ClusterManagerInitHelper::State::AllClustersInitialized;
-  if (all_clusters_initialized && xds_manager_.adsMux()) {
-    const auto type_url = Config::getTypeUrl<envoy::config::cluster::v3::Cluster>();
-    if (resume_cds_ == nullptr && !warming_clusters_.empty()) {
-      resume_cds_ = xds_manager_.pause(type_url);
-    } else if (warming_clusters_.empty()) {
-      resume_cds_.reset();
-    }
+void ClusterManagerImpl::updateCdsPause(const ClusterData& cluster_data) {
+  if (init_helper_.state() != ClusterManagerInitHelper::State::AllClustersInitialized ||
+      shutdown_ || !xds_manager_.adsMux()) {
+    return;
   }
+  const auto& name = cluster_data.cluster_->info()->name();
+  if (!cluster_data.cluster_->info()->waitForWarmOnInit()) {
+    cds_pauses_.erase(name);
+  } else if (!cds_pauses_.contains(name)) {
+    cds_pauses_.emplace(
+        name, xds_manager_.pause(Config::getTypeUrl<envoy::config::cluster::v3::Cluster>()));
+  }
+}
+
+void ClusterManagerImpl::updateClusterCounts() {
+  // This implements a control flow mechanism that can be used by an ADS implementation to
+  // properly sequence CDS and RDS updates. It is not enforcing on ADS. ADS can use it to
+  // detect when a previously sent cluster becomes warm before sending routes that depend on it.
+  // This can improve incidence of HTTP 503 responses from Envoy when a route is used before
+  // its supporting cluster is ready.
+  //
+  // We achieve that by leaving CDS in the paused state as long as there is at least one
+  // warming cluster that has not opted out of CDS gating (wait_for_warm_on_init: true).
+  // CDS pause handles are acquired per-cluster via updateCdsPause(), called from loadCluster().
+  // Once all blocking clusters are warmed up, CDS is resumed and ACK is sent to ADS, providing
+  // a signal to ADS to proceed with RDS updates.
+  //
   cm_stats_.active_clusters_.set(active_clusters_.size());
   cm_stats_.warming_clusters_.set(warming_clusters_.size());
 }
@@ -1024,14 +1178,14 @@ void ClusterManagerImpl::maybePreconnect(
   }
 }
 
-absl::optional<HttpPoolData>
+std::optional<HttpPoolData>
 ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::httpConnPool(
-    HostConstSharedPtr host, ResourcePriority priority, absl::optional<Http::Protocol> protocol,
+    HostConstSharedPtr host, ResourcePriority priority, std::optional<Http::Protocol> protocol,
     LoadBalancerContext* context) {
   // Select a host and create a connection pool for it if it does not already exist.
   auto pool = httpConnPoolImpl(host, priority, protocol, context);
   if (pool == nullptr) {
-    return absl::nullopt;
+    return std::nullopt;
   }
 
   HttpPoolData data(
@@ -1047,16 +1201,16 @@ ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::httpConnPool(
   return data;
 }
 
-absl::optional<TcpPoolData>
+std::optional<TcpPoolData>
 ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::tcpConnPool(
     HostConstSharedPtr host, ResourcePriority priority, LoadBalancerContext* context) {
   if (!host) {
-    return absl::nullopt;
+    return std::nullopt;
   }
   // Select a host and create a connection pool for it if it does not already exist.
   auto pool = tcpConnPoolImpl(host, priority, context);
   if (pool == nullptr) {
-    return absl::nullopt;
+    return std::nullopt;
   }
 
   TcpPoolData data(
@@ -1070,21 +1224,22 @@ ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::tcpConnPool(
   return data;
 }
 
-absl::optional<TcpPoolData>
+std::optional<TcpPoolData>
 ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::tcpConnPool(
     ResourcePriority priority, LoadBalancerContext* context) {
   HostConstSharedPtr host = LoadBalancer::onlyAllowSynchronousHostSelection(chooseHost(context));
   if (!host) {
-    return absl::nullopt;
+    return std::nullopt;
   }
   return tcpConnPool(host, priority, context);
 }
 
-void ClusterManagerImpl::drainConnections(const std::string& cluster,
+void ClusterManagerImpl::drainConnections(absl::string_view cluster,
                                           DrainConnectionsHostPredicate predicate) {
   ENVOY_LOG_EVENT(debug, "drain_connections_call", "drainConnections called for cluster {}",
                   cluster);
-  tls_.runOnAllThreads([cluster, predicate](OptRef<ThreadLocalClusterManagerImpl> cluster_manager) {
+  tls_.runOnAllThreads([cluster = std::string(cluster),
+                        predicate](OptRef<ThreadLocalClusterManagerImpl> cluster_manager) {
     auto cluster_entry = cluster_manager->thread_local_clusters_.find(cluster);
     if (cluster_entry != cluster_manager->thread_local_clusters_.end()) {
       cluster_entry->second->drainConnPools(
@@ -1105,7 +1260,17 @@ void ClusterManagerImpl::drainConnections(DrainConnectionsHostPredicate predicat
       });
 }
 
-absl::Status ClusterManagerImpl::checkActiveStaticCluster(const std::string& cluster) {
+void ClusterManagerImpl::drainOrCloseConnPools(DrainConnectionsPoolPredicate predicate,
+                                               ConnectionPool::DrainBehavior drain_behavior) {
+  ENVOY_LOG_EVENT(debug, "drain_connections_by_pool_predicate",
+                  "drainOrCloseConnPools called with pool predicate");
+  tls_.runOnAllThreads(
+      [predicate, drain_behavior](OptRef<ThreadLocalClusterManagerImpl> cluster_manager) {
+        cluster_manager->drainOrCloseConnPools(predicate, drain_behavior);
+      });
+}
+
+absl::Status ClusterManagerImpl::checkActiveStaticCluster(absl::string_view cluster) {
   const auto& it = active_clusters_.find(cluster);
   if (it == active_clusters_.end()) {
     return absl::InvalidArgumentError(fmt::format("Unknown gRPC client cluster '{}'", cluster));
@@ -1171,35 +1336,54 @@ void ClusterManagerImpl::postThreadLocalClusterUpdate(ClusterManagerCluster& cm_
   }
 
   LoadBalancerFactorySharedPtr load_balancer_factory;
+  HostSetFactory host_set_factory = nullptr;
   if (add_or_update_cluster) {
     load_balancer_factory = cm_cluster.loadBalancerFactory();
+    host_set_factory = hostSetFactoryOf(cm_cluster.cluster());
   }
 
   for (auto& per_priority : params.per_priority_update_params_) {
     const auto& host_set =
         cm_cluster.cluster().prioritySet().hostSetsPerPriority()[per_priority.priority_];
-    per_priority.update_hosts_params_ = HostSetImpl::updateHostsParams(*host_set);
+    // A persistent host set hands workers its partitions instead of building flat vectors.
+    if (auto snapshot = host_set->snapshot(); snapshot != nullptr) {
+      per_priority.update_hosts_params_ =
+          HostSetImpl::snapshotUpdateHostsParams(std::move(snapshot));
+    } else {
+      per_priority.update_hosts_params_ = HostSetImpl::updateHostsParams(*host_set);
+    }
     per_priority.locality_weights_ = host_set->localityWeights();
     per_priority.weighted_priority_health_ = host_set->weightedPriorityHealth();
     per_priority.overprovisioning_factor_ = host_set->overprovisioningFactor();
   }
 
-  HostMapConstSharedPtr host_map = cm_cluster.cluster().prioritySet().crossPriorityHostMap();
+  HostLookupMapConstSharedPtr host_map = cm_cluster.cluster().prioritySet().crossPriorityHostMap();
 
-  pending_cluster_creations_.erase(cm_cluster.cluster().info()->name());
+  // When enabled, a multi-priority update is applied to each worker thread's priority set as a
+  // single batch (see ClusterEntry::updateHosts()) so the worker-local load balancer rebuilds
+  // once for the whole update instead of once per priority. Captured once here so all worker
+  // threads make the same decision for this update.
+  const bool enable_batch_aware_update =
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.enable_batch_aware_update");
+
+  if (pending_cluster_creations_.erase(cm_cluster.cluster().info()->name()) != 0) {
+    odcds_discovery_stats_.discovery_success_.inc();
+  }
 
   const UnitFloat drop_overload = cm_cluster.cluster().dropOverload();
   const std::string drop_category = cm_cluster.cluster().dropCategory();
   // Populate the cluster initialization object based on this update.
   ClusterInitializationObjectConstSharedPtr cluster_initialization_object =
-      addOrUpdateClusterInitializationObjectIfSupported(params, cm_cluster.cluster().info(),
-                                                        load_balancer_factory, host_map,
-                                                        drop_overload, drop_category);
+      addOrUpdateClusterInitializationObjectIfSupported(
+          params, cm_cluster.cluster().info(), load_balancer_factory,
+          hostSetFactoryOf(cm_cluster.cluster()), host_map, drop_overload, drop_category);
 
   tls_.runOnAllThreads([info = cm_cluster.cluster().info(), params = std::move(params),
-                        add_or_update_cluster, load_balancer_factory, map = std::move(host_map),
+                        add_or_update_cluster, load_balancer_factory, host_set_factory,
+                        map = std::move(host_map),
                         cluster_initialization_object = std::move(cluster_initialization_object),
-                        drop_overload, drop_category = std::move(drop_category)](
+                        drop_overload, drop_category = std::move(drop_category),
+                        enable_batch_aware_update](
                            OptRef<ThreadLocalClusterManagerImpl> cluster_manager) {
     ASSERT(cluster_manager.has_value(),
            "Expected the ThreadLocalClusterManager to be set during ClusterManagerImpl creation.");
@@ -1249,8 +1433,8 @@ void ClusterManagerImpl::postThreadLocalClusterUpdate(ClusterManagerCluster& cm_
           ENVOY_LOG(debug, "adding TLS cluster {}", info->name());
         }
 
-        new_cluster = new ThreadLocalClusterManagerImpl::ClusterEntry(*cluster_manager, info,
-                                                                      load_balancer_factory);
+        new_cluster = new ThreadLocalClusterManagerImpl::ClusterEntry(
+            *cluster_manager, info, load_balancer_factory, host_set_factory);
         cluster_manager->thread_local_clusters_[info->name()].reset(new_cluster);
         cluster_manager->local_stats_.clusters_inflated_.set(
             cluster_manager->thread_local_clusters_.size());
@@ -1260,11 +1444,24 @@ void ClusterManagerImpl::postThreadLocalClusterUpdate(ClusterManagerCluster& cm_
         cluster_manager->thread_local_clusters_[info->name()]->setDropOverload(drop_overload);
         cluster_manager->thread_local_clusters_[info->name()]->setDropCategory(drop_category);
       }
-      for (const auto& per_priority : params.per_priority_update_params_) {
-        cluster_manager->updateClusterMembership(
-            info->name(), per_priority.priority_, per_priority.update_hosts_params_,
-            per_priority.locality_weights_, per_priority.hosts_added_, per_priority.hosts_removed_,
-            per_priority.weighted_priority_health_, per_priority.overprovisioning_factor_, map);
+      if (enable_batch_aware_update) {
+        // Apply the whole update to the worker thread's priority set as a single batch so the
+        // worker-local load balancer coalesces its rebuild across all the updated priorities.
+        std::vector<std::reference_wrapper<const ThreadLocalClusterUpdateParams::PerPriority>>
+            updates;
+        updates.reserve(params.per_priority_update_params_.size());
+        for (const auto& per_priority : params.per_priority_update_params_) {
+          updates.emplace_back(per_priority);
+        }
+        cluster_manager->thread_local_clusters_[info->name()]->updateHosts(updates, map);
+      } else {
+        for (const auto& per_priority : params.per_priority_update_params_) {
+          cluster_manager->updateClusterMembership(
+              info->name(), per_priority.priority_, per_priority.update_hosts_params_,
+              per_priority.locality_weights_, per_priority.hosts_added_,
+              per_priority.hosts_removed_, per_priority.weighted_priority_health_,
+              per_priority.overprovisioning_factor_, map);
+        }
       }
 
       if (new_cluster != nullptr) {
@@ -1294,8 +1491,8 @@ void ClusterManagerImpl::postThreadLocalClusterUpdate(ClusterManagerCluster& cm_
 ClusterManagerImpl::ClusterInitializationObjectConstSharedPtr
 ClusterManagerImpl::addOrUpdateClusterInitializationObjectIfSupported(
     const ThreadLocalClusterUpdateParams& params, ClusterInfoConstSharedPtr cluster_info,
-    LoadBalancerFactorySharedPtr load_balancer_factory, HostMapConstSharedPtr map,
-    UnitFloat drop_overload, absl::string_view drop_category) {
+    LoadBalancerFactorySharedPtr load_balancer_factory, HostSetFactory host_set_factory,
+    HostLookupMapConstSharedPtr map, UnitFloat drop_overload, absl::string_view drop_category) {
   if (!deferralIsSupportedForCluster(cluster_info)) {
     return nullptr;
   }
@@ -1326,13 +1523,14 @@ ClusterManagerImpl::addOrUpdateClusterInitializationObjectIfSupported(
         entry->second->per_priority_state_, params, std::move(cluster_info),
         load_balancer_factory == nullptr ? entry->second->load_balancer_factory_
                                          : load_balancer_factory,
-        map, drop_overload, drop_category);
+        host_set_factory, map, drop_overload, drop_category);
     cluster_initialization_map_[cluster_name] = new_initialization_object;
     return new_initialization_object;
   } else {
     // We need to create a fresh Cluster Initialization Object.
     auto new_initialization_object = std::make_shared<ClusterInitializationObject>(
-        params, std::move(cluster_info), load_balancer_factory, map, drop_overload, drop_category);
+        params, std::move(cluster_info), load_balancer_factory, host_set_factory, map,
+        drop_overload, drop_category);
     cluster_initialization_map_[cluster_name] = new_initialization_object;
     return new_initialization_object;
   }
@@ -1350,20 +1548,32 @@ ClusterManagerImpl::ThreadLocalClusterManagerImpl::initializeClusterInlineIfExis
   // Create the cluster inline.
   const ClusterInitializationObjectConstSharedPtr& initialization_object = entry->second;
   ENVOY_LOG(debug, "initializing TLS cluster {} inline", cluster);
-  auto cluster_entry = std::make_unique<ClusterEntry>(
-      *this, initialization_object->cluster_info_, initialization_object->load_balancer_factory_);
+  auto cluster_entry = std::make_unique<ClusterEntry>(*this, initialization_object->cluster_info_,
+                                                      initialization_object->load_balancer_factory_,
+                                                      initialization_object->host_set_factory_);
   ClusterEntry* cluster_entry_ptr = cluster_entry.get();
 
   thread_local_clusters_[cluster] = std::move(cluster_entry);
   local_stats_.clusters_inflated_.set(thread_local_clusters_.size());
 
-  for (const auto& [_, per_priority] : initialization_object->per_priority_state_) {
-    updateClusterMembership(initialization_object->cluster_info_->name(), per_priority.priority_,
-                            per_priority.update_hosts_params_, per_priority.locality_weights_,
-                            per_priority.hosts_added_, per_priority.hosts_removed_,
-                            per_priority.weighted_priority_health_,
-                            per_priority.overprovisioning_factor_,
-                            initialization_object->cross_priority_host_map_);
+  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.enable_batch_aware_update")) {
+    // Apply the whole update to the worker thread's priority set as a single batch so the
+    // worker-local load balancer coalesces its rebuild across all the updated priorities.
+    std::vector<std::reference_wrapper<const ThreadLocalClusterUpdateParams::PerPriority>> updates;
+    updates.reserve(initialization_object->per_priority_state_.size());
+    for (const auto& [_, per_priority] : initialization_object->per_priority_state_) {
+      updates.emplace_back(per_priority);
+    }
+    cluster_entry_ptr->updateHosts(updates, initialization_object->cross_priority_host_map_);
+  } else {
+    for (const auto& [_, per_priority] : initialization_object->per_priority_state_) {
+      updateClusterMembership(initialization_object->cluster_info_->name(), per_priority.priority_,
+                              per_priority.update_hosts_params_, per_priority.locality_weights_,
+                              per_priority.hosts_added_, per_priority.hosts_removed_,
+                              per_priority.weighted_priority_health_,
+                              per_priority.overprovisioning_factor_,
+                              initialization_object->cross_priority_host_map_);
+    }
   }
   thread_local_clusters_[cluster]->setDropOverload(initialization_object->drop_overload_);
   thread_local_clusters_[cluster]->setDropCategory(initialization_object->drop_category_);
@@ -1376,10 +1586,11 @@ ClusterManagerImpl::ThreadLocalClusterManagerImpl::initializeClusterInlineIfExis
 
 ClusterManagerImpl::ClusterInitializationObject::ClusterInitializationObject(
     const ThreadLocalClusterUpdateParams& params, ClusterInfoConstSharedPtr cluster_info,
-    LoadBalancerFactorySharedPtr load_balancer_factory, HostMapConstSharedPtr map,
-    UnitFloat drop_overload, absl::string_view drop_category)
+    LoadBalancerFactorySharedPtr load_balancer_factory, HostSetFactory host_set_factory,
+    HostLookupMapConstSharedPtr map, UnitFloat drop_overload, absl::string_view drop_category)
     : cluster_info_(std::move(cluster_info)), load_balancer_factory_(load_balancer_factory),
-      cross_priority_host_map_(map), drop_overload_(drop_overload), drop_category_(drop_category) {
+      host_set_factory_(host_set_factory), cross_priority_host_map_(map),
+      drop_overload_(drop_overload), drop_category_(drop_category) {
   // Copy the update since the map is empty.
   for (const auto& update : params.per_priority_update_params_) {
     per_priority_state_.emplace(update.priority_, update);
@@ -1389,11 +1600,11 @@ ClusterManagerImpl::ClusterInitializationObject::ClusterInitializationObject(
 ClusterManagerImpl::ClusterInitializationObject::ClusterInitializationObject(
     const absl::flat_hash_map<int, ThreadLocalClusterUpdateParams::PerPriority>& per_priority_state,
     const ThreadLocalClusterUpdateParams& update_params, ClusterInfoConstSharedPtr cluster_info,
-    LoadBalancerFactorySharedPtr load_balancer_factory, HostMapConstSharedPtr map,
-    UnitFloat drop_overload, absl::string_view drop_category)
+    LoadBalancerFactorySharedPtr load_balancer_factory, HostSetFactory host_set_factory,
+    HostLookupMapConstSharedPtr map, UnitFloat drop_overload, absl::string_view drop_category)
     : per_priority_state_(per_priority_state), cluster_info_(std::move(cluster_info)),
-      load_balancer_factory_(load_balancer_factory), cross_priority_host_map_(map),
-      drop_overload_(drop_overload), drop_category_(drop_category) {
+      load_balancer_factory_(load_balancer_factory), host_set_factory_(host_set_factory),
+      cross_priority_host_map_(map), drop_overload_(drop_overload), drop_category_(drop_category) {
 
   // Because EDS Clusters receive the entire ClusterLoadAssignment but only
   // provides the delta we must process the hosts_added and hosts_removed and
@@ -1420,14 +1631,11 @@ ClusterManagerImpl::ClusterInitializationObject::ClusterInitializationObject(
       // overwriting hosts_added.
       if (!update.hosts_removed_.empty()) {
         // Remove all hosts to be removed from the old host_added.
-        auto& host_added = priority_state.hosts_added_;
-        auto removed_section = std::remove_if(
-            host_added.begin(), host_added.end(),
-            [hosts_removed = std::cref(update.hosts_removed_)](const HostSharedPtr& ptr) {
-              return std::find(hosts_removed.get().begin(), hosts_removed.get().end(), ptr) !=
-                     hosts_removed.get().end();
-            });
-        priority_state.hosts_added_.erase(removed_section, priority_state.hosts_added_.end());
+        std::erase_if(priority_state.hosts_added_,
+                      [hosts_removed = std::cref(update.hosts_removed_)](const HostSharedPtr& ptr) {
+                        return std::find(hosts_removed.get().begin(), hosts_removed.get().end(),
+                                         ptr) != hosts_removed.get().end();
+                      });
       }
 
       // Add updated host_added.
@@ -1481,11 +1689,9 @@ Host::CreateConnectionData ClusterManagerImpl::ThreadLocalClusterManagerImpl::Cl
 Http::AsyncClient&
 ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::httpAsyncClient() {
   if (lazy_http_async_client_ == nullptr) {
-    lazy_http_async_client_ = std::make_unique<Http::AsyncClientImpl>(
-        cluster_info_, parent_.parent_.stats_, parent_.thread_local_dispatcher_, parent_.parent_,
-        parent_.parent_.context_,
-        Router::ShadowWriterPtr{new Router::ShadowWriterImpl(parent_.parent_)},
-        parent_.parent_.http_context_, parent_.parent_.router_context_);
+    lazy_http_async_client_ =
+        std::make_unique<Http::AsyncClientImpl>(cluster_info_, parent_.thread_local_dispatcher_,
+                                                parent_.parent_.async_client_router_config_);
   }
   return *lazy_http_async_client_;
 }
@@ -1501,17 +1707,54 @@ void ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::updateHost
     const std::string& name, uint32_t priority,
     PrioritySet::UpdateHostsParams&& update_hosts_params,
     LocalityWeightsConstSharedPtr locality_weights, const HostVector& hosts_added,
-    const HostVector& hosts_removed, absl::optional<bool> weighted_priority_health,
-    absl::optional<uint32_t> overprovisioning_factor,
-    HostMapConstSharedPtr cross_priority_host_map) {
+    const HostVector& hosts_removed, std::optional<bool> weighted_priority_health,
+    std::optional<uint32_t> overprovisioning_factor,
+    HostLookupMapConstSharedPtr cross_priority_host_map) {
   ENVOY_LOG(debug, "membership update for TLS cluster {} added {} removed {}", name,
             hosts_added.size(), hosts_removed.size());
   priority_set_.updateHosts(priority, std::move(update_hosts_params), std::move(locality_weights),
                             hosts_added, hosts_removed, weighted_priority_health,
                             overprovisioning_factor, std::move(cross_priority_host_map));
   // If an LB is thread aware, create a new worker local LB on membership changes.
-  if (lb_factory_ != nullptr && lb_factory_->recreateOnHostChange()) {
+  if (lb_factory_ != nullptr && lb_factory_->recreateOnHostChangeDeprecated()) {
     ENVOY_LOG(debug, "re-creating local LB for TLS cluster {}", name);
+    // Now only out-of-tree LB implementations may return true for recreateOnHostChangeDeprecated,
+    // and they should be refactored to not require LB recreation.
+    ENVOY_LOG_FIRST_N(
+        warn, 200,
+        "Re-creating local LB for TLS cluster ({}) is deprecated and the LB should be refactored "
+        "to not require this",
+        name);
+    lb_ = lb_factory_->create({priority_set_, parent_.local_priority_set_});
+  }
+}
+
+void ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::updateHosts(
+    const std::vector<std::reference_wrapper<const ThreadLocalClusterUpdateParams::PerPriority>>&
+        updates,
+    HostLookupMapConstSharedPtr cross_priority_host_map) {
+  // Nothing to apply. Return early so we match the per-priority path, which simply iterates an
+  // empty update list and does nothing: no batch host update (and so no end-of-batch member update
+  // callback fired with an empty diff) and no load balancer recreation.
+  if (updates.empty()) {
+    return;
+  }
+
+  ENVOY_LOG(debug, "batch membership update for TLS cluster {} across {} priorities",
+            cluster_info_->name(), updates.size());
+  BatchUpdateHelper helper(updates, std::move(cross_priority_host_map));
+  priority_set_.batchHostUpdate(helper);
+
+  // Mirror the individual updateHosts() path: if an LB is thread aware, create a new worker local
+  // LB on membership changes. In the batch path we recreate it once for the whole batch rather than
+  // once per priority.
+  if (lb_factory_ != nullptr && lb_factory_->recreateOnHostChangeDeprecated()) {
+    ENVOY_LOG(debug, "re-creating local LB for TLS cluster {}", cluster_info_->name());
+    ENVOY_LOG_FIRST_N(
+        warn, 200,
+        "Re-creating local LB for TLS cluster ({}) is deprecated and the LB should be refactored "
+        "to not require this",
+        cluster_info_->name());
     lb_ = lb_factory_->create({priority_set_, parent_.local_priority_set_});
   }
 }
@@ -1630,8 +1873,28 @@ ClusterManagerImpl::requestOnDemandClusterDiscovery(uint64_t config_source_key, 
       // it means that it was other worker thread that requested the discovery.
       return;
     }
+    if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.odcds_missing_cluster_cache") &&
+        !warming_clusters_.contains(name) && odcds->isKnownMissing(name)) {
+      ENVOY_LOG(debug,
+                "cm odcds: the requested cluster {} is already known to be missing, posting the "
+                "answer back to {}",
+                name, worker_dispatcher.name());
+      // The config source behind this handle has already answered that the cluster doesn't
+      // exist. A cluster that is warming (delivered by another config source meanwhile) is
+      // deliberately not answered from the remembered answer: the cluster lifecycle callbacks
+      // resolve the request with Available once the warm-up completes.
+      //
+      // Nothing is left pending on the main thread, so only the requesting worker is answered;
+      // any other worker that asks posts here and gets its own answer.
+      odcds->recordKnownMissingAnswer();
+      worker_dispatcher.post([invoker = std::move(invoker)] {
+        invoker.invokeAllCallbacks(ClusterDiscoveryStatus::Missing);
+      });
+      return;
+    }
     // Start the discovery. If the cluster gets discovered, cluster manager will warm it up and
     // invoke the cluster lifecycle callbacks, that will in turn invoke our callback.
+    odcds_discovery_stats_.discovery_attempt_.inc();
     odcds->updateOnDemand(name);
     // Setup the discovery timeout timer to avoid keeping callbacks indefinitely.
     auto timer = dispatcher_.createTimer([this, name] { notifyExpiredDiscovery(name); });
@@ -1667,7 +1930,17 @@ void ClusterManagerImpl::notifyClusterDiscoveryStatus(absl::string_view name,
     // notifies the cluster manager about it.
     return;
   }
-  // Let all the worker threads know that the discovery timed out.
+  switch (status) {
+  case ClusterDiscoveryStatus::Available:
+    break;
+  case ClusterDiscoveryStatus::Missing:
+    odcds_discovery_stats_.discovery_missing_.inc();
+    break;
+  case ClusterDiscoveryStatus::Timeout:
+    odcds_discovery_stats_.discovery_timeout_.inc();
+    break;
+  }
+  // Let all worker threads know how the discovery completed.
   tls_.runOnAllThreads(
       [name = std::string(name), status](OptRef<ThreadLocalClusterManagerImpl> cluster_manager) {
         ENVOY_LOG(
@@ -1715,18 +1988,18 @@ ClusterManagerImpl::dumpClusterConfigs(const Matchers::StringMatcher& name_match
   config_dump->set_version_info(cds_api_ != nullptr ? cds_api_->versionInfo() : "");
   for (const auto& active_cluster_pair : active_clusters_) {
     const auto& cluster = *active_cluster_pair.second;
-    if (!name_matcher.match(cluster.cluster_config_.name())) {
+    if (!name_matcher.match(cluster.cluster_->info()->name())) {
       continue;
     }
     if (!cluster.added_via_api_) {
       auto& static_cluster = *config_dump->mutable_static_clusters()->Add();
-      static_cluster.mutable_cluster()->PackFrom(cluster.cluster_config_);
+      *static_cluster.mutable_cluster() = cluster.clusterConfigAny();
       TimestampUtil::systemClockToTimestamp(cluster.last_updated_,
                                             *(static_cluster.mutable_last_updated()));
     } else {
       auto& dynamic_cluster = *config_dump->mutable_dynamic_active_clusters()->Add();
       dynamic_cluster.set_version_info(cluster.version_info_);
-      dynamic_cluster.mutable_cluster()->PackFrom(cluster.cluster_config_);
+      *dynamic_cluster.mutable_cluster() = cluster.clusterConfigAny();
       TimestampUtil::systemClockToTimestamp(cluster.last_updated_,
                                             *(dynamic_cluster.mutable_last_updated()));
     }
@@ -1734,12 +2007,12 @@ ClusterManagerImpl::dumpClusterConfigs(const Matchers::StringMatcher& name_match
 
   for (const auto& warming_cluster_pair : warming_clusters_) {
     const auto& cluster = *warming_cluster_pair.second;
-    if (!name_matcher.match(cluster.cluster_config_.name())) {
+    if (!name_matcher.match(cluster.cluster_->info()->name())) {
       continue;
     }
     auto& dynamic_cluster = *config_dump->mutable_dynamic_warming_clusters()->Add();
     dynamic_cluster.set_version_info(cluster.version_info_);
-    dynamic_cluster.mutable_cluster()->PackFrom(cluster.cluster_config_);
+    *dynamic_cluster.mutable_cluster() = cluster.clusterConfigAny();
     TimestampUtil::systemClockToTimestamp(cluster.last_updated_,
                                           *(dynamic_cluster.mutable_last_updated()));
   }
@@ -1749,7 +2022,7 @@ ClusterManagerImpl::dumpClusterConfigs(const Matchers::StringMatcher& name_match
 
 ClusterManagerImpl::ThreadLocalClusterManagerImpl::ThreadLocalClusterManagerImpl(
     ClusterManagerImpl& parent, Event::Dispatcher& dispatcher,
-    const absl::optional<LocalClusterParams>& local_cluster_params)
+    const std::optional<LocalClusterParams>& local_cluster_params)
     : parent_(parent), thread_local_dispatcher_(dispatcher), cdm_(dispatcher.name(), *this),
       local_stats_(generateStats(*parent.stats_.rootScope(), dispatcher.name())) {
   // If local cluster is defined then we need to initialize it first.
@@ -1757,7 +2030,8 @@ ClusterManagerImpl::ThreadLocalClusterManagerImpl::ThreadLocalClusterManagerImpl
     const auto& local_cluster_name = local_cluster_params->info_->name();
     ENVOY_LOG(debug, "adding TLS local cluster {}", local_cluster_name);
     thread_local_clusters_[local_cluster_name] = std::make_unique<ClusterEntry>(
-        *this, local_cluster_params->info_, local_cluster_params->load_balancer_factory_);
+        *this, local_cluster_params->info_, local_cluster_params->load_balancer_factory_,
+        local_cluster_params->host_set_factory_);
     local_priority_set_ = &thread_local_clusters_[local_cluster_name]->prioritySet();
     local_stats_.clusters_inflated_.set(thread_local_clusters_.size());
   }
@@ -1807,7 +2081,7 @@ void ClusterManagerImpl::ThreadLocalClusterManagerImpl::removeHosts(
         parent_.deferred_cluster_creation_,
         fmt::format("Cannot find ThreadLocalCluster {}, but deferred cluster creation is disabled.",
                     name));
-    ASSERT(thread_local_deferred_clusters_.find(name) != thread_local_deferred_clusters_.end(),
+    ASSERT(thread_local_deferred_clusters_.contains(name),
            "Cluster with removed host is neither deferred or inflated!");
     return;
   }
@@ -1824,8 +2098,8 @@ void ClusterManagerImpl::ThreadLocalClusterManagerImpl::updateClusterMembership(
     const std::string& name, uint32_t priority, PrioritySet::UpdateHostsParams update_hosts_params,
     LocalityWeightsConstSharedPtr locality_weights, const HostVector& hosts_added,
     const HostVector& hosts_removed, bool weighted_priority_health,
-    uint64_t overprovisioning_factor, HostMapConstSharedPtr cross_priority_host_map) {
-  ASSERT(thread_local_clusters_.find(name) != thread_local_clusters_.end());
+    uint64_t overprovisioning_factor, HostLookupMapConstSharedPtr cross_priority_host_map) {
+  ASSERT(thread_local_clusters_.contains(name));
   const auto& cluster_entry = thread_local_clusters_[name];
   cluster_entry->updateHosts(name, priority, std::move(update_hosts_params),
                              std::move(locality_weights), hosts_added, hosts_removed,
@@ -1837,7 +2111,7 @@ void ClusterManagerImpl::ThreadLocalClusterManagerImpl::onHostHealthFailure(
     const HostSharedPtr& host) {
   if (host->cluster().features() &
       ClusterInfo::Features::CLOSE_CONNECTIONS_ON_HOST_HEALTH_FAILURE) {
-    drainOrCloseConnPools(host, absl::nullopt);
+    drainOrCloseConnPools(host, std::nullopt);
 
     // Close non connection pool TCP connections obtained from tcpConn()
     //
@@ -1890,9 +2164,12 @@ ClusterManagerImpl::ThreadLocalClusterManagerImpl::addClusterUpdateCallbacks(
 
 ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::ClusterEntry(
     ThreadLocalClusterManagerImpl& parent, ClusterInfoConstSharedPtr cluster,
-    const LoadBalancerFactorySharedPtr& lb_factory)
+    const LoadBalancerFactorySharedPtr& lb_factory, HostSetFactory host_set_factory)
     : parent_(parent), cluster_info_(cluster), lb_factory_(lb_factory),
       override_host_statuses_(HostUtility::createOverrideHostStatus(cluster_info_->lbConfig())) {
+  if (host_set_factory != nullptr) {
+    priority_set_.setHostSetFactory(host_set_factory);
+  }
   priority_set_.getOrCreateHostSet(0);
 
   // TODO(mattklein123): Consider converting other LBs over to thread local. All of them could
@@ -1902,7 +2179,55 @@ ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::ClusterEntry(
 }
 
 void ClusterManagerImpl::ThreadLocalClusterManagerImpl::drainOrCloseConnPools(
-    const HostSharedPtr& host, absl::optional<ConnectionPool::DrainBehavior> drain_behavior) {
+    DrainConnectionsPoolPredicate predicate, ConnectionPool::DrainBehavior behavior) {
+  std::vector<HostConstSharedPtr> hosts;
+  hosts.reserve(host_http_conn_pool_map_.size());
+  for (const auto& [host, container] : host_http_conn_pool_map_) {
+    hosts.push_back(host);
+  }
+
+  for (const auto& host : hosts) {
+    const auto container = getHttpConnPoolsContainer(host);
+    if (container != nullptr) {
+      container->do_not_delete_ = true;
+      container->pools_->drainConnectionsIf(predicate, behavior);
+      container->do_not_delete_ = false;
+
+      if (container->pools_->empty()) {
+        host_http_conn_pool_map_.erase(host);
+      }
+    }
+  }
+
+  // Drain any matching TCP connection pool for the host.
+  std::vector<HostConstSharedPtr> tcp_hosts;
+  tcp_hosts.reserve(host_tcp_conn_pool_map_.size());
+  for (const auto& [host, container] : host_tcp_conn_pool_map_) {
+    tcp_hosts.push_back(host);
+  }
+
+  for (const auto& host : tcp_hosts) {
+    const auto container = host_tcp_conn_pool_map_.find(host);
+    if (container != host_tcp_conn_pool_map_.end()) {
+      // Draining pools or closing connections can cause pool deletion if it becomes
+      // idle. Copy `pools_` so that we aren't iterating through a container that
+      // gets mutated by callbacks deleting from it.
+      std::vector<Tcp::ConnectionPool::Instance*> pools;
+      for (const auto& pair : container->second.pools_) {
+        pools.push_back(pair.second.get());
+      }
+
+      for (auto* pool : pools) {
+        if (predicate(*pool)) {
+          pool->drainConnections(behavior);
+        }
+      }
+    }
+  }
+}
+
+void ClusterManagerImpl::ThreadLocalClusterManagerImpl::drainOrCloseConnPools(
+    const HostSharedPtr& host, std::optional<ConnectionPool::DrainBehavior> drain_behavior) {
   // Drain or close any HTTP connection pool for the host.
   {
     const auto container = getHttpConnPoolsContainer(host);
@@ -1960,7 +2285,7 @@ ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::~ClusterEntry()
 Http::ConnectionPool::Instance*
 ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::httpConnPoolImpl(
     HostConstSharedPtr host, ResourcePriority priority,
-    absl::optional<Http::Protocol> downstream_protocol, LoadBalancerContext* context) {
+    std::optional<Http::Protocol> downstream_protocol, LoadBalancerContext* context) {
   if (!host) {
     return nullptr;
   }
@@ -1975,7 +2300,7 @@ ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::httpConnPoolImp
     hash_key.push_back(uint8_t(protocol));
   }
 
-  absl::optional<envoy::config::core::v3::AlternateProtocolsCacheOptions>
+  std::optional<envoy::config::core::v3::AlternateProtocolsCacheOptions>
       alternate_protocol_options =
           host->cluster().httpProtocolOptions().alternateProtocolsCacheOptions();
   Network::Socket::OptionsSharedPtr upstream_options(std::make_shared<Network::Socket::Options>());
@@ -2064,13 +2389,13 @@ void ClusterManagerImpl::ThreadLocalClusterManagerImpl::httpConnPoolIsIdle(
 HostSelectionResponse ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::chooseHost(
     LoadBalancerContext* context) {
   auto cross_priority_host_map = priority_set_.crossPriorityHostMap();
-  auto host_and_strict_mode = HostUtility::selectOverrideHost(cross_priority_host_map.get(),
-                                                              override_host_statuses_, context);
-  if (host_and_strict_mode.first != nullptr) {
-    return {std::move(host_and_strict_mode.first)};
+  auto override_result = HostUtility::selectOverrideHost(cross_priority_host_map.get(),
+                                                         override_host_statuses_, context);
+  if (override_result.host != nullptr) {
+    return {std::move(override_result.host)};
   }
 
-  if (!host_and_strict_mode.second) {
+  if (!override_result.strict) {
     Upstream::HostSelectionResponse host_selection = lb_->chooseHost(context);
     if (host_selection.host || host_selection.cancelable) {
       return host_selection;
@@ -2082,16 +2407,26 @@ HostSelectionResponse ClusterManagerImpl::ThreadLocalClusterManagerImpl::Cluster
 
   cluster_info_->trafficStats()->upstream_cx_none_healthy_.inc();
   ENVOY_LOG(debug, "no healthy host");
-  return {nullptr};
+  HostSelectionResponse response{nullptr};
+  // Only apply the custom failure status when the destination is missing from
+  // available endpoints, not when it exists but is unhealthy.
+  if (override_result.status == HostUtility::OverrideHostSelectionStatus::NotFound) {
+    if (context != nullptr) {
+      if (auto override_host = context->overrideHostToSelect(); override_host.has_value()) {
+        response.failure_status = override_host->status_on_strict_destination_not_found;
+      }
+    }
+  }
+  return response;
 }
 
 HostConstSharedPtr ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::peekAnotherHost(
     LoadBalancerContext* context) {
   auto cross_priority_host_map = priority_set_.crossPriorityHostMap();
-  auto host_and_strict_mode = HostUtility::selectOverrideHost(cross_priority_host_map.get(),
-                                                              override_host_statuses_, context);
-  if (host_and_strict_mode.first != nullptr) {
-    return std::move(host_and_strict_mode.first);
+  auto override_result = HostUtility::selectOverrideHost(cross_priority_host_map.get(),
+                                                         override_host_statuses_, context);
+  if (override_result.host != nullptr) {
+    return std::move(override_result.host);
   }
   // TODO(wbpcode): should we do strict mode check of override host here?
   return lb_->peekAnotherHost(context);
@@ -2191,7 +2526,7 @@ absl::StatusOr<ClusterManagerPtr> ProdClusterManagerFactory::clusterManagerFromP
 Http::ConnectionPool::InstancePtr ProdClusterManagerFactory::allocateConnPool(
     Event::Dispatcher& dispatcher, HostConstSharedPtr host, ResourcePriority priority,
     std::vector<Http::Protocol>& protocols,
-    const absl::optional<envoy::config::core::v3::AlternateProtocolsCacheOptions>&
+    const std::optional<envoy::config::core::v3::AlternateProtocolsCacheOptions>&
         alternate_protocol_options,
     const Network::ConnectionSocket::OptionsSharedPtr& options,
     const Network::TransportSocketOptionsConstSharedPtr& transport_socket_options,
@@ -2216,11 +2551,11 @@ Http::ConnectionPool::InstancePtr ProdClusterManagerFactory::allocateConnPool(
         alternate_protocols_cache_manager_.getCache(default_options, dispatcher);
   }
 
-  absl::optional<Http::HttpServerPropertiesCache::Origin> origin =
+  std::optional<Http::HttpServerPropertiesCache::Origin> origin =
       getOrigin(transport_socket_options, host);
   if (protocols.size() == 3 &&
       context_.runtime().snapshot().featureEnabled("upstream.use_http3", 100) &&
-      !transport_socket_options->http11ProxyInfo()) {
+      (!transport_socket_options || !transport_socket_options->http11ProxyInfo())) {
     ASSERT(contains(protocols,
                     {Http::Protocol::Http11, Http::Protocol::Http2, Http::Protocol::Http3}));
     ASSERT(alternate_protocol_options.has_value());
@@ -2233,7 +2568,7 @@ Http::ConnectionPool::InstancePtr ProdClusterManagerFactory::allocateConnPool(
     return std::make_unique<Http::ConnectivityGrid>(
         dispatcher, context_.api().randomGenerator(), host, priority, options,
         transport_socket_options, state, source, alternate_protocols_cache, coptions,
-        quic_stat_names_, *stats_.rootScope(), *quic_info, network_observer_registry,
+        quic_stat_names_, *stats_.rootScope(), quic_info, network_observer_registry,
         context_.overloadManager());
 #else
     (void)quic_info;
@@ -2271,7 +2606,7 @@ Http::ConnectionPool::InstancePtr ProdClusterManagerFactory::allocateConnPool(
     }
     return Http::Http3::allocateConnPool(
         dispatcher, context_.api().randomGenerator(), host, priority, options,
-        transport_socket_options, state, quic_stat_names_, {}, *stats_.rootScope(), {}, *quic_info,
+        transport_socket_options, state, quic_stat_names_, {}, *stats_.rootScope(), {}, quic_info,
         network_observer_registry, context_.overloadManager(), false);
 #else
     UNREFERENCED_PARAMETER(source);
@@ -2290,7 +2625,7 @@ Tcp::ConnectionPool::InstancePtr ProdClusterManagerFactory::allocateTcpConnPool(
     const Network::ConnectionSocket::OptionsSharedPtr& options,
     Network::TransportSocketOptionsConstSharedPtr transport_socket_options,
     ClusterConnectivityState& state,
-    absl::optional<std::chrono::milliseconds> tcp_pool_idle_timeout) {
+    std::optional<std::chrono::milliseconds> tcp_pool_idle_timeout) {
   ENVOY_LOG_MISC(debug, "Allocating TCP conn pool");
   return std::make_unique<Tcp::ConnPoolImpl>(dispatcher, host, priority, options,
                                              transport_socket_options, state, tcp_pool_idle_timeout,
@@ -2302,7 +2637,7 @@ ProdClusterManagerFactory::clusterFromProto(const envoy::config::cluster::v3::Cl
                                             Outlier::EventLoggerSharedPtr outlier_event_logger,
                                             bool added_via_api) {
   return ClusterFactoryImplBase::create(cluster, context_, dns_resolver_fn_, outlier_event_logger,
-                                        added_via_api);
+                                        added_via_api, makeOptRef(dns_resolver_cache_));
 }
 
 absl::StatusOr<CdsApiPtr>

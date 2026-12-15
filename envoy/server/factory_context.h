@@ -9,6 +9,7 @@
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/config/typed_config.h"
 #include "envoy/config/typed_metadata.h"
+#include "envoy/config/worker_config_update_notifier.h"
 #include "envoy/config/xds_manager.h"
 #include "envoy/grpc/context.h"
 #include "envoy/http/codes.h"
@@ -27,6 +28,7 @@
 #include "envoy/server/options.h"
 #include "envoy/server/overload/overload_manager.h"
 #include "envoy/server/process_context.h"
+#include "envoy/server/upstream_factory_context.h"
 #include "envoy/singleton/manager.h"
 #include "envoy/stats/scope.h"
 #include "envoy/thread_local/thread_local.h"
@@ -37,6 +39,8 @@
 #include "source/common/common/macros.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/common/singleton/threadsafe_singleton.h"
+
+#include "absl/strings/string_view.h"
 
 namespace Envoy {
 
@@ -127,6 +131,12 @@ public:
    * @return Config::XdsManager& singleton for use by the entire server.
    */
   virtual Config::XdsManager& xdsManager() PURE;
+
+  /**
+   * @return Config::WorkerConfigUpdateNotifier& the server-wide notifier of xDS resources that have
+   * been installed on every worker. Main thread only.
+   */
+  virtual Config::WorkerConfigUpdateNotifier& workerConfigUpdateNotifier() PURE;
 
   /**
    * @return const Http::HttpServerPropertiesCacheManager& instance for use by the entire server.
@@ -292,20 +302,31 @@ public:
   ~FactoryContext() override = default;
 
   /**
-   * @return Stats::Scope& the listener's stats scope.
-   */
-  virtual Stats::Scope& listenerScope() PURE;
-
-  /**
    * @return const Network::DrainDecision& a drain decision that filters can use to determine if
    *         they should be doing graceful closes on connections when possible.
    */
   virtual const Network::DrainDecision& drainDecision() PURE;
 
   /**
-   * @return ListenerInfo description of the listener.
+   * @return envoy::config::core::v3::TrafficDirection the direction of the
+   * downstream traffic relative to the local proxy.
    */
-  virtual const Network::ListenerInfo& listenerInfo() const PURE;
+  virtual envoy::config::core::v3::TrafficDirection direction() const PURE;
+
+  /**
+   * @return whether the filter is applied to a Quic listener.
+   */
+  virtual bool isQuic() const PURE;
+
+  /**
+   * @return bool whether the filter should bypass overload manager actions.
+   */
+  virtual bool shouldBypassOverloadManager() const PURE;
+
+  /**
+   * @return Stats::Scope& same as scope() but with the specific parent prefix.
+   */
+  virtual Stats::Scope& prefixedScope() PURE;
 };
 
 /**
@@ -341,40 +362,23 @@ public:
  * An implementation of FactoryContext. The life time should cover the lifetime of the filter chains
  * and connections. It can be used to create ListenerFilterChain.
  */
-class ListenerFactoryContext : public virtual FactoryContext {};
+class ListenerFactoryContext : public virtual FactoryContext {
+public:
+  /**
+   * @return Stats::Scope& the listener's stats scope.
+   */
+  virtual Stats::Scope& listenerScope() PURE;
+
+  /**
+   * @return ListenerInfo description of the listener.
+   */
+  virtual const Network::ListenerInfo& listenerInfo() const PURE;
+};
 
 /**
  * FactoryContext for ProtocolOptionsFactory.
  */
 using ProtocolOptionsFactoryContext = Server::Configuration::TransportSocketFactoryContext;
-
-/**
- * FactoryContext for upstream HTTP filters.
- */
-class UpstreamFactoryContext {
-public:
-  virtual ~UpstreamFactoryContext() = default;
-
-  /**
-   * @return ServerFactoryContext which lifetime is no shorter than the server.
-   */
-  virtual ServerFactoryContext& serverFactoryContext() PURE;
-
-  /**
-   * @return the init manager of the particular context. This can be used for extensions that need
-   *         to initialize after cluster manager init but before the server starts listening.
-   *         All extensions should register themselves during configuration load. initialize()
-   *         will be called on  each registered target after cluster manager init but before the
-   *         server starts listening. Once all targets have initialized and invoked their callbacks,
-   *         the server will start listening.
-   */
-  virtual Init::Manager& initManager() PURE;
-
-  /*
-   * @return the stats scope of the cluster. This will last as long as the cluster is valid
-   * */
-  virtual Stats::Scope& scope() PURE;
-};
 
 } // namespace Configuration
 } // namespace Server

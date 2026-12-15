@@ -95,8 +95,12 @@ following are the command line options that Envoy supports.
 .. option:: --concurrency <integer>
 
   *(optional)* The number of :ref:`worker threads <arch_overview_threading>` to run. If not
-  specified defaults to the number of hardware threads on the machine. If set to zero, Envoy will
-  still run one worker thread.
+  specified, defaults to the minimum of the number of hardware threads, the CPU affinity (cpuset)
+  size, and the cgroup CPU limit on Linux-based systems; on other platforms it defaults to the
+  number of hardware threads. This makes Envoy respect container CPU limits (for example a
+  Kubernetes ``resources.limits.cpu`` or Docker ``--cpus``) by default. The cgroup component of
+  this detection can be disabled by setting the ``ENVOY_CGROUP_CPU_DETECTION`` environment variable
+  to ``false``. If set to zero, Envoy will still run one worker thread.
 
 .. option:: -l <string>, --log-level <string>
 
@@ -113,10 +117,10 @@ following are the command line options that Envoy supports.
 
 .. option:: --cpuset-threads
 
-   *(optional)* This flag is used to control the number of worker threads if :option:`--concurrency` is
-   not set. If enabled, the assigned cpuset size is used to determine the number of worker threads on
-   Linux-based systems. Otherwise the number of worker threads is set to the number of hardware threads
-   on the machine. You can read more about cpusets in the
+   *(optional)* This flag is no longer required and is retained for backwards compatibility. When
+   :option:`--concurrency` is not set, the assigned cpuset (CPU affinity) size is already used as one
+   of the inputs to the default worker thread count, so passing this flag has no additional effect.
+   You can read more about cpusets in the
    `kernel documentation <https://www.kernel.org/doc/Documentation/cgroup-v1/cpusets.txt>`_.
 
 .. option:: --log-path <path string>
@@ -138,6 +142,7 @@ following are the command line options that Envoy supports.
    :%v:	The actual message to log ("some user text")
    :%_:	The actual message to log, but with escaped newlines (from (if using ``%v``) "some user text\nbelow", to "some user text\\nbelow")
    :%j:	The actual message to log as JSON escaped string (https://tools.ietf.org/html/rfc7159#page-8).
+   :%N:	The Envoy version string: ``{revision}/{version}/{status}/{build_type}/{ssl_version}`` (e.g. "c93f9f6c1e5adddd10a3e3646c7e049c649ae177/1.38.0/Clean/RELEASE/BoringSSL"), matching the output of :option:`--version`.
    :%t:	Thread id ("1232")
    :%P:	Process id ("3456")
    :%n:	Logger's name ("filter")
@@ -187,6 +192,12 @@ following are the command line options that Envoy supports.
   or whether to open an existing one. It should be incremented every time a hot restart takes place.
   The :ref:`hot restart wrapper <operations_hot_restarter>` sets the *RESTART_EPOCH* environment
   variable which should be passed to this option in most cases.
+
+.. option:: --log-stacktrace-single-entry
+
+  *(optional)* Emit the entire stack trace in a single log entry instead of one log call per frame.
+  Frames are still newline-delimited within the message. This is useful for log aggregation systems
+  where each log call produces a separate entry (e.g. JSON logging).
 
 .. option:: --enable-fine-grain-logging
 
@@ -283,6 +294,18 @@ following are the command line options that Envoy supports.
   when tailing :ref:`access logs <arch_overview_access_logs>` in order to
   get more (or less) immediate flushing.
 
+.. option:: --file-buffer-max-size-kb <integer>
+
+  *(optional)* The soft limit in kilobytes of data that may be buffered in memory for each
+  log file, including data that is currently being written. Defaults to 0, which means unlimited.
+  When writes to a file block, e.g. when the file is a named pipe whose reader has stalled, log
+  entries written once the buffered data has reached this limit are dropped and counted in the
+  ``filesystem.write_dropped`` :ref:`statistic <config_access_log_stats>`. The entry that reaches
+  the limit is still buffered, so the buffered data may exceed the limit by up to one entry. If
+  set, it must be greater than :option:`--file-flush-min-size-kb`. The limit applies to every file
+  opened through the access log manager, including file, stdout and stderr access logs, and the
+  :option:`--log-path` log.
+
 .. option:: --drain-time-s <integer>
 
   *(optional)* The time in seconds that Envoy will drain connections during
@@ -334,7 +357,7 @@ following are the command line options that Envoy supports.
 
 .. option:: --reject-unknown-dynamic-fields
 
-  *(optional)* This flag disables validation of protobuf configuration for unknown fields in
+  *(optional)* This flag enables validation of protobuf configuration for unknown fields in
   dynamic configuration. By default, this flag is set false, disabling validation for fields beyond
   bootstrap. This allows newer xDS configurations to be delivered to older Envoys. This can be set
   true for strict dynamic checking when this behavior is not wanted but the default should be
@@ -387,7 +410,7 @@ following are the command line options that Envoy supports.
 
   * build mode - either ``RELEASE`` or ``DEBUG``,
 
-  * TLS library - either ``BoringSSL`` or ``BoringSSL-FIPS``.
+  * TLS library - ``BoringSSL``, ``BoringSSL-FIPS``, or ``OpenSSL``.
 
 .. option:: --enable-core-dump
 
@@ -401,3 +424,5 @@ following are the command line options that Envoy supports.
   *(optional)* This flag provides a universal tag for all stats generated by Envoy. The format is ``tag:value``. Only
   alphanumeric values are allowed for tag names. For tag values all characters are permitted except for '.' (dot).
   This flag can be repeated multiple times to set multiple universal tags. Multiple values for the same tag name are not allowed.
+  These tags are not stored in the individual stats; the stats sinks and the admin ``/stats/prometheus`` endpoint add
+  them to every metric they export, unless the metric has its own tag with the same name.

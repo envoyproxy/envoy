@@ -10,6 +10,8 @@
 #include "test/integration/server.h"
 #include "test/mocks/server/options.h"
 #include "test/test_common/environment.h"
+#include "test/test_common/file_system_for_test.h"
+#include "test/test_common/thread_factory_for_test.h"
 
 namespace Envoy {
 namespace Server {
@@ -41,8 +43,8 @@ DEFINE_PROTO_FUZZER(const envoy::config::bootstrap::v3::Bootstrap& input) {
   TestComponentFactory component_factory;
   ABSL_ATTRIBUTE_UNUSED Filesystem::ScopedUseMemfiles use_memfiles{true};
 
-  const std::string bootstrap_path =
-      TestEnvironment::writeStringToFileForTest("bootstrap.pb_text", sanitizedInput.DebugString());
+  const std::string bootstrap_path = TestEnvironment::writeStringToFileForTest(
+      "bootstrap.pb_text", MessageUtil::toTextProto(sanitizedInput));
   options.config_path_ = bootstrap_path;
   options.log_level_ = Fuzz::Runner::logLevel();
 

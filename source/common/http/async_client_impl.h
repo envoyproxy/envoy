@@ -41,6 +41,7 @@
 #include "source/common/local_reply/local_reply.h"
 #include "source/common/router/config_impl.h"
 #include "source/common/router/router.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/stream_info/stream_info_impl.h"
 #include "source/common/tracing/http_tracer_impl.h"
 #include "source/common/upstream/retry_factory.h"
@@ -61,11 +62,8 @@ class AsyncRequestSharedImpl;
 
 class AsyncClientImpl final : public AsyncClient {
 public:
-  AsyncClientImpl(Upstream::ClusterInfoConstSharedPtr cluster, Stats::Store& stats_store,
-                  Event::Dispatcher& dispatcher, Upstream::ClusterManager& cm,
-                  Server::Configuration::CommonFactoryContext& factory_context,
-                  Router::ShadowWriterPtr&& shadow_writer, Http::Context& http_context,
-                  Router::Context& router_context);
+  AsyncClientImpl(Upstream::ClusterInfoConstSharedPtr cluster, Event::Dispatcher& dispatcher,
+                  Router::FilterConfigSharedPtr config);
   ~AsyncClientImpl() override;
 
   // Http::AsyncClient
@@ -134,14 +132,19 @@ public:
     ENVOY_BUG(!watermark_callbacks_, "Watermark callbacks should not already be registered!");
     watermark_callbacks_.emplace(callbacks);
     for (uint32_t i = 0; i < high_watermark_calls_; ++i) {
-      watermark_callbacks_->get().onSidestreamAboveHighWatermark();
+      watermark_callbacks_->onSidestreamAboveHighWatermark();
     }
   }
 
   void removeWatermarkCallbacks() override {
     ENVOY_BUG(watermark_callbacks_, "Watermark callbacks should already be registered!");
     for (uint32_t i = 0; i < high_watermark_calls_; ++i) {
-      watermark_callbacks_->get().onSidestreamBelowLowWatermark();
+      watermark_callbacks_->onSidestreamBelowLowWatermark();
+    }
+
+    if (downstream_watermark_callbacks_ != nullptr) {
+      watermark_callbacks_->removeDownstreamWatermarkCallbacks(*downstream_watermark_callbacks_);
+      downstream_watermark_callbacks_ = nullptr;
     }
     watermark_callbacks_.reset();
   }
@@ -164,13 +167,12 @@ protected:
 
   AsyncClientImpl& parent_;
   // Callback to listen for stream destruction.
-  absl::optional<AsyncClient::StreamDestructorCallbacks> destructor_callback_;
+  std::optional<AsyncClient::StreamDestructorCallbacks> destructor_callback_;
   // Callback to listen for low/high/overflow watermark events.
-  absl::optional<std::reference_wrapper<SidestreamWatermarkCallbacks>> watermark_callbacks_;
+  OptRef<SidestreamWatermarkCallbacks> watermark_callbacks_;
   bool complete_{};
   const bool discard_response_body_;
-  const bool new_async_client_retry_logic_{};
-  absl::optional<uint64_t> buffer_limit_{absl::nullopt};
+  std::optional<uint64_t> buffer_limit_{std::nullopt};
 
 private:
   void cleanup();
@@ -183,8 +185,12 @@ private:
   Event::Dispatcher& dispatcher() override { return parent_.dispatcher_; }
   void resetStream(Http::StreamResetReason reset_reason = Http::StreamResetReason::LocalReset,
                    absl::string_view transport_failure_reason = "") override;
-  Router::RouteConstSharedPtr route() override { return route_; }
-  Upstream::ClusterInfoConstSharedPtr clusterInfo() override { return parent_.cluster_; }
+  OptRef<const Router::Route> route() override { return makeOptRefFromPtr(route_.get()); }
+  Router::RouteConstSharedPtr routeSharedPtr() override { return route_; }
+  OptRef<const Upstream::ClusterInfo> clusterInfo() override {
+    return makeOptRefFromPtr(parent_.cluster_.get());
+  }
+  Upstream::ClusterInfoConstSharedPtr clusterInfoSharedPtr() override { return parent_.cluster_; }
   uint64_t streamId() const override { return stream_id_; }
   // TODO(kbaichoo): Plumb account from owning request filter.
   Buffer::BufferMemoryAccountSharedPtr account() const override { return account_; }
@@ -195,14 +201,6 @@ private:
   void continueDecoding() override {}
   RequestTrailerMap& addDecodedTrailers() override { PANIC("not implemented"); }
   void addDecodedData(Buffer::Instance& data, bool) override {
-    if (!new_async_client_retry_logic_) {
-      // This should only be called if the user has set up buffering. The request is already fully
-      // buffered. Note that this is only called via the async client's internal use of the router
-      // filter which uses this function for buffering.
-      ASSERT(buffered_body_ != nullptr);
-      return;
-    }
-
     // This will only be used by internal router filter for buffering for retries.
 
     // If the buffer limit is reached, the router filter will ignore the retry and the following
@@ -215,11 +213,12 @@ private:
   }
   MetadataMapVector& addDecodedMetadata() override { PANIC("not implemented"); }
   void injectDecodedDataToFilterChain(Buffer::Instance&, bool) override {}
+  void injectDecodedHeadersToFilterChain(bool) override {}
   const Buffer::Instance* decodingBuffer() override { return buffered_body_.get(); }
   void modifyDecodingBuffer(std::function<void(Buffer::Instance&)>) override {}
   void sendLocalReply(Code code, absl::string_view body,
                       std::function<void(ResponseHeaderMap& headers)> modify_headers,
-                      const absl::optional<Grpc::Status::GrpcStatus> grpc_status,
+                      const std::optional<Grpc::Status::GrpcStatus> grpc_status,
                       absl::string_view details) override;
   // The async client won't pause if sending 1xx headers so simply swallow any.
   void encode1xxHeaders(ResponseHeaderMapPtr&&) override {}
@@ -231,30 +230,47 @@ private:
   void onDecoderFilterAboveWriteBufferHighWatermark() override {
     ++high_watermark_calls_;
     if (watermark_callbacks_.has_value()) {
-      watermark_callbacks_->get().onSidestreamAboveHighWatermark();
+      watermark_callbacks_->onSidestreamAboveHighWatermark();
     }
   }
   void onDecoderFilterBelowWriteBufferLowWatermark() override {
     ASSERT(high_watermark_calls_ != 0);
     --high_watermark_calls_;
     if (watermark_callbacks_.has_value()) {
-      watermark_callbacks_->get().onSidestreamBelowLowWatermark();
+      watermark_callbacks_->onSidestreamBelowLowWatermark();
     }
   }
-  void addDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks&) override {}
-  void removeDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks&) override {}
+  void addDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) override {
+    if (Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.async_client_downstream_flow_control2")) {
+      if (watermark_callbacks_.has_value()) {
+        ASSERT(downstream_watermark_callbacks_ == nullptr);
+        downstream_watermark_callbacks_ = &callbacks;
+        watermark_callbacks_->addDownstreamWatermarkCallbacks(callbacks);
+      }
+    }
+  }
+  void removeDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) override {
+    if (downstream_watermark_callbacks_ != nullptr) {
+      ASSERT(downstream_watermark_callbacks_ == &callbacks);
+      downstream_watermark_callbacks_ = nullptr;
+      if (watermark_callbacks_.has_value()) {
+        watermark_callbacks_->removeDownstreamWatermarkCallbacks(callbacks);
+      }
+    }
+  }
+
+  void addSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks&) override {}
+  void removeSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks&) override {}
+  bool downstreamAboveHighWatermark() const override { return false; }
+  void addUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks&) override {}
+  void removeUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks&) override {}
   void sendGoAwayAndClose(bool graceful [[maybe_unused]] = false) override {}
 
   void setBufferLimit(uint64_t) override {
     IS_ENVOY_BUG("decoder buffer limits should not be overridden on async streams.");
   }
-  uint64_t bufferLimit() override {
-    if (new_async_client_retry_logic_) {
-      return buffer_limit_.value_or(kDefaultDecoderBufferLimit);
-    } else {
-      return buffer_limit_.value_or(0);
-    }
-  }
+  uint64_t bufferLimit() override { return buffer_limit_.value_or(kDefaultDecoderBufferLimit); }
   bool recreateStream(const ResponseHeaderMap*) override { return false; }
   const ScopeTrackedObject& scope() override { return *this; }
   void restoreContextOnContinue(ScopeTrackedObjectStack& tracked_object_stack) override {
@@ -270,9 +286,13 @@ private:
   OptRef<DownstreamStreamFilterCallbacks> downstreamCallbacks() override { return {}; }
   OptRef<UpstreamStreamFilterCallbacks> upstreamCallbacks() override { return {}; }
   void resetIdleTimer() override {}
-  void setUpstreamOverrideHost(Upstream::LoadBalancerContext::OverrideHost) override {}
-  absl::optional<Upstream::LoadBalancerContext::OverrideHost>
-  upstreamOverrideHost() const override {
+  void setUpstreamOverrideHost(Upstream::LoadBalancerContext::OverrideHost host) override {
+    upstream_override_host_ = std::move(host);
+  }
+  OptRef<const Upstream::LoadBalancerContext::OverrideHost> upstreamOverrideHost() const override {
+    if (upstream_override_host_.host.empty()) {
+      return {};
+    }
     return upstream_override_host_;
   }
   bool shouldLoadShed() const override { return false; }
@@ -292,6 +312,8 @@ private:
     DUMP_DETAILS(&stream_info_);
   }
 
+  // AsyncStream only gets 1 set of downstream watermark callbacks.
+  DownstreamWatermarkCallbacks* downstream_watermark_callbacks_ = nullptr;
   AsyncClient::StreamCallbacks& stream_callbacks_;
   const uint64_t stream_id_;
   Router::ProdFilter router_;
@@ -316,7 +338,7 @@ private:
   bool router_destroyed_{false};
 
   // Upstream override host for bypassing load balancer selection
-  absl::optional<Upstream::LoadBalancerContext::OverrideHost> upstream_override_host_;
+  Upstream::LoadBalancerContext::OverrideHost upstream_override_host_;
 
   friend class AsyncClientImpl;
   friend class AsyncClientImplUnitTest;
@@ -327,6 +349,9 @@ class AsyncRequestSharedImpl : public virtual AsyncClient::Request,
                                protected AsyncClient::StreamCallbacks {
 public:
   void cancel() final;
+  OptRef<AsyncClient::RequestContext> context() const final {
+    return makeOptRefFromPtr(context_.get());
+  }
 
 protected:
   AsyncRequestSharedImpl(AsyncClientImpl& parent, AsyncClient::Callbacks& callbacks,
@@ -338,6 +363,7 @@ protected:
   void onReset() final;
 
   AsyncClient::Callbacks& callbacks_;
+  const AsyncClient::RequestContextSharedPtr context_;
   Tracing::SpanPtr child_span_;
   std::unique_ptr<ResponseMessageImpl> response_;
   bool cancelled_{};
@@ -413,12 +439,8 @@ private:
   }
   const Buffer::Instance* decodingBuffer() override { return &request_->body(); }
   uint64_t bufferLimit() override {
-    if (new_async_client_retry_logic_) {
-      // 0 means no limit because the whole body is already buffered in request message.
-      return 0;
-    } else {
-      return buffer_limit_.value_or(0);
-    }
+    // 0 means no limit because the whole body is already buffered in request message.
+    return 0;
   }
 
   RequestMessagePtr request_;

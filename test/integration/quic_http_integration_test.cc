@@ -3,17 +3,131 @@
 #include <openssl/ssl.h>
 #include <openssl/x509_vfy.h>
 
+#include <chrono>
 #include <cstddef>
 #include <initializer_list>
 #include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
+#include "envoy/common/platform.h"
+#include "envoy/extensions/udp_packet_writer/v3/udp_default_writer_factory.pb.h"
+
+#include "source/common/quic/envoy_quic_client_connection.h"
+#include "source/common/quic/envoy_quic_packet_writer.h"
+
+#include "test/test_common/logging.h"
+
+#include "absl/container/flat_hash_map.h"
+#include "absl/strings/match.h"
+#include "quiche/quic/core/quic_packet_writer_wrapper.h"
 #include "quiche/quic/test_tools/quic_connection_peer.h"
 
 namespace Envoy {
 
 using Extensions::TransportSockets::Tls::ContextImplPeer;
+using testing::AnyOf;
+using testing::Eq;
+using testing::Ge;
 
 namespace Quic {
+
+namespace {
+
+// Enables JA3 and JA4 fingerprinting on the QUIC transport socket of the first filter chain.
+void enableClientHelloFingerprinting(ConfigHelper& config_helper) {
+  config_helper.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* ts = bootstrap.mutable_static_resources()
+                   ->mutable_listeners(0)
+                   ->mutable_filter_chains(0)
+                   ->mutable_transport_socket();
+    auto quic_transport_socket_config = MessageUtil::anyConvert<
+        envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport>(
+        *ts->mutable_typed_config());
+    quic_transport_socket_config.mutable_enable_ja3_fingerprinting()->set_value(true);
+    quic_transport_socket_config.mutable_enable_ja4_fingerprinting()->set_value(true);
+    std::ignore = ts->mutable_typed_config()->PackFrom(quic_transport_socket_config);
+  });
+}
+
+// The JA3 hash is an MD5 digest. The JA4 fingerprint starts with `q` for QUIC, followed by the TLS
+// version, SNI presence, cipher and extension counts and the first and last ALPN characters.
+constexpr absl::string_view JA3Regex = "[0-9a-f]{32}";
+constexpr absl::string_view JA4Regex = "q13[di][0-9]{4}h3_[0-9a-f]{12}_[0-9a-f]{12}";
+
+void expectFingerprintHeaders(const Http::RequestHeaderMap& headers) {
+  ASSERT_EQ(1, headers.get(Http::LowerCaseString("x-ja3")).size());
+  ASSERT_EQ(1, headers.get(Http::LowerCaseString("x-ja4")).size());
+  EXPECT_THAT(headers.get(Http::LowerCaseString("x-ja3"))[0]->value().getStringView(),
+              testing::MatchesRegex(std::string(JA3Regex)));
+  EXPECT_THAT(headers.get(Http::LowerCaseString("x-ja4"))[0]->value().getStringView(),
+              testing::MatchesRegex(std::string(JA4Regex)));
+}
+
+bool dualStackUdpIsBindable() {
+  const auto address = Network::Test::getAnyAddress(Network::Address::IpVersion::v6, true);
+  auto& syscalls = Api::OsSysCallsSingleton::get();
+  const auto fd = syscalls.socket(AF_INET6, SOCK_DGRAM, 0).return_value_;
+  if (!SOCKET_VALID(fd)) {
+    return false;
+  }
+  const int v6only = 0;
+  const bool supported =
+      syscalls.setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only)).return_value_ ==
+          0 &&
+      syscalls.bind(fd, address->sockAddr(), address->sockAddrLen()).return_value_ == 0;
+  syscalls.close(fd);
+  return supported;
+}
+
+// Returns true if a socket can bind() to `address`.
+[[maybe_unused]] bool addressIsBindable(const std::string& address) {
+  const auto addr = Network::Utility::parseInternetAddressNoThrow(address, /*port=*/0);
+  if (addr == nullptr || addr->ip() == nullptr) {
+    return false;
+  }
+  const auto family = addr->ip()->version() == Network::Address::IpVersion::v4 ? AF_INET : AF_INET6;
+  auto& syscalls = Api::OsSysCallsSingleton::get();
+  const auto fd = syscalls.socket(family, SOCK_DGRAM, 0).return_value_;
+  if (!SOCKET_VALID(fd)) {
+    return false;
+  }
+  const auto rc = syscalls.bind(fd, addr->sockAddr(), addr->sockAddrLen()).return_value_;
+  syscalls.close(fd);
+  return rc == 0;
+}
+
+// Sums the values of the counters whose names start with `prefix`.
+uint64_t counterSum(IntegrationTestServer& server, absl::string_view prefix) {
+  uint64_t sum = 0;
+  for (const Stats::CounterSharedPtr& counter : server.counters()) {
+    if (absl::StartsWith(counter->name(), prefix)) {
+      sum += counter->value();
+    }
+  }
+  return sum;
+}
+
+// Returns the value of the counter, or 0 if it does not exist.
+uint64_t counterValue(IntegrationTestServer& server, const std::string& name) {
+  Stats::CounterSharedPtr counter = server.counter(name);
+  return counter == nullptr ? 0 : counter->value();
+}
+
+// Sums the ssl.certificate.<cert_name>.selected counters.
+uint64_t certificateSelections(const std::vector<Stats::CounterSharedPtr>& counters) {
+  uint64_t sum = 0;
+  for (const Stats::CounterSharedPtr& counter : counters) {
+    const std::string name = counter->name();
+    if (absl::StrContains(name, "ssl.certificate.") && absl::EndsWith(name, ".selected")) {
+      sum += counter->value();
+    }
+  }
+  return sum;
+}
+
+} // namespace
 
 class QuicHttpIntegrationSPATest
     : public QuicHttpIntegrationTestBase,
@@ -41,7 +155,7 @@ INSTANTIATE_TEST_SUITE_P(QuicHttpMultiAddressesIntegrationTest,
                          testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                          TestUtility::ipTestParamsToString);
 
-static std::string SPATestParamsToString(
+static std::string spaTestParamsToString(
     const ::testing::TestParamInfo<std::tuple<Network::Address::IpVersion, bool, bool>>& params) {
   return absl::StrCat(TestUtility::ipVersionToString(std::get<0>(params.param)), "_",
                       std::get<1>(params.param) ? "all_clients_impl" : "quiche_client_impl", "_",
@@ -52,7 +166,7 @@ INSTANTIATE_TEST_SUITE_P(
     QuicHttpIntegrationSPATests, QuicHttpIntegrationSPATest,
     testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                      testing::Values(true, false), testing::Values(true, false)),
-    SPATestParamsToString);
+    spaTestParamsToString);
 
 TEST_P(QuicHttpIntegrationTest, GetRequestAndEmptyResponse) {
   useAccessLog("%DOWNSTREAM_TLS_VERSION% %DOWNSTREAM_TLS_CIPHER% %DOWNSTREAM_TLS_SESSION_ID%");
@@ -61,21 +175,117 @@ TEST_P(QuicHttpIntegrationTest, GetRequestAndEmptyResponse) {
   EXPECT_THAT(log, testing::MatchesRegex("TLSv1.3 TLS_(AES_128_GCM|CHACHA20_POLY1305)_SHA256 -"));
 }
 
+TEST_P(QuicHttpIntegrationTest, ClientHelloFingerprintsAreNotComputedByDefault) {
+  useAccessLog("%TLS_JA3_FINGERPRINT% %TLS_JA4_FINGERPRINT%");
+  testRouterHeaderOnlyRequestAndResponse();
+  EXPECT_EQ("- -", waitForAccessLog(access_log_name_));
+}
+
+TEST_P(QuicHttpIntegrationTest, ClientHelloFingerprints) {
+  enableClientHelloFingerprinting(config_helper_);
+  useAccessLog("%TLS_JA3_FINGERPRINT% %TLS_JA4_FINGERPRINT%");
+  testRouterHeaderOnlyRequestAndResponse();
+  EXPECT_THAT(waitForAccessLog(access_log_name_),
+              testing::MatchesRegex(absl::StrCat(JA3Regex, " ", JA4Regex)));
+}
+
+// A resumed connection sends its ClientHello again, so its fingerprints are available to filters
+// decoding a 0-RTT request, and enabling fingerprinting does not prevent resumption.
+TEST_P(QuicHttpIntegrationTest, ClientHelloFingerprintsOnZeroRttRequest) {
+  // Make sure all connections use the same PersistentQuicInfoImpl.
+  concurrency_ = 1;
+  enableClientHelloFingerprinting(config_helper_);
+  // The request headers are added from the connection's fingerprints while the request is decoded.
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        auto* vhost = hcm.mutable_route_config()->mutable_virtual_hosts(0);
+        auto* ja3 = vhost->add_request_headers_to_add()->mutable_header();
+        ja3->set_key("x-ja3");
+        ja3->set_value("%TLS_JA3_FINGERPRINT%");
+        auto* ja4 = vhost->add_request_headers_to_add()->mutable_header();
+        ja4->set_key("x-ja4");
+        ja4->set_value("%TLS_JA4_FINGERPRINT%");
+      });
+  initialize();
+
+  // The first connection does a full handshake and receives a session ticket.
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto response1 = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest(0);
+  expectFingerprintHeaders(upstream_request_->headers());
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response1->waitForEndStream());
+  codec_client_->close();
+
+  // The second connection resumes and sends its request as early data.
+  codec_client_ = makeRawHttp3Connection(makeClientConnection(lookupPort("http")), std::nullopt,
+                                         /*wait_for_1rtt_key*/ false);
+  auto response2 = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest(0);
+  EXPECT_THAT(upstream_request_->headers(), ContainsHeader(Http::Headers::get().EarlyData, "1"));
+  // The resumed ClientHello offers a pre-shared key and early data, so its fingerprints differ from
+  // those of the first connection.
+  expectFingerprintHeaders(upstream_request_->headers());
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response2->waitForEndStream());
+  EnvoyQuicClientSession* quic_session =
+      static_cast<EnvoyQuicClientSession*>(codec_client_->connection());
+  EXPECT_TRUE(static_cast<quic::QuicCryptoClientStream*>(
+                  quic::test::QuicSessionPeer::GetMutableCryptoStream(quic_session))
+                  ->EarlyDataAccepted());
+  codec_client_->close();
+}
+
+TEST_P(QuicHttpIntegrationTest, DualStackListenerServesIpv4ClientUsingDefaultWriter) {
+  if (version_ != Network::Address::IpVersion::v4) {
+    GTEST_SKIP() << "This regression requires an IPv4 client.";
+  }
+  if (!dualStackUdpIsBindable()) {
+    GTEST_SKIP() << "An IPv6 UDP socket with IPV6_V6ONLY=0 cannot bind [::]:0.";
+  }
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* listener = bootstrap.mutable_static_resources()->mutable_listeners(0);
+    listener->mutable_address()->mutable_socket_address()->set_address("::");
+    listener->mutable_address()->mutable_socket_address()->set_ipv4_compat(true);
+    // Force the sendmsg path on Linux too, where automatic writer selection may use GSO.
+    auto* writer =
+        listener->mutable_udp_listener_config()->mutable_udp_packet_packet_writer_config();
+    writer->set_name("envoy.udp_packet_writer.default");
+    std::ignore = writer->mutable_typed_config()->PackFrom(
+        envoy::extensions::udp_packet_writer::v3::UdpDefaultWriterFactory());
+  });
+  initialize();
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  ASSERT_TRUE(quic_connection_->waitForHandshakeDone());
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest(0);
+  upstream_request_->encodeHeaders(default_response_headers_, false);
+  upstream_request_->encodeData(5, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ("aaaaa", response->body());
+  EXPECT_EQ("127.0.0.1", quic_connection_->peer_address().host().ToString());
+  codec_client_->close();
+}
+
 TEST_P(QuicHttpIntegrationTest, GetPeerAndLocalCertsInfo) {
   // These are not implemented yet, but configuring them shouldn't cause crash.
-  useAccessLog("%DOWNSTREAM_PEER_CERT% %DOWNSTREAM_PEER_ISSUER% %DOWNSTREAM_PEER_SERIAL% "
+  useAccessLog("%DOWNSTREAM_PEER_CERT% %DOWNSTREAM_PEER_CERT_CHAIN% %DOWNSTREAM_PEER_ISSUER% "
+               "%DOWNSTREAM_PEER_SERIAL% "
                "%DOWNSTREAM_PEER_FINGERPRINT_1% %DOWNSTREAM_PEER_FINGERPRINT_256% "
                "%DOWNSTREAM_LOCAL_SUBJECT% %DOWNSTREAM_PEER_SUBJECT% %DOWNSTREAM_LOCAL_URI_SAN% "
                "%DOWNSTREAM_PEER_URI_SAN%");
   testRouterHeaderOnlyRequestAndResponse();
   std::string log = waitForAccessLog(access_log_name_);
-  EXPECT_EQ("- - - - - - - - -", log);
+  EXPECT_EQ("- - - - - - - - - -", log);
 }
 
 TEST_P(QuicHttpIntegrationTest, Draft29NotSupportedByDefault) {
   supported_versions_ = {quic::ParsedQuicVersion::Draft29()};
   initialize();
-  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), absl::nullopt);
+  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt);
   EXPECT_TRUE(codec_client_->disconnected());
   EXPECT_EQ(quic::QUIC_INVALID_VERSION,
             static_cast<EnvoyQuicClientSession*>(codec_client_->connection())->error());
@@ -88,7 +298,7 @@ TEST_P(QuicHttpIntegrationTest, RuntimeEnableDraft29) {
       "false");
   initialize();
 
-  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), absl::nullopt);
+  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt);
   EXPECT_EQ(transport_socket_factory_->clientContextConfig()->serverNameIndication(),
             codec_client_->connection()->requestedServerName());
   auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
@@ -96,10 +306,14 @@ TEST_P(QuicHttpIntegrationTest, RuntimeEnableDraft29) {
   upstream_request_->encodeHeaders(default_response_headers_, true);
   ASSERT_TRUE(response->waitForEndStream());
   codec_client_->close();
-  test_server_->waitForCounterEq("http3.quic_version_h3_29", 1u);
+  test_server_->waitForCounter("http3.quic_version_h3_29", Eq(1u));
 }
 
 TEST_P(QuicHttpIntegrationTest, CertCompressionEnabled) {
+  // Brotli certificate compression is opt-in, so enable the runtime guard explicitly to exercise
+  // the brotli compression path.
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.tls_certificate_compression_brotli",
+                                    "true");
   initialize();
 
   EXPECT_LOG_CONTAINS_ALL_OF(
@@ -127,7 +341,7 @@ TEST_P(QuicHttpIntegrationTest, ZeroRtt) {
   codec_client_->close();
 
   // Start a second connection.
-  codec_client_ = makeRawHttp3Connection(makeClientConnection((lookupPort("http"))), absl::nullopt,
+  codec_client_ = makeRawHttp3Connection(makeClientConnection((lookupPort("http"))), std::nullopt,
                                          /*wait_for_1rtt_key*/ false);
   // Send a complete request on the second connection.
   auto response2 = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
@@ -146,20 +360,20 @@ TEST_P(QuicHttpIntegrationTest, ZeroRtt) {
   // Close the second connection.
   codec_client_->close();
   if (version_ == Network::Address::IpVersion::v4) {
-    test_server_->waitForCounterEq(
+    test_server_->waitForCounter(
         "listener.127.0.0.1_0.http3.downstream.rx.quic_connection_close_error_"
         "code_QUIC_NO_ERROR",
-        2u);
+        Eq(2u));
   } else {
-    test_server_->waitForCounterEq("listener.[__1]_0.http3.downstream.rx.quic_connection_close_"
-                                   "error_code_QUIC_NO_ERROR",
-                                   2u);
+    test_server_->waitForCounter("listener.[__1]_0.http3.downstream.rx.quic_connection_close_"
+                                 "error_code_QUIC_NO_ERROR",
+                                 Eq(2u));
   }
 
-  test_server_->waitForCounterEq("http3.quic_version_rfc_v1", 2u);
+  test_server_->waitForCounter("http3.quic_version_rfc_v1", Eq(2u));
 
   // Start the third connection.
-  codec_client_ = makeRawHttp3Connection(makeClientConnection((lookupPort("http"))), absl::nullopt,
+  codec_client_ = makeRawHttp3Connection(makeClientConnection((lookupPort("http"))), std::nullopt,
                                          /*wait_for_1rtt_key*/ false);
   auto response3 = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
   waitForNextUpstreamRequest(0);
@@ -172,7 +386,7 @@ TEST_P(QuicHttpIntegrationTest, ZeroRtt) {
   codec_client_->close();
 
   // Start the fourth connection.
-  codec_client_ = makeRawHttp3Connection(makeClientConnection((lookupPort("http"))), absl::nullopt,
+  codec_client_ = makeRawHttp3Connection(makeClientConnection((lookupPort("http"))), std::nullopt,
                                          /*wait_for_1rtt_key*/ false);
   Http::TestRequestHeaderMapImpl request{{":method", "GET"},
                                          {":path", "/test/long/url"},
@@ -194,7 +408,7 @@ TEST_P(QuicHttpIntegrationTest, ZeroRtt) {
 TEST_P(QuicHttpIntegrationTest, EarlyDataDisabled) {
   // Make sure all connections use the same PersistentQuicInfoImpl.
   concurrency_ = 1;
-  configureEarlyData(false);
+  configureTlsOptions(/*early_data_enabled=*/false, /*resumption_enabled=*/true);
   initialize();
   // Start the first connection.
   codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
@@ -222,6 +436,102 @@ TEST_P(QuicHttpIntegrationTest, EarlyDataDisabled) {
   EXPECT_FALSE(quic_session->EarlyDataAccepted());
   // Close the second connection.
   codec_client_->close();
+}
+
+// The listener records the TLS handshake stats of QUIC connections, like those of TCP TLS
+// connections.
+TEST_P(QuicHttpIntegrationTest, DownstreamTlsHandshakeStats) {
+  // Make sure all connections use the same PersistentQuicInfoImpl, so the second one resumes.
+  concurrency_ = 1;
+  initialize();
+  // QUIC connections do not use the configured ecdh_curves, so restrict the client to P-256 to
+  // know the key exchange group of the handshakes.
+  transport_socket_factory_->getCryptoConfig()->set_preferred_groups({SSL_GROUP_SECP256R1});
+  // TLS 1.3 cipher suites cannot be configured, so count the ones the client negotiated.
+  absl::flat_hash_map<std::string, uint64_t> ciphers;
+  for (int i = 0; i < 2; ++i) {
+    codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+    ++ciphers[std::string(codec_client_->connection()->ssl()->ciphersuiteString())];
+    auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+    waitForNextUpstreamRequest(0);
+    upstream_request_->encodeHeaders(default_response_headers_, true);
+    ASSERT_TRUE(response->waitForEndStream());
+    codec_client_->close();
+  }
+
+  test_server_->waitForCounter(listenerStatPrefix("ssl.handshake"), Eq(2u));
+  EXPECT_EQ(1u, counterValue(*test_server_, listenerStatPrefix("ssl.session_reused")));
+  EXPECT_EQ(2u, counterValue(*test_server_, listenerStatPrefix("ssl.versions.TLSv1.3")));
+  for (const auto& [cipher, count] : ciphers) {
+    EXPECT_THAT(cipher, AnyOf("TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384",
+                              "TLS_CHACHA20_POLY1305_SHA256"));
+    EXPECT_EQ(count, counterValue(*test_server_, listenerStatPrefix("ssl.ciphers." + cipher)));
+  }
+  EXPECT_EQ(2u, counterSum(*test_server_, listenerStatPrefix("ssl.ciphers.")));
+  EXPECT_EQ(2u, counterValue(*test_server_, listenerStatPrefix("ssl.curves.P-256")));
+  EXPECT_EQ(2u, counterSum(*test_server_, listenerStatPrefix("ssl.curves.")));
+  // The client presents no certificate, so there is no peer signature either.
+  EXPECT_EQ(2u, counterValue(*test_server_, listenerStatPrefix("ssl.no_certificate")));
+  EXPECT_EQ(0u, counterSum(*test_server_, listenerStatPrefix("ssl.sigalgs.")));
+  // The test client records the signature of the listener's RSA certificate. The resumed handshake
+  // has no signature, but reports the one of the session it resumes, like TCP TLS connections do.
+  Stats::CounterSharedPtr client_sigalgs =
+      TestUtility::findCounter(clientTlsStatsStore(), "ssl.sigalgs.rsa_pss_rsae_sha256");
+  ASSERT_NE(nullptr, client_sigalgs);
+  EXPECT_EQ(2u, client_sigalgs->value());
+}
+
+// The cluster records the TLS handshake stats of upstream QUIC connections, like those of TCP TLS
+// connections.
+TEST_P(QuicHttpIntegrationTest, UpstreamTlsHandshakeStats) {
+  setUpstreamProtocol(Http::CodecType::HTTP3);
+  initialize();
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest(0);
+  // Neither end of an upstream QUIC connection can be configured with a key exchange group or a
+  // cipher suite, so take the negotiated ones from the upstream.
+  std::string cipher;
+  std::string group;
+  ASSERT_TRUE(fake_upstream_connection_->sharedConnection().executeOnDispatcher(
+      [&cipher, &group](Network::Connection& connection) {
+        cipher = std::string(connection.ssl()->ciphersuiteString());
+        group = std::string(connection.ssl()->tlsGroupString());
+      }));
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  codec_client_->close();
+
+  test_server_->waitForCounter("cluster.cluster_0.ssl.handshake", Eq(1u));
+  EXPECT_EQ(0u, counterValue(*test_server_, "cluster.cluster_0.ssl.session_reused"));
+  EXPECT_EQ(1u, counterValue(*test_server_, "cluster.cluster_0.ssl.versions.TLSv1.3"));
+  EXPECT_THAT(cipher, AnyOf("TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384",
+                            "TLS_CHACHA20_POLY1305_SHA256"));
+  EXPECT_EQ(1u, counterValue(*test_server_, "cluster.cluster_0.ssl.ciphers." + cipher));
+  EXPECT_EQ(1u, counterSum(*test_server_, "cluster.cluster_0.ssl.ciphers."));
+  EXPECT_FALSE(group.empty());
+  EXPECT_EQ(1u, counterValue(*test_server_, "cluster.cluster_0.ssl.curves." + group));
+  EXPECT_EQ(1u, counterSum(*test_server_, "cluster.cluster_0.ssl.curves."));
+  // The upstream presents its RSA certificate and signs the handshake with it.
+  EXPECT_EQ(0u, counterValue(*test_server_, "cluster.cluster_0.ssl.no_certificate"));
+  EXPECT_EQ(1u, counterValue(*test_server_, "cluster.cluster_0.ssl.sigalgs.rsa_pss_rsae_sha256"));
+  EXPECT_EQ(1u, counterSum(*test_server_, "cluster.cluster_0.ssl.sigalgs."));
+}
+
+TEST_P(QuicHttpIntegrationTest, TlsHandshakeStatsDisabled) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_tls_handshake_stats", "false");
+  setUpstreamProtocol(Http::CodecType::HTTP3);
+  initialize();
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest(0);
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  codec_client_->close();
+
+  // Both handshakes completed before the request was forwarded.
+  EXPECT_EQ(0u, test_server_->counter(listenerStatPrefix("ssl.handshake"))->value());
+  EXPECT_EQ(0u, test_server_->counter("cluster.cluster_0.ssl.handshake")->value());
 }
 
 // Not only test multiple quic connections, but disconnect and reconnect to
@@ -339,12 +649,12 @@ TEST_P(QuicHttpIntegrationTest, MimicNatRebinding) {
   auto option = std::make_shared<Network::MockSocketOption>();
   EXPECT_CALL(*option, setOption(_, _))
       .WillRepeatedly(
-          Invoke([](Network::Socket&, envoy::config::core::v3::SocketOption::SocketState state) {
+          [](Network::Socket&, envoy::config::core::v3::SocketOption::SocketState state) {
             if (state == envoy::config::core::v3::SocketOption::STATE_LISTENING) {
               return false;
             }
             return true;
-          }));
+          });
   auto options = std::make_shared<Network::Socket::Options>();
   options->push_back(option);
   quic_connection_->switchConnectionSocket(
@@ -368,7 +678,7 @@ public:
   }
 };
 
-static std::string PortMigrationTestParamsToString(
+static std::string portMigrationTestParamsToString(
     const ::testing::TestParamInfo<std::tuple<Network::Address::IpVersion, bool>>& params) {
   return absl::StrCat(TestUtility::ipVersionToString(std::get<0>(params.param)), "_",
                       std::get<1>(params.param) ? "migration_by_quiche" : "migration_in_house");
@@ -378,7 +688,7 @@ INSTANTIATE_TEST_SUITE_P(
     QuicHttpIntegrationPortMigrationTest, QuicHttpIntegrationPortMigrationTest,
     testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                      testing::Values(true, false)),
-    PortMigrationTestParamsToString);
+    portMigrationTestParamsToString);
 
 TEST_P(QuicHttpIntegrationPortMigrationTest, PortMigrationOnPathDegrading) {
   setConcurrency(2);
@@ -525,7 +835,7 @@ TEST_P(QuicHttpIntegrationTest, AdminDrainDrainsListeners) {
 TEST_P(QuicHttpIntegrationTest, CertVerificationFailure) {
   san_to_match_ = "www.random_domain.com";
   initialize();
-  codec_client_ = makeRawHttpConnection(makeClientConnection((lookupPort("http"))), absl::nullopt);
+  codec_client_ = makeRawHttpConnection(makeClientConnection((lookupPort("http"))), std::nullopt);
   EXPECT_FALSE(codec_client_->connected());
   std::string failure_reason = "QUIC_TLS_CERTIFICATE_UNKNOWN with details: TLS handshake failure "
                                "(ENCRYPTION_HANDSHAKE) 46: "
@@ -548,26 +858,10 @@ TEST_P(QuicHttpIntegrationTest, ResetRequestWithoutAuthorityHeader) {
   codec_client_->close();
 }
 
-// Test to ensure code coverage of the flag codepath.
-TEST_P(QuicHttpIntegrationTest, DoNotValidatePseudoHeaders) {
-  config_helper_.addRuntimeOverride("envoy.restart_features.validate_http3_pseudo_headers",
-                                    "false");
-
-  initialize();
-
-  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
-  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
-
-  waitForNextUpstreamRequest();
-  upstream_request_->encodeHeaders(default_response_headers_, true);
-
-  EXPECT_TRUE(response->waitForEndStream());
-  ASSERT_TRUE(response->complete());
-  codec_client_->close();
-}
-
 TEST_P(QuicHttpIntegrationTest, ResetRequestWithInvalidCharacter) {
-  config_helper_.addRuntimeOverride("envoy.reloadable_features.validate_upstream_headers", "false");
+  // The test client uses Envoy's HTTP/3 codec, which validates the headers it encodes. Turn that
+  // off so the invalid header reaches the server codec under test.
+  disableCodecHeaderValidation();
 
   initialize();
 
@@ -588,7 +882,7 @@ TEST_P(QuicHttpIntegrationTest, ResetRequestWithInvalidCharacter) {
                                   ? "listener.127.0.0.1_0.http3.downstream.tx."
                                   : "listener.[__1]_0.http3.downstream.tx.";
   std::string error_code = "quic_connection_close_error_code_QUIC_HTTP_FRAME_ERROR";
-  test_server_->waitForCounterEq(absl::StrCat(counter_scope, error_code), 1U);
+  test_server_->waitForCounter(absl::StrCat(counter_scope, error_code), Eq(1U));
 }
 
 TEST_P(QuicHttpIntegrationTest, Http3ClientKeepalive) {
@@ -621,7 +915,97 @@ TEST_P(QuicHttpIntegrationTest, Http3ClientKeepalive) {
   EXPECT_TRUE(response->waitForEndStream());
   ASSERT_TRUE(response->complete());
   // First 6 PING frames should be sent every 1s, and the following ones less frequently.
-  EXPECT_LE(quic_connection_->GetStats().ping_frames_sent, 8u);
+  constexpr uint64_t expected_pings = 9u * TIMEOUT_FACTOR;
+  EXPECT_LE(quic_connection_->GetStats().ping_frames_sent, expected_pings);
+}
+
+class ReorderingTestWriter : public quic::QuicPacketWriterWrapper {
+public:
+  quic::WriteResult WritePacket(const char* buffer, size_t buf_len,
+                                const quic::QuicIpAddress& self_address,
+                                const quic::QuicSocketAddress& peer_address,
+                                quic::PerPacketOptions* options,
+                                const quic::QuicPacketWriterParams& params) override {
+    if (hold_packets_) {
+      held_packets_.emplace_back(buffer, buf_len);
+      self_address_ = self_address;
+      peer_address_ = peer_address;
+      return quic::WriteResult(quic::WRITE_STATUS_OK, buf_len);
+    }
+    return quic::QuicPacketWriterWrapper::WritePacket(buffer, buf_len, self_address, peer_address,
+                                                      options, params);
+  }
+
+  void flushHeldPackets() {
+    for (const auto& packet : held_packets_) {
+      quic::QuicPacketWriterWrapper::WritePacket(packet.data(), packet.size(), self_address_,
+                                                 peer_address_, nullptr,
+                                                 quic::QuicPacketWriterParams());
+    }
+    held_packets_.clear();
+  }
+
+  bool hold_packets_{false};
+  std::vector<std::string> held_packets_;
+  quic::QuicIpAddress self_address_;
+  quic::QuicSocketAddress peer_address_;
+};
+
+TEST_P(QuicHttpIntegrationTest, DatagramAfterRequestCompleteUaf) {
+  config_helper_.addConfigModifier(
+      [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+              hcm) -> void {
+        auto* route = hcm.mutable_route_config()->mutable_virtual_hosts(0)->mutable_routes(0);
+        auto* direct_response = route->mutable_direct_response();
+        direct_response->set_status(200);
+        direct_response->mutable_body()->set_inline_string("foo");
+      });
+
+  Http::TestRequestHeaderMapImpl request_headers{{":method", "GET"},
+                                                 {":scheme", "https"},
+                                                 {":authority", "example.com"},
+                                                 {":path", "/"},
+                                                 {"capsule-protocol", "?1"}};
+
+  initialize();
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto* quic_session = static_cast<EnvoyQuicClientSession*>(codec_client_->connection());
+  ASSERT_NE(quic_session, nullptr);
+  auto* client_connection = static_cast<EnvoyQuicClientConnection*>(quic_session->connection());
+  auto real_writer =
+      std::make_unique<EnvoyQuicPacketWriter>(std::make_unique<Network::UdpDefaultWriter>(
+          client_connection->connectionSocket()->ioHandle()));
+  auto* delaying_writer = new ReorderingTestWriter();
+  delaying_writer->set_writer(real_writer.release());
+  client_connection->SetQuicPacketWriter(delaying_writer, true);
+
+  auto response = codec_client_->makeHeaderOnlyRequest(request_headers);
+
+  // Hold any ACK packets so that the QUIC stream remains alive in Envoy while the Envoy HTTP
+  // decoder gets destroyed.
+  delaying_writer->hold_packets_ = true;
+  response->waitForHeaders();
+  EXPECT_EQ("200", response->headers().getStatusValue());
+
+  delaying_writer->hold_packets_ = false;
+  uint64_t stream_id_to_write = 0;
+  std::string payload = "AAAAAAAA";
+  size_t slice_length = quic::QuicDataWriter::GetVarInt62Len(stream_id_to_write) + payload.length();
+  quiche::QuicheBuffer buffer(quic_session->connection()->helper()->GetStreamSendBufferAllocator(),
+                              slice_length);
+  quic::QuicDataWriter writer(slice_length, buffer.data());
+  writer.WriteVarInt62(stream_id_to_write);
+  writer.WriteBytes(payload.data(), payload.length());
+  quiche::QuicheMemSlice slice(std::move(buffer));
+  quic_session->SendDatagram(std::move(slice));
+
+  Event::TimerPtr timer(dispatcher_->createTimer([this, delaying_writer]() -> void {
+    delaying_writer->flushHeldPackets();
+    dispatcher_->exit();
+  }));
+  timer->enableTimer(std::chrono::milliseconds(1));
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+  cleanupUpstreamAndDownstream();
 }
 
 TEST_P(QuicHttpIntegrationTest, Http3ClientKeepaliveDisabled) {
@@ -703,7 +1087,7 @@ TEST_P(QuicHttpIntegrationTest, NoStreams) {
   initialize();
 
   // Create the client connection and send a request.
-  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), absl::nullopt);
+  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt);
   IntegrationStreamDecoderPtr response =
       codec_client_->makeHeaderOnlyRequest(default_request_headers_);
 
@@ -724,7 +1108,7 @@ typed_config:
                             *custom_validator_config);
   ssl_client_option_.setCustomCertValidatorConfig(custom_validator_config.get());
   initialize();
-  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), absl::nullopt);
+  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt);
   EXPECT_TRUE(codec_client_->connected());
 }
 
@@ -739,33 +1123,27 @@ typed_config:
                             *custom_validator_config);
   ssl_client_option_.setCustomCertValidatorConfig(custom_validator_config.get());
 
-  // Change the configured cert validation to defer 3s * TIMEOUT_FACTOR.
-  auto* cert_validator_factory =
-      Registry::FactoryRegistry<Extensions::TransportSockets::Tls::CertValidatorFactory>::
-          getFactory("envoy.tls.cert_validator.timed_cert_validator");
-  static_cast<Extensions::TransportSockets::Tls::TimedCertValidatorFactory*>(cert_validator_factory)
-      ->resetForTest();
-  static_cast<Extensions::TransportSockets::Tls::TimedCertValidatorFactory*>(cert_validator_factory)
-      ->setValidationTimeOutMs(std::chrono::milliseconds(3000 * TIMEOUT_FACTOR));
   initialize();
-  static_cast<Extensions::TransportSockets::Tls::TimedCertValidatorFactory*>(cert_validator_factory)
-      ->setExpectedPeerAddress(fmt::format(
-          "{}:{}", Network::Test::getLoopbackAddressUrlString(version_), lookupPort("http")));
-  // Change the handshake timeout to be 1500ms * TIMEOUT_FACTOR to fail the handshake while the cert
+  Envoy::Ssl::ClientContextSharedPtr client_ssl_ctx = transport_socket_factory_->sslCtx();
+  auto& cert_validator = static_cast<Extensions::TransportSockets::Tls::TimedCertValidator&>(
+      ContextImplPeer::getMutableCertValidator(
+          static_cast<Extensions::TransportSockets::Tls::ClientContextImpl&>(*client_ssl_ctx)));
+  // Defer cert validation with a generous timeout so it remains pending until after disconnect.
+  cert_validator.updateValidationTimeOutMs(TestUtility::DefaultTimeout);
+  cert_validator.setExpectedPeerAddress(fmt::format(
+      "{}:{}", Network::Test::getLoopbackAddressUrlString(version_), lookupPort("http")));
+  // Once cert validation starts, shorten the handshake timeout so the handshake fails while cert
   // validation is pending.
-  quic::QuicTime::Delta connect_timeout =
-      quic::QuicTime::Delta::FromMilliseconds(1500 * TIMEOUT_FACTOR);
-  auto& persistent_info = static_cast<PersistentQuicInfoImpl&>(*quic_connection_persistent_info_);
-  persistent_info.quic_config_.set_max_idle_time_before_crypto_handshake(connect_timeout);
-  persistent_info.quic_config_.set_max_time_before_crypto_handshake(connect_timeout);
-  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), absl::nullopt);
+  cert_validator.setOnValidationStartedCallback([this]() {
+    quic::QuicTime::Delta connect_timeout = quic::QuicTime::Delta::FromMilliseconds(1);
+    quic_connection_->SetNetworkTimeouts(connect_timeout, connect_timeout);
+  });
+  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt);
   EXPECT_TRUE(codec_client_->disconnected());
 
-  Envoy::Ssl::ClientContextSharedPtr client_ssl_ctx = transport_socket_factory_->sslCtx();
-  auto& cert_validator = static_cast<const Extensions::TransportSockets::Tls::TimedCertValidator&>(
-      ContextImplPeer::getCertValidator(
-          static_cast<Extensions::TransportSockets::Tls::ClientContextImpl&>(*client_ssl_ctx)));
+  ASSERT_TRUE(cert_validator.validationStarted());
   EXPECT_TRUE(cert_validator.validationPending());
+  cert_validator.updateValidationTimeOutMs(std::chrono::milliseconds(0));
   while (cert_validator.validationPending()) {
     dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
   }
@@ -781,31 +1159,26 @@ typed_config:
   )EOF"),
                             *custom_validator_config);
   ssl_client_option_.setCustomCertValidatorConfig(custom_validator_config.get());
-  // Change the configured cert validation to defer 3s * TIMEOUT_FACTOR.
-  auto cert_validator_factory =
-      Registry::FactoryRegistry<Extensions::TransportSockets::Tls::CertValidatorFactory>::
-          getFactory("envoy.tls.cert_validator.timed_cert_validator");
-  static_cast<Extensions::TransportSockets::Tls::TimedCertValidatorFactory*>(cert_validator_factory)
-      ->resetForTest();
-  static_cast<Extensions::TransportSockets::Tls::TimedCertValidatorFactory*>(cert_validator_factory)
-      ->setValidationTimeOutMs(std::chrono::milliseconds(3000 * TIMEOUT_FACTOR));
   initialize();
-  // Change the handshake timeout to be 1500ms * TIMEOUT_FACTOR to fail the handshake while the cert
+  Envoy::Ssl::ClientContextSharedPtr client_ssl_ctx = transport_socket_factory_->sslCtx();
+  auto& cert_validator = static_cast<Extensions::TransportSockets::Tls::TimedCertValidator&>(
+      ContextImplPeer::getMutableCertValidator(
+          static_cast<Extensions::TransportSockets::Tls::ClientContextImpl&>(*client_ssl_ctx)));
+  // Defer cert validation with a generous timeout so it remains pending until after teardown.
+  cert_validator.updateValidationTimeOutMs(TestUtility::DefaultTimeout);
+  // Once cert validation starts, shorten the handshake timeout so the handshake fails while cert
   // validation is pending.
-  quic::QuicTime::Delta connect_timeout =
-      quic::QuicTime::Delta::FromMilliseconds(1500 * TIMEOUT_FACTOR);
-  auto& persistent_info = static_cast<PersistentQuicInfoImpl&>(*quic_connection_persistent_info_);
-  persistent_info.quic_config_.set_max_idle_time_before_crypto_handshake(connect_timeout);
-  persistent_info.quic_config_.set_max_time_before_crypto_handshake(connect_timeout);
-  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), absl::nullopt);
+  cert_validator.setOnValidationStartedCallback([this]() {
+    quic::QuicTime::Delta connect_timeout = quic::QuicTime::Delta::FromMilliseconds(1);
+    quic_connection_->SetNetworkTimeouts(connect_timeout, connect_timeout);
+  });
+  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt);
   EXPECT_TRUE(codec_client_->disconnected());
 
-  Envoy::Ssl::ClientContextSharedPtr client_ssl_ctx = transport_socket_factory_->sslCtx();
-  auto& cert_validator = static_cast<const Extensions::TransportSockets::Tls::TimedCertValidator&>(
-      ContextImplPeer::getCertValidator(
-          static_cast<Extensions::TransportSockets::Tls::ClientContextImpl&>(*client_ssl_ctx)));
+  ASSERT_TRUE(cert_validator.validationStarted());
   EXPECT_TRUE(cert_validator.validationPending());
   codec_client_.reset();
+  cert_validator.updateValidationTimeOutMs(std::chrono::milliseconds(0));
   while (cert_validator.validationPending()) {
     dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
   }
@@ -821,14 +1194,12 @@ TEST_P(QuicHttpIntegrationTest, MultipleNetworkFilters) {
   codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
   auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
   waitForNextUpstreamRequest();
-  test_server_->waitForCounterEq("test_network_filter.on_new_connection", 1);
+  test_server_->waitForCounter("test_network_filter.on_new_connection", Eq(1));
   EXPECT_EQ(test_server_->counter("test_network_filter.on_data")->value(), 0);
   codec_client_->close();
 }
 
 TEST_P(QuicHttpIntegrationTest, DeferredLogging) {
-  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_defer_logging_to_ack_listener",
-                                    "true");
   useAccessLog(
       "%PROTOCOL%,%ROUNDTRIP_DURATION%,%REQUEST_DURATION%,%RESPONSE_DURATION%,%RESPONSE_"
       "CODE%,%BYTES_RECEIVED%,%ROUTE_NAME%,%VIRTUAL_CLUSTER_NAME%,%RESPONSE_CODE_DETAILS%,%"
@@ -865,8 +1236,6 @@ TEST_P(QuicHttpIntegrationTest, DeferredLogging) {
 }
 
 TEST_P(QuicHttpIntegrationTest, DeferredLoggingWithBlackholedClient) {
-  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_defer_logging_to_ack_listener",
-                                    "true");
   config_helper_.addRuntimeOverride("envoy.reloadable_features.FLAGS_envoy_quiche_reloadable_flag_"
                                     "quic_notify_stream_soon_to_destroy",
                                     "true");
@@ -928,40 +1297,7 @@ TEST_P(QuicHttpIntegrationTest, DeferredLoggingWithBlackholedClient) {
   codec_client_->close();
 }
 
-TEST_P(QuicHttpIntegrationTest, DeferredLoggingDisabled) {
-  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_defer_logging_to_ack_listener",
-                                    "false");
-  useAccessLog(
-      "%PROTOCOL%,%ROUNDTRIP_DURATION%,%REQUEST_DURATION%,%RESPONSE_DURATION%,%RESPONSE_"
-      "CODE%,%BYTES_RECEIVED%,%ROUTE_NAME%,%VIRTUAL_CLUSTER_NAME%,%RESPONSE_CODE_DETAILS%,%"
-      "CONNECTION_TERMINATION_DETAILS%,%START_TIME%,%UPSTREAM_HOST%,%DURATION%,%BYTES_SENT%,%"
-      "RESPONSE_FLAGS%,%DOWNSTREAM_LOCAL_ADDRESS%,%UPSTREAM_CLUSTER%,%STREAM_ID%,%DYNAMIC_"
-      "METADATA("
-      "udp.proxy.session:bytes_sent)%,%REQ(:path)%,%STREAM_INFO_REQ(:path)%");
-  initialize();
-  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
-  sendRequestAndWaitForResponse(default_request_headers_, /*request_size=*/0,
-                                default_response_headers_,
-                                /*response_size=*/0,
-                                /*upstream_index=*/0, TestUtility::DefaultTimeout);
-  codec_client_->close();
-
-  // Do not flush client acks.
-  std::string log = waitForAccessLog(access_log_name_, 0, false, nullptr);
-  std::vector<std::string> metrics = absl::StrSplit(log, ',');
-  ASSERT_EQ(metrics.size(), 21);
-  EXPECT_EQ(/* PROTOCOL */ metrics.at(0), "HTTP/3");
-  EXPECT_EQ(/* ROUNDTRIP_DURATION */ metrics.at(1), "-");
-  EXPECT_GE(/* REQUEST_DURATION */ std::stoi(metrics.at(2)), 0);
-  EXPECT_GE(/* RESPONSE_DURATION */ std::stoi(metrics.at(3)), 0);
-  EXPECT_EQ(/* RESPONSE_CODE */ metrics.at(4), "200");
-  EXPECT_EQ(/* BYTES_RECEIVED */ metrics.at(5), "0");
-  EXPECT_EQ(/* request headers */ metrics.at(19), metrics.at(20));
-}
-
 TEST_P(QuicHttpIntegrationTest, DeferredLoggingWithReset) {
-  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_defer_logging_to_ack_listener",
-                                    "true");
   useAccessLog(
       "%PROTOCOL%,%ROUNDTRIP_DURATION%,%REQUEST_DURATION%,%RESPONSE_DURATION%,%RESPONSE_"
       "CODE%,%BYTES_RECEIVED%,%ROUTE_NAME%,%VIRTUAL_CLUSTER_NAME%,%RESPONSE_CODE_DETAILS%,%"
@@ -990,8 +1326,6 @@ TEST_P(QuicHttpIntegrationTest, DeferredLoggingWithReset) {
 }
 
 TEST_P(QuicHttpIntegrationTest, DeferredLoggingWithQuicReset) {
-  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_defer_logging_to_ack_listener",
-                                    "true");
   useAccessLog(
       "%PROTOCOL%,%ROUNDTRIP_DURATION%,%REQUEST_DURATION%,%RESPONSE_DURATION%,%RESPONSE_"
       "CODE%,%BYTES_RECEIVED%,%ROUTE_NAME%,%VIRTUAL_CLUSTER_NAME%,%RESPONSE_CODE_DETAILS%,%"
@@ -1062,8 +1396,6 @@ TEST_P(QuicHttpIntegrationTest, DISABLED_DeferredLoggingWithEnvoyReset) {
 }
 
 TEST_P(QuicHttpIntegrationTest, DeferredLoggingWithInternalRedirect) {
-  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_defer_logging_to_ack_listener",
-                                    "true");
   useAccessLog(
       "%PROTOCOL%,%ROUNDTRIP_DURATION%,%REQUEST_DURATION%,%RESPONSE_DURATION%,%RESPONSE_"
       "CODE%,%BYTES_RECEIVED%,%ROUTE_NAME%,%VIRTUAL_CLUSTER_NAME%,%RESPONSE_CODE_DETAILS%,%"
@@ -1142,8 +1474,6 @@ TEST_P(QuicHttpIntegrationTest, DeferredLoggingWithInternalRedirect) {
 }
 
 TEST_P(QuicHttpIntegrationTest, DeferredLoggingWithRetransmission) {
-  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_defer_logging_to_ack_listener",
-                                    "true");
   useAccessLog("%BYTES_RETRANSMITTED%,%PACKETS_RETRANSMITTED%");
   initialize();
 
@@ -1202,7 +1532,7 @@ TEST_P(QuicHttpIntegrationTest, InvalidTrailer) {
 TEST_P(QuicHttpIntegrationTest, AlpnProtocolMismatch) {
   client_alpn_ = "h3-special";
   initialize();
-  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), absl::nullopt);
+  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt);
   EXPECT_TRUE(codec_client_->disconnected());
   EXPECT_EQ(quic::QUIC_HANDSHAKE_FAILED,
             static_cast<EnvoyQuicClientSession*>(codec_client_->connection())->error());
@@ -1226,10 +1556,10 @@ TEST_P(QuicHttpIntegrationTest, ConfigureAlpnProtocols) {
         quic_transport_socket_config.mutable_downstream_tls_context()->mutable_common_tls_context();
     common_tls_context->add_alpn_protocols("h3");
     common_tls_context->add_alpn_protocols("h3-special");
-    ts->mutable_typed_config()->PackFrom(quic_transport_socket_config);
+    std::ignore = ts->mutable_typed_config()->PackFrom(quic_transport_socket_config);
   });
   initialize();
-  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), absl::nullopt);
+  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt);
   EXPECT_EQ(transport_socket_factory_->clientContextConfig()->serverNameIndication(),
             codec_client_->connection()->requestedServerName());
   auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
@@ -1239,10 +1569,146 @@ TEST_P(QuicHttpIntegrationTest, ConfigureAlpnProtocols) {
   codec_client_->close();
 }
 
+using TlsParameters = envoy::extensions::transport_sockets::tls::v3::TlsParameters;
+
+// Sets TlsParameters on the downstream TLS context of the QUIC listener's filter chain.
+void setQuicFilterChainTlsParams(envoy::config::listener::v3::FilterChain& filter_chain,
+                                 const std::function<void(TlsParameters&)>& mutate) {
+  auto* ts = filter_chain.mutable_transport_socket();
+  auto quic_transport_socket_config = MessageUtil::anyConvert<
+      envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport>(
+      *ts->mutable_typed_config());
+  mutate(*quic_transport_socket_config.mutable_downstream_tls_context()
+              ->mutable_common_tls_context()
+              ->mutable_tls_params());
+  std::ignore = ts->mutable_typed_config()->PackFrom(quic_transport_socket_config);
+}
+
+void setQuicListenerEcdhCurves(ConfigHelper& config_helper, std::vector<std::string> curves) {
+  config_helper.addConfigModifier([curves](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    setQuicFilterChainTlsParams(
+        *bootstrap.mutable_static_resources()->mutable_listeners(0)->mutable_filter_chains(0),
+        [&curves](TlsParameters& params) {
+          for (const std::string& curve : curves) {
+            params.add_ecdh_curves(curve);
+          }
+        });
+  });
+}
+
+// The client offers X25519MLKEM768, X25519, P-256 and P-384, in that order. The listener's
+// ecdh_curves order decides the group.
+TEST_P(QuicHttpIntegrationTest, ListenerEcdhCurvesOrderP384First) {
+  setQuicListenerEcdhCurves(config_helper_, {"P-384", "P-256"});
+  useAccessLog("%DOWNSTREAM_TLS_GROUP%");
+  testRouterHeaderOnlyRequestAndResponse();
+  EXPECT_EQ("P-384", waitForAccessLog(access_log_name_));
+}
+
+TEST_P(QuicHttpIntegrationTest, ListenerEcdhCurvesOrderP256First) {
+  setQuicListenerEcdhCurves(config_helper_, {"P-256", "P-384"});
+  useAccessLog("%DOWNSTREAM_TLS_GROUP%");
+  testRouterHeaderOnlyRequestAndResponse();
+  EXPECT_EQ("P-256", waitForAccessLog(access_log_name_));
+}
+
+TEST_P(QuicHttpIntegrationTest, ListenerEcdhCurvesOrderOverridesClientPreference) {
+  setQuicListenerEcdhCurves(config_helper_, {"X25519", "X25519MLKEM768"});
+  useAccessLog("%DOWNSTREAM_TLS_GROUP%");
+  testRouterHeaderOnlyRequestAndResponse();
+  EXPECT_EQ("X25519", waitForAccessLog(access_log_name_));
+}
+
+TEST_P(QuicHttpIntegrationTest, ListenerEcdhCurvesOrderPostQuantumFirst) {
+  setQuicListenerEcdhCurves(config_helper_, {"X25519MLKEM768", "P-256"});
+  useAccessLog("%DOWNSTREAM_TLS_GROUP%");
+  testRouterHeaderOnlyRequestAndResponse();
+  EXPECT_EQ("X25519MLKEM768", waitForAccessLog(access_log_name_));
+}
+
+TEST_P(QuicHttpIntegrationTest, ListenerEcdhCurvesIgnoredWithRuntimeGuardOff) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_apply_tls_params", "false");
+  setQuicListenerEcdhCurves(config_helper_, {"P-384", "P-256"});
+  useAccessLog("%DOWNSTREAM_TLS_GROUP%");
+  testRouterHeaderOnlyRequestAndResponse();
+  EXPECT_EQ("X25519MLKEM768", waitForAccessLog(access_log_name_));
+}
+
+// Session ticket support makes the Envoy handshaker run the handshake, which applies them too.
+TEST_P(QuicHttpIntegrationTest, ListenerEcdhCurvesAppliedByEnvoyHandshaker) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_session_ticket_support",
+                                    "true");
+  setQuicListenerEcdhCurves(config_helper_, {"P-384", "P-256"});
+  useAccessLog("%DOWNSTREAM_TLS_GROUP%");
+  testRouterHeaderOnlyRequestAndResponse();
+  EXPECT_EQ("P-384", waitForAccessLog(access_log_name_));
+}
+
+// With ecdh_curves unset, the listener uses Envoy's default groups, which leave out P-384.
+TEST_P(QuicHttpIntegrationTest, DefaultEcdhCurvesRejectP384OnlyClient) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.p384_default_ecdh_curves", "false");
+  initialize();
+  transport_socket_factory_->getCryptoConfig()->set_preferred_groups({SSL_GROUP_SECP384R1});
+  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt);
+  EXPECT_TRUE(codec_client_->disconnected());
+  EXPECT_EQ(quic::QUIC_HANDSHAKE_FAILED,
+            static_cast<EnvoyQuicClientSession*>(codec_client_->connection())->error());
+}
+
+TEST_P(QuicHttpIntegrationTest, DefaultEcdhCurvesAcceptP384OnlyClient) {
+  useAccessLog("%DOWNSTREAM_TLS_GROUP%");
+  initialize();
+  transport_socket_factory_->getCryptoConfig()->set_preferred_groups({SSL_GROUP_SECP384R1});
+  testRouterHeaderOnlyRequestAndResponse();
+  EXPECT_EQ("P-384", waitForAccessLog(access_log_name_));
+}
+
+TEST_P(QuicHttpIntegrationTest, EcdhCurvesPerFilterChain) {
+  useAccessLog("%DOWNSTREAM_TLS_GROUP%");
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* listener = bootstrap.mutable_static_resources()->mutable_listeners(0);
+    auto* filter_chain_0 = listener->mutable_filter_chains(0);
+    auto* filter_chain_1 = listener->mutable_filter_chains()->Add();
+    filter_chain_1->MergeFrom(*filter_chain_0);
+    filter_chain_0->mutable_filter_chain_match()->add_server_names("www.lyft.com");
+    filter_chain_1->mutable_filter_chain_match()->add_server_names("lyft.com");
+    setQuicFilterChainTlsParams(*filter_chain_0,
+                                [](TlsParameters& params) { params.add_ecdh_curves("P-384"); });
+    setQuicFilterChainTlsParams(*filter_chain_1,
+                                [](TlsParameters& params) { params.add_ecdh_curves("P-256"); });
+  });
+  initialize();
+
+  for (const std::string sni : {"www.lyft.com", "lyft.com"}) {
+    codec_client_ = makeHttpConnection(makeClientConnectionWithHost(lookupPort("http"), sni));
+    auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+    waitForNextUpstreamRequest();
+    upstream_request_->encodeHeaders(default_response_headers_, true);
+    ASSERT_TRUE(response->waitForEndStream());
+    codec_client_->close();
+  }
+  EXPECT_EQ("P-384", waitForAccessLog(access_log_name_, 0));
+  EXPECT_EQ("P-256", waitForAccessLog(access_log_name_, 1));
+}
+
+TEST_P(QuicHttpIntegrationTest, ListenerCompliancePolicyApplied) {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    setQuicFilterChainTlsParams(
+        *bootstrap.mutable_static_resources()->mutable_listeners(0)->mutable_filter_chains(0),
+        [](TlsParameters& params) { params.add_compliance_policies(TlsParameters::FIPS_202205); });
+  });
+  useAccessLog("%DOWNSTREAM_TLS_VERSION% %DOWNSTREAM_TLS_GROUP% %DOWNSTREAM_TLS_CIPHER%");
+  testRouterHeaderOnlyRequestAndResponse();
+  // FIPS_202205 limits the groups to P-256 and P-384 and the ciphers to AES-GCM. QUIC stays on
+  // TLS 1.3 although the policy allows TLS 1.2.
+  EXPECT_THAT(waitForAccessLog(access_log_name_),
+              testing::MatchesRegex("TLSv1.3 P-(256|384) TLS_AES_(128_GCM_SHA256|256_GCM_SHA384)"));
+}
+
 TEST_P(QuicHttpIntegrationTest, DisableQpack) {
   initialize();
 
-  codec_client_ = makeRawHttp3Connection(makeClientConnection(lookupPort("http")), absl::nullopt,
+  codec_client_ = makeRawHttp3Connection(makeClientConnection(lookupPort("http")), std::nullopt,
                                          /*wait_for_1rtt_key*/ true, /*disable_qpack*/ true);
   auto headers = default_request_headers_;
   headers.addCopy("cookie", "x;y");
@@ -1290,7 +1756,7 @@ public:
           ->mutable_routes(0)
           ->mutable_route()
           ->set_cluster("cluster_1");
-      config_blob->PackFrom(hcm_config);
+      std::ignore = config_blob->PackFrom(hcm_config);
       bootstrap.mutable_static_resources()->mutable_clusters()->Add()->MergeFrom(
           *bootstrap.mutable_static_resources()->mutable_clusters(0));
       bootstrap.mutable_static_resources()->mutable_clusters(1)->set_name("cluster_1");
@@ -1305,6 +1771,19 @@ public:
     });
 
     QuicHttpIntegrationTest::initialize();
+  }
+
+  // Waits for the workers to apply `in_place_updates` in place updates and for the filter chains
+  // they replaced to finish draining. The main thread starts the drain before it counts any worker
+  // acknowledging the update, so the drain gauge has already risen once the counter reaches the
+  // target. Waiting for the gauge itself to rise can miss its drain_time_ window.
+  void waitForInplaceUpdateDrained(uint32_t in_place_updates) {
+    test_server_->waitForCounter("listener_manager.listener_in_place_updated",
+                                 Ge(in_place_updates));
+    const uint32_t listener_creations = 1 + in_place_updates;
+    test_server_->waitForCounter("listener_manager.listener_create_success",
+                                 Ge(listener_creations * concurrency_));
+    test_server_->waitForGauge("listener_manager.total_filter_chains_draining", Eq(0));
   }
 
   void makeRequestAndWaitForResponse(IntegrationCodecClient& codec_client) {
@@ -1339,9 +1818,7 @@ TEST_P(QuicInplaceLdsIntegrationTest, ReloadConfigUpdateNonDefaultFilterChain) {
       });
 
   new_config_helper.setLds("1");
-  test_server_->waitForCounterGe("listener_manager.listener_in_place_updated", 1);
-  test_server_->waitForGaugeGe("listener_manager.total_filter_chains_draining", 1);
-  test_server_->waitForGaugeEq("listener_manager.total_filter_chains_draining", 0);
+  waitForInplaceUpdateDrained(1);
   makeRequestAndWaitForResponse(*codec_client_0);
   EXPECT_TRUE(codec_client_1->sawGoAway());
   codec_client_1->close();
@@ -1353,8 +1830,8 @@ TEST_P(QuicInplaceLdsIntegrationTest, ReloadConfigUpdateNonDefaultFilterChain) {
 
   // Update filter chain again to add back filter_chain_1.
   config_helper_.setLds("1");
-  test_server_->waitForCounterGe("listener_manager.listener_in_place_updated", 2);
-  test_server_->waitForCounterGe("listener_manager.listener_create_success", 3);
+  test_server_->waitForCounter("listener_manager.listener_in_place_updated", Ge(2));
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(3));
 
   auto codec_client_3 =
       makeHttpConnection(makeClientConnectionWithHost(lookupPort("http"), "lyft.com"));
@@ -1381,10 +1858,7 @@ TEST_P(QuicInplaceLdsIntegrationTest, ReloadConfigUpdateDefaultFilterChain) {
       });
 
   new_config_helper.setLds("1");
-  test_server_->waitForCounterGe("listener_manager.listener_in_place_updated", 1);
-  test_server_->waitForGaugeGe("listener_manager.total_filter_chains_draining", 1);
-
-  test_server_->waitForGaugeEq("listener_manager.total_filter_chains_draining", 0);
+  waitForInplaceUpdateDrained(1);
   // This connection should pick up the default filter chain.
   auto codec_client_default =
       makeHttpConnection(makeClientConnectionWithHost(lookupPort("http"), "lyft.com"));
@@ -1401,9 +1875,7 @@ TEST_P(QuicInplaceLdsIntegrationTest, ReloadConfigUpdateDefaultFilterChain) {
   });
 
   new_config_helper1.setLds("1");
-  test_server_->waitForCounterGe("listener_manager.listener_in_place_updated", 2);
-  test_server_->waitForGaugeGe("listener_manager.total_filter_chains_draining", 1);
-  test_server_->waitForGaugeEq("listener_manager.total_filter_chains_draining", 0);
+  waitForInplaceUpdateDrained(2);
 
   makeRequestAndWaitForResponse(*codec_client_0);
   EXPECT_TRUE(codec_client_default->sawGoAway());
@@ -1423,9 +1895,7 @@ TEST_P(QuicInplaceLdsIntegrationTest, ReloadConfigUpdateDefaultFilterChain) {
       });
 
   new_config_helper2.setLds("1");
-  test_server_->waitForCounterGe("listener_manager.listener_in_place_updated", 3);
-  test_server_->waitForGaugeGe("listener_manager.total_filter_chains_draining", 1);
-  test_server_->waitForGaugeEq("listener_manager.total_filter_chains_draining", 0);
+  waitForInplaceUpdateDrained(3);
 
   makeRequestAndWaitForResponse(*codec_client_0);
   codec_client_0->close();
@@ -1434,34 +1904,60 @@ TEST_P(QuicInplaceLdsIntegrationTest, ReloadConfigUpdateDefaultFilterChain) {
 }
 
 TEST_P(QuicInplaceLdsIntegrationTest, EnableAndDisableEarlyData) {
-  configureEarlyData(true);
+  configureTlsOptions(/*early_data_enabled=*/true, /*resumption_enabled=*/true);
   inplaceInitialize(/*add_default_filter_chain=*/false);
 
   auto codec_client_0 = makeRawHttp3Connection(
-      makeClientConnectionWithHost(lookupPort("http"), "www.lyft.com"), absl::nullopt,
+      makeClientConnectionWithHost(lookupPort("http"), "www.lyft.com"), std::nullopt,
       /*wait_for_1rtt_key*/ true);
   makeRequestAndWaitForResponse(*codec_client_0);
   codec_client_0->close();
 
   // Modify 1st transport socket factory to disable early data.
   ConfigHelper new_config_helper(version_, config_helper_.bootstrap());
-  configureEarlyData(false, &new_config_helper);
+  configureTlsOptions(/*early_data_enabled=*/false, /*resumption_enabled=*/false,
+                      &new_config_helper);
 
   new_config_helper.setLds("1");
-  test_server_->waitForCounterGe("listener_manager.listener_in_place_updated", 1);
-  test_server_->waitForGaugeGe("listener_manager.total_filter_chains_draining", 1);
-
-  test_server_->waitForGaugeEq("listener_manager.total_filter_chains_draining", 0);
+  waitForInplaceUpdateDrained(1);
   // The 2nd connection should try to do 0-RTT but get rejected and QUICHE will transparently retry
   // the request after handshake completes.
   auto codec_client_2 = makeRawHttp3Connection(
-      makeClientConnectionWithHost(lookupPort("http"), "www.lyft.com"), absl::nullopt,
+      makeClientConnectionWithHost(lookupPort("http"), "www.lyft.com"), std::nullopt,
       /*wait_for_1rtt_key*/ false);
   makeRequestAndWaitForResponse(*codec_client_2);
 
   EnvoyQuicClientSession* quic_session =
       static_cast<EnvoyQuicClientSession*>(codec_client_2->connection());
   EXPECT_FALSE(quic_session->EarlyDataAccepted());
+  codec_client_2->close();
+}
+
+TEST_P(QuicInplaceLdsIntegrationTest, EnableAndDisableResumption) {
+  configureTlsOptions(/*early_data_enabled=*/true, /*resumption_enabled=*/true);
+  inplaceInitialize(/*add_default_filter_chain=*/false);
+
+  auto codec_client_0 = makeRawHttp3Connection(
+      makeClientConnectionWithHost(lookupPort("http"), "www.lyft.com"), std::nullopt,
+      /*wait_for_1rtt_key*/ true);
+  makeRequestAndWaitForResponse(*codec_client_0);
+  codec_client_0->close();
+
+  // Modify 1st transport socket factory to disable resumption.
+  ConfigHelper new_config_helper(version_, config_helper_.bootstrap());
+  configureTlsOptions(/*early_data_enabled=*/false, /*resumption_enabled=*/false,
+                      &new_config_helper);
+
+  new_config_helper.setLds("1");
+  waitForInplaceUpdateDrained(1);
+
+  auto codec_client_2 = makeRawHttp3Connection(
+      makeClientConnectionWithHost(lookupPort("http"), "www.lyft.com"), std::nullopt,
+      /*wait_for_1rtt_key*/ true);
+  EnvoyQuicClientSession* quic_session =
+      static_cast<EnvoyQuicClientSession*>(codec_client_2->connection());
+  EXPECT_FALSE(quic_session->IsResumption());
+  makeRequestAndWaitForResponse(*codec_client_2);
   codec_client_2->close();
 }
 
@@ -1475,29 +1971,34 @@ TEST_P(QuicInplaceLdsIntegrationTest, StatelessResetOldConnection) {
   designated_connection_ids_.push_back(quic_connection_->connection_id());
   codec_client0->close();
   if (version_ == Network::Address::IpVersion::v4) {
-    test_server_->waitForGaugeEq("listener.127.0.0.1_0.downstream_cx_active", 0u);
+    test_server_->waitForGauge("listener.127.0.0.1_0.downstream_cx_active", Eq(0u));
   } else {
-    test_server_->waitForGaugeEq("listener.[__1]_0.downstream_cx_active", 0u);
+    test_server_->waitForGauge("listener.[__1]_0.downstream_cx_active", Eq(0u));
   }
 
   // This new connection would be reset.
   auto codec_client1 =
-      makeRawHttpConnection(makeClientConnection(lookupPort("http")), absl::nullopt);
+      makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt);
   EXPECT_TRUE(codec_client1->disconnected());
 
   quic::QuicErrorCode error =
       static_cast<EnvoyQuicClientSession*>(codec_client1->connection())->error();
   EXPECT_TRUE(error == quic::QUIC_NETWORK_IDLE_TIMEOUT || error == quic::QUIC_HANDSHAKE_TIMEOUT);
   if (version_ == Network::Address::IpVersion::v4) {
-    test_server_->waitForCounterGe(
-        "listener.127.0.0.1_0.quic.dispatcher.stateless_reset_packets_sent", 1u);
+    test_server_->waitForCounter(
+        "listener.127.0.0.1_0.quic.dispatcher.stateless_reset_packets_sent", Ge(1u));
   } else {
-    test_server_->waitForCounterGe("listener.[__1]_0.quic.dispatcher.stateless_reset_packets_sent",
-                                   1u);
+    test_server_->waitForCounter("listener.[__1]_0.quic.dispatcher.stateless_reset_packets_sent",
+                                 Ge(1u));
   }
 }
 
 TEST_P(QuicHttpIntegrationSPATest, UsesPreferredAddress) {
+  if (!addressIsBindable("127.0.0.2")) {
+    GTEST_SKIP() << "127.0.0.2 is not bindable on a local interface, add an alias. "
+                    "Run `sudo ifconfig lo0 alias 127.0.0.2`) on macOS.";
+  }
+
   autonomous_upstream_ = true;
   config_helper_.addConfigModifier(
       [=, this](envoy::config::bootstrap::v3::Bootstrap& bootstrap) -> void {
@@ -1518,7 +2019,8 @@ TEST_P(QuicHttpIntegrationSPATest, UsesPreferredAddress) {
             server_preferred_address;
         server_preferred_address.set_ipv4_address("127.0.0.2");
         server_preferred_address.set_ipv6_address("::2");
-        preferred_address_config->mutable_typed_config()->PackFrom(server_preferred_address);
+        std::ignore =
+            preferred_address_config->mutable_typed_config()->PackFrom(server_preferred_address);
 
         // Configure a test listener filter which is incompatible with any server preferred
         // addresses but with any matcher, which effectively disables the filter.
@@ -1529,7 +2031,7 @@ TEST_P(QuicHttpIntegrationSPATest, UsesPreferredAddress) {
         configuration.set_added_value("foo");
         configuration.set_allow_server_migration(false);
         configuration.set_allow_client_migration(false);
-        listener_filter->mutable_typed_config()->PackFrom(configuration);
+        std::ignore = listener_filter->mutable_typed_config()->PackFrom(configuration);
         listener_filter->mutable_filter_disabled()->set_any_match(true);
       });
 
@@ -1566,12 +2068,17 @@ TEST_P(QuicHttpIntegrationSPATest, UsesPreferredAddress) {
     // Most v6 platform doesn't support two loopback interfaces.
     EXPECT_EQ("127.0.0.2", quic_connection_->peer_address().host().ToString());
     EXPECT_EQ("127.0.0.1", quic_connection_->self_address().host().ToString());
-    test_server_->waitForCounterGe(
-        "listener.0.0.0.0_0.quic.connection.num_packets_rx_on_preferred_address", 2u);
+    test_server_->waitForCounter(
+        "listener.0.0.0.0_0.quic.connection.num_packets_rx_on_preferred_address", Ge(2u));
   }
 }
 
 TEST_P(QuicHttpIntegrationSPATest, UsesPreferredAddressDNAT) {
+  if (!addressIsBindable("127.0.0.2")) {
+    GTEST_SKIP() << "127.0.0.2 is not bindable on a local interface, add an alias. "
+                    "Run `sudo ifconfig lo0 alias 127.0.0.2`) on macOS.";
+  }
+
   autonomous_upstream_ = true;
   config_helper_.addConfigModifier(
       [=, this](envoy::config::bootstrap::v3::Bootstrap& bootstrap) -> void {
@@ -1601,7 +2108,8 @@ TEST_P(QuicHttpIntegrationSPATest, UsesPreferredAddressDNAT) {
         server_preferred_address.mutable_ipv6_config()->mutable_address()->set_port_value(12345);
         server_preferred_address.mutable_ipv6_config()->mutable_dnat_address()->set_address("::2");
         server_preferred_address.mutable_ipv6_config()->mutable_dnat_address()->set_port_value(0);
-        preferred_address_config->mutable_typed_config()->PackFrom(server_preferred_address);
+        std::ignore =
+            preferred_address_config->mutable_typed_config()->PackFrom(server_preferred_address);
 
         // Configure a test listener filter which is incompatible with any server preferred
         // addresses but with any matcher, which effectively disables the filter.
@@ -1612,7 +2120,7 @@ TEST_P(QuicHttpIntegrationSPATest, UsesPreferredAddressDNAT) {
         configuration.set_added_value("foo");
         configuration.set_allow_server_migration(false);
         configuration.set_allow_client_migration(false);
-        listener_filter->mutable_typed_config()->PackFrom(configuration);
+        std::ignore = listener_filter->mutable_typed_config()->PackFrom(configuration);
         listener_filter->mutable_filter_disabled()->set_any_match(true);
       });
 
@@ -1658,8 +2166,8 @@ TEST_P(QuicHttpIntegrationSPATest, UsesPreferredAddressDNAT) {
   if (version_ == Network::Address::IpVersion::v4) {
     // Most v6 platform doesn't support two loopback interfaces.
     EXPECT_EQ("1.2.3.4", quic_connection_->peer_address().host().ToString());
-    test_server_->waitForCounterGe(
-        "listener.0.0.0.0_0.quic.connection.num_packets_rx_on_preferred_address", 2u);
+    test_server_->waitForCounter(
+        "listener.0.0.0.0_0.quic.connection.num_packets_rx_on_preferred_address", Ge(2u));
   }
 
   // Close connections before `SocketInterfaceSwap` goes out of scope to ensure packets aren't
@@ -1692,7 +2200,8 @@ TEST_P(QuicHttpIntegrationSPATest, PreferredAddressRuntimeFlag) {
             server_preferred_address;
         server_preferred_address.set_ipv4_address("127.0.0.2");
         server_preferred_address.set_ipv6_address("::2");
-        preferred_address_config->mutable_typed_config()->PackFrom(server_preferred_address);
+        std::ignore =
+            preferred_address_config->mutable_typed_config()->PackFrom(server_preferred_address);
 
         // Configure a test listener filter which is incompatible with any server preferred
         // addresses but with any matcher, which effectively disables the filter.
@@ -1703,7 +2212,7 @@ TEST_P(QuicHttpIntegrationSPATest, PreferredAddressRuntimeFlag) {
         configuration.set_added_value("foo");
         configuration.set_allow_server_migration(false);
         configuration.set_allow_client_migration(false);
-        listener_filter->mutable_typed_config()->PackFrom(configuration);
+        std::ignore = listener_filter->mutable_typed_config()->PackFrom(configuration);
         listener_filter->mutable_filter_disabled()->set_any_match(true);
       });
 
@@ -1730,6 +2239,11 @@ TEST_P(QuicHttpIntegrationSPATest, PreferredAddressRuntimeFlag) {
 }
 
 TEST_P(QuicHttpIntegrationSPATest, UsesPreferredAddressDualStack) {
+  if (!addressIsBindable("127.0.0.2")) {
+    GTEST_SKIP() << "127.0.0.2 is not bindable on a local interface, add an alias. "
+                    "Run `sudo ifconfig lo0 alias 127.0.0.2`) on macOS.";
+  }
+
   if (!(TestEnvironment::shouldRunTestForIpVersion(Network::Address::IpVersion::v6) &&
         version_ == Network::Address::IpVersion::v4)) {
     return;
@@ -1755,7 +2269,8 @@ TEST_P(QuicHttpIntegrationSPATest, UsesPreferredAddressDualStack) {
     envoy::extensions::quic::server_preferred_address::v3::FixedServerPreferredAddressConfig
         server_preferred_address;
     server_preferred_address.set_ipv4_address("127.0.0.2");
-    preferred_address_config->mutable_typed_config()->PackFrom(server_preferred_address);
+    std::ignore =
+        preferred_address_config->mutable_typed_config()->PackFrom(server_preferred_address);
   });
 
   initialize();
@@ -1786,8 +2301,8 @@ TEST_P(QuicHttpIntegrationSPATest, UsesPreferredAddressDualStack) {
   ASSERT_TRUE(response->complete());
 
   EXPECT_EQ("127.0.0.2", quic_connection_->peer_address().host().ToString());
-  test_server_->waitForCounterGe(
-      "listener.[__]_0.quic.connection.num_packets_rx_on_preferred_address", 2u);
+  test_server_->waitForCounter(
+      "listener.[__]_0.quic.connection.num_packets_rx_on_preferred_address", Ge(2u));
 }
 
 TEST_P(QuicHttpIntegrationTest, PreferredAddressDroppedByIncompatibleListenerFilter) {
@@ -1813,7 +2328,8 @@ TEST_P(QuicHttpIntegrationTest, PreferredAddressDroppedByIncompatibleListenerFil
             server_preferred_address;
         server_preferred_address.set_ipv4_address("127.0.0.2");
         server_preferred_address.set_ipv6_address("::2");
-        preferred_address_config->mutable_typed_config()->PackFrom(server_preferred_address);
+        std::ignore =
+            preferred_address_config->mutable_typed_config()->PackFrom(server_preferred_address);
 
         // Configure a test listener filter which is incompatible with any server preferred
         // addresses.
@@ -1824,7 +2340,7 @@ TEST_P(QuicHttpIntegrationTest, PreferredAddressDroppedByIncompatibleListenerFil
         configuration.set_added_value("foo");
         configuration.set_allow_server_migration(false);
         configuration.set_allow_client_migration(false);
-        listener_filter->mutable_typed_config()->PackFrom(configuration);
+        std::ignore = listener_filter->mutable_typed_config()->PackFrom(configuration);
       });
 
   initialize();
@@ -1898,7 +2414,7 @@ TEST_P(QuicHttpIntegrationTest, RejectTraffic) {
   });
 
   initialize();
-  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), absl::nullopt);
+  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt);
   EXPECT_TRUE(codec_client_->disconnected());
   EXPECT_EQ(quic::QUIC_INVALID_VERSION,
             static_cast<EnvoyQuicClientSession*>(codec_client_->connection())->error());
@@ -1946,7 +2462,7 @@ TEST_P(QuicHttpIntegrationTest, ConnectionDebugVisitor) {
                                     ->mutable_connection_debug_visitor_config();
     debug_visitor_config->set_name("envoy.quic.connection_debug_visitor.basic");
     envoy::extensions::quic::connection_debug_visitor::v3::BasicConfig config;
-    debug_visitor_config->mutable_typed_config()->PackFrom(config);
+    std::ignore = debug_visitor_config->mutable_typed_config()->PackFrom(config);
   });
 
   initialize();
@@ -1971,7 +2487,8 @@ TEST_P(QuicHttpIntegrationTest, ConnectionDebugVisitor) {
                   quic::ConnectionCloseSourceToString(quic::ConnectionCloseSource::FROM_PEER)),
       {
         quic_session->close(Network::ConnectionCloseType::NoFlush);
-        test_server_->waitForGaugeEq(fmt::format("listener.{}.downstream_cx_active", listener), 0u);
+        test_server_->waitForGauge(fmt::format("listener.{}.downstream_cx_active", listener),
+                                   Eq(0u));
       });
 }
 
@@ -2009,8 +2526,13 @@ TEST_P(QuicHttpIntegrationTest, QuicListenerFilterReceivesFirstPacketWithCmsg) {
     auto* listener = bootstrap.mutable_static_resources()->mutable_listeners(0);
     envoy::config::core::v3::SocketCmsgHeaders* cmsg =
         listener->mutable_udp_listener_config()->mutable_quic_options()->add_save_cmsg_config();
-    cmsg->mutable_level()->set_value(GetParam() == Network::Address::IpVersion::v4 ? 0 : 41);
-    cmsg->mutable_type()->set_value(GetParam() == Network::Address::IpVersion::v4 ? 1 : 50);
+    const bool is_ipv4 = GetParam() == Network::Address::IpVersion::v4;
+    cmsg->mutable_level()->set_value(is_ipv4 ? IPPROTO_IP : IPPROTO_IPV6);
+#ifdef __APPLE__
+    cmsg->mutable_type()->set_value(is_ipv4 ? IP_RECVTOS : IPV6_PKTINFO);
+#else
+    cmsg->mutable_type()->set_value(is_ipv4 ? IP_TOS : IPV6_PKTINFO);
+#endif
     cmsg->set_expected_size(128);
     auto* listener_filter = listener->add_listener_filters();
     listener_filter->set_name("envoy.filters.quic_listener.test");
@@ -2018,7 +2540,7 @@ TEST_P(QuicHttpIntegrationTest, QuicListenerFilterReceivesFirstPacketWithCmsg) {
     configuration.set_added_value("foo");
     configuration.set_allow_server_migration(false);
     configuration.set_allow_client_migration(false);
-    listener_filter->mutable_typed_config()->PackFrom(configuration);
+    std::ignore = listener_filter->mutable_typed_config()->PackFrom(configuration);
   });
   initialize();
   codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
@@ -2038,6 +2560,387 @@ TEST_P(QuicHttpIntegrationTest, QuicListenerFilterReceivesFirstPacketWithCmsg) {
   EXPECT_GT(std::stoi(metrics.at(1)), 0);
   // first packet has packet headers length greater than zero.
   EXPECT_GT(std::stoi(metrics.at(2)), 0);
+}
+
+TEST_P(QuicHttpIntegrationTest, SessionTicketResumptionWithStaticKeys) {
+  concurrency_ = 1;
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_session_ticket_support",
+                                    "true");
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* ts = bootstrap.mutable_static_resources()
+                   ->mutable_listeners(0)
+                   ->mutable_filter_chains(0)
+                   ->mutable_transport_socket();
+    auto quic_transport_socket_config = MessageUtil::anyConvert<
+        envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport>(
+        *ts->mutable_typed_config());
+    auto* keys = quic_transport_socket_config.mutable_downstream_tls_context()
+                     ->mutable_session_ticket_keys();
+    // Session ticket keys must be exactly 80 bytes.
+    keys->add_keys()->set_inline_bytes(std::string(80, '\x01'));
+    std::ignore = ts->mutable_typed_config()->PackFrom(quic_transport_socket_config);
+  });
+
+  initialize();
+
+  // First connection: full handshake.
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto response1 = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest(0);
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response1->waitForEndStream());
+  EnvoyQuicClientSession* quic_session1 =
+      static_cast<EnvoyQuicClientSession*>(codec_client_->connection());
+  EXPECT_FALSE(quic_session1->IsResumption());
+  codec_client_->close();
+  EXPECT_EQ(1, certificateSelections(test_server_->counters()));
+
+  // Second connection: should resume via session ticket.
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto response2 = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest(0);
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response2->waitForEndStream());
+  EnvoyQuicClientSession* quic_session2 =
+      static_cast<EnvoyQuicClientSession*>(codec_client_->connection());
+  EXPECT_TRUE(quic_session2->IsResumption());
+  codec_client_->close();
+  // A resumption also selects a certificate, although it presents none.
+  EXPECT_EQ(2, certificateSelections(test_server_->counters()));
+}
+
+TEST_P(QuicHttpIntegrationTest, NoSessionTicketResumptionWithoutKeys) {
+  concurrency_ = 1;
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_session_ticket_support",
+                                    "true");
+  // No session_ticket_keys configured — tickets should be disabled.
+  initialize();
+
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto response1 = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest(0);
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response1->waitForEndStream());
+  codec_client_->close();
+
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto response2 = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest(0);
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response2->waitForEndStream());
+  EnvoyQuicClientSession* quic_session =
+      static_cast<EnvoyQuicClientSession*>(codec_client_->connection());
+  EXPECT_FALSE(quic_session->IsResumption());
+  codec_client_->close();
+}
+
+class QuicKeylogIntegrationTest : public QuicHttpIntegrationTest {
+public:
+  // Allocates a temp key log file path, configures key_log on the listener
+  // (if requested), and calls initialize().
+  std::string setUpKeylog(bool configure, bool local_filter = false, bool remote_filter = false,
+                          bool local_negative = false, bool remote_negative = false) {
+    concurrency_ = 1;
+    config_helper_.addRuntimeOverride("envoy.restart_features.quic_keylog_support", "true");
+    const std::string path = TestEnvironment::temporaryPath(TestUtility::uniqueFilename());
+    if (configure) {
+      configureKeylog(path, local_filter, remote_filter, local_negative, remote_negative);
+    }
+    initialize();
+    return path;
+  }
+
+  // Configures key_log on the listener's QuicDownstreamTransport via the
+  // shared TCP TLS helper, so any future change to the key_log proto layout
+  // flows through here automatically.
+  void configureKeylog(const std::string& path, bool local_filter, bool remote_filter,
+                       bool local_negative, bool remote_negative) {
+    ConfigHelper::ServerSslOptions options;
+    options.setTlsKeyLogFilter(local_filter, remote_filter, local_negative, remote_negative, path,
+                               /*multiple_ips=*/false, version_);
+    config_helper_.addConfigModifier([options](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      auto* ts = bootstrap.mutable_static_resources()
+                     ->mutable_listeners(0)
+                     ->mutable_filter_chains(0)
+                     ->mutable_transport_socket();
+      auto quic_transport = MessageUtil::anyConvert<
+          envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport>(
+          *ts->mutable_typed_config());
+      auto* common_tls =
+          quic_transport.mutable_downstream_tls_context()->mutable_common_tls_context();
+      ConfigHelper::initializeTlsKeyLog(*common_tls, options);
+      std::ignore = ts->mutable_typed_config()->PackFrom(quic_transport);
+    });
+  }
+
+  // Drive one QUIC handshake + request so the key log callback fires.
+  void runOneRequest() {
+    codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+    auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+    waitForNextUpstreamRequest(0);
+    upstream_request_->encodeHeaders(default_response_headers_, true);
+    ASSERT_TRUE(response->waitForEndStream());
+    codec_client_->close();
+  }
+
+  // QUIC always uses TLS 1.3, so all handshakes derive these five secrets.
+  // Wait for all of them to be flushed to disk, then assert their presence.
+  void assertKeylogPopulated(const std::string& path) {
+    EXPECT_TRUE(api_->fileSystem().fileExists(path));
+    constexpr uint32_t kExpectedSecrets = 5;
+    std::vector<std::string> entries =
+        waitForAccessLogEntries(path, /*client_connection=*/nullptr, kExpectedSecrets);
+    const std::string log = absl::StrJoin(entries, "\n");
+    EXPECT_THAT(log, testing::HasSubstr("CLIENT_HANDSHAKE_TRAFFIC_SECRET"));
+    EXPECT_THAT(log, testing::HasSubstr("SERVER_HANDSHAKE_TRAFFIC_SECRET"));
+    EXPECT_THAT(log, testing::HasSubstr("CLIENT_TRAFFIC_SECRET"));
+    EXPECT_THAT(log, testing::HasSubstr("SERVER_TRAFFIC_SECRET"));
+    EXPECT_THAT(log, testing::HasSubstr("EXPORTER_SECRET"));
+  }
+
+  void assertKeylogEmpty(const std::string& path) {
+    EXPECT_TRUE(api_->fileSystem().fileExists(path));
+    EXPECT_EQ(0, api_->fileSystem().fileSize(path));
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(QuicHttpIntegrationTests, QuicKeylogIntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+TEST_P(QuicKeylogIntegrationTest, KeylogNoFilter) {
+  const std::string path = setUpKeylog(/*configure=*/true);
+  runOneRequest();
+  assertKeylogPopulated(path);
+}
+
+TEST_P(QuicKeylogIntegrationTest, KeylogLocalFilterMatches) {
+  const std::string path = setUpKeylog(/*configure=*/true, /*local_filter=*/true);
+  runOneRequest();
+  assertKeylogPopulated(path);
+}
+
+TEST_P(QuicKeylogIntegrationTest, KeylogRemoteFilterMatches) {
+  const std::string path = setUpKeylog(/*configure=*/true, /*local_filter=*/false,
+                                       /*remote_filter=*/true);
+  runOneRequest();
+  assertKeylogPopulated(path);
+}
+
+TEST_P(QuicKeylogIntegrationTest, KeylogLocalAndRemoteFilterMatch) {
+  const std::string path = setUpKeylog(/*configure=*/true, /*local_filter=*/true,
+                                       /*remote_filter=*/true);
+  runOneRequest();
+  assertKeylogPopulated(path);
+}
+
+TEST_P(QuicKeylogIntegrationTest, KeylogLocalFilterNoMatch) {
+  const std::string path = setUpKeylog(/*configure=*/true, /*local_filter=*/true,
+                                       /*remote_filter=*/false, /*local_negative=*/true);
+  runOneRequest();
+  assertKeylogEmpty(path);
+}
+
+TEST_P(QuicKeylogIntegrationTest, KeylogRemoteFilterNoMatch) {
+  const std::string path =
+      setUpKeylog(/*configure=*/true, /*local_filter=*/false, /*remote_filter=*/true,
+                  /*local_negative=*/false, /*remote_negative=*/true);
+  runOneRequest();
+  assertKeylogEmpty(path);
+}
+
+// The key log runtime flag installs the SSL_CTX callback, but maybeWriteKeyLog
+// short-circuits when no key log file was opened.
+TEST_P(QuicKeylogIntegrationTest, KeylogNotConfigured) {
+  const std::string path = setUpKeylog(/*configure=*/false);
+  runOneRequest();
+  EXPECT_FALSE(api_->fileSystem().fileExists(path));
+}
+
+TEST_P(QuicHttpIntegrationTest, InconsistentContentLengthHeadersOnlyEnabled) {
+  useAccessLog("%RESPONSE_CODE% %RESPONSE_CODE_DETAILS% %RESPONSE_FLAGS%");
+  autonomous_upstream_ = true;
+  autonomous_allow_incomplete_streams_ = true;
+
+  // Adjust stream idle timeout to 1 second to timeout faster during request hanging.
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) { hcm.mutable_stream_idle_timeout()->set_seconds(1); });
+
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.quic_validate_headers_only_content_length", "true");
+
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  Http::TestRequestHeaderMapImpl request_headers{
+      {":method", "GET"},
+      {":path", "/test/long/url"},
+      {":authority", "sni.lyft.com"},
+      {":scheme", "http"},
+      {"content-length", "10"} // Inconsistent content-length
+  };
+
+  auto response = codec_client_->makeHeaderOnlyRequest(request_headers);
+
+  // We expect the request to be reset downstream.
+  ASSERT_TRUE(response->waitForReset());
+  EXPECT_FALSE(response->complete());
+
+  // Verify access log contains 0 response code, http3.inconsistent_content_length, and DPE flag
+  std::string log = waitForAccessLog(access_log_name_, 0);
+  EXPECT_THAT(log, testing::HasSubstr("0 http3.inconsistent_content_length DPE"));
+}
+
+TEST_P(QuicHttpIntegrationTest, InconsistentContentLengthHeadersOnlyDisabled) {
+  useAccessLog("%RESPONSE_CODE% %RESPONSE_CODE_DETAILS% %RESPONSE_FLAGS%");
+  autonomous_upstream_ = true;
+  autonomous_allow_incomplete_streams_ = true;
+
+  // Adjust stream idle timeout to 1 second to timeout faster during request hanging.
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) { hcm.mutable_stream_idle_timeout()->set_seconds(1); });
+
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.quic_validate_headers_only_content_length", "false");
+
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  Http::TestRequestHeaderMapImpl request_headers{
+      {":method", "GET"},
+      {":path", "/test/long/url"},
+      {":authority", "sni.lyft.com"},
+      {":scheme", "http"},
+      {"content-length", "10"} // Inconsistent content-length
+  };
+
+  auto response = codec_client_->makeHeaderOnlyRequest(request_headers);
+
+  // Since the flag is disabled, Envoy forwards the request to the H1 backend.
+  // The autonomous upstream will receive it, but will hang waiting for the body.
+  // Envoy's stream idle timeout should trigger after 1s and return 504 Gateway Timeout.
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("504", response->headers().getStatusValue());
+
+  // Verify access log contains 504 response code, stream_idle_timeout, and SI flag (entry index 0)
+  std::string log = waitForAccessLog(access_log_name_, 0);
+  EXPECT_THAT(log, testing::HasSubstr("504 stream_idle_timeout SI"));
+
+  codec_client_->close();
+}
+
+TEST_P(QuicHttpIntegrationTest, FirstRequestSucceedsWithoutEnvoyBugOnNewConnection) {
+  initialize();
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+
+  // first request on the new connection.
+  auto response1 = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response1->waitForEndStream());
+  EXPECT_TRUE(response1->complete());
+  EXPECT_EQ("200", response1->headers().getStatusValue());
+
+  // second request on the same connection.
+  auto response2 = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response2->waitForEndStream());
+  EXPECT_TRUE(response2->complete());
+  EXPECT_EQ("200", response2->headers().getStatusValue());
+
+  test_server_->waitForCounter("server.envoy_bug_failures", testing::Eq(0));
+
+  codec_client_->close();
+}
+
+class QuicUpstreamAutoHostSniIntegrationTest : public QuicHttpIntegrationTest {
+public:
+  void initialize() override {
+    setUpstreamProtocol(Http::CodecType::HTTP3);
+    config_helper_.addConfigModifier([this](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      auto* cluster = bootstrap.mutable_static_resources()->mutable_clusters(0);
+      cluster->mutable_load_assignment()
+          ->mutable_endpoints(0)
+          ->mutable_lb_endpoints(0)
+          ->mutable_endpoint()
+          ->set_hostname(upstream_hostname_);
+      // Turn off `auto_sni` so that the request host does not override the SNI.
+      auto& protocol_options = (*cluster->mutable_typed_extension_protocol_options())
+          ["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"];
+      auto http_protocol_options =
+          MessageUtil::anyConvert<ConfigHelper::HttpProtocolOptions>(protocol_options);
+      http_protocol_options.mutable_upstream_http_protocol_options()->set_auto_sni(false);
+      std::ignore = protocol_options.PackFrom(http_protocol_options);
+      auto* transport_socket = cluster->mutable_transport_socket();
+      auto quic_transport = MessageUtil::anyConvert<
+          envoy::extensions::transport_sockets::quic::v3::QuicUpstreamTransport>(
+          transport_socket->typed_config());
+      quic_transport.mutable_upstream_tls_context()->set_auto_host_sni(true);
+      std::ignore = transport_socket->mutable_typed_config()->PackFrom(quic_transport);
+    });
+    QuicHttpIntegrationTest::initialize();
+  }
+
+  // Sends a request through the HTTP/3 cluster and checks the SNI that the upstream received.
+  void expectUpstreamSni(absl::string_view expected_sni) {
+    codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+    auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+    waitForNextUpstreamRequest();
+    std::string sni;
+    ASSERT_TRUE(fake_upstream_connection_->sharedConnection().executeOnDispatcher(
+        [&sni](Network::Connection& connection) { sni = connection.ssl()->sni(); }));
+    EXPECT_EQ(expected_sni, sni);
+    upstream_request_->encodeHeaders(default_response_headers_, true);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    codec_client_->close();
+  }
+
+  std::string upstream_hostname_{"upstream.lyft.com"};
+};
+
+INSTANTIATE_TEST_SUITE_P(QuicHttpIntegrationTests, QuicUpstreamAutoHostSniIntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+// The upstream host's hostname takes precedence over the configured SNI.
+TEST_P(QuicUpstreamAutoHostSniIntegrationTest, UsesHostname) {
+  initialize();
+  expectUpstreamSni("upstream.lyft.com");
+}
+
+// The server certificate is validated against the upstream host's hostname.
+TEST_P(QuicUpstreamAutoHostSniIntegrationTest, FailsWhenCertificateDoesNotMatchHostname) {
+  upstream_hostname_ = "upstream.example.com";
+  initialize();
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("503", response->headers().getStatusValue());
+  test_server_->waitForCounter(
+      "http3.upstream.tx.quic_connection_close_error_code_QUIC_TLS_CERTIFICATE_UNKNOWN", Eq(1));
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_connect_fail", Eq(1));
+  codec_client_->close();
+}
+
+// Hostnames that are not valid SNI fall back to the configured SNI.
+TEST_P(QuicUpstreamAutoHostSniIntegrationTest, UsesConfiguredSniWithIpHostname) {
+  upstream_hostname_ = Network::Test::getLoopbackAddressString(version_);
+  initialize();
+  expectUpstreamSni("foo.lyft.com");
+}
+
+// Disabling the runtime guard restores the previous behavior.
+TEST_P(QuicUpstreamAutoHostSniIntegrationTest, UsesConfiguredSniWithRuntimeGuardDisabled) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_upstream_auto_host_sni",
+                                    "false");
+  upstream_hostname_ = "upstream.example.com";
+  initialize();
+  expectUpstreamSni("foo.lyft.com");
 }
 
 } // namespace Quic

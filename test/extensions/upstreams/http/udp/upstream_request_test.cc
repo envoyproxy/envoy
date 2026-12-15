@@ -17,8 +17,7 @@
 #include "test/mocks/common.h"
 #include "test/mocks/router/mocks.h"
 #include "test/mocks/router/router_filter_interface.h"
-#include "test/mocks/server/factory_context.h"
-#include "test/mocks/server/instance.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 #include "test/test_common/utility.h"
 
@@ -31,9 +30,10 @@ namespace Upstreams {
 namespace Http {
 namespace Udp {
 
+using ::Envoy::StatusHelpers::IsOk;
 using ::testing::Eq;
-using ::testing::Invoke;
 using ::testing::NiceMock;
+using ::testing::Not;
 using ::testing::NotNull;
 using ::testing::Return;
 
@@ -75,7 +75,7 @@ TEST_F(UdpUpstreamTest, ExchangeCapsules) {
         EXPECT_EQ(headers->getStatusValue(), "200");
         EXPECT_FALSE(end_stream);
       });
-  EXPECT_TRUE(udp_upstream_->encodeHeaders(connect_udp_headers_, false).ok());
+  EXPECT_OK(udp_upstream_->encodeHeaders(connect_udp_headers_, false));
 
   // Swallow read disable.
   udp_upstream_->readDisable(false);
@@ -107,7 +107,7 @@ TEST_F(UdpUpstreamTest, ExchangeCapsules) {
   Buffer::InstancePtr received_data =
       std::make_unique<Buffer::OwnedImpl>(absl::HexStringToBytes("b1b2b3b4b5b6b7"));
   EXPECT_CALL(mock_upstream_to_downstream_,
-              decodeData(BufferStringEqual(decoded_capsule_fragment), false));
+              decodeData(BufferString(decoded_capsule_fragment), false));
   Envoy::MonotonicTime timestamp;
   udp_upstream_->processPacket(nullptr, nullptr, std::move(received_data), timestamp, /*tos=*/0,
                                /*saved_cmsg=*/{});
@@ -119,7 +119,7 @@ TEST_F(UdpUpstreamTest, HeaderOnlyRequest) {
         EXPECT_EQ(headers->getStatusValue(), "400");
         EXPECT_TRUE(end_stream);
       });
-  EXPECT_TRUE(udp_upstream_->encodeHeaders(connect_udp_headers_, true).ok());
+  EXPECT_OK(udp_upstream_->encodeHeaders(connect_udp_headers_, true));
 }
 
 TEST_F(UdpUpstreamTest, SwallowMetadata) {
@@ -142,7 +142,7 @@ TEST_F(UdpUpstreamTest, DatagramsDropped) {
 }
 
 TEST_F(UdpUpstreamTest, InvalidCapsule) {
-  EXPECT_TRUE(udp_upstream_->encodeHeaders(connect_udp_headers_, false).ok());
+  EXPECT_OK(udp_upstream_->encodeHeaders(connect_udp_headers_, false));
   // Sends an invalid capsule.
   const std::string invalid_capsule_fragment =
       absl::HexStringToBytes("0x1eca6a00" // DATAGRAM Capsule Type
@@ -155,7 +155,7 @@ TEST_F(UdpUpstreamTest, InvalidCapsule) {
 }
 
 TEST_F(UdpUpstreamTest, MalformedContextIdDatagram) {
-  EXPECT_TRUE(udp_upstream_->encodeHeaders(connect_udp_headers_, false).ok());
+  EXPECT_OK(udp_upstream_->encodeHeaders(connect_udp_headers_, false));
   // Sends a capsule with an invalid variable length integer.
   const std::string invalid_context_id_fragment =
       absl::HexStringToBytes("00" // DATAGRAM Capsule Type
@@ -173,7 +173,7 @@ TEST_F(UdpUpstreamTest, RemainingDataWhenStreamEnded) {
         EXPECT_EQ(headers->getStatusValue(), "200");
         EXPECT_FALSE(end_stream);
       });
-  EXPECT_TRUE(udp_upstream_->encodeHeaders(connect_udp_headers_, false).ok());
+  EXPECT_OK(udp_upstream_->encodeHeaders(connect_udp_headers_, false));
 
   // Sends a capsule to upstream with a large length value.
   const std::string sent_capsule_fragment =
@@ -190,7 +190,7 @@ TEST_F(UdpUpstreamTest, RemainingDataWhenStreamEnded) {
 TEST_F(UdpUpstreamTest, SocketConnectError) {
   EXPECT_CALL(mock_upstream_to_downstream_, decodeHeaders).Times(0);
   EXPECT_CALL(*mock_socket_, connect(_)).WillOnce(Return(Api::SysCallIntResult{-1, EADDRINUSE}));
-  EXPECT_FALSE(udp_upstream_->encodeHeaders(connect_udp_headers_, false).ok());
+  EXPECT_THAT(udp_upstream_->encodeHeaders(connect_udp_headers_, false), Not(IsOk()));
 }
 
 class UdpConnPoolTest : public ::testing::Test {
@@ -235,7 +235,9 @@ TEST_F(UdpConnPoolTest, ApplySocketOptionsFailure) {
   EXPECT_CALL(*mock_thread_local_cluster_.lb_.host_->cluster_.upstream_local_address_selector_,
               getUpstreamLocalAddressImpl)
       .WillOnce(Return(upstream_local_address));
-  EXPECT_CALL(mock_callback_, onPoolFailure);
+  EXPECT_CALL(mock_callback_,
+              onPoolFailure(ConnectionPool::PoolFailureReason::LocalConnectionFailure,
+                            "Failed to apply socket option for UDP upstream", _));
   // Mock syscall to make the setsockopt call fail.
   NiceMock<Envoy::Api::MockOsSysCalls> mock_os_sys_calls;
   Envoy::TestThreadsafeSingletonInjector<Envoy::Api::OsSysCallsImpl> os_sys_calls(
@@ -246,7 +248,9 @@ TEST_F(UdpConnPoolTest, ApplySocketOptionsFailure) {
 }
 
 TEST_F(UdpConnPoolTest, BindFailure) {
-  EXPECT_CALL(mock_callback_, onPoolFailure);
+  EXPECT_CALL(mock_callback_,
+              onPoolFailure(ConnectionPool::PoolFailureReason::LocalConnectionFailure,
+                            "Failed to bind for UDP upstream", _));
   // Mock syscall to make the bind call fail.
   NiceMock<Envoy::Api::MockOsSysCalls> mock_os_sys_calls;
   Envoy::TestThreadsafeSingletonInjector<Envoy::Api::OsSysCallsImpl> os_sys_calls(
@@ -267,12 +271,12 @@ TEST_F(UdpConnPoolTest, ConnectionInfoProviderHasRemoteAddress) {
       [&remote_address](std::unique_ptr<Envoy::Router::GenericUpstream>&&,
                         Upstream::HostDescriptionConstSharedPtr,
                         const Network::ConnectionInfoProvider& connection_info_provider,
-                        StreamInfo::StreamInfo&, absl::optional<Envoy::Http::Protocol>) {
+                        StreamInfo::StreamInfo&, std::optional<Envoy::Http::Protocol>) {
         if (connection_info_provider.remoteAddress() != nullptr) {
           remote_address = connection_info_provider.remoteAddress()->asStringView();
         }
       };
-  EXPECT_CALL(mock_callback_, onPoolReady).WillOnce(Invoke(capture_remote_address));
+  EXPECT_CALL(mock_callback_, onPoolReady).WillOnce(capture_remote_address);
   // Mock syscall to make the bind call succeed.
   NiceMock<Envoy::Api::MockOsSysCalls> mock_os_sys_calls;
   Envoy::TestThreadsafeSingletonInjector<Envoy::Api::OsSysCallsImpl> os_sys_calls(

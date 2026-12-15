@@ -1,8 +1,11 @@
 #include "source/extensions/filters/listener/original_dst/original_dst.h"
 
+#include <cerrno>
+
 #include "envoy/network/listen_socket.h"
 
 #include "source/common/common/assert.h"
+#include "source/common/common/utility.h"
 #include "source/common/config/metadata.h"
 #include "source/common/network/filter_state_dst_address.h"
 #include "source/common/network/socket_option_factory.h"
@@ -14,8 +17,38 @@ namespace Extensions {
 namespace ListenerFilters {
 namespace OriginalDst {
 
-Network::Address::InstanceConstSharedPtr OriginalDstFilter::getOriginalDst(Network::Socket& sock) {
-  return Network::Utility::getOriginalDst(sock);
+FilterConfig::FilterConfig(Stats::Scope& scope)
+    : stats_{ALL_ORIGINAL_DST_STATS(POOL_COUNTER_PREFIX(scope, "original_dst."))} {}
+
+Network::Utility::OriginalDstLookup OriginalDstFilter::lookupOriginalDst(Network::Socket& sock) {
+  return Network::Utility::lookupOriginalDst(sock);
+}
+
+void OriginalDstFilter::recordLookup(const Network::Utility::OriginalDstLookup& lookup) {
+  const OriginalDstStats& stats = config_->stats();
+  if (lookup.address == nullptr) {
+    // The errno comes from the failed lookup itself. `ENOENT` means that no connection tracking
+    // entry matches the connection, such as in a network namespace that tracks no connections,
+    // and `ENOPROTOOPT` that nothing serves the option, such as on a host without connection
+    // tracking.
+    if (lookup.lookup_errno == ENOENT) {
+      stats.lookup_not_found_.inc();
+    } else if (lookup.lookup_errno == ENOPROTOOPT) {
+      stats.lookup_not_supported_.inc();
+    } else {
+      if (lookup.lookup_errno == 0) {
+        ENVOY_LOG(debug, "original_dst: lookup returned an address that could not be read");
+      } else {
+        ENVOY_LOG(debug, "original_dst: lookup failed with errno {}: {}", lookup.lookup_errno,
+                  errorDetails(lookup.lookup_errno));
+      }
+      stats.lookup_error_.inc();
+    }
+  } else if (lookup.transparent) {
+    stats.lookup_transparent_fallback_.inc();
+  } else {
+    stats.lookup_success_.inc();
+  }
 }
 
 Network::FilterStatus OriginalDstFilter::onAccept(Network::ListenerFilterCallbacks& cb) {
@@ -24,10 +57,12 @@ Network::FilterStatus OriginalDstFilter::onAccept(Network::ListenerFilterCallbac
 
   switch (socket.addressType()) {
   case Network::Address::Type::Ip: {
-    Network::Address::InstanceConstSharedPtr original_local_address = getOriginalDst(socket);
+    const Network::Utility::OriginalDstLookup lookup = lookupOriginalDst(socket);
+    recordLookup(lookup);
+    const Network::Address::InstanceConstSharedPtr& original_local_address = lookup.address;
     // A listener that has the use_original_dst flag set to true can still receive
     // connections that are NOT redirected using iptables. If a connection was not redirected,
-    // the address returned by getOriginalDst() matches the local address of the new socket.
+    // the address the lookup returns matches the local address of the new socket.
     // In this case the listener handles the connection directly and does not hand it off.
     if (original_local_address) {
 #ifdef WIN32
@@ -36,7 +71,6 @@ Network::FilterStatus OriginalDstFilter::onAccept(Network::ListenerFilterCallbac
       if constexpr (Platform::win32SupportsOriginalDestination()) {
         if (traffic_direction_ == envoy::config::core::v3::OUTBOUND) {
           ENVOY_LOG(debug, "[Windows] Querying for redirect record for outbound listener");
-          unsigned long redirectRecordsSize = 0;
           auto redirect_records = std::make_shared<Network::Win32RedirectRecords>();
           auto status = socket.ioctl(SIO_QUERY_WFP_CONNECTION_REDIRECT_RECORDS, NULL, 0,
                                      redirect_records->buf_, sizeof(redirect_records->buf_),
@@ -55,7 +89,6 @@ Network::FilterStatus OriginalDstFilter::onAccept(Network::ListenerFilterCallbac
           if (!has_options) {
             filter_state.setData(Network::UpstreamSocketOptionsFilterState::key(),
                                  std::make_unique<Network::UpstreamSocketOptionsFilterState>(),
-                                 StreamInfo::FilterState::StateType::Mutable,
                                  StreamInfo::FilterState::LifeSpan::Connection);
           }
           filter_state
@@ -90,7 +123,7 @@ Network::FilterStatus OriginalDstFilter::onAccept(Network::ListenerFilterCallbac
     } else {
       const auto* local_object = cb.filterState().getDataReadOnly<Network::AddressObject>(
           FilterNames::get().LocalFilterStateKey);
-      if (local_object) {
+      if (local_object && local_object->address()) {
         ENVOY_LOG_MISC(debug, "original_dst: set destination from filter state to {}",
                        local_object->address()->asString());
         socket.connectionInfoProvider().restoreLocalAddress(local_object->address());
@@ -98,7 +131,7 @@ Network::FilterStatus OriginalDstFilter::onAccept(Network::ListenerFilterCallbac
     }
     const auto* remote_object = cb.filterState().getDataReadOnly<Network::AddressObject>(
         FilterNames::get().RemoteFilterStateKey);
-    if (remote_object) {
+    if (remote_object && remote_object->address()) {
       ENVOY_LOG_MISC(debug, "original_dst: set source from filter state to {}",
                      remote_object->address()->asString());
       socket.connectionInfoProvider().setRemoteAddress(remote_object->address());

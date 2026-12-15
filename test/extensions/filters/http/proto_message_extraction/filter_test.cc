@@ -131,8 +131,10 @@ protected:
 
     ON_CALL(mock_encoder_callbacks_, bufferLimit()).WillByDefault(testing::Return(UINT32_MAX));
 
+    absl::Status creation_status = absl::OkStatus();
     filter_config_ = std::make_unique<FilterConfig>(
-        proto_config_, std::make_unique<ExtractorFactoryImpl>(), *api_);
+        proto_config_, std::make_unique<ExtractorFactoryImpl>(), *api_, creation_status);
+    ASSERT_TRUE(creation_status.ok());
 
     filter_ = std::make_unique<Filter>(*filter_config_);
     filter_->setDecoderFilterCallbacks(mock_decoder_callbacks_);
@@ -180,7 +182,7 @@ apikeys::CreateApiKeyRequest makeCreateApiKeyRequest(absl::string_view pb = R"pb
       }
     )pb") {
   apikeys::CreateApiKeyRequest request;
-  Envoy::Protobuf::TextFormat::ParseFromString(pb, &request);
+  std::ignore = Envoy::Protobuf::TextFormat::ParseFromString(pb, &request);
   return request;
 }
 
@@ -195,7 +197,7 @@ apikeys::ApiKey makeCreateApiKeyResponse(absl::string_view pb = R"pb(
   expire_time { seconds: 1715842560 nanos: 0 }
 )pb") {
   apikeys::ApiKey response;
-  Envoy::Protobuf::TextFormat::ParseFromString(pb, &response);
+  std::ignore = Envoy::Protobuf::TextFormat::ParseFromString(pb, &response);
   return response;
 }
 
@@ -214,11 +216,10 @@ TEST_F(FilterTestExtractOk, UnarySingleBuffer) {
   Envoy::Buffer::InstancePtr request_data = Envoy::Grpc::Common::serializeToGrpcFrame(request);
 
   EXPECT_CALL(mock_decoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(
-          Invoke([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
-            EXPECT_EQ(ns, kFilterName);
-            checkProtoStruct(new_dynamic_metadata, kExpectedRequestExtractedResult);
-          }));
+      .WillOnce([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
+        EXPECT_EQ(ns, kFilterName);
+        checkProtoStruct(new_dynamic_metadata, kExpectedRequestExtractedResult);
+      });
 
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->decodeData(*request_data, true));
 
@@ -237,11 +238,10 @@ TEST_F(FilterTestExtractOk, UnarySingleBuffer) {
   Envoy::Buffer::InstancePtr response_data = Envoy::Grpc::Common::serializeToGrpcFrame(response);
 
   EXPECT_CALL(mock_encoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(
-          Invoke([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
-            EXPECT_EQ(ns, kFilterName);
-            checkProtoStruct(new_dynamic_metadata, kExpectedResponseExtractedResult);
-          }));
+      .WillOnce([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
+        EXPECT_EQ(ns, kFilterName);
+        checkProtoStruct(new_dynamic_metadata, kExpectedResponseExtractedResult);
+      });
 
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->encodeData(*response_data, true));
 
@@ -275,10 +275,9 @@ TEST_F(FilterTestExtractOk, UnarySingleBufferWithMultipleFields) {
   Envoy::Buffer::InstancePtr request_data = Envoy::Grpc::Common::serializeToGrpcFrame(request);
 
   EXPECT_CALL(mock_decoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(
-          Invoke([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
-            EXPECT_EQ(ns, kFilterName);
-            checkProtoStruct(new_dynamic_metadata, R"pb(
+      .WillOnce([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
+        EXPECT_EQ(ns, kFilterName);
+        checkProtoStruct(new_dynamic_metadata, R"pb(
 fields {
   key: "requests"
   value {
@@ -325,7 +324,7 @@ fields {
   }
 }
 )pb");
-          }));
+      });
 
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->decodeData(*request_data, true));
 
@@ -344,10 +343,9 @@ fields {
   Envoy::Buffer::InstancePtr response_data = Envoy::Grpc::Common::serializeToGrpcFrame(response);
 
   EXPECT_CALL(mock_encoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(
-          Invoke([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
-            EXPECT_EQ(ns, kFilterName);
-            checkProtoStruct(new_dynamic_metadata, R"pb(
+      .WillOnce([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
+        EXPECT_EQ(ns, kFilterName);
+        checkProtoStruct(new_dynamic_metadata, R"pb(
 fields {
   key: "responses"
   value {
@@ -387,7 +385,7 @@ fields {
   }
 }
 )pb");
-          }));
+      });
 
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->encodeData(*response_data, true));
 
@@ -417,10 +415,9 @@ TEST_F(FilterTestExtractOk, UnarySingleBufferWithMultipleFieldsforResponseOnly) 
   Envoy::Buffer::InstancePtr request_data = Envoy::Grpc::Common::serializeToGrpcFrame(request);
 
   EXPECT_CALL(mock_decoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(
-          Invoke([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
-            EXPECT_EQ(ns, kFilterName);
-            checkProtoStruct(new_dynamic_metadata, R"pb(
+      .WillOnce([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
+        EXPECT_EQ(ns, kFilterName);
+        checkProtoStruct(new_dynamic_metadata, R"pb(
 fields {
   key: "requests"
   value {
@@ -442,7 +439,7 @@ fields {
   }
 }
 )pb");
-          }));
+      });
 
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->decodeData(*request_data, true));
 
@@ -461,10 +458,9 @@ fields {
   Envoy::Buffer::InstancePtr response_data = Envoy::Grpc::Common::serializeToGrpcFrame(response);
 
   EXPECT_CALL(mock_encoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(
-          Invoke([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
-            EXPECT_EQ(ns, kFilterName);
-            checkProtoStruct(new_dynamic_metadata, R"pb(
+      .WillOnce([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
+        EXPECT_EQ(ns, kFilterName);
+        checkProtoStruct(new_dynamic_metadata, R"pb(
 fields {
   key: "responses"
   value {
@@ -504,7 +500,7 @@ fields {
   }
 }
 )pb");
-          }));
+      });
 
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->encodeData(*response_data, true));
 
@@ -524,7 +520,7 @@ TEST_F(FilterTestExtractOk, EmptyFields) {
   Envoy::Buffer::InstancePtr request_data = Envoy::Grpc::Common::serializeToGrpcFrame(request);
 
   EXPECT_CALL(mock_decoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(Invoke([](const std::string& ns, const Struct& new_dynamic_metadata) {
+      .WillOnce([](const std::string& ns, const Struct& new_dynamic_metadata) {
         EXPECT_EQ(ns, kFilterName);
         checkProtoStruct(new_dynamic_metadata, R"pb(
 fields {
@@ -548,7 +544,7 @@ fields {
   }
 }
 )pb");
-      }));
+      });
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->decodeData(*request_data, true));
 
   // No data modification.
@@ -566,10 +562,9 @@ fields {
   Envoy::Buffer::InstancePtr response_data = Envoy::Grpc::Common::serializeToGrpcFrame(response);
 
   EXPECT_CALL(mock_encoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(
-          Invoke([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
-            EXPECT_EQ(ns, kFilterName);
-            checkProtoStruct(new_dynamic_metadata, R"pb(
+      .WillOnce([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
+        EXPECT_EQ(ns, kFilterName);
+        checkProtoStruct(new_dynamic_metadata, R"pb(
 fields {
   key: "responses"
   value {
@@ -591,7 +586,7 @@ fields {
   }
 }
 )pb");
-          }));
+      });
 
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->encodeData(*response_data, true));
 
@@ -629,10 +624,10 @@ TEST_F(FilterTestExtractOk, UnaryMultipeBuffers) {
   EXPECT_EQ(middle_request_data.length(), 0);
 
   EXPECT_CALL(mock_decoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(Invoke([](const std::string& ns, const Struct& new_dynamic_metadata) {
+      .WillOnce([](const std::string& ns, const Struct& new_dynamic_metadata) {
         EXPECT_EQ(ns, kFilterName);
         checkProtoStruct(new_dynamic_metadata, kExpectedRequestExtractedResult);
-      }));
+      });
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->decodeData(end_request_data, true));
 
   // Inject data back and no data modification.
@@ -667,11 +662,10 @@ TEST_F(FilterTestExtractOk, UnaryMultipeBuffers) {
   EXPECT_EQ(middle_response_data.length(), 0);
 
   EXPECT_CALL(mock_encoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(
-          Invoke([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
-            EXPECT_EQ(ns, kFilterName);
-            checkProtoStruct(new_dynamic_metadata, kExpectedResponseExtractedResult);
-          }));
+      .WillOnce([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
+        EXPECT_EQ(ns, kFilterName);
+        checkProtoStruct(new_dynamic_metadata, kExpectedResponseExtractedResult);
+      });
 
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->encodeData(end_response_data, true));
 
@@ -735,7 +729,7 @@ extraction_by_method: {
 )pb");
   Envoy::Buffer::InstancePtr request_data4 = Envoy::Grpc::Common::serializeToGrpcFrame(request4);
   EXPECT_CALL(mock_decoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(Invoke([](const std::string& ns, const Protobuf::Struct& new_dynamic_metadata) {
+      .WillOnce([](const std::string& ns, const Protobuf::Struct& new_dynamic_metadata) {
         EXPECT_EQ(ns, "envoy.filters.http.proto_message_extraction");
         checkProtoStruct(new_dynamic_metadata, R"pb(
 fields {
@@ -784,7 +778,7 @@ fields {
   }
 }
 )pb");
-      }));
+      });
 
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->decodeData(*request_data4, true));
 
@@ -852,7 +846,7 @@ fields {
 )pb");
   Envoy::Buffer::InstancePtr response_data4 = Envoy::Grpc::Common::serializeToGrpcFrame(response4);
   EXPECT_CALL(mock_encoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(Invoke([](const std::string& ns, const Protobuf::Struct& new_dynamic_metadata) {
+      .WillOnce([](const std::string& ns, const Protobuf::Struct& new_dynamic_metadata) {
         EXPECT_EQ(ns, "envoy.filters.http.proto_message_extraction");
         checkProtoStruct(new_dynamic_metadata, R"pb(
 fields {
@@ -901,7 +895,7 @@ fields {
   }
 }
 )pb");
-      }));
+      });
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->encodeData(*response_data4, true));
   checkSerializedData<apikeys::ApiKey>(*response_data4, {response4});
 }
@@ -927,10 +921,9 @@ TEST_F(FilterTestExtractOk, RequestResponseWithTrailers) {
   Envoy::Buffer::InstancePtr request_data = Envoy::Grpc::Common::serializeToGrpcFrame(request);
 
   EXPECT_CALL(mock_decoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(
-          Invoke([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
-            EXPECT_EQ(ns, kFilterName);
-            checkProtoStruct(new_dynamic_metadata, R"pb(
+      .WillOnce([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
+        EXPECT_EQ(ns, kFilterName);
+        checkProtoStruct(new_dynamic_metadata, R"pb(
 fields {
   key: "requests"
   value {
@@ -965,7 +958,7 @@ fields {
   }
 }
 )pb");
-          }));
+      });
 
   // Sending end_stream=false to indicate presence of trailers.
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->decodeData(*request_data, false));
@@ -985,10 +978,9 @@ fields {
   Envoy::Buffer::InstancePtr response_data = Envoy::Grpc::Common::serializeToGrpcFrame(response);
 
   EXPECT_CALL(mock_encoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(
-          Invoke([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
-            EXPECT_EQ(ns, kFilterName);
-            checkProtoStruct(new_dynamic_metadata, R"pb(
+      .WillOnce([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
+        EXPECT_EQ(ns, kFilterName);
+        checkProtoStruct(new_dynamic_metadata, R"pb(
 fields {
   key: "responses"
   value {
@@ -1016,7 +1008,7 @@ fields {
   }
 }
 )pb");
-          }));
+      });
 
   // Sending end_stream=false to indicate presence of trailers.
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->encodeData(*response_data, false));
@@ -1081,6 +1073,86 @@ TEST_F(FilterTestExtractOk, ExtractCardinalityRepeatedComplexField) {
                           key: "numResponseItems"
                           value {
                             string_value: "2"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          )pb");
+      });
+  EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->encodeData(*response_data, true));
+}
+
+TEST_F(FilterTestExtractOk, ExtractRepeatedStringField) {
+  setUp(R"pb(
+    mode: FIRST_AND_LAST
+    extraction_by_method: {
+      key: "apikeys.ApiKeys.CreateApiKey"
+      value: {
+        response_extraction_by_field: { key: "repeated_string_field" value: EXTRACT }
+      }
+    })pb");
+
+  TestRequestHeaderMapImpl req_headers =
+      TestRequestHeaderMapImpl{{":method", "POST"},
+                               {":path", "/apikeys.ApiKeys/CreateApiKey"},
+                               {"content-type", "application/grpc"}};
+  EXPECT_EQ(Envoy::Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(req_headers, true));
+
+  CreateApiKeyRequest request = makeCreateApiKeyRequest();
+  Envoy::Buffer::InstancePtr request_data = Envoy::Grpc::Common::serializeToGrpcFrame(request);
+  EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->decodeData(*request_data, true));
+
+  Envoy::Http::TestResponseHeaderMapImpl resp_headers = TestResponseHeaderMapImpl{
+      {":status", "200"},
+      {"grpc-status", "1"},
+      {"content-type", "application/grpc"},
+  };
+  EXPECT_EQ(Envoy::Http::FilterHeadersStatus::Continue,
+            filter_->encodeHeaders(resp_headers, false));
+
+  apikeys::ApiKey response = makeCreateApiKeyResponse(R"pb(
+    repeated_string_field: "one"
+    repeated_string_field: "two"
+    repeated_string_field: "three"
+  )pb");
+  Envoy::Buffer::InstancePtr response_data = Envoy::Grpc::Common::serializeToGrpcFrame(response);
+
+  EXPECT_CALL(mock_encoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
+      .WillOnce([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
+        EXPECT_EQ(ns, kFilterName);
+        checkProtoStruct(new_dynamic_metadata, R"pb(
+            fields {
+              key: "responses"
+              value {
+                struct_value {
+                  fields {
+                    key: "first"
+                    value {
+                      struct_value {
+                        fields {
+                          key: "@type"
+                          value {
+                            string_value: "type.googleapis.com/apikeys.ApiKey"
+                          }
+                        }
+                        fields {
+                          key: "repeatedStringField"
+                          value {
+                            list_value {
+                              values {
+                                string_value: "one"
+                              }
+                              values {
+                                string_value: "two"
+                              }
+                              values {
+                                string_value: "three"
+                              }
+                            }
                           }
                         }
                       }
@@ -1431,7 +1503,7 @@ TEST_F(FilterTestExtractOk, ExtractCardinalityStreaming) {
   )pb");
   Envoy::Buffer::InstancePtr response_data3 = Envoy::Grpc::Common::serializeToGrpcFrame(response3);
   EXPECT_CALL(mock_encoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(Invoke([](const std::string& ns, const Protobuf::Struct& new_dynamic_metadata) {
+      .WillOnce([](const std::string& ns, const Protobuf::Struct& new_dynamic_metadata) {
         EXPECT_EQ(ns, kFilterName);
         checkProtoStruct(new_dynamic_metadata, R"pb(
 fields {
@@ -1480,7 +1552,7 @@ fields {
   }
 }
 )pb");
-      }));
+      });
 
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->encodeData(*response_data3, true));
   checkSerializedData<apikeys::ApiKey>(*response_data3, {response3});
@@ -1582,7 +1654,7 @@ supported_types: {
 )pb");
   Envoy::Buffer::InstancePtr request_data = Envoy::Grpc::Common::serializeToGrpcFrame(request);
   EXPECT_CALL(mock_decoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(Invoke([](const std::string& ns, const Protobuf::Struct& new_dynamic_metadata) {
+      .WillOnce([](const std::string& ns, const Protobuf::Struct& new_dynamic_metadata) {
         EXPECT_EQ(ns, "envoy.filters.http.proto_message_extraction");
         checkProtoStruct(new_dynamic_metadata, R"pb(
 fields {
@@ -1690,7 +1762,7 @@ fields {
     }
   }
 })pb");
-      }));
+      });
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->decodeData(*request_data, true));
 
   // No data modification.
@@ -1708,10 +1780,9 @@ fields {
   Envoy::Buffer::InstancePtr response_data = Envoy::Grpc::Common::serializeToGrpcFrame(response);
 
   EXPECT_CALL(mock_encoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(
-          Invoke([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
-            EXPECT_EQ(ns, kFilterName);
-            checkProtoStruct(new_dynamic_metadata, R"pb(
+      .WillOnce([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
+        EXPECT_EQ(ns, kFilterName);
+        checkProtoStruct(new_dynamic_metadata, R"pb(
 fields {
   key: "responses"
   value {
@@ -1745,7 +1816,7 @@ fields {
   }
 }
 )pb");
-          }));
+      });
 
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->encodeData(*response_data, true));
 
@@ -1853,7 +1924,7 @@ repeated_supported_types: {
 )pb");
   Envoy::Buffer::InstancePtr request_data = Envoy::Grpc::Common::serializeToGrpcFrame(request);
   EXPECT_CALL(mock_decoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(Invoke([](const std::string& ns, const Protobuf::Struct& new_dynamic_metadata) {
+      .WillOnce([](const std::string& ns, const Protobuf::Struct& new_dynamic_metadata) {
         EXPECT_EQ(ns, "envoy.filters.http.proto_message_extraction");
         checkProtoStruct(new_dynamic_metadata, R"pb(
 fields {
@@ -2052,7 +2123,7 @@ fields {
     }
   }
 })pb");
-      }));
+      });
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->decodeData(*request_data, true));
 
   // No data modification.
@@ -2086,10 +2157,9 @@ TEST_F(FilterTestWithExtractRedacted, UnarySingleBuffer) {
   Envoy::Buffer::InstancePtr request_data = Envoy::Grpc::Common::serializeToGrpcFrame(request);
 
   EXPECT_CALL(mock_decoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(
-          Invoke([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
-            EXPECT_EQ(ns, kFilterName);
-            checkProtoStruct(new_dynamic_metadata, R"pb(
+      .WillOnce([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
+        EXPECT_EQ(ns, kFilterName);
+        checkProtoStruct(new_dynamic_metadata, R"pb(
 fields {
   key: "requests"
   value {
@@ -2131,7 +2201,7 @@ fields {
   }
 }
 )pb");
-          }));
+      });
 
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->decodeData(*request_data, true));
 
@@ -2150,10 +2220,9 @@ fields {
   Envoy::Buffer::InstancePtr response_data = Envoy::Grpc::Common::serializeToGrpcFrame(response);
 
   EXPECT_CALL(mock_encoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(
-          Invoke([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
-            EXPECT_EQ(ns, kFilterName);
-            checkProtoStruct(new_dynamic_metadata, R"pb(
+      .WillOnce([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
+        EXPECT_EQ(ns, kFilterName);
+        checkProtoStruct(new_dynamic_metadata, R"pb(
 fields {
   key: "responses"
   value {
@@ -2188,7 +2257,7 @@ fields {
   }
 }
 )pb");
-          }));
+      });
 
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->encodeData(*response_data, true));
 
@@ -2252,7 +2321,7 @@ extraction_by_method: {
 )pb");
   Envoy::Buffer::InstancePtr request_data4 = Envoy::Grpc::Common::serializeToGrpcFrame(request4);
   EXPECT_CALL(mock_decoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(Invoke([](const std::string& ns, const Protobuf::Struct& new_dynamic_metadata) {
+      .WillOnce([](const std::string& ns, const Protobuf::Struct& new_dynamic_metadata) {
         EXPECT_EQ(ns, "envoy.filters.http.proto_message_extraction");
         checkProtoStruct(new_dynamic_metadata, R"pb(
 fields {
@@ -2303,7 +2372,7 @@ fields {
   }
 }
 )pb");
-      }));
+      });
 
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->decodeData(*request_data4, true));
 
@@ -2371,7 +2440,7 @@ fields {
 )pb");
   Envoy::Buffer::InstancePtr response_data4 = Envoy::Grpc::Common::serializeToGrpcFrame(response4);
   EXPECT_CALL(mock_encoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(Invoke([](const std::string& ns, const Protobuf::Struct& new_dynamic_metadata) {
+      .WillOnce([](const std::string& ns, const Protobuf::Struct& new_dynamic_metadata) {
         EXPECT_EQ(ns, "envoy.filters.http.proto_message_extraction");
         checkProtoStruct(new_dynamic_metadata, R"pb(
 fields {
@@ -2422,7 +2491,7 @@ fields {
   }
 }
 )pb");
-      }));
+      });
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->encodeData(*response_data4, true));
   checkSerializedData<apikeys::ApiKey>(*response_data4, {response4});
 }
@@ -2626,11 +2695,10 @@ TEST_F(FilterTestWithExtractModeUnspecified, ModeUnspecified) {
   Envoy::Buffer::InstancePtr request_data = Envoy::Grpc::Common::serializeToGrpcFrame(request);
 
   EXPECT_CALL(mock_decoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(
-          Invoke([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
-            EXPECT_EQ(ns, kFilterName);
-            checkProtoStruct(new_dynamic_metadata, kExpectedRequestExtractedResult);
-          }));
+      .WillOnce([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
+        EXPECT_EQ(ns, kFilterName);
+        checkProtoStruct(new_dynamic_metadata, kExpectedRequestExtractedResult);
+      });
 
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->decodeData(*request_data, true));
 
@@ -2649,11 +2717,10 @@ TEST_F(FilterTestWithExtractModeUnspecified, ModeUnspecified) {
   Envoy::Buffer::InstancePtr response_data = Envoy::Grpc::Common::serializeToGrpcFrame(response);
 
   EXPECT_CALL(mock_encoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(
-          Invoke([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
-            EXPECT_EQ(ns, kFilterName);
-            checkProtoStruct(new_dynamic_metadata, kExpectedResponseExtractedResult);
-          }));
+      .WillOnce([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
+        EXPECT_EQ(ns, kFilterName);
+        checkProtoStruct(new_dynamic_metadata, kExpectedResponseExtractedResult);
+      });
 
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->encodeData(*response_data, true));
 
@@ -2686,11 +2753,10 @@ TEST_F(FilterTestWithExtractDirectiveUnspecified, HappyPath) {
   Envoy::Buffer::InstancePtr request_data = Envoy::Grpc::Common::serializeToGrpcFrame(request);
 
   EXPECT_CALL(mock_decoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(
-          Invoke([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
-            EXPECT_EQ(ns, kFilterName);
-            checkProtoStruct(new_dynamic_metadata, kExpectedRequestExtractedResult);
-          }));
+      .WillOnce([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
+        EXPECT_EQ(ns, kFilterName);
+        checkProtoStruct(new_dynamic_metadata, kExpectedRequestExtractedResult);
+      });
 
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->decodeData(*request_data, true));
 
@@ -2709,11 +2775,10 @@ TEST_F(FilterTestWithExtractDirectiveUnspecified, HappyPath) {
   Envoy::Buffer::InstancePtr response_data = Envoy::Grpc::Common::serializeToGrpcFrame(response);
 
   EXPECT_CALL(mock_encoder_callbacks_.stream_info_, setDynamicMetadata(_, _))
-      .WillOnce(
-          Invoke([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
-            EXPECT_EQ(ns, kFilterName);
-            checkProtoStruct(new_dynamic_metadata, kExpectedResponseExtractedResult);
-          }));
+      .WillOnce([](const std::string& ns, const Envoy::Protobuf::Struct& new_dynamic_metadata) {
+        EXPECT_EQ(ns, kFilterName);
+        checkProtoStruct(new_dynamic_metadata, kExpectedResponseExtractedResult);
+      });
 
   EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->encodeData(*response_data, true));
 

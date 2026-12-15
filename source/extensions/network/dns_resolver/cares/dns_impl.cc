@@ -36,12 +36,22 @@ namespace {
 // to their original values: 5 second timeout and 4 retry attempts.
 // Ref: https://github.com/envoyproxy/envoy/issues/35117
 constexpr uint32_t DEFAULT_QUERY_TIMEOUT_SECONDS = 5;
+constexpr uint32_t DEFAULT_QCACHE_MAX_TTL = 0;
 constexpr uint32_t DEFAULT_QUERY_TRIES = 4;
+
+uint32_t getQcacheMaxTtl(
+    const envoy::extensions::network::dns_resolver::cares::v3::CaresDnsResolverConfig& config) {
+  if (!config.has_qcache_max_ttl()) {
+    return DEFAULT_QCACHE_MAX_TTL;
+  }
+
+  return config.qcache_max_ttl().value();
+}
 } // namespace
 
 DnsResolverImpl::DnsResolverImpl(
     const envoy::extensions::network::dns_resolver::cares::v3::CaresDnsResolverConfig& config,
-    Event::Dispatcher& dispatcher, absl::optional<std::string> resolvers_csv,
+    Event::Dispatcher& dispatcher, std::optional<std::string> resolvers_csv,
     Stats::Scope& root_scope)
     : dispatcher_(dispatcher),
       timer_(dispatcher.createTimer([this] { onEventCallback(ARES_SOCKET_BAD, 0); })),
@@ -63,7 +73,8 @@ DnsResolverImpl::DnsResolverImpl(
               : std::chrono::milliseconds::zero()),
       reinit_channel_on_timeout_(config.reinit_channel_on_timeout()), resolvers_csv_(resolvers_csv),
       filter_unroutable_families_(config.filter_unroutable_families()),
-      scope_(root_scope.createScope("dns.cares.")), stats_(generateCaresDnsResolverStats(*scope_)) {
+      scope_(root_scope.createScope("dns.cares.")), stats_(generateCaresDnsResolverStats(*scope_)),
+      max_cache_ttl_(getQcacheMaxTtl(config)) {
   AresOptions options = defaultAresOptions();
   initializeChannel(&options.options_, options.optmask_);
 
@@ -86,10 +97,10 @@ CaresDnsResolverStats DnsResolverImpl::generateCaresDnsResolverStats(Stats::Scop
   return {ALL_CARES_DNS_RESOLVER_STATS(POOL_COUNTER(scope), POOL_GAUGE(scope))};
 }
 
-absl::StatusOr<absl::optional<std::string>> DnsResolverImpl::maybeBuildResolversCsv(
+absl::StatusOr<std::optional<std::string>> DnsResolverImpl::maybeBuildResolversCsv(
     const std::vector<Network::Address::InstanceConstSharedPtr>& resolvers) {
   if (resolvers.empty()) {
-    return absl::nullopt;
+    return std::nullopt;
   }
 
   std::vector<std::string> resolver_addrs;
@@ -151,9 +162,11 @@ DnsResolverImpl::AresOptions DnsResolverImpl::defaultAresOptions() {
     options.options_.ednspsz = edns0_max_payload_size_;
   }
 
-  // Disable query cache by default.
   options.optmask_ |= ARES_OPT_QUERY_CACHE;
-  options.options_.qcache_max_ttl = 0;
+  if (max_cache_ttl_) {
+    ENVOY_LOG(debug, "c-ares query cached enabled: max ttl {}", max_cache_ttl_);
+  }
+  options.options_.qcache_max_ttl = max_cache_ttl_;
 
   return options;
 }
@@ -214,6 +227,10 @@ void DnsResolverImpl::AddrInfoPendingResolution::onAresGetAddrInfoCallback(
     parent_.chargeGetAddrInfoErrorStats(status, timeouts);
 
     if (!isResponseWithNoRecords(status)) {
+      // A family deliberately skipped by filter_unroutable_families is not a DNS failure.
+      if (status != ARES_EBADFAMILY) {
+        had_resolution_failure_ = true;
+      }
       ENVOY_LOG_EVENT(debug, "cares_resolution_failure",
                       "dns resolution for {} failed with c-ares status {:#06x}: \"{}\"", dns_name_,
                       status, ares_strerror(status));
@@ -347,6 +364,12 @@ void DnsResolverImpl::AddrInfoPendingResolution::onAresGetAddrInfoCallback(
 }
 
 void DnsResolverImpl::PendingResolution::finishResolve() {
+  if (had_resolution_failure_ && pending_response_.address_list_.empty() &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.cares_dual_resolution_preserve_failure")) {
+    pending_response_.status_ = ResolutionStatus::Failure;
+  }
+
   ENVOY_LOG_EVENT(trace, "cares_dns_resolution_complete",
                   "dns resolution for {} completed with status {:#06x}: \"{}\"", dns_name_,
                   static_cast<int>(pending_response_.status_), pending_response_.details_);
@@ -667,6 +690,7 @@ public:
     // Only c-ares DNS factory will call into this function.
     // Directly unpack the typed config to a c-ares object.
     RETURN_IF_NOT_OK(Envoy::MessageUtil::unpackTo(typed_dns_resolver_config.typed_config(), cares));
+
     if (!cares.resolvers().empty()) {
       const auto& resolver_addrs = cares.resolvers();
       resolvers.reserve(resolver_addrs.size());
@@ -678,6 +702,7 @@ public:
     }
     auto csv_or_error = DnsResolverImpl::maybeBuildResolversCsv(resolvers);
     RETURN_IF_NOT_OK(csv_or_error.status());
+
     return std::make_shared<Network::DnsResolverImpl>(cares, dispatcher, csv_or_error.value(),
                                                       api.rootScope());
   }

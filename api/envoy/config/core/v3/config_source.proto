@@ -40,7 +40,7 @@ enum ApiVersion {
 
 // API configuration source. This identifies the API type and cluster that Envoy
 // will use to fetch an xDS API.
-// [#next-free-field: 10]
+// [#next-free-field: 11]
 message ApiConfigSource {
   option (udpa.annotations.versioning).previous_message_type = "envoy.api.v2.core.ApiConfigSource";
 
@@ -118,6 +118,27 @@ message ApiConfigSource {
   // the client, and a NACK will be sent.
   // [#extension-category: envoy.config.validators]
   repeated TypedExtensionConfig config_validators = 9;
+
+  // For state-of-the-world gRPC APIs, keep each accepted resource's serialized bytes and decoded
+  // copy, and when the next response of the same type carries the same bytes, reuse the decoded
+  // copy instead of unpacking and validating the resource again. This lowers main thread time for
+  // control planes that re-send unchanged resources on every update. It costs the memory that
+  // holds the serialized bytes and decoded copy of every resource, and one extra copy of each
+  // changed resource. Only the previous accepted response of a type counts, so a resource left out
+  // of a response (for example by an EDS or RDS response that carries a subset) is decoded again
+  // when it returns. A resource is unchanged only if its bytes are identical, so this helps only a
+  // control plane that serializes deterministically (for example, map fields in a fixed order).
+  // Listeners are never reused. Delta gRPC APIs ignore this field, and so does the legacy gRPC mux
+  // used when the ``envoy.reloadable_features.unified_mux`` runtime flag is off.
+  //
+  // A reused resource is not validated again: a runtime change that would now reject the same
+  // bytes (for example a deprecation override) takes effect when the resource changes, and a
+  // reused resource does not log deprecated-field warnings or count toward the deprecated feature
+  // and work-in-progress counters again. For an ADS config, the value is fixed at startup and
+  // applies to every type on the stream, and the ``control_plane.resource_reuse_hit`` and
+  // ``control_plane.resource_reuse_miss`` counters sum every type. These counters show how many
+  // decodes were reused.
+  bool reuse_unchanged_resources = 10;
 }
 
 // Aggregated Discovery Service (ADS) options. This is currently empty, but when
@@ -157,9 +178,10 @@ message RateLimitSettings {
 
 // Local filesystem path configuration source.
 message PathConfigSource {
-  // Path on the filesystem to source and watch for configuration updates.
-  // When sourcing configuration for a :ref:`secret <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.Secret>`,
-  // the certificate and key files are also watched for updates.
+  // Path on the filesystem from which to source configuration updates.
+  // When sourcing configuration for a
+  // :ref:`secret <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.Secret>`, file-based secret
+  // data supported for SDS rotation is also monitored for updates.
   //
   // .. note::
   //
@@ -167,12 +189,14 @@ message PathConfigSource {
   //
   // .. note::
   //
-  //   If ``watched_directory`` is *not* configured, Envoy will watch the file path for *moves*.
-  //   This is because in general only moves are atomic. The same method of swapping files as is
-  //   demonstrated in the :ref:`runtime documentation <config_runtime_symbolic_link_swap>` can be
-  //   used here also. If ``watched_directory`` is configured, no watch will be placed directly on
-  //   this path. Instead, the configured ``watched_directory`` will be used to trigger reloads of
-  //   this path. This is required in certain deployment scenarios. See below for more information.
+  //   If neither ``poll_interval`` nor ``watched_directory`` is configured, Envoy will watch the
+  //   file path for *moves*. This is because in general only moves are atomic. The same method of
+  //   swapping files as is demonstrated in the
+  //   :ref:`runtime documentation <config_runtime_symbolic_link_swap>` can be used here also.
+  //   One of ``poll_interval`` and ``watched_directory`` can also be configured; the configuration
+  //   is rejected if both are set. With ``poll_interval``, the same path is reloaded periodically.
+  //   With ``watched_directory``, no watch is placed directly on this path; events in the
+  //   configured directory trigger this path to be reloaded.
   string path = 1 [(validate.rules).string = {min_len: 1}];
 
   // If configured, this directory will be watched for *moves*. When an entry in this directory is
@@ -188,7 +212,24 @@ message PathConfigSource {
   //
   // The above configuration will ensure that Envoy watches the owning directory for moves which is
   // required due to how Kubernetes manages ConfigMap symbolic links during atomic updates.
+  //
+  // This field cannot be used together with ``poll_interval``.
   WatchedDirectory watched_directory = 2;
+
+  // If configured, the ``path`` will be polled at this interval instead of watched for filesystem
+  // events on either the file or ``watched_directory``. This is useful when the underlying
+  // filesystem does not reliably provide change notifications, or when a custom deployment model
+  // does not generate the move or modification events handled by watching the path or directory.
+  // The file is read on every poll, but an update is delivered only when its parsed contents
+  // change.
+  //
+  // When this configuration source provides a
+  // :ref:`Secret <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.Secret>`, the same secret
+  // files that are watched in event-based mode are polled at this interval. The last successfully
+  // loaded configuration or secret remains active when a poll fails.
+  //
+  // This field cannot be used together with ``watched_directory`` and must be at least 1ms.
+  google.protobuf.Duration poll_interval = 3 [(validate.rules).duration = {gte {nanos: 1000000}}];
 }
 
 // Configuration for :ref:`listeners <config_listeners>`, :ref:`clusters

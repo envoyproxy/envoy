@@ -29,7 +29,6 @@
 #include "test/mocks/api/mocks.h"
 #include "test/test_common/environment.h"
 #include "test/test_common/logging.h"
-#include "test/test_common/registry.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 #include "test/test_common/utility.h"
 
@@ -102,7 +101,7 @@ TEST_F(OptionsImplTest, ConcurrencyZeroIsOne) {
   EXPECT_EQ(Server::Mode::InitOnly, options->mode());
 }
 
-TEST_F(OptionsImplTest, All) {
+TEST_F(OptionsImplTest, AllOptions) {
   std::unique_ptr<OptionsImpl> options = createOptionsImpl(
       "envoy --mode validate --concurrency 2 -c hello --admin-address-path path --restart-epoch 0 "
       "--local-address-ip-version v6 -l info --component-log-level upstream:debug,connection:trace "
@@ -157,6 +156,42 @@ TEST_F(OptionsImplTest, All) {
   EXPECT_EQ(true, options->enableFineGrainLogging());
 }
 
+TEST_F(OptionsImplTest, FileBufferMaxSize) {
+  std::unique_ptr<OptionsImpl> options = createOptionsImpl("envoy --file-buffer-max-size-kb 128");
+  EXPECT_EQ(128U, options->fileBufferMaxSizeKB());
+  EXPECT_EQ(128U, options->toCommandLineOptions()->file_buffer_max_size());
+
+  options = createOptionsImpl("envoy --file-flush-min-size-kb 16 --file-buffer-max-size-kb 32");
+  EXPECT_EQ(16U, options->fileFlushMinSizeKB());
+  EXPECT_EQ(32U, options->fileBufferMaxSizeKB());
+  EXPECT_EQ(32U, options->toCommandLineOptions()->file_buffer_max_size());
+
+  options = createOptionsImpl("envoy --file-flush-min-size-kb 128 --file-buffer-max-size-kb 0");
+  EXPECT_EQ(0U, options->fileBufferMaxSizeKB());
+}
+
+TEST_F(OptionsImplTest, FileBufferMaxSizeNotGreaterThanFlushMinSize) {
+  // Default --file-flush-min-size-kb is 64.
+  EXPECT_THROW_WITH_REGEX(createOptionsImpl("envoy --file-buffer-max-size-kb 64"),
+                          MalformedArgvException,
+                          "--file-buffer-max-size-kb \\(64\\) must be 0 \\(unlimited\\) or greater "
+                          "than --file-flush-min-size-kb \\(64\\)");
+  EXPECT_THROW_WITH_REGEX(createOptionsImpl("envoy --file-buffer-max-size-kb 63"),
+                          MalformedArgvException,
+                          "--file-buffer-max-size-kb \\(63\\) must be 0 \\(unlimited\\) or greater "
+                          "than --file-flush-min-size-kb \\(64\\)");
+  EXPECT_THROW_WITH_REGEX(
+      createOptionsImpl("envoy --file-flush-min-size-kb 128 --file-buffer-max-size-kb 128"),
+      MalformedArgvException,
+      "--file-buffer-max-size-kb \\(128\\) must be 0 \\(unlimited\\) or greater than "
+      "--file-flush-min-size-kb \\(128\\)");
+  EXPECT_THROW_WITH_REGEX(
+      createOptionsImpl("envoy --file-flush-min-size-kb 128 --file-buffer-max-size-kb 100"),
+      MalformedArgvException,
+      "--file-buffer-max-size-kb \\(100\\) must be 0 \\(unlimited\\) or greater than "
+      "--file-flush-min-size-kb \\(128\\)");
+}
+
 // Either variants of allow-unknown-[static-]-fields works.
 TEST_F(OptionsImplTest, AllowUnknownFields) {
   {
@@ -197,12 +232,13 @@ TEST_F(OptionsImplTest, SetAll) {
   options->setDrainTime(std::chrono::seconds(42));
   options->setDrainStrategy(Server::DrainStrategy::Immediate);
   options->setParentShutdownTime(std::chrono::seconds(43));
-  options->setLogLevel(spdlog::level::trace);
+  options->setLogLevel(Logger::Levels::trace);
   options->setLogFormat("%L %n %v");
   options->setLogPath("/foo/bar");
   options->setRestartEpoch(44);
   options->setFileFlushIntervalMsec(std::chrono::milliseconds(45));
   options->setFileFlushMinSizeKB(128);
+  options->setFileBufferMaxSizeKB(256);
   options->setMode(Server::Mode::Validate);
   options->setServiceClusterName("cluster_foo");
   options->setServiceNodeName("node_foo");
@@ -237,6 +273,7 @@ TEST_F(OptionsImplTest, SetAll) {
   EXPECT_EQ(44, options->restartEpoch());
   EXPECT_EQ(std::chrono::milliseconds(45), options->fileFlushIntervalMsec());
   EXPECT_EQ(128U, options->fileFlushMinSizeKB());
+  EXPECT_EQ(256U, options->fileBufferMaxSizeKB());
   EXPECT_EQ(Server::Mode::Validate, options->mode());
   EXPECT_EQ("cluster_foo", options->serviceClusterName());
   EXPECT_EQ("node_foo", options->serviceNodeName());
@@ -270,6 +307,8 @@ TEST_F(OptionsImplTest, SetAll) {
   EXPECT_EQ(options->restartEpoch(), command_line_options->restart_epoch());
   EXPECT_EQ(options->fileFlushIntervalMsec().count() / 1000,
             command_line_options->file_flush_interval().seconds());
+  EXPECT_EQ(options->fileFlushMinSizeKB(), command_line_options->file_flush_min_size());
+  EXPECT_EQ(options->fileBufferMaxSizeKB(), command_line_options->file_buffer_max_size());
   EXPECT_EQ(envoy::admin::v3::CommandLineOptions::Validate, command_line_options->mode());
   EXPECT_EQ(options->serviceClusterName(), command_line_options->service_cluster());
   EXPECT_EQ(options->serviceNodeName(), command_line_options->service_node());
@@ -298,9 +337,12 @@ TEST_F(OptionsImplTest, DefaultParams) {
   EXPECT_EQ(0U, options->statsTags().size());
   EXPECT_FALSE(options->hotRestartDisabled());
   EXPECT_FALSE(options->cpusetThreadsEnabled());
+  EXPECT_EQ(0U, options->fileBufferMaxSizeKB());
 
   // Validate that CommandLineOptions is constructed correctly with default params.
   Server::CommandLineOptionsPtr command_line_options = options->toCommandLineOptions();
+  EXPECT_EQ(64U, command_line_options->file_flush_min_size());
+  EXPECT_EQ(0U, command_line_options->file_buffer_max_size());
 
   EXPECT_EQ(600, command_line_options->drain_time().seconds());
   EXPECT_EQ(900, command_line_options->parent_shutdown_time().seconds());
@@ -543,6 +585,13 @@ TEST_F(OptionsImplTest, SetCpusetOnly) {
   EXPECT_NE(options->concurrency(), 0);
 }
 
+TEST_F(OptionsImplTest, CpusetThreadsRedundantWarning) {
+  // --cpuset-threads is now the default; warn that the flag is no longer required.
+  EXPECT_LOG_CONTAINS("warning",
+                      "--cpuset-threads is now the default behavior and no longer required.",
+                      createOptionsImpl("envoy -c hello --cpuset-threads"));
+}
+
 TEST_F(OptionsImplTest, LogFormatDefault) {
   std::unique_ptr<OptionsImpl> options = createOptionsImpl({"envoy", "-c", "hello"});
   EXPECT_EQ(options->logFormat(), "[%Y-%m-%d %T.%e][%t][%l][%n] [%g:%#] %v");
@@ -553,6 +602,17 @@ TEST_F(OptionsImplTest, SkipHotRestartDefaults) {
   std::unique_ptr<OptionsImpl> options = createOptionsImpl({"envoy", "-c", "hello"});
   EXPECT_FALSE(options->skipHotRestartOnNoParent());
   EXPECT_FALSE(options->skipHotRestartParentStats());
+}
+
+TEST_F(OptionsImplTest, LogStacktraceSingleEntryDefault) {
+  std::unique_ptr<OptionsImpl> options = createOptionsImpl({"envoy", "-c", "hello"});
+  EXPECT_FALSE(options->logStacktraceSingleEntry());
+}
+
+TEST_F(OptionsImplTest, LogStacktraceSingleEntryEnabled) {
+  std::unique_ptr<OptionsImpl> options =
+      createOptionsImpl({"envoy", "-c", "hello", "--log-stacktrace-single-entry"});
+  EXPECT_TRUE(options->logStacktraceSingleEntry());
 }
 
 TEST_F(OptionsImplTest, LogFormatOverride) {
@@ -592,7 +652,7 @@ using testing::SetArgPointee;
 
 class MockCgroupDetector : public CgroupDetectorImpl {
 public:
-  MOCK_METHOD(absl::optional<uint32_t>, getCpuLimit, (Filesystem::Instance & fs), (override));
+  MOCK_METHOD(std::optional<uint32_t>, getCpuLimit, (Filesystem::Instance & fs), (override));
 };
 
 class OptionsImplPlatformLinuxTest : public testing::Test {
@@ -697,7 +757,7 @@ TEST_F(OptionsImplPlatformLinuxTest, EnvVarAllowsCgroupDetectionMocked) {
   TestThreadsafeSingletonInjector<CgroupDetectorImpl> injector(&mock_detector);
 
   // Mock successful cgroup detection returning 2 CPUs
-  EXPECT_CALL(mock_detector, getCpuLimit(_)).WillOnce(Return(absl::optional<uint32_t>(2)));
+  EXPECT_CALL(mock_detector, getCpuLimit(_)).WillOnce(Return(std::optional<uint32_t>(2)));
 
   uint32_t result = OptionsImplPlatform::getCpuCount();
   // Result should be influenced by the mocked cgroup limit of 2
@@ -712,7 +772,7 @@ TEST_F(OptionsImplPlatformLinuxTest, EnvVarTrueAllowsCgroupDetectionMocked) {
   TestThreadsafeSingletonInjector<CgroupDetectorImpl> injector(&mock_detector);
 
   // Mock cgroup detection returning no limit (unlimited)
-  EXPECT_CALL(mock_detector, getCpuLimit(_)).WillOnce(Return(absl::nullopt));
+  EXPECT_CALL(mock_detector, getCpuLimit(_)).WillOnce(Return(std::nullopt));
 
   uint32_t result = OptionsImplPlatform::getCpuCount();
   EXPECT_GE(result, 1U); // Should fallback to hardware thread count
@@ -728,7 +788,7 @@ TEST_F(OptionsImplPlatformLinuxTest, CgroupLimitConstrainsResult) {
   TestThreadsafeSingletonInjector<CgroupDetectorImpl> injector(&mock_detector);
 
   // Mock cgroup detection returning 2 CPUs (lower than typical hardware)
-  EXPECT_CALL(mock_detector, getCpuLimit(_)).WillOnce(Return(absl::optional<uint32_t>(2)));
+  EXPECT_CALL(mock_detector, getCpuLimit(_)).WillOnce(Return(std::optional<uint32_t>(2)));
 
   uint32_t result = OptionsImplPlatform::getCpuCount();
   // Result should be constrained by cgroup limit
@@ -746,7 +806,7 @@ TEST_F(OptionsImplPlatformLinuxTest, CgroupDetectionReturnsNullopt) {
   TestThreadsafeSingletonInjector<CgroupDetectorImpl> injector(&mock_detector);
 
   // Mock cgroup detection returning nullopt (no limit/unlimited)
-  EXPECT_CALL(mock_detector, getCpuLimit(_)).WillOnce(Return(absl::nullopt));
+  EXPECT_CALL(mock_detector, getCpuLimit(_)).WillOnce(Return(std::nullopt));
 
   uint32_t result = OptionsImplPlatform::getCpuCount();
   // Should fall back to hardware thread count when no cgroup limit
@@ -763,11 +823,27 @@ TEST_F(OptionsImplPlatformLinuxTest, CgroupLimitVeryLow) {
   TestThreadsafeSingletonInjector<CgroupDetectorImpl> injector(&mock_detector);
 
   // Mock cgroup detection returning 1 CPU (very constrained)
-  EXPECT_CALL(mock_detector, getCpuLimit(_)).WillOnce(Return(absl::optional<uint32_t>(1)));
+  EXPECT_CALL(mock_detector, getCpuLimit(_)).WillOnce(Return(std::optional<uint32_t>(1)));
 
   uint32_t result = OptionsImplPlatform::getCpuCount();
   // Even with very low cgroup limit, Envoy guarantees at least 1 CPU
   EXPECT_EQ(result, 1U); // Should be exactly 1 due to cgroup constraint
+}
+
+TEST_F(OptionsImplTest, CgroupLimitAppliedByDefaultWithoutCpusetFlag) {
+  // Regression test for #45410: the cgroup CPU limit must constrain the default worker
+  // thread count even when --cpuset-threads is NOT passed.
+  unsetenv("ENVOY_CGROUP_CPU_DETECTION"); // Enable detection (default).
+
+  MockCgroupDetector mock_detector;
+  TestThreadsafeSingletonInjector<CgroupDetectorImpl> injector(&mock_detector);
+
+  // Mock cgroup detection returning 1 CPU; the smallest input wins min().
+  EXPECT_CALL(mock_detector, getCpuLimit(_)).WillOnce(Return(std::optional<uint32_t>(1)));
+
+  std::unique_ptr<OptionsImpl> options = createOptionsImpl("envoy -c hello");
+  EXPECT_FALSE(options->cpusetThreadsEnabled());
+  EXPECT_EQ(1U, options->concurrency());
 }
 
 TEST_F(OptionsImplPlatformLinuxTest, CgroupLimitHigherThanTypicalHardware) {
@@ -778,7 +854,7 @@ TEST_F(OptionsImplPlatformLinuxTest, CgroupLimitHigherThanTypicalHardware) {
   TestThreadsafeSingletonInjector<CgroupDetectorImpl> injector(&mock_detector);
 
   // Mock cgroup detection returning high CPU count
-  EXPECT_CALL(mock_detector, getCpuLimit(_)).WillOnce(Return(absl::optional<uint32_t>(32)));
+  EXPECT_CALL(mock_detector, getCpuLimit(_)).WillOnce(Return(std::optional<uint32_t>(32)));
 
   uint32_t result = OptionsImplPlatform::getCpuCount();
   // Result should be constrained by hardware/affinity, not the high cgroup limit
@@ -795,7 +871,7 @@ TEST_F(OptionsImplPlatformLinuxTest, EnvoyMinimumOneCPUGuarantee) {
   TestThreadsafeSingletonInjector<CgroupDetectorImpl> injector(&mock_detector);
 
   // Mock cgroup detection returning 0 (theoretical edge case)
-  EXPECT_CALL(mock_detector, getCpuLimit(_)).WillOnce(Return(absl::optional<uint32_t>(0)));
+  EXPECT_CALL(mock_detector, getCpuLimit(_)).WillOnce(Return(std::optional<uint32_t>(0)));
 
   uint32_t result = OptionsImplPlatform::getCpuCount();
   // Envoy's max(1U, effective_count) should ensure at least 1 CPU
@@ -812,7 +888,7 @@ TEST_F(OptionsImplPlatformLinuxTest, CombinedEnvVarAndCgroupScenarios) {
   TestThreadsafeSingletonInjector<CgroupDetectorImpl> injector(&mock_detector);
 
   // Mock successful cgroup detection
-  EXPECT_CALL(mock_detector, getCpuLimit(_)).WillOnce(Return(absl::optional<uint32_t>(4)));
+  EXPECT_CALL(mock_detector, getCpuLimit(_)).WillOnce(Return(std::optional<uint32_t>(4)));
 
   uint32_t result = OptionsImplPlatform::getCpuCount();
   EXPECT_GE(result, 1U);

@@ -4,6 +4,7 @@
 
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/network/io_handle.h"
+#include "test/test_common/status_utility.h"
 
 #include "gtest/gtest.h"
 
@@ -68,7 +69,7 @@ TEST_F(ListenerFilterBufferImplTest, Basic) {
       EXPECT_EQ(buf[i], 'a');
     }
   };
-  EXPECT_TRUE(file_event_callback_(Event::FileReadyType::Read).ok());
+  EXPECT_OK(file_event_callback_(Event::FileReadyType::Read));
 
   // Peek another 256 bytes data.
   EXPECT_CALL(io_handle_, recv).WillOnce([&](void* buffer, size_t length, int flags) {
@@ -92,7 +93,7 @@ TEST_F(ListenerFilterBufferImplTest, Basic) {
       EXPECT_EQ(buf[i], 'b');
     }
   };
-  EXPECT_TRUE(file_event_callback_(Event::FileReadyType::Read).ok());
+  EXPECT_OK(file_event_callback_(Event::FileReadyType::Read));
 
   // On socket failure
   bool is_closed = false;
@@ -100,7 +101,7 @@ TEST_F(ListenerFilterBufferImplTest, Basic) {
   EXPECT_CALL(io_handle_, recv)
       .WillOnce(
           Return(ByMove(Api::IoCallUint64Result(-1, IoSocketError::create(SOCKET_ERROR_INTR)))));
-  EXPECT_TRUE(file_event_callback_(Event::FileReadyType::Read).ok());
+  EXPECT_OK(file_event_callback_(Event::FileReadyType::Read));
   EXPECT_TRUE(is_closed);
 
   // On remote closed
@@ -108,7 +109,7 @@ TEST_F(ListenerFilterBufferImplTest, Basic) {
   on_close_cb_ = [&](bool) { is_closed = true; };
   EXPECT_CALL(io_handle_, recv)
       .WillOnce(Return(ByMove(Api::IoCallUint64Result(0, Api::IoError::none()))));
-  EXPECT_TRUE(file_event_callback_(Event::FileReadyType::Read).ok());
+  EXPECT_OK(file_event_callback_(Event::FileReadyType::Read));
   EXPECT_TRUE(is_closed);
 
   // On socket again.
@@ -116,8 +117,122 @@ TEST_F(ListenerFilterBufferImplTest, Basic) {
   EXPECT_CALL(io_handle_, recv)
       .WillOnce(
           Return(ByMove(Api::IoCallUint64Result(0, IoSocketError::getIoSocketEagainError()))));
-  EXPECT_TRUE(file_event_callback_(Event::FileReadyType::Read).ok());
+  EXPECT_OK(file_event_callback_(Event::FileReadyType::Read));
   EXPECT_FALSE(is_closed);
+}
+
+TEST_F(ListenerFilterBufferImplTest, ReadAndClosedPreservesBufferedData) {
+  initialize();
+  bool inspected = false;
+  EXPECT_CALL(io_handle_, activateFileEvents(Event::FileReadyType::Closed));
+  on_close_cb_ = [&](bool) { FAIL() << "buffered data was discarded"; };
+  EXPECT_CALL(io_handle_, recv).WillOnce([](void* buffer, size_t, int flags) {
+    EXPECT_EQ(MSG_PEEK, flags);
+    static_cast<char*>(buffer)[0] = 'a';
+    return Api::IoCallUint64Result(1, Api::IoError::none());
+  });
+  on_data_cb_ = [&](ListenerFilterBuffer& buffer) {
+    EXPECT_EQ(1, buffer.rawSlice().len_);
+    EXPECT_EQ('a', *static_cast<const char*>(buffer.rawSlice().mem_));
+    inspected = true;
+    // Finishing the listener filter chain can destroy this buffer in the
+    // callback.
+    listener_buffer_.reset();
+  };
+  EXPECT_OK(file_event_callback_(Event::FileReadyType::Read | Event::FileReadyType::Closed));
+  EXPECT_TRUE(inspected);
+}
+
+TEST_F(ListenerFilterBufferImplTest, ReadAndClosedPreservesCloseWhileWaitingForData) {
+  initialize();
+  bool inspected = false;
+  bool closed = false;
+  uint32_t pending_events = 0;
+  EXPECT_CALL(io_handle_, activateFileEvents(Event::FileReadyType::Closed))
+      .WillOnce(SaveArg<0>(&pending_events));
+  EXPECT_CALL(io_handle_, recv).WillOnce([](void* buffer, size_t, int) {
+    static_cast<char*>(buffer)[0] = 'P';
+    return Api::IoCallUint64Result(1, Api::IoError::none());
+  });
+  on_data_cb_ = [&](ListenerFilterBuffer&) { inspected = true; };
+  on_close_cb_ = [&](bool error) {
+    EXPECT_FALSE(error);
+    EXPECT_TRUE(inspected);
+    closed = true;
+  };
+  EXPECT_OK(file_event_callback_(Event::FileReadyType::Read | Event::FileReadyType::Closed));
+  EXPECT_TRUE(inspected);
+  EXPECT_FALSE(closed);
+  EXPECT_OK(file_event_callback_(pending_events));
+  EXPECT_TRUE(closed);
+}
+
+TEST_F(ListenerFilterBufferImplTest, ReadAndClosedWithReadErrorCloses) {
+  initialize();
+  bool closed = false;
+  on_close_cb_ = [&](bool error) {
+    EXPECT_TRUE(error);
+    closed = true;
+  };
+  EXPECT_CALL(io_handle_, recv)
+      .WillOnce(
+          Return(ByMove(Api::IoCallUint64Result(-1, IoSocketError::create(SOCKET_ERROR_INTR)))));
+  EXPECT_OK(file_event_callback_(Event::FileReadyType::Read | Event::FileReadyType::Closed));
+  EXPECT_TRUE(closed);
+}
+
+TEST_F(ListenerFilterBufferImplTest, ReadAndClosedWithoutDataCloses) {
+  initialize();
+  bool closed = false;
+  on_close_cb_ = [&](bool error) {
+    EXPECT_FALSE(error);
+    closed = true;
+  };
+  on_data_cb_ = [&](ListenerFilterBuffer&) { FAIL() << "unexpected data"; };
+  EXPECT_CALL(io_handle_, recv)
+      .WillOnce(Return(ByMove(Api::IoCallUint64Result(0, Api::IoError::none()))));
+  EXPECT_OK(file_event_callback_(Event::FileReadyType::Read | Event::FileReadyType::Closed));
+  EXPECT_TRUE(closed);
+}
+
+TEST_F(ListenerFilterBufferImplTest, ReadAndClosedWithAgainCloses) {
+  initialize();
+  bool closed = false;
+  on_close_cb_ = [&](bool error) {
+    EXPECT_FALSE(error);
+    closed = true;
+  };
+  EXPECT_CALL(io_handle_, recv)
+      .WillOnce(
+          Return(ByMove(Api::IoCallUint64Result(0, IoSocketError::getIoSocketEagainError()))));
+  EXPECT_OK(file_event_callback_(Event::FileReadyType::Read | Event::FileReadyType::Closed));
+  EXPECT_TRUE(closed);
+}
+
+TEST_F(ListenerFilterBufferImplTest, ClosedWithoutReadDoesNotInspect) {
+  initialize();
+  bool closed = false;
+  on_close_cb_ = [&](bool error) {
+    EXPECT_FALSE(error);
+    closed = true;
+  };
+  EXPECT_CALL(io_handle_, recv).Times(0);
+  EXPECT_OK(file_event_callback_(Event::FileReadyType::Closed));
+  EXPECT_TRUE(closed);
+}
+
+TEST_F(ListenerFilterBufferImplTest, ReadAndClosedWithDataCallbackDisabledCloses) {
+  buffer_size_ = 0;
+  initialize();
+  bool closed = false;
+  on_close_cb_ = [&](bool error) {
+    EXPECT_FALSE(error);
+    closed = true;
+  };
+  on_data_cb_ = [&](ListenerFilterBuffer&) { FAIL() << "unexpected data callback"; };
+  EXPECT_CALL(io_handle_, recv).Times(0);
+  EXPECT_OK(file_event_callback_(Event::FileReadyType::Read | Event::FileReadyType::Closed));
+  EXPECT_TRUE(closed);
 }
 
 TEST_F(ListenerFilterBufferImplTest, ZeroBuffer) {
@@ -132,7 +247,7 @@ TEST_F(ListenerFilterBufferImplTest, ZeroBuffer) {
     buf[0] = 'a';
     return Api::IoCallUint64Result(1, Api::IoError::none());
   });
-  EXPECT_TRUE(file_event_callback_(Event::FileReadyType::Read).ok());
+  EXPECT_OK(file_event_callback_(Event::FileReadyType::Read));
 
   listener_buffer_->resetCapacity(1024);
 
@@ -158,7 +273,7 @@ TEST_F(ListenerFilterBufferImplTest, ZeroBuffer) {
       EXPECT_EQ(buf[i], 'a');
     }
   };
-  EXPECT_TRUE(file_event_callback_(Event::FileReadyType::Read).ok());
+  EXPECT_OK(file_event_callback_(Event::FileReadyType::Read));
 }
 
 TEST_F(ListenerFilterBufferImplTest, DrainData) {
@@ -182,7 +297,7 @@ TEST_F(ListenerFilterBufferImplTest, DrainData) {
       EXPECT_EQ(buf[i], 'a');
     }
   };
-  EXPECT_TRUE(file_event_callback_(Event::FileReadyType::Read).ok());
+  EXPECT_OK(file_event_callback_(Event::FileReadyType::Read));
 
   // Drain the 128 bytes data
   uint64_t drained_size = 128;
@@ -232,7 +347,33 @@ TEST_F(ListenerFilterBufferImplTest, DrainData) {
       EXPECT_EQ(buf[i], 'b');
     }
   };
-  EXPECT_TRUE(file_event_callback_(Event::FileReadyType::Read).ok());
+  EXPECT_OK(file_event_callback_(Event::FileReadyType::Read));
+}
+
+TEST_F(ListenerFilterBufferImplTest, DrainMoreThanBufferedDataFails) {
+  initialize();
+
+  EXPECT_CALL(io_handle_, recv).WillOnce([&](void*, size_t length, int flags) {
+    EXPECT_EQ(MSG_PEEK, flags);
+    return Api::IoCallUint64Result(length / 2, Api::IoError::none());
+  });
+  on_data_cb_ = [&](ListenerFilterBuffer&) {};
+  EXPECT_OK(file_event_callback_(Event::FileReadyType::Read));
+
+  // A drain beyond the buffered data must not read from the socket.
+  EXPECT_CALL(io_handle_, recv).Times(0);
+  EXPECT_FALSE(listener_buffer_->drain(buffer_size_ / 2 + 1));
+  EXPECT_FALSE(listener_buffer_->drain(buffer_size_ * 4));
+  EXPECT_EQ(buffer_size_ / 2, listener_buffer_->rawSlice().len_);
+
+  // Draining exactly the buffered data still succeeds.
+  EXPECT_CALL(io_handle_, recv).WillOnce([&](void*, size_t length, int flags) {
+    EXPECT_EQ(0, flags);
+    EXPECT_EQ(buffer_size_ / 2, length);
+    return Api::IoCallUint64Result(length, Api::IoError::none());
+  });
+  EXPECT_TRUE(listener_buffer_->drain(buffer_size_ / 2));
+  EXPECT_EQ(0, listener_buffer_->rawSlice().len_);
 }
 
 TEST_F(ListenerFilterBufferImplTest, ResetCapacity) {
@@ -256,7 +397,7 @@ TEST_F(ListenerFilterBufferImplTest, ResetCapacity) {
       EXPECT_EQ(buf[i], 'a');
     }
   };
-  EXPECT_TRUE(file_event_callback_(Event::FileReadyType::Read).ok());
+  EXPECT_OK(file_event_callback_(Event::FileReadyType::Read));
 
   listener_buffer_->resetCapacity(1024);
 
@@ -282,7 +423,7 @@ TEST_F(ListenerFilterBufferImplTest, ResetCapacity) {
       EXPECT_EQ(buf[i], 'b');
     }
   };
-  EXPECT_TRUE(file_event_callback_(Event::FileReadyType::Read).ok());
+  EXPECT_OK(file_event_callback_(Event::FileReadyType::Read));
 }
 
 } // namespace

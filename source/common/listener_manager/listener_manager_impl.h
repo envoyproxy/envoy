@@ -4,6 +4,7 @@
 #include <set>
 
 #include "envoy/admin/v3/config_dump.pb.h"
+#include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/core/v3/address.pb.h"
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/config/core/v3/config_source.pb.h"
@@ -29,14 +30,14 @@
 #include "source/common/quic/quic_stat_names.h"
 #include "source/server/listener_manager_factory.h"
 
+#include "absl/types/span.h"
+
 namespace Envoy {
 namespace Server {
 
 namespace Configuration {
 using TransportSocketFactoryContextImpl = Server::GenericFactoryContextImpl;
 }
-
-class ListenerFilterChainFactoryBuilder;
 
 /**
  * Prod implementation of ListenerComponentFactory that creates real sockets and attempts to fetch
@@ -46,7 +47,13 @@ class ListenerFilterChainFactoryBuilder;
 class ProdListenerComponentFactory : public ListenerComponentFactory,
                                      Logger::Loggable<Logger::Id::config> {
 public:
-  ProdListenerComponentFactory(Instance& server) : server_(server) {}
+  ProdListenerComponentFactory(Instance& server)
+      : server_(server), network_config_provider_manager_(
+                             std::make_shared<Filter::NetworkFilterConfigProviderManagerImpl>()),
+        tcp_listener_config_provider_manager_(
+            std::make_shared<Filter::TcpListenerFilterConfigProviderManagerImpl>()),
+        quic_listener_config_provider_manager_(
+            std::make_shared<Filter::QuicListenerFilterConfigProviderManagerImpl>()) {}
   /**
    * Static worker for createNetworkFilterFactoryList() that can be used directly in tests.
    */
@@ -87,21 +94,22 @@ public:
   LdsApiPtr createLdsApi(const envoy::config::core::v3::ConfigSource& lds_config,
                          const xds::core::v3::ResourceLocator* lds_resources_locator) override {
     return std::make_unique<LdsApiImpl>(
-        lds_config, lds_resources_locator, server_.xdsManager(), server_.clusterManager(),
-        server_.initManager(), *server_.stats().rootScope(), server_.listenerManager(),
-        server_.messageValidationContext().dynamicValidationVisitor());
+        lds_config, lds_resources_locator, server_.clusterManager(), server_.initManager(),
+        *server_.stats().rootScope(), server_.listenerManager(),
+        server_.messageValidationContext().dynamicValidationVisitor(),
+        server_.api().randomGenerator());
   }
   absl::StatusOr<Filter::NetworkFilterFactoriesList> createNetworkFilterFactoryList(
       const Protobuf::RepeatedPtrField<envoy::config::listener::v3::Filter>& filters,
       Server::Configuration::FilterChainFactoryContext& filter_chain_factory_context) override {
     return createNetworkFilterFactoryListImpl(filters, filter_chain_factory_context,
-                                              network_config_provider_manager_);
+                                              *network_config_provider_manager_);
   }
   absl::StatusOr<Filter::ListenerFilterFactoriesList> createListenerFilterFactoryList(
       const Protobuf::RepeatedPtrField<envoy::config::listener::v3::ListenerFilter>& filters,
       Configuration::ListenerFactoryContext& context) override {
     return createListenerFilterFactoryListImpl(filters, context,
-                                               tcp_listener_config_provider_manager_);
+                                               *tcp_listener_config_provider_manager_);
   }
   absl::StatusOr<std::vector<Network::UdpListenerFilterFactoryCb>>
   createUdpListenerFilterFactoryList(
@@ -113,7 +121,7 @@ public:
       const Protobuf::RepeatedPtrField<envoy::config::listener::v3::ListenerFilter>& filters,
       Configuration::ListenerFactoryContext& context) override {
     return createQuicListenerFilterFactoryListImpl(filters, context,
-                                                   quic_listener_config_provider_manager_);
+                                                   *quic_listener_config_provider_manager_);
   }
   absl::StatusOr<Network::SocketSharedPtr> createListenSocket(
       Network::Address::InstanceConstSharedPtr address, Network::Socket::Type socket_type,
@@ -125,21 +133,34 @@ public:
   uint64_t nextListenerTag() override { return next_listener_tag_++; }
   Filter::TcpListenerFilterConfigProviderManagerImpl*
   getTcpListenerConfigProviderManager() override {
-    return &tcp_listener_config_provider_manager_;
+    return tcp_listener_config_provider_manager_.get();
   }
 
 protected:
-  absl::StatusOr<Network::SocketSharedPtr> createListenSocketInternal(
-      Network::Address::InstanceConstSharedPtr address, Network::Socket::Type socket_type,
-      const Network::Socket::OptionsSharedPtr& options, BindType bind_type,
-      const Network::SocketCreationOptions& creation_options, uint32_t worker_index);
+  // Creates the listen socket in the current network namespace. With `try_parent_socket` the hot
+  // restart parent is first asked for an existing socket for the address.
+  absl::StatusOr<Network::SocketSharedPtr>
+  createListenSocketInternal(Network::Address::InstanceConstSharedPtr address,
+                             Network::Socket::Type socket_type,
+                             const Network::Socket::OptionsSharedPtr& options, BindType bind_type,
+                             const Network::SocketCreationOptions& creation_options,
+                             uint32_t worker_index, bool try_parent_socket);
 
 private:
+  // Requests the listen socket for an IP `address` from the hot restart parent. Returns nullptr
+  // when the parent has no socket to hand over, or when a reuse port listener needs a socket of
+  // another IPV6_V6ONLY mode and the parent's socket uses reuse port too.
+  Network::SocketSharedPtr duplicateParentListenSocket(
+      const Network::Address::InstanceConstSharedPtr& address, Network::Socket::Type socket_type,
+      const Network::Socket::OptionsSharedPtr& options, BindType bind_type, uint32_t worker_index);
+
   Instance& server_;
   uint64_t next_listener_tag_{1};
-  Filter::NetworkFilterConfigProviderManagerImpl network_config_provider_manager_;
-  Filter::TcpListenerFilterConfigProviderManagerImpl tcp_listener_config_provider_manager_;
-  Filter::QuicListenerFilterConfigProviderManagerImpl quic_listener_config_provider_manager_;
+  std::shared_ptr<Filter::NetworkFilterConfigProviderManagerImpl> network_config_provider_manager_;
+  std::shared_ptr<Filter::TcpListenerFilterConfigProviderManagerImpl>
+      tcp_listener_config_provider_manager_;
+  std::shared_ptr<Filter::QuicListenerFilterConfigProviderManagerImpl>
+      quic_listener_config_provider_manager_;
 };
 
 class ListenerImpl;
@@ -157,10 +178,12 @@ using ListenerImplPtr = std::unique_ptr<ListenerImpl>;
   COUNTER(listener_removed)                                                                        \
   COUNTER(listener_stopped)                                                                        \
   GAUGE(total_filter_chains_draining, NeverImport)                                                 \
+  GAUGE(total_listener_addresses_draining, NeverImport)                                            \
   GAUGE(total_listeners_active, NeverImport)                                                       \
   GAUGE(total_listeners_draining, NeverImport)                                                     \
   GAUGE(total_listeners_warming, NeverImport)                                                      \
-  GAUGE(workers_started, NeverImport)
+  GAUGE(workers_started, NeverImport)                                                              \
+  GAUGE(workers_pinned, NeverImport)
 
 /**
  * Struct definition for all listener manager stats. @see stats_macros.h
@@ -174,13 +197,18 @@ struct ListenerManagerStats {
  */
 class DrainingFilterChainsManager {
 public:
-  DrainingFilterChainsManager(ListenerImplPtr&& draining_listener,
-                              uint64_t workers_pending_removal);
-  uint64_t getDrainingListenerTag() const { return draining_listener_->listenerTag(); }
+  DrainingFilterChainsManager(ListenerImplPtr&& draining_listener, uint64_t workers_pending_removal,
+                              uint32_t num_draining_addresses);
+  DrainingFilterChainsManager(
+      std::vector<Network::DrainableFilterChainSharedPtr>&& draining_filter_chains,
+      uint64_t listener_tag, uint64_t workers_pending_removal);
+  uint64_t getDrainingListenerTag() const { return listener_tag_; }
   const std::list<const Network::FilterChain*>& getDrainingFilterChains() const {
     return draining_filter_chains_;
   }
-  ListenerImpl& getDrainingListener() const { return *draining_listener_; }
+  OptRef<ListenerImpl> getDrainingListener() const {
+    return makeOptRefFromPtr(draining_listener_.get());
+  }
   uint64_t decWorkersPendingRemoval() { return --workers_pending_removal_; }
 
   // Schedule listener destroy.
@@ -193,15 +221,45 @@ public:
     drain_timer_->enableTimer(drain_time);
   }
 
+  // Used by the in-place LDS update.
   void addFilterChainToDrain(const Network::FilterChain& filter_chain) {
     draining_filter_chains_.push_back(&filter_chain);
   }
 
-  uint32_t numDrainingFilterChains() const { return draining_filter_chains_.size(); }
+  // Used by the in-place LDS update for an FCDS filter chain, which the listener does not own.
+  void addFilterChainToDrain(Network::DrainableFilterChainSharedPtr&& filter_chain) {
+    draining_filter_chains_.push_back(filter_chain.get());
+    draining_filter_chain_shared_ptrs_.push_back(std::move(filter_chain));
+  }
+
+  // Excludes the given FCDS filter chains from the removal when the drain completes, unless the
+  // workers already got the filter chains to remove, and returns the number of filter chains that
+  // it newly excludes.
+  uint32_t keepFilterChains(const absl::flat_hash_set<const Network::FilterChain*>& filter_chains);
+
+  // The filter chains whose connections are removed when the drain completes. It must be called
+  // only once, since the workers keep a reference to the list.
+  const std::list<const Network::FilterChain*>& buildRemovedFilterChains();
+
+  uint32_t numDrainingFilterChains() const {
+    return draining_filter_chains_.size() - kept_filter_chains_.size();
+  }
+
+  // The number of addresses of the draining listener that the in place update stopped, which are
+  // removed when the drain completes.
+  uint32_t numDrainingAddresses() const { return num_draining_addresses_; }
 
 private:
   ListenerImplPtr draining_listener_;
+  const uint64_t listener_tag_;
+  const uint32_t num_draining_addresses_{};
   std::list<const Network::FilterChain*> draining_filter_chains_;
+
+  // Extends the lifetime of the FCDS filter chains, which no listener owns.
+  std::vector<Network::DrainableFilterChainSharedPtr> draining_filter_chain_shared_ptrs_;
+  absl::flat_hash_set<const Network::FilterChain*> kept_filter_chains_;
+  std::list<const Network::FilterChain*> removed_filter_chains_;
+  bool removed_filter_chains_built_{false};
 
   uint64_t workers_pending_removal_;
   Event::TimerPtr drain_timer_;
@@ -211,7 +269,9 @@ private:
 /**
  * Implementation of ListenerManager.
  */
-class ListenerManagerImpl : public ListenerManager, Logger::Loggable<Logger::Id::config> {
+class ListenerManagerImpl : public ListenerManager,
+                            public FcdsListenerManagerCallbacks,
+                            Logger::Loggable<Logger::Id::config> {
 public:
   ListenerManagerImpl(Instance& server, std::unique_ptr<ListenerComponentFactory>&& factory,
                       WorkerFactory& worker_factory, bool enable_dispatcher_stats,
@@ -236,16 +296,37 @@ public:
   absl::Status startWorkers(OptRef<GuardDog> guard_dog, std::function<void()> callback) override;
   void stopListeners(StopListenersType stop_listeners_type,
                      const Network::ExtraShutdownListenerOptions& options) override;
+  void onServerDrainStart(Network::DrainDirection direction,
+                          Network::ConnectionDrainEvent drain_event) override;
   void stopWorkers() override;
   void beginListenerUpdate() override { lds_error_state_tracker_.clear(); }
   void endListenerUpdate(FailureStates&& failure_state) override;
   bool isWorkerStarted() override { return workers_started_; }
   Http::Context& httpContext() { return server_.httpContext(); }
+  using ListenerManager::apiListener;
   ApiListenerOptRef apiListener() override;
   ListenerUpdateCallbacksHandlePtr
   addListenerUpdateCallbacks(ListenerUpdateCallbacks& callbacks) override;
+  absl::StatusOr<bool>
+  addOrUpdateFilterChain(const envoy::config::listener::v3::FilterChain& filter_chain) override;
+  bool removeFilterChain(absl::string_view name) override;
+  void
+  drainFilterChains(ListenerImpl& listener,
+                    std::vector<Network::DrainableFilterChainSharedPtr>&& draining_filter_chains);
+
+  // Returns the manager of the filter chains that the listeners with fcds_config find by name.
+  std::shared_ptr<FcdsSharedFilterChainManager> fcdsSharedFilterChainManager();
 
   Quic::QuicStatNames& quicStatNames() { return quic_stat_names_; }
+
+  // Returns the per-worker CPU assignment used to pin worker threads, mapping worker i to entry i.
+  // The result is computed once and cached. It is empty when worker CPU affinity is disabled or the
+  // worker count exceeds the available CPUs, in which case no worker is pinned.
+  absl::Span<const uint32_t> workerCpus();
+
+  // Returns true when reuse port BPF CPU steering can be used, that is every worker is pinned to a
+  // CPU and the kernel supports the steering program. The result is computed once and cached.
+  bool reusePortBpfCpuSteeringSupported();
 
   Instance& server_;
   std::unique_ptr<ListenerComponentFactory> factory_;
@@ -279,8 +360,21 @@ private:
   };
 
   bool doFinalPreWorkerListenerInit(ListenerImpl& listener);
-  void addListenerToWorker(Worker& worker, absl::optional<uint64_t> overridden_listener,
+  bool
+  doFinalPreWorkerListenerInit(ListenerImpl& listener,
+                               absl::Span<Network::ListenSocketFactory* const> socket_factories);
+  void addListenerToWorker(Worker& worker, std::optional<uint64_t> overridden_listener,
                            ListenerImpl& listener, ListenerCompletionCallback completion_callback);
+
+  /**
+   * Stop the workers from accepting connections on the addresses of the given socket factories,
+   * which an in place update removed from the listener, and close the sockets once all workers have
+   * stopped accepting connections on them.
+   * @param listener supplies the listener that the in place update replaced.
+   * @param socket_factories supplies the socket factories of the removed addresses.
+   */
+  void stopListenerAddresses(ListenerImpl& listener,
+                             absl::Span<Network::ListenSocketFactory* const> socket_factories);
 
   ProtobufTypes::MessagePtr dumpListenerConfigs(const Matchers::StringMatcher& name_matcher);
   static ListenerManagerStats generateStats(Stats::Scope& scope);
@@ -315,14 +409,21 @@ private:
   void drainListener(ListenerImplPtr&& listener);
 
   /**
-   * Start to draining filter chains that are owned by draining listener but not owned by
-   * new_listener. The new listener should have taken over the listener socket and partial of the
-   * filter chains from listener. This method is used by in place filter chain update.
+   * Start draining the filter chains that the draining listener uses but new_listener does not.
+   * The new listener should have taken over the listener sockets of the kept addresses and some of
+   * the filter chains of the draining listener. The earlier drains of the listener that have not
+   * completed no longer remove the FCDS filter chains that new_listener uses. This method is used
+   * by in place filter chain update.
    * @param draining_listener supplies the listener to be replaced.
    * @param new_listener supplies the new listener config which is going to replace the draining
    * listener.
+   * @param num_draining_addresses supplies the number of addresses of the draining listener that
+   * the update stopped, which are removed when the drain completes.
    */
-  void drainFilterChains(ListenerImplPtr&& draining_listener, ListenerImpl& new_listener);
+  void drainFilterChains(ListenerImplPtr&& draining_listener, ListenerImpl& new_listener,
+                         uint32_t num_draining_addresses);
+
+  void drainGroup(std::list<DrainingFilterChainsManager>::iterator draining_group);
 
   /**
    * Stop a listener. The listener will stop accepting new connections and its socket will be
@@ -348,13 +449,38 @@ private:
   void notifyListenerUpdateCallbacks(absl::string_view listener_name,
                                      Network::ListenerConfig& listener_config);
   void notifyListenerRemovalCallbacks(const std::string& listener_name);
+  void notifyListenerListenFailureCallbacks(absl::string_view listener_name, bool removed);
+  // FcdsListenerManagerCallbacks
+  void notifyFilterChainUpdateCallbacks(absl::string_view filter_chain_name) override;
 
+  absl::Status validateNoDuplicatedAddress(const std::string& name,
+                                           const ListenerImpl& listener) const;
   absl::Status setNewOrDrainingSocketFactory(const std::string& name, ListenerImpl& listener);
-  absl::Status createListenSocketFactory(ListenerImpl& listener);
+  // Creates the listen socket factory of each address of the listener. An address with a kept
+  // socket factory shares its sockets, and one with a cloned socket factory duplicates them,
+  // instead of creating new ones.
+  absl::Status createListenSocketFactory(
+      ListenerImpl& listener,
+      absl::Span<Network::ListenSocketFactory* const> kept_socket_factories = {},
+      absl::Span<Network::ListenSocketFactory* const> cloned_socket_factories = {});
+  // Returns the socket factory of the warming listener that the in place update of the listener
+  // replaces, if ListenerImpl::reusableSocketFactory() accepts it for the address at the index, or
+  // nullptr.
+  Network::ListenSocketFactory* warmingVersionSocketFactory(const ListenerImpl& listener,
+                                                            uint32_t address_index);
+  // Returns the socket factory of a listener that an earlier in place update of the listener
+  // replaced, if ListenerImpl::reusableSocketFactory() accepts it for the address at the index, or
+  // nullptr.
+  Network::ListenSocketFactory* drainingVersionSocketFactory(const ListenerImpl& listener,
+                                                             uint32_t address_index);
 
   void maybeCloseSocketsForListener(ListenerImpl& listener);
   absl::Status setupSocketFactoryForListener(ListenerImpl& new_listener,
-                                             const ListenerImpl& existing_listener);
+                                             const ListenerImpl& existing_listener,
+                                             bool in_place_update);
+
+  absl::Status initializeWorkerRoutingForUdpListener(ListenerImpl& new_listener,
+                                                     bool in_place_update);
 
   ApiListenerPtr api_listener_;
   // Active listeners are listeners that are currently accepting new connections on the workers.
@@ -371,8 +497,14 @@ private:
   std::list<DrainingFilterChainsManager> draining_filter_chains_manager_;
 
   std::vector<WorkerPtr> workers_;
+  // The per-worker CPU assignment, lazily computed and cached by workerCpus(). worker_cpus_[i] is
+  // the CPU that worker i is pinned to; the vector is empty when no worker is pinned.
+  std::optional<std::vector<uint32_t>> worker_cpus_;
+  // Whether reuse port BPF CPU steering is usable, lazily computed and cached by
+  // reusePortBpfCpuSteeringSupported().
+  std::optional<bool> reuse_port_bpf_cpu_steering_supported_;
   bool workers_started_{};
-  absl::optional<StopListenersType> stop_listeners_type_;
+  std::optional<StopListenersType> stop_listeners_type_;
   Stats::ScopeSharedPtr scope_;
   ListenerManagerStats stats_;
   ConfigTracker::EntryOwnerPtr listeners_config_tracker_entry_;
@@ -384,36 +516,18 @@ private:
   Quic::QuicStatNames& quic_stat_names_;
   absl::flat_hash_set<uint64_t> stopped_listener_tags_;
   std::list<ListenerUpdateCallbacks*> update_callbacks_;
-};
-
-class ListenerFilterChainFactoryBuilder : public FilterChainFactoryBuilder {
-public:
-  ListenerFilterChainFactoryBuilder(
-      ListenerImpl& listener, Configuration::TransportSocketFactoryContextImpl& factory_context);
-
-  absl::StatusOr<Network::DrainableFilterChainSharedPtr>
-  buildFilterChain(const envoy::config::listener::v3::FilterChain& filter_chain,
-                   FilterChainFactoryContextCreator& context_creator,
-                   bool added_via_api) const override;
-
-private:
-  absl::StatusOr<Network::DrainableFilterChainSharedPtr> buildFilterChainInternal(
-      const envoy::config::listener::v3::FilterChain& filter_chain,
-      Configuration::FilterChainFactoryContextPtr&& filter_chain_factory_context,
-      bool added_via_api) const;
-
-  ListenerImpl& listener_;
-  ProtobufMessage::ValidationVisitor& validator_;
-  ListenerComponentFactory& listener_component_factory_;
-  Configuration::TransportSocketFactoryContextImpl& factory_context_;
+  // The subscriptions through which addOrUpdateFilterChain() provides filter chains, by name.
+  absl::flat_hash_map<std::string, FcdsLocalSubscriptionHandleSharedPtr> local_filter_chains_;
 };
 
 class DefaultListenerManagerFactoryImpl : public ListenerManagerFactory {
 public:
   std::unique_ptr<ListenerManager>
-  createListenerManager(Instance& server, std::unique_ptr<ListenerComponentFactory>&& factory,
+  createListenerManager(const Protobuf::Message& config, Instance& server,
+                        std::unique_ptr<ListenerComponentFactory>&& factory,
                         WorkerFactory& worker_factory, bool enable_dispatcher_stats,
                         Quic::QuicStatNames& quic_stat_names) override {
+    (void)config;
     return std::make_unique<ListenerManagerImpl>(server, std::move(factory), worker_factory,
                                                  enable_dispatcher_stats, quic_stat_names);
   }
@@ -421,7 +535,7 @@ public:
     return Config::ServerExtensionValues::get().DEFAULT_LISTENER;
   }
   ProtobufTypes::MessagePtr createEmptyConfigProto() override {
-    return std::make_unique<envoy::config::listener::v3::ListenerManager>();
+    return std::make_unique<envoy::config::bootstrap::v3::ListenerManager>();
   }
 };
 

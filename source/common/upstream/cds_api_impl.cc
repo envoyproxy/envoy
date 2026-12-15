@@ -2,6 +2,7 @@
 
 #include "source/common/common/assert.h"
 #include "source/common/grpc/common.h"
+#include "source/common/runtime/runtime_features.h"
 
 #include "absl/strings/str_join.h"
 
@@ -28,20 +29,20 @@ CdsApiImpl::CdsApiImpl(const envoy::config::core::v3::ConfigSource& cds_config,
                        ProtobufMessage::ValidationVisitor& validation_visitor,
                        Server::Configuration::ServerFactoryContext& factory_context,
                        bool support_multi_ads_sources, absl::Status& creation_status)
-    : Envoy::Config::SubscriptionBase<envoy::config::cluster::v3::Cluster>(validation_visitor,
-                                                                           "name"),
-      helper_(cm, factory_context.xdsManager(), "cds"), cm_(cm),
+    : helper_(cm, "cds"), resource_type_helper_(validation_visitor, "name"), cm_(cm),
       scope_(scope.createScope("cluster_manager.cds.")), factory_context_(factory_context),
       stats_({ALL_CDS_STATS(POOL_COUNTER(*scope_), POOL_GAUGE(*scope_))}),
       support_multi_ads_sources_(support_multi_ads_sources) {
-  const auto resource_name = getResourceName();
+  const auto resource_name = resource_type_helper_.getResourceName();
   absl::StatusOr<Config::SubscriptionPtr> subscription_or_error;
   if (cds_resources_locator == nullptr) {
     subscription_or_error = cm_.subscriptionFactory().subscriptionFromConfigSource(
-        cds_config, Grpc::Common::typeUrl(resource_name), *scope_, *this, resource_decoder_, {});
+        cds_config, Grpc::Common::typeUrl(resource_name), *scope_, *this,
+        resource_type_helper_.resourceDecoder(), {});
   } else {
     subscription_or_error = cm.subscriptionFactory().collectionSubscriptionFromUrl(
-        *cds_resources_locator, cds_config, resource_name, *scope_, *this, resource_decoder_);
+        *cds_resources_locator, cds_config, resource_name, *scope_, *this,
+        resource_type_helper_.resourceDecoder());
   }
   SET_AND_RETURN_IF_NOT_OK(subscription_or_error.status(), creation_status);
   subscription_ = std::move(*subscription_or_error);
@@ -49,16 +50,15 @@ CdsApiImpl::CdsApiImpl(const envoy::config::core::v3::ConfigSource& cds_config,
 
 absl::Status CdsApiImpl::onConfigUpdate(const std::vector<Config::DecodedResourceRef>& resources,
                                         const std::string& version_info) {
-  // If another source may be adding clusters to the cluster-manager, Envoy needs to
-  // track which clusters are received via the SotW CDS configuration, so only
-  // clusters that were added through SotW CDS and are not updated will be removed.
-  if (support_multi_ads_sources_) {
-    // The input resources will be the next sotw_resource_names_.
-    absl::flat_hash_set<std::string> next_sotw_resource_names;
-    next_sotw_resource_names.reserve(resources.size());
-    std::transform(resources.cbegin(), resources.cend(),
-                   std::inserter(next_sotw_resource_names, next_sotw_resource_names.begin()),
-                   [](const Config::DecodedResourceRef resource) { return resource.get().name(); });
+  absl::flat_hash_set<std::string> next_sotw_resource_names;
+  next_sotw_resource_names.reserve(resources.size());
+  std::transform(resources.cbegin(), resources.cend(),
+                 std::inserter(next_sotw_resource_names, next_sotw_resource_names.begin()),
+                 [](const Config::DecodedResourceRef resource) { return resource.get().name(); });
+
+  // Other sources (e.g. OD-CDS) may add clusters, so only remove the clusters received via SotW.
+  if (support_multi_ads_sources_ ||
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.cds_sotw_track_resources")) {
     // Find all the clusters that are currently used, but no longer appear in
     // the next step.
     Protobuf::RepeatedPtrField<std::string> to_remove;
@@ -76,6 +76,9 @@ absl::Status CdsApiImpl::onConfigUpdate(const std::vector<Config::DecodedResourc
     sotw_resource_names_ = std::move(next_sotw_resource_names);
     return status;
   }
+
+  // Track the names even if unused, so enabling the guard at runtime doesn't leak clusters.
+  sotw_resource_names_ = std::move(next_sotw_resource_names);
 
   auto all_existing_clusters = cm_.clusters();
   // Exclude the clusters which CDS wants to add.

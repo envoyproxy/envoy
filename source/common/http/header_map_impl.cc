@@ -59,6 +59,7 @@ bool HeaderMapImpl::HeaderList::maybeMakeMap() {
       return false;
     }
     // Add all entries from the list into the map.
+    lazy_map_.reserve(headers_.size());
     for (auto node = headers_.begin(); node != headers_.end(); ++node) {
       HeaderNodeVector& v = lazy_map_[node->key().getStringView()];
       v.push_back(node);
@@ -394,6 +395,7 @@ void HeaderMapImpl::iterate(HeaderMap::ConstIterateCb cb) const {
 }
 
 void HeaderMapImpl::iterateReverse(HeaderMap::ConstIterateCb cb) const {
+  // NOLINTNEXTLINE(modernize-loop-convert)
   for (auto it = headers_.rbegin(); it != headers_.rend(); it++) {
     if (cb(*it) == HeaderMap::Iterate::Break) {
       break;
@@ -504,8 +506,8 @@ ProtobufTypes::MessagePtr TunnelResponseHeadersOrTrailersImpl::serializeAsProto(
   auto proto_out = std::make_unique<envoy::config::core::v3::HeaderMap>();
   value().iterate([&proto_out](const HeaderEntry& e) -> HeaderMap::Iterate {
     auto* new_header = proto_out->add_headers();
-    new_header->set_key(std::string(e.key().getStringView()));
-    new_header->set_value(std::string(e.value().getStringView()));
+    new_header->set_key(e.key().getStringView());
+    new_header->set_value(e.value().getStringView());
     return HeaderMap::Iterate::Continue;
   });
   return proto_out;

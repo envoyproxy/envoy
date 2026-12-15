@@ -11,6 +11,7 @@
 #include "envoy/common/regex.h"
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/event/timer.h"
+#include "envoy/runtime/extensible_runtime.h"
 #include "envoy/server/bootstrap_extension_config.h"
 #include "envoy/server/configuration.h"
 #include "envoy/server/drain_manager.h"
@@ -29,6 +30,7 @@
 #include "source/common/common/cleanup.h"
 #include "source/common/common/logger_delegates.h"
 #include "source/common/common/perf_tracing.h"
+#include "source/common/config/worker_config_update_notifier_impl.h"
 #include "source/common/grpc/async_client_manager_impl.h"
 #include "source/common/grpc/context_impl.h"
 #include "source/common/http/context_impl.h"
@@ -44,12 +46,13 @@
 #ifdef ENVOY_ADMIN_FUNCTIONALITY
 #include "source/server/admin/admin.h"
 #endif
+#include <optional>
+
 #include "source/server/configuration_impl.h"
 #include "source/server/listener_hooks.h"
 #include "source/server/worker_impl.h"
 
 #include "absl/container/node_hash_map.h"
-#include "absl/types/optional.h"
 
 namespace Envoy {
 namespace Server {
@@ -186,6 +189,9 @@ public:
   // Configuration::ServerFactoryContext
   Upstream::ClusterManager& clusterManager() override { return server_.clusterManager(); }
   Config::XdsManager& xdsManager() override { return server_.xdsManager(); }
+  Config::WorkerConfigUpdateNotifier& workerConfigUpdateNotifier() override {
+    return *Config::WorkerConfigUpdateNotifierImpl::get(singletonManager());
+  }
   Http::HttpServerPropertiesCacheManager& httpServerPropertiesCacheManager() override {
     return server_.httpServerPropertiesCacheManager();
   }
@@ -320,12 +326,11 @@ public:
     return validation_context_;
   }
   ProtobufMessage::ValidationVisitor& messageValidationVisitor() override {
-    // Server has two message validation visitors, one for static and
-    // other for dynamic configuration. Choose the dynamic validation
-    // visitor if server main dispatch loop started, as if all configuration
-    // after main dispatch loop started should be dynamic.
-    return main_dispatch_loop_started_.load() ? validation_context_.dynamicValidationVisitor()
-                                              : validation_context_.staticValidationVisitor();
+    // Server has two message validation visitors, one for static and other for dynamic
+    // configuration. The bootstrap (static) resources are all loaded during initialization, so
+    // anything validated after that point was delivered by xDS and is dynamic.
+    return bootstrap_config_loaded_.load() ? validation_context_.dynamicValidationVisitor()
+                                           : validation_context_.staticValidationVisitor();
   }
   void setDefaultTracingConfig(const envoy::config::trace::v3::Tracing& tracing_config) override {
     http_context_.setDefaultTracingConfig(tracing_config);
@@ -348,13 +353,14 @@ private:
   Network::DnsResolverSharedPtr getOrCreateDnsResolver();
 
   ProtobufTypes::MessagePtr dumpBootstrapConfig();
+  void flushStatsImpl();
   void flushStatsInternal();
   void updateServerStats();
   // This does most of the work of initialization, but can throw or return errors caught
   // by initialize().
   absl::Status initializeOrThrow(Network::Address::InstanceConstSharedPtr local_address,
                                  ComponentFactory& component_factory);
-  void loadServerFlags(const absl::optional<std::string>& flags_path);
+  void loadServerFlags(const std::optional<std::string>& flags_path);
   void startWorkers();
   void terminate();
   void notifyCallbacksForStage(Stage stage, std::function<void()> completion_cb = [] {});
@@ -378,7 +384,9 @@ private:
   bool shutdown_{false};
   const Options& options_;
   ProtobufMessage::ProdValidationContextImpl validation_context_;
-  std::atomic<bool> main_dispatch_loop_started_{false};
+  // Set once all the bootstrap (static) configuration has been loaded, which is the boundary
+  // between static and dynamic configuration. See messageValidationVisitor().
+  std::atomic<bool> bootstrap_config_loaded_{false};
   TimeSource& time_source_;
   // Delete local_info_ as late as possible as some members below may reference it during their
   // destruction.
@@ -406,6 +414,7 @@ private:
   Singleton::ManagerImpl singleton_manager_;
   Network::ConnectionHandlerPtr handler_;
   std::unique_ptr<Runtime::Loader> runtime_;
+  ExtensibleRuntime::ProviderPtr extensible_runtime_;
   ProdWorkerFactory worker_factory_;
   std::unique_ptr<ListenerManager> listener_manager_;
   absl::node_hash_map<Stage, LifecycleNotifierCallbacks> stage_callbacks_;
@@ -439,9 +448,9 @@ private:
   ListenerHooks& hooks_;
   Quic::QuicStatNames quic_stat_names_;
   ServerFactoryContextImpl server_contexts_;
-  bool enable_reuse_port_default_{false};
+  bool enable_reuse_port_default_ = true;
   Regex::EnginePtr regex_engine_;
-  bool stats_flush_in_progress_ : 1;
+  bool stats_flush_in_progress_ = false;
   std::unique_ptr<Memory::AllocatorManager> memory_allocator_manager_;
 
   template <class T>

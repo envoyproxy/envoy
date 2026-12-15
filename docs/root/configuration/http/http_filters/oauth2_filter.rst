@@ -7,6 +7,22 @@ OAuth2
 * This filter should be configured with the type URL ``type.googleapis.com/envoy.extensions.filters.http.oauth2.v3.OAuth2``.
 * :ref:`v3 API reference <envoy_v3_api_msg_extensions.filters.http.oauth2.v3.OAuth2>`
 
+The OAuth2 filter also defines a route-level config message,
+:ref:`OAuth2PerRoute <envoy_v3_api_msg_extensions.filters.http.oauth2.v3.OAuth2PerRoute>`,
+which may be attached to
+:ref:`Route.typed_per_filter_config <envoy_v3_api_field_config.route.v3.Route.typed_per_filter_config>`.
+The route-level config carries a complete :ref:`OAuth2Config <envoy_v3_api_msg_extensions.filters.http.oauth2.v3.OAuth2Config>`
+and is intended to replace, not merge with, the filter-level config.
+
+When using per-route configuration, keep the
+:ref:`redirect_path_matcher <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.redirect_path_matcher>`
+and :ref:`signout_path <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.signout_path>`
+within the same route prefix as the protected resources. If cookie paths are customized, they
+should cover that same prefix so that the callback and signout requests receive the OAuth cookies
+needed to complete the flow. When multiple per-route OAuth2 configurations share the same host,
+customizing :ref:`cookie_names <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Credentials.cookie_names>`
+is recommended to avoid overlap between routes.
+
 The OAuth filter's flow involves:
 
 * An unauthenticated user arrives at myapp.com, and the oauth filter redirects them to the
@@ -65,6 +81,23 @@ are also left undecoded. Specifically the following characters are left in the e
 .. attention::
 
   The OAuth2 filter is currently under active development.
+
+Logout
+------
+
+Requests matching the configured
+:ref:`signout_path <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.signout_path>`
+clear the local authentication cookies. When
+:ref:`end_session_endpoint <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.end_session_endpoint>`
+is configured, the filter redirects to the OpenID Provider's logout endpoint with ``client_id``.
+The redirect includes ``id_token_hint`` only when the ID Token cookie has a non-empty value.
+When that cookie is missing or empty, the parameter is omitted, allowing the provider to apply
+its logout policy.
+
+The ``post_logout_redirect_uri`` defaults to the request's scheme and host with the path ``/``.
+It can be customized or disabled using
+:ref:`post_logout_redirect_uri <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.post_logout_redirect_uri>`.
+The provider determines whether to accept the logout request and perform post-logout redirection.
 
 Example configuration
 ---------------------
@@ -229,6 +262,18 @@ can be defined in one shared file.
       generic_secret:
         secret: <Your hmac secret here>
 
+The following example shows two independent route prefixes, ``/foo`` and ``/bar``, each with its
+own OAuth2 client settings. The callback path and signout path stay under the same prefix as the
+protected route, the cookie paths are scoped to that prefix, and the cookie names are customized so
+that the two configurations remain independent on the same host:
+
+.. yamlinclude:: _include/oauth2-filter-per-route.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config
+
 
 Notes
 -----
@@ -262,6 +307,11 @@ If the attempt to get an access token by using a refresh token fails then the us
 
 Generally, allowlisting is inadvisable from a security standpoint.
 
+Browsers do not store a cookie larger than 4096 bytes, so an access, ID or refresh token above that size is dropped by the
+client and the user is sent back to the authorization endpoint on every request. Set :ref:`token_cookie_chunking <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.token_cookie_chunking>`
+to split such a token across multiple cookies. Envoy rejoins them on each request before validating the tokens, so the
+upstream still receives each token as a single cookie.
+
 Statistics
 ----------
 
@@ -275,5 +325,9 @@ The OAuth2 filter outputs statistics in the ``<stat_prefix>.`` namespace.
   oauth_passthrough, Counter, Total request that matched a passthrough header.
   oauth_success, Counter, Total requests that were allowed.
   oauth_unauthorization_rq, Counter, Total unauthorized requests.
-  oauth_refreshtoken_success, Counter, Total successfull requests for update access token using by refresh token
+  oauth_refreshtoken_success, Counter, Total successful requests for update access token using by refresh token
   oauth_refreshtoken_failure, Counter, Total failed requests for update access token using by refresh token
+  oauth_token_cookie_chunked, Counter, Total token cookies that were split across multiple cookies
+  oauth_token_cookie_reassembled, Counter, Total token cookies rejoined from their chunks
+  oauth_token_cookie_malformed_chunks, Counter, Total chunked token cookies discarded as malformed
+  oauth_token_cookie_oversized, Counter, Total sessions refused because a token needs more than ``max_chunks`` cookies

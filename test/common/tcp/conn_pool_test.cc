@@ -26,8 +26,6 @@
 using testing::_;
 using testing::AnyNumber;
 using testing::AtLeast;
-using testing::Invoke;
-using testing::InvokeWithoutArgs;
 using testing::NiceMock;
 using testing::Property;
 using testing::Return;
@@ -72,8 +70,8 @@ struct ConnPoolCallbacks : public Tcp::ConnectionPool::Callbacks {
   StrictMock<ConnectionPool::MockUpstreamCallbacks> callbacks_;
   testing::MockFunction<void()> mock_pool_failure_cb_;
   testing::MockFunction<void()> mock_pool_ready_cb_;
-  ConnectionPool::ConnectionDataPtr conn_data_{};
-  absl::optional<ConnectionPool::PoolFailureReason> reason_;
+  ConnectionPool::ConnectionDataPtr conn_data_;
+  std::optional<ConnectionPool::PoolFailureReason> reason_;
   std::string failure_reason_string_;
   Upstream::HostDescriptionConstSharedPtr host_;
   Ssl::ConnectionInfoConstSharedPtr ssl_;
@@ -116,6 +114,9 @@ public:
     return conn_pool_->newConnection(callbacks);
   }
   Upstream::HostDescriptionConstSharedPtr host() const override { return conn_pool_->host(); }
+  const Network::ConnectionSocket::OptionsSharedPtr& socketOptions() override {
+    return conn_pool_->socketOptions();
+  }
 
   MOCK_METHOD(void, onConnReleasedForTest, ());
   MOCK_METHOD(void, onConnDestroyedForTest, ());
@@ -149,15 +150,14 @@ public:
     EXPECT_CALL(mock_dispatcher_, createClientConnection_(_, _, _, _))
         .WillOnce(Return(test_conn.connection_));
     EXPECT_CALL(*test_conn.connection_, addReadFilter(_))
-        .WillOnce(Invoke(
-            [&](Network::ReadFilterSharedPtr filter) -> void { test_conn.filter_ = filter; }));
+        .WillOnce([&](Network::ReadFilterSharedPtr filter) -> void { test_conn.filter_ = filter; });
     EXPECT_CALL(*test_conn.connection_, connect());
     EXPECT_CALL(*test_conn.connect_timer_, enableTimer(_, _));
 
     ON_CALL(*test_conn.connection_, close(Network::ConnectionCloseType::NoFlush, _))
-        .WillByDefault(InvokeWithoutArgs([test_conn]() -> void {
+        .WillByDefault([test_conn]() -> void {
           test_conn.connection_->raiseEvent(Network::ConnectionEvent::LocalClose);
-        }));
+        });
   }
 
   void setupIdleTimers() { has_idle_timers_ = true; }
@@ -183,7 +183,7 @@ protected:
                         Network::TransportSocketOptionsConstSharedPtr transport_socket_options,
                         ConnPoolBase& parent, Server::OverloadManager& overload_manager)
         : ConnPoolImpl(dispatcher, host, Upstream::ResourcePriority::Default, options,
-                       transport_socket_options, state_, absl::nullopt, overload_manager),
+                       transport_socket_options, state_, std::nullopt, overload_manager),
           parent_(parent) {}
 
     void onConnReleased(Envoy::ConnectionPool::ActiveClient& client) override {
@@ -192,7 +192,7 @@ protected:
     }
 
     Envoy::ConnectionPool::ActiveClientPtr instantiateActiveClient() override {
-      absl::optional<std::chrono::milliseconds> idle_timeout;
+      std::optional<std::chrono::milliseconds> idle_timeout;
       if (parent_.has_idle_timers_) {
         // put a random timeout to equip the idle timer, and simulates by manual invokeCallback
         idle_timeout = std::chrono::hours(1);
@@ -270,7 +270,7 @@ public:
     host_ = Upstream::makeTestHost(cluster_, "tcp://127.0.0.1:9000");
     conn_pool_ =
         std::make_unique<ConnPoolImpl>(dispatcher_, host_, Upstream::ResourcePriority::Default,
-                                       nullptr, nullptr, state_, absl::nullopt, overload_manager_);
+                                       nullptr, nullptr, state_, std::nullopt, overload_manager_);
     ssl_ = std::make_shared<NiceMock<Envoy::Ssl::MockConnectionInfo>>();
   }
   ~TcpConnPoolImplDestructorTest() override = default;
@@ -448,11 +448,11 @@ TEST_F(TcpConnPoolImplTest, IdleTimerCloseConnections) {
 
     auto connection = conn_pool_->test_conns_[0].connection_;
     EXPECT_CALL(*connection, close(Network::ConnectionCloseType::NoFlush, _))
-        .WillOnce(Invoke([&](Network::ConnectionCloseType, absl::string_view) -> void {
+        .WillOnce([&](Network::ConnectionCloseType, absl::string_view) -> void {
           connection->raiseEvent(Network::ConnectionEvent::LocalClose);
           // idle timer is disabled.
           EXPECT_FALSE(idle_timer->enabled());
-        }));
+        });
     idle_timer->invokeCallback();
     dispatcher_.clearDeferredDeleteList();
   }
@@ -482,10 +482,10 @@ TEST_F(TcpConnPoolImplTest, ConnectionRemoteCloseDisableIdleTimer) {
   // The connection is idle, which enables idle timer.
   EXPECT_TRUE(idle_timer->enabled());
   {
-    EXPECT_CALL(*conn_pool_, onConnDestroyedForTest()).WillOnce(Invoke([&]() -> void {
+    EXPECT_CALL(*conn_pool_, onConnDestroyedForTest()).WillOnce([&]() -> void {
       // idle timer is disabled by remote close.
       EXPECT_FALSE(idle_timer->enabled());
-    }));
+    });
     ;
 
     conn_pool_->test_conns_[0].connection_->raiseEvent(Network::ConnectionEvent::RemoteClose);
@@ -515,10 +515,10 @@ TEST_F(TcpConnPoolImplTest, ConnectionLocalCloseDisableIdleTimer) {
   // The connection is idle, which enables idle timer.
   EXPECT_TRUE(idle_timer->enabled());
   {
-    EXPECT_CALL(*conn_pool_, onConnDestroyedForTest()).WillOnce(Invoke([&]() -> void {
+    EXPECT_CALL(*conn_pool_, onConnDestroyedForTest()).WillOnce([&]() -> void {
       // idle timer is disabled by local close.
       EXPECT_FALSE(idle_timer->enabled());
-    }));
+    });
     ;
 
     conn_pool_->test_conns_[0].connection_->raiseEvent(Network::ConnectionEvent::LocalClose);
@@ -1096,10 +1096,10 @@ TEST_F(TcpConnPoolImplTest, DrainOnClose) {
 
   EXPECT_CALL(drained, ready()).Times(AtLeast(1));
   EXPECT_CALL(c1.callbacks_.callbacks_, onEvent(Network::ConnectionEvent::RemoteClose))
-      .WillOnce(Invoke([&](Network::ConnectionEvent event) -> void {
+      .WillOnce([&](Network::ConnectionEvent event) -> void {
         EXPECT_EQ(Network::ConnectionEvent::RemoteClose, event);
         c1.releaseConn();
-      }));
+      });
   conn_pool_->test_conns_[0].connection_->raiseEvent(Network::ConnectionEvent::RemoteClose);
 
   EXPECT_CALL(*conn_pool_, onConnDestroyedForTest());
@@ -1198,6 +1198,21 @@ TEST_F(TcpConnPoolImplTest, TestPreconnect) {
   ASSERT_TRUE(conn_pool_->maybePreconnect(2));
 
   conn_pool_->test_conns_[0].connection_->raiseEvent(Network::ConnectionEvent::RemoteClose);
+}
+
+/**
+ * Test that a failure to create the underlying connection (e.g. a network namespace binding
+ * failure) surfaces as a pool failure instead of crashing.
+ */
+TEST_F(TcpConnPoolImplDestructorTest, ConnectionCreationFailure) {
+  connect_timer_ = new NiceMock<Event::MockTimer>(&dispatcher_);
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).WillOnce(Return(nullptr));
+
+  callbacks_ = std::make_unique<ConnPoolCallbacks>();
+  EXPECT_CALL(callbacks_->mock_pool_failure_cb_, Call);
+  ConnectionPool::Cancellable* handle = conn_pool_->newConnection(*callbacks_);
+  EXPECT_EQ(nullptr, handle);
+  EXPECT_EQ(ConnectionPool::PoolFailureReason::LocalConnectionFailure, callbacks_->reason_);
 }
 
 /**

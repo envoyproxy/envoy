@@ -3,34 +3,66 @@
 #include "envoy/admin/v3/config_dump.pb.h"
 #include "envoy/config/core/v3/config_source.pb.h"
 #include "envoy/config/listener/v3/listener.pb.h"
-#include "envoy/config/route/v3/route.pb.h"
-#include "envoy/config/route/v3/scoped_route.pb.h"
 #include "envoy/service/discovery/v3/discovery.pb.h"
 #include "envoy/stats/scope.h"
 
 #include "source/common/common/assert.h"
 #include "source/common/common/cleanup.h"
 #include "source/common/config/api_version.h"
+#include "source/common/config/opaque_resource_decoder_impl.h"
+#include "source/common/config/resource_name.h"
 #include "source/common/config/utility.h"
 #include "source/common/grpc/common.h"
 #include "source/common/protobuf/utility.h"
+#include "source/common/runtime/runtime_features.h"
 
 #include "absl/container/node_hash_set.h"
 #include "absl/strings/str_join.h"
 
 namespace Envoy {
 namespace Server {
+namespace {
+
+// Generates a UUID name for a listener without one, as the listener manager would, so that a SotW
+// update can remove the listener by that name.
+class ListenerResourceDecoder
+    : public Config::OpaqueResourceDecoderImpl<envoy::config::listener::v3::Listener> {
+public:
+  ListenerResourceDecoder(ProtobufMessage::ValidationVisitor& validation_visitor,
+                          Random::RandomGenerator& random)
+      : OpaqueResourceDecoderImpl(validation_visitor, "name"), random_(random) {}
+
+  // Config::OpaqueResourceDecoder
+  Protobuf::Arena::UniquePtr<Protobuf::Message> decodeResource(const Protobuf::Any& resource,
+                                                               Protobuf::Arena& arena) override {
+    Protobuf::Arena::UniquePtr<Protobuf::Message> message =
+        OpaqueResourceDecoderImpl::decodeResource(resource, arena);
+    auto& listener = Protobuf::DynamicCastMessage<envoy::config::listener::v3::Listener>(*message);
+    if (listener.name().empty()) {
+      listener.set_name(random_.uuid());
+    }
+    return message;
+  }
+
+  // The generated name differs on every decode, so a decode must not be reused.
+  bool isDeterministic() const override { return false; }
+
+private:
+  Random::RandomGenerator& random_;
+};
+
+} // namespace
 
 LdsApiImpl::LdsApiImpl(const envoy::config::core::v3::ConfigSource& lds_config,
                        const xds::core::v3::ResourceLocator* lds_resources_locator,
-                       Config::XdsManager& xds_manager, Upstream::ClusterManager& cm,
-                       Init::Manager& init_manager, Stats::Scope& scope, ListenerManager& lm,
-                       ProtobufMessage::ValidationVisitor& validation_visitor)
-    : Envoy::Config::SubscriptionBase<envoy::config::listener::v3::Listener>(validation_visitor,
-                                                                             "name"),
-      listener_manager_(lm), scope_(scope.createScope("listener_manager.lds.")),
-      xds_manager_(xds_manager), init_target_("LDS", [this]() { subscription_->start({}); }) {
-  const auto resource_name = getResourceName();
+                       Upstream::ClusterManager& cm, Init::Manager& init_manager,
+                       Stats::Scope& scope, ListenerManager& lm,
+                       ProtobufMessage::ValidationVisitor& validation_visitor,
+                       Random::RandomGenerator& random)
+    : listener_manager_(lm), scope_(scope.createScope("listener_manager.lds.")),
+      resource_decoder_(std::make_shared<ListenerResourceDecoder>(validation_visitor, random)),
+      init_target_("LDS", [this]() { subscription_->start({}); }) {
+  const auto resource_name = Config::getResourceName<envoy::config::listener::v3::Listener>();
   if (lds_resources_locator == nullptr) {
     subscription_ = THROW_OR_RETURN_VALUE(cm.subscriptionFactory().subscriptionFromConfigSource(
                                               lds_config, Grpc::Common::typeUrl(resource_name),
@@ -49,18 +81,14 @@ absl::Status
 LdsApiImpl::onConfigUpdate(const std::vector<Config::DecodedResourceRef>& added_resources,
                            const Protobuf::RepeatedPtrField<std::string>& removed_resources,
                            const std::string& system_version_info) {
-  const std::vector<std::string> paused_xds_types{
-      Config::getTypeUrl<envoy::config::route::v3::RouteConfiguration>(),
-      Config::getTypeUrl<envoy::config::route::v3::ScopedRouteConfiguration>(),
-      Config::getTypeUrl<envoy::extensions::transport_sockets::tls::v3::Secret>()};
-  Config::ScopedResume resume_rds_sds = xds_manager_.pause(paused_xds_types);
-
   bool any_applied = false;
   listener_manager_.beginListenerUpdate();
 
   // We do all listener removals before adding the new listeners. This allows adding a new
   // listener with the same address as a listener that is to be removed. Do not change the order.
   for (const auto& removed_listener : removed_resources) {
+    // SotW listeners whose TTL expires are removed here, so they are no longer tracked.
+    sotw_listener_names_.erase(removed_listener);
     if (listener_manager_.removeListener(removed_listener)) {
       ENVOY_LOG(info, "lds: remove listener '{}'", removed_listener);
       any_applied = true;
@@ -81,14 +109,16 @@ LdsApiImpl::onConfigUpdate(const std::vector<Config::DecodedResourceRef>& added_
       auto& state = failure_state.back();
       state.set_details(error_message);
 #if defined(ENVOY_ENABLE_FULL_PROTOS)
-      state.mutable_failed_configuration()->PackFrom(resource.get().resource());
+      std::ignore = state.mutable_failed_configuration()->PackFrom(resource.get().resource());
 #endif
       absl::StrAppend(&message, listener_name, ": ", error_message, "\n");
+      ENVOY_LOG(warn, "lds: listener '{}' config rejected: {}", listener_name, error_message);
     };
 
     TRY_ASSERT_MAIN_THREAD {
       const envoy::config::listener::v3::Listener& listener =
-          dynamic_cast<const envoy::config::listener::v3::Listener&>(resource.get().resource());
+          Envoy::Protobuf::DynamicCastMessage<envoy::config::listener::v3::Listener>(
+              resource.get().resource());
       listener_name = listener.name();
       if (!listener_names.insert(listener.name()).second) {
         // NOTE: at this point, the first of these duplicates has already been successfully
@@ -126,6 +156,28 @@ LdsApiImpl::onConfigUpdate(const std::vector<Config::DecodedResourceRef>& added_
 
 absl::Status LdsApiImpl::onConfigUpdate(const std::vector<Config::DecodedResourceRef>& resources,
                                         const std::string& version_info) {
+  absl::flat_hash_set<std::string> next_sotw_listener_names;
+  next_sotw_listener_names.reserve(resources.size());
+  for (const auto& resource : resources) {
+    next_sotw_listener_names.insert(
+        Protobuf::DynamicCastMessage<envoy::config::listener::v3::Listener>(
+            resource.get().resource())
+            .name());
+  }
+
+  // Other components may add listeners, so only remove the listeners received via SotW.
+  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.lds_sotw_track_resources")) {
+    Protobuf::RepeatedPtrField<std::string> to_remove;
+    for (const std::string& listener_name : sotw_listener_names_) {
+      if (!next_sotw_listener_names.contains(listener_name)) {
+        to_remove.Add(std::string(listener_name));
+      }
+    }
+    absl::Status status = onConfigUpdate(resources, to_remove, version_info);
+    sotw_listener_names_ = std::move(next_sotw_listener_names);
+    return status;
+  }
+
   // We need to keep track of which listeners need to remove.
   // Specifically, it's [listeners we currently have] - [listeners found in the response].
   absl::node_hash_set<std::string> listeners_to_remove;
@@ -142,7 +194,11 @@ absl::Status LdsApiImpl::onConfigUpdate(const std::vector<Config::DecodedResourc
   for (const auto& listener : listeners_to_remove) {
     *to_remove_repeated.Add() = listener;
   }
-  return onConfigUpdate(resources, to_remove_repeated, version_info);
+  absl::Status status = onConfigUpdate(resources, to_remove_repeated, version_info);
+  // Track the names even if unused, so enabling the guard at runtime doesn't leak listeners. Store
+  // them after the call, since it untracks the listeners that it removes.
+  sotw_listener_names_ = std::move(next_sotw_listener_names);
+  return status;
 }
 
 void LdsApiImpl::onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason reason,

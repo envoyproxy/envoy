@@ -8,6 +8,11 @@
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
 #include "envoy/registry/registry.h"
 
+#if defined(__linux__)
+#include "source/common/api/os_sys_calls_impl.h"
+#include "source/common/api/os_sys_calls_impl_linux.h"
+#endif
+#include "source/common/common/cpu_affinity.h"
 #include "source/common/http/header_map_impl.h"
 #include "source/common/http/headers.h"
 #include "source/common/network/socket_option_factory.h"
@@ -23,6 +28,8 @@
 #include "test/test_common/network_utility.h"
 #include "test/test_common/printers.h"
 #include "test/test_common/registry.h"
+#include "test/test_common/simulated_time_system.h"
+#include "test/test_common/threadsafe_singleton_injector.h"
 #include "test/test_common/utility.h"
 
 #include "gtest/gtest.h"
@@ -32,6 +39,8 @@ using Envoy::Http::HttpStatusIs;
 using testing::Combine;
 using testing::ContainsRegex;
 using testing::EndsWith;
+using testing::Eq;
+using testing::Ge;
 using testing::HasSubstr;
 using testing::Not;
 using testing::StartsWith;
@@ -84,7 +93,7 @@ TEST_P(IntegrationTest, BadPrebindSocketOptionWithReusePort) {
     socket_option->set_int_value(10000); // Invalid value.
   });
   initialize();
-  test_server_->waitForCounterGe("listener_manager.listener_create_failure", 1);
+  test_server_->waitForCounter("listener_manager.listener_create_failure", Ge(1));
 }
 
 // Verify that we gracefully handle an invalid post-bind socket option when using reuse_port.
@@ -105,7 +114,7 @@ TEST_P(IntegrationTest, BadPostbindSocketOptionWithReusePort) {
     socket_option->set_int_value(10000); // Invalid value.
   });
   initialize();
-  test_server_->waitForCounterGe("listener_manager.listener_create_failure", 1);
+  test_server_->waitForCounter("listener_manager.listener_create_failure", Ge(1));
 }
 
 // Verify that we gracefully handle an invalid post-listen socket option.
@@ -121,8 +130,110 @@ TEST_P(IntegrationTest, BadPostListenSocketOption) {
     socket_option->set_int_value(10000); // Invalid value.
   });
   initialize();
-  test_server_->waitForCounterGe("listener_manager.listener_create_failure", 1);
+  test_server_->waitForCounter("listener_manager.listener_create_failure", Ge(1));
 }
+
+#if defined(__linux__)
+// Entering a network namespace requires CAP_SYS_ADMIN, so setns() is faked and only counted.
+class FakeSetns : public Api::LinuxOsSysCallsImpl {
+public:
+  Api::SysCallIntResult setns(int, int) const override {
+    calls_++;
+    return {0, 0};
+  }
+
+  uint32_t calls() const { return calls_; }
+
+private:
+  mutable std::atomic<uint32_t> calls_{0};
+};
+
+// Verify that the main thread leaves the network namespace of a listener that fails to bind there.
+TEST_P(IntegrationTest, BindFailureInNetworkNamespace) {
+  FakeSetns fake_setns;
+  TestThreadsafeSingletonInjector<Api::LinuxOsSysCallsImpl> linux_os_calls{&fake_setns};
+  // The namespace file only has to exist since setns() is faked.
+  const std::string netns_path = TestEnvironment::writeStringToFileForTest("netns", "");
+  // Reserve a port without reuse_port so that the listener fails to bind it.
+  auto addr_socket =
+      Network::Test::bindFreeLoopbackPort(version_, Network::Socket::Type::Stream, false);
+  // Do not wait for listeners to start as the listener will fail.
+  defer_listener_finalization_ = true;
+
+  config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) -> void {
+    auto* socket_address = bootstrap.mutable_static_resources()
+                               ->mutable_listeners(0)
+                               ->mutable_address()
+                               ->mutable_socket_address();
+    socket_address->set_port_value(
+        addr_socket.second->connectionInfoProvider().localAddress()->ip()->port());
+    socket_address->set_network_namespace_filepath(netns_path);
+  });
+  initialize();
+  test_server_->waitForCounter("listener_manager.listener_create_failure", Ge(1));
+  // One call enters the network namespace and one leaves it.
+  EXPECT_EQ(2, fake_setns.calls());
+  // Shut down the server before linux_os_calls and fake_setns go out of scope.
+  test_server_.reset();
+}
+
+// Whether the calling thread is inside the network namespace faked by ToggleFakeNetns.
+thread_local bool in_fake_netns = false;
+
+// Fakes setns() like FakeSetns and tracks whether the calling thread is inside the namespace. Each
+// execInNetworkNamespace() calls setns() once to enter the namespace and once to leave it.
+class ToggleFakeNetns : public Api::LinuxOsSysCallsImpl {
+public:
+  Api::SysCallIntResult setns(int, int) const override {
+    in_fake_netns = !in_fake_netns;
+    return {0, 0};
+  }
+};
+
+// Fails socket(2) with EMFILE inside the faked network namespace, as when the process is out of
+// file descriptors.
+class FailSocketInFakeNetns : public Api::OsSysCallsImpl {
+public:
+  Api::SysCallSocketResult socket(int domain, int type, int protocol) override {
+    if (in_fake_netns) {
+      failures_++;
+      return {INVALID_SOCKET, EMFILE};
+    }
+    return Api::OsSysCallsImpl::socket(domain, type, protocol);
+  }
+
+  uint32_t failures() const { return failures_; }
+
+private:
+  std::atomic<uint32_t> failures_{0};
+};
+
+// Verify that a listener whose socket cannot be created in its network namespace (e.g. because the
+// process is out of file descriptors) fails gracefully instead of crashing the server.
+TEST_P(IntegrationTest, ListenerSocketExhaustionInNetworkNamespace) {
+  ToggleFakeNetns fake_setns;
+  TestThreadsafeSingletonInjector<Api::LinuxOsSysCallsImpl> linux_os_calls{&fake_setns};
+  FailSocketInFakeNetns fail_socket;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls{&fail_socket};
+  // The namespace file only has to exist since setns() is faked.
+  const std::string netns_path = TestEnvironment::writeStringToFileForTest("netns", "");
+  // Do not wait for listeners to start as the listener will fail.
+  defer_listener_finalization_ = true;
+
+  config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) -> void {
+    auto* socket_address = bootstrap.mutable_static_resources()
+                               ->mutable_listeners(0)
+                               ->mutable_address()
+                               ->mutable_socket_address();
+    socket_address->set_network_namespace_filepath(netns_path);
+  });
+  initialize();
+  test_server_->waitForCounter("listener_manager.listener_create_failure", Ge(1));
+  EXPECT_GE(fail_socket.failures(), 1);
+  // Shut down the server before the injected syscalls go out of scope.
+  test_server_.reset();
+}
+#endif
 
 // Make sure we have correctly specified per-worker performance stats.
 TEST_P(IntegrationTest, PerWorkerStatsAndBalancing) {
@@ -137,15 +248,19 @@ TEST_P(IntegrationTest, PerWorkerStatsAndBalancing) {
   // Per-worker listener stats.
   auto check_listener_stats = [this](uint64_t cx_active, uint64_t cx_total) {
     if (version_ == Network::Address::IpVersion::v4) {
-      test_server_->waitForGaugeEq("listener.127.0.0.1_0.worker_0.downstream_cx_active", cx_active);
-      test_server_->waitForGaugeEq("listener.127.0.0.1_0.worker_1.downstream_cx_active", cx_active);
-      test_server_->waitForCounterEq("listener.127.0.0.1_0.worker_0.downstream_cx_total", cx_total);
-      test_server_->waitForCounterEq("listener.127.0.0.1_0.worker_1.downstream_cx_total", cx_total);
+      test_server_->waitForGauge("listener.127.0.0.1_0.worker_0.downstream_cx_active",
+                                 Eq(cx_active));
+      test_server_->waitForGauge("listener.127.0.0.1_0.worker_1.downstream_cx_active",
+                                 Eq(cx_active));
+      test_server_->waitForCounter("listener.127.0.0.1_0.worker_0.downstream_cx_total",
+                                   Eq(cx_total));
+      test_server_->waitForCounter("listener.127.0.0.1_0.worker_1.downstream_cx_total",
+                                   Eq(cx_total));
     } else {
-      test_server_->waitForGaugeEq("listener.[__1]_0.worker_0.downstream_cx_active", cx_active);
-      test_server_->waitForGaugeEq("listener.[__1]_0.worker_1.downstream_cx_active", cx_active);
-      test_server_->waitForCounterEq("listener.[__1]_0.worker_0.downstream_cx_total", cx_total);
-      test_server_->waitForCounterEq("listener.[__1]_0.worker_1.downstream_cx_total", cx_total);
+      test_server_->waitForGauge("listener.[__1]_0.worker_0.downstream_cx_active", Eq(cx_active));
+      test_server_->waitForGauge("listener.[__1]_0.worker_1.downstream_cx_active", Eq(cx_active));
+      test_server_->waitForCounter("listener.[__1]_0.worker_0.downstream_cx_total", Eq(cx_total));
+      test_server_->waitForCounter("listener.[__1]_0.worker_1.downstream_cx_total", Eq(cx_total));
     }
   };
   check_listener_stats(0, 0);
@@ -165,6 +280,53 @@ TEST_P(IntegrationTest, PerWorkerStatsAndBalancing) {
   codec_client_->close();
   codec_client2->close();
   check_listener_stats(0, 1);
+}
+
+// Verify that Envoy starts and serves traffic with worker CPU affinity enabled. On Linux this pins
+// each worker thread to a CPU, on other platforms it is a no-op.
+TEST_P(IntegrationTest, WorkerCpuAffinity) {
+  concurrency_ = 2;
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) -> void {
+    bootstrap.set_enable_worker_cpu_affinity(true);
+  });
+  initialize();
+
+  // Worker pinning happens during startup, so the gauge reflects the per-worker CPU assignment
+  // derived from the same process affinity mask observed here.
+  const uint64_t expected_pinned_workers = Thread::workerCpuAssignment(concurrency_).size();
+  test_server_->waitForGauge("listener_manager.workers_pinned", Eq(expected_pinned_workers));
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  EXPECT_THAT(response->headers(), HttpStatusIs("200"));
+  codec_client_->close();
+}
+
+// Verify that a listener configured with the CPU locality connection balancer and worker CPU
+// affinity starts and serves traffic. On kernels that support reuse port BPF steering this
+// exercises the BPF fast path, otherwise the kernel distributes connections with its default
+// reuse port hashing.
+TEST_P(IntegrationTest, CpuLocalityConnectionBalancer) {
+  concurrency_ = 2;
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) -> void {
+    bootstrap.set_enable_worker_cpu_affinity(true);
+    auto* listener = bootstrap.mutable_static_resources()->mutable_listeners(0);
+    listener->mutable_connection_balance_config()->mutable_cpu_locality_balance();
+  });
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  EXPECT_THAT(response->headers(), HttpStatusIs("200"));
+  codec_client_->close();
 }
 
 class TestConnectionBalanceFactory : public Network::ConnectionBalanceFactory {
@@ -207,15 +369,19 @@ TEST_P(IntegrationTest, ConnectionBalanceFactory) {
 
   auto check_listener_stats = [this](uint64_t cx_active, uint64_t cx_total) {
     if (version_ == Network::Address::IpVersion::v4) {
-      test_server_->waitForGaugeEq("listener.127.0.0.1_0.worker_0.downstream_cx_active", cx_active);
-      test_server_->waitForGaugeEq("listener.127.0.0.1_0.worker_1.downstream_cx_active", cx_active);
-      test_server_->waitForCounterEq("listener.127.0.0.1_0.worker_0.downstream_cx_total", cx_total);
-      test_server_->waitForCounterEq("listener.127.0.0.1_0.worker_1.downstream_cx_total", cx_total);
+      test_server_->waitForGauge("listener.127.0.0.1_0.worker_0.downstream_cx_active",
+                                 Eq(cx_active));
+      test_server_->waitForGauge("listener.127.0.0.1_0.worker_1.downstream_cx_active",
+                                 Eq(cx_active));
+      test_server_->waitForCounter("listener.127.0.0.1_0.worker_0.downstream_cx_total",
+                                   Eq(cx_total));
+      test_server_->waitForCounter("listener.127.0.0.1_0.worker_1.downstream_cx_total",
+                                   Eq(cx_total));
     } else {
-      test_server_->waitForGaugeEq("listener.[__1]_0.worker_0.downstream_cx_active", cx_active);
-      test_server_->waitForGaugeEq("listener.[__1]_0.worker_1.downstream_cx_active", cx_active);
-      test_server_->waitForCounterEq("listener.[__1]_0.worker_0.downstream_cx_total", cx_total);
-      test_server_->waitForCounterEq("listener.[__1]_0.worker_1.downstream_cx_total", cx_total);
+      test_server_->waitForGauge("listener.[__1]_0.worker_0.downstream_cx_active", Eq(cx_active));
+      test_server_->waitForGauge("listener.[__1]_0.worker_1.downstream_cx_active", Eq(cx_active));
+      test_server_->waitForCounter("listener.[__1]_0.worker_0.downstream_cx_total", Eq(cx_total));
+      test_server_->waitForCounter("listener.[__1]_0.worker_1.downstream_cx_total", Eq(cx_total));
     }
   };
   check_listener_stats(0, 0);
@@ -253,8 +419,8 @@ TEST_P(IntegrationTest, AllWorkersAreHandlingLoad) {
     worker1_stat_name = "listener.[__1]_0.worker_1.downstream_cx_total";
   }
 
-  test_server_->waitForCounterEq(worker0_stat_name, 0);
-  test_server_->waitForCounterEq(worker1_stat_name, 0);
+  test_server_->waitForCounter(worker0_stat_name, Eq(0));
+  test_server_->waitForCounter(worker1_stat_name, Eq(0));
 
   // We set the counters for the two workers to see how many connections each handles.
   uint64_t w0_ctr = 0;
@@ -455,6 +621,28 @@ TEST_P(IntegrationTest, RouterHeaderOnlyRequestAndResponseNoBuffer) {
   testRouterHeaderOnlyRequestAndResponse();
 }
 
+TEST_P(IntegrationTest, CleanupWithIncompleteUpstreamRequest) {
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  auto encoder_decoder =
+      codec_client_->startRequest(Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                                 {":path", "/"},
+                                                                 {":scheme", "http"},
+                                                                 {":authority", "host"},
+                                                                 {"content-length", "10"}});
+  Http::RequestEncoder& encoder = encoder_decoder.first;
+
+  Buffer::OwnedImpl partial_body("a");
+  codec_client_->sendData(encoder, partial_body, false);
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForData(*dispatcher_, 1));
+
+  // Cleanup must not interpret the resulting EOF as part of the incomplete HTTP/1 request.
+  cleanupUpstreamAndDownstream();
+}
+
 TEST_P(IntegrationTest, RouterUpstreamDisconnectBeforeRequestcomplete) {
   testRouterUpstreamDisconnectBeforeRequestComplete();
 }
@@ -538,7 +726,12 @@ TEST_P(IntegrationTest, RouterRetryOnResetBeforeRequestBeforeHeaders) {
     ConfigHelper::setProtocolOptions(*bootstrap.mutable_static_resources()->mutable_clusters(0),
                                      protocol_options);
   });
-  config_helper_.prependFilter("{ name: buffer-continue-filter }", false);
+  config_helper_.prependFilter(R"EOF(
+    name: buffer-continue-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.BufferContinueFilterConfig
+  )EOF",
+                               false);
   testRouterRetryOnResetBeforeRequestBeforeHeaders();
 }
 
@@ -845,8 +1038,8 @@ TEST_P(IntegrationTest, UpstreamDisconnectWithTwoRequests) {
   auto response2 = codec_client2->makeRequestWithBody(default_request_headers_, 512);
 
   // Validate one request active, the other pending.
-  test_server_->waitForGaugeEq("cluster.cluster_0.upstream_rq_active", 1);
-  test_server_->waitForGaugeEq("cluster.cluster_0.upstream_rq_pending_active", 1);
+  test_server_->waitForGauge("cluster.cluster_0.upstream_rq_active", Eq(1));
+  test_server_->waitForGauge("cluster.cluster_0.upstream_rq_pending_active", Eq(1));
 
   // Response 1.
   upstream_request_->encodeHeaders(default_response_headers_, false);
@@ -857,8 +1050,8 @@ TEST_P(IntegrationTest, UpstreamDisconnectWithTwoRequests) {
   EXPECT_TRUE(upstream_request_->complete());
   EXPECT_TRUE(response->complete());
   EXPECT_EQ("200", response->headers().getStatusValue());
-  test_server_->waitForCounterGe("cluster.cluster_0.upstream_cx_total", 1);
-  test_server_->waitForCounterGe("cluster.cluster_0.upstream_rq_200", 1);
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_total", Ge(1));
+  test_server_->waitForCounter("cluster.cluster_0.upstream_rq_200", Ge(1));
 
   // Response 2.
   ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
@@ -872,8 +1065,8 @@ TEST_P(IntegrationTest, UpstreamDisconnectWithTwoRequests) {
   EXPECT_TRUE(upstream_request_->complete());
   EXPECT_TRUE(response2->complete());
   EXPECT_EQ("200", response2->headers().getStatusValue());
-  test_server_->waitForCounterGe("cluster.cluster_0.upstream_cx_total", 2);
-  test_server_->waitForCounterGe("cluster.cluster_0.upstream_rq_200", 2);
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_total", Ge(2));
+  test_server_->waitForCounter("cluster.cluster_0.upstream_rq_200", Ge(2));
 }
 
 TEST_P(IntegrationTest, TestSmuggling) {
@@ -939,6 +1132,38 @@ TEST_P(IntegrationTest, TestSmuggling) {
     sendRawHttpAndWaitForResponse(lookupPort("http"), request.c_str(), &response, false);
     EXPECT_THAT(response, StartsWith("HTTP/1.1 400 Bad Request\r\n"));
   }
+}
+
+TEST_P(IntegrationTest, TestInvalidChunkedEncoding) {
+  autonomous_upstream_ = true;
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.strict_chunk_parsing", "true");
+#ifdef ENVOY_ENABLE_UHV
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.enable_universal_header_validator",
+                                    "true");
+#endif
+  config_helper_.disableDelayClose();
+  initialize();
+  std::string response;
+  const std::string request = "GET / HTTP/1.1\r\nHost: host\r\ntransfer-encoding: chunked\r\n\r\n"
+                              "1\r\nAAAAAA\r\n0\r\n\r\nXXXXXX";
+  sendRawHttpAndWaitForResponse(lookupPort("http"), request.c_str(), &response, false);
+  EXPECT_THAT(response, StartsWith("HTTP/1.1 400 Bad Request\r\n"));
+}
+
+TEST_P(IntegrationTest, TestInvalidChunkedEncodingDefault) {
+  autonomous_upstream_ = true;
+#ifdef ENVOY_ENABLE_UHV
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.enable_universal_header_validator",
+                                    "true");
+#endif
+  config_helper_.disableDelayClose();
+  initialize();
+  std::string response;
+  const std::string request =
+      "GET / HTTP/1.1\r\nHost: host\r\nConnection: close\r\ntransfer-encoding: chunked\r\n\r\n"
+      "1\r\nAAAAAA\r\n0\r\n\r\nXXXXXX";
+  sendRawHttpAndWaitForResponse(lookupPort("http"), request.c_str(), &response, false);
+  EXPECT_THAT(response, StartsWith("HTTP/1.1 200 OK\r\n"));
 }
 
 TEST_P(IntegrationTest, TestInvalidTransferEncoding) {
@@ -1092,6 +1317,63 @@ TEST_P(IntegrationTest, MissingDelimiter) {
   EXPECT_THAT(log, HasSubstr("http1.codec_error"));
   EXPECT_THAT(log, HasSubstr("DPE"));
   EXPECT_THAT(log, Not(HasSubstr("DC")));
+}
+
+// With `reject_obsolete_line_folding` on the connection manager, a request with a folded header
+// gets a 400 that names the cause, and nothing reaches the upstream.
+TEST_P(IntegrationTest, RejectObsFoldInRequest) {
+  config_helper_.addConfigModifier(
+      [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+              hcm) -> void {
+        hcm.mutable_http_protocol_options()->mutable_reject_obsolete_line_folding()->set_value(
+            true);
+      });
+  useAccessLog("%RESPONSE_CODE% %RESPONSE_CODE_DETAILS%");
+  initialize();
+
+  std::string response;
+  sendRawHttpAndWaitForResponse(
+      lookupPort("http"), "GET / HTTP/1.1\r\nHost: host\r\nfoo: bar\r\n baz\r\n\r\n", &response);
+  EXPECT_THAT(response, StartsWith("HTTP/1.1 400 Bad Request\r\n"));
+  EXPECT_THAT(waitForAccessLog(access_log_name_), HasSubstr("400 http1.obsolete_line_folding"));
+  test_server_->waitForCounter("http.config_test.downstream_cx_protocol_error", Eq(1));
+  EXPECT_EQ(test_server_->counter("http1.obsolete_line_folding")->value(), 1);
+  EXPECT_EQ(test_server_->counter("cluster.cluster_0.upstream_rq_total")->value(), 0);
+}
+
+// With `reject_obsolete_line_folding` on the cluster, an upstream response with a folded header
+// fails as a protocol error and the client gets a 502.
+TEST_P(IntegrationTest, RejectObsFoldInResponse) {
+  config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) -> void {
+    ConfigHelper::HttpProtocolOptions protocol_options;
+    protocol_options.mutable_explicit_http_config()
+        ->mutable_http_protocol_options()
+        ->mutable_reject_obsolete_line_folding()
+        ->set_value(true);
+    ConfigHelper::setProtocolOptions(*bootstrap.mutable_static_resources()->mutable_clusters(0),
+                                     protocol_options);
+  });
+  initialize();
+
+  auto tcp_client = makeTcpConnection(lookupPort("http"));
+  ASSERT_TRUE(tcp_client->write("GET / HTTP/1.1\r\nHost: host\r\n\r\n"));
+
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+  std::string data;
+  ASSERT_TRUE(fake_upstream_connection->waitForData(
+      FakeRawConnection::waitForInexactMatch("\r\n\r\n"), &data));
+  ASSERT_TRUE(fake_upstream_connection->write("HTTP/1.1 200 OK\r\n"
+                                              "foo: bar\r\n"
+                                              " baz\r\n"
+                                              "Content-Length: 0\r\n\r\n"));
+
+  tcp_client->waitForData("\r\n\r\n", false);
+  EXPECT_THAT(tcp_client->data(), StartsWith("HTTP/1.1 502 Bad Gateway\r\n"));
+  ASSERT_TRUE(fake_upstream_connection->waitForDisconnect());
+  tcp_client->close();
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_protocol_error", Eq(1));
+  EXPECT_EQ(test_server_->counter("cluster.cluster_0.http1.obsolete_line_folding")->value(), 1);
 }
 
 TEST_P(IntegrationTest, ConnectionTermination) {
@@ -1780,7 +2062,11 @@ TEST_P(IntegrationTest, TestDelayedConnectionTeardownOnGracefulClose) {
              hcm) { hcm.mutable_delayed_close_timeout()->set_seconds(1); });
   // This test will trigger an early 413 Payload Too Large response due to buffer limits being
   // exceeded. The following filter is needed since the router filter will never trigger a 413.
-  config_helper_.prependFilter("{ name: encoder-decoder-buffer-filter }");
+  config_helper_.prependFilter(R"EOF(
+    name: encoder-decoder-buffer-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.EncoderDecoderBufferFilterConfig
+  )EOF");
   config_helper_.setBufferLimits(1024, 1024);
   initialize();
 
@@ -1800,8 +2086,8 @@ TEST_P(IntegrationTest, TestDelayedConnectionTeardownOnGracefulClose) {
   EXPECT_TRUE(response->complete());
   EXPECT_EQ("413", response->headers().getStatusValue());
   // With no delayed close processing, Envoy will close the connection immediately after flushing
-  // and this should instead return true.
-  EXPECT_FALSE(codec_client_->waitForDisconnect(std::chrono::milliseconds(500)));
+  // and this should instead return true. Keep the wait below the one-second close timeout.
+  EXPECT_FALSE(codec_client_->waitForDisconnect(std::chrono::milliseconds(100)));
 
   // Issue a local close and check that the client did not pick up a remote close which can happen
   // when delayed close semantics are disabled.
@@ -1812,7 +2098,11 @@ TEST_P(IntegrationTest, TestDelayedConnectionTeardownOnGracefulClose) {
 // Test configuration of the delayed close timeout on downstream HTTP/1.1 connections. A value of 0
 // disables delayed close processing.
 TEST_P(IntegrationTest, TestDelayedConnectionTeardownConfig) {
-  config_helper_.prependFilter("{ name: encoder-decoder-buffer-filter }");
+  config_helper_.prependFilter(R"EOF(
+    name: encoder-decoder-buffer-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.EncoderDecoderBufferFilterConfig
+  )EOF");
   config_helper_.setBufferLimits(1024, 1024);
   config_helper_.addConfigModifier(
       [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
@@ -1843,9 +2133,71 @@ TEST_P(IntegrationTest, TestDelayedConnectionTeardownConfig) {
   EXPECT_EQ(codec_client_->lastConnectionEvent(), Network::ConnectionEvent::RemoteClose);
 }
 
+class IntegrationTestWithSimulatedTime : public Event::TestUsingSimulatedTime,
+                                         public IntegrationTest {
+protected:
+  static constexpr std::chrono::seconds kIdleTimeout{1};
+  static constexpr std::chrono::seconds kDrainTimeout{1};
+  static constexpr std::chrono::seconds kDelayedCloseTimeout{100};
+
+  // Serves one request, then lets the idle timeout start a drain sequence and runs it to its end.
+  void idleTimeoutThroughDrain() {
+    autonomous_upstream_ = true;
+    config_helper_.addConfigModifier(
+        [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+               hcm) {
+          hcm.mutable_common_http_protocol_options()->mutable_idle_timeout()->set_seconds(
+              kIdleTimeout.count());
+          hcm.mutable_drain_timeout()->set_seconds(kDrainTimeout.count());
+          hcm.mutable_delayed_close_timeout()->set_seconds(kDelayedCloseTimeout.count());
+        });
+    initialize();
+
+    codec_client_ = makeHttpConnection(lookupPort("http"));
+    auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_THAT(response->headers(), HttpStatusIs("200"));
+    test_server_->waitForCounter("http.config_test.downstream_rq_completed", Eq(1));
+
+    timeSystem().advanceTimeWait(kIdleTimeout);
+    test_server_->waitForCounter("http.config_test.downstream_cx_idle_timeout", Eq(1));
+    timeSystem().advanceTimeWait(kDrainTimeout);
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, IntegrationTestWithSimulatedTime,
+                         ValuesIn(TestEnvironment::getIpVersionsForTest()), testParamToString);
+
+// A connection closed by the idle timeout has no response in flight, so it is closed as soon as the
+// drain sequence ends rather than after the delayed close timeout.
+TEST_P(IntegrationTestWithSimulatedTime, IdleTimeoutSkipsDelayedClose) {
+  idleTimeoutThroughDrain();
+
+  // Waiting on a counter advances simulated time, so a delayed close would eventually fire too.
+  test_server_->waitForCounter("http.config_test.downstream_cx_destroy_local", Eq(1));
+  EXPECT_EQ(0,
+            test_server_->counter("http.config_test.downstream_cx_delayed_close_timeout")->value());
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+  EXPECT_EQ(codec_client_->lastConnectionEvent(), Network::ConnectionEvent::RemoteClose);
+}
+
+TEST_P(IntegrationTestWithSimulatedTime, IdleTimeoutDelayedCloseWithRuntimeGuardOff) {
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.http1_skip_delayed_close_on_idle_drain", "false");
+  idleTimeoutThroughDrain();
+
+  timeSystem().advanceTimeWait(kDelayedCloseTimeout);
+  test_server_->waitForCounter("http.config_test.downstream_cx_delayed_close_timeout", Eq(1));
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+}
+
 // Test that if the route cache is cleared, it doesn't cause problems.
 TEST_P(IntegrationTest, TestClearingRouteCacheFilter) {
-  config_helper_.prependFilter("{ name: clear-route-cache }");
+  config_helper_.prependFilter(R"EOF(
+    name: clear-route-cache
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.ClearRouteCacheFilterConfig
+  )EOF");
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
   sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
@@ -1870,19 +2222,23 @@ TEST_P(IntegrationTest, NoConnectionPoolsFree) {
   auto response = codec_client_->makeRequestWithBody(default_request_headers_, 1024);
 
   // Validate none active.
-  test_server_->waitForGaugeEq("cluster.cluster_0.upstream_rq_active", 0);
-  test_server_->waitForGaugeEq("cluster.cluster_0.upstream_rq_pending_active", 0);
+  test_server_->waitForGauge("cluster.cluster_0.upstream_rq_active", Eq(0));
+  test_server_->waitForGauge("cluster.cluster_0.upstream_rq_pending_active", Eq(0));
 
   ASSERT_TRUE(response->waitForEndStream());
 
   EXPECT_EQ("503", response->headers().getStatusValue());
-  test_server_->waitForCounterGe("cluster.cluster_0.upstream_rq_503", 1);
+  test_server_->waitForCounter("cluster.cluster_0.upstream_rq_503", Ge(1));
 
   EXPECT_EQ(test_server_->counter("cluster.cluster_0.upstream_cx_pool_overflow")->value(), 1);
 }
 
 TEST_P(IntegrationTest, ProcessObjectHealthy) {
-  config_helper_.prependFilter("{ name: process-context-filter }");
+  config_helper_.prependFilter(R"EOF(
+    name: process-context-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.ProcessContextFilterConfig
+  )EOF");
 
   ProcessObjectForFilter healthy_object(true);
   process_object_ = healthy_object;
@@ -1902,7 +2258,11 @@ TEST_P(IntegrationTest, ProcessObjectHealthy) {
 }
 
 TEST_P(IntegrationTest, ProcessObjectUnealthy) {
-  config_helper_.prependFilter("{ name: process-context-filter }");
+  config_helper_.prependFilter(R"EOF(
+    name: process-context-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.ProcessContextFilterConfig
+  )EOF");
 
   ProcessObjectForFilter unhealthy_object(false);
   process_object_ = unhealthy_object;
@@ -2401,6 +2761,98 @@ TEST_P(IntegrationTest, Preconnect) {
     ASSERT_TRUE(connection->waitForDisconnect());
     connection.reset();
   }
+}
+
+// Configures cluster 0 with per-upstream preconnect and a matcher that only accepts hosts with
+// test.preconnect.eligible == true.
+static void addPreconnectEligibilityMatcher(envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+  auto* preconnect =
+      bootstrap.mutable_static_resources()->mutable_clusters(0)->mutable_preconnect_policy();
+  preconnect->mutable_per_upstream_preconnect_ratio()->set_value(2.0);
+  auto* matcher = preconnect->mutable_preconnect_enabled_metadata();
+  matcher->set_filter("test.preconnect");
+  matcher->add_path()->set_key("eligible");
+  matcher->mutable_value()->set_bool_match(true);
+}
+
+// An ineligible host (no matching metadata) is served on demand only; the preconnect is skipped.
+TEST_P(IntegrationTest, PreconnectSkipsIneligibleHost) {
+  config_helper_.addConfigModifier(&addPreconnectEligibilityMatcher);
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_preconnect_skipped", testing::Ge(1));
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.upstream_cx_total")->value());
+
+  codec_client_->close();
+}
+
+// A host stamped with matching metadata is eligible; the preconnect proceeds and nothing is
+// skipped.
+TEST_P(IntegrationTest, PreconnectAllowsEligibleHost) {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    addPreconnectEligibilityMatcher(bootstrap);
+    auto* lb_endpoint = bootstrap.mutable_static_resources()
+                            ->mutable_clusters(0)
+                            ->mutable_load_assignment()
+                            ->mutable_endpoints(0)
+                            ->mutable_lb_endpoints(0);
+    Protobuf::Struct metadata;
+    (*metadata.mutable_fields())["eligible"].set_bool_value(true);
+    (*lb_endpoint->mutable_metadata()->mutable_filter_metadata())["test.preconnect"] = metadata;
+  });
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest();
+
+  FakeHttpConnectionPtr preconnect_connection;
+  waitForNextUpstreamConnection(std::vector<uint64_t>({0}), TestUtility::DefaultTimeout,
+                                preconnect_connection);
+
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.upstream_cx_preconnect_skipped")->value());
+  // One on-demand connection plus one preconnect.
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_total", testing::Eq(2));
+
+  ASSERT_TRUE(preconnect_connection->close());
+  ASSERT_TRUE(preconnect_connection->waitForDisconnect());
+  codec_client_->close();
+}
+
+// Without a preconnect ratio no connection is ever anticipated, so no skips are recorded.
+TEST_P(IntegrationTest, PreconnectSkipNotCountedWithoutRatio) {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* matcher = bootstrap.mutable_static_resources()
+                        ->mutable_clusters(0)
+                        ->mutable_preconnect_policy()
+                        ->mutable_preconnect_enabled_metadata();
+    matcher->set_filter("test.preconnect");
+    matcher->add_path()->set_key("eligible");
+    matcher->mutable_value()->set_bool_match(true);
+  });
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.upstream_cx_total")->value());
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.upstream_cx_preconnect_skipped")->value());
+
+  codec_client_->close();
 }
 
 TEST_P(IntegrationTest, RandomPreconnect) {

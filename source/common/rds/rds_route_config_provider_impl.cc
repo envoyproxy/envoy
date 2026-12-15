@@ -24,7 +24,7 @@ RdsRouteConfigProviderImpl::~RdsRouteConfigProviderImpl() {
   subscription_->routeConfigProvider() = nullptr;
 }
 
-const absl::optional<RouteConfigProvider::ConfigInfo>&
+const std::optional<RouteConfigProvider::ConfigInfo>&
 RdsRouteConfigProviderImpl::configInfo() const {
   return config_update_info_->configInfo();
 }
@@ -33,6 +33,11 @@ absl::Status RdsRouteConfigProviderImpl::onConfigUpdate() {
   tls_.runOnAllThreads([new_config = config_update_info_->parsedConfiguration()](
                            OptRef<ThreadLocalConfig> tls) { tls->config_ = new_config; });
   return absl::OkStatus();
+}
+
+void RdsRouteConfigProviderImpl::onConfigUpdateComplete(const std::function<void()>& complete) {
+  // FIFO ordering also waits for scoped-route slots updated by the subscription's hooks.
+  tls_.runOnAllThreads([](OptRef<ThreadLocalConfig>) {}, complete);
 }
 
 } // namespace Rds

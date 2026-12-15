@@ -4,6 +4,7 @@
 
 #include "source/common/protobuf/utility.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/extensions/dynamic_modules/dynamic_module_stats.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
 #include "source/extensions/load_balancing_policies/dynamic_modules/load_balancer.h"
 
@@ -40,7 +41,7 @@ public:
     return std::make_unique<DynamicModuleLoadBalancer>(config_, params.priority_set, cluster_name_);
   }
 
-  bool recreateOnHostChange() const override { return false; }
+  bool recreateOnHostChangeDeprecated() const override { return false; }
 
 private:
   DynamicModuleLbConfigSharedPtr config_;
@@ -62,19 +63,17 @@ Factory::create(OptRef<const Upstream::LoadBalancerConfig> lb_config,
 }
 
 absl::StatusOr<Upstream::LoadBalancerConfigPtr>
-Factory::loadConfig(Server::Configuration::ServerFactoryContext& context,
-                    const Protobuf::Message& config) {
+Factory::createConfigInternal(Server::Configuration::ServerFactoryContext& context,
+                              Init::Manager& init_manager, const Protobuf::Message& config) {
   const auto& typed_config = dynamic_cast<const DynamicModulesLbProto&>(config);
   const auto& module_config = typed_config.dynamic_module_config();
-  const std::string& module_name = module_config.name();
 
-  // Load the dynamic module.
-  auto module_or_error = Envoy::Extensions::DynamicModules::newDynamicModuleByName(
-      module_name, module_config.do_not_close(), module_config.load_globally());
-  if (!module_or_error.ok()) {
-    return absl::InvalidArgumentError(fmt::format("failed to load dynamic module '{}': {}",
-                                                  module_name, module_or_error.status().message()));
-  }
+  // Load balancing policies do not support remote module sources, so no init manager or async
+  // callback is passed; only the synchronous local-file and by-name paths can succeed here.
+  auto load_result = Envoy::Extensions::DynamicModules::newDynamicModuleByConfig(
+      module_config, typed_config.lb_policy_name(), context);
+  RETURN_IF_NOT_OK_REF(load_result.status());
+  auto dynamic_module = std::move(load_result->loaded);
 
   // Use configured metrics namespace or fall back to the default.
   const std::string metrics_namespace = module_config.metrics_namespace().empty()
@@ -85,16 +84,28 @@ Factory::loadConfig(Server::Configuration::ServerFactoryContext& context,
   std::string config_bytes;
   if (typed_config.has_lb_policy_config()) {
     auto config_or_error = MessageUtil::knownAnyToBytes(typed_config.lb_policy_config());
-    RETURN_IF_NOT_OK_REF(config_or_error.status());
+    if (!config_or_error.ok()) {
+      Envoy::Extensions::DynamicModules::incrementLoadFailure(
+          context, typed_config.lb_policy_name(),
+          Envoy::Extensions::DynamicModules::ConfigInitErrorStat);
+      return config_or_error.status();
+    }
     config_bytes = std::move(config_or_error.value());
   }
+  const auto fail = [&](absl::string_view message) -> absl::Status {
+    Envoy::Extensions::DynamicModules::incrementLoadFailure(
+        context, typed_config.lb_policy_name(),
+        Envoy::Extensions::DynamicModules::ConfigInitErrorStat);
+    return absl::InvalidArgumentError(
+        fmt::format("failed to create load balancer config for module '{}': {}",
+                    module_config.name(), message));
+  };
+
   auto lb_config_or_error =
       DynamicModuleLbConfig::create(typed_config.lb_policy_name(), config_bytes, metrics_namespace,
-                                    std::move(module_or_error.value()), context.serverScope());
+                                    std::move(dynamic_module), context.serverScope());
   if (!lb_config_or_error.ok()) {
-    return absl::InvalidArgumentError(
-        fmt::format("failed to create load balancer config for module '{}': {}", module_name,
-                    lb_config_or_error.status().message()));
+    return fail(lb_config_or_error.status().message());
   }
 
   // When the runtime guard is enabled, register the metrics namespace as a custom stat namespace.
@@ -105,7 +116,12 @@ Factory::loadConfig(Server::Configuration::ServerFactoryContext& context,
     context.api().customStatNamespaces().registerStatNamespace(metrics_namespace);
   }
 
-  return std::make_unique<TypedDynamicModuleLbConfig>(std::move(lb_config_or_error.value()));
+  auto typed_lb_config_or_error = TypedDynamicModuleLbConfig::create(
+      std::move(lb_config_or_error.value()), context, init_manager);
+  if (!typed_lb_config_or_error.ok()) {
+    return fail(typed_lb_config_or_error.status().message());
+  }
+  return std::move(typed_lb_config_or_error.value());
 }
 
 REGISTER_FACTORY(Factory, Upstream::TypedLoadBalancerFactory);

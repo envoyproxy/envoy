@@ -24,6 +24,7 @@ namespace Envoy {
 class FastMockClusterManager : public testing::StrictMock<Upstream::MockClusterManager> {
 public:
   ClusterInfoMaps clusters() const override { return ClusterInfoMaps{}; }
+  void forEachActiveCluster(std::function<void(const Upstream::Cluster&)>) const override {}
 };
 
 class TestSinkPredicates : public Stats::SinkPredicates {
@@ -118,10 +119,15 @@ static void bmFlushToSinksWithPredicatesSet(::benchmark::State& state) {
   speed_test.test(state);
 }
 
+// The 2500000 case exercises 10M metric objects per snapshot (2.5M each of
+// counters, gauges, histograms and text readouts), the regime where ref-count
+// overhead during flush was reported in #43836.
 BENCHMARK(bmFlushToSinks)
     ->Unit(::benchmark::kMillisecond)
     ->RangeMultiplier(10)
-    ->Range(10, 10000000);
+    ->Range(10, 10000000)
+    ->Arg(2500000);
+
 BENCHMARK(bmFlushToSinksWithPredicatesSet)
     ->Unit(::benchmark::kMillisecond)
     ->RangeMultiplier(10)

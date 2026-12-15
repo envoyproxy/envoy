@@ -39,6 +39,7 @@ Below are the list of reasons the HttpConnectionManager or Router filter may sen
    missing_path_rejected, The request was rejected due to a missing Path or :path header field.
    no_healthy_upstream, The request was rejected by the router filter because there was no healthy upstream found.
    overload, The request was rejected due to the Overload Manager reaching configured resource limits.
+   query_missing_content_type, "The QUERY request was rejected because it had no Content-Type field. RFC 10008 Section 2 requires servers to fail such requests."
    rejecting_because_detection_failed, The request was rejected because the original IP couldn't be detected.
    path_normalization_failed, "The request was rejected because path normalization was configured on and failed, probably due to an invalid path."
    request_headers_failed_strict_check, The request was rejected due to x-envoy-* headers failing strict header validation.
@@ -83,6 +84,8 @@ All http1 details are rooted at *http1.*
    http1.invalid_characters, The headers contained illegal characters.
    http1.invalid_transfer_encoding, The Transfer-Encoding header was not valid.
    http1.invalid_url, The request URL was not valid.
+   http1.invalid_websocket_handshake, "A ``101`` response to a WebSocket upgrade for which the codec generated the ``Sec-WebSocket-Key`` did not carry the matching ``Upgrade``, ``Connection`` and ``Sec-WebSocket-Accept`` headers."
+   http1.obsolete_line_folding, The headers or trailers used obsolete line folding when disallowed by configuration.
    http1.too_many_headers, Too many headers were sent with this request.
    http1.transfer_encoding_not_allowed, A transfer encoding was sent on a response it was disallowed on.
    http1.unexpected_underscore, An underscore was sent in a header key when disallowed by configuration.

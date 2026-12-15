@@ -46,7 +46,7 @@ public:
    * @return the number of days until the next certificate being managed will expire, the value is
    * set when not expired.
    */
-  virtual absl::optional<uint32_t> daysUntilFirstCertExpires() const PURE;
+  virtual std::optional<uint32_t> daysUntilFirstCertExpires() const PURE;
 
   /**
    * Iterates through the contexts currently attached to a listener.
@@ -61,9 +61,16 @@ public:
 
   /**
    * @return the number of seconds until the next OCSP response being managed will
-   * expire, or `absl::nullopt` if no OCSP responses exist.
+   * expire, or `std::nullopt` if no OCSP responses exist.
    */
-  virtual absl::optional<uint64_t> secondsUntilFirstOcspResponseExpires() const PURE;
+  virtual std::optional<uint64_t> secondsUntilFirstOcspResponseExpires() const PURE;
+
+  /**
+   * Add an ssl context that is built outside of the manager. The manager holds it and includes it
+   * in iterateContexts() and the expiration queries until removeContext() removes it. Must be
+   * called on the main thread, once for each context. A null context is ignored.
+   */
+  virtual void addContext(const Envoy::Ssl::ContextSharedPtr& context) PURE;
 
   /**
    * Remove an existing ssl context.

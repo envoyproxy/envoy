@@ -7,7 +7,6 @@
 
 using testing::AtLeast;
 using testing::InSequence;
-using testing::InvokeWithoutArgs;
 using testing::Return;
 using testing::ReturnRef;
 
@@ -26,7 +25,7 @@ public:
     return parent_.requestIDExtension();
   }
   const AccessLog::InstanceSharedPtrVector& accessLogs() override { return parent_.accessLogs(); }
-  const absl::optional<std::chrono::milliseconds>& accessLogFlushInterval() override {
+  const std::optional<std::chrono::milliseconds>& accessLogFlushInterval() override {
     return parent_.accessLogFlushInterval();
   }
   bool flushAccessLogOnNewRequest() override { return parent_.flushAccessLogOnNewRequest(); }
@@ -46,11 +45,11 @@ public:
   bool alwaysSetRequestIdInResponse() const override {
     return parent_.alwaysSetRequestIdInResponse();
   }
-  absl::optional<std::chrono::milliseconds> idleTimeout() const override {
+  std::optional<std::chrono::milliseconds> idleTimeout() const override {
     return parent_.idleTimeout();
   }
   bool isRoutable() const override { return parent_.isRoutable(); }
-  absl::optional<std::chrono::milliseconds> maxConnectionDuration() const override {
+  std::optional<std::chrono::milliseconds> maxConnectionDuration() const override {
     return parent_.maxConnectionDuration();
   }
   bool http1SafeMaxConnectionDuration() const override {
@@ -61,7 +60,7 @@ public:
   std::chrono::milliseconds streamIdleTimeout() const override {
     return parent_.streamIdleTimeout();
   }
-  absl::optional<std::chrono::milliseconds> streamFlushTimeout() const override {
+  std::optional<std::chrono::milliseconds> streamFlushTimeout() const override {
     return parent_.streamFlushTimeout();
   }
   std::chrono::milliseconds requestTimeout() const override { return parent_.requestTimeout(); }
@@ -71,7 +70,7 @@ public:
   std::chrono::milliseconds delayedCloseTimeout() const override {
     return parent_.delayedCloseTimeout();
   }
-  absl::optional<std::chrono::milliseconds> maxStreamDuration() const override {
+  std::optional<std::chrono::milliseconds> maxStreamDuration() const override {
     return parent_.maxStreamDuration();
   }
   Router::RouteConfigProvider* routeConfigProvider() override {
@@ -88,7 +87,7 @@ public:
   serverHeaderTransformation() const override {
     return parent_.serverHeaderTransformation();
   }
-  const absl::optional<std::string>& schemeToSet() const override { return parent_.schemeToSet(); }
+  const std::optional<std::string>& schemeToSet() const override { return parent_.schemeToSet(); }
   bool shouldSchemeMatchUpstream() const override { return parent_.shouldSchemeMatchUpstream(); }
   ConnectionManagerStats& stats() override { return parent_.stats(); }
   ConnectionManagerTracingStats& tracingStats() override { return parent_.tracingStats(); }
@@ -103,11 +102,12 @@ public:
   const std::vector<ClientCertDetailsType>& setCurrentClientCertDetails() const override {
     return parent_.setCurrentClientCertDetails();
   }
+  ClientCertFormat clientCertFormat() const override { return parent_.clientCertFormat(); }
   const Matcher::MatchTreePtr<HttpMatchingData>& forwardClientCertMatcher() const override {
     return parent_.forwardClientCertMatcher();
   }
   const Network::Address::Instance& localAddress() override { return parent_.localAddress(); }
-  const absl::optional<std::string>& userAgent() override { return parent_.userAgent(); }
+  const std::optional<std::string>& userAgent() override { return parent_.userAgent(); }
   Tracing::TracerSharedPtr tracer() override { return parent_.tracer(); }
   const TracingConnectionManagerConfig* tracingConfig() override { return parent_.tracingConfig(); }
   ConnectionManagerListenerStats& listenerStats() override { return parent_.listenerStats(); }
@@ -136,6 +136,7 @@ public:
     return parent_.earlyHeaderMutationExtensions();
   }
   bool shouldStripTrailingHostDot() const override { return parent_.shouldStripTrailingHostDot(); }
+  bool recordRouteResolutionStats() const override { return parent_.recordRouteResolutionStats(); }
   uint32_t maxRequestsPerConnection() const override { return parent_.maxRequestsPerConnection(); }
   const HttpConnectionManagerProto::ProxyStatusConfig* proxyStatusConfig() const override {
     return parent_.proxyStatusConfig();
@@ -166,12 +167,13 @@ HttpConnectionManagerImplMixin::HttpConnectionManagerImplMixin()
           Filesystem::FilePathAndType{Filesystem::DestinationType::File, access_log_path_}, {},
           *Formatter::HttpSubstitutionFormatUtils::defaultSubstitutionFormatter(), log_manager_)}},
       codec_(new NiceMock<MockServerConnection>()),
-      stats_({ALL_HTTP_CONN_MAN_STATS(POOL_COUNTER(*fake_stats_.rootScope()),
-                                      POOL_GAUGE(*fake_stats_.rootScope()),
-                                      POOL_HISTOGRAM(*fake_stats_.rootScope()))},
-             "", *fake_stats_.rootScope()),
+      stats_({ALL_HTTP_CONN_MAN_STATS(
+                 POOL_COUNTER(*fake_stats_.rootScope()), POOL_GAUGE(*fake_stats_.rootScope()),
+                 POOL_HISTOGRAM(*fake_stats_.rootScope()), POOL_COUNTER(*fake_stats_.rootScope()))},
+             *fake_stats_.rootScope()),
 
-      listener_stats_({CONN_MAN_LISTENER_STATS(POOL_COUNTER(fake_listener_stats_))}),
+      listener_stats_({CONN_MAN_LISTENER_STATS(POOL_COUNTER(fake_listener_stats_),
+                                               POOL_COUNTER(fake_listener_stats_))}),
       request_id_extension_(
           Extensions::RequestId::UUIDRequestIDExtension::defaultInstance(random_)),
       local_reply_(LocalReply::Factory::createDefault()) {
@@ -225,10 +227,16 @@ void HttpConnectionManagerImplMixin::setup(const SetupOpts& opts) {
       ->setRequestedServerName(server_name_);
   filter_callbacks_.connection_.stream_info_.downstream_connection_info_provider_->setSslConnection(
       ssl_connection_);
+  // The connection manager reads the drain type from the listener that accepted the connection,
+  // in initializeReadFilterCallbacks() below.
+  ON_CALL(*listener_info_, drainType()).WillByDefault(Return(drain_type_));
+  filter_callbacks_.connection_.stream_info_.downstream_connection_info_provider_->setListenerInfo(
+      listener_info_);
   conn_manager_ = std::make_unique<ConnectionManagerImpl>(
       std::make_shared<ConnectionManagerConfigProxyObject>(*this), drain_close_, random_,
       http_context_, runtime_, local_info_, cluster_manager_, overload_manager_,
-      test_time_.timeSystem(), factory_context_.listenerInfo().direction());
+      test_time_.timeSystem(), factory_context_.listenerInfo().direction(),
+      factory_context_.server_factory_context_);
 
   conn_manager_->initializeReadFilterCallbacks(filter_callbacks_);
 
@@ -266,8 +274,8 @@ void HttpConnectionManagerImplMixin::setupFilterChain(int num_decoder_filters,
   InSequence s;
   for (int req = 0; req < num_requests; req++) {
     EXPECT_CALL(filter_factory_, createFilterChain(_))
-        .WillOnce(Invoke([num_decoder_filters, num_encoder_filters, req,
-                          this](FilterChainFactoryCallbacks& callbacks) -> bool {
+        .WillOnce([num_decoder_filters, num_encoder_filters, req,
+                   this](FilterChainFactoryCallbacks& callbacks) -> bool {
           bool applied_filters = false;
           if (log_handler_) {
             auto factory = createLogHandlerFactoryCb(log_handler_);
@@ -278,8 +286,8 @@ void HttpConnectionManagerImplMixin::setupFilterChain(int num_decoder_filters,
           for (int i = 0; i < num_decoder_filters; i++) {
             auto factory = createDecoderFilterFactoryCb(
                 StreamDecoderFilterSharedPtr{decoder_filters_[req * num_decoder_filters + i]});
-            std::string name = absl::StrCat(req * num_decoder_filters + i);
-            callbacks.setFilterConfigName(name);
+            filter_names_.push_back(absl::StrCat("decoder_", req, "_", i));
+            callbacks.setFilterConfigName(filter_names_.back());
             factory(callbacks);
             applied_filters = true;
           }
@@ -287,13 +295,13 @@ void HttpConnectionManagerImplMixin::setupFilterChain(int num_decoder_filters,
           for (int i = 0; i < num_encoder_filters; i++) {
             auto factory = createEncoderFilterFactoryCb(
                 StreamEncoderFilterSharedPtr{encoder_filters_[req * num_encoder_filters + i]});
-            std::string name = absl::StrCat(req * num_decoder_filters + i);
-            callbacks.setFilterConfigName(name);
+            filter_names_.push_back(absl::StrCat("encoder_", req, "_", i));
+            callbacks.setFilterConfigName(filter_names_.back());
             factory(callbacks);
             applied_filters = true;
           }
           return applied_filters;
-        }));
+        });
 
     for (int i = 0; i < num_decoder_filters; i++) {
       EXPECT_CALL(*decoder_filters_[req * num_decoder_filters + i], setDecoderFilterCallbacks(_));
@@ -308,9 +316,9 @@ void HttpConnectionManagerImplMixin::setupFilterChain(int num_decoder_filters,
 void HttpConnectionManagerImplMixin::setUpBufferLimits() {
   auto& stream = response_encoder_.stream_;
   EXPECT_CALL(stream, bufferLimit()).WillOnce(Return(initial_buffer_limit_));
-  EXPECT_CALL(stream, addCallbacks(_))
-      .WillOnce(Invoke(
-          [&](Http::StreamCallbacks& callbacks) -> void { stream_callbacks_ = &callbacks; }));
+  EXPECT_CALL(stream, addCallbacks(_)).WillOnce([&](Http::StreamCallbacks& callbacks) -> void {
+    stream_callbacks_ = &callbacks;
+  });
   EXPECT_CALL(stream, setFlushTimeout(_));
 }
 
@@ -318,7 +326,7 @@ void HttpConnectionManagerImplMixin::setUpEncoderAndDecoder(bool request_with_da
                                                             bool decode_headers_stop_all) {
   setUpBufferLimits();
   EXPECT_CALL(*codec_, dispatch(_))
-      .WillOnce(Invoke([&, request_with_data_and_trailers](Buffer::Instance&) -> Http::Status {
+      .WillOnce([&, request_with_data_and_trailers](Buffer::Instance&) -> Http::Status {
         RequestDecoder* decoder = &conn_manager_->newStream(response_encoder_);
         RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
             {":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
@@ -334,12 +342,12 @@ void HttpConnectionManagerImplMixin::setUpEncoderAndDecoder(bool request_with_da
           decoder->decodeHeaders(std::move(headers), true);
         }
         return Http::okStatus();
-      }));
+      });
 
   setupFilterChain(2, 2);
 
   EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, _))
-      .WillOnce(InvokeWithoutArgs([&, decode_headers_stop_all]() -> FilterHeadersStatus {
+      .WillOnce([&, decode_headers_stop_all]() -> FilterHeadersStatus {
         Buffer::OwnedImpl data("hello");
         decoder_filters_[0]->callbacks_->addDecodedData(data, true);
         if (decode_headers_stop_all) {
@@ -347,13 +355,13 @@ void HttpConnectionManagerImplMixin::setUpEncoderAndDecoder(bool request_with_da
         } else {
           return FilterHeadersStatus::Continue;
         }
-      }));
+      });
   EXPECT_CALL(*decoder_filters_[0], decodeComplete());
 }
 
 void HttpConnectionManagerImplMixin::startRequest(bool end_stream,
-                                                  absl::optional<std::string> body) {
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+                                                  std::optional<std::string> body) {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{
         new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
@@ -363,7 +371,7 @@ void HttpConnectionManagerImplMixin::startRequest(bool end_stream,
       decoder_->decodeData(fake_data, end_stream);
     }
     return Http::okStatus();
-  }));
+  });
   Buffer::OwnedImpl fake_input;
   conn_manager_->onData(fake_input, false);
 }
@@ -390,14 +398,14 @@ void HttpConnectionManagerImplMixin::sendRequestHeadersAndData() {
 
 ResponseHeaderMap* HttpConnectionManagerImplMixin::sendResponseHeaders(
     ResponseHeaderMapPtr&& response_headers,
-    absl::optional<StreamInfo::CoreResponseFlag> response_flag, std::string response_code_details) {
+    std::optional<StreamInfo::CoreResponseFlag> response_flag, std::string response_code_details) {
   ResponseHeaderMap* altered_response_headers = nullptr;
 
   EXPECT_CALL(*encoder_filters_[0], encodeHeaders(_, _))
-      .WillOnce(Invoke([&](ResponseHeaderMap& headers, bool) -> FilterHeadersStatus {
+      .WillOnce([&](ResponseHeaderMap& headers, bool) -> FilterHeadersStatus {
         altered_response_headers = &headers;
         return FilterHeadersStatus::Continue;
-      }));
+      });
   EXPECT_CALL(*encoder_filters_[1], encodeHeaders(_, false))
       .WillOnce(Return(FilterHeadersStatus::Continue));
   EXPECT_CALL(response_encoder_, encodeHeaders(_, false));
@@ -442,25 +450,25 @@ void HttpConnectionManagerImplMixin::testPathNormalization(
     const RequestHeaderMap& request_headers, const ResponseHeaderMap& expected_response) {
   setup();
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance& data) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{std::make_unique<TestRequestHeaderMapImpl>(request_headers)};
     decoder_->decodeHeaders(std::move(headers), true);
     data.drain(4);
     return Http::okStatus();
-  }));
+  });
 
 #ifdef ENVOY_ENABLE_UHV
   expectCheckWithDefaultUhv();
 #endif
 
   EXPECT_CALL(response_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([&](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([&](const ResponseHeaderMap& headers, bool) -> void {
         TestResponseHeaderMapImpl copy{headers};
         copy.remove(Envoy::Http::LowerCaseString{"date"});
         copy.remove(Envoy::Http::LowerCaseString{"server"});
         EXPECT_THAT(&copy, HeaderMapEqualIgnoreOrder(&expected_response));
-      }));
+      });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -478,74 +486,73 @@ void HttpConnectionManagerImplMixin::expectCheckWithDefaultUhv() {
                   HeaderValidatorConfig::UriPathNormalizationOptions::PathWithEscapedSlashesAction>(
               path_with_escaped_slashes_action_));
   EXPECT_CALL(header_validator_factory_, createServerHeaderValidator(codec_->protocol_, _))
-      .WillOnce(InvokeWithoutArgs([this]() {
+      .WillOnce([this]() {
         auto header_validator = std::make_unique<
             Extensions::Http::HeaderValidators::EnvoyDefault::ServerHttp1HeaderValidator>(
             header_validator_config_, Protocol::Http11, header_validator_stats_,
             header_validator_config_overrides_);
 
         return header_validator;
-      }));
+      });
 }
 
 void HttpConnectionManagerImplMixin::expectUhvHeaderCheck(
     HeaderValidator::ValidationResult validation_result,
     ServerHeaderValidator::RequestHeadersTransformationResult transformation_result) {
   EXPECT_CALL(header_validator_factory_, createServerHeaderValidator(codec_->protocol_, _))
-      .WillOnce(InvokeWithoutArgs([validation_result, transformation_result]() {
+      .WillOnce([validation_result, transformation_result]() {
         auto header_validator = std::make_unique<testing::StrictMock<MockServerHeaderValidator>>();
-        EXPECT_CALL(*header_validator, validateRequestHeaders(_))
-            .WillOnce(InvokeWithoutArgs([validation_result]() { return validation_result; }));
+        EXPECT_CALL(*header_validator, validateRequestHeaders(_)).WillOnce([validation_result]() {
+          return validation_result;
+        });
 
         if (validation_result.ok()) {
           EXPECT_CALL(*header_validator, transformRequestHeaders(_))
-              .WillOnce(Invoke([transformation_result](RequestHeaderMap& headers) {
+              .WillOnce([transformation_result](RequestHeaderMap& headers) {
                 if (transformation_result.action() ==
                     ServerHeaderValidator::RequestHeadersTransformationResult::Action::Redirect) {
                   headers.setPath("/some/new/path");
                 }
                 return transformation_result;
-              }));
+              });
         }
 
-        EXPECT_CALL(*header_validator, transformResponseHeaders(_))
-            .WillOnce(InvokeWithoutArgs([]() {
-              return ServerHeaderValidator::ResponseHeadersTransformationResult::success();
-            }));
+        EXPECT_CALL(*header_validator, transformResponseHeaders(_)).WillOnce([]() {
+          return ServerHeaderValidator::ResponseHeadersTransformationResult::success();
+        });
 
         return header_validator;
-      }));
+      });
 }
 
 void HttpConnectionManagerImplMixin::expectUhvTrailerCheck(
     HeaderValidator::ValidationResult validation_result,
     HeaderValidator::TransformationResult transformation_result, bool expect_response) {
   EXPECT_CALL(header_validator_factory_, createServerHeaderValidator(codec_->protocol_, _))
-      .WillOnce(InvokeWithoutArgs([validation_result, transformation_result, expect_response]() {
+      .WillOnce([validation_result, transformation_result, expect_response]() {
         auto header_validator = std::make_unique<testing::StrictMock<MockServerHeaderValidator>>();
-        EXPECT_CALL(*header_validator, validateRequestHeaders(_)).WillOnce(InvokeWithoutArgs([]() {
+        EXPECT_CALL(*header_validator, validateRequestHeaders(_)).WillOnce([]() {
           return HeaderValidator::ValidationResult::success();
-        }));
+        });
 
-        EXPECT_CALL(*header_validator, transformRequestHeaders(_)).WillOnce(InvokeWithoutArgs([]() {
+        EXPECT_CALL(*header_validator, transformRequestHeaders(_)).WillOnce([]() {
           return ServerHeaderValidator::RequestHeadersTransformationResult::success();
-        }));
+        });
 
-        EXPECT_CALL(*header_validator, validateRequestTrailers(_))
-            .WillOnce(InvokeWithoutArgs([validation_result]() { return validation_result; }));
+        EXPECT_CALL(*header_validator, validateRequestTrailers(_)).WillOnce([validation_result]() {
+          return validation_result;
+        });
         if (validation_result.ok()) {
           EXPECT_CALL(*header_validator, transformRequestTrailers(_))
-              .WillOnce(
-                  InvokeWithoutArgs([transformation_result]() { return transformation_result; }));
+              .WillOnce([transformation_result]() { return transformation_result; });
         }
         if (expect_response) {
-          EXPECT_CALL(*header_validator, transformResponseHeaders(_))
-              .WillOnce(InvokeWithoutArgs([]() {
-                return ServerHeaderValidator::ResponseHeadersTransformationResult::success();
-              }));
+          EXPECT_CALL(*header_validator, transformResponseHeaders(_)).WillOnce([]() {
+            return ServerHeaderValidator::ResponseHeadersTransformationResult::success();
+          });
         }
         return header_validator;
-      }));
+      });
 }
 
 Event::MockSchedulableCallback*
@@ -556,12 +563,12 @@ HttpConnectionManagerImplMixin::enableStreamsPerIoLimit(uint32_t limit) {
   // Expect HCM to create and set schedulable callback
   auto* deferred_request_callback =
       new Event::MockSchedulableCallback(&filter_callbacks_.connection_.dispatcher_);
-  EXPECT_CALL(*deferred_request_callback, enabled())
-      .WillRepeatedly(
-          Invoke([deferred_request_callback]() { return deferred_request_callback->enabled_; }));
+  EXPECT_CALL(*deferred_request_callback, enabled()).WillRepeatedly([deferred_request_callback]() {
+    return deferred_request_callback->enabled_;
+  });
   EXPECT_CALL(*deferred_request_callback, scheduleCallbackNextIteration())
       .WillRepeatedly(
-          Invoke([deferred_request_callback]() { deferred_request_callback->enabled_ = true; }));
+          [deferred_request_callback]() { deferred_request_callback->enabled_ = true; });
 
   return deferred_request_callback;
 }

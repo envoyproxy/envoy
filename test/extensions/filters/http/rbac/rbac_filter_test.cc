@@ -11,20 +11,18 @@
 #include "source/extensions/filters/common/rbac/utility.h"
 #include "source/extensions/filters/http/rbac/rbac_filter.h"
 
+#include "test/extensions/filters/common/rbac/extension_input.h"
 #include "test/extensions/filters/common/rbac/mocks.h"
 #include "test/extensions/filters/http/rbac/mocks.h"
 #include "test/mocks/http/mocks.h"
 #include "test/mocks/network/mocks.h"
-#include "test/mocks/server/factory_context.h"
+#include "test/mocks/server/server_factory_context.h"
+#include "test/test_common/struct_matchers.h"
+#include "test/test_common/test_runtime.h"
 
+#include "absl/strings/str_cat.h"
+#include "gmock/gmock.h"
 #include "xds/type/matcher/v3/matcher.pb.h"
-
-using testing::_;
-using testing::Invoke;
-using testing::NiceMock;
-using testing::Return;
-using testing::ReturnPointee;
-using testing::ReturnRef;
 
 namespace Envoy {
 namespace Extensions {
@@ -32,12 +30,24 @@ namespace HttpFilters {
 namespace RBACFilter {
 namespace {
 
+using ::testing::_;
+using ::testing::Contains;
+using ::testing::ElementsAre;
+using ::testing::IsSupersetOf;
+using ::testing::Key;
+using ::testing::NiceMock;
+using ::testing::Pair;
+using ::testing::Return;
+using ::testing::ReturnPointee;
+using ::testing::ReturnRef;
+using ::testing::UnorderedElementsAre;
+
 enum class LogResult { Yes, No, Undecided };
 
 class RoleBasedAccessControlFilterTest : public testing::Test {
 public:
-  void setupPolicy(envoy::config::rbac::v3::RBAC::Action action,
-                   std::string rules_stat_prefix = "") {
+  void setupPolicy(envoy::config::rbac::v3::RBAC::Action action, std::string rules_stat_prefix = "",
+                   std::string stats_prefix = "test") {
     envoy::extensions::filters::http::rbac::v3::RBAC config;
 
     envoy::config::rbac::v3::Policy policy;
@@ -61,7 +71,7 @@ public:
     config.set_shadow_rules_stat_prefix("shadow_rules_prefix_");
 
     setupConfig(std::make_shared<RoleBasedAccessControlFilterConfig>(
-        config, "test", *stats_store_.rootScope(), context_,
+        config, stats_prefix, *stats_store_.rootScope(), context_,
         ProtobufMessage::getStrictValidationVisitor()));
   }
 
@@ -248,6 +258,24 @@ on_no_match:
         ProtobufMessage::getStrictValidationVisitor()));
   }
 
+  void setupExtensionInputMatcher(absl::string_view input_value) {
+    Filters::Common::RBAC::TestExtensionInputFactory input_factory(
+        Envoy::Matcher::DataInputStage::RequestHeaders);
+    envoy::extensions::filters::http::rbac::v3::RBAC config;
+    *config.mutable_matcher() = Filters::Common::RBAC::extensionInputMatcher(input_value);
+    setupConfig(std::make_shared<RoleBasedAccessControlFilterConfig>(
+        config, "test", *stats_store_.rootScope(), context_,
+        ProtobufMessage::getStrictValidationVisitor()));
+  }
+
+  RoleBasedAccessControlFilterConfigSharedPtr configFromYaml(const std::string& yaml) {
+    envoy::extensions::filters::http::rbac::v3::RBAC config;
+    TestUtility::loadFromYaml(yaml, config);
+    return std::make_shared<RoleBasedAccessControlFilterConfig>(
+        config, "test", *stats_store_.rootScope(), context_,
+        ProtobufMessage::getStrictValidationVisitor());
+  }
+
   void setupConfig(RoleBasedAccessControlFilterConfigSharedPtr config) {
     config_ = config;
     filter_ = std::make_unique<RoleBasedAccessControlFilter>(config_);
@@ -282,7 +310,7 @@ on_no_match:
   void setLocalAddressWithNetworkNamespace(const std::string& network_namespace_path,
                                            uint16_t port = 123) {
     address_ = std::make_shared<Network::Address::Ipv4Instance>(
-        "127.0.0.1", port, nullptr, absl::make_optional(std::string(network_namespace_path)));
+        "127.0.0.1", port, nullptr, std::make_optional(std::string(network_namespace_path)));
 
     req_info_.downstream_connection_info_provider_->setLocalAddress(address_);
     ON_CALL(connection_.stream_info_, downstreamAddressProvider())
@@ -291,12 +319,12 @@ on_no_match:
 
   void checkAccessLogMetadata(LogResult expected) {
     if (expected != LogResult::Undecided) {
-      auto filter_meta = req_info_.dynamicMetadata().filter_metadata().at(
-          Filters::Common::RBAC::DynamicMetadataKeysSingleton::get().CommonNamespace);
-      EXPECT_EQ(expected == LogResult::Yes,
-                filter_meta.fields()
-                    .at(Filters::Common::RBAC::DynamicMetadataKeysSingleton::get().AccessLogKey)
-                    .bool_value());
+      EXPECT_THAT(
+          req_info_.dynamicMetadata().filter_metadata(),
+          Contains(Pair(Filters::Common::RBAC::DynamicMetadataKeysSingleton::get().CommonNamespace,
+                        HasStructFields(Contains(IsStructBool(
+                            Filters::Common::RBAC::DynamicMetadataKeysSingleton::get().AccessLogKey,
+                            expected == LogResult::Yes))))));
     } else {
       EXPECT_EQ(req_info_.dynamicMetadata().filter_metadata().end(),
                 req_info_.dynamicMetadata().filter_metadata().find(
@@ -305,24 +333,18 @@ on_no_match:
   }
 
   void setMetadata() {
-    ON_CALL(req_info_, setDynamicMetadata("envoy.filters.http.rbac", _))
-        .WillByDefault(Invoke([this](const std::string&, const Protobuf::Struct& obj) {
-          req_info_.metadata_.mutable_filter_metadata()->insert(
-              Protobuf::MapPair<std::string, Protobuf::Struct>("envoy.filters.http.rbac", obj));
-        }));
-
     ON_CALL(req_info_,
             setDynamicMetadata(
                 Filters::Common::RBAC::DynamicMetadataKeysSingleton::get().CommonNamespace, _))
-        .WillByDefault(Invoke([this](const std::string&, const Protobuf::Struct& obj) {
+        .WillByDefault([this](const std::string&, const Protobuf::Struct& obj) {
           req_info_.metadata_.mutable_filter_metadata()->insert(
               Protobuf::MapPair<std::string, Protobuf::Struct>(
                   Filters::Common::RBAC::DynamicMetadataKeysSingleton::get().CommonNamespace, obj));
-        }));
+        });
   }
 
   NiceMock<Http::MockStreamDecoderFilterCallbacks> callbacks_;
-  NiceMock<Network::MockConnection> connection_{};
+  NiceMock<Network::MockConnection> connection_;
   NiceMock<Envoy::StreamInfo::MockStreamInfo> req_info_;
   Stats::TestUtil::TestStore stats_store_;
   NiceMock<Server::Configuration::MockServerFactoryContext> context_;
@@ -366,16 +388,13 @@ TEST_F(RoleBasedAccessControlFilterTest, AllowedDynamicMetadataStats) {
   setMetadata();
 
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers_, false));
-  Http::MetadataMap metadata_map{{"metadata", "metadata"}};
 
-  auto filter_meta = req_info_.dynamicMetadata().filter_metadata().at("envoy.filters.http.rbac");
-  ASSERT_TRUE(filter_meta.fields().contains("rules_stat_prefix_enforced_engine_result"));
-  EXPECT_EQ("allowed",
-            filter_meta.fields().at("rules_stat_prefix_enforced_engine_result").string_value());
-  ASSERT_TRUE(filter_meta.fields().contains("rules_stat_prefix_enforced_effective_policy_id"));
-  EXPECT_EQ(
-      "foo",
-      filter_meta.fields().at("rules_stat_prefix_enforced_effective_policy_id").string_value());
+  EXPECT_THAT(req_info_.dynamicMetadata().filter_metadata(),
+              Contains(Pair(
+                  "envoy.filters.http.rbac",
+                  HasStructFields(IsSupersetOf(StructMatchers(
+                      IsStructString("rules_stat_prefix_enforced_engine_result", "allowed"),
+                      IsStructString("rules_stat_prefix_enforced_effective_policy_id", "foo")))))));
 }
 
 TEST_F(RoleBasedAccessControlFilterTest, DeniedDynamicMetadataStats) {
@@ -385,17 +404,13 @@ TEST_F(RoleBasedAccessControlFilterTest, DeniedDynamicMetadataStats) {
   setMetadata();
 
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers_, false));
-  Http::MetadataMap metadata_map{{"metadata", "metadata"}};
 
-  ASSERT_TRUE(req_info_.dynamicMetadata().filter_metadata().contains("envoy.filters.http.rbac"));
-  auto filter_meta = req_info_.dynamicMetadata().filter_metadata().at("envoy.filters.http.rbac");
-  ASSERT_TRUE(filter_meta.fields().contains("rules_stat_prefix_enforced_engine_result"));
-  EXPECT_EQ("denied",
-            filter_meta.fields().at("rules_stat_prefix_enforced_engine_result").string_value());
-  ASSERT_TRUE(filter_meta.fields().contains("rules_stat_prefix_enforced_effective_policy_id"));
-  EXPECT_EQ(
-      "foo",
-      filter_meta.fields().at("rules_stat_prefix_enforced_effective_policy_id").string_value());
+  EXPECT_THAT(req_info_.dynamicMetadata().filter_metadata(),
+              Contains(Pair(
+                  "envoy.filters.http.rbac",
+                  HasStructFields(IsSupersetOf(StructMatchers(
+                      IsStructString("rules_stat_prefix_enforced_engine_result", "denied"),
+                      IsStructString("rules_stat_prefix_enforced_effective_policy_id", "foo")))))));
 }
 
 // Make sure dynamic metadata is written in the case that there's a shadow engine but no enforced
@@ -421,17 +436,14 @@ TEST_F(RoleBasedAccessControlFilterTest, ShadowOnlyDynamicMetadataStats) {
 
   // Defaults to allow when there's no engine to enforce.
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers_, false));
-  Http::MetadataMap metadata_map{{"metadata", "metadata"}};
 
-  ASSERT_TRUE(req_info_.dynamicMetadata().filter_metadata().contains("envoy.filters.http.rbac"));
-  auto filter_meta = req_info_.dynamicMetadata().filter_metadata().at("envoy.filters.http.rbac");
-  ASSERT_TRUE(filter_meta.fields().contains("shadow_rules_prefix_shadow_engine_result"));
-  EXPECT_EQ("denied",
-            filter_meta.fields().at("shadow_rules_prefix_shadow_engine_result").string_value());
-  ASSERT_TRUE(filter_meta.fields().contains("shadow_rules_prefix_shadow_effective_policy_id"));
-  EXPECT_EQ(
-      "shadow_rule",
-      filter_meta.fields().at("shadow_rules_prefix_shadow_effective_policy_id").string_value());
+  EXPECT_THAT(
+      req_info_.dynamicMetadata().filter_metadata(),
+      Contains(Pair(
+          "envoy.filters.http.rbac",
+          HasStructFields(UnorderedElementsAre(
+              IsStructString("shadow_rules_prefix_shadow_engine_result", "denied"),
+              IsStructString("shadow_rules_prefix_shadow_effective_policy_id", "shadow_rule"))))));
 }
 
 // Make sure dynamic metadata is written in the case that there's an enforced engine but no shadow
@@ -459,17 +471,14 @@ TEST_F(RoleBasedAccessControlFilterTest, EnforcedOnlyDynamicMetadataStats) {
 
   // Defaults to allow when there's no engine to enforce.
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers_, false));
-  Http::MetadataMap metadata_map{{"metadata", "metadata"}};
 
-  ASSERT_TRUE(req_info_.dynamicMetadata().filter_metadata().contains("envoy.filters.http.rbac"));
-  auto filter_meta = req_info_.dynamicMetadata().filter_metadata().at("envoy.filters.http.rbac");
-  ASSERT_TRUE(filter_meta.fields().contains("rules_stat_prefix_enforced_engine_result"));
-  EXPECT_EQ("denied",
-            filter_meta.fields().at("rules_stat_prefix_enforced_engine_result").string_value());
-  ASSERT_TRUE(filter_meta.fields().contains("rules_stat_prefix_enforced_effective_policy_id"));
-  EXPECT_EQ(
-      "enforced_policy",
-      filter_meta.fields().at("rules_stat_prefix_enforced_effective_policy_id").string_value());
+  EXPECT_THAT(
+      req_info_.dynamicMetadata().filter_metadata(),
+      Contains(Pair("envoy.filters.http.rbac",
+                    HasStructFields(UnorderedElementsAre(
+                        IsStructString("rules_stat_prefix_enforced_engine_result", "denied"),
+                        IsStructString("rules_stat_prefix_enforced_effective_policy_id",
+                                       "enforced_policy"))))));
 }
 
 // Dynamic metadata metrics should only be written if there's a shadow engine and / or there's an
@@ -485,9 +494,355 @@ TEST_F(RoleBasedAccessControlFilterTest, NoEnginesNoDynamicMetadataStats) {
 
   // Defaults to allow when there's no engine to enforce.
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers_, false));
-  Http::MetadataMap metadata_map{{"metadata", "metadata"}};
 
   ASSERT_FALSE(req_info_.dynamicMetadata().filter_metadata().contains("envoy.filters.http.rbac"));
+}
+
+// The route's most specific config is resolved once per request, here with both engines and a
+// route config that carries both.
+TEST_F(RoleBasedAccessControlFilterTest, RouteConfigResolvedOnceWhenAllowed) {
+  setupPolicy(envoy::config::rbac::v3::RBAC::ALLOW);
+  setDestinationPort(123);
+
+  envoy::extensions::filters::http::rbac::v3::RBACPerRoute per_route;
+  TestUtility::loadFromYaml(R"EOF(
+rbac:
+  rules_stat_prefix: route_rules_
+  rules:
+    action: ALLOW
+    policies:
+      route_policy:
+        permissions: [{any: true}]
+        principals: [{any: true}]
+  shadow_rules:
+    action: ALLOW
+    policies:
+      route_shadow_policy:
+        permissions: [{any: true}]
+        principals: [{any: true}]
+)EOF",
+                            per_route);
+  RoleBasedAccessControlRouteSpecificFilterConfig route_config(
+      per_route, context_, ProtobufMessage::getStrictValidationVisitor());
+  EXPECT_CALL(callbacks_, mostSpecificPerFilterConfig()).WillOnce(Return(&route_config));
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers_, false));
+  EXPECT_EQ(1U, config_->stats().allowed_.value());
+  EXPECT_EQ(1U, config_->stats().shadow_allowed_.value());
+}
+
+// The same holds on the denial path, where the filter also sends a local reply.
+TEST_F(RoleBasedAccessControlFilterTest, RouteConfigResolvedOnceWhenDenied) {
+  setupPolicy(envoy::config::rbac::v3::RBAC::ALLOW);
+  setDestinationPort(456);
+
+  EXPECT_CALL(callbacks_, mostSpecificPerFilterConfig());
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers_, true));
+  EXPECT_EQ(1U, config_->stats().denied_.value());
+  EXPECT_EQ(1U, config_->stats().shadow_allowed_.value());
+}
+
+// A listener config writes exactly the four fields its two stat prefixes name.
+TEST_F(RoleBasedAccessControlFilterTest, ListenerConfigWritesExactDynamicMetadataFields) {
+  setupPolicy(envoy::config::rbac::v3::RBAC::ALLOW, "rules_stat_prefix_");
+  setDestinationPort(123);
+  setRequestedServerName("xyz.cncf.io");
+  // The fields go straight into the stream's metadata, with no Struct to merge.
+  EXPECT_CALL(req_info_, setDynamicMetadata("envoy.filters.http.rbac", _)).Times(0);
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers_, false));
+
+  EXPECT_THAT(req_info_.dynamicMetadata().filter_metadata(),
+              ElementsAre(Pair(
+                  "envoy.filters.http.rbac",
+                  HasStructFields(UnorderedElementsAre(
+                      IsStructString("rules_stat_prefix_enforced_engine_result", "allowed"),
+                      IsStructString("rules_stat_prefix_enforced_effective_policy_id", "foo"),
+                      IsStructString("shadow_rules_prefix_shadow_engine_result", "allowed"),
+                      IsStructString("shadow_rules_prefix_shadow_effective_policy_id", "bar"))))));
+}
+
+// A route config that overrides only the rules stat prefix renames the enforced fields, while the
+// shadow fields keep the listener's shadow stat prefix.
+TEST_F(RoleBasedAccessControlFilterTest, RouteConfigRulesStatPrefixOverridesOnlyEnforcedFields) {
+  setupPolicy(envoy::config::rbac::v3::RBAC::ALLOW, "listener_rules_");
+  setDestinationPort(123);
+
+  envoy::extensions::filters::http::rbac::v3::RBACPerRoute per_route;
+  TestUtility::loadFromYaml(R"EOF(
+rbac:
+  rules_stat_prefix: route_rules_
+  rules:
+    action: ALLOW
+    policies:
+      route_policy:
+        permissions: [{any: true}]
+        principals: [{any: true}]
+  shadow_rules:
+    action: DENY
+    policies:
+      route_shadow_policy:
+        permissions: [{any: true}]
+        principals: [{any: true}]
+)EOF",
+                            per_route);
+  RoleBasedAccessControlRouteSpecificFilterConfig route_config(
+      per_route, context_, ProtobufMessage::getStrictValidationVisitor());
+  EXPECT_CALL(callbacks_, mostSpecificPerFilterConfig()).WillRepeatedly(Return(&route_config));
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers_, false));
+
+  EXPECT_THAT(req_info_.dynamicMetadata().filter_metadata(),
+              ElementsAre(Pair(
+                  "envoy.filters.http.rbac",
+                  HasStructFields(UnorderedElementsAre(
+                      IsStructString("route_rules_enforced_engine_result", "allowed"),
+                      IsStructString("route_rules_enforced_effective_policy_id", "route_policy"),
+                      IsStructString("shadow_rules_prefix_shadow_engine_result", "denied"),
+                      IsStructString("shadow_rules_prefix_shadow_effective_policy_id",
+                                     "route_shadow_policy"))))));
+}
+
+// Each engine's field names come from the route config when the route sets that engine's stat
+// prefix, and from the listener config otherwise.
+TEST_F(RoleBasedAccessControlFilterTest, RouteStatPrefixesPickFieldNamesPerEngine) {
+  setupPolicy(envoy::config::rbac::v3::RBAC::ALLOW, "listener_rules_");
+  setDestinationPort(123);
+  setRequestedServerName("xyz.cncf.io");
+
+  const auto route_config = [this](absl::string_view prefixes) {
+    envoy::extensions::filters::http::rbac::v3::RBACPerRoute per_route;
+    TestUtility::loadFromYaml(absl::StrCat(R"EOF(
+rbac:
+  rules:
+    action: ALLOW
+    policies:
+      route_policy:
+        permissions: [{any: true}]
+        principals: [{any: true}]
+  shadow_rules:
+    action: ALLOW
+    policies:
+      route_shadow_policy:
+        permissions: [{any: true}]
+        principals: [{any: true}]
+)EOF",
+                                           prefixes),
+                              per_route);
+    return std::make_unique<RoleBasedAccessControlRouteSpecificFilterConfig>(
+        per_route, context_, ProtobufMessage::getStrictValidationVisitor());
+  };
+  const auto no_prefix = route_config("");
+  const auto rules_prefix = route_config("  rules_stat_prefix: route_rules_\n");
+  const auto shadow_prefix = route_config("  shadow_rules_stat_prefix: route_shadow_\n");
+
+  const auto expect_fields = [this](const RoleBasedAccessControlRouteSpecificFilterConfig* route,
+                                    const std::string& enforced_prefix,
+                                    const std::string& enforced_policy,
+                                    const std::string& shadow_prefix,
+                                    const std::string& shadow_policy) {
+    req_info_.metadata_.Clear();
+    ON_CALL(callbacks_, mostSpecificPerFilterConfig()).WillByDefault(Return(route));
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers_, false));
+    EXPECT_THAT(
+        req_info_.dynamicMetadata().filter_metadata(),
+        ElementsAre(Pair(
+            "envoy.filters.http.rbac",
+            HasStructFields(UnorderedElementsAre(
+                IsStructString(enforced_prefix + "enforced_engine_result", "allowed"),
+                IsStructString(enforced_prefix + "enforced_effective_policy_id", enforced_policy),
+                IsStructString(shadow_prefix + "shadow_engine_result", "allowed"),
+                IsStructString(shadow_prefix + "shadow_effective_policy_id", shadow_policy))))));
+  };
+  expect_fields(nullptr, "listener_rules_", "foo", "shadow_rules_prefix_", "bar");
+  expect_fields(no_prefix.get(), "listener_rules_", "route_policy", "shadow_rules_prefix_",
+                "route_shadow_policy");
+  expect_fields(rules_prefix.get(), "route_rules_", "route_policy", "shadow_rules_prefix_",
+                "route_shadow_policy");
+  expect_fields(shadow_prefix.get(), "listener_rules_", "route_policy", "route_shadow_",
+                "route_shadow_policy");
+}
+
+// A denial under a route config that sets both stat prefixes writes only the route's field names,
+// and none under the filter config's prefixes.
+TEST_F(RoleBasedAccessControlFilterTest, DeniedUnderRouteStatPrefixesWritesOnlyRouteFields) {
+  setupPolicy(envoy::config::rbac::v3::RBAC::ALLOW, "listener_rules_");
+  setDestinationPort(123);
+
+  envoy::extensions::filters::http::rbac::v3::RBACPerRoute per_route;
+  TestUtility::loadFromYaml(R"EOF(
+rbac:
+  rules_stat_prefix: route_rules_
+  shadow_rules_stat_prefix: route_shadow_
+  rules:
+    action: DENY
+    policies:
+      route_deny:
+        permissions: [{any: true}]
+        principals: [{any: true}]
+  shadow_rules:
+    action: ALLOW
+    policies:
+      route_shadow_allow:
+        permissions: [{any: true}]
+        principals: [{any: true}]
+)EOF",
+                            per_route);
+  RoleBasedAccessControlRouteSpecificFilterConfig route_config(
+      per_route, context_, ProtobufMessage::getStrictValidationVisitor());
+  EXPECT_CALL(callbacks_, mostSpecificPerFilterConfig()).WillRepeatedly(Return(&route_config));
+  EXPECT_CALL(callbacks_, sendLocalReply(Http::Code::Forbidden, "RBAC: access denied", _, _,
+                                         "rbac_access_denied_matched_policy[route_deny]"));
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers_, false));
+
+  EXPECT_THAT(
+      req_info_.dynamicMetadata().filter_metadata(),
+      ElementsAre(Pair(
+          "envoy.filters.http.rbac",
+          HasStructFields(UnorderedElementsAre(
+              IsStructString("route_rules_enforced_engine_result", "denied"),
+              IsStructString("route_rules_enforced_effective_policy_id", "route_deny"),
+              IsStructString("route_shadow_shadow_engine_result", "allowed"),
+              IsStructString("route_shadow_shadow_effective_policy_id", "route_shadow_allow"))))));
+}
+
+// An RBACPerRoute without `rbac` turns the filter off for the route, so neither engine runs and no
+// dynamic metadata is written.
+TEST_F(RoleBasedAccessControlFilterTest, RouteConfigWithoutRbacWritesNoDynamicMetadata) {
+  setupPolicy(envoy::config::rbac::v3::RBAC::DENY);
+  setDestinationPort(123);
+
+  RoleBasedAccessControlRouteSpecificFilterConfig route_config(
+      envoy::extensions::filters::http::rbac::v3::RBACPerRoute{}, context_,
+      ProtobufMessage::getStrictValidationVisitor());
+  EXPECT_CALL(callbacks_, mostSpecificPerFilterConfig()).WillRepeatedly(Return(&route_config));
+  EXPECT_CALL(callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers_, false));
+
+  EXPECT_EQ(0U, config_->stats().allowed_.value());
+  EXPECT_EQ(0U, config_->stats().denied_.value());
+  EXPECT_EQ(0U, config_->stats().shadow_allowed_.value());
+  EXPECT_EQ(0U, config_->stats().shadow_denied_.value());
+  EXPECT_TRUE(req_info_.dynamicMetadata().filter_metadata().empty());
+}
+
+// A denial writes the results after sendLocalReply() returns, so nothing sendLocalReply() runs
+// sees a field of this filter.
+TEST_F(RoleBasedAccessControlFilterTest, DeniedRequestWritesDynamicMetadataAfterLocalReply) {
+  setupPolicy(envoy::config::rbac::v3::RBAC::DENY, "rules_stat_prefix_");
+  setDestinationPort(123);
+  EXPECT_CALL(req_info_, setDynamicMetadata("envoy.filters.http.rbac", _)).Times(0);
+
+  EXPECT_CALL(callbacks_, sendLocalReply(Http::Code::Forbidden, "RBAC: access denied", _, _,
+                                         "rbac_access_denied_matched_policy[foo]"))
+      .WillOnce([this] {
+        EXPECT_FALSE(
+            req_info_.dynamicMetadata().filter_metadata().contains("envoy.filters.http.rbac"));
+      });
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers_, false));
+
+  EXPECT_EQ(1U, config_->stats().denied_.value());
+  EXPECT_EQ(1U, config_->stats().shadow_allowed_.value());
+  EXPECT_THAT(req_info_.dynamicMetadata().filter_metadata(),
+              ElementsAre(Pair(
+                  "envoy.filters.http.rbac",
+                  HasStructFields(UnorderedElementsAre(
+                      IsStructString("rules_stat_prefix_enforced_engine_result", "denied"),
+                      IsStructString("rules_stat_prefix_enforced_effective_policy_id", "foo"),
+                      IsStructString("shadow_rules_prefix_shadow_engine_result", "allowed"))))));
+}
+
+// The enforced engine matches on the dynamic metadata that earlier filters wrote, and never on the
+// shadow result of its own filter. A second filter with the same config sees the first one's.
+TEST_F(RoleBasedAccessControlFilterTest, EnforcedEngineSeesOnlyEarlierFiltersResults) {
+  const std::string yaml = R"EOF(
+rules:
+  action: DENY
+  policies:
+    shadow_denied_before:
+      permissions:
+      - metadata:
+          filter: envoy.filters.http.rbac
+          path:
+          - key: shadow_engine_result
+          value:
+            string_match:
+              exact: denied
+      principals: [{any: true}]
+shadow_rules:
+  action: ALLOW
+  policies:
+    never:
+      permissions: [{not_rule: {any: true}}]
+      principals: [{any: true}]
+)EOF";
+  setupConfig(configFromYaml(yaml));
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers_, false));
+  EXPECT_EQ(1U, config_->stats().allowed_.value());
+  EXPECT_EQ(1U, config_->stats().shadow_denied_.value());
+
+  RoleBasedAccessControlFilter second_filter(configFromYaml(yaml));
+  second_filter.setDecoderFilterCallbacks(callbacks_);
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, second_filter.decodeHeaders(headers_, false));
+  EXPECT_EQ(1U, config_->stats().denied_.value());
+
+  EXPECT_THAT(
+      req_info_.dynamicMetadata().filter_metadata(),
+      ElementsAre(Pair("envoy.filters.http.rbac",
+                       HasStructFields(UnorderedElementsAre(
+                           IsStructString("enforced_engine_result", "denied"),
+                           IsStructString("enforced_effective_policy_id", "shadow_denied_before"),
+                           IsStructString("shadow_engine_result", "denied"))))));
+}
+
+// Two filters with no stat prefixes write the same field names in one namespace. The second one
+// replaces each field it writes and keeps every field it does not write.
+TEST_F(RoleBasedAccessControlFilterTest, TwoFiltersOverwriteSharedFieldsPerField) {
+  setupConfig(configFromYaml(R"EOF(
+rules:
+  action: ALLOW
+  policies:
+    first_policy:
+      permissions: [{any: true}]
+      principals: [{any: true}]
+shadow_rules:
+  action: DENY
+  policies:
+    first_shadow_policy:
+      permissions: [{any: true}]
+      principals: [{any: true}]
+)EOF"));
+  RoleBasedAccessControlFilter second_filter(configFromYaml(R"EOF(
+rules:
+  action: DENY
+  policies:
+    second_policy:
+      permissions: [{header: {name: ":method", string_match: {exact: TRACE}}}]
+      principals: [{any: true}]
+shadow_rules:
+  action: DENY
+  policies:
+    second_shadow_policy:
+      permissions: [{header: {name: ":method", string_match: {exact: TRACE}}}]
+      principals: [{any: true}]
+)EOF"));
+  second_filter.setDecoderFilterCallbacks(callbacks_);
+
+  Http::TestRequestHeaderMapImpl headers{{":method", "GET"}, {":path", "/"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, second_filter.decodeHeaders(headers, false));
+
+  EXPECT_THAT(
+      req_info_.dynamicMetadata().filter_metadata(),
+      ElementsAre(Pair("envoy.filters.http.rbac",
+                       HasStructFields(UnorderedElementsAre(
+                           IsStructString("enforced_engine_result", "allowed"),
+                           IsStructString("enforced_effective_policy_id", "first_policy"),
+                           IsStructString("shadow_engine_result", "allowed"),
+                           IsStructString("shadow_effective_policy_id", "first_shadow_policy"))))));
 }
 
 TEST_F(RoleBasedAccessControlFilterTest, RequestedServerName) {
@@ -513,6 +868,75 @@ TEST_F(RoleBasedAccessControlFilterTest, RequestedServerName) {
   EXPECT_EQ(Http::FilterTrailersStatus::Continue, filter_->decodeTrailers(trailers_));
 
   checkAccessLogMetadata(LogResult::Undecided);
+}
+
+TEST_F(RoleBasedAccessControlFilterTest, RequestedServerNameNonUtf8) {
+  setupPolicy(envoy::config::rbac::v3::RBAC::ALLOW);
+
+  setDestinationPort(999);
+  // By default safe_regex matches non UTF-8 characters
+  setRequestedServerName("w\xFEw.cncf.io");
+  setMetadata();
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers_, false));
+  EXPECT_EQ(1U, config_->stats().allowed_.value());
+  EXPECT_EQ(0U, config_->stats().denied_.value());
+  EXPECT_EQ(0U, config_->stats().shadow_allowed_.value());
+  EXPECT_EQ(1U, config_->stats().shadow_denied_.value());
+  EXPECT_EQ("test.rbac.allowed", config_->stats().allowed_.name());
+  EXPECT_EQ("test.rbac.denied", config_->stats().denied_.name());
+  EXPECT_EQ("test.rbac.shadow_rules_prefix_.shadow_allowed",
+            config_->stats().shadow_allowed_.name());
+  EXPECT_EQ("test.rbac.shadow_rules_prefix_.shadow_denied", config_->stats().shadow_denied_.name());
+
+  Buffer::OwnedImpl data("");
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(data, false));
+  EXPECT_EQ(Http::FilterTrailersStatus::Continue, filter_->decodeTrailers(trailers_));
+
+  checkAccessLogMetadata(LogResult::Undecided);
+}
+
+TEST_F(RoleBasedAccessControlFilterTest, RequestedServerNameUtf8InUtf8Mode) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.re2_use_latin1_mode", "false"}});
+  setupPolicy(envoy::config::rbac::v3::RBAC::ALLOW);
+
+  setDestinationPort(999);
+  // By default safe_regex matches non UTF-8 characters
+  setRequestedServerName("w\uc38bw.cncf.io");
+  setMetadata();
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers_, false));
+  EXPECT_EQ(1U, config_->stats().allowed_.value());
+  EXPECT_EQ(0U, config_->stats().denied_.value());
+  EXPECT_EQ(0U, config_->stats().shadow_allowed_.value());
+  EXPECT_EQ(1U, config_->stats().shadow_denied_.value());
+  EXPECT_EQ("test.rbac.allowed", config_->stats().allowed_.name());
+  EXPECT_EQ("test.rbac.denied", config_->stats().denied_.name());
+  EXPECT_EQ("test.rbac.shadow_rules_prefix_.shadow_allowed",
+            config_->stats().shadow_allowed_.name());
+  EXPECT_EQ("test.rbac.shadow_rules_prefix_.shadow_denied", config_->stats().shadow_denied_.name());
+
+  Buffer::OwnedImpl data("");
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(data, false));
+  EXPECT_EQ(Http::FilterTrailersStatus::Continue, filter_->decodeTrailers(trailers_));
+
+  checkAccessLogMetadata(LogResult::Undecided);
+}
+
+TEST_F(RoleBasedAccessControlFilterTest, RequestedServerNameNonUtf8InUtf8Mode) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.re2_use_latin1_mode", "false"}});
+  setupPolicy(envoy::config::rbac::v3::RBAC::ALLOW);
+
+  setDestinationPort(999);
+  // By default safe_regex matches non UTF-8 characters
+  setRequestedServerName("w\xFEw.cncf.io");
+  setMetadata();
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers_, false));
+  EXPECT_EQ(0U, config_->stats().allowed_.value());
+  EXPECT_EQ(1U, config_->stats().denied_.value());
 }
 
 TEST_F(RoleBasedAccessControlFilterTest, Path) {
@@ -554,12 +978,12 @@ TEST_F(RoleBasedAccessControlFilterTest, Denied) {
             config_->stats().shadow_allowed_.name());
   EXPECT_EQ("test.rbac.shadow_rules_prefix_.shadow_denied", config_->stats().shadow_denied_.name());
 
-  auto filter_meta = req_info_.dynamicMetadata().filter_metadata().at("envoy.filters.http.rbac");
-  EXPECT_EQ("allowed",
-            filter_meta.fields().at("shadow_rules_prefix_shadow_engine_result").string_value());
-  EXPECT_EQ(
-      "bar",
-      filter_meta.fields().at("shadow_rules_prefix_shadow_effective_policy_id").string_value());
+  EXPECT_THAT(req_info_.dynamicMetadata().filter_metadata(),
+              Contains(Pair(
+                  "envoy.filters.http.rbac",
+                  HasStructFields(IsSupersetOf(StructMatchers(
+                      IsStructString("shadow_rules_prefix_shadow_engine_result", "allowed"),
+                      IsStructString("shadow_rules_prefix_shadow_effective_policy_id", "bar")))))));
   EXPECT_EQ("rbac_access_denied_matched_policy[none]", callbacks_.details());
   checkAccessLogMetadata(LogResult::Undecided);
 }
@@ -628,31 +1052,18 @@ TEST_F(RoleBasedAccessControlFilterTest, RouteLocalOverrideDynamicMetadataStats)
   // Filter iteration should continue since the route-specific policy is ALLOW
   // and there are enforced and shadow rules.
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers_, true));
-  ASSERT_TRUE(req_info_.dynamicMetadata().filter_metadata().contains("envoy.filters.http.rbac"));
-  auto filter_meta = req_info_.dynamicMetadata().filter_metadata().at("envoy.filters.http.rbac");
-
   // We expect the route-specific rules and prefix to be used for the enforced
   // engine and the shadow rules and prefix to be used for the shadow engine.
-  ASSERT_TRUE(filter_meta.fields().contains("override_rules_stat_prefix_enforced_engine_result"));
-  EXPECT_EQ(
-      "allowed",
-      filter_meta.fields().at("override_rules_stat_prefix_enforced_engine_result").string_value());
-  ASSERT_TRUE(
-      filter_meta.fields().contains("override_rules_stat_prefix_enforced_effective_policy_id"));
-  EXPECT_EQ("foobar", filter_meta.fields()
-                          .at("override_rules_stat_prefix_enforced_effective_policy_id")
-                          .string_value());
-
-  ASSERT_TRUE(
-      filter_meta.fields().contains("override_shadow_rules_stat_prefix_shadow_engine_result"));
-  EXPECT_EQ("allowed", filter_meta.fields()
-                           .at("override_shadow_rules_stat_prefix_shadow_engine_result")
-                           .string_value());
-  ASSERT_TRUE(filter_meta.fields().contains(
-      "override_shadow_rules_stat_prefix_shadow_effective_policy_id"));
-  EXPECT_EQ("foobar", filter_meta.fields()
-                          .at("override_shadow_rules_stat_prefix_shadow_effective_policy_id")
-                          .string_value());
+  EXPECT_THAT(
+      req_info_.dynamicMetadata().filter_metadata(),
+      Contains(Pair(
+          "envoy.filters.http.rbac",
+          HasStructFields(UnorderedElementsAre(
+              IsStructString("override_rules_stat_prefix_enforced_engine_result", "allowed"),
+              IsStructString("override_rules_stat_prefix_enforced_effective_policy_id", "foobar"),
+              IsStructString("override_shadow_rules_stat_prefix_shadow_engine_result", "allowed"),
+              IsStructString("override_shadow_rules_stat_prefix_shadow_effective_policy_id",
+                             "foobar"))))));
 }
 
 TEST_F(RoleBasedAccessControlFilterTest, NoRouteLocalOverrideDynamicMetadataStatsEmpty) {
@@ -694,25 +1105,16 @@ TEST_F(RoleBasedAccessControlFilterTest, NoRouteLocalOverrideDynamicMetadataStat
   // Filter iteration should continue since the route-specific policy is ALLOW and there are
   // enforced and shadow rules.
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers_, true));
-  ASSERT_TRUE(req_info_.dynamicMetadata().filter_metadata().contains("envoy.filters.http.rbac"));
-  auto filter_meta = req_info_.dynamicMetadata().filter_metadata().at("envoy.filters.http.rbac");
-
   // We expect the base rules and prefix to be used since no route-specific stat was set up.
-  ASSERT_TRUE(filter_meta.fields().contains("rules_stat_prefix_enforced_engine_result"));
-  EXPECT_EQ("allowed",
-            filter_meta.fields().at("rules_stat_prefix_enforced_engine_result").string_value());
-  ASSERT_TRUE(filter_meta.fields().contains("rules_stat_prefix_enforced_effective_policy_id"));
-  EXPECT_EQ(
-      "foobar",
-      filter_meta.fields().at("rules_stat_prefix_enforced_effective_policy_id").string_value());
-
-  ASSERT_TRUE(filter_meta.fields().contains("shadow_rules_prefix_shadow_engine_result"));
-  EXPECT_EQ("allowed",
-            filter_meta.fields().at("shadow_rules_prefix_shadow_engine_result").string_value());
-  ASSERT_TRUE(filter_meta.fields().contains("shadow_rules_prefix_shadow_effective_policy_id"));
-  EXPECT_EQ(
-      "foobar",
-      filter_meta.fields().at("shadow_rules_prefix_shadow_effective_policy_id").string_value());
+  EXPECT_THAT(
+      req_info_.dynamicMetadata().filter_metadata(),
+      Contains(
+          Pair("envoy.filters.http.rbac",
+               HasStructFields(UnorderedElementsAre(
+                   IsStructString("rules_stat_prefix_enforced_engine_result", "allowed"),
+                   IsStructString("rules_stat_prefix_enforced_effective_policy_id", "foobar"),
+                   IsStructString("shadow_rules_prefix_shadow_engine_result", "allowed"),
+                   IsStructString("shadow_rules_prefix_shadow_effective_policy_id", "foobar"))))));
 }
 
 TEST_F(RoleBasedAccessControlFilterTest, RouteLocalOverrideWithPerRuleStats) {
@@ -968,12 +1370,12 @@ TEST_F(RoleBasedAccessControlFilterTest, MatcherDenied) {
             config_->stats().shadow_allowed_.name());
   EXPECT_EQ("test.rbac.shadow_rules_prefix_.shadow_denied", config_->stats().shadow_denied_.name());
 
-  auto filter_meta = req_info_.dynamicMetadata().filter_metadata().at("envoy.filters.http.rbac");
-  EXPECT_EQ("allowed",
-            filter_meta.fields().at("shadow_rules_prefix_shadow_engine_result").string_value());
-  EXPECT_EQ(
-      "bar",
-      filter_meta.fields().at("shadow_rules_prefix_shadow_effective_policy_id").string_value());
+  EXPECT_THAT(req_info_.dynamicMetadata().filter_metadata(),
+              Contains(Pair(
+                  "envoy.filters.http.rbac",
+                  HasStructFields(IsSupersetOf(StructMatchers(
+                      IsStructString("shadow_rules_prefix_shadow_engine_result", "allowed"),
+                      IsStructString("shadow_rules_prefix_shadow_effective_policy_id", "bar")))))));
   EXPECT_EQ("rbac_access_denied_matched_policy[none]", callbacks_.details());
   checkAccessLogMetadata(LogResult::Undecided);
 }
@@ -1072,6 +1474,22 @@ on_no_match:
   EXPECT_EQ(1U, config_->stats().denied_.value());
 }
 
+TEST_F(RoleBasedAccessControlFilterTest, ExtensionInputMatcherAllowed) {
+  setupExtensionInputMatcher("foo");
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers_, false));
+  EXPECT_EQ(1U, config_->stats().allowed_.value());
+  EXPECT_EQ(0U, config_->stats().denied_.value());
+}
+
+TEST_F(RoleBasedAccessControlFilterTest, ExtensionInputMatcherDenied) {
+  setupExtensionInputMatcher("bar");
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers_, false));
+  EXPECT_EQ(0U, config_->stats().allowed_.value());
+  EXPECT_EQ(1U, config_->stats().denied_.value());
+}
+
 TEST_F(RoleBasedAccessControlFilterTest, MatcherRouteLocalOverride) {
   setupMatcher("ALLOW", "DENY");
 
@@ -1085,7 +1503,7 @@ TEST_F(RoleBasedAccessControlFilterTest, MatcherRouteLocalOverride) {
   xds::type::matcher::v3::Matcher matcher;
   auto matcher_on_no_match_action = matcher.mutable_on_no_match()->mutable_action();
   matcher_on_no_match_action->set_name("action");
-  matcher_on_no_match_action->mutable_typed_config()->PackFrom(action);
+  std::ignore = matcher_on_no_match_action->mutable_typed_config()->PackFrom(action);
   *route_config.mutable_rbac()->mutable_matcher() = matcher;
   ActionValidationVisitor validation_visitor;
   NiceMock<Filters::Common::RBAC::MockMatcherEngine> engine{route_config.rbac().matcher(), context_,
@@ -1224,8 +1642,8 @@ public:
       port_range_ = port_range;
     }
 
-    absl::optional<std::string> ip_;
-    absl::optional<envoy::type::v3::Int64Range> port_range_;
+    std::optional<std::string> ip_;
+    std::optional<envoy::type::v3::Int64Range> port_range_;
   };
 
   void upstreamIpTestsBasicPolicySetup(const std::vector<UpstreamIpPortMatcherConfig>& configs,
@@ -1253,7 +1671,7 @@ public:
 
       *matcher_ext_config->mutable_name() = "envoy.rbac.matchers.upstream.upstream_ip_port";
 
-      matcher_ext_config->mutable_typed_config()->PackFrom(matcher);
+      std::ignore = matcher_ext_config->mutable_typed_config()->PackFrom(matcher);
     }
 
     policy.add_principals()->set_any(true);
@@ -1279,7 +1697,7 @@ public:
         std::make_unique<StreamInfo::UpstreamAddress>(
             Envoy::Network::Utility::parseInternetAddressAndPortNoThrow(upstream_ips.back(),
                                                                         false)),
-        StreamInfo::FilterState::StateType::ReadOnly, StreamInfo::FilterState::LifeSpan::Request);
+        StreamInfo::FilterState::LifeSpan::Request);
   }
 };
 
@@ -1603,17 +2021,64 @@ TEST_F(RoleBasedAccessControlFilterTest, EnforcedEngineOnlyAllowsAccessMetadataT
 
   // Verify that dynamic metadata is set correctly even though there's no shadow
   // engine and the enforced engine returned Continue
-  EXPECT_TRUE(req_info_.dynamicMetadata().filter_metadata().contains("envoy.filters.http.rbac"));
+  EXPECT_THAT(
+      req_info_.dynamicMetadata().filter_metadata(),
+      Contains(Pair("envoy.filters.http.rbac",
+                    HasStructFields(UnorderedElementsAre(
+                        IsStructString("rules_stat_prefix_enforced_engine_result", "allowed"),
+                        IsStructString("rules_stat_prefix_enforced_effective_policy_id",
+                                       "enforced_only_policy"))))));
+}
 
-  // Verify the metadata contents
-  auto filter_meta = req_info_.dynamicMetadata().filter_metadata().at("envoy.filters.http.rbac");
-  ASSERT_TRUE(filter_meta.fields().contains("rules_stat_prefix_enforced_engine_result"));
-  EXPECT_EQ("allowed",
-            filter_meta.fields().at("rules_stat_prefix_enforced_engine_result").string_value());
-  ASSERT_TRUE(filter_meta.fields().contains("rules_stat_prefix_enforced_effective_policy_id"));
-  EXPECT_EQ(
-      "enforced_only_policy",
-      filter_meta.fields().at("rules_stat_prefix_enforced_effective_policy_id").string_value());
+// The rules prefix and the policy name are tags of the stats. The filter's own prefix is empty:
+// the parent's prefix lives in the prefixed scope.
+TEST_F(RoleBasedAccessControlFilterTest, StatsAreTagged) {
+  setupPolicy(envoy::config::rbac::v3::RBAC::ALLOW, "rules_prefix_", /*stats_prefix=*/"");
+
+  const Stats::Counter& allowed = config_->stats().allowed_;
+  EXPECT_EQ("rbac.rules_prefix_.allowed", allowed.name());
+  EXPECT_EQ("rbac.allowed", allowed.tagExtractedName());
+  ASSERT_EQ(1U, allowed.tags().size());
+  EXPECT_EQ("envoy.rbac_http_prefix", allowed.tags()[0].name_);
+  EXPECT_EQ("rules_prefix_", allowed.tags()[0].value_);
+
+  const Stats::Counter& shadow_allowed = config_->stats().shadow_allowed_;
+  EXPECT_EQ("rbac.shadow_rules_prefix_.shadow_allowed", shadow_allowed.name());
+  EXPECT_EQ("rbac.shadow_allowed", shadow_allowed.tagExtractedName());
+  ASSERT_EQ(1U, shadow_allowed.tags().size());
+  EXPECT_EQ("envoy.rbac_http_prefix", shadow_allowed.tags()[0].name_);
+  EXPECT_EQ("shadow_rules_prefix_", shadow_allowed.tags()[0].value_);
+
+  config_->stats().incPolicyDenied("foobar");
+  const Stats::CounterSharedPtr policy_denied =
+      TestUtility::findCounter(stats_store_, "rbac.rules_prefix_.policy.foobar.denied");
+  ASSERT_NE(policy_denied, nullptr);
+  EXPECT_EQ("rbac.policy.denied", policy_denied->tagExtractedName());
+  ASSERT_EQ(2U, policy_denied->tags().size());
+  EXPECT_EQ("envoy.rbac_http_prefix", policy_denied->tags()[0].name_);
+  EXPECT_EQ("rules_prefix_", policy_denied->tags()[0].value_);
+  EXPECT_EQ("envoy.rbac_policy_name", policy_denied->tags()[1].name_);
+  EXPECT_EQ("foobar", policy_denied->tags()[1].value_);
+}
+
+// Without a rules prefix the group stats are untagged, and the per-policy stats carry only the
+// policy name tag.
+TEST_F(RoleBasedAccessControlFilterTest, StatsAreTaggedWithoutRulesPrefix) {
+  setupPolicy(envoy::config::rbac::v3::RBAC::ALLOW, "", /*stats_prefix=*/"");
+
+  const Stats::Counter& allowed = config_->stats().allowed_;
+  EXPECT_EQ("rbac.allowed", allowed.name());
+  EXPECT_EQ("rbac.allowed", allowed.tagExtractedName());
+  EXPECT_TRUE(allowed.tags().empty());
+
+  config_->stats().incPolicyDenied("foobar");
+  const Stats::CounterSharedPtr policy_denied =
+      TestUtility::findCounter(stats_store_, "rbac.policy.foobar.denied");
+  ASSERT_NE(policy_denied, nullptr);
+  EXPECT_EQ("rbac.policy.denied", policy_denied->tagExtractedName());
+  ASSERT_EQ(1U, policy_denied->tags().size());
+  EXPECT_EQ("envoy.rbac_policy_name", policy_denied->tags()[0].name_);
+  EXPECT_EQ("foobar", policy_denied->tags()[0].value_);
 }
 
 } // namespace

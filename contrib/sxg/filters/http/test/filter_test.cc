@@ -167,7 +167,8 @@ E9toc6lgrko2JdbV6TyWLVUc/M0Pn+OVSQ==
     if (encoder_ == nullptr) {
       encoder_ = std::make_unique<EncoderImpl>(config_);
     }
-    setFilter(std::make_shared<Filter>(config_, encoder_));
+    encoder_ptr_ = encoder_.get();
+    setFilter(std::make_shared<Filter>(config_, std::move(encoder_)));
   }
 
   void setFilter(std::shared_ptr<Filter> filter) {
@@ -193,8 +194,7 @@ E9toc6lgrko2JdbV6TyWLVUc/M0Pn+OVSQ==
     auto on_modify_encoding_buffer = [&data](std::function<void(Buffer::Instance&)> cb) {
       cb(data);
     };
-    EXPECT_CALL(encoder_callbacks_, modifyEncodingBuffer)
-        .WillRepeatedly(Invoke(on_modify_encoding_buffer));
+    EXPECT_CALL(encoder_callbacks_, modifyEncodingBuffer).WillRepeatedly(on_modify_encoding_buffer);
 
     EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->encodeData(data, true));
     if (response_trailers) {
@@ -236,8 +236,7 @@ E9toc6lgrko2JdbV6TyWLVUc/M0Pn+OVSQ==
     auto on_modify_encoding_buffer = [&data](std::function<void(Buffer::Instance&)> cb) {
       cb(data);
     };
-    EXPECT_CALL(encoder_callbacks_, modifyEncodingBuffer)
-        .WillRepeatedly(Invoke(on_modify_encoding_buffer));
+    EXPECT_CALL(encoder_callbacks_, modifyEncodingBuffer).WillRepeatedly(on_modify_encoding_buffer);
 
     EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->encodeData(data, true));
     EXPECT_EQ(response_headers.get(Http::LowerCaseString("content-type")).size(), 1);
@@ -298,13 +297,12 @@ E9toc6lgrko2JdbV6TyWLVUc/M0Pn+OVSQ==
 
     EXPECT_CALL(encoder_callbacks_, addEncodedData(_, false))
         .Times(2)
-        .WillRepeatedly(Invoke(
-            [&accumulated_data](Buffer::Instance& data, bool) { accumulated_data.add(data); }));
+        .WillRepeatedly(
+            [&accumulated_data](Buffer::Instance& data, bool) { accumulated_data.add(data); });
 
     auto on_modify_encoding_buffer =
         [&accumulated_data](std::function<void(Buffer::Instance&)> cb) { cb(accumulated_data); };
-    EXPECT_CALL(encoder_callbacks_, modifyEncodingBuffer)
-        .WillRepeatedly(Invoke(on_modify_encoding_buffer));
+    EXPECT_CALL(encoder_callbacks_, modifyEncodingBuffer).WillRepeatedly(on_modify_encoding_buffer);
 
     Buffer::OwnedImpl chunk1("<html><body>hi!", 15);
     Buffer::OwnedImpl chunk2("</body></html>\n", 15);
@@ -345,7 +343,10 @@ E9toc6lgrko2JdbV6TyWLVUc/M0Pn+OVSQ==
   Stats::Scope& scope_{*store_.rootScope()};
   Event::SimulatedTimeSystem time_system_;
   std::shared_ptr<FilterConfig> config_;
+  // The encoder for the next setFilter(), which moves it into the filter.
   std::unique_ptr<Encoder> encoder_;
+  // The encoder of the current filter.
+  Encoder* encoder_ptr_{};
   NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks_;
   NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks_;
   std::shared_ptr<Filter> filter_;
@@ -368,23 +369,22 @@ TEST_F(FilterTest, SdsDynamicGenericSecret) {
   EXPECT_CALL(secret_context.server_context_, mainThreadDispatcher())
       .WillRepeatedly(ReturnRef(dispatcher));
   EXPECT_CALL(secret_context, initManager()).Times(0);
-  EXPECT_CALL(init_manager, add(_))
-      .WillRepeatedly(Invoke([&init_handle](const Init::Target& target) {
-        init_handle = target.createHandle("test");
-      }));
+  EXPECT_CALL(init_manager, add(_)).WillRepeatedly([&init_handle](const Init::Target& target) {
+    init_handle = target.createHandle("test");
+  });
 
   auto certificate_secret_provider = secret_manager.findOrCreateGenericSecretProvider(
-      config_source, "certificate", secret_context.server_context_, init_manager);
+      config_source, "certificate", secret_context.server_context_, init_manager, true);
   auto certificate_callback =
       secret_context.server_context_.cluster_manager_.subscription_factory_.callbacks_;
   auto private_key_secret_provider = secret_manager.findOrCreateGenericSecretProvider(
-      config_source, "private_key", secret_context.server_context_, init_manager);
+      config_source, "private_key", secret_context.server_context_, init_manager, true);
   auto private_key_callback =
       secret_context.server_context_.cluster_manager_.subscription_factory_.callbacks_;
 
   NiceMock<ThreadLocal::MockInstance> tls;
   SDSSecretReader secret_reader(std::move(certificate_secret_provider),
-                                std::move(private_key_secret_provider), tls, *api);
+                                std::move(private_key_secret_provider), tls, *api, dispatcher);
   EXPECT_TRUE(secret_reader.certificate().empty());
   EXPECT_TRUE(secret_reader.privateKey().empty());
 
@@ -825,9 +825,9 @@ TEST_F(FilterTest, LoadHeadersFailure) {
   setConfiguration();
   encoder_ = std::make_unique<MockEncoder>();
   setFilter();
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), setOrigin);
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), setUrl);
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), loadHeaders).WillOnce(Return(false));
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), setOrigin);
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), setUrl);
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), loadHeaders).WillOnce(Return(false));
 
   Http::TestRequestHeaderMapImpl request_headers{
       {"host", "example.org"},
@@ -842,10 +842,10 @@ TEST_F(FilterTest, LoadContentFailure) {
   setConfiguration();
   encoder_ = std::make_unique<MockEncoder>();
   setFilter();
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), setOrigin);
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), setUrl);
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), loadHeaders).WillOnce(Return(true));
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), loadContent).WillOnce(Return(false));
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), setOrigin);
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), setUrl);
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), loadHeaders).WillOnce(Return(true));
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), loadContent).WillOnce(Return(false));
 
   Http::TestRequestHeaderMapImpl request_headers{
       {"host", "example.org"},
@@ -860,12 +860,11 @@ TEST_F(FilterTest, GetEncodedResponseFailure) {
   setConfiguration();
   encoder_ = std::make_unique<MockEncoder>();
   setFilter();
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), setOrigin);
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), setUrl);
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), loadHeaders).WillOnce(Return(true));
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), loadContent).WillOnce(Return(true));
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), getEncodedResponse)
-      .WillOnce(Return(false));
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), setOrigin);
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), setUrl);
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), loadHeaders).WillOnce(Return(true));
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), loadContent).WillOnce(Return(true));
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), getEncodedResponse).WillOnce(Return(false));
 
   Http::TestRequestHeaderMapImpl request_headers{
       {"host", "example.org"},
@@ -880,13 +879,12 @@ TEST_F(FilterTest, LoadSignerFailure) {
   setConfiguration();
   encoder_ = std::make_unique<MockEncoder>();
   setFilter();
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), setOrigin);
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), setUrl);
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), loadHeaders).WillOnce(Return(true));
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), loadContent).WillOnce(Return(true));
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), getEncodedResponse)
-      .WillOnce(Return(true));
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), loadSigner).WillOnce(Return(false));
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), setOrigin);
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), setUrl);
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), loadHeaders).WillOnce(Return(true));
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), loadContent).WillOnce(Return(true));
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), getEncodedResponse).WillOnce(Return(true));
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), loadSigner).WillOnce(Return(false));
 
   Http::TestRequestHeaderMapImpl request_headers{
       {"host", "example.org"},
@@ -901,14 +899,13 @@ TEST_F(FilterTest, WriteSxgFailure) {
   setConfiguration();
   encoder_ = std::make_unique<MockEncoder>();
   setFilter();
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), setOrigin);
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), setUrl);
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), loadHeaders).WillOnce(Return(true));
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), loadContent).WillOnce(Return(true));
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), getEncodedResponse)
-      .WillOnce(Return(true));
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), loadSigner).WillOnce(Return(true));
-  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_.get()), writeSxg).WillOnce(Return(nullptr));
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), setOrigin);
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), setUrl);
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), loadHeaders).WillOnce(Return(true));
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), loadContent).WillOnce(Return(true));
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), getEncodedResponse).WillOnce(Return(true));
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), loadSigner).WillOnce(Return(true));
+  EXPECT_CALL(*static_cast<MockEncoder*>(encoder_ptr_), writeSxg).WillOnce(Return(nullptr));
 
   Http::TestRequestHeaderMapImpl request_headers{
       {"host", "example.org"},

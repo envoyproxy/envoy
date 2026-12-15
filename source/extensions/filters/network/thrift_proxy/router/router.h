@@ -13,6 +13,8 @@
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/logger.h"
+#include "source/common/stats/prefix_utility.h"
+#include "source/common/upstream/host_utility.h"
 #include "source/extensions/filters/network/thrift_proxy/app_exception_impl.h"
 #include "source/extensions/filters/network/thrift_proxy/metadata.h"
 #include "source/extensions/filters/network/thrift_proxy/protocol_converter.h"
@@ -116,9 +118,14 @@ struct RouterNamedStats {
   ALL_THRIFT_ROUTER_STATS(GENERATE_COUNTER_STRUCT, GENERATE_GAUGE_STRUCT, GENERATE_HISTOGRAM_STRUCT)
 
   static RouterNamedStats generateStats(const std::string& prefix, Stats::Scope& scope) {
-    return RouterNamedStats{ALL_THRIFT_ROUTER_STATS(POOL_COUNTER_PREFIX(scope, prefix),
-                                                    POOL_GAUGE_PREFIX(scope, prefix),
-                                                    POOL_HISTOGRAM_PREFIX(scope, prefix))};
+    // The prefix is the parent's flat prefix, "thrift.(<stat_prefix>.)*": the stat prefix is the
+    // tag of every stat.
+    const Stats::TaggedStatName tagged_prefix = Stats::mergeStatPrefix(
+        scope.symbolTable(), prefix, /*base_name=*/"", {}, {}, /*sanitize=*/false);
+    Stats::LiteScopeHelper helper(scope, tagged_prefix.baseName(), tagged_prefix.tags(),
+                                  tagged_prefix.name());
+    return RouterNamedStats{
+        ALL_THRIFT_ROUTER_STATS(POOL_COUNTER(helper), POOL_GAUGE(helper), POOL_HISTOGRAM(helper))};
   }
 };
 
@@ -222,7 +229,7 @@ public:
     incClusterScopeCounter(cluster, upstream_host, upstream_resp_reply_);
     incClusterScopeCounter(cluster, upstream_host, upstream_resp_reply_success_);
     ASSERT(upstream_host != nullptr);
-    upstream_host->stats().rq_success_.inc();
+    Upstream::HostUtility::chargeRequestSuccess(*upstream_host);
   }
 
   /**
@@ -238,7 +245,7 @@ public:
     // Currently IDL exceptions are always considered endpoint error but it's possible for an error
     // to have semantics matching HTTP 4xx, rather than 5xx. rq_error classification chosen
     // here to match outlier detection external failure in upstream_request.cc.
-    upstream_host->stats().rq_error_.inc();
+    Upstream::HostUtility::chargeRequestError(*upstream_host);
   }
 
   /**
@@ -251,7 +258,7 @@ public:
     incClusterScopeCounter(cluster, upstream_host, upstream_resp_exception_);
     ASSERT(upstream_host != nullptr);
     incClusterScopeCounter(cluster, nullptr, upstream_resp_exception_remote_);
-    upstream_host->stats().rq_error_.inc();
+    Upstream::HostUtility::chargeRequestError(*upstream_host);
   }
 
   /**
@@ -261,7 +268,7 @@ public:
    */
   void incResponseLocalException(
       const Upstream::ClusterInfo& cluster,
-      absl::optional<ConnectionPool::PoolFailureReason> reason = absl::nullopt) const {
+      std::optional<ConnectionPool::PoolFailureReason> reason = std::nullopt) const {
     incClusterScopeCounter(cluster, nullptr, upstream_resp_exception_);
     incClusterScopeCounter(cluster, nullptr, upstream_resp_exception_local_);
 
@@ -294,7 +301,7 @@ public:
                               Upstream::HostDescriptionConstSharedPtr upstream_host) const {
     incClusterScopeCounter(cluster, upstream_host, upstream_resp_invalid_type_);
     ASSERT(upstream_host != nullptr);
-    upstream_host->stats().rq_error_.inc();
+    Upstream::HostUtility::chargeRequestError(*upstream_host);
   }
 
   /**
@@ -306,7 +313,7 @@ public:
                                 Upstream::HostDescriptionConstSharedPtr upstream_host) const {
     incClusterScopeCounter(cluster, upstream_host, upstream_resp_decoding_error_);
     ASSERT(upstream_host != nullptr);
-    upstream_host->stats().rq_error_.inc();
+    Upstream::HostUtility::chargeRequestError(*upstream_host);
   }
 
   /**
@@ -318,7 +325,7 @@ public:
                                Upstream::HostDescriptionConstSharedPtr upstream_host) const {
     incClusterScopeCounter(cluster, upstream_host, upstream_resp_metadata_null_);
     ASSERT(upstream_host != nullptr);
-    upstream_host->stats().rq_error_.inc();
+    Upstream::HostUtility::chargeRequestError(*upstream_host);
   }
 
   /**
@@ -507,12 +514,12 @@ protected:
     bool passthrough_supported;
     TransportType transport;
     ProtocolType protocol;
-    absl::optional<Upstream::TcpPoolData> conn_pool_data;
+    std::optional<Upstream::TcpPoolData> conn_pool_data;
   };
 
   struct PrepareUpstreamRequestResult {
-    absl::optional<AppException> exception;
-    absl::optional<UpstreamRequestInfo> upstream_request_info;
+    std::optional<AppException> exception;
+    std::optional<UpstreamRequestInfo> upstream_request_info;
   };
 
   PrepareUpstreamRequestResult prepareUpstreamRequest(const std::string& cluster_name,
@@ -526,7 +533,7 @@ protected:
       stats().routerStats().unknown_cluster_.inc();
       return {AppException(AppExceptionType::InternalError,
                            fmt::format("unknown cluster '{}'", cluster_name)),
-              absl::nullopt};
+              std::nullopt};
     }
 
     cluster_ = cluster->info();
@@ -553,7 +560,7 @@ protected:
       }
       return {AppException(AppExceptionType::InternalError,
                            fmt::format("maintenance mode for cluster '{}'", cluster_name)),
-              absl::nullopt};
+              std::nullopt};
     }
 
     const std::shared_ptr<const ProtocolOptionsConfig> options =
@@ -574,7 +581,7 @@ protected:
       }
       return {AppException(AppExceptionType::InternalError,
                            fmt::format("no healthy upstream for '{}'", cluster_name)),
-              absl::nullopt};
+              std::nullopt};
     }
 
     const auto passthrough_supported =
@@ -583,7 +590,7 @@ protected:
         protocol == final_protocol && final_protocol != ProtocolType::Twitter;
     UpstreamRequestInfo result = {passthrough_supported, final_transport, final_protocol,
                                   conn_pool_data};
-    return {absl::nullopt, result};
+    return {std::nullopt, result};
   }
 
   Upstream::ClusterInfoConstSharedPtr cluster_;

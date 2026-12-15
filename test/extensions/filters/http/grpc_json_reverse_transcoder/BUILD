@@ -15,10 +15,10 @@ envoy_extension_cc_test(
     name = "utils_test",
     srcs = ["utils_test.cc"],
     extension_names = ["envoy.filters.http.grpc_json_reverse_transcoder"],
-    rbe_pool = "6gig",
     deps = [
         "//source/common/http:utility_lib",
         "//source/extensions/filters/http/grpc_json_reverse_transcoder:utils",
+        "//test/test_common:status_utility_lib",
         "@nlohmann_json//:json",
     ],
 )
@@ -31,13 +31,20 @@ envoy_extension_cc_test(
         "//test/proto:bookstore_proto_descriptor",
     ],
     extension_names = ["envoy.filters.http.grpc_json_reverse_transcoder"],
-    rbe_pool = "6gig",
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
     deps = [
         "//source/common/protobuf",
         "//source/extensions/filters/http/grpc_json_reverse_transcoder:filter",
         "//test/mocks/server:factory_context_mocks",
         "//test/proto:apikeys_proto_cc_proto",
         "//test/proto:bookstore_proto_cc_proto",
+        "//test/test_common:status_utility_lib",
         "@envoy_api//envoy/extensions/filters/http/grpc_json_reverse_transcoder/v3:pkg_cc_proto",
     ],
 )
@@ -49,11 +56,18 @@ envoy_extension_cc_test(
         "//test/proto:bookstore_proto_descriptor",
     ],
     extension_names = ["envoy.filters.http.grpc_json_reverse_transcoder"],
-    rbe_pool = "6gig",
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
     deps = [
         "//source/extensions/filters/http/grpc_json_reverse_transcoder:config",
         "//test/mocks/server:factory_context_mocks",
         "//test/test_common:environment_lib",
+        "//test/test_common:status_utility_lib",
         "@envoy_api//envoy/extensions/filters/http/grpc_json_reverse_transcoder/v3:pkg_cc_proto",
     ],
 )
@@ -68,7 +82,25 @@ envoy_extension_cc_test(
         "//test/proto:bookstore_proto_descriptor",
     ],
     extension_names = ["envoy.filters.http.grpc_json_reverse_transcoder"],
-    rbe_pool = "4core",
+    rbe_pool = {
+        "default": {"test": "linux_x64_large"},
+        "gcc": {
+            "build": "linux_x64_small",
+            "test": "linux_x64_large",
+        },
+        "openssl": {
+            "link": "linux_x64_small",
+            "test": "linux_x64_large",
+        },
+        "coverage": {
+            "link": "linux_x64_large",
+            "test": "linux_x64_large",
+        },
+        "tsan": {
+            "link": "linux_x64_small",
+            "test": "linux_x64_large",
+        },
+    },
     tags = [
         "cpu:3",
     ],

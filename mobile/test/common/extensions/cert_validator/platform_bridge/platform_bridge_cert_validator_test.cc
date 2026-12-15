@@ -13,7 +13,6 @@
 #include "test/common/tls/cert_validator/test_common.h"
 #include "test/common/tls/ssl_test_utility.h"
 #include "test/common/tls/test_data/san_dns2_cert_info.h"
-#include "test/mocks/event/mocks.h"
 #include "test/mocks/ssl/mocks.h"
 #include "test/mocks/thread/mocks.h"
 #include "test/test_common/environment.h"
@@ -162,7 +161,7 @@ protected:
   std::unique_ptr<MockValidator> mock_validator_;
   Thread::ThreadId main_thread_id_;
   std::unique_ptr<test::SystemHelperPeer::Handle> helper_handle_;
-  absl::optional<envoy::config::core::v3::TypedExtensionConfig> platform_bridge_config_;
+  std::optional<envoy::config::core::v3::TypedExtensionConfig> platform_bridge_config_;
 };
 
 INSTANTIATE_TEST_SUITE_P(TrustMode, PlatformBridgeCertValidatorTest,
@@ -259,10 +258,10 @@ TEST_P(PlatformBridgeCertValidatorTest, ValidCertificate) {
 
   EXPECT_CALL(callback_ref,
               onCertValidationResult(true, Envoy::Ssl::ClientValidationStatus::Validated, "", 46))
-      .WillOnce(Invoke([this]() {
+      .WillOnce([this]() {
         EXPECT_EQ(main_thread_id_, thread_factory_->currentPthreadId());
         dispatcher_->exit();
-      }));
+      });
   EXPECT_FALSE(waitForDispatcherToExit());
 }
 
@@ -295,10 +294,10 @@ TEST_P(PlatformBridgeCertValidatorTest, ValidCertificateEmptySanOverrides) {
 
   EXPECT_CALL(callback_ref,
               onCertValidationResult(true, Envoy::Ssl::ClientValidationStatus::Validated, "", 46))
-      .WillOnce(Invoke([this]() {
+      .WillOnce([this]() {
         EXPECT_EQ(main_thread_id_, thread_factory_->currentPthreadId());
         dispatcher_->exit();
-      }));
+      });
   EXPECT_FALSE(waitForDispatcherToExit());
 }
 
@@ -331,10 +330,10 @@ TEST_P(PlatformBridgeCertValidatorTest, ValidCertificateEmptyHostNoOverrides) {
 
   EXPECT_CALL(callback_ref,
               onCertValidationResult(true, Envoy::Ssl::ClientValidationStatus::Validated, "", 46))
-      .WillOnce(Invoke([this]() {
+      .WillOnce([this]() {
         EXPECT_EQ(main_thread_id_, thread_factory_->currentPthreadId());
         dispatcher_->exit();
-      }));
+      });
   EXPECT_FALSE(waitForDispatcherToExit());
 }
 
@@ -365,7 +364,7 @@ TEST_P(PlatformBridgeCertValidatorTest, ValidCertificateButInvalidSni) {
                   acceptInvalidCertificates(), Envoy::Ssl::ClientValidationStatus::Failed,
                   "PlatformBridgeCertValidator_verifySubjectAltName failed: SNI mismatch.",
                   SSL_AD_BAD_CERTIFICATE))
-      .WillOnce(Invoke([this]() { dispatcher_->exit(); }));
+      .WillOnce([this]() { dispatcher_->exit(); });
   EXPECT_FALSE(waitForDispatcherToExit());
 }
 
@@ -399,7 +398,7 @@ TEST_P(PlatformBridgeCertValidatorTest, ValidCertificateSniOverride) {
   // The cert will be validated against the overridden name not the invalid name "server2".
   EXPECT_CALL(callback_ref,
               onCertValidationResult(true, Envoy::Ssl::ClientValidationStatus::Validated, "", 46))
-      .WillOnce(Invoke([this]() { dispatcher_->exit(); }));
+      .WillOnce([this]() { dispatcher_->exit(); });
   EXPECT_FALSE(waitForDispatcherToExit());
 }
 
@@ -460,7 +459,7 @@ TEST_P(PlatformBridgeCertValidatorTest, ThreadPriority) {
   platform_bridge_config.mutable_thread_priority()->set_value(expected_thread_priority);
   envoy::config::core::v3::TypedExtensionConfig typed_config;
   typed_config.set_name("PlatformBridgeCertValidator");
-  typed_config.mutable_typed_config()->PackFrom(platform_bridge_config);
+  std::ignore = typed_config.mutable_typed_config()->PackFrom(platform_bridge_config);
   platform_bridge_config_ = std::move(typed_config);
 
   EXPECT_CALL(helper_handle_->mock_helper(), cleanupAfterCertificateValidation());
@@ -485,10 +484,10 @@ TEST_P(PlatformBridgeCertValidatorTest, ThreadPriority) {
 
   EXPECT_CALL(callback_ref,
               onCertValidationResult(true, Envoy::Ssl::ClientValidationStatus::Validated, "", 46))
-      .WillOnce(Invoke([this, &validator, expected_thread_priority]() {
+      .WillOnce([this, &validator, expected_thread_priority]() {
         EXPECT_EQ(validator.recordedThreadPriority(), expected_thread_priority);
         dispatcher_->exit();
-      }));
+      });
   EXPECT_FALSE(waitForDispatcherToExit());
 }
 

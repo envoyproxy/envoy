@@ -1,5 +1,6 @@
 #include "source/server/server.h"
 
+#include <algorithm>
 #include <csignal>
 #include <cstdint>
 #include <ctime>
@@ -12,11 +13,13 @@
 #include "envoy/common/time.h"
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/bootstrap/v3/bootstrap.pb.validate.h"
+#include "envoy/config/listener/v3/listener.pb.h"
 #include "envoy/event/dispatcher.h"
 #include "envoy/event/signal.h"
 #include "envoy/event/timer.h"
 #include "envoy/network/dns.h"
 #include "envoy/registry/registry.h"
+#include "envoy/runtime/extensible_runtime.h"
 #include "envoy/server/bootstrap_extension_config.h"
 #include "envoy/server/instance.h"
 #include "envoy/server/options.h"
@@ -30,6 +33,7 @@
 #include "source/common/common/mutex_tracer_impl.h"
 #include "source/common/common/notification.h"
 #include "source/common/common/utility.h"
+#include "source/common/config/dependent_type_urls.h"
 #include "source/common/config/utility.h"
 #include "source/common/config/well_known_names.h"
 #include "source/common/config/xds_manager_impl.h"
@@ -42,6 +46,8 @@
 #include "source/common/network/socket_interface.h"
 #include "source/common/network/socket_interface_impl.h"
 #include "source/common/protobuf/utility.h"
+#include "source/common/runtime/breaking_changes.h"
+#include "source/common/runtime/extensible_runtime.h"
 #include "source/common/runtime/runtime_impl.h"
 #include "source/common/runtime/runtime_keys.h"
 #include "source/common/signal/fatal_error_handler.h"
@@ -52,11 +58,14 @@
 #include "source/common/tls/context_manager_impl.h"
 #include "source/common/upstream/cluster_manager_impl.h"
 #include "source/common/version/version.h"
+#include "source/server/cgroup_cpu_util.h"
 #include "source/server/configuration_impl.h"
 #include "source/server/listener_hooks.h"
 #include "source/server/listener_manager_factory.h"
 #include "source/server/regex_engine.h"
 #include "source/server/utils.h"
+
+#include "absl/flags/flag.h"
 
 namespace Envoy {
 namespace Server {
@@ -67,7 +76,7 @@ std::unique_ptr<ConnectionHandler> getHandler(Event::Dispatcher& dispatcher) {
   auto* factory = Config::Utility::getFactoryByName<ConnectionHandlerFactory>(
       "envoy.connection_handler.default");
   if (factory) {
-    return factory->createConnectionHandler(dispatcher, absl::nullopt);
+    return factory->createConnectionHandler(dispatcher, std::nullopt);
   }
   ENVOY_LOG_MISC(debug, "Unable to find envoy.connection_handler.default factory");
   return nullptr;
@@ -93,18 +102,18 @@ InstanceBase::InstanceBase(Init::Manager& init_manager, const Options& options,
       random_generator_(std::move(random_generator)),
       api_(new Api::Impl(
           thread_factory, store, time_system, file_system, *random_generator_, bootstrap_,
-          process_context ? ProcessContextOptRef(std::ref(*process_context)) : absl::nullopt,
+          process_context ? ProcessContextOptRef(std::ref(*process_context)) : std::nullopt,
           watermark_factory)),
       dispatcher_(api_->allocateDispatcher("main_thread")),
-      access_log_manager_(options.fileFlushIntervalMsec(), options.fileFlushMinSizeKB(), *api_,
-                          *dispatcher_, access_log_lock, store),
+      access_log_manager_(options.fileFlushIntervalMsec(), options.fileFlushMinSizeKB(),
+                          options.fileBufferMaxSizeKB(), *api_, *dispatcher_, access_log_lock,
+                          store),
       handler_(getHandler(*dispatcher_)), worker_factory_(thread_local_, *api_, hooks),
       mutex_tracer_(options.mutexTracingEnabled() ? &Envoy::MutexTracerImpl::getOrCreateTracer()
                                                   : nullptr),
       grpc_context_(store.symbolTable()), http_context_(store.symbolTable()),
       router_context_(store.symbolTable()), process_context_(std::move(process_context)),
-      hooks_(hooks), quic_stat_names_(store.symbolTable()), server_contexts_(*this),
-      enable_reuse_port_default_(true), stats_flush_in_progress_(false) {
+      hooks_(hooks), quic_stat_names_(store.symbolTable()), server_contexts_(*this) {
   // Register the server factory context on the main thread.
   Configuration::ServerFactoryContextInstance::initialize(&server_contexts_);
 }
@@ -134,6 +143,8 @@ InstanceBase::~InstanceBase() {
   dispatcher_->shutdown();
   ENVOY_LOG(debug, "shut down dispatcher");
 
+  ExtensibleRuntime::ProviderSingleton::clear();
+
 #ifdef ENVOY_PERFETTO
   if (tracing_session_ != nullptr) {
     // Flush the trace data.
@@ -160,6 +171,16 @@ void InstanceBase::drainListeners(OptRef<const Network::ExtraShutdownListenerOpt
   listener_manager_->stopListeners(ListenerManager::StopListenersType::All,
                                    options.has_value() ? *options
                                                        : Network::ExtraShutdownListenerOptions{});
+  // Notify the connections of every listener that draining has begun, so connection-level drain
+  // logic can react. Server-wide drains notify from their entry
+  // point rather than from DrainManagerImpl, whose per-listener children must not fan out. The
+  // start time and strategy are captured once here so every notified connection shares a single,
+  // consistent drain timeline.
+  listener_manager_->onServerDrainStart(
+      Network::DrainDirection::All,
+      Network::ConnectionDrainEvent{api().timeSource().monotonicTime(),
+                                    InstanceBase::options().drainStrategy()});
+
   drain_manager_->startDrainSequence(Network::DrainDirection::All, [] {});
 }
 
@@ -212,11 +233,12 @@ void InstanceUtil::flushMetricsToSinks(const std::list<Stats::SinkPtr>& sinks, S
   //       done so this should not be removed.
   MetricSnapshotImpl snapshot(store, cm, time_source);
   for (const auto& sink : sinks) {
-    sink->flush(snapshot);
+    sink->flush(snapshot, store.fixedTags());
   }
 }
 
-void InstanceBase::flushStats() {
+void InstanceBase::flushStats() { flushStatsImpl(); }
+void InstanceBase::flushStatsImpl() {
   if (stats_flush_in_progress_) {
     ENVOY_LOG(debug, "skipping stats flush as flush is already in progress");
     server_stats_->dropped_stat_flushes_.inc();
@@ -229,7 +251,7 @@ void InstanceBase::flushStats() {
   // completion callback is not called immediately. As a result of this server stats will
   // not be updated and flushed to stat sinks. So skip mergeHistograms call if workers are
   // not started yet.
-  if (initManager().state() == Init::Manager::State::Initialized) {
+  if (init_manager_.state() == Init::Manager::State::Initialized) {
     // A shutdown initiated before this callback may prevent this from being called as per
     // the semantics documented in ThreadLocal's runOnAllThreads method.
     stats_store_.mergeHistograms([this]() -> void { flushStatsInternal(); });
@@ -248,22 +270,16 @@ void InstanceBase::updateServerStats() {
                                        parent_stats.parent_memory_allocated_);
   server_stats_->memory_heap_size_.set(Memory::Stats::totalCurrentlyReserved());
   server_stats_->memory_physical_size_.set(Memory::Stats::totalPhysicalBytes());
-  if (!options().hotRestartDisabled()) {
+  if (!options_.hotRestartDisabled()) {
     server_stats_->parent_connections_.set(parent_stats.parent_connections_);
   }
   server_stats_->total_connections_.set(listener_manager_->numConnections() +
                                         parent_stats.parent_connections_);
   server_stats_->days_until_first_cert_expiring_.set(
-      sslContextManager().daysUntilFirstCertExpires().value_or(0));
-
-  auto secs_until_ocsp_response_expires =
-      sslContextManager().secondsUntilFirstOcspResponseExpires();
-  if (secs_until_ocsp_response_expires) {
-    server_stats_->seconds_until_first_ocsp_response_expiring_.set(
-        secs_until_ocsp_response_expires.value());
-  }
-  server_stats_->state_.set(
-      enumToInt(Utility::serverState(initManager().state(), healthCheckFailed())));
+      ssl_context_manager_->daysUntilFirstCertExpires().value_or(0));
+  server_stats_->seconds_until_first_ocsp_response_expiring_.set(
+      ssl_context_manager_->secondsUntilFirstOcspResponseExpires().value_or(0));
+  server_stats_->state_.set(enumToInt(Utility::serverState(init_manager_.state(), !live_.load())));
   server_stats_->stats_recent_lookups_.set(
       stats_store_.symbolTable().getRecentLookups([](absl::string_view, uint64_t) {}));
 }
@@ -271,9 +287,24 @@ void InstanceBase::updateServerStats() {
 void InstanceBase::flushStatsInternal() {
   updateServerStats();
   auto& stats_config = config_.statsConfig();
-  InstanceUtil::flushMetricsToSinks(stats_config.sinks(), stats_store_, clusterManager(),
-                                    timeSource());
-  if (const auto evict_on_flush = stats_config.evictOnFlush(); evict_on_flush > 0) {
+  ASSERT(config_.clusterManager() != nullptr);
+  InstanceUtil::flushMetricsToSinks(stats_config.sinks(), stats_store_, *config_.clusterManager(),
+                                    time_source_);
+  uint32_t evict_on_flush = stats_config.evictOnFlush();
+  if (const auto& runtime_key = stats_config.evictionIntervalRuntimeKey();
+      !runtime_key.empty() && runtime_ != nullptr) {
+    const uint64_t flush_ms = stats_config.flushInterval().count();
+    const uint64_t evict_ms =
+        runtime_->snapshot().getInteger(runtime_key, evict_on_flush * flush_ms);
+    if (flush_ms != 0 && evict_ms % flush_ms == 0 && evict_ms / flush_ms <= UINT32_MAX) {
+      evict_on_flush = evict_ms / flush_ms;
+    } else {
+      ENVOY_LOG(debug,
+                "ignoring invalid stats eviction interval {}ms from runtime key {}, using default",
+                evict_ms, runtime_key);
+    }
+  }
+  if (evict_on_flush > 0) {
     stats_eviction_counter_ = (stats_eviction_counter_ + 1) % evict_on_flush;
     if (stats_eviction_counter_ == 0) {
       stats_store_.evictUnused();
@@ -291,7 +322,7 @@ bool InstanceBase::healthCheckFailed() { return !live_.load(); }
 
 ProcessContextOptRef InstanceBase::processContext() {
   if (process_context_ == nullptr) {
-    return absl::nullopt;
+    return std::nullopt;
   }
 
   return *process_context_;
@@ -340,6 +371,29 @@ registerCustomInlineHeadersFromBootstrap(const envoy::config::bootstrap::v3::Boo
   return absl::OkStatus();
 }
 
+// The runtime guard enabling the explicit stats tags is needed before the runtime loader is
+// created, so it can ONLY be overridden by the static layers of the bootstrap, which are parsed
+// here as the runtime loader parses them; disk, admin and RTDS layers have no effect on it. As in
+// the runtime loader, a later layer overrides an earlier one and a value that is not a boolean
+// leaves the guard at its default.
+bool statsExplicitTagsEnabled(const envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+  constexpr absl::string_view key = "envoy.restart_features.enable_stats_explicit_tags";
+  const bool default_value = Runtime::runtimeFeatureEnabled(key);
+  bool enabled = default_value;
+  for (const auto& layer : bootstrap.layered_runtime().layers()) {
+    if (!layer.has_static_layer()) {
+      continue;
+    }
+    absl::Status status;
+    const Runtime::ProtoLayer proto_layer(layer.name(), layer.static_layer(), status);
+    const auto it = proto_layer.values().find(key);
+    if (status.ok() && it != proto_layer.values().end()) {
+      enabled = it->second.bool_value_.value_or(default_value);
+    }
+  }
+  return enabled;
+}
+
 } // namespace
 
 absl::Status InstanceUtil::loadBootstrapConfig(
@@ -366,7 +420,7 @@ absl::Status InstanceUtil::loadBootstrapConfig(
     // TODO(snowp): The fact that we do a merge here doesn't seem to be covered under test.
 #else
     // Treat the yaml as proto
-    Protobuf::TextFormat::ParseFromString(config_yaml, &bootstrap_override);
+    std::ignore = Protobuf::TextFormat::ParseFromString(config_yaml, &bootstrap_override);
 #endif
     bootstrap.MergeFrom(bootstrap_override);
   }
@@ -374,31 +428,18 @@ absl::Status InstanceUtil::loadBootstrapConfig(
     bootstrap.MergeFrom(config_proto);
   }
   MessageUtil::validate(bootstrap, validation_visitor);
+  absl::SetFlag(&FLAGS_breaking_change_observability_enabled,
+                bootstrap.enable_breaking_changes_observability());
   return absl::OkStatus();
 }
 
 void InstanceUtil::raiseFileLimits() {
-  if (!Runtime::runtimeFeatureEnabled("envoy.restart_features.raise_file_limits")) {
-    return;
-  }
-  struct rlimit rlim;
-  if (const auto result = Api::OsSysCallsSingleton::get().getrlimit(RLIMIT_NOFILE, &rlim);
+  if (const auto result = Api::OsSysCallsSingleton::get().raiseFileLimits();
       result.return_value_ != 0) {
-    ENVOY_LOG(warn, "Failed to read file descriptor limit, error {}.", errorDetails(result.errno_));
-    return;
-  }
-  const auto old = rlim.rlim_cur;
-  if (old == rlim.rlim_max) {
-    return;
-  }
-  rlim.rlim_cur = rlim.rlim_max;
-  if (const auto result = Api::OsSysCallsSingleton::get().setrlimit(RLIMIT_NOFILE, &rlim);
-      result.return_value_ != 0) {
-    ENVOY_LOG(warn, "Failed to raise file descriptor limit to maximum, error {}.",
+    ENVOY_LOG(warn, "Failed to raise file descriptor limit, error {}.",
               errorDetails(result.errno_));
     return;
   }
-  ENVOY_LOG(info, "Raised file descriptor limits from {} to {}.", old, rlim.rlim_max);
 }
 
 void InstanceBase::initialize(Network::Address::InstanceConstSharedPtr local_address,
@@ -462,6 +503,30 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
   RETURN_IF_NOT_OK(InstanceUtil::loadBootstrapConfig(
       bootstrap_, options_, messageValidationContext().staticValidationVisitor(), *api_));
   bootstrap_config_update_time_ = time_source_.systemTime();
+
+  // Decide whether the stats store should use the explicit-tags logic. The explicit-tags logic
+  // use the tags specified by the caller when creating a stat and will ignore any tags extraction
+  // rules.
+  // To keep the backwards compatibility, we only enable the explicit-tags logic if the user
+  // has not specified any custom tags extraction rules and has not disabled the use of default
+  // tags. Fixed value tags are added at export time and extract nothing, so they are allowed.
+  const bool stats_explicit_tags_guard = statsExplicitTagsEnabled(bootstrap_);
+  {
+    const auto& stats_config = bootstrap_.stats_config();
+    const bool use_all_default_tags =
+        !stats_config.has_use_all_default_tags() || stats_config.use_all_default_tags().value();
+    const bool only_fixed_tags = std::ranges::all_of(
+        stats_config.stats_tags(), [](const envoy::config::metrics::v3::TagSpecifier& tag) {
+          return tag.tag_value_case() == envoy::config::metrics::v3::TagSpecifier::kFixedValue;
+        });
+    const bool explicit_tags = only_fixed_tags && use_all_default_tags && stats_explicit_tags_guard;
+    if (explicit_tags) {
+      stats_store_.setUseExplicitTags(true);
+      http_context_.setUseExplicitTags(true);
+    }
+    // Later runtime layers may still change the guard, so this is where the mode in use is shown.
+    ENVOY_LOG(info, "stats tags mode: {}", explicit_tags ? "explicit tags" : "tag extraction");
+  }
 
   if (bootstrap_.has_application_log_config()) {
     RETURN_IF_NOT_OK(
@@ -554,6 +619,10 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
   initialization_timer_ = std::make_unique<Stats::HistogramCompletableTimespanImpl>(
       server_stats_->initialization_time_ms_, timeSource());
   server_stats_->concurrency_.set(options_.concurrency());
+  ENVOY_LOG(debug, "server concurrency set to {}", options_.concurrency());
+  // Logging is now initialized; emit the cgroup CPU detection result stashed during the
+  // OptionsImpl constructor.
+  CgroupDetectorSingleton::get().logResult();
   if (!options().hotRestartDisabled()) {
     server_stats_->hot_restart_epoch_.set(options_.restartEpoch());
   }
@@ -631,8 +700,10 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
 
   OptRef<Server::ConfigTracker> config_tracker;
 #ifdef ENVOY_ADMIN_FUNCTIONALITY
-  auto admin_impl = std::make_shared<AdminImpl>(initial_config.admin().profilePath(), *this,
-                                                initial_config.admin().ignoreGlobalConnLimit());
+  const Configuration::Admin& admin_config = initial_config.admin();
+  auto admin_impl = std::make_shared<AdminImpl>(admin_config.profilePath(), *this,
+                                                admin_config.ignoreGlobalConnLimit(),
+                                                admin_config.perConnectionBufferLimitBytes());
 
   for (const auto& allowlisted_path : bootstrap_.admin().allow_paths()) {
     admin_impl->addAllowlistedPath(
@@ -645,6 +716,32 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
   secret_manager_ = std::make_unique<Secret::SecretManagerImpl>(config_tracker);
 
   loadServerFlags(initial_config.flagsPath());
+
+  // Runtime is initialized before the overload manager so resource monitor factories can use
+  // runtime keys (e.g. RuntimeUInt64).
+  runtime_ = component_factory.createRuntime(*this, initial_config);
+  validation_context_.setRuntime(runtime());
+  if (Runtime::runtimeFeatureEnabled("envoy.restart_features.enable_stats_explicit_tags") !=
+      stats_explicit_tags_guard) {
+    ENVOY_LOG(error,
+              "envoy.restart_features.enable_stats_explicit_tags can only be set in a static "
+              "layer of the bootstrap; the value set in other runtime layers is ignored and the "
+              "stats tags mode is chosen by the static layers");
+  }
+
+  if (bootstrap_.layered_runtime().has_extensible_runtime()) {
+    const auto& extensible_runtime = bootstrap_.layered_runtime().extensible_runtime();
+    auto& factory =
+        Config::Utility::getAndCheckFactory<ExtensibleRuntime::ProviderFactory>(extensible_runtime);
+    auto config = Config::Utility::translateAnyToFactoryConfig(
+        extensible_runtime.typed_config(), messageValidationContext().staticValidationVisitor(),
+        factory);
+    extensible_runtime_ = factory.createProvider(*config);
+    if (extensible_runtime_ != nullptr) {
+      ExtensibleRuntime::ProviderSingleton::clear();
+      ExtensibleRuntime::ProviderSingleton::initialize(extensible_runtime_.get());
+    }
+  }
 
   // Initialize the overload manager early so other modules can register for actions.
   auto overload_manager_or_error = createOverloadManager();
@@ -660,8 +757,9 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
     auto config = Config::Utility::translateAnyToFactoryConfig(
         bootstrap_extension.typed_config(), messageValidationContext().staticValidationVisitor(),
         factory);
-    bootstrap_extensions_.push_back(
-        factory.createBootstrapExtension(*config, serverFactoryContext()));
+    auto extension_or_error = factory.createBootstrapExtension(*config, serverFactoryContext());
+    RETURN_IF_NOT_OK_REF(extension_or_error.status());
+    bootstrap_extensions_.push_back(std::move(extension_or_error.value()));
   }
 
   // Register the fatal actions.
@@ -702,9 +800,25 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
         Config::ServerExtensionValues::get().DEFAULT_LISTENER);
   }
 
+  ProtobufTypes::MessagePtr listener_manager_config =
+      listener_manager_factory->createEmptyConfigProto();
+  if (bootstrap_.has_listener_manager()) {
+    listener_manager_config = Config::Utility::translateAnyToFactoryConfig(
+        bootstrap_.listener_manager().typed_config(),
+        messageValidationContext().staticValidationVisitor(), *listener_manager_factory);
+  }
+
   // Workers get created first so they register for thread local updates.
   listener_manager_ = listener_manager_factory->createListenerManager(
-      *this, nullptr, worker_factory_, bootstrap_.enable_dispatcher_stats(), quic_stat_names_);
+      *listener_manager_config, *this, nullptr, worker_factory_,
+      bootstrap_.enable_dispatcher_stats(), quic_stat_names_);
+
+  // Runtime is initialized before the overload manager so resource monitors can read runtime keys;
+  // that means the first runtime snapshot is published before workers register for thread-local
+  // updates. Refresh the snapshot now so worker threads receive a valid TLS snapshot.
+  if (runtime_) {
+    RETURN_IF_NOT_OK(runtime().onWorkerThreadsRegistered());
+  }
 
   // We can now initialize stats for threading.
   stats_store_.initializeThreading(*dispatcher_, thread_local_);
@@ -728,11 +842,6 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
   // Please note: this order requires that RTDS is provisioned using a primary cluster. If RTDS is
   // provisioned through ADS then ADS must use primary cluster as well. This invariant is enforced
   // during RTDS initialization and invalid configuration will be rejected.
-
-  // Runtime gets initialized before the main configuration since during main configuration
-  // load things may grab a reference to the loader for later use.
-  runtime_ = component_factory.createRuntime(*this, initial_config);
-  validation_context_.setRuntime(runtime());
 
 #ifndef WIN32
   // Envoy automatically raises soft file limits, but we do it here in order to allow
@@ -804,6 +913,10 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
   // is constructed as part of the InstanceBase and then populated once
   // cluster_manager_factory_ is available.
   RETURN_IF_NOT_OK(config_.initialize(bootstrap_, *this, *cluster_manager_factory_));
+
+  // All the bootstrap (static) resources have been loaded at this point, so the default message
+  // validation visitor switches to the dynamic one.
+  bootstrap_config_loaded_.store(true);
 
   // Instruct the listener manager to create the LDS provider if needed. This must be done later
   // because various items do not yet exist when the listener manager is created.
@@ -937,10 +1050,13 @@ Runtime::LoaderPtr InstanceUtil::createRuntime(Instance& server,
       server.stats(), server.api().randomGenerator(),
       server.messageValidationContext().dynamicValidationVisitor(), server.api());
   THROW_IF_NOT_OK_REF(loader.status());
+  if (Runtime::runtimeFeatureEnabled("envoy.restart_features.freeze_restart_features")) {
+    (*loader)->freezeRestartFeatures();
+  }
   return std::move(loader.value());
 }
 
-void InstanceBase::loadServerFlags(const absl::optional<std::string>& flags_path) {
+void InstanceBase::loadServerFlags(const std::optional<std::string>& flags_path) {
   if (!flags_path) {
     return;
   }
@@ -1013,18 +1129,14 @@ RunHelper::RunHelper(Instance& instance, const Options& options, Event::Dispatch
       return;
     }
 
-    const auto type_url = Config::getTypeUrl<envoy::config::route::v3::RouteConfiguration>();
-    // Pause RDS to ensure that we don't send any requests until we've
-    // subscribed to all the RDS resources. The subscriptions happen in the init callbacks,
-    // so we pause RDS until we've completed all the callbacks.
-    Config::ScopedResume resume_rds = xds_manager.pause(type_url);
+    // Pause all Listener-dependent resource types (RDS, SRDS, VHDS, SDS) to ensure
+    // that no subscription requests are sent until all subscriptions have been registered
+    // in the init callbacks. The pause is lifted when resume goes out of scope.
+    const auto listener_type_url = Config::getTypeUrl<envoy::config::listener::v3::Listener>();
+    Config::ScopedResume resume = xds_manager.pause(Config::dependentTypeUrls(listener_type_url));
 
     ENVOY_LOG(info, "all clusters initialized. initializing init manager");
     init_manager.initialize(init_watcher_);
-
-    // Now that we're execute all the init callbacks we can resume RDS
-    // as we've subscribed to all the statically defined RDS resources.
-    // This is done by tearing down the maybe_resume_rds Cleanup object.
   });
 }
 
@@ -1045,8 +1157,6 @@ void InstanceBase::run() {
     watchdog = main_thread_guard_dog_->createWatchDog(api_->threadFactory().currentThreadId(),
                                                       "main_thread", *dispatcher_);
   }
-
-  main_dispatch_loop_started_.store(true);
 
   dispatcher_->post([this] { notifyCallbacksForStage(Stage::Startup); });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
@@ -1093,7 +1203,7 @@ void InstanceBase::terminate() {
 
   // Only flush if we have not been hot restarted.
   if (stat_flush_timer_) {
-    flushStats();
+    flushStatsImpl();
   }
 
   if (config_.clusterManager() != nullptr) {
@@ -1181,6 +1291,10 @@ void InstanceBase::notifyCallbacksForStage(Stage stage, std::function<void()> co
 ProtobufTypes::MessagePtr InstanceBase::dumpBootstrapConfig() {
   auto config_dump = std::make_unique<envoy::admin::v3::BootstrapConfigDump>();
   config_dump->mutable_bootstrap()->MergeFrom(bootstrap_);
+  // Report the live node's dynamic context, which bootstrap extensions can set via the context
+  // provider and which otherwise only appears in xDS discovery requests.
+  *config_dump->mutable_bootstrap()->mutable_node()->mutable_dynamic_parameters() =
+      localInfo().node().dynamic_parameters();
   TimestampUtil::systemClockToTimestamp(bootstrap_config_update_time_,
                                         *(config_dump->mutable_last_updated()));
   return config_dump;

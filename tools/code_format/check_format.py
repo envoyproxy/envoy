@@ -7,17 +7,17 @@ import multiprocessing
 import os
 import pathlib
 import re
-import subprocess
+import shlex
+import shutil
 import stat
+import subprocess
 import sys
 import traceback
-import shutil
-import shlex
 from functools import cached_property
 from typing import Callable, Dict, Iterator, List, Pattern, Tuple, Union
 
 # The way this script is currently used (ie no bazel) it relies on system deps.
-# As `pyyaml` is present in `envoy-build-ubuntu` it should be safe to use here.
+# As `pyyaml` is present in the `envoy-build` image it should be safe to use here.
 import yaml
 
 logger = logging.getLogger(__name__)
@@ -351,11 +351,20 @@ class FormatChecker:
             ]
         return []
 
+    def check_optional_reference_wrapper(self, file_path):
+        if self.allow_listed_for_optional_reference_wrapper(file_path):
+            return []
+        text = self.read_file(file_path)
+        return [
+            "%s:%d: Don't use std::optional<std::reference_wrapper<T>>; use OptRef<T> instead" %
+            (file_path, text.count("\n", 0, match.start()) + 1)
+            for match in self.config.re["optional_reference_wrapper"].finditer(text)
+        ]
+
     # To avoid breaking the Lyft import, we just check for path inclusion here.
     def allow_listed_for_protobuf_deps(self, file_path):
         return (
             file_path.endswith(self.config.suffixes["proto"])
-            or file_path.endswith(self.config.suffixes["repositories_bzl"])
             or any(file_path.startswith(path) for path in self.config.paths["protobuf"]["include"]))
 
     # Real-world time sources should not be instantiated in the source, except for a few
@@ -390,11 +399,17 @@ class FormatChecker:
         return file_path.startswith(
             "./test") or file_path in self.config.paths["std_regex"]["include"]
 
+    def allow_listed_for_optional_reference_wrapper(self, file_path):
+        return file_path in self.config.paths["optional_reference_wrapper"]["include"]
+
     def allow_listed_for_grpc_init(self, file_path):
         return file_path in self.config.paths["grpc_init"]["include"]
 
     def allow_listed_for_raw_try(self, file_path):
         return file_path in self.config.paths["raw_try"]["include"]
+
+    def allow_listed_for_lua_raising_arg_read(self, file_path):
+        return file_path in self.config.paths["lua_raising_arg_read"]["include"]
 
     def deny_listed_for_exceptions(self, file_path):
         # Returns if this file is deny listed for exceptions.
@@ -414,9 +429,6 @@ class FormatChecker:
 
         # As core code is mostly exception free, list individual files.
         return not file_path in self.config.paths["exception"]["include"]
-
-    def allow_listed_for_build_urls(self, file_path):
-        return file_path in self.config.paths["build_urls"]["include"]
 
     def is_api_file(self, file_path):
         return file_path.startswith(self.api_prefix)
@@ -599,6 +611,14 @@ class FormatChecker:
         # Do not include the virtual_includes headers.
         if self.config.re["virtual_include_headers"].search(line):
             report_error("Don't include the virtual includes headers.")
+        if not self.allow_listed_for_lua_raising_arg_read(file_path) and self.config.re[
+                "lua_raising_arg_read"].search(line):
+            report_error(
+                "Don't use luaL_check*()/luaL_opt*(); they raise the Lua error themselves, which "
+                "unwinds the C++ stack past any local that needs destroying. Use the non-raising "
+                "readers in source/extensions/filters/common/lua/lua.h "
+                "(checkStringOrError/checkIntegerOrError/checkNumberOrError/checkTypeOrError/"
+                "optStringOrError) and let the DECLARE_LUA_FUNCTION_EX() thunk raise.")
 
         # Some errors cannot be fixed automatically, and actionable, consistent,
         # navigable messages should be emitted to make it easy to find and fix
@@ -688,12 +708,22 @@ class FormatChecker:
             report_error("Don't use std::get_if; use absl::get_if instead")
         if self.token_in_line("std::holds_alternative", line):
             report_error("Don't use std::holds_alternative; use absl::holds_alternative instead")
-        if self.token_in_line("std::make_optional", line):
-            report_error("Don't use std::make_optional; use absl::make_optional instead")
         if self.token_in_line("std::monostate", line):
             report_error("Don't use std::monostate; use absl::monostate instead")
-        if self.token_in_line("std::optional", line):
-            report_error("Don't use std::optional; use absl::optional instead")
+        absl_optional = "absl::" + "optional"
+        absl_nullopt = "absl::" + "nullopt"
+        absl_make_optional = "absl::" + "make_optional"
+        absl_optional_header = "absl/types/" + "optional.h"
+        if self.token_in_line(absl_optional, line):
+            report_error(f"Don't use {absl_optional} (deprecated); use std::optional instead")
+        if self.token_in_line(absl_nullopt, line):
+            report_error(f"Don't use {absl_nullopt} (deprecated); use std::nullopt instead")
+        if self.token_in_line(absl_make_optional, line):
+            report_error(
+                f"Don't use {absl_make_optional} (deprecated); use std::make_optional instead")
+        if absl_optional_header in line:
+            report_error(
+                f"Don't include {absl_optional_header} (deprecated); use <optional> instead")
         if not self.allow_listed_for_std_string_view(
                 file_path) and not "NOLINT(std::string_view)" in line:
             if self.token_in_line("std::string_view", line) or self.token_in_line("toStdStringView",
@@ -824,9 +854,6 @@ class FormatChecker:
                 and not self.is_external_build_file(file_path)
                 and not self.is_docs_build_file(file_path) and "@envoy//" in line):
             report_error("Superfluous '@envoy//' prefix")
-        if not self.allow_listed_for_build_urls(file_path) and (" urls = " in line
-                                                                or " url = " in line):
-            report_error("Only repository_locations.bzl may contains URL references")
 
     def fix_build_line(self, file_path, line, line_number):
         if (self.envoy_build_rule_check and not self.is_starlark_file(file_path)
@@ -889,6 +916,7 @@ class FormatChecker:
             error_messages = self.check_file_contents(file_path, self.check_source_line)
         if file_path.endswith((".cc", ".h")):
             error_messages += self.check_namespace(file_path)
+            error_messages += self.check_optional_reference_wrapper(file_path)
         error_messages.extend(self.clang_format(file_path, check=True))
         return error_messages
 
@@ -1072,9 +1100,12 @@ class FormatChecker:
             print("PASS")
 
     def check_visibility(self):
+        # CI sets `GIT_BIN` to the hermetic git toolchain.
+        git = shlex.quote(os.environ.get("GIT_BIN", "git"))
+        excludes = "".join([f"':(exclude){c}' " for c in self.config["visibility_excludes"]])
         command = (
-            "git diff $(tools/git/last_github_commit.sh) -- source/extensions/* %s |grep '+.*visibility ='"
-            % "".join([f"':(exclude){c}' " for c in self.config["visibility_excludes"]]))
+            f"{git} diff $(tools/git/last_github_commit.sh) -- source/extensions/* {excludes}"
+            "|grep '+.*visibility ='")
         try:
             output = subprocess.check_output(command, shell=True, stderr=subprocess.STDOUT).strip()
             if output:

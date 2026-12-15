@@ -1,4 +1,10 @@
-#include <algorithm>
+// Changing the default behavior of ext_proc is generally not allowed. While you may add tests, you
+// generally should not change or remove existing tests.
+
+#include <cstdint>
+#include <optional>
+#include <utility>
+#include <vector>
 
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/config/core/v3/grpc_service.pb.h"
@@ -7,6 +13,7 @@
 #include "envoy/network/connection.h"
 #include "envoy/network/filter.h"
 #include "envoy/registry/registry.h"
+#include "envoy/router/router.h"
 #include "envoy/service/ext_proc/v3/external_processor.pb.h"
 
 #include "source/common/http/conn_manager_impl.h"
@@ -29,16 +36,15 @@
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/http/mocks.h"
 #include "test/mocks/http/stream_encoder.h"
-#include "test/mocks/local_info/mocks.h"
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/router/mocks.h"
-#include "test/mocks/runtime/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/stream_info/mocks.h"
-#include "test/mocks/tracing/mocks.h"
 #include "test/mocks/upstream/cluster_manager.h"
 #include "test/test_common/printers.h"
 #include "test/test_common/registry.h"
+#include "test/test_common/status_utility.h"
+#include "test/test_common/struct_matchers.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
@@ -49,6 +55,30 @@ namespace Envoy {
 namespace Extensions {
 namespace HttpFilters {
 namespace ExternalProcessing {
+// Accessor for private members of Filter to improve coverage
+class FilterAccessor {
+public:
+  static DecodingProcessorState& decodingState(Filter& filter) { return filter.decoding_state_; }
+  static EncodingProcessorState& encodingState(Filter& filter) { return filter.encoding_state_; }
+  static bool sentImmediateResponse(Filter& filter) { return filter.sent_immediate_response_; }
+  static bool processingComplete(Filter& filter) { return filter.processing_complete_; }
+  static ::Envoy::Http::StreamDecoderFilterCallbacks& decoderCallbacks(Filter& filter) {
+    return *filter.::Envoy::Http::PassThroughDecoderFilter::decoder_callbacks_;
+  }
+  static void onStartProcessorCall(ProcessorState& state, Event::TimerCb cb,
+                                   std::chrono::milliseconds timeout,
+                                   ProcessorState::CallbackState callback_state, bool send_body) {
+    state.onStartProcessorCall(cb, timeout, callback_state, send_body);
+  }
+  static void sendDataInObservabilityMode(Filter& filter, Buffer::Instance& data,
+                                          ProcessorState& state, bool end_stream) {
+    filter.sendDataInObservabilityMode(data, state, end_stream);
+  }
+  static Envoy::Http::StreamFilterSidestreamWatermarkCallbacks& watermarkCallbacks(Filter& filter) {
+    return filter.watermark_callbacks_;
+  }
+};
+
 namespace {
 
 using ::envoy::extensions::filters::http::ext_proc::v3::ExtProcPerRoute;
@@ -84,6 +114,8 @@ using ::Envoy::Http::ExternalProcessing::SaveProcessingResponseFactory;
 using ::Envoy::Http::ExternalProcessing::SaveProcessingResponseFilterState;
 
 using ::testing::AnyNumber;
+using ::testing::Contains;
+using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::Invoke;
 using ::testing::Return;
@@ -99,26 +131,39 @@ class HttpFilterTest : public testing::Test {
 protected:
   enum DoStartOption {
     DEFAULT = 1,
-    ON_GRPC_ERROR = 2,
-    ON_GRPC_CLOSE = 3,
+    OnGrpcError = 2,
+    OnGrpcClose = 3,
+    GrpcAbortiveClose = 4,
   };
   void initialize(std::string&& yaml, bool is_upstream_filter = false) {
     scoped_runtime_.mergeValues(
-        {{"envoy.reloadable_features.ext_proc_stream_close_optimization", "true"}});
-    scoped_runtime_.mergeValues(
         {{"envoy.reloadable_features.ext_proc_inject_data_with_state_update", "true"}});
-    client_ = std::make_unique<MockClient>();
+    scoped_runtime_.mergeValues(
+        {{"envoy.reloadable_features.ext_proc_return_stop_iteration", "true"}});
+    scoped_runtime_.mergeValues(
+        {{"envoy.reloadable_features.ext_proc_not_send_empty_data_with_false_eos", "true"}});
+    if (!client_) {
+      client_ = std::make_unique<MockClient>();
+    }
+    client_ptr_ = client_.get();
     route_ = std::make_shared<NiceMock<Router::MockRoute>>();
-    EXPECT_CALL(*client_, start(_, _, _, _)).WillOnce(Invoke(this, &HttpFilterTest::doStart));
+    EXPECT_CALL(*client_ptr_, cancel()).Times(AnyNumber());
+    EXPECT_CALL(*client_ptr_, start(_, _, _, _))
+        .Times(AnyNumber())
+        .WillRepeatedly(Invoke(this, &HttpFilterTest::doStart));
     EXPECT_CALL(encoder_callbacks_, dispatcher()).WillRepeatedly(ReturnRef(dispatcher_));
     EXPECT_CALL(decoder_callbacks_, dispatcher()).WillRepeatedly(ReturnRef(dispatcher_));
-    EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(Return(route_));
+    EXPECT_CALL(decoder_callbacks_, route())
+        .WillRepeatedly(Return(makeOptRefFromPtr<const Router::Route>(route_.get())));
     EXPECT_CALL(decoder_callbacks_, streamInfo()).WillRepeatedly(ReturnRef(stream_info_));
     EXPECT_CALL(encoder_callbacks_, streamInfo()).WillRepeatedly(ReturnRef(stream_info_));
     EXPECT_CALL(stream_info_, dynamicMetadata()).WillRepeatedly(ReturnRef(dynamic_metadata_));
     EXPECT_CALL(stream_info_, setDynamicMetadata(_, _))
         .Times(AnyNumber())
         .WillRepeatedly(Invoke(this, &HttpFilterTest::doSetDynamicMetadata));
+    EXPECT_CALL(stream_info_, setDynamicTypedMetadata(_, _))
+        .Times(AnyNumber())
+        .WillRepeatedly(Invoke(this, &HttpFilterTest::doSetDynamicTypedMetadata));
 
     EXPECT_CALL(decoder_callbacks_, connection())
         .WillRepeatedly(Return(OptRef<const Network::Connection>{connection_}));
@@ -129,19 +174,17 @@ protected:
     test_time_ = new Envoy::Event::SimulatedTimeSystem();
     dispatcher_.time_system_.reset(test_time_);
 
-    EXPECT_CALL(dispatcher_, createTimer_(_))
-        .Times(AnyNumber())
-        .WillRepeatedly(Invoke([this](Unused) {
-          // Create a mock timer that we can check at destruction time to see if
-          // all timers were disabled no matter what. MockTimer has default
-          // actions that we just have to enable properly here.
-          auto* timer = new Event::MockTimer();
-          EXPECT_CALL(*timer, enableTimer(_, _)).Times(AnyNumber());
-          EXPECT_CALL(*timer, disableTimer()).Times(AnyNumber());
-          EXPECT_CALL(*timer, enabled()).Times(AnyNumber());
-          timers_.push_back(timer);
-          return timer;
-        }));
+    EXPECT_CALL(dispatcher_, createTimer_(_)).Times(AnyNumber()).WillRepeatedly([this](Unused) {
+      // Create a mock timer that we can check at destruction time to see if
+      // all timers were disabled no matter what. MockTimer has default
+      // actions that we just have to enable properly here.
+      auto* timer = new Event::MockTimer();
+      EXPECT_CALL(*timer, enableTimer(_, _)).Times(AnyNumber());
+      EXPECT_CALL(*timer, disableTimer()).Times(AnyNumber());
+      EXPECT_CALL(*timer, enabled()).Times(AnyNumber());
+      timers_.push_back(timer);
+      return timer;
+    });
     EXPECT_CALL(decoder_callbacks_, filterConfigName()).WillRepeatedly(Return(filter_config_name));
 
     envoy::extensions::filters::http::ext_proc::v3::ExternalProcessor proto_config{};
@@ -151,8 +194,11 @@ protected:
     auto builder_ptr = Envoy::Extensions::Filters::Common::Expr::createBuilder({});
     builder_ = std::make_shared<Envoy::Extensions::Filters::Common::Expr::BuilderInstance>(
         std::move(builder_ptr));
+    absl::Status creation_status = absl::OkStatus();
     config_ = std::make_shared<FilterConfig>(proto_config, 200ms, 10000, *stats_store_.rootScope(),
-                                             "", is_upstream_filter, builder_, factory_context_);
+                                             "", is_upstream_filter, builder_, factory_context_,
+                                             creation_status);
+    ASSERT_OK(creation_status);
     filter_ = std::make_unique<Filter>(config_, std::move(client_));
     filter_->setEncoderFilterCallbacks(encoder_callbacks_);
     EXPECT_CALL(encoder_callbacks_, bufferLimit()).WillRepeatedly(Return(BufferSize));
@@ -192,6 +238,38 @@ protected:
   )EOF");
   }
 
+  void initializeTestFullDuplexFlowControl(bool flow_control_enabled = true) {
+    scoped_runtime_.mergeValues({{"envoy.reloadable_features.grpc_side_stream_flow_control_3",
+                                  flow_control_enabled ? "true" : "false"}});
+    initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SEND"
+    request_body_mode: "FULL_DUPLEX_STREAMED"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    request_trailer_mode: "SEND"
+    response_trailer_mode: "SEND"
+  )EOF");
+  }
+
+  void initializeTestGoogleGrpc() {
+    initialize(R"EOF(
+  grpc_service:
+    google_grpc:
+      target_uri: "ext_proc_server_uri"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SEND"
+    request_body_mode: "STREAMED"
+    response_body_mode: "STREAMED"
+    request_trailer_mode: "SEND"
+    response_trailer_mode: "SEND"
+  )EOF");
+  }
+
   void TearDown() override {
     // This will fail if, at the end of the test, we left any timers enabled.
     // (This particular test suite does not actually let timers expire,
@@ -210,14 +288,16 @@ protected:
 
   ExternalProcessorStreamPtr doStart(ExternalProcessorCallbacks& callbacks,
                                      const Grpc::GrpcServiceConfigWithHashKey& config_with_hash_key,
-                                     const Envoy::Http::AsyncClient::StreamOptions&,
+                                     const Envoy::Http::AsyncClient::StreamOptions& options,
                                      Envoy::Http::StreamFilterSidestreamWatermarkCallbacks&) {
-    if (do_start_option_ == ON_GRPC_ERROR) {
+    buffer_body_for_retry_ = options.buffer_body_for_retry;
+    started_config_with_hash_key_ = &config_with_hash_key;
+    if (do_start_option_ == OnGrpcError) {
       callbacks.onGrpcError(Grpc::Status::Internal, "foo");
       return nullptr;
     }
 
-    if (do_start_option_ == ON_GRPC_CLOSE) {
+    if (do_start_option_ == OnGrpcClose) {
       callbacks.onGrpcClose();
       return nullptr;
     }
@@ -236,7 +316,12 @@ protected:
     EXPECT_CALL(*stream, streamInfo()).WillRepeatedly(ReturnRef(async_client_stream_info_));
 
     // close is idempotent and only called once per filter
-    EXPECT_CALL(*stream, close()).WillOnce(Invoke(this, &HttpFilterTest::doSendClose));
+    if (do_start_option_ == GrpcAbortiveClose) {
+      EXPECT_CALL(*stream, close()).WillOnce(Invoke(this, &HttpFilterTest::doSendClose));
+    } else {
+      EXPECT_CALL(*stream, halfCloseAndDeleteOnRemoteClose())
+          .WillOnce(Invoke(this, &HttpFilterTest::doSendClose));
+    }
 
     return stream;
   }
@@ -245,64 +330,67 @@ protected:
     (*dynamic_metadata_.mutable_filter_metadata())[ns] = val;
   };
 
-  void doSend(ProcessingRequest&& request, Unused) { last_request_ = std::move(request); }
+  void doSetDynamicTypedMetadata(const std::string& ns, const Protobuf::Any& val) {
+    (*dynamic_metadata_.mutable_typed_filter_metadata())[ns] = val;
+  };
+
+  void doSend(ProcessingRequest&& request, Unused) {
+    sent_requests_.push_back(request);
+    last_request_ = std::move(request);
+  }
 
   bool doSendClose() { return !server_closed_stream_; }
 
   void setUpDecodingBuffering(Buffer::Instance& buf, bool expect_modification = false) {
     EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(&buf));
     EXPECT_CALL(decoder_callbacks_, addDecodedData(_, false))
-        .WillRepeatedly(
-            Invoke([&buf](Buffer::Instance& new_chunk, Unused) { buf.add(new_chunk); }));
+        .WillRepeatedly([&buf](Buffer::Instance& new_chunk, Unused) { buf.add(new_chunk); });
     if (expect_modification) {
       EXPECT_CALL(decoder_callbacks_, modifyDecodingBuffer(_))
-          .WillOnce(
-              Invoke([&buf](std::function<void(Buffer::Instance&)> callback) { callback(buf); }));
+          .WillOnce([&buf](std::function<void(Buffer::Instance&)> callback) { callback(buf); });
     }
   }
 
   void setUpEncodingBuffering(Buffer::Instance& buf, bool expect_modification = false) {
     EXPECT_CALL(encoder_callbacks_, encodingBuffer()).WillRepeatedly(Return(&buf));
     EXPECT_CALL(encoder_callbacks_, addEncodedData(_, false))
-        .WillRepeatedly(
-            Invoke([&buf](Buffer::Instance& new_chunk, Unused) { buf.add(new_chunk); }));
+        .WillRepeatedly([&buf](Buffer::Instance& new_chunk, Unused) { buf.add(new_chunk); });
     if (expect_modification) {
       EXPECT_CALL(encoder_callbacks_, modifyEncodingBuffer(_))
-          .WillOnce(
-              Invoke([&buf](std::function<void(Buffer::Instance&)> callback) { callback(buf); }));
+          .WillOnce([&buf](std::function<void(Buffer::Instance&)> callback) { callback(buf); });
     }
   }
 
   void setUpDecodingWatermarking(bool& watermarked) {
     EXPECT_CALL(decoder_callbacks_, onDecoderFilterAboveWriteBufferHighWatermark())
-        .WillRepeatedly(Invoke([&watermarked]() {
+        .WillRepeatedly([&watermarked]() {
           EXPECT_FALSE(watermarked);
           watermarked = true;
-        }));
+        });
     EXPECT_CALL(decoder_callbacks_, onDecoderFilterBelowWriteBufferLowWatermark())
-        .WillRepeatedly(Invoke([&watermarked]() {
+        .WillRepeatedly([&watermarked]() {
           EXPECT_TRUE(watermarked);
           watermarked = false;
-        }));
+        });
   }
 
   void setUpEncodingWatermarking(bool& watermarked) {
     EXPECT_CALL(encoder_callbacks_, onEncoderFilterAboveWriteBufferHighWatermark())
-        .WillRepeatedly(Invoke([&watermarked]() {
+        .WillRepeatedly([&watermarked]() {
           EXPECT_FALSE(watermarked);
           watermarked = true;
-        }));
+        });
     EXPECT_CALL(encoder_callbacks_, onEncoderFilterBelowWriteBufferLowWatermark())
-        .WillRepeatedly(Invoke([&watermarked]() {
+        .WillRepeatedly([&watermarked]() {
           EXPECT_TRUE(watermarked);
           watermarked = false;
-        }));
+        });
   }
 
   // Expect a request_headers request, and send back a valid response.
   void processRequestHeaders(
       bool buffering_data,
-      absl::optional<std::function<void(const HttpHeaders&, ProcessingResponse&, HeadersResponse&)>>
+      std::optional<std::function<void(const HttpHeaders&, ProcessingResponse&, HeadersResponse&)>>
           cb) {
     ASSERT_TRUE(last_request_.has_request_headers());
     const auto& headers = last_request_.request_headers();
@@ -329,7 +417,7 @@ protected:
   // Expect a response_headers request, and send back a valid response
   void processResponseHeaders(
       bool buffering_data,
-      absl::optional<std::function<void(const HttpHeaders&, ProcessingResponse&, HeadersResponse&)>>
+      std::optional<std::function<void(const HttpHeaders&, ProcessingResponse&, HeadersResponse&)>>
           cb) {
     ASSERT_TRUE(last_request_.has_response_headers());
     const auto& headers = last_request_.response_headers();
@@ -353,7 +441,7 @@ protected:
   }
 
   void processResponseHeadersAfterTrailer(
-      absl::optional<std::function<void(const HttpHeaders&, ProcessingResponse&, HeadersResponse&)>>
+      std::optional<std::function<void(const HttpHeaders&, ProcessingResponse&, HeadersResponse&)>>
           cb) {
     HttpHeaders headers;
     auto response = std::make_unique<ProcessingResponse>();
@@ -367,7 +455,7 @@ protected:
 
   // Expect a request_body request, and send back a valid response
   void processRequestBody(
-      absl::optional<std::function<void(const HttpBody&, ProcessingResponse&, BodyResponse&)>> cb,
+      std::optional<std::function<void(const HttpBody&, ProcessingResponse&, BodyResponse&)>> cb,
       bool should_continue = true,
       const std::chrono::microseconds latency = std::chrono::microseconds(10)) {
     ASSERT_TRUE(last_request_.has_request_body());
@@ -393,7 +481,7 @@ protected:
 
   // Expect a request_body request, and send back a valid response
   void processResponseBody(
-      absl::optional<std::function<void(const HttpBody&, ProcessingResponse&, BodyResponse&)>> cb,
+      std::optional<std::function<void(const HttpBody&, ProcessingResponse&, BodyResponse&)>> cb,
       bool should_continue = true) {
     ASSERT_TRUE(last_request_.has_response_body());
 
@@ -442,7 +530,7 @@ protected:
   }
 
   void processRequestTrailers(
-      absl::optional<
+      std::optional<
           std::function<void(const HttpTrailers&, ProcessingResponse&, TrailersResponse&)>>
           cb,
       bool should_continue = true) {
@@ -468,7 +556,7 @@ protected:
   }
 
   void processResponseTrailers(
-      absl::optional<
+      std::optional<
           std::function<void(const HttpTrailers&, ProcessingResponse&, TrailersResponse&)>>
           cb,
       bool should_continue = true) {
@@ -569,9 +657,11 @@ protected:
   void sendChunkRequestData(const uint32_t chunk_number, const bool send_grpc) {
     for (uint32_t i = 0; i < chunk_number; i++) {
       Buffer::OwnedImpl req_data("foo");
-      EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(req_data, false));
-      if (send_grpc) {
-        processRequestBody(absl::nullopt, false);
+      if (!send_grpc) {
+        EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(req_data, false));
+      } else {
+        EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data, false));
+        processRequestBody(std::nullopt, false);
       }
     }
   }
@@ -579,9 +669,11 @@ protected:
   void sendChunkResponseData(const uint32_t chunk_number, const bool send_grpc) {
     for (uint32_t i = 0; i < chunk_number; i++) {
       Buffer::OwnedImpl resp_data("bar");
-      EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(resp_data, false));
-      if (send_grpc) {
-        processResponseBody(absl::nullopt, false);
+      if (!send_grpc) {
+        EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(resp_data, false));
+      } else {
+        EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_data, false));
+        processResponseBody(std::nullopt, false);
       }
     }
   }
@@ -613,13 +705,12 @@ protected:
     Buffer::OwnedImpl want_response_body;
     Buffer::OwnedImpl got_response_body;
     EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, _))
-        .WillRepeatedly(Invoke([&got_response_body](Buffer::Instance& data, Unused) {
-          got_response_body.move(data);
-        }));
+        .WillRepeatedly(
+            [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); });
     uint32_t chunk_number = 3;
     for (uint32_t i = 0; i < chunk_number; i++) {
       Buffer::OwnedImpl resp_data(std::to_string(i));
-      EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(resp_data, false));
+      EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_data, false));
       processResponseBody(
           [i, &want_response_body](const HttpBody& body, ProcessingResponse&, BodyResponse& resp) {
             auto* body_mut = resp.mutable_response()->mutable_body_mutation();
@@ -646,7 +737,7 @@ protected:
           },
           true);
     } else {
-      processResponseBody(absl::nullopt, true);
+      processResponseBody(std::nullopt, true);
       want_response_body.add(last_chunk_str);
     }
 
@@ -666,17 +757,25 @@ protected:
     EXPECT_THAT(loggedMetadata, ProtoEq(expected_metadata));
   }
 
-  absl::optional<envoy::config::core::v3::GrpcService> final_expected_grpc_service_;
+  testing::NiceMock<Stats::MockIsolatedStatsStore> stats_store_;
+  testing::NiceMock<Event::MockDispatcher> dispatcher_;
+  Envoy::Event::SimulatedTimeSystem* test_time_;
+  NiceMock<Server::Configuration::MockServerFactoryContext> factory_context_;
+  Extensions::Filters::Common::Expr::BuilderInstanceSharedConstPtr builder_;
+  TestScopedRuntime scoped_runtime_;
+
+  std::optional<envoy::config::core::v3::GrpcService> final_expected_grpc_service_;
+  bool buffer_body_for_retry_ = false;
+  const Grpc::GrpcServiceConfigWithHashKey* started_config_with_hash_key_ = nullptr;
   Grpc::GrpcServiceConfigWithHashKey config_with_hash_key_;
   std::unique_ptr<MockClient> client_;
+  MockClient* client_ptr_ = nullptr;
   ExternalProcessorCallbacks* stream_callbacks_ = nullptr;
   ProcessingRequest last_request_;
   bool server_closed_stream_ = false;
   bool observability_mode_ = false;
-  testing::NiceMock<Stats::MockIsolatedStatsStore> stats_store_;
   FilterConfigSharedPtr config_;
   std::shared_ptr<Filter> filter_;
-  testing::NiceMock<Event::MockDispatcher> dispatcher_;
   testing::NiceMock<::Envoy::Http::MockStreamDecoderFilterCallbacks> decoder_callbacks_;
   testing::NiceMock<::Envoy::Http::MockStreamEncoderFilterCallbacks> encoder_callbacks_;
   Router::RouteConstSharedPtr route_;
@@ -688,14 +787,740 @@ protected:
   TestResponseTrailerMapImpl response_trailers_;
   std::vector<Event::MockTimer*> timers_;
   Event::MockTimer* deferred_close_timer_;
-  Envoy::Event::SimulatedTimeSystem* test_time_;
   envoy::config::core::v3::Metadata dynamic_metadata_;
   testing::NiceMock<Network::MockConnection> connection_;
-  NiceMock<Server::Configuration::MockServerFactoryContext> factory_context_;
-  Extensions::Filters::Common::Expr::BuilderInstanceSharedConstPtr builder_;
-  TestScopedRuntime scoped_runtime_;
   DoStartOption do_start_option_ = DEFAULT;
+  std::vector<ProcessingRequest> sent_requests_;
 };
+
+TEST_F(HttpFilterTest, StreamedChunkBodyTest) {
+  // Configured to chunk at 1024 bytes for both request and response in STREAMED
+  // mode.
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SKIP"
+    response_header_mode: "SKIP"
+    request_body_mode: "STREAMED"
+    response_body_mode: "STREAMED"
+  max_streamed_body_chunk_size: 1024
+  )EOF");
+
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+
+  Buffer::OwnedImpl got_request_body;
+  std::vector<bool> got_req_end_streams;
+  EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, _))
+      .WillRepeatedly([&got_request_body, &got_req_end_streams](Buffer::Instance& data, bool eos) {
+        got_request_body.move(data);
+        got_req_end_streams.push_back(eos);
+      });
+
+  const std::string req_chunk1(1024, '1');
+  const std::string req_chunk2(1024, '2');
+  const std::string req_chunk3(200, '3');
+  const std::string req_chunk2_mutated(1024, 'M');
+  Buffer::OwnedImpl first_chunk(req_chunk1 + req_chunk2 + req_chunk3);
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(first_chunk, false));
+  EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->decodeTrailers(request_trailers_));
+
+  // Should have sent 3 request body chunks (1024 bytes, 1024 bytes, 200 bytes).
+  ASSERT_EQ(sent_requests_.size(), 3);
+  EXPECT_EQ(sent_requests_[0].request_body().body(), req_chunk1);
+  EXPECT_FALSE(sent_requests_[0].request_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[1].request_body().body(), req_chunk2);
+  EXPECT_FALSE(sent_requests_[1].request_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[2].request_body().body(), req_chunk3);
+  EXPECT_FALSE(sent_requests_[2].request_body().end_of_stream());
+
+  // Process all 3 request BodyResponses, mutating the 2nd chunk.
+  processRequestBody(std::nullopt, false);
+  processRequestBody(
+      [&](const HttpBody&, ProcessingResponse&, BodyResponse& body_resp) {
+        body_resp.mutable_response()->mutable_body_mutation()->set_body(req_chunk2_mutated);
+      },
+      false);
+  processRequestBody(std::nullopt, true);
+  EXPECT_EQ(got_request_body.toString(), req_chunk1 + req_chunk2_mutated + req_chunk3);
+  EXPECT_THAT(got_req_end_streams, ElementsAre(false, false, false));
+
+  // Now test response body in STREAMED mode with end_stream = true.
+  response_headers_.addCopy(LowerCaseString(":status"), "200");
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, false));
+
+  Buffer::OwnedImpl got_response_body;
+  std::vector<bool> got_resp_end_streams;
+  EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, _))
+      .WillRepeatedly(
+          [&got_response_body, &got_resp_end_streams](Buffer::Instance& data, bool eos) {
+            got_response_body.move(data);
+            got_resp_end_streams.push_back(eos);
+          });
+
+  const std::string resp_chunk1(1024, 'a');
+  const std::string resp_chunk2(1024, 'b');
+  const std::string resp_chunk3(200, 'c');
+  const std::string resp_chunk3_mutated(200, 'Z');
+  Buffer::OwnedImpl resp_chunk(resp_chunk1 + resp_chunk2 + resp_chunk3);
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_chunk, true));
+
+  ASSERT_EQ(sent_requests_.size(), 6);
+  EXPECT_EQ(sent_requests_[3].response_body().body(), resp_chunk1);
+  EXPECT_FALSE(sent_requests_[3].response_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[4].response_body().body(), resp_chunk2);
+  EXPECT_FALSE(sent_requests_[4].response_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[5].response_body().body(), resp_chunk3);
+  EXPECT_TRUE(sent_requests_[5].response_body().end_of_stream());
+
+  // Process all 3 response BodyResponses, mutating the 3rd chunk.
+  processResponseBody(std::nullopt, false);
+  processResponseBody(std::nullopt, false);
+  processResponseBody(
+      [&](const HttpBody&, ProcessingResponse&, BodyResponse& body_resp) {
+        body_resp.mutable_response()->mutable_body_mutation()->set_body(resp_chunk3_mutated);
+      },
+      true);
+  EXPECT_EQ(got_response_body.toString(), resp_chunk1 + resp_chunk2 + resp_chunk3_mutated);
+  EXPECT_THAT(got_resp_end_streams, ElementsAre(false, false, true));
+  EXPECT_EQ(config_->stats().spurious_msgs_received_.value(), 0);
+
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, FullDuplexStreamedChunkBodyTest) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SEND"
+    request_body_mode: "FULL_DUPLEX_STREAMED"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    request_trailer_mode: "SEND"
+    response_trailer_mode: "SEND"
+  max_streamed_body_chunk_size: 1024
+  )EOF");
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  processRequestHeaders(true, std::nullopt);
+  sent_requests_.clear();
+
+  Buffer::OwnedImpl got_request_body;
+  EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, _))
+      .WillRepeatedly(
+          [&got_request_body](Buffer::Instance& data, Unused) { got_request_body.move(data); });
+
+  const std::string req_chunk1(1024, '1');
+  const std::string req_chunk2(1024, '2');
+  const std::string req_chunk3(200, '3');
+  Buffer::OwnedImpl req_chunk(req_chunk1 + req_chunk2 + req_chunk3);
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_chunk, true));
+  EXPECT_EQ(req_chunk.length(), 0);
+
+  ASSERT_EQ(sent_requests_.size(), 3);
+  EXPECT_EQ(sent_requests_[0].request_body().body(), req_chunk1);
+  EXPECT_FALSE(sent_requests_[0].request_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[1].request_body().body(), req_chunk2);
+  EXPECT_FALSE(sent_requests_[1].request_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[2].request_body().body(), req_chunk3);
+  EXPECT_TRUE(sent_requests_[2].request_body().end_of_stream());
+
+  processRequestBody(
+      [](const HttpBody&, ProcessingResponse&, BodyResponse& resp) {
+        auto* streamed =
+            resp.mutable_response()->mutable_body_mutation()->mutable_streamed_response();
+        streamed->set_body("mutated_request");
+        streamed->set_end_of_stream(true);
+      },
+      true);
+  EXPECT_EQ(got_request_body.toString(), "mutated_request");
+  EXPECT_EQ(getExtProcLoggingInfo()->requestBodySentCount(), 3);
+
+  response_headers_.addCopy(LowerCaseString(":status"), "200");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  processResponseHeaders(true, std::nullopt);
+  sent_requests_.clear();
+
+  Buffer::OwnedImpl want_response_body;
+  Buffer::OwnedImpl got_response_body;
+  EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, _))
+      .WillRepeatedly(
+          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); });
+
+  const std::string resp_chunk1(1024, 'a');
+  const std::string resp_chunk2(1024, 'b');
+  const std::string resp_chunk3(100, 'c');
+  Buffer::OwnedImpl resp_chunk(resp_chunk1 + resp_chunk2 + resp_chunk3);
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_chunk, false));
+  EXPECT_EQ(resp_chunk.length(), 0);
+
+  ASSERT_EQ(sent_requests_.size(), 3);
+  EXPECT_EQ(sent_requests_[0].response_body().body(), resp_chunk1);
+  EXPECT_FALSE(sent_requests_[0].response_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[1].response_body().body(), resp_chunk2);
+  EXPECT_FALSE(sent_requests_[1].response_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[2].response_body().body(), resp_chunk3);
+  EXPECT_FALSE(sent_requests_[2].response_body().end_of_stream());
+
+  processResponseBodyHelper("mutated_response", want_response_body,
+                            /*end_of_stream=*/false,
+                            /*should_continue=*/false);
+  EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->encodeTrailers(response_trailers_));
+  processResponseTrailers(std::nullopt, true);
+  EXPECT_EQ(got_response_body.toString(), want_response_body.toString());
+  EXPECT_EQ(getExtProcLoggingInfo()->responseBodySentCount(), 3);
+
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, StreamedChunkBodyPerRouteOverrideTest) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SEND"
+    request_body_mode: "STREAMED"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+  max_streamed_body_chunk_size: 2048
+  )EOF");
+
+  ExtProcPerRoute route_proto;
+  route_proto.mutable_overrides()->mutable_max_streamed_body_chunk_size()->set_value(1024);
+  FilterConfigPerRoute route_config(route_proto, builder_, factory_context_);
+  EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
+      .WillRepeatedly([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_EQ(filter_->maxStreamedBodyChunkSize(), 1024);
+  processRequestHeaders(true, std::nullopt);
+  sent_requests_.clear();
+
+  const std::string req_chunk1(1024, '0');
+  const std::string req_chunk2(1024, '1');
+  const std::string req_chunk3(512, '2');
+  Buffer::OwnedImpl req_chunk(req_chunk1 + req_chunk2 + req_chunk3);
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_chunk, true));
+
+  // Per-route limit (1024) overrides filter-level limit (2048): 2560 bytes -> 1024, 1024, 512.
+  ASSERT_EQ(sent_requests_.size(), 3);
+  EXPECT_EQ(sent_requests_[0].request_body().body(), req_chunk1);
+  EXPECT_FALSE(sent_requests_[0].request_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[1].request_body().body(), req_chunk2);
+  EXPECT_FALSE(sent_requests_[1].request_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[2].request_body().body(), req_chunk3);
+  EXPECT_TRUE(sent_requests_[2].request_body().end_of_stream());
+
+  processRequestBody(std::nullopt, false);
+  processRequestBody(std::nullopt, false);
+  processRequestBody(std::nullopt, true);
+
+  response_headers_.addCopy(LowerCaseString(":status"), "200");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  processResponseHeaders(true, std::nullopt);
+  sent_requests_.clear();
+
+  const std::string resp_chunk1(1024, 'a');
+  const std::string resp_chunk2(1024, 'b');
+  const std::string resp_chunk3(252, 'c');
+  Buffer::OwnedImpl resp_chunk(resp_chunk1 + resp_chunk2 + resp_chunk3);
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_chunk, true));
+
+  // Per-route limit (1024) also applies to FULL_DUPLEX_STREAMED response: 2300 bytes
+  // -> 1024, 1024, 252.
+  ASSERT_EQ(sent_requests_.size(), 3);
+  EXPECT_EQ(sent_requests_[0].response_body().body(), resp_chunk1);
+  EXPECT_FALSE(sent_requests_[0].response_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[1].response_body().body(), resp_chunk2);
+  EXPECT_FALSE(sent_requests_[1].response_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[2].response_body().body(), resp_chunk3);
+  EXPECT_TRUE(sent_requests_[2].response_body().end_of_stream());
+
+  Buffer::OwnedImpl want_response_body;
+  processResponseBodyHelper("done", want_response_body, /*end_of_stream=*/true,
+                            /*should_continue=*/true);
+
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, StreamedChunkBodyEdgeCasesTest) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SKIP"
+    request_body_mode: "STREAMED"
+    response_body_mode: "NONE"
+  max_streamed_body_chunk_size: 1024
+  )EOF");
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  sent_requests_.clear();
+
+  // Body data arriving while waiting for HeadersResponse should still be
+  // chunked.
+  const std::string early_chunk1(1024, '1');
+  const std::string early_chunk2(1024, '2');
+  const std::string early_chunk3(200, '3');
+  Buffer::OwnedImpl buffered_request_data;
+  setUpDecodingBuffering(buffered_request_data, true);
+  Buffer::OwnedImpl early_chunk(early_chunk1 + early_chunk2 + early_chunk3);
+  buffered_request_data.add(early_chunk);
+  EXPECT_EQ(FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(early_chunk, false));
+  EXPECT_TRUE(sent_requests_.empty());
+
+  processRequestHeaders(true, std::nullopt);
+  ASSERT_EQ(sent_requests_.size(), 3);
+  EXPECT_EQ(sent_requests_[0].request_body().body(), early_chunk1);
+  EXPECT_EQ(sent_requests_[1].request_body().body(), early_chunk2);
+  EXPECT_EQ(sent_requests_[2].request_body().body(), early_chunk3);
+  processRequestBody(std::nullopt, false);
+  processRequestBody(std::nullopt, false);
+  processRequestBody(std::nullopt, false);
+  sent_requests_.clear();
+
+  // Body data is exact multiple of max_streamed_body_chunk_size (2048 == 2 * 1024).
+  const std::string exact_chunk1(1024, 'a');
+  const std::string exact_chunk2(1024, 'b');
+  Buffer::OwnedImpl exact_multiple(exact_chunk1 + exact_chunk2);
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(exact_multiple, false));
+  ASSERT_EQ(sent_requests_.size(), 2);
+  EXPECT_EQ(sent_requests_[0].request_body().body(), exact_chunk1);
+  EXPECT_FALSE(sent_requests_[0].request_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[1].request_body().body(), exact_chunk2);
+  EXPECT_FALSE(sent_requests_[1].request_body().end_of_stream());
+  processRequestBody(std::nullopt, false);
+  processRequestBody(std::nullopt, false);
+  sent_requests_.clear();
+
+  // Body data is smaller than max_streamed_body_chunk_size (3 < 1024).
+  Buffer::OwnedImpl smaller_chunk("xyz");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(smaller_chunk, false));
+  ASSERT_EQ(sent_requests_.size(), 1);
+  EXPECT_EQ(sent_requests_[0].request_body().body(), "xyz");
+  EXPECT_FALSE(sent_requests_[0].request_body().end_of_stream());
+  processRequestBody(std::nullopt, false);
+  sent_requests_.clear();
+
+  // Empty body.
+  Buffer::OwnedImpl empty_chunk;
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(empty_chunk, true));
+  ASSERT_EQ(sent_requests_.size(), 1);
+  EXPECT_EQ(sent_requests_[0].request_body().body(), "");
+  EXPECT_TRUE(sent_requests_[0].request_body().end_of_stream());
+  processRequestBody(std::nullopt, true);
+
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, StreamedBodyCompleteBeforeHeaderResponseChunkSplitting) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SEND"
+    request_body_mode: "STREAMED"
+    response_body_mode: "STREAMED"
+  max_streamed_body_chunk_size: 1024
+  )EOF");
+
+  Buffer::OwnedImpl got_request_body;
+  EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, _))
+      .WillRepeatedly(
+          [&got_request_body](Buffer::Instance& data, Unused) { got_request_body.move(data); });
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  sent_requests_.clear();
+
+  // Complete request body (end_stream = true) arrives while waiting for HeadersResponse.
+  const std::string req_chunk1(1024, '1');
+  const std::string req_chunk2(1024, '2');
+  const std::string req_chunk3(452, '3');
+  Buffer::OwnedImpl buffered_request_data;
+  setUpDecodingBuffering(buffered_request_data, true);
+  Buffer::OwnedImpl complete_req_body(req_chunk1 + req_chunk2 + req_chunk3);
+  buffered_request_data.add(complete_req_body);
+  EXPECT_EQ(FilterDataStatus::StopIterationAndWatermark,
+            filter_->decodeData(complete_req_body, true));
+  EXPECT_TRUE(sent_requests_.empty());
+
+  // When HeadersResponse arrives, handleCompleteBodyAvailable() should split the buffered body
+  // into chunks of at most max_streamed_body_chunk_size (1024).
+  processRequestHeaders(true, std::nullopt);
+  ASSERT_EQ(sent_requests_.size(), 3);
+  EXPECT_EQ(sent_requests_[0].request_body().body(), req_chunk1);
+  EXPECT_FALSE(sent_requests_[0].request_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[1].request_body().body(), req_chunk2);
+  EXPECT_FALSE(sent_requests_[1].request_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[2].request_body().body(), req_chunk3);
+  EXPECT_TRUE(sent_requests_[2].request_body().end_of_stream());
+
+  processRequestBody(std::nullopt, false);
+  processRequestBody(std::nullopt, false);
+  processRequestBody(std::nullopt, true);
+  EXPECT_EQ(got_request_body.toString(), req_chunk1 + req_chunk2 + req_chunk3);
+
+  // Now test the encode (response) path when the complete response body arrives before
+  // HeadersResponse.
+  Buffer::OwnedImpl got_response_body;
+  EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, _))
+      .WillRepeatedly(
+          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); });
+
+  response_headers_.addCopy(LowerCaseString(":status"), "200");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  sent_requests_.clear();
+
+  const std::string resp_chunk1(1024, 'a');
+  const std::string resp_chunk2(1024, 'b');
+  const std::string resp_chunk3(452, 'c');
+  Buffer::OwnedImpl buffered_response_data;
+  setUpEncodingBuffering(buffered_response_data, true);
+  Buffer::OwnedImpl complete_resp_body(resp_chunk1 + resp_chunk2 + resp_chunk3);
+  buffered_response_data.add(complete_resp_body);
+  EXPECT_EQ(FilterDataStatus::StopIterationAndWatermark,
+            filter_->encodeData(complete_resp_body, true));
+  EXPECT_TRUE(sent_requests_.empty());
+
+  processResponseHeaders(true, std::nullopt);
+  ASSERT_EQ(sent_requests_.size(), 3);
+  EXPECT_EQ(sent_requests_[0].response_body().body(), resp_chunk1);
+  EXPECT_FALSE(sent_requests_[0].response_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[1].response_body().body(), resp_chunk2);
+  EXPECT_FALSE(sent_requests_[1].response_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[2].response_body().body(), resp_chunk3);
+  EXPECT_TRUE(sent_requests_[2].response_body().end_of_stream());
+
+  processResponseBody(std::nullopt, false);
+  processResponseBody(std::nullopt, false);
+  processResponseBody(std::nullopt, true);
+  EXPECT_EQ(got_response_body.toString(), resp_chunk1 + resp_chunk2 + resp_chunk3);
+
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, ModeOverrideBufferedToStreamedWithCompleteBodyChunkSplitting) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SKIP"
+    request_body_mode: "BUFFERED"
+    response_body_mode: "NONE"
+  allow_mode_override: true
+  max_streamed_body_chunk_size: 1024
+  )EOF");
+
+  Buffer::OwnedImpl got_request_body;
+  EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, _))
+      .WillRepeatedly(
+          [&got_request_body](Buffer::Instance& data, Unused) { got_request_body.move(data); });
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  sent_requests_.clear();
+
+  // Complete request body arrives while in BUFFERED mode before HeadersResponse.
+  const std::string req_chunk1(1024, 'x');
+  const std::string req_chunk2(1024, 'y');
+  const std::string req_chunk3(452, 'z');
+  Buffer::OwnedImpl buffered_request_data;
+  setUpDecodingBuffering(buffered_request_data, true);
+  Buffer::OwnedImpl complete_req_body(req_chunk1 + req_chunk2 + req_chunk3);
+  buffered_request_data.add(complete_req_body);
+  EXPECT_EQ(FilterDataStatus::StopIterationAndBuffer, filter_->decodeData(complete_req_body, true));
+  EXPECT_TRUE(sent_requests_.empty());
+
+  // HeadersResponse overrides request_body_mode from BUFFERED to STREAMED.
+  processRequestHeaders(
+      true, [](const HttpHeaders&, ProcessingResponse& response, HeadersResponse&) {
+        response.mutable_mode_override()->set_request_body_mode(ProcessingMode::STREAMED);
+      });
+
+  ASSERT_EQ(sent_requests_.size(), 3);
+  EXPECT_EQ(sent_requests_[0].request_body().body(), req_chunk1);
+  EXPECT_FALSE(sent_requests_[0].request_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[1].request_body().body(), req_chunk2);
+  EXPECT_FALSE(sent_requests_[1].request_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[2].request_body().body(), req_chunk3);
+  EXPECT_TRUE(sent_requests_[2].request_body().end_of_stream());
+
+  processRequestBody(std::nullopt, false);
+  processRequestBody(std::nullopt, false);
+  processRequestBody(std::nullopt, true);
+  EXPECT_EQ(got_request_body.toString(), req_chunk1 + req_chunk2 + req_chunk3);
+
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, FullDuplexStreamedChunkBodyEdgeCasesTest) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SEND"
+    request_body_mode: "FULL_DUPLEX_STREAMED"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    request_trailer_mode: "SEND"
+    response_trailer_mode: "SEND"
+  max_streamed_body_chunk_size: 1024
+  )EOF");
+
+  Buffer::OwnedImpl got_request_body;
+  EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, _))
+      .WillRepeatedly(
+          [&got_request_body](Buffer::Instance& data, Unused) { got_request_body.move(data); });
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  sent_requests_.clear();
+
+  // Body data arriving while HeadersCallback is still pending is sent
+  // immediately in chunks with CallbackState::HeadersCallback.
+  const std::string early_chunk1(1024, '1');
+  const std::string early_chunk2(1024, '2');
+  const std::string early_chunk3(200, '3');
+  Buffer::OwnedImpl early_req_chunk(early_chunk1 + early_chunk2 + early_chunk3);
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(early_req_chunk, false));
+  EXPECT_EQ(early_req_chunk.length(), 0);
+  ASSERT_EQ(sent_requests_.size(), 3);
+  EXPECT_EQ(sent_requests_[0].request_body().body(), early_chunk1);
+  EXPECT_FALSE(sent_requests_[0].request_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[1].request_body().body(), early_chunk2);
+  EXPECT_FALSE(sent_requests_[1].request_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[2].request_body().body(), early_chunk3);
+  EXPECT_FALSE(sent_requests_[2].request_body().end_of_stream());
+  sent_requests_.clear();
+
+  // Receiving HeadersResponse transitions state to StreamedBodyCallback.
+  auto req_headers_resp = std::make_unique<ProcessingResponse>();
+  req_headers_resp->mutable_request_headers();
+  test_time_->advanceTimeWait(std::chrono::microseconds(10));
+  stream_callbacks_->onReceiveMessage(std::move(req_headers_resp));
+
+  // Exact multiple of max_streamed_body_chunk_size (2048 == 2 * 1024).
+  const std::string exact_chunk1(1024, 'a');
+  const std::string exact_chunk2(1024, 'b');
+  Buffer::OwnedImpl exact_multiple(exact_chunk1 + exact_chunk2);
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(exact_multiple, false));
+  ASSERT_EQ(sent_requests_.size(), 2);
+  EXPECT_EQ(sent_requests_[0].request_body().body(), exact_chunk1);
+  EXPECT_FALSE(sent_requests_[0].request_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[1].request_body().body(), exact_chunk2);
+  EXPECT_FALSE(sent_requests_[1].request_body().end_of_stream());
+  sent_requests_.clear();
+
+  // Smaller than max_streamed_body_chunk_size (3 < 1024).
+  Buffer::OwnedImpl smaller_chunk("xyz");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(smaller_chunk, false));
+  ASSERT_EQ(sent_requests_.size(), 1);
+  EXPECT_EQ(sent_requests_[0].request_body().body(), "xyz");
+  EXPECT_FALSE(sent_requests_[0].request_body().end_of_stream());
+  sent_requests_.clear();
+
+  // Empty body chunk with end_stream = true.
+  Buffer::OwnedImpl empty_chunk;
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(empty_chunk, true));
+  ASSERT_EQ(sent_requests_.size(), 1);
+  EXPECT_EQ(sent_requests_[0].request_body().body(), "");
+  EXPECT_TRUE(sent_requests_[0].request_body().end_of_stream());
+  sent_requests_.clear();
+
+  processRequestBody(
+      [](const HttpBody&, ProcessingResponse&, BodyResponse& resp) {
+        auto* streamed =
+            resp.mutable_response()->mutable_body_mutation()->mutable_streamed_response();
+        streamed->set_body("request_ok");
+        streamed->set_end_of_stream(true);
+      },
+      true);
+  EXPECT_EQ(got_request_body.toString(), "request_ok");
+
+  // Response side: send exact multiple with end_stream = true while
+  // HeadersCallback is still pending, then verify that when HeadersResponse
+  // arrives with an empty encodingBuffer(), eosSentToServerWithBody()
+  // suppresses sending a duplicate empty end_stream chunk.
+  Buffer::OwnedImpl want_response_body;
+  Buffer::OwnedImpl got_response_body;
+  Buffer::OwnedImpl empty_encoding_buffer;
+  EXPECT_CALL(encoder_callbacks_, encodingBuffer()).WillRepeatedly(Return(&empty_encoding_buffer));
+  EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, _))
+      .WillRepeatedly(
+          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); });
+
+  response_headers_.addCopy(LowerCaseString(":status"), "200");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  sent_requests_.clear();
+
+  const std::string resp_exact1(1024, 'A');
+  const std::string resp_exact2(1024, 'B');
+  Buffer::OwnedImpl resp_exact(resp_exact1 + resp_exact2);
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_exact, true));
+  ASSERT_EQ(sent_requests_.size(), 2);
+  EXPECT_EQ(sent_requests_[0].response_body().body(), resp_exact1);
+  EXPECT_FALSE(sent_requests_[0].response_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[1].response_body().body(), resp_exact2);
+  EXPECT_TRUE(sent_requests_[1].response_body().end_of_stream());
+
+  // Receiving HeadersResponse when complete_body_available_ is true and
+  // encodingBuffer() is non-null (but empty) should not send a duplicate empty
+  // chunk because end_of_stream was already sent with the body above.
+  processResponseHeadersAfterTrailer(std::nullopt);
+  EXPECT_EQ(sent_requests_.size(), 2);
+
+  processResponseBodyHelper("response_ok", want_response_body,
+                            /*end_of_stream=*/true, /*should_continue=*/true);
+  EXPECT_EQ(got_response_body.toString(), "response_ok");
+  EXPECT_EQ(config_->stats().spurious_msgs_received_.value(), 0);
+
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, FullDuplexStreamedChunkBodyStandaloneModeOverrideTest) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SKIP"
+    request_body_mode: "STREAMED"
+    response_body_mode: "NONE"
+  allow_mode_override: true
+  max_streamed_body_chunk_size: 1024
+  )EOF");
+
+  Buffer::OwnedImpl got_request_body;
+  EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, _))
+      .WillRepeatedly(
+          [&got_request_body](Buffer::Instance& data, Unused) { got_request_body.move(data); });
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  sent_requests_.clear();
+
+  // Buffer complete body while waiting for HeadersResponse in STREAMED mode.
+  const std::string early_chunk1(1024, '1');
+  const std::string early_chunk2(1024, '2');
+  const std::string early_chunk3(200, '3');
+  Buffer::OwnedImpl buffered_request_data;
+  setUpDecodingBuffering(buffered_request_data, true);
+  Buffer::OwnedImpl early_chunk(early_chunk1 + early_chunk2 + early_chunk3);
+  buffered_request_data.add(early_chunk);
+  EXPECT_EQ(FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(early_chunk, true));
+  EXPECT_TRUE(sent_requests_.empty());
+
+  // Server sends standalone mode_override switching request_body_mode to
+  // FULL_DUPLEX_STREAMED and request_trailer_mode to SEND.
+  auto standalone_override = std::make_unique<ProcessingResponse>();
+  standalone_override->mutable_mode_override()->set_request_body_mode(
+      ProcessingMode::FULL_DUPLEX_STREAMED);
+  standalone_override->mutable_mode_override()->set_request_trailer_mode(ProcessingMode::SEND);
+  stream_callbacks_->onReceiveMessage(std::move(standalone_override));
+
+  // handleStandaloneModeOverride() should flush and chunk the buffered body.
+  ASSERT_EQ(sent_requests_.size(), 3);
+  EXPECT_EQ(sent_requests_[0].request_body().body(), early_chunk1);
+  EXPECT_FALSE(sent_requests_[0].request_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[1].request_body().body(), early_chunk2);
+  EXPECT_FALSE(sent_requests_[1].request_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[2].request_body().body(), early_chunk3);
+  EXPECT_TRUE(sent_requests_[2].request_body().end_of_stream());
+  EXPECT_EQ(buffered_request_data.length(), 0);
+
+  // Server now sends HeadersResponse followed by streamed BodyResponse.
+  auto headers_resp = std::make_unique<ProcessingResponse>();
+  headers_resp->mutable_request_headers();
+  test_time_->advanceTimeWait(std::chrono::microseconds(10));
+  stream_callbacks_->onReceiveMessage(std::move(headers_resp));
+
+  processRequestBody(
+      [](const HttpBody&, ProcessingResponse&, BodyResponse& resp) {
+        auto* streamed =
+            resp.mutable_response()->mutable_body_mutation()->mutable_streamed_response();
+        streamed->set_body("standalone_override_ok");
+        streamed->set_end_of_stream(true);
+      },
+      true);
+  EXPECT_EQ(got_request_body.toString(), "standalone_override_ok");
+  EXPECT_EQ(config_->stats().spurious_msgs_received_.value(), 0);
+
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, FullDuplexStreamedChunkBodyHeadersModeOverrideTest) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SKIP"
+    request_body_mode: "BUFFERED"
+    response_body_mode: "NONE"
+  allow_mode_override: true
+  max_streamed_body_chunk_size: 1024
+  )EOF");
+
+  Buffer::OwnedImpl got_request_body;
+  EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, _))
+      .WillRepeatedly(
+          [&got_request_body](Buffer::Instance& data, Unused) { got_request_body.move(data); });
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  sent_requests_.clear();
+
+  // Buffer complete body while waiting for HeadersResponse in BUFFERED mode.
+  const std::string early_chunk1(1024, '1');
+  const std::string early_chunk2(1024, '2');
+  const std::string early_chunk3(200, '3');
+  Buffer::OwnedImpl buffered_request_data;
+  setUpDecodingBuffering(buffered_request_data, true);
+  Buffer::OwnedImpl early_chunk(early_chunk1 + early_chunk2 + early_chunk3);
+  buffered_request_data.add(early_chunk);
+  EXPECT_EQ(FilterDataStatus::StopIterationAndBuffer, filter_->decodeData(early_chunk, true));
+  EXPECT_TRUE(sent_requests_.empty());
+
+  // Server sends HeadersResponse with mode_override to FULL_DUPLEX_STREAMED.
+  processRequestHeaders(true, [](const HttpHeaders&, ProcessingResponse& resp, HeadersResponse&) {
+    resp.mutable_mode_override()->set_request_body_mode(ProcessingMode::FULL_DUPLEX_STREAMED);
+    resp.mutable_mode_override()->set_request_trailer_mode(ProcessingMode::SEND);
+  });
+
+  // handleCompleteBodyAvailable() -> sendBufferedDataInStreamedMode() should
+  // chunk the buffered body and drain it without enqueueing in chunk_queue_.
+  ASSERT_EQ(sent_requests_.size(), 3);
+  EXPECT_EQ(sent_requests_[0].request_body().body(), early_chunk1);
+  EXPECT_FALSE(sent_requests_[0].request_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[1].request_body().body(), early_chunk2);
+  EXPECT_FALSE(sent_requests_[1].request_body().end_of_stream());
+  EXPECT_EQ(sent_requests_[2].request_body().body(), early_chunk3);
+  EXPECT_TRUE(sent_requests_[2].request_body().end_of_stream());
+  EXPECT_EQ(buffered_request_data.length(), 0);
+  EXPECT_TRUE(FilterAccessor::decodingState(*filter_).chunkQueue().empty());
+
+  processRequestBody(
+      [](const HttpBody&, ProcessingResponse&, BodyResponse& resp) {
+        auto* streamed =
+            resp.mutable_response()->mutable_body_mutation()->mutable_streamed_response();
+        streamed->set_body("headers_override_ok");
+        streamed->set_end_of_stream(true);
+      },
+      true);
+  EXPECT_EQ(got_request_body.toString(), "headers_override_ok");
+  EXPECT_EQ(config_->stats().spurious_msgs_received_.value(), 0);
+
+  filter_->onDestroy();
+}
 
 // Using the default configuration, test the filter with a processor that
 // replies to the request_headers message with an empty response
@@ -892,7 +1717,7 @@ TEST_F(HttpFilterTest, ProcessingRequestModifier) {
 
   response_headers_.addCopy(LowerCaseString(":status"), "200");
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(false, std::nullopt);
 
   Buffer::OwnedImpl resp_data("bar");
   EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(resp_data, true));
@@ -914,12 +1739,11 @@ TEST_F(HttpFilterTest, ProcessingRequestModifierOverrides) {
   Envoy::Protobuf::Struct empty;
   auto* modifier_config = route_proto.mutable_overrides()->mutable_processing_request_modifier();
   modifier_config->set_name("test_processing_request_modifier");
-  modifier_config->mutable_typed_config()->PackFrom(empty);
+  std::ignore = modifier_config->mutable_typed_config()->PackFrom(empty);
 
   FilterConfigPerRoute route_config(route_proto, builder_, factory_context_);
   EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
-      .WillRepeatedly(
-          testing::Invoke([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; }));
+      .WillRepeatedly([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
 
@@ -942,7 +1766,7 @@ TEST_F(HttpFilterTest, ProcessingRequestModifierOverrides) {
 
   response_headers_.addCopy(LowerCaseString(":status"), "200");
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(false, std::nullopt);
 
   Buffer::OwnedImpl resp_data("bar");
   EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(resp_data, true));
@@ -965,11 +1789,10 @@ TEST_F(HttpFilterTest, PostAndRespondImmediately) {
   test_time_->advanceTimeWait(std::chrono::microseconds(10));
   TestResponseHeaderMapImpl immediate_response_headers;
   EXPECT_CALL(encoder_callbacks_, sendLocalReply(::Envoy::Http::Code::BadRequest, "Bad request", _,
-                                                 Eq(absl::nullopt), "Got_a_bad_request"))
-      .WillOnce(Invoke([&immediate_response_headers](
-                           Unused, Unused,
-                           std::function<void(ResponseHeaderMap & headers)> modify_headers, Unused,
-                           Unused) { modify_headers(immediate_response_headers); }));
+                                                 Eq(std::nullopt), "Got_a_bad_request"))
+      .WillOnce([&immediate_response_headers](
+                    Unused, Unused, std::function<void(ResponseHeaderMap & headers)> modify_headers,
+                    Unused, Unused) { modify_headers(immediate_response_headers); });
   std::unique_ptr<ProcessingResponse> resp1 = std::make_unique<ProcessingResponse>();
   auto* immediate_response = resp1->mutable_immediate_response();
   immediate_response->mutable_status()->set_code(envoy::type::v3::StatusCode::BadRequest);
@@ -1018,6 +1841,7 @@ TEST_F(HttpFilterTest, PostAndRespondImmediately) {
 }
 
 TEST_F(HttpFilterTest, PostAndRespondImmediatelyWithDisabledConfig) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -1065,7 +1889,7 @@ TEST_F(HttpFilterTest, PostAndRespondImmediatelyOnResponse) {
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
 
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(false, std::nullopt);
 
   Buffer::OwnedImpl req_data("foo");
   EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(req_data, true));
@@ -1078,11 +1902,10 @@ TEST_F(HttpFilterTest, PostAndRespondImmediatelyOnResponse) {
 
   TestResponseHeaderMapImpl immediate_response_headers;
   EXPECT_CALL(encoder_callbacks_, sendLocalReply(::Envoy::Http::Code::BadRequest, "Bad request", _,
-                                                 Eq(absl::nullopt), "Got_a_bad_request"))
-      .WillOnce(Invoke([&immediate_response_headers](
-                           Unused, Unused,
-                           std::function<void(ResponseHeaderMap & headers)> modify_headers, Unused,
-                           Unused) { modify_headers(immediate_response_headers); }));
+                                                 Eq(std::nullopt), "Got_a_bad_request"))
+      .WillOnce([&immediate_response_headers](
+                    Unused, Unused, std::function<void(ResponseHeaderMap & headers)> modify_headers,
+                    Unused, Unused) { modify_headers(immediate_response_headers); });
   std::unique_ptr<ProcessingResponse> resp2 = std::make_unique<ProcessingResponse>();
   auto* immediate_response = resp2->mutable_immediate_response();
   immediate_response->mutable_status()->set_code(envoy::type::v3::StatusCode::BadRequest);
@@ -1113,7 +1936,7 @@ TEST_F(HttpFilterTest, RespondImmediatelyWithBinaryBody) {
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
 
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(false, std::nullopt);
 
   Buffer::OwnedImpl req_data("foo");
   EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(req_data, true));
@@ -1127,11 +1950,10 @@ TEST_F(HttpFilterTest, RespondImmediatelyWithBinaryBody) {
   TestResponseHeaderMapImpl immediate_response_headers;
   EXPECT_CALL(encoder_callbacks_,
               sendLocalReply(::Envoy::Http::Code::BadRequest, "non-utf-8 compliant field\x80\x81",
-                             _, Eq(absl::nullopt), "Got_a_bad_request"))
-      .WillOnce(Invoke([&immediate_response_headers](
-                           Unused, Unused,
-                           std::function<void(ResponseHeaderMap & headers)> modify_headers, Unused,
-                           Unused) { modify_headers(immediate_response_headers); }));
+                             _, Eq(std::nullopt), "Got_a_bad_request"))
+      .WillOnce([&immediate_response_headers](
+                    Unused, Unused, std::function<void(ResponseHeaderMap & headers)> modify_headers,
+                    Unused, Unused) { modify_headers(immediate_response_headers); });
   std::unique_ptr<ProcessingResponse> resp2 = std::make_unique<ProcessingResponse>();
   auto* immediate_response = resp2->mutable_immediate_response();
   immediate_response->mutable_status()->set_code(envoy::type::v3::StatusCode::BadRequest);
@@ -1177,7 +1999,7 @@ TEST_F(HttpFilterTest, PostAndChangeRequestBodyBuffered) {
   request_headers_.addCopy(LowerCaseString("content-length"), request_body_length);
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
-  processRequestHeaders(true, absl::nullopt);
+  processRequestHeaders(true, std::nullopt);
   EXPECT_EQ(request_headers_.getContentLengthValue(), absl::StrCat(request_body_length));
 
   Buffer::OwnedImpl req_data;
@@ -1206,7 +2028,7 @@ TEST_F(HttpFilterTest, PostAndChangeRequestBodyBuffered) {
 
   EXPECT_EQ(Filter1xxHeadersStatus::Continue, filter_->encode1xxHeaders(response_headers_));
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(false, std::nullopt);
 
   Buffer::OwnedImpl resp_data;
   resp_data.add(response_body);
@@ -1263,7 +2085,7 @@ TEST_F(HttpFilterTest, PostAndChangeRequestBodyBufferedComesFast) {
   EXPECT_EQ(FilterDataStatus::StopIterationAndBuffer, filter_->decodeData(req_data_4, true));
   buffered_data.add(req_data_4);
 
-  processRequestHeaders(true, absl::nullopt);
+  processRequestHeaders(true, std::nullopt);
 
   processRequestBody([](const HttpBody& req_body, ProcessingResponse&, BodyResponse&) {
     EXPECT_TRUE(req_body.end_of_stream());
@@ -1276,7 +2098,7 @@ TEST_F(HttpFilterTest, PostAndChangeRequestBodyBufferedComesFast) {
   response_headers_.addCopy(LowerCaseString("content-length"), "3");
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(false, std::nullopt);
 
   Buffer::OwnedImpl resp_data;
   resp_data.add("bar");
@@ -1321,7 +2143,7 @@ TEST_F(HttpFilterTest, PostAndChangeRequestBodyBufferedComesALittleFast) {
   EXPECT_EQ(FilterDataStatus::StopIterationAndBuffer, filter_->decodeData(req_data_2, false));
   buffered_data.add(req_data_2);
 
-  processRequestHeaders(true, absl::nullopt);
+  processRequestHeaders(true, std::nullopt);
 
   EXPECT_EQ(FilterDataStatus::StopIterationAndBuffer, filter_->decodeData(req_data_3, false));
   buffered_data.add(req_data_3);
@@ -1339,7 +2161,7 @@ TEST_F(HttpFilterTest, PostAndChangeRequestBodyBufferedComesALittleFast) {
   response_headers_.addCopy(LowerCaseString("content-length"), "3");
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(false, std::nullopt);
 
   Buffer::OwnedImpl resp_data;
   resp_data.add("bar");
@@ -1544,9 +2366,9 @@ TEST_F(HttpFilterTest, PostAndChangeBothBodiesBufferedPartialMultiChunk) {
   upstream_request_body.move(empty_data);
 
   EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, true))
-      .WillRepeatedly(Invoke([&upstream_request_body](Buffer::Instance& data, Unused) {
+      .WillRepeatedly([&upstream_request_body](Buffer::Instance& data, Unused) {
         upstream_request_body.move(data);
-      }));
+      });
 
   processRequestBody([](const HttpBody& req_body, ProcessingResponse&, BodyResponse& body_resp) {
     EXPECT_TRUE(req_body.end_of_stream());
@@ -1576,9 +2398,9 @@ TEST_F(HttpFilterTest, PostAndChangeBothBodiesBufferedPartialMultiChunk) {
 
   Buffer::OwnedImpl downstream_response_body;
   EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, true))
-      .WillRepeatedly(Invoke([&downstream_response_body](Buffer::Instance& data, Unused) {
+      .WillRepeatedly([&downstream_response_body](Buffer::Instance& data, Unused) {
         downstream_response_body.move(data);
-      }));
+      });
 
   EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_data_1, false));
   downstream_response_body.move(resp_data_1);
@@ -1635,7 +2457,7 @@ TEST_F(HttpFilterTest, PostFastRequestPartialBuffering) {
   EXPECT_EQ(FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(req_data_2, true));
   buffered_data.add(req_data_2);
 
-  processRequestHeaders(true, absl::nullopt);
+  processRequestHeaders(true, std::nullopt);
 
   processRequestBody([](const HttpBody& req_body, ProcessingResponse&, BodyResponse&) {
     EXPECT_TRUE(req_body.end_of_stream());
@@ -1647,7 +2469,7 @@ TEST_F(HttpFilterTest, PostFastRequestPartialBuffering) {
   response_headers_.addCopy(LowerCaseString("content-length"), "2");
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(false, std::nullopt);
 
   Buffer::OwnedImpl resp_data;
   resp_data.add("ok");
@@ -1698,7 +2520,7 @@ TEST_F(HttpFilterTest, PostFastAndBigRequestPartialBuffering) {
   // Now the headers response comes in. Since we are over the watermark we
   // should send the callback.
   EXPECT_CALL(decoder_callbacks_, bufferLimit()).WillRepeatedly(Return(10000));
-  processRequestHeaders(true, absl::nullopt);
+  processRequestHeaders(true, std::nullopt);
   EXPECT_CALL(decoder_callbacks_, onDecoderFilterBelowWriteBufferLowWatermark());
   EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, false));
   processRequestBody(
@@ -1715,7 +2537,7 @@ TEST_F(HttpFilterTest, PostFastAndBigRequestPartialBuffering) {
   response_headers_.addCopy(LowerCaseString("content-length"), "2");
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(false, std::nullopt);
 
   Buffer::OwnedImpl resp_data;
   resp_data.add("ok");
@@ -1731,19 +2553,19 @@ TEST_F(HttpFilterTest, StreamingDataSmallChunk) {
   request_headers_.setMethod("POST");
   EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(nullptr));
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(true, std::nullopt);
 
   const uint32_t chunk_number = 20;
   sendChunkRequestData(chunk_number, true);
   EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->decodeTrailers(request_trailers_));
-  processRequestTrailers(absl::nullopt, true);
+  processRequestTrailers(std::nullopt, true);
 
   response_headers_.addCopy(LowerCaseString(":status"), "200");
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(true, absl::nullopt);
+  processResponseHeaders(true, std::nullopt);
   sendChunkResponseData(chunk_number * 2, true);
   EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->encodeTrailers(response_trailers_));
-  processResponseTrailers(absl::nullopt, false);
+  processResponseTrailers(std::nullopt, false);
   filter_->onDestroy();
 
   EXPECT_EQ(1, config_->stats().streams_started_.value());
@@ -1775,29 +2597,29 @@ TEST_F(HttpFilterTest, StreamingBodyNotMutateLastChunk) {
 
 // gRPC call fails when streaming sends small chunk request data.
 TEST_F(HttpFilterTest, StreamingSendRequestDataGrpcFail) {
+  do_start_option_ = GrpcAbortiveClose;
   initializeTestSendAll();
 
   HttpTestUtility::addDefaultHeaders(request_headers_);
   request_headers_.setMethod("POST");
   EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(nullptr));
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(true, std::nullopt);
 
   Buffer::OwnedImpl req_data("foo");
   const uint32_t chunk_number = 20;
   sendChunkRequestData(chunk_number, true);
   // When sends one more chunk of data, gRPC call fails.
-  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(req_data, false));
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data, false));
   test_time_->advanceTimeWait(std::chrono::microseconds(10));
   // Oh no! The remote server had a failure!
   TestResponseHeaderMapImpl immediate_response_headers;
   EXPECT_CALL(encoder_callbacks_,
-              sendLocalReply(::Envoy::Http::Code::InternalServerError, "", _, Eq(absl::nullopt),
+              sendLocalReply(::Envoy::Http::Code::InternalServerError, "", _, Eq(std::nullopt),
                              "ext_proc_error_gRPC_error_13{error_message}"))
-      .WillOnce(Invoke([&immediate_response_headers](
-                           Unused, Unused,
-                           std::function<void(ResponseHeaderMap & headers)> modify_headers, Unused,
-                           Unused) { modify_headers(immediate_response_headers); }));
+      .WillOnce([&immediate_response_headers](
+                    Unused, Unused, std::function<void(ResponseHeaderMap & headers)> modify_headers,
+                    Unused, Unused) { modify_headers(immediate_response_headers); });
   server_closed_stream_ = true;
   stream_callbacks_->onGrpcError(Grpc::Status::Internal, "error message");
   EXPECT_EQ(Grpc::Status::Ok, getExtProcLoggingInfo()->getGrpcStatusBeforeFirstCall());
@@ -1827,35 +2649,35 @@ TEST_F(HttpFilterTest, StreamingSendRequestDataGrpcFail) {
 
 // gRPC call fails when streaming sends small chunk response data.
 TEST_F(HttpFilterTest, StreamingSendResponseDataGrpcFail) {
+  do_start_option_ = GrpcAbortiveClose;
   initializeTestSendAll();
 
   HttpTestUtility::addDefaultHeaders(request_headers_);
   request_headers_.setMethod("POST");
   EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(nullptr));
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(true, std::nullopt);
 
   const uint32_t chunk_number = 20;
   sendChunkRequestData(chunk_number, true);
   EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->decodeTrailers(request_trailers_));
-  processRequestTrailers(absl::nullopt, true);
+  processRequestTrailers(std::nullopt, true);
 
   response_headers_.addCopy(LowerCaseString(":status"), "200");
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(true, absl::nullopt);
+  processResponseHeaders(true, std::nullopt);
   sendChunkResponseData(chunk_number / 2, true);
   // When sends one more chunk of data, gRPC call fails.
   Buffer::OwnedImpl resp_data("foo");
-  EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(resp_data, false));
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_data, false));
   test_time_->advanceTimeWait(std::chrono::microseconds(10));
   TestResponseHeaderMapImpl immediate_response_headers;
   EXPECT_CALL(encoder_callbacks_,
-              sendLocalReply(::Envoy::Http::Code::InternalServerError, "", _, Eq(absl::nullopt),
+              sendLocalReply(::Envoy::Http::Code::InternalServerError, "", _, Eq(std::nullopt),
                              "ext_proc_error_gRPC_error_13{error_message}"))
-      .WillOnce(Invoke([&immediate_response_headers](
-                           Unused, Unused,
-                           std::function<void(ResponseHeaderMap & headers)> modify_headers, Unused,
-                           Unused) { modify_headers(immediate_response_headers); }));
+      .WillOnce([&immediate_response_headers](
+                    Unused, Unused, std::function<void(ResponseHeaderMap & headers)> modify_headers,
+                    Unused, Unused) { modify_headers(immediate_response_headers); });
   server_closed_stream_ = true;
   stream_callbacks_->onGrpcError(Grpc::Status::Internal, "error message");
   // Sending 40 more chunks of data. No more gRPC calls.
@@ -1880,6 +2702,7 @@ TEST_F(HttpFilterTest, StreamingSendResponseDataGrpcFail) {
 
 // Grpc fails when sending request trailer message.
 TEST_F(HttpFilterTest, GrpcFailOnRequestTrailer) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -1900,12 +2723,11 @@ TEST_F(HttpFilterTest, GrpcFailOnRequestTrailer) {
   test_time_->advanceTimeWait(std::chrono::microseconds(10));
   TestResponseHeaderMapImpl immediate_response_headers;
   EXPECT_CALL(encoder_callbacks_,
-              sendLocalReply(::Envoy::Http::Code::InternalServerError, "", _, Eq(absl::nullopt),
+              sendLocalReply(::Envoy::Http::Code::InternalServerError, "", _, Eq(std::nullopt),
                              "ext_proc_error_gRPC_error_13{error_message}"))
-      .WillOnce(Invoke([&immediate_response_headers](
-                           Unused, Unused,
-                           std::function<void(ResponseHeaderMap & headers)> modify_headers, Unused,
-                           Unused) { modify_headers(immediate_response_headers); }));
+      .WillOnce([&immediate_response_headers](
+                    Unused, Unused, std::function<void(ResponseHeaderMap & headers)> modify_headers,
+                    Unused, Unused) { modify_headers(immediate_response_headers); });
   server_closed_stream_ = true;
   stream_callbacks_->onGrpcError(Grpc::Status::Internal, "error message");
 
@@ -1929,6 +2751,103 @@ TEST_F(HttpFilterTest, GrpcFailOnRequestTrailer) {
   expectNoGrpcCall(envoy::config::core::v3::TrafficDirection::OUTBOUND);
 }
 
+// Test that ext_proc filter does not prematurely close the stream when response headers
+// are encoded (and response path requires no external process), but request path's external
+// processing is still in progress.
+TEST_F(HttpFilterTest, DoNotPrematurelyCloseStreamIfDecodingActive) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SKIP"
+    response_header_mode: "SKIP"
+    request_body_mode: "STREAMED"
+  )EOF");
+
+  HttpTestUtility::addDefaultHeaders(request_headers_);
+  request_headers_.setMethod("POST");
+  EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(nullptr));
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+
+  Buffer::OwnedImpl req_data("foo");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data, true));
+  EXPECT_TRUE(last_request_.has_protocol_config());
+  EXPECT_EQ(0, config_->stats().streams_closed_.value());
+
+  // Encode response headers. Since response processing is SKIP, but decoding path is still
+  // active (waiting for body response), the stream must NOT be closed yet.
+  response_headers_.addCopy(LowerCaseString(":status"), "200");
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, false));
+  EXPECT_EQ(0, config_->stats().streams_closed_.value());
+
+  // Complete decoding path's external body processing.
+  processRequestBody(std::nullopt, false);
+  // Now since decoding path is done and encoding has no external process, stream must be closed.
+  EXPECT_EQ(1, config_->stats().streams_closed_.value());
+
+  filter_->onDestroy();
+}
+
+// Test that when a request body response is pending on the decoding path, and the encoding path
+// receives a response body response from the external processor, the gRPC stream is NOT closed.
+TEST_F(HttpFilterTest, DoNotCloseStreamOnResponseBodyResponseIfDecodingActive) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SKIP"
+    response_header_mode: "SKIP"
+    request_body_mode: "STREAMED"
+    response_body_mode: "STREAMED"
+  )EOF");
+
+  // --- Decoding Path Setup ---
+  HttpTestUtility::addDefaultHeaders(request_headers_);
+  request_headers_.setMethod("POST");
+  EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(nullptr));
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+
+  Buffer::OwnedImpl req_data("foo");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data, true));
+  EXPECT_TRUE(last_request_.has_request_body());
+  EXPECT_EQ(0, config_->stats().streams_closed_.value());
+
+  // Save the request body message for later processing.
+  auto saved_request_body_req = last_request_;
+
+  // --- Encoding Path Setup ---
+  // Encode response headers (skipped).
+  response_headers_.addCopy(LowerCaseString(":status"), "200");
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, false));
+  EXPECT_EQ(0, config_->stats().streams_closed_.value());
+
+  // Encode response body.
+  Buffer::OwnedImpl resp_data("bar");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_data, true));
+  EXPECT_TRUE(last_request_.has_response_body());
+  EXPECT_EQ(0, config_->stats().streams_closed_.value());
+
+  // --- Process Response Body Response ---
+  // Let the external processor reply to the response body request.
+  // Note: last_request_ currently holds the response body request, so processResponseBody works.
+  processResponseBody(std::nullopt, false);
+
+  // The gRPC stream must NOT be closed because the request body's response is still pending!
+  EXPECT_EQ(0, config_->stats().streams_closed_.value());
+
+  // --- Process Request Body Response ---
+  // Restore the request body request in last_request_ before processing it.
+  last_request_ = saved_request_body_req;
+  processRequestBody(std::nullopt, false);
+
+  // Now both decoding and encoding path processing are completed, so the stream must be closed.
+  EXPECT_EQ(1, config_->stats().streams_closed_.value());
+
+  filter_->onDestroy();
+}
+
 // Sending gRPC calls with random latency To test max and min latency update logic.
 TEST_F(HttpFilterTest, StreamingSendDataRandomGrpcLatency) {
   initialize(R"EOF(
@@ -1946,32 +2865,42 @@ TEST_F(HttpFilterTest, StreamingSendDataRandomGrpcLatency) {
   EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(nullptr));
   EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
 
+  last_request_.Clear();
+  Buffer::OwnedImpl req_data0("");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data0, false));
+  EXPECT_FALSE(last_request_.has_protocol_config());
+  EXPECT_FALSE(last_request_.has_request_body());
+
   const uint32_t chunk_number = 5;
-  Buffer::OwnedImpl req_data("foo");
+  Buffer::OwnedImpl req_data1("foo");
   // Latency 50 80 60 30 100.
-  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(req_data, false));
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data1, false));
   EXPECT_TRUE(last_request_.has_protocol_config());
-  processRequestBody(absl::nullopt, false, std::chrono::microseconds(50));
+  processRequestBody(std::nullopt, false, std::chrono::microseconds(50));
   EXPECT_EQ(0, config_->stats().streams_closed_.value());
 
-  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(req_data, false));
+  Buffer::OwnedImpl req_data2("foo");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data2, false));
   EXPECT_FALSE(last_request_.has_protocol_config());
-  processRequestBody(absl::nullopt, false, std::chrono::microseconds(80));
+  processRequestBody(std::nullopt, false, std::chrono::microseconds(80));
   EXPECT_EQ(0, config_->stats().streams_closed_.value());
 
-  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(req_data, false));
+  Buffer::OwnedImpl req_data3("foo");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data3, false));
   EXPECT_FALSE(last_request_.has_protocol_config());
-  processRequestBody(absl::nullopt, false, std::chrono::microseconds(60));
+  processRequestBody(std::nullopt, false, std::chrono::microseconds(60));
   EXPECT_EQ(0, config_->stats().streams_closed_.value());
 
-  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(req_data, false));
+  Buffer::OwnedImpl req_data4("foo");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data4, false));
   EXPECT_FALSE(last_request_.has_protocol_config());
-  processRequestBody(absl::nullopt, false, std::chrono::microseconds(30));
+  processRequestBody(std::nullopt, false, std::chrono::microseconds(30));
   EXPECT_EQ(0, config_->stats().streams_closed_.value());
 
-  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(req_data, false));
+  Buffer::OwnedImpl req_data5("foo");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data5, false));
   EXPECT_FALSE(last_request_.has_protocol_config());
-  processRequestBody(absl::nullopt, false, std::chrono::microseconds(100));
+  processRequestBody(std::nullopt, false, std::chrono::microseconds(100));
   EXPECT_EQ(0, config_->stats().streams_closed_.value());
 
   EXPECT_EQ(FilterTrailersStatus::Continue, filter_->decodeTrailers(request_trailers_));
@@ -1979,11 +2908,11 @@ TEST_F(HttpFilterTest, StreamingSendDataRandomGrpcLatency) {
   EXPECT_EQ(0, config_->stats().streams_closed_.value());
 
   EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, false));
-  EXPECT_EQ(1, config_->stats().streams_closed_.value());
+  EXPECT_EQ(0, config_->stats().streams_closed_.value());
   Buffer::OwnedImpl resp_data("bar");
   EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(resp_data, false));
   EXPECT_EQ(FilterTrailersStatus::Continue, filter_->encodeTrailers(response_trailers_));
-  EXPECT_EQ(1, config_->stats().streams_closed_.value());
+  EXPECT_EQ(0, config_->stats().streams_closed_.value());
   filter_->onDestroy();
 
   EXPECT_EQ(1, config_->stats().streams_started_.value());
@@ -2026,7 +2955,7 @@ TEST_F(HttpFilterTest, PostStreamingBodies) {
   EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(nullptr));
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
   EXPECT_TRUE(last_request_.has_protocol_config());
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(true, std::nullopt);
   EXPECT_EQ(0, config_->stats().streams_closed_.value());
   // Test content-length header is removed in request in streamed mode.
   EXPECT_EQ(request_headers_.ContentLength(), nullptr);
@@ -2037,8 +2966,8 @@ TEST_F(HttpFilterTest, PostStreamingBodies) {
   Buffer::OwnedImpl want_request_body;
   Buffer::OwnedImpl got_request_body;
   EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, true))
-      .WillRepeatedly(Invoke(
-          [&got_request_body](Buffer::Instance& data, Unused) { got_request_body.move(data); }));
+      .WillRepeatedly(
+          [&got_request_body](Buffer::Instance& data, Unused) { got_request_body.move(data); });
 
   Buffer::OwnedImpl req_chunk_1;
   TestUtility::feedBufferWithRandomCharacters(req_chunk_1, 100);
@@ -2046,7 +2975,7 @@ TEST_F(HttpFilterTest, PostStreamingBodies) {
   EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_chunk_1, true));
   got_request_body.move(req_chunk_1);
   EXPECT_FALSE(last_request_.has_protocol_config());
-  processRequestBody(absl::nullopt);
+  processRequestBody(std::nullopt);
   EXPECT_EQ(want_request_body.toString(), got_request_body.toString());
   EXPECT_FALSE(decoding_watermarked);
   EXPECT_EQ(0, config_->stats().streams_closed_.value());
@@ -2061,7 +2990,7 @@ TEST_F(HttpFilterTest, PostStreamingBodies) {
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
   EXPECT_EQ(0, config_->stats().streams_closed_.value());
   EXPECT_FALSE(last_request_.has_protocol_config());
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(true, std::nullopt);
   EXPECT_EQ(0, config_->stats().streams_closed_.value());
   // Test content-length header is removed in response in streamed mode.
   EXPECT_EQ(response_headers_.ContentLength(), nullptr);
@@ -2069,24 +2998,24 @@ TEST_F(HttpFilterTest, PostStreamingBodies) {
   Buffer::OwnedImpl want_response_body;
   Buffer::OwnedImpl got_response_body;
   EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, _))
-      .WillRepeatedly(Invoke(
-          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); }));
+      .WillRepeatedly(
+          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); });
 
   for (int i = 0; i < 5; i++) {
     Buffer::OwnedImpl resp_chunk;
     TestUtility::feedBufferWithRandomCharacters(resp_chunk, 100);
     want_response_body.add(resp_chunk.toString());
-    EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(resp_chunk, false));
+    EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_chunk, false));
     got_response_body.move(resp_chunk);
     EXPECT_FALSE(last_request_.has_protocol_config());
-    processResponseBody(absl::nullopt, false);
+    processResponseBody(std::nullopt, false);
     EXPECT_EQ(0, config_->stats().streams_closed_.value());
   }
   EXPECT_EQ(0, config_->stats().streams_closed_.value());
 
   Buffer::OwnedImpl last_resp_chunk;
   EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(last_resp_chunk, true));
-  processResponseBody(absl::nullopt, true);
+  processResponseBody(std::nullopt, true);
   EXPECT_EQ(1, config_->stats().streams_closed_.value());
 
   // At this point, since we injected the data from each chunk after the "encodeData"
@@ -2134,7 +3063,7 @@ TEST_F(HttpFilterTest, PostStreamingBodiesDifferentOrder) {
 
   EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(nullptr));
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(true, std::nullopt);
 
   bool decoding_watermarked = false;
   setUpDecodingWatermarking(decoding_watermarked);
@@ -2142,15 +3071,15 @@ TEST_F(HttpFilterTest, PostStreamingBodiesDifferentOrder) {
   Buffer::OwnedImpl want_request_body;
   Buffer::OwnedImpl got_request_body;
   EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, true))
-      .WillRepeatedly(Invoke(
-          [&got_request_body](Buffer::Instance& data, Unused) { got_request_body.move(data); }));
+      .WillRepeatedly(
+          [&got_request_body](Buffer::Instance& data, Unused) { got_request_body.move(data); });
 
   Buffer::OwnedImpl req_chunk_1;
   TestUtility::feedBufferWithRandomCharacters(req_chunk_1, 100);
   want_request_body.add(req_chunk_1.toString());
   EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_chunk_1, true));
   got_request_body.move(req_chunk_1);
-  processRequestBody(absl::nullopt);
+  processRequestBody(std::nullopt);
   EXPECT_EQ(want_request_body.toString(), got_request_body.toString());
   EXPECT_FALSE(decoding_watermarked);
 
@@ -2165,8 +3094,8 @@ TEST_F(HttpFilterTest, PostStreamingBodiesDifferentOrder) {
   Buffer::OwnedImpl want_response_body;
   Buffer::OwnedImpl got_response_body;
   EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, false))
-      .WillRepeatedly(Invoke(
-          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); }));
+      .WillRepeatedly(
+          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); });
   Buffer::OwnedImpl response_buffer;
   setUpEncodingBuffering(response_buffer, true);
 
@@ -2178,7 +3107,7 @@ TEST_F(HttpFilterTest, PostStreamingBodiesDifferentOrder) {
     response_buffer.move(resp_chunk);
   }
 
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(true, std::nullopt);
   EXPECT_EQ(0, response_buffer.length());
   EXPECT_FALSE(encoding_watermarked);
   got_response_body.move(response_buffer);
@@ -2187,13 +3116,13 @@ TEST_F(HttpFilterTest, PostStreamingBodiesDifferentOrder) {
     Buffer::OwnedImpl resp_chunk;
     TestUtility::feedBufferWithRandomCharacters(resp_chunk, 100);
     want_response_body.add(resp_chunk.toString());
-    EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(resp_chunk, false));
+    EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_chunk, false));
     got_response_body.move(resp_chunk);
   }
 
   EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, true))
-      .WillRepeatedly(Invoke(
-          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); }));
+      .WillRepeatedly(
+          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); });
   Buffer::OwnedImpl last_resp_chunk;
   EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(last_resp_chunk, true));
 
@@ -2241,7 +3170,7 @@ TEST_F(HttpFilterTest, GetStreamingBodyAndChangeMode) {
 
   EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(nullptr));
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(false, std::nullopt);
 
   response_headers_.addCopy(LowerCaseString(":status"), "200");
   response_headers_.addCopy(LowerCaseString("content-type"), "text/plain");
@@ -2250,20 +3179,20 @@ TEST_F(HttpFilterTest, GetStreamingBodyAndChangeMode) {
   setUpEncodingWatermarking(encoding_watermarked);
   EXPECT_CALL(encoder_callbacks_, encodingBuffer()).WillRepeatedly(Return(nullptr));
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(true, std::nullopt);
 
   Buffer::OwnedImpl want_response_body;
   Buffer::OwnedImpl got_response_body;
   EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, false))
-      .WillRepeatedly(Invoke(
-          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); }));
+      .WillRepeatedly(
+          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); });
 
   // Send three bodies
   for (int i = 0; i < 3; i++) {
     Buffer::OwnedImpl resp_chunk;
     TestUtility::feedBufferWithRandomCharacters(resp_chunk, 100);
     want_response_body.add(resp_chunk.toString());
-    EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(resp_chunk, false));
+    EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_chunk, false));
     got_response_body.move(resp_chunk);
   }
 
@@ -2274,28 +3203,24 @@ TEST_F(HttpFilterTest, GetStreamingBodyAndChangeMode) {
       },
       false);
 
-  // A new body chunk should not be sent to the server, but should be queued
-  // because we didn't get all the responses yet
   Buffer::OwnedImpl resp_chunk;
   TestUtility::feedBufferWithRandomCharacters(resp_chunk, 100);
   want_response_body.add(resp_chunk.toString());
-  EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(resp_chunk, false));
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_chunk, false));
   got_response_body.move(resp_chunk);
 
-  // There should be two more messages outstanding, but not three, so respond
-  // just to them.
   for (int i = 0; i < 3; i++) {
-    processResponseBody(absl::nullopt, false);
+    processResponseBody(std::nullopt, false);
   }
 
   EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, true))
-      .WillRepeatedly(Invoke(
-          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); }));
+      .WillRepeatedly(
+          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); });
 
   // Close the stream
   Buffer::OwnedImpl last_resp_chunk;
   EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(last_resp_chunk, true));
-  processResponseBody(absl::nullopt, true);
+  processResponseBody(std::nullopt, true);
 
   // At this point, the whole body should have been processed including things
   // that were rejected.
@@ -2333,7 +3258,7 @@ TEST_F(HttpFilterTest, GetStreamingBodyAndChangeModeDifferentOrder) {
 
   EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(nullptr));
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(false, std::nullopt);
 
   response_headers_.addCopy(LowerCaseString(":status"), "200");
   response_headers_.addCopy(LowerCaseString("content-type"), "text/plain");
@@ -2342,20 +3267,20 @@ TEST_F(HttpFilterTest, GetStreamingBodyAndChangeModeDifferentOrder) {
   setUpEncodingWatermarking(encoding_watermarked);
   EXPECT_CALL(encoder_callbacks_, encodingBuffer()).WillRepeatedly(Return(nullptr));
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(true, std::nullopt);
 
   Buffer::OwnedImpl want_response_body;
   Buffer::OwnedImpl got_response_body;
   EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, false))
-      .WillRepeatedly(Invoke(
-          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); }));
+      .WillRepeatedly(
+          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); });
 
   // Send three bodies
   for (int i = 0; i < 3; i++) {
     Buffer::OwnedImpl resp_chunk;
     TestUtility::feedBufferWithRandomCharacters(resp_chunk, 100);
     want_response_body.add(resp_chunk.toString());
-    EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(resp_chunk, false));
+    EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_chunk, false));
     got_response_body.move(resp_chunk);
   }
 
@@ -2366,22 +3291,20 @@ TEST_F(HttpFilterTest, GetStreamingBodyAndChangeModeDifferentOrder) {
       },
       false);
 
-  // A new body chunk should not be sent to the server, but should be queued
-  // because we didn't get all the responses yet
   Buffer::OwnedImpl resp_chunk;
   TestUtility::feedBufferWithRandomCharacters(resp_chunk, 100);
   want_response_body.add(resp_chunk.toString());
 
   EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, true))
-      .WillRepeatedly(Invoke(
-          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); }));
+      .WillRepeatedly(
+          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); });
 
   EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_chunk, true));
   got_response_body.move(resp_chunk);
 
-  processResponseBody(absl::nullopt, false);
-  processResponseBody(absl::nullopt, false);
-  processResponseBody(absl::nullopt, true);
+  processResponseBody(std::nullopt, false);
+  processResponseBody(std::nullopt, false);
+  processResponseBody(std::nullopt, true);
 
   // At this point, the whole body should have been processed including things
   // that were rejected.
@@ -2409,11 +3332,10 @@ TEST_F(HttpFilterTest, RespondImmediatelyDefault) {
 
   TestResponseHeaderMapImpl immediate_response_headers;
   EXPECT_CALL(encoder_callbacks_,
-              sendLocalReply(::Envoy::Http::Code::OK, "", _, Eq(absl::nullopt), ""))
-      .WillOnce(Invoke([&immediate_response_headers](
-                           Unused, Unused,
-                           std::function<void(ResponseHeaderMap & headers)> modify_headers, Unused,
-                           Unused) { modify_headers(immediate_response_headers); }));
+              sendLocalReply(::Envoy::Http::Code::OK, "", _, Eq(std::nullopt), ""))
+      .WillOnce([&immediate_response_headers](
+                    Unused, Unused, std::function<void(ResponseHeaderMap & headers)> modify_headers,
+                    Unused, Unused) { modify_headers(immediate_response_headers); });
   std::unique_ptr<ProcessingResponse> resp1 = std::make_unique<ProcessingResponse>();
   resp1->mutable_immediate_response();
   stream_callbacks_->onReceiveMessage(std::move(resp1));
@@ -2447,10 +3369,9 @@ TEST_F(HttpFilterTest, RespondImmediatelyGrpcError) {
   TestResponseHeaderMapImpl immediate_response_headers;
   EXPECT_CALL(encoder_callbacks_,
               sendLocalReply(::Envoy::Http::Code::Forbidden, "", _, Eq(999), ""))
-      .WillOnce(Invoke([&immediate_response_headers](
-                           Unused, Unused,
-                           std::function<void(ResponseHeaderMap & headers)> modify_headers, Unused,
-                           Unused) { modify_headers(immediate_response_headers); }));
+      .WillOnce([&immediate_response_headers](
+                    Unused, Unused, std::function<void(ResponseHeaderMap & headers)> modify_headers,
+                    Unused, Unused) { modify_headers(immediate_response_headers); });
   std::unique_ptr<ProcessingResponse> resp1 = std::make_unique<ProcessingResponse>();
   auto* immediate_response = resp1->mutable_immediate_response();
   immediate_response->mutable_status()->set_code(envoy::type::v3::StatusCode::Forbidden);
@@ -2474,6 +3395,7 @@ TEST_F(HttpFilterTest, RespondImmediatelyGrpcError) {
 // Using the default configuration, test the filter with a processor that
 // returns an error from from the gRPC stream.
 TEST_F(HttpFilterTest, PostAndFail) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -2488,12 +3410,11 @@ TEST_F(HttpFilterTest, PostAndFail) {
   // Oh no! The remote server had a failure!
   TestResponseHeaderMapImpl immediate_response_headers;
   EXPECT_CALL(encoder_callbacks_,
-              sendLocalReply(::Envoy::Http::Code::InternalServerError, "", _, Eq(absl::nullopt),
+              sendLocalReply(::Envoy::Http::Code::InternalServerError, "", _, Eq(std::nullopt),
                              "ext_proc_error_gRPC_error_13{error_message}"))
-      .WillOnce(Invoke([&immediate_response_headers](
-                           Unused, Unused,
-                           std::function<void(ResponseHeaderMap & headers)> modify_headers, Unused,
-                           Unused) { modify_headers(immediate_response_headers); }));
+      .WillOnce([&immediate_response_headers](
+                    Unused, Unused, std::function<void(ResponseHeaderMap & headers)> modify_headers,
+                    Unused, Unused) { modify_headers(immediate_response_headers); });
   server_closed_stream_ = true;
   stream_callbacks_->onGrpcError(Grpc::Status::Internal, "error message");
 
@@ -2521,6 +3442,7 @@ TEST_F(HttpFilterTest, PostAndFail) {
 // Using the default configuration, test the filter with a processor that
 // returns an error from from the gRPC stream during response header processing.
 TEST_F(HttpFilterTest, PostAndFailOnResponse) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -2531,7 +3453,7 @@ TEST_F(HttpFilterTest, PostAndFailOnResponse) {
 
   // Create synthetic HTTP request
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(false, std::nullopt);
 
   Buffer::OwnedImpl req_data("foo");
   EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(req_data, true));
@@ -2541,12 +3463,11 @@ TEST_F(HttpFilterTest, PostAndFailOnResponse) {
   test_time_->advanceTimeWait(std::chrono::microseconds(10));
   TestResponseHeaderMapImpl immediate_response_headers;
   EXPECT_CALL(encoder_callbacks_,
-              sendLocalReply(::Envoy::Http::Code::InternalServerError, "", _, Eq(absl::nullopt),
+              sendLocalReply(::Envoy::Http::Code::InternalServerError, "", _, Eq(std::nullopt),
                              "ext_proc_error_gRPC_error_13{error_message}"))
-      .WillOnce(Invoke([&immediate_response_headers](
-                           Unused, Unused,
-                           std::function<void(ResponseHeaderMap & headers)> modify_headers, Unused,
-                           Unused) { modify_headers(immediate_response_headers); }));
+      .WillOnce([&immediate_response_headers](
+                    Unused, Unused, std::function<void(ResponseHeaderMap & headers)> modify_headers,
+                    Unused, Unused) { modify_headers(immediate_response_headers); });
   server_closed_stream_ = true;
   stream_callbacks_->onGrpcError(Grpc::Status::Internal, "error message");
 
@@ -2573,6 +3494,7 @@ TEST_F(HttpFilterTest, PostAndFailOnResponse) {
 // returns an error from the gRPC stream that is ignored because the
 // failure_mode_allow parameter is set.
 TEST_F(HttpFilterTest, PostAndIgnoreFailure) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -2611,6 +3533,7 @@ TEST_F(HttpFilterTest, PostAndIgnoreFailure) {
 // Using the default configuration, test the filter with a processor that
 // replies to the request_headers message by closing the gRPC stream.
 TEST_F(HttpFilterTest, PostAndClose) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -2691,7 +3614,7 @@ TEST_F(HttpFilterTest, ProcessingModeRequestHeadersOnly) {
   )EOF");
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(false, std::nullopt);
 
   Buffer::OwnedImpl first_chunk("foo");
   EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(first_chunk, true));
@@ -2933,7 +3856,7 @@ TEST_F(HttpFilterTest, ProcessingModeResponseHeadersOnly) {
   response_headers_.addCopy(LowerCaseString("content-length"), "3");
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
 
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(false, std::nullopt);
 
   TestRequestHeaderMapImpl final_expected_response{
       {":status", "200"}, {"content-type", "text/plain"}, {"content-length", "3"}};
@@ -2974,8 +3897,7 @@ TEST_F(HttpFilterTest, ProcessingModeResponseHeadersOnlyWithoutCallingDecodeHead
       "cluster_1");
   FilterConfigPerRoute route_config(route_proto, builder_, factory_context_);
   EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
-      .WillOnce(
-          testing::Invoke([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; }));
+      .WillOnce([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
   final_expected_grpc_service_.emplace(route_proto.overrides().grpc_service());
   config_with_hash_key_.setConfig(route_proto.overrides().grpc_service());
 
@@ -2984,7 +3906,7 @@ TEST_F(HttpFilterTest, ProcessingModeResponseHeadersOnlyWithoutCallingDecodeHead
   response_headers_.addCopy(LowerCaseString("content-length"), "3");
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
 
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(false, std::nullopt);
 
   TestRequestHeaderMapImpl final_expected_response{
       {":status", "200"}, {"content-type", "text/plain"}, {"content-length", "3"}};
@@ -3020,8 +3942,7 @@ TEST_F(HttpFilterTest, ProtocolConfigEncodingPerRouteTest) {
   processing_mode->set_response_body_mode(ProcessingMode::FULL_DUPLEX_STREAMED);
   FilterConfigPerRoute route_config(route_proto, builder_, factory_context_);
   EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
-      .WillOnce(
-          testing::Invoke([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; }));
+      .WillOnce([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
   EXPECT_TRUE(last_request_.has_protocol_config());
@@ -3056,7 +3977,7 @@ TEST_F(HttpFilterTest, ClearRouteCacheHeaderMutation) {
   });
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(true, absl::nullopt);
+  processResponseHeaders(true, std::nullopt);
 
   Buffer::OwnedImpl resp_data("foo");
   Buffer::OwnedImpl buffered_response_data;
@@ -3108,7 +4029,7 @@ TEST_F(HttpFilterTest, ClearRouteCacheDisabledHeaderMutation) {
   });
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(true, absl::nullopt);
+  processResponseHeaders(true, std::nullopt);
 
   Buffer::OwnedImpl resp_data("foo");
   Buffer::OwnedImpl buffered_response_data;
@@ -3153,7 +4074,7 @@ TEST_F(HttpFilterTest, ClearRouteCacheUnchanged) {
   });
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(true, absl::nullopt);
+  processResponseHeaders(true, std::nullopt);
 
   Buffer::OwnedImpl resp_data("foo");
   Buffer::OwnedImpl buffered_response_data;
@@ -3188,10 +4109,10 @@ TEST_F(HttpFilterTest, ClearRouteCacheUnchangedNoClearFlag) {
 
   // Do not call ClearRouteCache() for inbound traffic without header mutation.
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(false, std::nullopt);
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(true, absl::nullopt);
+  processResponseHeaders(true, std::nullopt);
 
   Buffer::OwnedImpl resp_data("foo");
   Buffer::OwnedImpl buffered_response_data;
@@ -3231,7 +4152,7 @@ TEST_F(HttpFilterTest, FilterRouteCacheActionSetToClearHeaderMutation) {
   });
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(true, absl::nullopt);
+  processResponseHeaders(true, std::nullopt);
 
   filter_->onDestroy();
 
@@ -3260,7 +4181,7 @@ TEST_F(HttpFilterTest, FilterRouteCacheActionSetToClearNoHeaderMutation) {
   });
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(true, absl::nullopt);
+  processResponseHeaders(true, std::nullopt);
 
   filter_->onDestroy();
 
@@ -3281,10 +4202,10 @@ TEST_F(HttpFilterTest, FilterRouteCacheActionSetToClearResponseNotSetNoHeaderMut
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
   // There is no clear_route_cache set in the response. clear_route_cache_ignored_ is zero in this
   // case.
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(false, std::nullopt);
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(true, absl::nullopt);
+  processResponseHeaders(true, std::nullopt);
 
   filter_->onDestroy();
 
@@ -3312,7 +4233,7 @@ TEST_F(HttpFilterTest, FilterRouteCacheActionSetToRetainWithHeaderMutation) {
   });
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(true, absl::nullopt);
+  processResponseHeaders(true, std::nullopt);
 
   filter_->onDestroy();
 
@@ -3340,7 +4261,7 @@ TEST_F(HttpFilterTest, FilterRouteCacheActionSetToRetainResponseNotWithHeaderMut
   });
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(true, absl::nullopt);
+  processResponseHeaders(true, std::nullopt);
 
   filter_->onDestroy();
 
@@ -3382,7 +4303,7 @@ TEST_F(HttpFilterTest, ReplaceRequest) {
   response_headers_.addCopy(LowerCaseString("content-type"), "text/plain");
   response_headers_.addCopy(LowerCaseString("content-length"), "200");
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(false, std::nullopt);
   EXPECT_EQ(response_headers_.getContentLengthValue(), "200");
   EXPECT_EQ(1, config_->stats().streams_closed_.value());
 
@@ -3412,7 +4333,7 @@ TEST_F(HttpFilterTest, ReplaceCompleteResponseBuffered) {
 
   HttpTestUtility::addDefaultHeaders(request_headers_);
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(false, std::nullopt);
 
   response_headers_.addCopy(LowerCaseString(":status"), "200");
   response_headers_.addCopy(LowerCaseString("content-type"), "text/plain");
@@ -3460,6 +4381,7 @@ TEST_F(HttpFilterTest, ReplaceCompleteResponseBuffered) {
 // request_body message, which should result in the stream being closed
 // and ignored.
 TEST_F(HttpFilterTest, OutOfOrderFailOpen) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   failure_mode_allow: true
   grpc_service:
@@ -3506,6 +4428,7 @@ TEST_F(HttpFilterTest, OutOfOrderFailOpen) {
 // a processor that replies to the request_headers message incorrectly by sending
 // a request_body message, which should result in local reply being sent.
 TEST_F(HttpFilterTest, OutOfOrderFailClose) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   failure_mode_allow: false
   grpc_service:
@@ -3535,6 +4458,45 @@ TEST_F(HttpFilterTest, OutOfOrderFailClose) {
   EXPECT_EQ(1, config_->stats().streams_closed_.value());
 }
 
+// Test the "!chunk.has_value()" behavior when chunk_queue_ is empty during a streamed body
+// callback.
+TEST_F(HttpFilterTest, StreamedBodyCallbackWithEmptyQueue) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SKIP"
+    request_body_mode: "STREAMED"
+  )EOF");
+
+  HttpTestUtility::addDefaultHeaders(request_headers_);
+  request_headers_.setMethod("POST");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+
+  // Handle headers response to establish the gRPC stream and initialize stream_callbacks_.
+  processRequestHeaders(true, std::nullopt);
+
+  // Manually transition decoding_state_ to StreamedBodyCallback while the chunk_queue_ is empty.
+  auto& decoding_state = const_cast<ProcessorState&>(filter_->decodingState());
+  decoding_state.onFinishProcessorCall(Grpc::Status::Ok,
+                                       ProcessorState::CallbackState::StreamedBodyCallback);
+
+  // Receive a body response from the server.
+  std::unique_ptr<ProcessingResponse> resp = std::make_unique<ProcessingResponse>();
+  resp->mutable_request_body();
+
+  // This triggers handleBodyResponse, which delegates to handleStreamedBodyResponse.
+  // Since the chunk_queue_ is empty, it will hit the "!chunk.has_value()" branch, trigger
+  // IS_ENVOY_BUG, and return false.
+  EXPECT_ENVOY_BUG(
+      { stream_callbacks_->onReceiveMessage(std::move(resp)); },
+      "Bad streamed body callback state");
+
+  filter_->onDestroy();
+}
+
 class OverrideTest : public testing::Test {
 protected:
   void SetUp() override {
@@ -3548,6 +4510,7 @@ protected:
 };
 
 TEST_F(HttpFilterTest, OutOfOrderPerRouteOverrideFailOpen) {
+  do_start_option_ = GrpcAbortiveClose;
   // Filter is configured with fail-close.
   initialize(R"EOF(
   failure_mode_allow: false
@@ -3560,8 +4523,7 @@ TEST_F(HttpFilterTest, OutOfOrderPerRouteOverrideFailOpen) {
   route_proto.mutable_overrides()->mutable_failure_mode_allow()->set_value(true);
   FilterConfigPerRoute route_config(route_proto, builder_, factory_context_);
   EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
-      .WillRepeatedly(
-          testing::Invoke([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; }));
+      .WillRepeatedly([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
 
   HttpTestUtility::addDefaultHeaders(request_headers_);
   request_headers_.setMethod("POST");
@@ -3736,15 +4698,60 @@ TEST_F(OverrideTest, ClusterMetadataNamespacesOverride) {
 
   ASSERT_TRUE(merged_route.typedClusterMetadataForwardingNamespaces().has_value());
   EXPECT_THAT(*merged_route.typedClusterMetadataForwardingNamespaces(),
-              testing::ElementsAre("more_specific_typed_ns_2"));
+              ElementsAre("more_specific_typed_ns_2"));
   ASSERT_TRUE(merged_route.untypedClusterMetadataForwardingNamespaces().has_value());
   EXPECT_THAT(*merged_route.untypedClusterMetadataForwardingNamespaces(),
-              testing::ElementsAre("more_specific_untyped_ns_2"));
+              ElementsAre("more_specific_untyped_ns_2"));
+}
+
+TEST_F(OverrideTest, EmitClientSpanMerge) {
+  ExtProcPerRoute cfg1;
+  cfg1.mutable_overrides()->mutable_emit_client_span()->set_value(false);
+
+  ExtProcPerRoute cfg2;
+  cfg2.mutable_overrides()->mutable_emit_client_span()->set_value(true);
+
+  FilterConfigPerRoute route1(cfg1, builder_, factory_context_);
+  FilterConfigPerRoute route2(cfg2, builder_, factory_context_);
+  FilterConfigPerRoute merged_route(route1, route2);
+
+  ASSERT_TRUE(merged_route.emitClientSpan().has_value());
+  EXPECT_TRUE(*merged_route.emitClientSpan());
+
+  // Empty more specific inherits from less specific.
+  ExtProcPerRoute empty_cfg;
+  FilterConfigPerRoute empty_route(empty_cfg, builder_, factory_context_);
+  FilterConfigPerRoute merged_inherited(route1, empty_route);
+  ASSERT_TRUE(merged_inherited.emitClientSpan().has_value());
+  EXPECT_FALSE(*merged_inherited.emitClientSpan());
+}
+
+TEST_F(OverrideTest, MaxStreamedBodyChunkSizeMerge) {
+  ExtProcPerRoute cfg1;
+  cfg1.mutable_overrides()->mutable_max_streamed_body_chunk_size()->set_value(2048);
+
+  ExtProcPerRoute cfg2;
+  cfg2.mutable_overrides()->mutable_max_streamed_body_chunk_size()->set_value(1024);
+
+  FilterConfigPerRoute route1(cfg1, builder_, factory_context_);
+  FilterConfigPerRoute route2(cfg2, builder_, factory_context_);
+  FilterConfigPerRoute merged_route(route1, route2);
+
+  ASSERT_TRUE(merged_route.maxStreamedBodyChunkSize().has_value());
+  EXPECT_EQ(*merged_route.maxStreamedBodyChunkSize(), 1024);
+
+  // Empty more specific inherits from less specific.
+  ExtProcPerRoute empty_cfg;
+  FilterConfigPerRoute empty_route(empty_cfg, builder_, factory_context_);
+  FilterConfigPerRoute merged_inherited(route1, empty_route);
+  ASSERT_TRUE(merged_inherited.maxStreamedBodyChunkSize().has_value());
+  EXPECT_EQ(*merged_inherited.maxStreamedBodyChunkSize(), 2048);
 }
 
 // Verify that attempts to change headers that are not allowed to be changed
 // are ignored and a counter is incremented.
 TEST_F(HttpFilterTest, IgnoreInvalidHeaderMutations) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -3783,6 +4790,7 @@ TEST_F(HttpFilterTest, IgnoreInvalidHeaderMutations) {
 // Verify that attempts to change headers that are not allowed to be changed
 // can be configured to cause a request failure.
 TEST_F(HttpFilterTest, FailOnInvalidHeaderMutations) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -3796,11 +4804,10 @@ TEST_F(HttpFilterTest, FailOnInvalidHeaderMutations) {
 
   TestResponseHeaderMapImpl immediate_response_headers;
   EXPECT_CALL(encoder_callbacks_,
-              sendLocalReply(::Envoy::Http::Code::InternalServerError, _, _, Eq(absl::nullopt), _))
-      .WillOnce(Invoke([&immediate_response_headers](
-                           Unused, Unused,
-                           std::function<void(ResponseHeaderMap & headers)> modify_headers, Unused,
-                           Unused) { modify_headers(immediate_response_headers); }));
+              sendLocalReply(::Envoy::Http::Code::InternalServerError, _, _, Eq(std::nullopt), _))
+      .WillOnce([&immediate_response_headers](
+                    Unused, Unused, std::function<void(ResponseHeaderMap & headers)> modify_headers,
+                    Unused, Unused) { modify_headers(immediate_response_headers); });
   std::unique_ptr<ProcessingResponse> resp1 = std::make_unique<ProcessingResponse>();
   auto headers_mut =
       resp1->mutable_request_headers()->mutable_response()->mutable_header_mutation();
@@ -3821,6 +4828,7 @@ TEST_F(HttpFilterTest, FailOnInvalidHeaderMutations) {
 // Set the HCM max request headers size limit to be 2kb. Test the
 // header mutation end result size check works for the trailer response.
 TEST_F(HttpFilterTest, ResponseTrailerMutationExceedSizeLimit) {
+  do_start_option_ = GrpcAbortiveClose;
   TestResponseTrailerMapImpl resp_trailers_({}, 2, 100);
   initialize(R"EOF(
   grpc_service:
@@ -3840,7 +4848,7 @@ TEST_F(HttpFilterTest, ResponseTrailerMutationExceedSizeLimit) {
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
   EXPECT_TRUE(last_request_.has_protocol_config());
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(false, std::nullopt);
   // Construct a large trailer message to be close to the HCM size limit.
   resp_trailers_.addCopy(LowerCaseString("x-some-trailer"), std::string(1950, 'a'));
   EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->encodeTrailers(resp_trailers_));
@@ -3910,14 +4918,13 @@ TEST_F(HttpFilterTest, MetadataOptionsOverride) {
   FilterConfigPerRoute route_config(override_cfg, builder_, factory_context_);
 
   EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
-      .WillOnce(
-          testing::Invoke([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; }));
+      .WillOnce([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
 
   response_headers_.addCopy(LowerCaseString(":status"), "200");
   response_headers_.addCopy(LowerCaseString("content-type"), "text/plain");
   response_headers_.addCopy(LowerCaseString("content-length"), "3");
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(false, std::nullopt);
 
   ASSERT_EQ(filter_->encodingState().untypedForwardingMetadataNamespaces().size(), 1);
   EXPECT_EQ(filter_->encodingState().untypedForwardingMetadataNamespaces()[0], "untyped_ns_2");
@@ -3972,14 +4979,13 @@ TEST_F(HttpFilterTest, MetadataOptionsNoOverride) {
   FilterConfigPerRoute route_config(override_cfg, builder_, factory_context_);
 
   EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
-      .WillOnce(
-          testing::Invoke([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; }));
+      .WillOnce([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
 
   response_headers_.addCopy(LowerCaseString(":status"), "200");
   response_headers_.addCopy(LowerCaseString("content-type"), "text/plain");
   response_headers_.addCopy(LowerCaseString("content-length"), "3");
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(false, std::nullopt);
 
   ASSERT_EQ(filter_->encodingState().untypedForwardingMetadataNamespaces().size(), 1);
   EXPECT_EQ(filter_->encodingState().untypedForwardingMetadataNamespaces()[0], "untyped_ns_1");
@@ -4125,17 +5131,16 @@ TEST_F(HttpFilterTest, SendDynamicMetadata) {
   EXPECT_EQ(0, last_request_.metadata_context().filter_metadata().count("typed.connection.data"));
 
   envoy::extensions::filters::http::ext_proc::v3::ExtProcOverrides typed_any;
-  last_request_.metadata_context()
-      .typed_filter_metadata()
-      .at("typed.connection.data")
-      .UnpackTo(&typed_any);
+  std::ignore = last_request_.metadata_context()
+                    .typed_filter_metadata()
+                    .at("typed.connection.data")
+                    .UnpackTo(&typed_any);
   ASSERT_EQ(1, typed_any.request_attributes().size());
   EXPECT_EQ("connection_typed", typed_any.request_attributes()[0]);
-
-  last_request_.metadata_context()
-      .typed_filter_metadata()
-      .at("untyped.and.typed.connection.data")
-      .UnpackTo(&typed_any);
+  std::ignore = last_request_.metadata_context()
+                    .typed_filter_metadata()
+                    .at("untyped.and.typed.connection.data")
+                    .UnpackTo(&typed_any);
   ASSERT_EQ(1, typed_any.request_attributes().size());
   EXPECT_EQ("connection_typed", typed_any.request_attributes()[0]);
 
@@ -4144,7 +5149,7 @@ TEST_F(HttpFilterTest, SendDynamicMetadata) {
 
   EXPECT_EQ(0, last_request_.metadata_context().typed_filter_metadata().count("not.selected.data"));
 
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(false, std::nullopt);
 
   EXPECT_EQ(FilterTrailersStatus::Continue, filter_->encodeTrailers(response_trailers_));
 
@@ -4196,6 +5201,146 @@ TEST_F(HttpFilterTest, EmitDynamicMetadata) {
                        .fields()
                        .at("foo")
                        .string_value());
+
+  filter_->onDestroy();
+}
+
+// Verify that when returning a response with typed_dynamic_metadata field set, the filter emits
+// typed dynamic metadata.
+TEST_F(HttpFilterTest, EmitTypedDynamicMetadata) {
+  // Configure the filter to only pass response headers to ext server.
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SKIP"
+    response_header_mode: "SEND"
+    request_body_mode: "NONE"
+    response_body_mode: "NONE"
+    request_trailer_mode: "SKIP"
+    response_trailer_mode: "SKIP"
+  metadata_options:
+    receiving_namespaces:
+      typed:
+      - envoy.filters.http.ext_proc
+  )EOF");
+
+  Buffer::OwnedImpl empty_chunk;
+
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(empty_chunk, true));
+  EXPECT_EQ(FilterTrailersStatus::Continue, filter_->decodeTrailers(request_trailers_));
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+
+  processResponseHeaders(false, [](const HttpHeaders&, ProcessingResponse& resp, HeadersResponse&) {
+    Protobuf::Struct foobar;
+    (*foobar.mutable_fields())["foo"].set_string_value("bar");
+    Protobuf::Any typed_val;
+    EXPECT_TRUE(typed_val.PackFrom(foobar));
+    (*resp.mutable_typed_dynamic_metadata())["envoy.filters.http.ext_proc"] = typed_val;
+  });
+
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(empty_chunk, true));
+  EXPECT_EQ(FilterTrailersStatus::Continue, filter_->encodeTrailers(response_trailers_));
+
+  const auto& typed_metadata = dynamic_metadata_.typed_filter_metadata();
+  ASSERT_TRUE(typed_metadata.contains("envoy.filters.http.ext_proc"));
+
+  Protobuf::Struct unpacked_val;
+  ASSERT_TRUE(typed_metadata.at("envoy.filters.http.ext_proc").UnpackTo(&unpacked_val));
+  EXPECT_THAT(unpacked_val.fields(), Contains(IsStructString("foo", "bar")));
+
+  filter_->onDestroy();
+}
+
+// Verify that when returning a response with typed_dynamic_metadata field set, but the namespace
+// is not allowed, the filter does not emit it.
+TEST_F(HttpFilterTest, EmitTypedDynamicMetadataNotAllowed) {
+  // Configure the filter to only pass response headers to ext server.
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SKIP"
+    response_header_mode: "SEND"
+    request_body_mode: "NONE"
+    response_body_mode: "NONE"
+    request_trailer_mode: "SKIP"
+    response_trailer_mode: "SKIP"
+  metadata_options:
+    receiving_namespaces:
+      typed:
+      - some.other.namespace
+  )EOF");
+
+  Buffer::OwnedImpl empty_chunk;
+
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(empty_chunk, true));
+  EXPECT_EQ(FilterTrailersStatus::Continue, filter_->decodeTrailers(request_trailers_));
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+
+  processResponseHeaders(false, [](const HttpHeaders&, ProcessingResponse& resp, HeadersResponse&) {
+    Protobuf::Struct foobar;
+    (*foobar.mutable_fields())["foo"].set_string_value("bar");
+    Protobuf::Any typed_val;
+    EXPECT_TRUE(typed_val.PackFrom(foobar));
+    (*resp.mutable_typed_dynamic_metadata())["envoy.filters.http.ext_proc"] = typed_val;
+  });
+
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(empty_chunk, true));
+  EXPECT_EQ(FilterTrailersStatus::Continue, filter_->encodeTrailers(response_trailers_));
+
+  const auto& typed_metadata = dynamic_metadata_.typed_filter_metadata();
+  EXPECT_FALSE(typed_metadata.contains("envoy.filters.http.ext_proc"));
+
+  filter_->onDestroy();
+}
+
+// Verify that when returning a response with typed_dynamic_metadata field set, but
+// receiving_namespaces configuration is left as default (empty/unconfigured), the filter does
+// not emit it.
+TEST_F(HttpFilterTest, EmitTypedDynamicMetadataDefaultReceivingNamespaces) {
+  // Configure the filter to only pass response headers to ext server without specifying
+  // receiving_namespaces.
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SKIP"
+    response_header_mode: "SEND"
+    request_body_mode: "NONE"
+    response_body_mode: "NONE"
+    request_trailer_mode: "SKIP"
+    response_trailer_mode: "SKIP"
+  )EOF");
+
+  Buffer::OwnedImpl empty_chunk;
+
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(empty_chunk, true));
+  EXPECT_EQ(FilterTrailersStatus::Continue, filter_->decodeTrailers(request_trailers_));
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+
+  processResponseHeaders(false, [](const HttpHeaders&, ProcessingResponse& resp, HeadersResponse&) {
+    Protobuf::Struct foobar;
+    (*foobar.mutable_fields())["foo"].set_string_value("bar");
+    Protobuf::Any typed_val;
+    EXPECT_TRUE(typed_val.PackFrom(foobar));
+    (*resp.mutable_typed_dynamic_metadata())["envoy.filters.http.ext_proc"] = typed_val;
+  });
+
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(empty_chunk, true));
+  EXPECT_EQ(FilterTrailersStatus::Continue, filter_->encodeTrailers(response_trailers_));
+
+  const auto& typed_metadata = dynamic_metadata_.typed_filter_metadata();
+  EXPECT_FALSE(typed_metadata.contains("envoy.filters.http.ext_proc"));
 
   filter_->onDestroy();
 }
@@ -4268,7 +5413,7 @@ TEST_F(HttpFilterTest, DisableEmitDynamicMetadata) {
   Buffer::OwnedImpl empty_chunk;
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(false, std::nullopt);
 
   EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(empty_chunk, true));
   EXPECT_EQ(FilterTrailersStatus::Continue, filter_->decodeTrailers(request_trailers_));
@@ -4314,7 +5459,7 @@ TEST_F(HttpFilterTest, DisableEmittingDynamicMetadataToDisallowedNamespaces) {
   Buffer::OwnedImpl empty_chunk;
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(false, std::nullopt);
 
   EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(empty_chunk, true));
   EXPECT_EQ(FilterTrailersStatus::Continue, filter_->decodeTrailers(request_trailers_));
@@ -4427,18 +5572,18 @@ TEST_F(HttpFilterTest, HeaderRespReceivedBeforeBody) {
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
 
   // Header response arrives before any body data.
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(true, std::nullopt);
 
   Buffer::OwnedImpl want_response_body;
   Buffer::OwnedImpl got_response_body;
   EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, _))
-      .WillRepeatedly(Invoke(
-          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); }));
+      .WillRepeatedly(
+          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); });
 
   for (int i = 0; i < 5; i++) {
     Buffer::OwnedImpl resp_chunk;
     TestUtility::feedBufferWithRandomCharacters(resp_chunk, 100);
-    EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(resp_chunk, false));
+    EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_chunk, false));
   }
 
   // Send body responses
@@ -4456,7 +5601,7 @@ TEST_F(HttpFilterTest, HeaderRespReceivedBeforeBody) {
   // Send the last empty request chunk.
   Buffer::OwnedImpl last_resp_chunk;
   EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(last_resp_chunk, true));
-  processResponseBody(absl::nullopt, true);
+  processResponseBody(std::nullopt, true);
 
   // The two buffers should match.
   EXPECT_EQ(want_response_body.toString(), got_response_body.toString());
@@ -4506,8 +5651,8 @@ TEST_F(HttpFilterTest, HeaderRespReceivedAfterBodySent) {
   Buffer::OwnedImpl want_response_body;
   Buffer::OwnedImpl got_response_body;
   EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, _))
-      .WillRepeatedly(Invoke(
-          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); }));
+      .WillRepeatedly(
+          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); });
 
   for (int i = 0; i < 5; i++) {
     Buffer::OwnedImpl resp_chunk;
@@ -4537,7 +5682,7 @@ TEST_F(HttpFilterTest, HeaderRespReceivedAfterBodySent) {
   for (int i = 5; i < 10; i++) {
     Buffer::OwnedImpl resp_chunk;
     TestUtility::feedBufferWithRandomCharacters(resp_chunk, 100);
-    EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(resp_chunk, false));
+    EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_chunk, false));
   }
 
   // Send body responses
@@ -4555,7 +5700,7 @@ TEST_F(HttpFilterTest, HeaderRespReceivedAfterBodySent) {
   // Send the last empty request chunk.
   Buffer::OwnedImpl last_resp_chunk;
   EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(last_resp_chunk, true));
-  processResponseBody(absl::nullopt, true);
+  processResponseBody(std::nullopt, true);
 
   // The two buffers should match.
   EXPECT_EQ(want_response_body.toString(), got_response_body.toString());
@@ -4657,9 +5802,9 @@ TEST_F(HttpFilterTest, StreamedTestInBothDirection) {
 
   // Data response arrives
   for (int i = 0; i < 5; i++) {
-    processRequestBody(absl::nullopt, false);
+    processRequestBody(std::nullopt, false);
   }
-  processRequestBody(absl::nullopt, false);
+  processRequestBody(std::nullopt, false);
 
   response_headers_.addCopy(LowerCaseString(":status"), "200");
   response_headers_.addCopy(LowerCaseString("content-type"), "text/plain");
@@ -4680,13 +5825,13 @@ TEST_F(HttpFilterTest, StreamedTestInBothDirection) {
 
   // Send body responses
   for (int i = 0; i < 7; i++) {
-    processResponseBody(absl::nullopt, false);
+    processResponseBody(std::nullopt, false);
   }
 
   // Send the last empty request chunk.
   Buffer::OwnedImpl last_resp_chunk;
   EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(last_resp_chunk, true));
-  processResponseBody(absl::nullopt, true);
+  processResponseBody(std::nullopt, true);
 
   EXPECT_EQ(config_->stats().spurious_msgs_received_.value(), 0);
   filter_->onDestroy();
@@ -4739,11 +5884,10 @@ TEST_F(HttpFilterTest, PostAndRespondImmediatelyUpstream) {
   test_time_->advanceTimeWait(std::chrono::microseconds(10));
   TestResponseHeaderMapImpl immediate_response_headers;
   EXPECT_CALL(encoder_callbacks_, sendLocalReply(::Envoy::Http::Code::BadRequest, "Bad request", _,
-                                                 Eq(absl::nullopt), "Got_a_bad_request"))
-      .WillOnce(Invoke([&immediate_response_headers](
-                           Unused, Unused,
-                           std::function<void(ResponseHeaderMap & headers)> modify_headers, Unused,
-                           Unused) { modify_headers(immediate_response_headers); }));
+                                                 Eq(std::nullopt), "Got_a_bad_request"))
+      .WillOnce([&immediate_response_headers](
+                    Unused, Unused, std::function<void(ResponseHeaderMap & headers)> modify_headers,
+                    Unused, Unused) { modify_headers(immediate_response_headers); });
   std::unique_ptr<ProcessingResponse> resp1 = std::make_unique<ProcessingResponse>();
   auto* immediate_response = resp1->mutable_immediate_response();
   immediate_response->mutable_status()->set_code(envoy::type::v3::StatusCode::BadRequest);
@@ -4790,8 +5934,7 @@ TEST_F(HttpFilterTest, GrpcServiceMetadataOverride) {
       makeHeaderValue("c", "c");
   FilterConfigPerRoute route_config(route_proto, builder_, factory_context_);
   EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
-      .WillOnce(
-          testing::Invoke([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; }));
+      .WillOnce([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
 
   // Build expected merged grpc_service configuration.
   {
@@ -4814,12 +5957,120 @@ TEST_F(HttpFilterTest, GrpcServiceMetadataOverride) {
   }
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(false, std::nullopt);
 
   const auto& meta = filter_->grpcServiceConfig().initial_metadata();
   EXPECT_EQ(meta[0].value(), "a"); // a = a inherited
   EXPECT_EQ(meta[1].value(), "c"); // b = c overridden
   EXPECT_EQ(meta[2].value(), "c"); // c = c added
+
+  filter_->onDestroy();
+}
+
+// Without a per-route override, the filter uses the gRPC service of the filter config.
+TEST_F(HttpFilterTest, GrpcServiceFromFilterConfig) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  )EOF");
+
+  final_expected_grpc_service_.emplace(config_->grpcService().value());
+  EXPECT_EQ(&config_->grpcServiceConfigWithHashKey().config(), &filter_->grpcServiceConfig());
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
+  processRequestHeaders(false, std::nullopt);
+  EXPECT_EQ(&config_->grpcServiceConfigWithHashKey().config(), &filter_->grpcServiceConfig());
+  EXPECT_EQ(&config_->grpcServiceConfigWithHashKey(), started_config_with_hash_key_);
+
+  filter_->onDestroy();
+}
+
+// A per-route config that overrides only the processing mode keeps the filter config's service.
+TEST_F(HttpFilterTest, ProcessingModeOverrideKeepsGrpcService) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  )EOF");
+
+  ExtProcPerRoute route_proto;
+  route_proto.mutable_overrides()->mutable_processing_mode()->set_response_header_mode(
+      ProcessingMode::SKIP);
+  FilterConfigPerRoute route_config(route_proto, builder_, factory_context_);
+  EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
+      .WillOnce([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
+  processRequestHeaders(false, std::nullopt);
+  EXPECT_EQ(&config_->grpcServiceConfigWithHashKey(), started_config_with_hash_key_);
+
+  filter_->onDestroy();
+}
+
+// The per-route initial metadata extends the per-route gRPC service, whose retry policy and
+// cluster the stream uses.
+TEST_F(HttpFilterTest, GrpcServiceAndMetadataOverride) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+    initial_metadata:
+      - key: "a"
+        value: "a"
+  )EOF");
+
+  ExtProcPerRoute route_proto;
+  auto* route_grpc_service = route_proto.mutable_overrides()->mutable_grpc_service();
+  route_grpc_service->mutable_envoy_grpc()->set_cluster_name("cluster_1");
+  route_grpc_service->mutable_retry_policy()->mutable_num_retries()->set_value(1);
+  *route_proto.mutable_overrides()->mutable_grpc_initial_metadata()->Add() =
+      makeHeaderValue("b", "b");
+  FilterConfigPerRoute route_config(route_proto, builder_, factory_context_);
+  EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
+      .WillOnce([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
+
+  envoy::config::core::v3::GrpcService expected_grpc_service = *route_grpc_service;
+  *expected_grpc_service.add_initial_metadata() = makeHeaderValue("b", "b");
+  final_expected_grpc_service_.emplace(expected_grpc_service);
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
+  processRequestHeaders(false, std::nullopt);
+
+  EXPECT_THAT(filter_->grpcServiceConfig(), ProtoEq(expected_grpc_service));
+  EXPECT_TRUE(buffer_body_for_retry_);
+  filter_->logStreamInfo();
+  EXPECT_EQ("cluster_1", stream_info_.filterState()
+                             ->getDataReadOnly<ExtProcLoggingInfo>(filter_config_name)
+                             ->destination());
+
+  filter_->onDestroy();
+}
+
+// A per-route Google gRPC service logs no Envoy gRPC stream info for the stream.
+TEST_F(HttpFilterTest, GoogleGrpcServiceOverride) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  )EOF");
+
+  ExtProcPerRoute route_proto;
+  auto* google_grpc =
+      route_proto.mutable_overrides()->mutable_grpc_service()->mutable_google_grpc();
+  google_grpc->set_target_uri("ext_proc_server_uri");
+  google_grpc->set_stat_prefix("ext_proc");
+  FilterConfigPerRoute route_config(route_proto, builder_, factory_context_);
+  EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
+      .WillOnce([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
+  filter_->logStreamInfo();
+
+  auto logging_info =
+      stream_info_.filterState()->getDataReadOnly<ExtProcLoggingInfo>(filter_config_name);
+  EXPECT_EQ(logging_info->upstreamHost(), nullptr);
+  EXPECT_EQ(logging_info->destination(), "ext_proc_server_uri");
 
   filter_->onDestroy();
 }
@@ -4836,7 +6087,7 @@ TEST_F(HttpFilterTest, ResponseHeaderMutationErrors) {
 
   HttpTestUtility::addDefaultHeaders(request_headers_);
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(false, std::nullopt);
 
   response_headers_.addCopy(LowerCaseString(":status"), "200");
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
@@ -4866,13 +6117,13 @@ TEST_F(HttpFilterTest, InvalidResponseContentLength) {
 
   HttpTestUtility::addDefaultHeaders(request_headers_);
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(false, std::nullopt);
 
   response_headers_.addCopy(LowerCaseString(":status"), "200");
   response_headers_.addCopy(LowerCaseString("content-length"), "not_a_number");
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
 
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(false, std::nullopt);
   filter_->onDestroy();
 }
 
@@ -5258,11 +6509,10 @@ TEST_F(HttpFilterTest, SaveImmediateResponse) {
   test_time_->advanceTimeWait(std::chrono::microseconds(10));
   TestResponseHeaderMapImpl immediate_response_headers;
   EXPECT_CALL(encoder_callbacks_, sendLocalReply(::Envoy::Http::Code::BadRequest, "Bad request", _,
-                                                 Eq(absl::nullopt), "Got_a_bad_request"))
-      .WillOnce(Invoke([&immediate_response_headers](
-                           Unused, Unused,
-                           std::function<void(ResponseHeaderMap & headers)> modify_headers, Unused,
-                           Unused) { modify_headers(immediate_response_headers); }));
+                                                 Eq(std::nullopt), "Got_a_bad_request"))
+      .WillOnce([&immediate_response_headers](
+                    Unused, Unused, std::function<void(ResponseHeaderMap & headers)> modify_headers,
+                    Unused, Unused) { modify_headers(immediate_response_headers); });
   std::unique_ptr<ProcessingResponse> resp1 = std::make_unique<ProcessingResponse>();
   auto* immediate_response = resp1->mutable_immediate_response();
   immediate_response->mutable_status()->set_code(envoy::type::v3::StatusCode::BadRequest);
@@ -5370,11 +6620,10 @@ TEST_F(HttpFilterTest, DontSaveImmediateResponse) {
   test_time_->advanceTimeWait(std::chrono::microseconds(10));
   TestResponseHeaderMapImpl immediate_response_headers;
   EXPECT_CALL(encoder_callbacks_, sendLocalReply(::Envoy::Http::Code::BadRequest, "Bad request", _,
-                                                 Eq(absl::nullopt), "Got_a_bad_request"))
-      .WillOnce(Invoke([&immediate_response_headers](
-                           Unused, Unused,
-                           std::function<void(ResponseHeaderMap & headers)> modify_headers, Unused,
-                           Unused) { modify_headers(immediate_response_headers); }));
+                                                 Eq(std::nullopt), "Got_a_bad_request"))
+      .WillOnce([&immediate_response_headers](
+                    Unused, Unused, std::function<void(ResponseHeaderMap & headers)> modify_headers,
+                    Unused, Unused) { modify_headers(immediate_response_headers); });
   std::unique_ptr<ProcessingResponse> resp1 = std::make_unique<ProcessingResponse>();
   auto* immediate_response = resp1->mutable_immediate_response();
   immediate_response->mutable_status()->set_code(envoy::type::v3::StatusCode::BadRequest);
@@ -5417,6 +6666,7 @@ TEST_F(HttpFilterTest, DontSaveImmediateResponse) {
 }
 
 TEST_F(HttpFilterTest, DontSaveImmediateResponseOnError) {
+  do_start_option_ = GrpcAbortiveClose;
   SaveProcessingResponseFactory factory;
   Envoy::Registry::InjectFactory<OnProcessingResponseFactory> registration(factory);
   initialize(R"EOF(
@@ -5502,7 +6752,7 @@ TEST_F(HttpFilterTest, SaveResponseTrailers) {
   request_headers_.setMethod("POST");
   EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(nullptr));
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(true, std::nullopt);
 
   const uint32_t chunk_number = 20;
   sendChunkRequestData(chunk_number, true);
@@ -5557,7 +6807,7 @@ TEST_F(HttpFilterTest, SaveResponseTrailers) {
 
   response_headers_.addCopy(LowerCaseString(":status"), "200");
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(true, absl::nullopt);
+  processResponseHeaders(true, std::nullopt);
   sendChunkResponseData(chunk_number * 2, true);
   EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->encodeTrailers(response_trailers_));
   processResponseTrailers(
@@ -5569,7 +6819,7 @@ TEST_F(HttpFilterTest, SaveResponseTrailers) {
         resp_add1->mutable_header()->set_raw_value("new");
       },
       true);
-  processResponseTrailers(absl::nullopt, false);
+  processResponseTrailers(std::nullopt, false);
   envoy::service::ext_proc::v3::ProcessingResponse expected_response_trailers;
   TestUtility::loadFromJson(
       R"EOF(
@@ -5626,19 +6876,19 @@ TEST_F(HttpFilterTest, DontSaveProcessingResponse) {
   request_headers_.setMethod("POST");
   EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(nullptr));
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(true, std::nullopt);
 
   const uint32_t chunk_number = 20;
   sendChunkRequestData(chunk_number, true);
   EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->decodeTrailers(request_trailers_));
-  processRequestTrailers(absl::nullopt, true);
+  processRequestTrailers(std::nullopt, true);
 
   response_headers_.addCopy(LowerCaseString(":status"), "200");
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(true, absl::nullopt);
+  processResponseHeaders(true, std::nullopt);
   sendChunkResponseData(chunk_number * 2, true);
   EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->encodeTrailers(response_trailers_));
-  processResponseTrailers(absl::nullopt, false);
+  processResponseTrailers(std::nullopt, false);
   EXPECT_EQ(stream_info_.filterState()->getDataMutable<SaveProcessingResponseFilterState>(
                 SaveProcessingResponseFilterState::kFilterStateName),
             nullptr);
@@ -5745,7 +6995,7 @@ TEST_F(HttpFilterTest, CloseStreamOnRequestBodyWithTrailers) {
 
   EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
   Buffer::OwnedImpl req_data("foo");
-  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(req_data, false));
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data, false));
   EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->decodeTrailers(request_trailers_));
   auto response = std::make_unique<ProcessingResponse>();
   auto* body_response = response->mutable_request_body();
@@ -5775,7 +7025,7 @@ TEST_F(HttpFilterTest, CloseStreamOnResponseBodyWithTrailers) {
   EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, true));
   EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, false));
   Buffer::OwnedImpl response_data("foo");
-  EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(response_data, false));
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(response_data, false));
   EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->encodeTrailers(response_trailers_));
   auto response = std::make_unique<ProcessingResponse>();
   auto* body_response = response->mutable_response_body();
@@ -5873,14 +7123,13 @@ TEST_F(HttpFilterTest, ClusterMetadataOptionsOverride) {
   FilterConfigPerRoute route_config(override_cfg, builder_, factory_context_);
 
   EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
-      .WillOnce(
-          testing::Invoke([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; }));
+      .WillOnce([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
 
   response_headers_.addCopy(LowerCaseString(":status"), "200");
   response_headers_.addCopy(LowerCaseString("content-type"), "text/plain");
   response_headers_.addCopy(LowerCaseString("content-length"), "3");
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(false, std::nullopt);
 
   ASSERT_EQ(filter_->encodingState().untypedClusterMetadataForwardingNamespaces().size(), 1);
   EXPECT_EQ(filter_->encodingState().untypedClusterMetadataForwardingNamespaces()[0],
@@ -5940,7 +7189,7 @@ TEST_F(HttpFilterTest, FilterMetadataOverridesClusterMetadata) {
                                .at("data")
                                .string_value());
 
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(false, std::nullopt);
   EXPECT_EQ(FilterTrailersStatus::Continue, filter_->encodeTrailers(response_trailers_));
   filter_->onDestroy();
 }
@@ -5952,7 +7201,7 @@ TEST_F(HttpFilterTest, GrpcErrorOnOpenStream) {
       cluster_name: "ext_proc_server"
   )EOF");
 
-  do_start_option_ = ON_GRPC_ERROR;
+  do_start_option_ = OnGrpcError;
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
   filter_->onDestroy();
   EXPECT_EQ(Grpc::Status::Internal, getExtProcLoggingInfo()->getGrpcStatusBeforeFirstCall());
@@ -5965,7 +7214,7 @@ TEST_F(HttpFilterTest, GrpcCloseOnOpenStream) {
       cluster_name: "ext_proc_server"
   )EOF");
 
-  do_start_option_ = ON_GRPC_CLOSE;
+  do_start_option_ = OnGrpcClose;
   EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
   filter_->onDestroy();
   EXPECT_EQ(Grpc::Status::Aborted, getExtProcLoggingInfo()->getGrpcStatusBeforeFirstCall());
@@ -6022,11 +7271,12 @@ TEST_F(HttpFilterTest, KeepContentLengthFullDuplex) {
 }
 
 TEST_F(HttpFilterTest, HttpEventTrafficStatsTest) {
+  do_start_option_ = GrpcAbortiveClose;
   initializeTestFullDuplex();
 
   // Request Body
   Buffer::OwnedImpl chunk1("chunk1");
-  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(chunk1, false));
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(chunk1, false));
 
   processRequestBody(
       [&](const HttpBody&, ProcessingResponse&, BodyResponse& resp) {
@@ -6039,9 +7289,9 @@ TEST_F(HttpFilterTest, HttpEventTrafficStatsTest) {
 
   // Response Body
   Buffer::OwnedImpl resp_chunk1("resp_chunk1");
-  EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(resp_chunk1, false));
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_chunk1, false));
   Buffer::OwnedImpl resp_chunk2("resp_chunk2");
-  EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(resp_chunk2, false));
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_chunk2, false));
 
   processResponseBody(
       [&](const HttpBody&, ProcessingResponse&, BodyResponse& resp) {
@@ -6057,7 +7307,858 @@ TEST_F(HttpFilterTest, HttpEventTrafficStatsTest) {
   filter_->onDestroy();
 }
 
+// Streaming data test with runtime guard
+// envoy.reloadable_features.ext_proc_return_stop_iteration sets to false.
+// This test can be removed when the runtime guard is removed.
+TEST_F(HttpFilterTest, StreamingSendDataRandomGrpcLatencyReturnContinue) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SKIP"
+    response_header_mode: "SKIP"
+    request_body_mode: "STREAMED"
+  )EOF");
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.ext_proc_return_stop_iteration", "false"}});
+
+  HttpTestUtility::addDefaultHeaders(request_headers_);
+  request_headers_.setMethod("POST");
+  EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(nullptr));
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+
+  last_request_.Clear();
+  Buffer::OwnedImpl req_data0("");
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(req_data0, false));
+  EXPECT_FALSE(last_request_.has_protocol_config());
+  EXPECT_FALSE(last_request_.has_request_body());
+
+  const uint32_t chunk_number = 5;
+  Buffer::OwnedImpl req_data1("foo");
+  // Latency 50 80 60 30 100.
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(req_data1, false));
+  EXPECT_TRUE(last_request_.has_protocol_config());
+  processRequestBody(std::nullopt, false, std::chrono::microseconds(50));
+  EXPECT_EQ(0, config_->stats().streams_closed_.value());
+
+  Buffer::OwnedImpl req_data2("foo");
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(req_data2, false));
+  EXPECT_FALSE(last_request_.has_protocol_config());
+  processRequestBody(std::nullopt, false, std::chrono::microseconds(80));
+  EXPECT_EQ(0, config_->stats().streams_closed_.value());
+
+  Buffer::OwnedImpl req_data3("foo");
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(req_data3, false));
+  EXPECT_FALSE(last_request_.has_protocol_config());
+  processRequestBody(std::nullopt, false, std::chrono::microseconds(60));
+  EXPECT_EQ(0, config_->stats().streams_closed_.value());
+
+  Buffer::OwnedImpl req_data4("foo");
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(req_data4, false));
+  EXPECT_FALSE(last_request_.has_protocol_config());
+  processRequestBody(std::nullopt, false, std::chrono::microseconds(30));
+  EXPECT_EQ(0, config_->stats().streams_closed_.value());
+
+  Buffer::OwnedImpl req_data5("foo");
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(req_data5, false));
+  EXPECT_FALSE(last_request_.has_protocol_config());
+  processRequestBody(std::nullopt, false, std::chrono::microseconds(100));
+  EXPECT_EQ(0, config_->stats().streams_closed_.value());
+
+  EXPECT_EQ(FilterTrailersStatus::Continue, filter_->decodeTrailers(request_trailers_));
+  response_headers_.addCopy(LowerCaseString(":status"), "200");
+  EXPECT_EQ(0, config_->stats().streams_closed_.value());
+
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, false));
+  EXPECT_EQ(0, config_->stats().streams_closed_.value());
+  Buffer::OwnedImpl resp_data("bar");
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(resp_data, false));
+  EXPECT_EQ(FilterTrailersStatus::Continue, filter_->encodeTrailers(response_trailers_));
+  EXPECT_EQ(0, config_->stats().streams_closed_.value());
+  filter_->onDestroy();
+
+  EXPECT_EQ(1, config_->stats().streams_started_.value());
+  uint32_t total_msg = chunk_number;
+  EXPECT_EQ(total_msg, config_->stats().stream_msgs_sent_.value());
+  EXPECT_EQ(total_msg, config_->stats().stream_msgs_received_.value());
+  EXPECT_EQ(0, config_->stats().streams_failed_.value());
+  EXPECT_EQ(1, config_->stats().streams_closed_.value());
+
+  auto& grpc_calls_in = getGrpcCalls(envoy::config::core::v3::TrafficDirection::INBOUND);
+  EXPECT_TRUE(grpc_calls_in.header_stats_ == nullptr);
+  EXPECT_TRUE(grpc_calls_in.trailer_stats_ == nullptr);
+  EXPECT_TRUE(grpc_calls_in.body_stats_ != nullptr);
+  checkGrpcCallBody(*grpc_calls_in.body_stats_, chunk_number, Grpc::Status::Ok,
+                    std::chrono::microseconds(320), std::chrono::microseconds(100),
+                    std::chrono::microseconds(30));
+
+  expectNoGrpcCall(envoy::config::core::v3::TrafficDirection::OUTBOUND);
+}
+
+TEST_F(HttpFilterTest, ClusterMissingLoggingInfo) {
+  do_start_option_ = OnGrpcError;
+  initializeTestSendAll();
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  filter_->logStreamInfo();
+
+  ASSERT_TRUE(stream_info_.filterState()->hasData<ExtProcLoggingInfo>(filter_config_name));
+  auto logging_info =
+      stream_info_.filterState()->getDataReadOnly<ExtProcLoggingInfo>(filter_config_name);
+  EXPECT_EQ(logging_info->destination(), "ext_proc_server");
+}
+
+TEST_F(HttpFilterTest, LoggingInfoWithoutUpstreamInfo) {
+  initializeTestSendAll();
+
+  // Start the stream so that logStreamInfo() uses the async client stream's StreamInfo.
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+
+  // Simulate an async client stream whose StreamInfo carries no upstream info. The const
+  // upstreamInfo() accessor then returns an empty OptRef (has_value() == false).
+  async_client_stream_info_.upstream_info_.reset();
+
+  // Should not crash even though there is no upstream info to read the upstream host from.
+  filter_->logStreamInfo();
+
+  ASSERT_TRUE(stream_info_.filterState()->hasData<ExtProcLoggingInfo>(filter_config_name));
+  auto logging_info =
+      stream_info_.filterState()->getDataReadOnly<ExtProcLoggingInfo>(filter_config_name);
+  // No upstream host should have been recorded because upstream info was absent.
+  EXPECT_EQ(logging_info->upstreamHost(), nullptr);
+  EXPECT_EQ(logging_info->destination(), "ext_proc_server");
+
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, GoogleGrpcMissingLoggingInfo) {
+  do_start_option_ = OnGrpcError;
+  initializeTestGoogleGrpc();
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  filter_->logStreamInfo();
+
+  ASSERT_TRUE(stream_info_.filterState()->hasData<ExtProcLoggingInfo>(filter_config_name));
+  auto logging_info =
+      stream_info_.filterState()->getDataReadOnly<ExtProcLoggingInfo>(filter_config_name);
+  EXPECT_EQ(logging_info->destination(), "ext_proc_server_uri");
+}
+
+TEST_F(HttpFilterTest, ResponseCaseToStringCoverage) {
+  EXPECT_EQ("request headers",
+            responseCaseToString(ProcessingResponse::ResponseCase::kRequestHeaders));
+  EXPECT_EQ("response headers",
+            responseCaseToString(ProcessingResponse::ResponseCase::kResponseHeaders));
+  EXPECT_EQ("request body", responseCaseToString(ProcessingResponse::ResponseCase::kRequestBody));
+  EXPECT_EQ("response body", responseCaseToString(ProcessingResponse::ResponseCase::kResponseBody));
+  EXPECT_EQ("request trailers",
+            responseCaseToString(ProcessingResponse::ResponseCase::kRequestTrailers));
+  EXPECT_EQ("response trailers",
+            responseCaseToString(ProcessingResponse::ResponseCase::kResponseTrailers));
+  EXPECT_EQ("immediate response",
+            responseCaseToString(ProcessingResponse::ResponseCase::kImmediateResponse));
+  EXPECT_EQ("streamed immediate response",
+            responseCaseToString(ProcessingResponse::ResponseCase::kStreamedImmediateResponse));
+  EXPECT_EQ("unknown", responseCaseToString(ProcessingResponse::ResponseCase::RESPONSE_NOT_SET));
+}
+
+TEST_F(HttpFilterTest, OnErrorAfterProcessingComplete) {
+  initialize("");
+
+  filter_->onDestroy(); // Sets processing_complete_ = true
+
+  // This should hit the if (processing_complete_) block and return early.
+  filter_->onError();
+  EXPECT_EQ(1, config_->stats().http_not_ok_resp_received_.value());
+}
+
+TEST_F(HttpFilterTest, OnTrailersOpenStreamFail) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    request_body_mode: "BUFFERED"
+  )EOF");
+
+  // Setting the client to return null stream will cause openStream to return IgnoreError
+  // We MUST do this after initialize() because initialize() might set its own expectation.
+  EXPECT_CALL(*client_ptr_, start(_, _, _, _))
+      .WillRepeatedly(
+          [](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+             const Envoy::Http::AsyncClient::StreamOptions&,
+             Envoy::Http::StreamFilterSidestreamWatermarkCallbacks&) { return nullptr; });
+
+  // decodeHeaders calls onHeaders which calls openStream which returns IgnoreError.
+  filter_->decodeHeaders(request_headers_, false);
+
+  // decodeTrailers calls onTrailers, which hits the BUFFERED mode check and calls openStream again.
+  filter_->decodeTrailers(request_trailers_);
+}
+
+TEST_F(HttpFilterTest, CloseGrpcStreamLastRespImmediate) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  )EOF");
+
+  auto response = std::make_unique<ProcessingResponse>();
+  response->mutable_immediate_response();
+
+  // Start stream
+  filter_->decodeHeaders(request_headers_, false);
+
+  filter_->onReceiveMessage(std::move(response));
+}
+
+TEST_F(HttpFilterTest, HandleStreamingImmediateResponseDefault) {
+  do_start_option_ = GrpcAbortiveClose;
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  )EOF");
+
+  auto response = std::make_unique<ProcessingResponse>();
+  response->mutable_streamed_immediate_response(); // response_case is NOT_SET by default inside it
+
+  // Start stream
+  filter_->decodeHeaders(request_headers_, false);
+
+  filter_->onReceiveMessage(std::move(response));
+}
+
+TEST_F(HttpFilterTest, DeferredCloseAlreadyClosed) {
+  initialize("");
+
+  auto stream = std::make_unique<NiceMock<MockStream>>();
+  DeferredDeletableStream wrapper(std::move(stream), config_->threadLocalStreamManager(),
+                                  config_->stats(), std::chrono::milliseconds(100));
+
+  // Null out the stream
+  wrapper.stream_ = nullptr;
+  wrapper.closeStreamOnTimer();
+}
+
+// When the ThreadLocalStreamManager is destroyed (e.g. its ThreadLocal slot is torn down by an
+// ext_proc config update) while it still owns open streams, the destructor must close each of them.
+// Otherwise the underlying gRPC streams are left with dangling callbacks references.
+TEST_F(HttpFilterTest, ThreadLocalStreamManagerClosesOpenStreamOnDestruction) {
+  initialize("");
+
+  // Standalone manager so we can control its destruction directly.
+  auto manager = std::make_unique<ThreadLocalStreamManager>();
+  auto stream = std::make_unique<NiceMock<MockStream>>();
+  auto* raw_stream = stream.get();
+  manager->store(std::move(stream), config_->stats(), std::chrono::milliseconds(100));
+
+  // The stream is still open, so the manager destructor must close it.
+  EXPECT_CALL(*raw_stream, close()).WillOnce(Return(true));
+  manager.reset();
+
+  EXPECT_EQ(1, config_->stats().streams_closed_.value());
+}
+
+// The observability-mode config-update scenario: onDestroy() defers stream closure with a timer,
+// then a config update tears down the ThreadLocalStreamManager before the timer fires. The manager
+// destructor must close the still-open stream instead of dropping it with the underlying gRPC
+// stream's dangling callbacks reference.
+TEST_F(HttpFilterTest, ThreadLocalStreamManagerClosesDeferredStreamOnDestruction) {
+  initialize("");
+
+  auto manager = std::make_unique<ThreadLocalStreamManager>();
+  auto stream = std::make_unique<NiceMock<MockStream>>();
+  auto* raw_stream = stream.get();
+  manager->store(std::move(stream), config_->stats(), std::chrono::milliseconds(100));
+
+  // Arm the deferred-close timer, mirroring observability-mode onDestroy(). Use a dedicated
+  // MockTimer (not tracked in timers_) since it is destroyed with the manager below.
+  auto* deferred_close_timer = new Event::MockTimer(&dispatcher_);
+  EXPECT_CALL(*deferred_close_timer, enableTimer(std::chrono::milliseconds(100), _));
+  manager->deferredErase(raw_stream, dispatcher_);
+
+  // Config update destroys the manager before the timer fires: the stream must still be closed.
+  EXPECT_CALL(*raw_stream, close()).WillOnce(Return(true));
+  manager.reset();
+
+  EXPECT_EQ(1, config_->stats().streams_closed_.value());
+}
+
+TEST_F(HttpFilterTest, BufferedPartialBodyMutationAndLeftover) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SKIP"
+    request_body_mode: "BUFFERED_PARTIAL"
+  )EOF");
+
+  EXPECT_CALL(decoder_callbacks_, bufferLimit()).WillRepeatedly(Return(10));
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+
+  Buffer::OwnedImpl data1("this is more than 10 bytes");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(data1, false));
+
+  Buffer::OwnedImpl data2("more data");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(data2, false));
+
+  EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, _)).Times(2);
+
+  processRequestBody([](const envoy::service::ext_proc::v3::HttpBody&, ProcessingResponse&,
+                        BodyResponse& body_resp) {
+    auto* common = body_resp.mutable_response();
+    auto* mut = common->mutable_header_mutation();
+    auto* h = mut->add_set_headers();
+    h->mutable_header()->set_key("x-new-header");
+    h->mutable_header()->set_value("foo");
+  });
+
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, ValidateContentLengthSimpleAtoiFail) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    request_body_mode: "BUFFERED"
+  )EOF");
+
+  request_headers_.addCopy(LowerCaseString("content-length"), "invalid");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  processRequestHeaders(true, std::nullopt);
+
+  Buffer::OwnedImpl req_data("body");
+  Buffer::OwnedImpl buffered_data;
+  setUpDecodingBuffering(buffered_data, true);
+
+  // This will call handleDataBufferedMode
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data, true));
+
+  EXPECT_TRUE(last_request_.has_request_body());
+
+  processRequestBody([](const HttpBody&, ProcessingResponse&, BodyResponse& body_resp) {
+    body_resp.mutable_response()->mutable_body_mutation()->set_body("new body");
+  });
+
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, EncodingWatermark) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SKIP"
+    response_header_mode: "SKIP"
+    response_body_mode: "STREAMED"
+  )EOF");
+
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, true));
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, false));
+
+  EXPECT_CALL(encoder_callbacks_, bufferLimit()).WillRepeatedly(Return(10));
+
+  Buffer::OwnedImpl data("this is a long body that exceeds 10 bytes");
+  EXPECT_CALL(encoder_callbacks_, onEncoderFilterAboveWriteBufferHighWatermark());
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(data, false));
+
+  EXPECT_CALL(encoder_callbacks_, onEncoderFilterBelowWriteBufferLowWatermark());
+  processResponseBody(
+      [](const envoy::service::ext_proc::v3::HttpBody&, ProcessingResponse&, BodyResponse&) {},
+      /*should_continue=*/false);
+
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DecodingAddTrailers) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  )EOF");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_CALL(decoder_callbacks_, addDecodedTrailers()).WillOnce(ReturnRef(request_trailers_));
+  auto* trailers = FilterAccessor::decodingState(*filter_).addTrailers();
+  EXPECT_EQ(trailers, &request_trailers_);
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, LocalResponseStarted) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  )EOF");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_FALSE(FilterAccessor::decodingState(*filter_).localResponseStarted());
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, EmitClientSpanDefault) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  )EOF");
+
+  EXPECT_CALL(*client_ptr_, start(_, _, _, _))
+      .WillOnce([this](ExternalProcessorCallbacks& callbacks,
+                       const Grpc::GrpcServiceConfigWithHashKey& config_with_hash_key,
+                       const Envoy::Http::AsyncClient::StreamOptions& options,
+                       Envoy::Http::StreamFilterSidestreamWatermarkCallbacks& watermark_callbacks) {
+        EXPECT_EQ(std::nullopt, options.sampled_);
+        return doStart(callbacks, config_with_hash_key, options, watermark_callbacks);
+      });
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  processRequestHeaders(false, std::nullopt);
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, EmitClientSpanDisabled) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  emit_client_span: false
+  )EOF");
+
+  EXPECT_CALL(*client_ptr_, start(_, _, _, _))
+      .WillOnce([this](ExternalProcessorCallbacks& callbacks,
+                       const Grpc::GrpcServiceConfigWithHashKey& config_with_hash_key,
+                       const Envoy::Http::AsyncClient::StreamOptions& options,
+                       Envoy::Http::StreamFilterSidestreamWatermarkCallbacks& watermark_callbacks) {
+        EXPECT_EQ(std::make_optional(false), options.sampled_);
+        return doStart(callbacks, config_with_hash_key, options, watermark_callbacks);
+      });
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  processRequestHeaders(false, std::nullopt);
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, EmitClientSpanPerRouteOverride) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  emit_client_span: true
+  )EOF");
+
+  envoy::extensions::filters::http::ext_proc::v3::ExtProcPerRoute route_proto;
+  route_proto.mutable_overrides()->mutable_emit_client_span()->set_value(false);
+  FilterConfigPerRoute route_config(route_proto, builder_, factory_context_);
+  EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
+      .WillRepeatedly([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
+
+  EXPECT_CALL(*client_ptr_, start(_, _, _, _))
+      .WillOnce([this](ExternalProcessorCallbacks& callbacks,
+                       const Grpc::GrpcServiceConfigWithHashKey& config_with_hash_key,
+                       const Envoy::Http::AsyncClient::StreamOptions& options,
+                       Envoy::Http::StreamFilterSidestreamWatermarkCallbacks& watermark_callbacks) {
+        EXPECT_EQ(std::make_optional(false), options.sampled_);
+        return doStart(callbacks, config_with_hash_key, options, watermark_callbacks);
+      });
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  processRequestHeaders(false, std::nullopt);
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackModeOverride) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SEND"
+    request_body_mode: "STREAMED"
+    response_body_mode: "STREAMED"
+  allow_mode_override: true
+  )EOF");
+
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  Envoy::Http::MockDownstreamWatermarkCallbacks downstream_watermark_callbacks;
+  EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(_)).Times(0);
+  FilterAccessor::watermarkCallbacks(*filter_).addDownstreamWatermarkCallbacks(
+      downstream_watermark_callbacks);
+
+  // STREAMED body mode does not enable downstream backpressure on the side-stream.
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Override both request_body_mode and response_body_mode to FULL_DUPLEX_STREAMED: once request
+  // header processing applies the override (and end_stream was true on decodeHeaders), downstream
+  // backpressure should be enabled and register the sidestream watermark callbacks.
+  EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(
+                                      testing::Ref(FilterAccessor::watermarkCallbacks(*filter_))));
+  processRequestHeaders(false, [](const HttpHeaders&, ProcessingResponse& resp, HeadersResponse&) {
+    auto* mode = resp.mutable_mode_override();
+    mode->set_request_body_mode(ProcessingMode::FULL_DUPLEX_STREAMED);
+    mode->set_request_trailer_mode(ProcessingMode::SEND);
+    mode->set_response_body_mode(ProcessingMode::FULL_DUPLEX_STREAMED);
+    mode->set_response_trailer_mode(ProcessingMode::SEND);
+  });
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Override response_body_mode back to STREAMED on response headers: downstream backpressure
+  // should be disabled and unregister the sidestream watermark callbacks.
+  response_headers_.addCopy(LowerCaseString(":status"), "200");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, true));
+  EXPECT_CALL(decoder_callbacks_, removeSidestreamWatermarkCallbacks(
+                                      testing::Ref(FilterAccessor::watermarkCallbacks(*filter_))));
+  processResponseHeaders(false, [](const HttpHeaders&, ProcessingResponse& resp, HeadersResponse&) {
+    resp.mutable_mode_override()->set_response_body_mode(ProcessingMode::STREAMED);
+  });
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  FilterAccessor::watermarkCallbacks(*filter_).removeDownstreamWatermarkCallbacks(
+      downstream_watermark_callbacks);
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackAsymmetricResponseFullDuplex) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SEND"
+    request_body_mode: "STREAMED"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    response_trailer_mode: "SEND"
+  )EOF");
+
+  // While request-phase external processing is still in flight in non-FULL_DUPLEX mode,
+  // downstream push-back stays disabled even after end_stream arrives on decodeHeaders.
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Once request-phase external processing finishes (noMoreExternalProcess() == true),
+  // downstream push-back is enabled for the FULL_DUPLEX_STREAMED response phase.
+  processRequestHeaders(false, std::nullopt);
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackPerRouteOverride) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SEND"
+    response_body_mode: "NONE"
+  )EOF");
+
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  envoy::extensions::filters::http::ext_proc::v3::ExtProcPerRoute route_proto;
+  auto* mode = route_proto.mutable_overrides()->mutable_processing_mode();
+  mode->set_request_header_mode(ProcessingMode::SEND);
+  mode->set_request_body_mode(ProcessingMode::FULL_DUPLEX_STREAMED);
+  mode->set_request_trailer_mode(ProcessingMode::SEND);
+  mode->set_response_body_mode(ProcessingMode::FULL_DUPLEX_STREAMED);
+  mode->set_response_trailer_mode(ProcessingMode::SEND);
+  FilterConfigPerRoute route_config(route_proto, builder_, factory_context_);
+  EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
+      .WillRepeatedly([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
+
+  // While the request end-of-stream has not been received (end_stream = false), downstream
+  // backpressure stays disabled.
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // As soon as the request end-of-stream arrives (end_stream = true), downstream backpressure is
+  // enabled immediately without waiting for the ext_proc server's response.
+  Buffer::OwnedImpl req_data("hello");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data, true));
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledOnDecodeTrailers) {
+  initializeTestFullDuplexFlowControl(true);
+
+  Envoy::Http::MockDownstreamWatermarkCallbacks downstream_watermark_callbacks;
+  EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(_)).Times(0);
+  FilterAccessor::watermarkCallbacks(*filter_).addDownstreamWatermarkCallbacks(
+      downstream_watermark_callbacks);
+
+  // Headers and body arrive with end_stream = false because trailers follow.
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  Buffer::OwnedImpl req_data("hello");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data, false));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // When decodeTrailers is called, the request is complete so downstream backpressure is enabled
+  // and registers the sidestream watermark callbacks.
+  EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(
+                                      testing::Ref(FilterAccessor::watermarkCallbacks(*filter_))));
+  EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->decodeTrailers(request_trailers_));
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  EXPECT_CALL(decoder_callbacks_, removeSidestreamWatermarkCallbacks(
+                                      testing::Ref(FilterAccessor::watermarkCallbacks(*filter_))));
+  FilterAccessor::watermarkCallbacks(*filter_).removeDownstreamWatermarkCallbacks(
+      downstream_watermark_callbacks);
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackDisabledWhenRuntimeFlagFalse) {
+  initializeTestFullDuplexFlowControl(false);
+
+  Envoy::Http::MockDownstreamWatermarkCallbacks downstream_watermark_callbacks;
+  EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(_)).Times(0);
+  EXPECT_CALL(decoder_callbacks_, removeSidestreamWatermarkCallbacks(_)).Times(0);
+  FilterAccessor::watermarkCallbacks(*filter_).addDownstreamWatermarkCallbacks(
+      downstream_watermark_callbacks);
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  Buffer::OwnedImpl req_data("hello");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data, true));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  FilterAccessor::watermarkCallbacks(*filter_).removeDownstreamWatermarkCallbacks(
+      downstream_watermark_callbacks);
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledWithoutRequestProcessing) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SKIP"
+    request_body_mode: "NONE"
+    response_header_mode: "SEND"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    response_trailer_mode: "SEND"
+  )EOF");
+
+  // With no request-phase external processing configured, downstream push-back is enabled on
+  // decodeHeaders even when the request body is still streaming (end_stream = false).
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledAfterRequestHeadersWithBodyModeNone) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    request_body_mode: "NONE"
+    response_header_mode: "SEND"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    response_trailer_mode: "SEND"
+  )EOF");
+
+  // While request headers processing is in flight, downstream push-back stays disabled.
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Once the request headers response arrives, noMoreExternalProcess() becomes true and downstream
+  // push-back is enabled immediately even before the request body finishes (end_stream = false).
+  processRequestHeaders(false, std::nullopt);
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledAfterBufferedRequestBody) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SKIP"
+    request_body_mode: "BUFFERED"
+    response_header_mode: "SEND"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    response_trailer_mode: "SEND"
+  )EOF");
+
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Buffering the request body and sending it to ext_proc keeps push-back disabled while the
+  // BufferedBodyCallback is in flight.
+  Buffer::OwnedImpl buffered_body;
+  setUpDecodingBuffering(buffered_body);
+  Buffer::OwnedImpl body("request-body");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(body, true));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Once the buffered request body response arrives, callback state returns to Idle with
+  // completeBodyAvailable() == true, enabling downstream push-back.
+  auto response = std::make_unique<ProcessingResponse>();
+  response->mutable_request_body();
+  stream_callbacks_->onReceiveMessage(std::move(response));
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledForBodylessRequestWithSkipHeaders) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SKIP"
+    request_body_mode: "BUFFERED"
+    response_header_mode: "SEND"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    response_trailer_mode: "SEND"
+  )EOF");
+
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, true));
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledAfterRequestDataWithoutTrailers) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    request_body_mode: "NONE"
+    request_trailer_mode: "SEND"
+    response_header_mode: "SEND"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    response_trailer_mode: "SEND"
+  )EOF");
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Headers response arrives before end_stream; trailers may still follow so push-back stays off.
+  processRequestHeaders(false, std::nullopt);
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Request completes with end_stream = true and no trailers; decoding state is complete and Idle,
+  // so push-back is enabled.
+  Buffer::OwnedImpl body("request-body");
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(body, true));
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackSkippedStat) {
+  initializeTestFullDuplexFlowControl(true);
+
+  Envoy::Http::MockDownstreamWatermarkCallbacks downstream_watermark_callbacks;
+  EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(_)).Times(0);
+  FilterAccessor::watermarkCallbacks(*filter_).addDownstreamWatermarkCallbacks(
+      downstream_watermark_callbacks);
+
+  // decodeHeaders with end_stream = false keeps push-back disabled and does not subscribe.
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  processRequestHeaders(true, std::nullopt);
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Start response processing in FULL_DUPLEX_STREAMED mode.
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  processResponseHeaders(false, std::nullopt);
+  Buffer::OwnedImpl resp_data("chunk");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_data, false));
+
+  // Downstream is not above high watermark: stat should not increment.
+  Buffer::OwnedImpl unused_response_body;
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).hasDownstreamWatermarkCallbacks());
+  EXPECT_CALL(decoder_callbacks_, downstreamAboveHighWatermark()).WillOnce(Return(false));
+  processResponseBodyHelper("chunk1", unused_response_body, false);
+  EXPECT_EQ(0, config_->stats().downstream_flow_control_pushback_skipped_.value());
+
+  // Downstream is above high watermark while push-back is disabled: stat increments once per
+  // stream.
+  EXPECT_CALL(decoder_callbacks_, downstreamAboveHighWatermark()).WillOnce(Return(true));
+  processResponseBodyHelper("chunk2", unused_response_body, false);
+  EXPECT_EQ(1, config_->stats().downstream_flow_control_pushback_skipped_.value());
+  processResponseBodyHelper("chunk3", unused_response_body, true);
+  EXPECT_EQ(1, config_->stats().downstream_flow_control_pushback_skipped_.value());
+
+  EXPECT_CALL(decoder_callbacks_, removeSidestreamWatermarkCallbacks(_)).Times(0);
+  FilterAccessor::watermarkCallbacks(*filter_).removeDownstreamWatermarkCallbacks(
+      downstream_watermark_callbacks);
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackSkippedStatDisabledByRuntimeGuard) {
+  initializeTestFullDuplexFlowControl(false);
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  processRequestHeaders(true, std::nullopt);
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  processResponseHeaders(false, std::nullopt);
+  Buffer::OwnedImpl resp_data("chunk");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_data, false));
+
+  Buffer::OwnedImpl unused_response_body;
+  EXPECT_CALL(decoder_callbacks_, downstreamAboveHighWatermark()).Times(0);
+  processResponseBodyHelper("chunk1", unused_response_body, true);
+  EXPECT_EQ(0, config_->stats().downstream_flow_control_pushback_skipped_.value());
+
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackSkippedStatWithoutSidestreamCallbacks) {
+  initializeTestFullDuplexFlowControl(true);
+
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).hasDownstreamWatermarkCallbacks());
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  processRequestHeaders(true, std::nullopt);
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  processResponseHeaders(false, std::nullopt);
+  Buffer::OwnedImpl resp_data("chunk");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_data, false));
+
+  Buffer::OwnedImpl unused_response_body;
+  EXPECT_CALL(decoder_callbacks_, downstreamAboveHighWatermark()).Times(0);
+  processResponseBodyHelper("chunk1", unused_response_body, true);
+  EXPECT_EQ(0, config_->stats().downstream_flow_control_pushback_skipped_.value());
+
+  filter_->onDestroy();
+}
+
 } // namespace
+
 } // namespace ExternalProcessing
 } // namespace HttpFilters
 } // namespace Extensions

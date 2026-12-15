@@ -25,6 +25,8 @@
 #include "source/common/network/utility.h"
 #include "source/common/runtime/runtime_features.h"
 
+#include "absl/cleanup/cleanup.h"
+
 namespace Envoy {
 namespace Network {
 namespace {
@@ -80,10 +82,6 @@ ConnectionImpl::ConnectionImpl(Event::Dispatcher& dispatcher, ConnectionSocketPt
           [this]() -> void { this->onReadBufferLowWatermark(); },
           [this]() -> void { this->onReadBufferHighWatermark(); },
           []() -> void { /* TODO(adisuissa): Handle overflow watermark */ })),
-      write_buffer_above_high_watermark_(false), detect_early_close_(true),
-      enable_half_close_(false), read_end_stream_raised_(false), read_end_stream_(false),
-      write_end_stream_(false), current_write_end_stream_(false), dispatch_buffered_data_(false),
-      transport_wants_read_(false),
       enable_close_through_filter_manager_(Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.connection_close_through_filter_manager")) {
 
@@ -360,7 +358,9 @@ void ConnectionImpl::closeSocket(ConnectionEvent close_type) {
   }
 
   ENVOY_CONN_LOG(debug, "closing socket: {}", *this, static_cast<uint32_t>(close_type));
-  transport_socket_->closeSocket(close_type);
+  const bool abort_reset = detected_close_type_ == StreamInfo::DetectedCloseType::RemoteReset ||
+                           detected_close_type_ == StreamInfo::DetectedCloseType::LocalReset;
+  transport_socket_->closeSocket(close_type, abort_reset);
 
   // Drain input and output buffers.
   updateReadBufferStats(0, 0);
@@ -374,16 +374,8 @@ void ConnectionImpl::closeSocket(ConnectionEvent close_type) {
 
   connection_stats_.reset();
 
-  if (detected_close_type_ == StreamInfo::DetectedCloseType::RemoteReset ||
-      detected_close_type_ == StreamInfo::DetectedCloseType::LocalReset) {
-#if ENVOY_PLATFORM_ENABLE_SEND_RST
-    const bool ok = Network::Socket::applyOptions(
-        Network::SocketOptionFactory::buildZeroSoLingerOptions(), *socket_,
-        envoy::config::core::v3::SocketOption::STATE_LISTENING);
-    if (!ok) {
-      ENVOY_LOG_EVERY_POW_2(error, "rst setting so_linger=0 failed on connection {}", id());
-    }
-#endif
+  if (abort_reset) {
+    socket_->setAbortiveClose();
   }
 
   // It is safe to call close() since there is an IO handle check.
@@ -611,10 +603,14 @@ void ConnectionImpl::write(Buffer::Instance& data, bool end_stream, bool through
     // NOTE: This is kind of a hack, but currently we don't support restart/continue on the write
     //       path, so we just pass around the buffer passed to us in this function. If we ever
     //       support buffer/restart/continue on the write path this needs to get more complicated.
+    // A nested write must leave the outer filter iteration's buffer and end stream intact.
+    auto* outer_write_buffer = current_write_buffer_;
+    const bool outer_write_end_stream = current_write_end_stream_;
     current_write_buffer_ = &data;
     current_write_end_stream_ = end_stream;
     FilterStatus status = filter_manager_.onWrite();
-    current_write_buffer_ = nullptr;
+    current_write_buffer_ = outer_write_buffer;
+    current_write_end_stream_ = outer_write_end_stream;
 
     if (FilterStatus::StopIteration == status) {
       return;
@@ -697,30 +693,18 @@ void ConnectionImpl::onReadBufferHighWatermark() {
 
 void ConnectionImpl::onWriteBufferLowWatermark() {
   ENVOY_CONN_LOG(debug, "onBelowWriteBufferLowWatermark", *this);
-  ASSERT(write_buffer_above_high_watermark_);
-  write_buffer_above_high_watermark_ = false;
   if (state() == State::Open) {
     maybeCancelBufferHighWatermarkTimeout();
   }
-  for (ConnectionCallbacks* callback : callbacks_) {
-    if (callback) {
-      callback->onBelowWriteBufferLowWatermark();
-    }
-  }
+  onFilterBelowLowWatermark();
 }
 
 void ConnectionImpl::onWriteBufferHighWatermark() {
   ENVOY_CONN_LOG(debug, "onAboveWriteBufferHighWatermark", *this);
-  ASSERT(!write_buffer_above_high_watermark_);
-  write_buffer_above_high_watermark_ = true;
   if (state() == State::Open) {
     scheduleBufferHighWatermarkTimeout();
   }
-  for (ConnectionCallbacks* callback : callbacks_) {
-    if (callback) {
-      callback->onAboveWriteBufferHighWatermark();
-    }
-  }
+  onFilterAboveHighWatermark();
 }
 
 void ConnectionImpl::setFailureReason(absl::string_view failure_reason) {
@@ -842,16 +826,24 @@ void ConnectionImpl::onReadReady() {
   }
 
   read_end_stream_ |= result.end_stream_read_;
-  if (result.bytes_processed_ != 0 || result.end_stream_read_ ||
+  if (result.bytes_processed_ != 0 || (result.end_stream_read_ && !read_end_stream_raised_) ||
       (latched_dispatch_buffered_data && read_buffer_->length() > 0)) {
     // Skip onRead if no bytes were processed unless we explicitly want to force onRead for
-    // buffered data. For instance, skip onRead if the connection was closed without producing
-    // more data.
+    // buffered data or raise end_stream for the first time. For instance, skip onRead if the
+    // connection was closed without producing more data or if a peer close() woke the socket after
+    // end_stream was already delivered from an earlier shutdown(SHUT_WR).
     onRead(new_buffer_size);
   }
 
+  // When an in-process peer (e.g. user-space socket) fully closes, read() still returns a clean
+  // EOF so transport sockets (RawBufferSocket, SslSocket) flush all payload bytes with
+  // end_stream=true above. Once read_end_stream_ is reached, close the connection normally rather
+  // than leaving a half-closed survivor leaking until idle timeout.
+  const bool peer_fully_closed =
+      read_end_stream_ && socket_->isOpen() && ioHandle().wasPeerFullyClosed();
+
   // The read callback may have already closed the connection.
-  if (result.action_ == PostIoAction::Close || bothSidesHalfClosed()) {
+  if (result.action_ == PostIoAction::Close || bothSidesHalfClosed() || peer_fully_closed) {
     ENVOY_CONN_LOG(debug, "remote close", *this);
     // This is the typical case where a socket read triggers a connection close.
     // When half-close is disabled, the action_ will be set to close.
@@ -861,17 +853,17 @@ void ConnectionImpl::onReadReady() {
   }
 }
 
-absl::optional<Connection::UnixDomainSocketPeerCredentials>
+std::optional<Connection::UnixDomainSocketPeerCredentials>
 ConnectionImpl::unixSocketPeerCredentials() const {
   // TODO(snowp): Support non-linux platforms.
 #ifndef SO_PEERCRED
-  return absl::nullopt;
+  return std::nullopt;
 #else
   struct ucred ucred;
   socklen_t ucred_size = sizeof(ucred);
   int rc = socket_->getSocketOption(SOL_SOCKET, SO_PEERCRED, &ucred, &ucred_size).return_value_;
   if (SOCKET_FAILURE(rc)) {
-    return absl::nullopt;
+    return std::nullopt;
   }
 
   return {{ucred.pid, ucred.uid, ucred.gid}};
@@ -904,6 +896,13 @@ void ConnectionImpl::onWriteReady() {
       return;
     }
   }
+
+  // A nested call, for example through flushWriteBuffer(), must not clear the outer call's flag.
+  const bool outer_in_write_ready = in_write_ready_;
+  in_write_ready_ = true;
+  absl::Cleanup restore_in_write_ready = [this, outer_in_write_ready] {
+    in_write_ready_ = outer_in_write_ready;
+  };
 
   IoResult result = transport_socket_->doWrite(*write_buffer_, write_end_stream_);
   ASSERT(!result.end_stream_read_); // The interface guarantees that only read operations set this.
@@ -1024,7 +1023,7 @@ absl::string_view ConnectionImpl::transportFailureReason() const {
   return transport_socket_->failureReason();
 }
 
-absl::optional<std::chrono::milliseconds> ConnectionImpl::lastRoundTripTime() const {
+std::optional<std::chrono::milliseconds> ConnectionImpl::lastRoundTripTime() const {
   return socket_->lastRoundTripTime();
 }
 
@@ -1033,7 +1032,7 @@ void ConnectionImpl::configureInitialCongestionWindow(uint64_t bandwidth_bits_pe
   return transport_socket_->configureInitialCongestionWindow(bandwidth_bits_per_sec, rtt);
 }
 
-absl::optional<uint64_t> ConnectionImpl::congestionWindowInBytes() const {
+std::optional<uint64_t> ConnectionImpl::congestionWindowInBytes() const {
   return socket_->congestionWindowInBytes();
 }
 
@@ -1043,10 +1042,99 @@ void ConnectionImpl::flushWriteBuffer() {
   }
 }
 
+bool ConnectionImpl::startSecureTransport() {
+  if (!Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.flush_clear_text_before_secure_transport")) {
+    const bool started = transport_socket_->startSecureTransport();
+    // A later guard change must not flush bytes from an already-secure transport.
+    if (started) {
+      secure_transport_started_ = true;
+    }
+    return started;
+  }
+
+  // A pending immediate bind or connect error closes the connection on its next file event. Until
+  // then the connection still reports open, and writing here would use the failed socket.
+  if (state() != State::Open || immediate_error_event_ != ConnectionEvent::Connected) {
+    ENVOY_CONN_LOG(debug,
+                   "secure transport not started: the connection is not open or is about to close",
+                   *this);
+    return false;
+  }
+
+  // Bytes written before the switch belong to the clear-text phase. The connection only buffers a
+  // write and sends it on a later event loop iteration, so bytes still buffered here would be
+  // encrypted and sent after the handshake. Write them first, through the clear-text socket.
+  if (!secure_transport_started_) {
+    if (filter_manager_.writeFilterChainHoldsBytes()) {
+      ENVOY_CONN_LOG(debug,
+                     "secure transport not started: the write filter chain still holds clear-text "
+                     "bytes",
+                     *this);
+      return false;
+    }
+
+    if (flushing_before_secure_transport_) {
+      ENVOY_CONN_LOG(debug,
+                     "secure transport not started: requested again by a callback run while the "
+                     "clear-text bytes were being written",
+                     *this);
+      return false;
+    }
+
+    if (write_buffer_->length() > 0) {
+      if (connecting_) {
+        // Nothing can be written before the connect completes.
+        ENVOY_CONN_LOG(debug,
+                       "secure transport not started: {} clear-text bytes are buffered while the "
+                       "connection is still connecting",
+                       *this, write_buffer_->length());
+        return false;
+      }
+      if (in_write_ready_) {
+        // Writing here would re-enter onWriteReady() while a write on this connection is still in
+        // progress.
+        ENVOY_CONN_LOG(debug,
+                       "secure transport not started: {} clear-text bytes are buffered and the "
+                       "request came from a callback run by a write on this connection",
+                       *this, write_buffer_->length());
+        return false;
+      }
+
+      flushing_before_secure_transport_ = true;
+      flushWriteBuffer();
+      flushing_before_secure_transport_ = false;
+
+      if (state() != State::Open) {
+        ENVOY_CONN_LOG(debug,
+                       "secure transport not started: the connection closed while its clear-text "
+                       "bytes were written",
+                       *this);
+        return false;
+      }
+      if (write_buffer_->length() > 0) {
+        ENVOY_CONN_LOG(debug,
+                       "secure transport not started: {} clear-text bytes are still buffered",
+                       *this, write_buffer_->length());
+        return false;
+      }
+    }
+  }
+
+  if (!transport_socket_->startSecureTransport()) {
+    ENVOY_CONN_LOG(debug, "secure transport not started by the transport socket", *this);
+    return false;
+  }
+  secure_transport_started_ = true;
+  return true;
+}
+
 void ConnectionImpl::dumpState(std::ostream& os, int indent_level) const {
   const char* spaces = spacesForLevel(indent_level);
   os << spaces << "ConnectionImpl " << this << DUMP_MEMBER(connecting_) << DUMP_MEMBER(bind_error_)
-     << DUMP_MEMBER(state()) << DUMP_MEMBER(read_buffer_limit_) << "\n";
+     << DUMP_MEMBER(state()) << DUMP_MEMBER(read_buffer_limit_) << DUMP_MEMBER(in_write_ready_)
+     << DUMP_MEMBER(flushing_before_secure_transport_) << DUMP_MEMBER(secure_transport_started_)
+     << DUMP_MEMBER(write_buffer_->length()) << "\n";
 
   DUMP_DETAILS(socket_);
 }
@@ -1088,11 +1176,14 @@ void ServerConnectionImpl::raiseEvent(ConnectionEvent event) {
 }
 bool ServerConnectionImpl::initializeReadFilters() {
   bool initialized = ConnectionImpl::initializeReadFilters();
-  if (initialized) {
+  if (initialized && state() == State::Open) {
     // Server connection starts as connected, and we must explicitly signal to
     // the downstream transport socket that the underlying socket is connected.
     // We delay this step until after the filters are initialized and can
     // receive the connection events.
+    // A filter may close the connection during onNewConnection() (e.g. circuit
+    // breaker overflow), in which case the state is no longer Open and we must
+    // skip signaling onConnected to the transport socket.
     onConnected();
   }
   return initialized;
@@ -1139,7 +1230,7 @@ ClientConnectionImpl::ClientConnectionImpl(
   if (transport_options) {
     for (const auto& object : transport_options->downstreamSharedFilterStateObjects()) {
       // This does not throw as all objects are distinctly named and the stream info is empty.
-      stream_info_.filterState()->setData(object.name_, object.data_, object.state_type_,
+      stream_info_.filterState()->setData(object.name_, object.data_,
                                           StreamInfo::FilterState::LifeSpan::Connection,
                                           object.stream_sharing_);
     }
@@ -1152,6 +1243,11 @@ ClientConnectionImpl::ClientConnectionImpl(
   }
   if (!Network::Socket::applyOptions(options, *socket_,
                                      envoy::config::core::v3::SocketOption::STATE_PREBIND)) {
+    if (Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.client_connection_skip_connect_after_local_error")) {
+      setFailureReason("failed to apply pre-bind socket options");
+      ENVOY_LOG_MISC(debug, failureReason());
+    }
     // Set a special error state to ensure asynchronous close to give the owner of the
     // ConnectionImpl a chance to add callbacks and detect the "disconnect".
     immediate_error_event_ = ConnectionEvent::LocalClose;
@@ -1192,6 +1288,25 @@ ClientConnectionImpl::~ClientConnectionImpl() {
 }
 
 void ClientConnectionImpl::connect() {
+  // A failed pre-bind socket option or bind has already scheduled the close. Connecting anyway
+  // would reach the remote host from a source address the kernel picks.
+  if (immediate_error_event_ == ConnectionEvent::LocalClose &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.client_connection_skip_connect_after_local_error")) {
+    ENVOY_CONN_LOG_EVENT(debug, "client_connection_skip_connect",
+                         "not connecting to {} after a local error", *this,
+                         socket_->connectionInfoProvider().remoteAddress()->asString());
+    // Connecting is what records the local address, and callers read it before the close, for
+    // example to write a PROXY protocol header. The socket is not bound, so it has the any address.
+    if (socket_->connectionInfoProvider().localAddress() == nullptr) {
+      socket_->connectionInfoProvider().setLocalAddress(
+          socket_->connectionInfoProvider().remoteAddress()->ip()->version() ==
+                  Address::IpVersion::v4
+              ? Utility::getIpv4AnyAddress()
+              : Utility::getIpv6AnyAddress());
+    }
+    return;
+  }
   ENVOY_CONN_LOG_EVENT(debug, "client_connection", "connecting to {}", *this,
                        socket_->connectionInfoProvider().remoteAddress()->asString());
   const Api::SysCallIntResult result = transport_socket_->connect(*socket_);

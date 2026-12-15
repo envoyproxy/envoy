@@ -1,11 +1,12 @@
 #pragma once
 
-#include <unistd.h>
-
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <string>
 
+#include "envoy/access_log/access_log.h"
+#include "envoy/common/time.h"
 #include "envoy/event/dispatcher.h"
 #include "envoy/event/timer.h"
 #include "envoy/extensions/bootstrap/reverse_tunnel/reverse_tunnel_reporter.h"
@@ -16,14 +17,18 @@
 #include "envoy/registry/registry.h"
 #include "envoy/server/bootstrap_extension_config.h"
 #include "envoy/stats/scope.h"
+#include "envoy/stats/stats_macros.h"
+#include "envoy/stream_info/stream_info.h"
 #include "envoy/thread_local/thread_local.h"
 
 #include "source/common/config/utility.h"
 #include "source/common/network/io_socket_handle_impl.h"
 #include "source/common/network/socket_interface.h"
-#include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/reverse_tunnel_acceptor.h"
+#include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
+#include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/reverse_tunnel_lifecycle_info.h"
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/strings/string_view.h"
 #include "fmt/format.h"
 
 namespace Envoy {
@@ -34,6 +39,22 @@ namespace ReverseConnection {
 // Forward declarations
 class UpstreamSocketManager;
 class ReverseTunnelAcceptorExtension;
+class ReverseTunnelAcceptor;
+
+/**
+ * Closes of idle reverse tunnels, one counter per close reason, named after the reason's
+ * close_reason value in the lifecycle log.
+ */
+#define ALL_REVERSE_TUNNEL_IDLE_CLOSE_STATS(COUNTER)                                               \
+  COUNTER(idle_peer_close)                                                                         \
+  COUNTER(idle_read_error)                                                                         \
+  COUNTER(idle_ping_write_failure)                                                                 \
+  COUNTER(idle_ping_timeout)                                                                       \
+  COUNTER(idle_unexpected_data)
+
+struct ReverseTunnelIdleCloseStats {
+  ALL_REVERSE_TUNNEL_IDLE_CLOSE_STATS(GENERATE_COUNTER_STRUCT)
+};
 
 /**
  * Thread local storage for ReverseTunnelAcceptor.
@@ -46,7 +67,7 @@ public:
    * @param extension the upstream extension for stats integration.
    */
   UpstreamSocketThreadLocal(Event::Dispatcher& dispatcher,
-                            ReverseTunnelAcceptorExtension* extension = nullptr);
+                            ReverseTunnelAcceptorExtension& extension);
 
   /**
    * @return reference to the thread-local dispatcher.
@@ -63,11 +84,20 @@ public:
   // Maps track connection counts per cluster/node. Size of map = number of unique clusters/nodes.
   absl::flat_hash_map<std::string, uint64_t> cluster_connection_counts_;
   absl::flat_hash_map<std::string, uint64_t> node_connection_counts_;
+  // Per-worker idle socket gauges by cluster, so a socket take does not encode a stat name.
+  absl::flat_hash_map<std::string, Stats::Gauge*> idle_socket_gauges_;
   // Per-worker aggregate metrics gauges.
   Stats::Gauge* total_clusters_gauge_{nullptr};
   Stats::Gauge* total_nodes_gauge_{nullptr};
 
+  Stats::Histogram* cx_upgrade_time_{nullptr};
+  Stats::Histogram* cx_idle_expire_time_{nullptr};
+  Stats::Histogram* cx_post_upgrade_lifetime_{nullptr};
+
 private:
+  Stats::Histogram* getHistogram(absl::string_view name, Stats::Scope& stats_store,
+                                 absl::string_view stat_prefix);
+
   // Thread-local dispatcher.
   Event::Dispatcher& dispatcher_;
   // Thread-local socket manager.
@@ -92,40 +122,9 @@ public:
   ReverseTunnelAcceptorExtension(
       ReverseTunnelAcceptor& sock_interface, Server::Configuration::ServerFactoryContext& context,
       const envoy::extensions::bootstrap::reverse_tunnel::upstream_socket_interface::v3::
-          UpstreamReverseConnectionSocketInterface& config)
-      : Envoy::Network::SocketInterfaceExtension(sock_interface), context_(context),
-        socket_interface_(&sock_interface) {
-    stat_prefix_ = PROTOBUF_GET_STRING_OR_DEFAULT(config, stat_prefix, "reverse_tunnel_acceptor");
-    // Configure ping miss threshold (minimum 1).
-    const uint32_t cfg_threshold =
-        PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, ping_failure_threshold, 3);
-    ping_failure_threshold_ = std::max<uint32_t>(1, cfg_threshold);
-    // Configure detailed stats flag (defaults to false).
-    enable_detailed_stats_ = config.enable_detailed_stats();
-    // Configure tenant isolation flag (defaults to false).
-    enable_tenant_isolation_ =
-        config.has_enable_tenant_isolation() ? config.enable_tenant_isolation().value() : false;
-    ENVOY_LOG(debug,
-              "ReverseTunnelAcceptorExtension: creating upstream reverse connection "
-              "socket interface with stat_prefix: {}, tenant_isolation: {}",
-              stat_prefix_, enable_tenant_isolation_);
-    // Construct the reporter if enabled from the yaml.
-    if (config.has_reporter_config()) {
-      auto& reporter_factory =
-          Config::Utility::getAndCheckFactoryByName<ReverseTunnelReporterFactory>(
-              config.reporter_config().name());
-      auto reporter_config = Config::Utility::translateAnyToFactoryConfig(
-          config.reporter_config().typed_config(), context_.messageValidationVisitor(),
-          reporter_factory);
+          UpstreamReverseConnectionSocketInterface& config);
 
-      reporter_ = reporter_factory.createReporter(context, std::move(reporter_config));
-    }
-    // Ensure the socket interface has a reference to this extension early, so stats can be
-    // recorded even before onServerInitialized().
-    if (socket_interface_ != nullptr) {
-      socket_interface_->extension_ = this;
-    }
-  }
+  ~ReverseTunnelAcceptorExtension() override;
 
   /**
    * Called when the server is initialized.
@@ -135,12 +134,17 @@ public:
   /**
    * Called when a worker thread is initialized.
    */
-  void onWorkerThreadInitialized() override {}
+  void onWorkerThreadInitialized() override;
 
   /**
    * @return pointer to the thread-local registry, or nullptr if not available.
    */
   UpstreamSocketThreadLocal* getLocalRegistry() const;
+
+  /**
+   * @return the thread-local socket manager for the upstream acceptor, or nullptr if unavailable.
+   */
+  static UpstreamSocketManager* getThreadLocalSocketManager();
 
   /**
    * @return reference to the stat prefix string.
@@ -151,6 +155,11 @@ public:
    * @return the configured miss threshold for ping health-checks.
    */
   uint32_t pingFailureThreshold() const { return ping_failure_threshold_; }
+
+  /**
+   * @return the process-wide counters of idle tunnel closes, under <stat_prefix>.idle_close.
+   */
+  ReverseTunnelIdleCloseStats& idleCloseStats() { return idle_close_stats_; }
 
   /**
    * Synchronous version for admin API endpoints that require immediate response on reverse
@@ -168,13 +177,44 @@ public:
   absl::flat_hash_map<std::string, uint64_t> getCrossWorkerStatMap();
 
   /**
+   * A currently-reachable reverse-tunnel node: its tenant-scoped node_id (the cluster's host key),
+   * the tenant-scoped cluster_id it belongs to, and its connection count.
+   */
+  struct ReachableTunnel {
+    std::string node_id;
+    std::string cluster_id;
+    uint64_t connection_count{0};
+  };
+
+  /**
+   * Enumerate currently-reachable reverse-tunnel nodes across all workers by scanning the
+   * "<stat_prefix>.tunnels.<node_id>" gauges and keeping those with a positive count. Main-thread
+   * safe (reads the process-wide stats store) and eventually consistent. Returns empty unless
+   * detailed stats are enabled.
+   */
+  std::vector<ReachableTunnel> reachableTunnels() const;
+
+  /**
    * Update the cross-thread aggregated stats for the connection.
    * @param node_id the node identifier for the connection.
    * @param cluster_id the cluster identifier for the connection.
    * @param increment whether to increment (true) or decrement (false) the connection count.
    */
   void updateConnectionStats(const std::string& node_id, const std::string& cluster_id,
-                             bool increment, bool tenant_isolation_enabled = false);
+                             bool increment, bool tenant_isolation_enabled = false,
+                             bool emit_detailed_stats = true);
+
+  /**
+   * Update this worker's count of the cluster's idle sockets, the ones a request on this worker can
+   * still take: <stat_prefix>.<worker>.idle.cluster.<cluster>. Only with detailed stats.
+   * @param cluster_id the cluster of the socket's node on this worker.
+   * @param increment whether a socket joined (true) or left (false) the worker's idle pool.
+   * @param tenant_isolation_enabled whether cluster_id carries a tenant prefix to strip.
+   * @param emit_detailed_stats false when the accepting filter sets ``skip_detailed_stats``.
+   */
+  void updateIdleSocketStats(const std::string& cluster_id, bool increment,
+                             bool tenant_isolation_enabled = false,
+                             bool emit_detailed_stats = true);
 
   /**
    * Get per-worker connection stats for debugging.
@@ -194,6 +234,35 @@ public:
   bool enableTenantIsolation() const { return enable_tenant_isolation_; }
 
   /**
+   * @return the configured maximum number of concurrently accepted reverse connections per node.
+   */
+  uint32_t maxConnectionsPerNode() const { return max_connections_per_node_; }
+
+  /**
+   * @return whether lifecycle access logs are configured.
+   */
+  bool hasAccessLogs() const { return !access_logs_.empty(); }
+
+  /**
+   * Emit a lifecycle access log using a synthetic StreamInfo built from reverse-tunnel metadata.
+   */
+  void emitSyntheticLifecycleLog(
+      absl::string_view event, const ReverseTunnelLifecycleInfo& lifecycle, TimeSource& time_source,
+      AccessLog::AccessLogType access_log_type = AccessLog::AccessLogType::NotSet,
+      absl::string_view handoff_kind = {}, absl::string_view close_reason = {},
+      const LifecycleLogMetadata& extra_metadata = LifecycleLogMetadata{}) const;
+
+  /**
+   * Emit a lifecycle access log using an existing connection-backed StreamInfo.
+   */
+  void emitConnectionLifecycleLog(
+      absl::string_view event, StreamInfo::StreamInfo& stream_info,
+      const ReverseTunnelLifecycleInfo& lifecycle,
+      AccessLog::AccessLogType access_log_type = AccessLog::AccessLogType::NotSet,
+      absl::string_view handoff_kind = {}, absl::string_view close_reason = {},
+      const LifecycleLogMetadata& extra_metadata = LifecycleLogMetadata{}) const;
+
+  /**
    * Forward a connection event to the configured reporter.
    * If no reporter is present, the call is ignored.
    * @param node_id node to which the connection is made.
@@ -201,9 +270,9 @@ public:
    * @param tenant_id tenant identifier supplied by the peer.
    */
   void reportConnection(absl::string_view node_id, absl::string_view cluster_id,
-                        absl::string_view tenant_id) {
+                        absl::string_view tenant_id, int64_t initiation_time_ms, int fd) {
     if (reporter_ != nullptr) {
-      reporter_->reportConnectionEvent(node_id, cluster_id, tenant_id);
+      reporter_->reportConnectionEvent(node_id, cluster_id, tenant_id, initiation_time_ms, fd);
     }
   }
 
@@ -213,9 +282,32 @@ public:
    * @param node_id node to which the connection is made.
    * @param cluster_id cluster which the node belongs to.
    */
-  void reportDisconnection(absl::string_view node_id, absl::string_view cluster_id) {
+  void reportDisconnection(absl::string_view node_id, absl::string_view cluster_id, int fd) {
     if (reporter_ != nullptr) {
-      reporter_->reportDisconnectionEvent(node_id, cluster_id);
+      reporter_->reportDisconnectionEvent(node_id, cluster_id, fd);
+    }
+  }
+
+  /**
+   * Forward a go away event to the configured reporter.
+   * If no reporter is present, the call is ignored.
+   * @param fd the file descriptor of the connection that sent the go away.
+   */
+  void reportGoAway(absl::string_view node_id, absl::string_view cluster_id, int fd) {
+    if (reporter_ != nullptr) {
+      reporter_->reportGoAwayEvent(node_id, cluster_id, fd);
+    }
+  }
+
+  void updateIdleExpireTime(const Envoy::MonotonicTime& start, const Envoy::MonotonicTime& end) {
+    if (auto registry = getLocalRegistry()) {
+      registry->cx_idle_expire_time_->recordValue(ReverseConnectionUtility::diffMs(start, end));
+    }
+  }
+
+  void updateUpgradeTime(const Envoy::MonotonicTime& start, const Envoy::MonotonicTime& end) {
+    if (auto registry = getLocalRegistry()) {
+      registry->cx_upgrade_time_->recordValue(ReverseConnectionUtility::diffMs(start, end));
     }
   }
 
@@ -228,15 +320,32 @@ public:
     tls_slot_ = std::move(slot);
   }
 
+  /**
+   * Test-only method to replace lifecycle access loggers.
+   */
+  void setTestOnlyAccessLogs(AccessLog::InstanceSharedPtrVector access_logs) {
+    access_logs_ = std::move(access_logs);
+  }
+
 private:
+  void emitLifecycleLog(const Formatter::Context& log_context,
+                        const StreamInfo::StreamInfo& stream_info) const;
+  void populateLifecycleStreamInfo(StreamInfo::StreamInfo& stream_info,
+                                   const ReverseTunnelLifecycleInfo& lifecycle,
+                                   absl::string_view event, absl::string_view handoff_kind,
+                                   absl::string_view close_reason,
+                                   const LifecycleLogMetadata& extra_metadata) const;
   Server::Configuration::ServerFactoryContext& context_;
   // Thread-local slot for storing the socket manager per worker thread.
   std::unique_ptr<ThreadLocal::TypedSlot<UpstreamSocketThreadLocal>> tls_slot_;
   ReverseTunnelAcceptor* socket_interface_;
   std::string stat_prefix_;
+  ReverseTunnelIdleCloseStats idle_close_stats_;
   uint32_t ping_failure_threshold_{3};
   bool enable_detailed_stats_{false};
   bool enable_tenant_isolation_{false};
+  const uint32_t max_connections_per_node_{0};
+  AccessLog::InstanceSharedPtrVector access_logs_;
   ReverseTunnelReporterPtr reporter_{nullptr};
 
   /**

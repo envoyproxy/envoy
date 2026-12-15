@@ -4,6 +4,9 @@
 #include "envoy/registry/registry.h"
 #include "envoy/server/filter_config.h"
 
+#include "source/common/common/cleanup.h"
+#include "source/common/http/matching/data_impl.h"
+#include "source/common/matcher/matcher.h"
 #include "source/extensions/filters/http/common/factory_base.h"
 #include "source/extensions/filters/http/composite/action.h"
 #include "source/extensions/filters/http/composite/config.h"
@@ -13,9 +16,10 @@
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/http/mocks.h"
 #include "test/mocks/server/factory_context.h"
-#include "test/mocks/server/instance.h"
+#include "test/mocks/stream_info/mocks.h"
 #include "test/test_common/logging.h"
 #include "test/test_common/registry.h"
+#include "test/test_common/status_utility.h"
 
 #include "gtest/gtest.h"
 
@@ -26,6 +30,7 @@ namespace Composite {
 namespace {
 
 using Envoy::Protobuf::util::MessageDifferencer;
+using ::Envoy::StatusHelpers::HasStatusMessage;
 
 class CompositeFilterTest : public ::testing::Test {
 public:
@@ -99,7 +104,8 @@ public:
   testing::NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks_;
   Stats::MockCounter error_counter_;
   Stats::MockCounter success_counter_;
-  FilterStats stats_{error_counter_, success_counter_};
+  FilterStatsSharedPtr stats_{
+      std::make_shared<FilterStats>(FilterStats{error_counter_, success_counter_})};
   Filter filter_;
 
   Http::TestRequestHeaderMapImpl default_request_headers_{
@@ -129,7 +135,7 @@ TEST_F(FilterTest, StreamEncoderFilterDelegation) {
 
   EXPECT_CALL(*stream_filter, setEncoderFilterCallbacks(_));
   ExecuteFilterAction action([&]() -> OptRef<Http::FilterFactoryCb> { return factory_callback; },
-                             "actionName", absl::nullopt, context_.runtime_loader_);
+                             "actionName", std::nullopt, context_.runtime_loader_);
   EXPECT_CALL(success_counter_, inc());
   filter_.onMatchCallback(action);
 
@@ -159,7 +165,7 @@ TEST_F(FilterTest, StreamDecoderFilterDelegation) {
 
   EXPECT_CALL(*stream_filter, setDecoderFilterCallbacks(_));
   ExecuteFilterAction action([&]() -> OptRef<Http::FilterFactoryCb> { return factory_callback; },
-                             "actionName", absl::nullopt, context_.runtime_loader_);
+                             "actionName", std::nullopt, context_.runtime_loader_);
   EXPECT_CALL(success_counter_, inc());
   filter_.onMatchCallback(action);
 
@@ -190,7 +196,7 @@ TEST_F(FilterTest, StreamFilterDelegation) {
   EXPECT_CALL(*stream_filter, setEncoderFilterCallbacks(_));
   EXPECT_CALL(success_counter_, inc());
   ExecuteFilterAction action([&]() -> OptRef<Http::FilterFactoryCb> { return factory_callback; },
-                             "actionName", absl::nullopt, context_.runtime_loader_);
+                             "actionName", std::nullopt, context_.runtime_loader_);
   filter_.onMatchCallback(action);
 
   expectFilterStateInfo(filter_state);
@@ -218,7 +224,7 @@ TEST_F(FilterTest, StreamFilterDelegationMultipleStreamFilters) {
   };
 
   ExecuteFilterAction action([&]() -> OptRef<Http::FilterFactoryCb> { return factory_callback; },
-                             "actionName", absl::nullopt, context_.runtime_loader_);
+                             "actionName", std::nullopt, context_.runtime_loader_);
   EXPECT_CALL(error_counter_, inc());
   filter_.onMatchCallback(action);
 
@@ -244,7 +250,7 @@ TEST_F(FilterTest, StreamFilterDelegationMultipleStreamDecoderFilters) {
   };
 
   ExecuteFilterAction action([&]() -> OptRef<Http::FilterFactoryCb> { return factory_callback; },
-                             "actionName", absl::nullopt, context_.runtime_loader_);
+                             "actionName", std::nullopt, context_.runtime_loader_);
   EXPECT_CALL(error_counter_, inc());
   filter_.onMatchCallback(action);
 
@@ -270,7 +276,7 @@ TEST_F(FilterTest, StreamFilterDelegationMultipleStreamEncoderFilters) {
   };
 
   ExecuteFilterAction action([&]() -> OptRef<Http::FilterFactoryCb> { return factory_callback; },
-                             "actionName", absl::nullopt, context_.runtime_loader_);
+                             "actionName", std::nullopt, context_.runtime_loader_);
   EXPECT_CALL(error_counter_, inc());
   filter_.onMatchCallback(action);
 
@@ -300,7 +306,7 @@ TEST_F(FilterTest, StreamFilterDelegationMultipleAccessLoggers) {
   };
 
   ExecuteFilterAction action([&]() -> OptRef<Http::FilterFactoryCb> { return factory_callback; },
-                             "actionName", absl::nullopt, context_.runtime_loader_);
+                             "actionName", std::nullopt, context_.runtime_loader_);
   EXPECT_CALL(*encode_filter, setEncoderFilterCallbacks(_));
   EXPECT_CALL(success_counter_, inc());
   filter_.onMatchCallback(action);
@@ -339,8 +345,8 @@ TEST(ConfigTest, TestDynamicConfigInDownstream) {
   Envoy::Http::Matching::HttpFilterActionContext action_context{
       .is_downstream_ = true,
       .stat_prefix_ = "test",
-      .factory_context_ = absl::nullopt,
-      .upstream_factory_context_ = absl::nullopt,
+      .factory_context_ = std::nullopt,
+      .upstream_factory_context_ = std::nullopt,
       .server_factory_context_ = server_factory_context,
   };
   ExecuteFilterActionFactory factory;
@@ -368,9 +374,9 @@ TEST(ConfigTest, TestDynamicConfigInUpstream) {
   Envoy::Http::Matching::HttpFilterActionContext action_context{
       .is_downstream_ = false,
       .stat_prefix_ = "test",
-      .factory_context_ = absl::nullopt,
+      .factory_context_ = std::nullopt,
       .upstream_factory_context_ = upstream_factory_context,
-      .server_factory_context_ = absl::nullopt,
+      .server_factory_context_ = std::nullopt,
   };
   ExecuteFilterActionFactory factory;
   EXPECT_THROW_WITH_MESSAGE(
@@ -379,7 +385,7 @@ TEST(ConfigTest, TestDynamicConfigInUpstream) {
 }
 
 // For dual filter in downstream, if not overriding
-// createFilterFactoryFromProtoWithServerContext(), Envoy exception will be thrown if only
+// createHttpFilterFactoryFromProto(), Envoy exception will be thrown if only
 // server_factory_context is provided in action_context.
 TEST(ConfigTest, CreateFilterFromServerContextDual) {
   const std::string yaml_string = R"EOF(
@@ -396,8 +402,8 @@ TEST(ConfigTest, CreateFilterFromServerContextDual) {
   Envoy::Http::Matching::HttpFilterActionContext action_context{
       .is_downstream_ = true,
       .stat_prefix_ = "test",
-      .factory_context_ = absl::nullopt,
-      .upstream_factory_context_ = absl::nullopt,
+      .factory_context_ = std::nullopt,
+      .upstream_factory_context_ = std::nullopt,
       .server_factory_context_ = server_factory_context,
   };
   ExecuteFilterActionFactory factory;
@@ -424,8 +430,8 @@ TEST(ConfigTest, DualFilterNoUpstreamFactoryContext) {
   Envoy::Http::Matching::HttpFilterActionContext action_context{
       .is_downstream_ = false,
       .stat_prefix_ = "test",
-      .factory_context_ = absl::nullopt,
-      .upstream_factory_context_ = absl::nullopt,
+      .factory_context_ = std::nullopt,
+      .upstream_factory_context_ = std::nullopt,
       .server_factory_context_ = server_factory_context,
   };
   ExecuteFilterActionFactory factory;
@@ -450,9 +456,9 @@ TEST(ConfigTest, DownstreamFilterNoFactoryContext) {
   Envoy::Http::Matching::HttpFilterActionContext action_context{
       .is_downstream_ = true,
       .stat_prefix_ = "test",
-      .factory_context_ = absl::nullopt,
-      .upstream_factory_context_ = absl::nullopt,
-      .server_factory_context_ = absl::nullopt,
+      .factory_context_ = std::nullopt,
+      .upstream_factory_context_ = std::nullopt,
+      .server_factory_context_ = std::nullopt,
   };
   ExecuteFilterActionFactory factory;
   EXPECT_THROW_WITH_MESSAGE(
@@ -461,7 +467,7 @@ TEST(ConfigTest, DownstreamFilterNoFactoryContext) {
 }
 
 // For downstream filter, if not overriding
-// createFilterFactoryFromProtoWithServerContext(), Envoy exception will be thrown if only
+// createHttpFilterFactoryFromProto(), Envoy exception will be thrown if only
 // server_factory_context is provided in the action_context.
 TEST(ConfigTest, TestDownstreamFilterNoOverridingServerContext) {
   const std::string yaml_string = R"EOF(
@@ -478,8 +484,8 @@ TEST(ConfigTest, TestDownstreamFilterNoOverridingServerContext) {
   Envoy::Http::Matching::HttpFilterActionContext action_context{
       .is_downstream_ = true,
       .stat_prefix_ = "test",
-      .factory_context_ = absl::nullopt,
-      .upstream_factory_context_ = absl::nullopt,
+      .factory_context_ = std::nullopt,
+      .upstream_factory_context_ = std::nullopt,
       .server_factory_context_ = server_factory_context,
   };
   ExecuteFilterActionFactory factory;
@@ -508,8 +514,8 @@ TEST(ConfigTest, TestSamplePercentNotSpecifiedl) {
   Envoy::Http::Matching::HttpFilterActionContext action_context{
       .is_downstream_ = true,
       .stat_prefix_ = "test",
-      .factory_context_ = absl::nullopt,
-      .upstream_factory_context_ = absl::nullopt,
+      .factory_context_ = std::nullopt,
+      .upstream_factory_context_ = std::nullopt,
       .server_factory_context_ = server_factory_context,
   };
   ExecuteFilterActionFactory factory;
@@ -543,8 +549,8 @@ TEST(ConfigTest, TestSamplePercentInPlaceFeatureEnabled) {
   Envoy::Http::Matching::HttpFilterActionContext action_context{
       .is_downstream_ = true,
       .stat_prefix_ = "test",
-      .factory_context_ = absl::nullopt,
-      .upstream_factory_context_ = absl::nullopt,
+      .factory_context_ = std::nullopt,
+      .upstream_factory_context_ = std::nullopt,
       .server_factory_context_ = server_factory_context,
   };
   ExecuteFilterActionFactory factory;
@@ -582,8 +588,8 @@ TEST(ConfigTest, TestSamplePercentInPlaceFeatureNotEnabled) {
   Envoy::Http::Matching::HttpFilterActionContext action_context{
       .is_downstream_ = true,
       .stat_prefix_ = "test",
-      .factory_context_ = absl::nullopt,
-      .upstream_factory_context_ = absl::nullopt,
+      .factory_context_ = std::nullopt,
+      .upstream_factory_context_ = std::nullopt,
       .server_factory_context_ = server_factory_context,
   };
   ExecuteFilterActionFactory factory;
@@ -670,7 +676,6 @@ TEST_F(FilterTest, FilterStateShouldBeUpdatedWithTheMatchingAction) {
 
   filter_state->setData(MatchedActionsFilterStateKey,
                         std::make_shared<MatchedActionInfo>("rootFilterName", "oldActionName"),
-                        StreamInfo::FilterState::StateType::Mutable,
                         StreamInfo::FilterState::LifeSpan::FilterChain);
 
   Http::FilterFactoryCb factory_callback = [&](Http::FilterChainFactoryCallbacks& cb) {
@@ -679,7 +684,7 @@ TEST_F(FilterTest, FilterStateShouldBeUpdatedWithTheMatchingAction) {
 
   EXPECT_CALL(*stream_filter, setEncoderFilterCallbacks(_));
   ExecuteFilterAction action([&]() -> OptRef<Http::FilterFactoryCb> { return factory_callback; },
-                             "actionName", absl::nullopt, context_.runtime_loader_);
+                             "actionName", std::nullopt, context_.runtime_loader_);
   EXPECT_CALL(success_counter_, inc());
   filter_.onMatchCallback(action);
 
@@ -701,7 +706,6 @@ TEST_F(FilterTest, MatchingActionShouldNotCollitionWithOtherRootFilter) {
 
   filter_state->setData(MatchedActionsFilterStateKey,
                         std::make_shared<MatchedActionInfo>("otherRootFilterName", "anyActionName"),
-                        StreamInfo::FilterState::StateType::Mutable,
                         StreamInfo::FilterState::LifeSpan::FilterChain);
 
   Http::FilterFactoryCb factory_callback = [&](Http::FilterChainFactoryCallbacks& cb) {
@@ -710,7 +714,7 @@ TEST_F(FilterTest, MatchingActionShouldNotCollitionWithOtherRootFilter) {
 
   EXPECT_CALL(*stream_filter, setEncoderFilterCallbacks(_));
   ExecuteFilterAction action([&]() -> OptRef<Http::FilterFactoryCb> { return factory_callback; },
-                             "actionName", absl::nullopt, context_.runtime_loader_);
+                             "actionName", std::nullopt, context_.runtime_loader_);
   EXPECT_CALL(success_counter_, inc());
   filter_.onMatchCallback(action);
 
@@ -747,7 +751,7 @@ TEST_F(UpstreamFilterTest, StreamEncoderFilterDelegationUpstream) {
 
   EXPECT_CALL(*stream_filter, setEncoderFilterCallbacks(_));
   ExecuteFilterAction action([&]() -> OptRef<Http::FilterFactoryCb> { return factory_callback; },
-                             "actionName", absl::nullopt, context_.runtime_loader_);
+                             "actionName", std::nullopt, context_.runtime_loader_);
   EXPECT_CALL(success_counter_, inc());
   filter_.onMatchCallback(action);
 
@@ -787,7 +791,7 @@ TEST_F(FilterTest, FilterChainDecodeInOrder) {
   EXPECT_CALL(*filter2, setEncoderFilterCallbacks(_));
   EXPECT_CALL(success_counter_, inc());
 
-  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", absl::nullopt,
+  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", std::nullopt,
                              context_.runtime_loader_);
   filter_.onMatchCallback(action);
 
@@ -832,7 +836,7 @@ TEST_F(FilterTest, FilterChainEncodeInReverseOrder) {
   EXPECT_CALL(*filter2, setEncoderFilterCallbacks(_));
   EXPECT_CALL(success_counter_, inc());
 
-  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", absl::nullopt,
+  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", std::nullopt,
                              context_.runtime_loader_);
   filter_.onMatchCallback(action);
 
@@ -873,7 +877,7 @@ TEST_F(FilterTest, FilterChainStopsIterationOnDecode) {
   EXPECT_CALL(*filter2, setEncoderFilterCallbacks(_));
   EXPECT_CALL(success_counter_, inc());
 
-  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", absl::nullopt,
+  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", std::nullopt,
                              context_.runtime_loader_);
   filter_.onMatchCallback(action);
 
@@ -911,7 +915,7 @@ TEST_F(FilterTest, FilterChainWithMixedFilterTypes) {
   EXPECT_CALL(*encoder_filter, setEncoderFilterCallbacks(_));
   EXPECT_CALL(success_counter_, inc());
 
-  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", absl::nullopt,
+  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", std::nullopt,
                              context_.runtime_loader_);
   filter_.onMatchCallback(action);
 
@@ -945,7 +949,7 @@ TEST_F(FilterTest, EmptyFilterChainSucceeds) {
   // Empty filter chain should not call success counter since no filters were injected.
   EXPECT_CALL(success_counter_, inc()).Times(0);
 
-  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", absl::nullopt,
+  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", std::nullopt,
                              context_.runtime_loader_);
   filter_.onMatchCallback(action);
 
@@ -984,7 +988,7 @@ TEST_F(FilterTest, FilterChainWithThreeFilters) {
   EXPECT_CALL(*filter3, setEncoderFilterCallbacks(_));
   EXPECT_CALL(success_counter_, inc());
 
-  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", absl::nullopt,
+  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", std::nullopt,
                              context_.runtime_loader_);
   filter_.onMatchCallback(action);
 
@@ -1062,7 +1066,7 @@ TEST(FilterChainActionTest, IsFilterChainReturnsTrue) {
   });
 
   testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
-  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", absl::nullopt,
+  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", std::nullopt,
                              context.runtime_loader_);
 
   EXPECT_TRUE(action.isFilterChain());
@@ -1075,7 +1079,7 @@ TEST(FilterChainActionTest, IsFilterChainReturnsFalse) {
 
   ExecuteFilterAction action(
       [cb = std::move(callback)]() mutable -> OptRef<Http::FilterFactoryCb> { return cb; },
-      "single_filter", absl::nullopt, context.runtime_loader_);
+      "single_filter", std::nullopt, context.runtime_loader_);
 
   EXPECT_FALSE(action.isFilterChain());
 }
@@ -1103,7 +1107,7 @@ TEST_F(FilterTest, FilterChainComprehensiveDecodeEncodeCoverage) {
   EXPECT_CALL(*filter2, setEncoderFilterCallbacks(_));
   EXPECT_CALL(success_counter_, inc());
 
-  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", absl::nullopt,
+  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", std::nullopt,
                              context_.runtime_loader_);
   filter_.onMatchCallback(action);
 
@@ -1247,7 +1251,7 @@ TEST_F(FilterTest, FilterChainStopsIterationOnDecodeTrailers) {
   EXPECT_CALL(*filter2, setEncoderFilterCallbacks(_));
   EXPECT_CALL(success_counter_, inc());
 
-  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", absl::nullopt,
+  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", std::nullopt,
                              context_.runtime_loader_);
   filter_.onMatchCallback(action);
 
@@ -1287,7 +1291,7 @@ TEST_F(FilterTest, FilterChainStopsIterationOnDecodeMetadata) {
   EXPECT_CALL(*filter2, setEncoderFilterCallbacks(_));
   EXPECT_CALL(success_counter_, inc());
 
-  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", absl::nullopt,
+  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", std::nullopt,
                              context_.runtime_loader_);
   filter_.onMatchCallback(action);
 
@@ -1328,7 +1332,7 @@ TEST_F(FilterTest, FilterChainStopsIterationOnDecodeData) {
   EXPECT_CALL(*filter2, setEncoderFilterCallbacks(_));
   EXPECT_CALL(success_counter_, inc());
 
-  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", absl::nullopt,
+  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", std::nullopt,
                              context_.runtime_loader_);
   filter_.onMatchCallback(action);
 
@@ -1369,7 +1373,7 @@ TEST_F(FilterTest, FilterChainStopsIterationOnEncode1xxHeaders) {
   EXPECT_CALL(*filter2, setEncoderFilterCallbacks(_));
   EXPECT_CALL(success_counter_, inc());
 
-  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", absl::nullopt,
+  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", std::nullopt,
                              context_.runtime_loader_);
   filter_.onMatchCallback(action);
 
@@ -1410,7 +1414,7 @@ TEST_F(FilterTest, FilterChainStopsIterationOnEncodeData) {
   EXPECT_CALL(*filter2, setEncoderFilterCallbacks(_));
   EXPECT_CALL(success_counter_, inc());
 
-  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", absl::nullopt,
+  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", std::nullopt,
                              context_.runtime_loader_);
   filter_.onMatchCallback(action);
 
@@ -1452,7 +1456,7 @@ TEST_F(FilterTest, FilterChainStopsIterationOnEncodeTrailers) {
   EXPECT_CALL(*filter2, setEncoderFilterCallbacks(_));
   EXPECT_CALL(success_counter_, inc());
 
-  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", absl::nullopt,
+  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", std::nullopt,
                              context_.runtime_loader_);
   filter_.onMatchCallback(action);
 
@@ -1493,7 +1497,7 @@ TEST_F(FilterTest, FilterChainStopsIterationOnEncodeMetadata) {
   EXPECT_CALL(*filter2, setEncoderFilterCallbacks(_));
   EXPECT_CALL(success_counter_, inc());
 
-  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", absl::nullopt,
+  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", std::nullopt,
                              context_.runtime_loader_);
   filter_.onMatchCallback(action);
 
@@ -1528,7 +1532,7 @@ TEST(ConfigTest, TestEmptyFilterChainThrowsException) {
       .is_downstream_ = true,
       .stat_prefix_ = "test",
       .factory_context_ = factory_context,
-      .upstream_factory_context_ = absl::nullopt,
+      .upstream_factory_context_ = std::nullopt,
       .server_factory_context_ = server_factory_context,
   };
   ExecuteFilterActionFactory factory;
@@ -1556,7 +1560,7 @@ TEST(ConfigTest, TestUpstreamFilterChainConfiguration) {
   Envoy::Http::Matching::HttpFilterActionContext action_context{
       .is_downstream_ = false,
       .stat_prefix_ = "test",
-      .factory_context_ = absl::nullopt,
+      .factory_context_ = std::nullopt,
       .upstream_factory_context_ = upstream_factory_context,
       .server_factory_context_ = server_factory_context,
   };
@@ -1586,8 +1590,8 @@ TEST(ConfigTest, TestUpstreamFilterChainNoUpstreamFactoryContext) {
   Envoy::Http::Matching::HttpFilterActionContext action_context{
       .is_downstream_ = false,
       .stat_prefix_ = "test",
-      .factory_context_ = absl::nullopt,
-      .upstream_factory_context_ = absl::nullopt,
+      .factory_context_ = std::nullopt,
+      .upstream_factory_context_ = std::nullopt,
       .server_factory_context_ = server_factory_context,
   };
   ExecuteFilterActionFactory factory;
@@ -1612,7 +1616,7 @@ TEST(ConfigTest, TestFilterChainNameCreatesLookupAction) {
       .is_downstream_ = true,
       .stat_prefix_ = "test",
       .factory_context_ = factory_context,
-      .upstream_factory_context_ = absl::nullopt,
+      .upstream_factory_context_ = std::nullopt,
       .server_factory_context_ = server_factory_context};
   ExecuteFilterActionFactory factory;
   auto action =
@@ -1644,7 +1648,7 @@ TEST(ConfigTest, TestFilterChainNameWithSamplePercent) {
       .is_downstream_ = true,
       .stat_prefix_ = "test",
       .factory_context_ = factory_context,
-      .upstream_factory_context_ = absl::nullopt,
+      .upstream_factory_context_ = std::nullopt,
       .server_factory_context_ = server_factory_context};
   ExecuteFilterActionFactory factory;
   auto action =
@@ -1683,7 +1687,7 @@ TEST_F(FilterTest, FilterChainWithMultipleFilters) {
   EXPECT_CALL(*filter2, setEncoderFilterCallbacks(_));
   EXPECT_CALL(success_counter_, inc());
 
-  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", absl::nullopt,
+  ExecuteFilterAction action(std::move(filter_factories), "filter_chain", std::nullopt,
                              context_.runtime_loader_);
   filter_.onMatchCallback(action);
 
@@ -1716,9 +1720,10 @@ public:
                                Server::Configuration::FactoryContext&) override {
     return absl::InvalidArgumentError("boom");
   }
-  Http::FilterFactoryCb createFilterFactoryFromProtoWithServerContext(
-      const Protobuf::Message&, const std::string&,
-      Server::Configuration::ServerFactoryContext&) override {
+  absl::StatusOr<Http::FilterFactoryCb>
+  createHttpFilterFactoryFromProto(const Protobuf::Message&,
+                                   Server::Configuration::ServerFactoryContext&,
+                                   Server::Configuration::ExtraFactoryContext&) override {
     return nullptr;
   }
 };
@@ -1732,9 +1737,8 @@ TEST(ConfigTest, CompileNamedFilterChainsFailsOnEmptyChain) {
   CompositeFilterFactory factory;
   auto status_or_named =
       CompositeFilterFactory::compileNamedFilterChains(composite_config, "test.", factory_context);
-  EXPECT_FALSE(status_or_named.ok());
-  EXPECT_THAT(status_or_named.status().message(),
-              testing::HasSubstr("must contain at least one filter"));
+  EXPECT_THAT(status_or_named,
+              HasStatusMessage(testing::HasSubstr("must contain at least one filter")));
 }
 
 TEST(ConfigTest, CompileNamedFilterChainsFailsOnFactoryError) {
@@ -1743,7 +1747,7 @@ TEST(ConfigTest, CompileNamedFilterChainsFailsOnFactoryError) {
   auto* typed = chain.add_typed_config();
   typed->set_name("envoy.filters.http.test.fail_factory");
   Protobuf::Struct struct_config;
-  typed->mutable_typed_config()->PackFrom(struct_config);
+  std::ignore = typed->mutable_typed_config()->PackFrom(struct_config);
 
   testing::NiceMock<Server::Configuration::MockFactoryContext> factory_context;
   CompositeFilterFactory factory;
@@ -1752,15 +1756,14 @@ TEST(ConfigTest, CompileNamedFilterChainsFailsOnFactoryError) {
       failing_factory);
   auto status_or_named =
       CompositeFilterFactory::compileNamedFilterChains(composite_config, "test.", factory_context);
-  EXPECT_FALSE(status_or_named.ok());
-  EXPECT_THAT(status_or_named.status().message(),
-              testing::HasSubstr("Failed to create filter factory"));
+  EXPECT_THAT(status_or_named,
+              HasStatusMessage(testing::HasSubstr("Failed to create filter factory")));
 }
 
 TEST(FilterCallbacksWrapperTest, SingleModeRejectsMultipleFiltersAndExposesDispatcher) {
   Stats::MockCounter error_counter;
   Stats::MockCounter success_counter;
-  FilterStats stats{error_counter, success_counter};
+  auto stats = std::make_shared<FilterStats>(FilterStats{error_counter, success_counter});
   testing::NiceMock<Event::MockDispatcher> dispatcher;
   testing::NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
   testing::NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks;
@@ -1779,12 +1782,19 @@ TEST(FilterCallbacksWrapperTest, SingleModeRejectsMultipleFiltersAndExposesDispa
   EXPECT_EQ(&dispatcher, &wrapper.dispatcher());
   EXPECT_TRUE(wrapper.filter_to_inject_.has_value());
   EXPECT_EQ(1, wrapper.errors_.size());
+
+  // No-op methods for code coverage.
+  wrapper.filterConfigName();
+  wrapper.setFilterConfigName("");
+  wrapper.route();
+  wrapper.filterDisabled("");
+  wrapper.requestHeaders();
 }
 
 TEST(FilterCallbacksWrapperTest, ChainModeAcceptsMultipleFilters) {
   Stats::MockCounter error_counter;
   Stats::MockCounter success_counter;
-  FilterStats stats{error_counter, success_counter};
+  auto stats = std::make_shared<FilterStats>(FilterStats{error_counter, success_counter});
   testing::NiceMock<Event::MockDispatcher> dispatcher;
   testing::NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
   testing::NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks;
@@ -1819,7 +1829,7 @@ TEST_F(FilterTest, NamedFilterChainLookupWithSamplingSkipped) {
   }};
 
   // Create filter with named chains.
-  Filter filter_with_chains(stats_, decoder_callbacks_.dispatcher(), false, named_chains);
+  Filter filter_with_chains(stats_, decoder_callbacks_.dispatcher(), false, nullptr, named_chains);
   filter_with_chains.setDecoderFilterCallbacks(decoder_callbacks_);
   filter_with_chains.setEncoderFilterCallbacks(encoder_callbacks_);
 
@@ -1863,7 +1873,7 @@ TEST_F(FilterTest, NamedFilterChainLookupNoNamedChainsConfigured) {
   EXPECT_CALL(success_counter_, inc()).Times(0);
   EXPECT_CALL(error_counter_, inc()).Times(0);
 
-  ExecuteFilterAction action("non-existent-chain", absl::nullopt, context_.runtime_loader_);
+  ExecuteFilterAction action("non-existent-chain", std::nullopt, context_.runtime_loader_);
   EXPECT_LOG_CONTAINS("debug",
                       "filter_chain_name 'non-existent-chain' specified but no named filter chains",
                       filter_without_chains.onMatchCallback(action));
@@ -1889,7 +1899,7 @@ TEST_F(FilterTest, NamedFilterChainLookupChainNotFound) {
     cb.addStreamFilter(std::make_shared<Http::MockStreamFilter>());
   }};
 
-  Filter filter_with_chains(stats_, decoder_callbacks_.dispatcher(), false, named_chains);
+  Filter filter_with_chains(stats_, decoder_callbacks_.dispatcher(), false, nullptr, named_chains);
   filter_with_chains.setDecoderFilterCallbacks(decoder_callbacks_);
   filter_with_chains.setEncoderFilterCallbacks(encoder_callbacks_);
 
@@ -1897,7 +1907,7 @@ TEST_F(FilterTest, NamedFilterChainLookupChainNotFound) {
   EXPECT_CALL(success_counter_, inc()).Times(0);
   EXPECT_CALL(error_counter_, inc()).Times(0);
 
-  ExecuteFilterAction action("missing-chain", absl::nullopt, context_.runtime_loader_);
+  ExecuteFilterAction action("missing-chain", std::nullopt, context_.runtime_loader_);
   EXPECT_LOG_CONTAINS("debug", "filter_chain_name 'missing-chain' not found in named filter chains",
                       filter_with_chains.onMatchCallback(action));
 
@@ -1925,7 +1935,7 @@ TEST_F(FilterTest, NamedFilterChainLookupSuccess) {
       [&](Http::FilterChainFactoryCallbacks& cb) { cb.addStreamFilter(filter1); },
       [&](Http::FilterChainFactoryCallbacks& cb) { cb.addStreamFilter(filter2); }};
 
-  Filter filter_with_chains(stats_, decoder_callbacks_.dispatcher(), false, named_chains);
+  Filter filter_with_chains(stats_, decoder_callbacks_.dispatcher(), false, nullptr, named_chains);
   filter_with_chains.setDecoderFilterCallbacks(decoder_callbacks_);
   filter_with_chains.setEncoderFilterCallbacks(encoder_callbacks_);
 
@@ -1935,7 +1945,7 @@ TEST_F(FilterTest, NamedFilterChainLookupSuccess) {
   EXPECT_CALL(*filter2, setEncoderFilterCallbacks(_));
   EXPECT_CALL(success_counter_, inc());
 
-  ExecuteFilterAction action("my-chain", absl::nullopt, context_.runtime_loader_);
+  ExecuteFilterAction action("my-chain", std::nullopt, context_.runtime_loader_);
   filter_with_chains.onMatchCallback(action);
 
   // Verify filter state is updated with the chain name.
@@ -1972,7 +1982,7 @@ TEST(ExecuteFilterActionTest, CreateFiltersReturnsEarlyForNamedFilterChainLookup
   testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
 
   // Create a named filter chain lookup action.
-  ExecuteFilterAction action("my-chain", absl::nullopt, context.runtime_loader_);
+  ExecuteFilterAction action("my-chain", std::nullopt, context.runtime_loader_);
 
   EXPECT_TRUE(action.isNamedFilterChainLookup());
   EXPECT_FALSE(action.isFilterChain());
@@ -2006,7 +2016,7 @@ TEST_F(FilterTest, NamedFilterChainLookupWithAccessLoggers) {
       },
   };
 
-  Filter filter_with_chains(stats_, decoder_callbacks_.dispatcher(), false, named_chains);
+  Filter filter_with_chains(stats_, decoder_callbacks_.dispatcher(), false, nullptr, named_chains);
   filter_with_chains.setDecoderFilterCallbacks(decoder_callbacks_);
   filter_with_chains.setEncoderFilterCallbacks(encoder_callbacks_);
 
@@ -2014,7 +2024,7 @@ TEST_F(FilterTest, NamedFilterChainLookupWithAccessLoggers) {
   EXPECT_CALL(*filter1, setEncoderFilterCallbacks(_));
   EXPECT_CALL(success_counter_, inc());
 
-  ExecuteFilterAction action("chain-with-logger", absl::nullopt, context_.runtime_loader_);
+  ExecuteFilterAction action("chain-with-logger", std::nullopt, context_.runtime_loader_);
   filter_with_chains.onMatchCallback(action);
 
   // Verify access loggers are called.
@@ -2023,6 +2033,369 @@ TEST_F(FilterTest, NamedFilterChainLookupWithAccessLoggers) {
 
   EXPECT_CALL(*filter1, onDestroy());
   filter_with_chains.onDestroy();
+}
+
+// Helper to build a simple AnyMatcher that always resolves to the given action.
+static Matcher::MatchTreeSharedPtr<Envoy::Http::HttpMatchingData>
+makeAlwaysMatchTree(Matcher::ActionConstSharedPtr action) {
+  Matcher::OnMatch<Envoy::Http::HttpMatchingData> on_match{action, nullptr, false};
+  return std::make_shared<Matcher::AnyMatcher<Envoy::Http::HttpMatchingData>>(on_match);
+}
+
+// Helper to build an AnyMatcher with no on_no_match, i.e. never matches.
+static Matcher::MatchTreeSharedPtr<Envoy::Http::HttpMatchingData> makeNeverMatchTree() {
+  return std::make_shared<Matcher::AnyMatcher<Envoy::Http::HttpMatchingData>>(std::nullopt);
+}
+
+// Test that onMatchCallback logs an error and is a no-op when an inline match_tree is provided.
+// The inline tree is evaluated in decodeHeaders instead.
+TEST_F(FilterTest, OnMatchCallbackIgnoredWhenInlineMatchTreeIsSet) {
+  auto stream_filter = std::make_shared<Http::MockStreamFilter>();
+  Http::FilterFactoryCb factory_callback = [&](Http::FilterChainFactoryCallbacks& cb) {
+    cb.addStreamFilter(stream_filter);
+  };
+  auto action = std::make_shared<ExecuteFilterAction>(
+      [&]() -> OptRef<Http::FilterFactoryCb> { return factory_callback; }, "actionName",
+      std::nullopt, context_.runtime_loader_);
+
+  // Create a filter with a never-match inline tree; we only want to test onMatchCallback.
+  Filter filter_with_tree(stats_, decoder_callbacks_.dispatcher(), false, makeNeverMatchTree());
+  filter_with_tree.setDecoderFilterCallbacks(decoder_callbacks_);
+  filter_with_tree.setEncoderFilterCallbacks(encoder_callbacks_);
+
+  // onMatchCallback should log an error and skip the action when match_tree_ is set.
+  EXPECT_CALL(success_counter_, inc()).Times(0);
+  EXPECT_LOG_CONTAINS("error",
+                      "Inline match tree is provided and the onMatchCallback should never be "
+                      "called from the ExtensionWithMatcher",
+                      filter_with_tree.onMatchCallback(*action));
+
+  filter_with_tree.onDestroy();
+}
+
+// Test that decodeHeaders executes the match tree action when the tree produces a match.
+TEST_F(FilterTest, DecodeHeadersExecutesInlineMatchTreeAction) {
+  auto stream_filter = std::make_shared<Http::MockStreamFilter>();
+  StreamInfo::FilterStateSharedPtr filter_state =
+      std::make_shared<StreamInfo::FilterStateImpl>(StreamInfo::FilterState::LifeSpan::Connection);
+  ON_CALL(decoder_callbacks_, filterConfigName()).WillByDefault(testing::Return("rootFilterName"));
+  ON_CALL(decoder_callbacks_.stream_info_, filterState())
+      .WillByDefault(testing::ReturnRef(filter_state));
+
+  Http::FilterFactoryCb factory_callback = [&](Http::FilterChainFactoryCallbacks& cb) {
+    cb.addStreamFilter(stream_filter);
+  };
+  auto action = std::make_shared<ExecuteFilterAction>(
+      [&]() -> OptRef<Http::FilterFactoryCb> { return factory_callback; }, "actionName",
+      std::nullopt, context_.runtime_loader_);
+
+  Filter filter_with_tree(stats_, decoder_callbacks_.dispatcher(), false,
+                          makeAlwaysMatchTree(action));
+  filter_with_tree.setDecoderFilterCallbacks(decoder_callbacks_);
+  filter_with_tree.setEncoderFilterCallbacks(encoder_callbacks_);
+
+  // The match tree always matches, so the filter should be delegated.
+  EXPECT_CALL(*stream_filter, setDecoderFilterCallbacks(_));
+  EXPECT_CALL(*stream_filter, setEncoderFilterCallbacks(_));
+  EXPECT_CALL(success_counter_, inc());
+  EXPECT_CALL(*stream_filter, decodeHeaders(_, false))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::Continue));
+
+  auto status = filter_with_tree.decodeHeaders(default_request_headers_, false);
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, status);
+
+  EXPECT_CALL(*stream_filter, onDestroy());
+  filter_with_tree.onDestroy();
+}
+
+// Test that decodeHeaders is a no-op (continues) when the match tree produces no match.
+TEST_F(FilterTest, DecodeHeadersNoActionWhenMatchTreeDoesNotMatch) {
+  Filter filter_with_tree(stats_, decoder_callbacks_.dispatcher(), false, makeNeverMatchTree());
+  filter_with_tree.setDecoderFilterCallbacks(decoder_callbacks_);
+  filter_with_tree.setEncoderFilterCallbacks(encoder_callbacks_);
+
+  EXPECT_CALL(success_counter_, inc()).Times(0);
+  auto status = filter_with_tree.decodeHeaders(default_request_headers_, false);
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, status);
+
+  filter_with_tree.onDestroy();
+}
+
+// Test that decodeHeaders picks up the per-route match tree and overrides the filter-level one.
+TEST_F(FilterTest, DecodeHeadersUsesPerRouteMatchTree) {
+  auto stream_filter = std::make_shared<Http::MockStreamFilter>();
+  StreamInfo::FilterStateSharedPtr filter_state =
+      std::make_shared<StreamInfo::FilterStateImpl>(StreamInfo::FilterState::LifeSpan::Connection);
+  ON_CALL(decoder_callbacks_, filterConfigName()).WillByDefault(testing::Return("rootFilterName"));
+  ON_CALL(decoder_callbacks_.stream_info_, filterState())
+      .WillByDefault(testing::ReturnRef(filter_state));
+
+  Http::FilterFactoryCb factory_callback = [&](Http::FilterChainFactoryCallbacks& cb) {
+    cb.addStreamFilter(stream_filter);
+  };
+  auto action = std::make_shared<ExecuteFilterAction>(
+      [&]() -> OptRef<Http::FilterFactoryCb> { return factory_callback; }, "actionName",
+      std::nullopt, context_.runtime_loader_);
+
+  // The filter-level match tree never matches.
+  Filter filter_with_tree(stats_, decoder_callbacks_.dispatcher(), false, makeNeverMatchTree());
+  filter_with_tree.setDecoderFilterCallbacks(decoder_callbacks_);
+  filter_with_tree.setEncoderFilterCallbacks(encoder_callbacks_);
+
+  // Set up per-route config that always matches.
+  auto per_route_match_tree = makeAlwaysMatchTree(action);
+  auto per_route_config = std::make_shared<CompositePerRouteConfig>(
+      per_route_match_tree, decoder_callbacks_.dispatcher());
+
+  ON_CALL(decoder_callbacks_, mostSpecificPerFilterConfig())
+      .WillByDefault(testing::Return(per_route_config.get()));
+
+  // The per-route match tree always matches, so the filter should be delegated.
+  EXPECT_CALL(*stream_filter, setDecoderFilterCallbacks(_));
+  EXPECT_CALL(*stream_filter, setEncoderFilterCallbacks(_));
+  EXPECT_CALL(success_counter_, inc());
+  EXPECT_CALL(*stream_filter, decodeHeaders(_, false))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::Continue));
+
+  auto status = filter_with_tree.decodeHeaders(default_request_headers_, false);
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, status);
+
+  EXPECT_CALL(*stream_filter, onDestroy());
+  filter_with_tree.onDestroy();
+}
+
+// Test handleAction with an unsupported action type URL logs an error and does nothing.
+TEST_F(FilterTest, HandleActionWithUnsupportedActionTypeLogsError) {
+  // Create a custom action with a different type URL.
+  class WrongTypeAction : public Matcher::ActionBase<
+                              envoy::extensions::filters::http::composite::v3::CompositePerRoute> {
+  };
+
+  auto wrong_action = std::make_shared<WrongTypeAction>();
+  Filter filter_with_tree(stats_, decoder_callbacks_.dispatcher(), false,
+                          makeAlwaysMatchTree(wrong_action));
+  filter_with_tree.setDecoderFilterCallbacks(decoder_callbacks_);
+  filter_with_tree.setEncoderFilterCallbacks(encoder_callbacks_);
+
+  EXPECT_CALL(success_counter_, inc()).Times(0);
+  EXPECT_LOG_CONTAINS("error", "Received unsupported action type",
+                      filter_with_tree.decodeHeaders(default_request_headers_, false));
+
+  filter_with_tree.onDestroy();
+}
+
+// Test CompositePerRouteConfig stores and returns the match tree.
+TEST(CompositePerRouteConfigTest, StoresAndReturnsMatchTree) {
+  auto match_tree = makeNeverMatchTree();
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  CompositePerRouteConfig config(match_tree, dispatcher);
+  EXPECT_EQ(match_tree, config.matchTree());
+}
+
+// A per-route configuration released off the main thread hands its match tree to the main
+// dispatcher rather than destroying it in place, because the delegated filter configurations the
+// tree's actions own are not safe to tear down on a worker thread.
+TEST(CompositePerRouteConfigTest, ReleasedOffMainThreadIsPostedToMainDispatcher) {
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  ON_CALL(dispatcher, isThreadSafe()).WillByDefault(testing::Return(false));
+
+  auto config = std::make_unique<CompositePerRouteConfig>(makeNeverMatchTree(), dispatcher);
+
+  Event::PostCb posted;
+  EXPECT_CALL(dispatcher, post(_)).WillOnce([&posted](Event::PostCb callback) {
+    posted = std::move(callback);
+  });
+  config.reset();
+  ASSERT_TRUE(posted != nullptr);
+
+  // Running the posted callback releases the match tree on the main thread.
+  posted();
+}
+
+// A per-route configuration released on the main thread is destroyed in place, with nothing
+// posted to the dispatcher.
+TEST(CompositePerRouteConfigTest, ReleasedOnMainThreadIsDestroyedInPlace) {
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  ON_CALL(dispatcher, isThreadSafe()).WillByDefault(testing::Return(true));
+
+  auto config = std::make_unique<CompositePerRouteConfig>(makeNeverMatchTree(), dispatcher);
+
+  EXPECT_CALL(dispatcher, post(_)).Times(0);
+  config.reset();
+}
+
+// A filter factory used to observe how a composite filter configuration uses, and releases, the
+// delegated filter factories it owns. Every callback it creates adds `filter_count` (default 1)
+// pass-through filters, and `live_callbacks_` counts the callbacks that are still alive.
+class TrackingFilterFactory : public Server::Configuration::NamedHttpFilterConfigFactory {
+public:
+  std::string name() const override { return "envoy.filters.http.test.tracking"; }
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::Struct>();
+  }
+  bool isUnifiedFilter() override { return true; }
+  absl::StatusOr<Http::FilterFactoryCb>
+  createHttpFilterFactoryFromProto(const Protobuf::Message& config,
+                                   Server::Configuration::ServerFactoryContext&,
+                                   Server::Configuration::ExtraFactoryContext&) override {
+    const auto& fields = Protobuf::DynamicCastMessage<Protobuf::Struct>(config).fields();
+    const auto it = fields.find("filter_count");
+    const int filter_count = it == fields.end() ? 1 : static_cast<int>(it->second.number_value());
+    ++live_callbacks_;
+    auto cleanup = std::make_shared<Cleanup>([this]() { --live_callbacks_; });
+    return [cleanup, filter_count](Http::FilterChainFactoryCallbacks& callbacks) {
+      for (int i = 0; i < filter_count; ++i) {
+        callbacks.addStreamFilter(std::make_shared<Http::PassThroughFilter>());
+      }
+    };
+  }
+
+  int live_callbacks_{};
+};
+
+// When the composite filter is delivered through ECDS, its factory callback is owned by the
+// dynamic filter config provider only. The filter manager creates the composite filter together
+// with the rest of the stream's filter chain, but the composite filter evaluates its match tree
+// only once decodeHeaders() runs. An ECDS update can destroy the factory callback in between, for
+// instance while an earlier filter has paused the stream, so the filter must not depend on state
+// that the callback owns.
+class CompositeFilterFactoryLifetimeTest : public ::testing::Test {
+public:
+  CompositeFilterFactoryLifetimeTest() {
+    ON_CALL(filter_chain_callbacks_, dispatcher())
+        .WillByDefault(testing::ReturnRef(worker_dispatcher_));
+  }
+
+  // Creates a composite filter factory callback whose inline matcher always delegates to
+  // `filter_count` tracking filters, and which also has a named filter chain of a tracking filter.
+  Http::FilterFactoryCb createFactoryCallback(int filter_count) {
+    const std::string yaml = fmt::format(R"EOF(
+      named_filter_chains:
+        tracking-chain:
+          typed_config:
+          - name: envoy.filters.http.test.tracking
+            typed_config:
+              "@type": type.googleapis.com/google.protobuf.Struct
+      matcher:
+        on_no_match:
+          action:
+            name: composite-action
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.composite.v3.ExecuteFilterAction
+              typed_config:
+                name: envoy.filters.http.test.tracking
+                typed_config:
+                  "@type": type.googleapis.com/google.protobuf.Struct
+                  value:
+                    filter_count: {}
+    )EOF",
+                                         filter_count);
+    envoy::extensions::filters::http::composite::v3::Composite config;
+    TestUtility::loadFromYaml(yaml, config);
+
+    CompositeFilterFactory factory;
+    auto callback_or_error = factory.createFilterFactoryFromProto(config, "", factory_context_);
+    EXPECT_TRUE(callback_or_error.ok());
+    return std::move(callback_or_error.value());
+  }
+
+  // Runs the factory callback the way the filter manager does when it creates the filter chain of
+  // a new stream.
+  Http::StreamFilterSharedPtr createFilter(const Http::FilterFactoryCb& callback) {
+    Http::StreamFilterSharedPtr filter;
+    EXPECT_CALL(filter_chain_callbacks_, addStreamFilter(_)).WillOnce(testing::SaveArg<0>(&filter));
+    EXPECT_CALL(filter_chain_callbacks_, addAccessLogHandler(_));
+    callback(filter_chain_callbacks_);
+    filter->setDecoderFilterCallbacks(decoder_callbacks_);
+    filter->setEncoderFilterCallbacks(encoder_callbacks_);
+    return filter;
+  }
+
+  uint64_t counterValue(const std::string& name) {
+    return factory_context_.store_.counter(name).value();
+  }
+
+  TrackingFilterFactory tracking_factory_;
+  Registry::InjectFactory<Server::Configuration::NamedHttpFilterConfigFactory> registration_{
+      tracking_factory_};
+  testing::NiceMock<Server::Configuration::MockFactoryContext> factory_context_;
+  Event::MockDispatcher& main_dispatcher_{factory_context_.server_factory_context_.dispatcher_};
+  testing::NiceMock<Event::MockDispatcher> worker_dispatcher_;
+  testing::NiceMock<Http::MockFilterChainFactoryCallbacks> filter_chain_callbacks_;
+  testing::NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks_;
+  testing::NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks_;
+  Http::TestRequestHeaderMapImpl request_headers_{
+      {":method", "GET"}, {":path", "/"}, {":scheme", "http"}, {":authority", "host"}};
+};
+
+// A filter whose factory callback has been destroyed still matches, delegates and records the
+// delegation in its stats.
+TEST_F(CompositeFilterFactoryLifetimeTest, DelegationSucceedsAfterFactoryCallbackIsDestroyed) {
+  Http::FilterFactoryCb callback = createFactoryCallback(1);
+  Http::StreamFilterSharedPtr filter = createFilter(callback);
+  callback = nullptr;
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter->decodeHeaders(request_headers_, true));
+  EXPECT_EQ(1, counterValue("composite.filter_delegation_success"));
+  EXPECT_EQ(0, counterValue("composite.filter_delegation_error"));
+  filter->onDestroy();
+}
+
+// A filter whose factory callback has been destroyed still records a failed delegation in its
+// stats.
+TEST_F(CompositeFilterFactoryLifetimeTest, DelegationFailsAfterFactoryCallbackIsDestroyed) {
+  // Delegating to more than one filter is an error unless the action is a filter chain.
+  Http::FilterFactoryCb callback = createFactoryCallback(2);
+  Http::StreamFilterSharedPtr filter = createFilter(callback);
+  callback = nullptr;
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter->decodeHeaders(request_headers_, true));
+  EXPECT_EQ(0, counterValue("composite.filter_delegation_success"));
+  EXPECT_EQ(1, counterValue("composite.filter_delegation_error"));
+  filter->onDestroy();
+}
+
+// A filter that outlives its factory callback and is then released on a worker thread hands the
+// match tree and the named filter chains to the main dispatcher, because the delegated filter
+// factories they own are not safe to destroy on a worker thread.
+TEST_F(CompositeFilterFactoryLifetimeTest, FilterReleasedOffMainThreadIsPostedToMainDispatcher) {
+  Http::FilterFactoryCb callback = createFactoryCallback(1);
+  Http::StreamFilterSharedPtr filter = createFilter(callback);
+  callback = nullptr;
+  // The match tree action and the named filter chain each own a tracking factory callback.
+  EXPECT_EQ(2, tracking_factory_.live_callbacks_);
+
+  ON_CALL(main_dispatcher_, isThreadSafe()).WillByDefault(testing::Return(false));
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(main_dispatcher_, post(_)).WillRepeatedly([&posted](Event::PostCb callback) {
+    posted.push_back(std::move(callback));
+  });
+  filter->onDestroy();
+  filter.reset();
+  EXPECT_FALSE(posted.empty());
+  EXPECT_EQ(2, tracking_factory_.live_callbacks_);
+
+  // Running the posted callbacks releases the delegated filter factories on the main thread.
+  ON_CALL(main_dispatcher_, isThreadSafe()).WillByDefault(testing::Return(true));
+  for (auto& posted_callback : posted) {
+    posted_callback();
+  }
+  EXPECT_EQ(0, tracking_factory_.live_callbacks_);
+}
+
+// When the last reference to the configuration is released on the main thread, it is destroyed in
+// place, with nothing posted to the dispatcher.
+TEST_F(CompositeFilterFactoryLifetimeTest, ReleasedOnMainThreadIsDestroyedInPlace) {
+  Http::FilterFactoryCb callback = createFactoryCallback(1);
+  Http::StreamFilterSharedPtr filter = createFilter(callback);
+  filter->onDestroy();
+  filter.reset();
+  EXPECT_EQ(2, tracking_factory_.live_callbacks_);
+
+  ON_CALL(main_dispatcher_, isThreadSafe()).WillByDefault(testing::Return(true));
+  EXPECT_CALL(main_dispatcher_, post(_)).Times(0);
+  callback = nullptr;
+  EXPECT_EQ(0, tracking_factory_.live_callbacks_);
 }
 
 } // namespace

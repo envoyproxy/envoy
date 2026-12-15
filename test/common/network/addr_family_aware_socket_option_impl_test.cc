@@ -15,10 +15,9 @@ namespace {
 class AddrFamilyAwareSocketOptionImplTest : public SocketOptionTest {
 protected:
   void SetUp() override {
-    EXPECT_CALL(os_sys_calls_, socket)
-        .WillRepeatedly(Invoke([this](int domain, int type, int protocol) {
-          return os_sys_calls_actual_.socket(domain, type, protocol);
-        }));
+    EXPECT_CALL(os_sys_calls_, socket).WillRepeatedly([this](int domain, int type, int protocol) {
+      return os_sys_calls_actual_.socket(domain, type, protocol);
+    });
     EXPECT_CALL(os_sys_calls_, close(_)).Times(testing::AnyNumber());
   }
 };
@@ -72,7 +71,7 @@ TEST_F(AddrFamilyAwareSocketOptionImplTest, DifferentV4AndV6OptionData) {
 
 // We fail to set the option when the underlying setsockopt syscall fails.
 TEST_F(AddrFamilyAwareSocketOptionImplTest, SetOptionFailure) {
-  EXPECT_CALL(socket_, ipVersion).WillRepeatedly(testing::Return(absl::nullopt));
+  EXPECT_CALL(socket_, ipVersion).WillRepeatedly(testing::Return(std::nullopt));
   AddrFamilyAwareSocketOptionImpl socket_option{
       envoy::config::core::v3::SocketOption::STATE_PREBIND,
       ENVOY_MAKE_SOCKET_OPTION_NAME(5, 10),
@@ -203,7 +202,7 @@ TEST_F(AddrFamilyAwareSocketOptionImplTest, GetSocketOptionCannotDetermineVersio
       ENVOY_MAKE_SOCKET_OPTION_NAME(6, 11), 5};
 
   IoHandlePtr io_handle = std::make_unique<IoSocketHandleImpl>();
-  EXPECT_CALL(socket_, ipVersion).WillOnce(testing::Return(absl::nullopt));
+  EXPECT_CALL(socket_, ipVersion).WillOnce(testing::Return(std::nullopt));
   auto result =
       socket_option.getOptionDetails(socket_, envoy::config::core::v3::SocketOption::STATE_PREBIND);
   EXPECT_FALSE(result.has_value());

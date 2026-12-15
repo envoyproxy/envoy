@@ -11,6 +11,13 @@
 #include "source/common/quic/envoy_quic_utils.h"
 #include "source/common/quic/quic_filter_manager_connection_impl.h"
 #include "source/common/quic/quic_network_connectivity_observer_impl.h"
+#include "source/common/quic/scone_state.h"
+#include "source/common/runtime/runtime_features.h"
+#include "source/common/tls/client_context_impl.h"
+
+#include "absl/types/span.h"
+#include "quiche/quic/core/http/http_frames.h"
+#include "quiche/quic/core/quic_bandwidth.h"
 
 namespace Envoy {
 namespace Quic {
@@ -99,6 +106,7 @@ EnvoyQuicClientSession::EnvoyQuicClientSession(
       rtt_cache_(rtt_cache), transport_socket_options_(transport_socket_options),
       transport_socket_factory_(makeOptRefFromPtr(
           dynamic_cast<QuicTransportSocketFactoryBase*>(transport_socket_factory.ptr()))),
+      upstream_transport_socket_factory_(transport_socket_factory),
       session_handles_migration_(migration_helper != nullptr) {
   ENVOY_BUG(migration_helper == nullptr || writer != nullptr,
             "writer must be set if migration helper is set");
@@ -116,6 +124,9 @@ EnvoyQuicClientSession::EnvoyQuicClientSession(
 #ifdef ENVOY_ENABLE_HTTP_DATAGRAMS
   http_datagram_support_ = quic::HttpDatagramSupport::kRfc;
 #endif
+
+  streamInfo().filterState()->setData(SconeStateKey, std::make_shared<SconeState>(),
+                                      StreamInfo::FilterState::LifeSpan::Connection);
 }
 
 EnvoyQuicClientSession::~EnvoyQuicClientSession() {
@@ -126,6 +137,23 @@ EnvoyQuicClientSession::~EnvoyQuicClientSession() {
   }
 }
 
+#ifdef ENVOY_ENABLE_HTTP_DATAGRAMS
+quic::WebTransportHttp3VersionSet
+EnvoyQuicClientSession::LocallySupportedWebTransportVersions() const {
+  if (!Runtime::runtimeFeatureEnabled("envoy.reloadable_features.quic_support_web_transport")) {
+    return {};
+  }
+  return quic::kDefaultSupportedWebTransportVersions;
+}
+void EnvoyQuicClientSession::registerStreamWaitingForSettings(quic::QuicStreamId stream_id) {
+  streams_waiting_for_settings_.insert(stream_id);
+}
+
+void EnvoyQuicClientSession::unregisterStreamWaitingForSettings(quic::QuicStreamId stream_id) {
+  streams_waiting_for_settings_.erase(stream_id);
+}
+#endif
+
 absl::string_view EnvoyQuicClientSession::requestedServerName() const { return server_id().host(); }
 
 void EnvoyQuicClientSession::connect() {
@@ -135,7 +163,9 @@ void EnvoyQuicClientSession::connect() {
           *static_cast<EnvoyQuicClientConnection*>(connection())->connectionSocket(), *this);
   // Start version negotiation and crypto handshake during which the connection may fail if server
   // doesn't support the one and only supported version.
-  CryptoConnect();
+  if (connection()->connected()) {
+    CryptoConnect();
+  }
 }
 
 void EnvoyQuicClientSession::OnConnectionClosed(const quic::QuicConnectionCloseFrame& frame,
@@ -203,13 +233,6 @@ quic::QuicSpdyStream* EnvoyQuicClientSession::CreateIncomingStream(quic::QuicStr
   return nullptr;
 }
 
-quic::QuicSpdyStream*
-EnvoyQuicClientSession::CreateIncomingStream(quic::PendingStream* /*pending*/) {
-  // Envoy doesn't support server push.
-  IS_ENVOY_BUG("unexpectes server push call");
-  return nullptr;
-}
-
 bool EnvoyQuicClientSession::hasDataToWrite() { return HasDataToWrite(); }
 
 const quic::QuicConnection* EnvoyQuicClientSession::quicConnection() const {
@@ -231,6 +254,7 @@ uint64_t EnvoyQuicClientSession::streamsAvailable() {
 
 void EnvoyQuicClientSession::OnTlsHandshakeComplete() {
   quic::QuicSpdyClientSession::OnTlsHandshakeComplete();
+  logTlsHandshake();
 
   // Fake this to make sure we set the connection pool stream limit correctly
   // before use. This may result in OnCanCreateNewOutgoingStream with zero
@@ -241,6 +265,52 @@ void EnvoyQuicClientSession::OnTlsHandshakeComplete() {
       dispatcher_.timeSource());
 
   raiseConnectionEvent(Network::ConnectionEvent::Connected);
+}
+
+void EnvoyQuicClientSession::logTlsHandshake() {
+  if (!upstream_transport_socket_factory_.has_value() ||
+      !Runtime::runtimeFeatureEnabled("envoy.reloadable_features.quic_tls_handshake_stats")) {
+    return;
+  }
+  SSL* ssl = GetCryptoStream()->GetSsl();
+  ASSERT(ssl != nullptr);
+  // The client context of the cluster's transport socket factory is created on the cluster's
+  // stats scope, like the one of a TCP TLS cluster, so the handshake stats land in the same place.
+  // An SDS update since the connection was created may have replaced it, with a null context if
+  // the update found the TLS config not ready.
+  const Ssl::ClientContextSharedPtr context = upstream_transport_socket_factory_->sslCtx();
+  if (context == nullptr) {
+    return;
+  }
+  ASSERT(dynamic_cast<Extensions::TransportSockets::Tls::ClientContextImpl*>(context.get()) !=
+         nullptr);
+  static_cast<const Extensions::TransportSockets::Tls::ClientContextImpl&>(*context).logHandshake(
+      ssl);
+}
+
+bool EnvoyQuicClientSession::OnSettingsFrame(const quic::SettingsFrame& frame,
+                                             absl::Span<const uint64_t> wire_order) {
+  if (!quic::QuicSpdyClientSession::OnSettingsFrame(frame, wire_order)) {
+    // The base implementation may close the connection on invalid settings.
+    return false;
+  }
+#ifdef ENVOY_ENABLE_HTTP_DATAGRAMS
+  // The peer's SETTINGS (carrying WebTransport/HTTP Datagram negotiation) are now known. Write any
+  // WebTransport CONNECT requests whose encodeHeaders() was deferred because QUICHE only creates
+  // the upstream WebTransport session at header-write time and only if WebTransport is already
+  // negotiated. Move the set aside first so a flush that somehow re-registers (it should not, since
+  // settings_received() is now true) cannot mutate what we iterate.
+  absl::flat_hash_set<quic::QuicStreamId> waiting = std::move(streams_waiting_for_settings_);
+  streams_waiting_for_settings_.clear();
+  for (quic::QuicStreamId stream_id : waiting) {
+    // The stream may have been reset/closed while waiting; GetActiveStream() returns nullptr then,
+    // so a stale ID is harmless.
+    if (auto* stream = GetActiveStream(stream_id); stream != nullptr) {
+      static_cast<EnvoyQuicClientStream*>(stream)->flushPendingHeaders();
+    }
+  }
+#endif
+  return true;
 }
 
 std::unique_ptr<quic::QuicCryptoClientStreamBase> EnvoyQuicClientSession::CreateQuicCryptoStream() {
@@ -273,7 +343,7 @@ void EnvoyQuicClientSession::setHttp3Options(
         http3_options_->quic_protocol_options().connection_keepalive(), initial_interval, 0);
     const uint64_t max_interval =
         PROTOBUF_GET_MS_OR_DEFAULT(http3_options_->quic_protocol_options().connection_keepalive(),
-                                   max_interval, quic::kPingTimeoutSecs);
+                                   max_interval, quic::kPingTimeoutSecs * 1000);
     // If the keepalive max_interval is configured to zero, disable the probe completely.
     if (max_interval == 0u) {
       disable_keepalive_ = true;
@@ -295,8 +365,9 @@ bool EnvoyQuicClientSession::ShouldKeepConnectionAlive() const {
 
 void EnvoyQuicClientSession::OnProofVerifyDetailsAvailable(
     const quic::ProofVerifyDetails& verify_details) {
-  if (static_cast<const CertVerifyResult&>(verify_details).isValid()) {
-    quic_ssl_info_->onCertValidated();
+  const auto& cert_verify_result = static_cast<const CertVerifyResult&>(verify_details);
+  if (cert_verify_result.isValid()) {
+    quic_ssl_info_->onCertValidated(cert_verify_result.validatedChain());
   }
 }
 
@@ -331,6 +402,15 @@ void EnvoyQuicClientSession::OnConfigNegotiated() {
     received_ipv4_alternate_server_address_ = config()->ReceivedIPv4AlternateServerAddress();
   }
   quic::QuicSpdyClientSession::OnConfigNegotiated();
+  // QUICHE only notifies when the outgoing stream limit increases, and OnTlsHandshakeComplete()
+  // reports the limit only once the handshake completes. During 0-RTT, a limit of zero resumed
+  // from cached transport parameters would otherwise leave the connection pool with its optimistic
+  // initial capacity and let it create a stream QUICHE cannot open.
+  if (Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.quic_report_zero_stream_limit_before_handshake") &&
+      connection()->connected() && streamsAvailable() == 0) {
+    OnCanCreateNewOutgoingStream(false);
+  }
 }
 
 void EnvoyQuicClientSession::registerNetworkObserver(EnvoyQuicNetworkObserverRegistry& registry) {
@@ -350,6 +430,20 @@ void EnvoyQuicClientSession::StartDraining() {
   if (http_connection_callbacks_ != nullptr) {
     // HTTP/3 GOAWAY doesn't have an error code field.
     http_connection_callbacks_->onGoAway(Http::GoAwayErrorCode::NoError);
+  }
+}
+
+void EnvoyQuicClientSession::OnSconePacket(quic::QuicBandwidth bandwidth) {
+  auto* state = streamInfo().filterState()->getDataMutable<SconeState>(SconeStateKey);
+  if (state) {
+    state->scone_max_kbps = bandwidth.ToKBitsPerSecond();
+    auto now = dispatcher_.timeSource().systemTime();
+    state->timestamp_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+    ENVOY_CONN_LOG(debug, "SCONE update: {} kbps at {} ms", *this, bandwidth.ToKBitsPerSecond(),
+                   state->timestamp_ms.value());
+  } else {
+    IS_ENVOY_BUG("SconeState not found in FilterState");
   }
 }
 

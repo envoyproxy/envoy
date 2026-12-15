@@ -2,19 +2,20 @@
 
 #include "source/extensions/compression/gzip/compressor/config.h"
 
-#include "test/integration/http_integration.h"
+#include "test/integration/http_protocol_integration.h"
 #include "test/mocks/server/factory_context.h"
-#include "test/test_common/simulated_time_system.h"
 #include "test/test_common/utility.h"
 
 #include "gtest/gtest.h"
 
+using testing::Eq;
+using testing::Ge;
 namespace Envoy {
+namespace {
 
-class DecompressorIntegrationTest : public testing::TestWithParam<Network::Address::IpVersion>,
-                                    public HttpIntegrationTest {
+class DecompressorIntegrationTest : public UpstreamDownstreamIntegrationTest {
 public:
-  DecompressorIntegrationTest() : HttpIntegrationTest(Http::CodecType::HTTP2, GetParam()) {
+  DecompressorIntegrationTest() {
     Extensions::Compression::Gzip::Compressor::GzipCompressorLibraryFactory
         compressor_library_factory;
     envoy::extensions::compression::gzip::compressor::v3::Gzip factory_config;
@@ -29,10 +30,13 @@ public:
   void TearDown() override { cleanupUpstreamAndDownstream(); }
 
   void initializeFilter(const std::string& config) {
-    setUpstreamProtocol(Http::CodecType::HTTP2);
-    config_helper_.prependFilter(config);
+    config_helper_.prependFilter(config, testing_downstream_filter_);
     HttpIntegrationTest::initialize();
     codec_client_ = makeHttpConnection(lookupPort("http"));
+  }
+
+  std::string statPrefix() const {
+    return testing_downstream_filter_ ? "http.config_test." : "cluster.cluster_0.";
   }
 
   const std::string default_config{R"EOF(
@@ -45,13 +49,14 @@ public:
             "@type": type.googleapis.com/envoy.extensions.compression.gzip.decompressor.v3.Gzip
     )EOF"};
 
-  Envoy::Compression::Compressor::CompressorPtr request_compressor_{};
-  Envoy::Compression::Compressor::CompressorPtr response_compressor_{};
+  Envoy::Compression::Compressor::CompressorPtr request_compressor_;
+  Envoy::Compression::Compressor::CompressorPtr response_compressor_;
 };
 
-INSTANTIATE_TEST_SUITE_P(IpVersions, DecompressorIntegrationTest,
-                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
-                         TestUtility::ipTestParamsToString);
+INSTANTIATE_TEST_SUITE_P(Protocols, DecompressorIntegrationTest,
+                         testing::ValuesIn(UpstreamDownstreamIntegrationTest::getDefaultTestParams(
+                             {Http::CodecType::HTTP2}, {Http::CodecType::HTTP2})),
+                         UpstreamDownstreamIntegrationTest::testParamsToString);
 
 /**
  * Exercises gzip decompression bidirectionally with default configuration.
@@ -112,16 +117,16 @@ TEST_P(DecompressorIntegrationTest, BidirectionalDecompression) {
                 .getStringView());
 
   // Verify stats
-  test_server_->waitForCounterEq("http.config_test.decompressor.testlib.gzip.request.decompressed",
-                                 1);
-  test_server_->waitForCounterEq(
-      "http.config_test.decompressor.testlib.gzip.request.not_decompressed", 0);
-  test_server_->waitForCounterEq(
-      "http.config_test.decompressor.testlib.gzip.request.total_compressed_bytes",
-      compressed_request_length);
-  test_server_->waitForCounterEq(
-      "http.config_test.decompressor.testlib.gzip.request.total_uncompressed_bytes",
-      uncompressed_request_length);
+  test_server_->waitForCounter(statPrefix() + "decompressor.testlib.gzip.request.decompressed",
+                               Eq(1));
+  test_server_->waitForCounter(statPrefix() + "decompressor.testlib.gzip.request.not_decompressed",
+                               Eq(0));
+  test_server_->waitForCounter(statPrefix() +
+                                   "decompressor.testlib.gzip.request.total_compressed_bytes",
+                               Eq(compressed_request_length));
+  test_server_->waitForCounter(statPrefix() +
+                                   "decompressor.testlib.gzip.request.total_uncompressed_bytes",
+                               Eq(uncompressed_request_length));
 
   // Enable response decompression by setting the Content-Encoding header to gzip.
   upstream_request_->encodeHeaders(
@@ -163,16 +168,16 @@ TEST_P(DecompressorIntegrationTest, BidirectionalDecompression) {
                 .getStringView());
 
   // Verify stats
-  test_server_->waitForCounterEq("http.config_test.decompressor.testlib.gzip.response.decompressed",
-                                 1);
-  test_server_->waitForCounterEq(
-      "http.config_test.decompressor.testlib.gzip.response.not_decompressed", 0);
-  test_server_->waitForCounterEq(
-      "http.config_test.decompressor.testlib.gzip.response.total_compressed_bytes",
-      compressed_response_length);
-  test_server_->waitForCounterEq(
-      "http.config_test.decompressor.testlib.gzip.response.total_uncompressed_bytes",
-      uncompressed_response_length);
+  test_server_->waitForCounter(statPrefix() + "decompressor.testlib.gzip.response.decompressed",
+                               Eq(1));
+  test_server_->waitForCounter(statPrefix() + "decompressor.testlib.gzip.response.not_decompressed",
+                               Eq(0));
+  test_server_->waitForCounter(statPrefix() +
+                                   "decompressor.testlib.gzip.response.total_compressed_bytes",
+                               Eq(compressed_response_length));
+  test_server_->waitForCounter(statPrefix() +
+                                   "decompressor.testlib.gzip.response.total_uncompressed_bytes",
+                               Eq(uncompressed_response_length));
 }
 
 /**
@@ -235,15 +240,15 @@ TEST_P(DecompressorIntegrationTest, BidirectionalDecompressionError) {
                 .getStringView());
 
   // Verify stats. While the stream was decompressed, there should be a decompression failure.
-  test_server_->waitForCounterEq("http.config_test.decompressor.testlib.gzip.request.decompressed",
-                                 1);
-  test_server_->waitForCounterEq(
-      "http.config_test.decompressor.testlib.gzip.request.not_decompressed", 0);
-  test_server_->waitForCounterEq(
-      "http.config_test.decompressor.testlib.gzip.request.total_compressed_bytes",
-      compressed_request_length);
-  test_server_->waitForCounterEq(
-      "http.config_test.decompressor.testlib.gzip.decompressor_library.zlib_data_error", 2);
+  test_server_->waitForCounter(statPrefix() + "decompressor.testlib.gzip.request.decompressed",
+                               Eq(1));
+  test_server_->waitForCounter(statPrefix() + "decompressor.testlib.gzip.request.not_decompressed",
+                               Eq(0));
+  test_server_->waitForCounter(statPrefix() +
+                                   "decompressor.testlib.gzip.request.total_compressed_bytes",
+                               Eq(compressed_request_length));
+  test_server_->waitForCounter(
+      statPrefix() + "decompressor.testlib.gzip.decompressor_library.zlib_data_error", Eq(2));
 
   // Enable response decompression by setting the Content-Encoding header to gzip.
   upstream_request_->encodeHeaders(
@@ -275,21 +280,26 @@ TEST_P(DecompressorIntegrationTest, BidirectionalDecompressionError) {
                 .getStringView());
 
   // Verify stats. While the stream was decompressed, there should be a decompression failure.
-  test_server_->waitForCounterEq("http.config_test.decompressor.testlib.gzip.response.decompressed",
-                                 1);
-  test_server_->waitForCounterEq(
-      "http.config_test.decompressor.testlib.gzip.response.not_decompressed", 0);
-  test_server_->waitForCounterEq(
-      "http.config_test.decompressor.testlib.gzip.response.total_compressed_bytes",
-      compressed_response_length);
-  test_server_->waitForCounterGe(
-      "http.config_test.decompressor.testlib.gzip.decompressor_library.zlib_data_error", 3);
+  test_server_->waitForCounter(statPrefix() + "decompressor.testlib.gzip.response.decompressed",
+                               Eq(1));
+  test_server_->waitForCounter(statPrefix() + "decompressor.testlib.gzip.response.not_decompressed",
+                               Eq(0));
+  test_server_->waitForCounter(statPrefix() +
+                                   "decompressor.testlib.gzip.response.total_compressed_bytes",
+                               Eq(compressed_response_length));
+  test_server_->waitForCounter(
+      statPrefix() + "decompressor.testlib.gzip.decompressor_library.zlib_data_error", Ge(3));
 }
 
 // Buffer the request after it's been decompressed.
 TEST_P(DecompressorIntegrationTest, DecompressAndBuffer) {
 
-  config_helper_.prependFilter("{ name: encoder-decoder-buffer-filter }");
+  config_helper_.prependFilter(R"EOF(
+    name: encoder-decoder-buffer-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.EncoderDecoderBufferFilterConfig
+  )EOF",
+                               testing_downstream_filter_);
 
   config_helper_.prependFilter(R"EOF(
   name: envoy.filters.http.decompressor
@@ -311,7 +321,8 @@ TEST_P(DecompressorIntegrationTest, DecompressAndBuffer) {
         enabled:
           default_value: false
           runtime_key: response_decompressor_enabled
-  )EOF");
+  )EOF",
+                               testing_downstream_filter_);
 
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -343,7 +354,7 @@ TEST_P(DecompressorIntegrationTest, DecompressAndBuffer) {
 
   Stats::Store& stats = test_server_->server().stats();
   Stats::CounterSharedPtr counter = TestUtility::findCounter(
-      stats, "http.config_test.decompressor.gzip_default.gzip.request.decompressed");
+      stats, statPrefix() + "decompressor.gzip_default.gzip.request.decompressed");
   ASSERT_NE(nullptr, counter);
   EXPECT_EQ(1L, counter->value());
 }
@@ -412,17 +423,165 @@ TEST_P(DecompressorIntegrationTest, LimitMaxDecompressOutputSize) {
                 .getStringView());
 
   // Verify stats
-  test_server_->waitForCounterEq("http.config_test.decompressor.testlib.gzip.request.decompressed",
-                                 1);
-  test_server_->waitForCounterEq(
-      "http.config_test.decompressor.testlib.gzip.request.not_decompressed", 0);
-  test_server_->waitForCounterEq(
-      "http.config_test.decompressor.testlib.gzip.request.total_compressed_bytes",
-      compressed_data_length);
-  test_server_->waitForCounterEq(
-      "http.config_test.decompressor.testlib.gzip.request.total_uncompressed_bytes", 4096);
-  test_server_->waitForCounterGe(
-      "http.config_test.decompressor.testlib.gzip.decompressor_library.zlib_data_error", 1);
+  test_server_->waitForCounter(statPrefix() + "decompressor.testlib.gzip.request.decompressed",
+                               Eq(1));
+  test_server_->waitForCounter(statPrefix() + "decompressor.testlib.gzip.request.not_decompressed",
+                               Eq(0));
+  test_server_->waitForCounter(statPrefix() +
+                                   "decompressor.testlib.gzip.request.total_compressed_bytes",
+                               Eq(compressed_data_length));
+  test_server_->waitForCounter(
+      statPrefix() + "decompressor.testlib.gzip.request.total_uncompressed_bytes", Eq(4096));
+  test_server_->waitForCounter(
+      statPrefix() + "decompressor.testlib.gzip.decompressor_library.zlib_data_error", Ge(1));
 }
 
+// Construct a zstd RLE bomb frame (RFC 8878 sec 3.1.1.2.2).
+//
+// Zstd frame layout (RFC 8878):
+//   Magic_Number (4 bytes, LE): 0xFD2FB528
+//   Frame_Header_Descriptor (1 byte): 0x00
+//     - Single_Segment_flag=0 → Window_Descriptor present
+//     - FCS_flag=0 → no Frame_Content_Size
+//   Window_Descriptor (1 byte): encodes window_log
+//     - Exponent = (window_log - 10), Mantissa = 0
+//   Blocks: sequence of RLE blocks
+//     Block_Header (3 bytes LE):
+//       bit 0:    Last_Block
+//       bits 1-2: Block_Type = 01 (RLE_Block)
+//       bits 3-23: Block_Size = repeat count
+//     Block_Content (1 byte): literal to repeat
+std::vector<uint8_t> buildZstdRleBomb(uint32_t target_wire_size = 16384) {
+  constexpr uint32_t kZstdMagic = 0xFD2FB528;
+  constexpr uint32_t kBlockSizeMax = 131072; // 128 KiB per RFC 8878
+  constexpr uint32_t kWindowLog = 17;        // minimum that permits 128KB blocks
+  constexpr uint8_t kLiteral = 0x41;         // 'A'
+
+  std::vector<uint8_t> frame;
+
+  // Magic number (4 bytes, little-endian).
+  frame.push_back(static_cast<uint8_t>(kZstdMagic & 0xFF));
+  frame.push_back(static_cast<uint8_t>((kZstdMagic >> 8) & 0xFF));
+  frame.push_back(static_cast<uint8_t>((kZstdMagic >> 16) & 0xFF));
+  frame.push_back(static_cast<uint8_t>((kZstdMagic >> 24) & 0xFF));
+
+  // Frame_Header_Descriptor: 0x00
+  frame.push_back(0x00);
+
+  // Window_Descriptor: exponent = window_log - 10 = 7, mantissa = 0
+  frame.push_back(static_cast<uint8_t>((kWindowLog - 10) << 3));
+
+  // How many 4-byte RLE blocks fit in the remaining space.
+  const uint32_t header_size = static_cast<uint32_t>(frame.size());
+  const uint32_t n_blocks = (target_wire_size - header_size) / 4;
+
+  for (uint32_t i = 0; i < n_blocks; ++i) {
+    bool last_block = (i == n_blocks - 1);
+    // Block_Header: Last_Block | (Block_Type=RLE << 1) | (Block_Size << 3)
+    uint32_t block_header = (last_block ? 1u : 0u) | (0x01u << 1) | (kBlockSizeMax << 3);
+    frame.push_back(static_cast<uint8_t>(block_header & 0xFF));
+    frame.push_back(static_cast<uint8_t>((block_header >> 8) & 0xFF));
+    frame.push_back(static_cast<uint8_t>((block_header >> 16) & 0xFF));
+    frame.push_back(kLiteral);
+  }
+
+  return frame;
+}
+
+TEST_P(DecompressorIntegrationTest, LimitZstdDecompression) {
+  initializeFilter(R"EOF(
+  name: envoy.filters.http.decompressor
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.decompressor.v3.Decompressor
+    decompressor_library:
+      name: bomb
+      typed_config:
+        "@type": "type.googleapis.com/envoy.extensions.compression.zstd.decompressor.v3.Zstd"
+  )EOF");
+
+  auto encoder_decoder =
+      codec_client_->startRequest(Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                                 {":scheme", "http"},
+                                                                 {":path", "/test/long/url"},
+                                                                 {"content-encoding", "zstd"},
+                                                                 {":authority", "host"}});
+  auto request_encoder = &encoder_decoder.first;
+  auto response = std::move(encoder_decoder.second);
+
+  const std::vector<uint8_t> bomb_bytes = buildZstdRleBomb();
+  Buffer::OwnedImpl bomb(bomb_bytes.data(), bomb_bytes.size());
+  codec_client_->sendData(*request_encoder, bomb, true);
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+
+  const double ratio = static_cast<double>(upstream_request_->bodyLength()) / bomb_bytes.size();
+
+  // MaxInflateRatio is 100; overshoot is at most one chunk (131072 bytes).
+  EXPECT_LT(ratio, 200.0) << "Bomb protection should have limited output. "
+                          << "Wire: " << bomb_bytes.size() << " bytes, "
+                          << "Decompressed: " << upstream_request_->bodyLength() << " bytes.";
+
+  test_server_->waitForCounter(
+      statPrefix() + "decompressor.bomb.zstd.decompressor_library.zstd_generic_error", Ge(1));
+
+  // Complete the stream cleanly.
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
+  ASSERT_TRUE(response->waitForEndStream());
+}
+
+// Upstream filters change the router's request headers in place, and the router does not restore
+// them before a retry. The retried request then carries the original compressed body without
+// content-encoding.
+TEST_P(DecompressorIntegrationTest, RequestDecompressionOnRetry) {
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        auto* retry_policy = hcm.mutable_route_config()
+                                 ->mutable_virtual_hosts(0)
+                                 ->mutable_routes(0)
+                                 ->mutable_route()
+                                 ->mutable_retry_policy();
+        retry_policy->set_retry_on("5xx");
+        retry_policy->mutable_num_retries()->set_value(1);
+      });
+  initializeFilter(default_config);
+
+  Buffer::OwnedImpl request_data;
+  TestUtility::feedBufferWithRandomCharacters(request_data, 8192);
+  const uint64_t uncompressed_request_length = request_data.length();
+  request_compressor_->compress(request_data, Envoy::Compression::Compressor::State::Finish);
+  const std::string compressed_request = request_data.toString();
+
+  auto response = codec_client_->makeRequestWithBody(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":scheme", "http"},
+                                     {":path", "/test/long/url"},
+                                     {":authority", "host"},
+                                     {"content-encoding", "gzip"}},
+      compressed_request);
+
+  waitForNextUpstreamRequest();
+  EXPECT_TRUE(upstream_request_->headers().get(Http::LowerCaseString("content-encoding")).empty());
+  EXPECT_EQ(uncompressed_request_length, upstream_request_->bodyLength());
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "503"}}, true);
+
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  EXPECT_TRUE(upstream_request_->headers().get(Http::LowerCaseString("content-encoding")).empty());
+  if (testing_downstream_filter_) {
+    EXPECT_EQ(uncompressed_request_length, upstream_request_->bodyLength());
+  } else {
+    // TODO(botengyao): expect the decompressed body once the router restores the request headers
+    // before a retry.
+    EXPECT_EQ(compressed_request, upstream_request_->body().toString());
+  }
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+}
+
+} // namespace
 } // namespace Envoy

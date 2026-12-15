@@ -10,6 +10,7 @@
 #include "test/test_common/utility.h"
 
 #include "contrib/golang/filters/http/source/golang_filter.h"
+#include "contrib/golang/filters/http/test/golang_test_filters.pb.h"
 #include "gtest/gtest.h"
 
 namespace Envoy {
@@ -65,10 +66,11 @@ public:
 };
 
 class RetrieveDynamicMetadataFilterConfig
-    : public Extensions::HttpFilters::Common::EmptyHttpFilterConfig {
+    : public Extensions::HttpFilters::Common::UniqueEmptyHttpFilterConfig<
+          contrib::golang::filters::http::test::RetrieveDynamicMetadataFilterConfig> {
 public:
   RetrieveDynamicMetadataFilterConfig()
-      : Extensions::HttpFilters::Common::EmptyHttpFilterConfig("validate-dynamic-metadata") {}
+      : UniqueEmptyHttpFilterConfig("validate-dynamic-metadata") {}
 
   absl::StatusOr<Http::FilterFactoryCb>
   createFilter(const std::string&, Server::Configuration::FactoryContext&) override {
@@ -121,6 +123,12 @@ typed_config:
 
   void initializeBasicFilter(const std::string& so_id, const std::string& domain = "*",
                              bool with_injected_metadata_validator = false) {
+    configureBasicFilter(so_id, domain, with_injected_metadata_validator);
+    initialize();
+  }
+
+  void configureBasicFilter(const std::string& so_id, const std::string& domain = "*",
+                            bool with_injected_metadata_validator = false) {
     const auto yaml_fmt = R"EOF(
 name: golang
 typed_config:
@@ -138,7 +146,11 @@ typed_config:
     auto yaml_string = absl::StrFormat(yaml_fmt, so_id, genSoPath(), so_id);
     config_helper_.prependFilter(yaml_string);
     if (with_injected_metadata_validator) {
-      config_helper_.prependFilter("{ name: validate-dynamic-metadata }");
+      config_helper_.prependFilter(R"EOF(
+        name: validate-dynamic-metadata
+        typed_config:
+          "@type": type.googleapis.com/contrib.golang.filters.http.test.RetrieveDynamicMetadataFilterConfig
+      )EOF");
     }
 
     config_helper_.skipPortUsageValidation();
@@ -174,7 +186,6 @@ typed_config:
         });
     config_helper_.addConfigModifier(setEnableDownstreamTrailersHttp1());
     config_helper_.addConfigModifier(setEnableUpstreamTrailersHttp1());
-    initialize();
   }
 
   void initializeRouteConfig(const std::string& so_id) {
@@ -869,8 +880,7 @@ typed_config:
 
   void testUpstreamOverrideHost(const std::string expected_status_code,
                                 const std::string expected_upstream_host, std::string path,
-                                bool bad_host = false, const std::string add_endpoint = "",
-                                bool retry = false) {
+                                const std::string add_endpoint = "", bool retry = false) {
     if (retry) {
       config_helper_.addConfigModifier(
           [](envoy::extensions::filters::network::http_connection_manager::v3::
@@ -886,7 +896,7 @@ typed_config:
           });
     }
 
-    if (add_endpoint != "") {
+    if (!add_endpoint.empty()) {
       config_helper_.addConfigModifier(
           [add_endpoint](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
             auto* cluster_0 = bootstrap.mutable_static_resources()->mutable_clusters()->Mutable(0);
@@ -908,23 +918,17 @@ typed_config:
     Http::TestRequestHeaderMapImpl request_headers{
         {":method", "POST"}, {":path", path}, {":scheme", "http"}, {":authority", "test.com"}};
 
-    auto encoder_decoder = codec_client_->startRequest(request_headers);
-    Http::RequestEncoder& request_encoder = encoder_decoder.first;
-    auto response = std::move(encoder_decoder.second);
-
-    if (!bad_host) {
-      codec_client_->sendData(request_encoder, "helloworld", true);
-      if (expected_status_code == "200") {
-        waitForNextUpstreamRequest(0, std::chrono::milliseconds(100000));
-        Http::TestResponseHeaderMapImpl response_headers{{":status", "200"}};
-        upstream_request_->encodeHeaders(response_headers, true);
-      }
+    auto response = codec_client_->makeRequestWithBody(request_headers, "helloworld", true);
+    if (expected_status_code == "200") {
+      waitForNextUpstreamRequest(0, std::chrono::milliseconds(100000));
+      Http::TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+      upstream_request_->encodeHeaders(response_headers, true);
     }
 
     ASSERT_TRUE(response->waitForEndStream(std::chrono::milliseconds(100000)));
 
     EXPECT_EQ(expected_status_code, response->headers().getStatusValue());
-    if (expected_upstream_host != "") {
+    if (!expected_upstream_host.empty()) {
       EXPECT_TRUE(absl::StrContains(getHeader(response->headers(), "rsp-upstream-host"),
                                     expected_upstream_host));
     }
@@ -964,7 +968,8 @@ typed_config:
     Network::Address::InstanceConstSharedPtr address =
         Ssl::getSslAddress(version_, lookupPort("http"));
     auto client_transport_socket_factory_ptr = Ssl::createClientSslTransportSocketFactory(
-        Ssl::ClientSslTransportOptions(), *ssl_context_manager_, *api_);
+        Ssl::ClientSslTransportOptions(), *ssl_context_manager_, *api_,
+        &server_factory_context_.serverScope());
     return dispatcher_->createClientConnection(
         address, Network::Address::InstanceConstSharedPtr(),
         client_transport_socket_factory_ptr->createTransportSocket({}, nullptr), nullptr, nullptr);
@@ -1283,6 +1288,50 @@ TEST_P(GolangIntegrationTest, AccessLog) {
   cleanup();
 }
 
+// A filter before the Go filter sends a local reply, so the Go filter never sees decodeHeaders.
+// OnLog must still get the request headers.
+TEST_P(GolangIntegrationTest, AccessLogAfterEarlierFilterLocalReply) {
+  configureBasicFilter(ACCESSLOG, "test.com");
+  config_helper_.prependFilter(R"EOF(
+name: envoy.filters.http.lua
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+  default_source_code:
+    inline_string: |
+        function envoy_on_request(handle)
+          if handle:headers():get("x-reject") ~= nil then
+            handle:respond({[":status"] = "403"}, "rejected")
+          end
+        end
+)EOF");
+  initialize();
+
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  Http::TestRequestHeaderMapImpl rejected_headers{
+      {":method", "GET"},         {":path", "/test"}, {":scheme", "http"},
+      {":authority", "test.com"}, {"Referer", "r"},   {"x-reject", "1"},
+  };
+  auto response = codec_client_->makeHeaderOnlyRequest(rejected_headers);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("403", response->headers().getStatusValue());
+  codec_client_->close();
+
+  // use the second request to get the logged data
+  Http::TestRequestHeaderMapImpl request_headers{
+      {":method", "GET"},         {":path", "/test"}, {":scheme", "http"},
+      {":authority", "test.com"}, {"Referer", "r"},
+  };
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  response = sendRequestAndWaitForResponse(request_headers, 0, default_response_headers_, 0);
+
+  EXPECT_TRUE(upstream_request_->complete());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("403", getHeader(upstream_request_->headers(), "respCode"));
+  EXPECT_EQ("true", getHeader(upstream_request_->headers(), "canRunAsyncly"));
+
+  cleanup();
+}
+
 TEST_P(GolangIntegrationTest, AccessLogDownstreamStart) {
   config_helper_.addConfigModifier(
       [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
@@ -1389,6 +1438,13 @@ TEST_P(GolangIntegrationTest, DataBuffer_DecodeData) { testBasic("/test?databuff
 // buffer all data in decode data phase with async mode.
 TEST_P(GolangIntegrationTest, Async_DataBuffer_DecodeData) {
   testBasic("/test?async=1&databuffer=decode-data");
+}
+
+// Only DecodeData is async, and it sleeps so that the trailers arrive before it returns
+// StopAndBuffer. The trailers are then handled synchronously, and the buffered data must still be
+// forwarded before them.
+TEST_P(GolangIntegrationTest, AsyncData_DataBuffer_DecodeData_SyncTrailers) {
+  testBasic("/test?async_data=1&data_sleep=1&databuffer=decode-data");
 }
 
 // Go send local reply in decode header phase.
@@ -2008,7 +2064,7 @@ TEST_P(GolangIntegrationTest, SetUpstreamOverrideHost) {
 
 // Set a non-IP host, C++ side will return error and not route to cluster.
 TEST_P(GolangIntegrationTest, SetUpstreamOverrideHost_BadHost) {
-  testUpstreamOverrideHost("403", "", "/test?upstreamOverrideHost=badhost", true);
+  testUpstreamOverrideHost("403", "", "/test?upstreamOverrideHost=badhost");
 }
 
 // Set an unavailable host, and the host is not in the cluster, will req the valid host in the
@@ -2018,7 +2074,7 @@ TEST_P(GolangIntegrationTest, SetUpstreamOverrideHost_InvalidHost_NotFound) {
       GetParam() == Network::Address::IpVersion::v4 ? "127.0.0.1" : "[::1]";
   const std::string url_host =
       GetParam() == Network::Address::IpVersion::v4 ? "200.0.0.1:8080" : "[::2]:8080";
-  testUpstreamOverrideHost("200", expected_host, "/test?upstreamOverrideHost=" + url_host, false);
+  testUpstreamOverrideHost("200", expected_host, "/test?upstreamOverrideHost=" + url_host);
 }
 
 // Set an unavailable host, and the host is in the cluster, but not available(can not connect to the
@@ -2030,8 +2086,7 @@ TEST_P(GolangIntegrationTest, SetUpstreamOverrideHost_InvalidHost_Unavaliable) {
       GetParam() == Network::Address::IpVersion::v4 ? "200.0.0.1" : "::2";
   const std::string url_host =
       GetParam() == Network::Address::IpVersion::v4 ? "200.0.0.1:8080" : "[::2]:8080";
-  testUpstreamOverrideHost("503", "", "/test?upstreamOverrideHost=" + url_host, false,
-                           add_endpoint);
+  testUpstreamOverrideHost("503", "", "/test?upstreamOverrideHost=" + url_host, add_endpoint);
 }
 
 // Set an unavailable host, and the host is in the cluster, but not available(can not connect to the
@@ -2044,7 +2099,7 @@ TEST_P(GolangIntegrationTest, SetUpstreamOverrideHost_InvalidHost_Unavaliable_Re
       GetParam() == Network::Address::IpVersion::v4 ? "200.0.0.1" : "::2";
   const std::string url_host =
       GetParam() == Network::Address::IpVersion::v4 ? "200.0.0.1:8080" : "[::2]:8080";
-  testUpstreamOverrideHost("200", expected_host, "/test?upstreamOverrideHost=" + url_host, false,
+  testUpstreamOverrideHost("200", expected_host, "/test?upstreamOverrideHost=" + url_host,
                            add_endpoint, true);
 }
 
@@ -2060,7 +2115,7 @@ TEST_P(GolangIntegrationTest, SetUpstreamOverrideHost_InvalidHost_Strict) {
 
   testUpstreamOverrideHost(
       "503", "", "/test?upstreamOverrideHost=" + url_host + "&upstreamOverrideHostStrict=true",
-      false, add_endpoint);
+      add_endpoint);
 }
 
 // Set an unavailable host with strict mode, and the host is not in the cluster, will req the
@@ -2072,8 +2127,19 @@ TEST_P(GolangIntegrationTest, SetUpstreamOverrideHost_InvalidHost_Strict_NotFoun
       GetParam() == Network::Address::IpVersion::v4 ? "200.0.0.1:8080" : "[::2]:8080";
 
   testUpstreamOverrideHost(
-      "503", "", "/test?upstreamOverrideHost=" + url_host + "&upstreamOverrideHostStrict=true",
-      false);
+      "503", "", "/test?upstreamOverrideHost=" + url_host + "&upstreamOverrideHostStrict=true");
+}
+
+// Same as SetUpstreamOverrideHost_InvalidHost_Strict_NotFound, but called from a goroutine so the
+// override is applied through the dispatcher post. Without strict mode the request would fall back
+// to a valid host and return 200.
+TEST_P(GolangIntegrationTest, SetUpstreamOverrideHost_InvalidHost_Strict_NotFound_Async) {
+  const std::string url_host =
+      GetParam() == Network::Address::IpVersion::v4 ? "200.0.0.1:8080" : "[::2]:8080";
+
+  testUpstreamOverrideHost("503", "",
+                           "/test?upstreamOverrideHost=" + url_host +
+                               "&upstreamOverrideHostStrict=true&async=1");
 }
 
 // Set an unavailable host with strict mode and retry, and the host is in the cluster.
@@ -2089,7 +2155,7 @@ TEST_P(GolangIntegrationTest, SetUpstreamOverrideHost_InvalidHost_Strict_Retry) 
   testUpstreamOverrideHost("200", expected_host,
                            "/test?upstreamOverrideHost=" + url_host +
                                "&upstreamOverrideHostStrict=true",
-                           false, add_endpoint, true);
+                           add_endpoint, true);
 }
 
 // Set an unavailable host with strict mode and retry, and the host is not in the cluster, will req
@@ -2100,8 +2166,8 @@ TEST_P(GolangIntegrationTest, SetUpstreamOverrideHost_InvalidHost_Strict_NotFoun
   const std::string url_host =
       GetParam() == Network::Address::IpVersion::v4 ? "200.0.0.1:8080" : "[::2]:8080";
   testUpstreamOverrideHost(
-      "503", "", "/test?upstreamOverrideHost=" + url_host + "&upstreamOverrideHostStrict=true",
-      false, "", true);
+      "503", "", "/test?upstreamOverrideHost=" + url_host + "&upstreamOverrideHostStrict=true", "",
+      true);
 }
 
 // Test DrainConnectionUponCompletion triggers connection draining for HTTP/1.1.

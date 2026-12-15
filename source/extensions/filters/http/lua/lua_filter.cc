@@ -13,12 +13,17 @@
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/assert.h"
 #include "source/common/common/enum_to_int.h"
+#include "source/common/common/hex.h"
+#include "source/common/common/thread.h"
 #include "source/common/config/datasource.h"
 #include "source/common/crypto/crypto_impl.h"
 #include "source/common/crypto/utility.h"
 #include "source/common/http/message_impl.h"
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/strings/escaping.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -28,48 +33,54 @@ namespace Lua {
 namespace {
 
 using OptionHandler =
-    std::function<void(lua_State* state, StreamHandleWrapper::HttpCallOptions& options)>;
+    std::function<absl::Status(lua_State* state, StreamHandleWrapper::HttpCallOptions& options)>;
 using OptionHandlers = std::map<absl::string_view, OptionHandler>;
 
 const OptionHandlers& optionHandlers() {
-  CONSTRUCT_ON_FIRST_USE(OptionHandlers,
-                         {
-                             {"asynchronous",
-                              [](lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
-                                // Handle the case when the table has: {["asynchronous"] =
-                                // <boolean>} entry.
-                                options.is_async_request_ = lua_toboolean(state, -1);
-                              }},
-                             {"timeout_ms",
-                              [](lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
-                                // Handle the case when the table has: {["timeout_ms"] = <int>}
-                                // entry.
-                                const int timeout_ms = luaL_checkint(state, -1);
-                                if (timeout_ms < 0) {
-                                  luaL_error(state, "http call timeout must be >= 0");
-                                } else {
-                                  options.request_options_.setTimeout(
-                                      std::chrono::milliseconds(timeout_ms));
-                                }
-                              }},
-                             {"trace_sampled",
-                              [](lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
-                                const bool sampled = lua_toboolean(state, -1);
-                                options.request_options_.setSampled(sampled);
-                              }},
-                             {"return_duplicate_headers",
-                              [](lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
-                                // Handle the case when the table has: {["return_duplicate_headers"]
-                                // = <boolean>} entry.
-                                options.return_duplicate_headers_ = lua_toboolean(state, -1);
-                              }},
-                             {"send_xff",
-                              [](lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
-                                // Handle the case when the table has: {["send_xff"] =
-                                // <boolean>} entry.
-                                options.request_options_.setSendXff(lua_toboolean(state, -1));
-                              }},
-                         });
+  CONSTRUCT_ON_FIRST_USE(
+      OptionHandlers,
+      {
+          {"asynchronous",
+           [](lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
+             // Handle the case when the table has: {["asynchronous"] =
+             // <boolean>} entry.
+             options.is_async_request_ = lua_toboolean(state, -1);
+             return absl::OkStatus();
+           }},
+          {"timeout_ms",
+           [](lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
+             // Handle the case when the table has: {["timeout_ms"] = <int>}
+             // entry.
+             auto timeout_ms =
+                 Filters::Common::Lua::integerOrError(state, -1, "'timeout_ms' option");
+             RETURN_IF_NOT_OK_REF(timeout_ms.status());
+             if (*timeout_ms < 0) {
+               return absl::InvalidArgumentError("http call timeout must be >= 0");
+             }
+             options.request_options_.setTimeout(std::chrono::milliseconds(*timeout_ms));
+             return absl::OkStatus();
+           }},
+          {"trace_sampled",
+           [](lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
+             const bool sampled = lua_toboolean(state, -1);
+             options.request_options_.setSampled(sampled);
+             return absl::OkStatus();
+           }},
+          {"return_duplicate_headers",
+           [](lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
+             // Handle the case when the table has: {["return_duplicate_headers"]
+             // = <boolean>} entry.
+             options.return_duplicate_headers_ = lua_toboolean(state, -1);
+             return absl::OkStatus();
+           }},
+          {"send_xff",
+           [](lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
+             // Handle the case when the table has: {["send_xff"] =
+             // <boolean>} entry.
+             options.request_options_.setSendXff(lua_toboolean(state, -1));
+             return absl::OkStatus();
+           }},
+      });
 }
 
 constexpr int AsyncFlagIndex = 6;
@@ -81,38 +92,45 @@ struct HttpResponseCodeDetailValues {
 using HttpResponseCodeDetails = ConstSingleton<HttpResponseCodeDetailValues>;
 
 // Parse http call options by inspecting the provided table.
-void parseOptionsFromTable(lua_State* state, int index,
-                           StreamHandleWrapper::HttpCallOptions& options) {
+absl::Status parseOptionsFromTable(lua_State* state, int index,
+                                   StreamHandleWrapper::HttpCallOptions& options) {
   const auto& handlers = optionHandlers();
 
   lua_pushnil(state);
   while (lua_next(state, index) != 0) {
     // Uses 'key' (at index -2) and 'value' (at index -1). We only care for string keys.
-    size_t key_length = 0;
-    const char* key = luaL_checklstring(state, -2, &key_length);
-    if (key == nullptr) {
-      continue;
-    }
+    auto key = Filters::Common::Lua::stringOrError(state, -2, "httpCall() options key");
+    RETURN_IF_NOT_OK_REF(key.status());
 
-    auto iter = handlers.find(absl::string_view(key, key_length));
-    if (iter != handlers.end()) {
-      iter->second(state, options);
-    } else {
-      luaL_error(state, "\"%s\" is not valid key for httpCall() options", key);
+    auto iter = handlers.find(*key);
+    if (iter == handlers.end()) {
+      // Build the message before popping: `key` points into the Lua string still on the stack.
+      absl::Status status = absl::InvalidArgumentError(
+          absl::StrCat("\"", *key, "\" is not valid key for httpCall() options"));
+      lua_pop(state, 2);
+      return status;
     }
+    RETURN_IF_NOT_OK(iter->second(state, options));
 
     // Pop value of key/value pair.
     lua_pop(state, 1);
   }
+
+  return absl::OkStatus();
 }
 
-const Protobuf::Struct& getMetadata(Http::StreamFilterCallbacks* callbacks) {
-  if (callbacks->route() == nullptr) {
+const Protobuf::Struct& getMetadata(Http::StreamFilterCallbacks* callbacks, absl::string_view ns) {
+  if (!callbacks->route()) {
     return Protobuf::Struct::default_instance();
   }
   const auto& metadata = callbacks->route()->metadata();
 
-  {
+  if (!ns.empty()) {
+    auto filter_it = metadata.filter_metadata().find(ns);
+    if (filter_it != metadata.filter_metadata().end()) {
+      return filter_it->second;
+    }
+  } else {
     auto filter_it = metadata.filter_metadata().find(callbacks->filterConfigName());
     if (filter_it != metadata.filter_metadata().end()) {
       return filter_it->second;
@@ -133,70 +151,183 @@ NoopCallbacks& noopCallbacks() {
   return *callbacks;
 }
 
-void buildHeadersFromTable(Http::HeaderMap& headers, lua_State* state, int table_index) {
-  // Build a header map to make the request. We iterate through the provided table to do this and
-  // check that we are getting strings.
+// Build a header map from the provided table. The entries are read with the non-raising helpers
+// rather than the arg readers: `headers` and the caller's message are alive for the whole
+// traversal, and raising the Lua error here would unwind past them. See DECLARE_LUA_FUNCTION_EX().
+absl::Status buildHeadersFromTable(Http::HeaderMap& headers, lua_State* state, int table_index) {
   lua_pushnil(state);
   while (lua_next(state, table_index) != 0) {
     // Uses 'key' (at index -2) and 'value' (at index -1).
-    const char* key = luaL_checkstring(state, -2);
-    const Http::LowerCaseString lower_key(key);
+    auto key = Filters::Common::Lua::stringOrError(state, -2, "header key");
+    RETURN_IF_NOT_OK_REF(key.status());
+    const Http::LowerCaseString lower_key{*key};
     // Check if the current value is a table, we iterate through the table and add each element of
     // it as a header entry value for the current key.
     if (lua_istable(state, -1)) {
       lua_pushnil(state);
       while (lua_next(state, -2) != 0) {
-        const char* value = luaL_checkstring(state, -1);
-        headers.addCopy(lower_key, value);
+        auto value = Filters::Common::Lua::coercibleStringOrError(state, -1, "header value");
+        RETURN_IF_NOT_OK_REF(value.status());
+        headers.addCopy(lower_key, *value);
         lua_pop(state, 1);
       }
     } else {
-      const char* value = luaL_checkstring(state, -1);
-      headers.addCopy(lower_key, value);
+      auto value = Filters::Common::Lua::coercibleStringOrError(state, -1, "header value");
+      RETURN_IF_NOT_OK_REF(value.status());
+      headers.addCopy(lower_key, *value);
     }
     // Removes 'value'; keeps 'key' for next iteration. This is the input for lua_next() so that
     // it can push the next key/value pair onto the stack.
     lua_pop(state, 1);
   }
+
+  return absl::OkStatus();
 }
 
-Http::AsyncClient::Request* makeHttpCall(lua_State* state, Filter& filter,
-                                         const Http::AsyncClient::RequestOptions& options,
-                                         Http::AsyncClient::Callbacks& callbacks) {
-  const std::string cluster = luaL_checkstring(state, 2);
-  luaL_checktype(state, 3, LUA_TTABLE);
+absl::StatusOr<Http::AsyncClient::Request*>
+makeHttpCall(lua_State* state, Filter& filter, const Http::AsyncClient::RequestOptions& options,
+             Http::AsyncClient::Callbacks& callbacks) {
+  const absl::StatusOr<absl::string_view> cluster =
+      Filters::Common::Lua::checkStringOrError(state, 2, "httpCall");
+  RETURN_IF_NOT_OK_REF(cluster.status());
+  RETURN_IF_NOT_OK(Filters::Common::Lua::checkTypeOrError(state, 3, LUA_TTABLE, "httpCall"));
+  const absl::StatusOr<std::optional<absl::string_view>> body =
+      Filters::Common::Lua::optStringOrError(state, 4, "httpCall");
+  RETURN_IF_NOT_OK_REF(body.status());
 
-  const auto thread_local_cluster = filter.clusterManager().getThreadLocalCluster(cluster);
+  const auto thread_local_cluster = filter.clusterManager().getThreadLocalCluster(*cluster);
   if (thread_local_cluster == nullptr) {
-    luaL_error(state, "http call cluster invalid. Must be configured");
-    return nullptr;
+    return absl::InvalidArgumentError("http call cluster invalid. Must be configured");
   }
 
   auto headers = Http::RequestHeaderMapImpl::create();
-  buildHeadersFromTable(*headers, state, 3);
+  RETURN_IF_NOT_OK(buildHeadersFromTable(*headers, state, 3));
   Http::RequestMessagePtr message(new Http::RequestMessageImpl(std::move(headers)));
 
   // Check that we were provided certain headers.
   if (message->headers().Path() == nullptr || message->headers().Method() == nullptr ||
       message->headers().Host() == nullptr) {
-    luaL_error(state, "http call headers must include ':path', ':method', and ':authority'");
-    return nullptr;
+    // `message` is destroyed here by the normal return path rather than by the unwinder.
+    return absl::InvalidArgumentError(
+        "http call headers must include ':path', ':method', and ':authority'");
   }
 
-  size_t body_size;
-  const char* body = luaL_optlstring(state, 4, nullptr, &body_size);
-  if (body != nullptr) {
-    message->body().add(body, body_size);
-    message->headers().setContentLength(body_size);
+  if (body->has_value()) {
+    message->body().add(**body);
+    message->headers().setContentLength((*body)->size());
   }
 
   return thread_local_cluster->httpAsyncClient().send(std::move(message), callbacks, options);
 }
 
+// Joins configured search patterns into the ';'-separated form Lua's package.path uses.
+Filters::Common::Lua::PackagePaths
+packagePaths(const Protobuf::RepeatedPtrField<std::string>& paths,
+             const Protobuf::RepeatedPtrField<std::string>& cpaths) {
+  return {absl::StrJoin(paths, ";"), absl::StrJoin(cpaths, ";")};
+}
+
+// Looks up (creating if necessary) the process-wide `lua.lua_vm_count` gauge directly on the
+// given server root scope. Both the filter-config-level and route-level VM setups call this same
+// helper against the server root scope so the stat name is always identical, regardless of
+// listener/route stat prefixes.
+Stats::Gauge& lookupLuaVmCountGauge(Stats::Scope& server_scope) {
+  Stats::StatNameManagedStorage stat_name("lua.lua_vm_count", server_scope.symbolTable());
+  return server_scope.gaugeFromStatName(stat_name.statName(), Stats::Gauge::ImportMode::Accumulate);
+}
+
 } // namespace
 
-PerLuaCodeSetup::PerLuaCodeSetup(const std::string& lua_code, ThreadLocal::SlotAllocator& tls)
-    : lua_state_(lua_code, tls) {
+SINGLETON_MANAGER_REGISTRATION(lua_shared_http_filter_code_setups);
+
+namespace {
+
+// Identifies a shareable VM setup. The digest covers the package search paths as well as the
+// code, because two configurations that agree on an id and on a script but disagree on where
+// `require` looks for modules do not describe equivalent VMs and must not share one. Each part
+// is length-prefixed so that no two distinct inputs produce the same string to digest.
+std::string sharedVmKey(absl::string_view shared_vm_id, absl::string_view lua_code,
+                        const Filters::Common::Lua::PackagePaths& package_paths) {
+  const std::string digest_input =
+      absl::StrCat(lua_code.size(), ":", lua_code, package_paths.path.size(), ":",
+                   package_paths.path, package_paths.cpath.size(), ":", package_paths.cpath);
+  // The digest is a fixed-length hex string at the end of the key, so an id that happens to
+  // contain the separator cannot be mistaken for a different id with a different digest.
+  return absl::StrCat(
+      shared_vm_id, "/",
+      Hex::encode(Envoy::Common::Crypto::UtilitySingleton::get().getSha256Digest(digest_input)));
+}
+
+SharedLuaCodeSetupRegistrySharedPtr sharedCodeSetupRegistry(Singleton::Manager& singleton_manager) {
+  return singleton_manager.getTyped<SharedLuaCodeSetupRegistry>(
+      SINGLETON_MANAGER_REGISTERED_NAME(lua_shared_http_filter_code_setups),
+      [] { return std::make_shared<SharedLuaCodeSetupRegistry>(); });
+}
+
+// Builds the VM setup for one configured script, reusing an already built one when the
+// configuration opted into sharing. `registry` is null when it did not, which keeps the
+// original behavior of one dedicated set of VMs per configured script.
+PerLuaCodeSetupSharedPtr
+createPerLuaCodeSetup(const SharedLuaCodeSetupRegistrySharedPtr& registry,
+                      absl::string_view shared_vm_id, const std::string& lua_code,
+                      const Filters::Common::Lua::PackagePaths& package_paths,
+                      ThreadLocal::SlotAllocator& tls, Stats::Gauge& vm_count_gauge,
+                      uint32_t concurrency, absl::Status& creation_status) {
+  if (registry == nullptr) {
+    return std::make_shared<PerLuaCodeSetup>(lua_code, package_paths, tls, vm_count_gauge,
+                                             concurrency, creation_status);
+  }
+  return registry->getOrCreate(shared_vm_id, lua_code, package_paths, tls, vm_count_gauge,
+                               concurrency, creation_status);
+}
+
+} // namespace
+
+PerLuaCodeSetupSharedPtr SharedLuaCodeSetupRegistry::getOrCreate(
+    absl::string_view shared_vm_id, const std::string& lua_code,
+    const Filters::Common::Lua::PackagePaths& package_paths, ThreadLocal::SlotAllocator& tls,
+    Stats::Gauge& vm_count_gauge, uint32_t concurrency, absl::Status& creation_status) {
+  // Filter and route configurations are only ever built on the main thread, so the map needs no
+  // lock. Nothing touches it when a setup is released, which is what makes that safe: a setup
+  // whose last owner goes away on a worker thread just leaves an expired entry behind.
+  ASSERT_IS_MAIN_OR_TEST_THREAD();
+
+  const std::string key = sharedVmKey(shared_vm_id, lua_code, package_paths);
+  const auto it = setups_.find(key);
+  if (it != setups_.end()) {
+    if (PerLuaCodeSetupSharedPtr setup = it->second.lock()) {
+      ENVOY_LOG(debug, "reusing shared Lua VM for shared_vm_id '{}'", shared_vm_id);
+      return setup;
+    }
+  }
+
+  PerLuaCodeSetupSharedPtr setup = std::make_shared<PerLuaCodeSetup>(
+      lua_code, package_paths, tls, vm_count_gauge, concurrency, creation_status);
+  if (!creation_status.ok()) {
+    // A script that does not parse is rejected for this configuration; it must not be handed to
+    // the next one that asks for the same id.
+    return nullptr;
+  }
+
+  // Drop the entries whose last user has gone away, so that a server churning through scripts
+  // over its lifetime does not accumulate dead keys.
+  absl::erase_if(setups_, [](const auto& entry) { return entry.second.expired(); });
+  setups_[key] = setup;
+  ENVOY_LOG(debug, "created shared Lua VM for shared_vm_id '{}'", shared_vm_id);
+  return setup;
+}
+
+PerLuaCodeSetup::PerLuaCodeSetup(const std::string& lua_code,
+                                 const Filters::Common::Lua::PackagePaths& package_paths,
+                                 ThreadLocal::SlotAllocator& tls, Stats::Gauge& vm_count_gauge,
+                                 uint32_t concurrency, absl::Status& creation_status)
+    : lua_state_(lua_code, package_paths, tls, creation_status), vm_count_gauge_(vm_count_gauge),
+      vm_count_delta_(concurrency + 1) {
+  // Account for this VM up-front so the count stays balanced with the destructor's sub() even if
+  // construction stops early below.
+  vm_count_gauge_.add(vm_count_delta_);
+  RETURN_ONLY_IF_NOT_OK_REF(creation_status);
+
   lua_state_.registerType<Filters::Common::Lua::BufferWrapper>();
   lua_state_.registerType<Filters::Common::Lua::MetadataMapWrapper>();
   lua_state_.registerType<Filters::Common::Lua::MetadataMapIterator>();
@@ -216,14 +347,22 @@ PerLuaCodeSetup::PerLuaCodeSetup(const std::string& lua_code, ThreadLocal::SlotA
   lua_state_.registerType<ConnectionDynamicMetadataMapIterator>();
   lua_state_.registerType<VirtualHostWrapper>();
   lua_state_.registerType<RouteWrapper>();
+  lua_state_.registerType<CounterWrapper>();
+  lua_state_.registerType<GaugeWrapper>();
+  lua_state_.registerType<HistogramWrapper>();
+  lua_state_.registerType<StatsScopeWrapper>();
 
   const Filters::Common::Lua::InitializerList initializers(
       // EnvoyTimestampResolution "enum".
       {
           [](lua_State* state) {
             lua_newtable(state);
-            { LUA_ENUM(state, MILLISECOND, Timestamp::Resolution::Millisecond); }
-            { LUA_ENUM(state, MICROSECOND, Timestamp::Resolution::Microsecond); }
+            {
+              LUA_ENUM(state, MILLISECOND, Timestamp::Resolution::Millisecond);
+            }
+            {
+              LUA_ENUM(state, MICROSECOND, Timestamp::Resolution::Microsecond);
+            }
             lua_setglobal(state, "EnvoyTimestampResolution");
           },
           // Add more initializers here.
@@ -240,21 +379,28 @@ PerLuaCodeSetup::PerLuaCodeSetup(const std::string& lua_code, ThreadLocal::SlotA
   }
 }
 
+PerLuaCodeSetup::~PerLuaCodeSetup() { vm_count_gauge_.sub(vm_count_delta_); }
+
 StreamHandleWrapper::StreamHandleWrapper(Filters::Common::Lua::Coroutine& coroutine,
                                          Http::RequestOrResponseHeaderMap& headers, bool end_stream,
                                          Filter& filter, FilterCallbacks& callbacks,
                                          TimeSource& time_source)
     : coroutine_(coroutine), headers_(headers), end_stream_(end_stream), filter_(filter),
-      callbacks_(callbacks), yield_callback_([this]() {
+      callbacks_(callbacks), yield_callback_([this]() -> absl::Status {
         if (state_ == State::Running) {
-          throw Filters::Common::Lua::LuaException("script performed an unexpected yield");
+          return absl::InternalError("script performed an unexpected yield");
         }
+        return absl::OkStatus();
       }),
       time_source_(time_source) {}
 
 Http::FilterHeadersStatus StreamHandleWrapper::start(int function_ref) {
   // We are on the top of the stack.
-  coroutine_.start(function_ref, 1, yield_callback_);
+  coroutine_status_ = coroutine_.start(function_ref, 1, yield_callback_);
+  if (!coroutine_status_.ok()) {
+    // The Filter observes coroutine_status_ after this returns and reports the error.
+    return Http::FilterHeadersStatus::Continue;
+  }
   Http::FilterHeadersStatus status =
       (state_ == State::WaitForBody || state_ == State::HttpCall || state_ == State::Responded)
           ? Http::FilterHeadersStatus::StopIteration
@@ -277,16 +423,21 @@ Http::FilterDataStatus StreamHandleWrapper::onData(Buffer::Instance& data, bool 
     Filters::Common::Lua::LuaDeathRef<Filters::Common::Lua::BufferWrapper> wrapper(
         Filters::Common::Lua::BufferWrapper::create(coroutine_.luaState(), headers_, data), true);
     state_ = State::Running;
-    resumeCoroutine(1, yield_callback_);
+    coroutine_status_ = resumeCoroutine(1, yield_callback_);
   } else if (state_ == State::WaitForBody && end_stream_) {
     ENVOY_LOG(debug, "resuming body due to end stream");
     callbacks_.addData(data);
     state_ = State::Running;
-    resumeCoroutine(luaBody(coroutine_.luaState()), yield_callback_);
+    coroutine_status_ = resumeCoroutine(luaBody(coroutine_.luaState()), yield_callback_);
   } else if (state_ == State::WaitForTrailers && end_stream_) {
     ENVOY_LOG(debug, "resuming nil trailers due to end stream");
     state_ = State::Running;
-    resumeCoroutine(0, yield_callback_);
+    coroutine_status_ = resumeCoroutine(0, yield_callback_);
+  }
+
+  if (!coroutine_status_.ok()) {
+    // The Filter observes coroutine_status_ after this returns and reports the error.
+    return Http::FilterDataStatus::Continue;
   }
 
   if (state_ == State::HttpCall) {
@@ -310,17 +461,22 @@ Http::FilterTrailersStatus StreamHandleWrapper::onTrailers(Http::HeaderMap& trai
   if (state_ == State::WaitForBodyChunk) {
     ENVOY_LOG(debug, "resuming nil body chunk due to trailers");
     state_ = State::Running;
-    resumeCoroutine(0, yield_callback_);
+    coroutine_status_ = resumeCoroutine(0, yield_callback_);
   } else if (state_ == State::WaitForBody) {
     ENVOY_LOG(debug, "resuming body due to trailers");
     state_ = State::Running;
-    resumeCoroutine(luaBody(coroutine_.luaState()), yield_callback_);
+    coroutine_status_ = resumeCoroutine(luaBody(coroutine_.luaState()), yield_callback_);
   }
 
-  if (state_ == State::WaitForTrailers) {
+  if (coroutine_status_.ok() && state_ == State::WaitForTrailers) {
     // Mimic a call to trailers which will push the trailers onto the stack and then resume.
     state_ = State::Running;
-    resumeCoroutine(luaTrailers(coroutine_.luaState()), yield_callback_);
+    coroutine_status_ = resumeCoroutine(luaTrailers(coroutine_.luaState()), yield_callback_);
+  }
+
+  if (!coroutine_status_.ok()) {
+    // The Filter observes coroutine_status_ after this returns and reports the error.
+    return Http::FilterTrailersStatus::Continue;
   }
 
   Http::FilterTrailersStatus status = (state_ == State::HttpCall || state_ == State::Responded)
@@ -334,39 +490,63 @@ Http::FilterTrailersStatus StreamHandleWrapper::onTrailers(Http::HeaderMap& trai
   return status;
 }
 
-int StreamHandleWrapper::luaRespond(lua_State* state) {
+absl::StatusOr<int> StreamHandleWrapper::luaRespond(lua_State* state) {
   ASSERT(state_ == State::Running);
 
   if (headers_continued_) {
-    luaL_error(state, "respond() cannot be called if headers have been continued");
+    return absl::FailedPreconditionError(
+        "respond() cannot be called if headers have been continued");
   }
 
-  luaL_checktype(state, 2, LUA_TTABLE);
-  size_t body_size;
-  const char* raw_body = luaL_optlstring(state, 3, nullptr, &body_size);
+  RETURN_IF_NOT_OK(Filters::Common::Lua::checkTypeOrError(state, 2, LUA_TTABLE, "respond"));
+  const absl::StatusOr<std::optional<absl::string_view>> raw_body =
+      Filters::Common::Lua::optStringOrError(state, 3, "respond");
+  RETURN_IF_NOT_OK_REF(raw_body.status());
   auto headers = Http::ResponseHeaderMapImpl::create();
-  buildHeadersFromTable(*headers, state, 2);
+  RETURN_IF_NOT_OK(buildHeadersFromTable(*headers, state, 2));
 
   uint64_t status;
   if (!absl::SimpleAtoi(headers->getStatusValue(), &status) || status < 200 || status >= 600) {
-    luaL_error(state, ":status must be between 200-599");
+    // `headers` is destroyed here by the normal return path rather than by the unwinder.
+    return absl::InvalidArgumentError(":status must be between 200-599");
   }
 
   Buffer::InstancePtr body;
-  if (raw_body != nullptr) {
-    body = std::make_unique<Buffer::OwnedImpl>(raw_body, body_size);
-    headers->setContentLength(body_size);
+  if (raw_body->has_value()) {
+    body = std::make_unique<Buffer::OwnedImpl>((*raw_body)->data(), (*raw_body)->size());
+    headers->setContentLength((*raw_body)->size());
   }
 
   // Once we respond we treat that as the end of the script even if there is more code. Thus we
   // yield.
-  callbacks_.respond(std::move(headers), body.get(), state);
+  RETURN_IF_NOT_OK(callbacks_.respond(std::move(headers), body.get(), state));
   state_ = State::Responded;
   return lua_yield(state, 0);
 }
 
-int StreamHandleWrapper::luaHttpCall(lua_State* state) {
+absl::StatusOr<int> StreamHandleWrapper::luaHttpCall(lua_State* state) {
   ASSERT(state_ == State::Running);
+
+  // Check if the last argument is table of options. For example:
+  // handle:httpCall(cluster, headers, body, {["timeout"] = 200, ...}).
+  const bool has_options = lua_istable(state, HttpCallOptionsIndex);
+
+  lua_Integer timeout_ms = 0;
+  if (!has_options) {
+    if (!lua_isnone(state, AsyncFlagIndex) && !lua_isboolean(state, AsyncFlagIndex)) {
+      return absl::InvalidArgumentError(
+          "http call asynchronous flag must be 'true', 'false', or empty");
+    }
+
+    // When the last argument is not option table, the timeout is provided at the 5th index.
+    const absl::StatusOr<lua_Integer> timeout =
+        Filters::Common::Lua::checkIntegerOrError(state, 5, "httpCall");
+    RETURN_IF_NOT_OK_REF(timeout.status());
+    if (*timeout < 0) {
+      return absl::InvalidArgumentError("http call timeout must be >= 0");
+    }
+    timeout_ms = *timeout;
+  }
 
   StreamHandleWrapper::HttpCallOptions options;
   options.request_options_
@@ -374,22 +554,11 @@ int StreamHandleWrapper::luaHttpCall(lua_State* state) {
       // By default, do not enforce a sampling decision on this `httpCall`'s span.
       // Instead, reuse the parent span's sampling decision. Callers can override
       // this default with the `trace_sampled` flag in the table argument below.
-      .setSampled(absl::nullopt);
+      .setSampled(std::nullopt);
 
-  // Check if the last argument is table of options. For example:
-  // handle:httpCall(cluster, headers, body, {["timeout"] = 200, ...}).
-  if (const bool has_options = lua_istable(state, HttpCallOptionsIndex); has_options) {
-    parseOptionsFromTable(state, HttpCallOptionsIndex, options);
+  if (has_options) {
+    RETURN_IF_NOT_OK(parseOptionsFromTable(state, HttpCallOptionsIndex, options));
   } else {
-    if (!lua_isnone(state, AsyncFlagIndex) && !lua_isboolean(state, AsyncFlagIndex)) {
-      luaL_error(state, "http call asynchronous flag must be 'true', 'false', or empty");
-    }
-
-    // When the last argument is not option table, the timeout is provided at the 5th index.
-    int timeout_ms = luaL_checkint(state, 5);
-    if (timeout_ms < 0) {
-      luaL_error(state, "http call timeout must be >= 0");
-    }
     options.request_options_.setTimeout(std::chrono::milliseconds(timeout_ms));
     options.is_async_request_ = lua_toboolean(state, AsyncFlagIndex);
   }
@@ -397,13 +566,17 @@ int StreamHandleWrapper::luaHttpCall(lua_State* state) {
   return doHttpCall(state, options);
 }
 
-int StreamHandleWrapper::doHttpCall(lua_State* state, const HttpCallOptions& options) {
+absl::StatusOr<int> StreamHandleWrapper::doHttpCall(lua_State* state,
+                                                    const HttpCallOptions& options) {
   if (options.is_async_request_) {
-    makeHttpCall(state, filter_, options.request_options_, noopCallbacks());
+    auto request = makeHttpCall(state, filter_, options.request_options_, noopCallbacks());
+    RETURN_IF_NOT_OK_REF(request.status());
     return 0;
   }
 
-  http_request_ = makeHttpCall(state, filter_, options.request_options_, *this);
+  auto request = makeHttpCall(state, filter_, options.request_options_, *this);
+  RETURN_IF_NOT_OK_REF(request.status());
+  http_request_ = *request;
   if (http_request_ != nullptr) {
     state_ = State::HttpCall;
     return_duplicate_headers_ = options.return_duplicate_headers_;
@@ -483,11 +656,12 @@ void StreamHandleWrapper::onSuccess(const Http::AsyncClient::Request&,
     state_ = State::Running;
     markLive();
 
-    TRY_NEEDS_AUDIT {
-      resumeCoroutine(2, yield_callback_);
+    const absl::Status status = resumeCoroutine(2, yield_callback_);
+    if (status.ok()) {
       markDead();
+    } else {
+      filter_.scriptError(status);
     }
-    END_TRY catch (const Filters::Common::Lua::LuaException& e) { filter_.scriptError(e); }
 
     if (state_ == State::Running) {
       headers_continued_ = true;
@@ -510,7 +684,7 @@ void StreamHandleWrapper::onFailure(const Http::AsyncClient::Request& request,
   onSuccess(request, std::move(response_message));
 }
 
-int StreamHandleWrapper::luaHeaders(lua_State* state) {
+absl::StatusOr<int> StreamHandleWrapper::luaHeaders(lua_State* state) {
   ASSERT(state_ == State::Running);
 
   if (headers_wrapper_.get() != nullptr) {
@@ -536,19 +710,48 @@ int StreamHandleWrapper::luaHeaders(lua_State* state) {
   return 1;
 }
 
-int StreamHandleWrapper::luaBody(lua_State* state) {
+absl::StatusOr<int> StreamHandleWrapper::luaRequestHeaders(lua_State* state) {
+  ASSERT(state_ == State::Running);
+
+  if (request_headers_wrapper_.get() != nullptr) {
+    request_headers_wrapper_.pushStack();
+    return 1;
+  }
+
+  Http::RequestHeaderMapOptRef request_headers = callbacks_.requestHeaders();
+  if (!request_headers.has_value()) {
+    // Push nil rather than returning no values. A lua_CFunction that returns 0 yields *nothing*,
+    // which is not the same as nil: `tostring(handle:requestHeaders())` then raises "value
+    // expected" instead of evaluating, and because scriptError() continues the filter chain the
+    // script silently stops running. Returning a real nil keeps the documented contract usable in
+    // an argument position, and matches luaBase64Decode above.
+    lua_pushnil(state);
+    return 1;
+  }
+
+  // Always modifiable. Request headers stay on the stream for the whole encode path, so unlike the
+  // response headers there is no point at which they are continued on and the write window closes.
+  // Writing to them on the response path is what makes this useful for logging and tracing, and is
+  // what native C++ encode-path filters already do through
+  // StreamEncoderFilterCallbacks::requestHeaders().
+  request_headers_wrapper_.reset(
+      HeaderMapWrapper::create(state, request_headers.value().get(), [] { return true; }), true);
+  return 1;
+}
+
+absl::StatusOr<int> StreamHandleWrapper::luaBody(lua_State* state) {
   ASSERT(state_ == State::Running);
 
   bool always_wrap_body = false;
 
   if (lua_gettop(state) >= 2) {
-    luaL_checktype(state, 2, LUA_TBOOLEAN);
+    RETURN_IF_NOT_OK(Filters::Common::Lua::checkTypeOrError(state, 2, LUA_TBOOLEAN, "body"));
     always_wrap_body = lua_toboolean(state, 2);
   }
 
   if (end_stream_) {
     if (!buffered_body_ && saw_body_) {
-      return luaL_error(state, "cannot call body() after body has been streamed");
+      return absl::FailedPreconditionError("cannot call body() after body has been streamed");
     } else {
       if (body_wrapper_.get() != nullptr) {
         body_wrapper_.pushStack();
@@ -572,7 +775,7 @@ int StreamHandleWrapper::luaBody(lua_State* state) {
       return 1;
     }
   } else if (saw_body_) {
-    return luaL_error(state, "cannot call body() after body streaming has started");
+    return absl::FailedPreconditionError("cannot call body() after body streaming has started");
   } else {
     ENVOY_LOG(debug, "yielding for full body");
     state_ = State::WaitForBody;
@@ -581,11 +784,11 @@ int StreamHandleWrapper::luaBody(lua_State* state) {
   }
 }
 
-int StreamHandleWrapper::luaBodyChunks(lua_State* state) {
+absl::StatusOr<int> StreamHandleWrapper::luaBodyChunks(lua_State* state) {
   ASSERT(state_ == State::Running);
 
   if (saw_body_) {
-    luaL_error(state, "cannot call bodyChunks after body processing has begun");
+    return absl::FailedPreconditionError("cannot call bodyChunks after body processing has begun");
   }
 
   // We are currently at the top of the stack. Push a closure that has us as the upvalue.
@@ -593,7 +796,7 @@ int StreamHandleWrapper::luaBodyChunks(lua_State* state) {
   return 1;
 }
 
-int StreamHandleWrapper::luaBodyIterator(lua_State* state) {
+absl::StatusOr<int> StreamHandleWrapper::luaBodyIterator(lua_State* state) {
   ASSERT(state_ == State::Running);
 
   if (end_stream_) {
@@ -606,7 +809,7 @@ int StreamHandleWrapper::luaBodyIterator(lua_State* state) {
   }
 }
 
-int StreamHandleWrapper::luaTrailers(lua_State* state) {
+absl::StatusOr<int> StreamHandleWrapper::luaTrailers(lua_State* state) {
   ASSERT(state_ == State::Running);
 
   if (end_stream_ && trailers_ == nullptr) {
@@ -627,18 +830,23 @@ int StreamHandleWrapper::luaTrailers(lua_State* state) {
   }
 }
 
-int StreamHandleWrapper::luaMetadata(lua_State* state) {
+absl::StatusOr<int> StreamHandleWrapper::luaMetadata(lua_State* state) {
   ASSERT(state_ == State::Running);
-  if (metadata_wrapper_.get() != nullptr) {
-    metadata_wrapper_.pushStack();
+  const absl::StatusOr<std::optional<absl::string_view>> ns_arg =
+      Filters::Common::Lua::optStringOrError(state, 2, "metadata");
+  RETURN_IF_NOT_OK_REF(ns_arg.status());
+  const absl::string_view ns = ns_arg->value_or(absl::string_view());
+  if (auto it = metadata_wrappers_.find(ns); it != metadata_wrappers_.end()) {
+    it->second.pushStack();
   } else {
-    metadata_wrapper_.reset(
-        Filters::Common::Lua::MetadataMapWrapper::create(state, callbacks_.metadata()), true);
+    const auto wrapper =
+        Filters::Common::Lua::MetadataMapWrapper::create(state, callbacks_.metadata(ns));
+    metadata_wrappers_[ns].reset(wrapper, true);
   }
   return 1;
 }
 
-int StreamHandleWrapper::luaVirtualHost(lua_State* state) {
+absl::StatusOr<int> StreamHandleWrapper::luaVirtualHost(lua_State* state) {
   ASSERT(state_ == State::Running);
   if (virtual_host_wrapper_.get() != nullptr) {
     virtual_host_wrapper_.pushStack();
@@ -650,7 +858,7 @@ int StreamHandleWrapper::luaVirtualHost(lua_State* state) {
   return 1;
 }
 
-int StreamHandleWrapper::luaRoute(lua_State* state) {
+absl::StatusOr<int> StreamHandleWrapper::luaRoute(lua_State* state) {
   ASSERT(state_ == State::Running);
   if (route_wrapper_.get() != nullptr) {
     route_wrapper_.pushStack();
@@ -661,7 +869,7 @@ int StreamHandleWrapper::luaRoute(lua_State* state) {
   return 1;
 }
 
-int StreamHandleWrapper::luaStreamInfo(lua_State* state) {
+absl::StatusOr<int> StreamHandleWrapper::luaStreamInfo(lua_State* state) {
   ASSERT(state_ == State::Running);
   if (stream_info_wrapper_.get() != nullptr) {
     stream_info_wrapper_.pushStack();
@@ -671,18 +879,23 @@ int StreamHandleWrapper::luaStreamInfo(lua_State* state) {
   return 1;
 }
 
-int StreamHandleWrapper::luaConnectionStreamInfo(lua_State* state) {
+absl::StatusOr<int> StreamHandleWrapper::luaConnectionStreamInfo(lua_State* state) {
   ASSERT(state_ == State::Running);
+  const auto* connection = callbacks_.connection();
+  if (connection == nullptr) {
+    lua_pushnil(state);
+    return 1;
+  }
   if (connection_stream_info_wrapper_.get() != nullptr) {
     connection_stream_info_wrapper_.pushStack();
   } else {
     connection_stream_info_wrapper_.reset(
-        ConnectionStreamInfoWrapper::create(state, callbacks_.connection()->streamInfo()), true);
+        ConnectionStreamInfoWrapper::create(state, connection->streamInfo()), true);
   }
   return 1;
 }
 
-int StreamHandleWrapper::luaConnection(lua_State* state) {
+absl::StatusOr<int> StreamHandleWrapper::luaConnection(lua_State* state) {
   ASSERT(state_ == State::Running);
   if (connection_wrapper_.get() != nullptr) {
     connection_wrapper_.pushStack();
@@ -693,31 +906,44 @@ int StreamHandleWrapper::luaConnection(lua_State* state) {
   return 1;
 }
 
-int StreamHandleWrapper::luaVerifySignature(lua_State* state) {
+absl::StatusOr<int> StreamHandleWrapper::luaVerifySignature(lua_State* state) {
   // Step 1: Get hash function.
-  absl::string_view hash = luaL_checkstring(state, 2);
+  const absl::StatusOr<absl::string_view> hash =
+      Filters::Common::Lua::checkStringOrError(state, 2, "verifySignature");
+  RETURN_IF_NOT_OK_REF(hash.status());
 
   // Step 2: Get the key pointer.
-  auto key = luaL_checkstring(state, 3);
-  auto ptr = public_key_storage_.find(key);
+  const absl::StatusOr<absl::string_view> key =
+      Filters::Common::Lua::checkStringOrError(state, 3, "verifySignature");
+  RETURN_IF_NOT_OK_REF(key.status());
+  auto ptr = public_key_storage_.find(*key);
   if (ptr == public_key_storage_.end()) {
-    luaL_error(state, "invalid public key");
-    return 0;
+    return absl::InvalidArgumentError("invalid public key");
   }
 
-  // Step 3: Get signature from args.
-  const char* signature = luaL_checkstring(state, 4);
-  int sig_len = luaL_checknumber(state, 5);
-  const std::vector<uint8_t> sig_vec(signature, signature + sig_len);
+  // Step 3: Get signature and clear text from args.
+  const absl::StatusOr<absl::string_view> signature =
+      Filters::Common::Lua::checkStringOrError(state, 4, "verifySignature");
+  RETURN_IF_NOT_OK_REF(signature.status());
+  const absl::StatusOr<lua_Number> sig_len =
+      Filters::Common::Lua::checkNumberOrError(state, 5, "verifySignature");
+  RETURN_IF_NOT_OK_REF(sig_len.status());
+  const absl::StatusOr<absl::string_view> clear_text =
+      Filters::Common::Lua::checkStringOrError(state, 6, "verifySignature");
+  RETURN_IF_NOT_OK_REF(clear_text.status());
+  const absl::StatusOr<lua_Number> text_len =
+      Filters::Common::Lua::checkNumberOrError(state, 7, "verifySignature");
+  RETURN_IF_NOT_OK_REF(text_len.status());
 
-  // Step 4: Get clear text from args.
-  const char* clear_text = luaL_checkstring(state, 6);
-  int text_len = luaL_checknumber(state, 7);
-  const std::vector<uint8_t> text_vec(clear_text, clear_text + text_len);
+  // Step 4: Build the buffers to verify.
+  const std::vector<uint8_t> sig_vec(signature->data(),
+                                     signature->data() + static_cast<int>(*sig_len));
+  const std::vector<uint8_t> text_vec(clear_text->data(),
+                                      clear_text->data() + static_cast<int>(*text_len));
 
   // Step 5: Verify signature.
   auto& crypto_util = Envoy::Common::Crypto::UtilitySingleton::get();
-  auto output = crypto_util.verifySignature(hash, *ptr->second, sig_vec, text_vec);
+  auto output = crypto_util.verifySignature(*hash, *ptr->second, sig_vec, text_vec);
   if (output.ok()) {
     lua_pushboolean(state, true);
     lua_pushnil(state);
@@ -728,11 +954,15 @@ int StreamHandleWrapper::luaVerifySignature(lua_State* state) {
   return 2;
 }
 
-int StreamHandleWrapper::luaImportPublicKey(lua_State* state) {
+absl::StatusOr<int> StreamHandleWrapper::luaImportPublicKey(lua_State* state) {
   // Get byte array and the length.
-  const char* str = luaL_checkstring(state, 2);
-  int n = luaL_checknumber(state, 3);
-  std::vector<uint8_t> key(str, str + n);
+  const absl::StatusOr<absl::string_view> str =
+      Filters::Common::Lua::checkStringOrError(state, 2, "importPublicKey");
+  RETURN_IF_NOT_OK_REF(str.status());
+  const absl::StatusOr<lua_Number> n =
+      Filters::Common::Lua::checkNumberOrError(state, 3, "importPublicKey");
+  RETURN_IF_NOT_OK_REF(n.status());
+  std::vector<uint8_t> key(str->data(), str->data() + static_cast<int>(*n));
   if (public_key_wrapper_.get() != nullptr) {
     public_key_wrapper_.pushStack();
   } else {
@@ -745,32 +975,54 @@ int StreamHandleWrapper::luaImportPublicKey(lua_State* state) {
     }
     EVP_PKEY* pkey = crypto_ptr->getEVP_PKEY();
     if (pkey == nullptr) {
-      // TODO(dio): Call luaL_error here instead of failing silently. However, the current behavior
-      // is to return nil (when calling get() to the wrapped object, hence we create a wrapper
-      // initialized by an empty string here) when importing a public key is failed.
+      // TODO(dio): Return an error status here instead of failing silently. The current
+      // behavior is to return nil when calling get() on the wrapped object, hence the wrapper
+      // initialized with an empty string, when importing a public key fails.
       public_key_wrapper_.reset(PublicKeyWrapper::create(state, EMPTY_STRING), true);
       return 1;
     }
 
-    public_key_storage_.insert({std::string(str).substr(0, n), std::move(crypto_ptr)});
-    public_key_wrapper_.reset(PublicKeyWrapper::create(state, str), true);
+    public_key_storage_.insert(
+        {std::string(*str).substr(0, static_cast<int>(*n)), std::move(crypto_ptr)});
+    public_key_wrapper_.reset(PublicKeyWrapper::create(state, *str), true);
   }
 
   return 1;
 }
 
-int StreamHandleWrapper::luaBase64Escape(lua_State* state) {
-  absl::string_view input = Filters::Common::Lua::getStringViewFromLuaString(state, 2);
-  auto output = absl::Base64Escape(input);
+absl::StatusOr<int> StreamHandleWrapper::luaBase64Escape(lua_State* state) {
+  const absl::StatusOr<absl::string_view> input =
+      Filters::Common::Lua::checkStringOrError(state, 2, "base64Escape");
+  RETURN_IF_NOT_OK_REF(input.status());
+  auto output = absl::Base64Escape(*input);
   lua_pushlstring(state, output.data(), output.size());
 
   return 1;
 }
 
-int StreamHandleWrapper::luaTimestamp(lua_State* state) {
+absl::StatusOr<int> StreamHandleWrapper::luaBase64Decode(lua_State* state) {
+  const absl::StatusOr<absl::string_view> input =
+      Filters::Common::Lua::checkStringOrError(state, 2, "base64Decode");
+  RETURN_IF_NOT_OK_REF(input.status());
+  std::string output;
+  if (!absl::Base64Unescape(*input, &output)) {
+    // Returning nil rather than raising keeps a malformed value recoverable by the script, which
+    // is the common case when the input came from a header or an upstream response body.
+    lua_pushnil(state);
+    return 1;
+  }
+  lua_pushlstring(state, output.data(), output.size());
+
+  return 1;
+}
+
+absl::StatusOr<int> StreamHandleWrapper::luaTimestamp(lua_State* state) {
   auto now = time_source_.systemTime().time_since_epoch();
 
-  absl::string_view unit_parameter = luaL_optstring(state, 2, "");
+  const absl::StatusOr<std::optional<absl::string_view>> unit_arg =
+      Filters::Common::Lua::optStringOrError(state, 2, "timestamp");
+  RETURN_IF_NOT_OK_REF(unit_arg.status());
+  const absl::string_view unit_parameter = unit_arg->value_or("");
 
   auto milliseconds_since_epoch =
       std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
@@ -782,16 +1034,19 @@ int StreamHandleWrapper::luaTimestamp(lua_State* state) {
              resolution_as_int_from_state == enumToInt(Timestamp::Resolution::Millisecond)) {
     lua_pushnumber(state, milliseconds_since_epoch);
   } else {
-    luaL_error(state, "timestamp format must be MILLISECOND.");
+    return absl::InvalidArgumentError("timestamp format must be MILLISECOND.");
   }
 
   return 1;
 }
 
-int StreamHandleWrapper::luaTimestampString(lua_State* state) {
+absl::StatusOr<int> StreamHandleWrapper::luaTimestampString(lua_State* state) {
   auto now = time_source_.systemTime().time_since_epoch();
 
-  absl::string_view unit_parameter = luaL_optstring(state, 2, "");
+  const absl::StatusOr<std::optional<absl::string_view>> unit_arg =
+      Filters::Common::Lua::optStringOrError(state, 2, "timestampString");
+  RETURN_IF_NOT_OK_REF(unit_arg.status());
+  const absl::string_view unit_parameter = unit_arg->value_or("");
   auto resolution = getTimestampResolution(unit_parameter);
   if (resolution == Timestamp::Resolution::Millisecond) {
     auto milliseconds_since_epoch =
@@ -804,7 +1059,7 @@ int StreamHandleWrapper::luaTimestampString(lua_State* state) {
     std::string timestamp = std::to_string(microseconds_since_epoch);
     lua_pushlstring(state, timestamp.data(), timestamp.size());
   } else {
-    luaL_error(state, "timestamp format must be MILLISECOND or MICROSECOND.");
+    return absl::InvalidArgumentError("timestamp format must be MILLISECOND or MICROSECOND.");
   }
   return 1;
 }
@@ -829,47 +1084,79 @@ StreamHandleWrapper::getTimestampResolution(absl::string_view unit_parameter) {
 FilterConfig::FilterConfig(const envoy::extensions::filters::http::lua::v3::Lua& proto_config,
                            ThreadLocal::SlotAllocator& tls,
                            Upstream::ClusterManager& cluster_manager, Api::Api& api,
-                           Stats::Scope& scope, const std::string& stats_prefix)
+                           Stats::Scope& scope, const std::string& stats_prefix,
+                           uint32_t concurrency, Singleton::Manager& singleton_manager,
+                           absl::Status& creation_status)
     : cluster_manager_(cluster_manager),
       clear_route_cache_(
           proto_config.has_clear_route_cache() ? proto_config.clear_route_cache().value() : true),
-      stats_(generateStats(stats_prefix, proto_config.stat_prefix(), scope)) {
+      filter_context_(proto_config.filter_context()),
+      stats_(generateStats(stats_prefix, proto_config.stat_prefix(), scope)),
+      lua_stats_scope_(
+          scope.createScope(proto_config.stat_prefix().empty()
+                                ? absl::StrCat(stats_prefix, "lua")
+                                : absl::StrCat(stats_prefix, "lua.", proto_config.stat_prefix()))) {
+  Stats::Gauge& vm_count_gauge = lookupLuaVmCountGauge(api.rootScope());
+  const Filters::Common::Lua::PackagePaths package_paths =
+      packagePaths(proto_config.package_paths(), proto_config.package_cpaths());
+  // Left null when no id is configured, which is what tells the helper below to build VMs that
+  // belong to this configuration alone.
+  if (!proto_config.shared_vm_id().empty()) {
+    shared_code_setup_registry_ = sharedCodeSetupRegistry(singleton_manager);
+  }
+
   if (proto_config.has_default_source_code()) {
     if (!proto_config.inline_code().empty()) {
-      throw EnvoyException("Error: Only one of `inline_code` or `default_source_code` can be set "
-                           "for the Lua filter.");
+      SET_AND_RETURN(
+          absl::InvalidArgumentError("Error: Only one of `inline_code` or `default_source_code` "
+                                     "can be set for the Lua filter."),
+          creation_status);
     }
 
-    const std::string code = THROW_OR_RETURN_VALUE(
-        Config::DataSource::read(proto_config.default_source_code(), true, api), std::string);
-    default_lua_code_setup_ = std::make_unique<PerLuaCodeSetup>(code, tls);
+    auto code_or = Config::DataSource::read(proto_config.default_source_code(), true, api);
+    SET_AND_RETURN_IF_NOT_OK(code_or.status(), creation_status);
+    default_lua_code_setup_ = createPerLuaCodeSetup(
+        shared_code_setup_registry_, proto_config.shared_vm_id(), code_or.value(), package_paths,
+        tls, vm_count_gauge, concurrency, creation_status);
+    RETURN_ONLY_IF_NOT_OK_REF(creation_status);
   } else if (!proto_config.inline_code().empty()) {
-    default_lua_code_setup_ = std::make_unique<PerLuaCodeSetup>(proto_config.inline_code(), tls);
+    default_lua_code_setup_ = createPerLuaCodeSetup(
+        shared_code_setup_registry_, proto_config.shared_vm_id(), proto_config.inline_code(),
+        package_paths, tls, vm_count_gauge, concurrency, creation_status);
+    RETURN_ONLY_IF_NOT_OK_REF(creation_status);
   }
 
   for (const auto& source : proto_config.source_codes()) {
-    const std::string code =
-        THROW_OR_RETURN_VALUE(Config::DataSource::read(source.second, true, api), std::string);
-    auto per_lua_code_setup_ptr = std::make_unique<PerLuaCodeSetup>(code, tls);
-    if (!per_lua_code_setup_ptr) {
-      continue;
-    }
+    auto code_or = Config::DataSource::read(source.second, true, api);
+    SET_AND_RETURN_IF_NOT_OK(code_or.status(), creation_status);
+    auto per_lua_code_setup_ptr = createPerLuaCodeSetup(
+        shared_code_setup_registry_, proto_config.shared_vm_id(), code_or.value(), package_paths,
+        tls, vm_count_gauge, concurrency, creation_status);
+    RETURN_ONLY_IF_NOT_OK_REF(creation_status);
     per_lua_code_setups_map_[source.first] = std::move(per_lua_code_setup_ptr);
   }
 }
 
 FilterConfigPerRoute::FilterConfigPerRoute(
     const envoy::extensions::filters::http::lua::v3::LuaPerRoute& config,
-    Server::Configuration::ServerFactoryContext& context)
-    : disabled_(config.disabled()), name_(config.name()), filter_context_(config.filter_context()) {
+    Server::Configuration::ServerFactoryContext& context, absl::Status& creation_status)
+    : disabled_(config.disabled()), name_(config.name()),
+      has_filter_context_(config.has_filter_context()), filter_context_(config.filter_context()) {
   if (disabled_ || !name_.empty()) {
     return; // Filter is disabled or explicit script name is provided.
   }
   if (config.has_source_code()) {
     // Read and parse the inline Lua code defined in the route configuration.
-    const std::string code_str = THROW_OR_RETURN_VALUE(
-        Config::DataSource::read(config.source_code(), true, context.api()), std::string);
-    per_lua_code_setup_ptr_ = std::make_unique<PerLuaCodeSetup>(code_str, context.threadLocal());
+    auto code_or = Config::DataSource::read(config.source_code(), true, context.api());
+    SET_AND_RETURN_IF_NOT_OK(code_or.status(), creation_status);
+    Stats::Gauge& vm_count_gauge = lookupLuaVmCountGauge(context.api().rootScope());
+    if (!config.shared_vm_id().empty()) {
+      shared_code_setup_registry_ = sharedCodeSetupRegistry(context.singletonManager());
+    }
+    per_lua_code_setup_ptr_ = createPerLuaCodeSetup(
+        shared_code_setup_registry_, config.shared_vm_id(), code_or.value(),
+        packagePaths(config.package_paths(), config.package_cpaths()), context.threadLocal(),
+        vm_count_gauge, context.options().concurrency(), creation_status);
   }
 }
 
@@ -897,16 +1184,18 @@ Filter::doHeaders(StreamHandleRef& handle, Filters::Common::Lua::CoroutinePtr& c
                                            *this, callbacks, time_source_),
                true);
 
-  Http::FilterHeadersStatus status = Http::FilterHeadersStatus::Continue;
-  TRY_NEEDS_AUDIT {
-    // The counter will increment twice if the supplied script has both request and response
-    // handles. This is intentionally kept so as to provide consistency with the way the 'errors'
-    // counter is incremented.
-    stats_.executions_.inc();
-    status = handle.get()->start(function_ref);
+  // The counter will increment twice if the supplied script has both request and response
+  // handles. This is intentionally kept so as to provide consistency with the way the 'errors'
+  // counter is incremented.
+  stats_.executions_.inc();
+  Http::FilterHeadersStatus status = handle.get()->start(function_ref);
+  // Copy the status out before scriptError(), which may reset (destroy) the wrapper.
+  const absl::Status coroutine_status = handle.get()->coroutineStatus();
+  if (coroutine_status.ok()) {
     handle.markDead();
+  } else {
+    scriptError(coroutine_status);
   }
-  END_TRY catch (const Filters::Common::Lua::LuaException& e) { scriptError(e); }
 
   return status;
 }
@@ -915,12 +1204,15 @@ Http::FilterDataStatus Filter::doData(StreamHandleRef& handle, Buffer::Instance&
                                       bool end_stream) {
   Http::FilterDataStatus status = Http::FilterDataStatus::Continue;
   if (handle.get() != nullptr) {
-    TRY_NEEDS_AUDIT {
-      handle.markLive();
-      status = handle.get()->onData(data, end_stream);
+    handle.markLive();
+    status = handle.get()->onData(data, end_stream);
+    // Copy the status out before scriptError(), which may reset (destroy) the wrapper.
+    const absl::Status coroutine_status = handle.get()->coroutineStatus();
+    if (coroutine_status.ok()) {
       handle.markDead();
+    } else {
+      scriptError(coroutine_status);
     }
-    END_TRY catch (const Filters::Common::Lua::LuaException& e) { scriptError(e); }
   }
 
   return status;
@@ -929,68 +1221,82 @@ Http::FilterDataStatus Filter::doData(StreamHandleRef& handle, Buffer::Instance&
 Http::FilterTrailersStatus Filter::doTrailers(StreamHandleRef& handle, Http::HeaderMap& trailers) {
   Http::FilterTrailersStatus status = Http::FilterTrailersStatus::Continue;
   if (handle.get() != nullptr) {
-    TRY_NEEDS_AUDIT {
-      handle.markLive();
-      status = handle.get()->onTrailers(trailers);
+    handle.markLive();
+    status = handle.get()->onTrailers(trailers);
+    // Copy the status out before scriptError(), which may reset (destroy) the wrapper.
+    const absl::Status coroutine_status = handle.get()->coroutineStatus();
+    if (coroutine_status.ok()) {
       handle.markDead();
+    } else {
+      scriptError(coroutine_status);
     }
-    END_TRY catch (const Filters::Common::Lua::LuaException& e) { scriptError(e); }
   }
 
   return status;
 }
 
-void Filter::scriptError(const Filters::Common::Lua::LuaException& e) {
+void Filter::scriptError(const absl::Status& status) {
   stats_.errors_.inc();
-  scriptLog(spdlog::level::err, e.what());
+  scriptLog(spdlog::level::err, status.message());
   request_stream_wrapper_.reset();
   response_stream_wrapper_.reset();
 }
 
-int StreamHandleWrapper::luaSetUpstreamOverrideHost(lua_State* state) {
+absl::StatusOr<int> StreamHandleWrapper::luaSetUpstreamOverrideHost(lua_State* state) {
   // Get the host address argument
-  size_t len;
-  const char* host = luaL_checklstring(state, 2, &len);
-
-  // Validate that host is not null and is an IP address
-  if (host == nullptr) {
-    luaL_error(state, "host argument is required");
-  }
-  if (!Http::Utility::parseAuthority(host).is_ip_address_) {
-    luaL_error(state, "host is not a valid IP address");
+  const absl::StatusOr<absl::string_view> host =
+      Filters::Common::Lua::checkStringOrError(state, 2, "setUpstreamOverrideHost");
+  RETURN_IF_NOT_OK_REF(host.status());
+  if (!Http::Utility::parseAuthority(*host).is_ip_address_) {
+    return absl::InvalidArgumentError("host is not a valid IP address");
   }
 
   // Get the optional strict flag (defaults to false)
   bool strict = false;
   if (lua_gettop(state) >= 3) {
-    luaL_checktype(state, 3, LUA_TBOOLEAN);
+    RETURN_IF_NOT_OK(
+        Filters::Common::Lua::checkTypeOrError(state, 3, LUA_TBOOLEAN, "setUpstreamOverrideHost"));
     strict = lua_toboolean(state, 3);
   }
 
-  // Set the upstream override host
-  callbacks_.setUpstreamOverrideHost(std::make_pair(std::string(host, len), strict));
+  callbacks_.setUpstreamOverrideHost(
+      Upstream::LoadBalancerContext::OverrideHost{std::string(*host), strict});
 
   return 0;
 }
 
-int StreamHandleWrapper::luaClearRouteCache(lua_State*) {
+absl::StatusOr<int> StreamHandleWrapper::luaClearRouteCache(lua_State*) {
   callbacks_.clearRouteCache();
   return 0;
 }
 
-int StreamHandleWrapper::luaFilterContext(lua_State* state) {
+absl::StatusOr<int> StreamHandleWrapper::luaFilterContext(lua_State* state) {
   ASSERT(state_ == State::Running);
   if (filter_context_wrapper_.get() != nullptr) {
     filter_context_wrapper_.pushStack();
   } else {
-    filter_context_wrapper_.reset(
-        Filters::Common::Lua::MetadataMapWrapper::create(state, callbacks_.filterContext()), true);
+    // The context is owned by the filter's config, which this filter holds, or by the route's
+    // per-filter config, which the connection manager keeps alive until the stream ends even
+    // after the route cache is cleared.
+    filter_context_wrapper_.reset(Filters::Common::Lua::MetadataMapWrapper::create(
+                                      state, std::cref(callbacks_.filterContext())),
+                                  true);
   }
   return 1;
 }
 
-void Filter::DecoderCallbacks::respond(Http::ResponseHeaderMapPtr&& headers, Buffer::Instance* body,
-                                       lua_State*) {
+absl::StatusOr<int> StreamHandleWrapper::luaStats(lua_State* state) {
+  ASSERT(state_ == State::Running);
+  if (stats_scope_wrapper_.get() != nullptr) {
+    stats_scope_wrapper_.pushStack();
+  } else {
+    stats_scope_wrapper_.reset(StatsScopeWrapper::create(state, callbacks_.statsScope()), true);
+  }
+  return 1;
+}
+
+absl::Status Filter::DecoderCallbacks::respond(Http::ResponseHeaderMapPtr&& headers,
+                                               Buffer::Instance* body, lua_State*) {
   uint64_t status = Http::Utility::getResponseStatus(*headers);
   auto modify_headers = [&headers](Http::ResponseHeaderMap& response_headers) {
     headers->iterate(
@@ -1001,23 +1307,24 @@ void Filter::DecoderCallbacks::respond(Http::ResponseHeaderMapPtr&& headers, Buf
         });
   };
   callbacks_->sendLocalReply(static_cast<Envoy::Http::Code>(status), body ? body->toString() : "",
-                             modify_headers, absl::nullopt,
+                             modify_headers, std::nullopt,
                              HttpResponseCodeDetails::get().LuaResponse);
+  return absl::OkStatus();
 }
 
-const Protobuf::Struct& Filter::DecoderCallbacks::metadata() const {
-  return getMetadata(callbacks_);
+const Protobuf::Struct& Filter::DecoderCallbacks::metadata(absl::string_view ns) const {
+  return getMetadata(callbacks_, ns);
 }
 
-void Filter::EncoderCallbacks::respond(Http::ResponseHeaderMapPtr&&, Buffer::Instance*,
-                                       lua_State* state) {
+absl::Status Filter::EncoderCallbacks::respond(Http::ResponseHeaderMapPtr&&, Buffer::Instance*,
+                                               lua_State*) {
   // TODO(mattklein123): Support response in response path if nothing has been continued
   // yet.
-  luaL_error(state, "respond not currently supported in the response path");
+  return absl::UnimplementedError("respond not currently supported in the response path");
 }
 
-const Protobuf::Struct& Filter::EncoderCallbacks::metadata() const {
-  return getMetadata(callbacks_);
+const Protobuf::Struct& Filter::EncoderCallbacks::metadata(absl::string_view ns) const {
+  return getMetadata(callbacks_, ns);
 }
 
 } // namespace Lua

@@ -75,12 +75,13 @@ Token Extraction from Custom HTTP Headers
 If the JWT needs to be extracted in other HTTP header, use :ref:`from_headers <envoy_v3_api_field_extensions.filters.http.jwt_authn.v3.JwtProvider.from_headers>` to specify the header name.
 In addition to the :ref:`name <envoy_v3_api_field_extensions.filters.http.jwt_authn.v3.JwtHeader.name>` field, which specifies the HTTP header name, the section can specify an optional :ref:`value_prefix <envoy_v3_api_field_extensions.filters.http.jwt_authn.v3.JwtHeader.value_prefix>` value, as in:
 
-.. literalinclude:: _include/jwt-authn-headers-filter.yaml
-    :language: yaml
-    :lines: 41-43
-    :lineno-start: 41
-    :linenos:
-    :caption: :download:`jwt-authn-headers-filter.yaml <_include/jwt-authn-headers-filter.yaml>`
+.. yamlinclude:: _include/jwt-authn-headers-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.extensions.filters.http.jwt_authn]
+       typed_config.providers.provider_name1.from_headers
 
 The above will cause the jwt_authn filter to look for the JWT in the ``x-jwt-header`` header, following the tag ``jwt_value``.
 Any non-JWT characters (i.e., anything other than alphanumerics, `_`, `-`, and `.`) will be skipped,
@@ -109,35 +110,33 @@ is taken to be the JWT. This is unlikely to succeed; the error will reported by 
 Remote JWKS config example
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-.. literalinclude:: _include/jwt-authn-filter.yaml
-    :language: yaml
-    :lines: 38-49
-    :lineno-start: 38
-    :linenos:
-    :caption: :download:`jwt-authn-filter.yaml <_include/jwt-authn-filter.yaml>`
+.. yamlinclude:: _include/jwt-authn-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.extensions.filters.http.jwt_authn]
+       typed_config.providers
 
 Above example fetches JWKS from a remote server with URL https://example.com/jwks.json. The token will be extracted from the default extract locations. The token will not be forwarded to upstream. JWT payload will not be added to the request header.
 
 Following cluster **example_jwks_cluster** is needed to fetch JWKS.
 
-.. literalinclude:: _include/jwt-authn-filter.yaml
-    :language: yaml
-    :lines: 54-71
-    :lineno-start: 54
-    :linenos:
-    :caption: :download:`jwt-authn-filter.yaml <_include/jwt-authn-filter.yaml>`
+.. yamlinclude:: _include/jwt-authn-filter.yaml
+    :path: static_resources.clusters
 
 Inline JWKS config example
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Another config example using inline JWKS:
 
-.. literalinclude:: _include/jwt-authn-inline-filter.yaml
-    :language: yaml
-    :lines: 32-51
-    :lineno-start: 32
-    :linenos:
-    :caption: :download:`jwt-authn-inline-filter.yaml <_include/jwt-authn-inline-filter.yaml>`
+.. yamlinclude:: _include/jwt-authn-inline-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.extensions.filters.http.jwt_authn]
+       typed_config.providers
 
 Above example uses config inline string to specify JWKS. The JWT will be extracted from HTTP headers as:
 
@@ -167,24 +166,26 @@ RequirementRule
 Single requirement config example
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-.. literalinclude:: _include/jwt-authn-single-filter.yaml
-    :language: yaml
-    :lines: 32-63
-    :lineno-start: 32
-    :linenos:
-    :caption: :download:`jwt-authn-single-filter.yaml <_include/jwt-authn-single-filter.yaml>`
+.. yamlinclude:: _include/jwt-authn-single-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.extensions.filters.http.jwt_authn]
+       typed_config
 
 Above config uses single requirement rule, each rule may have either an empty requirement or a single requirement with one provider name.
 
 Group requirement config example
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-.. literalinclude:: _include/jwt-authn-group-filter.yaml
-    :language: yaml
-    :lines: 32-77
-    :lineno-start: 32
-    :linenos:
-    :caption: :download:`jwt-authn-group-filter.yaml <_include/jwt-authn-group-filter.yaml>`
+.. yamlinclude:: _include/jwt-authn-group-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.extensions.filters.http.jwt_authn]
+       typed_config
 
 Above config uses more complex *group* requirements:
 
@@ -197,17 +198,21 @@ Copy validated JWT claims to HTTP request headers example
 If a JWT is valid, you can add some of its claims of type (string, integer, boolean) to a new HTTP header to pass to the upstream. You can specify claims and headers in
 `claim_to_headers` field. Nested claims are also supported.
 
-The field :ref:`claim_to_headers <envoy_v3_api_field_extensions.filters.http.jwt_authn.v3.JwtProvider.claim_to_headers>` is a repeat of message :ref:`JWTClaimToHeader <envoy_v3_api_msg_extensions.filters.http.jwt_authn.v3.JWTClaimToHeader>` which has two fields:
+The field :ref:`claim_to_headers <envoy_v3_api_field_extensions.filters.http.jwt_authn.v3.JwtProvider.claim_to_headers>` is a repeat of message :ref:`JWTClaimToHeader <envoy_v3_api_msg_extensions.filters.http.jwt_authn.v3.JWTClaimToHeader>` which has these fields:
 
-* Field ``header_name`` specifies the name of new http header reserved for jwt claim. If this header is already present with some other value then it will be replaced with the claim value. If the claim value doesn't exist then this header wouldn't be available for any other value.
-* Field ``claim_name`` specifies the claim from the verified JWT.
+* Field ``header_name`` specifies the name of new http header reserved for jwt claim. If this header is already present with some other value then it will be replaced with the claim value. If the claim value doesn't exist then this header wouldn't be available for any other value. The filter strips every configured ``forward_payload_header`` and ``claim_to_headers`` header name from the request before applying rules, including on paths that bypass JWT verification (empty ``requires``, per-route ``disabled``, or CORS preflight bypass), so client-supplied values cannot be forwarded as authenticated identity.
+* Field ``claim_name`` specifies the claim from the verified JWT, split on ``.`` to address nested
+  claims: ``nested.claim.key`` resolves to ``key`` inside ``claim`` inside ``nested``.
+* Field ``claim_path`` specifies the same thing as an explicit list of segments, for claims whose
+  own names contain dots. Exactly one of ``claim_name`` and ``claim_path`` must be set.
 
-.. literalinclude:: _include/jwt-authn-claim-filter.yaml
-    :language: yaml
-    :lines: 32-41
-    :lineno-start: 32
-    :linenos:
-    :caption: :download:`jwt-authn-claim-filter.yaml <_include/jwt-authn-claim-filter.yaml>`
+.. yamlinclude:: _include/jwt-authn-claim-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.extensions.filters.http.jwt_authn]
+       typed_config.providers.provider_name2.claim_to_headers
 
 In this example the `tenants` claim is an object, therefore the JWT claim ("sub", "nested.claim.key" and "tenants") will be added to HTTP headers as following format:
 
@@ -216,6 +221,38 @@ In this example the `tenants` claim is an object, therefore the JWT claim ("sub"
     x-jwt-claim-sub: <JWT Claim>
     x-jwt-claim-nested-key: <JWT Claim>
     x-jwt-tenants: <Base64 encoded JSON JWT Claim>
+
+Claim names which contain dots
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Because ``claim_name`` is always split on ``.``, a claim whose own name contains a dot is not
+addressable through it. Use :ref:`claim_path
+<envoy_v3_api_field_extensions.filters.http.jwt_authn.v3.JwtClaimToHeader.claim_path>` instead,
+which takes the path one segment at a time and matches each segment in full. Given the payload:
+
+.. code-block:: json
+
+    {"a.b": {"c.d": "x.y.z"}}
+
+the value ``x.y.z`` is copied to a header by:
+
+.. yamlinclude:: _include/jwt-authn-claim-path-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.jwt_authn]
+       typed_config.providers.dotted_claims.claim_to_headers
+
+The single-segment case covers the URL-namespaced claims issued by many OIDC providers:
+
+.. yamlinclude:: _include/jwt-authn-claim-path-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.jwt_authn]
+       typed_config.providers.namespaced_claims.claim_to_headers
 
 Statistics
 ----------
@@ -235,3 +272,55 @@ comes from the owning HTTP connection manager.
   jwks_fetch_failed, Counter, Total failed JWKS remote fetch attempts
   jwt_cache_hit, Counter, Total JWT cache hits where a previously validated token was reused
   jwt_cache_miss, Counter, Total JWT cache misses requiring full token validation
+
+
+.. _config_jwt_authn_extract_only_security:
+
+Extract-Only Mode Security Considerations
+------------------------------------------
+
+.. warning::
+
+   **SECURITY WARNING**: The ``extract_only_without_validation``
+   requirement type does **NOT** verify JWT signatures. Any party can craft
+   a JWT with arbitrary claims, and those claims will be extracted and
+   forwarded as HTTP headers.
+
+   **Verification status header (default on):**
+
+   When this mode is active, Envoy sets a verification status header on
+   requests whose JWT is present but fails signature verification:
+
+   .. code-block:: yaml
+
+      x-jwt-signature-verified: false
+
+   The header is NOT set when the JWT is valid or when no JWT is present.
+   This means the header's presence is a meaningful signal: if set, the
+   JWT failed verification and downstream filters should not trust any
+   JWT-derived claim headers.
+
+   **RBAC integration:**
+
+   If RBAC policies match on JWT-derived claim headers (e.g.,
+   ``x-jwt-claim-role``), add a corresponding principal check for the
+   verification status header. Example RBAC policy that only allows
+   verified admin claims:
+
+   .. yamlinclude:: _include/jwt-authn-extract-only-rbac.yaml
+       :path:
+          static_resources.listeners[name=listener_0]
+          filter_chains[0]
+          filters[name=envoy.filters.network.http_connection_manager]
+          typed_config.http_filters[name=envoy.filters.http.rbac]
+
+   **Configuration:**
+
+   The header name is configurable via ``verification_status_header`` in
+   ``ExtractOnlyWithoutValidation``. The header is set by default, but this behavior can be
+   disabled via the ``envoy.reloadable_features.jwt_authn_add_verification_status_header``
+   runtime flag.
+
+   **Recommended alternative:** Use ``provider_name`` with ``remote_jwks``
+   or ``local_jwks`` for full signature verification.
+

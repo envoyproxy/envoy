@@ -1,3 +1,6 @@
+// Changing the default behavior of ext_proc is generally not allowed. While you may add tests, you
+// generally should not change or remove existing tests.
+
 #include "envoy/config/core/v3/grpc_service.pb.h"
 #include "envoy/http/header_map.h"
 
@@ -11,8 +14,8 @@
 #include "test/mocks/router/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/stream_info/mocks.h"
-#include "test/mocks/tracing/mocks.h"
 #include "test/mocks/upstream/cluster_manager.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
 
 #include "gmock/gmock.h"
@@ -58,13 +61,14 @@ protected:
   static constexpr auto kMessageTimeoutNanos =
       std::chrono::duration_cast<std::chrono::nanoseconds>(kMessageTimeout).count();
 
-  void initialize(absl::optional<std::function<void(ExternalProcessor&)>> cb) {
+  void initialize(std::optional<std::function<void(ExternalProcessor&)>> cb) {
     client_ = std::make_unique<MockClient>();
     route_ = std::make_shared<NiceMock<Router::MockRoute>>();
     EXPECT_CALL(*client_, start(_, _, _, _)).WillRepeatedly(Invoke(this, &OrderingTest::doStart));
     EXPECT_CALL(encoder_callbacks_, dispatcher()).WillRepeatedly(ReturnRef(dispatcher_));
     EXPECT_CALL(decoder_callbacks_, dispatcher()).WillRepeatedly(ReturnRef(dispatcher_));
-    EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(Return(route_));
+    EXPECT_CALL(decoder_callbacks_, route())
+        .WillRepeatedly(Return(makeOptRefFromPtr<const Router::Route>(route_.get())));
     EXPECT_CALL(decoder_callbacks_, streamInfo()).WillRepeatedly(ReturnRef(stream_info_));
 
     ExternalProcessor proto_config;
@@ -75,9 +79,11 @@ protected:
     auto builder_ptr = Envoy::Extensions::Filters::Common::Expr::createBuilder({});
     auto builder = std::make_shared<Envoy::Extensions::Filters::Common::Expr::BuilderInstance>(
         std::move(builder_ptr));
+    absl::Status creation_status = absl::OkStatus();
     config_ = std::make_shared<FilterConfig>(proto_config, kMessageTimeout, kMaxMessageTimeoutMs,
                                              *stats_store_.rootScope(), "", false, builder,
-                                             factory_context_);
+                                             factory_context_, creation_status);
+    ASSERT_OK(creation_status);
     filter_ = std::make_unique<Filter>(config_, std::move(client_));
     filter_->setEncoderFilterCallbacks(encoder_callbacks_);
     filter_->setDecoderFilterCallbacks(decoder_callbacks_);
@@ -193,23 +199,19 @@ protected:
   void expectBufferedRequest(Buffer::Instance& buf) {
     EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(&buf));
     EXPECT_CALL(decoder_callbacks_, addDecodedData(_, false))
-        .WillRepeatedly(
-            Invoke([&buf](Buffer::Instance& new_chunk, Unused) { buf.add(new_chunk); }));
+        .WillRepeatedly([&buf](Buffer::Instance& new_chunk, Unused) { buf.add(new_chunk); });
   }
 
   void expectBufferedResponse(Buffer::Instance& buf) {
     EXPECT_CALL(encoder_callbacks_, encodingBuffer()).WillRepeatedly(Return(&buf));
     EXPECT_CALL(encoder_callbacks_, addEncodedData(_, false))
-        .WillRepeatedly(
-            Invoke([&buf](Buffer::Instance& new_chunk, Unused) { buf.add(new_chunk); }));
+        .WillRepeatedly([&buf](Buffer::Instance& new_chunk, Unused) { buf.add(new_chunk); });
   }
 
   std::unique_ptr<MockClient> client_;
   MockStream stream_delegate_;
   ExternalProcessorCallbacks* stream_callbacks_ = nullptr;
   NiceMock<Stats::MockIsolatedStatsStore> stats_store_;
-  FilterConfigSharedPtr config_;
-  std::unique_ptr<Filter> filter_;
   NiceMock<Event::MockDispatcher> dispatcher_;
   Router::RouteConstSharedPtr route_;
   NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks_;
@@ -221,6 +223,8 @@ protected:
   Http::TestRequestTrailerMapImpl request_trailers_;
   Http::TestResponseTrailerMapImpl response_trailers_;
   NiceMock<Server::Configuration::MockServerFactoryContext> factory_context_;
+  FilterConfigSharedPtr config_;
+  std::unique_ptr<Filter> filter_;
 };
 
 // A base class for tests that will check that gRPC streams fail while being created
@@ -257,7 +261,7 @@ TEST_F(OrderingTest, TotallyInvalidResponse) {
 
 // A normal call with the default configuration
 TEST_F(OrderingTest, DefaultOrderingGet) {
-  initialize(absl::nullopt);
+  initialize(std::nullopt);
 
   EXPECT_CALL(stream_delegate_, send(_, false));
   sendRequestHeadersGet(true);
@@ -537,7 +541,7 @@ TEST_F(OrderingTest, ProcessingModeRequestTrailers) {
 
 // An immediate response on the request path
 TEST_F(OrderingTest, ImmediateResponseOnRequest) {
-  initialize(absl::nullopt);
+  initialize(std::nullopt);
 
   // MockTimer constructor sets up expectations in the Dispatcher class to wire it up
   MockTimer* request_timer = new MockTimer(&dispatcher_);
@@ -553,7 +557,7 @@ TEST_F(OrderingTest, ImmediateResponseOnRequest) {
 
 // An immediate response on the response path
 TEST_F(OrderingTest, ImmediateResponseOnResponse) {
-  initialize(absl::nullopt);
+  initialize(std::nullopt);
 
   MockTimer* request_timer = new MockTimer(&dispatcher_);
   EXPECT_CALL(*request_timer, enabled()).Times(AnyNumber());
@@ -629,8 +633,8 @@ TEST_F(OrderingTest, IncorrectRequestBodyReply) {
   Buffer::OwnedImpl req_buffer;
   EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(&req_buffer));
   EXPECT_CALL(decoder_callbacks_, addDecodedData(_, false))
-      .WillRepeatedly(Invoke(
-          [&req_buffer](Buffer::Instance& new_chunk, Unused) { req_buffer.add(new_chunk); }));
+      .WillRepeatedly(
+          [&req_buffer](Buffer::Instance& new_chunk, Unused) { req_buffer.add(new_chunk); });
 
   EXPECT_CALL(stream_delegate_, send(_, false));
   sendRequestHeadersPost(true);
@@ -668,7 +672,7 @@ TEST_F(OrderingTest, IncorrectResponseHeadersReply) {
 // Receive an extra message -- we should ignore it
 // and not send anything else to the server
 TEST_F(OrderingTest, ExtraReply) {
-  initialize(absl::nullopt);
+  initialize(std::nullopt);
 
   EXPECT_CALL(stream_delegate_, send(_, false));
   sendRequestHeadersGet(true);
@@ -687,7 +691,7 @@ TEST_F(OrderingTest, ExtraReply) {
 // Receive an extra message after the immediate response -- it should
 // be ignored.
 TEST_F(OrderingTest, ExtraAfterImmediateResponse) {
-  initialize(absl::nullopt);
+  initialize(std::nullopt);
 
   EXPECT_CALL(stream_delegate_, send(_, false));
   sendRequestHeadersGet(true);
@@ -757,7 +761,7 @@ TEST_F(OrderingTest, GrpcErrorOutOfLine) {
 
 // gRPC close after a proper message means rest of stream is ignored
 TEST_F(OrderingTest, GrpcCloseAfter) {
-  initialize(absl::nullopt);
+  initialize(std::nullopt);
 
   EXPECT_CALL(stream_delegate_, send(_, false));
   sendRequestHeadersGet(true);
@@ -820,9 +824,9 @@ TEST_F(OrderingTest, TimeoutOnResponseBody) {
   Buffer::OwnedImpl buffered_response;
   EXPECT_CALL(encoder_callbacks_, encodingBuffer()).WillRepeatedly(Return(&buffered_response));
   EXPECT_CALL(encoder_callbacks_, addEncodedData(_, false))
-      .WillRepeatedly(Invoke([&buffered_response](Buffer::Instance& new_chunk, Unused) {
+      .WillRepeatedly([&buffered_response](Buffer::Instance& new_chunk, Unused) {
         buffered_response.add(new_chunk);
-      }));
+      });
   auto* response_timer = new MockTimer(&dispatcher_);
   EXPECT_CALL(*response_timer, enableTimer(kMessageTimeout, nullptr));
   EXPECT_CALL(stream_delegate_, send(_, false));
@@ -859,9 +863,9 @@ TEST_F(OrderingTest, TimeoutOnRequestBody) {
   Buffer::OwnedImpl buffered_request;
   EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(&buffered_request));
   EXPECT_CALL(decoder_callbacks_, addDecodedData(_, false))
-      .WillRepeatedly(Invoke([&buffered_request](Buffer::Instance& new_chunk, Unused) {
+      .WillRepeatedly([&buffered_request](Buffer::Instance& new_chunk, Unused) {
         buffered_request.add(new_chunk);
-      }));
+      });
 
   EXPECT_CALL(*request_timer, enableTimer(kMessageTimeout, nullptr));
   EXPECT_CALL(stream_delegate_, send(_, false));
@@ -874,7 +878,7 @@ TEST_F(OrderingTest, TimeoutOnRequestBody) {
 
 // gRPC failure while opening stream
 TEST_F(FastFailOrderingTest, GrpcErrorOnStartRequestHeaders) {
-  initialize(absl::nullopt);
+  initialize(std::nullopt);
   HttpTestUtility::addDefaultHeaders(request_headers_);
   EXPECT_CALL(encoder_callbacks_, sendLocalReply(Http::Code::InternalServerError, _, _, _, _));
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));

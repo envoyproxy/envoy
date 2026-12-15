@@ -6,11 +6,13 @@
 
 #include "test/extensions/filters/http/jwt_authn/test_common.h"
 #include "test/mocks/server/factory_context.h"
+#include "test/test_common/status_utility.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
 using envoy::extensions::filters::http::jwt_authn::v3::JwtAuthentication;
+using envoy::extensions::filters::http::jwt_authn::v3::JwtProvider;
 using envoy::extensions::filters::http::jwt_authn::v3::PerRouteConfig;
 using testing::_;
 
@@ -19,6 +21,8 @@ namespace Extensions {
 namespace HttpFilters {
 namespace JwtAuthn {
 namespace {
+
+using StatusHelpers::HasStatus;
 
 TEST(HttpJwtAuthnFilterFactoryTest, GoodRemoteJwks) {
   FilterFactory factory;
@@ -57,8 +61,9 @@ TEST(HttpJwtAuthnFilterFactoryTest, BadLocalJwks) {
 
   NiceMock<Server::Configuration::MockFactoryContext> context;
   FilterFactory factory;
-  EXPECT_THROW(factory.createFilterFactoryFromProto(proto_config, "stats", context).value(),
-               EnvoyException);
+  auto factory_cb_or = factory.createFilterFactoryFromProto(proto_config, "stats", context);
+  EXPECT_THAT(factory_cb_or, HasStatus(absl::StatusCode::kInvalidArgument,
+                                       ::testing::HasSubstr("invalid local jwks")));
 }
 
 TEST(HttpJwtAuthnFilterFactoryTest, ProviderWithoutIssuer) {
@@ -74,6 +79,17 @@ TEST(HttpJwtAuthnFilterFactoryTest, ProviderWithoutIssuer) {
   Http::MockFilterChainFactoryCallbacks filter_callback;
   EXPECT_CALL(filter_callback, addStreamDecoderFilter(_));
   cb(filter_callback);
+}
+
+TEST(HttpJwtAuthnFilterFactoryTest, UnknownAllowedAlgorithm) {
+  JwtAuthentication proto_config;
+  auto& provider = (*proto_config.mutable_providers())["provider"];
+  provider.mutable_local_jwks()->set_inline_string(PublicKey);
+  provider.add_allowed_algorithms(JwtProvider::RS256);
+  TestUtility::validate(proto_config);
+
+  provider.add_allowed_algorithms(static_cast<JwtProvider::Algorithm>(100));
+  EXPECT_THROW(TestUtility::validate(proto_config), EnvoyException);
 }
 
 TEST(HttpJwtAuthnFilterFactoryTest, EmptyPerRouteConfig) {

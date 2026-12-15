@@ -1,5 +1,6 @@
 #include <memory>
 
+#include "envoy/common/logger.h"
 #include "envoy/config/rbac/v3/rbac.pb.h"
 #include "envoy/extensions/filters/network/rbac/v3/rbac.pb.h"
 #include "envoy/extensions/matching/common_inputs/network/v3/network_inputs.pb.h"
@@ -12,14 +13,20 @@
 
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/network/mocks.h"
-#include "test/mocks/server/factory_context.h"
+#include "test/mocks/server/server_factory_context.h"
 
 #include "xds/type/matcher/v3/matcher.pb.h"
 
+using testing::Contains;
+using testing::IsSupersetOf;
 using testing::NiceMock;
+using testing::Pair;
 using testing::Return;
 using testing::ReturnPointee;
 using testing::ReturnRef;
+using testing::UnorderedElementsAre;
+
+#include "test/test_common/struct_matchers.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -30,12 +37,10 @@ class RoleBasedAccessControlNetworkFilterTest : public testing::Test {
 public:
   static void SetUpTestSuite() {
     // Set debug log level to ensure coverage of debug log statements
-    Envoy::Logger::Registry::setLogLevel(spdlog::level::debug);
+    Envoy::Logger::Registry::setLogLevel(Logger::Levels::debug);
   }
 
-  RoleBasedAccessControlNetworkFilterTest() {
-    // No per-logger log level setting needed
-  }
+  RoleBasedAccessControlNetworkFilterTest() = default;
 
   void
   setupPolicy(bool with_policy = true, bool continuous = false,
@@ -210,7 +215,7 @@ on_no_match:
   void setLocalAddressWithNetworkNamespace(const std::string& network_namespace_path,
                                            uint16_t port = 123) {
     address_ = std::make_shared<Network::Address::Ipv4Instance>(
-        "127.0.0.1", port, nullptr, absl::make_optional(std::string(network_namespace_path)));
+        "127.0.0.1", port, nullptr, std::make_optional(std::string(network_namespace_path)));
 
     stream_info_.downstream_connection_info_provider_->setLocalAddress(address_);
     ON_CALL(callbacks_.connection_.stream_info_, downstreamAddressProvider())
@@ -218,30 +223,30 @@ on_no_match:
   }
 
   void checkAccessLogMetadata(bool expected) {
-    auto filter_meta = stream_info_.dynamicMetadata().filter_metadata().at(
-        Filters::Common::RBAC::DynamicMetadataKeysSingleton::get().CommonNamespace);
-    EXPECT_EQ(expected,
-              filter_meta.fields()
-                  .at(Filters::Common::RBAC::DynamicMetadataKeysSingleton::get().AccessLogKey)
-                  .bool_value());
+    EXPECT_THAT(
+        stream_info_.dynamicMetadata().filter_metadata(),
+        Contains(Pair(Filters::Common::RBAC::DynamicMetadataKeysSingleton::get().CommonNamespace,
+                      HasStructFields(Contains(IsStructBool(
+                          Filters::Common::RBAC::DynamicMetadataKeysSingleton::get().AccessLogKey,
+                          expected))))));
   }
 
   void setMetadata() {
     ON_CALL(stream_info_, setDynamicMetadata(NetworkFilterNames::get().Rbac, _))
-        .WillByDefault(Invoke([this](const std::string&, const Protobuf::Struct& obj) {
+        .WillByDefault([this](const std::string&, const Protobuf::Struct& obj) {
           stream_info_.metadata_.mutable_filter_metadata()->insert(
               Protobuf::MapPair<std::string, Protobuf::Struct>(NetworkFilterNames::get().Rbac,
                                                                obj));
-        }));
+        });
 
     ON_CALL(stream_info_,
             setDynamicMetadata(
                 Filters::Common::RBAC::DynamicMetadataKeysSingleton::get().CommonNamespace, _))
-        .WillByDefault(Invoke([this](const std::string&, const Protobuf::Struct& obj) {
+        .WillByDefault([this](const std::string&, const Protobuf::Struct& obj) {
           stream_info_.metadata_.mutable_filter_metadata()->insert(
               Protobuf::MapPair<std::string, Protobuf::Struct>(
                   Filters::Common::RBAC::DynamicMetadataKeysSingleton::get().CommonNamespace, obj));
-        }));
+        });
   }
 
   NiceMock<Network::MockReadFilterCallbacks> callbacks_;
@@ -360,13 +365,12 @@ TEST_F(RoleBasedAccessControlNetworkFilterTest, Denied) {
             config_->stats().shadow_allowed_.name());
   EXPECT_EQ("tcp.rbac.shadow_rules_prefix_.shadow_denied", config_->stats().shadow_denied_.name());
 
-  auto filter_meta =
-      stream_info_.dynamicMetadata().filter_metadata().at(NetworkFilterNames::get().Rbac);
-  EXPECT_EQ(
-      "bar",
-      filter_meta.fields().at("shadow_rules_prefix_shadow_effective_policy_id").string_value());
-  EXPECT_EQ("allowed",
-            filter_meta.fields().at("shadow_rules_prefix_shadow_engine_result").string_value());
+  EXPECT_THAT(
+      stream_info_.dynamicMetadata().filter_metadata(),
+      Contains(Pair(NetworkFilterNames::get().Rbac,
+                    HasStructFields(UnorderedElementsAre(
+                        IsStructString("shadow_rules_prefix_shadow_effective_policy_id", "bar"),
+                        IsStructString("shadow_rules_prefix_shadow_engine_result", "allowed"))))));
 }
 
 TEST_F(RoleBasedAccessControlNetworkFilterTest, DelayDenied) {
@@ -495,13 +499,12 @@ TEST_F(RoleBasedAccessControlNetworkFilterTest, MatcherDenied) {
             config_->stats().shadow_allowed_.name());
   EXPECT_EQ("tcp.rbac.shadow_rules_prefix_.shadow_denied", config_->stats().shadow_denied_.name());
 
-  auto filter_meta =
-      stream_info_.dynamicMetadata().filter_metadata().at(NetworkFilterNames::get().Rbac);
-  EXPECT_EQ(
-      "bar",
-      filter_meta.fields().at("shadow_rules_prefix_shadow_effective_policy_id").string_value());
-  EXPECT_EQ("allowed",
-            filter_meta.fields().at("shadow_rules_prefix_shadow_engine_result").string_value());
+  EXPECT_THAT(
+      stream_info_.dynamicMetadata().filter_metadata(),
+      Contains(Pair(NetworkFilterNames::get().Rbac,
+                    HasStructFields(UnorderedElementsAre(
+                        IsStructString("shadow_rules_prefix_shadow_effective_policy_id", "bar"),
+                        IsStructString("shadow_rules_prefix_shadow_engine_result", "allowed"))))));
 }
 
 TEST_F(RoleBasedAccessControlNetworkFilterTest, MatcherNetworkNamespaceAllowed) {
@@ -711,7 +714,7 @@ TEST_F(RoleBasedAccessControlNetworkFilterTest, DebugLogLevel) {
   setRequestedServerName("www.cncf.io");
 
   // Force debug level on
-  Envoy::Logger::Registry::setLogLevel(spdlog::level::debug);
+  Envoy::Logger::Registry::setLogLevel(Logger::Levels::debug);
 
   // Mock SSL setup
   auto connection_info = std::make_shared<NiceMock<Ssl::MockConnectionInfo>>();
@@ -730,6 +733,27 @@ TEST_F(RoleBasedAccessControlNetworkFilterTest, DebugLogLevel) {
   // Explicitly verify any counters that would be affected by this code path
   EXPECT_EQ(1U, config_->stats().allowed_.value());
   EXPECT_EQ(0U, config_->stats().denied_.value());
+}
+
+// The filter's stats carry the stat prefix and the shadow rules prefix as explicit tags.
+TEST_F(RoleBasedAccessControlNetworkFilterTest, StatsAreTagged) {
+  setupPolicy();
+
+  const Stats::Counter& allowed = config_->stats().allowed_;
+  EXPECT_EQ("tcp.rbac.allowed", allowed.name());
+  EXPECT_EQ("rbac.allowed", allowed.tagExtractedName());
+  ASSERT_EQ(1U, allowed.tags().size());
+  EXPECT_EQ("envoy.rbac_prefix", allowed.tags()[0].name_);
+  EXPECT_EQ("tcp", allowed.tags()[0].value_);
+
+  const Stats::Counter& shadow_allowed = config_->stats().shadow_allowed_;
+  EXPECT_EQ("tcp.rbac.shadow_rules_prefix_.shadow_allowed", shadow_allowed.name());
+  EXPECT_EQ("rbac.shadow_allowed", shadow_allowed.tagExtractedName());
+  ASSERT_EQ(2U, shadow_allowed.tags().size());
+  EXPECT_EQ("envoy.rbac_prefix", shadow_allowed.tags()[0].name_);
+  EXPECT_EQ("tcp", shadow_allowed.tags()[0].value_);
+  EXPECT_EQ("envoy.rbac_rules_prefix", shadow_allowed.tags()[1].name_);
+  EXPECT_EQ("shadow_rules_prefix_", shadow_allowed.tags()[1].value_);
 }
 
 } // namespace RBACFilter

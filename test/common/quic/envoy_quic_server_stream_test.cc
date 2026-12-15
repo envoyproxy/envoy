@@ -8,6 +8,7 @@
 #include "source/common/quic/envoy_quic_server_connection.h"
 #include "source/common/quic/envoy_quic_server_session.h"
 #include "source/common/quic/envoy_quic_server_stream.h"
+#include "source/common/quic/envoy_quic_utils.h"
 #include "source/server/active_listener_base.h"
 
 #include "test/common/quic/test_utils.h"
@@ -31,7 +32,6 @@ namespace Quic {
 namespace {
 
 using testing::_;
-using testing::Invoke;
 
 constexpr unsigned int kStreamId = 4u;
 
@@ -71,17 +71,17 @@ public:
     quic_session_.ActivateStream(std::unique_ptr<EnvoyQuicServerStream>(quic_stream_));
     EXPECT_CALL(quic_session_, ShouldYield(_)).WillRepeatedly(testing::Return(false));
     EXPECT_CALL(quic_session_, WritevData(_, _, _, _, _, _))
-        .WillRepeatedly(
-            Invoke([](quic::QuicStreamId, size_t write_length, quic::QuicStreamOffset,
-                      quic::StreamSendingState state, bool, absl::optional<quic::EncryptionLevel>) {
-              return quic::QuicConsumedData{write_length, state != quic::NO_FIN};
-            }));
+        .WillRepeatedly([](quic::QuicStreamId, size_t write_length, quic::QuicStreamOffset,
+                           quic::StreamSendingState state, bool,
+                           std::optional<quic::EncryptionLevel>) {
+          return quic::QuicConsumedData{write_length, state != quic::NO_FIN};
+        });
     EXPECT_CALL(writer_, WritePacket(_, _, _, _, _, _))
-        .WillRepeatedly(Invoke([](const char*, size_t buf_len, const quic::QuicIpAddress&,
-                                  const quic::QuicSocketAddress&, quic::PerPacketOptions*,
-                                  const quic::QuicPacketWriterParams&) {
+        .WillRepeatedly([](const char*, size_t buf_len, const quic::QuicIpAddress&,
+                           const quic::QuicSocketAddress&, quic::PerPacketOptions*,
+                           const quic::QuicPacketWriterParams&) {
           return quic::WriteResult{quic::WRITE_STATUS_OK, static_cast<int>(buf_len)};
-        }));
+        });
   }
 
   void SetUp() override {
@@ -103,8 +103,22 @@ public:
     // buffers data until the SETTINGS frame is received.
     quic::SettingsFrame settings;
     settings.values[quic::SETTINGS_H3_DATAGRAM] = 1;
-    EXPECT_TRUE(quic_session_.OnSettingsFrame(settings));
+#ifdef ENVOY_ENABLE_HTTP_DATAGRAMS
+    if (enableWebTransport()) {
+      // Advertise WebTransport locally and in the peer's SETTINGS so QUICHE negotiates WebTransport
+      // and creates a WebTransportHttp3 session for an extended-CONNECT ":protocol: webtransport"
+      // request (which makes EnvoyQuicServerStream::web_transport() non-null).
+      quic_session_.setLocallySupportedWebTransportVersions(
+          quic::kDefaultSupportedWebTransportVersions);
+      settings.values[quic::SETTINGS_WEBTRANS_DRAFT00] = 1;
+      settings.values[quic::SETTINGS_WEBTRANS_MAX_SESSIONS_DRAFT07] = 1;
+    }
+#endif
+    EXPECT_TRUE(quic_session_.OnSettingsFrame(settings, /*wire_order=*/{}));
   }
+
+  // Overridden by the WebTransport fixture to negotiate WebTransport during SetUp().
+  virtual bool enableWebTransport() const { return false; }
 
   void TearDown() override {
     if (quic_connection_.connected()) {
@@ -120,25 +134,24 @@ public:
   }
 
   void setupRequestDecoderMock(Http::MockRequestDecoder& request_decoder) {
-    EXPECT_CALL(request_decoder, getRequestDecoderHandle())
-        .WillRepeatedly(Invoke([&request_decoder]() {
-          auto handle = std::make_unique<NiceMock<Http::MockRequestDecoderHandle>>();
-          ON_CALL(*handle, get())
-              .WillByDefault(testing::Return(OptRef<Http::RequestDecoder>(request_decoder)));
-          return handle;
-        }));
+    EXPECT_CALL(request_decoder, getRequestDecoderHandle()).WillRepeatedly([&request_decoder]() {
+      auto handle = std::make_unique<NiceMock<Http::MockRequestDecoderHandle>>();
+      ON_CALL(*handle, get())
+          .WillByDefault(testing::Return(OptRef<Http::RequestDecoder>(request_decoder)));
+      return handle;
+    });
   }
 
 #ifdef ENVOY_ENABLE_HTTP_DATAGRAMS
   void setUpCapsuleProtocol(bool close_send_stream, bool close_recv_stream) {
     // Decodes a CONNECT-UDP request.
     EXPECT_CALL(stream_decoder_, decodeHeaders_(_, _))
-        .WillOnce(Invoke([](const Http::RequestHeaderMapSharedPtr& headers, bool) {
+        .WillOnce([](const Http::RequestHeaderMapSharedPtr& headers, bool) {
           Http::HeaderMap::GetResult capsule_protocol =
               headers->get(Http::LowerCaseString("Capsule-Protocol"));
           EXPECT_FALSE(capsule_protocol.empty());
           EXPECT_EQ(capsule_protocol[0]->value().getStringView(), "?1");
-        }));
+        });
     quiche::HttpHeaderBlock request_headers;
     request_headers[":authority"] = host_;
     request_headers[":method"] = "CONNECT";
@@ -156,25 +169,46 @@ public:
                                                         {"capsule-protocol", "?1"}};
     quic_stream_->encodeHeaders(response_headers, close_send_stream);
   }
+
+  // Sends a WebTransport extended-CONNECT request, leaving the stream open. After this QUICHE has
+  // created the stream's WebTransportHttp3 session (web_transport() is non-null). Returns the byte
+  // length consumed so callers can frame subsequent data at the right offset. Requires
+  // enableWebTransport() to be true.
+  size_t setUpWebTransportConnect() {
+    EXPECT_CALL(stream_decoder_, decodeHeaders_(_, /*end_stream=*/false));
+    quiche::HttpHeaderBlock request_headers;
+    request_headers[":authority"] = host_;
+    request_headers[":method"] = "CONNECT";
+    request_headers[":protocol"] = "webtransport";
+    request_headers[":path"] = "/";
+    request_headers[":scheme"] = "https";
+    std::string payload = spdyHeaderToHttp3StreamPayload(request_headers);
+    quic::QuicStreamFrame frame(stream_id_, /*fin=*/false, 0, payload);
+    quic_stream_->OnStreamFrame(frame);
+    EXPECT_TRUE(quic_stream_->FinishedReadingHeaders());
+    // QUICHE created the WebTransport session for the negotiated extended CONNECT.
+    EXPECT_TRUE(quic_stream_->webTransportSession().has_value());
+    return payload.length();
+  }
 #endif
 
   size_t receiveRequest(const std::string& payload, bool fin,
                         size_t decoder_buffer_high_watermark) {
     EXPECT_CALL(stream_decoder_, decodeHeaders_(_, /*end_stream=*/false))
-        .WillOnce(Invoke([this](const Http::RequestHeaderMapSharedPtr& headers, bool) {
+        .WillOnce([this](const Http::RequestHeaderMapSharedPtr& headers, bool) {
           EXPECT_EQ(host_, headers->getHostValue());
           EXPECT_EQ("/", headers->getPathValue());
           EXPECT_EQ(Http::Headers::get().MethodValues.Post, headers->getMethodValue());
-        }));
+        });
 
     EXPECT_CALL(stream_decoder_, decodeData(_, _))
-        .WillOnce(Invoke([&](Buffer::Instance& buffer, bool finished_reading) {
+        .WillOnce([&](Buffer::Instance& buffer, bool finished_reading) {
           EXPECT_EQ(payload, buffer.toString());
           EXPECT_EQ(fin, finished_reading);
           if (!finished_reading && buffer.length() > decoder_buffer_high_watermark) {
             quic_stream_->readDisable(true);
           }
-        }));
+        });
     std::string data = absl::StrCat(spdyHeaderToHttp3StreamPayload(spdy_request_headers_),
                                     bodyToHttp3StreamPayload(payload));
     quic::QuicStreamFrame frame(stream_id_, fin, 0, data);
@@ -185,11 +219,11 @@ public:
 
   size_t receiveRequestHeaders(bool end_stream) {
     EXPECT_CALL(stream_decoder_, decodeHeaders_(_, end_stream))
-        .WillOnce(Invoke([this](const Http::RequestHeaderMapSharedPtr& headers, bool) {
+        .WillOnce([this](const Http::RequestHeaderMapSharedPtr& headers, bool) {
           EXPECT_EQ(host_, headers->getHostValue());
           EXPECT_EQ("/", headers->getPathValue());
           EXPECT_EQ(Http::Headers::get().MethodValues.Post, headers->getMethodValue());
-        }));
+        });
 
     std::string data = spdyHeaderToHttp3StreamPayload(spdy_request_headers_);
     quic::QuicStreamFrame frame(stream_id_, end_stream, 0, data);
@@ -201,13 +235,13 @@ public:
   size_t receiveRequestBody(size_t offset, const std::string& payload, bool fin,
                             size_t decoder_buffer_high_watermark) {
     EXPECT_CALL(stream_decoder_, decodeData(_, _))
-        .WillOnce(Invoke([&](Buffer::Instance& buffer, bool finished_reading) {
+        .WillOnce([&](Buffer::Instance& buffer, bool finished_reading) {
           EXPECT_EQ(payload, buffer.toString());
           EXPECT_EQ(fin, finished_reading);
           if (!finished_reading && buffer.length() > decoder_buffer_high_watermark) {
             quic_stream_->readDisable(true);
           }
-        }));
+        });
     std::string data = absl::StrCat(bodyToHttp3StreamPayload(payload));
     quic::QuicStreamFrame frame(stream_id_, fin, offset, data);
     quic_stream_->OnStreamFrame(frame);
@@ -264,7 +298,7 @@ protected:
 
 TEST_F(EnvoyQuicServerStreamTest, GetRequestAndResponse) {
   EXPECT_CALL(stream_decoder_, decodeHeaders_(_, /*end_stream=*/true))
-      .WillOnce(Invoke([this](const Http::RequestHeaderMapSharedPtr& headers, bool) {
+      .WillOnce([this](const Http::RequestHeaderMapSharedPtr& headers, bool) {
         EXPECT_EQ(host_, headers->getHostValue());
         EXPECT_EQ("/", headers->getPathValue());
         EXPECT_EQ(Http::Headers::get().MethodValues.Get, headers->getMethodValue());
@@ -272,7 +306,7 @@ TEST_F(EnvoyQuicServerStreamTest, GetRequestAndResponse) {
         // decoder.
         EXPECT_EQ("a=b; c=d",
                   headers->get(Http::Headers::get().Cookie)[0]->value().getStringView());
-      }));
+      });
   quiche::HttpHeaderBlock spdy_headers;
   spdy_headers[":authority"] = host_;
   spdy_headers[":method"] = "GET";
@@ -288,7 +322,7 @@ TEST_F(EnvoyQuicServerStreamTest, GetRequestAndResponse) {
 }
 
 TEST_F(EnvoyQuicServerStreamTest, PostRequestAndResponse) {
-  EXPECT_EQ(absl::nullopt, quic_stream_->http1StreamEncoderOptions());
+  EXPECT_EQ(std::nullopt, quic_stream_->http1StreamEncoderOptions());
   receiveRequest(request_body_, true, request_body_.size() * 2);
   quic_stream_->encodeHeaders(response_headers_, /*end_stream=*/false);
 
@@ -299,7 +333,7 @@ TEST_F(EnvoyQuicServerStreamTest, PostRequestAndResponse) {
 }
 
 TEST_F(EnvoyQuicServerStreamTest, PostRequestAndResponseWithMemSliceReleasor) {
-  EXPECT_EQ(absl::nullopt, quic_stream_->http1StreamEncoderOptions());
+  EXPECT_EQ(std::nullopt, quic_stream_->http1StreamEncoderOptions());
   receiveRequest(request_body_, true, request_body_.size() * 2);
   quic_stream_->encodeHeaders(response_headers_, /*end_stream=*/false);
   quic_stream_->encodeTrailers(response_trailers_);
@@ -342,8 +376,8 @@ TEST_F(EnvoyQuicServerStreamTest, EncodeDataOnClosedStream) {
   // messed up.
   std::string response2(1024, 'a');
   Buffer::OwnedImpl buffer2(response2);
-  EXPECT_ENVOY_BUG(quic_stream_->encodeData(buffer2, true),
-                   "encodeData is called on write-closed stream");
+  quic_stream_->encodeData(buffer2, true);
+  EXPECT_EQ(0u, buffer2.length());
   EXPECT_EQ(0u, quic_session_.bytesToSend());
 }
 
@@ -373,7 +407,7 @@ TEST_F(EnvoyQuicServerStreamTest, EncodeTrailersOnClosedStream) {
 }
 
 TEST_F(EnvoyQuicServerStreamTest, PostRequestAndResponseWithAccounting) {
-  EXPECT_EQ(absl::nullopt, quic_stream_->http1StreamEncoderOptions());
+  EXPECT_EQ(std::nullopt, quic_stream_->http1StreamEncoderOptions());
   EXPECT_EQ(0, quic_stream_->bytesMeter()->wireBytesReceived());
   EXPECT_EQ(0, quic_stream_->bytesMeter()->headerBytesReceived());
   EXPECT_EQ(0, quic_stream_->bytesMeter()->decompressedHeaderBytesReceived());
@@ -411,12 +445,12 @@ TEST_F(EnvoyQuicServerStreamTest, DecodeHeadersBodyAndTrailers) {
   size_t offset = receiveRequest(request_body_, false, request_body_.size() * 2);
 
   EXPECT_CALL(stream_decoder_, decodeTrailers_(_))
-      .WillOnce(Invoke([](const Http::RequestTrailerMapPtr& headers) {
+      .WillOnce([](const Http::RequestTrailerMapPtr& headers) {
         Http::LowerCaseString key1("key1");
         Http::LowerCaseString key2(":final-offset");
         EXPECT_EQ("value1", headers->get(key1)[0]->value().getStringView());
         EXPECT_TRUE(headers->get(key2).empty());
-      }));
+      });
   receiveTrailers(offset);
   EXPECT_CALL(stream_callbacks_, onResetStream(_, _));
 }
@@ -530,13 +564,13 @@ TEST_F(EnvoyQuicServerStreamTest, ReadDisableAndReEnableImmediately) {
   size_t offset = receiveRequest(payload, false, 2048);
 
   EXPECT_CALL(stream_decoder_, decodeData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance& buffer, bool finished_reading) {
+      .WillOnce([&](Buffer::Instance& buffer, bool finished_reading) {
         EXPECT_EQ(payload, buffer.toString());
         EXPECT_FALSE(finished_reading);
         quic_stream_->readDisable(true);
         // Re-enable reading should not trigger another decodeData.
         quic_stream_->readDisable(false);
-      }));
+      });
   std::string data = bodyToHttp3StreamPayload(payload);
   quic::QuicStreamFrame frame(stream_id_, false, offset, data);
   quic_stream_->OnStreamFrame(frame);
@@ -547,14 +581,33 @@ TEST_F(EnvoyQuicServerStreamTest, ReadDisableAndReEnableImmediately) {
   std::string last_part_request = bodyToHttp3StreamPayload("bbb");
   quic::QuicStreamFrame frame2(stream_id_, true, offset, last_part_request);
   EXPECT_CALL(stream_decoder_, decodeData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance& buffer, bool finished_reading) {
+      .WillOnce([&](Buffer::Instance& buffer, bool finished_reading) {
         EXPECT_EQ("bbb", buffer.toString());
         EXPECT_TRUE(finished_reading);
-      }));
+      });
 
   quic_stream_->OnStreamFrame(frame2);
   // The posted unblock callback shouldn't trigger another decodeData.
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_CALL(stream_callbacks_, onResetStream(_, _));
+}
+
+TEST_F(EnvoyQuicServerStreamTest, FinPassedUpWhenReadDisableUponHeaders) {
+  Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.quic_disable_data_read_immediately",
+                                true);
+
+  EXPECT_CALL(stream_decoder_, decodeHeaders_(_, /*end_stream=*/true))
+      .WillOnce([this](const Http::RequestHeaderMapSharedPtr&, bool) {
+        quic_stream_->readDisable(true);
+      });
+  spdy_request_headers_[":method"] = "GET";
+  std::string header_data = spdyHeaderToHttp3StreamPayload(spdy_request_headers_);
+  quic::QuicStreamFrame frame(stream_id_, /*fin=*/true, 0, header_data);
+  quic_stream_->OnStreamFrame(frame);
+
+  EXPECT_TRUE(quic_stream_->FinishedReadingHeaders());
+  EXPECT_EQ(quic_stream_->read_side_closed(), true);
+
   EXPECT_CALL(stream_callbacks_, onResetStream(_, _));
 }
 
@@ -564,9 +617,9 @@ TEST_F(EnvoyQuicServerStreamTest, ReadDisableUponHeaders) {
 
   std::string payload(1024, 'a');
   EXPECT_CALL(stream_decoder_, decodeHeaders_(_, /*end_stream=*/false))
-      .WillOnce(Invoke([this](const Http::RequestHeaderMapSharedPtr&, bool) {
+      .WillOnce([this](const Http::RequestHeaderMapSharedPtr&, bool) {
         quic_stream_->readDisable(true);
-      }));
+      });
   if (!disable_data_read_immediately) {
     EXPECT_CALL(stream_decoder_, decodeData(_, _));
   }
@@ -591,8 +644,7 @@ TEST_F(EnvoyQuicServerStreamTest, ReadDisableUponTrailers) {
   EXPECT_FALSE(quic_stream_->HasBytesToRead());
 
   EXPECT_CALL(stream_decoder_, decodeTrailers_(_))
-      .WillOnce(
-          Invoke([this](const Http::RequestTrailerMapPtr&) { quic_stream_->readDisable(true); }));
+      .WillOnce([this](const Http::RequestTrailerMapPtr&) { quic_stream_->readDisable(true); });
   receiveTrailers(payload_offset);
 
   EXPECT_TRUE(quic_stream_->IsDoneReading());
@@ -657,11 +709,11 @@ TEST_F(EnvoyQuicServerStreamTest, WatermarkSendBuffer) {
                                              16 * 1024 + 8 * 1024 + 1024);
   quic_stream_->OnWindowUpdateFrame(window_update2);
   EXPECT_FALSE(quic_stream_->IsFlowControlBlocked());
-  EXPECT_CALL(stream_callbacks_, onBelowWriteBufferLowWatermark()).WillOnce(Invoke([this]() {
+  EXPECT_CALL(stream_callbacks_, onBelowWriteBufferLowWatermark()).WillOnce([this]() {
     std::string rest_response(1, 'a');
     Buffer::OwnedImpl buffer(rest_response);
     quic_stream_->encodeData(buffer, true);
-  }));
+  });
   quic_session_.OnCanWrite();
   EXPECT_TRUE(quic_stream_->IsFlowControlBlocked());
 
@@ -686,11 +738,10 @@ TEST_F(EnvoyQuicServerStreamTest, HeadersContributeToWatermarkIquic) {
 
   // Make the stream blocked by congestion control.
   EXPECT_CALL(quic_session_, WritevData(_, _, _, _, _, _))
-      .WillOnce(
-          Invoke([](quic::QuicStreamId, size_t /*write_length*/, quic::QuicStreamOffset,
-                    quic::StreamSendingState state, bool, absl::optional<quic::EncryptionLevel>) {
-            return quic::QuicConsumedData{0u, state != quic::NO_FIN};
-          }));
+      .WillOnce([](quic::QuicStreamId, size_t /*write_length*/, quic::QuicStreamOffset,
+                   quic::StreamSendingState state, bool, std::optional<quic::EncryptionLevel>) {
+        return quic::QuicConsumedData{0u, state != quic::NO_FIN};
+      });
   quic_stream_->encodeHeaders(response_headers_, /*end_stream=*/false);
 
   // Encode 16kB -10 bytes request body. Because the high watermark is 16KB, with previously
@@ -704,11 +755,10 @@ TEST_F(EnvoyQuicServerStreamTest, HeadersContributeToWatermarkIquic) {
   // Unblock writing now, and this will write out 16kB data and cause stream to
   // be blocked by the flow control limit.
   EXPECT_CALL(quic_session_, WritevData(_, _, _, _, _, _))
-      .WillOnce(
-          Invoke([](quic::QuicStreamId, size_t write_length, quic::QuicStreamOffset,
-                    quic::StreamSendingState state, bool, absl::optional<quic::EncryptionLevel>) {
-            return quic::QuicConsumedData{write_length, state != quic::NO_FIN};
-          }));
+      .WillOnce([](quic::QuicStreamId, size_t write_length, quic::QuicStreamOffset,
+                   quic::StreamSendingState state, bool, std::optional<quic::EncryptionLevel>) {
+        return quic::QuicConsumedData{write_length, state != quic::NO_FIN};
+      });
   EXPECT_CALL(stream_callbacks_, onBelowWriteBufferLowWatermark());
   quic_session_.OnCanWrite();
   EXPECT_TRUE(quic_stream_->IsFlowControlBlocked());
@@ -718,20 +768,19 @@ TEST_F(EnvoyQuicServerStreamTest, HeadersContributeToWatermarkIquic) {
                                              32 * 1024);
   quic_stream_->OnWindowUpdateFrame(window_update1);
   EXPECT_CALL(quic_session_, WritevData(_, _, _, _, _, _))
-      .WillOnce(
-          Invoke([](quic::QuicStreamId, size_t write_length, quic::QuicStreamOffset,
-                    quic::StreamSendingState state, bool, absl::optional<quic::EncryptionLevel>) {
-            return quic::QuicConsumedData{write_length, state != quic::NO_FIN};
-          }));
+      .WillOnce([](quic::QuicStreamId, size_t write_length, quic::QuicStreamOffset,
+                   quic::StreamSendingState state, bool, std::optional<quic::EncryptionLevel>) {
+        return quic::QuicConsumedData{write_length, state != quic::NO_FIN};
+      });
   quic_session_.OnCanWrite();
   // No data should be buffered at this point.
 
   EXPECT_CALL(quic_session_, WritevData(_, _, _, _, _, _))
-      .WillRepeatedly(
-          Invoke([](quic::QuicStreamId, size_t, quic::QuicStreamOffset,
-                    quic::StreamSendingState state, bool, absl::optional<quic::EncryptionLevel>) {
-            return quic::QuicConsumedData{0u, state != quic::NO_FIN};
-          }));
+      .WillRepeatedly([](quic::QuicStreamId, size_t, quic::QuicStreamOffset,
+                         quic::StreamSendingState state, bool,
+                         std::optional<quic::EncryptionLevel>) {
+        return quic::QuicConsumedData{0u, state != quic::NO_FIN};
+      });
   // Send more data. If watermark bytes counting were not cleared in previous
   // OnCanWrite, this write would have caused the stream to exceed its high watermark.
   std::string response1(16 * 1024 - 3, 'a');
@@ -794,20 +843,19 @@ TEST_F(EnvoyQuicServerStreamTest, ConnectionCloseDuringEncoding) {
               SendConnectionClosePacket(_, quic::NO_IETF_QUIC_ERROR, "Closed in WriteHeaders"));
   EXPECT_CALL(quic_session_, WritevData(_, _, _, _, _, _))
       .Times(testing::AtLeast(1u))
-      .WillRepeatedly(
-          Invoke([this](quic::QuicStreamId, size_t data_size, quic::QuicStreamOffset,
-                        quic::StreamSendingState, bool, absl::optional<quic::EncryptionLevel>) {
-            if (data_size < 10) {
-              // Ietf QUIC sends a small data frame header before sending the data frame payload.
-              return quic::QuicConsumedData{data_size, false};
-            }
-            // Mimic write failure while writing data frame payload.
-            quic_connection_.CloseConnection(
-                quic::QUIC_INTERNAL_ERROR, "Closed in WriteHeaders",
-                quic::ConnectionCloseBehavior::SEND_CONNECTION_CLOSE_PACKET);
-            // This will cause the payload to be buffered.
-            return quic::QuicConsumedData{0, false};
-          }));
+      .WillRepeatedly([this](quic::QuicStreamId, size_t data_size, quic::QuicStreamOffset,
+                             quic::StreamSendingState, bool, std::optional<quic::EncryptionLevel>) {
+        if (data_size < 10) {
+          // Ietf QUIC sends a small data frame header before sending the data frame payload.
+          return quic::QuicConsumedData{data_size, false};
+        }
+        // Mimic write failure while writing data frame payload.
+        quic_connection_.CloseConnection(
+            quic::QUIC_INTERNAL_ERROR, "Closed in WriteHeaders",
+            quic::ConnectionCloseBehavior::SEND_CONNECTION_CLOSE_PACKET);
+        // This will cause the payload to be buffered.
+        return quic::QuicConsumedData{0, false};
+      });
 
   // Bump the stream flow control window.
   quic::QuicWindowUpdateFrame window_update(quic::kInvalidControlFrameId, quic_stream_->id(),
@@ -832,20 +880,19 @@ TEST_F(EnvoyQuicServerStreamTest, ConnectionCloseDuringEncodingEndStream) {
               SendConnectionClosePacket(_, quic::NO_IETF_QUIC_ERROR, "Closed in WriteHeaders"));
   EXPECT_CALL(quic_session_, WritevData(_, _, _, _, _, _))
       .Times(testing::AtLeast(1u))
-      .WillRepeatedly(
-          Invoke([this](quic::QuicStreamId, size_t data_size, quic::QuicStreamOffset,
-                        quic::StreamSendingState, bool, absl::optional<quic::EncryptionLevel>) {
-            if (data_size < 10) {
-              // Ietf QUIC sends a small data frame header before sending the data frame payload.
-              return quic::QuicConsumedData{data_size, false};
-            }
-            // Mimic write failure while writing data frame payload.
-            quic_connection_.CloseConnection(
-                quic::QUIC_INTERNAL_ERROR, "Closed in WriteHeaders",
-                quic::ConnectionCloseBehavior::SEND_CONNECTION_CLOSE_PACKET);
-            // This will cause the payload to be buffered.
-            return quic::QuicConsumedData{0, false};
-          }));
+      .WillRepeatedly([this](quic::QuicStreamId, size_t data_size, quic::QuicStreamOffset,
+                             quic::StreamSendingState, bool, std::optional<quic::EncryptionLevel>) {
+        if (data_size < 10) {
+          // Ietf QUIC sends a small data frame header before sending the data frame payload.
+          return quic::QuicConsumedData{data_size, false};
+        }
+        // Mimic write failure while writing data frame payload.
+        quic_connection_.CloseConnection(
+            quic::QUIC_INTERNAL_ERROR, "Closed in WriteHeaders",
+            quic::ConnectionCloseBehavior::SEND_CONNECTION_CLOSE_PACKET);
+        // This will cause the payload to be buffered.
+        return quic::QuicConsumedData{0, false};
+      });
 
   // Send a response which causes connection to close.
   EXPECT_CALL(quic_session_, MaybeSendRstStreamFrame(_, _, _));
@@ -867,14 +914,13 @@ TEST_F(EnvoyQuicServerStreamTest, ConnectionCloseAfterEndStreamEncoded) {
   EXPECT_CALL(quic_connection_,
               SendConnectionClosePacket(_, quic::NO_IETF_QUIC_ERROR, "Closed in WriteHeaders"));
   EXPECT_CALL(quic_session_, WritevData(_, _, _, _, _, _))
-      .WillOnce(
-          Invoke([this](quic::QuicStreamId, size_t, quic::QuicStreamOffset,
-                        quic::StreamSendingState, bool, absl::optional<quic::EncryptionLevel>) {
-            quic_connection_.CloseConnection(
-                quic::QUIC_INTERNAL_ERROR, "Closed in WriteHeaders",
-                quic::ConnectionCloseBehavior::SEND_CONNECTION_CLOSE_PACKET);
-            return quic::QuicConsumedData{0, false};
-          }));
+      .WillOnce([this](quic::QuicStreamId, size_t, quic::QuicStreamOffset, quic::StreamSendingState,
+                       bool, std::optional<quic::EncryptionLevel>) {
+        quic_connection_.CloseConnection(
+            quic::QUIC_INTERNAL_ERROR, "Closed in WriteHeaders",
+            quic::ConnectionCloseBehavior::SEND_CONNECTION_CLOSE_PACKET);
+        return quic::QuicConsumedData{0, false};
+      });
   EXPECT_CALL(quic_session_, MaybeSendRstStreamFrame(_, _, _));
   quic_stream_->encodeHeaders(response_headers_, /*end_stream=*/true);
 }
@@ -930,8 +976,99 @@ TEST_F(EnvoyQuicServerStreamTest, EncodeCapsule) {
 
 TEST_F(EnvoyQuicServerStreamTest, DecodeHttp3Datagram) {
   setUpCapsuleProtocol(true, false);
-  EXPECT_CALL(stream_decoder_, decodeData(BufferStringEqual(capsule_fragment_), _));
+  EXPECT_CALL(stream_decoder_, decodeData(BufferString(capsule_fragment_), _));
   quic_session_.OnDatagramReceived(datagram_fragment_);
+}
+
+TEST_F(EnvoyQuicServerStreamTest, DropDatagramAfterStreamRecreation) {
+  auto valid_indicator = std::make_shared<bool>(true);
+  std::weak_ptr<bool> weak_ind = valid_indicator;
+
+  EXPECT_CALL(stream_decoder_, getRequestDecoderHandle()).WillRepeatedly([weak_ind, this]() {
+    auto handle = std::make_unique<NiceMock<Http::MockRequestDecoderHandle>>();
+    ON_CALL(*handle, get()).WillByDefault([weak_ind, this]() {
+      if (weak_ind.expired())
+        return OptRef<Http::RequestDecoder>();
+      return OptRef<Http::RequestDecoder>(stream_decoder_);
+    });
+    return handle;
+  });
+
+  setUpCapsuleProtocol(true, false);
+
+  valid_indicator.reset();
+
+  EXPECT_CALL(stream_decoder_, decodeData(_, _)).Times(0);
+  quic_session_.OnDatagramReceived(datagram_fragment_);
+}
+
+// A WebTransport CONNECT stream is header-only at the HTTP layer; trailers/METADATA/body are not
+// part of WebTransport. EnvoyQuicServerStream::resetIfWebTransport() resets such a stream so the
+// offending frame is never proxied upstream. (Body never reaches OnBodyAvailable because QUICHE
+// routes a WebTransport stream's DATA through its capsule parser, so the reachable receive-path
+// violations tested here are trailers and METADATA, which share the same resetIfWebTransport().)
+class EnvoyQuicServerStreamWebTransportTest : public EnvoyQuicServerStreamTest {
+protected:
+  bool enableWebTransport() const override { return true; }
+};
+
+TEST_F(EnvoyQuicServerStreamWebTransportTest, TrailersResetWebTransportStream) {
+  size_t offset = setUpWebTransportConnect();
+  // The trailers must be rejected (stream reset), not decoded and proxied.
+  EXPECT_CALL(stream_decoder_, decodeTrailers_(_)).Times(0);
+  EXPECT_CALL(quic_session_, MaybeSendRstStreamFrame(_, _, _));
+  EXPECT_CALL(quic_session_, MaybeSendStopSendingFrame(_, _)).Times(testing::AtMost(1));
+  EXPECT_CALL(stream_callbacks_, onResetStream(_, _));
+  receiveTrailers(offset);
+}
+
+TEST_F(EnvoyQuicServerStreamWebTransportTest, MetadataResetsWebTransportStream) {
+  setUpWebTransportConnect();
+  // METADATA on a WebTransport CONNECT stream is a protocol violation: it must reset the stream
+  // rather than be decoded. Drive OnMetadataComplete directly with an empty (sub-limit) header
+  // list so the only relevant branch exercised is resetIfWebTransport("metadata").
+  EXPECT_CALL(quic_session_, MaybeSendRstStreamFrame(_, _, _));
+  EXPECT_CALL(quic_session_, MaybeSendStopSendingFrame(_, _)).Times(testing::AtMost(1));
+  EXPECT_CALL(stream_callbacks_, onResetStream(_, _));
+  quic::QuicHeaderList header_list;
+  quic_stream_->OnMetadataComplete(/*frame_len=*/0, header_list);
+}
+
+// A valid WebTransport extended-CONNECT exposes the stream's WebTransport session through
+// webTransportSession(): it returns a value, that value is the stream itself (which implements the
+// Http::WebTransportSession interface), and its rawWebTransportSession() is the QUICHE session
+// QUICHE created for the CONNECT. This is the handle the upstream codec bridges to.
+TEST_F(EnvoyQuicServerStreamWebTransportTest, WebTransportSessionAvailableForWebTransportConnect) {
+  setUpWebTransportConnect();
+
+  OptRef<Http::WebTransportSession> session = quic_stream_->webTransportSession();
+  ASSERT_TRUE(session.has_value());
+  EXPECT_EQ(session.ptr(), static_cast<Http::WebTransportSession*>(quic_stream_));
+  ASSERT_NE(quic_stream_->web_transport(), nullptr);
+  EXPECT_EQ(session->rawWebTransportSession(), quic_stream_->web_transport());
+
+  // The stream is left open; TearDown closes the connection, which resets it.
+  EXPECT_CALL(stream_callbacks_, onResetStream(_, _));
+}
+
+// A regular request (not an extended CONNECT) on a WebTransport-capable session is not a
+// WebTransport stream: QUICHE creates no WebTransport session, so webTransportSession() is empty.
+TEST_F(EnvoyQuicServerStreamWebTransportTest, NoWebTransportSessionForRegularRequest) {
+  EXPECT_CALL(stream_decoder_, decodeHeaders_(_, /*end_stream=*/false));
+  quiche::HttpHeaderBlock request_headers;
+  request_headers[":authority"] = host_;
+  request_headers[":method"] = "GET";
+  request_headers[":path"] = "/";
+  request_headers[":scheme"] = "https";
+  std::string payload = spdyHeaderToHttp3StreamPayload(request_headers);
+  quic_stream_->OnStreamFrame(quic::QuicStreamFrame(stream_id_, /*fin=*/false, 0, payload));
+  EXPECT_TRUE(quic_stream_->FinishedReadingHeaders());
+
+  EXPECT_EQ(quic_stream_->web_transport(), nullptr);
+  EXPECT_FALSE(quic_stream_->webTransportSession().has_value());
+
+  // The stream is left open; TearDown closes the connection, which resets it.
+  EXPECT_CALL(stream_callbacks_, onResetStream(_, _));
 }
 #endif
 
@@ -963,6 +1100,127 @@ TEST_F(EnvoyQuicServerStreamTest, DuplicatedPathHeader) {
   EXPECT_CALL(quic_session_, MaybeSendStopSendingFrame(_, _));
   EXPECT_CALL(quic_session_, MaybeSendRstStreamFrame(_, _, _));
   quic_stream_->OnStreamHeaderList(true, 0, header_list);
+}
+
+TEST_F(EnvoyQuicServerStreamTest, DisallowObsTextBehavior) {
+  EXPECT_CALL(stream_callbacks_, onResetStream(_, _)).Times(testing::AnyNumber());
+  {
+    // Default behavior is to disallow obs text.
+    envoy::config::core::v3::Http3ProtocolOptions options;
+    auto stream = std::make_unique<EnvoyQuicServerStream>(
+        stream_id_ + 12, &quic_session_, quic::BIDIRECTIONAL, stats_, options,
+        envoy::config::core::v3::HttpProtocolOptions::ALLOW);
+    // \x80 is obsolete text
+    EXPECT_EQ(Http::HeaderUtility::HeaderValidationResult::REJECT,
+              stream->validateHeader("custom-header", "foo\x80"));
+    EXPECT_EQ(Http::HeaderUtility::HeaderValidationResult::ACCEPT,
+              stream->validateHeader("custom-header", "foo"));
+  }
+  {
+    envoy::config::core::v3::Http3ProtocolOptions options;
+    options.mutable_disallow_obs_text()->set_value(true);
+    auto stream = std::make_unique<EnvoyQuicServerStream>(
+        stream_id_ + 16, &quic_session_, quic::BIDIRECTIONAL, stats_, options,
+        envoy::config::core::v3::HttpProtocolOptions::ALLOW);
+    // \x80 is obsolete text
+    EXPECT_EQ(Http::HeaderUtility::HeaderValidationResult::REJECT,
+              stream->validateHeader("custom-header", "foo\x80"));
+    EXPECT_EQ(Http::HeaderUtility::HeaderValidationResult::ACCEPT,
+              stream->validateHeader("custom-header", "foo"));
+  }
+  {
+    envoy::config::core::v3::Http3ProtocolOptions options;
+    options.mutable_disallow_obs_text()->set_value(false);
+    auto stream = std::make_unique<EnvoyQuicServerStream>(
+        stream_id_ + 20, &quic_session_, quic::BIDIRECTIONAL, stats_, options,
+        envoy::config::core::v3::HttpProtocolOptions::ALLOW);
+    EXPECT_EQ(Http::HeaderUtility::HeaderValidationResult::ACCEPT,
+              stream->validateHeader("custom-header", "foo\x80"));
+  }
+}
+
+TEST_F(EnvoyQuicServerStreamTest, InconsistentContentLengthHeadersOnly) {
+  Runtime::maybeSetRuntimeGuard(
+      "envoy.reloadable_features.quic_validate_headers_only_content_length", true);
+  EXPECT_CALL(stream_decoder_, decodeHeaders_(_, _)).Times(0);
+  EXPECT_CALL(quic_session_, MaybeSendStopSendingFrame(_, _));
+  EXPECT_CALL(quic_session_, MaybeSendRstStreamFrame(_, _, _));
+  EXPECT_CALL(stream_callbacks_, onResetStream(Http::StreamResetReason::ProtocolError, _));
+
+  quiche::HttpHeaderBlock spdy_headers;
+  spdy_headers[":authority"] = host_;
+  spdy_headers[":method"] = "GET";
+  spdy_headers[":path"] = "/";
+  spdy_headers[":scheme"] = "https";
+  spdy_headers["content-length"] = "10"; // Non-zero content-length
+
+  std::string payload = spdyHeaderToHttp3StreamPayload(spdy_headers);
+  quic::QuicStreamFrame frame(stream_id_, true, 0, payload); // fin = true
+  quic_stream_->OnStreamFrame(frame);
+
+  EXPECT_TRUE(quic_stream_->rst_sent());
+  EXPECT_EQ(Http3ResponseCodeDetailValues::inconsistent_content_length,
+            quic_stream_->responseDetails());
+}
+
+TEST_F(EnvoyQuicServerStreamTest, InconsistentContentLengthHeadersOnlyDisabled) {
+  // Disable the runtime flag
+  Runtime::maybeSetRuntimeGuard(
+      "envoy.reloadable_features.quic_validate_headers_only_content_length", false);
+
+  // Since the flag is disabled, we expect decodeHeaders to be called with end_stream = true,
+  // and no reset to happen.
+  EXPECT_CALL(stream_decoder_, decodeHeaders_(_, /*end_stream=*/true))
+      .WillOnce([this](const Http::RequestHeaderMapSharedPtr& headers, bool) {
+        EXPECT_EQ(host_, headers->getHostValue());
+        EXPECT_EQ("/", headers->getPathValue());
+        EXPECT_EQ(Http::Headers::get().MethodValues.Get, headers->getMethodValue());
+      });
+  EXPECT_CALL(quic_session_, MaybeSendStopSendingFrame(_, _)).Times(0);
+  EXPECT_CALL(quic_session_, MaybeSendRstStreamFrame(_, _, _)).Times(0);
+  EXPECT_CALL(stream_callbacks_, onResetStream(_, _)).Times(0);
+
+  quiche::HttpHeaderBlock spdy_headers;
+  spdy_headers[":authority"] = host_;
+  spdy_headers[":method"] = "GET";
+  spdy_headers[":path"] = "/";
+  spdy_headers[":scheme"] = "https";
+  spdy_headers["content-length"] = "10"; // Non-zero content-length
+
+  std::string payload = spdyHeaderToHttp3StreamPayload(spdy_headers);
+  quic::QuicStreamFrame frame(stream_id_, true, 0, payload); // fin = true
+  quic_stream_->OnStreamFrame(frame);
+
+  EXPECT_FALSE(quic_stream_->rst_sent());
+
+  // Fully close the stream by sending response headers with FIN
+  quic_stream_->encodeHeaders(response_headers_, /*end_stream=*/true);
+}
+
+TEST_F(EnvoyQuicServerStreamTest, OnCloseDoesNotUnderflowBytesToSendWithUnreportedBufferedBytes) {
+  // make WritevData consume nothing so bytes stay buffered in the QUIC send buffer.
+  EXPECT_CALL(quic_session_, WritevData(_, _, _, _, _, _))
+      .WillRepeatedly(
+          [](quic::QuicStreamId, size_t, quic::QuicStreamOffset, quic::StreamSendingState, bool,
+             std::optional<quic::EncryptionLevel>) { return quic::QuicConsumedData{0, false}; });
+
+  // simulate QUICHE writing bytes directly to the stream send buffer without going through
+  // ScopedWatermarkBufferUpdater.
+  std::string fake_settings_payload(41, '\0');
+  quic_stream_->WriteOrBufferData(fake_settings_payload, false, nullptr);
+  EXPECT_EQ(41u, quic_stream_->BufferedDataBytes());
+  EXPECT_EQ(0u, quic_session_.bytesToSend());
+
+  // deliver a request with FIN so that OnClose() is triggered on encodeHeaders end_stream=true.
+  receiveRequest(request_body_, true, request_body_.size() * 2);
+
+  EXPECT_LOG_NOT_CONTAINS("error", "Underflowed",
+                          quic_stream_->encodeHeaders(response_headers_, true));
+
+  // confirm no underflow: headers buffered bytes_to_send_ is positive not wrapped to near
+  // UINT64_MAX.
+  EXPECT_GT(quic_session_.bytesToSend(), 0u);
+  EXPECT_LT(quic_session_.bytesToSend(), 1000u);
 }
 
 } // namespace Quic

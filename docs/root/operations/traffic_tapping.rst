@@ -30,21 +30,18 @@ To configure traffic tapping, add an ``envoy.transport_sockets.tap`` transport s
 :ref:`configuration <envoy_v3_api_msg_extensions.filters.http.tap.v3.Tap>` to the listener
 or cluster. For a plain text socket this might look like:
 
-.. literalinclude:: _include/traffic_tapping_plain_text.yaml
-   :language: yaml
-   :lines: 29-45
-   :linenos:
-   :lineno-start: 29
-   :caption: :download:`traffic_tapping_plain_text.yaml <_include/traffic_tapping_plain_text.yaml>`
+.. yamlinclude:: _include/traffic_tapping_plain_text.yaml
+   :path:
+      static_resources.listeners[0]
+      filter_chains[0]
+      transport_socket
 
 For a TLS socket, this will be:
 
-.. literalinclude:: _include/traffic_tapping_ssl.yaml
-   :language: yaml
-   :lines: 44-60
-   :linenos:
-   :lineno-start: 44
-   :caption: :download:`traffic_tapping_ssl.yaml <_include/traffic_tapping_ssl.yaml>`
+.. yamlinclude:: _include/traffic_tapping_ssl.yaml
+   :path:
+      static_resources.clusters[name=service-https]
+      transport_socket
 
 where the TLS context configuration replaces any existing :ref:`downstream
 <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.DownstreamTlsContext>` or :ref:`upstream
@@ -80,6 +77,16 @@ emitted. When streaming, a series of :ref:`SocketStreamedTraceSegment
 See the :ref:`HTTP tap filter streaming <config_http_filters_tap_streaming>` documentation for more
 information. Most of the concepts overlap between the HTTP filter and the transport socket.
 
+Sampling
+--------
+
+Configure :ref:`tap_enabled <envoy_v3_api_field_config.tap.v3.TapConfig.tap_enabled>` to sample a
+fraction of connections. Only the configured fraction of connections proceeds to match-predicate
+evaluation; the remainder is not tapped and increments the ``cx_sampled_out`` statistic. The
+configured sampling rate is recorded on :ref:`configured_sample_rate
+<envoy_v3_api_field_data.tap.v3.TraceWrapper.configured_sample_rate>` of the first emitted
+``TraceWrapper`` segment of each trace, as with the HTTP filter.
+
 Statistics
 ----------
 
@@ -91,8 +98,9 @@ To customize the prefix used in these statistics, configure the :ref:`stats_pref
   :header: Name, Type, Description
   :widths: 1, 1, 2
 
-  streamed_submit, Counter, The total count of submissions triggered by streamed trace events
   buffered_submit, Counter, The total count of submissions triggered by buffered trace events
+  cx_sampled_out, Counter, Total connections short-circuited by ``tap_enabled`` sampling before match evaluation
+  streamed_submit, Counter, The total count of submissions triggered by streamed trace events
 
 PCAP generation
 ---------------

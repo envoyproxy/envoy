@@ -1,9 +1,11 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 
-#include "envoy/common/platform.h"
 #include "envoy/common/pure.h"
 
 namespace Envoy {
@@ -38,7 +40,9 @@ public:
     AddressNotAvailable,
     // Bad file descriptor.
     BadFd,
-    // An existing connection was forcibly closed by the remote host.
+    // An existing connection was forcibly closed by the remote host, or, while the runtime guard
+    // ``envoy.reloadable_features.report_connection_aborted_as_reset`` is on, aborted by the
+    // local host.
     ConnectionReset,
     // Network is unreachable due to network settings.
     NetworkUnreachable,
@@ -107,7 +111,7 @@ template <typename ReturnValue> struct IoCallResult {
 };
 
 using IoCallBoolResult = IoCallResult<bool>;
-using IoCallSizeResult = IoCallResult<ssize_t>;
+using IoCallSizeResult = IoCallResult<ptrdiff_t>;
 using IoCallUint64Result = IoCallResult<uint64_t>;
 
 inline Api::IoCallUint64Result ioCallUint64ResultNoError() {

@@ -14,8 +14,18 @@ envoy_cc_library(
     srcs = ["filter_config.cc"],
     hdrs = ["filter_config.h"],
     deps = [
+        "//envoy/secret:secret_manager_interface",
+        "//envoy/secret:secret_provider_interface",
+        "//envoy/server/overload:load_shed_point_interface",
+        "//source/common/common:minimal_logger_lib",
+        "//source/common/common:thread_lib",
+        "//source/common/protobuf:utility_lib",
+        "//source/common/secret:secret_provider_impl_lib",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",
+        "//source/extensions/dynamic_modules:metric_registry",
+        "//source/extensions/dynamic_modules:scheduler_lib",
         "//source/extensions/filters/http/common:pass_through_filter_lib",
+        "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
     ],
 )
 
@@ -25,7 +35,10 @@ envoy_cc_library(
     hdrs = ["filter.h"],
     deps = [
         ":filter_config_lib",
+        "//envoy/event:dispatcher_interface",
+        "//source/common/event:deferred_task",
         "//source/common/tracing:null_span_lib",
+        "//source/extensions/dynamic_modules:scheduler_lib",
         "//source/extensions/filters/http/common:pass_through_filter_lib",
     ],
 )
@@ -38,9 +51,10 @@ envoy_cc_library(
         ":abi_impl",
         ":filter_config_lib",
         ":filter_lib",
-        "//source/extensions/common/wasm:remote_async_datasource_lib",
+        "//envoy/server/overload:load_shed_point_interface",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",
         "//source/extensions/filters/http/common:factory_base_lib",
+        "@abseil-cpp//absl/strings",
         "@envoy_api//envoy/extensions/filters/http/dynamic_modules/v3:pkg_cc_proto",
     ],
 )
@@ -62,8 +76,11 @@ envoy_cc_library(
         "//source/common/http:utility_lib",
         "//source/common/network:upstream_socket_options_filter_state_lib",
         "//source/common/router:string_accessor_lib",
+        "//source/common/runtime:runtime_features_lib",
+        "//source/common/stats:utility_lib",
         "//source/common/tracing:null_span_lib",
         "//source/common/tracing:tracer_lib",
+        "//source/extensions/dynamic_modules:abi_context_accessors_lib",
         "//source/extensions/dynamic_modules:abi_impl",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",
         "//source/extensions/filters/http/common:pass_through_filter_lib",

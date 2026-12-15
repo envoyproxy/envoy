@@ -1,3 +1,7 @@
+#include <cstdint>
+
+#include "envoy/admin/v3/config_dump.pb.h"
+#include "envoy/admin/v3/config_dump_shared.pb.h"
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/core/v3/config_source.pb.h"
 #include "envoy/config/core/v3/grpc_service.pb.h"
@@ -6,20 +10,28 @@
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
 #include "envoy/service/discovery/v3/discovery.pb.h"
 
+#include "source/common/common/assert.h"
 #include "source/common/config/api_version.h"
+#include "source/common/protobuf/utility.h"
 
 #include "test/common/grpc/grpc_client_integration.h"
 #include "test/config/v2_link_hacks.h"
 #include "test/integration/http_integration.h"
 #include "test/integration/scoped_rds.h"
+#include "test/integration/utility.h"
 #include "test/test_common/printers.h"
 #include "test/test_common/resources.h"
 #include "test/test_common/utility.h"
 
 #include "absl/strings/str_cat.h"
+#include "absl/strings/substitute.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+using testing::ElementsAre;
+using testing::Eq;
+using testing::Ge;
+using testing::HasSubstr;
 namespace Envoy {
 namespace {
 
@@ -27,7 +39,9 @@ class InlineScopedRoutesIntegrationTest
     : public HttpIntegrationTest,
       public testing::TestWithParam<Network::Address::IpVersion> {
 protected:
-  InlineScopedRoutesIntegrationTest() : HttpIntegrationTest(Http::CodecType::HTTP1, GetParam()) {}
+  InlineScopedRoutesIntegrationTest() : HttpIntegrationTest(Http::CodecType::HTTP1, GetParam()) {
+    skip_tag_extraction_rule_check_ = false;
+  }
 
   void setScopedRoutesConfig(absl::string_view config_yaml) {
     config_helper_.addConfigModifier(
@@ -224,7 +238,7 @@ key:
   cleanupUpstreamAndDownstream();
 
   // Test "foo-route" and 'bar-route' both gets routed to cluster_0.
-  test_server_->waitForCounterGe("http.config_test.rds.foo_route1.update_success", 1);
+  test_server_->waitForCounter("http.config_test.rds.foo_route1.update_success", Ge(1));
   for (const std::string& scope_key : std::vector<std::string>{"foo-route", "bar-route"}) {
     sendRequestAndVerifyResponse(
         Http::TestRequestHeaderMapImpl{{":method", "GET"},
@@ -235,29 +249,42 @@ key:
         456, Http::TestResponseHeaderMapImpl{{":status", "200"}, {"service", scope_key}}, 123,
         /*cluster_0*/ 0);
   }
-  test_server_->waitForCounterGe("http.config_test.scoped_rds.foo-scoped-routes.update_attempt",
-                                 // update_attempt only increase after a response
-                                 isDelta() ? 1 : 2);
-  test_server_->waitForCounterGe("http.config_test.scoped_rds.foo-scoped-routes.update_success", 1);
+  test_server_->waitForCounter("http.config_test.scoped_rds.foo-scoped-routes.update_attempt",
+                               Ge( // update_attempt only increase after a response
+                                   isDelta() ? 1 : 2));
+  test_server_->waitForCounter("http.config_test.scoped_rds.foo-scoped-routes.update_success",
+                               Ge(1));
   // The version gauge should be set to xxHash64("1").
-  test_server_->waitForGaugeEq("http.config_test.scoped_rds.foo-scoped-routes.version",
-                               13237225503670494420UL);
+  test_server_->waitForGauge("http.config_test.scoped_rds.foo-scoped-routes.version",
+                             Eq(13237225503670494420UL));
+
+  // The connection manager prefix and the scoped route configuration name are both tags, so
+  // neither appears in the tag-extracted name; this holds in both stats modes.
+  const std::string& hcm_prefix = Config::TagNames::get().HTTP_CONN_MANAGER_PREFIX;
+  const std::string& scoped_rds_config = Config::TagNames::get().SCOPED_RDS_CONFIG;
+  const std::string& rds_route_config = Config::TagNames::get().RDS_ROUTE_CONFIG;
+  expectStatTags("http.config_test.scoped_rds.foo-scoped-routes.update_success",
+                 "http.scoped_rds.update_success",
+                 {{hcm_prefix, "config_test"}, {scoped_rds_config, "foo-scoped-routes"}});
+  expectStatTags("http.config_test.rds.foo_route1.update_success", "http.rds.update_success",
+                 {{hcm_prefix, "config_test"}, {rds_route_config, "foo_route1"}});
 
   // Add a new scope scope_route3 with a brand new RouteConfiguration foo_route2.
   const std::string scope_route3 = fmt::format(scope_tmpl, "foo_scope3", "foo_route2", "baz-route");
 
   sendSrdsResponse({scope_route1, scope_route2, scope_route3}, /*added*/ {scope_route3}, {}, "2");
-  test_server_->waitForCounterGe("http.config_test.rds.foo_route1.update_attempt", 2);
+  test_server_->waitForCounter("http.config_test.rds.foo_route1.update_attempt", Ge(2));
   sendRdsResponse(fmt::format(route_config_tmpl, "foo_route1", "cluster_1"), "3");
-  test_server_->waitForCounterGe("http.config_test.rds.foo_route1.update_success", 2);
+  test_server_->waitForCounter("http.config_test.rds.foo_route1.update_success", Ge(2));
   createRdsStream("foo_route2");
-  test_server_->waitForCounterGe("http.config_test.rds.foo_route2.update_attempt", 1);
+  test_server_->waitForCounter("http.config_test.rds.foo_route2.update_attempt", Ge(1));
   sendRdsResponse(fmt::format(route_config_tmpl, "foo_route2", "cluster_0"), "1");
-  test_server_->waitForCounterGe("http.config_test.rds.foo_route2.update_success", 1);
-  test_server_->waitForCounterGe("http.config_test.scoped_rds.foo-scoped-routes.update_success", 2);
+  test_server_->waitForCounter("http.config_test.rds.foo_route2.update_success", Ge(1));
+  test_server_->waitForCounter("http.config_test.scoped_rds.foo-scoped-routes.update_success",
+                               Ge(2));
   // The version gauge should be set to xxHash64("2").
-  test_server_->waitForGaugeEq("http.config_test.scoped_rds.foo-scoped-routes.version",
-                               6927017134761466251UL);
+  test_server_->waitForGauge("http.config_test.scoped_rds.foo-scoped-routes.version",
+                             Eq(6927017134761466251UL));
   // After RDS update, requests within scope 'foo_scope1' or 'foo_scope2' get routed to
   // 'cluster_1'.
   for (const std::string& scope_key : std::vector<std::string>{"foo-route", "bar-route"}) {
@@ -282,7 +309,8 @@ key:
 
   // Delete foo_scope1 and requests within the scope gets 400s.
   sendSrdsResponse({scope_route2, scope_route3}, {}, {"foo_scope1"}, "3");
-  test_server_->waitForCounterGe("http.config_test.scoped_rds.foo-scoped-routes.update_success", 3);
+  test_server_->waitForCounter("http.config_test.scoped_rds.foo-scoped-routes.update_success",
+                               Ge(3));
   codec_client_ = makeHttpConnection(lookupPort("http"));
   response = codec_client_->makeHeaderOnlyRequest(
       Http::TestRequestHeaderMapImpl{{":method", "GET"},
@@ -297,7 +325,8 @@ key:
   const std::string& scope_route4 =
       fmt::format(scope_tmpl, "foo_scope4", "foo_route4", "xyz-route");
   sendSrdsResponse({scope_route3, scope_route2, scope_route4}, {scope_route4}, {}, "4");
-  test_server_->waitForCounterGe("http.config_test.scoped_rds.foo-scoped-routes.update_success", 4);
+  test_server_->waitForCounter("http.config_test.scoped_rds.foo-scoped-routes.update_success",
+                               Ge(4));
   codec_client_ = makeHttpConnection(lookupPort("http"));
   response = codec_client_->makeHeaderOnlyRequest(
       Http::TestRequestHeaderMapImpl{{":method", "GET"},
@@ -312,10 +341,10 @@ key:
   cleanupUpstreamAndDownstream();
 
   // RDS updated foo_route4, requests with scope key "xyz-route" now hit cluster_1.
-  test_server_->waitForCounterGe("http.config_test.rds.foo_route4.update_attempt", 1);
+  test_server_->waitForCounter("http.config_test.rds.foo_route4.update_attempt", Ge(1));
   createRdsStream("foo_route4");
   sendRdsResponse(fmt::format(route_config_tmpl, "foo_route4", "cluster_1"), "3");
-  test_server_->waitForCounterGe("http.config_test.rds.foo_route4.update_success", 1);
+  test_server_->waitForCounter("http.config_test.rds.foo_route4.update_success", Ge(1));
   sendRequestAndVerifyResponse(
       Http::TestRequestHeaderMapImpl{{":method", "GET"},
                                      {":path", "/meh"},
@@ -385,11 +414,12 @@ key:
   // Replace foo-scope with a scoped route using an RDS subscription.
   sendSrdsResponse({scoped_route_with_rds_subscription}, {scoped_route_with_rds_subscription}, {},
                    "2");
-  test_server_->waitForCounterGe("http.config_test.scoped_rds.foo-scoped-routes.update_success", 2);
+  test_server_->waitForCounter("http.config_test.scoped_rds.foo-scoped-routes.update_success",
+                               Ge(2));
   createRdsStream("route_config");
-  test_server_->waitForCounterGe("http.config_test.rds.route_config.update_attempt", 1);
+  test_server_->waitForCounter("http.config_test.rds.route_config.update_attempt", Ge(1));
   sendRdsResponse(route_config, "1");
-  test_server_->waitForCounterGe("http.config_test.rds.route_config.update_success", 1);
+  test_server_->waitForCounter("http.config_test.rds.route_config.update_success", Ge(1));
 
   // foo-route now goes to cluster_1.
   sendRequestAndVerifyResponse(
@@ -404,7 +434,8 @@ key:
 
   // Replace foo-scope with bar-scope, which uses an inlined RouteConfiguration.
   sendSrdsResponse({scoped_route2}, {scoped_route2}, {}, "3");
-  test_server_->waitForCounterGe("http.config_test.scoped_rds.foo-scoped-routes.update_success", 3);
+  test_server_->waitForCounter("http.config_test.scoped_rds.foo-scoped-routes.update_success",
+                               Ge(3));
 
   // foo-route now returns 404.
   codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -446,8 +477,8 @@ key:
   };
   initialize();
 
-  test_server_->waitForCounterGe("http.config_test.scoped_rds.foo-scoped-routes.update_rejected",
-                                 1);
+  test_server_->waitForCounter("http.config_test.scoped_rds.foo-scoped-routes.update_rejected",
+                               Ge(1));
   codec_client_ = makeHttpConnection(lookupPort("http"));
   auto response = codec_client_->makeHeaderOnlyRequest(
       Http::TestRequestHeaderMapImpl{{":method", "GET"},
@@ -468,7 +499,7 @@ key:
     - string_key: foo
 )EOF";
   sendSrdsResponse({scope_route2}, {scope_route2}, {}, "1");
-  test_server_->waitForCounterGe("http.config_test.rds.foo_route1.update_attempt", 1);
+  test_server_->waitForCounter("http.config_test.rds.foo_route1.update_attempt", Ge(1));
   createRdsStream("foo_route1");
   constexpr absl::string_view route_config_tmpl = R"EOF(
       name: {}
@@ -480,7 +511,7 @@ key:
           route: {{ cluster: {} }}
 )EOF";
   sendRdsResponse(fmt::format(route_config_tmpl, "foo_route1", "cluster_0"), "1");
-  test_server_->waitForCounterGe("http.config_test.rds.foo_route1.update_success", 1);
+  test_server_->waitForCounter("http.config_test.rds.foo_route1.update_success", Ge(1));
   sendRequestAndVerifyResponse(
       Http::TestRequestHeaderMapImpl{{":method", "GET"},
                                      {":path", "/meh"},
@@ -525,7 +556,7 @@ key:
   initialize();
   registerTestServerPorts({"http"});
 
-  test_server_->waitForCounterGe("http.config_test.rds.foo_route.update_rejected", 1);
+  test_server_->waitForCounter("http.config_test.rds.foo_route.update_rejected", Ge(1));
   codec_client_ = makeHttpConnection(lookupPort("http"));
   auto response = codec_client_->makeHeaderOnlyRequest(
       Http::TestRequestHeaderMapImpl{{":method", "GET"},
@@ -563,8 +594,8 @@ key:
     - string_key: foo
 )EOF";
   sendSrdsResponse({}, {scope_route2}, {}, "2");
-  test_server_->waitForCounterGe("http.config_test.scoped_rds.foo-scoped-routes.update_rejected",
-                                 1);
+  test_server_->waitForCounter("http.config_test.scoped_rds.foo-scoped-routes.update_rejected",
+                               Ge(1));
   sendSrdsResponse({}, {}, {"foo_scope1", "foo_scope2"}, "3");
 }
 
@@ -658,7 +689,7 @@ key:
   verifyResponse(std::move(response), "404", Http::TestResponseHeaderMapImpl{}, "");
   cleanupUpstreamAndDownstream();
 
-  test_server_->waitForCounterGe("http.config_test.rds.foo_route1.update_success", 1);
+  test_server_->waitForCounter("http.config_test.rds.foo_route1.update_success", Ge(1));
 
   // listener_0 can match using "=" as separator
   codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -689,7 +720,7 @@ key:
   verifyResponse(std::move(response), "404", Http::TestResponseHeaderMapImpl{}, "");
   cleanupUpstreamAndDownstream();
 
-  test_server_->waitForCounterGe("http.config_test.rds.foo_route1.update_success", 1);
+  test_server_->waitForCounter("http.config_test.rds.foo_route1.update_success", Ge(1));
 
   // listener_1 can match using "," as separator
   codec_client_ = makeHttpConnection(lookupPort("listener_1"));
@@ -708,14 +739,213 @@ key:
   EXPECT_EQ(456, upstream_request_->bodyLength());
   cleanupUpstreamAndDownstream();
 
-  test_server_->waitForCounterGe("http.config_test.scoped_rds.foo-scoped-routes.update_attempt",
-                                 // update_attempt only increase after a response
-                                 isDelta() ? 1 : 2);
-  test_server_->waitForCounterGe("http.config_test.scoped_rds.foo-scoped-routes.update_success", 1);
+  test_server_->waitForCounter("http.config_test.scoped_rds.foo-scoped-routes.update_attempt",
+                               Ge( // update_attempt only increase after a response
+                                   isDelta() ? 1 : 2));
+  test_server_->waitForCounter("http.config_test.scoped_rds.foo-scoped-routes.update_success",
+                               Ge(1));
   // The version gauge should be set to xxHash64("1").
-  test_server_->waitForGaugeEq("http.config_test.scoped_rds.foo-scoped-routes.version",
-                               13237225503670494420UL);
+  test_server_->waitForGauge("http.config_test.scoped_rds.foo-scoped-routes.version",
+                             Eq(13237225503670494420UL));
 }
+
+#ifdef ENVOY_ADMIN_FUNCTIONALITY
+// Scoped RDS end to end (real Envoy server, real SRDS gRPC stream, real HTTP traffic and admin
+// config dump), verifying the fix behind envoy.reloadable_features.srds_partial_acceptance.
+//
+// A scope whose inline route points at a cluster unknown to the ClusterManager makes the SRDS push
+// that carries it fail half-way through ScopedRdsConfigSubscription::addOrUpdateScopes():
+//  * when srds_partial_acceptance is false:
+//    - the scopes processed before it are written to the main-thread scoped_route_map_ (which backs
+//      /config_dump), but the push is rejected before they are propagated to the workers;
+//    - once the bad scope is gone, re-sending those scopes is acked, but they are skipped as
+//      unchanged (their hash matches the stale map entry), so the workers keep returning 404
+//      (NoRouteFound);
+//    - the scopes after it in the same push are never processed, so they are unaffected and are
+//      applied normally once re-sent.
+//  * when srds_partial_acceptance is true:
+//    - the bad scope is caught and rejected, while both valid_scope (before it) and other_scope
+//      (after it) are written to scoped_route_map_ AND propagated to worker threads;
+//    - once the bad scope is removed, the next push is acked and both valid scopes continue routing
+//      traffic on the worker threads.
+class ScopedRdsPartiallyRejectedPushIntegrationTest : public ScopedRdsIntegrationTest {
+protected:
+  // A scope with an inline route configuration that routes
+  // all requests to `cluster`.
+  static std::string scope(absl::string_view name, absl::string_view cluster,
+                           absl::string_view key) {
+    return absl::Substitute(R"EOF(
+name: $0
+route_configuration:
+  name: $0_routes
+  virtual_hosts:
+    - name: integration
+      domains: ["*"]
+      routes:
+        - match: { prefix: "/" }
+          route: { cluster: $1 }
+key:
+  fragments:
+    - string_key: $2
+)EOF",
+                            name, cluster, key);
+  }
+
+  static Http::TestRequestHeaderMapImpl requestInScope(absl::string_view scope_key) {
+    return Http::TestRequestHeaderMapImpl{{":method", "GET"},
+                                          {":path", "/"},
+                                          {":authority", "host"},
+                                          {":scheme", "http"},
+                                          {"Addr", absl::StrCat("x-foo-key=", scope_key)}};
+  }
+
+  // Expects a request in the given scope to be routed to fake upstream `backend_idx`.
+  void expectRouted(absl::string_view scope_key, uint32_t backend_idx) {
+    sendRequestAndVerifyResponse(requestInScope(scope_key), /*request_size=*/0,
+                                 Http::TestResponseHeaderMapImpl{{":status", "200"}},
+                                 /*response_size=*/0, backend_idx);
+  }
+
+  // Expects the workers to have no route for a request in the given scope (404, NoRouteFound).
+  void expectNoRoute(absl::string_view scope_key) {
+    codec_client_ = makeHttpConnection(lookupPort("http"));
+    auto response = codec_client_->makeHeaderOnlyRequest(requestInScope(scope_key));
+    ASSERT_TRUE(response->waitForEndStream());
+    verifyResponse(std::move(response), "404", Http::TestResponseHeaderMapImpl{}, "");
+    cleanupUpstreamAndDownstream();
+  }
+
+  // Reads the requests Envoy sent on the SRDS stream until a NACK, and returns its error message.
+  std::string waitForSrdsNack() {
+    FakeStream& stream = *scoped_rds_upstream_info_.stream_by_resource_name_[srds_config_name_];
+    while (true) {
+      if (isDelta()) {
+        envoy::service::discovery::v3::DeltaDiscoveryRequest request;
+        AssertionResult result = stream.waitForGrpcMessage(*dispatcher_, request);
+        RELEASE_ASSERT(result, result.message());
+        if (request.has_error_detail()) {
+          return request.error_detail().message();
+        }
+      } else {
+        envoy::service::discovery::v3::DiscoveryRequest request;
+        AssertionResult result = stream.waitForGrpcMessage(*dispatcher_, request);
+        RELEASE_ASSERT(result, result.message());
+        if (request.has_error_detail()) {
+          return request.error_detail().message();
+        }
+      }
+    }
+  }
+
+  // Names of the scopes that the admin /config_dump lists for the SRDS subscription. The dump is
+  // built from the main-thread scoped_route_map_, not from the config the workers route with.
+  std::vector<std::string> scopeNamesInConfigDump() {
+    BufferingStreamDecoderPtr response = IntegrationUtil::makeSingleRequest(
+        lookupPort("admin"), "GET", "/config_dump?resource=dynamic_scoped_route_configs", "",
+        downstreamProtocol(), version_);
+    EXPECT_TRUE(response->complete());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    envoy::admin::v3::ConfigDump config_dump;
+    TestUtility::loadFromJson(response->body(), config_dump);
+    std::vector<std::string> names;
+    for (const auto& config : config_dump.configs()) {
+      const auto dynamic_configs = MessageUtil::anyConvert<
+          envoy::admin::v3::ScopedRoutesConfigDump::DynamicScopedRouteConfigs>(config);
+      if (dynamic_configs.name() != srds_config_name_) {
+        continue;
+      }
+      for (const auto& scoped_route_config : dynamic_configs.scoped_route_configs()) {
+        names.push_back(MessageUtil::anyConvert<envoy::config::route::v3::ScopedRouteConfiguration>(
+                            scoped_route_config)
+                            .name());
+      }
+    }
+    return names;
+  }
+
+  void testPartiallyRejectedSrdsPush(bool partial_acceptance);
+};
+
+void ScopedRdsPartiallyRejectedPushIntegrationTest::testPartiallyRejectedSrdsPush(
+    bool partial_acceptance) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.srds_partial_acceptance",
+                                    partial_acceptance ? "true" : "false");
+
+  // cluster_0 is a static cluster of the fixture, backed by fake upstream 0.
+  // Unrelated to the bug; only gives the server a working scope to start with.
+  const std::string init_scope = scope("init_scope", "cluster_0", "init-key");
+  const std::string valid_scope = scope("valid_scope", "cluster_0", "valid-key");
+  // Routes to a cluster that does not exist.
+  const std::string bad_scope = scope("bad_scope", "unknown_cluster", "bad-key");
+  const std::string other_scope = scope("other_scope", "cluster_0", "other-key");
+
+  // The server does not finish starting up until SRDS has answered once.
+  on_server_init_function_ = [&]() {
+    createScopedRdsStream();
+    sendSrdsResponse({init_scope}, {init_scope}, {}, "1");
+  };
+  initialize();
+  registerTestServerPorts({"http"});
+
+  test_server_->waitForCounter("http.config_test.scoped_rds.foo-scoped-routes.update_success",
+                               Eq(1));
+  EXPECT_THAT(scopeNamesInConfigDump(), ElementsAre("init_scope"));
+  expectRouted("init-key", /*backend_idx=*/0);
+
+  // Push 1: {valid_scope, bad_scope, other_scope} -> rejected.
+  sendSrdsResponse({init_scope, valid_scope, bad_scope, other_scope},
+                   {valid_scope, bad_scope, other_scope}, {}, "2");
+  test_server_->waitForCounter("http.config_test.scoped_rds.foo-scoped-routes.update_rejected",
+                               Eq(1));
+  EXPECT_THAT(waitForSrdsNack(), HasSubstr("route: unknown cluster 'unknown_cluster'"));
+  if (partial_acceptance) {
+    // With srds_partial_acceptance enabled, both valid_scope and other_scope are added to
+    // scoped_route_map_ AND propagated to worker threads.
+    test_server_->waitForGauge("http.config_test.scoped_rds.foo-scoped-routes.all_scopes", Eq(3));
+    EXPECT_THAT(scopeNamesInConfigDump(), ElementsAre("init_scope", "other_scope", "valid_scope"));
+    expectRouted("valid-key", /*backend_idx=*/0);
+    expectRouted("other-key", /*backend_idx=*/0);
+    expectNoRoute("bad-key");
+  } else {
+    // BUG (when srds_partial_acceptance is false): valid_scope was recorded on the main thread
+    // although the push was rejected, so the config dump lists it, while none of the push's scopes
+    // reached the workers.
+    EXPECT_THAT(scopeNamesInConfigDump(), ElementsAre("init_scope", "valid_scope"));
+    expectNoRoute("valid-key");
+    expectNoRoute("other-key");
+  }
+  expectRouted("init-key", /*backend_idx=*/0);
+
+  // Push 2: bad_scope is removed and the other scopes are re-sent. acked.
+  sendSrdsResponse({init_scope, valid_scope, other_scope}, {valid_scope, other_scope},
+                   {"bad_scope"}, "3");
+  test_server_->waitForCounter("http.config_test.scoped_rds.foo-scoped-routes.update_success",
+                               Eq(2));
+  test_server_->waitForGauge("http.config_test.scoped_rds.foo-scoped-routes.all_scopes", Eq(3));
+  EXPECT_THAT(scopeNamesInConfigDump(), ElementsAre("init_scope", "other_scope", "valid_scope"));
+  expectRouted("other-key", /*backend_idx=*/0);
+  if (partial_acceptance) {
+    expectRouted("valid-key", /*backend_idx=*/0);
+  } else {
+    // BUG (when srds_partial_acceptance is false): valid_scope was skipped as unchanged, so the
+    // workers still have no route for it.
+    expectNoRoute("valid-key");
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(IpVersionsAndGrpcTypes, ScopedRdsPartiallyRejectedPushIntegrationTest,
+                         DELTA_SOTW_GRPC_CLIENT_INTEGRATION_PARAMS);
+
+TEST_P(ScopedRdsPartiallyRejectedPushIntegrationTest,
+       PartiallyRejectedSrdsPushLeavesScopesOffWorkers) {
+  testPartiallyRejectedSrdsPush(/*partial_acceptance=*/false);
+}
+
+TEST_P(ScopedRdsPartiallyRejectedPushIntegrationTest,
+       PartialAcceptanceAppliesValidScopesToWorkers) {
+  testPartiallyRejectedSrdsPush(/*partial_acceptance=*/true);
+}
+#endif
 
 } // namespace
 } // namespace Envoy

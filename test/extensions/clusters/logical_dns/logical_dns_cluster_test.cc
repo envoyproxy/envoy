@@ -21,15 +21,12 @@
 
 #include "test/common/upstream/utility.h"
 #include "test/mocks/common.h"
-#include "test/mocks/local_info/mocks.h"
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/protobuf/mocks.h"
-#include "test/mocks/runtime/mocks.h"
 #include "test/mocks/server/admin.h"
-#include "test/mocks/server/instance.h"
-#include "test/mocks/ssl/mocks.h"
-#include "test/mocks/thread_local/mocks.h"
+#include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/upstream/cluster_manager.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
@@ -38,7 +35,6 @@
 
 using testing::_;
 using testing::AnyNumber;
-using testing::Invoke;
 using testing::NiceMock;
 using testing::Return;
 using testing::ReturnRef;
@@ -67,10 +63,9 @@ protected:
     if (cluster_config.has_cluster_type()) {
       ProtobufTypes::MessagePtr dns_cluster_msg =
           std::make_unique<envoy::extensions::clusters::dns::v3::DnsCluster>();
-      ASSERT_TRUE(Config::Utility::translateOpaqueConfig(
-                      cluster_config.cluster_type().typed_config(),
-                      factory_context.messageValidationVisitor(), *dns_cluster_msg)
-                      .ok());
+      ASSERT_OK(Config::Utility::translateOpaqueConfig(cluster_config.cluster_type().typed_config(),
+                                                       factory_context.messageValidationVisitor(),
+                                                       *dns_cluster_msg));
       dns_cluster =
           MessageUtil::downcastAndValidate<const envoy::extensions::clusters::dns::v3::DnsCluster&>(
               *dns_cluster_msg, factory_context.messageValidationVisitor());
@@ -136,11 +131,11 @@ protected:
   void expectResolve(Network::DnsLookupFamily dns_lookup_family,
                      const std::string& expected_address) {
     EXPECT_CALL(*dns_resolver_, resolve(expected_address, dns_lookup_family, _))
-        .WillOnce(Invoke([&](const std::string&, Network::DnsLookupFamily,
-                             Network::DnsResolver::ResolveCb cb) -> Network::ActiveDnsQuery* {
+        .WillOnce([&](const std::string&, Network::DnsLookupFamily,
+                      Network::DnsResolver::ResolveCb cb) -> Network::ActiveDnsQuery* {
           dns_callback_ = cb;
           return &active_dns_query_;
-        }));
+        });
   }
 
   void testBasicSetup(const std::string& config, const std::string& expected_address,
@@ -186,14 +181,11 @@ protected:
         .WillOnce(Return(new NiceMock<Network::MockClientConnection>()));
     logical_host->createConnection(server_context_.dispatcher_, nullptr, nullptr);
     logical_host->outlierDetector().putResult(Outlier::Result::ExtOriginRequestSuccess,
-                                              absl::optional<uint64_t>(200));
+                                              std::optional<uint64_t>(200));
 
     expectResolve(Network::DnsLookupFamily::V4Only, expected_address);
     resolve_timer_->invokeCallback();
 
-    if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.enable_new_dns_implementation")) {
-      EXPECT_CALL(membership_updated_, ready());
-    }
     EXPECT_CALL(*resolve_timer_, enableTimer(_, _));
     dns_callback_(Network::DnsResolver::ResolutionStatus::Completed, "",
                   TestUtility::makeDnsResponse({"127.0.0.1", "127.0.0.2", "127.0.0.3"}));
@@ -226,7 +218,7 @@ protected:
     EXPECT_TRUE(TestUtility::protoEqual(envoy::config::core::v3::Metadata::default_instance(),
                                         *data.host_description_->metadata()));
     data.host_description_->outlierDetector().putResult(Outlier::Result::ExtOriginRequestSuccess,
-                                                        absl::optional<uint64_t>(200));
+                                                        std::optional<uint64_t>(200));
     data.host_description_->healthChecker().setUnhealthy(
         HealthCheckHostMonitor::UnhealthyType::ImmediateHealthCheckFail);
 
@@ -235,9 +227,6 @@ protected:
 
     // Should cause a change.
     EXPECT_CALL(*resolve_timer_, enableTimer(_, _));
-    if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.enable_new_dns_implementation")) {
-      EXPECT_CALL(membership_updated_, ready());
-    }
     dns_callback_(Network::DnsResolver::ResolutionStatus::Completed, "",
                   TestUtility::makeDnsResponse({"127.0.0.3", "127.0.0.1", "127.0.0.2"}));
 
@@ -377,13 +366,13 @@ TEST_P(LogicalDnsParamTest, ImmediateResolve) {
   EXPECT_CALL(membership_updated_, ready());
   EXPECT_CALL(initialized_, ready());
   EXPECT_CALL(*dns_resolver_, resolve("foo.bar.com", std::get<1>(GetParam()), _))
-      .WillOnce(Invoke([&](const std::string&, Network::DnsLookupFamily,
-                           Network::DnsResolver::ResolveCb cb) -> Network::ActiveDnsQuery* {
+      .WillOnce([&](const std::string&, Network::DnsLookupFamily,
+                    Network::DnsResolver::ResolveCb cb) -> Network::ActiveDnsQuery* {
         EXPECT_CALL(*resolve_timer_, enableTimer(_, _));
         cb(Network::DnsResolver::ResolutionStatus::Completed, "",
            TestUtility::makeDnsResponse(std::get<2>(GetParam())));
         return nullptr;
-      }));
+      });
   setupFromV3Yaml(yaml);
   EXPECT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
   EXPECT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->healthyHosts().size());
@@ -493,6 +482,50 @@ TEST_P(LogicalDnsImplementationsTest, TtlAsDnsRefreshRate) {
   EXPECT_CALL(*resolve_timer_, enableTimer(std::chrono::milliseconds(4000), _));
   dns_callback_(Network::DnsResolver::ResolutionStatus::Failure, "",
                 TestUtility::makeDnsResponse({}, std::chrono::seconds(5)));
+}
+
+TEST_P(LogicalDnsImplementationsTest, TtlAsDnsRefreshRateWithMinRefreshRate) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.enable_new_dns_implementation", GetParam()}});
+
+  // dns_min_refresh_rate: 10s, dns_refresh_rate: 4s, respect_dns_ttl: true
+  // TTL < min → use min; TTL > min → use TTL
+  const std::string yaml = R"EOF(
+  name: name
+  connect_timeout: 0.25s
+  cluster_type:
+    name: envoy.cluster.dns
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.clusters.dns.v3.DnsCluster
+      dns_refresh_rate: 4s
+      respect_dns_ttl: true
+      dns_min_refresh_rate: 10s
+      dns_lookup_family: V4_ONLY
+  lb_policy: ROUND_ROBIN
+  load_assignment:
+        endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                     address: foo.bar.com
+                     port_value: 443
+  )EOF";
+
+  expectResolve(Network::DnsLookupFamily::V4Only, "foo.bar.com");
+  setupFromV3Yaml(yaml);
+
+  // TTL (5s) < dns_min_refresh_rate (10s) → refresh rate floored to 10s
+  EXPECT_CALL(membership_updated_, ready());
+  EXPECT_CALL(initialized_, ready());
+  EXPECT_CALL(*resolve_timer_, enableTimer(std::chrono::milliseconds(10000), _));
+  dns_callback_(Network::DnsResolver::ResolutionStatus::Completed, "",
+                TestUtility::makeDnsResponse({"127.0.0.1"}, std::chrono::seconds(5)));
+
+  // TTL (30s) > dns_min_refresh_rate (10s) → refresh rate uses TTL (30s)
+  EXPECT_CALL(*resolve_timer_, enableTimer(std::chrono::milliseconds(30000), _));
+  dns_callback_(Network::DnsResolver::ResolutionStatus::Completed, "",
+                TestUtility::makeDnsResponse({"127.0.0.1"}, std::chrono::seconds(30)));
 }
 
 TEST_P(LogicalDnsImplementationsTest, BadConfig) {
@@ -791,7 +824,7 @@ TEST_P(LogicalDnsImplementationsTest, UseDnsExtension) {
 
   EXPECT_CALL(initialized_, ready());
   expectResolve(Network::DnsLookupFamily::V4Only, "foo.bar.com");
-  ASSERT_TRUE(factorySetupFromV3Yaml(config).ok());
+  ASSERT_OK(factorySetupFromV3Yaml(config));
 
   EXPECT_CALL(membership_updated_, ready());
   EXPECT_CALL(*resolve_timer_, enableTimer(std::chrono::milliseconds(4000), _));
@@ -827,7 +860,7 @@ TEST_P(LogicalDnsImplementationsTest, TypedConfigBackcompat) {
 
   EXPECT_CALL(initialized_, ready());
   expectResolve(Network::DnsLookupFamily::V4Only, "foo.bar.com");
-  ASSERT_TRUE(factorySetupFromV3Yaml(config).ok());
+  ASSERT_OK(factorySetupFromV3Yaml(config));
 
   EXPECT_CALL(membership_updated_, ready());
   EXPECT_CALL(*resolve_timer_, enableTimer(std::chrono::milliseconds(4000), _));
@@ -1059,7 +1092,7 @@ TEST_P(LogicalDnsImplementationsTest, LogicalDnsUpdatesEntireAddressList) {
 
   EXPECT_CALL(initialized_, ready());
   expectResolve(Network::DnsLookupFamily::V4Only, "foo.bar.com");
-  ASSERT_TRUE(factorySetupFromV3Yaml(config).ok());
+  ASSERT_OK(factorySetupFromV3Yaml(config));
 
   EXPECT_CALL(membership_updated_, ready());
   EXPECT_CALL(*resolve_timer_, enableTimer(testing::Ge(std::chrono::milliseconds(3000)), _))
@@ -1088,10 +1121,6 @@ TEST_P(LogicalDnsImplementationsTest, LogicalDnsUpdatesEntireAddressList) {
   expectResolve(Network::DnsLookupFamily::V4Only, "foo.bar.com");
   resolve_timer_->invokeCallback();
 
-  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.enable_new_dns_implementation")) {
-    EXPECT_CALL(membership_updated_, ready());
-  }
-
   dns_callback_(
       Network::DnsResolver::ResolutionStatus::Completed, "",
       TestUtility::makeDnsResponse({"127.0.0.1", "127.0.0.3"}, std::chrono::seconds(3000)));
@@ -1110,6 +1139,99 @@ TEST_P(LogicalDnsImplementationsTest, LogicalDnsUpdatesEntireAddressList) {
     actual_addresses.push_back(addr->asString());
   }
   EXPECT_THAT(actual_addresses, ::testing::UnorderedElementsAreArray(expected_addresses));
+}
+
+TEST_P(LogicalDnsImplementationsTest, AddressChangeUpdatesHostInPlaceByDefault) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.enable_new_dns_implementation", GetParam()}});
+  const std::string config = R"EOF(
+  name: name
+  cluster_type:
+    name: cluster1
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.clusters.dns.v3.DnsCluster
+      dns_refresh_rate: 4s
+      dns_lookup_family: V4_ONLY
+      all_addresses_in_single_endpoint: true
+  lb_policy: ROUND_ROBIN
+  load_assignment:
+        endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: foo.bar.com
+                    port_value: 443
+  )EOF";
+
+  EXPECT_CALL(initialized_, ready());
+  expectResolve(Network::DnsLookupFamily::V4Only, "foo.bar.com");
+  ASSERT_OK(factorySetupFromV3Yaml(config));
+
+  EXPECT_CALL(*resolve_timer_, enableTimer(_, _)).Times(AnyNumber());
+  // Only the first resolution publishes a membership update.
+  EXPECT_CALL(membership_updated_, ready());
+  dns_callback_(Network::DnsResolver::ResolutionStatus::Completed, "",
+                TestUtility::makeDnsResponse({"127.0.0.1"}));
+  const HostSharedPtr original_host = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0];
+  EXPECT_EQ("127.0.0.1:443", original_host->address()->asString());
+
+  expectResolve(Network::DnsLookupFamily::V4Only, "foo.bar.com");
+  resolve_timer_->invokeCallback();
+  dns_callback_(Network::DnsResolver::ResolutionStatus::Completed, "",
+                TestUtility::makeDnsResponse({"127.0.0.2", "127.0.0.3"}));
+
+  ASSERT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  EXPECT_EQ(original_host, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0]);
+  EXPECT_EQ("127.0.0.2:443", original_host->address()->asString());
+  EXPECT_EQ(2UL, original_host->addressListOrNull()->size());
+}
+
+TEST_F(LogicalDnsClusterTest, AddressChangeReplacesHostWhenSkipDrainingDisabled) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.enable_new_dns_implementation", "true"}});
+  const std::string config = R"EOF(
+  name: name
+  cluster_type:
+    name: cluster1
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.clusters.dns.v3.DnsCluster
+      dns_refresh_rate: 4s
+      dns_lookup_family: V4_ONLY
+      all_addresses_in_single_endpoint: true
+      skip_draining_on_resolution: false
+  lb_policy: ROUND_ROBIN
+  load_assignment:
+        endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: foo.bar.com
+                    port_value: 443
+  )EOF";
+
+  EXPECT_CALL(initialized_, ready());
+  expectResolve(Network::DnsLookupFamily::V4Only, "foo.bar.com");
+  ASSERT_OK(factorySetupFromV3Yaml(config));
+
+  EXPECT_CALL(*resolve_timer_, enableTimer(_, _)).Times(AnyNumber());
+  EXPECT_CALL(membership_updated_, ready()).Times(2);
+  dns_callback_(Network::DnsResolver::ResolutionStatus::Completed, "",
+                TestUtility::makeDnsResponse({"127.0.0.1"}));
+  const HostSharedPtr original_host = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0];
+
+  expectResolve(Network::DnsLookupFamily::V4Only, "foo.bar.com");
+  resolve_timer_->invokeCallback();
+  dns_callback_(Network::DnsResolver::ResolutionStatus::Completed, "",
+                TestUtility::makeDnsResponse({"127.0.0.2"}));
+
+  ASSERT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  const HostSharedPtr new_host = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0];
+  EXPECT_NE(original_host, new_host);
+  // The old host keeps its address so its connection pools drain against it.
+  EXPECT_EQ("127.0.0.1:443", original_host->address()->asString());
+  EXPECT_EQ("127.0.0.2:443", new_host->address()->asString());
 }
 
 } // namespace

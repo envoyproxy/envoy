@@ -14,7 +14,10 @@
 
 #include "absl/synchronization/notification.h"
 #include "gmock/gmock-matchers.h"
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
+
+using testing::Contains;
 
 namespace Envoy {
 namespace Stats {
@@ -34,7 +37,7 @@ protected:
     // destructor of alloc_ is called, and hence the symbol_table_.numSymbols()
     // will be greater than zero at this point.
     if (!are_stats_marked_for_deletion_) {
-      EXPECT_EQ(0, symbol_table_.numSymbols());
+      EXPECT_EQ(num_base_symbols_, symbol_table_.numSymbols());
     }
   }
 
@@ -58,12 +61,51 @@ protected:
   }
 
   SymbolTableImpl symbol_table_;
+  // Symbols pre-encoded by the table itself (the well-known stat names).
+  const uint64_t num_base_symbols_{symbol_table_.numSymbols()};
   // Declare the pool before the allocator because the allocator could contain
   // a TestSinkPredicates object whose lifetime should be bounded by that of the pool.
   StatNamePool pool_;
   Allocator alloc_;
   bool are_stats_marked_for_deletion_ = false;
 };
+
+TEST_F(AllocatorTest, FindStats) {
+  const StatName counter_name = makeStat("counter");
+  const StatName gauge_name = makeStat("gauge");
+  const StatName text_name = makeStat("text");
+  EXPECT_EQ(nullptr, alloc_.findCounter(counter_name));
+  EXPECT_EQ(nullptr, alloc_.findGauge(gauge_name));
+  EXPECT_EQ(nullptr, alloc_.findTextReadout(text_name));
+
+  auto counter = alloc_.makeCounter(counter_name, counter_name, {});
+  auto gauge = alloc_.makeGauge(gauge_name, gauge_name, {}, Gauge::ImportMode::Uninitialized);
+  auto text = alloc_.makeTextReadout(text_name, text_name, {});
+  auto found_counter = alloc_.findCounter(counter_name);
+  auto found_gauge = alloc_.findGauge(gauge_name);
+  auto found_text = alloc_.findTextReadout(text_name);
+  EXPECT_EQ(counter.get(), found_counter.get());
+  EXPECT_EQ(gauge.get(), found_gauge.get());
+  EXPECT_EQ(text.get(), found_text.get());
+  EXPECT_EQ(2, counter->use_count());
+  EXPECT_EQ(2, gauge->use_count());
+  EXPECT_EQ(2, text->use_count());
+  counter.reset();
+  gauge.reset();
+  text.reset();
+  found_counter->inc();
+  found_gauge->set(7);
+  found_text->set("value");
+  EXPECT_EQ(1, alloc_.findCounter(counter_name)->value());
+  EXPECT_EQ(7, alloc_.findGauge(gauge_name)->value());
+  EXPECT_EQ("value", alloc_.findTextReadout(text_name)->value());
+  found_counter.reset();
+  found_gauge.reset();
+  found_text.reset();
+  EXPECT_EQ(nullptr, alloc_.findCounter(counter_name));
+  EXPECT_EQ(nullptr, alloc_.findGauge(gauge_name));
+  EXPECT_EQ(nullptr, alloc_.findTextReadout(text_name));
+}
 
 // Allocate 2 counters of the same name, and you'll get the same object.
 TEST_F(AllocatorTest, CountersWithSameName) {
@@ -111,6 +153,7 @@ TEST_F(AllocatorTest, GaugesWithSameName) {
 TEST_F(AllocatorTest, RefCountDecAllocRaceOrganic) {
   StatName counter_name = makeStat("counter.name");
   StatName gauge_name = makeStat("gauge.name");
+  StatName text_name = makeStat("text.name");
   Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
 
   const uint32_t num_threads = 12;
@@ -129,6 +172,10 @@ TEST_F(AllocatorTest, RefCountDecAllocRaceOrganic) {
       for (uint32_t i = 0; i < iters; ++i) {
         makeCounter(counter_name, StatName(), {});
         makeGauge(gauge_name, StatName(), {}, Gauge::ImportMode::NeverImport);
+        makeTextReadout(text_name, StatName(), {});
+        alloc_.findCounter(counter_name);
+        alloc_.findGauge(gauge_name);
+        alloc_.findTextReadout(text_name);
       }
     }));
   }
@@ -169,7 +216,93 @@ TEST_F(AllocatorTest, RefCountDecAllocRaceSynchronized) {
   EXPECT_FALSE(alloc_.isMutexLockedForTest());
 }
 
+// Hammers non-final ref-count releases, which drop their reference without
+// taking the allocator's lock: half the threads copy and drop a reference
+// that the main thread holds throughout (so all of their releases are
+// non-final), while the other half re-acquire the same name'd counter through
+// the allocator, which takes the lock. Verifies the ref-count, the stat's
+// value, and that the final release still destroys the stat. The case where
+// the final release itself races the fast-path releases across threads is
+// covered by RefCountCrossThreadFinalRelease below.
+TEST_F(AllocatorTest, RefCountNonFinalReleaseChurn) {
+  StatName counter_name = makeStat("counter.name");
+  Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
+
+  CounterSharedPtr counter = alloc_.makeCounter(counter_name, StatName(), {});
+
+  const uint32_t num_threads = 12;
+  const uint32_t iters = 10000;
+  std::vector<Thread::ThreadPtr> threads;
+  absl::Notification go;
+  for (uint32_t i = 0; i < num_threads; ++i) {
+    threads.push_back(thread_factory.createThread([&, i]() {
+      go.WaitForNotification();
+      for (uint32_t iter = 0; iter < iters; ++iter) {
+        if (i % 2 == 0) {
+          CounterSharedPtr copy(counter);
+          copy->inc();
+        } else {
+          alloc_.makeCounter(counter_name, StatName(), {})->inc();
+        }
+      }
+    }));
+  }
+  go.Notify();
+  for (uint32_t i = 0; i < num_threads; ++i) {
+    threads[i]->join();
+  }
+
+  EXPECT_EQ(1, counter->use_count());
+  EXPECT_EQ(num_threads * iters, counter->value());
+
+  // Dropping the last reference destroys the stat; allocating the same name
+  // again must yield a fresh counter.
+  counter.reset();
+  CounterSharedPtr fresh = alloc_.makeCounter(counter_name, StatName(), {});
+  EXPECT_EQ(1, fresh->use_count());
+  EXPECT_EQ(0, fresh->value());
+}
+
+// The final release races the fast-path releases across worker threads: the
+// main thread drops its reference before releasing the workers, so whichever
+// worker drops last performs the locked final release and destroys the stat
+// while the other workers are releasing through the lock-free fast path.
+// Under TSAN this validates that every worker's accesses to the stat
+// happen-before its destruction.
+TEST_F(AllocatorTest, RefCountCrossThreadFinalRelease) {
+  StatName counter_name = makeStat("counter.name");
+  Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
+
+  const uint32_t num_threads = 12;
+  const uint32_t iters = 200;
+  for (uint32_t iter = 0; iter < iters; ++iter) {
+    CounterSharedPtr counter = alloc_.makeCounter(counter_name, StatName(), {});
+    absl::Notification go;
+    std::vector<Thread::ThreadPtr> threads;
+    for (uint32_t i = 0; i < num_threads; ++i) {
+      threads.push_back(thread_factory.createThread([copy = counter, &go]() mutable {
+        go.WaitForNotification();
+        copy->inc();
+        copy.reset(); // One of these releases is the final one.
+      }));
+    }
+    counter.reset(); // The main thread no longer holds a reference.
+    go.Notify();
+    for (uint32_t i = 0; i < num_threads; ++i) {
+      threads[i]->join();
+    }
+    // The stat was destroyed by whichever worker released last; the same name
+    // must now yield a fresh counter.
+    EXPECT_EQ(0, alloc_.makeCounter(counter_name, StatName(), {})->value());
+  }
+}
+
 TEST_F(AllocatorTest, HiddenGauge) {
+  GaugeSharedPtr uninitialized_gauge =
+      alloc_.makeGauge(makeStat("uninitialized"), StatName(), {}, Gauge::ImportMode::Uninitialized);
+  EXPECT_EQ(uninitialized_gauge->importMode(), Gauge::ImportMode::Uninitialized);
+  EXPECT_FALSE(uninitialized_gauge->hidden());
+
   GaugeSharedPtr hidden_gauge =
       makeGauge(makeStat("hidden"), StatName(), {}, Gauge::ImportMode::HiddenAccumulate);
   EXPECT_EQ(hidden_gauge->importMode(), Gauge::ImportMode::HiddenAccumulate);
@@ -202,7 +335,7 @@ TEST_F(AllocatorTest, ForEachCounter) {
   size_t num_iterations = 0;
   alloc_.forEachCounter([&num_counters](std::size_t size) { num_counters = size; },
                         [&num_iterations, &stat_names](Counter& counter) {
-                          EXPECT_EQ(stat_names.count(counter.statName()), 1);
+                          EXPECT_THAT(stat_names, Contains(counter.statName()));
                           ++num_iterations;
                         });
   EXPECT_EQ(num_counters, 11);
@@ -255,7 +388,7 @@ TEST_F(AllocatorTest, ForEachGauge) {
   size_t num_iterations = 0;
   alloc_.forEachGauge([&num_gauges](std::size_t size) { num_gauges = size; },
                       [&num_iterations, &stat_names](Gauge& gauge) {
-                        EXPECT_EQ(stat_names.count(gauge.statName()), 1);
+                        EXPECT_THAT(stat_names, Contains(gauge.statName()));
                         ++num_iterations;
                       });
   EXPECT_EQ(num_gauges, 11);
@@ -308,7 +441,7 @@ TEST_F(AllocatorTest, ForEachTextReadout) {
   size_t num_iterations = 0;
   alloc_.forEachTextReadout([&num_text_readouts](std::size_t size) { num_text_readouts = size; },
                             [&num_iterations, &stat_names](TextReadout& text_readout) {
-                              EXPECT_EQ(stat_names.count(text_readout.statName()), 1);
+                              EXPECT_THAT(stat_names, Contains(text_readout.statName()));
                               ++num_iterations;
                             });
   EXPECT_EQ(num_text_readouts, 11);
@@ -407,6 +540,7 @@ TEST_F(AllocatorTest, AskForDeletedStat) {
   // Reject a stat and remove it from "scope".
   StatName const rejected_counter_name = counters[4]->statName();
   alloc_.markCounterForDeletion(counters[4]);
+  EXPECT_EQ(nullptr, alloc_.findCounter(rejected_counter_name));
   // Save a local reference to rejected stat.
   Counter& rejected_counter = *counters[4];
   counters.erase(counters.begin() + 4);
@@ -416,6 +550,7 @@ TEST_F(AllocatorTest, AskForDeletedStat) {
 
   // Make the deleted stat again.
   CounterSharedPtr deleted_counter = makeCounter(rejected_counter_name, StatName(), {});
+  EXPECT_EQ(deleted_counter.get(), alloc_.findCounter(rejected_counter_name).get());
 
   EXPECT_EQ(deleted_counter->value(), 0);
   EXPECT_EQ(rejected_counter.value(), 2);
@@ -428,6 +563,7 @@ TEST_F(AllocatorTest, AskForDeletedStat) {
   // Reject a stat and remove it from "scope".
   StatName const rejected_gauge_name = gauges[4]->statName();
   alloc_.markGaugeForDeletion(gauges[4]);
+  EXPECT_EQ(nullptr, alloc_.findGauge(rejected_gauge_name));
   // Save a local reference to rejected stat.
   Gauge& rejected_gauge = *gauges[4];
   gauges.erase(gauges.begin() + 4);
@@ -437,6 +573,7 @@ TEST_F(AllocatorTest, AskForDeletedStat) {
   // Make the deleted stat again.
   GaugeSharedPtr deleted_gauge =
       makeGauge(rejected_gauge_name, StatName(), {}, Gauge::ImportMode::Accumulate);
+  EXPECT_EQ(deleted_gauge.get(), alloc_.findGauge(rejected_gauge_name).get());
 
   EXPECT_EQ(deleted_gauge->value(), 0);
   EXPECT_EQ(rejected_gauge.value(), 10);
@@ -449,6 +586,7 @@ TEST_F(AllocatorTest, AskForDeletedStat) {
   // Reject a stat and remove it from "scope".
   StatName const rejected_text_readout_name = text_readouts[4]->statName();
   alloc_.markTextReadoutForDeletion(text_readouts[4]);
+  EXPECT_EQ(nullptr, alloc_.findTextReadout(rejected_text_readout_name));
   // Save a local reference to rejected stat.
   TextReadout& rejected_text_readout = *text_readouts[4];
   text_readouts.erase(text_readouts.begin() + 4);
@@ -458,6 +596,7 @@ TEST_F(AllocatorTest, AskForDeletedStat) {
   // Make the deleted stat again.
   TextReadoutSharedPtr deleted_text_readout =
       makeTextReadout(rejected_text_readout_name, StatName(), {});
+  EXPECT_EQ(deleted_text_readout.get(), alloc_.findTextReadout(rejected_text_readout_name).get());
 
   EXPECT_EQ(deleted_text_readout->value(), "");
   EXPECT_EQ(rejected_text_readout.value(), "deleted value");

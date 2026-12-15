@@ -94,9 +94,9 @@ Utility::canonicalizeHeaders(const Http::RequestHeaderMap& headers,
     const auto parts = StringUtil::splitToken(authority_header, ":");
     if (parts.size() > 1 && (parts[1] == "80" || parts[1] == "443")) {
       // Has default port, so use only the host part
-      out.emplace(Http::Headers::get().HostLegacy.get(), std::string(parts[0]));
+      out.emplace(Http::Headers::get().HostLegacy.get(), parts[0]);
     } else {
-      out.emplace(Http::Headers::get().HostLegacy.get(), std::string(authority_header));
+      out.emplace(Http::Headers::get().HostLegacy.get(), authority_header);
     }
   }
   return out;
@@ -423,16 +423,16 @@ envoy::config::cluster::v3::Cluster Utility::createInternalClusterStatic(
   auto* http_protocol_options =
       protocol_options.mutable_explicit_http_config()->mutable_http_protocol_options();
   http_protocol_options->set_accept_http_10(true);
-  (*cluster.mutable_typed_extension_protocol_options())
-      ["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
-          .PackFrom(protocol_options);
+  std::ignore = (*cluster.mutable_typed_extension_protocol_options())
+                    ["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
+                        .PackFrom(protocol_options);
 
   // Add tls transport socket if cluster supports https over port 443.
   if (port == 443) {
     auto* socket = cluster.mutable_transport_socket();
     envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext tls_socket;
     socket->set_name("envoy.transport_sockets.tls");
-    socket->mutable_typed_config()->PackFrom(tls_socket);
+    std::ignore = socket->mutable_typed_config()->PackFrom(tls_socket);
   }
 
   return cluster;

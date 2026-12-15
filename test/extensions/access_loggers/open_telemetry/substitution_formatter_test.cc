@@ -71,7 +71,7 @@ private:
 class TestSerializedStringFilterState : public StreamInfo::FilterState::Object {
 public:
   TestSerializedStringFilterState(std::string str) : raw_string_(str) {}
-  absl::optional<std::string> serializeAsString() const override {
+  std::optional<std::string> serializeAsString() const override {
     return raw_string_ + " By PLAIN";
   }
   ProtobufTypes::MessagePtr serializeAsProto() const override {
@@ -140,7 +140,7 @@ TEST(SubstitutionFormatterTest, UnsupportedArrayValueTypeThrows) {
 TEST(SubstitutionFormatterTest, OpenTelemetryFormatterPlainStringTest) {
   StreamInfo::MockStreamInfo stream_info;
 
-  absl::optional<Http::Protocol> protocol = Http::Protocol::Http11;
+  std::optional<Http::Protocol> protocol = Http::Protocol::Http11;
   EXPECT_CALL(stream_info, protocol()).WillRepeatedly(Return(protocol));
 
   OpenTelemetryFormatMap expected = {{"plain_string", "plain_string_value"}};
@@ -161,7 +161,7 @@ TEST(SubstitutionFormatterTest, OpenTelemetryFormatterPlainStringTest) {
 TEST(SubstitutionFormatterTest, OpenTelemetryFormatterTypesTest) {
   StreamInfo::MockStreamInfo stream_info;
 
-  absl::optional<Http::Protocol> protocol = Http::Protocol::Http11;
+  std::optional<Http::Protocol> protocol = Http::Protocol::Http11;
   EXPECT_CALL(stream_info, protocol()).WillRepeatedly(Return(protocol));
 
   KeyValueList key_mapping;
@@ -222,7 +222,7 @@ TEST(SubstitutionFormatterTest, OpenTelemetryFormatterTypesTest) {
 TEST(SubstitutionFormatterTest, OpenTelemetryFormatterNestedObjectsTest) {
   StreamInfo::MockStreamInfo stream_info;
 
-  absl::optional<Http::Protocol> protocol = Http::Protocol::Http11;
+  std::optional<Http::Protocol> protocol = Http::Protocol::Http11;
   EXPECT_CALL(stream_info, protocol()).WillRepeatedly(Return(protocol));
 
   KeyValueList key_mapping;
@@ -429,7 +429,7 @@ TEST(SubstitutionFormatterTest, OpenTelemetryFormatterNestedObjectsTest) {
 TEST(SubstitutionFormatterTest, OpenTelemetryFormatterSingleOperatorTest) {
   StreamInfo::MockStreamInfo stream_info;
 
-  absl::optional<Http::Protocol> protocol = Http::Protocol::Http11;
+  std::optional<Http::Protocol> protocol = Http::Protocol::Http11;
   EXPECT_CALL(stream_info, protocol()).WillRepeatedly(Return(protocol));
 
   OpenTelemetryFormatMap expected = {{"protocol", "HTTP/1.1"}};
@@ -450,7 +450,7 @@ TEST(SubstitutionFormatterTest, OpenTelemetryFormatterSingleOperatorTest) {
 TEST(SubstitutionFormatterTest, EmptyOpenTelemetryFormatterTest) {
   StreamInfo::MockStreamInfo stream_info;
 
-  absl::optional<Http::Protocol> protocol = Http::Protocol::Http11;
+  std::optional<Http::Protocol> protocol = Http::Protocol::Http11;
   EXPECT_CALL(stream_info, protocol()).WillRepeatedly(Return(protocol));
 
   OpenTelemetryFormatMap expected = {{"protocol", ""}};
@@ -497,7 +497,7 @@ TEST(SubstitutionFormatterTest, OpenTelemetryFormatterNonExistentHeaderTest) {
                             key_mapping);
   OpenTelemetryFormatter formatter(key_mapping, {});
 
-  absl::optional<Http::Protocol> protocol = Http::Protocol::Http11;
+  std::optional<Http::Protocol> protocol = Http::Protocol::Http11;
   EXPECT_CALL(stream_info, protocol()).WillRepeatedly(Return(protocol));
 
   verifyOpenTelemetryOutput(formatter.format({&request_header, &response_header}, stream_info),
@@ -536,7 +536,7 @@ TEST(SubstitutionFormatterTest, OpenTelemetryFormatterAlternateHeaderTest) {
                             key_mapping);
   OpenTelemetryFormatter formatter(key_mapping, {});
 
-  absl::optional<Http::Protocol> protocol = Http::Protocol::Http11;
+  std::optional<Http::Protocol> protocol = Http::Protocol::Http11;
   EXPECT_CALL(stream_info, protocol()).WillRepeatedly(Return(protocol));
 
   verifyOpenTelemetryOutput(formatter.format({&request_header, &response_header}, stream_info),
@@ -580,18 +580,16 @@ TEST(SubstitutionFormatterTest, OpenTelemetryFormatterDynamicMetadataTest) {
 }
 
 TEST(SubstitutionFormatterTest, OpenTelemetryFormatterClusterMetadataTest) {
-  StreamInfo::MockStreamInfo stream_info;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
   Http::TestRequestHeaderMapImpl request_header{{"first", "GET"}, {":path", "/"}};
   Http::TestResponseHeaderMapImpl response_header{{"second", "PUT"}, {"test", "test"}};
   Http::TestResponseTrailerMapImpl response_trailer{{"third", "POST"}, {"test-2", "test-2"}};
 
   envoy::config::core::v3::Metadata metadata;
   populateMetadataTestData(metadata);
-  absl::optional<std::shared_ptr<NiceMock<Upstream::MockClusterInfo>>> cluster =
-      std::make_shared<NiceMock<Upstream::MockClusterInfo>>();
-  EXPECT_CALL(**cluster, metadata()).WillRepeatedly(ReturnRef(metadata));
-  EXPECT_CALL(stream_info, upstreamClusterInfo()).WillRepeatedly(ReturnPointee(cluster));
-  EXPECT_CALL(Const(stream_info), upstreamClusterInfo()).WillRepeatedly(ReturnPointee(cluster));
+  auto cluster = std::make_shared<NiceMock<Upstream::MockClusterInfo>>();
+  EXPECT_CALL(*cluster, metadata()).WillRepeatedly(ReturnRef(metadata));
+  stream_info.upstream_cluster_info_ = cluster;
 
   OpenTelemetryFormatMap expected = {
       {"test_key", "test_value"},
@@ -642,16 +640,10 @@ TEST(SubstitutionFormatterTest, OpenTelemetryFormatterClusterMetadataNoClusterIn
                             key_mapping);
   OpenTelemetryFormatter formatter(key_mapping, {});
 
-  // Empty optional (absl::nullopt)
+  // No cluster info
   {
-    EXPECT_CALL(Const(stream_info), upstreamClusterInfo()).WillOnce(Return(absl::nullopt));
-    verifyOpenTelemetryOutput(
-        formatter.format({&request_header, &response_header, &response_trailer}, stream_info),
-        expected);
-  }
-  // Empty cluster info (nullptr)
-  {
-    EXPECT_CALL(Const(stream_info), upstreamClusterInfo()).WillOnce(Return(nullptr));
+    EXPECT_CALL(Const(stream_info), upstreamClusterInfo())
+        .WillOnce(Return(OptRef<const Upstream::ClusterInfo>{}));
     verifyOpenTelemetryOutput(
         formatter.format({&request_header, &response_header, &response_trailer}, stream_info),
         expected);
@@ -661,11 +653,9 @@ TEST(SubstitutionFormatterTest, OpenTelemetryFormatterClusterMetadataNoClusterIn
 TEST(SubstitutionFormatterTest, OpenTelemetryFormatterFilterStateTest) {
   StreamInfo::MockStreamInfo stream_info;
   stream_info.filter_state_->setData("test_key",
-                                     std::make_unique<Router::StringAccessorImpl>("test_value"),
-                                     StreamInfo::FilterState::StateType::ReadOnly);
+                                     std::make_unique<Router::StringAccessorImpl>("test_value"));
   stream_info.filter_state_->setData("test_obj",
-                                     std::make_unique<TestSerializedStructFilterState>(),
-                                     StreamInfo::FilterState::StateType::ReadOnly);
+                                     std::make_unique<TestSerializedStructFilterState>());
   EXPECT_CALL(Const(stream_info), filterState()).Times(testing::AtLeast(1));
 
   OpenTelemetryFormatMap expected = {{"test_key", "\"test_value\""},
@@ -694,10 +684,8 @@ TEST(SubstitutionFormatterTest, OpenTelemetryFormatterUpstreamFilterStateTest) {
   const StreamInfo::FilterStateSharedPtr upstream_filter_state =
       std::make_shared<StreamInfo::FilterStateImpl>(StreamInfo::FilterState::LifeSpan::Request);
   upstream_filter_state->setData("test_key",
-                                 std::make_unique<Router::StringAccessorImpl>("test_value"),
-                                 StreamInfo::FilterState::StateType::ReadOnly);
-  upstream_filter_state->setData("test_obj", std::make_unique<TestSerializedStructFilterState>(),
-                                 StreamInfo::FilterState::StateType::ReadOnly);
+                                 std::make_unique<Router::StringAccessorImpl>("test_value"));
+  upstream_filter_state->setData("test_obj", std::make_unique<TestSerializedStructFilterState>());
 
   EXPECT_CALL(stream_info, upstreamInfo()).Times(testing::AtLeast(1));
   // Get pointer to MockUpstreamInfo.
@@ -732,8 +720,7 @@ TEST(SubstitutionFormatterTest, OpenTelemetryFormatterUpstreamFilterStateTest) {
 TEST(SubstitutionFormatterTest, OpenTelemetryFormatterFilterStateSpeciferTest) {
   StreamInfo::MockStreamInfo stream_info;
   stream_info.filter_state_->setData(
-      "test_key", std::make_unique<TestSerializedStringFilterState>("test_value"),
-      StreamInfo::FilterState::StateType::ReadOnly);
+      "test_key", std::make_unique<TestSerializedStringFilterState>("test_value"));
   EXPECT_CALL(Const(stream_info), filterState()).Times(testing::AtLeast(1));
 
   OpenTelemetryFormatMap expected = {
@@ -767,8 +754,7 @@ TEST(SubstitutionFormatterTest, OpenTelemetryFormatterUpstreamFilterStateSpecife
       std::make_shared<StreamInfo::FilterStateImpl>(StreamInfo::FilterState::LifeSpan::Request));
 
   stream_info.upstream_info_->upstreamFilterState()->setData(
-      "test_key", std::make_unique<TestSerializedStringFilterState>("test_value"),
-      StreamInfo::FilterState::StateType::ReadOnly);
+      "test_key", std::make_unique<TestSerializedStringFilterState>("test_value"));
 
   EXPECT_CALL(Const(stream_info), upstreamInfo()).Times(testing::AtLeast(1));
 
@@ -798,8 +784,7 @@ TEST(SubstitutionFormatterTest, OpenTelemetryFormatterFilterStateErrorSpeciferTe
   StreamInfo::MockStreamInfo stream_info;
   std::string body;
   stream_info.filter_state_->setData(
-      "test_key", std::make_unique<TestSerializedStringFilterState>("test_value"),
-      StreamInfo::FilterState::StateType::ReadOnly);
+      "test_key", std::make_unique<TestSerializedStringFilterState>("test_value"));
 
   // 'ABCDE' is error specifier.
   KeyValueList key_mapping;
@@ -829,8 +814,7 @@ TEST(SubstitutionFormatterTest, OpenTelemetryFormatterUpstreamFilterStateErrorSp
       std::make_shared<StreamInfo::FilterStateImpl>(StreamInfo::FilterState::LifeSpan::Request));
 
   stream_info.upstream_info_->upstreamFilterState()->setData(
-      "test_key", std::make_unique<TestSerializedStringFilterState>("test_value"),
-      StreamInfo::FilterState::StateType::ReadOnly);
+      "test_key", std::make_unique<TestSerializedStringFilterState>("test_value"));
 
   // 'ABCDE' is error specifier.
   KeyValueList key_mapping;
@@ -906,7 +890,7 @@ TEST(SubstitutionFormatterTest, OpenTelemetryFormatterMultiTokenTest) {
                               key_mapping);
     OpenTelemetryFormatter formatter(key_mapping, {});
 
-    absl::optional<Http::Protocol> protocol = Http::Protocol::Http11;
+    std::optional<Http::Protocol> protocol = Http::Protocol::Http11;
     EXPECT_CALL(stream_info, protocol()).WillRepeatedly(Return(protocol));
 
     verifyOpenTelemetryOutput(formatter.format({&request_header, &response_header}, stream_info),
@@ -946,6 +930,81 @@ TEST(SubstitutionFormatterTest, CELFormatterTest) {
   }
 }
 #endif
+
+TEST(SubstitutionFormatterTest, SanitizesAndTruncatesFormattedValuesUtf8Safely) {
+  StreamInfo::MockStreamInfo stream_info;
+  // Multi-byte UTF-8 ('€' = 3 bytes) straddling the 8-byte cap, plus an invalid UTF-8 byte.
+  const std::string header_val = std::string("123456\xE2\x82\xAC"
+                                             "tail");
+  const std::string bad_utf8_val = std::string("ab\xFF"
+                                               "cdefghijkl",
+                                               13);
+  Http::TestRequestHeaderMapImpl request_header{
+      {"x-utf8", header_val},
+      {"x-bad", bad_utf8_val},
+  };
+
+  KeyValueList key_mapping;
+  TestUtility::loadFromYaml(R"EOF(
+    values:
+      - key: "utf8_field"
+        value:
+          string_value: "%REQ(x-utf8)%"
+      - key: "nested"
+        value:
+          kvlist_value:
+            values:
+              - key: "bad_field"
+                value:
+                  string_value: "%REQ(x-bad)%"
+              - key: "arr"
+                value:
+                  array_value:
+                    values:
+                      - string_value: "prefix-%REQ(x-utf8)%"
+                      - string_value: "arr-%REQ(x-bad)%"
+  )EOF",
+                            key_mapping);
+
+  // Default (0) does not truncate, but still sanitizes invalid UTF-8 in formatted values.
+  {
+    OpenTelemetryFormatter unlimited(key_mapping, {});
+    const KeyValueList out = unlimited.format({&request_header}, stream_info);
+    EXPECT_EQ(header_val, out.values(0).value().string_value());
+
+    const auto& nested = out.values(1).value().kvlist_value();
+    EXPECT_EQ("ab!cdefghijkl", nested.values(0).value().string_value());
+    EXPECT_TRUE(MessageUtil::isValidUtf8(nested.values(0).value().string_value()));
+
+    const auto& arr = nested.values(1).value().array_value();
+    EXPECT_EQ("prefix-" + header_val, arr.values(0).string_value());
+    EXPECT_EQ("arr-ab!cdefghijkl", arr.values(1).string_value());
+
+    // Round-trip proto3 wire parse must succeed strictly.
+    std::string wire;
+    ASSERT_TRUE(out.SerializeToString(&wire));
+    KeyValueList parsed;
+    EXPECT_TRUE(parsed.ParseFromString(wire));
+  }
+
+  // Non-zero max_formatted_value_length truncates at UTF-8 codepoint boundaries and sanitizes.
+  {
+    OpenTelemetryFormatter capped(key_mapping, {}, /*max_formatted_value_length=*/8);
+    const KeyValueList out = capped.format({&request_header}, stream_info);
+    // "123456€tail" capped at 8 bytes drops the split 3-byte '€' -> "123456" (6 bytes).
+    EXPECT_EQ("123456", out.values(0).value().string_value());
+    EXPECT_TRUE(MessageUtil::isValidUtf8(out.values(0).value().string_value()));
+
+    const auto& nested = out.values(1).value().kvlist_value();
+    EXPECT_EQ("ab!cdefg", nested.values(0).value().string_value());
+    EXPECT_EQ(8u, nested.values(0).value().string_value().size());
+    EXPECT_TRUE(MessageUtil::isValidUtf8(nested.values(0).value().string_value()));
+
+    const auto& arr = nested.values(1).value().array_value();
+    EXPECT_EQ("prefix-1", arr.values(0).string_value());
+    EXPECT_EQ("arr-ab!c", arr.values(1).string_value());
+  }
+}
 
 } // namespace
 } // namespace OpenTelemetry

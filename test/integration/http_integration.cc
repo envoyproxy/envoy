@@ -1,5 +1,6 @@
 #include "test/integration/http_integration.h"
 
+#include <algorithm>
 #include <functional>
 #include <list>
 #include <memory>
@@ -20,11 +21,15 @@
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/fmt.h"
 #include "source/common/common/thread_annotations.h"
+#include "source/common/config/well_known_names.h"
+#include "source/common/http/header_utility.h"
 #include "source/common/http/headers.h"
 #include "source/common/network/socket_option_impl.h"
 #include "source/common/network/utility.h"
 #include "source/common/protobuf/utility.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/runtime/runtime_impl.h"
+#include "source/common/stats/thread_local_store.h"
 #include "source/common/upstream/upstream_impl.h"
 
 #ifdef ENVOY_ENABLE_QUIC
@@ -44,8 +49,9 @@
 #include "test/integration/utility.h"
 #include "test/mocks/upstream/cluster_info.h"
 #include "test/test_common/environment.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/network_utility.h"
-#include "test/test_common/registry.h"
+#include "test/test_common/status_utility.h"
 
 #include "absl/time/time.h"
 #include "base_integration_test.h"
@@ -54,6 +60,7 @@
 namespace Envoy {
 namespace {
 
+using testing::Eq;
 using testing::HasSubstr;
 
 envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager::CodecType
@@ -93,7 +100,14 @@ IntegrationCodecClient::IntegrationCodecClient(
   setCodecConnectionCallbacks(codec_callbacks_);
   setCodecClientCallbacks(codec_client_callbacks_);
   if (wait_till_connected) {
-    dispatcher.run(Event::Dispatcher::RunType::Block);
+    Event::GlobalTimeSystem time_system;
+    if (time_system.ioDispatcher() != nullptr) {
+      const auto result = IntegrationUtil::runDispatcherUntilWithTimeAdvance(
+          dispatcher, [this] { return connected_ || disconnected_; }, "connection establishment");
+      RELEASE_ASSERT(result, result.message());
+    } else {
+      dispatcher.run(Event::Dispatcher::RunType::Block);
+    }
   }
 }
 
@@ -182,35 +196,8 @@ IntegrationCodecClient::startRequest(const Http::RequestHeaderMap& headers,
 }
 
 AssertionResult IntegrationCodecClient::waitForDisconnect(std::chrono::milliseconds time_to_wait) {
-  if (disconnected_) {
-    return AssertionSuccess();
-  }
-  Event::TimerPtr wait_timer;
-  bool wait_timer_triggered = false;
-  if (time_to_wait.count()) {
-    wait_timer = connection_->dispatcher().createTimer([this, &wait_timer_triggered] {
-      connection_->dispatcher().exit();
-      wait_timer_triggered = true;
-    });
-    wait_timer->enableTimer(time_to_wait);
-  }
-
-  connection_->dispatcher().run(Event::Dispatcher::RunType::Block);
-
-  // Disable the timer if it was created. This call is harmless if the timer already triggered.
-  if (wait_timer) {
-    wait_timer->disableTimer();
-  }
-
-  if (wait_timer_triggered && !disconnected_) {
-    if (time_to_wait == TestUtility::DefaultTimeout) {
-      ADD_FAILURE() << "Please don't waitForDisconnect with a 5s timeout if failure is expected\n";
-    }
-    return AssertionFailure() << "Timed out waiting for disconnect";
-  }
-  EXPECT_TRUE(disconnected_);
-
-  return AssertionSuccess();
+  return IntegrationUtil::runDispatcherUntil(
+      dispatcher_, [this] { return disconnected_; }, "downstream disconnect", time_to_wait);
 }
 
 void IntegrationCodecClient::ConnectionCallbacks::onEvent(Network::ConnectionEvent event) {
@@ -265,8 +252,8 @@ IntegrationCodecClientPtr HttpIntegrationTest::makeHttpConnection(uint32_t port)
 
 IntegrationCodecClientPtr HttpIntegrationTest::makeRawHttpConnection(
     Network::ClientConnectionPtr&& conn,
-    absl::optional<envoy::config::core::v3::Http2ProtocolOptions> http2_options,
-    absl::optional<envoy::config::core::v3::HttpProtocolOptions> common_http_options,
+    std::optional<envoy::config::core::v3::Http2ProtocolOptions> http2_options,
+    std::optional<envoy::config::core::v3::HttpProtocolOptions> common_http_options,
     bool wait_till_connected) {
   std::shared_ptr<Upstream::MockClusterInfo> cluster{new NiceMock<Upstream::MockClusterInfo>()};
   cluster->max_response_headers_count_ = 200;
@@ -316,7 +303,7 @@ IntegrationCodecClientPtr HttpIntegrationTest::makeRawHttpConnection(
 
 IntegrationCodecClientPtr
 HttpIntegrationTest::makeHttpConnection(Network::ClientConnectionPtr&& conn) {
-  auto codec = makeRawHttpConnection(std::move(conn), absl::nullopt);
+  auto codec = makeRawHttpConnection(std::move(conn), std::nullopt);
   EXPECT_TRUE(codec->connected()) << codec->connection()->transportFailureReason();
   return codec;
 }
@@ -342,9 +329,6 @@ HttpIntegrationTest::HttpIntegrationTest(Http::CodecType downstream_protocol,
   // lookupPort calls.
   config_helper_.renameListener("http");
   config_helper_.setClientCodec(typeToCodecType(downstream_protocol_));
-  // Allow extension lookup by name in the integration tests.
-  config_helper_.addRuntimeOverride("envoy.reloadable_features.no_extension_lookup_by_name",
-                                    "false");
 
   config_helper_.addConfigModifier(
       [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
@@ -385,10 +369,19 @@ HttpIntegrationTest::~HttpIntegrationTest() {
         << "test requires explicit cleanupUpstreamAndDownstream";
   }
   cleanupUpstreamAndDownstream();
-  sleep(5);
+  timeSystem().setIoDispatcher(nullptr);
+  // Reset last, once the connections are torn down. The server's workers outlive this destructor
+  // (`test_server_` belongs to the base class), so they may still read the flag; it is atomic for
+  // that reason.
+  Http::HeaderUtility::disable_request_header_validation_for_tests_.store(
+      false, std::memory_order_relaxed);
 }
 
 void HttpIntegrationTest::initialize() {
+  if (downstream_protocol_ == Http::CodecType::HTTP3 ||
+      upstreamProtocol() == Http::CodecType::HTTP3) {
+    timeSystem().setIoDispatcher(dispatcher_.get());
+  }
   if (downstream_protocol_ != Http::CodecType::HTTP3) {
     return BaseIntegrationTest::initialize();
   }
@@ -396,7 +389,7 @@ void HttpIntegrationTest::initialize() {
   // Needs to be instantiated before base class calls initialize() which starts a QUIC listener
   // according to the config.
   quic_transport_socket_factory_ = IntegrationUtil::createQuicUpstreamTransportSocketFactory(
-      *api_, stats_store_, context_manager_, thread_local_, san_to_match_);
+      *api_, clientTlsStatsStore(), context_manager_, thread_local_, san_to_match_);
 
   BaseIntegrationTest::initialize();
   registerTestServerPorts({"http"}, test_server_);
@@ -480,7 +473,7 @@ HttpIntegrationTest::Result HttpIntegrationTest::sendRequestAndWaitForResponse(
   } else {
     response = codec_client_->makeHeaderOnlyRequest(request_headers);
   }
-  absl::optional<uint64_t> index = waitForNextUpstreamRequest(upstream_indices, timeout);
+  std::optional<uint64_t> index = waitForNextUpstreamRequest(upstream_indices, timeout);
   // Send response headers, and end_stream if there is no response body.
   upstream_request_->encodeHeaders(response_headers, response_body_size == 0);
   // Send any response data, with end_stream true.
@@ -509,13 +502,35 @@ void HttpIntegrationTest::cleanupUpstreamAndDownstream() {
   // will interpret that as an unexpected disconnect. The codec client is not
   // subject to the same failure mode.
   if (fake_upstream_connection_) {
-    AssertionResult result = fake_upstream_connection_->close();
+    AssertionResult result = AssertionSuccess();
+    const bool is_http3 = fake_upstream_connection_->type() == Http::CodecType::HTTP3;
+    if (is_http3) {
+      // QUIC connections do not support half-close.
+      result = fake_upstream_connection_->close();
+    } else {
+      // A local close only proves that the fake upstream dispatcher closed its socket. Initiate a
+      // fake-upstream FIN; closing the downstream below also makes TCP proxy and CONNECT paths that
+      // enable upstream half-close fully close their paired upstream.
+      result = fake_upstream_connection_->halfCloseForCleanup();
+    }
     RELEASE_ASSERT(result, result.message());
+    if (codec_client_) {
+      codec_client_->close();
+    }
     result = fake_upstream_connection_->waitForDisconnect();
     RELEASE_ASSERT(result, result.message());
+
+    // Envoy closes its socket before raising connection callbacks, so run a worker barrier after
+    // observing its close to ensure the callback has removed the connection from its connection
+    // pool. Some fixtures stop the server before cleaning up their fake upstreams; they cannot
+    // issue another request, so no worker barrier is needed.
+    if (!is_http3 && test_server_) {
+      test_server_->waitForWorkerThreads();
+    }
+    result = fake_upstream_connection_->waitForNoPost();
+    RELEASE_ASSERT(result, result.message());
     fake_upstream_connection_.reset();
-  }
-  if (codec_client_) {
+  } else if (codec_client_) {
     codec_client_->close();
   }
 }
@@ -524,7 +539,7 @@ void HttpIntegrationTest::sendRequestAndVerifyResponse(
     const Http::TestRequestHeaderMapImpl& request_headers, const int request_size,
     const Http::TestResponseHeaderMapImpl& response_headers, const int response_size,
     const int backend_idx,
-    absl::optional<const Http::TestResponseHeaderMapImpl> expected_response_headers) {
+    std::optional<const Http::TestResponseHeaderMapImpl> expected_response_headers) {
   codec_client_ = makeHttpConnection(lookupPort("http"));
   auto response = sendRequestAndWaitForResponse(request_headers, request_size, response_headers,
                                                 response_size, backend_idx);
@@ -556,7 +571,7 @@ void HttpIntegrationTest::verifyResponse(IntegrationStreamDecoderPtr response,
   EXPECT_EQ(response->body(), expected_body);
 }
 
-absl::optional<uint64_t> HttpIntegrationTest::waitForNextUpstreamConnection(
+std::optional<uint64_t> HttpIntegrationTest::waitForNextUpstreamConnection(
     const std::vector<uint64_t>& upstream_indices,
     std::chrono::milliseconds connection_wait_timeout,
     FakeHttpConnectionPtr& fake_upstream_connection) {
@@ -580,10 +595,10 @@ absl::optional<uint64_t> HttpIntegrationTest::waitForNextUpstreamConnection(
   return {};
 }
 
-absl::optional<uint64_t>
+std::optional<uint64_t>
 HttpIntegrationTest::waitForNextUpstreamRequest(const std::vector<uint64_t>& upstream_indices,
                                                 std::chrono::milliseconds connection_wait_timeout) {
-  absl::optional<uint64_t> upstream_with_request;
+  std::optional<uint64_t> upstream_with_request;
   // If there is no upstream connection, wait for it to be established.
   if (!fake_upstream_connection_) {
     upstream_with_request = waitForNextUpstreamConnection(upstream_indices, connection_wait_timeout,
@@ -758,6 +773,26 @@ void HttpIntegrationTest::testRouterNotFoundWithBody() {
             "envoy; error=destination_not_found; details=\"route_not_found; NR\"");
 }
 
+void HttpIntegrationTest::expectStatTags(
+    const std::string& name, const std::string& tag_extracted_name,
+    const std::vector<std::pair<std::string, std::string>>& tags) {
+  Stats::CounterSharedPtr counter = test_server_->counter(name);
+  ASSERT_NE(counter, nullptr) << "no counter named '" << name << "'";
+
+  EXPECT_EQ(counter->tagExtractedName(), tag_extracted_name) << " for stat '" << name << "'";
+
+  // Tag order is not part of a stat's identity: the explicit tags are attached in a different
+  // order than the tag extraction rules happen to produce them in.
+  std::vector<std::pair<std::string, std::string>> actual_tags;
+  for (const Stats::Tag& tag : counter->tags()) {
+    actual_tags.emplace_back(tag.name_, tag.value_);
+  }
+  std::sort(actual_tags.begin(), actual_tags.end());
+  std::vector<std::pair<std::string, std::string>> expected_tags = tags;
+  std::sort(expected_tags.begin(), expected_tags.end());
+  EXPECT_EQ(actual_tags, expected_tags) << " for stat '" << name << "'";
+}
+
 // Make sure virtual cluster stats are charged to the appropriate virtual cluster.
 void HttpIntegrationTest::testRouterVirtualClusters() {
   const std::string matching_header = "x-use-test-vcluster";
@@ -776,7 +811,18 @@ void HttpIntegrationTest::testRouterVirtualClusters() {
           headers->set_present_match(true);
         }
       });
+
+  // Exercise both stats modes without doubling the test matrix: the two IP versions run the
+  // server in different modes.
+  config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                    useExplicitStatsTags() ? "true" : "false");
   initialize();
+
+  // Sanity check that the parameterized mode really took effect; otherwise both IP versions
+  // would silently be exercising the same thing.
+  auto* store = dynamic_cast<Stats::ThreadLocalStoreImpl*>(&test_server_->statStore());
+  ASSERT_NE(store, nullptr);
+  EXPECT_EQ(store->useExplicitTags(), useExplicitStatsTags());
 
   codec_client_ = makeHttpConnection(lookupPort("http"));
   Http::TestRequestHeaderMapImpl request_headers{{":method", "POST"},
@@ -788,15 +834,35 @@ void HttpIntegrationTest::testRouterVirtualClusters() {
   auto response = sendRequestAndWaitForResponse(request_headers, 0, default_response_headers_, 0);
   checkSimpleRequestSuccess(0, 0, response.get());
 
-  test_server_->waitForCounterEq("vhost.integration.vcluster.test_vcluster.upstream_rq_total", 1);
-  test_server_->waitForCounterEq("vhost.integration.vcluster.other.upstream_rq_total", 0);
+  test_server_->waitForCounter("vhost.integration.vcluster.test_vcluster.upstream_rq_total", Eq(1));
+  test_server_->waitForCounter("vhost.integration.vcluster.other.upstream_rq_total", Eq(0));
 
   auto response2 =
       sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
   checkSimpleRequestSuccess(0, 0, response2.get());
 
-  test_server_->waitForCounterEq("vhost.integration.vcluster.test_vcluster.upstream_rq_total", 1);
-  test_server_->waitForCounterEq("vhost.integration.vcluster.other.upstream_rq_total", 1);
+  test_server_->waitForCounter("vhost.integration.vcluster.test_vcluster.upstream_rq_total", Eq(1));
+  test_server_->waitForCounter("vhost.integration.vcluster.other.upstream_rq_total", Eq(1));
+
+  // Both the stats created through the virtual cluster's scope (upstream_rq_total) and the ones
+  // charged by the code-stats path (upstream_rq_completed, upstream_rq_200) carry the virtual
+  // host and the virtual cluster as tags.
+  const std::string& vhost_tag = Config::TagNames::get().VIRTUAL_HOST;
+  const std::string& vcluster_tag = Config::TagNames::get().VIRTUAL_CLUSTER;
+  expectStatTags("vhost.integration.vcluster.test_vcluster.upstream_rq_total",
+                 "vhost.vcluster.upstream_rq_total",
+                 {{vhost_tag, "integration"}, {vcluster_tag, "test_vcluster"}});
+  expectStatTags("vhost.integration.vcluster.other.upstream_rq_total",
+                 "vhost.vcluster.upstream_rq_total",
+                 {{vhost_tag, "integration"}, {vcluster_tag, "other"}});
+  expectStatTags("vhost.integration.vcluster.test_vcluster.upstream_rq_completed",
+                 "vhost.vcluster.upstream_rq_completed",
+                 {{vhost_tag, "integration"}, {vcluster_tag, "test_vcluster"}});
+  expectStatTags("vhost.integration.vcluster.test_vcluster.upstream_rq_200",
+                 "vhost.vcluster.upstream_rq",
+                 {{vhost_tag, "integration"},
+                  {vcluster_tag, "test_vcluster"},
+                  {Config::TagNames::get().RESPONSE_CODE, "200"}});
 }
 
 // Make sure route level stats are generated correctly.
@@ -810,7 +876,18 @@ void HttpIntegrationTest::testRouteStats() {
         auto* route = virtual_host->mutable_routes(0);
         route->set_stat_prefix("test_route");
       });
+
+  // Exercise both stats modes without doubling the test matrix: the two IP versions run the
+  // server in different modes.
+  config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                    useExplicitStatsTags() ? "true" : "false");
   initialize();
+
+  // Sanity check that the parameterized mode really took effect; otherwise both IP versions
+  // would silently be exercising the same thing.
+  auto* store = dynamic_cast<Stats::ThreadLocalStoreImpl*>(&test_server_->statStore());
+  ASSERT_NE(store, nullptr);
+  EXPECT_EQ(store->useExplicitTags(), useExplicitStatsTags());
 
   codec_client_ = makeHttpConnection(lookupPort("http"));
   Http::TestRequestHeaderMapImpl request_headers{{":method", "POST"},
@@ -821,8 +898,24 @@ void HttpIntegrationTest::testRouteStats() {
   auto response = sendRequestAndWaitForResponse(request_headers, 0, default_response_headers_, 0);
   checkSimpleRequestSuccess(0, 0, response.get());
 
-  test_server_->waitForCounterEq("vhost.integration.route.test_route.upstream_rq_total", 1);
-  test_server_->waitForCounterEq("vhost.integration.route.test_route.upstream_rq_completed", 1);
+  test_server_->waitForCounter("vhost.integration.route.test_route.upstream_rq_total", Eq(1));
+  test_server_->waitForCounter("vhost.integration.route.test_route.upstream_rq_completed", Eq(1));
+
+  // Both the stats created through the route's scope (upstream_rq_total) and the ones charged by
+  // the code-stats path (upstream_rq_completed, upstream_rq_200) carry the virtual host and the
+  // route stat prefix as tags.
+  const std::string& vhost_tag = Config::TagNames::get().VIRTUAL_HOST;
+  const std::string& route_tag = Config::TagNames::get().ROUTE;
+  expectStatTags("vhost.integration.route.test_route.upstream_rq_total",
+                 "vhost.route.upstream_rq_total",
+                 {{vhost_tag, "integration"}, {route_tag, "test_route"}});
+  expectStatTags("vhost.integration.route.test_route.upstream_rq_completed",
+                 "vhost.route.upstream_rq_completed",
+                 {{vhost_tag, "integration"}, {route_tag, "test_route"}});
+  expectStatTags("vhost.integration.route.test_route.upstream_rq_200", "vhost.route.upstream_rq",
+                 {{vhost_tag, "integration"},
+                  {route_tag, "test_route"},
+                  {Config::TagNames::get().RESPONSE_CODE, "200"}});
 }
 
 void HttpIntegrationTest::testRouterUpstreamDisconnectBeforeRequestComplete() {
@@ -1009,7 +1102,7 @@ void HttpIntegrationTest::testRouterRetryOnResetBeforeRequestAfterHeaders() {
   auto response = std::move(encoder_decoder.second);
   auto status = request_encoder_->encodeHeaders(headers, false);
   // Make sure we transmit headers successfully
-  ASSERT_TRUE(status.ok());
+  ASSERT_OK(status);
   ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
   // Reset the upstream connection after the headers have been sent
   ASSERT_TRUE(fake_upstream_connection_->close());
@@ -1251,7 +1344,11 @@ void HttpIntegrationTest::testEnvoyProxying1xx(bool continue_before_upstream_com
                                                absl::string_view initial_code) {
   if (with_encoder_filter) {
     // Add a filter to make sure 100s play well with them.
-    config_helper_.prependFilter("name: passthrough-filter");
+    config_helper_.prependFilter(R"EOF(
+      name: passthrough-filter
+      typed_config:
+        "@type": type.googleapis.com/test.integration.filters.PassthroughFilterConfig
+    )EOF");
   }
   config_helper_.addConfigModifier(
       [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
@@ -1318,11 +1415,19 @@ void HttpIntegrationTest::testTwoRequests(bool network_backup) {
   // created while the socket appears to be in the high watermark state, and regression tests that
   // flow control will be corrected as the socket "becomes unblocked"
   if (network_backup) {
-    config_helper_.prependFilter(
-        fmt::format(R"EOF(
-  name: pause-filter{}
-  )EOF",
-                    downstreamProtocol() == Http::CodecType::HTTP3 ? "-for-quic" : ""));
+    if (downstreamProtocol() == Http::CodecType::HTTP3) {
+      config_helper_.prependFilter(R"EOF(
+        name: pause-filter-for-quic
+        typed_config:
+          "@type": type.googleapis.com/test.integration.filters.PauseFilterForQuicConfig
+      )EOF");
+    } else {
+      config_helper_.prependFilter(R"EOF(
+        name: pause-filter
+        typed_config:
+          "@type": type.googleapis.com/test.integration.filters.PauseFilterConfig
+      )EOF");
+    }
   }
   initialize();
 
@@ -1410,6 +1515,12 @@ void HttpIntegrationTest::testLargeRequestHeaders(uint32_t size, uint32_t count,
         hcm.mutable_max_request_headers_kb()->set_value(max_size);
         hcm.mutable_common_http_protocol_options()->mutable_max_headers_count()->set_value(
             max_count);
+        // Disable route timeout to prevent 504 on slow CI (#44416).
+        auto* route = hcm.mutable_route_config()
+                          ->mutable_virtual_hosts(0)
+                          ->mutable_routes(0)
+                          ->mutable_route();
+        route->mutable_timeout()->set_seconds(0);
       });
   setMaxRequestHeadersKb(max_size);
   setMaxRequestHeadersCount(max_count);
@@ -1465,6 +1576,14 @@ void HttpIntegrationTest::testLargeResponseHeaders(uint32_t size, uint32_t count
   // exceed `size` due to the keys and other headers. The actual request header count will exceed
   // `count` by four due to default headers.
 
+  config_helper_.addConfigModifier([](envoy::extensions::filters::network::http_connection_manager::
+                                          v3::HttpConnectionManager& hcm) -> void {
+    // Disable route timeout to prevent 504 on slow CI (#44416).
+    auto* route =
+        hcm.mutable_route_config()->mutable_virtual_hosts(0)->mutable_routes(0)->mutable_route();
+    route->mutable_timeout()->set_seconds(0);
+  });
+
   config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
     ConfigHelper::HttpProtocolOptions protocol_options;
     auto* http_protocol_options = protocol_options.mutable_common_http_protocol_options();
@@ -1489,7 +1608,7 @@ void HttpIntegrationTest::testLargeResponseHeaders(uint32_t size, uint32_t count
   }
 
   initialize();
-  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), absl::nullopt,
+  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt,
                                         client_protocol_options);
   reinterpret_cast<AutonomousUpstream*>(fake_upstreams_.front().get())
       ->setResponseHeaders(std::make_unique<Http::TestResponseHeaderMapImpl>(big_headers));
@@ -1712,7 +1831,7 @@ void HttpIntegrationTest::testAdminDrain(Http::CodecType admin_request_type) {
   EXPECT_THAT(response->headers(), Http::HttpStatusIs("200"));
 
   // Validate that the listeners have been stopped.
-  test_server_->waitForCounterEq("listener_manager.listener_stopped", 1);
+  test_server_->waitForCounter("listener_manager.listener_stopped", Eq(1));
 
   // Validate that port is closed and can be bound by other sockets.
   // This does not work for HTTP/3 because the port is not closed until the listener is completely
@@ -1724,9 +1843,11 @@ void HttpIntegrationTest::testAdminDrain(Http::CodecType admin_request_type) {
 
 void HttpIntegrationTest::simultaneousRequest(uint32_t request1_bytes, uint32_t request2_bytes,
                                               uint32_t response1_bytes, uint32_t response2_bytes) {
-  config_helper_.prependFilter(fmt::format(R"EOF(
-  name: stream-info-to-headers-filter
-)EOF"));
+  config_helper_.prependFilter(R"EOF(
+    name: stream-info-to-headers-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.StreamInfoToHeadersFilterConfig
+  )EOF");
 
   FakeStreamPtr upstream_request1;
   FakeStreamPtr upstream_request2;

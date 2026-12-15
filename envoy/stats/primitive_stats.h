@@ -23,6 +23,9 @@ public:
 
   uint64_t value() const { return value_; }
 
+  // Note: add() and latch() must remain sequentially consistent (`std::memory_order_seq_cst`).
+  // Upstream::HostLoadUpdates::mark() relies on sequential consistency between pending_increment_
+  // updates/latches and its flag load/exchange so no host load update can be missed by LRS.
   void add(uint64_t amount) {
     value_ += amount;
     pending_increment_ += amount;
@@ -69,6 +72,9 @@ public:
   const std::string& tagExtractedName() const { return tag_extracted_name_; }
   const std::string& name() const { return name_; }
   const Stats::TagVector& tags() const { return tags_; }
+
+  // Returns the current tags, leaves tags_ in an unknown state.
+  Stats::TagVector getAndClearTags() { return std::move(tags_); }
   bool used() const { return true; }
   bool hidden() const { return false; }
 

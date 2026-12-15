@@ -1,4 +1,9 @@
+#include "envoy/registry/registry.h"
+
 #include "test/integration/http_protocol_integration.h"
+#include "test/test_common/logging.h"
+
+#include "absl/strings/ascii.h"
 
 namespace Envoy {
 namespace {
@@ -37,6 +42,7 @@ public:
   void testNonTerminalEncodingFilterWithCompleteRequest();
   void testNonTerminalEncodingFilterWithIncompleteRequest();
   void testFilterAddsDataAndTrailersToHeaderOnlyRequest();
+  void testStopAllDecoderFilterRebuffersBody(bool async_lb);
 
   const int count_ = 70;
   const int size_ = 1000;
@@ -60,6 +66,8 @@ INSTANTIATE_TEST_SUITE_P(
 
 static std::string on_local_reply_filter = R"EOF(
 name: on-local-reply-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.OnLocalReplyFilterConfig
 )EOF";
 
 TEST_P(FilterIntegrationTest, OnLocalReply) {
@@ -101,6 +109,20 @@ TEST_P(FilterIntegrationTest, OnLocalReply) {
     ASSERT_TRUE(response->waitForReset());
     ASSERT_FALSE(response->complete());
   }
+  // The illegal Content-Length value will cause a local reply to be sent before the
+  // filter chain is constructed. In that case the filter manager will construct the filter chain
+  // just before calling onLocalReply.
+  // HTTP2 just resets the stream instead, so we don't test it.
+  if (downstreamProtocol() == Http::CodecType::HTTP2) {
+    return;
+  }
+  {
+    default_request_headers_.addCopy("Content-Length", "-1");
+    auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+    ASSERT_TRUE(response->waitForEndStream());
+    ASSERT_TRUE(response->complete());
+    EXPECT_FALSE(response->headers().get(Http::LowerCaseString{"saw-on-local-reply"}).empty());
+  }
 }
 
 TEST_P(FilterIntegrationTest, AddInvalidDecodedData) {
@@ -109,6 +131,8 @@ TEST_P(FilterIntegrationTest, AddInvalidDecodedData) {
         useAccessLog("%RESPONSE_CODE_DETAILS%");
         prependFilter(R"EOF(
   name: add-invalid-data-filter
+  typed_config:
+    "@type": type.googleapis.com/test.integration.filters.AddInvalidDataFilterConfig
   )EOF");
         initialize();
         codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -127,9 +151,13 @@ TEST_P(FilterIntegrationTest, AddInvalidDecodedData) {
 TEST_P(FilterIntegrationTest, AddBodyToRequestAndWaitForIt) {
   prependFilter(R"EOF(
   name: wait-for-whole-request-and-response-filter
+  typed_config:
+    "@type": type.googleapis.com/test.integration.filters.WaitForWholeRequestAndResponseFilterConfig
   )EOF");
   prependFilter(R"EOF(
   name: add-body-filter
+  typed_config:
+    "@type": type.googleapis.com/test.integration.filters.AddBodyFilterConfig
   )EOF");
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -150,9 +178,13 @@ TEST_P(FilterIntegrationTest, AddBodyToRequestAndWaitForIt) {
 TEST_P(FilterIntegrationTest, AddBodyToResponseAndWaitForIt) {
   prependFilter(R"EOF(
   name: add-body-filter
+  typed_config:
+    "@type": type.googleapis.com/test.integration.filters.AddBodyFilterConfig
   )EOF");
   prependFilter(R"EOF(
   name: wait-for-whole-request-and-response-filter
+  typed_config:
+    "@type": type.googleapis.com/test.integration.filters.WaitForWholeRequestAndResponseFilterConfig
   )EOF");
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -205,7 +237,11 @@ TEST_P(FilterIntegrationTest, AddBodyAndTrailer) {
 TEST_P(FilterIntegrationTest, MissingHeadersLocalReplyDownstreamBytesCount) {
   useAccessLog("%DOWNSTREAM_WIRE_BYTES_SENT% %DOWNSTREAM_WIRE_BYTES_RECEIVED% "
                "%DOWNSTREAM_HEADER_BYTES_SENT% %DOWNSTREAM_HEADER_BYTES_RECEIVED%");
-  prependFilter("{ name: invalid-header-filter }");
+  prependFilter(R"EOF(
+    name: invalid-header-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.InvalidHeaderFilterConfig
+  )EOF");
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
 
@@ -231,7 +267,11 @@ TEST_P(FilterIntegrationTest, MissingHeadersLocalReplyDownstreamBytesCount) {
 TEST_P(FilterIntegrationTest, MissingHeadersLocalReplyUpstreamBytesCount) {
   useAccessLog("%UPSTREAM_WIRE_BYTES_SENT% %UPSTREAM_WIRE_BYTES_RECEIVED% "
                "%UPSTREAM_HEADER_BYTES_SENT% %UPSTREAM_HEADER_BYTES_RECEIVED%");
-  prependFilter("{ name: invalid-header-filter }");
+  prependFilter(R"EOF(
+    name: invalid-header-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.InvalidHeaderFilterConfig
+  )EOF");
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
 
@@ -253,7 +293,11 @@ TEST_P(FilterIntegrationTest, MissingHeadersLocalReplyUpstreamBytesCount) {
 
 TEST_P(FilterIntegrationTest, MissingHeadersLocalReplyWithBody) {
   useAccessLog("%RESPONSE_CODE_DETAILS%");
-  prependFilter("{ name: invalid-header-filter }");
+  prependFilter(R"EOF(
+    name: invalid-header-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.InvalidHeaderFilterConfig
+  )EOF");
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
 
@@ -275,7 +319,11 @@ TEST_P(FilterIntegrationTest, MissingHeadersLocalReplyWithBody) {
 TEST_P(FilterIntegrationTest, MissingHeadersLocalReplyWithBodyBytesCount) {
   useAccessLog("%DOWNSTREAM_WIRE_BYTES_SENT% %DOWNSTREAM_WIRE_BYTES_RECEIVED% "
                "%DOWNSTREAM_HEADER_BYTES_SENT% %DOWNSTREAM_HEADER_BYTES_RECEIVED%");
-  prependFilter("{ name: invalid-header-filter }");
+  prependFilter(R"EOF(
+    name: invalid-header-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.InvalidHeaderFilterConfig
+  )EOF");
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
 
@@ -317,7 +365,11 @@ TEST_P(FilterIntegrationTest, BufferContinue) {
       });
 
   useAccessLog();
-  prependFilter("{ name: buffer-continue-filter }");
+  prependFilter(R"EOF(
+    name: buffer-continue-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.BufferContinueFilterConfig
+  )EOF");
   config_helper_.setBufferLimits(1024, 1024);
   initialize();
 
@@ -354,6 +406,8 @@ TEST_P(FilterIntegrationTest, BufferContinue) {
 TEST_P(FilterIntegrationTest, ContinueHeadersOnlyInjectBodyFilter) {
   prependFilter(R"EOF(
   name: continue-headers-only-inject-body-filter
+  typed_config:
+    "@type": type.googleapis.com/test.integration.filters.ContinueHeadersOnlyInjectBodyFilterConfig
   )EOF");
   initialize();
 
@@ -380,6 +434,8 @@ TEST_P(FilterIntegrationTest, ContinueHeadersOnlyInjectBodyFilter) {
 TEST_P(FilterIntegrationTest, StopIterationHeadersInjectBodyFilter) {
   prependFilter(R"EOF(
   name: stop-iteration-headers-inject-body-filter
+  typed_config:
+    "@type": type.googleapis.com/test.integration.filters.StopIterationHeadersInjectBodyFilterConfig
   )EOF");
   initialize();
 
@@ -406,6 +462,8 @@ TEST_P(FilterIntegrationTest, StopIterationHeadersInjectBodyFilter) {
 TEST_P(FilterIntegrationTest, AddEncodedTrailers) {
   prependFilter(R"EOF(
 name: add-trailers-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.AddTrailersFilterConfig
 )EOF");
   initialize();
 
@@ -429,10 +487,234 @@ name: add-trailers-filter
   }
 }
 
+// An encoder filter adds response trailers in encodeData(end_stream=true) while the next encoder
+// filter is still paused on headers and buffers that data. The added trailers must still reach the
+// buffering filter so its default encodeTrailers() continues the chain and the client sees the
+// body, the trailers, and the end of the stream. Without
+// envoy.reloadable_features.filter_manager_forward_held_trailers the trailers are
+// dropped and the response never completes.
+TEST_P(MultiProtocolFilterIntegrationTest, AddedEncodedTrailersReachStoppedEncoderFilter) {
+  // prependFilter() inserts at the front of the chain, so add-trailers-filter ends up closest to
+  // the router and runs first on the encode path.
+  prependFilter(R"EOF(
+name: add-trailers-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.AddTrailersFilterConfig
+)EOF");
+  prependFilter(R"EOF(
+name: encoder-decoder-buffer-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.EncoderDecoderBufferFilterConfig
+)EOF");
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, false);
+  upstream_request_->encodeData(128, true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ(128, response->body().size());
+  if (downstream_protocol_ != Http::CodecType::HTTP1) {
+    ASSERT_NE(nullptr, response->trailers());
+    EXPECT_EQ("encode", response->trailers()->getGrpcMessageValue());
+  }
+}
+
+// Same chain as AddedEncodedTrailersReachStoppedEncoderFilter with the runtime guard off: the
+// added trailers are dropped, so the buffering filter is never resumed and the response stays open
+// after the upstream has finished.
+TEST_P(FilterIntegrationTest, AddedEncodedTrailersDroppedOnStoppedEncoderFilterWithoutGuard) {
+  // Upstream HTTP filters do not observe the downstream stream staying open in the same way, and
+  // the stat-based checks below are specific to the downstream HCM.
+  if (!testing_downstream_filter_) {
+    return;
+  }
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.filter_manager_forward_held_trailers", "false");
+  prependFilter(R"EOF(
+name: add-trailers-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.AddTrailersFilterConfig
+)EOF");
+  prependFilter(R"EOF(
+name: encoder-decoder-buffer-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.EncoderDecoderBufferFilterConfig
+)EOF");
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto encoder_decoder = codec_client_->startRequest(default_request_headers_, true);
+  auto& encoder = encoder_decoder.first;
+  auto response = std::move(encoder_decoder.second);
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, false);
+  upstream_request_->encodeData(128, true);
+
+  // The router finishes the upstream request before handing the final data frame to the encoder
+  // filters, so once it is gone the downstream stream has had its chance to complete.
+  test_server_->waitForGauge("cluster.cluster_0.upstream_rq_active", testing::Eq(0));
+  EXPECT_FALSE(response->complete());
+  EXPECT_EQ(1, test_server_->gauge("http.config_test.downstream_rq_active")->value());
+
+  codec_client_->sendReset(encoder);
+  ASSERT_TRUE(response->waitForReset());
+  codec_client_->close();
+}
+
+struct StopAllRebufferDecodeCounters {
+  std::atomic<int> decode_trailers_calls{0};
+  std::atomic<int> decode_complete_calls{0};
+};
+
+class StopAllRebufferDecoderFilter : public Http::StreamDecoderFilter {
+public:
+  explicit StopAllRebufferDecoderFilter(std::shared_ptr<StopAllRebufferDecodeCounters> counters)
+      : counters_(std::move(counters)) {}
+
+  void onDestroy() override {
+    if (resume_timer_ != nullptr) {
+      resume_timer_->disableTimer();
+    }
+  }
+
+  Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap&, bool end_stream) override {
+    if (end_stream) {
+      return Http::FilterHeadersStatus::Continue;
+    }
+    armResumeTimer();
+    return Http::FilterHeadersStatus::StopAllIterationAndBuffer;
+  }
+
+  Http::FilterDataStatus decodeData(Buffer::Instance&, bool end_stream) override {
+    return end_stream ? Http::FilterDataStatus::Continue
+                      : Http::FilterDataStatus::StopIterationAndBuffer;
+  }
+
+  Http::FilterTrailersStatus decodeTrailers(Http::RequestTrailerMap&) override {
+    counters_->decode_trailers_calls.fetch_add(1);
+    return Http::FilterTrailersStatus::Continue;
+  }
+
+  void decodeComplete() override { counters_->decode_complete_calls.fetch_add(1); }
+
+  void setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) override {
+    callbacks_ = &callbacks;
+  }
+
+private:
+  void armResumeTimer() {
+    resume_timer_ = callbacks_->dispatcher().createTimer([this]() {
+      if (callbacks_->streamInfo().downstreamTiming().lastDownstreamRxByteReceived().has_value()) {
+        callbacks_->continueDecoding();
+        return;
+      }
+      armResumeTimer();
+    });
+    resume_timer_->enableTimer(std::chrono::milliseconds(5));
+  }
+
+  std::shared_ptr<StopAllRebufferDecodeCounters> counters_;
+  Http::StreamDecoderFilterCallbacks* callbacks_{};
+  Event::TimerPtr resume_timer_;
+};
+
+class StopAllRebufferDecoderFilterFactory
+    : public Server::Configuration::NamedHttpFilterConfigFactory {
+public:
+  static StopAllRebufferDecodeCounters& counters() {
+    static auto* instance = new StopAllRebufferDecodeCounters();
+    return *instance;
+  }
+
+  absl::StatusOr<Http::FilterFactoryCb>
+  createFilterFactoryFromProto(const Protobuf::Message&, const std::string&,
+                               Server::Configuration::FactoryContext&) override {
+    return [](Http::FilterChainFactoryCallbacks& callbacks) {
+      callbacks.addStreamDecoderFilter(std::make_shared<StopAllRebufferDecoderFilter>(
+          std::shared_ptr<StopAllRebufferDecodeCounters>(&counters(),
+                                                         [](StopAllRebufferDecodeCounters*) {})));
+    };
+  }
+
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Envoy::Protobuf::Struct>();
+  }
+
+  std::string name() const override { return "stop-all-rebuffer-decoder-filter"; }
+};
+
+static Registry::RegisterFactory<StopAllRebufferDecoderFilterFactory,
+                                 Server::Configuration::NamedHttpFilterConfigFactory>
+    register_stop_all_rebuffer_decoder_filter_;
+
+// End-to-end request-path coverage for a decoder filter pausing headers with
+// StopAllIterationAndBuffer, resuming once request body + trailers arrive, re-buffering body in
+// decodeData(false) with StopIterationAndBuffer, and returning Continue from decodeTrailers():
+// commonHandleAfterTrailersCallback() clears iterate_from_current_filter_ so the nested
+// continuation forwards the body and trailers once.
+void FilterIntegrationTest::testStopAllDecoderFilterRebuffersBody(bool async_lb) {
+  if (!testing_downstream_filter_) {
+    return;
+  }
+  async_lb_ = async_lb;
+  auto& counters = StopAllRebufferDecoderFilterFactory::counters();
+  counters.decode_trailers_calls.store(0);
+  counters.decode_complete_calls.store(0);
+
+  prependFilter(R"EOF(
+name: stop-all-rebuffer-decoder-filter
+typed_config:
+  "@type": type.googleapis.com/google.protobuf.Struct
+)EOF");
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto encoder_decoder = codec_client_->startRequest(default_request_headers_, false);
+  auto& encoder = encoder_decoder.first;
+  auto response = std::move(encoder_decoder.second);
+  codec_client_->sendData(encoder, "payload", false);
+  codec_client_->sendTrailers(encoder, Http::TestRequestTrailerMapImpl{{"x-req-trailer", "val"}});
+
+  waitForNextUpstreamRequest();
+  EXPECT_EQ("payload", upstream_request_->body().toString());
+  ASSERT_NE(nullptr, upstream_request_->trailers());
+  EXPECT_EQ("val", upstream_request_->trailers()
+                       ->get(Http::LowerCaseString("x-req-trailer"))[0]
+                       ->value()
+                       .getStringView());
+  EXPECT_EQ(1, counters.decode_trailers_calls.load());
+  EXPECT_EQ(1, counters.decode_complete_calls.load());
+
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+}
+
+// The router takes the body straight from the filter. With async host resolution the router's own
+// replay of the buffered body would hide a body that the filter failed to forward.
+TEST_P(FilterIntegrationTest, StopAllDecoderFilterRebuffersBodyUntilRequestTrailers) {
+  testStopAllDecoderFilterRebuffersBody(false);
+}
+
+// The router is stopped on all frames too when the filter continues, and replays the body and
+// trailers once a host is selected.
+TEST_P(FilterIntegrationTest, StopAllDecoderFilterRebuffersBodyUntilRequestTrailersAsyncLb) {
+  testStopAllDecoderFilterRebuffersBody(true);
+}
+
 // Tests missing headers needed for H/1 codec first line.
 TEST_P(FilterIntegrationTest, DownstreamRequestWithFaultyFilter) {
   useAccessLog("%RESPONSE_CODE_DETAILS%");
-  prependFilter("{ name: invalid-header-filter }");
+  prependFilter(R"EOF(
+    name: invalid-header-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.InvalidHeaderFilterConfig
+  )EOF");
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
 
@@ -470,7 +752,11 @@ TEST_P(FilterIntegrationTest, FaultyFilterWithConnect) {
                                        downstreamProtocol() == Http::CodecType::HTTP3);
       });
   useAccessLog("%RESPONSE_CODE_DETAILS%");
-  prependFilter("{ name: invalid-header-filter }");
+  prependFilter(R"EOF(
+    name: invalid-header-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.InvalidHeaderFilterConfig
+  )EOF");
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
 
@@ -492,7 +778,11 @@ TEST_P(FilterIntegrationTest, HittingDecoderFilterLimit) {
   // The StopAllIteration with async host resolution messes with the expectations of this test.
   async_lb_ = false;
 
-  prependFilter("{ name: encoder-decoder-buffer-filter }");
+  prependFilter(R"EOF(
+    name: encoder-decoder-buffer-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.EncoderDecoderBufferFilterConfig
+  )EOF");
   config_helper_.setBufferLimits(1024, 1024);
   initialize();
 
@@ -534,7 +824,11 @@ TEST_P(FilterIntegrationTest, HittingEncoderFilterLimit) {
       });
 
   useAccessLog();
-  prependFilter("{ name: encoder-decoder-buffer-filter }");
+  prependFilter(R"EOF(
+    name: encoder-decoder-buffer-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.EncoderDecoderBufferFilterConfig
+  )EOF");
   config_helper_.setBufferLimits(1024, 1024);
   initialize();
 
@@ -573,12 +867,14 @@ TEST_P(FilterIntegrationTest, HittingEncoderFilterLimit) {
   // sure this path does standard HCM header transformations.
   EXPECT_TRUE(response->headers().Date() != nullptr);
   EXPECT_THAT(waitForAccessLog(access_log_name_), HasSubstr("500"));
-  test_server_->waitForCounterEq("http.config_test.downstream_rq_5xx", 1);
+  test_server_->waitForCounter("http.config_test.downstream_rq_5xx", testing::Eq(1));
 }
 
 TEST_P(FilterIntegrationTest, LocalReplyDuringEncoding) {
   prependFilter(R"EOF(
 name: local-reply-during-encode
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.LocalReplyDuringEncodeConfig
 )EOF");
   initialize();
 
@@ -603,6 +899,8 @@ name: local-reply-during-encode
 TEST_P(FilterIntegrationTest, LocalReplyDuringEncodingData) {
   prependFilter(R"EOF(
 name: local-reply-during-encode-data
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.LocalReplyDuringEncodeDataConfig
 )EOF");
   initialize();
 
@@ -631,12 +929,18 @@ name: local-reply-during-encode-data
 TEST_P(FilterIntegrationTest, TestDecodeHeadersReturnsStopAll) {
   prependFilter(R"EOF(
 name: call-decodedata-once-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.CallDecodedataOnceFilterConfig
 )EOF");
   prependFilter(R"EOF(
 name: decode-headers-return-stop-all-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.DecodeHeadersReturnStopAllFilterConfig
 )EOF");
   prependFilter(R"EOF(
 name: passthrough-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.PassthroughFilterConfig
 )EOF");
 
   initialize();
@@ -684,9 +988,13 @@ TEST_P(FilterIntegrationTest, TestDecodeHeadersReturnsStopAllWatermark) {
   async_lb_ = false;
   prependFilter(R"EOF(
 name: decode-headers-return-stop-all-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.DecodeHeadersReturnStopAllFilterConfig
 )EOF");
   prependFilter(R"EOF(
 name: passthrough-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.PassthroughFilterConfig
 )EOF");
 
   // Sets initial stream window to min value to make the client sensitive to a low watermark.
@@ -742,12 +1050,18 @@ name: passthrough-filter
 TEST_P(FilterIntegrationTest, TestTwoFiltersDecodeHeadersReturnsStopAll) {
   prependFilter(R"EOF(
 name: decode-headers-return-stop-all-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.DecodeHeadersReturnStopAllFilterConfig
 )EOF");
   prependFilter(R"EOF(
 name: decode-headers-return-stop-all-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.DecodeHeadersReturnStopAllFilterConfig
 )EOF");
   prependFilter(R"EOF(
 name: passthrough-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.PassthroughFilterConfig
 )EOF");
 
   initialize();
@@ -790,6 +1104,8 @@ name: passthrough-filter
 TEST_P(FilterIntegrationTest, TestEncodeHeadersReturnsStopAll) {
   prependFilter(R"EOF(
 name: encode-headers-return-stop-all-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.EncodeHeadersReturnStopAllFilterConfig
 )EOF");
   config_helper_.addConfigModifier(
       [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
@@ -824,6 +1140,8 @@ name: encode-headers-return-stop-all-filter
 TEST_P(MultiProtocolFilterIntegrationTest, TestEncodeHeadersReturnsStopAllWatermark) {
   prependFilter(R"EOF(
 name: encode-headers-return-stop-all-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.EncodeHeadersReturnStopAllFilterConfig
 )EOF");
   config_helper_.setBufferLimits(1024, 1024);
   config_helper_.addConfigModifier(
@@ -887,6 +1205,8 @@ name: encode-headers-return-stop-all-filter
 TEST_P(FilterIntegrationTest, LocalReplyWithMetadata) {
   prependFilter(R"EOF(
   name: local-reply-with-metadata-filter
+  typed_config:
+    "@type": type.googleapis.com/test.integration.filters.LocalReplyWithMetadataFilterConfig
   )EOF");
   initialize();
 
@@ -900,6 +1220,8 @@ TEST_P(FilterIntegrationTest, LocalReplyWithMetadata) {
 
 static std::string remove_response_headers_filter = R"EOF(
 name: remove-response-headers-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.RemoveResponseHeadersFilterConfig
 )EOF";
 
 TEST_P(FilterIntegrationTest, HeadersOnlyRequestWithRemoveResponseHeadersFilter) {
@@ -973,6 +1295,8 @@ TEST_P(FilterIntegrationTest, OverflowEncoderBufferFromEncodeDataWithResponseHea
   // sent downstream.
   prependFilter(R"EOF(
   name: encoder-decoder-buffer-filter
+  typed_config:
+    "@type": type.googleapis.com/test.integration.filters.EncoderDecoderBufferFilterConfig
   )EOF");
   prependFilter(R"EOF(
   name: crash-filter
@@ -1074,6 +1398,8 @@ TEST_P(FilterIntegrationTest, OverflowDecoderBufferFromDecodeData) {
   // Buffer filter causes filter manager to buffer data
   prependFilter(R"EOF(
   name: encoder-decoder-buffer-filter
+  typed_config:
+    "@type": type.googleapis.com/test.integration.filters.EncoderDecoderBufferFilterConfig
   )EOF");
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -1119,6 +1445,8 @@ TEST_P(FilterIntegrationTest, OverflowDecoderBufferFromDecodeDataContinueIterati
   )EOF");
   prependFilter(R"EOF(
   name: encoder-decoder-buffer-filter
+  typed_config:
+    "@type": type.googleapis.com/test.integration.filters.EncoderDecoderBufferFilterConfig
   )EOF");
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -1236,6 +1564,8 @@ TEST_P(FilterIntegrationTest, ResetFilter) {
   // Make the add-body-filter stop iteration from encodeData. Headers should be sent to the client.
   prependFilter(R"EOF(
   name: reset-stream-filter
+  typed_config:
+    "@type": type.googleapis.com/test.integration.filters.ResetStreamFilterConfig
   )EOF");
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -1251,6 +1581,8 @@ TEST_P(FilterIntegrationTest, EncoderResetFilter) {
   // Make the add-body-filter stop iteration from encodeData. Headers should be sent to the client.
   prependFilter(R"EOF(
   name: encoder-reset-stream-filter
+  typed_config:
+    "@type": type.googleapis.com/test.integration.filters.EncoderResetStreamFilterConfig
   )EOF");
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -1272,6 +1604,8 @@ TEST_P(FilterIntegrationTest, EncoderResetFilterAndContinue) {
   // Make the add-body-filter stop iteration from encodeData. Headers should be sent to the client.
   prependFilter(R"EOF(
   name: encoder-reset-stream-filter
+  typed_config:
+    "@type": type.googleapis.com/test.integration.filters.EncoderResetStreamFilterConfig
   )EOF");
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -1293,6 +1627,8 @@ TEST_P(FilterIntegrationTest, EncoderResetFilterAndContinue) {
 TEST_P(FilterIntegrationTest, LocalReplyViaFilterChainDoesNotConcurrentlyInvokeFilter) {
   prependFilter(R"EOF(
   name: assert-non-reentrant-filter
+  typed_config:
+    "@type": type.googleapis.com/test.integration.filters.AssertNonReentrantFilterConfig
   )EOF");
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -1316,7 +1652,9 @@ TEST_P(FilterIntegrationTest, LocalReplyFromDecodeMetadata) {
   )EOF");
   prependFilter(R"EOF(
     name: metadata-control-filter
-  )EOF");
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.MetadataControlFilterConfig
+    )EOF");
   autonomous_upstream_ = true;
   config_helper_.addConfigModifier(
       [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
@@ -1351,6 +1689,8 @@ TEST_P(FilterIntegrationTest, LocalReplyFromEncodeMetadata) {
 
   prependFilter(R"EOF(
   name: metadata-control-filter
+  typed_config:
+    "@type": type.googleapis.com/test.integration.filters.MetadataControlFilterConfig
   )EOF");
   autonomous_upstream_ = false;
   initialize();
@@ -1371,48 +1711,6 @@ TEST_P(FilterIntegrationTest, LocalReplyFromEncodeMetadata) {
   EXPECT_EQ("400", response->headers().getStatusValue());
 
   cleanupUpstreamAndDownstream();
-}
-
-// Validate that adding trailers during encode/decodeData with end_stream==true works correctly
-// with half close enabled.
-TEST_P(FilterIntegrationTest, FilterAddsTrailersWithIndependentHalfClose) {
-  config_helper_.addRuntimeOverride(
-      "envoy.reloadable_features.allow_multiplexed_upstream_half_close", "true");
-  prependFilter(R"EOF(
-  name: add-trailers-filter
-  )EOF");
-  initialize();
-  codec_client_ = makeHttpConnection(lookupPort("http"));
-  auto encoder_decoder =
-      codec_client_->startRequest(Http::TestRequestHeaderMapImpl{{":method", "POST"},
-                                                                 {":scheme", "http"},
-                                                                 {":path", "/test/long/url"},
-                                                                 {":authority", "sni.lyft.com"}});
-  auto request_encoder = &encoder_decoder.first;
-  auto response = std::move(encoder_decoder.second);
-
-  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
-  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
-
-  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, false);
-  // The add-body-filter will add trailers to the response
-  upstream_request_->encodeData(100, true);
-
-  ASSERT_TRUE(response->waitForEndStream());
-  EXPECT_TRUE(response->complete());
-  EXPECT_EQ("200", response->headers().getStatusValue());
-  EXPECT_EQ(response->body().size(), 100);
-  // Make sure response trailers added by the filter were received by the client
-  EXPECT_EQ(response->trailers()->size(), 1);
-
-  Buffer::OwnedImpl data(std::string(100, 'r'));
-  codec_client_->sendData(*request_encoder, data, true);
-
-  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
-  ASSERT_TRUE(upstream_request_->complete());
-  // Make sure request trailers added by the filter were received by the upstream
-  EXPECT_EQ(upstream_request_->trailers()->size(), 1);
-  EXPECT_EQ(upstream_request_->bodyLength(), 100);
 }
 
 void FilterIntegrationTest::testNonTerminalEncodingFilterWithIncompleteRequest() {
@@ -1445,17 +1743,8 @@ void FilterIntegrationTest::testNonTerminalEncodingFilterWithIncompleteRequest()
 }
 
 // Verify that when non terminal filter encodes end_stream with request still incomplete
-// the stream is reset. The behavior is the same with or without independent half-close enabled.
+// the stream is reset.
 TEST_P(FilterIntegrationTest, NonTerminalEncodingFilterWithIncompleteRequest) {
-  config_helper_.addRuntimeOverride(
-      "envoy.reloadable_features.allow_multiplexed_upstream_half_close", "false");
-  testNonTerminalEncodingFilterWithIncompleteRequest();
-}
-
-TEST_P(FilterIntegrationTest,
-       NonTerminalEncodingFilterWithIncompleteRequestAndIdependentHalfClose) {
-  config_helper_.addRuntimeOverride(
-      "envoy.reloadable_features.allow_multiplexed_upstream_half_close", "true");
   testNonTerminalEncodingFilterWithIncompleteRequest();
 }
 
@@ -1495,17 +1784,8 @@ void FilterIntegrationTest::testNonTerminalEncodingFilterWithCompleteRequest() {
 }
 
 // Verify that when non terminal filter encodes end_stream with request complete
-// the stream is finished gracefully and not reset. The behavior is the same with or without
-// independent half-close enabled.
+// the stream is finished gracefully and not reset.
 TEST_P(FilterIntegrationTest, NonTerminalEncodingFilterWithCompleteRequest) {
-  config_helper_.addRuntimeOverride(
-      "envoy.reloadable_features.allow_multiplexed_upstream_half_close", "false");
-  testNonTerminalEncodingFilterWithCompleteRequest();
-}
-
-TEST_P(FilterIntegrationTest, NonTerminalEncodingFilterWithCompleteRequestAndIdependentHalfClose) {
-  config_helper_.addRuntimeOverride(
-      "envoy.reloadable_features.allow_multiplexed_upstream_half_close", "true");
   testNonTerminalEncodingFilterWithCompleteRequest();
 }
 
@@ -1521,6 +1801,8 @@ void FilterIntegrationTest::testFilterAddsDataAndTrailersToHeaderOnlyRequest() {
   }
   prependFilter(R"EOF(
   name: add-trailers-filter
+  typed_config:
+    "@type": type.googleapis.com/test.integration.filters.AddTrailersFilterConfig
   )EOF");
   prependFilter(R"EOF(
   name: add-body-filter-2
@@ -1572,16 +1854,7 @@ void FilterIntegrationTest::testFilterAddsDataAndTrailersToHeaderOnlyRequest() {
 
 // Validate that extending request lifetime by adding body and trailers to a header only request
 // and then pausing decoder filter chain, results in stream reset when encoding completes.
-// The behavior is the same with or without independent half-close enabled.
 TEST_P(FilterIntegrationTest, FilterAddsDataToHeaderOnlyRequest) {
-  config_helper_.addRuntimeOverride(
-      "envoy.reloadable_features.allow_multiplexed_upstream_half_close", "false");
-  testFilterAddsDataAndTrailersToHeaderOnlyRequest();
-}
-
-TEST_P(FilterIntegrationTest, FilterAddsDataToHeaderOnlyRequestWithIndependentHalfClose) {
-  config_helper_.addRuntimeOverride(
-      "envoy.reloadable_features.allow_multiplexed_upstream_half_close", "true");
   testFilterAddsDataAndTrailersToHeaderOnlyRequest();
 }
 
@@ -1593,8 +1866,16 @@ TEST_P(FilterIntegrationTest, RecreateStreamAfterEncodeMetadata) {
     return;
   }
 
-  prependFilter("{ name: add-metadata-encode-headers-filter }");
-  prependFilter("{ name: encoder-recreate-stream-filter }");
+  prependFilter(R"EOF(
+    name: add-metadata-encode-headers-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.AddMetadataEncodeHeadersFilterConfig
+  )EOF");
+  prependFilter(R"EOF(
+    name: encoder-recreate-stream-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.EncoderRecreateStreamFilterConfig
+  )EOF");
   config_helper_.addConfigModifier(
       [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
               hcm) -> void { hcm.mutable_http2_protocol_options()->set_allow_metadata(true); });
@@ -1638,8 +1919,16 @@ TEST_P(FilterIntegrationTest, EncodeMetadataOnLocalReply) {
     return;
   }
 
-  prependFilter("{ name: local-reply-during-decode }");
-  prependFilter("{ name: add-metadata-encode-headers-filter }");
+  prependFilter(R"EOF(
+    name: local-reply-during-decode
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.LocalReplyDuringDecodeConfig
+  )EOF");
+  prependFilter(R"EOF(
+    name: add-metadata-encode-headers-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.AddMetadataEncodeHeadersFilterConfig
+  )EOF");
 
   config_helper_.addConfigModifier(
       [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
@@ -1662,6 +1951,146 @@ TEST_P(FilterIntegrationTest, EncodeMetadataOnLocalReply) {
     auto it = response->metadataMap().find(key);
     ASSERT_FALSE(it == response->metadataMap().end()) << "key: " << key;
     EXPECT_EQ(response->metadataMap().find(key)->second, key);
+  }
+}
+
+static std::string hold_end_stream_filter = R"EOF(
+name: hold-end-stream-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.HoldEndStreamFilterConfig
+)EOF";
+
+static std::string uppercase_buffer_filter = R"EOF(
+name: uppercase-buffer-filter
+typed_config:
+  "@type": type.googleapis.com/test.integration.filters.UppercaseBufferFilterConfig
+)EOF";
+
+TEST_P(FilterIntegrationTest, PerFilterBufferRequestBodyBufferedAtTwoFilters) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.filter_manager_per_filter_buffer",
+                                    "true");
+  // Decoding order: hold-end-stream-filter, uppercase-buffer-filter.
+  prependFilter(uppercase_buffer_filter);
+  prependFilter(hold_end_stream_filter);
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto encoder_decoder = codec_client_->startRequest(default_request_headers_);
+  auto response = std::move(encoder_decoder.second);
+  // "aaa" is buffered at uppercase-buffer-filter while "bbb" is held by hold-end-stream-filter.
+  codec_client_->sendData(encoder_decoder.first, "aaa", false);
+  codec_client_->sendData(encoder_decoder.first, "bbb", true);
+
+  waitForNextUpstreamRequest();
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  // "bbb" still goes through uppercase-buffer-filter.
+  EXPECT_EQ("AAABBB", upstream_request_->body().toString());
+
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+}
+
+TEST_P(FilterIntegrationTest, PerFilterBufferRequestTrailersHeldByEarlierFilter) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.filter_manager_per_filter_buffer",
+                                    "true");
+  prependFilter(uppercase_buffer_filter);
+  prependFilter(hold_end_stream_filter);
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto encoder_decoder = codec_client_->startRequest(default_request_headers_);
+  auto response = std::move(encoder_decoder.second);
+  codec_client_->sendData(encoder_decoder.first, "aaa", false);
+  codec_client_->sendTrailers(encoder_decoder.first,
+                              Http::TestRequestTrailerMapImpl{{"trailer", "value"}});
+
+  waitForNextUpstreamRequest();
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  EXPECT_EQ("AAA", upstream_request_->body().toString());
+  ASSERT_NE(nullptr, upstream_request_->trailers());
+  // The trailers went through uppercase-buffer-filter after hold-end-stream-filter released them.
+  EXPECT_EQ("seen", upstream_request_->trailers()
+                        ->get(Http::LowerCaseString("uppercase-filter"))[0]
+                        ->value()
+                        .getStringView());
+
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+}
+
+TEST_P(FilterIntegrationTest, PerFilterBufferResponseBodyBufferedAtTwoFilters) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.filter_manager_per_filter_buffer",
+                                    "true");
+  // Encoding order: hold-end-stream-filter, uppercase-buffer-filter.
+  prependFilter(hold_end_stream_filter);
+  prependFilter(uppercase_buffer_filter);
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(default_response_headers_, false);
+  upstream_request_->encodeData("aaa", false);
+  upstream_request_->encodeData("bbb", true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ("AAABBB", response->body());
+}
+
+TEST_P(FilterIntegrationTest, PerFilterBufferResponseTrailersHeldByEarlierFilter) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.filter_manager_per_filter_buffer",
+                                    "true");
+  prependFilter(hold_end_stream_filter);
+  prependFilter(uppercase_buffer_filter);
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(default_response_headers_, false);
+  upstream_request_->encodeData("aaa", false);
+  upstream_request_->encodeTrailers(Http::TestResponseTrailerMapImpl{{"trailer", "value"}});
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ("AAA", response->body());
+  ASSERT_NE(nullptr, response->trailers());
+  EXPECT_EQ("seen", response->trailers()
+                        ->get(Http::LowerCaseString("uppercase-filter"))[0]
+                        ->value()
+                        .getStringView());
+}
+
+TEST_P(MultiProtocolFilterIntegrationTest, AddedResponseTrailersReachLaterBufferingFilter) {
+  // Encoding order: add-trailers-filter, wait-for-whole-request-and-response-filter.
+  prependFilter(R"EOF(
+  name: add-trailers-filter
+  typed_config:
+    "@type": type.googleapis.com/test.integration.filters.AddTrailersFilterConfig
+  )EOF");
+  prependFilter(R"EOF(
+  name: wait-for-whole-request-and-response-filter
+  typed_config:
+    "@type": type.googleapis.com/test.integration.filters.WaitForWholeRequestAndResponseFilterConfig
+  )EOF");
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeRequestWithBody(default_request_headers_, 128);
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(default_response_headers_, false);
+  // The buffering filter waits for the end of the stream, which the added trailers now carry.
+  upstream_request_->encodeData(128, true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ(128, response->body().size());
+  if (downstream_protocol_ != Http::CodecType::HTTP1) {
+    EXPECT_EQ("encode", response->trailers()->getGrpcMessageValue());
   }
 }
 

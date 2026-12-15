@@ -20,7 +20,6 @@
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/protobuf/mocks.h"
 #include "test/mocks/runtime/mocks.h"
-#include "test/mocks/secret/mocks.h"
 #include "test/mocks/server/admin.h"
 #include "test/mocks/server/drain_manager.h"
 #include "test/mocks/server/hot_restart.h"
@@ -52,6 +51,7 @@ public:
   MOCK_METHOD(const Stats::SinkPredicates*, sinkPredicates, (), (const));
   MOCK_METHOD(bool, enableDeferredCreationStats, (), (const));
   MOCK_METHOD(uint32_t, evictOnFlush, (), (const));
+  MOCK_METHOD(const std::string&, evictionIntervalRuntimeKey, (), (const));
 };
 
 class MockServerFactoryContext : public virtual ServerFactoryContext {
@@ -61,6 +61,7 @@ public:
 
   MOCK_METHOD(Upstream::ClusterManager&, clusterManager, ());
   MOCK_METHOD(Config::XdsManager&, xdsManager, ());
+  MOCK_METHOD(Config::WorkerConfigUpdateNotifier&, workerConfigUpdateNotifier, ());
   MOCK_METHOD(Http::HttpServerPropertiesCacheManager&, httpServerPropertiesCacheManager, ());
   MOCK_METHOD(Event::Dispatcher&, mainThreadDispatcher, ());
   MOCK_METHOD(const Server::Options&, options, ());
@@ -144,6 +145,7 @@ public:
   MOCK_METHOD(ProtobufMessage::ValidationVisitor&, messageValidationVisitor, ());
   MOCK_METHOD(Stats::Scope&, scope, ());
   MOCK_METHOD(Stats::Scope&, statsScope, ());
+  MOCK_METHOD(Stats::Scope&, serverScope, ());
   MOCK_METHOD(Init::Manager&, initManager, ());
 
   NiceMock<MockServerFactoryContext> server_context_;
@@ -162,6 +164,7 @@ public:
 
   MOCK_METHOD(Upstream::ClusterManager&, clusterManager, ());
   MOCK_METHOD(Config::XdsManager&, xdsManager, ());
+  MOCK_METHOD(Config::WorkerConfigUpdateNotifier&, workerConfigUpdateNotifier, ());
   MOCK_METHOD(Http::HttpServerPropertiesCacheManager&, httpServerPropertiesCacheManager, ());
   MOCK_METHOD(Event::Dispatcher&, mainThreadDispatcher, ());
   MOCK_METHOD(const Server::Options&, options, ());

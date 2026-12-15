@@ -16,7 +16,6 @@
 
 #include "test/common/http/common.h"
 #include "test/common/upstream/utility.h"
-#include "test/mocks/buffer/mocks.h"
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/http/mocks.h"
 #include "test/mocks/network/mocks.h"
@@ -26,6 +25,7 @@
 #include "test/mocks/upstream/transport_socket_match.h"
 #include "test/test_common/printers.h"
 #include "test/test_common/simulated_time_system.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
@@ -36,7 +36,6 @@ using testing::_;
 using testing::AtLeast;
 using testing::DoAll;
 using testing::InSequence;
-using testing::Invoke;
 using testing::NiceMock;
 using testing::Property;
 using testing::Return;
@@ -69,12 +68,12 @@ public:
             Upstream::ResourcePriority::Default, dispatcher, nullptr, nullptr, random_generator,
             state_,
             [](HttpConnPoolImplBase* pool) {
-              return std::make_unique<ActiveClient>(*pool, absl::nullopt);
+              return std::make_unique<ActiveClient>(*pool, std::nullopt);
             },
             [](Upstream::Host::CreateConnectionData&, HttpConnPoolImplBase*) {
               return nullptr; // Not used: createCodecClient overloaded.
             },
-            std::vector<Protocol>{Protocol::Http11}, overload_manager, absl::nullopt, nullptr),
+            std::vector<Protocol>{Protocol::Http11}, overload_manager, std::nullopt, nullptr),
         api_(Api::createApiForTest()), mock_dispatcher_(dispatcher),
         mock_upstream_ready_cb_(upstream_ready_cb) {}
 
@@ -229,10 +228,8 @@ struct ActiveTestRequest {
   }
 
   void startRequest() {
-    EXPECT_TRUE(
-        callbacks_.outer_encoder_
-            ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-            .ok());
+    EXPECT_OK(callbacks_.outer_encoder_->encodeHeaders(
+        TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   }
 
   Http1ConnPoolImplTest& parent_;
@@ -248,6 +245,17 @@ struct ActiveTestRequest {
  * Verify that the pool's host is a member of the cluster the pool was constructed with.
  */
 TEST_F(Http1ConnPoolImplTest, Host) { EXPECT_EQ(cluster_.get(), &conn_pool_->host()->cluster()); }
+
+/**
+ * Verify that an HTTP/1 pool refuses to open an idle connection and creates none.
+ */
+TEST_F(Http1ConnPoolImplTest, OpenIdleConnectionNotSupported) {
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).Times(0);
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::NotSupported,
+            conn_pool_->openIdleConnection());
+  EXPECT_TRUE(conn_pool_->isIdle());
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 0 /*capacity*/);
+}
 
 /**
  * Verify that connections are drained when requested.
@@ -307,13 +315,13 @@ TEST_F(Http1ConnPoolImplTest, VerifyAlpnFallback) {
   // Override the TransportSocketFactory with a mock version we can add expectations to.
   auto factory = std::make_unique<Network::MockTransportSocketFactory>();
   EXPECT_CALL(*factory, createTransportSocket(_, _))
-      .WillOnce(Invoke([](Network::TransportSocketOptionsConstSharedPtr options,
-                          Upstream::HostDescriptionConstSharedPtr) -> Network::TransportSocketPtr {
+      .WillOnce([](Network::TransportSocketOptionsConstSharedPtr options,
+                   Upstream::HostDescriptionConstSharedPtr) -> Network::TransportSocketPtr {
         EXPECT_TRUE(options != nullptr);
         EXPECT_EQ(options->applicationProtocolFallback()[0],
                   Http::Utility::AlpnNames::get().Http11);
         return std::make_unique<Network::RawBufferSocket>();
-      }));
+      });
   cluster_->transport_socket_matcher_ =
       std::make_unique<NiceMock<Upstream::MockTransportSocketMatcher>>(std::move(factory));
 
@@ -363,13 +371,14 @@ TEST_F(Http1ConnPoolImplTest, VerifyCancelInCallback) {
   // In this scenario, all connections must succeed, so when
   // one fails, the others are canceled.
   // Note: We rely on the fact that the implementation cancels the second request first,
-  // to simplify the test.
+  // when the first request fails.
   ConnPoolCallbacks callbacks1;
-  EXPECT_CALL(callbacks1.pool_failure_, ready()).Times(0);
+  Http::ConnectionPool::Cancellable* handle2{};
+  EXPECT_CALL(callbacks1.pool_failure_, ready()).WillOnce([&]() -> void {
+    handle2->cancel(Envoy::ConnectionPool::CancelPolicy::Default);
+  });
   ConnPoolCallbacks callbacks2;
-  EXPECT_CALL(callbacks2.pool_failure_, ready()).WillOnce(Invoke([&]() -> void {
-    handle1->cancel(Envoy::ConnectionPool::CancelPolicy::Default);
-  }));
+  EXPECT_CALL(callbacks2.pool_failure_, ready()).Times(0);
 
   NiceMock<MockResponseDecoder> outer_decoder;
   // Create the first client.
@@ -378,8 +387,7 @@ TEST_F(Http1ConnPoolImplTest, VerifyCancelInCallback) {
   ASSERT_NE(nullptr, handle1);
 
   // Create the second client.
-  Http::ConnectionPool::Cancellable* handle2 =
-      conn_pool_->newStream(outer_decoder, callbacks2, {false, true});
+  handle2 = conn_pool_->newStream(outer_decoder, callbacks2, {false, true});
   ASSERT_NE(nullptr, handle2);
 
   // Simulate connection failure.
@@ -567,10 +575,10 @@ TEST_F(Http1ConnPoolImplTest, ConnectTimeout) {
 
   NiceMock<MockResponseDecoder> outer_decoder2;
   ConnPoolCallbacks callbacks2;
-  EXPECT_CALL(callbacks1.pool_failure_, ready()).WillOnce(Invoke([&]() -> void {
+  EXPECT_CALL(callbacks1.pool_failure_, ready()).WillOnce([&]() -> void {
     conn_pool_->expectClientCreate();
     EXPECT_NE(nullptr, conn_pool_->newStream(outer_decoder2, callbacks2, {false, true}));
-  }));
+  });
 
   conn_pool_->test_clients_[0].connect_timer_->invokeCallback();
 
@@ -702,19 +710,15 @@ TEST_F(Http1ConnPoolImplTest, MaxConnections) {
       .WillOnce(DoAll(SaveArgAddress(&inner_decoder), ReturnRef(request_encoder)));
   EXPECT_CALL(callbacks2.pool_ready_, ready());
 
-  EXPECT_TRUE(
-      callbacks.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(callbacks.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   Http::ResponseHeaderMapPtr response_headers(new TestResponseHeaderMapImpl{{":status", "200"}});
   inner_decoder->decodeHeaders(std::move(response_headers), true);
 
   conn_pool_->expectAndRunUpstreamReady();
   conn_pool_->expectEnableUpstreamReady();
-  EXPECT_TRUE(
-      callbacks2.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(callbacks2.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   // N.B. clang_tidy insists that we use std::make_unique which can not infer std::initialize_list.
   response_headers = std::make_unique<TestResponseHeaderMapImpl>(
       std::initializer_list<std::pair<std::string, std::string>>{{":status", "200"}});
@@ -761,10 +765,8 @@ TEST_F(Http1ConnPoolImplTest, ConnectionCloseWithoutHeader) {
 
   // Finishing request 1 will schedule binding the connection to request 2.
   conn_pool_->expectEnableUpstreamReady();
-  EXPECT_TRUE(
-      callbacks.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(callbacks.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   Http::ResponseHeaderMapPtr response_headers(new TestResponseHeaderMapImpl{{":status", "200"}});
   inner_decoder->decodeHeaders(std::move(response_headers), true);
 
@@ -782,10 +784,8 @@ TEST_F(Http1ConnPoolImplTest, ConnectionCloseWithoutHeader) {
   conn_pool_->test_clients_[0].connection_->raiseEvent(Network::ConnectionEvent::Connected);
 
   conn_pool_->expectEnableUpstreamReady();
-  EXPECT_TRUE(
-      callbacks2.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(callbacks2.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   // N.B. clang_tidy insists that we use std::make_unique which can not infer std::initialize_list.
   response_headers = std::make_unique<TestResponseHeaderMapImpl>(
       std::initializer_list<std::pair<std::string, std::string>>{{":status", "200"}});
@@ -818,10 +818,8 @@ TEST_F(Http1ConnPoolImplTest, ConnectionCloseHeader) {
   EXPECT_CALL(callbacks.pool_ready_, ready());
 
   conn_pool_->test_clients_[0].connection_->raiseEvent(Network::ConnectionEvent::Connected);
-  EXPECT_TRUE(
-      callbacks.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(callbacks.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
 
   // Response with 'connection: close' which should cause the connection to go away.
   EXPECT_CALL(*conn_pool_, onClientDestroy());
@@ -855,10 +853,8 @@ TEST_F(Http1ConnPoolImplTest, ProxyConnectionCloseHeader) {
   EXPECT_CALL(callbacks.pool_ready_, ready());
 
   conn_pool_->test_clients_[0].connection_->raiseEvent(Network::ConnectionEvent::Connected);
-  EXPECT_TRUE(
-      callbacks.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(callbacks.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
 
   EXPECT_CALL(*conn_pool_, onClientDestroy());
   // Response with 'proxy-connection: close' which should cause the connection to go away, even if
@@ -893,10 +889,8 @@ TEST_F(Http1ConnPoolImplTest, Http10NoConnectionKeepAlive) {
   EXPECT_CALL(callbacks.pool_ready_, ready());
 
   conn_pool_->test_clients_[0].connection_->raiseEvent(Network::ConnectionEvent::Connected);
-  EXPECT_TRUE(
-      callbacks.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(callbacks.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
 
   // Response without 'connection: keep-alive' which should cause the connection to go away.
   EXPECT_CALL(*conn_pool_, onClientDestroy());
@@ -934,10 +928,8 @@ TEST_F(Http1ConnPoolImplTest, MaxRequestsPerConnection) {
 
   conn_pool_->test_clients_[0].connection_->raiseEvent(Network::ConnectionEvent::Connected);
   conn_pool_->expectEnableUpstreamReady();
-  EXPECT_TRUE(
-      callbacks.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(callbacks.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   CHECK_STATE(1 /*active*/, 0 /*pending*/, 0 /*capacity*/);
 
   // Response with 'connection: close' which should cause the connection to go away.
@@ -1051,10 +1043,8 @@ TEST_F(Http1ConnPoolImplTest, RemoteCloseToCompleteResponse) {
   EXPECT_CALL(callbacks.pool_ready_, ready());
   conn_pool_->test_clients_[0].connection_->raiseEvent(Network::ConnectionEvent::Connected);
 
-  EXPECT_TRUE(
-      callbacks.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(callbacks.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
 
   inner_decoder->decodeHeaders(
       ResponseHeaderMapPtr{new TestResponseHeaderMapImpl{{":status", "200"}}}, false);
@@ -1063,11 +1053,11 @@ TEST_F(Http1ConnPoolImplTest, RemoteCloseToCompleteResponse) {
 
   Buffer::OwnedImpl empty_data;
   EXPECT_CALL(*conn_pool_->test_clients_[0].codec_, dispatch(BufferEqual(&empty_data)))
-      .WillOnce(Invoke([&](Buffer::Instance& data) -> Http::Status {
+      .WillOnce([&](Buffer::Instance& data) -> Http::Status {
         // Simulate the onResponseComplete call to decodeData since dispatch is mocked out.
         inner_decoder->decodeData(data, true);
         return Http::okStatus();
-      }));
+      });
 
   EXPECT_CALL(*conn_pool_->test_clients_[0].connection_,
               close(Network::ConnectionCloseType::NoFlush, _));
@@ -1179,10 +1169,8 @@ TEST_F(Http1ConnPoolDestructImplTest, CbAfterConnPoolDestroyed) {
   EXPECT_CALL(callbacks.pool_ready_, ready());
   conn_pool_->test_clients_[0].connection_->raiseEvent(Network::ConnectionEvent::Connected);
 
-  EXPECT_TRUE(
-      callbacks.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(callbacks.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
 
   conn_pool_->expectEnableUpstreamReady();
   // Schedules the onUpstreamReady callback.
@@ -1201,14 +1189,14 @@ TEST_F(Http1ConnPoolDestructImplTest, CbAfterConnPoolDestroyed) {
   // occurs in ~HttpConnPoolImplBase. Avoid recursion.
   bool deferring_delete = false;
   ON_CALL(dispatcher_, clearDeferredDeleteList())
-      .WillByDefault(Invoke([this, &deferring_delete]() -> void {
+      .WillByDefault([this, &deferring_delete]() -> void {
         if (deferring_delete) {
           return;
         }
         deferring_delete = true;
         dispatcher_.to_delete_.clear();
         deferring_delete = false;
-      }));
+      });
   dispatcher_.clearDeferredDeleteList();
 }
 

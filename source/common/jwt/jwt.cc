@@ -25,7 +25,7 @@ bool isImplemented(absl::string_view alg) {
       {"RS384"}, {"RS512"}, {"PS256"}, {"PS384"}, {"PS512"}, {"EdDSA"},
   };
 
-  return implemented_algs.find(alg) != implemented_algs.end();
+  return implemented_algs.contains(alg);
 }
 
 } // namespace
@@ -71,6 +71,11 @@ Status Jwt::parseFromString(const std::string& jwt) {
   if (header_getter.GetString("kid", &kid_) == StructUtils::WRONG_TYPE) {
     return Status::JwtHeaderBadKid;
   }
+
+  // Header may contain "x5t#S256" and "x5t". They are only used to select a key, so a value that
+  // is not a string is ignored.
+  header_getter.GetString("x5t#S256", &x5t_s256_);
+  header_getter.GetString("x5t", &x5t_);
 
   // Parse payload json
   payload_str_base64url_ = std::string(jwt_split[1]);

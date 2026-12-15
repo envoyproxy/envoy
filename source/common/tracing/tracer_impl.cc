@@ -99,11 +99,9 @@ void TracerUtility::finalizeSpan(Span& span, const StreamInfo::StreamInfo& strea
   }
 
   // Cluster info.
-  if (auto cluster_info = stream_info.upstreamClusterInfo();
-      cluster_info.has_value() && cluster_info.value() != nullptr) {
-    span.setTag(Tracing::Tags::get().UpstreamCluster, cluster_info.value()->name());
-    span.setTag(Tracing::Tags::get().UpstreamClusterName,
-                cluster_info.value()->observabilityName());
+  if (const auto cluster_info = stream_info.upstreamClusterInfo()) {
+    span.setTag(Tracing::Tags::get().UpstreamCluster, cluster_info->name());
+    span.setTag(Tracing::Tags::get().UpstreamClusterName, cluster_info->observabilityName());
   }
 
   // Upstream info.
@@ -138,7 +136,7 @@ SpanPtr TracerImpl::startSpan(const Config& config, TraceContext& trace_context,
 
   if (config.operationName() == OperationName::Egress) {
     span_name.append(" ");
-    span_name.append(std::string(trace_context.host()));
+    span_name.append(trace_context.host());
   }
 
   SpanPtr active_span =

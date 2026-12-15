@@ -1,8 +1,9 @@
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "test/extensions/filters/network/generic_proxy/mocks/codec.h"
-#include "test/mocks/server/factory_context.h"
+#include "test/mocks/network/connection.h"
 
 #include "contrib/generic_proxy/filters/network/source/codecs/kafka/config.h"
 #include "contrib/kafka/filters/network/source/external/requests.h"
@@ -25,7 +26,7 @@ TEST(KafkaCodecTest, SimpleFrameTest) {
     auto request =
         std::make_shared<NetworkFilters::Kafka::Request<NetworkFilters::Kafka::FetchRequest>>(
             NetworkFilters::Kafka::RequestHeader(NetworkFilters::Kafka::FETCH_REQUEST_API_KEY, 0, 3,
-                                                 absl::nullopt),
+                                                 std::nullopt),
             NetworkFilters::Kafka::FetchRequest({}, {}, {}, {}));
 
     KafkaRequestFrame frame(request);
@@ -64,7 +65,7 @@ TEST(KafkaCodecTest, KafkaRequestCallbacksTest) {
     auto request =
         std::make_shared<NetworkFilters::Kafka::Request<NetworkFilters::Kafka::FetchRequest>>(
             NetworkFilters::Kafka::RequestHeader(NetworkFilters::Kafka::FETCH_REQUEST_API_KEY, 0, 3,
-                                                 absl::nullopt),
+                                                 std::nullopt),
             NetworkFilters::Kafka::FetchRequest({}, {}, {}, {}));
 
     request_callbacks.onMessage(request);
@@ -117,7 +118,7 @@ TEST(KafkaCodecTest, KafkaServerCodecTest) {
     auto request =
         std::make_shared<NetworkFilters::Kafka::Request<NetworkFilters::Kafka::FetchRequest>>(
             NetworkFilters::Kafka::RequestHeader(NetworkFilters::Kafka::FETCH_REQUEST_API_KEY, 0, 3,
-                                                 absl::nullopt),
+                                                 std::nullopt),
             NetworkFilters::Kafka::FetchRequest({}, {}, {}, {}));
 
     KafkaRequestFrame frame(request);
@@ -131,16 +132,16 @@ TEST(KafkaCodecTest, KafkaServerCodecTest) {
     // Test decode() method.
     ON_CALL(mock_connection, bufferLimit()).WillByDefault(testing::Return(1024 * 1024));
     EXPECT_CALL(callbacks, onDecodingSuccess(_, _))
-        .WillOnce(testing::Invoke([](RequestHeaderFramePtr request, absl::optional<StartTime>) {
+        .WillOnce([](RequestHeaderFramePtr request, std::optional<StartTime>) {
           EXPECT_EQ(dynamic_cast<KafkaRequestFrame*>(request.get())
                         ->request_->request_header_.correlation_id_,
                     3);
-        }));
+        });
 
     auto request =
         std::make_shared<NetworkFilters::Kafka::Request<NetworkFilters::Kafka::FetchRequest>>(
             NetworkFilters::Kafka::RequestHeader(NetworkFilters::Kafka::FETCH_REQUEST_API_KEY, 0, 3,
-                                                 absl::nullopt),
+                                                 std::nullopt),
             NetworkFilters::Kafka::FetchRequest({}, {}, {}, {}));
 
     Buffer::OwnedImpl buffer;
@@ -158,7 +159,7 @@ TEST(KafkaCodecTest, KafkaServerCodecTest) {
     auto request =
         std::make_shared<NetworkFilters::Kafka::Request<NetworkFilters::Kafka::FetchRequest>>(
             NetworkFilters::Kafka::RequestHeader(NetworkFilters::Kafka::FETCH_REQUEST_API_KEY, 0, 3,
-                                                 absl::nullopt),
+                                                 std::nullopt),
             NetworkFilters::Kafka::FetchRequest({}, {}, {}, {}));
 
     Buffer::OwnedImpl buffer;
@@ -177,7 +178,7 @@ TEST(KafkaCodecTest, KafkaServerCodecTest) {
     auto request =
         std::make_shared<NetworkFilters::Kafka::Request<NetworkFilters::Kafka::FetchRequest>>(
             NetworkFilters::Kafka::RequestHeader(NetworkFilters::Kafka::FETCH_REQUEST_API_KEY, 0, 3,
-                                                 absl::nullopt),
+                                                 std::nullopt),
             NetworkFilters::Kafka::FetchRequest({}, {}, {}, {}));
     KafkaRequestFrame request_frame(request);
 
@@ -216,11 +217,10 @@ TEST(KafkaCodecTest, KafkaServerCodecTest) {
     dst_buffer.add(&size, sizeof(size)); // Encode data length.
     response->encode(dst_buffer);
 
-    EXPECT_CALL(callbacks, writeToConnection(_))
-        .WillOnce(testing::Invoke([&](Buffer::Instance& buffer) {
-          EXPECT_EQ(buffer.toString(), dst_buffer.toString());
-          buffer.drain(buffer.length());
-        }));
+    EXPECT_CALL(callbacks, writeToConnection(_)).WillOnce([&](Buffer::Instance& buffer) {
+      EXPECT_EQ(buffer.toString(), dst_buffer.toString());
+      buffer.drain(buffer.length());
+    });
     EXPECT_TRUE(server_codec.encode(response_frame, encoding_context).ok());
   }
 }
@@ -238,11 +238,11 @@ TEST(KafkaCodecTest, KafkaClientCodecTest) {
     // Test decode() method.
     ON_CALL(mock_connection, bufferLimit()).WillByDefault(testing::Return(1024 * 1024));
     EXPECT_CALL(callbacks, onDecodingSuccess(_, _))
-        .WillOnce(testing::Invoke([](ResponseHeaderFramePtr response, absl::optional<StartTime>) {
+        .WillOnce([](ResponseHeaderFramePtr response, std::optional<StartTime>) {
           EXPECT_EQ(dynamic_cast<KafkaResponseFrame*>(response.get())
                         ->response_->metadata_.correlation_id_,
                     3);
-        }));
+        });
 
     auto response =
         std::make_shared<NetworkFilters::Kafka::Response<NetworkFilters::Kafka::FetchResponse>>(
@@ -303,7 +303,7 @@ TEST(KafkaCodecTest, KafkaClientCodecTest) {
     auto request =
         std::make_shared<NetworkFilters::Kafka::Request<NetworkFilters::Kafka::FetchRequest>>(
             NetworkFilters::Kafka::RequestHeader(NetworkFilters::Kafka::FETCH_REQUEST_API_KEY, 0, 3,
-                                                 absl::nullopt),
+                                                 std::nullopt),
             NetworkFilters::Kafka::FetchRequest({}, {}, {}, {}));
 
     KafkaRequestFrame request_frame(request);
@@ -313,11 +313,10 @@ TEST(KafkaCodecTest, KafkaClientCodecTest) {
     dst_buffer.add(&size, sizeof(size)); // Encode data length.
     request->encode(dst_buffer);
 
-    EXPECT_CALL(callbacks, writeToConnection(_))
-        .WillOnce(testing::Invoke([&](Buffer::Instance& buffer) {
-          EXPECT_EQ(buffer.toString(), dst_buffer.toString());
-          buffer.drain(buffer.length());
-        }));
+    EXPECT_CALL(callbacks, writeToConnection(_)).WillOnce([&](Buffer::Instance& buffer) {
+      EXPECT_EQ(buffer.toString(), dst_buffer.toString());
+      buffer.drain(buffer.length());
+    });
 
     EXPECT_TRUE(client_codec.encode(request_frame, encoding_context).ok());
   }

@@ -180,7 +180,7 @@ public:
   virtual SslCtxCb sslctxCb(HandshakerFactoryContext& handshaker_factory_context) const PURE;
 };
 
-// A handle tracking the certificate selection request. This can be used to supply additonal data
+// A handle tracking the certificate selection request. This can be used to supply additional data
 // to attach to the TLS sockets, and to detect when a request is cancelled.
 class SelectionHandle {
 public:
@@ -356,12 +356,20 @@ public:
 class TlsCertificateMapper {
 public:
   virtual ~TlsCertificateMapper() = default;
+  /**
+   * Derive a certificate name from the client hello. Return an empty string to reject the input
+   * and fail certificate selection.
+   */
   virtual std::string deriveFromClientHello(const SSL_CLIENT_HELLO&) PURE;
 };
 
 class UpstreamTlsCertificateMapper {
 public:
   virtual ~UpstreamTlsCertificateMapper() = default;
+  /**
+   * Derive a certificate name from the server hello. Return an empty string to reject the input
+   * and fail certificate selection.
+   */
   virtual std::string
   deriveFromServerHello(const SSL&, const Network::TransportSocketOptionsConstSharedPtr&) PURE;
 };

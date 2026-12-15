@@ -74,11 +74,18 @@ public:
     drainConnectionsImpl(drain_behavior);
   }
   Upstream::HostDescriptionConstSharedPtr host() const override { return host_; }
+  const Network::ConnectionSocket::OptionsSharedPtr& socketOptions() override {
+    return Envoy::ConnectionPool::ConnPoolImplBase::socketOptions();
+  }
   ConnectionPool::Cancellable* newStream(Http::ResponseDecoder& response_decoder,
                                          Http::ConnectionPool::Callbacks& callbacks,
                                          const Instance::StreamOptions& options) override;
   bool maybePreconnect(float ratio) override { return maybePreconnectImpl(ratio); }
   bool hasActiveConnections() const override;
+  ConnectionPool::OpenIdleConnectionResult openIdleConnection() override {
+    return http2_only_ ? openIdleConnectionImpl()
+                       : ConnectionPool::OpenIdleConnectionResult::NotSupported;
+  }
 
   // Creates a new PendingStream and enqueues it into the queue.
   ConnectionPool::Cancellable* newPendingStream(Envoy::ConnectionPool::AttachContext& context,
@@ -95,18 +102,21 @@ public:
   virtual CodecClientPtr createCodecClient(Upstream::Host::CreateConnectionData& data) PURE;
   Random::RandomGenerator& randomGenerator() { return random_generator_; }
 
-  virtual absl::optional<HttpServerPropertiesCache::Origin>& origin() { return origin_; }
+  virtual std::optional<HttpServerPropertiesCache::Origin>& origin() { return origin_; }
   virtual Http::HttpServerPropertiesCacheSharedPtr cache() { return nullptr; }
 
 protected:
   friend class ActiveClient;
 
-  void setOrigin(absl::optional<HttpServerPropertiesCache::Origin> origin) { origin_ = origin; }
+  void setOrigin(std::optional<HttpServerPropertiesCache::Origin> origin) { origin_ = origin; }
 
   Random::RandomGenerator& random_generator_;
 
 private:
-  absl::optional<HttpServerPropertiesCache::Origin> origin_;
+  std::optional<HttpServerPropertiesCache::Origin> origin_;
+  // True if the pool serves HTTP/2 alone. A pool that negotiates its protocol by ALPN is false,
+  // since its caller cannot know an idle connection it asked for will be HTTP/2.
+  const bool http2_only_;
 };
 
 // An implementation of Envoy::ConnectionPool::ActiveClient for HTTP/1.1 and HTTP/2
@@ -143,7 +153,7 @@ public:
   }
 
   void initializeReadFilters() override { codec_client_->initializeReadFilters(); }
-  absl::optional<Http::Protocol> protocol() const override { return codec_client_->protocol(); }
+  std::optional<Http::Protocol> protocol() const override { return codec_client_->protocol(); }
   void close(Network::ConnectionCloseType type, absl::string_view details) override {
     codec_client_->close(type, details);
   }
@@ -184,7 +194,7 @@ public:
       Random::RandomGenerator& random_generator, Upstream::ClusterConnectivityState& state,
       CreateClientFn client_fn, CreateCodecFn codec_fn, std::vector<Http::Protocol> protocols,
       Server::OverloadManager& overload_manager,
-      absl::optional<Http::HttpServerPropertiesCache::Origin> origin = absl::nullopt,
+      std::optional<Http::HttpServerPropertiesCache::Origin> origin = std::nullopt,
       Http::HttpServerPropertiesCacheSharedPtr cache = nullptr)
       : HttpConnPoolImplBase(host, priority, dispatcher, options, transport_socket_options,
                              random_generator, state, protocols, overload_manager),

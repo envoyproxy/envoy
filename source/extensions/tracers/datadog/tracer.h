@@ -1,10 +1,12 @@
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <string>
 
 #include "envoy/thread_local/thread_local.h"
 #include "envoy/tracing/trace_driver.h"
+#include "envoy/upstream/cluster_manager.h"
 
 #include "source/common/common/logger.h"
 #include "source/extensions/tracers/datadog/tracer_stats.h"
@@ -27,6 +29,8 @@ namespace Envoy {
 namespace Extensions {
 namespace Tracers {
 namespace Datadog {
+
+class AgentHTTPClient;
 
 /**
  * Entry point for Datadog tracing. This class accepts configuration and runtime
@@ -53,24 +57,38 @@ public:
    * @param thread_local_slot_allocator slot allocator for installing a
    * thread-local instance of the tracer
    * @param time_source clocks used for calculating HTTP request timeouts
+   * @param service_name_override_tag name of the tag that overrides the service
+   * name of spans created by this tracer, or empty to disable the override
    */
   explicit Tracer(const std::string& collector_cluster, const std::string& collector_reference_host,
                   const datadog::tracing::TracerConfig& config,
                   Upstream::ClusterManager& cluster_manager, Stats::Scope& scope,
-                  ThreadLocal::SlotAllocator& thread_local_slot_allocator, TimeSource& time_source);
+                  ThreadLocal::SlotAllocator& thread_local_slot_allocator, TimeSource& time_source,
+                  const std::string& service_name_override_tag = "");
 
   struct ThreadLocalTracer : public ThreadLocal::ThreadLocalObject {
     /**
-     * Create a thread local tracer configured using the specified `config`.
+     * Create a thread local tracer configured using the specified `config`,
+     * whose collector sends requests using the specified `http_client`.
      */
-    explicit ThreadLocalTracer(const datadog::tracing::FinalizedTracerConfig& config);
+    ThreadLocalTracer(const datadog::tracing::FinalizedTracerConfig& config,
+                      std::shared_ptr<AgentHTTPClient> http_client);
 
     /**
      * Create a null (no-op) thread local tracer.
      */
     ThreadLocalTracer() = default;
 
+    /**
+     * Destroy `tracer`, then shut down `http_client`. A trace segment that
+     * outlives this object keeps the collector alive, and the collector flushes
+     * when the segment is destroyed, possibly while the thread local cluster
+     * manager is being torn down.
+     */
+    ~ThreadLocalTracer() override;
+
     datadog::tracing::Optional<datadog::tracing::Tracer> tracer;
+    std::shared_ptr<AgentHTTPClient> http_client;
   };
 
   // Tracing::Driver
@@ -103,6 +121,7 @@ private:
                                              const datadog::tracing::DictReader& reader);
 
   TracerStats tracer_stats_;
+  const std::string service_name_override_tag_;
   ThreadLocal::TypedSlotPtr<ThreadLocalTracer> thread_local_slot_;
 };
 

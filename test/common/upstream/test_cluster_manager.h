@@ -26,22 +26,14 @@
 #include "test/common/stats/stat_test_utility.h"
 #include "test/common/upstream/utility.h"
 #include "test/integration/clusters/custom_static_cluster.h"
-#include "test/mocks/access_log/mocks.h"
-#include "test/mocks/api/mocks.h"
 #include "test/mocks/config/xds_manager.h"
 #include "test/mocks/http/mocks.h"
-#include "test/mocks/local_info/mocks.h"
 #include "test/mocks/network/mocks.h"
-#include "test/mocks/protobuf/mocks.h"
-#include "test/mocks/runtime/mocks.h"
-#include "test/mocks/secret/mocks.h"
 #include "test/mocks/server/admin.h"
 #include "test/mocks/server/instance.h"
 #include "test/mocks/server/overload_manager.h"
 #include "test/mocks/tcp/mocks.h"
 #include "test/mocks/thread_local/mocks.h"
-#include "test/test_common/registry.h"
-#include "test/test_common/simulated_time_system.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 #include "test/test_common/utility.h"
 
@@ -51,7 +43,6 @@
 #include "gtest/gtest.h"
 
 using testing::_;
-using testing::Invoke;
 using testing::NiceMock;
 using testing::ReturnRef;
 
@@ -69,7 +60,7 @@ public:
     ON_CALL(server_context_, sslContextManager()).WillByDefault(ReturnRef(ssl_context_manager_));
 
     ON_CALL(*this, clusterFromProto_(_, _, _))
-        .WillByDefault(Invoke(
+        .WillByDefault(
             [&](const envoy::config::cluster::v3::Cluster& cluster,
                 Outlier::EventLoggerSharedPtr outlier_event_logger,
                 bool added_via_api) -> std::pair<ClusterSharedPtr, ThreadAwareLoadBalancer*> {
@@ -82,14 +73,14 @@ public:
                 throw EnvoyException(std::string(result.status().message()));
               }
               return std::make_pair(result->first, result->second.release());
-            }));
+            });
   }
 
   ~TestClusterManagerFactory() override { server_context_.dispatcher_.to_delete_.clear(); }
 
   Http::ConnectionPool::InstancePtr allocateConnPool(
       Event::Dispatcher&, HostConstSharedPtr host, ResourcePriority, std::vector<Http::Protocol>&,
-      const absl::optional<envoy::config::core::v3::AlternateProtocolsCacheOptions>&
+      const std::optional<envoy::config::core::v3::AlternateProtocolsCacheOptions>&
           alternate_protocol_options,
       const Network::ConnectionSocket::OptionsSharedPtr& options,
       const Network::TransportSocketOptionsConstSharedPtr& transport_socket_options, TimeSource&,
@@ -105,7 +96,7 @@ public:
                       const Network::ConnectionSocket::OptionsSharedPtr&,
                       Network::TransportSocketOptionsConstSharedPtr,
                       Upstream::ClusterConnectivityState&,
-                      absl::optional<std::chrono::milliseconds>) override {
+                      std::optional<std::chrono::milliseconds>) override {
     return Tcp::ConnectionPool::InstancePtr{allocateTcpConnPool_(host)};
   }
 
@@ -114,6 +105,9 @@ public:
                    Outlier::EventLoggerSharedPtr outlier_event_logger,
                    bool added_via_api) override {
     auto result = clusterFromProto_(cluster, outlier_event_logger, added_via_api);
+    if (result.first == nullptr) {
+      return absl::InvalidArgumentError("Failed to create cluster from proto");
+    }
     return std::make_pair(result.first, ThreadAwareLoadBalancerPtr(result.second));
   }
 
@@ -132,7 +126,7 @@ public:
               (const envoy::config::bootstrap::v3::Bootstrap& bootstrap));
   MOCK_METHOD(Http::ConnectionPool::Instance*, allocateConnPool_,
               (HostConstSharedPtr host,
-               const absl::optional<envoy::config::core::v3::AlternateProtocolsCacheOptions>&
+               const std::optional<envoy::config::core::v3::AlternateProtocolsCacheOptions>&
                    alternate_protocol_options,
                Network::ConnectionSocket::OptionsSharedPtr,
                Network::TransportSocketOptionsConstSharedPtr, ClusterConnectivityState&,
@@ -171,12 +165,31 @@ public:
     return cluster_manager;
   }
 
+  // Access the production manager's owner for test-only decoration. Replace it on the main
+  // server thread before workers start, and keep the original manager alive in the decorator.
+  static Grpc::AsyncClientManagerPtr& grpcAsyncClientManagerForTest(ClusterManagerImpl& manager) {
+    return manager.async_client_manager_;
+  }
+
+  using ClusterData = ClusterManagerImpl::ClusterData;
+  using ClusterMap = ClusterManagerImpl::ClusterMap;
+
+  const ClusterMap& activeClusterData() const { return active_clusters_; }
+  const ClusterMap& warmingClusterData() const { return warming_clusters_; }
+
   std::map<std::string, std::reference_wrapper<Cluster>> activeClusters() {
     std::map<std::string, std::reference_wrapper<Cluster>> clusters;
     for (auto& cluster : active_clusters_) {
       clusters.emplace(cluster.first, *cluster.second->cluster_);
     }
     return clusters;
+  }
+
+  uint64_t activeClusterSerializedConfigHash(const std::string& name) const {
+    return active_clusters_.at(name)->serialized_config_hash_;
+  }
+  void setActiveClusterSerializedConfigHash(const std::string& name, uint64_t hash) {
+    active_clusters_.at(name)->serialized_config_hash_ = hash;
   }
 
   const ClusterInitializationMap& clusterInitializationMap() const {

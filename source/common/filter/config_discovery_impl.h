@@ -10,15 +10,17 @@
 #include "envoy/protobuf/message_validator.h"
 #include "envoy/server/admin.h"
 #include "envoy/server/factory_context.h"
+#include "envoy/server/filter_config.h"
 #include "envoy/singleton/instance.h"
 #include "envoy/stats/scope.h"
 #include "envoy/stats/stats_macros.h"
 
 #include "source/common/common/assert.h"
-#include "source/common/config/subscription_base.h"
+#include "source/common/config/resource_type_helper.h"
 #include "source/common/config/utility.h"
 #include "source/common/init/manager_impl.h"
 #include "source/common/init/target_impl.h"
+#include "source/common/runtime/runtime_features.h"
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -36,6 +38,12 @@ using FilterConfigSubscriptionSharedPtr = std::shared_ptr<FilterConfigSubscripti
  **/
 class DynamicFilterConfigProviderImplBase : public Config::DynamicExtensionConfigProviderBase {
 public:
+  // Construct the factory on the main thread and return a callback to publish it once.
+  // A null resource selects this provider's default configuration, if any.
+  using PreparedConfigUpdate = std::function<void(Config::ConfigAppliedCb)>;
+  virtual absl::StatusOr<PreparedConfigUpdate>
+  prepareConfigUpdate(const Protobuf::Message* resource) PURE;
+
   DynamicFilterConfigProviderImplBase(FilterConfigSubscriptionSharedPtr& subscription,
                                       const absl::flat_hash_set<std::string>& require_type_urls,
                                       bool last_filter_in_filter_chain,
@@ -59,6 +67,8 @@ private:
   Init::TargetImpl init_target_;
 
 protected:
+  absl::Status applyConfigUpdate(const Protobuf::Message* resource,
+                                 Config::ConfigAppliedCb applied);
   const bool last_filter_in_filter_chain_;
   const std::string filter_chain_type_;
 };
@@ -106,30 +116,19 @@ public:
     }
     return {};
   }
-
   // Config::DynamicExtensionConfigProviderBase
   absl::Status onConfigUpdate(const Protobuf::Message& message, const std::string&,
                               Config::ConfigAppliedCb applied_on_all_threads) override {
-    const absl::StatusOr<FactoryCb> config_or_error = instantiateFilterFactory(message);
-    RETURN_IF_NOT_OK_REF(config_or_error.status());
-    update(std::move(config_or_error.value()), applied_on_all_threads);
-    return absl::OkStatus();
+    return applyConfigUpdate(&message, std::move(applied_on_all_threads));
   }
 
   absl::Status onConfigRemoved(Config::ConfigAppliedCb applied_on_all_threads) override {
-    absl::optional<FactoryCb> cb;
-    if (default_configuration_) {
-      auto cb_or_error = instantiateFilterFactory(*default_configuration_);
-      RETURN_IF_NOT_OK_REF(cb_or_error.status());
-      cb = std::move(cb_or_error.value());
-    }
-    update(cb, applied_on_all_threads);
-    return absl::OkStatus();
+    return applyConfigUpdate(nullptr, std::move(applied_on_all_threads));
   }
 
   absl::Status applyDefaultConfiguration() override {
     if (default_configuration_) {
-      return onConfigUpdate(*default_configuration_, "", nullptr);
+      return applyConfigUpdate(nullptr, nullptr);
     }
     return absl::OkStatus();
   }
@@ -142,10 +141,24 @@ protected:
   const Network::ListenerFilterMatcherSharedPtr listener_filter_matcher_;
 
 private:
+  absl::StatusOr<PreparedConfigUpdate>
+  prepareConfigUpdate(const Protobuf::Message* resource) override {
+    std::optional<FactoryCb> factory;
+    if (resource != nullptr || default_configuration_) {
+      auto result =
+          instantiateFilterFactory(resource != nullptr ? *resource : *default_configuration_);
+      RETURN_IF_NOT_OK_REF(result.status());
+      factory.emplace(std::move(*result));
+    }
+    return [this, factory = std::move(factory)](Config::ConfigAppliedCb applied) mutable {
+      update(std::move(factory), std::move(applied));
+    };
+  }
+
   virtual absl::StatusOr<FactoryCb>
   instantiateFilterFactory(const Protobuf::Message& message) const PURE;
 
-  void update(absl::optional<FactoryCb> config, Config::ConfigAppliedCb applied_on_all_threads) {
+  void update(std::optional<FactoryCb> config, Config::ConfigAppliedCb applied_on_all_threads) {
     // This call must not capture 'this' as it is invoked on all workers asynchronously.
     main_config_->tls_->runOnAllThreads(
         [config](OptRef<ThreadLocalConfig> tls) { tls->config_ = config; },
@@ -161,8 +174,8 @@ private:
   }
 
   struct ThreadLocalConfig : public ThreadLocal::ThreadLocalObject {
-    ThreadLocalConfig() : config_{absl::nullopt} {}
-    absl::optional<FactoryCb> config_{};
+    ThreadLocalConfig() : config_{std::nullopt} {}
+    std::optional<FactoryCb> config_{};
   };
 
   // Currently applied configuration to ensure that the main thread deletes the last reference to
@@ -173,7 +186,7 @@ private:
         : tls_(std::make_unique<ThreadLocal::TypedSlot<ThreadLocalConfig>>(tls)) {
       tls_->set([](Event::Dispatcher&) { return std::make_shared<ThreadLocalConfig>(); });
     }
-    absl::optional<FactoryCb> current_config_{absl::nullopt};
+    std::optional<FactoryCb> current_config_{std::nullopt};
     ThreadLocal::TypedSlotPtr<ThreadLocalConfig> tls_;
   };
   const std::string stat_prefix_;
@@ -217,7 +230,8 @@ private:
   instantiateFilterFactory(const Protobuf::Message& message) const override {
     auto* factory = Registry::FactoryRegistry<NeutralHttpFilterConfigFactory>::getFactoryByType(
         message.GetTypeName());
-    return factory->createFilterFactoryFromProto(message, getStatPrefix(), factory_context_);
+    return Server::Configuration::createHttpFilterFactory(*factory, message, getStatPrefix(),
+                                                          factory_context_);
   }
 
   Server::Configuration::ServerFactoryContext& server_context_;
@@ -418,17 +432,16 @@ struct ExtensionConfigDiscoveryStats {
  * Subscriptions are shared between the filter config providers. The filter config providers are
  * notified when a new config is accepted.
  */
-class FilterConfigSubscription
-    : Config::SubscriptionBase<envoy::config::core::v3::TypedExtensionConfig>,
-      Logger::Loggable<Logger::Id::filter>,
-      public std::enable_shared_from_this<FilterConfigSubscription> {
+class FilterConfigSubscription : public Config::SubscriptionCallbacks,
+                                 Logger::Loggable<Logger::Id::filter>,
+                                 public std::enable_shared_from_this<FilterConfigSubscription> {
 public:
   static absl::StatusOr<std::unique_ptr<FilterConfigSubscription>>
   create(const envoy::config::core::v3::ConfigSource& config_source,
          const std::string& filter_config_name,
          Server::Configuration::ServerFactoryContext& factory_context,
          Upstream::ClusterManager& cluster_manager, const std::string& stat_prefix,
-         FilterConfigProviderManagerImplBase& filter_config_provider_manager,
+         std::shared_ptr<FilterConfigProviderManagerImplBase> filter_config_provider_manager,
          const std::string& subscription_id);
   ~FilterConfigSubscription() override;
 
@@ -443,13 +456,13 @@ public:
   void incrementConflictCounter();
 
 protected:
-  FilterConfigSubscription(const envoy::config::core::v3::ConfigSource& config_source,
-                           const std::string& filter_config_name,
-                           Server::Configuration::ServerFactoryContext& factory_context,
-                           Upstream::ClusterManager& cluster_manager,
-                           const std::string& stat_prefix,
-                           FilterConfigProviderManagerImplBase& filter_config_provider_manager,
-                           const std::string& subscription_id, absl::Status& creation_status);
+  FilterConfigSubscription(
+      const envoy::config::core::v3::ConfigSource& config_source,
+      const std::string& filter_config_name,
+      Server::Configuration::ServerFactoryContext& factory_context,
+      Upstream::ClusterManager& cluster_manager, const std::string& stat_prefix,
+      std::shared_ptr<FilterConfigProviderManagerImplBase> filter_config_provider_manager,
+      const std::string& subscription_id, absl::Status& creation_status);
 
 private:
   struct ConfigVersion {
@@ -462,11 +475,12 @@ private:
     uint64_t config_hash_{0ul};
     const SystemTime updated_;
   };
-  // Using a heap allocated record because updates are completed by all workers asynchronously.
   using ConfigVersionSharedPtr = std::shared_ptr<ConfigVersion>;
   using ConfigVersionConstSharedPtr = std::shared_ptr<const ConfigVersion>;
 
   void start();
+  void markInitReady();
+  absl::Status applyConfig(ConfigVersionSharedPtr&& next);
 
   // Config::SubscriptionCallbacks
   absl::Status onConfigUpdate(const std::vector<Config::DecodedResourceRef>& resources,
@@ -483,16 +497,21 @@ private:
   Server::Configuration::ServerFactoryContext& factory_context_;
 
   Init::SharedTargetImpl init_target_;
+  const Config::ResourceTypeHelper<envoy::config::core::v3::TypedExtensionConfig>
+      resource_type_helper_;
+
   bool started_{false};
 
   Stats::ScopeSharedPtr scope_;
   ExtensionConfigDiscoveryStats stats_;
 
   // FilterConfigProviderManagerImplBase maintains active subscriptions in a map.
-  FilterConfigProviderManagerImplBase& filter_config_provider_manager_;
+  std::shared_ptr<FilterConfigProviderManagerImplBase> filter_config_provider_manager_;
   const std::string subscription_id_;
   absl::flat_hash_set<DynamicFilterConfigProviderImplBase*> filter_config_providers_;
   friend class DynamicFilterConfigProviderImplBase;
+
+  std::unique_ptr<Cleanup> ecds_name_reservation_;
 
   // This must be the last since its destructor may call out to stats to report
   // on draining requests.
@@ -520,7 +539,9 @@ private:
 /**
  * Base class for a FilterConfigProviderManager.
  */
-class FilterConfigProviderManagerImplBase : Logger::Loggable<Logger::Id::filter> {
+class FilterConfigProviderManagerImplBase
+    : public std::enable_shared_from_this<FilterConfigProviderManagerImplBase>,
+      Logger::Loggable<Logger::Id::filter> {
 public:
   virtual ~FilterConfigProviderManagerImplBase() = default;
 
@@ -579,12 +600,18 @@ public:
       Server::Configuration::ServerFactoryContext& server_context, FactoryCtx& factory_context,
       Upstream::ClusterManager& cluster_manager, bool last_filter_in_filter_chain,
       const std::string& filter_chain_type,
-      const Network::ListenerFilterMatcherSharedPtr& listener_filter_matcher) override {
-    std::string subscription_stat_prefix;
-    absl::string_view provider_stat_prefix;
-    subscription_stat_prefix =
+      const Network::ListenerFilterMatcherSharedPtr& listener_filter_matcher,
+      absl::string_view stat_prefix) override {
+    const std::string subscription_stat_prefix =
         absl::StrCat("extension_config_discovery.", statPrefix(), filter_config_name, ".");
-    provider_stat_prefix = subscription_stat_prefix;
+    // The subscription always uses the ECDS stats prefix. The filter factory uses the stats
+    // prefix of the parent so that the filter emits the same stats as a statically configured
+    // one.
+    const absl::string_view provider_stat_prefix =
+        Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.ecds_filter_use_parent_stats_prefix")
+            ? stat_prefix
+            : absl::string_view(subscription_stat_prefix);
 
     auto subscription = THROW_OR_RETURN_VALUE(
         getSubscription(config_source.config_source(), filter_config_name, server_context,

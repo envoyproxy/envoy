@@ -6,7 +6,6 @@ import json
 import os
 import pathlib
 import sys
-import tarfile
 import urllib.parse
 from collections import defaultdict, namedtuple
 
@@ -104,16 +103,22 @@ def csv_row(dep):
     return [dep.name, dep.version, dep.release_date, dep.cpe, dep.license]
 
 
-def filter_output(tarinfo):
-    return (
-        None if (lambda n: n == "external" or n.startswith("external/") or n.startswith("tools"))(
-            tarinfo.name.lstrip("./")) else tarinfo)
+# These have metadata to satisfy workspace
+EXCLUDED_DEPS = (
+    "antlr4-cpp-runtime",
+    "buildtools",
+    "com_github_chrusty_protoc_gen_jsonschema",
+    "fips_cmake_linux_aarch64",
+    "fips_cmake_linux_x86_64",
+    "fips_go_linux_amd64",
+    "fips_go_linux_arm64",
+    "fips_ninja",
+    "rules_ruby")
 
 
 def main():
     repository_locations = json.loads(pathlib.Path(sys.argv[1]).read_text())
-    output_filename = sys.argv[2]
-    generated_rst_dir = os.path.dirname(output_filename)
+    generated_rst_dir = sys.argv[2]
     security_rst_root = os.path.join(generated_rst_dir, "intro/arch_overview/security")
 
     pathlib.Path(security_rst_root).mkdir(parents=True, exist_ok=True)
@@ -122,11 +127,17 @@ def main():
     use_categories = defaultdict(lambda: defaultdict(list))
     # Bin rendered dependencies into per-use category lists.
     for k, v in repository_locations.items():
+        if k in EXCLUDED_DEPS:
+            continue
         cpe = v.get('cpe', '')
         if cpe == 'N/A':
             cpe = ''
         if cpe:
             cpe = rst_link(cpe, nist_cpe_url(cpe))
+        if not v.get("project_name"):
+            raise Exception(f"Missing project_name: {k} {v}")
+        if not v.get("version"):
+            raise Exception(f"Missing version info: {k} {v}")
         project_name = v['project_name']
         project_url = v['project_url']
         name = rst_link(project_name, project_url)
@@ -138,7 +149,7 @@ def main():
             if license_url:
                 license = rst_link(license, license_url)
         dep = Dep(name, project_name.lower(), version, cpe, release_date, license)
-        for category in v['use_category']:
+        for category in v.get('use_category', []):
             for ext in v.get('extensions', ['core']):
                 use_categories[category][ext].append(dep)
 
@@ -156,10 +167,6 @@ def main():
                                  [2, 1, 1, 2, 1],
                                  [csv_row(dep) for dep in sorted(deps, key=lambda d: d.sort_name)])
         output_path.write_text(content)
-
-    with tarfile.open(output_filename, "w:gz") as tar:
-
-        tar.add(generated_rst_dir, arcname=".", filter=filter_output)
 
 
 if __name__ == '__main__':

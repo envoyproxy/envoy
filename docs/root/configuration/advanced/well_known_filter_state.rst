@@ -15,8 +15,10 @@ The following lists the filter state object keys used by the Envoy extensions to
   Accepts a comma-separated list of protocols as a constructor, e.g. "h2,http/1.1".
 
 ``envoy.network.upstream_subject_alt_names``
-  Enables additional verification of the upstream peer certificate SAN names. Accepts a comma-separated list of SAN
-  names as a constructor.
+  Enables additional verification of the upstream peer certificate SAN names. Both the
+  :ref:`default certificate validator <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.CertificateValidationContext>`
+  and the :ref:`SPIFFE certificate validator <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.SPIFFECertValidatorConfig>`
+  support this. Accepts a comma-separated list of SAN names as a constructor.
 
 ``envoy.tcp_proxy.cluster``
   :ref:`TCP proxy <config_network_filters_tcp_proxy>` dynamic cluster name selection on a per-connection basis. Accepts
@@ -73,7 +75,8 @@ The following lists the filter state object keys used by the Envoy extensions to
 ``envoy.tcp_proxy.per_connection_idle_timeout_ms``
   :ref:`TCP proxy idle timeout duration
   <envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.idle_timeout>` override on a per-connection
-  basis. Accepts a count of milliseconds number string as a constructor.
+  basis. Accepts a count of milliseconds number string as a constructor. A value of ``0`` disables
+  the idle timeout for the connection.
 
 ``envoy.ratelimit.hits_addend``
   :ref:`Rate Limit Hits Addend
@@ -95,12 +98,66 @@ The following lists the filter state object keys used by the Envoy extensions to
   * ``anon_tor``: TOR exit node check result (``true`` or ``false``);
   * ``anon_proxy``: public proxy check result (``true`` or ``false``);
   * ``isp``: ISP name;
-  * ``apple_private_relay``: iCloud Private Relay check result (``true`` or ``false``).
+  * ``apple_private_relay``: iCloud Private Relay check result (``true`` or ``false``);
+  * ``city_geoname_id``: GeoNames ID of the city;
+  * ``latitude``: approximate WGS84 latitude (4 decimal places);
+  * ``longitude``: approximate WGS84 longitude (4 decimal places);
+  * ``time_zone``: IANA time zone (e.g. ``Europe/London``);
+  * ``postal_code``: postal code;
+  * ``region_name``: English name of the region;
+  * ``region_geoname_id``: GeoNames ID of the region;
+  * ``subregion_geoname_id``: GeoNames ID of the subregion;
+  * ``country_geoname_id``: GeoNames ID of the country;
+  * ``continent_geoname_id``: GeoNames ID of the continent;
+  * ``metro_code``: metro/DMA code (US only);
+  * ``country_name``: English name of the country.
 
 ``envoy.filters.http.mcp.request``
   :ref:`MCP filter <config_http_filters_mcp>` stores parsed MCP (Model Context Protocol) JSON-RPC
   request attributes when ``request_storage_mode`` is set to ``FILTER_STATE`` or
   ``DYNAMIC_METADATA_AND_FILTER_STATE``. The object stores extracted fields from the parsed request.
+
+``envoy.ai.llm_protocol.request``
+  Names the request's wire API to the :ref:`AI Protocol Manager <config_http_filters_ai_protocol_manager>`,
+  ahead of the route's declaration. Accepts an :ref:`LLMProtocol <envoy_v3_api_enum_type.ai.v3.LLMProtocol>`
+  enum-value name as a constructor, e.g. "ANTHROPIC_MESSAGES". Supports field access with
+  ``llm_protocol``.
+
+``envoy.ai.model.request``
+  The model the request names, as the :ref:`request info AI filter
+  <envoy_v3_api_msg_extensions.http.ai_filters.request_info.v3.RequestInfo>` read it from the
+  payload or, when the request's binding carries it there, the request path. Accepts a non-empty
+  model name as a constructor, e.g. "gpt-4o".
+
+``envoy.ai.llm_protocol.response``
+  Names the backend's wire API to the :ref:`transcoder AI filter
+  <config_http_ai_filters_transcoder_instructions>` and to response token-usage
+  extraction, ahead of the route's ``response`` declaration. Accepts an :ref:`LLMProtocol
+  <envoy_v3_api_enum_type.ai.v3.LLMProtocol>` enum-value name as a constructor, e.g.
+  "GEMINI_GENERATE_CONTENT". Supports field access with ``llm_protocol``.
+
+``envoy.ai.binding.request``
+  The :ref:`binding <config_http_ai_filters_transcoder_instructions>` the
+  client's request arrived in, resolved once by the :ref:`AI Protocol Manager
+  <config_http_filters_ai_protocol_manager>` and shared with every AI filter (including
+  ``schema_validation``, ``request_info``, and the transcoder's ``TO_IR`` leg). Accepts a URI
+  pattern (``/...``) or an :ref:`LLMBinding <envoy_v3_api_msg_type.ai.v3.LLMBinding>` in JSON
+  (``{...}``) as a constructor.
+
+``envoy.ai.binding.response``
+  The :ref:`binding <config_http_ai_filters_transcoder_instructions>` the
+  backend expects, which the transcoder's ``FROM_IR`` leg renders into the request's ``:path``
+  and applies to its body. Accepts a URI pattern or an :ref:`LLMBinding
+  <envoy_v3_api_msg_type.ai.v3.LLMBinding>` in JSON as a constructor.
+
+``envoy.ai.binding.read``
+  What the transcoder's ``TO_IR`` leg read from the client's path, set once per stream. Supports
+  field access with ``model`` and the names of the path's other variables, e.g. ``location``.
+
+``envoy.ai.model.resolved``
+  The model the transcoder sends upstream in place of the one the request names, in the body and
+  in the rendered path alike. Accepts a non-empty model name as a constructor, e.g.
+  "gemini-2.5-flash".
 
 ``envoy.network.network_namespace``
   Contains the value of the downstream connection's Linux network namespace if it differs from the default.
@@ -136,13 +193,13 @@ configuration with a :ref:`factory lookup key
 
   Example configuration:
 
-  .. code-block:: yaml
-
-    object_key: my.custom.key
-    factory_key: envoy.string
-    format_string:
-      text_format_source:
-        inline_string: "my-value"
+  .. yamlinclude:: _include/well-known-filter-state-factories.yaml
+      :path:
+         static_resources.listeners[name=listener_0]
+         filter_chains[0]
+         filters[name=envoy.filters.network.http_connection_manager]
+         typed_config.http_filters[name=envoy.filters.http.set_filter_state]
+         typed_config.on_request_headers[object_key=my.custom.key]
 
   This creates a filter state entry named ``my.custom.key`` containing the string ``my-value``.
   The value can be accessed in access logs using ``%FILTER_STATE(my.custom.key)%``.
@@ -151,6 +208,22 @@ configuration with a :ref:`factory lookup key
   Same as ``envoy.string`` but supports connection pool hashing when :ref:`shared with the upstream
   <arch_overview_advanced_filter_state_sharing>`. Please use with care as it can lead to significant
   increase in the number of upstream connections when used with HTTP upstreams.
+
+``envoy.bool``
+  A generic boolean object factory for creating filter state entries with boolean values.
+  Accepts the following case-insensitive values: ``true``, ``t``, ``yes``, ``y``, ``1`` for true;
+  ``false``, ``f``, ``no``, ``n``, ``0`` for false. Invalid values are rejected and do not create
+  a filter state object.
+
+  Example configuration:
+
+  .. yamlinclude:: _include/well-known-filter-state-factories.yaml
+      :path:
+         static_resources.listeners[name=listener_0]
+         filter_chains[0]
+         filters[name=envoy.filters.network.http_connection_manager]
+         typed_config.http_filters[name=envoy.filters.http.set_filter_state]
+         typed_config.on_request_headers[object_key=my.custom.gate]
 
 ``envoy.network.ip``
   A factory to create IP addresses from ``IPv4`` and ``IPv6`` address strings.

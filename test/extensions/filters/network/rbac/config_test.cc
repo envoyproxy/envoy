@@ -5,6 +5,7 @@
 #include "source/extensions/filters/network/rbac/config.h"
 #include "source/extensions/filters/network/rbac/rbac_filter.h"
 
+#include "test/extensions/filters/common/rbac/extension_input.h"
 #include "test/mocks/server/factory_context.h"
 
 #include "fmt/printf.h"
@@ -13,6 +14,7 @@
 #include "xds/type/matcher/v3/matcher.pb.h"
 
 using testing::_;
+using testing::HasSubstr;
 using testing::NiceMock;
 
 namespace Envoy {
@@ -22,7 +24,7 @@ namespace RBACFilter {
 namespace {
 
 const std::string header = R"EOF(
-{ "header": {"name": "key", "exact_match": "value"} }
+{ "header": {"name": "key", "string_match": { "exact": "value" }} }
 )EOF";
 
 constexpr absl::string_view header_key = "key";
@@ -49,13 +51,15 @@ private:
 
     NiceMock<Server::Configuration::MockFactoryContext> context;
     RoleBasedAccessControlNetworkFilterConfigFactory factory;
-    EXPECT_THROW(factory.createFilterFactoryFromProto(config, context).IgnoreError(),
-                 Envoy::EnvoyException);
+    auto rules_result = factory.createFilterFactoryFromProto(config, context);
+    EXPECT_FALSE(rules_result.ok());
+    EXPECT_THAT(rules_result.status().message(), HasSubstr("Found header"));
 
     config.clear_rules();
     (*config.mutable_shadow_rules()->mutable_policies())["foo"] = policy_proto;
-    EXPECT_THROW(factory.createFilterFactoryFromProto(config, context).IgnoreError(),
-                 Envoy::EnvoyException);
+    auto shadow_rules_result = factory.createFilterFactoryFromProto(config, context);
+    EXPECT_FALSE(shadow_rules_result.ok());
+    EXPECT_THAT(shadow_rules_result.status().message(), HasSubstr("Found header"));
   }
 
   void checkMatcher(const std::string& matcher_yaml) {
@@ -69,14 +73,14 @@ private:
     Stats::IsolatedStoreImpl store;
     NiceMock<Server::Configuration::MockServerFactoryContext> context;
     EXPECT_THROW(
-        std::make_shared<RoleBasedAccessControlFilterConfig>(
+        std::ignore = std::make_shared<RoleBasedAccessControlFilterConfig>(
             config, *store.rootScope(), context, ProtobufMessage::getStrictValidationVisitor()),
         Envoy::EnvoyException);
 
     config.clear_matcher();
     *config.mutable_shadow_matcher() = matcher_proto;
     EXPECT_THROW(
-        std::make_shared<RoleBasedAccessControlFilterConfig>(
+        std::ignore = std::make_shared<RoleBasedAccessControlFilterConfig>(
             config, *store.rootScope(), context, ProtobufMessage::getStrictValidationVisitor()),
         Envoy::EnvoyException);
   }
@@ -106,7 +110,7 @@ TEST_F(RoleBasedAccessControlNetworkFilterConfigFactoryTest, ValidMatcherProto) 
   xds::type::matcher::v3::Matcher matcher;
   auto matcher_action = matcher.mutable_on_no_match()->mutable_action();
   matcher_action->set_name("action");
-  matcher_action->mutable_typed_config()->PackFrom(action);
+  std::ignore = matcher_action->mutable_typed_config()->PackFrom(action);
   envoy::extensions::filters::network::rbac::v3::RBAC config;
   config.set_stat_prefix("stats");
   *config.mutable_matcher() = matcher;
@@ -121,8 +125,10 @@ TEST_F(RoleBasedAccessControlNetworkFilterConfigFactoryTest, ValidMatcherProto) 
 
 TEST_F(RoleBasedAccessControlNetworkFilterConfigFactoryTest, EmptyProto) {
   RoleBasedAccessControlNetworkFilterConfigFactory factory;
-  EXPECT_NE(nullptr, dynamic_cast<envoy::extensions::filters::network::rbac::v3::RBAC*>(
-                         factory.createEmptyConfigProto().get()));
+  EXPECT_NE(
+      nullptr,
+      Envoy::Protobuf::DynamicCastMessage<envoy::extensions::filters::network::rbac::v3::RBAC>(
+          factory.createEmptyConfigProto().get()));
 }
 
 TEST_F(RoleBasedAccessControlNetworkFilterConfigFactoryTest, InvalidPermission) {
@@ -221,6 +227,31 @@ matcher_tree:
             name: deny
 )EOF",
                               header_key, header_value));
+}
+
+TEST_F(RoleBasedAccessControlNetworkFilterConfigFactoryTest, ExtensionInput) {
+  envoy::extensions::filters::network::rbac::v3::RBAC config{};
+  config.set_stat_prefix("test");
+  *config.mutable_matcher() = Filters::Common::RBAC::extensionInputMatcher("foo");
+
+  Stats::IsolatedStoreImpl store;
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  {
+    Filters::Common::RBAC::TestExtensionInputFactory input_factory(
+        Envoy::Matcher::DataInputStage::RequestHeaders);
+    EXPECT_THROW_WITH_REGEX(
+        std::ignore = std::make_shared<RoleBasedAccessControlFilterConfig>(
+            config, *store.rootScope(), context, ProtobufMessage::getStrictValidationVisitor()),
+        Envoy::EnvoyException,
+        "RBAC network filter cannot match 'type.googleapis.com/google.protobuf.StringValue'");
+  }
+  {
+    Filters::Common::RBAC::TestExtensionInputFactory input_factory(
+        Envoy::Matcher::DataInputStage::Connection);
+    EXPECT_NO_THROW(
+        std::ignore = std::make_shared<RoleBasedAccessControlFilterConfig>(
+            config, *store.rootScope(), context, ProtobufMessage::getStrictValidationVisitor()));
+  }
 }
 
 } // namespace RBACFilter

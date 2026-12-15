@@ -2,6 +2,7 @@
 #include <memory>
 #include <string>
 
+#include "envoy/common/logger.h"
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/config/core/v3/base.pb.validate.h"
 #include "envoy/extensions/common/aws/v3/credential_provider.pb.h"
@@ -18,6 +19,7 @@
 #include "test/mocks/upstream/cluster_manager.h"
 #include "test/test_common/environment.h"
 #include "test/test_common/simulated_time_system.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
 
 #include "gtest/gtest.h"
@@ -26,10 +28,12 @@
 // Please see iam_roles_anywhere_test_generator.py in this directory to replicate these test cases
 
 using Envoy::Extensions::Common::Aws::MetadataFetcherPtr;
+using ::Envoy::StatusHelpers::HasStatusMessage;
+using ::Envoy::StatusHelpers::IsOk;
 using testing::Eq;
-using testing::InvokeWithoutArgs;
 using testing::MockFunction;
 using testing::NiceMock;
+using ::testing::Not;
 using testing::Return;
 using testing::ReturnRef;
 
@@ -200,7 +204,7 @@ public:
 
     DataSourceOptRef cert_chain_opt;
 
-    if (chain != "") {
+    if (!chain.empty()) {
       auto chain_env = std::string("CHAIN");
       TestEnvironment::setEnvVar(chain_env, chain, 1);
       yaml = fmt::format(R"EOF(
@@ -252,16 +256,15 @@ public:
 
   Event::DispatcherPtr setupDispatcher() {
     auto dispatcher = std::make_unique<Event::MockDispatcher>();
-    EXPECT_CALL(*dispatcher, createFilesystemWatcher_()).WillRepeatedly(InvokeWithoutArgs([this] {
+    EXPECT_CALL(*dispatcher, createFilesystemWatcher_()).WillRepeatedly([this] {
       Filesystem::MockWatcher* mock_watcher = new Filesystem::MockWatcher();
       EXPECT_CALL(*mock_watcher, addWatch(_, Filesystem::Watcher::Events::Modified, _))
-          .WillRepeatedly(
-              Invoke([this](absl::string_view, uint32_t, Filesystem::Watcher::OnChangedCb cb) {
-                watch_cbs_.push_back(cb);
-                return absl::OkStatus();
-              }));
+          .WillRepeatedly([this](absl::string_view, uint32_t, Filesystem::Watcher::OnChangedCb cb) {
+            watch_cbs_.push_back(cb);
+            return absl::OkStatus();
+          });
       return mock_watcher;
-    }));
+    });
 
     return dispatcher;
   }
@@ -270,9 +273,9 @@ public:
                       Http::RequestMessage& message) {
 
     EXPECT_CALL(*raw_metadata_fetcher_, fetch(messageMatches(message), _, _))
-        .WillRepeatedly(Invoke([this, status_code, document = std::move(document)](
-                                   Http::RequestMessage&, Tracing::Span&,
-                                   MetadataFetcher::MetadataReceiver& receiver) {
+        .WillRepeatedly([this, status_code, document = std::move(document)](
+                            Http::RequestMessage&, Tracing::Span&,
+                            MetadataFetcher::MetadataReceiver& receiver) {
           if (status_code == enumToInt(Http::Code::OK) ||
               status_code == enumToInt(Http::Code::Created)) {
             if (!document.empty()) {
@@ -290,7 +293,7 @@ public:
                 .WillRepeatedly(testing::Return("Network"));
             receiver.onMetadataError(MetadataFetcher::MetadataReceiver::Failure::Network);
           }
-        }));
+        });
   }
 
   Http::TestRequestHeaderMapImpl rsa_headers_nochain_{
@@ -1205,7 +1208,7 @@ public:
 };
 
 TEST_F(IamRolesAnywhereCredentialsProviderBasicTests, SignEmptyPayload) {
-  Envoy::Logger::Registry::setLogLevel(spdlog::level::debug);
+  Envoy::Logger::Registry::setLogLevel(Logger::Levels::debug);
 
   auto mock_credentials_provider = std::make_shared<MockX509CredentialsProvider>();
 
@@ -1226,11 +1229,11 @@ TEST_F(IamRolesAnywhereCredentialsProviderBasicTests, SignEmptyPayload) {
   headers.addCopy(Http::LowerCaseString("host"), "www.example.com");
   status = roles_anywhere_signer->signEmptyPayload(headers, "ap-southeast-2");
   // Will fail because credentials are invalid
-  EXPECT_FALSE(status.ok());
+  EXPECT_THAT(status, Not(IsOk()));
 }
 
 TEST_F(IamRolesAnywhereCredentialsProviderBasicTests, SignUnsignedPayload) {
-  Envoy::Logger::Registry::setLogLevel(spdlog::level::debug);
+  Envoy::Logger::Registry::setLogLevel(Logger::Levels::debug);
 
   auto mock_credentials_provider = std::make_shared<MockX509CredentialsProvider>();
   X509Credentials creds =
@@ -1250,7 +1253,7 @@ TEST_F(IamRolesAnywhereCredentialsProviderBasicTests, SignUnsignedPayload) {
   headers.addCopy(Http::LowerCaseString("host"), "www.example.com");
   status = roles_anywhere_signer->signUnsignedPayload(headers, "ap-southeast-2");
   // Will fail because credentials are invalid
-  EXPECT_FALSE(status.ok());
+  EXPECT_THAT(status, Not(IsOk()));
   mock_credentials_provider.reset();
 }
 
@@ -1273,8 +1276,7 @@ TEST_F(IamRolesAnywhereCredentialsProviderBasicTests, NoMethod) {
   headers.setPath("/");
   headers.addCopy(Http::LowerCaseString("host"), "www.example.com");
   status = roles_anywhere_signer->signUnsignedPayload(headers, "ap-southeast-2");
-  EXPECT_FALSE(status.ok());
-  EXPECT_EQ(status.message(), "Message is missing :method header");
+  EXPECT_THAT(status, HasStatusMessage("Message is missing :method header"));
 }
 
 TEST_F(IamRolesAnywhereCredentialsProviderBasicTests, NoPath) {
@@ -1296,8 +1298,7 @@ TEST_F(IamRolesAnywhereCredentialsProviderBasicTests, NoPath) {
   headers.setMethod("GET");
   headers.addCopy(Http::LowerCaseString("host"), "www.example.com");
   status = roles_anywhere_signer->signUnsignedPayload(headers, "ap-southeast-2");
-  EXPECT_FALSE(status.ok());
-  EXPECT_EQ(status.message(), "Message is missing :path header");
+  EXPECT_THAT(status, HasStatusMessage("Message is missing :path header"));
 }
 
 TEST_F(IamRolesAnywhereCredentialsProviderBasicTests, NoCredentials) {
@@ -1318,9 +1319,8 @@ TEST_F(IamRolesAnywhereCredentialsProviderBasicTests, NoCredentials) {
   headers.setPath("/");
   headers.addCopy(Http::LowerCaseString("host"), "www.example.com");
   status = roles_anywhere_signer->signEmptyPayload(headers, "ap-southeast-2");
-  EXPECT_FALSE(status.ok());
-  EXPECT_EQ(status.message(),
-            "Unable to sign IAM Roles Anywhere payload - no x509 credentials found");
+  EXPECT_THAT(status, HasStatusMessage(
+                          "Unable to sign IAM Roles Anywhere payload - no x509 credentials found"));
 }
 
 class ControlledCredentialsProvider : public CredentialsProvider {

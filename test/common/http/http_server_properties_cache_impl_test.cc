@@ -2,11 +2,11 @@
 
 #include "test/mocks/common.h"
 #include "test/mocks/event/mocks.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/simulated_time_system.h"
 
 #include "gtest/gtest.h"
 
-using testing::Invoke;
 using testing::NiceMock;
 
 namespace Envoy {
@@ -14,8 +14,8 @@ namespace Http {
 
 namespace {
 
-static const absl::optional<std::chrono::seconds> kNoTtl = absl::nullopt;
-class HttpServerPropertiesCacheImplTest : public testing::TestWithParam<Envoy::MockKeyValueStore*> {
+static const std::optional<std::chrono::seconds> kNoTtl = std::nullopt;
+class HttpServerPropertiesCacheImplTest : public testing::TestWithParam<bool> {
 public:
   HttpServerPropertiesCacheImplTest()
       : dispatcher_([]() {
@@ -24,26 +24,34 @@ public:
               []() { return std::make_unique<Event::SimulatedTimeSystemHelper>(); });
           return NiceMock<Event::MockDispatcher>();
         }()),
-        store_(GetParam()), expiration1_(dispatcher_.timeSource().monotonicTime() + Seconds(5)),
+        expiration1_(dispatcher_.timeSource().monotonicTime() + Seconds(5)),
         expiration2_(dispatcher_.timeSource().monotonicTime() + Seconds(10)),
         protocol1_(alpn1_, hostname1_, port1_, expiration1_),
         protocol2_(alpn2_, hostname2_, port2_, expiration2_), protocols1_({protocol1_}),
         protocols2_({protocol2_}) {
-    ON_CALL(dispatcher_, approximateMonotonicTime()).WillByDefault(Invoke([this]() {
+    ON_CALL(dispatcher_, approximateMonotonicTime()).WillByDefault([this]() {
       return dispatcher_.timeSource().monotonicTime();
-    }));
+    });
   }
 
   void initialize() {
+    store_ = nullptr;
+    if (GetParam()) {
+      owned_store_ = std::make_unique<NiceMock<MockKeyValueStore>>();
+      store_ = owned_store_.get();
+    } else {
+      owned_store_.reset();
+    }
     protocols_ = std::make_unique<HttpServerPropertiesCacheImpl>(
-        dispatcher_, std::move(suffixes_), std::unique_ptr<KeyValueStore>(store_), max_entries_);
+        dispatcher_, std::move(suffixes_), std::move(owned_store_), max_entries_);
   }
 
   size_t max_entries_ = 10;
 
   NiceMock<Event::MockDispatcher> dispatcher_;
   std::vector<std::string> suffixes_;
-  MockKeyValueStore* store_;
+  MockKeyValueStore* store_{};
+  std::unique_ptr<MockKeyValueStore> owned_store_;
   std::unique_ptr<HttpServerPropertiesCacheImpl> protocols_;
 
   const std::string hostname1_ = "hostname1";
@@ -60,6 +68,15 @@ public:
 
   const MonotonicTime expiration1_;
   const MonotonicTime expiration2_;
+
+  const int64_t expiration1_seconds_ =
+      std::chrono::duration_cast<Seconds>(expiration1_.time_since_epoch()).count();
+  const int64_t expiration2_seconds_ =
+      std::chrono::duration_cast<Seconds>(expiration2_.time_since_epoch()).count();
+  const std::string cached_alpn1_ =
+      absl::StrCat("alpn1=\"hostname1:1\"; ma=", expiration1_seconds_);
+  const std::string cached_alpn2_ =
+      absl::StrCat("alpn2=\"hostname2:2\"; ma=", expiration2_seconds_);
 
   const HttpServerPropertiesCacheImpl::Origin origin1_ = {https_, hostname1_, port1_};
   const HttpServerPropertiesCacheImpl::Origin origin2_ = {https_, hostname2_, port2_};
@@ -87,10 +104,10 @@ TEST_P(HttpServerPropertiesCacheImplTest, SetAlternativesThenSrtt) {
   EXPECT_EQ(0, protocols_->size());
   EXPECT_EQ(std::chrono::microseconds(0), protocols_->getSrtt(origin1_, false));
   EXPECT_CALL_WHEN_STORE_VALID(
-      addOrUpdate("https://hostname1:1", "alpn1=\"hostname1:1\"; ma=5|0|0", kNoTtl));
+      addOrUpdate("https://hostname1:1", absl::StrCat(cached_alpn1_, "|0|0"), kNoTtl));
   protocols_->setAlternatives(origin1_, protocols1_);
   EXPECT_CALL_WHEN_STORE_VALID(
-      addOrUpdate("https://hostname1:1", "alpn1=\"hostname1:1\"; ma=5|5|0", kNoTtl));
+      addOrUpdate("https://hostname1:1", absl::StrCat(cached_alpn1_, "|5|0"), kNoTtl));
   protocols_->setSrtt(origin1_, std::chrono::microseconds(5));
   EXPECT_EQ(1, protocols_->size());
   EXPECT_EQ(std::chrono::microseconds(5), protocols_->getSrtt(origin1_, false));
@@ -104,7 +121,7 @@ TEST_P(HttpServerPropertiesCacheImplTest, SetSrttThenAlternatives) {
   EXPECT_EQ(1, protocols_->size());
   EXPECT_EQ(std::chrono::microseconds(5), protocols_->getSrtt(origin1_, false));
   EXPECT_CALL_WHEN_STORE_VALID(
-      addOrUpdate("https://hostname1:1", "alpn1=\"hostname1:1\"; ma=5|5|0", kNoTtl));
+      addOrUpdate("https://hostname1:1", absl::StrCat(cached_alpn1_, "|5|0"), kNoTtl));
   protocols_->setAlternatives(origin1_, protocols1_);
   EXPECT_EQ(std::chrono::microseconds(5), protocols_->getSrtt(origin1_, false));
 }
@@ -120,7 +137,7 @@ TEST_P(HttpServerPropertiesCacheImplTest, SetConcurrency) {
 TEST_P(HttpServerPropertiesCacheImplTest, FindAlternatives) {
   initialize();
   EXPECT_CALL_WHEN_STORE_VALID(
-      addOrUpdate("https://hostname1:1", "alpn1=\"hostname1:1\"; ma=5|0|0", kNoTtl));
+      addOrUpdate("https://hostname1:1", absl::StrCat(cached_alpn1_, "|0|0"), kNoTtl));
   protocols_->setAlternatives(origin1_, protocols1_);
   OptRef<const std::vector<HttpServerPropertiesCacheImpl::AlternateProtocol>> protocols =
       protocols_->findAlternatives(origin1_);
@@ -131,10 +148,10 @@ TEST_P(HttpServerPropertiesCacheImplTest, FindAlternatives) {
 TEST_P(HttpServerPropertiesCacheImplTest, FindAlternativesAfterReplacement) {
   initialize();
   EXPECT_CALL_WHEN_STORE_VALID(
-      addOrUpdate("https://hostname1:1", "alpn1=\"hostname1:1\"; ma=5|0|0", kNoTtl));
+      addOrUpdate("https://hostname1:1", absl::StrCat(cached_alpn1_, "|0|0"), kNoTtl));
   protocols_->setAlternatives(origin1_, protocols1_);
   EXPECT_CALL_WHEN_STORE_VALID(
-      addOrUpdate("https://hostname1:1", "alpn2=\"hostname2:2\"; ma=10|0|0", kNoTtl));
+      addOrUpdate("https://hostname1:1", absl::StrCat(cached_alpn2_, "|0|0"), kNoTtl));
   protocols_->setAlternatives(origin1_, protocols2_);
   OptRef<const std::vector<HttpServerPropertiesCacheImpl::AlternateProtocol>> protocols =
       protocols_->findAlternatives(origin1_);
@@ -146,10 +163,10 @@ TEST_P(HttpServerPropertiesCacheImplTest, FindAlternativesAfterReplacement) {
 TEST_P(HttpServerPropertiesCacheImplTest, FindAlternativesForMultipleOrigins) {
   initialize();
   EXPECT_CALL_WHEN_STORE_VALID(
-      addOrUpdate("https://hostname1:1", "alpn1=\"hostname1:1\"; ma=5|0|0", kNoTtl));
+      addOrUpdate("https://hostname1:1", absl::StrCat(cached_alpn1_, "|0|0"), kNoTtl));
   protocols_->setAlternatives(origin1_, protocols1_);
   EXPECT_CALL_WHEN_STORE_VALID(
-      addOrUpdate("https://hostname2:2", "alpn2=\"hostname2:2\"; ma=10|0|0", kNoTtl));
+      addOrUpdate("https://hostname2:2", absl::StrCat(cached_alpn2_, "|0|0"), kNoTtl));
   protocols_->setAlternatives(origin2_, protocols2_);
   OptRef<const std::vector<HttpServerPropertiesCacheImpl::AlternateProtocol>> protocols =
       protocols_->findAlternatives(origin1_);
@@ -163,7 +180,7 @@ TEST_P(HttpServerPropertiesCacheImplTest, FindAlternativesForMultipleOrigins) {
 TEST_P(HttpServerPropertiesCacheImplTest, FindAlternativesAfterExpiration) {
   initialize();
   EXPECT_CALL_WHEN_STORE_VALID(
-      addOrUpdate("https://hostname1:1", "alpn1=\"hostname1:1\"; ma=5|0|0", kNoTtl));
+      addOrUpdate("https://hostname1:1", absl::StrCat(cached_alpn1_, "|0|0"), kNoTtl));
   protocols_->setAlternatives(origin1_, protocols1_);
   dispatcher_.globalTimeSystem().advanceTimeWait(Seconds(6));
   EXPECT_CALL_WHEN_STORE_VALID(remove("https://hostname1:1"));
@@ -175,14 +192,13 @@ TEST_P(HttpServerPropertiesCacheImplTest, FindAlternativesAfterExpiration) {
 
 TEST_P(HttpServerPropertiesCacheImplTest, FindAlternativesAfterPartialExpiration) {
   initialize();
-  EXPECT_CALL_WHEN_STORE_VALID(
-      addOrUpdate("https://hostname1:1",
-                  "alpn1=\"hostname1:1\"; ma=5,alpn2=\"hostname2:2\"; ma=10|0|0", kNoTtl));
+  EXPECT_CALL_WHEN_STORE_VALID(addOrUpdate(
+      "https://hostname1:1", absl::StrCat(cached_alpn1_, ",", cached_alpn2_, "|0|0"), kNoTtl));
   std::vector<HttpServerPropertiesCacheImpl::AlternateProtocol> both = {protocol1_, protocol2_};
   protocols_->setAlternatives(origin1_, both);
   dispatcher_.globalTimeSystem().advanceTimeWait(Seconds(6));
   EXPECT_CALL_WHEN_STORE_VALID(
-      addOrUpdate("https://hostname1:1", "alpn2=\"hostname2:2\"; ma=10|0|0", kNoTtl));
+      addOrUpdate("https://hostname1:1", absl::StrCat(cached_alpn2_, "|0|0"), kNoTtl));
   OptRef<const std::vector<HttpServerPropertiesCacheImpl::AlternateProtocol>> protocols =
       protocols_->findAlternatives(origin1_);
   ASSERT_TRUE(protocols.has_value());
@@ -213,7 +229,7 @@ TEST_P(HttpServerPropertiesCacheImplTest, FindAlternativesAfterTruncation) {
 TEST_P(HttpServerPropertiesCacheImplTest, ToAndFromOriginString) {
   initialize();
   std::string origin_str = "https://hostname1:1";
-  absl::optional<HttpServerPropertiesCache::Origin> origin =
+  std::optional<HttpServerPropertiesCache::Origin> origin =
       HttpServerPropertiesCacheImpl::stringToOrigin(origin_str);
   ASSERT_TRUE(origin.has_value());
   EXPECT_EQ(1, origin.value().port_);
@@ -224,7 +240,7 @@ TEST_P(HttpServerPropertiesCacheImplTest, ToAndFromOriginString) {
 
   // Test with no scheme or port.
   std::string origin_str2 = "://:1";
-  absl::optional<HttpServerPropertiesCache::Origin> origin2 =
+  std::optional<HttpServerPropertiesCache::Origin> origin2 =
       HttpServerPropertiesCacheImpl::stringToOrigin(origin_str2);
   ASSERT_TRUE(origin2.has_value());
   EXPECT_EQ(1, origin2.value().port_);
@@ -253,7 +269,9 @@ TEST_P(HttpServerPropertiesCacheImplTest, MaxEntries) {
     HttpServerPropertiesCache::AlternateProtocol protocol = {alpn1_, hostname, i, expiration1_};
     std::vector<HttpServerPropertiesCache::AlternateProtocol> protocols = {protocol};
     EXPECT_CALL(*store_, addOrUpdate(absl::StrCat("https://hostname:", i),
-                                     absl::StrCat("alpn1=\"hostname:", i, "\"; ma=5|0|0"), kNoTtl));
+                                     absl::StrCat("alpn1=\"hostname:", i,
+                                                  "\"; ma=", expiration1_seconds_, "|0|0"),
+                                     kNoTtl));
     if (i == max_entries_) {
       EXPECT_CALL(*store_, remove("https://hostname:0"));
     }
@@ -263,9 +281,16 @@ TEST_P(HttpServerPropertiesCacheImplTest, MaxEntries) {
 
 TEST_P(HttpServerPropertiesCacheImplTest, ToAndFromString) {
   initialize();
-  auto testAltSvc = [&](const std::string& original_alt_svc,
-                        const std::string& expected_alt_svc) -> void {
-    absl::optional<HttpServerPropertiesCacheImpl::OriginData> origin_data =
+  auto testAltSvc = [&](int64_t srtt, bool multiple_protocols) -> void {
+    const auto now_seconds = std::chrono::duration_cast<Seconds>(
+                                 dispatcher_.timeSource().monotonicTime().time_since_epoch())
+                                 .count();
+    std::string original_alt_svc = absl::StrCat("h3-29=\":443\"; ma=", now_seconds + 86400);
+    if (multiple_protocols) {
+      absl::StrAppend(&original_alt_svc, ",h3=\":443\"; ma=", now_seconds + 60);
+    }
+    absl::StrAppend(&original_alt_svc, "|", srtt, "|0");
+    std::optional<HttpServerPropertiesCacheImpl::OriginData> origin_data =
         HttpServerPropertiesCacheImpl::originDataFromString(original_alt_svc,
                                                             dispatcher_.timeSource(), true);
     ASSERT(origin_data.has_value());
@@ -291,18 +316,15 @@ TEST_P(HttpServerPropertiesCacheImplTest, ToAndFromString) {
 
     std::string alt_svc =
         HttpServerPropertiesCacheImpl::originDataToStringForCache(origin_data.value());
-    EXPECT_EQ(expected_alt_svc, alt_svc);
+    EXPECT_EQ(original_alt_svc, alt_svc);
   };
 
-  testAltSvc("h3-29=\":443\"; ma=86400|0|0", "h3-29=\":443\"; ma=86400|0|0");
-  testAltSvc("h3-29=\":443\"; ma=86400,h3=\":443\"; ma=60|2|0",
-             "h3-29=\":443\"; ma=86400,h3=\":443\"; ma=60|2|0");
+  testAltSvc(0, false);
+  testAltSvc(2, true);
 
-  // Test once more to make sure we handle time advancing correctly.
-  // the absolute expiration time in testAltSvc is expected to be 86400 so add
-  // 60s to the default max age.
+  // Expiration timestamps should round-trip after time advances too.
   dispatcher_.globalTimeSystem().advanceTimeWait(std::chrono::seconds(60));
-  testAltSvc("h3-29=\":443\"; ma=86460|2000|0", "h3-29=\":443\"; ma=86460|2000|0");
+  testAltSvc(2000, false);
 }
 
 TEST_P(HttpServerPropertiesCacheImplTest, InvalidString) {
@@ -334,10 +356,10 @@ TEST_P(HttpServerPropertiesCacheImplTest, CacheLoad) {
   if (store_ == nullptr) {
     return;
   }
-  EXPECT_CALL(*store_, iterate(_)).WillOnce(Invoke([&](KeyValueStore::ConstIterateCb fn) {
+  EXPECT_CALL(*store_, iterate(_)).WillOnce([&](KeyValueStore::ConstIterateCb fn) {
     fn("foo", "bar");
-    fn("https://hostname1:1", "alpn1=\"hostname1:1\"; ma=5|2|3");
-  }));
+    fn("https://hostname1:1", absl::StrCat(cached_alpn1_, "|2|3"));
+  });
 
   // When the cache is created, there should be a warning log for the bad cache
   // entry.
@@ -358,9 +380,9 @@ TEST_P(HttpServerPropertiesCacheImplTest, CacheLoadSrttOnly) {
   if (store_ == nullptr) {
     return;
   }
-  EXPECT_CALL(*store_, iterate(_)).WillOnce(Invoke([&](KeyValueStore::ConstIterateCb fn) {
+  EXPECT_CALL(*store_, iterate(_)).WillOnce([&](KeyValueStore::ConstIterateCb fn) {
     fn("https://hostname1:1", "clear|5|0");
-  }));
+  });
   initialize();
 
   EXPECT_CALL(*store_, addOrUpdate(_, _, _)).Times(0);
@@ -371,9 +393,9 @@ TEST_P(HttpServerPropertiesCacheImplTest, CacheLoadSrttOnly) {
 TEST_P(HttpServerPropertiesCacheImplTest, ShouldNotUpdateStoreOnCacheLoad) {
   if (store_ != nullptr) {
     EXPECT_CALL(*store_, addOrUpdate(_, _, _)).Times(0);
-    EXPECT_CALL(*store_, iterate(_)).WillOnce(Invoke([&](KeyValueStore::ConstIterateCb fn) {
-      fn("https://hostname1:1", "alpn1=\"hostname1:1\"; ma=5|0|0");
-    }));
+    EXPECT_CALL(*store_, iterate(_)).WillOnce([&](KeyValueStore::ConstIterateCb fn) {
+      fn("https://hostname1:1", absl::StrCat(cached_alpn1_, "|0|0"));
+    });
   }
   initialize();
 }
@@ -568,9 +590,23 @@ TEST_P(HttpServerPropertiesCacheImplTest, ExplicitAlternativeTakesPriorityOverCa
   EXPECT_EQ(protocols2_, protocols.ref());
 }
 
+TEST_P(HttpServerPropertiesCacheImplTest, SetConcurrencyOnExistingOrigin) {
+  initialize();
+  EXPECT_CALL_WHEN_STORE_VALID(addOrUpdate("https://hostname1:1", "clear|5|0", kNoTtl));
+  protocols_->setSrtt(origin1_, std::chrono::microseconds(5));
+  // The concurrency update must be applied and persisted when the origin already has an entry.
+  EXPECT_CALL_WHEN_STORE_VALID(addOrUpdate("https://hostname1:1", "clear|5|7", kNoTtl));
+  protocols_->setConcurrentStreams(origin1_, 7);
+  EXPECT_EQ(7, protocols_->getConcurrentStreams(origin1_));
+  // A later update replaces the previously stored value.
+  EXPECT_CALL_WHEN_STORE_VALID(addOrUpdate("https://hostname1:1", "clear|5|3", kNoTtl));
+  protocols_->setConcurrentStreams(origin1_, 3);
+  EXPECT_EQ(3, protocols_->getConcurrentStreams(origin1_));
+}
+
 // Execute all tests when key value store is nullptr and when it is valid.
 INSTANTIATE_TEST_SUITE_P(HttpServerPropertiesCacheImplTestSuite, HttpServerPropertiesCacheImplTest,
-                         testing::Values(nullptr, new NiceMock<MockKeyValueStore>()));
+                         testing::Bool());
 } // namespace
 } // namespace Http
 } // namespace Envoy

@@ -4,6 +4,7 @@
 #include "envoy/extensions/transport_sockets/quic/v3/quic_transport.pb.h"
 #include "envoy/extensions/transport_sockets/tls/v3/cert.pb.h"
 
+#include "source/common/common/cleanup.h"
 #include "source/common/tls/context_config_impl.h"
 #include "source/common/tls/ssl_socket.h"
 
@@ -12,10 +13,15 @@
 #include "test/integration/http_integration.h"
 #include "test/integration/ssl_utility.h"
 #include "test/integration/utility.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/registry.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 
+#include "absl/synchronization/notification.h"
+
+using testing::Eq;
+using testing::Ge;
 using testing::HasSubstr;
 
 namespace Envoy {
@@ -58,7 +64,7 @@ public:
       bool use_sub_cluster = false, double dns_query_timeout = 5,
       bool disable_dns_refresh_on_failure = false,
       bool allow_dynamic_host_from_filter_state = false,
-      const absl::optional<std::string>& prepend_custom_filter_config_yaml = absl::nullopt,
+      const std::optional<std::string>& prepend_custom_filter_config_yaml = std::nullopt,
       bool use_dfp_even_when_cluster_resolves_hosts = false) {
     const std::string filter_use_sub_cluster = R"EOF(
 name: dynamic_forward_proxy
@@ -88,20 +94,17 @@ typed_config:
         disable_dns_refresh_on_failure, max_pending_requests, key_value_config_,
         typed_dns_resolver_config,
         allow_dynamic_host_from_filter_state ? "allow_dynamic_host_from_filter_state: true" : "");
-    const std::string stream_info_filter_config_str = fmt::format(R"EOF(
-name: stream-info-to-headers-filter
-)EOF");
+    const std::string stream_info_filter_config_str = R"EOF(
+      name: stream-info-to-headers-filter
+      typed_config:
+        "@type": type.googleapis.com/test.integration.filters.StreamInfoToHeadersFilterConfig
+    )EOF";
 
     if (prepend_custom_filter_config_yaml.has_value()) {
       // Prepend DFP filter.
-      if (!Runtime::runtimeFeatureEnabled("envoy.reloadable_features.dfp_cluster_resolves_hosts") ||
-          use_dfp_even_when_cluster_resolves_hosts) {
+      if (use_sub_cluster || use_dfp_even_when_cluster_resolves_hosts) {
         config_helper_.prependFilter(use_sub_cluster ? filter_use_sub_cluster
                                                      : filter_use_dns_cache);
-      } else if (use_sub_cluster) {
-        config_helper_.addRuntimeOverride("envoy.reloadable_features.dfp_cluster_resolves_hosts",
-                                          "false");
-        config_helper_.prependFilter(filter_use_sub_cluster);
       }
 
       // Prepend the custom_filter from the parameter.
@@ -110,29 +113,26 @@ name: stream-info-to-headers-filter
       // Prepend stream_info_filter.
       config_helper_.prependFilter(stream_info_filter_config_str);
     } else {
-      if (!Runtime::runtimeFeatureEnabled("envoy.reloadable_features.dfp_cluster_resolves_hosts") ||
-          use_dfp_even_when_cluster_resolves_hosts) {
+      if (use_sub_cluster || use_dfp_even_when_cluster_resolves_hosts) {
         config_helper_.prependFilter(use_sub_cluster ? filter_use_sub_cluster
                                                      : filter_use_dns_cache);
-      } else if (use_sub_cluster) {
-        config_helper_.addRuntimeOverride("envoy.reloadable_features.dfp_cluster_resolves_hosts",
-                                          "false");
-        config_helper_.prependFilter(filter_use_sub_cluster);
       }
 
       config_helper_.prependFilter(stream_info_filter_config_str);
     }
 
-    config_helper_.prependFilter(fmt::format(R"EOF(
-name: stream-info-to-headers-filter
-)EOF"));
+    config_helper_.prependFilter(R"EOF(
+      name: stream-info-to-headers-filter
+      typed_config:
+        "@type": type.googleapis.com/test.integration.filters.StreamInfoToHeadersFilterConfig
+    )EOF");
 
     // Add default DNS resolver as getAddrInfo in the bootstrap.
     config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
       envoy::extensions::network::dns_resolver::getaddrinfo::v3::GetAddrInfoDnsResolverConfig
           config;
       envoy::config::core::v3::TypedExtensionConfig typed_dns_resolver_config;
-      typed_dns_resolver_config.mutable_typed_config()->PackFrom(config);
+      std::ignore = typed_dns_resolver_config.mutable_typed_config()->PackFrom(config);
       typed_dns_resolver_config.set_name(std::string("getAddrInfo"));
       bootstrap.mutable_typed_dns_resolver_config()->MergeFrom(typed_dns_resolver_config);
     });
@@ -203,12 +203,14 @@ name: stream-info-to-headers-filter
           TestEnvironment::runfilesPath("test/config/integration/certs/upstreamcacert.pem"));
       if (upstreamProtocol() != Http::CodecType::HTTP3) {
         cluster_.mutable_transport_socket()->set_name("envoy.transport_sockets.tls");
-        cluster_.mutable_transport_socket()->mutable_typed_config()->PackFrom(tls_context);
+        std::ignore =
+            cluster_.mutable_transport_socket()->mutable_typed_config()->PackFrom(tls_context);
       } else {
         envoy::extensions::transport_sockets::quic::v3::QuicUpstreamTransport quic_context;
         quic_context.mutable_upstream_tls_context()->CopyFrom(tls_context);
         cluster_.mutable_transport_socket()->set_name("envoy.transport_sockets.quic");
-        cluster_.mutable_transport_socket()->mutable_typed_config()->PackFrom(quic_context);
+        std::ignore =
+            cluster_.mutable_transport_socket()->mutable_typed_config()->PackFrom(quic_context);
       }
     }
 
@@ -226,6 +228,7 @@ typed_config:
 name: envoy.clusters.dynamic_forward_proxy
 typed_config:
   "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig
+  skip_draining_on_resolution: {}
   dns_cache_config:
     dns_min_refresh_rate: 1s
     name: foo
@@ -237,9 +240,9 @@ typed_config:
     dns_cache_circuit_breaker:
       max_pending_requests: {}{}{}
 )EOF",
-        Network::Test::ipVersionToDnsFamily(GetParam()), max_hosts, host_ttl_, dns_query_timeout,
-        disable_dns_refresh_on_failure, max_pending_requests, key_value_config_,
-        typed_dns_resolver_config);
+        skip_draining_on_resolution_, Network::Test::ipVersionToDnsFamily(GetParam()), max_hosts,
+        host_ttl_, dns_query_timeout, disable_dns_refresh_on_failure, max_pending_requests,
+        key_value_config_, typed_dns_resolver_config);
 
     TestUtility::loadFromYaml(use_sub_cluster ? cluster_type_config_use_sub_cluster
                                               : cluster_type_config_use_dns_cache,
@@ -251,8 +254,8 @@ typed_config:
 
     // CDS cluster is loaded in createUpstreams() to handle late H3 information.
     HttpIntegrationTest::initialize();
-    test_server_->waitForCounterEq("cluster_manager.cluster_added", 1);
-    test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
+    test_server_->waitForCounter("cluster_manager.cluster_added", Eq(1));
+    test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
 
     default_request_headers_.setHost(
         fmt::format("localhost:{}", fake_upstreams_[0]->localAddress()->ip()->port()));
@@ -261,7 +264,7 @@ typed_config:
   void createUpstreams() override {
     if (upstream_tls_ && !upstream_cert_name_.empty()) {
       addFakeUpstream(Ssl::createFakeUpstreamSslContext(upstream_cert_name_, context_manager_,
-                                                        factory_context_),
+                                                        factory_context_, upstreamStatsScope()),
                       upstreamProtocol(), /*autonomous_upstream=*/false);
     } else {
       HttpIntegrationTest::createUpstreams();
@@ -319,9 +322,11 @@ typed_config:
   void requestWithBodyTest() {
     int64_t original_usec = dispatcher_->timeSource().monotonicTime().time_since_epoch().count();
 
-    config_helper_.prependFilter(fmt::format(R"EOF(
-  name: stream-info-to-headers-filter
-)EOF"));
+    config_helper_.prependFilter(R"EOF(
+      name: stream-info-to-headers-filter
+      typed_config:
+        "@type": type.googleapis.com/test.integration.filters.StreamInfoToHeadersFilterConfig
+    )EOF");
 
     initializeWithArgs(1024, 1024, "");
     codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -391,7 +396,7 @@ typed_config:
     // Close the upstream connection and wait for it to be detected.
     ASSERT_TRUE(fake_upstream_connection_->close());
     fake_upstream_connection_.reset();
-    test_server_->waitForCounterEq("cluster.cluster_0.upstream_cx_destroy", 1);
+    test_server_->waitForCounter("cluster.cluster_0.upstream_cx_destroy", Eq(1));
 
     IntegrationStreamDecoderPtr response2 =
         codec_client_->makeHeaderOnlyRequest(default_request_headers_);
@@ -417,6 +422,7 @@ typed_config:
   bool use_cache_file_{};
   uint32_t host_ttl_{1};
   uint32_t dns_cache_ttl_{1000000};
+  bool skip_draining_on_resolution_{true};
   std::string filename_;
   std::string key_value_config_;
   std::string dns_hostname_{"localhost"};
@@ -507,9 +513,11 @@ TEST_P(ProxyFilterIntegrationTest, GetAddrInfoResolveTimeoutWithTrace) {
   setDownstreamProtocol(Http::CodecType::HTTP2);
   setUpstreamProtocol(Http::CodecType::HTTP2);
 
-  config_helper_.prependFilter(fmt::format(R"EOF(
-  name: stream-info-to-headers-filter
-)EOF"));
+  config_helper_.prependFilter(R"EOF(
+    name: stream-info-to-headers-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.StreamInfoToHeadersFilterConfig
+  )EOF");
 
   upstream_tls_ = false; // upstream creation doesn't handle autonomous_upstream_
   autonomous_upstream_ = true;
@@ -533,9 +541,11 @@ TEST_P(ProxyFilterIntegrationTest, GetAddrInfoResolveTimeoutWithoutTrace) {
   setDownstreamProtocol(Http::CodecType::HTTP2);
   setUpstreamProtocol(Http::CodecType::HTTP2);
 
-  config_helper_.prependFilter(fmt::format(R"EOF(
-  name: stream-info-to-headers-filter
-)EOF"));
+  config_helper_.prependFilter(R"EOF(
+    name: stream-info-to-headers-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.StreamInfoToHeadersFilterConfig
+  )EOF");
 
   upstream_tls_ = false; // upstream creation doesn't handle autonomous_upstream_
   autonomous_upstream_ = true;
@@ -556,9 +566,11 @@ TEST_P(ProxyFilterIntegrationTest, DisableResolveTimeout) {
   setDownstreamProtocol(Http::CodecType::HTTP2);
   setUpstreamProtocol(Http::CodecType::HTTP2);
 
-  config_helper_.prependFilter(fmt::format(R"EOF(
-  name: stream-info-to-headers-filter
-)EOF"));
+  config_helper_.prependFilter(R"EOF(
+    name: stream-info-to-headers-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.StreamInfoToHeadersFilterConfig
+  )EOF");
 
   upstream_tls_ = false; // upstream creation doesn't handle autonomous_upstream_
   autonomous_upstream_ = true;
@@ -577,9 +589,11 @@ TEST_P(ProxyFilterIntegrationTest, DisableRefreshOnFailureContainsFailedHost) {
   setDownstreamProtocol(Http::CodecType::HTTP2);
   setUpstreamProtocol(Http::CodecType::HTTP2);
 
-  config_helper_.prependFilter(fmt::format(R"EOF(
-  name: stream-info-to-headers-filter
-)EOF"));
+  config_helper_.prependFilter(R"EOF(
+    name: stream-info-to-headers-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.StreamInfoToHeadersFilterConfig
+  )EOF");
 
   upstream_tls_ = false; // upstream creation doesn't handle autonomous_upstream_
   autonomous_upstream_ = true;
@@ -616,9 +630,11 @@ TEST_P(ProxyFilterIntegrationTest, DisableRefreshOnFailureContainsSuccessfulHost
   setDownstreamProtocol(Http::CodecType::HTTP2);
   setUpstreamProtocol(Http::CodecType::HTTP2);
 
-  config_helper_.prependFilter(fmt::format(R"EOF(
-  name: stream-info-to-headers-filter
-)EOF"));
+  config_helper_.prependFilter(R"EOF(
+    name: stream-info-to-headers-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.StreamInfoToHeadersFilterConfig
+  )EOF");
 
   upstream_tls_ = false; // upstream creation doesn't handle autonomous_upstream_
   autonomous_upstream_ = true;
@@ -633,21 +649,11 @@ TEST_P(ProxyFilterIntegrationTest, DisableRefreshOnFailureContainsSuccessfulHost
   EXPECT_EQ(1, test_server_->counter("dns_cache.foo.dns_query_attempt")->value());
 
   // This should result in a cache hit because the previous DNS query succeeded.
-  if (!Runtime::runtimeFeatureEnabled("envoy.reloadable_features.dfp_cluster_resolves_hosts")) {
-    EXPECT_LOG_CONTAINS("debug", "cache hit for host 'localhost", {
-      auto response2 = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
-      ASSERT_TRUE(response2->waitForEndStream());
-      EXPECT_EQ("200", response2->headers().getStatusValue());
-      // No new query attempt.
-      EXPECT_EQ(1, test_server_->counter("dns_cache.foo.dns_query_attempt")->value());
-    });
-  } else {
-    auto response2 = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
-    ASSERT_TRUE(response2->waitForEndStream());
-    EXPECT_EQ("200", response2->headers().getStatusValue());
-    // No new query attempt.
-    EXPECT_EQ(1, test_server_->counter("dns_cache.foo.dns_query_attempt")->value());
-  }
+  auto response2 = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_TRUE(response2->waitForEndStream());
+  EXPECT_EQ("200", response2->headers().getStatusValue());
+  // No new query attempt.
+  EXPECT_EQ(1, test_server_->counter("dns_cache.foo.dns_query_attempt")->value());
 }
 
 // TODO(yanavlasov) Enable per #26642
@@ -667,12 +673,15 @@ TEST_P(ProxyFilterIntegrationTest, FailOnEmptyHostHeader) {
 #endif
 
 TEST_P(ProxyFilterIntegrationTest, ParallelRequests) {
+  useAccessLog("%RESPONSE_CODE_DETAILS% %RESPONSE_FLAGS% %UPSTREAM_HOST%");
   setDownstreamProtocol(Http::CodecType::HTTP2);
   setUpstreamProtocol(Http::CodecType::HTTP2);
 
-  config_helper_.prependFilter(fmt::format(R"EOF(
-  name: stream-info-to-headers-filter
-)EOF"));
+  config_helper_.prependFilter(R"EOF(
+    name: stream-info-to-headers-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.StreamInfoToHeadersFilterConfig
+  )EOF");
 
   upstream_tls_ = false; // upstream creation doesn't handle autonomous_upstream_
   autonomous_upstream_ = true;
@@ -685,10 +694,44 @@ TEST_P(ProxyFilterIntegrationTest, ParallelRequests) {
   ASSERT_TRUE(response1->waitForEndStream());
   ASSERT_TRUE(response2->waitForEndStream());
   EXPECT_EQ("200", response1->headers().getStatusValue());
-  EXPECT_EQ("200", response2->headers().getStatusValue());
+  EXPECT_EQ("200", response2->headers().getStatusValue()) << waitForAccessLog(access_log_name_, 1);
 }
 
 TEST_P(ProxyFilterIntegrationTest, ParallelRequestsWithFakeResolver) {
+  Network::OverrideAddrInfoDnsResolverFactory factory;
+  Registry::InjectFactory<Network::DnsResolverFactory> inject_factory(factory);
+  Registry::InjectFactory<Network::DnsResolverFactory>::forceAllowDuplicates();
+
+  setDownstreamProtocol(Http::CodecType::HTTP2);
+  setUpstreamProtocol(Http::CodecType::HTTP2);
+  config_helper_.prependFilter(R"EOF(
+    name: stream-info-to-headers-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.StreamInfoToHeadersFilterConfig
+  )EOF");
+
+  upstream_tls_ = false;
+  autonomous_upstream_ = true;
+  initializeWithArgs(1024, 1024, "");
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  // Kick off the first request.
+  auto response1 = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  // Wait fo the query to kick off
+  test_server_->waitForCounter("dns_cache.foo.dns_query_attempt", Eq(1));
+  // Start the next request before unblocking the resolve.
+  auto response2 = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  // Wait for both requests to be received downstream before unblocking DNS.
+  test_server_->waitForCounter("http.config_test.downstream_rq_total", Eq(2));
+  Network::TestResolver::unblockResolve();
+
+  ASSERT_TRUE(response1->waitForEndStream());
+  ASSERT_TRUE(response2->waitForEndStream());
+  EXPECT_EQ("200", response1->headers().getStatusValue());
+  EXPECT_EQ("200", response2->headers().getStatusValue());
+}
+
+TEST_P(ProxyFilterIntegrationTest, DISABLED_ParallelRequestSecondHandleOrphanedWithoutFix) {
   Network::OverrideAddrInfoDnsResolverFactory factory;
   Registry::InjectFactory<Network::DnsResolverFactory> inject_factory(factory);
   Registry::InjectFactory<Network::DnsResolverFactory>::forceAllowDuplicates();
@@ -704,15 +747,22 @@ TEST_P(ProxyFilterIntegrationTest, ParallelRequestsWithFakeResolver) {
   initializeWithArgs(1024, 1024, "");
   codec_client_ = makeHttpConnection(lookupPort("http"));
 
-  // Kick off the first request.
+  // Kick off request1. DNS starts and blocks.
+  // request1's handle is registered in pending_resolutions_.
   auto response1 = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
-  // Wait fo the query to kick off
-  test_server_->waitForCounterEq("dns_cache.foo.dns_query_attempt", 1);
-  // Start the next request before unblocking the resolve.
+  test_server_->waitForCounter("dns_cache.foo.dns_query_attempt", Eq(1));
+
+  // Register request2's handle while DNS is still in flight.
+  // Both handles are now in pending_resolutions_ on the worker thread.
   auto response2 = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+
+  // Now unblock DNS. The main thread runs finishResolve -> notifyThreads, which posts
+  // onHostMapUpdate to the worker. The worker processes this post and notifies both handles.
   Network::TestResolver::unblockResolve();
 
   ASSERT_TRUE(response1->waitForEndStream());
+  // Without L171-183: if notifyThreads had fired before handle2 was inserted (the race window),
+  // handle2 would be orphaned here and response2->waitForEndStream() would never return.
   ASSERT_TRUE(response2->waitForEndStream());
   EXPECT_EQ("200", response1->headers().getStatusValue());
   EXPECT_EQ("200", response2->headers().getStatusValue());
@@ -734,13 +784,8 @@ TEST_P(ProxyFilterIntegrationTest, RequestWithSuspectDomain) {
 
   auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
   ASSERT_TRUE(response->waitForEndStream());
-  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.dfp_cluster_resolves_hosts")) {
-    // The suspicious host will be set to an empty host resulting in host not found (503)
-    EXPECT_EQ("503", response->headers().getStatusValue());
-  } else {
-    // The suspicious host will be set to an empty host resulting in a bad request (400)
-    EXPECT_EQ("400", response->headers().getStatusValue());
-  }
+  // The suspicious host will be set to an empty host resulting in host not found (503)
+  EXPECT_EQ("503", response->headers().getStatusValue());
   std::string access_log = waitForAccessLog(access_log_name_);
   EXPECT_THAT(access_log, HasSubstr("empty_host_header"));
   EXPECT_FALSE(StringUtil::hasEmptySpace(access_log));
@@ -799,8 +844,8 @@ TEST_P(ProxyFilterIntegrationTest, ReloadClusterAndAttachToCache) {
   // Cause a cluster reload via CDS.
   cluster_.mutable_circuit_breakers()->add_thresholds()->mutable_max_connections()->set_value(100);
   cds_helper_.setCds({cluster_});
-  test_server_->waitForCounterEq("cluster_manager.cluster_modified", 1);
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
+  test_server_->waitForCounter("cluster_manager.cluster_modified", Eq(1));
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
 
   // We need to wait until the workers have gotten the new cluster update. The only way we can
   // know this currently is when the connection pools drain and terminate.
@@ -813,6 +858,49 @@ TEST_P(ProxyFilterIntegrationTest, ReloadClusterAndAttachToCache) {
   checkSimpleRequestSuccess(512, 512, response.get());
   EXPECT_EQ(1, test_server_->counter("dns_cache.foo.dns_query_attempt")->value());
   EXPECT_EQ(1, test_server_->counter("dns_cache.foo.host_added")->value());
+}
+
+// Verify that a cluster reload that is ready by the time the main thread finishes the event loop
+// pass in which it handled a DNS result still drains the connection pool that a request opened to
+// the new host.
+TEST_P(ProxyFilterIntegrationTest, ReloadClusterReadyInDnsResultPass) {
+  Network::OverrideAddrInfoDnsResolverFactory factory;
+  Registry::InjectFactory<Network::DnsResolverFactory> inject_factory(factory);
+  Registry::InjectFactory<Network::DnsResolverFactory>::forceAllowDuplicates();
+
+  initializeWithArgs();
+  // Hold the main thread in the event loop pass in which it handles the DNS result. The worker
+  // serves the request meanwhile, through the cluster's host map.
+  // Shared, so that the main thread can still be leaving the wait when the test body returns.
+  auto release_main_thread = std::make_shared<absl::Notification>();
+  Network::TestResolver::setAfterResolveCallback(
+      [release_main_thread]() { release_main_thread->WaitForNotification(); });
+  Cleanup release_on_exit([release_main_thread]() {
+    Network::TestResolver::setAfterResolveCallback(nullptr);
+    if (!release_main_thread->HasBeenNotified()) {
+      release_main_thread->Notify();
+    }
+  });
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  test_server_->waitForCounter("dns_cache.foo.dns_query_attempt", Eq(1));
+  Network::TestResolver::unblockResolve();
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+
+  // Write the cluster update before the main thread polls for events again.
+  cluster_.mutable_circuit_breakers()->add_thresholds()->mutable_max_connections()->set_value(100);
+  cds_helper_.setCds({cluster_});
+  release_main_thread->Notify();
+  test_server_->waitForCounter("cluster_manager.cluster_modified", Eq(1));
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+
+  // The reload drains the pool of the old cluster's host, which closes the idle connection.
+  ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
+  fake_upstream_connection_.reset();
 }
 
 // Verify that we expire hosts.
@@ -836,7 +924,7 @@ TEST_P(ProxyFilterWithSimtimeIntegrationTest, RemoveHostViaTTL) {
 
   // > 5m
   simTime().advanceTimeWait(std::chrono::milliseconds(300001));
-  test_server_->waitForGaugeEq("dns_cache.foo.num_hosts", 0);
+  test_server_->waitForGauge("dns_cache.foo.num_hosts", Eq(0));
   EXPECT_EQ(1, test_server_->counter("dns_cache.foo.host_removed")->value());
 }
 
@@ -1074,7 +1162,7 @@ TEST_P(ProxyFilterIntegrationTest, UseCacheFileShortTtl) {
   EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.upstream_cx_http1_total")->value());
 
   // Wait for the host to be removed due to short TTL
-  test_server_->waitForCounterGe("dns_cache.foo.host_removed", 1);
+  test_server_->waitForCounter("dns_cache.foo.host_removed", Ge(1));
 
   // Send a request and expect an error due to 1) removed host and 2) DNS resolution fail.
   response = codec_client_->makeHeaderOnlyRequest(request_headers);
@@ -1105,7 +1193,7 @@ TEST_P(ProxyFilterIntegrationTest, StreamPersistAcrossShortTtlResFail) {
 
   // When the TTL is hit, the host will be removed from the DNS cache. This
   // won't break the outstanding connection.
-  test_server_->waitForCounterGe("dns_cache.foo.host_removed", 1);
+  test_server_->waitForCounter("dns_cache.foo.host_removed", Ge(1));
 
   // Kick off a new request before the first is served.
   auto response2 = codec_client_->makeHeaderOnlyRequest(request_headers);
@@ -1149,10 +1237,10 @@ TEST_P(ProxyFilterIntegrationTest, StreamPersistAcrossShortTtlResSuccess) {
   auto response = codec_client_->makeHeaderOnlyRequest(request_headers);
   waitForNextUpstreamRequest();
 
-  // When the TTL is hit, the host will be removed from the DNS cache. This
-  // won't break the outstanding connection.
-  // test_server_->waitForCounterGe("dns.cares.resolve_total", 1);
-  test_server_->waitForCounterGe("dns_cache.foo.dns_query_success", 1);
+  // Wait for the re-resolution to swap the host address in place. This won't break the
+  // outstanding connection. Note that the counter is already at 1 because loading the cache file
+  // counts as an address change (empty -> cached address), so wait for the second change.
+  test_server_->waitForCounter("dns_cache.foo.host_address_changed", Ge(2));
 
   // Kick off a new request before the first is served.
   auto response2 = codec_client_->makeHeaderOnlyRequest(request_headers);
@@ -1187,7 +1275,7 @@ TEST_P(ProxyFilterIntegrationTest, UseCacheFileShortTtlHostActive) {
   waitForNextUpstreamRequest();
 
   // Wait for the host to be removed due to short TTL
-  test_server_->waitForCounterGe("dns_cache.foo.host_removed", 1);
+  test_server_->waitForCounter("dns_cache.foo.host_removed", Ge(1));
 
   // Finish the response.
   upstream_request_->encodeHeaders(default_response_headers_, true);
@@ -1218,7 +1306,7 @@ TEST_P(ProxyFilterIntegrationTest, UseCacheFileAndTestHappyEyeballs) {
   auto response = codec_client_->makeHeaderOnlyRequest(request_headers);
 
   // Wait for the request to be received.
-  test_server_->waitForCounterEq("cluster.cluster_0.upstream_rq_total", 1);
+  test_server_->waitForCounter("cluster.cluster_0.upstream_rq_total", Eq(1));
   EXPECT_EQ(2, test_server_->counter("cluster.cluster_0.upstream_cx_total")->value());
   EXPECT_TRUE(response->waitForEndStream());
   EXPECT_EQ(1, test_server_->counter("dns_cache.foo.cache_load")->value());
@@ -1253,7 +1341,7 @@ TEST_P(ProxyFilterIntegrationTest, UseCacheFileAndHttp3) {
   auto response = codec_client_->makeHeaderOnlyRequest(request_headers);
 
   // Wait for the request to be received.
-  test_server_->waitForCounterEq("cluster.cluster_0.upstream_rq_total", 1);
+  test_server_->waitForCounter("cluster.cluster_0.upstream_rq_total", Eq(1));
   EXPECT_TRUE(response->waitForEndStream());
   EXPECT_EQ(1, test_server_->counter("dns_cache.foo.cache_load")->value());
   EXPECT_EQ(1, test_server_->counter("dns_cache.foo.host_added")->value());
@@ -1288,7 +1376,7 @@ TEST_P(ProxyFilterIntegrationTest, MultipleRequestsLowStreamLimit) {
   // Start another request.
   IntegrationStreamDecoderPtr response2 =
       codec_client_->makeHeaderOnlyRequest(default_request_headers_);
-  test_server_->waitForCounterEq("http.config_test.downstream_rq_total", 2);
+  test_server_->waitForCounter("http.config_test.downstream_rq_total", Eq(2));
   // Make sure the stream is not received.
   ASSERT_FALSE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_,
                                                            std::chrono::milliseconds(100)));
@@ -1307,7 +1395,7 @@ TEST_P(ProxyFilterIntegrationTest, MultipleRequestsLowStreamLimit) {
   ASSERT_TRUE(response2->waitForEndStream());
   EXPECT_TRUE(response2->complete());
   EXPECT_EQ("200", response2->headers().getStatusValue());
-  test_server_->waitForCounterEq("dns_cache.foo.dns_query_attempt", 1);
+  test_server_->waitForCounter("dns_cache.foo.dns_query_attempt", Eq(1));
 }
 
 TEST_P(ProxyFilterIntegrationTest, MultipleRequestsForceRefreshOff) {
@@ -1383,7 +1471,7 @@ TEST_P(ProxyFilterIntegrationTest, TestQueueingBasedOnCircuitBreakers) {
   IntegrationStreamDecoderPtr response2 =
       codec_client_->makeHeaderOnlyRequest(default_request_headers_);
   // Make sure the stream is received, but no new connection is established.
-  test_server_->waitForCounterEq("http.config_test.downstream_rq_total", 2);
+  test_server_->waitForCounter("http.config_test.downstream_rq_total", Eq(2));
   EXPECT_EQ(1, test_server_->gauge("cluster.cluster_0.upstream_cx_active")->value());
 
   // Finish the first stream.
@@ -1440,19 +1528,19 @@ TEST_P(ProxyFilterIntegrationTest, SubClusterReloadCluster) {
       sendRequestAndWaitForResponse(request_headers, 1024, default_response_headers_, 1024);
   checkSimpleRequestSuccess(1024, 1024, response.get());
   // one more sub cluster
-  test_server_->waitForCounterEq("cluster_manager.cluster_added", 2);
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
-  test_server_->waitForCounterEq("cluster_manager.cluster_modified", 0);
-  test_server_->waitForCounterEq("cluster_manager.cluster_removed", 0);
+  test_server_->waitForCounter("cluster_manager.cluster_added", Eq(2));
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+  test_server_->waitForCounter("cluster_manager.cluster_modified", Eq(0));
+  test_server_->waitForCounter("cluster_manager.cluster_removed", Eq(0));
 
   // Cause a cluster reload via CDS.
   cluster_.mutable_circuit_breakers()->add_thresholds()->mutable_max_connections()->set_value(100);
   cds_helper_.setCds({cluster_});
   // sub cluster is removed
-  test_server_->waitForCounterEq("cluster_manager.cluster_added", 2);
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
-  test_server_->waitForCounterEq("cluster_manager.cluster_modified", 1);
-  test_server_->waitForCounterEq("cluster_manager.cluster_removed", 1);
+  test_server_->waitForCounter("cluster_manager.cluster_added", Eq(2));
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+  test_server_->waitForCounter("cluster_manager.cluster_modified", Eq(1));
+  test_server_->waitForCounter("cluster_manager.cluster_removed", Eq(1));
 
   // We need to wait until the workers have gotten the new cluster update. The only way we can
   // know this currently is when the connection pools drain and terminate.
@@ -1463,8 +1551,8 @@ TEST_P(ProxyFilterIntegrationTest, SubClusterReloadCluster) {
   // Now send another request. This should create a new sub cluster.
   response = sendRequestAndWaitForResponse(request_headers, 512, default_response_headers_, 512);
   checkSimpleRequestSuccess(512, 512, response.get());
-  test_server_->waitForCounterEq("cluster_manager.cluster_added", 3);
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
+  test_server_->waitForCounter("cluster_manager.cluster_added", Eq(3));
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
 }
 
 // Verify that we expire sub clusters.
@@ -1482,14 +1570,14 @@ TEST_P(ProxyFilterWithSimtimeIntegrationTest, RemoveSubClusterViaTTL) {
       sendRequestAndWaitForResponse(request_headers, 1024, default_response_headers_, 1024);
   checkSimpleRequestSuccess(1024, 1024, response.get());
   // one more cluster
-  test_server_->waitForCounterEq("cluster_manager.cluster_added", 2);
-  test_server_->waitForCounterEq("cluster_manager.cluster_removed", 0);
+  test_server_->waitForCounter("cluster_manager.cluster_added", Eq(2));
+  test_server_->waitForCounter("cluster_manager.cluster_removed", Eq(0));
   cleanupUpstreamAndDownstream();
 
   // > 5m
   simTime().advanceTimeWait(std::chrono::milliseconds(300001));
-  test_server_->waitForCounterEq("cluster_manager.cluster_added", 2);
-  test_server_->waitForCounterEq("cluster_manager.cluster_removed", 1);
+  test_server_->waitForCounter("cluster_manager.cluster_added", Eq(2));
+  test_server_->waitForCounter("cluster_manager.cluster_removed", Eq(1));
 }
 
 // Test sub clusters overflow.
@@ -1575,19 +1663,19 @@ TEST_P(ProxyFilterIntegrationTest, CDSReloadNotRemoveDFPCluster) {
       sendRequestAndWaitForResponse(request_headers, 1024, default_response_headers_, 1024);
   checkSimpleRequestSuccess(1024, 1024, response.get());
   // one more sub cluster
-  test_server_->waitForCounterEq("cluster_manager.cluster_added", 2);
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
-  test_server_->waitForCounterEq("cluster_manager.cluster_modified", 0);
-  test_server_->waitForCounterEq("cluster_manager.cluster_removed", 0);
+  test_server_->waitForCounter("cluster_manager.cluster_added", Eq(2));
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+  test_server_->waitForCounter("cluster_manager.cluster_modified", Eq(0));
+  test_server_->waitForCounter("cluster_manager.cluster_removed", Eq(0));
 
   // Cause a cluster reload via CDS.
   cds_helper_.setCds({cluster_, cluster});
   // a new cluster is added and no dfp cluster is removed
-  test_server_->waitForCounterEq("cluster_manager.cluster_added", 3);
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
-  test_server_->waitForCounterEq("cluster_manager.cluster_modified", 0);
+  test_server_->waitForCounter("cluster_manager.cluster_added", Eq(3));
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+  test_server_->waitForCounter("cluster_manager.cluster_modified", Eq(0));
   // No DFP cluster should be removed.
-  test_server_->waitForCounterEq("cluster_manager.cluster_removed", 0);
+  test_server_->waitForCounter("cluster_manager.cluster_removed", Eq(0));
 
   // The fake upstream connection should stay connected
   ASSERT_TRUE(fake_upstream_connection_->connected());
@@ -1597,8 +1685,8 @@ TEST_P(ProxyFilterIntegrationTest, CDSReloadNotRemoveDFPCluster) {
   checkSimpleRequestSuccess(512, 512, response.get());
 
   // No new cluster should be added as DFP cluster already exists
-  test_server_->waitForCounterEq("cluster_manager.cluster_added", 3);
-  test_server_->waitForGaugeEq("cluster_manager.warming_clusters", 0);
+  test_server_->waitForCounter("cluster_manager.cluster_added", Eq(3));
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
 }
 
 TEST_P(ProxyFilterIntegrationTest, ResetStreamDuringDnsLookup) {
@@ -1628,20 +1716,20 @@ TEST_P(ProxyFilterIntegrationTest, ResetStreamDuringDnsLookup) {
 
 // This test validates that processing of DNS resolutions on worker threads is handled correctly.
 // The test uses specific scenario where DFP filter AND async resolution in DFP cluster are enabled.
-// Normally DFP filter is not needed, however this configuration can occur as the
-// envoy.reloadable_features.dfp_cluster_resolves_hosts flag is now enabled by default. The test
-// also requires the Host header to be modified between DFP and Router filters to trigger abnormal
-// behavior in the DNS resolution processing loop.
+// Normally DFP filter is not needed because the DFP cluster resolves hosts itself, however this
+// configuration can still occur. The test also requires the Host header to be modified between DFP
+// and Router filters to trigger abnormal behavior in the DNS resolution processing loop.
 TEST_P(ProxyFilterIntegrationTest, DoubleResolution) {
-  config_helper_.addRuntimeOverride("envoy.reloadable_features.dfp_cluster_resolves_hosts", "true");
-  config_helper_.addRuntimeOverride(
-      "envoy.reloadable_features.skip_dns_lookup_for_proxied_requests", "true");
   upstream_tls_ = false;
   autonomous_upstream_ = true;
   // Add DFP filter even if async DNS resolution is enabled.
-  config_helper_.prependFilter("{ name: modify-host-filter }");
+  config_helper_.prependFilter(R"EOF(
+    name: modify-host-filter
+    typed_config:
+      "@type": type.googleapis.com/test.extensions.filters.http.dynamic_forward_proxy.ModifyHostFilterConfig
+  )EOF");
   initializeWithArgs(1024, 1024, "", typed_dns_resolver_config_, false, 5, false, false,
-                     absl::nullopt, true);
+                     std::nullopt, true);
 
   codec_client_ = makeHttpConnection(lookupPort("http"));
 
@@ -1650,6 +1738,69 @@ TEST_P(ProxyFilterIntegrationTest, DoubleResolution) {
   ASSERT_TRUE(response->waitForEndStream());
   // The host modification filter sets a non-existing host which should result in a 503.
   EXPECT_EQ("503", response->headers().getStatusValue());
+}
+
+TEST_P(ProxyFilterIntegrationTest, HostReplacementAcrossShortTtlResSuccess) {
+  if (version_ != Network::Address::IpVersion::v4) {
+    return;
+  }
+  skip_draining_on_resolution_ = false;
+  setDownstreamProtocol(Http::CodecType::HTTP2);
+  setUpstreamProtocol(Http::CodecType::HTTP2);
+
+  host_ttl_ = 8000;
+  upstream_tls_ = false; // avoid cert errors for unknown hostname
+  use_cache_file_ = true;
+  dns_cache_ttl_ = 2;
+  // The test will start with the fake upstream latched to 127.0.0.2. Re-resolve will point the
+  // host at 127.0.0.1, where nothing is listening.
+  upstream_address_fn_ = alternateLoopbackFunction();
+
+  initializeWithArgs();
+  std::string host =
+      fmt::format("{}:{}", dns_hostname_, fake_upstreams_[0]->localAddress()->ip()->port());
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  const Http::TestRequestHeaderMapImpl request_headers{
+      {":method", "POST"}, {":path", "/test/long/url"}, {":scheme", "http"}, {":authority", host}};
+
+  auto response = codec_client_->makeHeaderOnlyRequest(request_headers);
+  waitForNextUpstreamRequest();
+
+  // Wait for the re-resolution to change the host address, which replaces the host and publishes
+  // the old instance as removed. This won't break the outstanding stream. Note that the counter
+  // is already at 1 because loading the cache file counts as an address change (empty -> cached
+  // address), so wait for the second change.
+  test_server_->waitForCounter("dns_cache.foo.host_address_changed", Ge(2));
+
+  // Kick off a new request before the first is served. It must not reuse the connection to the
+  // old address: it attempts a new connection to the new address, where no upstream is listening,
+  // and therefore fails.
+  auto response2 = codec_client_->makeHeaderOnlyRequest(request_headers);
+  ASSERT_TRUE(response2->waitForEndStream());
+  EXPECT_EQ("503", response2->headers().getStatusValue());
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_total", Ge(2));
+
+  // The in-flight stream on the replaced host is still served.
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+
+  // Once the in-flight stream completes, the drained connection to the old address is closed
+  // even though the downstream connection stays open.
+  test_server_->waitForGauge("cluster.cluster_0.upstream_cx_active", Eq(0));
+  ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
+  fake_upstream_connection_.reset();
+
+  // Start an upstream at the new address (127.0.0.1, same port). A third request connects to the
+  // new address and succeeds, showing the replaced host serves traffic at its new address.
+  createUpstream(Network::Utility::parseInternetAddressNoThrow(
+                     "127.0.0.1", fake_upstreams_[0]->localAddress()->ip()->port()),
+                 upstreamConfig());
+  auto response3 = codec_client_->makeHeaderOnlyRequest(request_headers);
+  waitForNextUpstreamRequest(1);
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response3->waitForEndStream());
+  EXPECT_EQ("200", response3->headers().getStatusValue());
 }
 
 } // namespace

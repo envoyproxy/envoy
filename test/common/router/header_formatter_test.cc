@@ -14,11 +14,10 @@
 #include "source/common/router/string_accessor_impl.h"
 #include "source/common/stream_info/filter_state_impl.h"
 
+#include "test/common/formatter/command_extension.h"
 #include "test/common/stream_info/test_int_accessor.h"
-#include "test/mocks/api/mocks.h"
 #include "test/mocks/http/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
-#include "test/mocks/ssl/mocks.h"
 #include "test/mocks/stream_info/mocks.h"
 #include "test/mocks/upstream/host.h"
 #include "test/test_common/test_runtime.h"
@@ -48,8 +47,8 @@ static envoy::config::route::v3::Route parseRouteFromV3Yaml(const std::string& y
 TEST(HeaderParserTest, TestParse) {
   struct TestCase {
     std::string input_;
-    absl::optional<std::string> expected_output_;
-    absl::optional<std::string> expected_exception_;
+    std::optional<std::string> expected_output_;
+    std::optional<std::string> expected_exception_;
   };
 
   static const TestCase test_cases[] = {
@@ -166,7 +165,7 @@ TEST(HeaderParserTest, TestParse) {
   stream_info.downstream_connection_info_provider_->setRequestedServerName(requested_server_name);
   const std::string virtual_cluster_name = "authN";
   stream_info.setVirtualClusterName(virtual_cluster_name);
-  absl::optional<Envoy::Http::Protocol> protocol = Envoy::Http::Protocol::Http11;
+  std::optional<Envoy::Http::Protocol> protocol = Envoy::Http::Protocol::Http11;
   ON_CALL(stream_info, protocol()).WillByDefault(ReturnPointee(&protocol));
 
   std::shared_ptr<NiceMock<Envoy::Upstream::MockHostDescription>> host(
@@ -200,14 +199,13 @@ TEST(HeaderParserTest, TestParse) {
       std::make_shared<Envoy::StreamInfo::FilterStateImpl>(
           Envoy::StreamInfo::FilterState::LifeSpan::FilterChain));
   filter_state->setData("testing", std::make_unique<StringAccessorImpl>("test_value"),
-                        StreamInfo::FilterState::StateType::ReadOnly,
                         StreamInfo::FilterState::LifeSpan::FilterChain);
   ON_CALL(stream_info, filterState()).WillByDefault(ReturnRef(filter_state));
   ON_CALL(Const(stream_info), filterState()).WillByDefault(ReturnRef(*filter_state));
 
   stream_info.setResponseFlag(StreamInfo::CoreResponseFlag::LocalReset);
 
-  absl::optional<std::string> rc_details{"via_upstream"};
+  std::optional<std::string> rc_details{"via_upstream"};
   ON_CALL(stream_info, responseCodeDetails()).WillByDefault(ReturnRef(rc_details));
 
   for (const auto& test_case : test_cases) {
@@ -596,7 +594,7 @@ request_headers_to_remove: ["x-nope"]
   Http::TestRequestHeaderMapImpl header_map{
       {":method", "POST"}, {"x-safe", "safe"}, {"x-nope", "nope"}};
   NiceMock<Envoy::StreamInfo::MockStreamInfo> stream_info;
-  absl::optional<Envoy::Http::Protocol> protocol = Envoy::Http::Protocol::Http11;
+  std::optional<Envoy::Http::Protocol> protocol = Envoy::Http::Protocol::Http11;
   ON_CALL(stream_info, protocol()).WillByDefault(ReturnPointee(&protocol));
 
   std::shared_ptr<NiceMock<Envoy::Upstream::MockHostDescription>> host(
@@ -617,7 +615,6 @@ request_headers_to_remove: ["x-nope"]
       std::make_shared<Envoy::StreamInfo::FilterStateImpl>(
           Envoy::StreamInfo::FilterState::LifeSpan::FilterChain));
   filter_state->setData("testing", std::make_unique<StringAccessorImpl>("test_value"),
-                        StreamInfo::FilterState::StateType::ReadOnly,
                         StreamInfo::FilterState::LifeSpan::FilterChain);
   ON_CALL(stream_info, filterState()).WillByDefault(ReturnRef(filter_state));
   ON_CALL(Const(stream_info), filterState()).WillByDefault(ReturnRef(*filter_state));
@@ -867,8 +864,8 @@ response_headers_to_add:
       value: "bar"
     append_action: OVERWRITE_IF_EXISTS_OR_ADD
   - header:
-      key: "x-per-header"
-      value: "per"
+      key: "x-protocol"
+      value: "%PROTOCOL%"
     append_action: ADD_IF_ABSENT
 )EOF";
 
@@ -876,13 +873,14 @@ response_headers_to_add:
   HeaderParserPtr resp_header_parser =
       HeaderParser::configure(route.response_headers_to_add()).value();
   NiceMock<Envoy::StreamInfo::MockStreamInfo> stream_info;
+  stream_info.protocol_ = Http::Protocol::Http11;
 
   {
     Http::TestResponseHeaderMapImpl header_map;
     resp_header_parser->evaluateHeaders(header_map, stream_info);
     EXPECT_EQ("foo", header_map.get_("x-foo-header"));
     EXPECT_EQ("bar", header_map.get_("x-bar-header"));
-    EXPECT_EQ("per", header_map.get_("x-per-header"));
+    EXPECT_EQ("HTTP/1.1", header_map.get_("x-protocol"));
   }
 
   {
@@ -890,7 +888,7 @@ response_headers_to_add:
     resp_header_parser->evaluateHeaders(header_map, stream_info);
     EXPECT_EQ(2, header_map.get(Http::LowerCaseString("x-foo-header")).size());
     EXPECT_EQ("bar", header_map.get_("x-bar-header"));
-    EXPECT_EQ("per", header_map.get_("x-per-header"));
+    EXPECT_EQ("HTTP/1.1", header_map.get_("x-protocol"));
   }
 
   {
@@ -899,15 +897,16 @@ response_headers_to_add:
     EXPECT_EQ("foo", header_map.get_("x-foo-header"));
     EXPECT_EQ("bar", header_map.get_("x-bar-header"));
     EXPECT_EQ(1, header_map.get(Http::LowerCaseString("x-bar-header")).size());
-    EXPECT_EQ("per", header_map.get_("x-per-header"));
+    EXPECT_EQ("HTTP/1.1", header_map.get_("x-protocol"));
   }
 
   {
-    Http::TestResponseHeaderMapImpl header_map{{"x-per-header", "exist-per"}};
+    Http::TestResponseHeaderMapImpl header_map{{"x-protocol", "HTTP/2"}};
+    EXPECT_CALL(stream_info, protocol()).Times(0);
     resp_header_parser->evaluateHeaders(header_map, stream_info);
     EXPECT_EQ("foo", header_map.get_("x-foo-header"));
     EXPECT_EQ("bar", header_map.get_("x-bar-header"));
-    EXPECT_EQ("exist-per", header_map.get_("x-per-header"));
+    EXPECT_EQ("HTTP/2", header_map.get_("x-protocol"));
   }
 }
 
@@ -930,8 +929,8 @@ response_headers_to_add:
       value: "per"
     append_action: ADD_IF_ABSENT
   - header:
-      key: "x-overwrite"
-      value: "overwritten"
+      key: "x-protocol"
+      value: "%PROTOCOL%"
     append_action: OVERWRITE_IF_EXISTS
 )EOF";
 
@@ -939,27 +938,30 @@ response_headers_to_add:
   HeaderParserPtr resp_header_parser =
       HeaderParser::configure(route.response_headers_to_add()).value();
   NiceMock<Envoy::StreamInfo::MockStreamInfo> stream_info;
+  stream_info.protocol_ = Http::Protocol::Http11;
 
   {
     Http::TestResponseHeaderMapImpl header_map;
+    EXPECT_CALL(stream_info, protocol()).Times(0);
     resp_header_parser->evaluateHeaders(header_map, stream_info);
     EXPECT_EQ("foo", header_map.get_("x-foo-header"));
     EXPECT_EQ("bar", header_map.get_("x-bar-header"));
     EXPECT_EQ("per", header_map.get_("x-per-header"));
-    // If the response headers do not contain "x-overwrite" header,
+    // If the response headers do not contain "x-protocol" header,
     // the final set should also not contain it.
-    EXPECT_FALSE(header_map.has("x-overwrite"));
+    EXPECT_FALSE(header_map.has("x-protocol"));
+    testing::Mock::VerifyAndClearExpectations(&stream_info);
   }
 
   {
-    Http::TestResponseHeaderMapImpl header_map{{"x-overwrite", "to overwrite"}};
+    Http::TestResponseHeaderMapImpl header_map{{"x-protocol", "HTTP/2"}};
     resp_header_parser->evaluateHeaders(header_map, stream_info);
     EXPECT_EQ("foo", header_map.get_("x-foo-header"));
     EXPECT_EQ("bar", header_map.get_("x-bar-header"));
     EXPECT_EQ("per", header_map.get_("x-per-header"));
-    // If the response headers contain "x-overwrite" header it should
+    // If the response headers contain "x-protocol" header it should
     // be overwritten with the new value.
-    EXPECT_EQ("overwritten", header_map.get_("x-overwrite"));
+    EXPECT_EQ("HTTP/1.1", header_map.get_("x-protocol"));
   }
 }
 
@@ -1085,7 +1087,6 @@ response_headers_to_remove: ["x-baz-header"]
       std::make_shared<Envoy::StreamInfo::FilterStateImpl>(
           Envoy::StreamInfo::FilterState::LifeSpan::FilterChain));
   filter_state->setData("testing", std::make_unique<StringAccessorImpl>("test_value"),
-                        StreamInfo::FilterState::StateType::ReadOnly,
                         StreamInfo::FilterState::LifeSpan::FilterChain);
   ON_CALL(stream_info, filterState()).WillByDefault(ReturnRef(filter_state));
   ON_CALL(Const(stream_info), filterState()).WillByDefault(ReturnRef(*filter_state));
@@ -1130,7 +1131,6 @@ response_headers_to_remove: ["x-baz-header"]
       std::make_shared<Envoy::StreamInfo::FilterStateImpl>(
           Envoy::StreamInfo::FilterState::LifeSpan::FilterChain));
   filter_state->setData("testing", std::make_unique<StringAccessorImpl>("test_value"),
-                        StreamInfo::FilterState::StateType::ReadOnly,
                         StreamInfo::FilterState::LifeSpan::FilterChain);
   ON_CALL(stream_info, filterState()).WillByDefault(ReturnRef(filter_state));
   ON_CALL(Const(stream_info), filterState()).WillByDefault(ReturnRef(*filter_state));
@@ -1202,6 +1202,25 @@ response_headers_to_remove: ["x-baz-header"]
 
     EXPECT_THAT(transforms.headers_to_remove, ElementsAre(Http::LowerCaseString("x-baz-header")));
   }
+}
+
+TEST(HeaderParserTest, ConfigureWithCommandParsers) {
+  Formatter::CommandParserPtrVector command_parsers;
+  command_parsers.push_back(std::make_unique<Envoy::Formatter::TestCommandParser>());
+
+  Protobuf::RepeatedPtrField<envoy::config::core::v3::HeaderValueOption> to_add;
+  auto* header = to_add.Add();
+  header->mutable_header()->set_key("x-secret");
+  header->mutable_header()->set_value("Bearer %COMMAND_EXTENSION()%");
+
+  HeaderParserPtr parser = HeaderParser::configure(to_add, command_parsers).value();
+
+  Http::TestRequestHeaderMapImpl header_map{{":method", "POST"}};
+  NiceMock<Envoy::StreamInfo::MockStreamInfo> stream_info;
+  parser->evaluateHeaders(header_map, stream_info);
+
+  EXPECT_TRUE(header_map.has("x-secret"));
+  EXPECT_EQ("Bearer TestFormatter", header_map.get_("x-secret"));
 }
 
 } // namespace

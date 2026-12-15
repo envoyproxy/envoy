@@ -8,6 +8,7 @@
 #include "test/common/tls/ssl_test_utility.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/test_common/environment.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
@@ -20,6 +21,9 @@ namespace Extensions {
 namespace TransportSockets {
 namespace Tls {
 
+using ::Envoy::StatusHelpers::HasStatusMessage;
+using ::Envoy::StatusHelpers::IsOk;
+using ::testing::Not;
 using TestCertificateValidationContextConfigPtr =
     std::unique_ptr<TestCertificateValidationContextConfig>;
 using X509StoreContextPtr = CSmartPtr<X509_STORE_CTX, X509_STORE_CTX_free>;
@@ -440,7 +444,7 @@ TEST(DefaultCertValidatorTest, TestMatchSubjectAltNameExactDNSFailure) {
 
   envoy::type::matcher::v3::StringMatcher matcher;
   matcher.set_exact("api.example.com");
-  EXPECT_DEATH(std::make_unique<StringSanMatcher>(GEN_DNS, matcher, context),
+  EXPECT_DEATH(std::ignore = std::make_unique<StringSanMatcher>(GEN_DNS, matcher, context),
                "general_name_type != 2 || matcher.match_pattern_case() != "
                "envoy::type::matcher::v3::StringMatcher::MatchPatternCase::kExact");
 #endif
@@ -653,7 +657,7 @@ TEST(DefaultCertValidatorTest, WithVerifyDepth) {
   X509_STORE_add_cert(storep, ca_cert.get());
   EXPECT_TRUE(X509_STORE_CTX_init(store_ctx.get(), storep, cert.get(), intermediates));
 
-  ASSERT_TRUE(default_validator->addClientValidationContext(ssl_ctx.get(), false).ok());
+  ASSERT_OK(default_validator->addClientValidationContext(ssl_ctx.get(), false));
   X509_VERIFY_PARAM_set1(X509_STORE_CTX_get0_param(store_ctx.get()),
                          SSL_CTX_get0_param(ssl_ctx.get()));
 
@@ -672,7 +676,7 @@ TEST(DefaultCertValidatorTest, WithVerifyDepth) {
   X509_STORE_add_cert(storep, ca_cert.get());
   EXPECT_TRUE(X509_STORE_CTX_init(store_ctx.get(), storep, cert.get(), intermediates));
 
-  ASSERT_TRUE(default_validator->addClientValidationContext(ssl_ctx.get(), false).ok());
+  ASSERT_OK(default_validator->addClientValidationContext(ssl_ctx.get(), false));
   X509_VERIFY_PARAM_set1(X509_STORE_CTX_get0_param(store_ctx.get()),
                          SSL_CTX_get0_param(ssl_ctx.get()));
 
@@ -706,12 +710,13 @@ public:
   MOCK_METHOD(envoy::extensions::transport_sockets::tls::v3::CertificateValidationContext::
                   TrustChainVerification,
               trustChainVerification, (), (const override));
-  MOCK_METHOD(const absl::optional<envoy::config::core::v3::TypedExtensionConfig>&,
+  MOCK_METHOD(const std::optional<envoy::config::core::v3::TypedExtensionConfig>&,
               customValidatorConfig, (), (const override));
   MOCK_METHOD(Api::Api&, api, (), (const override));
   bool onlyVerifyLeafCertificateCrl() const override { return false; }
-  absl::optional<uint32_t> maxVerifyDepth() const override { return absl::nullopt; }
+  std::optional<uint32_t> maxVerifyDepth() const override { return std::nullopt; }
   bool autoSniSanMatch() const override { return false; }
+  bool suppressClientCaList() const override { return false; }
 
 private:
   std::string s_;
@@ -734,7 +739,7 @@ TEST(DefaultCertValidatorTest, TestUnexpectedSanMatcherType) {
       std::make_unique<DefaultCertValidator>(mock_context_config.get(), ssl_stats, context);
   auto ctx = std::vector<SSL_CTX*>();
   EXPECT_THAT(validator->initializeSslContexts(ctx, false, *store.rootScope()).status().message(),
-              testing::ContainsRegex("Failed to create string SAN matcher of type.*"));
+              testing::ContainsRegex("Unhandled case in createStringSanMatcher.*"));
 }
 
 TEST(DefaultCertValidatorTest, TestInitializeSslContextFailure) {
@@ -780,21 +785,22 @@ public:
     return envoy::extensions::transport_sockets::tls::v3::CertificateValidationContext::
         ACCEPT_UNTRUSTED;
   }
-  const absl::optional<envoy::config::core::v3::TypedExtensionConfig>&
+  const std::optional<envoy::config::core::v3::TypedExtensionConfig>&
   customValidatorConfig() const override {
     return custom_config_;
   }
   Api::Api& api() const override { return *api_; }
   bool onlyVerifyLeafCertificateCrl() const override { return false; }
-  absl::optional<uint32_t> maxVerifyDepth() const override { return absl::nullopt; }
+  std::optional<uint32_t> maxVerifyDepth() const override { return std::nullopt; }
   bool autoSniSanMatch() const override { return false; }
+  bool suppressClientCaList() const override { return false; }
 
 private:
   std::string ca_name_;
   std::string empty_;
   std::vector<std::string> empty_strs_;
   std::vector<envoy::extensions::transport_sockets::tls::v3::SubjectAltNameMatcher> empty_matchers_;
-  absl::optional<envoy::config::core::v3::TypedExtensionConfig> custom_config_;
+  std::optional<envoy::config::core::v3::TypedExtensionConfig> custom_config_;
   Api::ApiPtr api_ = Api::createApiForTest();
 };
 
@@ -808,13 +814,13 @@ TEST(DefaultCertValidatorTest, DefaultValidatorCaExpirationStats) {
 
   std::vector<SSL_CTX*> ssl_contexts;
   auto result = validator->initializeSslContexts(ssl_contexts, true, *store.rootScope());
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   std::string expected_metric_name = "ssl.certificate.test_ca_cert.expiration_unix_time_seconds";
   auto gauge_opt = store.findGaugeByString(expected_metric_name);
   EXPECT_TRUE(gauge_opt.has_value());
   // No real certificate, so should get sentinel max value
-  EXPECT_EQ(gauge_opt->get().value(), std::chrono::seconds::max().count());
+  EXPECT_EQ(gauge_opt->value(), std::chrono::seconds::max().count());
 }
 
 // Test that ValidationResults contains detailed error information when SAN validation fails.
@@ -889,6 +895,308 @@ TEST(DefaultCertValidatorTest, TestEmptyCertChainErrorDetails) {
   EXPECT_EQ(ValidationResults::ValidationStatus::Failed, results.status);
   EXPECT_TRUE(results.error_details.has_value());
   EXPECT_EQ(results.error_details.value(), "verify cert failed: empty cert chain");
+}
+
+namespace {
+
+TestCertificateValidationContextConfigPtr makeSuppressConfig(const std::string& ca_cert,
+                                                             bool suppress) {
+  envoy::config::core::v3::TypedExtensionConfig typed_conf;
+  std::vector<envoy::extensions::transport_sockets::tls::v3::SubjectAltNameMatcher> san_matchers{};
+  return std::make_unique<TestCertificateValidationContextConfig>(
+      typed_conf, /*allow_expired_certificate=*/false, san_matchers, ca_cert,
+      /*verify_depth=*/std::nullopt, suppress);
+}
+
+// Runs updateDigestForSessionId against the validator and returns the resulting
+// digest bytes. Lets tests compare digests produced under different configs.
+std::vector<uint8_t> computeSessionIdDigest(DefaultCertValidator& validator) {
+  bssl::ScopedEVP_MD_CTX md;
+  int rc = EVP_DigestInit_ex(md.get(), EVP_sha256(), nullptr);
+  RELEASE_ASSERT(rc == 1, "EVP_DigestInit_ex failed");
+  uint8_t scratch[EVP_MAX_MD_SIZE];
+  validator.updateDigestForSessionId(md, scratch, SHA256_DIGEST_LENGTH);
+  std::vector<uint8_t> out(EVP_MAX_MD_SIZE);
+  unsigned out_len = 0;
+  rc = EVP_DigestFinal_ex(md.get(), out.data(), &out_len);
+  RELEASE_ASSERT(rc == 1, "EVP_DigestFinal_ex failed");
+  out.resize(out_len);
+  return out;
+}
+
+} // namespace
+
+// Test that when suppress_client_ca_list is enabled, SSL_CTX_get_client_CA_list returns NULL
+TEST(DefaultCertValidatorTest, SuppressClientCaListEnabled) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::TestUtil::TestStore store;
+  SslStats stats = generateSslStats(*store.rootScope());
+
+  std::string ca_cert = TestEnvironment::readFileToStringForTest(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"));
+
+  auto config = makeSuppressConfig(ca_cert, true);
+  auto validator = std::make_unique<DefaultCertValidator>(config.get(), stats, context);
+
+  bssl::UniquePtr<SSL_CTX> ssl_ctx(SSL_CTX_new(TLS_method()));
+  ASSERT_NE(ssl_ctx, nullptr);
+  ASSERT_OK(validator->addClientValidationContext(ssl_ctx.get(), true));
+
+  // When suppressed, the validator must not populate the CA list. Depending on the
+  // BoringSSL version, SSL_CTX_new may leave the list as nullptr or as an empty stack;
+  // both outcomes satisfy the guarantee that no CA names will be advertised.
+  STACK_OF(X509_NAME)* ca_list = SSL_CTX_get_client_CA_list(ssl_ctx.get());
+  if (ca_list != nullptr) {
+    EXPECT_EQ(sk_X509_NAME_num(ca_list), 0);
+  }
+}
+
+// Test that when suppress_client_ca_list is disabled (default), CA list is set correctly
+TEST(DefaultCertValidatorTest, SuppressClientCaListDisabled) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::TestUtil::TestStore store;
+  SslStats stats = generateSslStats(*store.rootScope());
+
+  std::string ca_cert = TestEnvironment::readFileToStringForTest(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"));
+
+  auto config = makeSuppressConfig(ca_cert, false);
+  auto validator = std::make_unique<DefaultCertValidator>(config.get(), stats, context);
+
+  bssl::UniquePtr<SSL_CTX> ssl_ctx(SSL_CTX_new(TLS_method()));
+  ASSERT_NE(ssl_ctx, nullptr);
+  ASSERT_OK(validator->addClientValidationContext(ssl_ctx.get(), true));
+
+  STACK_OF(X509_NAME)* ca_list = SSL_CTX_get_client_CA_list(ssl_ctx.get());
+  ASSERT_NE(ca_list, nullptr);
+  EXPECT_GT(sk_X509_NAME_num(ca_list), 0);
+}
+
+// Test that addClientValidationContext returns an error when the CA cert PEM is malformed
+// (valid PEM header but corrupt base64 content).
+TEST(DefaultCertValidatorTest, AddClientValidationContextWithMalformedCaCert) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::TestUtil::TestStore store;
+  SslStats stats = generateSslStats(*store.rootScope());
+
+  // Valid PEM envelope but garbage base64 inside — triggers a decode error
+  // that is NOT PEM_R_NO_START_LINE, hitting the else-branch error return.
+  std::string ca_cert = "-----BEGIN CERTIFICATE-----\n"
+                        "not valid base64 content!!!\n"
+                        "-----END CERTIFICATE-----\n";
+
+  auto config = makeSuppressConfig(ca_cert, false);
+  auto validator = std::make_unique<DefaultCertValidator>(config.get(), stats, context);
+
+  bssl::UniquePtr<SSL_CTX> ssl_ctx(SSL_CTX_new(TLS_method()));
+  ASSERT_NE(ssl_ctx, nullptr);
+  EXPECT_THAT(validator->addClientValidationContext(ssl_ctx.get(), true), Not(IsOk()));
+}
+
+// Test that session ID hash differs when suppress_client_ca_list differs.
+// This prevents session resumption across contexts with different security settings.
+TEST(DefaultCertValidatorTest, SuppressClientCaListSessionIdDiffers) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::TestUtil::TestStore store;
+  SslStats stats = generateSslStats(*store.rootScope());
+
+  std::string ca_cert = TestEnvironment::readFileToStringForTest(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"));
+
+  auto config_suppressed = makeSuppressConfig(ca_cert, true);
+  auto config_not_suppressed = makeSuppressConfig(ca_cert, false);
+
+  DefaultCertValidator validator_suppressed(config_suppressed.get(), stats, context);
+  DefaultCertValidator validator_not_suppressed(config_not_suppressed.get(), stats, context);
+
+  bssl::UniquePtr<SSL_CTX> ssl_ctx_suppressed(SSL_CTX_new(TLS_method()));
+  bssl::UniquePtr<SSL_CTX> ssl_ctx_not_suppressed(SSL_CTX_new(TLS_method()));
+  std::vector<SSL_CTX*> ctxs1 = {ssl_ctx_suppressed.get()};
+  std::vector<SSL_CTX*> ctxs2 = {ssl_ctx_not_suppressed.get()};
+  ASSERT_OK(validator_suppressed.initializeSslContexts(ctxs1, true, *store.rootScope()));
+  ASSERT_OK(validator_not_suppressed.initializeSslContexts(ctxs2, true, *store.rootScope()));
+
+  auto digest_suppressed = computeSessionIdDigest(validator_suppressed);
+  auto digest_not_suppressed = computeSessionIdDigest(validator_not_suppressed);
+
+  EXPECT_NE(digest_suppressed, digest_not_suppressed)
+      << "Session ID digests must differ when suppress_client_ca_list differs";
+}
+
+namespace {
+
+std::string readTestCaCert(const std::string& file_name) {
+  return TestEnvironment::readFileToStringForTest(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/" + file_name));
+}
+
+// Builds a validator whose trusted CA bundle is `ca_cert`, initializes its SSL
+// contexts so the bundle is actually parsed, and stores the resulting session
+// ID digest in `digest`.
+void sessionIdDigestForCaBundle(const std::string& ca_cert,
+                                NiceMock<Server::Configuration::MockServerFactoryContext>& context,
+                                SslStats& stats, Stats::TestUtil::TestStore& store,
+                                std::vector<uint8_t>& digest) {
+  envoy::config::core::v3::TypedExtensionConfig typed_conf;
+  std::vector<envoy::extensions::transport_sockets::tls::v3::SubjectAltNameMatcher> san_matchers{};
+  auto config = std::make_unique<TestCertificateValidationContextConfig>(
+      typed_conf, /*allow_expired_certificate=*/false, san_matchers, ca_cert,
+      /*verify_depth=*/std::nullopt, /*suppress_client_ca_list=*/false);
+  DefaultCertValidator validator(config.get(), stats, context);
+
+  bssl::UniquePtr<SSL_CTX> ssl_ctx(SSL_CTX_new(TLS_method()));
+  ASSERT_NE(ssl_ctx, nullptr);
+  // `provides_certificates` is false so that the trusted CA bundle is loaded and
+  // included in the digest, mirroring a server context validating peers.
+  std::vector<SSL_CTX*> ctxs = {ssl_ctx.get()};
+  ASSERT_OK(
+      validator.initializeSslContexts(ctxs, /*provides_certificates=*/false, *store.rootScope()));
+  digest = computeSessionIdDigest(validator);
+}
+
+} // namespace
+
+// Every CA in the trusted bundle must contribute to the session ID digest, not
+// just the first one. Otherwise rotating or removing any CA after the first one
+// leaves previously issued session IDs valid against a changed trust bundle.
+TEST(DefaultCertValidatorTest, SessionIdDigestCoversAllCaCertificates) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::TestUtil::TestStore store;
+  SslStats stats = generateSslStats(*store.rootScope());
+
+  const std::string ca = readTestCaCert("ca_cert.pem");
+  const std::string intermediate_ca = readTestCaCert("intermediate_ca_cert.pem");
+  const std::string fake_ca = readTestCaCert("fake_ca_cert.pem");
+
+  // The first CA of the bundle is the same in all three cases, so before the fix
+  // all digests were computed from ca_cert_ alone and came out identical.
+  std::vector<uint8_t> digest_single;
+  std::vector<uint8_t> digest_two_with_intermediate;
+  std::vector<uint8_t> digest_two_with_fake;
+  sessionIdDigestForCaBundle(ca, context, stats, store, digest_single);
+  sessionIdDigestForCaBundle(ca + intermediate_ca, context, stats, store,
+                             digest_two_with_intermediate);
+  sessionIdDigestForCaBundle(ca + fake_ca, context, stats, store, digest_two_with_fake);
+
+  // A CA added after the first one changes the digest.
+  EXPECT_NE(digest_single, digest_two_with_intermediate);
+  EXPECT_NE(digest_single, digest_two_with_fake);
+  // Changing only the non-first CA changes the digest.
+  EXPECT_NE(digest_two_with_intermediate, digest_two_with_fake);
+}
+
+// Certificate validation context config that reports a fixed CRL blob, used to
+// exercise CRL sharing across validators.
+class CrlValidationContextConfig : public TestCertificateValidationContextConfig {
+public:
+  explicit CrlValidationContextConfig(std::string crl) : crl_(std::move(crl)) {}
+  const std::string& certificateRevocationList() const override { return crl_; }
+
+private:
+  const std::string crl_;
+};
+
+// Two validators created from the same factory context share a single parsed
+// CRL, which is the behavior that prevents a separate copy per TLS context.
+TEST(DefaultCertValidatorTest, SharesCrlAcrossContexts) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::TestUtil::TestStore store;
+  SslStats stats = generateSslStats(*store.rootScope());
+
+  const std::string crl = TestEnvironment::readFileToStringForTest(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/ca_cert.crl"));
+
+  auto config1 = std::make_unique<CrlValidationContextConfig>(crl);
+  auto config2 = std::make_unique<CrlValidationContextConfig>(crl);
+  DefaultCertValidator validator1(config1.get(), stats, context);
+  DefaultCertValidator validator2(config2.get(), stats, context);
+
+  bssl::UniquePtr<SSL_CTX> ssl_ctx1(SSL_CTX_new(TLS_method()));
+  bssl::UniquePtr<SSL_CTX> ssl_ctx2(SSL_CTX_new(TLS_method()));
+  std::vector<SSL_CTX*> contexts1 = {ssl_ctx1.get()};
+  std::vector<SSL_CTX*> contexts2 = {ssl_ctx2.get()};
+  ASSERT_OK(validator1.initializeSslContexts(contexts1, false, *store.rootScope()));
+  ASSERT_OK(validator2.initializeSslContexts(contexts2, false, *store.rootScope()));
+
+  // Both validators reference the same parsed CRL, cached exactly once.
+  EXPECT_EQ(getCrlCache(context.singletonManager())->size(), 1);
+
+  // A validator using different CRL content adds a second cache entry.
+  const std::string other_crl =
+      TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
+          "{{ test_rundir }}/test/common/tls/test_data/intermediate_ca_cert.crl"));
+  auto config3 = std::make_unique<CrlValidationContextConfig>(other_crl);
+  DefaultCertValidator validator3(config3.get(), stats, context);
+  bssl::UniquePtr<SSL_CTX> ssl_ctx3(SSL_CTX_new(TLS_method()));
+  std::vector<SSL_CTX*> contexts3 = {ssl_ctx3.get()};
+  ASSERT_OK(validator3.initializeSslContexts(contexts3, false, *store.rootScope()));
+  EXPECT_EQ(getCrlCache(context.singletonManager())->size(), 2);
+}
+
+// Two validators created from the same factory context share a single parsed
+// trust bundle, which is the behavior that prevents a separate copy of the CA
+// certificates per TLS context.
+TEST(DefaultCertValidatorTest, SharesCaCertsAcrossContexts) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::TestUtil::TestStore store;
+  SslStats stats = generateSslStats(*store.rootScope());
+
+  const std::string ca_cert = TestEnvironment::readFileToStringForTest(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"));
+
+  auto config1 = makeSuppressConfig(ca_cert, false);
+  auto config2 = makeSuppressConfig(ca_cert, false);
+  DefaultCertValidator validator1(config1.get(), stats, context);
+  DefaultCertValidator validator2(config2.get(), stats, context);
+
+  bssl::UniquePtr<SSL_CTX> ssl_ctx1(SSL_CTX_new(TLS_method()));
+  bssl::UniquePtr<SSL_CTX> ssl_ctx2(SSL_CTX_new(TLS_method()));
+  std::vector<SSL_CTX*> contexts1 = {ssl_ctx1.get()};
+  std::vector<SSL_CTX*> contexts2 = {ssl_ctx2.get()};
+  ASSERT_OK(validator1.initializeSslContexts(contexts1, false, *store.rootScope()));
+  ASSERT_OK(validator2.initializeSslContexts(contexts2, false, *store.rootScope()));
+
+  // Both validators reference the same parsed CA certificates, cached exactly
+  // once, and each still reports the CA it was configured with.
+  EXPECT_EQ(getCaCertCache(context.singletonManager())->size(), 1);
+  EXPECT_FALSE(validator1.getCaCertInformation().empty());
+  EXPECT_FALSE(validator2.getCaCertInformation().empty());
+
+  // A validator using different CA content adds a second cache entry.
+  const std::string other_ca_cert = TestEnvironment::readFileToStringForTest(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/fake_ca_cert.pem"));
+  auto config3 = makeSuppressConfig(other_ca_cert, false);
+  DefaultCertValidator validator3(config3.get(), stats, context);
+  bssl::UniquePtr<SSL_CTX> ssl_ctx3(SSL_CTX_new(TLS_method()));
+  std::vector<SSL_CTX*> contexts3 = {ssl_ctx3.get()};
+  ASSERT_OK(validator3.initializeSslContexts(contexts3, false, *store.rootScope()));
+  EXPECT_EQ(getCaCertCache(context.singletonManager())->size(), 2);
+}
+
+// The CA certificate information does not use the config. An SDS update replaces the config before
+// it creates a new TLS context, and if that fails, the old context remains in use and is still
+// listed in the admin /certs output.
+TEST(DefaultCertValidatorTest, CaCertInformationOutlivesConfig) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::TestUtil::TestStore store;
+  SslStats stats = generateSslStats(*store.rootScope());
+
+  auto config =
+      makeSuppressConfig(TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
+                             "{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem")),
+                         false);
+  DefaultCertValidator validator(config.get(), stats, context);
+  bssl::UniquePtr<SSL_CTX> ssl_ctx(SSL_CTX_new(TLS_method()));
+  std::vector<SSL_CTX*> contexts = {ssl_ctx.get()};
+  ASSERT_OK(validator.initializeSslContexts(contexts, false, *store.rootScope()));
+  config.reset();
+
+  const std::vector<Envoy::Ssl::CertificateDetailsPtr> ca_details =
+      validator.getCaCertInformation();
+  ASSERT_FALSE(ca_details.empty());
+  for (const auto& details : ca_details) {
+    EXPECT_EQ("TEST_CA_CERT_NAME", details->name());
+  }
 }
 
 } // namespace Tls

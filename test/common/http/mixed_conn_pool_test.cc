@@ -68,12 +68,22 @@ public:
   NiceMock<Random::MockRandomGenerator> random_;
   NiceMock<Event::MockSchedulableCallback>* mock_upstream_ready_cb_;
 
-  void testAlpnHandshake(absl::optional<Protocol> protocol);
+  void testAlpnHandshake(std::optional<Protocol> protocol);
   TestScopedRuntime scoped_runtime;
   // The default capacity for HTTP/2 streams. This is determined by both the HTTP2 options
   // (DEFAULT_MAX_CONCURRENT_STREAMS) and DEFAULT_MAX_STREAMS of connection pool.
   uint32_t expected_capacity_{1024};
 };
+
+// A pool that negotiates HTTP/1 or HTTP/2 by ALPN refuses to open an idle connection and creates
+// none.
+TEST_F(MixedConnPoolImplTest, OpenIdleConnectionNotSupported) {
+  EXPECT_CALL(dispatcher_, createClientConnection_(testing::_, testing::_, testing::_, testing::_))
+      .Times(0);
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::NotSupported,
+            conn_pool_->openIdleConnection());
+  EXPECT_TRUE(conn_pool_->isIdle());
+}
 
 TEST_F(MixedConnPoolImplTest, AlpnTest) {
   auto& fallback = conn_pool_->transportSocketOptions()->applicationProtocolFallback();
@@ -82,7 +92,7 @@ TEST_F(MixedConnPoolImplTest, AlpnTest) {
   EXPECT_EQ(fallback[1], Http::Utility::AlpnNames::get().Http11);
 }
 
-void MixedConnPoolImplTest::testAlpnHandshake(absl::optional<Protocol> protocol) {
+void MixedConnPoolImplTest::testAlpnHandshake(std::optional<Protocol> protocol) {
   NiceMock<ConnPoolCallbacks> callbacks_;
 
   auto* connection = new NiceMock<Network::MockClientConnection>();

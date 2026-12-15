@@ -1,15 +1,21 @@
 // Note: this should be run with --compilation_mode=opt, and would benefit from a
 // quiescent system with disabled cstate power management.
 
+#include "envoy/config/metrics/v3/stats.pb.h"
+
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/http/header_map_impl.h"
 #include "source/common/stats/custom_stat_namespaces_impl.h"
+#include "source/common/stats/tag_producer_impl.h"
 #include "source/common/stats/thread_local_store.h"
+#include "source/server/admin/prometheus_stats.h"
 #include "source/server/admin/stats_handler.h"
+#include "source/server/admin/stats_request.h"
 
 #include "test/benchmark/main.h"
 #include "test/common/stats/real_thread_test_base.h"
 #include "test/mocks/upstream/cluster_manager.h"
+#include "test/test_common/test_time.h"
 
 #include "benchmark/benchmark.h"
 
@@ -21,6 +27,12 @@ class FastMockCluster;
 class FastMockClusterManager : public testing::StrictMock<Upstream::MockClusterManager> {
 public:
   ClusterInfoMaps clusters() const override { return clusters_; }
+
+  void forEachActiveCluster(std::function<void(const Upstream::Cluster&)> cb) const override {
+    for (const auto& [unused_name, cluster_ref] : clusters_.active_clusters_) {
+      cb(cluster_ref.get());
+    }
+  }
 
   ClusterInfoMaps clusters_;
   std::vector<std::unique_ptr<FastMockCluster>> clusters_storage_;
@@ -71,6 +83,7 @@ class FastMockHost : public testing::StrictMock<Upstream::MockHostLight> {
 public:
   Network::Address::InstanceConstSharedPtr address() const override { return address_; }
   const std::string& hostname() const override { return hostname_; }
+  absl::string_view observabilityName() const override { return address_->asStringView(); }
 
   std::vector<std::pair<absl::string_view, Stats::PrimitiveCounterReference>>
   counters() const override {
@@ -88,9 +101,7 @@ public:
   resolveTransportSocketFactory(const Network::Address::InstanceConstSharedPtr&,
                                 const envoy::config::core::v3::Metadata*,
                                 Network::TransportSocketOptionsConstSharedPtr) const override {
-    IS_ENVOY_BUG("unexpected call to resolveTransportSocketFactory");
-    Network::UpstreamTransportSocketFactory* ptr = nullptr;
-    return *ptr;
+    PANIC("unexpected call to resolveTransportSocketFactory");
   }
 
   Network::Address::InstanceConstSharedPtr address_;
@@ -108,6 +119,13 @@ public:
   static constexpr uint32_t NumClusters = 10000;
 
   void init() {
+    // One CLI fixed tag, so the Prometheus output exercises the fixed tag merge. The default tag
+    // extractors stay off, as with the store's default tag producer.
+    envoy::config::metrics::v3::StatsConfig stats_config;
+    stats_config.mutable_use_all_default_tags()->set_value(false);
+    store_->setTagProducer(
+        Stats::TagProducerImpl::createTagProducer(stats_config, {{"zone", "a"}}).value());
+
     // Benchmark will be 10k clusters each with 100 counters, with 100+
     // character names. The first counter in each scope will be given a value so
     // it will be included in 'usedonly'.
@@ -164,7 +182,6 @@ public:
     ENVOY_LOG_MISC(error, "Initializing cluster info; slow to construct and destruct...");
     endpoint_stats_initialized_ = true;
 
-    cm_.store_.fixed_tags_ = Stats::TagVector{{"fixed-tag", "fixed-value"}};
     for (uint32_t i = 0; i < NumClusters; i++) {
       std::string name = absl::StrCat("cluster_", i);
       cm_.clusters_storage_.push_back(std::make_unique<FastMockCluster>(name, cm_));
@@ -198,9 +215,7 @@ public:
     auto request_headers = Http::RequestHeaderMapImpl::create();
     auto response_headers = Http::ResponseHeaderMapImpl::create();
     if (params.format_ == StatsFormat::Prometheus) {
-      StatsHandler::prometheusRender(*store_, custom_namespaces_, cm_, params, *request_headers,
-                                     *response_headers, data);
-      return data.length();
+      return prometheusChunked(params, *request_headers, *response_headers);
     }
     Admin::RequestPtr request = StatsHandler::makeRequest(*store_, params, cm_);
     request->start(*response_headers);
@@ -214,8 +229,61 @@ public:
     return count;
   }
 
+  // Renders like PrometheusRequest does, one DefaultChunkSize chunk at a time, and records how
+  // long each chunk took.
+  uint64_t prometheusChunked(const StatsParams& params,
+                             const Http::RequestHeaderMap& request_headers,
+                             Http::ResponseHeaderMap& response_headers) {
+    num_chunks_ = 0;
+    first_chunk_ = std::chrono::nanoseconds::zero();
+    max_chunk_ = std::chrono::nanoseconds::zero();
+
+    MonotonicTime start = time_system_.monotonicTime();
+    std::vector<Stats::CounterSharedPtr> counters = store_->counters();
+    std::vector<Stats::GaugeSharedPtr> gauges = store_->gauges();
+    std::vector<Stats::ParentHistogramSharedPtr> histograms = store_->histograms();
+    std::vector<Stats::TextReadoutSharedPtr> text_readouts;
+    if (params.prometheus_text_readouts_) {
+      text_readouts = store_->textReadouts();
+    }
+    std::unique_ptr<PrometheusStatsFormatter::OutputFormat> output_format =
+        PrometheusStatsFormatter::makeOutputFormat(params, request_headers, response_headers);
+    PrometheusStatsFormatter::ChunkedRenderer renderer(counters, gauges, histograms, text_readouts,
+                                                       cm_, params, custom_namespaces_,
+                                                       *output_format, store_->fixedTags());
+
+    Buffer::OwnedImpl data;
+    uint64_t count = 0;
+    bool more = true;
+    do {
+      more = renderer.nextChunk(data, StatsRequest::DefaultChunkSize);
+      const MonotonicTime end = time_system_.monotonicTime();
+      // The first chunk includes the snapshot and grouping done above.
+      const auto elapsed = end - start;
+      if (num_chunks_++ == 0) {
+        first_chunk_ = elapsed;
+      }
+      max_chunk_ =
+          std::max(max_chunk_, std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed));
+      count += data.length();
+      data.drain(data.length());
+      start = time_system_.monotonicTime();
+    } while (more);
+    return count;
+  }
+
+  void reportChunks(::benchmark::State& state) const {
+    state.counters["chunks"] = num_chunks_;
+    state.counters["first_chunk_ms"] = first_chunk_.count() / 1e6;
+    state.counters["max_chunk_ms"] = max_chunk_.count() / 1e6;
+  }
+
   std::vector<Stats::ScopeSharedPtr> scopes_;
   Envoy::Stats::CustomStatNamespacesImpl custom_namespaces_;
+  Event::TestRealTimeSystem time_system_;
+  uint64_t num_chunks_{0};
+  std::chrono::nanoseconds first_chunk_{0};
+  std::chrono::nanoseconds max_chunk_{0};
   FastMockClusterManager cm_;
   bool endpoint_stats_initialized_{false};
 };
@@ -379,6 +447,7 @@ static void BM_AllCountersPrometheus(benchmark::State& state, bool per_endpoint_
 
   auto label = absl::StrCat("output per iteration: ", count);
   state.SetLabel(label);
+  test_context.reportChunks(state);
 }
 BENCHMARK_CAPTURE(BM_AllCountersPrometheus, per_endpoint_stats_disabled, false)
     ->Unit(benchmark::kMillisecond);
@@ -402,6 +471,7 @@ static void BM_UsedCountersPrometheus(benchmark::State& state, bool per_endpoint
 
   auto label = absl::StrCat("output per iteration: ", count);
   state.SetLabel(label);
+  test_context.reportChunks(state);
 }
 BENCHMARK_CAPTURE(BM_UsedCountersPrometheus, per_endpoint_stats_disabled, false)
     ->Unit(benchmark::kMillisecond);
@@ -423,10 +493,37 @@ static void BM_FilteredCountersPrometheus(benchmark::State& state, bool per_endp
 
   auto label = absl::StrCat("output per iteration: ", count);
   state.SetLabel(label);
+  test_context.reportChunks(state);
 }
 BENCHMARK_CAPTURE(BM_FilteredCountersPrometheus, per_endpoint_stats_disabled, false)
     ->Unit(benchmark::kMillisecond);
 BENCHMARK_CAPTURE(BM_FilteredCountersPrometheus, per_endpoint_stats_enabled, true)
+    ->Unit(benchmark::kMillisecond);
+
+// NOLINTNEXTLINE(readability-identifier-naming)
+static void BM_PrometheusFull(benchmark::State& state, bool per_endpoint_stats) {
+  Envoy::Server::StatsHandlerTest& test_context = testContext(per_endpoint_stats);
+  Envoy::Server::StatsParams params;
+  Envoy::Buffer::OwnedImpl response;
+  params.parse("?format=prometheus", response);
+  // per_endpoint_stats: 418M for true, 261M for false, before the fixed tag adds ~8 bytes per line.
+  const uint64_t lower_limit = per_endpoint_stats ? 400 * 1000 * 1000 : 200 * 1000 * 1000;
+  const uint64_t upper_limit = per_endpoint_stats ? 450 * 1000 * 1000 : 300 * 1000 * 1000;
+
+  uint64_t count;
+  for (auto _ : state) { // NOLINT
+    count = test_context.handlerStats(params);
+    RELEASE_ASSERT(count > lower_limit, "expected count > lower_limit");
+    RELEASE_ASSERT(count < upper_limit, "expected count < upper_limit");
+  }
+
+  auto label = absl::StrCat("output per iteration: ", count);
+  state.SetLabel(label);
+  test_context.reportChunks(state);
+}
+BENCHMARK_CAPTURE(BM_PrometheusFull, per_endpoint_stats_disabled, false)
+    ->Unit(benchmark::kMillisecond);
+BENCHMARK_CAPTURE(BM_PrometheusFull, per_endpoint_stats_enabled, true)
     ->Unit(benchmark::kMillisecond);
 
 // NOLINTNEXTLINE(readability-identifier-naming)
@@ -466,10 +563,11 @@ static void BM_TraditionalHistogramsPrometheusProtobuf(benchmark::State& state) 
 
   auto label = absl::StrCat("output per iteration: ", count, " (19 buckets/histogram)");
   state.SetLabel(label);
+  test_context.reportChunks(state);
 }
 BENCHMARK(BM_TraditionalHistogramsPrometheusProtobuf)->Unit(benchmark::kMillisecond);
 
-static void BM_TraditionalHistogramsPrometheusText(benchmark::State& state) {
+static void bmTraditionalHistogramsPrometheusText(benchmark::State& state) {
   Envoy::Server::StatsHandlerTest& test_context = testContext(false);
   Envoy::Server::StatsParams params;
   Envoy::Buffer::OwnedImpl response;
@@ -483,8 +581,9 @@ static void BM_TraditionalHistogramsPrometheusText(benchmark::State& state) {
 
   auto label = absl::StrCat("output per iteration: ", count, " (19 buckets/histogram)");
   state.SetLabel(label);
+  test_context.reportChunks(state);
 }
-BENCHMARK(BM_TraditionalHistogramsPrometheusText)->Unit(benchmark::kMillisecond);
+BENCHMARK(bmTraditionalHistogramsPrometheusText)->Unit(benchmark::kMillisecond);
 
 // NOLINTNEXTLINE(readability-identifier-naming)
 static void BM_NativeHistogramsPrometheusProtobuf(benchmark::State& state) {
@@ -502,5 +601,6 @@ static void BM_NativeHistogramsPrometheusProtobuf(benchmark::State& state) {
 
   auto label = absl::StrCat("output per iteration: ", count, " (max 19 buckets/histogram)");
   state.SetLabel(label);
+  test_context.reportChunks(state);
 }
 BENCHMARK(BM_NativeHistogramsPrometheusProtobuf)->Unit(benchmark::kMillisecond);

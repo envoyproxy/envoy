@@ -12,20 +12,29 @@
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/config/core/v3/health_check.pb.h"
 #include "envoy/config/endpoint/v3/endpoint_components.pb.h"
+#include "envoy/http/client_codec_factory.h"
 #include "envoy/http/codec.h"
 #include "envoy/network/address.h"
+#include "envoy/router/router.h"
 #include "envoy/stats/scope.h"
 #include "envoy/upstream/cluster_manager.h"
 #include "envoy/upstream/health_check_host_monitor.h"
 #include "envoy/upstream/upstream.h"
 
+#include "source/common/common/hash.h"
 #include "source/common/config/metadata.h"
+#include "source/common/conn_pool/pending_stream.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/network/resolver_impl.h"
+#include "source/common/network/socket_option_impl.h"
 #include "source/common/network/transport_socket_options_impl.h"
 #include "source/common/network/utility.h"
 #include "source/common/protobuf/utility.h"
+#include "source/common/queue_policy/fifo_queue_policy.h"
+#include "source/common/queue_policy/queue_policy_base.h"
 #include "source/common/singleton/manager_impl.h"
+#include "source/common/upstream/host_lookup_map.h"
+#include "source/common/upstream/upstream_impl.h"
 #include "source/extensions/clusters/common/dns_cluster_backcompat.h"
 #include "source/extensions/clusters/dns/dns_cluster.h"
 #include "source/extensions/clusters/static/static_cluster.h"
@@ -34,38 +43,46 @@
 #include "source/server/transport_socket_config_impl.h"
 
 #include "test/common/stats/stat_test_utility.h"
+#include "test/common/upstream/snapshot_host_set.h"
 #include "test/common/upstream/test_local_address_selector.h"
 #include "test/common/upstream/utility.h"
 #include "test/mocks/http/mocks.h"
 #include "test/mocks/network/mocks.h"
-#include "test/mocks/protobuf/mocks.h"
 #include "test/mocks/runtime/mocks.h"
 #include "test/mocks/server/admin.h"
-#include "test/mocks/server/instance.h"
 #include "test/mocks/server/options.h"
-#include "test/mocks/ssl/mocks.h"
+#include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/upstream/cluster_info.h"
 #include "test/mocks/upstream/cluster_manager.h"
 #include "test/mocks/upstream/health_checker.h"
+#include "test/mocks/upstream/load_balancer_context.h"
 #include "test/mocks/upstream/priority_set.h"
 #include "test/mocks/upstream/thread_aware_load_balancer.h"
+#include "test/mocks/upstream/transport_socket_match.h"
 #include "test/mocks/upstream/typed_load_balancer_factory.h"
 #include "test/test_common/environment.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/registry.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
+#include "absl/status/status.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+using ::Envoy::StatusHelpers::HasStatus;
 using testing::_;
 using testing::AnyNumber;
 using testing::ContainerEq;
-using testing::Invoke;
 using testing::MockFunction;
 using testing::NiceMock;
 using testing::Return;
 using testing::ReturnRef;
+
+using testing::Contains;
+using testing::Key;
+using testing::UnorderedElementsAre;
 
 namespace Envoy {
 namespace Upstream {
@@ -90,8 +107,6 @@ protected:
   createStrictDnsCluster(const envoy::config::cluster::v3::Cluster& cluster_config,
                          ClusterFactoryContext& factory_context,
                          std::shared_ptr<Network::DnsResolver> dns_resolver) {
-    envoy::extensions::clusters::dns::v3::DnsCluster dns_cluster{};
-
     ClusterFactoryContextImpl::LazyCreateDnsResolver resolver_fn = [&]() { return dns_resolver; };
     auto status_or_cluster =
         ClusterFactoryImplBase::create(cluster_config, factory_context.serverFactoryContext(),
@@ -129,11 +144,11 @@ struct ResolverData {
 
   void expectResolve(Network::MockDnsResolver& dns_resolver) {
     EXPECT_CALL(dns_resolver, resolve(_, _, _))
-        .WillOnce(Invoke([&](const std::string&, Network::DnsLookupFamily,
-                             Network::DnsResolver::ResolveCb cb) -> Network::ActiveDnsQuery* {
+        .WillOnce([&](const std::string&, Network::DnsLookupFamily,
+                      Network::DnsResolver::ResolveCb cb) -> Network::ActiveDnsQuery* {
           dns_callback_ = cb;
           return &active_dns_query_;
-        }))
+        })
         .RetiresOnSaturation();
   }
 
@@ -246,12 +261,12 @@ TEST_P(StrictDnsParamTest, ImmediateResolve) {
                     port_value: 443
   )EOF";
   EXPECT_CALL(*dns_resolver, resolve("foo.bar.com", std::get<1>(GetParam()), _))
-      .WillOnce(Invoke([&](const std::string&, Network::DnsLookupFamily,
-                           Network::DnsResolver::ResolveCb cb) -> Network::ActiveDnsQuery* {
+      .WillOnce([&](const std::string&, Network::DnsLookupFamily,
+                    Network::DnsResolver::ResolveCb cb) -> Network::ActiveDnsQuery* {
         cb(Network::DnsResolver::ResolutionStatus::Completed, "",
            TestUtility::makeDnsResponse(std::get<2>(GetParam())));
         return nullptr;
-      }));
+      });
   envoy::config::cluster::v3::Cluster cluster_config = parseClusterFromV3Yaml(yaml);
 
   Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
@@ -518,6 +533,58 @@ TEST_P(StrictDnsClusterImplParamTest, ZeroHostsHealthChecker) {
   resolver.dns_callback_(Network::DnsResolver::ResolutionStatus::Completed, "", {});
   EXPECT_EQ(0UL, cluster->prioritySet().hostSetsPerPriority()[0]->hosts().size());
   EXPECT_EQ(0UL, cluster->prioritySet().hostSetsPerPriority()[0]->healthyHosts().size());
+}
+
+// A replacement cluster shares its membership gauges with the cluster it replaces. If its first
+// DNS lookup fails, it goes active with no hosts and must report zero, not the old cluster's count.
+TEST_P(StrictDnsClusterImplParamTest, ReplacementClusterResetsMembershipStatsOnFailedLookup) {
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_new_dns_implementation", GetParam()}});
+
+  const std::string yaml = R"EOF(
+    name: name
+    connect_timeout: 0.25s
+    type: STRICT_DNS
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+        endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: foo.bar.com
+                    port_value: 443
+  )EOF";
+  envoy::config::cluster::v3::Cluster cluster_config = parseClusterFromV3Yaml(yaml);
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                             false);
+
+  // The original cluster resolves one host.
+  ResolverData old_resolver(*dns_resolver_, server_context_.dispatcher_);
+  auto old_cluster = *createStrictDnsCluster(cluster_config, factory_context, dns_resolver_);
+  MockInitializeCallback old_initialize_cb;
+  EXPECT_CALL(old_initialize_cb, Call).WillOnce(Return(absl::OkStatus()));
+  old_cluster->initialize(old_initialize_cb.AsStdFunction());
+  EXPECT_CALL(*old_resolver.timer_, enableTimer(_, _));
+  old_resolver.dns_callback_(Network::DnsResolver::ResolutionStatus::Completed, "",
+                             TestUtility::makeDnsResponse({"127.0.0.1"}));
+  EXPECT_EQ(1UL, old_cluster->info()->endpointStats().membership_total_.value());
+  EXPECT_EQ(1UL, old_cluster->info()->endpointStats().membership_healthy_.value());
+
+  // The replacement cluster sees the old cluster's values while it warms.
+  ResolverData new_resolver(*dns_resolver_, server_context_.dispatcher_);
+  auto new_cluster = *createStrictDnsCluster(cluster_config, factory_context, dns_resolver_);
+  EXPECT_EQ(1UL, new_cluster->info()->endpointStats().membership_total_.value());
+  MockInitializeCallback new_initialize_cb;
+  new_cluster->initialize(new_initialize_cb.AsStdFunction());
+
+  // Its first lookup fails, so it goes active with no hosts and the gauges drop to zero.
+  EXPECT_CALL(new_initialize_cb, Call).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(*new_resolver.timer_, enableTimer(_, _));
+  new_resolver.dns_callback_(Network::DnsResolver::ResolutionStatus::Failure, "", {});
+  EXPECT_EQ(0UL, new_cluster->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  EXPECT_EQ(0UL, new_cluster->info()->endpointStats().membership_total_.value());
+  EXPECT_EQ(0UL, new_cluster->info()->endpointStats().membership_healthy_.value());
 }
 
 TEST_P(StrictDnsClusterImplParamTest, DontWaitForDNSOnInit) {
@@ -1421,10 +1488,10 @@ TEST_P(StrictDnsClusterImplParamTest, CustomResolverFails) {
 
   if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.enable_new_dns_implementation")) {
     auto cluster_or_error = createStrictDnsCluster(cluster_config, factory_context, dns_resolver_);
-    EXPECT_FALSE(cluster_or_error.ok());
-    EXPECT_EQ(cluster_or_error.status().code(), absl::StatusCode::kInvalidArgument);
-    EXPECT_EQ(cluster_or_error.status().message(),
-              "STRICT_DNS clusters must NOT have a custom resolver name set");
+    EXPECT_THAT(
+        cluster_or_error,
+        HasStatus(absl::StatusCode::kInvalidArgument,
+                  testing::Eq("STRICT_DNS clusters must NOT have a custom resolver name set")));
   } else {
     EXPECT_THROW_WITH_MESSAGE(
         auto cluster = *createStrictDnsCluster(cluster_config, factory_context, dns_resolver_),
@@ -1666,6 +1733,62 @@ TEST_P(StrictDnsClusterImplParamTest, TtlAsDnsRefreshRateNoJitter) {
                          TestUtility::makeDnsResponse({}, std::chrono::seconds(5)));
 }
 
+TEST_P(StrictDnsClusterImplParamTest, TtlAsDnsRefreshRateWithMinRefreshRate) {
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_new_dns_implementation", GetParam()}});
+
+  ResolverData resolver(*dns_resolver_, server_context_.dispatcher_);
+
+  // dns_min_refresh_rate: 10s, dns_refresh_rate: 4s, respect_dns_ttl: true
+  // TTL < min → use min; TTL > min → use TTL
+  const std::string yaml = R"EOF(
+    name: name
+    connect_timeout: 0.25s
+    cluster_type:
+      name: envoy.cluster.dns
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.clusters.dns.v3.DnsCluster
+        dns_refresh_rate: 4s
+        respect_dns_ttl: true
+        dns_min_refresh_rate: 10s
+        all_addresses_in_single_endpoint: false
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+        endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: localhost1
+                    port_value: 11001
+  )EOF";
+
+  envoy::config::cluster::v3::Cluster cluster_config = parseClusterFromV3Yaml(yaml);
+
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(
+      server_context_, [dns_resolver = this->dns_resolver_]() { return dns_resolver; }, nullptr,
+      false);
+
+  auto cluster = *createStrictDnsCluster(cluster_config, factory_context, dns_resolver_);
+
+  MockPriorityUpdateCallback priority_update_cb;
+  auto priority_update_handle =
+      cluster->prioritySet().addPriorityUpdateCb(priority_update_cb.AsStdFunction());
+
+  cluster->initialize([] { return absl::OkStatus(); });
+
+  // TTL (5s) < dns_min_refresh_rate (10s) → refresh rate floored to 10s
+  EXPECT_CALL(priority_update_cb, Call).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(*resolver.timer_, enableTimer(std::chrono::milliseconds(10000), _));
+  resolver.dns_callback_(Network::DnsResolver::ResolutionStatus::Completed, "",
+                         TestUtility::makeDnsResponse({"192.168.1.1"}, std::chrono::seconds(5)));
+
+  // TTL (30s) > dns_min_refresh_rate (10s) → refresh rate uses TTL (30s); same IP, no rebuild
+  EXPECT_CALL(*resolver.timer_, enableTimer(std::chrono::milliseconds(30000), _));
+  resolver.dns_callback_(Network::DnsResolver::ResolutionStatus::Completed, "",
+                         TestUtility::makeDnsResponse({"192.168.1.1"}, std::chrono::seconds(30)));
+}
+
 TEST_P(StrictDnsClusterImplParamTest, NegativeDnsJitter) {
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.enable_new_dns_implementation", GetParam()}});
@@ -1849,6 +1972,134 @@ TEST_F(HostImplTest, HostCluster) {
   EXPECT_EQ("", host->locality().zone());
 }
 
+// The test below runs with envoy.restart_features.lrs_skip_idle_clusters enabled and disabled.
+class HostImplHostLoadUpdatesTest : public HostImplTest, public testing::WithParamInterface<bool> {
+protected:
+  HostImplHostLoadUpdatesTest() {
+    scoped_runtime_.mergeValues(
+        {{"envoy.restart_features.lrs_skip_idle_clusters", GetParam() ? "true" : "false"}});
+  }
+
+  TestScopedRuntime scoped_runtime_;
+};
+
+INSTANTIATE_TEST_SUITE_P(SkipIdleClusters, HostImplHostLoadUpdatesTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "SkipIdleClusters" : "VisitAllClusters";
+                         });
+
+// Recording a custom load metric on a host marks the host load updates of its cluster if
+// envoy.restart_features.lrs_skip_idle_clusters is enabled, which is how the load stats reporter
+// then detects clusters with load to report. The metric is recorded on the host either way.
+TEST_P(HostImplHostLoadUpdatesTest, LoadMetricStatsMarkClusterHostLoadUpdates) {
+  const bool mark_host_load_updates = GetParam();
+  MockClusterMockPrioritySet cluster;
+  HostSharedPtr host = makeTestHost(cluster.info_, "tcp://10.0.0.1:1234", 1);
+  HostLoadUpdates& host_load_updates = cluster.info_->host_load_updates_;
+  EXPECT_FALSE(host_load_updates.take());
+
+  host->loadMetricStats().add("metric_a", 1.0);
+  EXPECT_EQ(mark_host_load_updates, host_load_updates.take());
+  // Taking the host load updates resets them until the next metric is recorded.
+  EXPECT_FALSE(host_load_updates.take());
+  host->loadMetricStats().add("metric_a", 2.0);
+  host->loadMetricStats().add("metric_b", 3.0);
+
+  // Latching the host metrics does not affect the host load updates of the cluster, which are
+  // taken by the load stats reporter.
+  LoadMetricStats::StatMapPtr latched = host->loadMetricStats().latch();
+  ASSERT_NE(nullptr, latched);
+  EXPECT_EQ(2U, latched->size());
+  EXPECT_EQ(2U, (*latched)["metric_a"].num_requests_with_metric);
+  EXPECT_EQ(3.0, (*latched)["metric_a"].total_metric_value);
+  EXPECT_EQ(mark_host_load_updates, host_load_updates.take());
+  EXPECT_FALSE(host_load_updates.take());
+  EXPECT_EQ(nullptr, host->loadMetricStats().latch());
+}
+
+// A LoadMetricStatsImpl that is not attached to the host load updates of a cluster works
+// standalone, also when host load updates are marked
+// (envoy.restart_features.lrs_skip_idle_clusters).
+TEST(LoadMetricStatsImplTest, WithoutHostLoadUpdates) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.restart_features.lrs_skip_idle_clusters", "true"}});
+  LoadMetricStatsImpl stats;
+  EXPECT_EQ(nullptr, stats.latch());
+  stats.add("metric_a", 1.5);
+  stats.add("metric_a", 2.5);
+  LoadMetricStats::StatMapPtr latched = stats.latch();
+  ASSERT_NE(nullptr, latched);
+  EXPECT_EQ(2U, (*latched)["metric_a"].num_requests_with_metric);
+  EXPECT_EQ(4.0, (*latched)["metric_a"].total_metric_value);
+  EXPECT_EQ(nullptr, stats.latch());
+}
+
+// The host load updates of a cluster are a per-reporter bitmask rather than a count: however often
+// they were marked, they are taken once per reporter, and marking is a no-op when disabled.
+TEST(HostLoadUpdatesTest, MarkAndTake) {
+  HostLoadUpdates disabled_updates(/*enabled=*/false);
+  EXPECT_FALSE(disabled_updates.enabled());
+  disabled_updates.mark();
+  EXPECT_FALSE(disabled_updates.take());
+
+  HostLoadUpdates host_load_updates(/*enabled=*/true);
+  EXPECT_TRUE(host_load_updates.enabled());
+  EXPECT_FALSE(host_load_updates.take());
+  host_load_updates.mark();
+  host_load_updates.mark();
+  EXPECT_TRUE(host_load_updates.take());
+  EXPECT_FALSE(host_load_updates.take());
+}
+
+// Multiple reporters each get an independent bit via ReporterSlot, slots are recycled on
+// destruction, and slots beyond 64 fall back to bit 0 (always returning true from take() without
+// clearing other reporters' bits).
+TEST(HostLoadUpdatesTest, MultipleReporterSlotsAndOverflow) {
+  HostLoadUpdates host_load_updates(/*enabled=*/true);
+  {
+    HostLoadUpdates::ReporterSlot slot1;
+    HostLoadUpdates::ReporterSlot slot2;
+    EXPECT_NE(0U, slot1.bit());
+    EXPECT_NE(0U, slot2.bit());
+    EXPECT_NE(slot1.bit(), slot2.bit());
+
+    host_load_updates.mark();
+    EXPECT_TRUE(host_load_updates.take(slot1.bit()));
+    EXPECT_FALSE(host_load_updates.take(slot1.bit()));
+    // Taking slot1 must not clear slot2's bit.
+    EXPECT_TRUE(host_load_updates.take(slot2.bit()));
+    EXPECT_FALSE(host_load_updates.take(slot2.bit()));
+  }
+
+  // Allocate all 64 slots and verify a 65th falls back to bit 0 without disturbing active slots.
+  std::vector<std::unique_ptr<HostLoadUpdates::ReporterSlot>> slots;
+  uint64_t combined_bits = 0;
+  for (int i = 0; i < 64; ++i) {
+    slots.push_back(std::make_unique<HostLoadUpdates::ReporterSlot>());
+    const uint64_t bit = slots.back()->bit();
+    EXPECT_NE(0U, bit);
+    EXPECT_EQ(0U, combined_bits & bit);
+    combined_bits |= bit;
+  }
+  EXPECT_EQ(HostLoadUpdates::AllBits, combined_bits);
+
+  HostLoadUpdates::ReporterSlot overflow_slot;
+  EXPECT_EQ(0U, overflow_slot.bit());
+
+  // take(0) always returns true even when nothing was marked, and leaves other bits intact.
+  EXPECT_TRUE(host_load_updates.take(overflow_slot.bit()));
+  host_load_updates.mark();
+  EXPECT_TRUE(host_load_updates.take(overflow_slot.bit()));
+  EXPECT_TRUE(host_load_updates.take(slots[0]->bit()));
+  EXPECT_FALSE(host_load_updates.take(slots[0]->bit()));
+
+  // Releasing a slot makes its bit available for reuse.
+  const uint64_t released_bit = slots.back()->bit();
+  slots.pop_back();
+  HostLoadUpdates::ReporterSlot recycled_slot;
+  EXPECT_EQ(released_bit, recycled_slot.bit());
+}
+
 TEST_F(HostImplTest, Weight) {
   MockClusterMockPrioritySet cluster;
 
@@ -1871,18 +2122,42 @@ TEST_F(HostImplTest, Weight) {
 TEST_F(HostImplTest, HostLbPolicyData) {
   MockClusterMockPrioritySet cluster;
   HostSharedPtr host = makeTestHost(cluster.info_, "tcp://10.0.0.1:1234", 1);
-  EXPECT_TRUE(!host->lbPolicyData().has_value());
+  EXPECT_EQ(0, host->lbPolicyDataCount());
 
   class TestLbPolicyData : public Upstream::HostLbPolicyData {
   public:
+    bool receivesOrcaLoadReport() const override { return false; }
     int foo = 42;
   };
+  class AnotherTestLbPolicyData : public Upstream::HostLbPolicyData {
+  public:
+    bool receivesOrcaLoadReport() const override { return false; }
+    int bar = 7;
+  };
 
-  host->setLbPolicyData(std::make_unique<TestLbPolicyData>());
-  EXPECT_TRUE(host->lbPolicyData().has_value());
+  host->addLbPolicyData(std::make_unique<TestLbPolicyData>());
+  EXPECT_EQ(1, host->lbPolicyDataCount());
   auto test_policy_data = host->typedLbPolicyData<TestLbPolicyData>();
   EXPECT_TRUE(test_policy_data.has_value());
   EXPECT_EQ(test_policy_data->foo, 42);
+
+  host->addLbPolicyData(std::make_unique<AnotherTestLbPolicyData>());
+  EXPECT_EQ(2, host->lbPolicyDataCount());
+  auto another_test_policy_data = host->typedLbPolicyData<AnotherTestLbPolicyData>();
+  EXPECT_TRUE(another_test_policy_data.has_value());
+  EXPECT_EQ(another_test_policy_data->bar, 7);
+
+  // First type is still retrievable after adding second.
+  auto first_again = host->typedLbPolicyData<TestLbPolicyData>();
+  EXPECT_TRUE(first_again.has_value());
+  EXPECT_EQ(first_again->foo, 42);
+
+  // Absent type returns empty.
+  class UnregisteredLbPolicyData : public Upstream::HostLbPolicyData {
+  public:
+    bool receivesOrcaLoadReport() const override { return false; }
+  };
+  EXPECT_FALSE(host->typedLbPolicyData<UnregisteredLbPolicyData>().has_value());
 }
 
 TEST_F(HostImplTest, HostnameCanaryAndLocality) {
@@ -1908,6 +2183,35 @@ TEST_F(HostImplTest, HostnameCanaryAndLocality) {
   EXPECT_EQ("hello", host->locality().zone());
   EXPECT_EQ("world", host->locality().sub_zone());
   EXPECT_EQ(1, host->priority());
+}
+
+TEST_F(HostImplTest, MetadataHashFollowsMetadataUpdates) {
+  MockClusterMockPrioritySet cluster;
+  envoy::config::core::v3::Metadata metadata;
+  Config::Metadata::mutableMetadataValue(metadata, "custom_namespace", "key")
+      .set_string_value("value");
+  HostSharedPtr host = makeTestHost(cluster.info_, "tcp://10.0.0.1:1234", metadata);
+  EXPECT_EQ(MessageUtil::hash(metadata), host->metadataHash());
+  // The second call returns the cached hash, which must match.
+  EXPECT_EQ(MessageUtil::hash(metadata), host->metadataHash());
+
+  Config::Metadata::mutableMetadataValue(metadata, "custom_namespace", "key")
+      .set_string_value("new_value");
+  host->metadata(std::make_shared<const envoy::config::core::v3::Metadata>(metadata));
+  EXPECT_EQ(MessageUtil::hash(metadata), host->metadataHash());
+
+  host->metadata(nullptr);
+  EXPECT_EQ(0, host->metadataHash());
+}
+
+TEST_F(HostImplTest, EmptyLocalityZoneStatName) {
+  MockClusterMockPrioritySet cluster;
+  std::unique_ptr<HostImpl> host = *HostImpl::create(
+      cluster.info_, "", *Network::Utility::resolveUrl("tcp://10.0.0.1:1234"), nullptr, nullptr, 1,
+      std::make_shared<const envoy::config::core::v3::Locality>(),
+      envoy::config::endpoint::v3::Endpoint::HealthCheckConfig::default_instance(), 0,
+      envoy::config::core::v3::UNKNOWN);
+  EXPECT_TRUE(host->localityZoneStatName().empty());
 }
 
 TEST_F(HostImplTest, CreateConnection) {
@@ -1943,6 +2247,151 @@ TEST_F(HostImplTest, CreateConnection) {
       host->createConnection(dispatcher, options, transport_socket_options);
   EXPECT_EQ(connection, connection_data.connection_.get());
   EXPECT_EQ(host, connection->stream_info_.upstreamInfo()->upstreamHost());
+}
+
+// The dispatcher can fail to create a client connection (e.g. when binding the upstream socket to
+// a configured network namespace fails at runtime). createConnection must surface the null
+// connection to the caller rather than crash on a null dereference.
+TEST_F(HostImplTest, CreateConnectionFailure) {
+  MockClusterMockPrioritySet cluster;
+  Network::Address::InstanceConstSharedPtr address =
+      *Network::Utility::resolveUrl("tcp://10.0.0.1:1234");
+  auto host = std::shared_ptr<Upstream::HostImpl>(*HostImpl::create(
+      cluster.info_, "lyft.com", address, nullptr, nullptr, 1,
+      std::make_shared<const envoy::config::core::v3::Locality>(),
+      envoy::config::endpoint::v3::Endpoint::HealthCheckConfig::default_instance(), 1,
+      envoy::config::core::v3::UNKNOWN));
+
+  testing::StrictMock<Event::MockDispatcher> dispatcher;
+  Network::TransportSocketOptionsConstSharedPtr transport_socket_options;
+  Network::ConnectionSocket::OptionsSharedPtr options;
+
+  EXPECT_CALL(dispatcher, createClientConnection_(_, _, _, _)).WillOnce(Return(nullptr));
+  Envoy::Upstream::Host::CreateConnectionData connection_data =
+      host->createConnection(dispatcher, options, transport_socket_options);
+  EXPECT_EQ(nullptr, connection_data.connection_);
+  EXPECT_EQ(host.get(), connection_data.host_description_.get());
+}
+
+TEST_F(HostImplTest, OrcaReportingAddressDefaultsToDataAddress) {
+  MockClusterMockPrioritySet cluster;
+  Network::Address::InstanceConstSharedPtr address =
+      *Network::Utility::resolveUrl("tcp://10.0.0.1:1234");
+  auto host = std::shared_ptr<Upstream::HostImpl>(*HostImpl::create(
+      cluster.info_, "", address, nullptr, nullptr, 1,
+      std::make_shared<const envoy::config::core::v3::Locality>(),
+      envoy::config::endpoint::v3::Endpoint::HealthCheckConfig::default_instance(), 0,
+      envoy::config::core::v3::UNKNOWN));
+  EXPECT_EQ(host->orcaReportingAddress(), host->address());
+}
+
+TEST_F(HostImplTest, CreateOrcaReportingConnectionDialsDataAddress) {
+  MockClusterMockPrioritySet cluster;
+  Network::Address::InstanceConstSharedPtr address =
+      *Network::Utility::resolveUrl("tcp://10.0.0.1:1234");
+  auto host = std::shared_ptr<Upstream::HostImpl>(*HostImpl::create(
+      cluster.info_, "", address, nullptr, nullptr, 1,
+      std::make_shared<const envoy::config::core::v3::Locality>(),
+      envoy::config::endpoint::v3::Endpoint::HealthCheckConfig::default_instance(), 0,
+      envoy::config::core::v3::UNKNOWN));
+
+  testing::StrictMock<Event::MockDispatcher> dispatcher;
+  auto* connection = new testing::StrictMock<Network::MockClientConnection>();
+  EXPECT_CALL(dispatcher, createClientConnection_(address, _, _, _)).WillOnce(Return(connection));
+  EXPECT_CALL(*connection, setBufferLimits(0));
+  EXPECT_CALL(*connection, connectionInfoSetter()).Times(testing::AnyNumber());
+  EXPECT_CALL(*connection, streamInfo()).Times(testing::AnyNumber());
+  Host::CreateConnectionData data = host->createOrcaReportingConnection(
+      dispatcher, /*transport_socket_options=*/nullptr, host->transportSocketFactory(),
+      host->orcaReportingAddress());
+  EXPECT_EQ(data.host_description_.get(), host.get());
+}
+
+TEST_F(HostImplTest, CreateOrcaReportingConnectionDoesNotResolveTransportSocket) {
+  MockClusterMockPrioritySet cluster;
+  auto* matcher = new NiceMock<MockTransportSocketMatcher>();
+  cluster.info_->transport_socket_matcher_.reset(matcher);
+  Network::Address::InstanceConstSharedPtr address =
+      *Network::Utility::resolveUrl("tcp://10.0.0.1:1234");
+  // Construction resolves the default factory once; the connection call must not resolve again.
+  EXPECT_CALL(*matcher, resolve(_, _, _))
+      .WillOnce(Return(TransportSocketMatcher::MatchData(*matcher->socket_factory_, matcher->stats_,
+                                                         "orca-test")));
+  auto host = std::shared_ptr<Upstream::HostImpl>(*HostImpl::create(
+      cluster.info_, "", address, nullptr, nullptr, 1,
+      std::make_shared<const envoy::config::core::v3::Locality>(),
+      envoy::config::endpoint::v3::Endpoint::HealthCheckConfig::default_instance(), 0,
+      envoy::config::core::v3::UNKNOWN));
+  testing::StrictMock<Event::MockDispatcher> dispatcher;
+  auto* connection = new testing::StrictMock<Network::MockClientConnection>();
+  EXPECT_CALL(dispatcher, createClientConnection_(address, _, _, _)).WillOnce(Return(connection));
+  EXPECT_CALL(*connection, setBufferLimits(0));
+  EXPECT_CALL(*connection, connectionInfoSetter()).Times(testing::AnyNumber());
+  EXPECT_CALL(*connection, streamInfo()).Times(testing::AnyNumber());
+  host->createOrcaReportingConnection(dispatcher, /*transport_socket_options=*/nullptr,
+                                      host->transportSocketFactory(), host->orcaReportingAddress());
+}
+
+TEST_F(HostImplTest, CreateOrcaReportingConnectionUsesHappyEyeballsForHostAddress) {
+  MockClusterMockPrioritySet cluster;
+  Network::Address::InstanceConstSharedPtr address =
+      *Network::Utility::resolveUrl("tcp://10.0.0.1:1234");
+  AddressVector address_list = {
+      address,
+      *Network::Utility::resolveUrl("tcp://10.0.0.2:1234"),
+  };
+  auto host = std::shared_ptr<Upstream::HostImpl>(*HostImpl::create(
+      cluster.info_, "", address, nullptr, nullptr, 1,
+      std::make_shared<const envoy::config::core::v3::Locality>(),
+      envoy::config::endpoint::v3::Endpoint::HealthCheckConfig::default_instance(), 0,
+      envoy::config::core::v3::UNKNOWN, address_list));
+
+  testing::StrictMock<Event::MockDispatcher> dispatcher;
+  auto* connection = new testing::StrictMock<Network::MockClientConnection>();
+  EXPECT_CALL(*connection, setBufferLimits(0));
+  EXPECT_CALL(*connection, addConnectionCallbacks(_));
+  EXPECT_CALL(*connection, connectionInfoSetter());
+  EXPECT_CALL(dispatcher, createClientConnection_(address_list[0], _, _, _))
+      .WillOnce(Return(connection));
+  EXPECT_CALL(dispatcher, createTimer_(_));
+  EXPECT_CALL(*connection, streamInfo());
+
+  // Dialing the host's own address keeps the data path's happy-eyeballs fallback. A distinct
+  // but value-equal instance must behave the same: addresses are compared by value, not pointer.
+  Host::CreateConnectionData data = host->createOrcaReportingConnection(
+      dispatcher, /*transport_socket_options=*/nullptr, host->transportSocketFactory(),
+      *Network::Utility::resolveUrl("tcp://10.0.0.1:1234"));
+  EXPECT_NE(connection, data.connection_.get());
+}
+
+TEST_F(HostImplTest, CreateOrcaReportingConnectionSkipsAddressListForOverriddenAddress) {
+  MockClusterMockPrioritySet cluster;
+  Network::Address::InstanceConstSharedPtr address =
+      *Network::Utility::resolveUrl("tcp://10.0.0.1:1234");
+  AddressVector address_list = {
+      address,
+      *Network::Utility::resolveUrl("tcp://10.0.0.2:1234"),
+  };
+  auto host = std::shared_ptr<Upstream::HostImpl>(*HostImpl::create(
+      cluster.info_, "", address, nullptr, nullptr, 1,
+      std::make_shared<const envoy::config::core::v3::Locality>(),
+      envoy::config::endpoint::v3::Endpoint::HealthCheckConfig::default_instance(), 0,
+      envoy::config::core::v3::UNKNOWN, address_list));
+
+  Network::Address::InstanceConstSharedPtr overridden =
+      *Network::Utility::resolveUrl("tcp://10.0.0.1:9001");
+  testing::StrictMock<Event::MockDispatcher> dispatcher;
+  auto* connection = new testing::StrictMock<Network::MockClientConnection>();
+  EXPECT_CALL(*connection, setBufferLimits(0));
+  EXPECT_CALL(*connection, connectionInfoSetter());
+  EXPECT_CALL(dispatcher, createClientConnection_(overridden, _, _, _))
+      .WillOnce(Return(connection));
+  EXPECT_CALL(*connection, streamInfo());
+
+  // A port-overridden dial must not fall back to the original-port address list.
+  Host::CreateConnectionData data = host->createOrcaReportingConnection(
+      dispatcher, /*transport_socket_options=*/nullptr, host->transportSocketFactory(), overridden);
+  EXPECT_EQ(connection, data.connection_.get());
 }
 
 TEST_F(HostImplTest, CreateConnectionHappyEyeballs) {
@@ -2022,7 +2471,7 @@ TEST_F(HostImplTest, ProxyOverridesHappyEyeballs) {
   Network::TransportSocketOptionsConstSharedPtr transport_socket_options =
       std::make_shared<Network::TransportSocketOptionsImpl>(
           "name", std::vector<std::string>(), std::vector<std::string>(),
-          std::vector<std::string>(), absl::nullopt, nullptr, std::move(proxy_info));
+          std::vector<std::string>(), std::nullopt, nullptr, std::move(proxy_info));
   Network::ConnectionSocket::OptionsSharedPtr options;
   Network::MockTransportSocketFactory socket_factory;
 
@@ -2102,7 +2551,7 @@ TEST_F(HostImplTest, CreateConnectionHappyEyeballsWithEmptyConfig) {
 
   // pass in empty happy_eyeballs_config
   // a default config will be created
-  EXPECT_CALL(*(cluster.info_), happyEyeballsConfig()).WillRepeatedly(Return(absl::nullopt));
+  EXPECT_CALL(*(cluster.info_), happyEyeballsConfig()).WillRepeatedly(Return(std::nullopt));
 
   envoy::config::core::v3::Metadata metadata;
   Config::Metadata::mutableMetadataValue(metadata, Config::MetadataFilters::get().ENVOY_LB,
@@ -2148,6 +2597,68 @@ TEST_F(HostImplTest, CreateConnectionHappyEyeballsWithEmptyConfig) {
   // The created connection will be wrapped in a HappyEyeballsConnectionImpl.
   EXPECT_NE(connection, connection_data.connection_.get());
   EXPECT_EQ(host, connection->stream_info_.upstreamInfo()->upstreamHost());
+}
+
+// Verifies that the happy eyeballs sort of the address list runs once when the host is
+// created, and not again on each connection attempt.
+TEST_F(HostImplTest, HappyEyeballsSortsAddressListOncePerHost) {
+  MockClusterMockPrioritySet cluster;
+  envoy::config::core::v3::Metadata metadata;
+  Config::Metadata::mutableMetadataValue(metadata, Config::MetadataFilters::get().ENVOY_LB,
+                                         Config::MetadataEnvoyLbKeys::get().CANARY)
+      .set_bool_value(true);
+  envoy::config::core::v3::Locality locality;
+  locality.set_region("oceania");
+  locality.set_zone("hello");
+  locality.set_sub_zone("world");
+  Network::Address::InstanceConstSharedPtr address =
+      *Network::Utility::resolveUrl("tcp://[1:2:3::4]:8");
+  AddressVector address_list = {
+      address,
+      *Network::Utility::resolveUrl("tcp://10.0.0.1:1235"),
+  };
+
+  // Creating the host sorts the address list exactly once.
+  std::shared_ptr<Upstream::HostImpl> host;
+  EXPECT_LOG_CONTAINS_N_TIMES("trace", "sort address with happy_eyeballs config", 1, {
+    host = std::shared_ptr<Upstream::HostImpl>(*HostImpl::create(
+        cluster.info_, "lyft.com", address,
+        std::make_shared<const envoy::config::core::v3::Metadata>(metadata), nullptr, 1,
+        std::make_shared<const envoy::config::core::v3::Locality>(locality),
+        envoy::config::endpoint::v3::Endpoint::HealthCheckConfig::default_instance(), 1,
+        envoy::config::core::v3::UNKNOWN, address_list));
+  });
+
+  testing::StrictMock<Event::MockDispatcher> dispatcher;
+  Network::TransportSocketOptionsConstSharedPtr transport_socket_options;
+  Network::ConnectionSocket::OptionsSharedPtr options;
+
+  auto connection1 = new testing::StrictMock<Network::MockClientConnection>();
+  EXPECT_CALL(*connection1, setBufferLimits(0));
+  EXPECT_CALL(*connection1, addConnectionCallbacks(_));
+  EXPECT_CALL(*connection1, connectionInfoSetter());
+  EXPECT_CALL(*connection1, streamInfo());
+  auto connection2 = new testing::StrictMock<Network::MockClientConnection>();
+  EXPECT_CALL(*connection2, setBufferLimits(0));
+  EXPECT_CALL(*connection2, addConnectionCallbacks(_));
+  EXPECT_CALL(*connection2, connectionInfoSetter());
+  EXPECT_CALL(*connection2, streamInfo());
+  // Both connections should be created with the first address in the list.
+  EXPECT_CALL(dispatcher, createClientConnection_(address_list[0], _, _, _))
+      .WillOnce(Return(connection1))
+      .WillOnce(Return(connection2));
+  EXPECT_CALL(dispatcher, createTimer_(_)).Times(2);
+
+  // Creating connections reuses the sorted list and does not sort again.
+  Envoy::Upstream::Host::CreateConnectionData connection_data1;
+  Envoy::Upstream::Host::CreateConnectionData connection_data2;
+  EXPECT_LOG_CONTAINS_N_TIMES("trace", "sort address with happy_eyeballs config", 0, {
+    connection_data1 = host->createConnection(dispatcher, options, transport_socket_options);
+    connection_data2 = host->createConnection(dispatcher, options, transport_socket_options);
+  });
+  // The created connections will be wrapped in HappyEyeballsConnectionImpls.
+  EXPECT_NE(connection1, connection_data1.connection_.get());
+  EXPECT_NE(connection2, connection_data2.connection_.get());
 }
 
 TEST_F(HostImplTest, HealthFlags) {
@@ -2310,6 +2821,19 @@ TEST_F(HostImplTest, HealthcheckHostname) {
           envoy::config::core::v3::Locality().default_instance()),
       config, 1);
   EXPECT_EQ("foo", descr->hostnameForHealthChecks());
+}
+
+std::optional<Network::Socket::Option::Details>
+findOptionDetails(const Network::Socket::Options& options, Network::SocketOptionName name,
+                  envoy::config::core::v3::SocketOption::SocketState state,
+                  Network::Socket& socket) {
+  for (const auto& option : options) {
+    const auto details = option->getOptionDetails(socket, state);
+    if (details.has_value() && details->name_ == name) {
+      return details;
+    }
+  }
+  return std::nullopt;
 }
 
 class StaticClusterImplTest : public testing::Test, public UpstreamImplTestBase {};
@@ -2489,6 +3013,36 @@ TEST_F(StaticClusterImplTest, LoadAssignmentNonEmptyHostnameWithHealthChecks) {
   EXPECT_EQ("foo2",
             cluster->prioritySet().hostSetsPerPriority()[0]->hosts()[0]->hostnameForHealthChecks());
   EXPECT_FALSE(cluster->info()->addedViaApi());
+}
+
+TEST_F(StaticClusterImplTest, LoadAssignmentEndpointStatName) {
+  const std::string yaml = R"EOF(
+    name: staticcluster
+    connect_timeout: 0.25s
+    type: STATIC
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            observability_name: shared.backend/a
+            address:
+              socket_address:
+                address: 10.0.0.1
+                port_value: 443
+  )EOF";
+
+  envoy::config::cluster::v3::Cluster cluster_config = parseClusterFromV3Yaml(yaml);
+
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                             false);
+  std::shared_ptr<StaticClusterImpl> cluster = createCluster(cluster_config, factory_context);
+
+  cluster->initialize([] { return absl::OkStatus(); });
+
+  ASSERT_EQ(1UL, cluster->prioritySet().hostSetsPerPriority()[0]->healthyHosts().size());
+  EXPECT_EQ("shared.backend/a",
+            cluster->prioritySet().hostSetsPerPriority()[0]->hosts()[0]->observabilityName());
 }
 
 TEST_F(StaticClusterImplTest, LoadAssignmentMultiplePriorities) {
@@ -2810,7 +3364,7 @@ TEST_F(StaticClusterImplTest, OutlierDetector) {
   // Set a single host as having failed and fire outlier detector callbacks. This should result
   // in only a single healthy host.
   cluster->prioritySet().hostSetsPerPriority()[0]->hosts()[0]->outlierDetector().putResult(
-      Outlier::Result::ExtOriginRequestFailed, absl::optional<uint64_t>(503));
+      Outlier::Result::ExtOriginRequestFailed, std::optional<uint64_t>(503));
   cluster->prioritySet().hostSetsPerPriority()[0]->hosts()[0]->healthFlagSet(
       Host::HealthFlag::FAILED_OUTLIER_CHECK);
   detector->runCallbacks(cluster->prioritySet().hostSetsPerPriority()[0]->hosts()[0]);
@@ -2825,6 +3379,109 @@ TEST_F(StaticClusterImplTest, OutlierDetector) {
   detector->runCallbacks(cluster->prioritySet().hostSetsPerPriority()[0]->hosts()[0]);
   EXPECT_EQ(2UL, cluster->prioritySet().hostSetsPerPriority()[0]->healthyHosts().size());
   EXPECT_EQ(2UL, cluster->info()->endpointStats().membership_healthy_.value());
+}
+
+// A health change re-partitions only the host's priority, or every priority with the guard off.
+TEST_F(StaticClusterImplTest, HealthChangeRepartitionsOnlyHostPriority) {
+  const std::string yaml = R"EOF(
+    name: staticcluster
+    connect_timeout: 0.25s
+    type: STATIC
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+      endpoints:
+      - priority: 0
+        lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 10.0.0.1
+                port_value: 443
+      - priority: 1
+        lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 10.0.0.2
+                port_value: 443
+  )EOF";
+
+  for (const bool guard : {true, false}) {
+    SCOPED_TRACE(guard);
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues(
+        {{"envoy.reloadable_features.incremental_health_transition", guard ? "true" : "false"}});
+
+    envoy::config::cluster::v3::Cluster cluster_config = parseClusterFromV3Yaml(yaml);
+    Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                               false);
+    std::shared_ptr<StaticClusterImpl> cluster = createCluster(cluster_config, factory_context);
+
+    Outlier::MockDetector* detector = new Outlier::MockDetector();
+    EXPECT_CALL(*detector, addChangedStateCb(_));
+    cluster->setOutlierDetector(Outlier::DetectorSharedPtr{detector});
+    cluster->initialize([] { return absl::OkStatus(); });
+
+    const auto& host_sets = cluster->prioritySet().hostSetsPerPriority();
+    ASSERT_EQ(2UL, host_sets.size());
+    const auto p0_healthy = host_sets[0]->healthyHostsPtr();
+    const HostSharedPtr p1_host = host_sets[1]->hosts()[0];
+
+    std::vector<uint32_t> updated_priorities;
+    MockPriorityUpdateCallback priority_update_cb;
+    EXPECT_CALL(priority_update_cb, Call)
+        .WillRepeatedly([&](uint32_t priority, const HostVector&, const HostVector&) {
+          updated_priorities.push_back(priority);
+          return absl::OkStatus();
+        });
+    auto priority_update_handle =
+        cluster->prioritySet().addPriorityUpdateCb(priority_update_cb.AsStdFunction());
+
+    p1_host->healthFlagSet(Host::HealthFlag::FAILED_OUTLIER_CHECK);
+    detector->runCallbacks(p1_host);
+
+    EXPECT_TRUE(host_sets[1]->healthyHosts().empty());
+    if (guard) {
+      EXPECT_EQ(std::vector<uint32_t>{1}, updated_priorities);
+      EXPECT_EQ(p0_healthy, host_sets[0]->healthyHostsPtr());
+    } else {
+      EXPECT_EQ((std::vector<uint32_t>{0, 1}), updated_priorities);
+      EXPECT_NE(p0_healthy, host_sets[0]->healthyHostsPtr());
+    }
+  }
+}
+
+// A health change for a host whose priority has no host set re-partitions every priority.
+TEST_F(StaticClusterImplTest, HealthChangeForUnknownPriorityRepartitionsAll) {
+  const std::string yaml = R"EOF(
+    name: staticcluster
+    connect_timeout: 0.25s
+    type: STATIC
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 10.0.0.1
+                port_value: 443
+  )EOF";
+
+  envoy::config::cluster::v3::Cluster cluster_config = parseClusterFromV3Yaml(yaml);
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                             false);
+  std::shared_ptr<StaticClusterImpl> cluster = createCluster(cluster_config, factory_context);
+
+  Outlier::MockDetector* detector = new Outlier::MockDetector();
+  EXPECT_CALL(*detector, addChangedStateCb(_));
+  cluster->setOutlierDetector(Outlier::DetectorSharedPtr{detector});
+  cluster->initialize([] { return absl::OkStatus(); });
+
+  const HostSharedPtr host = cluster->prioritySet().hostSetsPerPriority()[0]->hosts()[0];
+  host->healthFlagSet(Host::HealthFlag::FAILED_OUTLIER_CHECK);
+  host->priority(5);
+  EXPECT_ENVOY_BUG(detector->runCallbacks(host), "health change for host at priority 5");
 }
 
 TEST_F(StaticClusterImplTest, HealthyStat) {
@@ -3757,6 +4414,65 @@ TEST_F(StaticClusterImplTest, SourceAddressPriorityWitExtraSourceAddress) {
   }
 }
 
+#if defined(__linux__)
+// With validate_network_namespaces set, a cluster whose upstream bind config references a
+// non-existent network namespace is rejected at config load time.
+TEST_F(StaticClusterImplTest, UpstreamBindConfigInvalidNetworkNamespace) {
+  envoy::config::cluster::v3::Cluster config;
+  config.set_name("staticcluster");
+  config.mutable_connect_timeout();
+  config.mutable_upstream_bind_config()->set_validate_network_namespaces(true);
+  auto* source_address = config.mutable_upstream_bind_config()->mutable_source_address();
+  source_address->set_address("1.2.3.4");
+  source_address->set_port_value(0);
+  source_address->set_network_namespace_filepath("/run/netns/envoy_does_not_exist_test_ns");
+
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                             false);
+  EXPECT_THROW_WITH_REGEX(std::shared_ptr<StaticClusterImpl> cluster =
+                              createCluster(config, factory_context),
+                          EnvoyException, "failed to open network namespace file");
+}
+
+// Without validate_network_namespaces, the invalid network namespace is not validated at config
+// load time, so cluster creation succeeds (preserving the pre-existing behavior).
+TEST_F(StaticClusterImplTest, UpstreamBindConfigInvalidNetworkNamespaceNotValidated) {
+  envoy::config::cluster::v3::Cluster config;
+  config.set_name("staticcluster");
+  config.mutable_connect_timeout();
+  auto* source_address = config.mutable_upstream_bind_config()->mutable_source_address();
+  source_address->set_address("1.2.3.4");
+  source_address->set_port_value(0);
+  source_address->set_network_namespace_filepath("/run/netns/envoy_does_not_exist_test_ns");
+
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                             false);
+  EXPECT_NO_THROW(createCluster(config, factory_context));
+}
+
+// With validate_network_namespaces set, extra source addresses are validated as well.
+TEST_F(StaticClusterImplTest, UpstreamBindConfigInvalidNetworkNamespaceExtraSourceAddress) {
+  envoy::config::cluster::v3::Cluster config;
+  config.set_name("staticcluster");
+  config.mutable_connect_timeout();
+  config.mutable_upstream_bind_config()->set_validate_network_namespaces(true);
+  auto* source_address = config.mutable_upstream_bind_config()->mutable_source_address();
+  source_address->set_address("1.2.3.4");
+  source_address->set_port_value(0);
+  auto* extra_source_address =
+      config.mutable_upstream_bind_config()->add_extra_source_addresses()->mutable_address();
+  extra_source_address->set_address("2001::1");
+  extra_source_address->set_port_value(0);
+  extra_source_address->set_network_namespace_filepath("/run/netns/envoy_does_not_exist_test_ns");
+
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                             false);
+  EXPECT_THROW_WITH_REGEX(std::shared_ptr<StaticClusterImpl> cluster =
+                              createCluster(config, factory_context),
+                          EnvoyException, "failed to open network namespace file");
+}
+#endif
+
 TEST_F(StaticClusterImplTest, SourceAddressPriorityWithDeprecatedAdditionalSourceAddress) {
   envoy::config::cluster::v3::Cluster config;
   config.set_name("staticcluster");
@@ -3961,7 +4677,7 @@ TEST_F(StaticClusterImplTest, CustomUpstreamLocalAddressSelector) {
   Protobuf::Empty empty;
   auto address_selector_config =
       server_context_.cluster_manager_.mutableBindConfig().mutable_local_address_selector();
-  address_selector_config->mutable_typed_config()->PackFrom(empty);
+  std::ignore = address_selector_config->mutable_typed_config()->PackFrom(empty);
   address_selector_config->set_name("test.upstream.local.address.selector");
   server_context_.cluster_manager_.mutableBindConfig().mutable_source_address()->set_address(
       "1.2.3.5");
@@ -3995,6 +4711,115 @@ TEST_F(StaticClusterImplTest, CustomUpstreamLocalAddressSelector) {
                              ->getUpstreamLocalAddressSelector()
                              ->getUpstreamLocalAddress(remote_address, nullptr, {})
                              .address_->asString());
+}
+
+// Records what createLocalAddressSelectorWithConfig() receives.
+class ConfigRecordingLocalAddressSelectorFactory : public UpstreamLocalAddressSelectorFactory {
+public:
+  absl::StatusOr<UpstreamLocalAddressSelectorConstSharedPtr> createLocalAddressSelectorWithConfig(
+      const Protobuf::Message& config, Server::Configuration::ServerFactoryContext& context,
+      Stats::Scope& stats_scope, std::vector<UpstreamLocalAddress> upstream_local_addresses,
+      absl::string_view cluster_name, bool uses_bootstrap_bind_config) const override {
+    config_value_ = Protobuf::DynamicCastMessage<Protobuf::StringValue>(config).value();
+    context_ = &context;
+    stats_scope_ = &stats_scope;
+    cluster_name_ = std::string(cluster_name);
+    uses_bootstrap_bind_config_ = uses_bootstrap_bind_config;
+    return TestUpstreamLocalAddressSelectorFactory().createLocalAddressSelector(
+        std::move(upstream_local_addresses), cluster_name_);
+  }
+
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::StringValue>();
+  }
+
+  std::string name() const override { return "test.config.recording.local.address.selector"; }
+
+  mutable std::string config_value_;
+  mutable Server::Configuration::ServerFactoryContext* context_{};
+  mutable Stats::Scope* stats_scope_{};
+  mutable std::string cluster_name_;
+  mutable std::optional<bool> uses_bootstrap_bind_config_;
+};
+
+void setRecordingLocalAddressSelector(envoy::config::core::v3::BindConfig& bind_config) {
+  bind_config.mutable_source_address()->set_address("1.2.3.5");
+  auto* selector_config = bind_config.mutable_local_address_selector();
+  selector_config->set_name("test.config.recording.local.address.selector");
+  Protobuf::StringValue value;
+  value.set_value("selector-config");
+  std::ignore = selector_config->mutable_typed_config()->PackFrom(value);
+}
+
+// A selector factory that overrides createLocalAddressSelectorWithConfig() gets its unpacked
+// typed_config, the server context, the cluster's stats scope, and the cluster name.
+TEST_F(StaticClusterImplTest, LocalAddressSelectorReceivesConfig) {
+  ConfigRecordingLocalAddressSelectorFactory factory;
+  Registry::InjectFactory<UpstreamLocalAddressSelectorFactory> registration(factory);
+  envoy::config::cluster::v3::Cluster config;
+  config.set_name("staticcluster");
+  config.mutable_connect_timeout();
+  setRecordingLocalAddressSelector(*config.mutable_upstream_bind_config());
+
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                             false);
+  std::shared_ptr<StaticClusterImpl> cluster = createCluster(config, factory_context);
+
+  EXPECT_EQ("selector-config", factory.config_value_);
+  EXPECT_EQ(&server_context_, factory.context_);
+  EXPECT_EQ(&cluster->info()->statsScope(), factory.stats_scope_);
+  EXPECT_EQ("staticcluster", factory.cluster_name_);
+  EXPECT_EQ(false, factory.uses_bootstrap_bind_config_);
+  Network::Address::InstanceConstSharedPtr remote_address =
+      std::make_shared<Network::Address::Ipv4Instance>("3.4.5.6", 80, nullptr);
+  EXPECT_EQ("1.2.3.5:0", cluster->info()
+                             ->getUpstreamLocalAddressSelector()
+                             ->getUpstreamLocalAddress(remote_address, nullptr, {})
+                             .address_->asString());
+}
+
+// A cluster without its own bind config gets a selector from the bootstrap's bind config, which
+// still receives the name of the cluster.
+TEST_F(StaticClusterImplTest, BootstrapLocalAddressSelectorReceivesClusterName) {
+  ConfigRecordingLocalAddressSelectorFactory factory;
+  Registry::InjectFactory<UpstreamLocalAddressSelectorFactory> registration(factory);
+  setRecordingLocalAddressSelector(server_context_.cluster_manager_.mutableBindConfig());
+  envoy::config::cluster::v3::Cluster config;
+  config.set_name("staticcluster");
+  config.mutable_connect_timeout();
+
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                             false);
+  std::shared_ptr<StaticClusterImpl> cluster = createCluster(config, factory_context);
+
+  EXPECT_EQ("selector-config", factory.config_value_);
+  EXPECT_EQ("staticcluster", factory.cluster_name_);
+  EXPECT_EQ(true, factory.uses_bootstrap_bind_config_);
+}
+
+// A factory that overrides neither creation method fails the cluster instead of crashing.
+TEST_F(StaticClusterImplTest, LocalAddressSelectorWithoutCreateMethodIsRejected) {
+  class NoCreateLocalAddressSelectorFactory : public UpstreamLocalAddressSelectorFactory {
+  public:
+    ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+      return std::make_unique<Protobuf::StringValue>();
+    }
+    std::string name() const override { return "test.no.create.local.address.selector"; }
+  };
+  NoCreateLocalAddressSelectorFactory factory;
+  Registry::InjectFactory<UpstreamLocalAddressSelectorFactory> registration(factory);
+  envoy::config::cluster::v3::Cluster config;
+  config.set_name("staticcluster");
+  config.mutable_connect_timeout();
+  auto* selector_config = config.mutable_upstream_bind_config()->mutable_local_address_selector();
+  selector_config->set_name("test.no.create.local.address.selector");
+  std::ignore = selector_config->mutable_typed_config()->PackFrom(Protobuf::StringValue());
+
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                             false);
+  EXPECT_THAT_THROWS_MESSAGE(
+      createCluster(config, factory_context), EnvoyException,
+      testing::HasSubstr("must override createLocalAddressSelectorWithConfig()"));
 }
 
 TEST_F(StaticClusterImplTest, HappyEyeballsConfig) {
@@ -4072,7 +4897,7 @@ public:
           updateHostsParams(hosts_, hosts_per_locality_,
                             std::make_shared<const HealthyHostVector>(*hosts_),
                             hosts_per_locality_),
-          {}, hosts_added, hosts_removed, absl::nullopt, absl::nullopt);
+          {}, hosts_added, hosts_removed, std::nullopt, std::nullopt);
     }
 
     // Remove the host from P1.
@@ -4085,7 +4910,7 @@ public:
           updateHostsParams(empty_hosts, HostsPerLocalityImpl::empty(),
                             std::make_shared<const HealthyHostVector>(*empty_hosts),
                             HostsPerLocalityImpl::empty()),
-          {}, hosts_added, hosts_removed, absl::nullopt, absl::nullopt);
+          {}, hosts_added, hosts_removed, std::nullopt, std::nullopt);
     }
   }
 
@@ -4093,6 +4918,101 @@ public:
   HostsPerLocalitySharedPtr hosts_per_locality_;
   TestRandomGenerator random_;
 };
+
+TEST_F(StaticClusterImplTest, AppendBindAddressNoPortOption) {
+  NiceMock<Network::MockSocket> socket;
+
+  if (!ENVOY_SOCKET_IP_BIND_ADDRESS_NO_PORT.hasValue()) {
+    GTEST_SKIP() << "IP_BIND_ADDRESS_NO_PORT is not supported on this platform";
+  }
+
+  const std::string yaml = R"EOF(
+    name: staticcluster
+    connect_timeout: 0.25s
+    type: static
+    upstream_bind_config:
+      source_address:
+        address: 127.0.0.6
+        port_value: 0
+    load_assignment:
+      cluster_name: staticcluster
+      endpoints:
+        - lb_endpoints:
+          - endpoint:
+              address:
+                socket_address:
+                  address: 127.0.0.1
+                  port_value: 80
+  )EOF";
+
+  envoy::config::cluster::v3::Cluster config;
+  TestUtility::loadFromYaml(yaml, config);
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                             false);
+
+  Network::Address::InstanceConstSharedPtr remote_address =
+      std::make_shared<Network::Address::Ipv4Instance>("3.4.5.6", 80, nullptr);
+
+  {
+    // port 0, guard ON -> option present.
+    std::shared_ptr<StaticClusterImpl> cluster = createCluster(config, factory_context);
+    auto upstream_local_address =
+        cluster->info()->getUpstreamLocalAddressSelector()->getUpstreamLocalAddress(remote_address,
+                                                                                    nullptr, {});
+    auto option = findOptionDetails(*upstream_local_address.socket_options_,
+                                    ENVOY_SOCKET_IP_BIND_ADDRESS_NO_PORT,
+                                    envoy::config::core::v3::SocketOption::STATE_PREBIND, socket);
+    EXPECT_TRUE(option.has_value());
+  }
+
+  {
+    // port 0, guard OFF -> option absent.
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues(
+        {{"envoy.reloadable_features.upstream_bind_config_fix_port_exhaustion", "false"}});
+    std::shared_ptr<StaticClusterImpl> cluster = createCluster(config, factory_context);
+    auto upstream_local_address =
+        cluster->info()->getUpstreamLocalAddressSelector()->getUpstreamLocalAddress(remote_address,
+                                                                                    nullptr, {});
+    auto option = findOptionDetails(*upstream_local_address.socket_options_,
+                                    ENVOY_SOCKET_IP_BIND_ADDRESS_NO_PORT,
+                                    envoy::config::core::v3::SocketOption::STATE_PREBIND, socket);
+    EXPECT_FALSE(option.has_value());
+  }
+
+  {
+    // non-zero port -> option absent regardless of guard.
+    const std::string yaml_nonzero_port = R"EOF(
+      name: staticcluster
+      connect_timeout: 0.25s
+      type: static
+      upstream_bind_config:
+        source_address:
+          address: 127.0.0.6
+          port_value: 5000
+      load_assignment:
+        cluster_name: staticcluster
+        endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: 127.0.0.1
+                    port_value: 80
+    )EOF";
+    envoy::config::cluster::v3::Cluster config_nonzero_port;
+    TestUtility::loadFromYaml(yaml_nonzero_port, config_nonzero_port);
+    std::shared_ptr<StaticClusterImpl> cluster =
+        createCluster(config_nonzero_port, factory_context);
+    auto upstream_local_address =
+        cluster->info()->getUpstreamLocalAddressSelector()->getUpstreamLocalAddress(remote_address,
+                                                                                    nullptr, {});
+    auto option = findOptionDetails(*upstream_local_address.socket_options_,
+                                    ENVOY_SOCKET_IP_BIND_ADDRESS_NO_PORT,
+                                    envoy::config::core::v3::SocketOption::STATE_PREBIND, socket);
+    EXPECT_FALSE(option.has_value());
+  }
+}
 
 // Test creating and extending a priority set.
 TEST(PrioritySet, Extend) {
@@ -4136,7 +5056,8 @@ TEST(PrioritySet, Extend) {
   auto time_source = std::make_unique<NiceMock<MockTimeSystem>>();
   HostVectorSharedPtr hosts(new HostVector({makeTestHost(info, "tcp://127.0.0.1:80")}));
   HostsPerLocalitySharedPtr hosts_per_locality = std::make_shared<HostsPerLocalityImpl>();
-  HostMapConstSharedPtr fake_cross_priority_host_map = std::make_shared<HostMap>();
+  HostLookupMapConstSharedPtr fake_cross_priority_host_map =
+      std::make_shared<FlatHostLookupMap>(std::make_shared<HostMap>());
   {
     HostVector hosts_added{hosts->front()};
     HostVector hosts_removed{};
@@ -4145,7 +5066,7 @@ TEST(PrioritySet, Extend) {
         1,
         updateHostsParams(hosts, hosts_per_locality,
                           std::make_shared<const HealthyHostVector>(*hosts), hosts_per_locality),
-        {}, hosts_added, hosts_removed, absl::nullopt, absl::nullopt, fake_cross_priority_host_map);
+        {}, hosts_added, hosts_removed, std::nullopt, std::nullopt, fake_cross_priority_host_map);
   }
   EXPECT_EQ(1, priority_changes);
   EXPECT_EQ(1, membership_changes);
@@ -4181,6 +5102,166 @@ TEST(PrioritySet, Extend) {
   EXPECT_EQ(2, membership_changes);
 }
 
+// A host set factory and the snapshot hooks, exercised with SnapshotHostSet.
+class HostSetHooksTest : public testing::Test {
+protected:
+  // Gives `priority_set`'s priority 0 the flat hosts `hosts`, with no localities.
+  static void setHosts(PrioritySetImpl& priority_set, const HostVector& hosts,
+                       const HostVector& hosts_added, const HostVector& hosts_removed) {
+    priority_set.updateHosts(0,
+                             HostSetImpl::partitionHosts(std::make_shared<HostVector>(hosts),
+                                                         HostsPerLocalityImpl::empty()),
+                             nullptr, hosts_added, hosts_removed, std::nullopt, std::nullopt);
+  }
+
+  HostSharedPtr makeHost(uint32_t index) {
+    return makeTestHost(info_, fmt::format("tcp://10.0.0.{}:80", index));
+  }
+
+  static std::vector<std::string> addresses(const HostVector& hosts) {
+    std::vector<std::string> out;
+    for (const auto& host : hosts) {
+      out.push_back(host->address()->asString());
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+  }
+
+  std::shared_ptr<MockClusterInfo> info_{new NiceMock<MockClusterInfo>()};
+};
+
+// Setting a factory replaces the existing empty host sets and creates later priorities with it.
+TEST_F(HostSetHooksTest, FactoryCreatesHostSets) {
+  MainPrioritySetImpl priority_set;
+  priority_set.setHostSetFactory(&SnapshotHostSet::create);
+  EXPECT_EQ(&SnapshotHostSet::create, priority_set.hostSetFactory());
+  priority_set.getOrCreateHostSet(1);
+  for (const auto& host_set : priority_set.hostSetsPerPriority()) {
+    EXPECT_NE(nullptr, dynamic_cast<const SnapshotHostSet*>(host_set.get()));
+  }
+}
+
+// Other components may hold references to existing host sets, so a factory set after one exists is
+// a bug and does not replace them.
+TEST_F(HostSetHooksTest, FactoryAfterHostSetsIsABug) {
+  PrioritySetImpl priority_set;
+  const HostSet* host_set = &priority_set.getOrCreateHostSet(0);
+  EXPECT_ENVOY_BUG(priority_set.setHostSetFactory(&SnapshotHostSet::create),
+                   "host set factory set after host sets were created");
+  EXPECT_EQ(host_set, priority_set.hostSetsPerPriority()[0].get());
+  EXPECT_EQ(nullptr, priority_set.hostSetFactory());
+}
+
+// On the main thread, a snapshot passed to updateHosts() is adopted by the host set, and the delta
+// still runs the callbacks and keeps the cross-priority host map in step.
+TEST_F(HostSetHooksTest, MainThreadAdoptsSnapshot) {
+  MainPrioritySetImpl priority_set;
+  priority_set.setHostSetFactory(&SnapshotHostSet::create);
+  priority_set.getOrCreateHostSet(0);
+  HostVector member_added;
+  HostVector member_removed;
+  auto member_cb =
+      priority_set.addMemberUpdateCb([&](const HostVector& added, const HostVector& removed) {
+        member_added = added;
+        member_removed = removed;
+      });
+  uint32_t priority_cb_calls = 0;
+  auto priority_cb = priority_set.addPriorityUpdateCb(
+      [&](uint32_t, const HostVector&, const HostVector&) { ++priority_cb_calls; });
+
+  const HostSharedPtr h1 = makeHost(1);
+  const HostSharedPtr h2 = makeHost(2);
+  const auto adopt = [&](const HostVector& hosts, const HostVector& added,
+                         const HostVector& removed) {
+    auto snapshot = SnapshotHostSet::makeSnapshot(HostSetImpl::partitionHosts(
+        std::make_shared<HostVector>(hosts), HostsPerLocalityImpl::empty()));
+    priority_set.updateHosts(0, HostSetImpl::snapshotUpdateHostsParams(snapshot), nullptr, added,
+                             removed, std::nullopt, std::nullopt);
+    EXPECT_EQ(snapshot, priority_set.hostSetsPerPriority()[0]->snapshot());
+  };
+
+  adopt({h1, h2}, {h1, h2}, {});
+  EXPECT_EQ(addresses({h1, h2}), addresses(member_added));
+  EXPECT_TRUE(member_removed.empty());
+  EXPECT_EQ(1, priority_cb_calls);
+  EXPECT_NE(nullptr, priority_set.crossPriorityHostMap()->findHost(h1->address()->asString()));
+
+  adopt({h2}, {}, {h1});
+  EXPECT_TRUE(member_added.empty());
+  EXPECT_EQ(addresses({h1}), addresses(member_removed));
+  EXPECT_EQ(addresses({h2}), addresses(priority_set.hostSetsPerPriority()[0]->hosts()));
+  EXPECT_EQ(nullptr, priority_set.crossPriorityHostMap()->findHost(h1->address()->asString()));
+  EXPECT_EQ(1, priority_set.hostSetsPerPriority()[0]->hostCounts().hosts);
+}
+
+// A worker priority set with the main thread's factory adopts its snapshot in place.
+TEST_F(HostSetHooksTest, WorkerAdoptsSnapshot) {
+  MainPrioritySetImpl main;
+  main.setHostSetFactory(&SnapshotHostSet::create);
+  main.getOrCreateHostSet(0);
+  const HostVector added{makeHost(1), makeHost(2)};
+  setHosts(main, added, added, {});
+  const auto snapshot = main.hostSetsPerPriority()[0]->snapshot();
+  ASSERT_NE(nullptr, snapshot);
+
+  PrioritySetImpl worker;
+  worker.setHostSetFactory(main.hostSetFactory());
+  worker.updateHosts(0, HostSetImpl::snapshotUpdateHostsParams(snapshot), nullptr, added, {},
+                     std::nullopt, std::nullopt);
+  const HostSet& worker_set = *worker.hostSetsPerPriority()[0];
+  EXPECT_NE(nullptr, dynamic_cast<const SnapshotHostSet*>(&worker_set));
+  EXPECT_EQ(snapshot, worker_set.snapshot());
+  EXPECT_EQ(addresses(added), addresses(worker_set.hosts()));
+  EXPECT_EQ(addresses(added), addresses(worker_set.healthyHosts()));
+}
+
+// The snapshot params carry only the snapshot; the flat views are null.
+TEST_F(HostSetHooksTest, SnapshotUpdateHostsParams) {
+  const auto snapshot = SnapshotHostSet::makeSnapshot({});
+  const auto params = HostSetImpl::snapshotUpdateHostsParams(snapshot);
+  EXPECT_EQ(snapshot, params.snapshot);
+  EXPECT_EQ(nullptr, params.hosts);
+  EXPECT_EQ(nullptr, params.healthy_hosts);
+  EXPECT_EQ(nullptr, params.degraded_hosts);
+  EXPECT_EQ(nullptr, params.excluded_hosts);
+  EXPECT_EQ(nullptr, params.hosts_per_locality);
+}
+
+// A plain host set given a snapshot keeps its flat views, which the snapshot leaves null.
+TEST_F(HostSetHooksTest, SnapshotDoesNotInstallFlatViews) {
+  PrioritySetImpl priority_set;
+  const HostVector added{makeHost(1)};
+  setHosts(priority_set, added, added, {});
+  priority_set.updateHosts(
+      0, HostSetImpl::snapshotUpdateHostsParams(SnapshotHostSet::makeSnapshot({})), nullptr, {}, {},
+      std::nullopt, std::nullopt);
+  EXPECT_EQ(addresses(added), addresses(priority_set.hostSetsPerPriority()[0]->hosts()));
+}
+
+// The count getters match the vector sizes, and the excluded check follows partitionHosts().
+TEST_F(HostSetHooksTest, CountsAndExclusion) {
+  const HostSharedPtr healthy = makeHost(1);
+  const HostSharedPtr degraded = makeHost(2);
+  degraded->healthFlagSet(Host::HealthFlag::DEGRADED_ACTIVE_HC);
+  const HostSharedPtr excluded = makeHost(3);
+  excluded->healthFlagSet(Host::HealthFlag::FAILED_ACTIVE_HC);
+  excluded->healthFlagSet(Host::HealthFlag::PENDING_ACTIVE_HC);
+  auto hosts = std::make_shared<HostVector>(HostVector{healthy, degraded, excluded});
+
+  PrioritySetImpl priority_set;
+  priority_set.updateHosts(0, HostSetImpl::partitionHosts(hosts, HostsPerLocalityImpl::empty()),
+                           nullptr, *hosts, {}, std::nullopt, std::nullopt);
+  const HostSet& host_set = *priority_set.hostSetsPerPriority()[0];
+  const HostCounts counts = host_set.hostCounts();
+  EXPECT_EQ(host_set.hosts().size(), counts.hosts);
+  EXPECT_EQ(host_set.healthyHosts().size(), counts.healthy);
+  EXPECT_EQ(host_set.degradedHosts().size(), counts.degraded);
+  EXPECT_EQ(host_set.excludedHosts().size(), counts.excluded);
+  EXPECT_EQ(1, counts.excluded);
+  EXPECT_FALSE(HostSetImpl::excludedByHealthFlags(*healthy));
+  EXPECT_TRUE(HostSetImpl::excludedByHealthFlags(*excluded));
+}
+
 // Adds 100 hosts to P0 and 50 hosts to P1.
 class TestMultiPriorityBatchUpdateCb : public PrioritySet::BatchUpdateCb {
 public:
@@ -4197,7 +5278,7 @@ public:
         updateHostsParams(hosts_p0, hosts_per_locality_p0,
                           std::make_shared<const HealthyHostVector>(*hosts_p0),
                           hosts_per_locality_p0),
-        {}, *hosts_p0, {}, absl::nullopt, absl::nullopt);
+        {}, *hosts_p0, {}, std::nullopt, std::nullopt);
 
     HostVectorSharedPtr hosts_p1 = std::make_shared<HostVector>();
     for (int i = 0; i < 50; i++) {
@@ -4209,7 +5290,7 @@ public:
         updateHostsParams(hosts_p1, hosts_per_locality_p1,
                           std::make_shared<const HealthyHostVector>(*hosts_p1),
                           hosts_per_locality_p1),
-        {}, *hosts_p1, {}, absl::nullopt, absl::nullopt);
+        {}, *hosts_p1, {}, std::nullopt, std::nullopt);
   }
 
   std::shared_ptr<MockClusterInfo> info_;
@@ -4237,9 +5318,7 @@ TEST(PrioritySet, BatchUpdateMemberCallbackFiresOnce) {
 
   auto member_update_cb = priority_set.addMemberUpdateCb([&](const HostVector&, const HostVector&) {
     member_cb_count++;
-    EXPECT_EQ(2, dirty_priorities.size());
-    EXPECT_TRUE(dirty_priorities.contains(0));
-    EXPECT_TRUE(dirty_priorities.contains(1));
+    EXPECT_THAT(dirty_priorities, UnorderedElementsAre(0, 1));
     dirty_priorities.clear();
   });
 
@@ -4287,7 +5366,7 @@ TEST(PrioritySet, MainPrioritySetTest) {
                              updateHostsParams(hosts, hosts_per_locality,
                                                std::make_shared<const HealthyHostVector>(*hosts),
                                                hosts_per_locality),
-                             {}, hosts_added, hosts_removed, absl::nullopt);
+                             {}, hosts_added, hosts_removed, std::nullopt);
   }
 
   // Only mutable host map can be updated directly. Read only host map will not be updated before
@@ -4297,7 +5376,8 @@ TEST(PrioritySet, MainPrioritySetTest) {
 
   // Mutable host map will be moved to read only host map after `crossPriorityHostMap` is called.
   HostMapSharedPtr host_map = priority_set.mutableHostMapForTest();
-  EXPECT_EQ(host_map.get(), priority_set.crossPriorityHostMap().get());
+  priority_set.crossPriorityHostMap();
+  EXPECT_EQ(host_map.get(), priority_set.constHostMapForTest().get());
   EXPECT_EQ(nullptr, priority_set.mutableHostMapForTest().get());
 
   {
@@ -4308,7 +5388,7 @@ TEST(PrioritySet, MainPrioritySetTest) {
                              updateHostsParams(hosts, hosts_per_locality,
                                                std::make_shared<const HealthyHostVector>(*hosts),
                                                hosts_per_locality),
-                             {}, hosts_added, hosts_removed, absl::nullopt);
+                             {}, hosts_added, hosts_removed, std::nullopt);
   }
 
   // New mutable host map will be created and all update will be applied to new mutable host map.
@@ -4320,8 +5400,253 @@ TEST(PrioritySet, MainPrioritySetTest) {
   // Again, mutable host map will be moved to read only host map after `crossPriorityHostMap` is
   // called.
   host_map = priority_set.mutableHostMapForTest();
-  EXPECT_EQ(host_map.get(), priority_set.crossPriorityHostMap().get());
+  priority_set.crossPriorityHostMap();
+  EXPECT_EQ(host_map.get(), priority_set.constHostMapForTest().get());
   EXPECT_EQ(nullptr, priority_set.mutableHostMapForTest().get());
+}
+
+// Test the cross priority host map of the main thread priority set with both the flat and the
+// persistent backing.
+class MainPrioritySetCrossPriorityHostMapTest : public testing::TestWithParam<bool> {
+protected:
+  MainPrioritySetCrossPriorityHostMapTest() {
+    if (GetParam()) {
+      priority_set_.usePersistentCrossPriorityHostMap();
+    }
+    priority_set_.getOrCreateHostSet(0);
+  }
+
+  HostSharedPtr makeHost(const std::string& url, uint32_t priority = 0) {
+    return makeTestHost(info_, url, 1, priority);
+  }
+
+  void updateHosts(uint32_t priority, const HostVector& hosts, const HostVector& hosts_added,
+                   const HostVector& hosts_removed) {
+    auto hosts_ptr = std::make_shared<const HostVector>(hosts);
+    priority_set_.updateHosts(priority,
+                              updateHostsParams(hosts_ptr, hosts_per_locality_,
+                                                std::make_shared<const HealthyHostVector>(hosts),
+                                                hosts_per_locality_),
+                              {}, hosts_added, hosts_removed, std::nullopt);
+  }
+
+  MainPrioritySetImpl priority_set_;
+  std::shared_ptr<MockClusterInfo> info_{new NiceMock<MockClusterInfo>()};
+  HostsPerLocalitySharedPtr hosts_per_locality_{std::make_shared<HostsPerLocalityImpl>()};
+};
+
+INSTANTIATE_TEST_SUITE_P(PersistentBacking, MainPrioritySetCrossPriorityHostMapTest,
+                         testing::Bool());
+
+TEST_P(MainPrioritySetCrossPriorityHostMapTest, AddRemoveAndSnapshotIsolation) {
+  EXPECT_TRUE(priority_set_.crossPriorityHostMap()->empty());
+
+  HostSharedPtr host_a = makeHost("tcp://127.0.0.1:80");
+  HostSharedPtr host_b = makeHost("tcp://127.0.0.1:81");
+  updateHosts(0, {host_a, host_b}, {host_a, host_b}, {});
+  HostLookupMapConstSharedPtr snapshot = priority_set_.crossPriorityHostMap();
+  EXPECT_EQ(GetParam(), dynamic_cast<const PersistentHostLookupMap*>(snapshot.get()) != nullptr);
+  EXPECT_FALSE(snapshot->empty());
+  EXPECT_EQ(2, snapshot->size());
+  EXPECT_EQ(host_a, snapshot->findHost("127.0.0.1:80"));
+  EXPECT_EQ(host_b, snapshot->findHost("127.0.0.1:81"));
+  EXPECT_EQ(nullptr, snapshot->findHost("127.0.0.1:82"));
+  HostMap visited;
+  snapshot->forEach([&visited](absl::string_view address, const HostSharedPtr& host) {
+    visited.emplace(address, host);
+  });
+  EXPECT_EQ((HostMap{{"127.0.0.1:80", host_a}, {"127.0.0.1:81", host_b}}), visited);
+
+  // A snapshot taken before a removal keeps the removed host.
+  updateHosts(0, {host_b}, {}, {host_a});
+  HostLookupMapConstSharedPtr after_remove = priority_set_.crossPriorityHostMap();
+  EXPECT_EQ(1, after_remove->size());
+  EXPECT_EQ(nullptr, after_remove->findHost("127.0.0.1:80"));
+  EXPECT_EQ(host_b, after_remove->findHost("127.0.0.1:81"));
+  EXPECT_EQ(2, snapshot->size());
+  EXPECT_EQ(host_a, snapshot->findHost("127.0.0.1:80"));
+
+  updateHosts(0, {}, {}, {host_b});
+  EXPECT_TRUE(priority_set_.crossPriorityHostMap()->empty());
+  EXPECT_EQ(1, after_remove->size());
+}
+
+TEST_P(MainPrioritySetCrossPriorityHostMapTest, RemoveAbsentAddressIsNoOp) {
+  HostSharedPtr host_a = makeHost("tcp://127.0.0.1:80");
+  HostSharedPtr host_absent = makeHost("tcp://127.0.0.1:81");
+  updateHosts(0, {host_a}, {host_a}, {});
+  updateHosts(0, {host_a}, {}, {host_absent});
+
+  HostLookupMapConstSharedPtr lookup_map = priority_set_.crossPriorityHostMap();
+  EXPECT_EQ(1, lookup_map->size());
+  EXPECT_EQ(host_a, lookup_map->findHost("127.0.0.1:80"));
+  EXPECT_EQ(nullptr, lookup_map->findHost("127.0.0.1:81"));
+}
+
+// Hosts at different priorities can share an address. The first host added keeps the entry and a
+// removal at another priority must not evict it.
+TEST_P(MainPrioritySetCrossPriorityHostMapTest, FirstHostWinsAndRemovalIsPriorityGuarded) {
+  HostSharedPtr host_p0 = makeHost("tcp://127.0.0.1:80", 0);
+  HostSharedPtr host_p1 = makeHost("tcp://127.0.0.1:80", 1);
+  updateHosts(0, {host_p0}, {host_p0}, {});
+  updateHosts(1, {host_p1}, {host_p1}, {});
+  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(host_p0, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+
+  updateHosts(1, {}, {}, {host_p1});
+  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(host_p0, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+
+  updateHosts(0, {}, {}, {host_p0});
+  EXPECT_TRUE(priority_set_.crossPriorityHostMap()->empty());
+}
+
+// The guard protects the real path where a single host object moves to a lower priority. The add
+// at the new priority runs first and updates the host's priority, so the later removal from the
+// old priority must not evict the entry the host now owns.
+TEST_P(MainPrioritySetCrossPriorityHostMapTest, SameHostMovedToLowerPriorityIsNotEvicted) {
+  HostSharedPtr host = makeHost("tcp://127.0.0.1:80", 1);
+  updateHosts(1, {host}, {host}, {});
+  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(host, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+
+  // updateDynamicHostList moves the same host object to the new priority and re-adds it there
+  // before removing it from the old priority, so mirror that order here.
+  host->priority(0);
+  updateHosts(0, {host}, {host}, {});
+  updateHosts(1, {}, {}, {host});
+  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(host, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+
+  // Removing the host from the priority it now owns clears the entry.
+  updateHosts(0, {}, {}, {host});
+  EXPECT_TRUE(priority_set_.crossPriorityHostMap()->empty());
+}
+
+// Batch update that updates the hosts of the given priorities in order, with all the hosts healthy.
+class UpdateHostsInOrderBatch : public PrioritySet::BatchUpdateCb {
+public:
+  struct PriorityUpdate {
+    uint32_t priority;
+    HostVector hosts;
+    HostVector hosts_added;
+    HostVector hosts_removed;
+  };
+
+  UpdateHostsInOrderBatch(std::vector<PriorityUpdate> updates,
+                          HostsPerLocalitySharedPtr hosts_per_locality)
+      : updates_(std::move(updates)), hosts_per_locality_(std::move(hosts_per_locality)) {}
+
+  // PrioritySet::BatchUpdateCb
+  void batchUpdate(PrioritySet::HostUpdateCb& cb) override {
+    for (const PriorityUpdate& update : updates_) {
+      auto hosts = std::make_shared<const HostVector>(update.hosts);
+      cb.updateHosts(update.priority,
+                     updateHostsParams(hosts, hosts_per_locality_,
+                                       std::make_shared<const HealthyHostVector>(*hosts),
+                                       hosts_per_locality_),
+                     {}, update.hosts_added, update.hosts_removed, std::nullopt, std::nullopt);
+    }
+  }
+
+private:
+  const std::vector<PriorityUpdate> updates_;
+  const HostsPerLocalitySharedPtr hosts_per_locality_;
+};
+
+// Replacing a host with a new host instance at the same address in another priority during a batch
+// update preserves the new host regardless of priority update order.
+TEST_P(MainPrioritySetCrossPriorityHostMapTest,
+       ReplacedHostMovedAcrossPrioritiesInBatchIsNotEvicted) {
+  HostSharedPtr old_p1 = makeHost("tcp://127.0.0.1:80", 1);
+  updateHosts(1, {old_p1}, {old_p1}, {});
+  EXPECT_EQ(old_p1, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+
+  // Move 127.0.0.1:80 from priority 1 to priority 0 with a new Host instance, updating priority 0
+  // before priority 1.
+  HostSharedPtr new_p0 = makeHost("tcp://127.0.0.1:80", 0);
+  UpdateHostsInOrderBatch move_to_p0({{0, {new_p0}, {new_p0}, {}}, {1, {}, {}, {old_p1}}},
+                                     hosts_per_locality_);
+  priority_set_.batchHostUpdate(move_to_p0);
+  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(new_p0, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+
+  // Move 127.0.0.1:80 back from priority 0 to priority 1 with a new Host instance, updating
+  // priority 1 before priority 0 (as when healthy priorities update first).
+  HostSharedPtr new_p1 = makeHost("tcp://127.0.0.1:80", 1);
+  UpdateHostsInOrderBatch move_to_p1({{1, {new_p1}, {new_p1}, {}}, {0, {}, {}, {new_p0}}},
+                                     hosts_per_locality_);
+  priority_set_.batchHostUpdate(move_to_p1);
+  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(new_p1, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+}
+
+// A host added during a batch update at an address owned by a host of another priority that is not
+// removed in the same batch is not deferred beyond the batch: a later removal of the owning host
+// outside of a batch update erases the address, as without batch updates (see
+// FirstHostWinsAndRemovalIsPriorityGuarded).
+TEST_P(MainPrioritySetCrossPriorityHostMapTest, HostAddedAtOwnedAddressInBatchIsNotDeferred) {
+  HostSharedPtr host_p0 = makeHost("tcp://127.0.0.1:80", 0);
+  updateHosts(0, {host_p0}, {host_p0}, {});
+
+  // Add a new Host instance at the same address to priority 1, while priority 0 keeps its host.
+  HostSharedPtr host_p1 = makeHost("tcp://127.0.0.1:80", 1);
+  UpdateHostsInOrderBatch add_to_p1({{1, {host_p1}, {host_p1}, {}}}, hosts_per_locality_);
+  priority_set_.batchHostUpdate(add_to_p1);
+  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(host_p0, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+
+  updateHosts(0, {}, {}, {host_p0});
+  EXPECT_TRUE(priority_set_.crossPriorityHostMap()->empty());
+}
+
+// Selecting the persistent backing after a host was added is reported as a bug for both backings
+// and leaves the backing in use unchanged.
+TEST_P(MainPrioritySetCrossPriorityHostMapTest, SelectPersistentBackingAfterHostsAdded) {
+  HostSharedPtr host_a = makeHost("tcp://127.0.0.1:80");
+  updateHosts(0, {host_a}, {host_a}, {});
+  HostLookupMapConstSharedPtr lookup_map = priority_set_.crossPriorityHostMap();
+  EXPECT_ENVOY_BUG(priority_set_.usePersistentCrossPriorityHostMap(),
+                   "persistent cross priority host map selected after hosts were added");
+
+  HostSharedPtr host_b = makeHost("tcp://127.0.0.1:81");
+  updateHosts(0, {host_a, host_b}, {host_b}, {});
+  lookup_map = priority_set_.crossPriorityHostMap();
+  EXPECT_EQ(GetParam(), dynamic_cast<const PersistentHostLookupMap*>(lookup_map.get()) != nullptr);
+  EXPECT_EQ(host_a, lookup_map->findHost("127.0.0.1:80"));
+  EXPECT_EQ(host_b, lookup_map->findHost("127.0.0.1:81"));
+}
+
+// Selecting the persistent backing after a host was added is ignored and the flat backing keeps
+// serving the hosts.
+TEST(PrioritySet, UsePersistentCrossPriorityHostMapAfterHostsAdded) {
+  TestMainPrioritySetImpl priority_set;
+  priority_set.getOrCreateHostSet(0);
+  std::shared_ptr<MockClusterInfo> info{new NiceMock<MockClusterInfo>()};
+  HostVectorSharedPtr hosts(new HostVector({makeTestHost(info, "tcp://127.0.0.1:80")}));
+  HostsPerLocalitySharedPtr hosts_per_locality = std::make_shared<HostsPerLocalityImpl>();
+  HostVector hosts_removed;
+  priority_set.updateHosts(0,
+                           updateHostsParams(hosts, hosts_per_locality,
+                                             std::make_shared<const HealthyHostVector>(*hosts),
+                                             hosts_per_locality),
+                           {}, *hosts, hosts_removed, std::nullopt);
+
+  // Rejected while the update is still pending in the mutable host map.
+  EXPECT_ENVOY_BUG(priority_set.usePersistentCrossPriorityHostMap(),
+                   "persistent cross priority host map selected after hosts were added");
+  EXPECT_EQ(hosts->front(), priority_set.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+
+  // Rejected after the update was published to the read only host map.
+  EXPECT_ENVOY_BUG(priority_set.usePersistentCrossPriorityHostMap(),
+                   "persistent cross priority host map selected after hosts were added");
+  priority_set.updateHosts(0,
+                           updateHostsParams(hosts, hosts_per_locality,
+                                             std::make_shared<const HealthyHostVector>(*hosts),
+                                             hosts_per_locality),
+                           {}, {}, *hosts, std::nullopt);
+  EXPECT_NE(nullptr, priority_set.mutableHostMapForTest());
+  EXPECT_TRUE(priority_set.crossPriorityHostMap()->empty());
 }
 
 class ClusterInfoImplTest : public testing::Test, public UpstreamImplTestBase {
@@ -4342,7 +5667,8 @@ public:
 
   class RetryBudgetTestClusterInfo : public ClusterInfoImpl {
   public:
-    static std::pair<absl::optional<double>, absl::optional<uint32_t>> getRetryBudgetParams(
+    static std::tuple<std::optional<double>, std::optional<uint64_t>, std::optional<uint32_t>>
+    getRetryBudgetParams(
         const envoy::config::cluster::v3::CircuitBreakers::Thresholds& thresholds) {
       return ClusterInfoImpl::getRetryBudgetParams(thresholds);
     }
@@ -4379,7 +5705,7 @@ public:
   // Returns nullptr (conversion failure) if d is empty.
   std::unique_ptr<const Envoy::Config::TypedMetadata::Object>
   parse(const Protobuf::Struct& d) const override {
-    if (d.fields().find("name") != d.fields().end()) {
+    if (d.fields().contains("name")) {
       return std::make_unique<Baz>(d.fields().at("name").string_value());
     }
     throw EnvoyException("Cannot create a Baz when metadata is empty.");
@@ -4502,37 +5828,53 @@ TEST_P(ParametrizedClusterInfoImplTest, RetryBudgetDefaultPopulation) {
       - priority: DEFAULT
         retry_budget:
           min_retry_concurrency: 123
+      # 5 - Budget interval set, expect budget default.
+      - priority: DEFAULT
+        retry_budget:
+          budget_interval: 0.2s
   )EOF";
 
   makeCluster(yaml);
-  absl::optional<double> budget_percent;
-  absl::optional<uint32_t> min_retry_concurrency;
+  std::optional<double> budget_percent;
+  std::optional<uint64_t> budget_interval;
+  std::optional<uint32_t> min_retry_concurrency;
   auto threshold = cluster_config_.circuit_breakers().thresholds();
 
-  std::tie(budget_percent, min_retry_concurrency) =
+  std::tie(budget_percent, budget_interval, min_retry_concurrency) =
       RetryBudgetTestClusterInfo::getRetryBudgetParams(threshold[0]);
-  EXPECT_EQ(budget_percent, absl::nullopt);
-  EXPECT_EQ(min_retry_concurrency, absl::nullopt);
+  EXPECT_EQ(budget_percent, std::nullopt);
+  EXPECT_EQ(budget_interval, std::nullopt);
+  EXPECT_EQ(min_retry_concurrency, std::nullopt);
 
-  std::tie(budget_percent, min_retry_concurrency) =
+  std::tie(budget_percent, budget_interval, min_retry_concurrency) =
       RetryBudgetTestClusterInfo::getRetryBudgetParams(threshold[1]);
   EXPECT_EQ(budget_percent, 20.0);
+  EXPECT_EQ(budget_interval, 0UL);
   EXPECT_EQ(min_retry_concurrency, 3UL);
 
-  std::tie(budget_percent, min_retry_concurrency) =
+  std::tie(budget_percent, budget_interval, min_retry_concurrency) =
       RetryBudgetTestClusterInfo::getRetryBudgetParams(threshold[2]);
   EXPECT_EQ(budget_percent, 20.0);
+  EXPECT_EQ(budget_interval, 0UL);
   EXPECT_EQ(min_retry_concurrency, 3UL);
 
-  std::tie(budget_percent, min_retry_concurrency) =
+  std::tie(budget_percent, budget_interval, min_retry_concurrency) =
       RetryBudgetTestClusterInfo::getRetryBudgetParams(threshold[3]);
   EXPECT_EQ(budget_percent, 42.0);
+  EXPECT_EQ(budget_interval, 0UL);
   EXPECT_EQ(min_retry_concurrency, 3UL);
 
-  std::tie(budget_percent, min_retry_concurrency) =
+  std::tie(budget_percent, budget_interval, min_retry_concurrency) =
       RetryBudgetTestClusterInfo::getRetryBudgetParams(threshold[4]);
   EXPECT_EQ(budget_percent, 20.0);
+  EXPECT_EQ(budget_interval, 0UL);
   EXPECT_EQ(min_retry_concurrency, 123UL);
+
+  std::tie(budget_percent, budget_interval, min_retry_concurrency) =
+      RetryBudgetTestClusterInfo::getRetryBudgetParams(threshold[5]);
+  EXPECT_EQ(budget_percent, 20.0);
+  EXPECT_EQ(budget_interval, 200UL);
+  EXPECT_EQ(min_retry_concurrency, 3UL);
 }
 
 TEST_P(ParametrizedClusterInfoImplTest, LoadStatsConflictWithPerEndpointStats) {
@@ -4645,6 +5987,122 @@ TEST_P(ParametrizedClusterInfoImplTest, BrokenTypedMetadata) {
                             "Cannot create a Baz when metadata is empty.");
 }
 
+// Cluster without stats matcher metadata: all stats are created normally.
+TEST_P(ParametrizedClusterInfoImplTest, StatsMatcherNoMetadata) {
+  const std::string yaml = R"EOF(
+    name: name
+    connect_timeout: 0.25s
+    type: STRICT_DNS
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+        endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: foo.bar.com
+                    port_value: 443
+  )EOF";
+
+  auto cluster = makeCluster(yaml);
+  cluster->info()->trafficStats();
+  ASSERT_NE(nullptr, cluster);
+
+  // Without a stats matcher, both connection and request stats are created.
+  EXPECT_NE("", cluster->info()->statsScope().counterFromString("upstream_cx_total").name());
+  EXPECT_NE("", cluster->info()->statsScope().counterFromString("upstream_rq_total").name());
+}
+
+// Cluster with reject_all stats matcher: no stats are instantiated.
+TEST_P(ParametrizedClusterInfoImplTest, StatsMatcherRejectAll) {
+  const std::string yaml = R"EOF(
+    name: name
+    connect_timeout: 0.25s
+    type: STRICT_DNS
+    lb_policy: ROUND_ROBIN
+    stats_matcher:
+      reject_all: true
+    load_assignment:
+        endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: foo.bar.com
+                    port_value: 443
+  )EOF";
+
+  auto cluster = makeCluster(yaml);
+  cluster->info()->trafficStats();
+  ASSERT_NE(nullptr, cluster);
+
+  // With reject_all, no stats are created for this cluster.
+  EXPECT_EQ("", cluster->info()->statsScope().counterFromString("upstream_cx_total").name());
+  EXPECT_EQ("", cluster->info()->statsScope().counterFromString("upstream_rq_total").name());
+}
+
+// Cluster with stats matcher inclusion list: only stats matching the prefix are created.
+TEST_P(ParametrizedClusterInfoImplTest, StatsMatcherInclusionList) {
+  const std::string yaml = R"EOF(
+    name: name
+    connect_timeout: 0.25s
+    type: STRICT_DNS
+    lb_policy: ROUND_ROBIN
+    stats_matcher:
+      inclusion_list:
+        patterns:
+          - prefix: "cluster.name.upstream_cx"
+    load_assignment:
+        endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: foo.bar.com
+                    port_value: 443
+  )EOF";
+
+  auto cluster = makeCluster(yaml);
+  cluster->info()->trafficStats();
+  ASSERT_NE(nullptr, cluster);
+
+  // "upstream_cx_total" matches the inclusion prefix — accepted.
+  EXPECT_NE("", cluster->info()->statsScope().counterFromString("upstream_cx_total").name());
+  // "upstream_rq_total" does not match the inclusion prefix — rejected.
+  EXPECT_EQ("", cluster->info()->statsScope().counterFromString("upstream_rq_total").name());
+}
+
+// Cluster with stats matcher exclusion list: stats matching the prefix are not created.
+TEST_P(ParametrizedClusterInfoImplTest, StatsMatcherExclusionList) {
+  const std::string yaml = R"EOF(
+    name: name
+    connect_timeout: 0.25s
+    type: STRICT_DNS
+    lb_policy: ROUND_ROBIN
+    stats_matcher:
+      exclusion_list:
+        patterns:
+          - prefix: "cluster.name.upstream_rq"
+    load_assignment:
+        endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: foo.bar.com
+                    port_value: 443
+  )EOF";
+
+  auto cluster = makeCluster(yaml);
+  cluster->info()->trafficStats();
+  ASSERT_NE(nullptr, cluster);
+
+  // "upstream_cx_total" does not match the exclusion prefix — accepted.
+  EXPECT_NE("", cluster->info()->statsScope().counterFromString("upstream_cx_total").name());
+  // "upstream_rq_total" matches the exclusion prefix — rejected.
+  EXPECT_EQ("", cluster->info()->statsScope().counterFromString("upstream_rq_total").name());
+}
+
 // Cluster extension protocol options fails validation when configured for an unregistered filter.
 TEST_P(ParametrizedClusterInfoImplTest, ExtensionProtocolOptionsForUnknownFilter) {
   const std::string yaml = R"EOF(
@@ -4696,6 +6154,118 @@ TEST_P(ParametrizedClusterInfoImplTest, TypedExtensionProtocolOptionsForUnknownF
                             "protocol options implementation for name: 'no_such_filter'");
 }
 
+class TestClusterOptions : public ProtocolOptionsConfig {};
+
+// Creates the cluster options of an upstream config whose value is "create", leaves them to the
+// default for "default", and rejects the cluster for "reject".
+class TestClusterOptionsConnPoolFactory : public Router::GenericConnPoolFactory {
+public:
+  std::string name() const override { return "envoy.test.upstreams.cluster_options"; }
+  std::string category() const override { return "envoy.upstreams"; }
+  Router::GenericConnPoolPtr createGenericConnPool(HostConstSharedPtr, ThreadLocalCluster&,
+                                                   Router::GenericConnPoolFactory::UpstreamProtocol,
+                                                   ResourcePriority, std::optional<Http::Protocol>,
+                                                   LoadBalancerContext*,
+                                                   const Protobuf::Message&) const override {
+    return nullptr;
+  }
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::StringValue>();
+  }
+  absl::StatusOr<ProtocolOptionsConfigConstSharedPtr>
+  createClusterOptions(const Protobuf::Any& typed_config,
+                       Server::Configuration::ServerFactoryContext& context) const override {
+    Protobuf::StringValue response;
+    RETURN_IF_NOT_OK(MessageUtil::unpackTo(typed_config, response));
+    if (response.value() == "reject") {
+      return absl::InvalidArgumentError("cluster options rejected");
+    }
+    if (response.value() == "default") {
+      return Router::GenericConnPoolFactory::createClusterOptions(typed_config, context);
+    }
+    return std::make_shared<TestClusterOptions>();
+  }
+};
+
+// A protocol options factory with the name of TestClusterOptionsConnPoolFactory.
+class TestClusterOptionsProtocolOptionsFactory
+    : public Server::Configuration::ProtocolOptionsFactory {
+public:
+  std::string name() const override { return "envoy.test.upstreams.cluster_options"; }
+  std::string category() const override { return "envoy.upstream_options"; }
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::Struct>();
+  }
+  ProtobufTypes::MessagePtr createEmptyProtocolOptionsProto() override {
+    return std::make_unique<Protobuf::Struct>();
+  }
+  absl::StatusOr<ProtocolOptionsConfigConstSharedPtr>
+  createProtocolOptionsConfig(const Protobuf::Message&,
+                              Server::Configuration::ProtocolOptionsFactoryContext&) override {
+    return std::make_shared<TestClusterOptions>();
+  }
+};
+
+std::string clusterWithUpstreamConfig(absl::string_view response) {
+  return fmt::format(R"EOF(
+    name: name
+    connect_timeout: 0.25s
+    type: STRICT_DNS
+    lb_policy: ROUND_ROBIN
+    upstream_config:
+      name: envoy.test.upstreams.cluster_options
+      typed_config:
+        "@type": type.googleapis.com/google.protobuf.StringValue
+        value: {}
+  )EOF",
+                     response);
+}
+
+TEST_P(ParametrizedClusterInfoImplTest, UpstreamConfigCreatesClusterOptions) {
+  TestClusterOptionsConnPoolFactory factory;
+  Registry::InjectFactory<Router::GenericConnPoolFactory> registered_factory(factory);
+  auto cluster = makeCluster(clusterWithUpstreamConfig("create"));
+  EXPECT_NE(nullptr, cluster->info()->extensionProtocolOptionsTyped<TestClusterOptions>(
+                         "envoy.test.upstreams.cluster_options"));
+}
+
+TEST_P(ParametrizedClusterInfoImplTest, UpstreamConfigWithoutClusterOptions) {
+  TestClusterOptionsConnPoolFactory factory;
+  Registry::InjectFactory<Router::GenericConnPoolFactory> registered_factory(factory);
+  auto cluster = makeCluster(clusterWithUpstreamConfig("default"));
+  EXPECT_EQ(nullptr, cluster->info()->extensionProtocolOptionsTyped<TestClusterOptions>(
+                         "envoy.test.upstreams.cluster_options"));
+}
+
+TEST_P(ParametrizedClusterInfoImplTest, UpstreamConfigOfAnUnknownFactoryHasNoClusterOptions) {
+  auto cluster = makeCluster(clusterWithUpstreamConfig("create"));
+  EXPECT_EQ(nullptr, cluster->info()->extensionProtocolOptionsTyped<TestClusterOptions>(
+                         "envoy.test.upstreams.cluster_options"));
+}
+
+TEST_P(ParametrizedClusterInfoImplTest, UpstreamConfigRejectsTheCluster) {
+  TestClusterOptionsConnPoolFactory factory;
+  Registry::InjectFactory<Router::GenericConnPoolFactory> registered_factory(factory);
+  EXPECT_THROW_WITH_MESSAGE(makeCluster(clusterWithUpstreamConfig("reject")), EnvoyException,
+                            "cluster options rejected");
+}
+
+TEST_P(ParametrizedClusterInfoImplTest, UpstreamConfigClusterOptionsAlreadyConfigured) {
+  TestClusterOptionsConnPoolFactory factory;
+  Registry::InjectFactory<Router::GenericConnPoolFactory> registered_factory(factory);
+  TestClusterOptionsProtocolOptionsFactory options_factory;
+  Registry::InjectFactory<Server::Configuration::ProtocolOptionsFactory> registered_options_factory(
+      options_factory);
+  const std::string yaml = clusterWithUpstreamConfig("create") + R"EOF(
+    typed_extension_protocol_options:
+      envoy.test.upstreams.cluster_options:
+        "@type": type.googleapis.com/google.protobuf.Struct
+  )EOF";
+  EXPECT_THROW_WITH_MESSAGE(
+      makeCluster(yaml), EnvoyException,
+      "protocol options for 'envoy.test.upstreams.cluster_options' are already configured");
+}
+
 TEST_P(ParametrizedClusterInfoImplTest, TestTrackRequestResponseSizesNotSetInConfig) {
   const std::string yaml_disabled = R"EOF(
     name: name
@@ -4744,8 +6314,8 @@ TEST_P(ParametrizedClusterInfoImplTest, TestTrackRequestResponseSizes) {
   // The stats should be created.
   ASSERT_TRUE(cluster->info()->requestResponseSizeStats().has_value());
 
-  Upstream::ClusterRequestResponseSizeStats req_resp_stats =
-      cluster->info()->requestResponseSizeStats()->get();
+  Upstream::ClusterRequestResponseSizeStats& req_resp_stats =
+      cluster->info()->requestResponseSizeStats().ref();
 
   EXPECT_EQ(Stats::Histogram::Unit::Bytes, req_resp_stats.upstream_rq_headers_size_.unit());
   EXPECT_EQ(Stats::Histogram::Unit::Bytes, req_resp_stats.upstream_rq_body_size_.unit());
@@ -4831,7 +6401,7 @@ TEST_P(ParametrizedClusterInfoImplTest, MaxConnectionDurationTest) {
   )EOF";
 
   auto cluster1 = makeCluster(fmt::format(yaml_base, "cluster1"));
-  EXPECT_EQ(absl::nullopt, cluster1->info()->maxConnectionDuration());
+  EXPECT_EQ(std::nullopt, cluster1->info()->maxConnectionDuration());
 
   auto cluster2 = makeCluster(fmt::format(yaml_base, "cluster2") +
                               fmt::format(yaml_set_max_connection_duration, "9s"));
@@ -4839,7 +6409,7 @@ TEST_P(ParametrizedClusterInfoImplTest, MaxConnectionDurationTest) {
 
   auto cluster3 = makeCluster(fmt::format(yaml_base, "cluster3") +
                               fmt::format(yaml_set_max_connection_duration, "0s"));
-  EXPECT_EQ(absl::nullopt, cluster3->info()->maxConnectionDuration());
+  EXPECT_EQ(std::nullopt, cluster3->info()->maxConnectionDuration());
 }
 
 TEST_P(ParametrizedClusterInfoImplTest, Timeouts) {
@@ -4956,7 +6526,7 @@ TEST_P(ParametrizedClusterInfoImplTest, TcpPoolIdleTimeout) {
 
   auto cluster3 = makeCluster(fmt::format(yaml_base, "cluster3") +
                               fmt::format(yaml_set_tcp_pool_idle_timeout, "0s"));
-  EXPECT_EQ(absl::nullopt, cluster3->info()->tcpPoolIdleTimeout());
+  EXPECT_EQ(std::nullopt, cluster3->info()->tcpPoolIdleTimeout());
 }
 
 TEST_P(ParametrizedClusterInfoImplTest, TestTrackTimeoutBudgetsNotSetInConfig) {
@@ -5009,7 +6579,7 @@ TEST_P(ParametrizedClusterInfoImplTest, TestTrackTimeoutBudgets) {
   // The stats should be created.
   ASSERT_TRUE(cluster->info()->timeoutBudgetStats().has_value());
 
-  Upstream::ClusterTimeoutBudgetStats tb_stats = cluster->info()->timeoutBudgetStats()->get();
+  Upstream::ClusterTimeoutBudgetStats& tb_stats = cluster->info()->timeoutBudgetStats().ref();
   EXPECT_EQ(Stats::Histogram::Unit::Unspecified,
             tb_stats.upstream_rq_timeout_budget_percent_used_.unit());
   EXPECT_EQ(Stats::Histogram::Unit::Unspecified,
@@ -5042,7 +6612,7 @@ TEST_P(ParametrizedClusterInfoImplTest, DEPRECATED_FEATURE_TEST(TestTrackTimeout
   // The stats should be created.
   ASSERT_TRUE(cluster->info()->timeoutBudgetStats().has_value());
 
-  Upstream::ClusterTimeoutBudgetStats tb_stats = cluster->info()->timeoutBudgetStats()->get();
+  Upstream::ClusterTimeoutBudgetStats& tb_stats = cluster->info()->timeoutBudgetStats().ref();
   EXPECT_EQ(Stats::Histogram::Unit::Unspecified,
             tb_stats.upstream_rq_timeout_budget_percent_used_.unit());
   EXPECT_EQ(Stats::Histogram::Unit::Unspecified,
@@ -5178,6 +6748,78 @@ public:
 };
 struct TestFilterProtocolOptionsConfig : public Upstream::ProtocolOptionsConfig {};
 
+// A protocol options object that also exposes an upstream client codec factory via the
+// ProtocolOptionsConfig hook. Used to verify that configuring more than one such factory on a
+// single cluster is rejected.
+struct TestCodecFactoryProtocolOptions : public Upstream::ProtocolOptionsConfig,
+                                         public Http::ClientCodecFactory {
+  OptRef<const Http::ClientCodecFactory> upstreamHttpClientCodecFactory() const override {
+    return *this;
+  }
+  Http::ClientConnectionPtr createClientCodec(const Context&) const override { return nullptr; }
+};
+
+// A network filter config factory (registered under a configurable name) whose protocol options
+// object implements ClientCodecFactory.
+class TestCodecFactoryConfigFactory
+    : public Server::Configuration::NamedNetworkFilterConfigFactory {
+public:
+  explicit TestCodecFactoryConfigFactory(std::string name) : name_(std::move(name)) {}
+
+  absl::StatusOr<Network::FilterFactoryCb>
+  createFilterFactoryFromProto(const Protobuf::Message&,
+                               Server::Configuration::FactoryContext&) override {
+    PANIC("not implemented");
+  }
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override { PANIC("not implemented"); }
+  ProtobufTypes::MessagePtr createEmptyProtocolOptionsProto() override {
+    return std::make_unique<Protobuf::Struct>();
+  }
+  absl::StatusOr<Upstream::ProtocolOptionsConfigConstSharedPtr>
+  createProtocolOptionsConfig(const Protobuf::Message&,
+                              Server::Configuration::ProtocolOptionsFactoryContext&) override {
+    return std::make_shared<TestCodecFactoryProtocolOptions>();
+  }
+  std::string name() const override { return name_; }
+  std::set<std::string> configTypes() override { return {}; };
+
+  const std::string name_;
+};
+
+// Configuring two protocol options objects that both expose a ClientCodecFactory on the same
+// cluster is a misconfiguration and must be rejected deterministically.
+TEST_F(ClusterInfoImplTest, MultipleUpstreamClientCodecFactoriesRejected) {
+  TestCodecFactoryConfigFactory factory_a("envoy.test.codec_a");
+  TestCodecFactoryConfigFactory factory_b("envoy.test.codec_b");
+  Registry::InjectFactory<Server::Configuration::NamedNetworkFilterConfigFactory> registry_a(
+      factory_a);
+  Registry::InjectFactory<Server::Configuration::NamedNetworkFilterConfigFactory> registry_b(
+      factory_b);
+
+  const std::string yaml = R"EOF(
+    name: name
+    connect_timeout: 0.25s
+    type: STRICT_DNS
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+        endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: foo.bar.com
+                    port_value: 443
+    typed_extension_protocol_options:
+      envoy.test.codec_a: { "@type": type.googleapis.com/google.protobuf.Struct }
+      envoy.test.codec_b: { "@type": type.googleapis.com/google.protobuf.Struct }
+  )EOF";
+
+  EXPECT_THROW_WITH_MESSAGE(
+      makeCluster(yaml), EnvoyException,
+      "multiple upstream HTTP client codec factories configured on a single cluster via "
+      "typed_extension_protocol_options; at most one is allowed");
+}
+
 // Cluster extension protocol options fails validation when configured for filter that does not
 // support options.
 TEST_F(ClusterInfoImplTest, ExtensionProtocolOptionsForFilterWithoutOptions) {
@@ -5266,8 +6908,8 @@ TEST_F(ClusterInfoImplTest, ExtensionProtocolOptionsForFilterWithOptions) {
   TestFilterConfigFactoryBase factoryBase(
       []() -> ProtobufTypes::MessagePtr { return std::make_unique<Protobuf::Struct>(); },
       [&](const Protobuf::Message& msg) -> Upstream::ProtocolOptionsConfigConstSharedPtr {
-        const auto& msg_struct = dynamic_cast<const Protobuf::Struct&>(msg);
-        EXPECT_TRUE(msg_struct.fields().find("option") != msg_struct.fields().end());
+        const auto& msg_struct = Envoy::Protobuf::DynamicCastMessage<Protobuf::Struct>(msg);
+        EXPECT_THAT(msg_struct.fields(), Contains(Key("option")));
 
         return protocol_options;
       });
@@ -5388,7 +7030,7 @@ TEST_F(ClusterInfoImplTest, UpstreamHttp2Protocol) {
 
   auto cluster = makeCluster(yaml);
 
-  EXPECT_EQ(Http::Protocol::Http2, cluster->info()->upstreamHttpProtocol(absl::nullopt)[0]);
+  EXPECT_EQ(Http::Protocol::Http2, cluster->info()->upstreamHttpProtocol(std::nullopt)[0]);
   EXPECT_EQ(Http::Protocol::Http2,
             cluster->info()->upstreamHttpProtocol({Http::Protocol::Http10})[0]);
   EXPECT_EQ(Http::Protocol::Http2,
@@ -5407,7 +7049,7 @@ TEST_F(ClusterInfoImplTest, UpstreamHttp11Protocol) {
 
   auto cluster = makeCluster(yaml);
 
-  EXPECT_EQ(Http::Protocol::Http11, cluster->info()->upstreamHttpProtocol(absl::nullopt)[0]);
+  EXPECT_EQ(Http::Protocol::Http11, cluster->info()->upstreamHttpProtocol(std::nullopt)[0]);
   EXPECT_EQ(Http::Protocol::Http11,
             cluster->info()->upstreamHttpProtocol({Http::Protocol::Http10})[0]);
   EXPECT_EQ(Http::Protocol::Http11,
@@ -6040,7 +7682,7 @@ TEST_F(ClusterInfoImplTest, MaxResponseHeadersRuntimeOverride) {
       .WillRepeatedly(Return(456));
 
   auto cluster = makeCluster(yaml);
-  EXPECT_EQ(absl::make_optional(uint16_t(123)), cluster->info()->maxResponseHeadersKb());
+  EXPECT_EQ(std::make_optional(uint16_t(123)), cluster->info()->maxResponseHeadersKb());
   EXPECT_EQ(456, cluster->info()->maxResponseHeadersCount());
 }
 
@@ -6069,7 +7711,7 @@ TEST_F(ClusterInfoImplTest, MaxResponseHeadersRuntimeOverrideIgnored) {
       .WillRepeatedly(Return(456));
 
   auto cluster = makeCluster(yaml);
-  EXPECT_EQ(absl::make_optional(uint16_t(1)), cluster->info()->maxResponseHeadersKb());
+  EXPECT_EQ(std::make_optional(uint16_t(1)), cluster->info()->maxResponseHeadersKb());
   EXPECT_EQ(2, cluster->info()->maxResponseHeadersCount());
 }
 
@@ -6243,6 +7885,104 @@ TEST_F(ClusterInfoImplTest, MaxRequestsPerConnectionValidation) {
                             "HttpProtocolOptions can be specified");
 }
 
+using PendingStreamQueueFactory =
+    Extensions::QueuePolicy::QueuePolicyFactory<ConnectionPool::PendingStream>;
+
+class RejectingQueuePolicyFactory : public PendingStreamQueueFactory {
+public:
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::Struct>();
+  }
+
+  absl::StatusOr<Extensions::QueuePolicy::QueuePolicyUniquePtr<ConnectionPool::PendingStream>>
+  createQueuePolicy(const Protobuf::Message&, const std::string& stat_prefix,
+                    ProtobufMessage::ValidationVisitor&) override {
+    stat_prefix_ = stat_prefix;
+    return absl::InvalidArgumentError("queue policy creation failed");
+  }
+
+  std::string name() const override { return "envoy.queue_policy.rejecting"; }
+  std::string stat_prefix_;
+};
+
+class SuccessfulQueuePolicyFactory : public PendingStreamQueueFactory {
+public:
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::Struct>();
+  }
+
+  absl::StatusOr<Extensions::QueuePolicy::QueuePolicyUniquePtr<ConnectionPool::PendingStream>>
+  createQueuePolicy(const Protobuf::Message&, const std::string& stat_prefix,
+                    ProtobufMessage::ValidationVisitor&) override {
+    stat_prefix_ = stat_prefix;
+    return std::make_unique<Extensions::QueuePolicy::FifoQueue<ConnectionPool::PendingStream>>();
+  }
+
+  std::string name() const override { return "envoy.queue_policy.successful"; }
+  std::string stat_prefix_;
+};
+
+TEST_F(ClusterInfoImplTest, InvalidQueuePolicyConfig) {
+  const std::string yaml = R"EOF(
+  name: cluster1
+  type: STRICT_DNS
+  lb_policy: ROUND_ROBIN
+  queuing_policies:
+    pending_rq_policy:
+      name: envoy.queue_policy.invalid
+      typed_config:
+        "@type": type.googleapis.com/google.protobuf.Struct
+)EOF";
+
+  EXPECT_THROW_WITH_MESSAGE(makeCluster(yaml), EnvoyException,
+                            "Didn't find a registered queue policy implementation for name: "
+                            "'envoy.queue_policy.invalid'");
+}
+
+TEST_F(ClusterInfoImplTest, QueuePolicyCreationFailure) {
+  RejectingQueuePolicyFactory factory;
+  Registry::InjectFactory<PendingStreamQueueFactory> registered_factory(factory);
+
+  const std::string yaml = R"EOF(
+  name: cluster1
+  type: STRICT_DNS
+  lb_policy: ROUND_ROBIN
+  queuing_policies:
+    pending_rq_policy:
+      name: envoy.queue_policy.rejecting
+      typed_config:
+        "@type": type.googleapis.com/google.protobuf.Struct
+)EOF";
+
+  EXPECT_THROW_WITH_MESSAGE(makeCluster(yaml), EnvoyException, "queue policy creation failed");
+  EXPECT_EQ("cluster.cluster1.envoy.queue_policy.rejecting", factory.stat_prefix_);
+}
+
+TEST_F(ClusterInfoImplTest, QueuePolicyCreationSuccess) {
+  SuccessfulQueuePolicyFactory factory;
+  Registry::InjectFactory<PendingStreamQueueFactory> registered_factory(factory);
+
+  const std::string yaml = R"EOF(
+  name: cluster1
+  type: STRICT_DNS
+  lb_policy: ROUND_ROBIN
+  queuing_policies:
+    pending_rq_policy:
+      name: envoy.queue_policy.successful
+      typed_config:
+        "@type": type.googleapis.com/google.protobuf.Struct
+)EOF";
+
+  auto cluster = makeCluster(yaml);
+  const auto policy = cluster->info()->pendingRqQueuePolicy();
+  ASSERT_TRUE(policy.has_value());
+  EXPECT_EQ(&factory, policy->factory_);
+  ASSERT_NE(nullptr, policy->config_);
+  EXPECT_EQ("google.protobuf.Struct", policy->config_->GetTypeName());
+  EXPECT_EQ("cluster.cluster1.envoy.queue_policy.successful", policy->stat_prefix_);
+  EXPECT_EQ(policy->stat_prefix_, factory.stat_prefix_);
+}
+
 TEST_F(ClusterInfoImplTest, DeprecatedMaxRequestsPerConnection) {
   const std::string yaml = R"EOF(
   name: cluster1
@@ -6364,8 +8104,8 @@ TEST_F(PriorityStateManagerTest, LocalityClusterUpdate) {
 
   // Update the cluster's priority set with the added hosts
   priority_state_manager.updateClusterPrioritySet(
-      0, std::move(priority_state_manager.priorityState()[0].first), hosts_added, absl::nullopt,
-      absl::nullopt);
+      0, std::move(priority_state_manager.priorityState()[0].first), hosts_added, std::nullopt,
+      std::nullopt);
 
   // Check that the P=0 host set has the added hosts, and the expected HostsPerLocality state
   const HostVector& hosts = cluster->prioritySet().hostSetsPerPriority()[0]->hosts();
@@ -6605,6 +8345,122 @@ TEST_P(ParametrizedClusterInfoImplTest, ClusterRetryPolicyWithRateLimitedBackoff
   const auto* retry_policy = cluster->info()->httpProtocolOptions().retryPolicy();
   ASSERT_NE(nullptr, retry_policy);
   EXPECT_EQ(3, retry_policy->numRetries());
+}
+
+TEST_F(StaticClusterImplTest, RingHashUsesEndpointHostnameForHashing) {
+  const std::string yaml = R"EOF(
+    name: staticcluster
+    connect_timeout: 0.25s
+    type: STATIC
+    lb_policy: RING_HASH
+    common_lb_config:
+      consistent_hashing_lb_config:
+        use_hostname_for_hashing: true
+    load_assignment:
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            hostname: foo.example.com
+            address:
+              socket_address:
+                address: 10.0.0.1
+                port_value: 443
+        - endpoint:
+            address:
+              socket_address:
+                address: 10.0.0.2
+                port_value: 443
+  )EOF";
+
+  envoy::config::cluster::v3::Cluster cluster_config = parseClusterFromV3Yaml(yaml);
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                             false);
+  std::shared_ptr<StaticClusterImpl> cluster = createCluster(cluster_config, factory_context);
+  cluster->initialize([] { return absl::OkStatus(); });
+
+  const auto& hosts = cluster->prioritySet().hostSetsPerPriority()[0]->hosts();
+  ASSERT_EQ(2UL, hosts.size());
+  EXPECT_EQ("foo.example.com", hosts[0]->hostname());
+  EXPECT_EQ("", hosts[1]->hostname());
+
+  ThreadAwareLoadBalancerPtr thread_aware_lb = cluster->info()->loadBalancerFactory().create(
+      cluster->info()->loadBalancerConfig(), *cluster->info(), cluster->prioritySet(), runtime_,
+      random_, api_->timeSource());
+  ASSERT_OK(thread_aware_lb->initialize());
+  LoadBalancerPtr lb = thread_aware_lb->factory()->create({cluster->prioritySet(), nullptr});
+
+  {
+    // Ring entries of the first host are keyed by the endpoint hostname.
+    NiceMock<MockLoadBalancerContext> context;
+    EXPECT_CALL(context, computeHashKey())
+        .WillRepeatedly(Return(HashUtil::xxHash64("foo.example.com_0")));
+    EXPECT_EQ(hosts[0], lb->chooseHost(&context).host);
+  }
+  {
+    // The second host has no hostname and falls back to its resolved address.
+    NiceMock<MockLoadBalancerContext> context;
+    EXPECT_CALL(context, computeHashKey())
+        .WillRepeatedly(Return(HashUtil::xxHash64("10.0.0.2:443_0")));
+    EXPECT_EQ(hosts[1], lb->chooseHost(&context).host);
+  }
+}
+
+TEST_P(StrictDnsClusterImplParamTest, WarnSkipDrainingOnResolutionWithoutSingleEndpoint) {
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_new_dns_implementation", GetParam()}});
+
+  constexpr absl::string_view yaml_template = R"EOF(
+    name: name
+    connect_timeout: 0.25s
+    cluster_type:
+      name: envoy.cluster.dns
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.clusters.dns.v3.DnsCluster
+        all_addresses_in_single_endpoint: {}
+        {}
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+        endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: foo.bar.com
+                    port_value: 443
+  )EOF";
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                             false);
+
+  // Explicitly enabled on a strict DNS cluster: misconfiguration.
+  EXPECT_LOG_CONTAINS("warn", "skip_draining_on_resolution is set to true but only takes effect", {
+    auto cluster =
+        *createStrictDnsCluster(parseClusterFromV3Yaml(fmt::format(
+                                    yaml_template, false, "skip_draining_on_resolution: true")),
+                                factory_context, dns_resolver_);
+  });
+  // Unset defaults to true but is not a misconfiguration.
+  EXPECT_LOG_NOT_CONTAINS(
+      "warn", "skip_draining_on_resolution is set to true but only takes effect", {
+        auto cluster =
+            *createStrictDnsCluster(parseClusterFromV3Yaml(fmt::format(yaml_template, false, "")),
+                                    factory_context, dns_resolver_);
+      });
+  // Explicitly disabled on a strict DNS cluster.
+  EXPECT_LOG_NOT_CONTAINS(
+      "warn", "skip_draining_on_resolution is set to true but only takes effect", {
+        auto cluster = *createStrictDnsCluster(
+            parseClusterFromV3Yaml(
+                fmt::format(yaml_template, false, "skip_draining_on_resolution: false")),
+            factory_context, dns_resolver_);
+      });
+  // Explicitly enabled on a logical DNS cluster.
+  EXPECT_LOG_NOT_CONTAINS(
+      "warn", "skip_draining_on_resolution is set to true but only takes effect", {
+        auto cluster =
+            *createStrictDnsCluster(parseClusterFromV3Yaml(fmt::format(
+                                        yaml_template, true, "skip_draining_on_resolution: true")),
+                                    factory_context, dns_resolver_);
+      });
 }
 
 } // namespace

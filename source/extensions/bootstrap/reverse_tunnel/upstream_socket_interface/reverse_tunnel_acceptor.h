@@ -1,7 +1,5 @@
 #pragma once
 
-#include <unistd.h>
-
 #include <atomic>
 #include <cstdint>
 
@@ -43,7 +41,7 @@ public:
    */
   ReverseTunnelAcceptor(Server::Configuration::ServerFactoryContext& context);
 
-  ReverseTunnelAcceptor() : extension_(nullptr), context_(nullptr) {}
+  ReverseTunnelAcceptor() = default;
 
   // SocketInterface overrides
   /**
@@ -87,9 +85,9 @@ public:
    * Create a bootstrap extension for this socket interface.
    * @param config the config.
    * @param context the server factory context.
-   * @return BootstrapExtensionPtr for the socket interface extension.
+   * @return BootstrapExtensionCreationResult for the socket interface extension, or an error.
    */
-  Server::BootstrapExtensionPtr
+  Server::BootstrapExtensionCreationResult
   createBootstrapExtension(const Protobuf::Message& config,
                            Server::Configuration::ServerFactoryContext& context) override;
 
@@ -113,7 +111,7 @@ public:
   ReverseTunnelAcceptorExtension* extension_{nullptr};
 
 private:
-  Server::Configuration::ServerFactoryContext* context_;
+  Server::Configuration::ServerFactoryContext* context_{nullptr};
 };
 
 DECLARE_FACTORY(ReverseTunnelAcceptor);

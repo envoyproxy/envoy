@@ -19,17 +19,20 @@
 
 #include "source/common/api/os_sys_calls_impl.h"
 #include "source/common/common/assert.h"
+#include "source/common/common/base64.h"
 #include "source/common/common/empty_string.h"
 #include "source/common/common/fmt.h"
 #include "source/common/common/hex.h"
 #include "source/common/common/safe_memcpy.h"
 #include "source/common/common/utility.h"
+#include "source/common/config/well_known_names.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/network/proxy_protocol_filter_state.h"
 #include "source/common/network/utility.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/router/string_accessor_impl.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/common/stats/utility.h"
 #include "source/extensions/common/proxy_protocol/proxy_protocol_header.h"
 
 using envoy::config::core::v3::ProxyProtocolConfig;
@@ -77,7 +80,7 @@ public:
     return s;
   }
 
-  absl::optional<std::string> serializeAsString() const override {
+  std::optional<std::string> serializeAsString() const override {
     Protobuf::Struct struct_proto;
     for (const auto& [key, value] : tlv_values_) {
       (*struct_proto.mutable_fields())[key] = ValueUtil::stringValue(value);
@@ -86,7 +89,7 @@ public:
     if (json_or_error.ok()) {
       return json_or_error.value();
     }
-    return absl::nullopt;
+    return std::nullopt;
   }
 
   bool hasFieldSupport() const override { return true; }
@@ -112,16 +115,33 @@ ProxyProtocolStats ProxyProtocolStats::create(Stats::Scope& scope, absl::string_
     filter_stat_prefix = absl::StrCat(kProxyProtoStatsPrefix, stat_prefix, ".");
   }
 
+  // proxy_proto.(<stat_prefix>.)*: the stat prefix, when there is one, is a tag.
+  absl::InlinedVector<Stats::TagStringView, 2> tags;
+  if (!stat_prefix.empty()) {
+    tags.push_back({Envoy::Config::TagNames::get().PROXY_PROTOCOL_PREFIX, stat_prefix});
+  }
+  Stats::LiteScopeHelper general_helper(scope, kProxyProtoStatsPrefix, tags, filter_stat_prefix,
+                                        /*sanitize=*/false);
+
+  // proxy_proto.[<stat_prefix>.]versions.v(<N>).*: the version is a tag on top of the prefix.
+  tags.push_back({Envoy::Config::TagNames::get().PROXY_PROTOCOL_VERSION, "1"});
+  Stats::LiteScopeHelper v1_helper(scope, kProxyProtoStatsPrefix, tags,
+                                   absl::StrCat(filter_stat_prefix, kVersionStatsPrefix, "v1"),
+                                   /*sanitize=*/false);
+  tags.pop_back(); // Remove the version tag for v1 before creating v2.
+  tags.push_back({Envoy::Config::TagNames::get().PROXY_PROTOCOL_VERSION, "2"});
+  Stats::LiteScopeHelper v2_helper(scope, kProxyProtoStatsPrefix, tags,
+                                   absl::StrCat(filter_stat_prefix, kVersionStatsPrefix, "v2"),
+                                   /*sanitize=*/false);
+
   return {
       /*legacy_=*/{LEGACY_PROXY_PROTOCOL_STATS(POOL_COUNTER(scope))},
       /*general_=*/
-      {GENERAL_PROXY_PROTOCOL_STATS(POOL_COUNTER_PREFIX(scope, filter_stat_prefix))},
+      {GENERAL_PROXY_PROTOCOL_STATS(POOL_COUNTER(general_helper))},
       /*v1_=*/
-      {VERSIONED_PROXY_PROTOCOL_STATS(POOL_COUNTER_PREFIX(
-          scope, absl::StrCat(filter_stat_prefix, kVersionStatsPrefix, "v1.")))},
+      {VERSIONED_PROXY_PROTOCOL_STATS(POOL_COUNTER(v1_helper))},
       /*v2_=*/
-      {VERSIONED_PROXY_PROTOCOL_STATS(POOL_COUNTER_PREFIX(
-          scope, absl::StrCat(filter_stat_prefix, kVersionStatsPrefix, "v2.")))},
+      {VERSIONED_PROXY_PROTOCOL_STATS(POOL_COUNTER(v2_helper))},
   };
 }
 
@@ -301,15 +321,15 @@ ReadOrParseState Filter::parseBuffer(Network::ListenerFilterBuffer& buffer) {
     if (proxy_protocol_header_.value().local_command_) {
       ENVOY_LOG(trace, "Parsed proxy protocol header, cmd: LOCAL, length: {}, buffer: {}",
                 proxy_protocol_header_.value().wholeHeaderLength(),
-                Envoy::Hex::encode(buf, proxy_protocol_header_.value().wholeHeaderLength()));
+                Envoy::Hex::encode(absl::Span<const uint8_t>(
+                    buf, proxy_protocol_header_.value().wholeHeaderLength())));
 
       cb_->filterState().setData(
           Network::ProxyProtocolFilterState::key(),
           std::make_unique<Network::ProxyProtocolFilterState>(Network::ProxyProtocolDataWithVersion{
               {socket.connectionInfoProvider().remoteAddress(),
                socket.connectionInfoProvider().localAddress(), parsed_tlvs_},
-              absl::make_optional(header_version_)}),
-          StreamInfo::FilterState::StateType::Mutable,
+              std::make_optional(header_version_)}),
           StreamInfo::FilterState::LifeSpan::Connection);
     } else {
       ENVOY_LOG(
@@ -317,17 +337,18 @@ ReadOrParseState Filter::parseBuffer(Network::ListenerFilterBuffer& buffer) {
           "Parsed proxy protocol header, cmd: PROXY, length: {}, buffer: {}, TLV length: {}, TLV "
           "buffer: {}",
           proxy_protocol_header_.value().wholeHeaderLength(),
-          Envoy::Hex::encode(buf, proxy_protocol_header_.value().wholeHeaderLength()),
+          Envoy::Hex::encode(
+              absl::Span<const uint8_t>(buf, proxy_protocol_header_.value().wholeHeaderLength())),
           proxy_protocol_header_.value().extensions_length_,
-          Envoy::Hex::encode(buf + proxy_protocol_header_.value().headerLengthWithoutExtension(),
-                             proxy_protocol_header_.value().extensions_length_));
+          Envoy::Hex::encode(absl::Span<const uint8_t>(
+              buf + proxy_protocol_header_.value().headerLengthWithoutExtension(),
+              proxy_protocol_header_.value().extensions_length_)));
       cb_->filterState().setData(
           Network::ProxyProtocolFilterState::key(),
           std::make_unique<Network::ProxyProtocolFilterState>(Network::ProxyProtocolDataWithVersion{
               {proxy_protocol_header_.value().remote_address_,
                proxy_protocol_header_.value().local_address_, parsed_tlvs_},
-              absl::make_optional(header_version_)}),
-          StreamInfo::FilterState::StateType::Mutable,
+              std::make_optional(header_version_)}),
           StreamInfo::FilterState::LifeSpan::Connection);
     }
   }
@@ -368,7 +389,7 @@ ReadOrParseState Filter::parseBuffer(Network::ListenerFilterBuffer& buffer) {
   return ReadOrParseState::Done;
 }
 
-absl::optional<size_t> Filter::lenV2Address(const char* buf) {
+std::optional<size_t> Filter::lenV2Address(const char* buf) {
   const uint8_t proto_family = buf[PROXY_PROTO_V2_SIGNATURE_LEN + 1];
   const int ver_cmd = buf[PROXY_PROTO_V2_SIGNATURE_LEN];
   size_t len;
@@ -387,7 +408,7 @@ absl::optional<size_t> Filter::lenV2Address(const char* buf) {
     break;
   default:
     ENVOY_LOG(debug, "Unsupported V2 proxy protocol address family");
-    return absl::nullopt;
+    return std::nullopt;
   }
   return len;
 }
@@ -606,9 +627,16 @@ bool Filter::parseTlvs(const uint8_t* buf, size_t len) {
     absl::string_view tlv_value(reinterpret_cast<char const*>(buf + idx), tlv_value_length);
     auto key_value_pair = config_->isTlvTypeNeeded(tlv_type);
     if (nullptr != key_value_pair) {
-      // Sanitize any non utf8 characters.
-      auto sanitised_tlv_value = MessageUtil::sanitizeUtf8String(tlv_value);
-      std::string sanitised_value(sanitised_tlv_value.data(), sanitised_tlv_value.size());
+      // Encode the TLV value as configured.
+      std::string sanitised_value;
+      if (key_value_pair->value_string_encoding() ==
+          envoy::extensions::filters::listener::proxy_protocol::v3::ProxyProtocol::KeyValuePair::
+              BASE64) {
+        sanitised_value = Base64::encode(tlv_value.data(), tlv_value.size());
+      } else {
+        // Default sanitization is to replace non-UTF-8 characters with `!` character.
+        sanitised_value = MessageUtil::sanitizeUtf8String(tlv_value);
+      }
 
       if (config_->tlvLocation() ==
           envoy::extensions::filters::listener::proxy_protocol::v3::ProxyProtocol::FILTER_STATE) {
@@ -624,7 +652,6 @@ bool Filter::parseTlvs(const uint8_t* buf, size_t len) {
           auto new_obj = std::make_unique<TlvFilterStateObject>();
           tlv_filter_state_obj = new_obj.get();
           cb_->filterState().setData(kFilterStateKey, std::move(new_obj),
-                                     StreamInfo::FilterState::StateType::ReadOnly,
                                      StreamInfo::FilterState::LifeSpan::Connection);
           ENVOY_LOG(trace, "proxy_protocol: Created TLV FilterState object");
         }
@@ -651,7 +678,7 @@ bool Filter::parseTlvs(const uint8_t* buf, size_t len) {
         } else {
           (*tlvs_metadata.mutable_typed_metadata())[key_value_pair->key()] = tlv_value;
           Protobuf::Any typed_metadata;
-          typed_metadata.PackFrom(tlvs_metadata);
+          std::ignore = typed_metadata.PackFrom(tlvs_metadata);
           cb_->setDynamicTypedMetadata(metadata_key, typed_metadata);
         }
         // Always populate untyped metadata for backwards compatibility.
@@ -746,7 +773,7 @@ ReadOrParseState Filter::readProxyHeader(Network::ListenerFilterBuffer& buffer) 
       ENVOY_LOG(debug, "Unsupported V2 proxy protocol version");
       return ReadOrParseState::Error;
     }
-    absl::optional<ssize_t> addr_len_opt = lenV2Address(buf);
+    std::optional<ssize_t> addr_len_opt = lenV2Address(buf);
     if (!addr_len_opt.has_value()) {
       return ReadOrParseState::Error;
     }

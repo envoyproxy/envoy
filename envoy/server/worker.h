@@ -1,11 +1,23 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
+#include <list>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
 
-#include "envoy/event/dispatcher.h"
+#include "envoy/common/optref.h"
+#include "envoy/common/pure.h"
+#include "envoy/common/random_generator.h"
+#include "envoy/network/connection_handler.h"
+#include "envoy/network/filter.h"
+#include "envoy/network/listener.h"
 #include "envoy/runtime/runtime.h"
 #include "envoy/server/guarddog.h"
 #include "envoy/server/overload/overload_manager.h"
+#include "envoy/stats/scope.h"
 
 namespace Envoy {
 namespace Server {
@@ -25,7 +37,8 @@ public:
 
   /**
    * Add a listener to the worker and replace the previous listener if any. If the previous listener
-   * doesn't exist, the behavior should be equivalent to add a new listener.
+   * doesn't exist, the behavior should be equivalent to add a new listener. When replacing, the
+   * addresses that the new listener removes must be stopped by stopListenerAddresses() beforehand.
    * @param overridden_listener The previous listener tag to be replaced. nullopt if it's a new
    * listener.
    * @param listener supplies the listener to add.
@@ -34,7 +47,7 @@ public:
    * @param runtime, supplies the runtime for the server
    * @param random, supplies a random number generator
    */
-  virtual void addListener(absl::optional<uint64_t> overridden_listener,
+  virtual void addListener(std::optional<uint64_t> overridden_listener,
                            Network::ListenerConfig& listener, AddListenerCompletion completion,
                            Runtime::Loader& runtime, Random::RandomGenerator& random) PURE;
 
@@ -47,8 +60,10 @@ public:
    * Start the worker thread.
    * @param guard_dog supplies the optional guard dog to use for thread watching.
    * @param cb a callback to run when the worker thread starts running.
+   * @param cpu_id an optional CPU to pin the worker thread to for CPU locality.
    */
-  virtual void start(OptRef<GuardDog> guard_dog, const std::function<void()>& cb) PURE;
+  virtual void start(OptRef<GuardDog> guard_dog, const std::function<void()>& cb,
+                     std::optional<uint32_t> cpu_id) PURE;
 
   /**
    * Initialize stats for this worker's dispatcher, if available. The worker will output
@@ -93,6 +108,67 @@ public:
   virtual void stopListener(Network::ListenerConfig& listener,
                             const Network::ExtraShutdownListenerOptions& options,
                             std::function<void()> completion) PURE;
+
+  /**
+   * Notify all connections in the given filter chains of the listener that they are being
+   * drained. This is intended to be invoked at the start of a drain sequence (before the
+   * drain timer expires). Connections are not closed. This is a fire-and-forget operation
+   * that is posted to the worker's dispatcher.
+   * @param listener_tag supplies the tag passed to addListener().
+   * @param filter_chains supplies the filter chains whose connections should be notified.
+   * @param drain_event describes the drain sequence (start time and strategy), captured
+   *        once on the main thread so all connections share a consistent drain timeline.
+   */
+  virtual void onFilterChainDrain(uint64_t listener_tag,
+                                  const std::list<const Network::FilterChain*>& filter_chains,
+                                  Network::ConnectionDrainEvent drain_event) PURE;
+
+  /**
+   * Notify all connections of the given listener that they are being drained. Connections
+   * are not closed. This is a fire-and-forget operation that is posted to the worker's
+   * dispatcher.
+   * @param listener_tag supplies the tag passed to addListener() of the listener whose connections
+   *        should be notified.
+   * @param drain_event describes the drain sequence (start time and strategy), captured
+   *        once on the main thread so all connections share a consistent drain timeline.
+   */
+  virtual void onListenerDrain(uint64_t listener_tag,
+                               Network::ConnectionDrainEvent drain_event) PURE;
+
+  /**
+   * Stop accepting new connections on the addresses that an in place update removed from a
+   * listener. The listeners of the addresses keep using the replaced listener, which must outlive
+   * them, until removeListenerAddresses() or removeListener() removes them.
+   * onListenerAddressesDrain() notifies their connections that they are being drained.
+   * @param listener supplies the listener that the in place update replaced.
+   * @param addresses supplies the removed addresses.
+   * @param completion supplies the completion to be called when the worker has stopped accepting
+   * new connections on the addresses. This completion is called on the worker thread. No locking
+   * is performed by the worker.
+   */
+  virtual void
+  stopListenerAddresses(const Network::ListenerConfig& listener,
+                        const std::vector<Network::Address::InstanceConstSharedPtr>& addresses,
+                        std::function<void()> completion) PURE;
+
+  /**
+   * Notify the connections of the addresses that stopListenerAddresses() stopped for the listener
+   * that they are being drained. Connections are not closed. This is a fire-and-forget operation
+   * that is posted to the worker's dispatcher, so the listener must outlive it.
+   * @param listener supplies the listener passed to stopListenerAddresses().
+   * @param drain_event describes the drain sequence (start time and strategy), captured
+   *        once on the main thread so all connections share a consistent drain timeline.
+   */
+  virtual void onListenerAddressesDrain(const Network::ListenerConfig& listener,
+                                        Network::ConnectionDrainEvent drain_event) PURE;
+
+  /**
+   * Remove the listeners of the addresses that stopListenerAddresses() stopped for the listener and
+   * close the connections accepted on them. This is a fire-and-forget operation that is posted to
+   * the worker's dispatcher, so the listener must outlive it.
+   * @param listener supplies the listener passed to stopListenerAddresses().
+   */
+  virtual void removeListenerAddresses(const Network::ListenerConfig& listener) PURE;
 };
 
 using WorkerPtr = std::unique_ptr<Worker>;

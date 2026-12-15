@@ -44,6 +44,8 @@ public:
   struct Pubkey {
     std::string hmac_key_;
     std::string kid_;
+    std::string x5t_s256_;
+    std::string x5t_;
     std::string kty_;
     std::string alg_;
     std::string crv_;
@@ -53,7 +55,7 @@ public:
     bssl::UniquePtr<BIO> bio_;
     bssl::UniquePtr<X509> x509_;
   };
-  typedef std::unique_ptr<Pubkey> PubkeyPtr;
+  using PubkeyPtr = std::unique_ptr<Pubkey>;
 
   // Access to list of Jwks
   const std::vector<PubkeyPtr>& keys() const { return keys_; }
@@ -68,7 +70,7 @@ private:
   std::vector<PubkeyPtr> keys_;
 };
 
-typedef std::unique_ptr<Jwks> JwksPtr;
+using JwksPtr = std::unique_ptr<Jwks>;
 
 } // namespace JwtVerify
 } // namespace Envoy

@@ -24,7 +24,7 @@ using ::testing::ReturnRef;
 using ::testing::StrictMock;
 
 MATCHER_P(OptRefWith, m, "") {
-  if (arg == absl::nullopt) {
+  if (arg == std::nullopt) {
     *result_listener << "is nullopt";
     return false;
   }
@@ -149,6 +149,44 @@ TEST_F(FileServerFilterTest, StillMatchesPathIfPercentEncodingUsed) {
   // for "it matched the path and then failed later".
   EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::BadRequest, _, _, _,
                                                  "file_server_rejected_missing_method"));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter->decodeHeaders(request_headers, true));
+}
+
+TEST_F(FileServerFilterTest, BadRequestIfPercentDecodingAddsPathDelimiter) {
+  for (const char* path : {
+           "/path1%2Ffoo",
+           "/path1%2ffoo",
+           "/path1/foo%2Fbar",
+           "/path1/foo%5Cbar",
+           "/path1/foo%5cbar",
+           "/path1/foo%3F.txt",
+           "/path1/foo%00.txt",
+       }) {
+    SCOPED_TRACE(path);
+    auto filter = testFilter();
+    Http::TestRequestHeaderMapImpl request_headers{
+        {":path", path},
+        {":method", "GET"},
+        {":host", "test.host"},
+        {":scheme", "https"},
+    };
+    EXPECT_CALL(*mock_async_file_manager_, stat).Times(0);
+    EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::BadRequest, _, _, _,
+                                                   "file_server_rejected_encoded_path_delimiter"));
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+              filter->decodeHeaders(request_headers, true));
+  }
+}
+
+TEST_F(FileServerFilterTest, PercentEncodedDelimitersInQueryAreIgnored) {
+  auto filter = testFilter();
+  Http::TestRequestHeaderMapImpl request_headers{
+      {":path", "/path1/foo?a=%2F%5C%3F%00"},
+      {":method", "GET"},
+      {":host", "test.host"},
+      {":scheme", "https"},
+  };
+  EXPECT_CALL(*mock_async_file_manager_, stat(_, "fs1/foo", _));
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter->decodeHeaders(request_headers, true));
 }
 
@@ -447,9 +485,9 @@ TEST_F(FileServerFilterTest, GetRequestPausesWhenOverBufferLimit) {
     EXPECT_CALL(*mock_file_handle_, stat);
     EXPECT_CALL(decoder_callbacks_, encodeHeaders_(HeaderMapEqualRef(&expected_headers), false));
     EXPECT_CALL(*mock_file_handle_, read(_, 0, chunk1.length(), _));
-    EXPECT_CALL(decoder_callbacks_, encodeData(BufferStringEqual(chunk1), false));
+    EXPECT_CALL(decoder_callbacks_, encodeData(BufferString(chunk1), false));
     EXPECT_CALL(*mock_file_handle_, read(_, chunk1.length(), chunk2.length(), _));
-    EXPECT_CALL(decoder_callbacks_, encodeData(BufferStringEqual(chunk2), true));
+    EXPECT_CALL(decoder_callbacks_, encodeData(BufferString(chunk2), true));
   }
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter->decodeHeaders(request_headers, true));
   struct stat stat_result = {};
@@ -501,9 +539,9 @@ TEST_F(FileServerFilterTest, BufferLimitsDontPauseIfClearedBeforeActionCompletes
     EXPECT_CALL(*mock_file_handle_, stat);
     EXPECT_CALL(decoder_callbacks_, encodeHeaders_(HeaderMapEqualRef(&expected_headers), false));
     EXPECT_CALL(*mock_file_handle_, read(_, 0, chunk1.length(), _));
-    EXPECT_CALL(decoder_callbacks_, encodeData(BufferStringEqual(chunk1), false));
+    EXPECT_CALL(decoder_callbacks_, encodeData(BufferString(chunk1), false));
     EXPECT_CALL(*mock_file_handle_, read(_, chunk1.length(), chunk2.length(), _));
-    EXPECT_CALL(decoder_callbacks_, encodeData(BufferStringEqual(chunk2), true));
+    EXPECT_CALL(decoder_callbacks_, encodeData(BufferString(chunk2), true));
   }
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter->decodeHeaders(request_headers, true));
   struct stat stat_result = {};

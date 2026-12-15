@@ -1,5 +1,9 @@
+// Changing the default behavior of ext_proc is generally not allowed. While you may add tests, you
+// generally should not change or remove existing tests.
+
 #include <chrono>
 #include <cstdint>
+#include <optional>
 
 #include "envoy/http/filter.h"
 #include "envoy/http/header_map.h"
@@ -14,7 +18,6 @@
 #include "test/test_common/utility.h"
 
 #include "absl/strings/str_cat.h"
-#include "absl/types/optional.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -35,7 +38,6 @@ using ::Envoy::Http::LowerCaseString;
 using ::Envoy::Http::TestRequestHeaderMapImpl;
 using ::Envoy::Http::TestRequestTrailerMapImpl;
 
-using ::testing::Invoke;
 using ::testing::Return;
 using ::testing::Unused;
 
@@ -135,7 +137,7 @@ TEST_F(HttpFilterTest, StreamingBodiesInObservabilityMode) {
 
   EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(nullptr));
   EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(false, std::nullopt);
   // In observability mode, content length is not removed as there is no mutation from ext_proc
   // server.
   EXPECT_EQ(request_headers_.getContentLengthValue(), absl::StrCat(content_length));
@@ -143,8 +145,8 @@ TEST_F(HttpFilterTest, StreamingBodiesInObservabilityMode) {
   Buffer::OwnedImpl want_request_body;
   Buffer::OwnedImpl got_request_body;
   EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, true))
-      .WillRepeatedly(Invoke(
-          [&got_request_body](Buffer::Instance& data, Unused) { got_request_body.move(data); }));
+      .WillRepeatedly(
+          [&got_request_body](Buffer::Instance& data, Unused) { got_request_body.move(data); });
 
   Buffer::OwnedImpl req_chunk_1;
   TestUtility::feedBufferWithRandomCharacters(req_chunk_1, 100);
@@ -159,14 +161,14 @@ TEST_F(HttpFilterTest, StreamingBodiesInObservabilityMode) {
 
   EXPECT_CALL(encoder_callbacks_, encodingBuffer()).WillRepeatedly(Return(nullptr));
   EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(false, absl::nullopt);
+  processResponseHeaders(false, std::nullopt);
   EXPECT_EQ(response_headers_.getContentLengthValue(), absl::StrCat(content_length));
 
   Buffer::OwnedImpl want_response_body;
   Buffer::OwnedImpl got_response_body;
   EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, _))
-      .WillRepeatedly(Invoke(
-          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); }));
+      .WillRepeatedly(
+          [&got_response_body](Buffer::Instance& data, Unused) { got_response_body.move(data); });
 
   for (int i = 0; i < 5; i++) {
     Buffer::OwnedImpl resp_chunk;
@@ -219,19 +221,19 @@ TEST_F(HttpFilterTest, StreamingAllDataInObservabilityMode) {
   request_headers_.setMethod("POST");
   EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(nullptr));
   EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
-  processRequestHeaders(false, absl::nullopt);
+  processRequestHeaders(false, std::nullopt);
 
   const uint32_t chunk_number = 20;
   sendChunkRequestData(chunk_number, true);
   EXPECT_EQ(FilterTrailersStatus::Continue, filter_->decodeTrailers(request_trailers_));
-  processRequestTrailers(absl::nullopt);
+  processRequestTrailers(std::nullopt);
 
   response_headers_.addCopy(LowerCaseString(":status"), "200");
   EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, false));
-  processResponseHeaders(true, absl::nullopt);
+  processResponseHeaders(true, std::nullopt);
   sendChunkResponseData(chunk_number * 2, true);
   EXPECT_EQ(FilterTrailersStatus::Continue, filter_->encodeTrailers(response_trailers_));
-  processResponseTrailers(absl::nullopt, false);
+  processResponseTrailers(std::nullopt, false);
   deferred_close_timer_ = new Event::MockTimer(&dispatcher_);
   // Deferred close timer is expected to be enabled by `DeferredDeletableStream`'s deferredClose(),
   // which is triggered by filter onDestroy() function.

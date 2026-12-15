@@ -19,6 +19,7 @@
 #include "test/mocks/upstream/cluster_info.h"
 #include "test/mocks/upstream/transport_socket_match.h"
 #include "test/test_common/printers.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
 
 #include "gmock/gmock.h"
@@ -29,8 +30,6 @@ using testing::AnyNumber;
 using testing::AtLeast;
 using testing::DoAll;
 using testing::InSequence;
-using testing::Invoke;
-using testing::InvokeWithoutArgs;
 using testing::NiceMock;
 using testing::Property;
 using testing::Return;
@@ -52,10 +51,10 @@ public:
             std::move(host), std::move(priority), dispatcher, options, transport_socket_options,
             random_generator, state,
             [](HttpConnPoolImplBase* pool) {
-              return std::make_unique<ActiveClient>(*pool, absl::nullopt);
+              return std::make_unique<ActiveClient>(*pool, std::nullopt);
             },
             [](Upstream::Host::CreateConnectionData&, HttpConnPoolImplBase*) { return nullptr; },
-            std::vector<Protocol>{Protocol::Http2}, overload_manager, absl::nullopt, nullptr) {}
+            std::vector<Protocol>{Protocol::Http2}, overload_manager, std::nullopt, nullptr) {}
 
   CodecClientPtr createCodecClient(Upstream::Host::CreateConnectionData& data) override {
     // We expect to own the connection, but already have it, so just release it to prevent it from
@@ -108,10 +107,10 @@ public:
     // Outside the for loop, set the createTimer expectations.
     EXPECT_CALL(dispatcher_, createTimer_(_))
         .Times(num_clients)
-        .WillRepeatedly(Invoke([this](Event::TimerCb cb) {
+        .WillRepeatedly([this](Event::TimerCb cb) {
           test_clients_[timer_index_].connect_timer_->callback_ = cb;
           return test_clients_[timer_index_++].connect_timer_;
-        }));
+        });
     // Loop again through the last num_clients entries to set enableTimer expectations.
     // Ideally this could be done in the loop above but it breaks InSequence
     // assertions.
@@ -121,15 +120,14 @@ public:
     }
   }
 
-  void expectConnectionSetupForClient(int num_clients,
-                                      absl::optional<uint32_t> buffer_limits = {}) {
+  void expectConnectionSetupForClient(int num_clients, std::optional<uint32_t> buffer_limits = {}) {
     // Set the createClientConnection mocks. The createCodecClient_ invoke
     // below takes care of making sure connection_index_ is updated.
     EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _))
         .Times(num_clients)
-        .WillRepeatedly(InvokeWithoutArgs([this]() -> Network::ClientConnection* {
+        .WillRepeatedly([this]() -> Network::ClientConnection* {
           return test_clients_[connection_index_].connection_;
-        }));
+        });
 
     // Loop through the last num_clients clients, setting up codec clients and
     // per-client mocks.
@@ -152,20 +150,20 @@ public:
     // index is incremented to avoid returning the same client more than once.
     EXPECT_CALL(*pool_, createCodecClient_(_))
         .Times(num_clients)
-        .WillRepeatedly(Invoke([this](Upstream::Host::CreateConnectionData&) -> CodecClient* {
+        .WillRepeatedly([this](Upstream::Host::CreateConnectionData&) -> CodecClient* {
           return test_clients_[connection_index_++].codec_client_;
-        }));
+        });
   }
 
   // Creates a new test client, expecting a new connection to be created and associated
   // with the new client.
-  void expectClientCreate(absl::optional<uint32_t> buffer_limits = {}) {
+  void expectClientCreate(std::optional<uint32_t> buffer_limits = {}) {
     createTestClients(1);
     expectConnectionSetupForClient(1, buffer_limits);
   }
   void expectClientsCreate(int num_clients) {
     createTestClients(num_clients);
-    expectConnectionSetupForClient(num_clients, absl::nullopt);
+    expectConnectionSetupForClient(num_clients, std::nullopt);
   }
 
   // Connects a pending connection for client with the given index.
@@ -299,10 +297,8 @@ void Http2ConnPoolImplTest::closeAllClients() {
 
 void Http2ConnPoolImplTest::completeRequest(ActiveTestRequest& r) {
   EXPECT_CALL(r.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   EXPECT_CALL(r.decoder_, decodeHeaders_(_, true));
   r.inner_decoder_->decodeHeaders(
       ResponseHeaderMapPtr{new TestResponseHeaderMapImpl{{":status", "200"}}}, true);
@@ -358,20 +354,18 @@ TEST_F(Http2ConnPoolImplTest, VerifyAlpnFallback) {
   // of the mocks that are constructed as part of the test client.
   createTestClients(1);
   EXPECT_CALL(*factory_ptr, createTransportSocket(_, _))
-      .WillOnce(Invoke([](Network::TransportSocketOptionsConstSharedPtr options,
-                          Upstream::HostDescriptionConstSharedPtr) -> Network::TransportSocketPtr {
+      .WillOnce([](Network::TransportSocketOptionsConstSharedPtr options,
+                   Upstream::HostDescriptionConstSharedPtr) -> Network::TransportSocketPtr {
         EXPECT_TRUE(options != nullptr);
         EXPECT_EQ(options->applicationProtocolFallback()[0], Http::Utility::AlpnNames::get().Http2);
         return std::make_unique<Network::RawBufferSocket>();
-      }));
+      });
   expectConnectionSetupForClient(1);
   ActiveTestRequest r(*this, 0, false);
   expectClientConnect(0, r);
   EXPECT_CALL(r.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
 
   EXPECT_CALL(r.decoder_, decodeHeaders_(_, true));
   EXPECT_CALL(*this, onClientDestroy());
@@ -394,10 +388,8 @@ TEST_F(Http2ConnPoolImplTest, DrainConnectionReadyWithRequest) {
   ActiveTestRequest r(*this, 0, false);
   expectClientConnect(0, r);
   EXPECT_CALL(r.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
 
   pool_->drainConnections(Envoy::ConnectionPool::DrainBehavior::DrainExistingConnections);
 
@@ -419,10 +411,8 @@ TEST_F(Http2ConnPoolImplTest, DrainConnectionBusy) {
   ActiveTestRequest r(*this, 0, false);
   expectClientConnect(0, r);
   EXPECT_CALL(r.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
 
   pool_->drainConnections(Envoy::ConnectionPool::DrainBehavior::DrainExistingConnections);
 
@@ -612,10 +602,8 @@ TEST_F(Http2ConnPoolImplTest, DrainConnections) {
   ActiveTestRequest r1(*this, 0, false);
   expectClientConnect(0, r1);
   EXPECT_CALL(r1.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r1.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r1.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
 
   // With max_streams == 1, the second request moves the first connection
   // to draining.
@@ -623,10 +611,8 @@ TEST_F(Http2ConnPoolImplTest, DrainConnections) {
   ActiveTestRequest r2(*this, 1, false);
   expectClientConnect(1, r2);
   EXPECT_CALL(r2.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r2.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r2.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
 
   // This will move the second connection to draining.
   pool_->drainConnections(Envoy::ConnectionPool::DrainBehavior::DrainExistingConnections);
@@ -711,21 +697,15 @@ TEST_F(Http2ConnPoolImplTest, PendingStreams) {
 
   // Send a request through each stream.
   EXPECT_CALL(r1.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r1.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r1.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   EXPECT_CALL(r2.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r2.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r2.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
 
   EXPECT_CALL(r3.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r3.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r3.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
 
   // Since we now have an active connection, subsequent requests should connect immediately.
   ActiveTestRequest r4(*this, 0, true);
@@ -760,21 +740,15 @@ TEST_F(Http2ConnPoolImplTest, PendingStreamsNumberConnectingTotalRequestsPerConn
 
   // Send a request through each stream.
   EXPECT_CALL(r1.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r1.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r1.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   EXPECT_CALL(r2.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r2.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r2.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
 
   EXPECT_CALL(r3.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r3.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r3.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
 
   // Clean up everything.
   test_clients_[0].connection_->raiseEvent(Network::ConnectionEvent::RemoteClose);
@@ -804,21 +778,15 @@ TEST_F(Http2ConnPoolImplTest, PendingStreamsNumberConnectingConcurrentRequestsPe
 
   // Send a request through each stream.
   EXPECT_CALL(r1.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r1.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r1.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   EXPECT_CALL(r2.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r2.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r2.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
 
   EXPECT_CALL(r3.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r3.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r3.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
 
   // Clean up everything.
   test_clients_[0].connection_->raiseEvent(Network::ConnectionEvent::RemoteClose);
@@ -839,11 +807,10 @@ TEST_F(Http2ConnPoolImplTest, PendingStreamsFailure) {
   ActiveTestRequest r2(*this, 0, false);
   ActiveTestRequest r3(*this, 0, false);
 
-  // The connection now becomes ready. This should cause all the queued requests to be sent.
-  // Note that these occur in reverse order due to the order we purge pending requests in.
-  expectStreamReset(r3);
+  // The connection fails, causing all queued requests to be failed in FIFO order.
+  expectStreamReset(r1);
   expectStreamReset(r2);
-  expectClientReset(0, r1, false);
+  expectClientReset(0, r3, false);
 
   expectClientCreate();
   // Since we have no active connection, subsequence requests will queue until
@@ -871,11 +838,10 @@ TEST_F(Http2ConnPoolImplTest, LocalFailure) {
   ActiveTestRequest r2(*this, 0, false);
   ActiveTestRequest r3(*this, 0, false);
 
-  // The connection now becomes ready. This should cause all the queued requests to be sent.
-  // Note that these occur in reverse order due to the order we purge pending requests in.
-  expectStreamReset(r3);
+  // The connection fails, causing all queued requests to be failed in FIFO order.
+  expectStreamReset(r1);
   expectStreamReset(r2);
-  expectClientReset(0, r1, true);
+  expectClientReset(0, r3, true);
 
   EXPECT_CALL(*this, onClientDestroy());
 }
@@ -962,10 +928,8 @@ TEST_F(Http2ConnPoolImplTest, VerifyConnectionTimingStats) {
               deliverHistogramToSinks(Property(&Stats::Metric::name, "upstream_cx_connect_ms"), _));
   expectClientConnect(0, r1);
   EXPECT_CALL(r1.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r1.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r1.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   EXPECT_CALL(r1.decoder_, decodeHeaders_(_, true));
   r1.inner_decoder_->decodeHeaders(
       ResponseHeaderMapPtr{new TestResponseHeaderMapImpl{{":status", "200"}}}, true);
@@ -996,10 +960,8 @@ TEST_F(Http2ConnPoolImplTest, VerifyBufferLimits) {
   // capacity goes down by one as one stream is used.
   CHECK_STATE(1 /*active*/, 0 /*pending*/, 1023 /*capacity*/);
   EXPECT_CALL(r1.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r1.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r1.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   EXPECT_CALL(r1.decoder_, decodeHeaders_(_, true));
   r1.inner_decoder_->decodeHeaders(
       ResponseHeaderMapPtr{new TestResponseHeaderMapImpl{{":status", "200"}}}, true);
@@ -1020,10 +982,8 @@ TEST_F(Http2ConnPoolImplTest, RequestAndResponse) {
   ActiveTestRequest r1(*this, 0, false);
   expectClientConnect(0, r1);
   EXPECT_CALL(r1.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r1.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r1.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_active_.value());
   EXPECT_CALL(r1.decoder_, decodeHeaders_(_, true));
   r1.inner_decoder_->decodeHeaders(
@@ -1031,10 +991,8 @@ TEST_F(Http2ConnPoolImplTest, RequestAndResponse) {
 
   ActiveTestRequest r2(*this, 0, true);
   EXPECT_CALL(r2.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r2.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r2.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   EXPECT_CALL(r2.decoder_, decodeHeaders_(_, true));
   r2.inner_decoder_->decodeHeaders(
       ResponseHeaderMapPtr{new TestResponseHeaderMapImpl{{":status", "200"}}}, true);
@@ -1055,10 +1013,8 @@ TEST_F(Http2ConnPoolImplTest, LocalReset) {
   ActiveTestRequest r1(*this, 0, false);
   expectClientConnect(0, r1);
   EXPECT_CALL(r1.inner_encoder_, encodeHeaders(_, false));
-  EXPECT_TRUE(
-      r1.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, false)
-          .ok());
+  EXPECT_OK(r1.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, false));
   r1.callbacks_.outer_encoder_->getStream().resetStream(Http::StreamResetReason::LocalReset);
 
   test_clients_[0].connection_->raiseEvent(Network::ConnectionEvent::RemoteClose);
@@ -1078,10 +1034,8 @@ TEST_F(Http2ConnPoolImplTest, RemoteReset) {
   ActiveTestRequest r1(*this, 0, false);
   expectClientConnect(0, r1);
   EXPECT_CALL(r1.inner_encoder_, encodeHeaders(_, false));
-  EXPECT_TRUE(
-      r1.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, false)
-          .ok());
+  EXPECT_OK(r1.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, false));
   r1.inner_encoder_.stream_.resetStream(Http::StreamResetReason::RemoteReset);
 
   test_clients_[0].connection_->raiseEvent(Network::ConnectionEvent::RemoteClose);
@@ -1094,6 +1048,28 @@ TEST_F(Http2ConnPoolImplTest, RemoteReset) {
   EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_cx_active_.value());
 }
 
+TEST_F(Http2ConnPoolImplTest, RemoteResetNoError) {
+  InSequence s;
+
+  expectClientCreate();
+  ActiveTestRequest r1(*this, 0, false);
+  expectClientConnect(0, r1);
+  EXPECT_CALL(r1.inner_encoder_, encodeHeaders(_, false));
+  EXPECT_OK(r1.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, false));
+  r1.inner_encoder_.stream_.resetStream(Http::StreamResetReason::RemoteResetNoError);
+
+  test_clients_[0].connection_->raiseEvent(Network::ConnectionEvent::RemoteClose);
+  EXPECT_CALL(*this, onClientDestroy());
+  dispatcher_.clearDeferredDeleteList();
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_destroy_.value());
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_destroy_remote_.value());
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_rq_rx_reset_.value());
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_rq_rx_reset_no_error_.value());
+  EXPECT_EQ(0U, cluster_->circuit_breakers_stats_.rq_open_.value());
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_cx_active_.value());
+}
+
 TEST_F(Http2ConnPoolImplTest, DrainDisconnectWithActiveRequest) {
   InSequence s;
   cluster_->max_requests_per_connection_ = 1;
@@ -1102,10 +1078,8 @@ TEST_F(Http2ConnPoolImplTest, DrainDisconnectWithActiveRequest) {
   ActiveTestRequest r1(*this, 0, false);
   expectClientConnect(0, r1);
   EXPECT_CALL(r1.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r1.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r1.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   ReadyWatcher drained;
   pool_->addIdleCallback([&]() -> void { drained.ready(); });
   pool_->drainConnections(Envoy::ConnectionPool::DrainBehavior::DrainAndDelete);
@@ -1130,18 +1104,14 @@ TEST_F(Http2ConnPoolImplTest, DrainDisconnectDrainingWithActiveRequest) {
   ActiveTestRequest r1(*this, 0, false);
   expectClientConnect(0, r1);
   EXPECT_CALL(r1.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r1.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r1.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   expectClientCreate();
   ActiveTestRequest r2(*this, 1, false);
   expectClientConnect(1, r2);
   EXPECT_CALL(r2.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r2.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r2.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
 
   ReadyWatcher drained;
   pool_->addIdleCallback([&]() -> void { drained.ready(); });
@@ -1174,18 +1144,14 @@ TEST_F(Http2ConnPoolImplTest, DrainPrimary) {
   ActiveTestRequest r1(*this, 0, false);
   expectClientConnect(0, r1);
   EXPECT_CALL(r1.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r1.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r1.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   expectClientCreate();
   ActiveTestRequest r2(*this, 1, false);
   expectClientConnect(1, r2);
   EXPECT_CALL(r2.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r2.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r2.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
 
   ReadyWatcher drained;
   pool_->addIdleCallback([&]() -> void { drained.ready(); });
@@ -1218,10 +1184,8 @@ TEST_F(Http2ConnPoolImplTest, DrainPrimaryNoActiveRequest) {
   ActiveTestRequest r1(*this, 0, false);
   expectClientConnect(0, r1);
   EXPECT_CALL(r1.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r1.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r1.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   EXPECT_CALL(dispatcher_, deferredDelete_(_));
   EXPECT_CALL(r1.decoder_, decodeHeaders_(_, true));
   r1.inner_decoder_->decodeHeaders(
@@ -1233,10 +1197,8 @@ TEST_F(Http2ConnPoolImplTest, DrainPrimaryNoActiveRequest) {
   EXPECT_CALL(*this, onClientDestroy());
   dispatcher_.clearDeferredDeleteList();
   EXPECT_CALL(r2.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r2.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r2.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   EXPECT_CALL(dispatcher_, deferredDelete_(_));
   EXPECT_CALL(r2.decoder_, decodeHeaders_(_, true));
   r2.inner_decoder_->decodeHeaders(
@@ -1271,10 +1233,8 @@ TEST_F(Http2ConnPoolImplTest, ConnectTimeout) {
   ActiveTestRequest r2(*this, 1, false);
   expectClientConnect(1, r2);
   EXPECT_CALL(r2.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r2.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r2.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   EXPECT_CALL(r2.decoder_, decodeHeaders_(_, true));
   r2.inner_decoder_->decodeHeaders(
       ResponseHeaderMapPtr{new TestResponseHeaderMapImpl{{":status", "200"}}}, true);
@@ -1300,10 +1260,8 @@ TEST_F(Http2ConnPoolImplTest, MaxGlobalRequests) {
   ActiveTestRequest r1(*this, 0, false);
   expectClientConnect(0, r1);
   EXPECT_CALL(r1.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r1.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r1.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   ConnPoolCallbacks callbacks;
   MockResponseDecoder decoder;
   EXPECT_CALL(callbacks.pool_failure_, ready());
@@ -1326,10 +1284,8 @@ TEST_F(Http2ConnPoolImplTest, GoAway) {
   ActiveTestRequest r1(*this, 0, false);
   expectClientConnect(0, r1);
   EXPECT_CALL(r1.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r1.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r1.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   EXPECT_CALL(r1.decoder_, decodeHeaders_(_, true));
   r1.inner_decoder_->decodeHeaders(
       ResponseHeaderMapPtr{new TestResponseHeaderMapImpl{{":status", "200"}}}, true);
@@ -1340,10 +1296,8 @@ TEST_F(Http2ConnPoolImplTest, GoAway) {
   ActiveTestRequest r2(*this, 1, false);
   expectClientConnect(1, r2);
   EXPECT_CALL(r2.inner_encoder_, encodeHeaders(_, true));
-  EXPECT_TRUE(
-      r2.callbacks_.outer_encoder_
-          ->encodeHeaders(TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true)
-          .ok());
+  EXPECT_OK(r2.callbacks_.outer_encoder_->encodeHeaders(
+      TestRequestHeaderMapImpl{{":path", "/"}, {":method", "GET"}}, true));
   EXPECT_CALL(r2.decoder_, decodeHeaders_(_, true));
   r2.inner_decoder_->decodeHeaders(
       ResponseHeaderMapPtr{new TestResponseHeaderMapImpl{{":status", "200"}}}, true);
@@ -1527,11 +1481,12 @@ TEST_F(Http2ConnPoolImplTest, DisconnectWithNegativeCapacity) {
   CHECK_STATE(5 /*active*/, 0 /*pending*/, 1 /*capacity*/);
   EXPECT_EQ(pool_->owningList(Envoy::ConnectionPool::ActiveClient::State::Ready).size(), 1);
 
-  // Settings frame results in -2 capacity.
+  // Settings frame results in negative per-client capacity, but pool capacity is clamped to 0
+  // because the negative portion is tracked as debt on the client.
   NiceMock<MockReceivedSettings> settings;
   settings.max_concurrent_streams_ = 3;
   test_clients_[0].codec_client_->onSettings(settings);
-  CHECK_STATE(5 /*active*/, 0 /*pending*/, -2 /*capacity*/);
+  CHECK_STATE(5 /*active*/, 0 /*pending*/, 0 /*capacity*/);
   EXPECT_EQ(pool_->owningList(Envoy::ConnectionPool::ActiveClient::State::Ready).size(), 0);
 
   // Close 1 stream, concurrency capacity goes to -1, still no ready client available.
@@ -1544,13 +1499,73 @@ TEST_F(Http2ConnPoolImplTest, DisconnectWithNegativeCapacity) {
   EXPECT_EQ(pool_->owningList(Envoy::ConnectionPool::ActiveClient::State::Ready).size(), 1);
   CHECK_STATE(2 /*active*/, 0 /*pending*/, 1 /*capacity*/);
 
-  // Another settings frame results in -1 capacity.
+  // Another settings frame results in negative per-client capacity, pool clamped to 0.
   settings.max_concurrent_streams_ = 1;
   test_clients_[0].codec_client_->onSettings(settings);
-  CHECK_STATE(2 /*active*/, 0 /*pending*/, -1 /*capacity*/);
+  CHECK_STATE(2 /*active*/, 0 /*pending*/, 0 /*capacity*/);
   EXPECT_EQ(pool_->owningList(Envoy::ConnectionPool::ActiveClient::State::Ready).size(), 0);
 
   // Close connection with negative capacity.
+  closeAllClients();
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 0 /*capacity*/);
+}
+
+// Regression test for https://github.com/envoyproxy/envoy/issues/46234
+// When a SETTINGS frame reduces max_concurrent_streams below the active stream count on a busy
+// client, the pool capacity should not go negative — a ready client on a different connection
+// should still reflect positive capacity.
+TEST_F(Http2ConnPoolImplTest, NegativeCapacityDoesNotAffectReadyClient) {
+  cluster_->http2_options_.mutable_max_concurrent_streams()->set_value(4);
+  ON_CALL(*cluster_, perUpstreamPreconnectRatio).WillByDefault(Return(1.5));
+
+  // 3 pending requests with preconnect 1.5 triggers creation of 2 connections (each cap=4).
+  expectClientsCreate(2);
+  ActiveTestRequest r1(*this, 0, false);
+  CHECK_STATE(0 /*active*/, 1 /*pending*/, 4 /*capacity*/);
+  ActiveTestRequest r2(*this, 0, false);
+  CHECK_STATE(0 /*active*/, 2 /*pending*/, 4 /*capacity*/);
+  ActiveTestRequest r3(*this, 0, false);
+  CHECK_STATE(0 /*active*/, 3 /*pending*/, 8 /*capacity*/);
+
+  // Connect connection 0, dispatches all 3 pending streams.
+  EXPECT_CALL(*test_clients_[0].codec_, newStream(_))
+      .WillOnce(DoAll(SaveArgAddress(&r1.inner_decoder_), ReturnRef(r1.inner_encoder_)))
+      .WillOnce(DoAll(SaveArgAddress(&r2.inner_decoder_), ReturnRef(r2.inner_encoder_)))
+      .WillOnce(DoAll(SaveArgAddress(&r3.inner_decoder_), ReturnRef(r3.inner_encoder_)));
+  EXPECT_CALL(r1.callbacks_.pool_ready_, ready());
+  EXPECT_CALL(r2.callbacks_.pool_ready_, ready());
+  EXPECT_CALL(r3.callbacks_.pool_ready_, ready());
+  expectClientConnect(0);
+  // Connection 0: 3 active, capacity=1. Connection 1: still connecting, capacity=4. Total=5.
+  CHECK_STATE(3 /*active*/, 0 /*pending*/, 5 /*capacity*/);
+
+  // Connect connection 1 (idle, ready with capacity 4).
+  expectClientConnect(1);
+  CHECK_STATE(3 /*active*/, 0 /*pending*/, 5 /*capacity*/);
+  EXPECT_EQ(pool_->owningList(Envoy::ConnectionPool::ActiveClient::State::Ready).size(), 2);
+
+  // SETTINGS frame on connection 0 reduces max_concurrent_streams to 1 (below 3 active).
+  // Connection 0 transitions to Busy with per-client capacity of -2 (tracked as debt).
+  // Pool capacity only reflects real available capacity: connection 1's 4 + connection 0's 0 = 4.
+  NiceMock<MockReceivedSettings> settings;
+  settings.max_concurrent_streams_ = 1;
+  test_clients_[0].codec_client_->onSettings(settings);
+  CHECK_STATE(3 /*active*/, 0 /*pending*/, 4 /*capacity*/);
+  EXPECT_EQ(pool_->owningList(Envoy::ConnectionPool::ActiveClient::State::Ready).size(), 1);
+
+  // As streams close on connection 0, capacity stays at 4 until debt is repaid.
+  completeRequest(r1);
+  CHECK_STATE(2 /*active*/, 0 /*pending*/, 4 /*capacity*/);
+  completeRequest(r2);
+  CHECK_STATE(1 /*active*/, 0 /*pending*/, 4 /*capacity*/);
+
+  // Final stream closes on connection 0 — debt fully repaid, capacity restored to 1.
+  // Pool increments: connection 0's 1 + connection 1's 4 = 5.
+  completeRequest(r3);
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 5 /*capacity*/);
+
+  // Clean up.
+  pool_->drainConnections(Envoy::ConnectionPool::DrainBehavior::DrainExistingConnections);
   closeAllClients();
   CHECK_STATE(0 /*active*/, 0 /*pending*/, 0 /*capacity*/);
 }
@@ -1611,7 +1626,7 @@ TEST_F(Http2ConnPoolImplTest, PreconnectWithSettings) {
   settings.max_concurrent_streams_ = 1;
   test_clients_[0].codec_client_->onSettings(settings);
   test_clients_[1].codec_client_->onSettings(settings);
-  CHECK_STATE(2 /*active*/, 0 /*pending*/, 0 /*capacity*/);
+  CHECK_STATE(2 /*active*/, 0 /*pending*/, 1 /*capacity*/);
 
   // Clean up.
   pool_->drainConnections(Envoy::ConnectionPool::DrainBehavior::DrainExistingConnections);
@@ -1769,6 +1784,184 @@ TEST_F(Http2ConnPoolImplTest, MaybePreconnect) {
   closeAllClients();
 }
 
+// openIdleConnection() creates one connection before it returns with no stream pending, and the
+// pool keeps it as a ready connection with no stream, which the next stream uses.
+TEST_F(Http2ConnPoolImplTest, OpenIdleConnectionCreatesIdleConnection) {
+  cluster_->http2_options_.mutable_max_concurrent_streams()->set_value(8);
+
+  expectClientCreate();
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::Opened, pool_->openIdleConnection());
+  // The connection exists when the call returns.
+  testing::Mock::VerifyAndClearExpectations(&dispatcher_);
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 8 /*capacity*/);
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_total_.value());
+
+  expectClientConnect(0);
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 8 /*capacity*/);
+  EXPECT_FALSE(pool_->isIdle());
+  EXPECT_FALSE(pool_->hasActiveConnections());
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_rq_total_.value());
+
+  // The next stream takes the idle connection, and no other connection is created.
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).Times(0);
+  ActiveTestRequest r(*this, 0, true);
+  CHECK_STATE(1 /*active*/, 0 /*pending*/, 7 /*capacity*/);
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_total_.value());
+
+  completeRequest(r);
+  closeAllClients();
+}
+
+// A ready connection with spare capacity meets any demand, so preconnect opens nothing, while
+// openIdleConnection() still opens one more connection.
+TEST_F(Http2ConnPoolImplTest, OpenIdleConnectionOpensBesideReadyConnection) {
+  cluster_->http2_options_.mutable_max_concurrent_streams()->set_value(8);
+
+  expectClientCreate();
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::Opened, pool_->openIdleConnection());
+  expectClientConnect(0);
+
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).Times(0);
+  EXPECT_FALSE(pool_->maybePreconnect(1));
+  testing::Mock::VerifyAndClearExpectations(&dispatcher_);
+
+  expectClientCreate();
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::Opened, pool_->openIdleConnection());
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 16 /*capacity*/);
+  EXPECT_EQ(2U, cluster_->traffic_stats_->upstream_cx_total_.value());
+
+  expectClientConnect(1);
+  closeAllClients();
+}
+
+// An empty pool at the cluster connection limit opens nothing and counts no overflow.
+TEST_F(Http2ConnPoolImplTest, OpenIdleConnectionRefusedAtClusterLimitWithEmptyPool) {
+  cluster_->resetResourceManager(1, 1024, 1024, 1, 1);
+  // Another pool of the cluster holds its only connection.
+  cluster_->resourceManager(Upstream::ResourcePriority::Default).connections().inc();
+
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).Times(0);
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::Overflow, pool_->openIdleConnection());
+  EXPECT_TRUE(pool_->isIdle());
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_cx_total_.value());
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_cx_overflow_.value());
+
+  cluster_->resourceManager(Upstream::ResourcePriority::Default).connections().dec();
+}
+
+// An empty pool whose host is at its per-host connection limit opens nothing and counts no
+// overflow.
+TEST_F(Http2ConnPoolImplTest, OpenIdleConnectionRefusedAtPerHostLimitWithEmptyPool) {
+  cluster_->resetResourceManager(1024, 1024, 1024, 1, 1, /*conn_per_host=*/1);
+  // Another pool of the same host holds the host's only connection.
+  host_->stats().cx_active_.inc();
+
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).Times(0);
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::Overflow, pool_->openIdleConnection());
+  EXPECT_TRUE(pool_->isIdle());
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_cx_total_.value());
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_cx_overflow_.value());
+
+  host_->stats().cx_active_.dec();
+}
+
+TEST_F(Http2ConnPoolImplTest, OpenIdleConnectionRefusedWhileDrainingForDeletion) {
+  pool_->drainConnections(Envoy::ConnectionPool::DrainBehavior::DrainAndDelete);
+
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).Times(0);
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::Draining, pool_->openIdleConnection());
+  EXPECT_TRUE(pool_->isIdle());
+}
+
+TEST_F(Http2ConnPoolImplTest, OpenIdleConnectionRefusedWhenDeferredDeletionIsPending) {
+  pool_->deleteIsPending();
+
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).Times(0);
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::Draining, pool_->openIdleConnection());
+  EXPECT_TRUE(pool_->isIdle());
+}
+
+// A stream that arrives while the idle-opened connection is still connecting waits on its
+// capacity, creates no second connection and is served once it connects.
+TEST_F(Http2ConnPoolImplTest, OpenIdleConnectionServesStreamThatArrivesWhileConnecting) {
+  cluster_->http2_options_.mutable_max_concurrent_streams()->set_value(8);
+
+  expectClientCreate();
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::Opened, pool_->openIdleConnection());
+  testing::Mock::VerifyAndClearExpectations(&dispatcher_);
+
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).Times(0);
+  ActiveTestRequest r(*this, 0, false);
+  CHECK_STATE(0 /*active*/, 1 /*pending*/, 8 /*capacity*/);
+
+  expectClientConnect(0, r);
+  CHECK_STATE(1 /*active*/, 0 /*pending*/, 7 /*capacity*/);
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_total_.value());
+
+  completeRequest(r);
+  closeAllClients();
+}
+
+// An idle-opened connection that times out connecting leaves the pool idle, runs its idle
+// callbacks and starts no replacement, since no stream waits on it.
+TEST_F(Http2ConnPoolImplTest, OpenIdleConnectionConnectTimeoutLeavesPoolIdle) {
+  expectClientCreate();
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::Opened, pool_->openIdleConnection());
+  testing::Mock::VerifyAndClearExpectations(&dispatcher_);
+
+  ReadyWatcher idle;
+  pool_->addIdleCallback([&]() -> void { idle.ready(); });
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).Times(0);
+  EXPECT_CALL(idle, ready());
+  test_clients_[0].connect_timer_->invokeCallback();
+  testing::Mock::VerifyAndClearExpectations(&idle);
+  EXPECT_TRUE(pool_->isIdle());
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 0 /*capacity*/);
+
+  EXPECT_CALL(*this, onClientDestroy());
+  dispatcher_.clearDeferredDeleteList();
+
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_total_.value());
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_connect_timeout_.value());
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_connect_fail_.value());
+}
+
+// Draining the existing connections closes an idle-opened connection but does not mark the pool
+// for deletion, so a later call still opens one. This holds only because the fixture registers no
+// cluster manager idle callback, which in production erases a pool whose last connection closes.
+TEST_F(Http2ConnPoolImplTest, OpenIdleConnectionOpensAfterDrainExistingConnections) {
+  expectClientCreate();
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::Opened, pool_->openIdleConnection());
+  expectClientConnect(0);
+
+  EXPECT_CALL(*this, onClientDestroy());
+  pool_->drainConnections(Envoy::ConnectionPool::DrainBehavior::DrainExistingConnections);
+  dispatcher_.clearDeferredDeleteList();
+  testing::Mock::VerifyAndClearExpectations(this);
+  EXPECT_TRUE(pool_->isIdle());
+
+  expectClientCreate();
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::Opened, pool_->openIdleConnection());
+  EXPECT_EQ(2U, cluster_->traffic_stats_->upstream_cx_total_.value());
+  expectClientConnect(1);
+  closeClient(1);
+}
+
+// The production HTTP/2 pool reports ConnectionFailure when the host cannot create a connection,
+// as on a network namespace bind failure.
+TEST_F(Http2ConnPoolImplTest, OpenIdleConnectionReportsNullConnection) {
+  new NiceMock<Event::MockSchedulableCallback>(&dispatcher_);
+  ConnectionPool::InstancePtr pool =
+      allocateConnPool(dispatcher_, random_, host_, Upstream::ResourcePriority::Default, nullptr,
+                       nullptr, state_, overload_manager_);
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).WillOnce(Return(nullptr));
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::ConnectionFailure,
+            pool->openIdleConnection());
+  EXPECT_TRUE(pool->isIdle());
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 0 /*capacity*/);
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_cx_total_.value());
+}
+
 TEST_F(Http2ConnPoolImplTest, TestUnusedCapacity) {
   cluster_->http2_options_.mutable_max_concurrent_streams()->set_value(8);
   cluster_->max_requests_per_connection_ = 6;
@@ -1823,20 +2016,20 @@ TEST_F(Http2ConnPoolImplTest, TestNegativeUnusedCapacity) {
   ActiveTestRequest r3(*this, 0, true);
   CHECK_STATE(3 /*active*/, 0 /*pending*/, 1 /*capacity*/);
 
-  // Settings frame results in negative unused capacity.
+  // Settings frame results in negative per-client capacity, pool clamped to 0.
   NiceMock<MockReceivedSettings> settings;
   settings.max_concurrent_streams_ = 1;
   test_clients_[0].codec_client_->onSettings(settings);
-  CHECK_STATE(3 /*active*/, 0 /*pending*/, -2 /*capacity*/);
+  CHECK_STATE(3 /*active*/, 0 /*pending*/, 0 /*capacity*/);
 
   completeRequest(r1);
-  CHECK_STATE(2 /*active*/, 0 /*pending*/, -1 /*capacity*/);
+  CHECK_STATE(2 /*active*/, 0 /*pending*/, 0 /*capacity*/);
 
-  // With negative capacity, verify that a new request creates a new connection.
+  // With zero capacity, verify that a new request creates a new connection.
   ActiveTestRequest r4(*this, 1, false);
-  CHECK_STATE(2 /*active*/, 1 /*pending*/, 3 /*capacity*/);
+  CHECK_STATE(2 /*active*/, 1 /*pending*/, 4 /*capacity*/);
   expectClientConnect(1, r4);
-  CHECK_STATE(3 /*active*/, 0 /*pending*/, 2 /*capacity*/);
+  CHECK_STATE(3 /*active*/, 0 /*pending*/, 3 /*capacity*/);
 
   completeRequest(r2);
   CHECK_STATE(2 /*active*/, 0 /*pending*/, 3 /*capacity*/);
@@ -1866,11 +2059,11 @@ TEST_F(Http2ConnPoolImplTest, TestDrainingNegativeUnusedCapacity) {
   ActiveTestRequest r3(*this, 0, true);
   CHECK_STATE(3 /*active*/, 0 /*pending*/, 1 /*capacity*/);
 
-  // Settings frame results in negative unused capacity.
+  // Settings frame results in negative per-client capacity, pool clamped to 0.
   NiceMock<MockReceivedSettings> settings;
   settings.max_concurrent_streams_ = 2;
   test_clients_[0].codec_client_->onSettings(settings);
-  CHECK_STATE(3 /*active*/, 0 /*pending*/, -1 /*capacity*/);
+  CHECK_STATE(3 /*active*/, 0 /*pending*/, 0 /*capacity*/);
 
   // Clean up with an outstanding stream.
   pool_->drainConnections(Envoy::ConnectionPool::DrainBehavior::DrainExistingConnections);
@@ -1950,7 +2143,7 @@ protected:
   }
 
   TestScopedRuntime scoped_runtime_;
-  absl::optional<HttpServerPropertiesCache::Origin> origin_{{"https", "hostname.com", 443}};
+  std::optional<HttpServerPropertiesCache::Origin> origin_{{"https", "hostname.com", 443}};
   std::shared_ptr<Upstream::MockHost> mock_host_{std::make_shared<NiceMock<Upstream::MockHost>>()};
   std::shared_ptr<MockHttpServerPropertiesCache> cache_{
       std::make_shared<NiceMock<MockHttpServerPropertiesCache>>()};
@@ -2085,6 +2278,48 @@ TEST_F(Http2ConnPoolImplTest, RequestTrackingConnectionFailureNoMetric) {
   // Verify the connection failure was recorded
   EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_destroy_.value());
   EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_destroy_remote_.value());
+}
+
+/**
+ * Verify that if a request is synchronously reset during onPoolReady(),
+ * it does not trigger recursive reentrant crashes in ConnPoolImplBase in the H2 pool.
+ */
+TEST_F(Http2ConnPoolImplTest, ReentrancySynchronousResetInPoolReady) {
+  cluster_->http2_options_.mutable_max_concurrent_streams()->set_value(1);
+
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.conn_pool_fix_reentrancy", "true"}});
+
+  InSequence s;
+
+  // 1. Create a client and a pending request.
+  expectClientCreate();
+  ActiveTestRequest r(*this, 0, false);
+
+  // 2. Expect the H2 client connection to be created, and expect onPoolReady.
+  // We override the onPoolReady callback to synchronously reset the stream!
+  EXPECT_CALL(*test_clients_[0].codec_, newStream(_))
+      .WillOnce(DoAll(SaveArgAddress(&r.inner_decoder_), ReturnRef(r.inner_encoder_)));
+
+  bool already_called = false;
+  EXPECT_CALL(r.callbacks_.pool_ready_, ready()).WillRepeatedly([&]() {
+    if (already_called) {
+      ADD_FAILURE() << "Recursive onPoolReady call detected! Core pool reentrant bug is active!";
+      return;
+    }
+    already_called = true;
+    ASSERT_NE(r.callbacks_.outer_encoder_, nullptr);
+    r.callbacks_.outer_encoder_->getStream().resetStream(StreamResetReason::LocalReset);
+  });
+
+  // 3. Connect the client. This will trigger onPoolReady -> resetStream -> onStreamClosed ->
+  // onUpstreamReady recursively.
+  expectClientConnect(0);
+
+  // 4. Verify that the connection is successfully closed.
+  EXPECT_CALL(*this, onClientDestroy());
+  test_clients_[0].connection_->raiseEvent(Network::ConnectionEvent::RemoteClose);
+  dispatcher_.clearDeferredDeleteList();
 }
 
 } // namespace Http2

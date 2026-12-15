@@ -3,7 +3,9 @@
 #include <openssl/ssl.h>
 
 #include <chrono>
+#include <functional>
 #include <memory>
+#include <utility>
 
 #include "source/common/tls/cert_validator/default_validator.h"
 #include "source/common/tls/cert_validator/factory.h"
@@ -19,7 +21,7 @@ public:
   TimedCertValidator(std::chrono::milliseconds validation_time_out_ms,
                      const Envoy::Ssl::CertificateValidationContextConfig* config, SslStats& stats,
                      Server::Configuration::CommonFactoryContext& context,
-                     absl::optional<std::string> expected_host_name)
+                     std::optional<std::string> expected_host_name)
       : DefaultCertValidator(config, stats, context),
         validation_time_out_ms_(validation_time_out_ms), expected_host_name_(expected_host_name) {}
 
@@ -30,7 +32,19 @@ public:
                     const CertValidator::ExtraValidationContext& validation_context, bool is_server,
                     absl::string_view host_name) override;
 
-  bool validationPending() const { return validation_timer_->enabled(); }
+  bool validationStarted() const { return validation_timer_ != nullptr; }
+  bool validationPending() const {
+    return validation_timer_ != nullptr && validation_timer_->enabled();
+  }
+  void setOnValidationStartedCallback(std::function<void()> callback) {
+    on_validation_started_ = std::move(callback);
+  }
+  void updateValidationTimeOutMs(std::chrono::milliseconds validation_time_out_ms) {
+    validation_time_out_ms_ = validation_time_out_ms;
+    if (validationPending()) {
+      validation_timer_->enableTimer(validation_time_out_ms_);
+    }
+  }
   void setExpectedLocalAddress(absl::string_view expected_local_address) {
     expected_local_address_ = expected_local_address;
   }
@@ -41,11 +55,12 @@ public:
 private:
   Event::TimerPtr validation_timer_;
   std::chrono::milliseconds validation_time_out_ms_;
+  std::function<void()> on_validation_started_;
   Ssl::ValidateResultCallbackPtr callback_;
   std::vector<std::string> cert_chain_in_str_;
-  absl::optional<std::string> expected_host_name_;
-  absl::optional<std::string> expected_local_address_;
-  absl::optional<std::string> expected_peer_address_;
+  std::optional<std::string> expected_host_name_;
+  std::optional<std::string> expected_local_address_;
+  std::optional<std::string> expected_peer_address_;
 };
 
 class TimedCertValidatorFactory : public CertValidatorFactory {
@@ -81,8 +96,8 @@ public:
 
 private:
   std::chrono::milliseconds validation_time_out_ms_{5};
-  absl::optional<std::string> expected_host_name_;
-  absl::optional<std::string> expected_peer_address_;
+  std::optional<std::string> expected_host_name_;
+  std::optional<std::string> expected_peer_address_;
 };
 
 DECLARE_FACTORY(TimedCertValidatorFactory);

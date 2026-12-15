@@ -15,7 +15,6 @@
 #include "test/integration/utility.h"
 #include "test/test_common/network_utility.h"
 #include "test/test_common/resources.h"
-#include "test/test_common/simulated_time_system.h"
 #include "test/test_common/utility.h"
 
 #include "absl/synchronization/notification.h"
@@ -83,6 +82,8 @@ static_resources:
           stat_prefix: config_test
           http_filters:
           - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
           codec_type: HTTP2
           rds:
             route_config_name: my_route
@@ -180,9 +181,10 @@ public:
         virtualHostYaml("my_route/vhost_1", "vhost.first"));
   }
 
-  // Overridden to insert this stuff into the initialize() at the very beginning of
-  // HttpIntegrationTest::testRouterRequestAndResponseWithBody().
-  void initialize() override {
+  // Brings the server up and drives the xDS handshake as far as the initial VHDS request, i.e. to
+  // the point where the only thing the route configuration is still waiting for is the initial
+  // VHDS response. The listener is still warming when this returns.
+  void initializeUpToInitialVhdsRequest() {
     if (routeConfigType() == RouteConfigType::Static) {
       // Static route config - remove the "rds" configuration in the HCM, and
       // set the contents statically in "route_config".
@@ -237,19 +239,44 @@ public:
 
     EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
                                              vhds_stream_.get()));
+  }
+
+  // Delivers the initial VHDS response that the route configuration is warming up on, and waits
+  // for Envoy to ack it.
+  void sendInitialVhdsResponse() {
     sendDeltaDiscoveryResponse<envoy::config::route::v3::VirtualHost>(
         Config::TestTypeUrl::get().VirtualHost, {buildVirtualHost()}, {}, "1", vhds_stream_.get());
     EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
                                              vhds_stream_.get()));
+  }
 
-    // Wait for our statically specified listener to become ready, and register its port in the
-    // test framework's downstream listener port map.
+  // Envoy starts its workers only once every init target has signalled readiness, so the listener
+  // is still warming for as long as this returns false. Note that a listener from the bootstrap is
+  // counted in listener_manager.total_listeners_active before the workers start, so that gauge
+  // can't be used to tell whether warming has finished.
+  bool workersStarted() {
+    auto gauge = test_server_->gauge("listener_manager.workers_started");
+    return gauge != nullptr && gauge->value() == 1;
+  }
+
+  // Waits for the route configuration to go live and the listener to finish warming, and registers
+  // its port in the test framework's downstream listener port map.
+  void waitForListenerToServe() {
     test_server_->waitUntilListenersReady();
+    test_server_->waitForGauge("listener_manager.workers_started", testing::Eq(1));
     registerTestServerPorts({"http"});
   }
 
+  // Overridden to insert this stuff into the initialize() at the very beginning of
+  // HttpIntegrationTest::testRouterRequestAndResponseWithBody().
+  void initialize() override {
+    initializeUpToInitialVhdsRequest();
+    sendInitialVhdsResponse();
+    waitForListenerToServe();
+  }
+
   void useRdsWithVhosts() { use_rds_with_vhosts = true; }
-  const envoy::config::route::v3::RouteConfiguration rdsConfig() const {
+  virtual const envoy::config::route::v3::RouteConfiguration rdsConfig() const {
     return TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
         use_rds_with_vhosts ? RdsConfigWithVhosts : RdsConfig);
   }
@@ -296,7 +323,7 @@ public:
     auto* resource = ret.add_resources();
     resource->set_name("my_route/vhost_1");
     resource->set_version("4");
-    resource->mutable_resource()->PackFrom(
+    std::ignore = resource->mutable_resource()->PackFrom(
         TestUtility::parseYaml<envoy::config::route::v3::VirtualHost>(
             virtualHostYaml("my_route/vhost_1", "vhost_1, vhost.first")));
     resource->add_aliases("my_route/vhost.first");
@@ -312,20 +339,11 @@ public:
 // VHDS Integration tests are similar to other xDS-dynamic config tests, but
 // also validate a dynamic-route config update (RDS) and a static-route config
 // settings.
-// TODO(adisuissa): enable the 'RouteConfigType::Static' testing option once its
-// support is added.
-/*
 #define VHDS_INTEGRATION_PARAMS                                                                    \
   testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),                     \
                    testing::Values(Grpc::ClientType::EnvoyGrpc),                                   \
                    testing::Values(Grpc::LegacyOrUnified::Legacy, Grpc::LegacyOrUnified::Unified), \
                    testing::Values(RouteConfigType::Rds, RouteConfigType::Static))
-*/
-#define VHDS_INTEGRATION_PARAMS                                                                    \
-  testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),                     \
-                   testing::Values(Grpc::ClientType::EnvoyGrpc),                                   \
-                   testing::Values(Grpc::LegacyOrUnified::Legacy, Grpc::LegacyOrUnified::Unified), \
-                   testing::Values(RouteConfigType::Rds))
 
 inline std::string
 vhdsTestParamsToString(const testing::TestParamInfo<VhdsIntegrationTestParam>& info) {

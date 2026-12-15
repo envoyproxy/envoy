@@ -197,7 +197,7 @@ void Utility::extractCommonAccessLogProperties(
   }
   if (!stream_info.downstreamAddressProvider().ja3Hash().empty()) {
     common_access_log.mutable_tls_properties()->set_ja3_fingerprint(
-        std::string(stream_info.downstreamAddressProvider().ja3Hash()));
+        stream_info.downstreamAddressProvider().ja3Hash());
   }
   if (stream_info.downstreamAddressProvider().sslConnection() != nullptr) {
     auto* tls_properties = common_access_log.mutable_tls_properties();
@@ -236,7 +236,7 @@ void Utility::extractCommonAccessLogProperties(
               stream_info.startTime().time_since_epoch())
               .count()));
 
-  absl::optional<std::chrono::nanoseconds> dur = stream_info.requestComplete();
+  std::optional<std::chrono::nanoseconds> dur = stream_info.requestComplete();
   if (dur) {
     common_access_log.mutable_duration()->MergeFrom(
         Protobuf::util::TimeUtil::NanosecondsToDuration(dur.value().count()));
@@ -342,7 +342,7 @@ void Utility::extractCommonAccessLogProperties(
 
   // Set stream unique id from the stream info.
   if (auto provider = stream_info.getStreamIdProvider(); provider.has_value()) {
-    common_access_log.set_stream_id(std::string(provider->toStringView().value_or("")));
+    common_access_log.set_stream_id(provider->toStringView().value_or(""));
   }
 
   if (const auto& reason = stream_info.downstreamTransportFailureReason(); !reason.empty()) {
@@ -371,7 +371,7 @@ bool extractFilterStateData(const StreamInfo::FilterState& filter_state, const s
       if (dynamic_cast<Protobuf::Any*>(serialized_proto.get()) != nullptr) {
         any.Swap(dynamic_cast<Protobuf::Any*>(serialized_proto.get()));
       } else {
-        any.PackFrom(*serialized_proto);
+        std::ignore = any.PackFrom(*serialized_proto);
       }
     }
     return true;

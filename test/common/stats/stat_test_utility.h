@@ -2,7 +2,6 @@
 
 #include "envoy/stats/store.h"
 
-#include "source/common/common/logger.h"
 #include "source/common/stats/isolated_store_impl.h"
 
 #include "test/common/memory/memory_test_utility.h"
@@ -107,9 +106,6 @@ public:
   // Returns whether the given histogram has recorded any value since it was
   // created.
   bool histogramRecordedValues(const std::string& name) const;
-  const TagVector& fixedTags() override { return fixed_tags_; }
-
-  TagVector fixed_tags_;
 
 protected:
   ScopeSharedPtr makeScope(StatName name, StatsMatcherSharedPtr matcher = nullptr) override;
@@ -139,18 +135,20 @@ public:
   Counter& counterFromString(const std::string& name) override;
   Gauge& gaugeFromString(const std::string& name, Gauge::ImportMode import_mode) override;
   Histogram& histogramFromString(const std::string& name, Histogram::Unit unit) override;
-  Counter& counterFromStatNameWithTags(const StatName& stat_name,
-                                       StatNameTagVectorOptConstRef tags) override;
-  Gauge& gaugeFromStatNameWithTags(const StatName& stat_name, StatNameTagVectorOptConstRef tags,
-                                   Gauge::ImportMode import_mode) override;
-  Histogram& histogramFromStatNameWithTags(const StatName& stat_name,
-                                           StatNameTagVectorOptConstRef tags,
-                                           Histogram::Unit unit) override;
+  Counter& counterFromTaggedName(StatName base_name, std::optional<StatNameTagSpan> name_tags,
+                                 StatName tagged_name) override;
+  Gauge& gaugeFromTaggedName(StatName base_name, std::optional<StatNameTagSpan> name_tags,
+                             StatName tagged_name, Gauge::ImportMode import_mode) override;
+  Histogram& histogramFromTaggedName(StatName base_name, std::optional<StatNameTagSpan> name_tags,
+                                     StatName tagged_name, Histogram::Unit unit) override;
   TestStore& store() override { return store_; }
   const TestStore& constStore() const override { return store_; }
 
+protected:
+  std::string statNameWithTags(StatName base_name, std::optional<StatNameTagSpan> name_tags,
+                               StatName tagged_name);
+
 private:
-  std::string statNameWithTags(const StatName& stat_name, StatNameTagVectorOptConstRef tags);
   static std::string addDot(const std::string& prefix) {
     if (prefix.empty() || prefix[prefix.size() - 1] == '.') {
       return prefix;
@@ -158,8 +156,8 @@ private:
     return prefix + ".";
   }
 
-  void verifyConsistency(StatName ref_stat_name, StatName stat_name,
-                         StatNameTagVectorOptConstRef tags);
+  void verifyConsistency(StatName ref_stat_name, StatName base_name,
+                         std::optional<StatNameTagSpan> name_tags, StatName tagged_name);
 
   TestStore& store_;
   const std::string prefix_str_;
@@ -177,7 +175,7 @@ class TestSinkPredicates : public SinkPredicates {
 public:
   ~TestSinkPredicates() override = default;
 
-  bool has(StatName name) { return sinked_stat_names_.find(name) != sinked_stat_names_.end(); }
+  bool has(StatName name) { return sinked_stat_names_.contains(name); }
 
   // Note: The backing store for the StatName needs to live longer than the
   // TestSinkPredicates object.
@@ -185,16 +183,16 @@ public:
 
   // SinkPredicates
   bool includeCounter(const Counter& counter) override {
-    return sinked_stat_names_.find(counter.statName()) != sinked_stat_names_.end();
+    return sinked_stat_names_.contains(counter.statName());
   }
   bool includeGauge(const Gauge& gauge) override {
-    return sinked_stat_names_.find(gauge.statName()) != sinked_stat_names_.end();
+    return sinked_stat_names_.contains(gauge.statName());
   }
   bool includeTextReadout(const TextReadout& text_readout) override {
-    return sinked_stat_names_.find(text_readout.statName()) != sinked_stat_names_.end();
+    return sinked_stat_names_.contains(text_readout.statName());
   }
   bool includeHistogram(const Histogram& histogram) override {
-    return sinked_stat_names_.find(histogram.statName()) != sinked_stat_names_.end();
+    return sinked_stat_names_.contains(histogram.statName());
   }
 
 private:

@@ -272,7 +272,7 @@ TEST(ConfigTest, CalculateActualMaxDownstreamConnectionDuration) {
     Protobuf::Duration* max_downstream_connection_duration;
     envoy::type::v3::Percent* max_downstream_connection_duration_jitter_percentage;
     uint64_t random_value;
-    absl::optional<std::chrono::milliseconds> expected_actual_max_downstream_connection_duration;
+    std::optional<std::chrono::milliseconds> expected_actual_max_downstream_connection_duration;
   };
 
   const auto seconds = [](uint64_t seconds) {
@@ -322,7 +322,7 @@ TEST(ConfigTest, CalculateActualMaxDownstreamConnectionDuration) {
        /* max_downstream_connection_duration */ nullptr,
        /* max_downstream_connection_duration_jitter_percentage */ percent(50),
        /* random_value */ 5000,
-       /* expected_actual_max_downstream_connection_duration */ absl::nullopt},
+       /* expected_actual_max_downstream_connection_duration */ std::nullopt},
   };
 
   for (const auto& test_case : test_cases) {
@@ -713,7 +713,7 @@ TEST(ConfigTest, PerConnectionClusterWithTopLevelMetadataMatchConfig) {
   NiceMock<Network::MockConnection> connection;
   connection.stream_info_.filterState()->setData(
       "envoy.tcp_proxy.cluster", std::make_unique<PerConnectionCluster>("filter_state_cluster"),
-      StreamInfo::FilterState::StateType::Mutable, StreamInfo::FilterState::LifeSpan::Connection);
+      StreamInfo::FilterState::LifeSpan::Connection);
 
   const auto route = config_obj.getRouteFromEntries(connection);
   EXPECT_NE(nullptr, route);
@@ -781,7 +781,7 @@ TEST(ConfigTest, AccessLogConfig) {
     file_access_log.set_path("some_path");
     file_access_log.mutable_log_format()->mutable_text_format_source()->set_inline_string(
         "the format specifier");
-    log->mutable_typed_config()->PackFrom(file_access_log);
+    std::ignore = log->mutable_typed_config()->PackFrom(file_access_log);
   }
 
   log = config.mutable_access_log()->Add();
@@ -789,7 +789,7 @@ TEST(ConfigTest, AccessLogConfig) {
   {
     envoy::extensions::access_loggers::file::v3::FileAccessLog file_access_log;
     file_access_log.set_path("another path");
-    log->mutable_typed_config()->PackFrom(file_access_log);
+    std::ignore = log->mutable_typed_config()->PackFrom(file_access_log);
   }
 
   NiceMock<Server::Configuration::MockFactoryContext> factory_context_;
@@ -818,11 +818,11 @@ public:
   TcpProxyNonDeprecatedConfigRoutingTest() {
     ON_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
             chooseHost(_))
-        .WillByDefault(Invoke([this] {
+        .WillByDefault([this] {
           return Upstream::HostSelectionResponse{
               factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_.lb_
                   .host_};
-        }));
+        });
   }
 
   void setup() {
@@ -863,19 +863,20 @@ TEST_F(TcpProxyNonDeprecatedConfigRoutingTest, ClusterNameSet) {
   // Expect filter to try to open a connection to specified cluster.
   EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
               tcpConnPool(_, _, _))
-      .WillOnce(Return(absl::nullopt));
-  absl::optional<Upstream::ClusterInfoConstSharedPtr> cluster_info;
+      .WillOnce(Return(std::nullopt));
+  Upstream::ClusterInfoConstSharedPtr cluster_info;
   EXPECT_CALL(connection_.stream_info_, setUpstreamClusterInfo(_))
-      .WillOnce(
-          Invoke([&cluster_info](const Upstream::ClusterInfoConstSharedPtr& upstream_cluster_info) {
-            cluster_info = upstream_cluster_info;
-          }));
+      .WillOnce([&cluster_info](const Upstream::ClusterInfoConstSharedPtr& upstream_cluster_info) {
+        cluster_info = upstream_cluster_info;
+      });
   EXPECT_CALL(connection_.stream_info_, upstreamClusterInfo())
-      .WillOnce(ReturnPointee(&cluster_info));
+      .WillOnce([&cluster_info]() -> OptRef<const Upstream::ClusterInfo> {
+        return makeOptRefFromPtr<const Upstream::ClusterInfo>(cluster_info.get());
+      });
 
   filter_->onNewConnection();
 
-  EXPECT_EQ(connection_.stream_info_.upstreamClusterInfo().value()->name(), "fake_cluster");
+  EXPECT_EQ(connection_.stream_info_.upstreamClusterInfo()->name(), "fake_cluster");
 }
 
 class TcpProxyHashingTest : public testing::Test {
@@ -883,11 +884,11 @@ public:
   void setup(const std::string& yaml) {
     ON_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
             chooseHost(_))
-        .WillByDefault(Invoke([this] {
+        .WillByDefault([this] {
           return Upstream::HostSelectionResponse{
               factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_.lb_
                   .host_};
-        }));
+        });
     factory_context_.server_factory_context_.cluster_manager_.initializeThreadLocalClusters(
         {"fake_cluster"});
     config_ = std::make_shared<Config>(constructConfigFromYaml(yaml, factory_context_));
@@ -916,7 +917,7 @@ public:
 
   class HashableObj : public StreamInfo::FilterState::Object, public Hashable {
   public:
-    absl::optional<uint64_t> hash() const override { return 31337; }
+    std::optional<uint64_t> hash() const override { return 31337; }
   };
 };
 
@@ -939,18 +940,18 @@ TEST_F(TcpProxyHashingTest, HashWithSourceIp) {
     mock_connection.stream_info_.downstream_connection_info_provider_->setRemoteAddress(nullptr);
     ON_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
             chooseHost(_))
-        .WillByDefault(Invoke([this] {
+        .WillByDefault([this] {
           return Upstream::HostSelectionResponse{
               factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_.lb_
                   .host_};
-        }));
+        });
     EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
                 tcpConnPool(_, _, _))
-        .WillOnce(Invoke([](Upstream::HostConstSharedPtr, Upstream::ResourcePriority,
-                            Upstream::LoadBalancerContext* context) {
+        .WillOnce([](Upstream::HostConstSharedPtr, Upstream::ResourcePriority,
+                     Upstream::LoadBalancerContext* context) {
           EXPECT_FALSE(context->computeHashKey().has_value());
-          return absl::nullopt;
-        }));
+          return std::nullopt;
+        });
     filter_->onNewConnection();
   }
 
@@ -961,11 +962,11 @@ TEST_F(TcpProxyHashingTest, HashWithSourceIp) {
         std::make_shared<Network::Address::Ipv4Instance>("1.2.3.4", 1111));
     EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
                 tcpConnPool(_, _, _))
-        .WillOnce(Invoke([](Upstream::HostConstSharedPtr, Upstream::ResourcePriority,
-                            Upstream::LoadBalancerContext* context) {
+        .WillOnce([](Upstream::HostConstSharedPtr, Upstream::ResourcePriority,
+                     Upstream::LoadBalancerContext* context) {
           EXPECT_TRUE(context->computeHashKey().has_value());
-          return absl::nullopt;
-        }));
+          return std::nullopt;
+        });
     filter_->onNewConnection();
   }
 }
@@ -989,11 +990,11 @@ TEST_F(TcpProxyHashingTest, HashWithFilterState) {
     // Expect no hash when filter state is unset.
     EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
                 tcpConnPool(_, _, _))
-        .WillOnce(Invoke([](Upstream::HostConstSharedPtr, Upstream::ResourcePriority,
-                            Upstream::LoadBalancerContext* context) {
+        .WillOnce([](Upstream::HostConstSharedPtr, Upstream::ResourcePriority,
+                     Upstream::LoadBalancerContext* context) {
           EXPECT_FALSE(context->computeHashKey().has_value());
-          return absl::nullopt;
-        }));
+          return std::nullopt;
+        });
     filter_->onNewConnection();
   }
 
@@ -1001,15 +1002,14 @@ TEST_F(TcpProxyHashingTest, HashWithFilterState) {
   {
     initializeFilter();
     connection_.stream_info_.filter_state_->setData("foo", std::make_unique<HashableObj>(),
-                                                    StreamInfo::FilterState::StateType::ReadOnly,
                                                     StreamInfo::FilterState::LifeSpan::FilterChain);
     EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
                 tcpConnPool(_, _, _))
-        .WillOnce(Invoke([](Upstream::HostConstSharedPtr, Upstream::ResourcePriority,
-                            Upstream::LoadBalancerContext* context) {
+        .WillOnce([](Upstream::HostConstSharedPtr, Upstream::ResourcePriority,
+                     Upstream::LoadBalancerContext* context) {
           EXPECT_EQ(31337, context->computeHashKey().value());
-          return absl::nullopt;
-        }));
+          return std::nullopt;
+        });
     filter_->onNewConnection();
   }
 }

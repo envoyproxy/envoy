@@ -44,6 +44,9 @@ struct Jwt {
   std::string alg_;
   // kid
   std::string kid_;
+  // x5t#S256 and x5t certificate thumbprints
+  std::string x5t_s256_;
+  std::string x5t_;
   // iss
   std::string iss_;
   // audiences
@@ -62,7 +65,7 @@ struct Jwt {
   /**
    * Standard constructor.
    */
-  Jwt() {}
+  Jwt() = default;
   /**
    * Copy constructor. The copy constructor is marked as explicit as the caller
    * should understand the copy operation is non-trivial as a complete

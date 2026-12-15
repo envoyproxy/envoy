@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include "envoy/grpc/status.h"
 
 #include "source/common/common/assert.h"
@@ -8,7 +10,6 @@
 #include "source/extensions/config_subscription/grpc/xds_mux/subscription_state.h"
 
 #include "absl/container/node_hash_map.h"
-#include "absl/types/optional.h"
 
 namespace Envoy {
 namespace Config {
@@ -20,7 +21,8 @@ class DeltaSubscriptionState
                                    envoy::service::discovery::v3::DeltaDiscoveryRequest> {
 public:
   DeltaSubscriptionState(std::string type_url, UntypedConfigUpdateCallbacks& watch_map,
-                         Event::Dispatcher& dispatcher, XdsConfigTrackerOptRef xds_config_tracker);
+                         Event::Dispatcher& dispatcher, XdsConfigTrackerOptRef xds_config_tracker,
+                         bool explicit_wildcard_interest);
 
   ~DeltaSubscriptionState() override;
 
@@ -46,6 +48,10 @@ private:
   bool isHeartbeatResource(const envoy::service::discovery::v3::Resource& resource) const;
   void handleGoodResponse(envoy::service::discovery::v3::DeltaDiscoveryResponse& message) override;
   void addResourceStateFromServer(const envoy::service::discovery::v3::Resource& resource);
+  // Updates internal state when a resource is removed by the server or expires via TTL: resets
+  // an explicitly requested resource back to waitingForServer, or erases the resource from the
+  // wildcard and ambiguous state maps. Returns true if the resource was tracked in any state map.
+  bool removeResourceStateFromServer(absl::string_view resource_name);
 
   class ResourceState {
   public:
@@ -60,9 +66,9 @@ private:
 
     // If true, we currently have no version of this resource - we are waiting for the server to
     // provide us with one.
-    bool isWaitingForServer() const { return version_ == absl::nullopt; }
+    bool isWaitingForServer() const { return version_ == std::nullopt; }
 
-    void setAsWaitingForServer() { version_ = absl::nullopt; }
+    void setAsWaitingForServer() { version_ = std::nullopt; }
     void setVersion(absl::string_view version) { version_ = std::string(version); }
 
     // Must not be called if waitingForServer() == true.
@@ -72,13 +78,17 @@ private:
     }
 
   private:
-    absl::optional<std::string> version_;
+    std::optional<std::string> version_;
   };
 
   OptRef<ResourceState> getRequestedResourceState(absl::string_view resource_name);
   OptRef<const ResourceState> getRequestedResourceState(absl::string_view resource_name) const;
 
   bool isInitialRequestForLegacyWildcard();
+  // Drops the TTLs of the resources that came from the wildcard subscription.
+  void clearTtlsOfWildcardResources();
+  // subscriptionUpdatePending() when explicit_wildcard_interest_ is false.
+  bool legacySubscriptionUpdatePending() const;
 
   // Not all xDS resources support heartbeats due to there being specific information encoded in
   // an empty response, which is indistinguishable from a heartbeat in some cases. For now we just
@@ -97,6 +107,10 @@ private:
   // also be a part of wildcard subscription.
   absl::node_hash_map<std::string, std::string> ambiguous_resource_state_;
 
+  // Whether the owner passes a subscription to every resource as "*" (the unified mux with
+  // envoy.restart_features.xds_explicit_wildcard_interest) rather than as no names (the legacy
+  // delta mux).
+  const bool explicit_wildcard_interest_{false};
   bool in_initial_legacy_wildcard_{true};
   bool any_request_sent_yet_in_current_stream_{};
   bool should_send_initial_resource_versions_{true};
@@ -114,11 +128,12 @@ public:
   ~DeltaSubscriptionStateFactory() override = default;
   std::unique_ptr<DeltaSubscriptionState>
   makeSubscriptionState(const std::string& type_url, UntypedConfigUpdateCallbacks& callbacks,
-                        OpaqueResourceDecoderSharedPtr, XdsConfigTrackerOptRef xds_config_tracker,
+                        OpaqueResourceDecoderSharedPtr, bool explicit_wildcard_interest,
+                        XdsConfigTrackerOptRef xds_config_tracker,
                         XdsResourcesDelegateOptRef /*xds_resources_delegate*/,
                         const std::string& /*target_xds_authority*/) override {
     return std::make_unique<DeltaSubscriptionState>(type_url, callbacks, dispatcher_,
-                                                    xds_config_tracker);
+                                                    xds_config_tracker, explicit_wildcard_interest);
   }
 
 private:

@@ -1,7 +1,8 @@
 #include "source/extensions/router/cluster_specifiers/lua/lua_cluster_specifier.h"
 
 #include "test/mocks/router/mocks.h"
-#include "test/mocks/server/factory_context.h"
+#include "test/mocks/server/server_factory_context.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/utility.h"
 
 #include "gtest/gtest.h"
@@ -286,6 +287,29 @@ TEST_F(LuaClusterSpecifierPluginTest, ClusterRef) {
   config_->perLuaCodeSetup()->runtimeGC();
 }
 
+// Calling headers() more than once should reuse the cached wrapper.
+TEST_F(LuaClusterSpecifierPluginTest, HeadersCalledTwice) {
+  const std::string config = R"EOF(
+  source_code:
+    inline_string: |
+      function envoy_on_route(route_handle)
+        route_handle:headers()
+        local headers = route_handle:headers()
+        return headers:get("header_key")
+      end
+  default_cluster: default_service
+  )EOF";
+  setUpTest(config);
+
+  auto mock_route = std::make_shared<NiceMock<Envoy::Router::MockRoute>>();
+  Http::TestRequestHeaderMapImpl headers{{":path", "/"}, {"header_key", "some_service"}};
+  auto route = plugin_->route(mock_route, headers, stream_info_, 0);
+  EXPECT_EQ("some_service", route->routeEntry()->clusterName());
+
+  // Force the runtime to gc and destroy all the userdata.
+  config_->perLuaCodeSetup()->runtimeGC();
+}
+
 TEST_F(LuaClusterSpecifierPluginTest, Logging) {
   const std::string config = R"EOF(
   source_code:
@@ -311,6 +335,33 @@ TEST_F(LuaClusterSpecifierPluginTest, Logging) {
                                                          {"error", "log test"},
                                                          {"critical", "log test"}}),
                              { plugin_->route(mock_route, headers, stream_info_, 0); });
+}
+
+// A header the request does not carry is nil in the script.
+TEST_F(LuaClusterSpecifierPluginTest, HeaderNotFound) {
+  setUpTest(normal_lua_config_yaml_);
+
+  auto mock_route = std::make_shared<NiceMock<Envoy::Router::MockRoute>>();
+  Http::TestRequestHeaderMapImpl headers{{":path", "/"}};
+  auto route = plugin_->route(mock_route, headers, stream_info_, 0);
+  // headers():get() returned nil, so the script fell through to its own default.
+  EXPECT_EQ("web_service", route->routeEntry()->clusterName());
+
+  // Force the runtime to gc and destroy all the userdata.
+  config_->perLuaCodeSetup()->runtimeGC();
+}
+
+// Code that does not parse is rejected when the config is created.
+TEST_F(LuaClusterSpecifierPluginTest, LuaCodeDoesNotParse) {
+  const std::string config = R"EOF(
+  source_code:
+    inline_string: |
+      function envoy_on_route(route_handle)
+        return "web_service"
+  default_cluster: default_service
+  )EOF";
+
+  EXPECT_THROW_WITH_REGEX(setUpTest(config), Envoy::EnvoyException, "script load error:.*");
 }
 
 } // namespace Lua

@@ -101,6 +101,18 @@ public:
    * @param action for how the connection will be closed.
    */
   virtual void closeConnection(ConnectionCloseAction action) PURE;
+
+  /**
+   * Called when a filter's internal write buffer has gone above its high watermark.
+   * This propagates backpressure to the connection, which may notify ConnectionCallbacks.
+   */
+  virtual void onFilterAboveHighWatermark() PURE;
+
+  /**
+   * Called when a filter's internal write buffer has drained below its low watermark.
+   * Must be paired with a prior onFilterAboveHighWatermark() call.
+   */
+  virtual void onFilterBelowLowWatermark() PURE;
 };
 
 /**
@@ -118,6 +130,9 @@ public:
   bool initializeReadFilters();
   void onRead();
   FilterStatus onWrite();
+  // Whether a write filter call in progress on this connection still has bytes in its buffer.
+  // Such bytes reach the connection's write buffer only after the filter chain returns.
+  bool writeFilterChainHoldsBytes() const;
   bool startUpstreamSecureTransport();
   void maybeClose();
   void onConnectionClose(ConnectionCloseAction close_action);
@@ -149,6 +164,9 @@ private:
     void injectReadDataToFilterChain(Buffer::Instance& data, bool end_stream) override {
       FixedReadBufferSource buffer_source{data, end_stream};
       parent_.onContinueReading(this, buffer_source);
+    }
+    OptRef<Buffer::Instance> readBuffer() override {
+      return makeOptRef(parent_.connection_.getReadBuffer().buffer);
     }
 
     void disableClose(bool disable) override;
@@ -182,12 +200,25 @@ private:
 
     void disableClose(bool disable) override;
 
+    void onAboveWriteBufferHighWatermark() override {
+      parent_.connection_.onFilterAboveHighWatermark();
+    }
+    void onBelowWriteBufferLowWatermark() override {
+      parent_.connection_.onFilterBelowLowWatermark();
+    }
+
     FilterManagerImpl& parent_;
     WriteFilterSharedPtr filter_;
     bool pending_close_{false};
   };
 
   using ActiveWriteFilterPtr = std::unique_ptr<ActiveWriteFilter>;
+
+  // The buffer of a write filter call in progress, linked to the call it is nested in, if any.
+  struct ActiveWriteBuffer {
+    const Buffer::Instance& buffer_;
+    const ActiveWriteBuffer* outer_;
+  };
 
   void onContinueReading(ActiveReadFilter* filter, ReadBufferSource& buffer_source);
 
@@ -199,8 +230,9 @@ private:
   Upstream::HostDescriptionConstSharedPtr host_description_;
   std::list<ActiveReadFilterPtr> upstream_filters_;
   std::list<ActiveWriteFilterPtr> downstream_filters_;
+  const ActiveWriteBuffer* active_write_buffer_{nullptr};
   State state_;
-  absl::optional<ConnectionCloseAction> latched_close_action_;
+  std::optional<ConnectionCloseAction> latched_close_action_;
   AccessLog::InstanceSharedPtrVector access_logs_;
 };
 

@@ -35,12 +35,21 @@
 #include "source/common/router/debug_config.h"
 #include "source/common/router/router.h"
 #include "source/common/router/upstream_codec_filter.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/stream_info/uint32_accessor_impl.h"
 #include "source/common/tracing/http_tracer_impl.h"
 #include "source/extensions/common/proxy_protocol/proxy_protocol_header.h"
 
 namespace Envoy {
 namespace Router {
+
+namespace {
+
+bool isInternalListenerAddress(const Network::Address::InstanceConstSharedPtr& address) {
+  return address != nullptr && address->type() == Network::Address::Type::EnvoyInternal;
+}
+
+} // namespace
 
 // The upstream HTTP filter manager class.
 class UpstreamFilterManager : public Http::FilterManager {
@@ -59,22 +68,100 @@ public:
   const StreamInfo::StreamInfo& streamInfo() const override {
     return upstream_request_.parent_.callbacks()->streamInfo();
   }
-  // Send local replies via the downstream HTTP filter manager.
-  // Local replies will not be seen by upstream HTTP filters.
+  // Route local replies through the upstream HTTP encoder filter chain and then to the router,
+  // which handles them like an upstream response (retries included, see sentLocalReply()).
+  // Otherwise, local replies are sent via the downstream HTTP filter manager and are not seen by
+  // upstream HTTP filters. See UpstreamRequest::routeLocalReplyThroughFilterChain().
   void sendLocalReply(Http::Code code, absl::string_view body,
                       const std::function<void(Http::ResponseHeaderMap& headers)>& modify_headers,
-                      const absl::optional<Grpc::Status::GrpcStatus> grpc_status,
+                      const std::optional<Grpc::Status::GrpcStatus> grpc_status,
                       absl::string_view details) override {
+    if (streamDestroyedOrReset()) {
+      // A filter must not send a local reply after onDestroy() or a stream reset, for example
+      // from a timer that it did not cancel. The upstream request may already be gone from the
+      // router, so we drop the reply.
+      return;
+    }
     state().decoder_filter_chain_aborted_ = true;
-    state().encoder_filter_chain_aborted_ = true;
-    state().encoder_filter_chain_complete_ = true;
-    state().observed_encode_end_stream_ = true;
-    // TODO(alyssawilk) this should be done through the router to play well with hedging.
-    upstream_request_.parent_.callbacks()->sendLocalReply(code, body, modify_headers, grpc_status,
-                                                          details);
+    if (!upstream_request_.routeLocalReplyThroughFilterChain()) {
+      state().encoder_filter_chain_aborted_ = true;
+      state().encoder_filter_chain_complete_ = true;
+      state().observed_encode_end_stream_ = true;
+      upstream_request_.parent_.callbacks()->sendLocalReply(code, body, modify_headers, grpc_status,
+                                                            details);
+      return;
+    }
+    upstream_request_.sent_local_reply_ = true;
+    if (upstream_request_.per_try_timeout_ != nullptr) {
+      upstream_request_.per_try_timeout_->disableTimer();
+    }
+    if (upstream_request_.per_try_idle_timeout_ != nullptr) {
+      upstream_request_.per_try_idle_timeout_->disableTimer();
+    }
+    if (upstream_request_.max_stream_duration_timer_ != nullptr) {
+      upstream_request_.max_stream_duration_timer_->disableTimer();
+    }
+    // The router handles the local reply like an upstream response and expects a host. If no host
+    // has been selected yet, attribute the reply to the connection pool's host. `pool_success` is
+    // false so that only retry_state_->onHostAttempted() runs: retry host predicates (for example
+    // previous_hosts) see the host, but the host is not recorded with addUpstreamHostAttempted()
+    // and the virtual cluster upstream_rq_total stat is not incremented.
+    if (!upstream_request_.upstream_host_) {
+      upstream_request_.onUpstreamHostSelected(upstream_request_.conn_pool_->host(),
+                                               /*pool_success=*/false);
+    }
+    Http::FilterManager::sendLocalReply(code, body, modify_headers, grpc_status, details);
   }
-  void executeLocalReplyIfPrepared() override {}
+  // Returns true if the decoder filter chain should stop (local reply sent, filter chain destroyed,
+  // or stream reset).
+  bool isAborted() { return streamDestroyedOrReset() || state().decoder_filter_chain_aborted_; }
+  // Notifies all upstream callbacks that a host has been selected, returning true if the request
+  // was aborted by one of them.
+  bool notifyHostSelected() {
+    // host is guaranteed non-null: createConnPool() returns nullptr when the host is null,
+    // and the caller checks for that before creating the UpstreamRequest.
+    Upstream::HostDescriptionConstSharedPtr host = upstream_request_.conn_pool_->host();
+    ASSERT(host != nullptr);
+    for (auto* callback : upstream_request_.upstream_callbacks_) {
+      {
+        // Defer any local reply sent from onHostSelected() until the callback returns, because
+        // encoding the reply can complete or retry the upstream request and destroy the filters.
+        DeferredLocalReplyScope defer_local_reply(*this);
+        callback->onHostSelected(host);
+      }
+      if (isAborted() || upstream_request_.cleaned_up_) {
+        return true;
+      }
+    }
+    return false;
+  }
+  // Notifies all upstream callbacks that the upstream connection has been established, returning
+  // true if the request was aborted by one of them.
+  bool notifyUpstreamConnectionEstablished() {
+    for (auto* callback : upstream_request_.upstream_callbacks_) {
+      {
+        // Defer any local reply sent from onUpstreamConnectionEstablished() until the callback
+        // returns, while still allowing the callback to call continueDecoding().
+        DeferredLocalReplyScope defer_local_reply(*this);
+        callback->onUpstreamConnectionEstablished();
+      }
+      if (isAborted() || upstream_request_.cleaned_up_) {
+        return true;
+      }
+    }
+    return false;
+  }
   UpstreamRequest& upstream_request_;
+
+protected:
+  // Upstream filter local replies record their response code details and LocalReplyOwner on the
+  // upstream stream info only when routed through the upstream filter chain. They are copied to the
+  // downstream stream info when the router forwards the reply, or by
+  // UpstreamRequestFilterManagerCallbacks::resetStream() when the reply resets the stream instead.
+  // That way a local reply that is retried does not leave stale state on the downstream stream.
+  StreamInfo::StreamInfo& localReplyStreamInfo() override {
+    return upstream_request_.localReplyStreamInfo();
+  }
 };
 
 UpstreamRequest::UpstreamRequest(RouterFilterInterface& parent,
@@ -88,14 +175,12 @@ UpstreamRequest::UpstreamRequest(RouterFilterInterface& parent,
                        : nullptr,
                    StreamInfo::FilterState::LifeSpan::FilterChain),
       start_time_(parent_.callbacks()->dispatcher().timeSource().monotonicTime()),
-      upstream_canary_(false), router_sent_end_stream_(false), encode_trailers_(false),
-      retried_(false), awaiting_headers_(true), outlier_detection_timeout_recorded_(false),
-      create_per_try_timeout_on_request_complete_(false), paused_for_connect_(false),
-      paused_for_websocket_(false), reset_stream_(false),
       record_timeout_budget_(parent_.cluster()->timeoutBudgetStats().has_value()),
-      cleaned_up_(false), had_upstream_(false),
-      stream_options_({can_send_early_data, can_use_http3}), grpc_rq_success_deferred_(false),
-      enable_half_close_(enable_half_close) {
+      stream_options_({can_send_early_data, can_use_http3}), enable_half_close_(enable_half_close),
+      route_local_reply_through_filter_chain_(
+          Runtime::runtimeFeatureEnabled(
+              "envoy.reloadable_features.upstream_filter_local_reply_via_upstream_filter_chain") &&
+          parent_.routeUpstreamLocalReplyThroughFilterChain()) {
   // Get tracing config once and reuse it.
   auto tracing_config = parent_.callbacks()->tracingConfig();
 
@@ -141,16 +226,15 @@ UpstreamRequest::UpstreamRequest(RouterFilterInterface& parent,
   }
 
   stream_info_.setUpstreamInfo(std::make_shared<StreamInfo::UpstreamInfoImpl>());
-  stream_info_.route_ = parent_.callbacks()->route();
+  stream_info_.route_ = parent_.callbacks()->routeSharedPtr();
   stream_info_.upstreamInfo()->setUpstreamHost(upstream_host);
   parent_.callbacks()->streamInfo().setUpstreamInfo(stream_info_.upstreamInfo());
 
   stream_info_.healthCheck(parent_.callbacks()->streamInfo().healthCheck());
   stream_info_.setIsShadow(parent_.callbacks()->streamInfo().isShadow());
-  absl::optional<Upstream::ClusterInfoConstSharedPtr> cluster_info =
-      parent_.callbacks()->streamInfo().upstreamClusterInfo();
-  if (cluster_info.has_value()) {
-    stream_info_.setUpstreamClusterInfo(*cluster_info);
+  if (const auto cluster_info = parent_.callbacks()->streamInfo().upstreamClusterInfo()) {
+    stream_info_.setUpstreamClusterInfo(
+        parent_.callbacks()->streamInfo().upstreamClusterInfoSharedPtr());
   }
 
   // Set up the upstream HTTP filter manager.
@@ -214,14 +298,15 @@ void UpstreamRequest::cleanUp() {
   clearRequestEncoder();
 
   // If desired, fire the per-try histogram when the UpstreamRequest
-  // completes.
-  if (record_timeout_budget_) {
+  // completes. An upstream filter local reply never reached the upstream host,
+  // so skip recording the per-try timeout budget for it.
+  if (record_timeout_budget_ && !sent_local_reply_) {
     Event::Dispatcher& dispatcher = parent_.callbacks()->dispatcher();
     const MonotonicTime end_time = dispatcher.timeSource().monotonicTime();
     const std::chrono::milliseconds response_time =
         std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time_);
     Upstream::ClusterTimeoutBudgetStatsOptRef tb_stats = parent_.cluster()->timeoutBudgetStats();
-    tb_stats->get().upstream_rq_timeout_budget_per_try_percent_used_.recordValue(
+    tb_stats->upstream_rq_timeout_budget_per_try_percent_used_.recordValue(
         FilterUtility::percentageOfTimeout(response_time, parent_.timeout().per_try_timeout_));
   }
 
@@ -229,7 +314,7 @@ void UpstreamRequest::cleanUp() {
   Upstream::ClusterRequestResponseSizeStatsOptRef req_resp_stats_opt =
       parent_.cluster()->requestResponseSizeStats();
   if (req_resp_stats_opt.has_value() && parent_.downstreamHeaders()) {
-    auto& req_resp_stats = req_resp_stats_opt->get();
+    auto& req_resp_stats = req_resp_stats_opt.ref();
     req_resp_stats.upstream_rq_headers_size_.recordValue(parent_.downstreamHeaders()->byteSize());
     req_resp_stats.upstream_rq_headers_count_.recordValue(parent_.downstreamHeaders()->size());
     req_resp_stats.upstream_rq_body_size_.recordValue(stream_info_.bytesSent());
@@ -256,11 +341,14 @@ void UpstreamRequest::cleanUp() {
 }
 
 void UpstreamRequest::upstreamLog(AccessLog::AccessLogType access_log_type) {
-  const Formatter::Context log_context{parent_.downstreamHeaders(),
-                                       upstream_headers_.get(),
-                                       upstream_trailers_.get(),
-                                       {},
-                                       access_log_type};
+  Formatter::Context log_context{parent_.downstreamHeaders(),
+                                 upstream_headers_.get(),
+                                 upstream_trailers_.get(),
+                                 {},
+                                 access_log_type};
+  if (parent_.downstreamTrailers() != nullptr) {
+    log_context.setRequestTrailers(*parent_.downstreamTrailers());
+  }
 
   for (const auto& upstream_log : parent_.config().upstream_logs_) {
     upstream_log->log(log_context, stream_info_);
@@ -288,7 +376,11 @@ void UpstreamRequest::decodeHeaders(Http::ResponseHeaderMapPtr&& headers, bool e
 
   resetPerTryIdleTimer();
 
-  addResponseHeadersStat(headers->byteSize(), headers->size());
+  // An upstream filter local reply was generated by Envoy, so it is not counted in the upstream
+  // response size stats.
+  if (!sent_local_reply_) {
+    addResponseHeadersStat(headers->byteSize(), headers->size());
+  }
 
   // We drop unsupported 1xx on the floor here. 101 upgrade headers need to be passed to the client
   // as part of the final response. Most 1xx headers are handled in onUpstream1xxHeaders.
@@ -323,6 +415,11 @@ void UpstreamRequest::decodeHeaders(Http::ResponseHeaderMapPtr&& headers, bool e
 }
 
 void UpstreamRequest::maybeHandleDeferredReadDisable() {
+  // The count can only be non-zero while there is an upstream: the downstream watermark callbacks
+  // that increment it are registered only while `upstream_` is set, and clearRequestEncoder()
+  // resets it when the upstream is released (for example before an upstream filter local reply is
+  // encoded).
+  ASSERT(upstream_ != nullptr || deferred_read_disabling_count_ == 0);
   for (; deferred_read_disabling_count_ > 0; --deferred_read_disabling_count_) {
     // If the deferred read disabling count hasn't been cancelled out by read
     // enabling count so far, stop the upstream from reading the rest response.
@@ -338,7 +435,10 @@ void UpstreamRequest::decodeData(Buffer::Instance& data, bool end_stream) {
   ScopeTrackerScopeState scope(&parent_.callbacks()->scope(), parent_.callbacks()->dispatcher());
 
   resetPerTryIdleTimer();
-  stream_info_.addBytesReceived(data.length());
+  // The body of an upstream filter local reply was not received from the upstream.
+  if (!sent_local_reply_) {
+    stream_info_.addBytesReceived(data.length());
+  }
   parent_.onUpstreamData(data, *this, end_stream);
 }
 
@@ -370,6 +470,18 @@ void UpstreamRequest::dumpState(std::ostream& os, int indent_level) const {
 }
 
 const Route& UpstreamRequest::route() const { return *parent_.callbacks()->route(); }
+
+StreamInfo::StreamInfo& UpstreamRequest::downstreamStreamInfo() {
+  return parent_.callbacks()->streamInfo();
+}
+
+StreamInfo::StreamInfo& UpstreamRequest::localReplyStreamInfo() {
+  return routeLocalReplyThroughFilterChain() ? stream_info_ : downstreamStreamInfo();
+}
+
+OptRef<Http::WebTransportSession> UpstreamRequest::downstreamWebTransportSession() {
+  return parent_.callbacks()->webTransportSession();
+}
 
 OptRef<const Network::Connection> UpstreamRequest::connection() const {
   return parent_.callbacks()->connection();
@@ -410,22 +522,47 @@ void UpstreamRequest::acceptHeadersFromRouter(bool end_stream) {
   } else if (Http::Utility::isWebSocketUpgradeRequest(*headers)) {
     paused_for_websocket_ = true;
 
-    if (Runtime::runtimeFeatureEnabled(
-            "envoy.reloadable_features.websocket_enable_timeout_on_upgrade_response")) {
-      // For websocket upgrades, we need to set up timeouts immediately
-      // because the upstream request will be paused waiting for the upgrade response.
-      if (!per_try_timeout_) {
-        setupPerTryTimeout();
-      }
-      parent_.setupRouteTimeoutForWebsocketUpgrade();
+    // For websocket upgrades, we need to set up timeouts immediately
+    // because the upstream request will be paused waiting for the upgrade response.
+    if (!per_try_timeout_) {
+      setupPerTryTimeout();
     }
+    parent_.setupRouteTimeoutForWebsocketUpgrade();
+  } else if (!end_stream &&
+             Runtime::runtimeFeatureEnabled(
+                 "envoy.reloadable_features.http_pause_generic_upgrade_request_body") &&
+             Http::Utility::isUpgrade(*headers)) {
+    // Pause proxying the payload of generic (non-WebSocket) upgrades until the upstream
+    // accepts the upgrade.
+    paused_for_generic_upgrade_ = true;
   }
 
-  // Kick off creation of the upstream connection immediately upon receiving headers.
-  // In future it may be possible for upstream HTTP filters to delay this, or influence connection
-  // creation but for now optimize for minimal latency and fetch the connection
-  // as soon as possible.
+  filter_manager_->requestHeadersInitialized();
+  filter_manager_->streamInfo().setRequestHeaders(*parent_.downstreamHeaders());
+
+  // Kick off creation of the upstream connection immediately upon receiving headers. In future it
+  // may be possible for upstream HTTP filters to delay this, or influence connection creation, but
+  // for now optimize for minimal latency and fetch the connection as soon as possible. As a first
+  // step in that direction, upstream HTTP filters can inspect the selected host and abort the
+  // request before the connection is initiated.
+  auto* upstream_fm = static_cast<UpstreamFilterManager*>(filter_manager_.get());
+  if (upstream_fm->notifyHostSelected()) {
+    ENVOY_LOG(debug, "upstream request aborted during onHostSelected");
+    return;
+  }
+
   conn_pool_->newStream(this);
+
+  // The connection pool can fail synchronously, e.g. when a circuit breaker overflows,
+  // which resets this request and schedules it for deferred deletion before newStream()
+  // returns. Deferred deletion synchronously runs deleteIsPending() -> cleanUp(), destroying
+  // the upstream HTTP filter chain. Likewise, a synchronous onPoolReady() can abort the request
+  // during onUpstreamConnectionEstablished(). Do not drive the filter chain any further.
+  if (cleaned_up_ || upstream_fm->isAborted()) {
+    ENVOY_STREAM_LOG(debug, "upstream request aborted during connection pool newStream",
+                     *parent_.callbacks());
+    return;
+  }
 
   if (parent_.config().upstream_log_flush_interval_.has_value()) {
     upstream_log_flush_timer_ = parent_.callbacks()->dispatcher().createTimer([this]() -> void {
@@ -452,8 +589,6 @@ void UpstreamRequest::acceptHeadersFromRouter(bool end_stream) {
     resetUpstreamLogFlushTimer();
   }
 
-  filter_manager_->requestHeadersInitialized();
-  filter_manager_->streamInfo().setRequestHeaders(*parent_.downstreamHeaders());
   filter_manager_->decodeHeaders(*parent_.downstreamHeaders(), end_stream);
 }
 
@@ -480,15 +615,28 @@ void UpstreamRequest::onResetStream(Http::StreamResetReason reason,
                                     absl::string_view transport_failure_reason) {
   ScopeTrackerScopeState scope(&parent_.callbacks()->scope(), parent_.callbacks()->dispatcher());
 
-  if (span_ != nullptr) {
-    // Add tags about reset.
-    span_->setTag(Tracing::Tags::get().Error, Tracing::Tags::get().True);
-    span_->setTag(Tracing::Tags::get().ErrorReason, Http::Utility::resetReasonToString(reason));
+  if (reason != Http::StreamResetReason::RemoteResetNoError) {
+    if (span_ != nullptr) {
+      // Add tags about reset.
+      span_->setTag(Tracing::Tags::get().Error, Tracing::Tags::get().True);
+      span_->setTag(Tracing::Tags::get().ErrorReason, Http::Utility::resetReasonToString(reason));
+    }
+
+    stream_info_.setResponseFlag(Filter::streamResetReasonToResponseFlag(reason));
+  }
+  // For a reset caused by a connection to an internal listener, the codec supplies the
+  // connection's transport failure reason. Record it, as onPoolFailure() does for a connection
+  // that fails before the stream is attached to it. The EnvoyInternal check keeps non-internal
+  // reset details (such as QUIC close details) from altering %UPSTREAM_TRANSPORT_FAILURE_REASON%.
+  if (Http::Utility::isConnectionResetReason(reason) && !transport_failure_reason.empty() &&
+      isInternalListenerAddress(stream_info_.upstreamInfo()->upstreamRemoteAddress()) &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.internal_listener_propagate_close_details")) {
+    stream_info_.upstreamInfo()->setUpstreamTransportFailureReason(transport_failure_reason);
   }
   clearRequestEncoder();
   awaiting_headers_ = false;
 
-  stream_info_.setResponseFlag(Filter::streamResetReasonToResponseFlag(reason));
   parent_.onUpstreamReset(reason, transport_failure_reason, *this);
 }
 
@@ -498,9 +646,11 @@ void UpstreamRequest::resetStream() {
     ASSERT(!upstream_);
   }
 
-  // Don't reset the stream if we're already done with it.
+  // Don't reset the stream if we're already done with it, though still release the upstream
+  // encoder and watermark subscriptions.
   if (upstreamTiming().last_upstream_tx_byte_sent_.has_value() &&
       upstreamTiming().last_upstream_rx_byte_received_.has_value()) {
+    clearRequestEncoder();
     return;
   }
 
@@ -518,7 +668,7 @@ void UpstreamRequest::resetStream() {
 }
 
 void UpstreamRequest::resetPerTryIdleTimer() {
-  if (per_try_idle_timeout_ != nullptr) {
+  if (per_try_idle_timeout_ != nullptr && !sent_local_reply_) {
     per_try_idle_timeout_->enableTimer(parent_.timeout().per_try_idle_timeout_);
   }
 }
@@ -530,6 +680,9 @@ void UpstreamRequest::resetUpstreamLogFlushTimer() {
 }
 
 void UpstreamRequest::setupPerTryTimeout() {
+  if (sent_local_reply_) {
+    return;
+  }
   ASSERT(!per_try_timeout_);
   if (parent_.timeout().per_try_timeout_.count() > 0) {
     per_try_timeout_ =
@@ -609,7 +762,7 @@ void UpstreamRequest::onPoolReady(std::unique_ptr<GenericUpstream>&& upstream,
                                   Upstream::HostDescriptionConstSharedPtr host,
                                   const Network::ConnectionInfoProvider& address_provider,
                                   StreamInfo::StreamInfo& info,
-                                  absl::optional<Http::Protocol> protocol) {
+                                  std::optional<Http::Protocol> protocol) {
   // This may be called under an existing ScopeTrackerScopeState but it will unwind correctly.
   ScopeTrackerScopeState scope(&parent_.callbacks()->scope(), parent_.callbacks()->dispatcher());
   ENVOY_STREAM_LOG(debug, "pool ready", *parent_.callbacks());
@@ -624,10 +777,11 @@ void UpstreamRequest::onPoolReady(std::unique_ptr<GenericUpstream>&& upstream,
   if (protocol) {
     stream_info_.protocol(protocol.value());
   } else {
-    // We only pause for CONNECT and WebSocket for HTTP upstreams. If this is a TCP upstream,
-    // unpause.
+    // We only pause for CONNECT and upgrades for HTTP upstreams. If this is a non-HTTP
+    // upstream (e.g. TCP for CONNECT termination or UDP for CONNECT-UDP termination), unpause.
     paused_for_connect_ = false;
     paused_for_websocket_ = false;
+    paused_for_generic_upgrade_ = false;
   }
 
   StreamInfo::UpstreamInfo& upstream_info = *stream_info_.upstreamInfo();
@@ -684,7 +838,7 @@ void UpstreamRequest::onPoolReady(std::unique_ptr<GenericUpstream>&& upstream,
   // the encoder.
   parent_.callbacks()->addDownstreamWatermarkCallbacks(downstream_watermark_manager_);
 
-  absl::optional<std::chrono::milliseconds> max_stream_duration;
+  std::optional<std::chrono::milliseconds> max_stream_duration;
   if (parent_.dynamicMaxStreamDuration().has_value()) {
     max_stream_duration = parent_.dynamicMaxStreamDuration().value();
   } else if (upstream_host_->cluster()
@@ -722,8 +876,10 @@ void UpstreamRequest::onPoolReady(std::unique_ptr<GenericUpstream>&& upstream,
               stream_info_.downstreamAddressProvider().connectionID().value());
   }
 
-  for (auto* callback : upstream_callbacks_) {
-    callback->onUpstreamConnectionEstablished();
+  auto* upstream_fm = static_cast<UpstreamFilterManager*>(filter_manager_.get());
+  if (upstream_fm->notifyUpstreamConnectionEstablished()) {
+    ENVOY_LOG(debug, "upstream request aborted during onUpstreamConnectionEstablished");
+    return;
   }
 }
 
@@ -741,6 +897,10 @@ void UpstreamRequest::clearRequestEncoder() {
   if (upstream_) {
     parent_.callbacks()->removeDownstreamWatermarkCallbacks(downstream_watermark_manager_);
   }
+  // Drop read disables deferred for the upstream being released. Response headers can still arrive
+  // afterwards from an upstream filter local reply, and must not call readDisable() on a null
+  // upstream.
+  deferred_read_disabling_count_ = 0;
   upstream_.reset();
 }
 
@@ -820,8 +980,29 @@ OptRef<const Tracing::Config> UpstreamRequestFilterManagerCallbacks::tracingConf
   return upstream_request_.parent_.callbacks()->tracingConfig();
 }
 
+OptRef<Http::WebTransportSession>
+UpstreamRequestFilterManagerCallbacks::downstreamWebTransportSession() {
+  return upstream_request_.parent_.callbacks()->webTransportSession();
+}
+
 Tracing::Span& UpstreamRequestFilterManagerCallbacks::activeSpan() {
   return upstream_request_.parent_.callbacks()->activeSpan();
+}
+
+void UpstreamRequest::copyLocalReplyStreamInfoToDownstream(
+    StreamInfo::StreamInfo& downstream_stream_info) {
+  if (stream_info_.filterState()->hasIndexedData(StreamInfo::FilterStateIndex::LocalReplyOwner) &&
+      !downstream_stream_info.filterState()->hasIndexedData(
+          StreamInfo::FilterStateIndex::LocalReplyOwner)) {
+    downstream_stream_info.filterState()->setIndexedData(
+        StreamInfo::FilterStateIndex::LocalReplyOwner,
+        stream_info_.filterState()->getIndexedDataSharedMutableGeneric(
+            StreamInfo::FilterStateIndex::LocalReplyOwner),
+        StreamInfo::FilterState::LifeSpan::FilterChain);
+  }
+  if (stream_info_.hasResponseFlag(StreamInfo::CoreResponseFlag::DownstreamProtocolError)) {
+    downstream_stream_info.setResponseFlag(StreamInfo::CoreResponseFlag::DownstreamProtocolError);
+  }
 }
 
 void UpstreamRequestFilterManagerCallbacks::resetStream(
@@ -832,14 +1013,29 @@ void UpstreamRequestFilterManagerCallbacks::resetStream(
   // send a local reply, or retry the stream.
   bool is_codec_error = absl::StrContains(transport_failure_reason, "codec_error");
   if (reset_reason == Http::StreamResetReason::LocalReset && !is_codec_error) {
+    // An upstream filter local reply resets the stream instead of reaching the router when the
+    // response has already started, or when a filter asks for a reset in onLocalReply(). The router
+    // would otherwise copy the local reply's metadata to the downstream stream, so do it here.
+    if (upstream_request_.sentLocalReply()) {
+      auto& downstream_info = upstream_request_.parent_.callbacks()->streamInfo();
+      const auto& details = upstream_request_.streamInfo().responseCodeDetails();
+      if (details.has_value()) {
+        downstream_info.setResponseCodeDetails(*details);
+      }
+      upstream_request_.copyLocalReplyStreamInfoToDownstream(downstream_info);
+    }
     upstream_request_.parent_.callbacks()->resetStream();
     return;
   }
   return upstream_request_.onResetStream(reset_reason, transport_failure_reason);
 }
 
-Upstream::ClusterInfoConstSharedPtr UpstreamRequestFilterManagerCallbacks::clusterInfo() {
+OptRef<const Upstream::ClusterInfo> UpstreamRequestFilterManagerCallbacks::clusterInfo() {
   return upstream_request_.parent_.callbacks()->clusterInfo();
+}
+
+Upstream::ClusterInfoConstSharedPtr UpstreamRequestFilterManagerCallbacks::clusterInfoSharedPtr() {
+  return upstream_request_.parent_.callbacks()->clusterInfoSharedPtr();
 }
 
 Http::Http1StreamEncoderOptionsOptRef

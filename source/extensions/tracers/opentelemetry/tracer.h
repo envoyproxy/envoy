@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
+#include <vector>
 
 #include "envoy/api/api.h"
 #include "envoy/common/optref.h"
@@ -16,6 +18,7 @@
 #include "source/extensions/tracers/opentelemetry/samplers/sampler.h"
 #include "source/extensions/tracers/opentelemetry/span_context.h"
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/strings/escaping.h"
 
 namespace Envoy {
@@ -26,11 +29,15 @@ namespace OpenTelemetry {
 #define OPENTELEMETRY_TRACER_STATS(COUNTER)                                                        \
   COUNTER(spans_sent)                                                                              \
   COUNTER(timer_flushed)                                                                           \
-  COUNTER(spans_dropped)
+  COUNTER(spans_dropped)                                                                           \
+  COUNTER(spans_export_failed)
 
 struct OpenTelemetryTracerStats {
   OPENTELEMETRY_TRACER_STATS(GENERATE_COUNTER_STRUCT)
 };
+
+using TraceContextFormat = envoy::config::trace::v3::OpenTelemetryConfig::TraceContextFormat;
+using TraceContextFormats = std::vector<TraceContextFormat>;
 
 /**
  * OpenTelemetry Tracer. It is stored in TLS and contains the exporter.
@@ -40,9 +47,16 @@ public:
   Tracer(OpenTelemetryTraceExporterPtr exporter, Envoy::TimeSource& time_source,
          Random::RandomGenerator& random, Runtime::Loader& runtime, Event::Dispatcher& dispatcher,
          OpenTelemetryTracerStats tracing_stats, const ResourceConstSharedPtr resource,
-         SamplerSharedPtr sampler, uint64_t max_cache_size);
+         SamplerSharedPtr sampler, uint64_t max_cache_size, bool set_instrumentation_scope = true,
+         TraceContextFormats outgoing_trace_context = {
+             envoy::config::trace::v3::OpenTelemetryConfig::TRACE_CONTEXT});
 
   void sendSpan(::opentelemetry::proto::trace::v1::Span& span);
+
+  /**
+   * @return the trace context formats injected into upstream requests.
+   */
+  const TraceContextFormats& outgoingTraceContext() const { return outgoing_trace_context_; }
 
   Tracing::SpanPtr startSpan(const std::string& operation_name,
                              const StreamInfo::StreamInfo& stream_info, SystemTime start_time,
@@ -54,7 +68,9 @@ public:
                              const StreamInfo::StreamInfo& stream_info, SystemTime start_time,
                              const SpanContext& previous_span_context,
                              OptRef<const Tracing::TraceContext> trace_context,
-                             OTelSpanKind span_kind);
+                             OTelSpanKind span_kind, bool preserve_headers = false);
+
+  const SamplerSharedPtr& sampler() const { return sampler_; }
 
 private:
   /**
@@ -76,6 +92,8 @@ private:
   const ResourceConstSharedPtr resource_;
   SamplerSharedPtr sampler_;
   uint64_t max_cache_size_;
+  const bool set_instrumentation_scope_{true};
+  const TraceContextFormats outgoing_trace_context_;
 };
 
 /**
@@ -91,12 +109,16 @@ public:
   // Tracing::Span functions
   void setOperation(absl::string_view /*operation*/) override;
   void setTag(absl::string_view /*name*/, absl::string_view /*value*/) override;
+  void setTypedTag(absl::string_view name, absl::string_view value,
+                   Tracing::TagValueType type) override;
+  void reserveTags(size_t size) override;
   void log(SystemTime /*timestamp*/, const std::string& /*event*/) override;
   void finishSpan() override;
   void injectContext(Envoy::Tracing::TraceContext& /*trace_context*/,
                      const Tracing::UpstreamContext&) override;
   Tracing::SpanPtr spawnChild(const Tracing::Config& config, const std::string& name,
                               SystemTime start_time) override;
+  void updateParent(const Tracing::TraceContext& trace_context, bool preserve_headers) override;
 
   /**
    * Set the span's sampled flag.
@@ -107,6 +129,13 @@ public:
    * @return whether the local tracing decision is used by the span.
    */
   bool useLocalDecision() const override { return use_local_decision_; }
+
+  void disableLocalDecision() override { use_local_decision_ = false; }
+
+  /**
+   * @return whether the span will be exported to the OTLP backend.
+   */
+  bool exportedSpan() const override { return sampled_; }
 
   /**
    * @return whether or not the sampled attribute is set
@@ -152,6 +181,17 @@ public:
     span_.set_parent_span_id(absl::HexStringToBytes(parent_span_id_hex));
   }
 
+  /**
+   * Records whether the span's parent context was propagated from a remote parent. Used to
+   * populate the is_remote bits of the exported span's flags field.
+   */
+  void setParentContextIsRemote(bool is_remote) { parent_context_is_remote_ = is_remote; }
+
+  /**
+   * Sets whether injectContext() should preserve existing trace headers on upstream requests.
+   */
+  void setPreserveHeaders(bool preserve_headers) { preserve_headers_ = preserve_headers; }
+
   absl::string_view tracestate() const { return span_.trace_state(); }
 
   /**
@@ -161,10 +201,18 @@ public:
     span_.set_trace_state(std::string{tracestate});
   }
 
+  std::string getTracestate() const override { return span_.trace_state(); }
+
   /**
    * Sets a span attribute.
    */
   void setAttribute(absl::string_view name, const OTelAttribute& value);
+
+  /**
+   * Sets a span attribute originating from a sampler and records its key so it can be cleared
+   * when resampling in `updateParent()`.
+   */
+  void setSamplerAttribute(absl::string_view name, const OTelAttribute& value);
 
   /**
    * Method to access the span for testing.
@@ -172,12 +220,17 @@ public:
   const ::opentelemetry::proto::trace::v1::Span& spanForTest() const { return span_; }
 
 private:
+  void clearSamplerAttributes();
+
   ::opentelemetry::proto::trace::v1::Span span_;
   const StreamInfo::StreamInfo& stream_info_;
   Tracer& parent_tracer_;
   Envoy::TimeSource& time_source_;
+  absl::flat_hash_set<std::string> sampler_attribute_keys_;
   bool sampled_;
-  const bool use_local_decision_{false};
+  bool use_local_decision_{false};
+  bool parent_context_is_remote_{false};
+  bool preserve_headers_{false};
 };
 
 using TracerPtr = std::unique_ptr<Tracer>;

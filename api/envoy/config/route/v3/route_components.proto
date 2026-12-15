@@ -16,6 +16,7 @@ import "envoy/type/metadata/v3/metadata.proto";
 import "envoy/type/tracing/v3/custom_tag.proto";
 import "envoy/type/v3/percent.proto";
 import "envoy/type/v3/range.proto";
+import "envoy/type/v3/ratelimit_unit.proto";
 
 import "google/protobuf/any.proto";
 import "google/protobuf/duration.proto";
@@ -44,7 +45,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // host header. This allows a single listener to service multiple top level domain path trees. Once
 // a virtual host is selected based on the domain, the routes are processed in order to see which
 // upstream cluster to route to or whether to perform a redirect.
-// [#next-free-field: 26]
+// [#next-free-field: 27]
 message VirtualHost {
   option (udpa.annotations.versioning).previous_message_type = "envoy.api.v2.route.VirtualHost";
 
@@ -112,7 +113,20 @@ message VirtualHost {
 
   // Specifies a set of rate limit configurations that will be applied to the
   // virtual host.
-  repeated RateLimit rate_limits = 6;
+  //
+  // .. attention::
+  //
+  //   This field is deprecated. Please use :ref:`RateLimitPerRoute.rate_limits
+  //   <envoy_v3_api_field_extensions.filters.http.ratelimit.v3.RateLimitPerRoute.rate_limits>` via
+  //   ``typed_per_filter_config`` or the filter level :ref:`RateLimit.rate_limits
+  //   <envoy_v3_api_field_extensions.filters.http.ratelimit.v3.RateLimit.rate_limits>` instead. For
+  //   the local rate limit filter, use :ref:`LocalRateLimit.rate_limits
+  //   <envoy_v3_api_field_extensions.filters.http.local_ratelimit.v3.LocalRateLimit.rate_limits>`.
+  //   The :ref:`stage <envoy_v3_api_field_config.route.v3.RateLimit.stage>` and
+  //   :ref:`disable_key <envoy_v3_api_field_config.route.v3.RateLimit.disable_key>` fields are not
+  //   supported by these replacements.
+  repeated RateLimit rate_limits = 6
+      [deprecated = true, (envoy.annotations.deprecated_at_minor_version) = "3.0"];
 
   // Specifies a list of HTTP headers that should be added to each request
   // handled by this virtual host. Headers specified at this level are applied
@@ -198,11 +212,11 @@ message VirtualHost {
   // independently (e.g., values are not inherited).
   RetryPolicy retry_policy = 16;
 
-  // [#not-implemented-hide:]
   // Specifies the configuration for retry policy extension. Note that setting a route level entry
   // will take precedence over this config and it'll be treated independently (e.g., values are not
   // inherited). :ref:`Retry policy <envoy_v3_api_field_config.route.v3.VirtualHost.retry_policy>` should not be
   // set if this field is used.
+  // [#comment: add [#extension-category: envoy.router.retry_policy] when there are built-in extensions]
   google.protobuf.Any retry_policy_typed_config = 20;
 
   // Indicates the hedge policy for all routes in this virtual host. Note that setting a
@@ -257,6 +271,27 @@ message VirtualHost {
   // For instance, if the metadata is intended for the Router filter,
   // the filter name should be specified as ``envoy.filters.http.router``.
   core.v3.Metadata metadata = 24;
+
+  // After the route matching has resolved a route for incoming request, the route specifiers
+  // are applied to the route to customize or monitor it and the output of the specifiers will be
+  // used as the final route by Envoy for the request. The specifiers here will not modify/affect
+  // the request attributes (e.g., headers, path) directly.
+  //
+  // Specifiers are executed in order, and the output of each is the input of the next. The
+  // specifiers here will run after the ``route_specifiers`` of the resolved
+  // :ref:`route <envoy_v3_api_field_config.route.v3.Route.route_specifiers>`
+  // and before the ``route_specifiers`` of
+  // :ref:`route configuration <envoy_v3_api_field_config.route.v3.RouteConfiguration.route_specifiers>`.
+  //
+  // .. note::
+  //   If the route matching resolves no route, the route specifiers at the route configuration
+  //   and the virtual host levels will still be applied to null. This allows route specifiers to
+  //   optionally generate a valid route even when no route is resolved for the request.
+  //   Similarly, if the route matching resolves a valid route, the route specifiers may drop it
+  //   and return no route. Then Envoy will treat it as route not found and result in 404 response.
+  //
+  // See :ref:`route specifiers <config_http_conn_man_route_specifiers>` for more details.
+  repeated core.v3.TypedExtensionConfig route_specifiers = 26;
 }
 
 // A filter-defined action type.
@@ -280,7 +315,7 @@ message RouteList {
 //
 //   Envoy supports routing on HTTP method via :ref:`header matching
 //   <envoy_v3_api_msg_config.route.v3.HeaderMatcher>`.
-// [#next-free-field: 21]
+// [#next-free-field: 22]
 message Route {
   option (udpa.annotations.versioning).previous_message_type = "envoy.api.v2.route.Route";
 
@@ -419,6 +454,28 @@ message Route {
   // Only one of :ref:`per_request_buffer_limit_bytes <envoy_v3_api_field_config.route.v3.Route.per_request_buffer_limit_bytes>`
   // and ``request_body_buffer_limit`` may be set.
   google.protobuf.UInt64Value request_body_buffer_limit = 20;
+
+  // After the route matching has resolved this route for incoming request, the route specifiers
+  // are applied to the route to customize or monitor it and the output of the specifiers will be
+  // used as the final route by Envoy for the request. The specifiers here will not modify/affect
+  // the request attributes (e.g., headers, path) directly.
+  //
+  // Specifiers are executed in order, and the output of each is the input of the next. The
+  // specifiers here will run first, before the ``route_specifiers`` of
+  // :ref:`virtual host <envoy_v3_api_field_config.route.v3.VirtualHost.route_specifiers>` and
+  // :ref:`route configuration <envoy_v3_api_field_config.route.v3.RouteConfiguration.route_specifiers>`,
+  // so the route that comes out of the last specifier here is the input of the specifiers of
+  // these two levels.
+  //
+  // .. note::
+  //   If the route matching resolves no route, the route specifiers at the route configuration
+  //   and the virtual host levels will still be applied to null. This allows route specifiers to
+  //   optionally generate a valid route even when no route is resolved for the request.
+  //   Similarly, if the route matching resolves a valid route, the route specifiers may drop it
+  //   and return no route. Then Envoy will treat it as route not found and result in 404 response.
+  //
+  // See :ref:`route specifiers <config_http_conn_man_route_specifiers>` for more details.
+  repeated core.v3.TypedExtensionConfig route_specifiers = 21;
 }
 
 // Compared to the :ref:`cluster <envoy_v3_api_field_config.route.v3.RouteAction.cluster>` field that specifies a
@@ -830,8 +887,6 @@ message RouteAction {
   // Configures :ref:`internal redirect <arch_overview_internal_redirects>` behavior.
   // [#next-major-version: remove this definition - it's defined in the InternalRedirectPolicy message.]
   enum InternalRedirectAction {
-    option deprecated = true;
-
     PASS_THROUGH_INTERNAL_REDIRECT = 0;
     HANDLE_INTERNAL_REDIRECT = 1;
   }
@@ -852,7 +907,7 @@ message RouteAction {
   // .. note::
   //
   //   Shadowing doesn't support HTTP CONNECT and upgrades.
-  // [#next-free-field: 9]
+  // [#next-free-field: 12]
   message RequestMirrorPolicy {
     option (udpa.annotations.versioning).previous_message_type =
         "envoy.api.v2.route.RouteAction.RequestMirrorPolicy";
@@ -920,6 +975,49 @@ message RouteAction {
     // is implicitly enabled if this field is set.
     string host_rewrite_literal = 8
         [(validate.rules).string = {well_known_regex: HTTP_HEADER_VALUE strict: false}];
+
+    // The human readable prefix to use when emitting statistics for this mirror policy. The
+    // statistics are rooted at ``mirror.<stat_prefix>.`` and count how many requests were
+    // selected for mirroring, how many mirrors were started, and how each mirror ended. See
+    // :ref:`mirror policy statistics <config_http_filters_router_mirror_stats>`.
+    //
+    // The statistics are emitted in the server's root scope, so policies that use the same
+    // ``stat_prefix`` share the same counters, wherever they are configured. This includes
+    // cluster-level :ref:`request_mirror_policies
+    // <envoy_v3_api_field_extensions.upstreams.http.v3.HttpProtocolOptions.request_mirror_policies>`,
+    // which take precedence over route-level policies.
+    //
+    // If empty, no per policy statistics are emitted.
+    string stat_prefix = 9;
+
+    // Specifies the retry policy of the mirrored requests. The route and virtual host :ref:`retry
+    // policies <envoy_v3_api_field_config.route.v3.RouteAction.retry_policy>` never apply to
+    // mirrored requests. Retry statistics are emitted on the mirror cluster.
+    //
+    // The body of a mirrored request is buffered for retries up to the request buffer limit of the
+    // primary request. Once the limit is exceeded, the mirrored request is sent in full but is no
+    // longer retried. Each mirror with a retry policy buffers its own copy of the body, in addition
+    // to any buffering of the primary request for its own retries or internal redirects.
+    //
+    // .. note::
+    //
+    //   A :ref:`cluster-level retry policy
+    //   <envoy_v3_api_field_extensions.upstreams.http.v3.HttpProtocolOptions.retry_policy>` of the
+    //   mirror cluster takes precedence over this policy, as it does for route-level retry
+    //   policies. Without either, mirrored requests are not retried.
+    RetryPolicy retry_policy = 10;
+
+    // Specifies the timeout of the mirrored requests, including all retries. If not set, the
+    // timeout of the primary request is used. A value of 0 disables the timeout.
+    //
+    // When this timeout or a :ref:`retry_policy
+    // <envoy_v3_api_field_config.route.v3.RouteAction.RequestMirrorPolicy.retry_policy>` is set,
+    // the ``x-envoy-expected-rq-timeout-ms`` and ``x-envoy-upstream-rq-timeout-ms`` headers of the
+    // primary request are not copied to the mirrored requests, so that this timeout, or the
+    // timeout of the primary request, also applies with :ref:`respect_expected_rq_timeout
+    // <envoy_v3_api_field_extensions.filters.http.router.v3.Router.respect_expected_rq_timeout>`
+    // instead of the per try timeout of the primary request.
+    google.protobuf.Duration timeout = 11 [(validate.rules).duration = {gte {}}];
   }
 
   // Specifies the route's hashing policy if the upstream cluster uses a hashing :ref:`load balancer
@@ -1436,11 +1534,11 @@ message RouteAction {
   // (e.g., policies are not merged, the most internal one becomes the enforced policy).
   RetryPolicy retry_policy = 9;
 
-  // [#not-implemented-hide:]
   // Specifies the configuration for retry policy extension. Note that if this is set, it'll take
   // precedence over the virtual host level retry policy entirely (e.g., policies are not merged,
-  // the most internal one becomes the enforced policy). :ref:`Retry policy <envoy_v3_api_field_config.route.v3.VirtualHost.retry_policy>`
+  // the most internal one becomes the enforced policy). :ref:`Retry policy <envoy_v3_api_field_config.route.v3.RouteAction.retry_policy>`
   // should not be set if this field is used.
+  // [#comment: add [#extension-category: envoy.router.retry_policy] when there are built-in extensions]
   google.protobuf.Any retry_policy_typed_config = 33;
 
   // Specify a set of route request mirroring policies.
@@ -1453,7 +1551,20 @@ message RouteAction {
 
   // Specifies a set of rate limit configurations that could be applied to the
   // route.
-  repeated RateLimit rate_limits = 13;
+  //
+  // .. attention::
+  //
+  //   This field is deprecated. Please use :ref:`RateLimitPerRoute.rate_limits
+  //   <envoy_v3_api_field_extensions.filters.http.ratelimit.v3.RateLimitPerRoute.rate_limits>` via
+  //   ``typed_per_filter_config`` or the filter level :ref:`RateLimit.rate_limits
+  //   <envoy_v3_api_field_extensions.filters.http.ratelimit.v3.RateLimit.rate_limits>` instead. For
+  //   the local rate limit filter, use :ref:`LocalRateLimit.rate_limits
+  //   <envoy_v3_api_field_extensions.filters.http.local_ratelimit.v3.LocalRateLimit.rate_limits>`.
+  //   The :ref:`stage <envoy_v3_api_field_config.route.v3.RateLimit.stage>` and
+  //   :ref:`disable_key <envoy_v3_api_field_config.route.v3.RateLimit.disable_key>` fields are not
+  //   supported by these replacements.
+  repeated RateLimit rate_limits = 13
+      [deprecated = true, (envoy.annotations.deprecated_at_minor_version) = "3.0"];
 
   // Specifies if the rate limit filter should include the virtual host rate
   // limits. By default, if the route configured rate limits, the virtual host
@@ -1564,7 +1675,7 @@ message RouteAction {
 }
 
 // HTTP retry :ref:`architecture overview <arch_overview_http_routing_retry>`.
-// [#next-free-field: 14]
+// [#next-free-field: 15]
 message RetryPolicy {
   option (udpa.annotations.versioning).previous_message_type = "envoy.api.v2.route.RetryPolicy";
 
@@ -1788,6 +1899,22 @@ message RetryPolicy {
 
   // HTTP headers which must be present in the request for retries to be attempted.
   repeated HeaderMatcher retriable_request_headers = 10;
+
+  // By default, the target upstream cluster of a retry request is the same as the original request,
+  // and Envoy will not try to refresh it when retrying.
+  // If this field is set to true, Envoy will try to refresh the target upstream cluster when
+  // retrying a request. This is useful when users want to try different upstream cluster for
+  // each retry attempt.
+  //
+  // .. note::
+  //   This currently works when the route cluster specifier support the dynamic refresh,
+  //   e.g. :ref:`matcher cluster specifier
+  //   <envoy_v3_api_msg_extensions.router.cluster_specifiers.matcher.v3.MatcherClusterSpecifier>`,
+  //   :ref:`priority group cluster specifier
+  //   <envoy_v3_api_msg_extensions.router.cluster_specifiers.priority_group.v3.PriorityGroupClusterSpecifier>`
+  //   and :ref:`dynamic modules cluster specifier
+  //   <envoy_v3_api_msg_extensions.router.cluster_specifiers.dynamic_modules.v3.DynamicModuleClusterSpecifier>`.
+  bool refresh_cluster_on_retry = 14;
 }
 
 // HTTP request hedging :ref:`architecture overview <arch_overview_http_routing_hedging>`.
@@ -1826,7 +1953,7 @@ message HedgePolicy {
   bool hedge_on_per_try_timeout = 3;
 }
 
-// [#next-free-field: 10]
+// [#next-free-field: 11]
 message RedirectAction {
   option (udpa.annotations.versioning).previous_message_type = "envoy.api.v2.route.RedirectAction";
 
@@ -1922,6 +2049,21 @@ message RedirectAction {
     //   would do a case-insensitive match and transform path ``/aaa/XxX/bbb`` to
     //   ``/aaa/yyy/bbb``.
     type.matcher.v3.RegexMatchAndSubstitute regex_rewrite = 9;
+
+    // The path portion of the URL will be set to this value and supports
+    // :ref:`substitution format specifiers <config_access_log_format>` and CEL
+    // expressions.
+    //
+    // For example, with the following config:
+    //
+    // .. code-block:: yaml
+    //
+    //   path_rewrite: "/new/%REQ(x-version)%"
+    //
+    // Would redirect to ``/new/v2`` given a request header ``x-version: v2``.
+    // If the substitution produces an empty string the path redirect is ignored
+    // and the original path is preserved.
+    string path_rewrite = 10;
   }
 
   // The HTTP status code to use in the redirect response. The default response
@@ -2392,6 +2534,16 @@ message RateLimit {
 
         // Query :ref:`route entry metadata <envoy_v3_api_field_config.route.v3.Route.metadata>`
         ROUTE_ENTRY = 1;
+
+        // Query :ref:`cluster metadata <envoy_v3_api_field_config.cluster.v3.Cluster.metadata>`
+        CLUSTER_ENTRY = 2;
+
+        // Query :ref:`cluster locality metadata <envoy_v3_api_field_config.endpoint.v3.LbEndpoint.metadata>`
+        // Cluster locality metadata is available after upstream host selection only. To populate descriptors
+        // with cluster locality metadata it needs to be have the
+        // :ref:`apply_on_stream_done field <envoy_v3_api_field_config.route.v3.RateLimit.apply_on_stream_done>`
+        // set to ``true`` or host selection completed before the rate limit filter is executed.
+        CLUSTER_LOCALITY_ENTRY = 3;
       }
 
       // The key to use in the descriptor entry.
@@ -2602,11 +2754,23 @@ message RateLimit {
       type.metadata.v3.MetadataKey metadata_key = 1 [(validate.rules).message = {required: true}];
     }
 
+    // Rate limit to apply to this descriptor.
+    message RateLimitOverride {
+      // The number of requests per unit of time.
+      uint32 requests_per_unit = 1;
+
+      // The unit of time.
+      type.v3.RateLimitUnit unit = 2;
+    }
+
     oneof override_specifier {
       option (validate.required) = true;
 
       // Limit override from dynamic metadata.
       DynamicMetadata dynamic_metadata = 1;
+
+      // Static limit override.
+      RateLimitOverride rate_limit = 2;
     }
   }
 
@@ -2635,6 +2799,11 @@ message RateLimit {
     //
     // One of the ``number`` or ``format`` fields should be set but not both.
     string format = 2 [(validate.rules).string = {prefix: "%" suffix: "%" ignore_empty: true}];
+
+    // If true, the hits addend value will be treated as negative, effectively adding to
+    // the rate limit budget instead of consuming from it. This can be used to refill previously consumed
+    // rate limit tokens.
+    bool is_negative_hits = 3;
   }
 
   // Refers to the stage set in the filter. The rate limit configuration only
@@ -2673,9 +2842,13 @@ message RateLimit {
   // <config_http_filters_rate_limit_rate_limit_override>` for more information.
   //
   // .. note::
-  //   This is not supported if the rate limit action is configured in the ``typed_per_filter_config`` like
-  //   :ref:`VirtualHost.typed_per_filter_config<envoy_v3_api_field_config.route.v3.VirtualHost.typed_per_filter_config>` or
-  //   :ref:`Route.typed_per_filter_config<envoy_v3_api_field_config.route.v3.Route.typed_per_filter_config>`, etc.
+  //   For the global HTTP :ref:`rate limit filter
+  //   <config_http_filters_rate_limit>`, this is supported both at the route/virtual host
+  //   level and when the rate limit configuration is supplied via the filter's
+  //   ``rate_limits`` field or the ``typed_per_filter_config``
+  //   (:ref:`RateLimitPerRoute <envoy_v3_api_msg_extensions.filters.http.ratelimit.v3.RateLimitPerRoute>`).
+  //   This is not supported by the :ref:`local rate limit filter
+  //   <config_http_filters_local_rate_limit>`.
   Override limit = 4;
 
   // An optional hits addend to be appended to the descriptor produced by this rate limit
@@ -2701,7 +2874,11 @@ message RateLimit {
   // requests based on the action with this field set to true. Users should ensure that the rate limit is enforced by the actions
   // applied on the request path, i.e. the ones with this field set to false.
   //
-  // Currently, this is only supported by the HTTP global rate filter.
+  // Supported by HTTP global rate limiting. HTTP local rate limiting supports this only for the
+  // filter's embedded ``rate_limits``, including per-route ``typed_per_filter_config``, and ignores it
+  // for route and virtual-host ``rate_limits``. Local completion charges matching descriptor buckets
+  // in full, overdrawing them by up to one bucket of tokens when the usage exceeds the remaining
+  // budget; the default bucket is consumed only on requests.
   bool apply_on_stream_done = 6;
 
   // Descriptor level X-RateLimit headers options which may override the filter level setting.

@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <memory>
+#include <optional>
 
 #include "envoy/api/io_error.h"
 #include "envoy/api/os_sys_calls_common.h"
@@ -14,7 +15,16 @@
 #include "source/common/buffer/buffer_impl.h"
 
 #include "absl/container/fixed_array.h"
-#include "absl/types/optional.h"
+
+namespace envoy {
+namespace config {
+namespace core {
+namespace v3 {
+class Metadata;
+} // namespace v3
+} // namespace core
+} // namespace config
+} // namespace envoy
 
 namespace Envoy {
 namespace Buffer {
@@ -25,6 +35,10 @@ class Instance;
 namespace Event {
 class Dispatcher;
 } // namespace Event
+
+namespace StreamInfo {
+class FilterState;
+} // namespace StreamInfo
 
 using RawSliceArrays = absl::FixedArray<absl::FixedArray<Buffer::RawSlice>>;
 
@@ -58,6 +72,11 @@ public:
   virtual os_fd_t fdDoNotUse() const PURE;
 
   /**
+   * Requests RST on a subsequent close().
+   */
+  virtual void setAbortiveClose() PURE;
+
+  /**
    * Clean up IoHandle resources
    */
   virtual Api::IoCallUint64Result close() PURE;
@@ -74,6 +93,13 @@ public:
   virtual bool wasConnected() const PURE;
 
   /**
+   * Return true if the peer has fully closed its handle (e.g. close(), not shutdown(SHUT_WR)),
+   * when observable out of band (such as for in-process user-space sockets). OS sockets cannot
+   * distinguish a graceful peer close() from shutdown(SHUT_WR) on the read side and return false.
+   */
+  virtual bool wasPeerFullyClosed() const { return false; }
+
+  /**
    * Read data into given slices.
    * @param max_length supplies the maximum length to read.
    * @param slices points to the output location.
@@ -87,13 +113,13 @@ public:
   /**
    * Read from a io handle directly into buffer.
    * @param buffer supplies the buffer to read into.
-   * @param max_length supplies the maximum length to read. A value of absl::nullopt means to read
+   * @param max_length supplies the maximum length to read. A value of std::nullopt means to read
    *   as much data as possible, within the constraints of available buffer size.
    * @return a IoCallUint64Result with err_ = nullptr and rc_ = the number of bytes
    * read if successful, or err_ = some IoError for failure. If call failed, rc_ shouldn't be used.
    */
   virtual Api::IoCallUint64Result read(Buffer::Instance& buffer,
-                                       absl::optional<uint64_t> max_length) PURE;
+                                       std::optional<uint64_t> max_length) PURE;
 
   /**
    * Write the data in slices out.
@@ -113,6 +139,16 @@ public:
    * shouldn't be used.
    */
   virtual Api::IoCallUint64Result write(Buffer::Instance& buffer) PURE;
+
+  /**
+   * Send data on a connected socket.
+   * @param buffer points to the data to be sent.
+   * @param length is the length of the data to be sent. A zero length is passed to the underlying
+   * socket operation and is not treated as a no-op.
+   * @return a Api::IoCallUint64Result with err_ = an Api::IoError instance or
+   * err_ = nullptr and rc_ = the bytes written for success.
+   */
+  virtual Api::IoCallUint64Result send(const void* buffer, size_t length) PURE;
 
   /**
    * Send a message to the address.
@@ -173,8 +209,8 @@ public:
 
   // Struct representation of QuicProtocolOptions::SaveCmsgConfig config proto.
   struct UdpSaveCmsgConfig {
-    absl::optional<uint32_t> level;
-    absl::optional<uint32_t> type;
+    std::optional<uint32_t> level;
+    std::optional<uint32_t> type;
     uint32_t expected_size = 0;
 
     bool hasConfig() const { return (level.has_value() && type.has_value()); }
@@ -291,7 +327,7 @@ public:
   /**
    * @return the domain used by underlying socket (see man 2 socket)
    */
-  virtual absl::optional<int> domain() PURE;
+  virtual std::optional<int> domain() PURE;
 
   /**
    * Get local address (ip:port pair)
@@ -343,16 +379,25 @@ public:
   virtual void resetFileEvents() PURE;
 
   /**
+   * Notify a running, bound TCP listener's handle on its worker thread that the whole listener
+   * started draining, before accepted connections are notified. Handles can stop initiating
+   * connections while accepted connections complete their drain. Datagram, internal, unbound and
+   * already-stopped listeners do not receive this hook. Temporary disabling and individual
+   * filter-chain drains do not invoke it either.
+   */
+  virtual void onListenerDrain() {}
+
+  /**
    * Shut down part of a full-duplex connection (see man 2 shutdown)
    */
   virtual Api::SysCallIntResult shutdown(int how) PURE;
 
   /**
-   *  @return absl::optional<std::chrono::milliseconds> An optional of the most recent round-trip
+   *  @return std::optional<std::chrono::milliseconds> An optional of the most recent round-trip
    *  time of the connection. If the platform does not support this, then an empty optional is
    *  returned.
    */
-  virtual absl::optional<std::chrono::milliseconds> lastRoundTripTime() PURE;
+  virtual std::optional<std::chrono::milliseconds> lastRoundTripTime() PURE;
 
   /**
    * @return the current congestion window in bytes, or unset if not available or not
@@ -360,12 +405,24 @@ public:
    * @note some congestion controller's cwnd is measured in number of packets, in that case the
    * return value is cwnd(in packets) times the connection's MSS.
    */
-  virtual absl::optional<uint64_t> congestionWindowInBytes() const PURE;
+  virtual std::optional<uint64_t> congestionWindowInBytes() const PURE;
 
   /**
-   * @return the interface name for the socket, if the OS supports it. Otherwise, absl::nullopt.
+   * @return the interface name for the socket, if the OS supports it. Otherwise, std::nullopt.
    */
-  virtual absl::optional<std::string> interfaceName() PURE;
+  virtual std::optional<std::string> interfaceName() PURE;
+
+  /**
+   * Merge connection-scoped state from this IoHandle into the accepted socket's stream info,
+   * before listener filters and filter chain matching run. Datagram listeners never call it. It
+   * runs on the thread that holds the socket after any balancing by that listener. An original
+   * destination hand-off can call it again with a fresh stream info, possibly on another worker,
+   * so a handle accepted where a hand-off can happen must keep its state rather than consume it.
+   * @param metadata dynamic metadata to merge into.
+   * @param filter_state filter state to populate.
+   */
+  virtual void mergeStateInto(envoy::config::core::v3::Metadata& /*metadata*/,
+                              StreamInfo::FilterState& /*filter_state*/) {}
 };
 
 using IoHandlePtr = std::unique_ptr<IoHandle>;

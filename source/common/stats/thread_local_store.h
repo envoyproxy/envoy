@@ -19,6 +19,7 @@
 #include "source/common/stats/null_gauge.h"
 #include "source/common/stats/null_text_readout.h"
 #include "source/common/stats/symbol_table.h"
+#include "source/common/stats/tag_utility.h"
 #include "source/common/stats/utility.h"
 
 #include "absl/container/flat_hash_map.h"
@@ -35,8 +36,8 @@ namespace Stats {
 class ThreadLocalHistogramImpl : public HistogramImplHelper {
 public:
   ThreadLocalHistogramImpl(StatName name, Histogram::Unit unit, StatName tag_extracted_name,
-                           const StatNameTagVector& stat_name_tags, SymbolTable& symbol_table,
-                           absl::optional<uint32_t> bins);
+                           StatNameTagSpan stat_name_tags, SymbolTable& symbol_table,
+                           std::optional<uint32_t> bins);
   ~ThreadLocalHistogramImpl() override;
 
   void merge(histogram_t* target);
@@ -85,8 +86,8 @@ class ThreadLocalStoreImpl;
 class ParentHistogramImpl : public MetricImpl<ParentHistogram> {
 public:
   ParentHistogramImpl(StatName name, Histogram::Unit unit, ThreadLocalStoreImpl& parent,
-                      StatName tag_extracted_name, const StatNameTagVector& stat_name_tags,
-                      ConstSupportedBuckets& supported_buckets, absl::optional<uint32_t> bins,
+                      StatName tag_extracted_name, StatNameTagSpan stat_name_tags,
+                      ConstSupportedBuckets& supported_buckets, std::optional<uint32_t> bins,
                       uint64_t id);
   ~ParentHistogramImpl() override;
 
@@ -127,12 +128,12 @@ public:
   // RefcountInterface
   void incRefCount() override;
   bool decRefCount() override;
-  uint32_t use_count() const override { return ref_count_; }
+  uint32_t use_count() const override { return ref_count_.load(std::memory_order_relaxed); }
 
   // Indicates that the ThreadLocalStore is shutting down, so no need to clear its histogram_set_.
   void setShuttingDown(bool shutting_down) { shutting_down_ = shutting_down; }
   bool shuttingDown() const { return shutting_down_; }
-  absl::optional<uint32_t> bins() const { return bins_; }
+  std::optional<uint32_t> bins() const { return bins_; }
 
 private:
   bool usedLockHeld() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(merge_lock_);
@@ -140,7 +141,7 @@ private:
   detailedlBucketsHelper(const histogram_t& histogram) const;
 
   const Histogram::Unit unit_;
-  const absl::optional<uint32_t> bins_;
+  const std::optional<uint32_t> bins_;
   ThreadLocalStoreImpl& thread_local_store_;
   histogram_t* interval_histogram_;
   histogram_t* cumulative_histogram_;
@@ -165,8 +166,9 @@ public:
   static const char DeleteScopeSync[];
   static const char IterateScopeSync[];
   static const char MainDispatcherCleanupSync[];
+  static const char ShutdownThreadingSync[];
 
-  ThreadLocalStoreImpl(Allocator& alloc);
+  explicit ThreadLocalStoreImpl(Allocator& alloc);
   ~ThreadLocalStoreImpl() override;
   // Stats::Store
   NullCounterImpl& nullCounter() override { return null_counter_; }
@@ -193,6 +195,7 @@ public:
   void forEachScope(SizeFn f_size, StatFn<const Scope> f_stat) const override;
 
   void evictUnused() override;
+  uint64_t evictionGeneration() const override;
 
   // Stats::StoreRoot
   void addSink(Sink& sink) override { timer_sinks_.push_back(sink); }
@@ -201,6 +204,15 @@ public:
   }
   void setStatsMatcher(StatsMatcherPtr&& stats_matcher) override;
   void setHistogramSettings(HistogramSettingsConstPtr&& histogram_settings) override;
+  // Enables/disables the explicit-tags logic store-wide. This should be called before
+  // any scope that with non-empty prefix is created.
+  void setUseExplicitTags(bool use_explicit_tags) override {
+    ASSERT_IS_MAIN_OR_TEST_THREAD();
+    use_explicit_tags_ = use_explicit_tags;
+  }
+  // Whether the store is using the explicit-tags logic. Exposed primarily so tests can verify the
+  // value selected during server initialization.
+  bool useExplicitTags() const { return use_explicit_tags_; }
   void initializeThreading(Event::Dispatcher& main_thread_dispatcher,
                            ThreadLocal::Instance& tls) override;
   void shutdownThreading() override;
@@ -234,7 +246,7 @@ public:
   void extractAndAppendTags(StatName name, StatNamePool& pool, StatNameTagVector& tags) override;
   void extractAndAppendTags(absl::string_view name, StatNamePool& pool,
                             StatNameTagVector& tags) override;
-  const TagVector& fixedTags() override { return tag_producer_->fixedTags(); };
+  const TagVector& fixedTags() const override { return tag_producer_->fixedTags(); }
 
   void ensureOverflowStats(const ScopeStatsLimitSettings& limits);
 
@@ -292,24 +304,48 @@ private:
     ScopeImpl(ThreadLocalStoreImpl& parent, StatName prefix, bool evictable,
               const ScopeStatsLimitSettings& limits = {},
               StatsMatcherSharedPtr scope_matcher = nullptr);
+    // Explicit-tags constructor. Used when the store is in explicit-tags mode
+    // (use_explicit_tags_ == true).
+    ScopeImpl(StatName base_name, StatNameTagSpan name_tags, StatName tagged_name,
+              ThreadLocalStoreImpl& parent, bool evictable,
+              const ScopeStatsLimitSettings& limits = {},
+              StatsMatcherSharedPtr scope_matcher = nullptr);
     ~ScopeImpl() override;
 
+    void setCleanupCallback(std::function<void()> callback) override {
+      cleanup_callback_ = std::move(callback);
+    }
+
     // Stats::Scope
-    Counter& counterFromStatNameWithTags(const StatName& name,
-                                         StatNameTagVectorOptConstRef tags) override;
-    Gauge& gaugeFromStatNameWithTags(const StatName& name, StatNameTagVectorOptConstRef tags,
-                                     Gauge::ImportMode import_mode) override;
-    Histogram& histogramFromStatNameWithTags(const StatName& name,
-                                             StatNameTagVectorOptConstRef tags,
-                                             Histogram::Unit unit) override;
-    TextReadout& textReadoutFromStatNameWithTags(const StatName& name,
-                                                 StatNameTagVectorOptConstRef tags) override;
-    ScopeSharedPtr createScope(const std::string& name, bool evictable = false,
-                               const ScopeStatsLimitSettings& limits = {},
-                               StatsMatcherSharedPtr matcher = nullptr) override;
-    ScopeSharedPtr scopeFromStatName(StatName name, bool evictable = false,
-                                     const ScopeStatsLimitSettings& limits = {},
-                                     StatsMatcherSharedPtr matcher = nullptr) override;
+    // The legacy scope ignores name_tags/tagged_name: it joins parent's prefix + base_name as
+    // before.
+    Counter& counterFromTaggedName(StatName base_name, std::optional<StatNameTagSpan> name_tags,
+                                   StatName tagged_name) override;
+    Gauge& gaugeFromTaggedName(StatName base_name, std::optional<StatNameTagSpan> name_tags,
+                               StatName tagged_name, Gauge::ImportMode import_mode) override;
+    Histogram& histogramFromTaggedName(StatName base_name, std::optional<StatNameTagSpan> name_tags,
+                                       StatName tagged_name, Histogram::Unit unit) override;
+    TextReadout& textReadoutFromTaggedName(StatName base_name,
+                                           std::optional<StatNameTagSpan> name_tags,
+                                           StatName tagged_name) override;
+    // Unlike counterFromTaggedName/gaugeFromTaggedName, these honor the caller-supplied
+    // tag-extracted name and tags even on the legacy scope: hot restart stat merging supplies
+    // fully-resolved components recovered from the parent process, so no prefix/tag composition
+    // or re-derivation from the name is needed (or wanted).
+    Counter& counterFromMergedStatName(StatName tagged_name, StatName base_name,
+                                       std::optional<StatNameTagSpan> tags) override;
+    Gauge& gaugeFromMergedStatName(StatName tagged_name, StatName base_name,
+                                   std::optional<StatNameTagSpan> tags,
+                                   Gauge::ImportMode import_mode) override;
+    ScopeSharedPtr createScopeWithTaggedName(absl::string_view base_name,
+                                             TagStringViewSpan name_tags,
+                                             absl::string_view tagged_name, bool evictable,
+                                             const ScopeStatsLimitSettings& limits,
+                                             StatsMatcherSharedPtr matcher) override;
+    ScopeSharedPtr scopeFromTaggedName(StatName base_name, StatNameTagSpan name_tags,
+                                       StatName tagged_name, bool evictable,
+                                       const ScopeStatsLimitSettings& limits,
+                                       StatsMatcherSharedPtr matcher) override;
     const SymbolTable& constSymbolTable() const final { return parent_.constSymbolTable(); }
     SymbolTable& symbolTable() final { return parent_.symbolTable(); }
 
@@ -330,6 +366,13 @@ private:
       StatNameManagedStorage storage(name, symbolTable());
       return textReadoutFromStatName(storage.statName());
     }
+
+    Counter& getOrCreateCounterBase(const TagUtility::TagStatNameJoiner& joiner);
+    Gauge& getOrCreateGaugeBase(const TagUtility::TagStatNameJoiner& joiner,
+                                Gauge::ImportMode import_mode);
+    Histogram& getOrCreateHistogramBase(const TagUtility::TagStatNameJoiner& joiner,
+                                        Histogram::Unit unit);
+    TextReadout& getOrCreateTextReadoutBase(const TagUtility::TagStatNameJoiner& joiner);
 
     template <class StatMap, class StatFn> bool iterHelper(StatFn fn, const StatMap& map) const {
       for (auto& iter : map) {
@@ -387,32 +430,32 @@ private:
 
     template <class StatType>
     using MakeStatFn = std::function<RefcountPtr<StatType>(
-        Allocator&, StatName name, StatName tag_extracted_name, const StatNameTagVector& tags)>;
+        Allocator&, StatName name, StatName tag_extracted_name, StatNameTagSpan tags)>;
 
     /**
-     * Makes a stat either by looking it up in the central cache,
-     * generating it from the parent allocator, or as a last
-     * result, creating it with the heap allocator.
+     * Makes a stat by looking it up in the TLS or central cache, reusing one from the parent
+     * allocator, or creating it. Without explicit tags, extraction and make_stat are skipped
+     * when the allocator already has the full name.
      *
-     * @param full_stat_name the full name of the stat with appended tags.
-     * @param name_no_tags the full name of the stat (not tag extracted) without appended tags.
-     * @param stat_name_tags the tags provided at creation time. If empty, tag extraction occurs.
+     * @param joiner the joined names of the stat. Its full name with appended tags is the cache
+     *     key; its tag-extracted name and optional explicit tags are read only to create the stat.
+     *     A present but empty tag span is explicit; extraction occurs only when the tags are
+     *     absent and the allocator lacks the full name.
      * @param central_cache_map a map from name to the desired object in the central cache.
-     * @param make_stat a function to generate the stat object, called if it's not in cache.
+     * @param make_stat a function to obtain the stat on a cache miss when tags are explicit
+     *     or the allocator lookup misses.
      * @param tls_ref possibly null reference to a cache entry for this stat, which will be
      *     used if non-empty, or filled in if empty (and non-null).
      */
     template <class StatType>
-    StatType& safeMakeStat(StatName full_stat_name, StatName name_no_tags,
-                           const absl::optional<StatNameTagVector>& stat_name_tags,
+    StatType& safeMakeStat(const TagUtility::TagStatNameJoiner& joiner,
                            StatNameHashMap<RefcountPtr<StatType>>& central_cache_map,
                            StatsMatcher::FastResult fast_reject_result,
                            StatNameStorageSet& central_rejected_stats,
                            MakeStatFn<StatType> make_stat, StatRefMap<StatType>* tls_cache,
                            StatNameHashSet* tls_rejected_stats, StatType& null_stat);
 
-    template <class StatType>
-    using StatTypeOptConstRef = absl::optional<std::reference_wrapper<const StatType>>;
+    template <class StatType> using StatTypeOptConstRef = OptRef<const StatType>;
 
     /**
      * Looks up an existing stat, populating the local cache if necessary. Does
@@ -429,13 +472,13 @@ private:
                      StatNameHashMap<RefcountPtr<StatType>>& central_cache_map) const {
       auto iter = central_cache_map.find(name);
       if (iter == central_cache_map.end()) {
-        return absl::nullopt;
+        return std::nullopt;
       }
 
-      return std::cref(*iter->second);
+      return *iter->second;
     }
 
-    StatName prefix() const override { return prefix_.statName(); }
+    StatName prefix() const override { return prefix_; }
 
     // Returns the central cache, asserting that the parent lock is held.
     //
@@ -471,6 +514,13 @@ private:
       return effectiveMatcher().fastRejects(name);
     }
 
+    // Whether this scope uses the explicit-tags logic (propagating scope-level tags) or the legacy
+    // logic (which drops scope-level tag metadata). This mirrors the store-level flag, which is the
+    // single source of truth. Note that prefix_tags_ may still be null when this is true: a
+    // scope created in legacy mode before setUseExplicitTags() enabled the flag has no
+    // prefix_tags_.
+    bool useExplicitTags() const { return parent_.use_explicit_tags_; }
+
     const uint64_t scope_id_;
     ThreadLocalStoreImpl& parent_;
     const bool evictable_{};
@@ -478,12 +528,18 @@ private:
     const ScopeStatsLimitSettings limits_;
     StatsMatcherSharedPtr scope_matcher_;
 
-  private:
-    StatNameStorage prefix_;
+    StatNameList prefix_list_;
+    StatName prefix_;
+    StatName base_prefix_;
+    std::vector<StatNameTag> prefix_tags_;
+
     mutable CentralCacheEntrySharedPtr central_cache_ ABSL_GUARDED_BY(parent_.lock_);
+    std::function<void()> cleanup_callback_;
   };
 
   struct TlsCache : public ThreadLocal::ThreadLocalObject {
+    uint64_t eviction_generation_{0};
+
     TlsCacheEntry& insertScope(uint64_t scope_id);
     void eraseScopes(const std::vector<uint64_t>& scope_ids, std::vector<TlsCacheEntry>& tls_cache_entries);
     void eraseHistograms(const std::vector<uint64_t>& histograms);
@@ -588,6 +644,12 @@ private:
   uint64_t next_histogram_id_ ABSL_GUARDED_BY(hist_mutex_) = 0;
 
   StatNameSetPtr well_known_tags_;
+  // When true, scopes use the explicit-tags logic (ScopeImpl::useExplicitTags()), enabling the
+  // explicit-tags Scope APIs that propagate scope-level tags. When false, the legacy logic is used.
+  // Set once via setUseExplicitTags() during single-threaded startup (see the setter's contract);
+  // the root scope is always created explicit-tag-capable so this can be enabled without recreating
+  // it.
+  bool use_explicit_tags_ = false;
 
   mutable Thread::MutexBasicLockable hist_mutex_;
   StatSet<ParentHistogramImpl> histogram_set_ ABSL_GUARDED_BY(hist_mutex_);

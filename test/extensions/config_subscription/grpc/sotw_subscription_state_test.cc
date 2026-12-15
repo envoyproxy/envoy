@@ -6,9 +6,10 @@
 #include "source/common/stats/isolated_store_impl.h"
 #include "source/extensions/config_subscription/grpc/xds_mux/sotw_subscription_state.h"
 
+#include "test/common/stats/stat_test_utility.h"
 #include "test/mocks/config/mocks.h"
 #include "test/mocks/event/mocks.h"
-#include "test/mocks/local_info/mocks.h"
+#include "test/test_common/enum_test_utils.h"
 #include "test/test_common/simulated_time_system.h"
 
 #include "absl/container/flat_hash_set.h"
@@ -39,13 +40,14 @@ public:
 
   void onResourceLoadFailed(const Config::XdsSourceId& /*source_id*/,
                             const std::string& resource_name,
-                            const absl::optional<EnvoyException>& /*exception*/) override {
+                            const std::optional<EnvoyException>& /*exception*/) override {
     failed_resource_names_.push_back(resource_name);
   }
 
   std::vector<envoy::service::discovery::v3::Resource>
   getResources(const Config::XdsSourceId& /*source_id*/,
                const absl::flat_hash_set<std::string>& resource_names) const override {
+    requested_names_ = resource_names;
     if (throws_ex_) {
       throw EnvoyException("intended exception thrown");
     }
@@ -69,11 +71,11 @@ public:
         // If the bad resource is requested, set an invalid enum value (1000) for the Policy's
         // drop percentage denominator.
         cla.mutable_policy()->add_drop_overloads()->mutable_drop_percentage()->set_denominator(
-            static_cast<envoy::type::v3::FractionalPercent_DenominatorType>(1000));
+            uncheckedEnumCastForTest<envoy::type::v3::FractionalPercent_DenominatorType>(1000));
       }
 
       envoy::service::discovery::v3::Resource resource;
-      resource.mutable_resource()->PackFrom(cla);
+      std::ignore = resource.mutable_resource()->PackFrom(cla);
       resource.set_name(cla.cluster_name());
       resource.set_version(RESOURCE_VERSION);
       resources.emplace_back(std::move(resource));
@@ -85,23 +87,34 @@ public:
 
   void setThrowsException() { throws_ex_ = true; }
 
+  const absl::flat_hash_set<std::string>& requestedNames() const { return requested_names_; }
+
 private:
+  mutable absl::flat_hash_set<std::string> requested_names_;
   std::vector<std::string> failed_resource_names_;
   bool throws_ex_{false};
 };
 
 class SotwSubscriptionStateTest : public testing::Test {
 protected:
-  SotwSubscriptionStateTest()
+  SotwSubscriptionStateTest(bool explicit_wildcard_interest = false)
       : resource_decoder_(
             std::make_shared<TestUtility::TestOpaqueResourceDecoderImpl<
                 envoy::config::endpoint::v3::ClusterLoadAssignment>>("cluster_name")) {
-    ttl_timer_ = new Event::MockTimer(&dispatcher_);
     xds_resources_delegate_ = std::make_unique<TestXdsResourcesDelegate>();
+    explicit_wildcard_interest_ = explicit_wildcard_interest;
+    makeState(/*reuse_unchanged_resources=*/false);
+  }
+
+  // Replaces state_ with one subscribed to name1..name3 that reuses unchanged decodes or not.
+  void makeState(bool reuse_unchanged_resources) {
+    state_.reset();
+    ttl_timer_ = new Event::MockTimer(&dispatcher_);
     state_ = std::make_unique<XdsMux::SotwSubscriptionState>(
         Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>(), callbacks_,
         dispatcher_, resource_decoder_, /*xds_config_tracker=*/XdsConfigTrackerOptRef(),
-        *xds_resources_delegate_, /*target_xds_authority=*/"some_random_xds_server");
+        *xds_resources_delegate_, /*target_xds_authority=*/"some_random_xds_server",
+        explicit_wildcard_interest_, reuse_unchanged_resources ? &cache_stats_ : nullptr);
     state_->updateSubscriptionInterest({"name1", "name2", "name3"}, {});
     auto cur_request = getNextDiscoveryRequestAckless();
     EXPECT_THAT(cur_request->resource_names(), UnorderedElementsAre("name1", "name2", "name3"));
@@ -124,7 +137,7 @@ protected:
   resourceWithTtl(std::chrono::milliseconds ttl,
                   const envoy::config::endpoint::v3::ClusterLoadAssignment& cla) {
     envoy::service::discovery::v3::Resource resource;
-    resource.mutable_resource()->PackFrom(cla);
+    std::ignore = resource.mutable_resource()->PackFrom(cla);
     resource.mutable_ttl()->CopyFrom(Protobuf::util::TimeUtil::MillisecondsToDuration(ttl.count()));
     resource.set_name(cla.cluster_name());
     return resource;
@@ -144,10 +157,18 @@ protected:
     response.set_nonce(nonce);
     response.set_type_url(Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>());
     for (const auto& resource_name : resource_names) {
-      response.add_resources()->PackFrom(resource(resource_name));
+      std::ignore = response.add_resources()->PackFrom(resource(resource_name));
     }
     EXPECT_CALL(callbacks_,
-                onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), version_info));
+                onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), version_info))
+        .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+          for (size_t i = 0; i < resources.size(); ++i) {
+            EXPECT_NE(resources[i]->resource().GetArena(), nullptr);
+            if (i > 0) {
+              EXPECT_EQ(resources[i]->resource().GetArena(), resources[0]->resource().GetArena());
+            }
+          }
+        });
     return state_->handleResponse(response);
   }
 
@@ -159,7 +180,7 @@ protected:
     response.set_version_info(version_info);
     response.set_nonce(nonce);
     response.set_type_url(Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>());
-    response.add_resources()->PackFrom(resource);
+    std::ignore = response.add_resources()->PackFrom(resource);
     EXPECT_CALL(callbacks_,
                 onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), version_info));
     return state_->handleResponse(response);
@@ -176,13 +197,27 @@ protected:
 
   void throwExceptionInDelegate() { xds_resources_delegate_->setThrowsException(); }
 
+  uint64_t reuseHits() { return store_.counter("control_plane.resource_reuse_hit").value(); }
+  uint64_t reuseMisses() { return store_.counter("control_plane.resource_reuse_miss").value(); }
+
+  Stats::TestUtil::TestStore store_;
+  const DecodedResourceCacheStats cache_stats_{
+      DecodedResourceCache::generateStats(*store_.rootScope())};
   NiceMock<MockUntypedConfigUpdateCallbacks> callbacks_;
   OpaqueResourceDecoderSharedPtr resource_decoder_;
   NiceMock<Event::MockDispatcher> dispatcher_;
   Event::MockTimer* ttl_timer_;
   std::unique_ptr<TestXdsResourcesDelegate> xds_resources_delegate_;
+  bool explicit_wildcard_interest_{false};
   // We start out interested in three resources: name1, name2, and name3.
   std::unique_ptr<XdsMux::SotwSubscriptionState> state_;
+};
+
+// The owner passes a subscription to every resource as "*", as the unified mux does.
+class ExplicitWildcardSotwSubscriptionStateTest : public SotwSubscriptionStateTest {
+protected:
+  ExplicitWildcardSotwSubscriptionStateTest()
+      : SotwSubscriptionStateTest(/*explicit_wildcard_interest=*/true) {}
 };
 
 // Basic gaining/losing interest in resources should lead to changes in subscriptions.
@@ -408,6 +443,50 @@ TEST_F(SotwSubscriptionStateTest, HandleEstablishmentFailureWithWildcardResource
   EXPECT_TRUE(next_request->response_nonce().empty());
 }
 
+TEST_F(ExplicitWildcardSotwSubscriptionStateTest, WildcardIsTrackedButNeverSent) {
+  // Adding or dropping only the wildcard doesn't change the request.
+  state_->updateSubscriptionInterest({"*"}, {});
+  EXPECT_FALSE(state_->subscriptionUpdatePending());
+  state_->updateSubscriptionInterest({"name4"}, {});
+  EXPECT_THAT(getNextDiscoveryRequestAckless()->resource_names(),
+              UnorderedElementsAre("name1", "name2", "name3", "name4"));
+  state_->updateSubscriptionInterest({}, {"name1", "name2", "name3", "name4"});
+  EXPECT_TRUE(getNextDiscoveryRequestAckless()->resource_names().empty());
+  state_->updateSubscriptionInterest({}, {"*"});
+  EXPECT_FALSE(state_->subscriptionUpdatePending());
+
+  state_->markStreamFresh(true);
+  EXPECT_TRUE(getNextDiscoveryRequestAckless()->resource_names().empty());
+}
+
+TEST_F(ExplicitWildcardSotwSubscriptionStateTest,
+       HandleEstablishmentFailureAsksDelegateForSentNames) {
+  state_->updateSubscriptionInterest({"*"}, {});
+  EXPECT_CALL(callbacks_, onConfigUpdateFailed(_, _));
+  EXPECT_CALL(callbacks_,
+              onConfigUpdate(testing::Matcher<const std::vector<DecodedResourcePtr>&>(SizeIs(3)),
+                             std::string(RESOURCE_VERSION)));
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  state_->handleEstablishmentFailure();
+  EXPECT_THAT(xds_resources_delegate_->requestedNames(),
+              UnorderedElementsAre("name1", "name2", "name3"));
+  // All the sent names were found, so the next request carries their version.
+  EXPECT_EQ(getNextDiscoveryRequestAckless()->version_info(), RESOURCE_VERSION);
+}
+
+TEST_F(ExplicitWildcardSotwSubscriptionStateTest,
+       HandleEstablishmentFailureWithOnlyWildcardAsksDelegateForEverything) {
+  state_->updateSubscriptionInterest({"*"}, {"name1", "name2", "name3"});
+  EXPECT_CALL(callbacks_, onConfigUpdateFailed(_, _));
+  EXPECT_CALL(callbacks_,
+              onConfigUpdate(testing::Matcher<const std::vector<DecodedResourcePtr>&>(SizeIs(3)),
+                             std::string(RESOURCE_VERSION)));
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  state_->handleEstablishmentFailure();
+  EXPECT_TRUE(xds_resources_delegate_->requestedNames().empty());
+  EXPECT_EQ(getNextDiscoveryRequestAckless()->version_info(), RESOURCE_VERSION);
+}
+
 TEST_F(SotwSubscriptionStateTest, ResourceTTL) {
   Event::SimulatedTimeSystem time_system;
   time_system.setSystemTime(std::chrono::milliseconds(0));
@@ -456,18 +535,135 @@ TEST_F(SotwSubscriptionStateTest, TypeUrlMismatch) {
   response.set_version_info("version1");
   response.set_nonce("nonce1");
   response.set_type_url("badtypeurl");
-  response.add_resources()->PackFrom(resource("resource"));
+  std::ignore = response.add_resources()->PackFrom(resource("resource"));
   EXPECT_CALL(callbacks_,
               onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason::UpdateRejected, _))
-      .WillOnce(Invoke([](Envoy::Config::ConfigUpdateFailureReason, const EnvoyException* e) {
+      .WillOnce([](Envoy::Config::ConfigUpdateFailureReason, const EnvoyException* e) {
         EXPECT_TRUE(IsSubstring(
             "", "",
             "type URL type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment embedded "
             "in an individual Any does not match the message-wide type URL badtypeurl",
             e->what()));
-      }));
+      });
   EXPECT_CALL(*ttl_timer_, disableTimer());
   state_->handleResponse(response);
+}
+
+// With reuse_unchanged_resources set, identical bytes in the next response reuse the previous
+// decode; changed bytes are decoded again and resources dropped from a response are forgotten.
+TEST_F(SotwSubscriptionStateTest, SkipsDecodeOfUnchangedResources) {
+  makeState(/*reuse_unchanged_resources=*/true);
+  EXPECT_CALL(*ttl_timer_, disableTimer()).Times(testing::AnyNumber());
+  auto deliver = [&](const std::vector<std::string>& names, const std::string& version) {
+    envoy::service::discovery::v3::DiscoveryResponse response;
+    response.set_version_info(version);
+    response.set_nonce(version);
+    response.set_type_url(Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>());
+    for (const auto& name : names) {
+      std::ignore = response.add_resources()->PackFrom(resource(name));
+    }
+    EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), version))
+        .WillOnce([&names, &version](const std::vector<DecodedResourcePtr>& resources,
+                                     const std::string&) {
+          ASSERT_EQ(names.size(), resources.size());
+          for (size_t i = 0; i < names.size(); ++i) {
+            EXPECT_EQ(version, resources[i]->version());
+            EXPECT_EQ(names[i], resources[i]->name());
+          }
+        });
+    state_->handleResponse(response);
+  };
+
+  deliver({"name1", "name2"}, "v1");
+  EXPECT_EQ(0, reuseHits());
+  EXPECT_EQ(2, reuseMisses());
+  // Same bytes: both decodes are reused, with the new version.
+  deliver({"name1", "name2"}, "v2");
+  EXPECT_EQ(2, reuseHits());
+  EXPECT_EQ(2, reuseMisses());
+  // name2 leaves the response, so it is forgotten and decoded afresh when it comes back.
+  deliver({"name1"}, "v3");
+  deliver({"name1", "name2"}, "v4");
+  EXPECT_EQ(4, reuseHits());
+  EXPECT_EQ(3, reuseMisses());
+}
+
+// A rejected response, whether it fails to decode or the watch rejects it, does not become the
+// reference, so a resource first seen in it is decoded again.
+TEST_F(SotwSubscriptionStateTest, RejectedResponseKeepsThePreviousReference) {
+  makeState(/*reuse_unchanged_resources=*/true);
+  EXPECT_CALL(*ttl_timer_, disableTimer()).Times(testing::AnyNumber());
+  auto response = [this](const std::vector<std::string>& names, const std::string& version,
+                         bool bad_resource) {
+    envoy::service::discovery::v3::DiscoveryResponse response;
+    response.set_version_info(version);
+    response.set_nonce(version);
+    response.set_type_url(Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>());
+    for (const auto& name : names) {
+      std::ignore = response.add_resources()->PackFrom(resource(name));
+    }
+    if (bad_resource) {
+      response.add_resources()->set_type_url("type.googleapis.com/bad.Type");
+    }
+    return response;
+  };
+
+  auto accepted = response({"name1"}, "v1", false);
+  state_->handleResponse(accepted);
+  EXPECT_CALL(callbacks_, onConfigUpdateFailed(_, _)).Times(2);
+  // name2 decodes before the bad resource rejects the response.
+  auto bad_decode = response({"name1", "name2"}, "v2", true);
+  state_->handleResponse(bad_decode);
+  EXPECT_EQ(2, reuseMisses());
+  // The watch rejects this one.
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), _))
+      .Times(testing::AnyNumber());
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v3"))
+      .WillOnce(Throw(EnvoyException("rejected")));
+  auto rejected = response({"name1", "name2"}, "v3", false);
+  state_->handleResponse(rejected);
+  EXPECT_EQ(3, reuseMisses());
+
+  // Only name1 from the accepted response is reused.
+  auto next = response({"name1", "name2"}, "v4", false);
+  state_->handleResponse(next);
+  EXPECT_EQ(3, reuseHits());
+  EXPECT_EQ(4, reuseMisses());
+}
+
+TEST_F(SotwSubscriptionStateTest, WatchUpdateErrorNacksWithoutNotifyingAllWatches) {
+  envoy::service::discovery::v3::DiscoveryResponse response;
+  response.set_version_info("version1");
+  response.set_nonce("nonce1");
+  response.set_type_url(Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>());
+  EXPECT_TRUE(response.add_resources()->PackFrom(resource("name1")));
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), _))
+      .WillOnce(Throw(WatchUpdateException("name1: bad, name2: worse")));
+  // The WatchMap has already notified the failing watches.
+  EXPECT_CALL(callbacks_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  UpdateAck ack = state_->handleResponse(response);
+  EXPECT_EQ("nonce1", ack.nonce_);
+  EXPECT_EQ(Grpc::Status::WellKnownGrpcStatus::Internal, ack.error_detail_.code());
+  EXPECT_EQ("name1: bad, name2: worse", ack.error_detail_.message());
+  // The NACKed version must not become the last good version.
+  EXPECT_EQ("", getNextDiscoveryRequestAckless()->version_info());
+}
+
+TEST_F(SotwSubscriptionStateTest, ResponseErrorNacksAndNotifiesAllWatches) {
+  envoy::service::discovery::v3::DiscoveryResponse response;
+  response.set_version_info("version1");
+  response.set_nonce("nonce1");
+  response.set_type_url(Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>());
+  EXPECT_TRUE(response.add_resources()->PackFrom(resource("name1")));
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), _))
+      .WillOnce(Throw(EnvoyException("validator failed")));
+  EXPECT_CALL(callbacks_,
+              onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason::UpdateRejected, _));
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  UpdateAck ack = state_->handleResponse(response);
+  EXPECT_EQ(Grpc::Status::WellKnownGrpcStatus::Internal, ack.error_detail_.code());
+  EXPECT_EQ("validator failed", ack.error_detail_.message());
 }
 
 } // namespace

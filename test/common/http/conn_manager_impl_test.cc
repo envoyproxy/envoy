@@ -13,14 +13,19 @@ using testing::_;
 using testing::An;
 using testing::AnyNumber;
 using testing::AtLeast;
+using testing::Bool;
+using testing::Contains;
 using testing::Eq;
 using testing::HasSubstr;
 using testing::InSequence;
-using testing::Invoke;
-using testing::InvokeWithoutArgs;
+using testing::IsNull;
 using testing::Mock;
+using testing::Optional;
 using testing::Return;
 using testing::ReturnRef;
+using testing::StrEq;
+
+#include "test/test_common/struct_matchers.h"
 
 namespace Envoy {
 namespace Http {
@@ -33,7 +38,7 @@ TEST_F(HttpConnectionManagerImplTest, HeaderOnlyRequestAndResponse) {
 
   EXPECT_CALL(*filter, decodeHeaders(_, true))
       .Times(2)
-      .WillRepeatedly(Invoke([&](RequestHeaderMap& headers, bool) -> FilterHeadersStatus {
+      .WillRepeatedly([&](RequestHeaderMap& headers, bool) -> FilterHeadersStatus {
         EXPECT_NE(nullptr, headers.ForwardedFor());
         EXPECT_EQ("http", headers.getForwardedProtoValue());
         if (headers.Path()->value() == "/healthcheck") {
@@ -41,18 +46,18 @@ TEST_F(HttpConnectionManagerImplTest, HeaderOnlyRequestAndResponse) {
         }
 
         return FilterHeadersStatus::StopIteration;
-      }));
+      });
 
   EXPECT_CALL(*filter, setDecoderFilterCallbacks(_)).Times(2);
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
       .Times(2)
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   EXPECT_CALL(filter_callbacks_.connection_.dispatcher_, deferredDelete_(_)).Times(2);
 
@@ -60,7 +65,7 @@ TEST_F(HttpConnectionManagerImplTest, HeaderOnlyRequestAndResponse) {
   // only request into it. Then we respond into the filter.
   EXPECT_CALL(*codec_, dispatch(_))
       .Times(2)
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
+      .WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
         EXPECT_CALL(response_encoder_.stream_, codecStreamId()).WillOnce(Return(54321));
         decoder_ = &conn_manager_->newStream(response_encoder_);
 
@@ -84,7 +89,7 @@ TEST_F(HttpConnectionManagerImplTest, HeaderOnlyRequestAndResponse) {
         // Drain 2 so that on the 2nd iteration we will hit zero.
         data.drain(2);
         return Http::okStatus();
-      }));
+      });
 
   // Kick off the incoming data. Use extra data which should cause a redispatch.
   Buffer::OwnedImpl fake_input("1234");
@@ -107,7 +112,7 @@ TEST_F(HttpConnectionManagerImplTest, HandleLifetime) {
 
   EXPECT_CALL(*filter, decodeHeaders(_, true))
       .Times(2)
-      .WillRepeatedly(Invoke([&](RequestHeaderMap& headers, bool) -> FilterHeadersStatus {
+      .WillRepeatedly([&](RequestHeaderMap& headers, bool) -> FilterHeadersStatus {
         EXPECT_NE(nullptr, headers.ForwardedFor());
         EXPECT_EQ("http", headers.getForwardedProtoValue());
         if (headers.Path()->value() == "/healthcheck") {
@@ -115,18 +120,18 @@ TEST_F(HttpConnectionManagerImplTest, HandleLifetime) {
         }
 
         return FilterHeadersStatus::StopIteration;
-      }));
+      });
 
   EXPECT_CALL(*filter, setDecoderFilterCallbacks(_)).Times(2);
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
       .Times(2)
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   EXPECT_CALL(filter_callbacks_.connection_.dispatcher_, deferredDelete_(_)).Times(2);
 
@@ -134,7 +139,7 @@ TEST_F(HttpConnectionManagerImplTest, HandleLifetime) {
   // only request into it. Then we respond into the filter.
   EXPECT_CALL(*codec_, dispatch(_))
       .Times(2)
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
+      .WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
         decoder_handle = conn_manager_->newStreamHandle(response_encoder_);
         EXPECT_TRUE(decoder_handle->get().has_value());
         decoder_ = &decoder_handle->get().value().get();
@@ -158,7 +163,7 @@ TEST_F(HttpConnectionManagerImplTest, HandleLifetime) {
         // Drain 2 so that on the 2nd iteration we will hit zero.
         data.drain(2);
         return Http::okStatus();
-      }));
+      });
 
   // Kick off the incoming data. Use extra data which should cause a redispatch.
   Buffer::OwnedImpl fake_input("1234");
@@ -190,10 +195,10 @@ TEST_F(HttpConnectionManagerImplTest, HeaderOnlyRequestAndResponseWithEarlyHeade
 
   EXPECT_CALL(*raw_mock_early_header_mutation_1, mutate(_, _))
       .Times(2)
-      .WillRepeatedly(Invoke([](RequestHeaderMap& headers, const StreamInfo::StreamInfo&) -> bool {
+      .WillRepeatedly([](RequestHeaderMap& headers, const StreamInfo::StreamInfo&) -> bool {
         headers.addCopy(Http::LowerCaseString("x-early-mutation"), "true");
         return false;
-      }));
+      });
   // This should not be called because the first extension returns false.
   EXPECT_CALL(*raw_mock_early_header_mutation_2, mutate(_, _)).Times(0);
 
@@ -202,7 +207,7 @@ TEST_F(HttpConnectionManagerImplTest, HeaderOnlyRequestAndResponseWithEarlyHeade
 
   EXPECT_CALL(*filter, decodeHeaders(_, true))
       .Times(2)
-      .WillRepeatedly(Invoke([&](RequestHeaderMap& headers, bool) -> FilterHeadersStatus {
+      .WillRepeatedly([&](RequestHeaderMap& headers, bool) -> FilterHeadersStatus {
         EXPECT_EQ(
             "true",
             headers.get(Http::LowerCaseString("x-early-mutation"))[0]->value().getStringView());
@@ -214,18 +219,18 @@ TEST_F(HttpConnectionManagerImplTest, HeaderOnlyRequestAndResponseWithEarlyHeade
         }
 
         return FilterHeadersStatus::StopIteration;
-      }));
+      });
 
   EXPECT_CALL(*filter, setDecoderFilterCallbacks(_)).Times(2);
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
       .Times(2)
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   EXPECT_CALL(filter_callbacks_.connection_.dispatcher_, deferredDelete_(_)).Times(2);
 
@@ -233,7 +238,7 @@ TEST_F(HttpConnectionManagerImplTest, HeaderOnlyRequestAndResponseWithEarlyHeade
   // only request into it. Then we respond into the filter.
   EXPECT_CALL(*codec_, dispatch(_))
       .Times(2)
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
+      .WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
         decoder_ = &conn_manager_->newStream(response_encoder_);
 
         // Test not charging stats on the second call.
@@ -255,7 +260,7 @@ TEST_F(HttpConnectionManagerImplTest, HeaderOnlyRequestAndResponseWithEarlyHeade
         // Drain 2 so that on the 2nd iteration we will hit zero.
         data.drain(2);
         return Http::okStatus();
-      }));
+      });
 
   // Kick off the incoming data. Use extra data which should cause a redispatch.
   Buffer::OwnedImpl fake_input("1234");
@@ -275,44 +280,43 @@ TEST_F(HttpConnectionManagerImplTest, 1xxResponse) {
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
 
   EXPECT_CALL(*filter, decodeHeaders(_, true))
-      .WillRepeatedly(Invoke([&](RequestHeaderMap& headers, bool) -> FilterHeadersStatus {
+      .WillRepeatedly([&](RequestHeaderMap& headers, bool) -> FilterHeadersStatus {
         EXPECT_NE(nullptr, headers.ForwardedFor());
         EXPECT_EQ("http", headers.getForwardedProtoValue());
         return FilterHeadersStatus::StopIteration;
-      }));
+      });
 
   EXPECT_CALL(*filter, setDecoderFilterCallbacks(_));
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   EXPECT_CALL(filter_callbacks_.connection_.dispatcher_, deferredDelete_(_));
 
   // When dispatch is called on the codec, we pretend to get a new stream and then fire a headers
   // only request into it. Then we respond into the filter.
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        // Test not charging stats on the second call.
-        RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
-            {":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    // Test not charging stats on the second call.
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        ResponseHeaderMapPtr continue_headers{new TestResponseHeaderMapImpl{{":status", "100"}}};
-        filter->callbacks_->encode1xxHeaders(std::move(continue_headers));
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    ResponseHeaderMapPtr continue_headers{new TestResponseHeaderMapImpl{{":status", "100"}}};
+    filter->callbacks_->encode1xxHeaders(std::move(continue_headers));
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   // Kick off the incoming data.
   Buffer::OwnedImpl fake_input("1234");
@@ -420,54 +424,53 @@ TEST_F(HttpConnectionManagerImplTest, 1xxResponseWithDecoderPause) {
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
 
   // Allow headers to pass.
-  EXPECT_CALL(*filter, decodeHeaders(_, false))
-      .WillRepeatedly(
-          InvokeWithoutArgs([]() -> FilterHeadersStatus { return FilterHeadersStatus::Continue; }));
+  EXPECT_CALL(*filter, decodeHeaders(_, false)).WillRepeatedly([]() -> FilterHeadersStatus {
+    return FilterHeadersStatus::Continue;
+  });
   // Pause and then resume the decode pipeline, this is key to triggering #10923.
-  EXPECT_CALL(*filter, decodeData(_, false)).WillOnce(InvokeWithoutArgs([]() -> FilterDataStatus {
+  EXPECT_CALL(*filter, decodeData(_, false)).WillOnce([]() -> FilterDataStatus {
     return FilterDataStatus::StopIterationAndBuffer;
-  }));
-  EXPECT_CALL(*filter, decodeData(_, true))
-      .WillRepeatedly(
-          InvokeWithoutArgs([]() -> FilterDataStatus { return FilterDataStatus::Continue; }));
+  });
+  EXPECT_CALL(*filter, decodeData(_, true)).WillRepeatedly([]() -> FilterDataStatus {
+    return FilterDataStatus::Continue;
+  });
 
   EXPECT_CALL(*filter, setDecoderFilterCallbacks(_));
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   EXPECT_CALL(filter_callbacks_.connection_.dispatcher_, deferredDelete_(_));
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        // Test not charging stats on the second call.
-        RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
-            {":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
-        decoder_->decodeHeaders(std::move(headers), false);
-        // Allow the decode pipeline to pause.
-        decoder_->decodeData(data, false);
+    // Test not charging stats on the second call.
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
+    decoder_->decodeHeaders(std::move(headers), false);
+    // Allow the decode pipeline to pause.
+    decoder_->decodeData(data, false);
 
-        ResponseHeaderMapPtr continue_headers{new TestResponseHeaderMapImpl{{":status", "100"}}};
-        filter->callbacks_->encode1xxHeaders(std::move(continue_headers));
+    ResponseHeaderMapPtr continue_headers{new TestResponseHeaderMapImpl{{":status", "100"}}};
+    filter->callbacks_->encode1xxHeaders(std::move(continue_headers));
 
-        // Resume decode pipeline after encoding 100 continue headers, we're now
-        // ready to trigger #10923.
-        decoder_->decodeData(data, true);
+    // Resume decode pipeline after encoding 100 continue headers, we're now
+    // ready to trigger #10923.
+    decoder_->decodeData(data, true);
 
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   // Kick off the incoming data.
   Buffer::OwnedImpl fake_input("1234");
@@ -491,9 +494,9 @@ TEST_F(HttpConnectionManagerImplTest, PopulateStreamInfo) {
 
   startRequest(false);
 
-  EXPECT_NE(absl::nullopt, decoder_->streamInfo().getStreamIdProvider());
-  EXPECT_NE(absl::nullopt, decoder_->streamInfo().getStreamIdProvider()->toInteger());
-  EXPECT_NE(absl::nullopt, decoder_->streamInfo().getStreamIdProvider()->toStringView());
+  EXPECT_NE(std::nullopt, decoder_->streamInfo().getStreamIdProvider());
+  EXPECT_NE(std::nullopt, decoder_->streamInfo().getStreamIdProvider()->toInteger());
+  EXPECT_NE(std::nullopt, decoder_->streamInfo().getStreamIdProvider()->toStringView());
   EXPECT_EQ(ssl_connection_, decoder_->streamInfo().downstreamAddressProvider().sslConnection());
   EXPECT_EQ(filter_callbacks_.connection_.id_,
             decoder_->streamInfo().downstreamAddressProvider().connectionID().value());
@@ -506,7 +509,7 @@ TEST_F(HttpConnectionManagerImplTest, PopulateStreamInfo) {
                                          Network::ProxyProtocolFilterState::key())
                                      ->value();
 
-  EXPECT_EQ(proxy_proto_data.version_, absl::nullopt);
+  EXPECT_EQ(proxy_proto_data.version_, std::nullopt);
   // Clean up.
   filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
 }
@@ -584,35 +587,36 @@ TEST_F(HttpConnectionManagerImplTest, InvalidPathWithDualFilter) {
   InSequence s;
   setup();
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance& data) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
         {":authority", "host"}, {":path", "http://api.lyft.com/"}, {":method", "GET"}}};
     decoder_->decodeHeaders(std::move(headers), true);
     data.drain(4);
     return Http::okStatus();
-  }));
+  });
 
   // This test also verifies that decoder/encoder filters have onDestroy() called only once.
   auto* filter = new MockStreamFilter();
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createStreamFilterFactoryCb(StreamFilterSharedPtr{filter});
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
   EXPECT_CALL(*filter, setDecoderFilterCallbacks(_));
   EXPECT_CALL(*filter, setEncoderFilterCallbacks(_));
 
+  EXPECT_CALL(*filter, onLocalReply(_));
   EXPECT_CALL(*filter, encodeHeaders(_, true));
   EXPECT_CALL(*filter, encodeComplete());
   EXPECT_CALL(response_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([&](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([&](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ("404", headers.getStatusValue());
         EXPECT_EQ("absolute_path_rejected",
                   filter->decoder_callbacks_->streamInfo().responseCodeDetails().value());
-      }));
+      });
   EXPECT_CALL(*filter, onStreamComplete());
   EXPECT_CALL(*filter, onDestroy());
 
@@ -626,7 +630,7 @@ TEST_F(HttpConnectionManagerImplTest, PathFailedtoSanitize) {
   // Enable path sanitizer
   normalize_path_ = true;
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance& data) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
         {":authority", "host"},
@@ -635,7 +639,7 @@ TEST_F(HttpConnectionManagerImplTest, PathFailedtoSanitize) {
     decoder_->decodeHeaders(std::move(headers), true);
     data.drain(4);
     return Http::okStatus();
-  }));
+  });
 #ifdef ENVOY_ENABLE_UHV
   expectCheckWithDefaultUhv();
 #endif
@@ -644,23 +648,24 @@ TEST_F(HttpConnectionManagerImplTest, PathFailedtoSanitize) {
   // This test also verifies that decoder/encoder filters have onDestroy() called only once.
   auto* filter = new MockStreamFilter();
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createStreamFilterFactoryCb(StreamFilterSharedPtr{filter});
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
   EXPECT_CALL(*filter, setDecoderFilterCallbacks(_));
   EXPECT_CALL(*filter, setEncoderFilterCallbacks(_));
+  EXPECT_CALL(*filter, onLocalReply(_));
   EXPECT_CALL(*filter, encodeHeaders(_, true));
   EXPECT_CALL(*filter, encodeComplete());
   EXPECT_CALL(response_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([&](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([&](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ("400", headers.getStatusValue());
         // Error details are different in UHV and legacy modes
         EXPECT_THAT(filter->decoder_callbacks_->streamInfo().responseCodeDetails().value(),
                     HasSubstr("path"));
-      }));
+      });
   EXPECT_CALL(*filter, onStreamComplete());
   EXPECT_CALL(*filter, onDestroy());
 
@@ -683,29 +688,29 @@ TEST_F(HttpConnectionManagerImplTest, FilterShouldUseSantizedPath) {
   auto* filter = new MockStreamFilter();
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(StreamDecoderFilterSharedPtr{filter});
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   EXPECT_CALL(*filter, decodeComplete());
   EXPECT_CALL(*filter, decodeHeaders(_, true))
-      .WillRepeatedly(Invoke([&](RequestHeaderMap& header_map, bool) -> FilterHeadersStatus {
+      .WillRepeatedly([&](RequestHeaderMap& header_map, bool) -> FilterHeadersStatus {
         EXPECT_EQ(normalized_path, header_map.getPathValue());
         return FilterHeadersStatus::StopIteration;
-      }));
+      });
 
   EXPECT_CALL(*filter, setDecoderFilterCallbacks(_));
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
         {":authority", "host"}, {":path", original_path}, {":method", "GET"}}};
     decoder_->decodeHeaders(std::move(headers), true);
     return Http::okStatus();
-  }));
+  });
 
   // Kick off the incoming data.
   Buffer::OwnedImpl fake_input("1234");
@@ -728,13 +733,13 @@ TEST_F(HttpConnectionManagerImplTest, RouteShouldUseSantizedPath) {
   expectCheckWithDefaultUhv();
 #endif
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
         {":authority", "host"}, {":path", original_path}, {":method", "GET"}}};
     decoder_->decodeHeaders(std::move(headers), true);
     return Http::okStatus();
-  }));
+  });
 
   const std::string fake_cluster_name = "fake_cluster";
 
@@ -744,13 +749,13 @@ TEST_F(HttpConnectionManagerImplTest, RouteShouldUseSantizedPath) {
   EXPECT_CALL(route->route_entry_, clusterName()).WillRepeatedly(ReturnRef(fake_cluster_name));
 
   EXPECT_CALL(*route_config_provider_.route_config_, route(_, _, _, _))
-      .WillOnce(Invoke([&](const Router::RouteCallback&, const Http::RequestHeaderMap& header_map,
-                           const StreamInfo::StreamInfo&, uint64_t) {
+      .WillOnce([&](const Router::RouteCallback&, const Http::RequestHeaderMap& header_map,
+                    const StreamInfo::StreamInfo&, uint64_t) {
         EXPECT_EQ(normalized_path, header_map.getPathValue());
         return Router::VirtualHostRoute{route->virtual_host_, route};
-      }));
+      });
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks&) -> bool { return false; }));
+      .WillOnce([&](FilterChainFactoryCallbacks&) -> bool { return false; });
 
   // Kick off the incoming data.
   Buffer::OwnedImpl fake_input("1234");
@@ -784,17 +789,32 @@ TEST_F(HttpConnectionManagerImplTest, PathWithEscapedSlashesRedirected) {
 TEST_F(HttpConnectionManagerImplTest, PathWithEscapedSlashesRejectedIfGRPC) {
   // This test is slightly weird as it sends gRPC "request" over H/1 client of the
   // HttpConnectionManagerImplTest. However it is sufficient to test the behavior of path
-  // normalization as it is determined by the content type only.
+  // normalization as it is determined by the content type only. The POST method is used because
+  // only a POST request gets a gRPC-style local reply.
+  path_with_escaped_slashes_action_ = envoy::extensions::filters::network::http_connection_manager::
+      v3::HttpConnectionManager::UNESCAPE_AND_REDIRECT;
+  testPathNormalization(TestRequestHeaderMapImpl{{":authority", "host"},
+                                                 {":path", "/abc%2fdef"},
+                                                 {":method", "POST"},
+                                                 {"content-type", "application/grpc"}},
+                        TestResponseHeaderMapImpl{{":status", "200"},
+                                                  {"connection", "close"},
+                                                  {"grpc-status", "13"},
+                                                  {"content-type", "application/grpc"}});
+  EXPECT_EQ(1U, stats_.named_.downstream_rq_failed_path_normalization_.value());
+}
+
+// A GET with a gRPC content type is still rejected rather than redirected (the check keys on the
+// content type), but it is not a gRPC request, so the local reply is a plain 400
+// (https://github.com/envoyproxy/envoy/issues/48070).
+TEST_F(HttpConnectionManagerImplTest, PathWithEscapedSlashesRejectedIfGRPCContentTypeOnGet) {
   path_with_escaped_slashes_action_ = envoy::extensions::filters::network::http_connection_manager::
       v3::HttpConnectionManager::UNESCAPE_AND_REDIRECT;
   testPathNormalization(TestRequestHeaderMapImpl{{":authority", "host"},
                                                  {":path", "/abc%2fdef"},
                                                  {":method", "GET"},
                                                  {"content-type", "application/grpc"}},
-                        TestResponseHeaderMapImpl{{":status", "200"},
-                                                  {"connection", "close"},
-                                                  {"grpc-status", "13"},
-                                                  {"content-type", "application/grpc"}});
+                        TestResponseHeaderMapImpl{{":status", "400"}, {"connection", "close"}});
   EXPECT_EQ(1U, stats_.named_.downstream_rq_failed_path_normalization_.value());
 }
 
@@ -831,29 +851,29 @@ TEST_F(HttpConnectionManagerImplTest, AllNormalizationsWithEscapedSlashesForward
   auto* filter = new MockStreamFilter();
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(StreamDecoderFilterSharedPtr{filter});
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   EXPECT_CALL(*filter, decodeComplete());
   EXPECT_CALL(*filter, decodeHeaders(_, true))
-      .WillRepeatedly(Invoke([&](RequestHeaderMap& header_map, bool) -> FilterHeadersStatus {
+      .WillRepeatedly([&](RequestHeaderMap& header_map, bool) -> FilterHeadersStatus {
         EXPECT_EQ(normalized_path, header_map.getPathValue());
         return FilterHeadersStatus::StopIteration;
-      }));
+      });
 
   EXPECT_CALL(*filter, setDecoderFilterCallbacks(_));
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
         {":authority", "host"}, {":path", original_path}, {":method", "GET"}}};
     decoder_->decodeHeaders(std::move(headers), true);
     return Http::okStatus();
-  }));
+  });
 
   // Kick off the incoming data.
   Buffer::OwnedImpl fake_input("1234");
@@ -867,13 +887,13 @@ TEST_F(HttpConnectionManagerImplTest, AllNormalizationsWithEscapedSlashesForward
 TEST_F(HttpConnectionManagerImplTest, RouteOverride) {
   setup();
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{
         new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
     decoder_->decodeHeaders(std::move(headers), true);
     return Http::okStatus();
-  }));
+  });
 
   setupFilterChain(2, 0);
   const std::string foo_bar_baz_cluster_name = "foo_bar_baz";
@@ -921,17 +941,19 @@ TEST_F(HttpConnectionManagerImplTest, RouteOverride) {
 
     // This filter iterates through all possible route matches and choose the last matched route
     EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, true))
-        .WillOnce(InvokeWithoutArgs([&]() -> FilterHeadersStatus {
-          EXPECT_EQ(default_route, decoder_filters_[0]->callbacks_->route());
-          EXPECT_EQ(default_cluster->info(), decoder_filters_[0]->callbacks_->clusterInfo());
+        .WillOnce([&]() -> FilterHeadersStatus {
+          EXPECT_EQ(default_route.get(), decoder_filters_[0]->callbacks_->route().ptr());
+          EXPECT_EQ(default_cluster->info().get(),
+                    decoder_filters_[0]->callbacks_->clusterInfo().ptr());
 
-          EXPECT_EQ(default_route, decoder_filters_[0]->callbacks_->streamInfo().route());
-          EXPECT_EQ(default_route->virtual_host_,
-                    decoder_filters_[0]->callbacks_->streamInfo().virtualHost());
+          EXPECT_EQ(default_route.get(),
+                    decoder_filters_[0]->callbacks_->streamInfo().route().ptr());
+          EXPECT_EQ(default_route->virtual_host_.get(),
+                    decoder_filters_[0]->callbacks_->streamInfo().virtualHost().ptr());
 
           // Not clearing cached route returns cached route and doesn't invoke cb.
           Router::RouteConstSharedPtr route =
-              decoder_filters_[0]->callbacks_->downstreamCallbacks()->route(
+              decoder_filters_[0]->callbacks_->downstreamCallbacks()->routeSharedPtr(
                   [](Router::RouteConstSharedPtr,
                      Router::RouteEvalStatus) -> Router::RouteMatchStatus {
                     ADD_FAILURE() << "When route cache is not cleared CB should not be invoked";
@@ -975,46 +997,49 @@ TEST_F(HttpConnectionManagerImplTest, RouteOverride) {
           };
 
           decoder_filters_[0]->callbacks_->downstreamCallbacks()->clearRouteCache();
-          route = decoder_filters_[0]->callbacks_->downstreamCallbacks()->route(cb);
+          route = decoder_filters_[0]->callbacks_->downstreamCallbacks()->routeSharedPtr(cb);
 
           EXPECT_EQ(default_route, route);
-          EXPECT_EQ(default_route, decoder_filters_[0]->callbacks_->route());
-          EXPECT_EQ(default_cluster->info(), decoder_filters_[0]->callbacks_->clusterInfo());
+          EXPECT_EQ(default_route.get(), decoder_filters_[0]->callbacks_->route().ptr());
+          EXPECT_EQ(default_cluster->info().get(),
+                    decoder_filters_[0]->callbacks_->clusterInfo().ptr());
 
-          EXPECT_EQ(default_route, decoder_filters_[0]->callbacks_->streamInfo().route());
-          EXPECT_EQ(default_route->virtual_host_,
-                    decoder_filters_[0]->callbacks_->streamInfo().virtualHost());
+          EXPECT_EQ(default_route.get(),
+                    decoder_filters_[0]->callbacks_->streamInfo().route().ptr());
+          EXPECT_EQ(default_route->virtual_host_.get(),
+                    decoder_filters_[0]->callbacks_->streamInfo().virtualHost().ptr());
 
           return FilterHeadersStatus::Continue;
-        }));
+        });
 
     // This route config expected to be invoked for all matching routes
     EXPECT_CALL(*route_config_provider_.route_config_, route(_, _, _, _))
-        .WillOnce(
-            Invoke([&](const Router::RouteCallback& cb, const Http::RequestHeaderMap&,
-                       const Envoy::StreamInfo::StreamInfo&, uint64_t) -> Router::VirtualHostRoute {
-              EXPECT_EQ(cb(foo_bar_baz_route, Router::RouteEvalStatus::HasMoreRoutes),
-                        Router::RouteMatchStatus::Continue);
-              EXPECT_EQ(cb(foo_bar_route, Router::RouteEvalStatus::HasMoreRoutes),
-                        Router::RouteMatchStatus::Continue);
-              EXPECT_EQ(cb(foo_route, Router::RouteEvalStatus::HasMoreRoutes),
-                        Router::RouteMatchStatus::Continue);
-              EXPECT_EQ(cb(default_route, Router::RouteEvalStatus::NoMoreRoutes),
-                        Router::RouteMatchStatus::Accept);
-              return Router::VirtualHostRoute{default_route->virtual_host_, default_route};
-            }));
+        .WillOnce([&](const Router::RouteCallback& cb, const Http::RequestHeaderMap&,
+                      const Envoy::StreamInfo::StreamInfo&, uint64_t) -> Router::VirtualHostRoute {
+          EXPECT_EQ(cb(foo_bar_baz_route, Router::RouteEvalStatus::HasMoreRoutes),
+                    Router::RouteMatchStatus::Continue);
+          EXPECT_EQ(cb(foo_bar_route, Router::RouteEvalStatus::HasMoreRoutes),
+                    Router::RouteMatchStatus::Continue);
+          EXPECT_EQ(cb(foo_route, Router::RouteEvalStatus::HasMoreRoutes),
+                    Router::RouteMatchStatus::Continue);
+          EXPECT_EQ(cb(default_route, Router::RouteEvalStatus::NoMoreRoutes),
+                    Router::RouteMatchStatus::Accept);
+          return Router::VirtualHostRoute{default_route->virtual_host_, default_route};
+        });
 
     EXPECT_CALL(*decoder_filters_[0], decodeComplete());
 
     // This filter chooses second route
     EXPECT_CALL(*decoder_filters_[1], decodeHeaders(_, true))
-        .WillOnce(InvokeWithoutArgs([&]() -> FilterHeadersStatus {
-          EXPECT_EQ(default_route, decoder_filters_[1]->callbacks_->route());
-          EXPECT_EQ(default_cluster->info(), decoder_filters_[1]->callbacks_->clusterInfo());
+        .WillOnce([&]() -> FilterHeadersStatus {
+          EXPECT_EQ(default_route.get(), decoder_filters_[1]->callbacks_->route().ptr());
+          EXPECT_EQ(default_cluster->info().get(),
+                    decoder_filters_[1]->callbacks_->clusterInfo().ptr());
 
-          EXPECT_EQ(default_route, decoder_filters_[1]->callbacks_->streamInfo().route());
-          EXPECT_EQ(default_route->virtual_host_,
-                    decoder_filters_[1]->callbacks_->streamInfo().virtualHost());
+          EXPECT_EQ(default_route.get(),
+                    decoder_filters_[1]->callbacks_->streamInfo().route().ptr());
+          EXPECT_EQ(default_route->virtual_host_.get(),
+                    decoder_filters_[1]->callbacks_->streamInfo().virtualHost().ptr());
 
           int ctr = 0;
           const Router::RouteCallback& cb =
@@ -1040,27 +1065,28 @@ TEST_F(HttpConnectionManagerImplTest, RouteOverride) {
           decoder_filters_[0]->callbacks_->downstreamCallbacks()->clearRouteCache();
           decoder_filters_[1]->callbacks_->downstreamCallbacks()->route(cb);
 
-          EXPECT_EQ(foo_bar_route, decoder_filters_[1]->callbacks_->route());
-          EXPECT_EQ(foo_bar_cluster->info(), decoder_filters_[1]->callbacks_->clusterInfo());
+          EXPECT_EQ(foo_bar_route.get(), decoder_filters_[1]->callbacks_->route().ptr());
+          EXPECT_EQ(foo_bar_cluster->info().get(),
+                    decoder_filters_[1]->callbacks_->clusterInfo().ptr());
 
-          EXPECT_EQ(foo_bar_route, decoder_filters_[1]->callbacks_->streamInfo().route());
-          EXPECT_EQ(foo_bar_route->virtual_host_,
-                    decoder_filters_[1]->callbacks_->streamInfo().virtualHost());
+          EXPECT_EQ(foo_bar_route.get(),
+                    decoder_filters_[1]->callbacks_->streamInfo().route().ptr());
+          EXPECT_EQ(foo_bar_route->virtual_host_.get(),
+                    decoder_filters_[1]->callbacks_->streamInfo().virtualHost().ptr());
 
           return FilterHeadersStatus::Continue;
-        }));
+        });
 
     // This route config expected to be invoked for first two matching routes
     EXPECT_CALL(*route_config_provider_.route_config_, route(_, _, _, _))
-        .WillOnce(
-            Invoke([&](const Router::RouteCallback& cb, const Http::RequestHeaderMap&,
-                       const Envoy::StreamInfo::StreamInfo&, uint64_t) -> Router::VirtualHostRoute {
-              EXPECT_EQ(cb(foo_bar_baz_route, Router::RouteEvalStatus::HasMoreRoutes),
-                        Router::RouteMatchStatus::Continue);
-              EXPECT_EQ(cb(foo_bar_route, Router::RouteEvalStatus::HasMoreRoutes),
-                        Router::RouteMatchStatus::Accept);
-              return Router::VirtualHostRoute{foo_bar_route->virtual_host_, foo_bar_route};
-            }));
+        .WillOnce([&](const Router::RouteCallback& cb, const Http::RequestHeaderMap&,
+                      const Envoy::StreamInfo::StreamInfo&, uint64_t) -> Router::VirtualHostRoute {
+          EXPECT_EQ(cb(foo_bar_baz_route, Router::RouteEvalStatus::HasMoreRoutes),
+                    Router::RouteMatchStatus::Continue);
+          EXPECT_EQ(cb(foo_bar_route, Router::RouteEvalStatus::HasMoreRoutes),
+                    Router::RouteMatchStatus::Accept);
+          return Router::VirtualHostRoute{foo_bar_route->virtual_host_, foo_bar_route};
+        });
 
     EXPECT_CALL(*decoder_filters_[1], decodeComplete());
   }
@@ -1113,45 +1139,43 @@ TEST_F(HttpConnectionManagerImplTest, FilterSetRouteToDelegatingRouteWithCluster
       .WillOnce(Return(Router::VirtualHostRoute{default_route->virtual_host_, default_route}));
 
   // Filter that performs setRoute (sets cached_route_ & cached_cluster_info_)
-  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, true))
-      .WillOnce(InvokeWithoutArgs([&]() -> FilterHeadersStatus {
-        // Calls ConnectionManagerImpl::ActiveStream::route(cb), which calls
-        // refreshCachedRoute(cb), which (1) calls route_config_->route(_, _, _, _) mock to set
-        // default_route as cached_route_, and (2) calls getThreadLocalCluster mock to set
-        // cached_cluster_info_.
-        EXPECT_EQ(default_route, decoder_filters_[0]->callbacks_->route());
-        EXPECT_EQ(default_cluster_name,
-                  decoder_filters_[0]->callbacks_->route()->routeEntry()->clusterName());
-        EXPECT_EQ(default_route, decoder_filters_[0]->callbacks_->streamInfo().route());
-        EXPECT_EQ(default_cluster->info(), decoder_filters_[0]->callbacks_->clusterInfo());
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, true)).WillOnce([&]() -> FilterHeadersStatus {
+    // Calls ConnectionManagerImpl::ActiveStream::route(cb), which calls
+    // refreshCachedRoute(cb), which (1) calls route_config_->route(_, _, _, _) mock to set
+    // default_route as cached_route_, and (2) calls getThreadLocalCluster mock to set
+    // cached_cluster_info_.
+    EXPECT_EQ(default_route.get(), decoder_filters_[0]->callbacks_->route().ptr());
+    EXPECT_EQ(default_cluster_name,
+              decoder_filters_[0]->callbacks_->route()->routeEntry()->clusterName());
+    EXPECT_EQ(default_route.get(), decoder_filters_[0]->callbacks_->streamInfo().route().ptr());
+    EXPECT_EQ(default_cluster->info().get(), decoder_filters_[0]->callbacks_->clusterInfo().ptr());
 
-        // Instantiate a DelegatingRoute child class object and invoke setRoute from
-        // StreamFilterCallbacks to manually override the cached route for the current request.
-        foo_route_override = std::make_shared<Router::ExampleDerivedDelegatingRouteEntry>(
-            decoder_filters_[0]->callbacks_->route(), foo_cluster_name);
-        decoder_filters_[0]->callbacks_->downstreamCallbacks()->setRoute(foo_route_override);
+    // Instantiate a DelegatingRoute child class object and invoke setRoute from
+    // StreamFilterCallbacks to manually override the cached route for the current request.
+    foo_route_override = std::make_shared<Router::ExampleDerivedDelegatingRouteEntry>(
+        decoder_filters_[0]->callbacks_->routeSharedPtr(), foo_cluster_name);
+    decoder_filters_[0]->callbacks_->downstreamCallbacks()->setRoute(foo_route_override);
 
-        return FilterHeadersStatus::Continue;
-      }));
+    return FilterHeadersStatus::Continue;
+  });
   EXPECT_CALL(*decoder_filters_[0], decodeComplete());
 
   // Router filter
-  EXPECT_CALL(*decoder_filters_[1], decodeHeaders(_, true))
-      .WillOnce(InvokeWithoutArgs([&]() -> FilterHeadersStatus {
-        // Returns cached_route, does not invoke route(cb)
-        EXPECT_EQ(foo_route_override, decoder_filters_[1]->callbacks_->route());
-        // Note: The route filter determines the finalized route's upstream cluster name via
-        // routeEntry()->clusterName(), so that's the key piece to check.
-        // This should directly call the ExampleDerivedDelegatingRouteEntry overridden
-        // clusterName() method.
-        EXPECT_EQ(foo_cluster_name,
-                  decoder_filters_[1]->callbacks_->route()->routeEntry()->clusterName());
-        EXPECT_EQ(foo_route_override, decoder_filters_[1]->callbacks_->streamInfo().route());
-        // Tests that setRoute correctly sets cached_cluster_info_
-        EXPECT_EQ(foo_cluster->info(), decoder_filters_[1]->callbacks_->clusterInfo());
+  EXPECT_CALL(*decoder_filters_[1], decodeHeaders(_, true)).WillOnce([&]() -> FilterHeadersStatus {
+    // Returns cached_route, does not invoke route(cb)
+    EXPECT_EQ(foo_route_override.get(), decoder_filters_[1]->callbacks_->route().ptr());
+    // Note: The route filter determines the finalized route's upstream cluster name via
+    // routeEntry()->clusterName(), so that's the key piece to check.
+    // This should directly call the ExampleDerivedDelegatingRouteEntry overridden
+    // clusterName() method.
+    EXPECT_EQ(foo_cluster_name,
+              decoder_filters_[1]->callbacks_->route()->routeEntry()->clusterName());
+    EXPECT_EQ(foo_route_override, decoder_filters_[1]->callbacks_->streamInfo().routeSharedPtr());
+    // Tests that setRoute correctly sets cached_cluster_info_
+    EXPECT_EQ(foo_cluster->info().get(), decoder_filters_[1]->callbacks_->clusterInfo().ptr());
 
-        return FilterHeadersStatus::StopIteration;
-      }));
+    return FilterHeadersStatus::StopIteration;
+  });
   EXPECT_CALL(*decoder_filters_[1], decodeComplete());
 
   // Kick off the incoming data. end_stream set to true to indicate this is a header only request.
@@ -1200,163 +1224,156 @@ TEST_F(HttpConnectionManagerImplTest, DelegatingRouteEntryAllCalls) {
   // DelegatingRoute: foo
   std::shared_ptr<const Router::ExampleDerivedDelegatingRouteEntry> delegating_route_foo(nullptr);
 
-  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, true))
-      .WillOnce(InvokeWithoutArgs([&]() -> FilterHeadersStatus {
-        // Instantiate a DelegatingRoute child class object and invoke setRoute from
-        // StreamFilterCallbacks to manually override the cached route for the current request.
-        delegating_route_foo = std::make_shared<Router::ExampleDerivedDelegatingRouteEntry>(
-            default_route, foo_cluster_name);
-        decoder_filters_[0]->callbacks_->downstreamCallbacks()->setRoute(delegating_route_foo);
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, true)).WillOnce([&]() -> FilterHeadersStatus {
+    // Instantiate a DelegatingRoute child class object and invoke setRoute from
+    // StreamFilterCallbacks to manually override the cached route for the current request.
+    delegating_route_foo = std::make_shared<Router::ExampleDerivedDelegatingRouteEntry>(
+        default_route, foo_cluster_name);
+    decoder_filters_[0]->callbacks_->downstreamCallbacks()->setRoute(delegating_route_foo);
 
-        return FilterHeadersStatus::Continue;
-      }));
+    return FilterHeadersStatus::Continue;
+  });
   EXPECT_CALL(*decoder_filters_[0], decodeComplete());
 
-  EXPECT_CALL(*decoder_filters_[1], decodeHeaders(_, true))
-      .WillOnce(InvokeWithoutArgs([&]() -> FilterHeadersStatus {
-        auto test_req_headers = Http::TestRequestHeaderMapImpl{{":authority", "www.choice.com"},
-                                                               {":path", "/new_endpoint/foo"},
-                                                               {":method", "GET"},
-                                                               {"x-forwarded-proto", "http"}};
+  EXPECT_CALL(*decoder_filters_[1], decodeHeaders(_, true)).WillOnce([&]() -> FilterHeadersStatus {
+    auto test_req_headers = Http::TestRequestHeaderMapImpl{{":authority", "www.choice.com"},
+                                                           {":path", "/new_endpoint/foo"},
+                                                           {":method", "GET"},
+                                                           {"x-forwarded-proto", "http"}};
 
-        Formatter::Context formatter_context;
+    Formatter::Context formatter_context;
 
-        // Coverage for finalizeRequestHeaders
-        NiceMock<Envoy::StreamInfo::MockStreamInfo> stream_info;
-        formatter_context.setRequestHeaders(test_req_headers);
+    // Coverage for finalizeRequestHeaders
+    NiceMock<Envoy::StreamInfo::MockStreamInfo> stream_info;
+    formatter_context.setRequestHeaders(test_req_headers);
 
-        // Check that cached_route was correctly set to the delegating route.
-        EXPECT_EQ(delegating_route_foo, decoder_filters_[1]->callbacks_->route());
+    // Check that cached_route was correctly set to the delegating route.
+    EXPECT_EQ(delegating_route_foo.get(), decoder_filters_[1]->callbacks_->route().ptr());
 
-        // Check that delegating route correctly overrides the routeEntry()->clusterName()
-        EXPECT_EQ(foo_cluster_name, delegating_route_foo->routeEntry()->clusterName());
+    // Check that delegating route correctly overrides the routeEntry()->clusterName()
+    EXPECT_EQ(foo_cluster_name, delegating_route_foo->routeEntry()->clusterName());
 
-        // Check that all other routeEntry calls are delegated correctly
-        EXPECT_EQ(default_route->routeEntry()->clusterNotFoundResponseCode(),
-                  delegating_route_foo->routeEntry()->clusterNotFoundResponseCode());
-        EXPECT_EQ(default_route->routeEntry()->corsPolicy(),
-                  delegating_route_foo->routeEntry()->corsPolicy());
+    // Check that all other routeEntry calls are delegated correctly
+    EXPECT_EQ(default_route->routeEntry()->clusterNotFoundResponseCode(),
+              delegating_route_foo->routeEntry()->clusterNotFoundResponseCode());
+    EXPECT_EQ(default_route->routeEntry()->corsPolicy(),
+              delegating_route_foo->routeEntry()->corsPolicy());
 
-        EXPECT_EQ(default_route->routeEntry()->currentUrlPathAfterRewrite(
-                      test_req_headers, formatter_context, stream_info),
-                  delegating_route_foo->routeEntry()->currentUrlPathAfterRewrite(
-                      test_req_headers, formatter_context, stream_info));
+    EXPECT_EQ(default_route->routeEntry()->currentUrlPathAfterRewrite(
+                  test_req_headers, formatter_context, stream_info),
+              delegating_route_foo->routeEntry()->currentUrlPathAfterRewrite(
+                  test_req_headers, formatter_context, stream_info));
 
-        EXPECT_EQ(default_route->routeEntry()->hashPolicy(),
-                  delegating_route_foo->routeEntry()->hashPolicy());
+    EXPECT_EQ(default_route->routeEntry()->hashPolicy(),
+              delegating_route_foo->routeEntry()->hashPolicy());
 
-        // HedgePolicy objects don't have valid comparison operator, so compare 2 attributes at
-        // random. Will apply this strategy for all objects that don't have a valid comparison
-        // operator (next example being RetryPolicy).
-        EXPECT_EQ(default_route->routeEntry()->hedgePolicy().additionalRequestChance().numerator(),
-                  delegating_route_foo->routeEntry()
-                      ->hedgePolicy()
-                      .additionalRequestChance()
-                      .numerator());
-        EXPECT_EQ(default_route->routeEntry()->hedgePolicy().initialRequests(),
-                  delegating_route_foo->routeEntry()->hedgePolicy().initialRequests());
+    // HedgePolicy objects don't have valid comparison operator, so compare 2 attributes at
+    // random. Will apply this strategy for all objects that don't have a valid comparison
+    // operator (next example being RetryPolicy).
+    EXPECT_EQ(
+        default_route->routeEntry()->hedgePolicy().additionalRequestChance().numerator(),
+        delegating_route_foo->routeEntry()->hedgePolicy().additionalRequestChance().numerator());
+    EXPECT_EQ(default_route->routeEntry()->hedgePolicy().initialRequests(),
+              delegating_route_foo->routeEntry()->hedgePolicy().initialRequests());
 
-        EXPECT_EQ(default_route->routeEntry()->priority(),
-                  delegating_route_foo->routeEntry()->priority());
+    EXPECT_EQ(default_route->routeEntry()->priority(),
+              delegating_route_foo->routeEntry()->priority());
 
-        EXPECT_EQ(default_route->routeEntry()->rateLimitPolicy().empty(),
-                  delegating_route_foo->routeEntry()->rateLimitPolicy().empty());
-        EXPECT_EQ(default_route->routeEntry()->rateLimitPolicy().getApplicableRateLimit(0).empty(),
-                  delegating_route_foo->routeEntry()
-                      ->rateLimitPolicy()
-                      .getApplicableRateLimit(0)
-                      .empty());
+    EXPECT_EQ(default_route->routeEntry()->rateLimitPolicy().empty(),
+              delegating_route_foo->routeEntry()->rateLimitPolicy().empty());
+    EXPECT_EQ(
+        default_route->routeEntry()->rateLimitPolicy().getApplicableRateLimit(0).empty(),
+        delegating_route_foo->routeEntry()->rateLimitPolicy().getApplicableRateLimit(0).empty());
 
-        EXPECT_EQ(default_route->routeEntry()->retryPolicy()->numRetries(),
-                  delegating_route_foo->routeEntry()->retryPolicy()->numRetries());
-        EXPECT_EQ(default_route->routeEntry()->retryPolicy()->retryOn(),
-                  delegating_route_foo->routeEntry()->retryPolicy()->retryOn());
+    EXPECT_EQ(default_route->routeEntry()->retryPolicy()->numRetries(),
+              delegating_route_foo->routeEntry()->retryPolicy()->numRetries());
+    EXPECT_EQ(default_route->routeEntry()->retryPolicy()->retryOn(),
+              delegating_route_foo->routeEntry()->retryPolicy()->retryOn());
 
-        EXPECT_EQ(default_route->routeEntry()->internalRedirectPolicy().enabled(),
-                  delegating_route_foo->routeEntry()->internalRedirectPolicy().enabled());
-        EXPECT_EQ(
-            default_route->routeEntry()->internalRedirectPolicy().shouldRedirectForResponseCode(
-                Code::OK),
-            delegating_route_foo->routeEntry()
-                ->internalRedirectPolicy()
-                .shouldRedirectForResponseCode(Code::OK));
+    EXPECT_EQ(default_route->routeEntry()->internalRedirectPolicy().enabled(),
+              delegating_route_foo->routeEntry()->internalRedirectPolicy().enabled());
+    EXPECT_EQ(
+        default_route->routeEntry()->internalRedirectPolicy().shouldRedirectForResponseCode(
+            Code::OK),
+        delegating_route_foo->routeEntry()->internalRedirectPolicy().shouldRedirectForResponseCode(
+            Code::OK));
 
-        EXPECT_EQ(default_route->routeEntry()->requestBodyBufferLimit(),
-                  delegating_route_foo->routeEntry()->requestBodyBufferLimit());
-        EXPECT_EQ(default_route->routeEntry()->shadowPolicies().empty(),
-                  delegating_route_foo->routeEntry()->shadowPolicies().empty());
-        EXPECT_EQ(default_route->routeEntry()->timeout(),
-                  delegating_route_foo->routeEntry()->timeout());
-        EXPECT_EQ(default_route->routeEntry()->idleTimeout(),
-                  delegating_route_foo->routeEntry()->idleTimeout());
-        EXPECT_EQ(default_route->routeEntry()->usingNewTimeouts(),
-                  delegating_route_foo->routeEntry()->usingNewTimeouts());
-        EXPECT_EQ(default_route->routeEntry()->maxStreamDuration(),
-                  delegating_route_foo->routeEntry()->maxStreamDuration());
-        EXPECT_EQ(default_route->routeEntry()->grpcTimeoutHeaderMax(),
-                  delegating_route_foo->routeEntry()->grpcTimeoutHeaderMax());
-        EXPECT_EQ(default_route->routeEntry()->grpcTimeoutHeaderOffset(),
-                  delegating_route_foo->routeEntry()->grpcTimeoutHeaderOffset());
-        EXPECT_EQ(default_route->routeEntry()->maxGrpcTimeout(),
-                  delegating_route_foo->routeEntry()->maxGrpcTimeout());
-        EXPECT_EQ(default_route->routeEntry()->grpcTimeoutOffset(),
-                  delegating_route_foo->routeEntry()->grpcTimeoutOffset());
-        EXPECT_EQ(default_route->virtualHost()->virtualCluster(test_req_headers),
-                  delegating_route_foo->virtualHost()->virtualCluster(test_req_headers));
+    EXPECT_EQ(default_route->routeEntry()->requestBodyBufferLimit(),
+              delegating_route_foo->routeEntry()->requestBodyBufferLimit());
+    EXPECT_EQ(default_route->routeEntry()->shadowPolicies().empty(),
+              delegating_route_foo->routeEntry()->shadowPolicies().empty());
+    EXPECT_EQ(default_route->routeEntry()->timeout(),
+              delegating_route_foo->routeEntry()->timeout());
+    EXPECT_EQ(default_route->routeEntry()->idleTimeout(),
+              delegating_route_foo->routeEntry()->idleTimeout());
+    EXPECT_EQ(default_route->routeEntry()->usingNewTimeouts(),
+              delegating_route_foo->routeEntry()->usingNewTimeouts());
+    EXPECT_EQ(default_route->routeEntry()->maxStreamDuration(),
+              delegating_route_foo->routeEntry()->maxStreamDuration());
+    EXPECT_EQ(default_route->routeEntry()->grpcTimeoutHeaderMax(),
+              delegating_route_foo->routeEntry()->grpcTimeoutHeaderMax());
+    EXPECT_EQ(default_route->routeEntry()->grpcTimeoutHeaderOffset(),
+              delegating_route_foo->routeEntry()->grpcTimeoutHeaderOffset());
+    EXPECT_EQ(default_route->routeEntry()->maxGrpcTimeout(),
+              delegating_route_foo->routeEntry()->maxGrpcTimeout());
+    EXPECT_EQ(default_route->routeEntry()->grpcTimeoutOffset(),
+              delegating_route_foo->routeEntry()->grpcTimeoutOffset());
+    EXPECT_EQ(default_route->virtualHost().virtualCluster(test_req_headers),
+              delegating_route_foo->virtualHost().virtualCluster(test_req_headers));
 
-        EXPECT_EQ(default_route->virtualHost()->corsPolicy(),
-                  delegating_route_foo->virtualHost()->corsPolicy());
-        EXPECT_EQ(default_route->virtualHost()->rateLimitPolicy().empty(),
-                  delegating_route_foo->virtualHost()->rateLimitPolicy().empty());
+    EXPECT_EQ(default_route->virtualHost().corsPolicy(),
+              delegating_route_foo->virtualHost().corsPolicy());
+    EXPECT_EQ(default_route->virtualHost().rateLimitPolicy().empty(),
+              delegating_route_foo->virtualHost().rateLimitPolicy().empty());
 
-        EXPECT_EQ(default_route->routeEntry()->autoHostRewrite(),
-                  delegating_route_foo->routeEntry()->autoHostRewrite());
-        EXPECT_EQ(default_route->routeEntry()->metadataMatchCriteria(),
-                  delegating_route_foo->routeEntry()->metadataMatchCriteria());
-        EXPECT_EQ(default_route->routeEntry()->opaqueConfig(),
-                  delegating_route_foo->routeEntry()->opaqueConfig());
-        EXPECT_EQ(default_route->routeEntry()->includeVirtualHostRateLimits(),
-                  delegating_route_foo->routeEntry()->includeVirtualHostRateLimits());
+    EXPECT_EQ(default_route->routeEntry()->autoHostRewrite(),
+              delegating_route_foo->routeEntry()->autoHostRewrite());
+    EXPECT_EQ(default_route->routeEntry()->metadataMatchCriteria(),
+              delegating_route_foo->routeEntry()->metadataMatchCriteria());
+    EXPECT_EQ(default_route->routeEntry()->opaqueConfig(),
+              delegating_route_foo->routeEntry()->opaqueConfig());
+    EXPECT_EQ(default_route->routeEntry()->includeVirtualHostRateLimits(),
+              delegating_route_foo->routeEntry()->includeVirtualHostRateLimits());
 
-        // "The mock function has no default action set, and its return type has no default value
-        // set"
-        EXPECT_EQ(default_route->routeEntry()->tlsContextMatchCriteria(),
-                  delegating_route_foo->routeEntry()->tlsContextMatchCriteria());
+    // "The mock function has no default action set, and its return type has no default value
+    // set"
+    EXPECT_EQ(default_route->routeEntry()->tlsContextMatchCriteria(),
+              delegating_route_foo->routeEntry()->tlsContextMatchCriteria());
 
-        EXPECT_EQ(default_route->routeEntry()->pathMatchCriterion().matcher(),
-                  delegating_route_foo->routeEntry()->pathMatchCriterion().matcher());
-        EXPECT_EQ(default_route->routeEntry()->pathMatchCriterion().matchType(),
-                  delegating_route_foo->routeEntry()->pathMatchCriterion().matchType());
+    EXPECT_EQ(default_route->routeEntry()->pathMatchCriterion().matcher(),
+              delegating_route_foo->routeEntry()->pathMatchCriterion().matcher());
+    EXPECT_EQ(default_route->routeEntry()->pathMatchCriterion().matchType(),
+              delegating_route_foo->routeEntry()->pathMatchCriterion().matchType());
 
-        EXPECT_EQ(default_route->routeEntry()->includeAttemptCountInRequest(),
-                  delegating_route_foo->routeEntry()->includeAttemptCountInRequest());
-        EXPECT_EQ(default_route->routeEntry()->includeAttemptCountInResponse(),
-                  delegating_route_foo->routeEntry()->includeAttemptCountInResponse());
-        EXPECT_EQ(default_route->routeEntry()->upgradeMap(),
-                  delegating_route_foo->routeEntry()->upgradeMap());
+    EXPECT_EQ(default_route->routeEntry()->includeAttemptCountInRequest(),
+              delegating_route_foo->routeEntry()->includeAttemptCountInRequest());
+    EXPECT_EQ(default_route->routeEntry()->includeAttemptCountInResponse(),
+              delegating_route_foo->routeEntry()->includeAttemptCountInResponse());
+    EXPECT_EQ(default_route->routeEntry()->upgradeMap(),
+              delegating_route_foo->routeEntry()->upgradeMap());
 
-        EXPECT_EQ(default_route->routeEntry()->connectConfig().has_value(),
-                  delegating_route_foo->routeEntry()->connectConfig().has_value());
-        if (default_route->routeEntry()->connectConfig().has_value()) {
-          EXPECT_EQ(default_route->routeEntry()->connectConfig()->allow_post(),
-                    delegating_route_foo->routeEntry()->connectConfig()->allow_post());
-        }
+    EXPECT_EQ(default_route->routeEntry()->connectConfig().has_value(),
+              delegating_route_foo->routeEntry()->connectConfig().has_value());
+    if (default_route->routeEntry()->connectConfig().has_value()) {
+      EXPECT_EQ(default_route->routeEntry()->connectConfig()->allow_post(),
+                delegating_route_foo->routeEntry()->connectConfig()->allow_post());
+    }
 
-        EXPECT_EQ(default_route->routeName(), delegating_route_foo->routeName());
+    EXPECT_EQ(default_route->routeName(), delegating_route_foo->routeName());
 
-        delegating_route_foo->routeEntry()->finalizeRequestHeaders(
-            test_req_headers, formatter_context, stream_info, true);
-        EXPECT_EQ("/new_endpoint/foo", test_req_headers.get_(Http::Headers::get().Path));
+    delegating_route_foo->routeEntry()->finalizeRequestHeaders(test_req_headers, formatter_context,
+                                                               stream_info, true);
+    EXPECT_EQ("/new_endpoint/foo", test_req_headers.get_(Http::Headers::get().Path));
 
-        // Coverage for finalizeResponseHeaders
-        Http::TestResponseHeaderMapImpl test_resp_headers;
-        formatter_context.setResponseHeaders(test_resp_headers);
-        delegating_route_foo->routeEntry()->finalizeResponseHeaders(test_resp_headers,
-                                                                    formatter_context, stream_info);
-        EXPECT_EQ(test_resp_headers, Http::TestResponseHeaderMapImpl{});
+    // Coverage for finalizeResponseHeaders
+    Http::TestResponseHeaderMapImpl test_resp_headers;
+    formatter_context.setResponseHeaders(test_resp_headers);
+    delegating_route_foo->routeEntry()->finalizeResponseHeaders(test_resp_headers,
+                                                                formatter_context, stream_info);
+    EXPECT_EQ(test_resp_headers, Http::TestResponseHeaderMapImpl{});
 
-        return FilterHeadersStatus::StopIteration;
-      }));
+    return FilterHeadersStatus::StopIteration;
+  });
   EXPECT_CALL(*decoder_filters_[1], decodeComplete());
 
   // Kick off the incoming data. end_stream set to true to indicate this is a header only request.
@@ -1378,29 +1395,29 @@ TEST_F(HttpConnectionManagerImplTest, FilterShouldUseNormalizedHost) {
   auto* filter = new MockStreamFilter();
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(StreamDecoderFilterSharedPtr{filter});
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   EXPECT_CALL(*filter, decodeComplete());
   EXPECT_CALL(*filter, decodeHeaders(_, true))
-      .WillRepeatedly(Invoke([&](RequestHeaderMap& header_map, bool) -> FilterHeadersStatus {
+      .WillRepeatedly([&](RequestHeaderMap& header_map, bool) -> FilterHeadersStatus {
         EXPECT_EQ(normalized_host, header_map.getHostValue());
         return FilterHeadersStatus::StopIteration;
-      }));
+      });
 
   EXPECT_CALL(*filter, setDecoderFilterCallbacks(_));
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
         {":authority", original_host}, {":path", "/"}, {":method", "GET"}}};
     decoder_->decodeHeaders(std::move(headers), true);
     return Http::okStatus();
-  }));
+  });
 
   // Kick off the incoming data.
   Buffer::OwnedImpl fake_input("1234");
@@ -1421,13 +1438,13 @@ TEST_F(HttpConnectionManagerImplTest, RouteShouldUseNormalizedHost) {
   const std::string original_host = "host:443";
   const std::string normalized_host = "host";
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
         {":authority", original_host}, {":path", "/"}, {":method", "GET"}}};
     decoder_->decodeHeaders(std::move(headers), true);
     return Http::okStatus();
-  }));
+  });
 
   const std::string fake_cluster_name = "fake_cluster";
 
@@ -1437,13 +1454,13 @@ TEST_F(HttpConnectionManagerImplTest, RouteShouldUseNormalizedHost) {
   EXPECT_CALL(route->route_entry_, clusterName()).WillRepeatedly(ReturnRef(fake_cluster_name));
 
   EXPECT_CALL(*route_config_provider_.route_config_, route(_, _, _, _))
-      .WillOnce(Invoke([&](const Router::RouteCallback&, const Http::RequestHeaderMap& header_map,
-                           const StreamInfo::StreamInfo&, uint64_t) {
+      .WillOnce([&](const Router::RouteCallback&, const Http::RequestHeaderMap& header_map,
+                    const StreamInfo::StreamInfo&, uint64_t) {
         EXPECT_EQ(normalized_host, header_map.getHostValue());
         return Router::VirtualHostRoute{route->virtual_host_, route};
-      }));
+      });
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks&) -> bool { return false; }));
+      .WillOnce([&](FilterChainFactoryCallbacks&) -> bool { return false; });
 
   // Kick off the incoming data.
   Buffer::OwnedImpl fake_input("1234");
@@ -1524,13 +1541,12 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlow) {
 
   auto* span = new NiceMock<Tracing::MockSpan>();
   EXPECT_CALL(*tracer_, startSpan_(_, _, _, _))
-      .WillOnce(
-          Invoke([&](const Tracing::Config& config, Tracing::TraceContext&,
-                     const StreamInfo::StreamInfo&, const Tracing::Decision) -> Tracing::Span* {
-            EXPECT_EQ(Tracing::OperationName::Ingress, config.operationName());
+      .WillOnce([&](const Tracing::Config& config, Tracing::TraceContext&,
+                    const StreamInfo::StreamInfo&, const Tracing::Decision) -> Tracing::Span* {
+        EXPECT_EQ(Tracing::OperationName::Ingress, config.operationName());
 
-            return span;
-          }));
+        return span;
+      });
   // No decorator.
   EXPECT_CALL(*route_config_provider_.route_config_->route_, decorator())
       .WillRepeatedly(Return(nullptr));
@@ -1639,41 +1655,40 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlow) {
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   // Treat request as internal, otherwise x-request-id header will be overwritten.
   use_remote_address_ = false;
   EXPECT_CALL(random_, uuid()).Times(0);
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"},
-                                         {":authority", "host"},
-                                         {":path", "/"},
-                                         {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":authority", "host"},
+                                     {":path", "/"},
+                                     {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
-        filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   // Should be no 'x-envoy-decorator-operation' response header.
   EXPECT_CALL(response_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ(nullptr, headers.EnvoyDecoratorOperation());
-      }));
+      });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -1688,67 +1703,65 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanAndTraceDecisionRefreshA
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   // Treat request as internal, otherwise x-request-id header will be overwritten.
   use_remote_address_ = false;
   EXPECT_CALL(random_, uuid()).Times(0);
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"},
-                                         {":authority", "host"},
-                                         {":path", "/"},
-                                         {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":authority", "host"},
+                                     {":path", "/"},
+                                     {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
 
-        auto* span = new NiceMock<Tracing::MockSpan>();
-        EXPECT_CALL(*tracer_, startSpan_(_, _, _, _))
-            .WillOnce(Invoke([&](const Tracing::Config& config, Tracing::TraceContext&,
-                                 const StreamInfo::StreamInfo&,
-                                 const Tracing::Decision) -> Tracing::Span* {
-              EXPECT_EQ(Tracing::OperationName::Ingress, config.operationName());
+    auto* span = new NiceMock<Tracing::MockSpan>();
+    EXPECT_CALL(*tracer_, startSpan_(_, _, _, _))
+        .WillOnce([&](const Tracing::Config& config, Tracing::TraceContext&,
+                      const StreamInfo::StreamInfo&, const Tracing::Decision) -> Tracing::Span* {
+          EXPECT_EQ(Tracing::OperationName::Ingress, config.operationName());
 
-              return span;
-            }));
+          return span;
+        });
 
-        EXPECT_CALL(runtime_.snapshot_,
-                    featureEnabled("tracing.global_enabled",
-                                   An<const envoy::type::v3::FractionalPercent&>(), _))
-            .WillOnce(Return(true));
+    EXPECT_CALL(runtime_.snapshot_,
+                featureEnabled("tracing.global_enabled",
+                               An<const envoy::type::v3::FractionalPercent&>(), _))
+        .WillOnce(Return(true));
 
-        decoder_->decodeHeaders(std::move(headers), true);
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        // The trace decision will be refreshed when the route is refreshed.
-        EXPECT_CALL(runtime_.snapshot_,
-                    featureEnabled("tracing.global_enabled",
-                                   An<const envoy::type::v3::FractionalPercent&>(), _))
-            .WillOnce(Return(false));
-        EXPECT_CALL(*span, useLocalDecision()).WillOnce(Return(true));
-        EXPECT_CALL(*span, setSampled(false));
+    // The trace decision will be refreshed when the route is refreshed.
+    EXPECT_CALL(runtime_.snapshot_,
+                featureEnabled("tracing.global_enabled",
+                               An<const envoy::type::v3::FractionalPercent&>(), _))
+        .WillOnce(Return(false));
+    EXPECT_CALL(*span, useLocalDecision()).WillOnce(Return(true));
+    EXPECT_CALL(*span, setSampled(false));
 
-        // Clear route cache and refresh the route to trigger a new trace decision.
-        filter->callbacks_->downstreamCallbacks()->clearRouteCache();
-        filter->callbacks_->route();
+    // Clear route cache and refresh the route to trigger a new trace decision.
+    filter->callbacks_->downstreamCallbacks()->clearRouteCache();
+    filter->callbacks_->route();
 
-        EXPECT_CALL(*span, finishSpan());
-        EXPECT_CALL(*span, setTag(_, _)).Times(testing::AnyNumber());
+    EXPECT_CALL(*span, finishSpan());
+    EXPECT_CALL(*span, setTag(_, _)).Times(testing::AnyNumber());
 
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
-        filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
-        data.drain(4);
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
+    data.drain(4);
 
-        return Http::okStatus();
-      }));
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -1764,67 +1777,65 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanAndTraceDecisionRefreshA
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   // Treat request as internal, otherwise x-request-id header will be overwritten.
   use_remote_address_ = false;
   EXPECT_CALL(random_, uuid()).Times(0);
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"},
-                                         {":authority", "host"},
-                                         {":path", "/"},
-                                         {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":authority", "host"},
+                                     {":path", "/"},
+                                     {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
 
-        auto* span = new NiceMock<Tracing::MockSpan>();
-        EXPECT_CALL(*tracer_, startSpan_(_, _, _, _))
-            .WillOnce(Invoke([&](const Tracing::Config& config, Tracing::TraceContext&,
-                                 const StreamInfo::StreamInfo&,
-                                 const Tracing::Decision) -> Tracing::Span* {
-              EXPECT_EQ(Tracing::OperationName::Ingress, config.operationName());
+    auto* span = new NiceMock<Tracing::MockSpan>();
+    EXPECT_CALL(*tracer_, startSpan_(_, _, _, _))
+        .WillOnce([&](const Tracing::Config& config, Tracing::TraceContext&,
+                      const StreamInfo::StreamInfo&, const Tracing::Decision) -> Tracing::Span* {
+          EXPECT_EQ(Tracing::OperationName::Ingress, config.operationName());
 
-              return span;
-            }));
+          return span;
+        });
 
-        EXPECT_CALL(runtime_.snapshot_,
-                    featureEnabled("tracing.global_enabled",
-                                   An<const envoy::type::v3::FractionalPercent&>(), _))
-            .WillOnce(Return(true));
+    EXPECT_CALL(runtime_.snapshot_,
+                featureEnabled("tracing.global_enabled",
+                               An<const envoy::type::v3::FractionalPercent&>(), _))
+        .WillOnce(Return(true));
 
-        decoder_->decodeHeaders(std::move(headers), true);
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        // The trace decision will be refreshed when the route is refreshed.
-        EXPECT_CALL(runtime_.snapshot_,
-                    featureEnabled("tracing.global_enabled",
-                                   An<const envoy::type::v3::FractionalPercent&>(), _))
-            .WillOnce(Return(false));
-        EXPECT_CALL(*span, useLocalDecision()).WillOnce(Return(false));
-        EXPECT_CALL(*span, setSampled(_)).Times(0);
+    // The trace decision will be refreshed when the route is refreshed.
+    EXPECT_CALL(runtime_.snapshot_,
+                featureEnabled("tracing.global_enabled",
+                               An<const envoy::type::v3::FractionalPercent&>(), _))
+        .WillOnce(Return(false));
+    EXPECT_CALL(*span, useLocalDecision()).WillOnce(Return(false));
+    EXPECT_CALL(*span, setSampled(_)).Times(0);
 
-        // Clear route cache and refresh the route to trigger a new trace decision.
-        filter->callbacks_->downstreamCallbacks()->clearRouteCache();
-        filter->callbacks_->route();
+    // Clear route cache and refresh the route to trigger a new trace decision.
+    filter->callbacks_->downstreamCallbacks()->clearRouteCache();
+    filter->callbacks_->route();
 
-        EXPECT_CALL(*span, finishSpan());
-        EXPECT_CALL(*span, setTag(_, _)).Times(testing::AnyNumber());
+    EXPECT_CALL(*span, finishSpan());
+    EXPECT_CALL(*span, setTag(_, _)).Times(testing::AnyNumber());
 
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
-        filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
-        data.drain(4);
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
+    data.drain(4);
 
-        return Http::okStatus();
-      }));
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -1832,87 +1843,6 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanAndTraceDecisionRefreshA
   EXPECT_EQ(0UL, tracing_stats_.service_forced_.value());
   EXPECT_EQ(0UL, tracing_stats_.random_sampling_.value());
   EXPECT_EQ(1UL, tracing_stats_.not_traceable_.value());
-}
-
-TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanButDisableTraceDecisionRefresh) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.trace_refresh_after_route_refresh", "false"}});
-
-  setup(SetupOpts().setTracing(true));
-
-  std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
-
-  EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
-        auto factory = createDecoderFilterFactoryCb(filter);
-        callbacks.setFilterConfigName("");
-        factory(callbacks);
-        return true;
-      }));
-
-  // Treat request as internal, otherwise x-request-id header will be overwritten.
-  use_remote_address_ = false;
-  EXPECT_CALL(random_, uuid()).Times(0);
-
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
-
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"},
-                                         {":authority", "host"},
-                                         {":path", "/"},
-                                         {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
-
-        auto* span = new NiceMock<Tracing::MockSpan>();
-        EXPECT_CALL(*tracer_, startSpan_(_, _, _, _))
-            .WillOnce(Invoke([&](const Tracing::Config& config, Tracing::TraceContext&,
-                                 const StreamInfo::StreamInfo&,
-                                 const Tracing::Decision) -> Tracing::Span* {
-              EXPECT_EQ(Tracing::OperationName::Ingress, config.operationName());
-
-              return span;
-            }));
-
-        EXPECT_CALL(runtime_.snapshot_,
-                    featureEnabled("tracing.global_enabled",
-                                   An<const envoy::type::v3::FractionalPercent&>(), _))
-            .WillOnce(Return(true));
-
-        decoder_->decodeHeaders(std::move(headers), true);
-
-        // The trace decision will be refreshed when the route is refreshed.
-        EXPECT_CALL(runtime_.snapshot_,
-                    featureEnabled("tracing.global_enabled",
-                                   An<const envoy::type::v3::FractionalPercent&>(), _))
-            .Times(0);
-        EXPECT_CALL(*span, useLocalDecision()).Times(0);
-        EXPECT_CALL(*span, setSampled(_)).Times(0);
-
-        // Clear route cache and refresh the route. But this will not trigger a new trace
-        // decision because the feature is disabled.
-        filter->callbacks_->downstreamCallbacks()->clearRouteCache();
-        filter->callbacks_->route();
-
-        EXPECT_CALL(*span, finishSpan());
-        EXPECT_CALL(*span, setTag(_, _)).Times(testing::AnyNumber());
-
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
-        filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
-        data.drain(4);
-
-        return Http::okStatus();
-      }));
-
-  Buffer::OwnedImpl fake_input("1234");
-  conn_manager_->onData(fake_input, false);
-
-  EXPECT_EQ(1UL, tracing_stats_.service_forced_.value());
-  EXPECT_EQ(0UL, tracing_stats_.random_sampling_.value());
-  EXPECT_EQ(0UL, tracing_stats_.not_traceable_.value());
 }
 
 TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowWithHcmOperationFormatter) {
@@ -1940,40 +1870,39 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowWithHcmOperati
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   // Treat request as internal, otherwise x-request-id header will be overwritten.
   use_remote_address_ = false;
   EXPECT_CALL(random_, uuid()).Times(0);
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"},
-                                         {":authority", "host"},
-                                         {":path", "/"},
-                                         {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":authority", "host"},
+                                     {":path", "/"},
+                                     {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
-        filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
-        data.drain(4);
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
+    data.drain(4);
 
-        auto upstream_span = std::make_unique<NiceMock<Tracing::MockSpan>>();
-        EXPECT_CALL(*upstream_span, setOperation("hcm_upstream_op"));
-        filter->callbacks_->tracingConfig()->modifySpan(*upstream_span, true);
+    auto upstream_span = std::make_unique<NiceMock<Tracing::MockSpan>>();
+    EXPECT_CALL(*upstream_span, setOperation("hcm_upstream_op"));
+    filter->callbacks_->tracingConfig()->modifySpan(*upstream_span, true);
 
-        return Http::okStatus();
-      }));
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -2005,40 +1934,39 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowWithRouteOpera
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   // Treat request as internal, otherwise x-request-id header will be overwritten.
   use_remote_address_ = false;
   EXPECT_CALL(random_, uuid()).Times(0);
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"},
-                                         {":authority", "host"},
-                                         {":path", "/"},
-                                         {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":authority", "host"},
+                                     {":path", "/"},
+                                     {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
-        filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
-        data.drain(4);
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
+    data.drain(4);
 
-        auto upstream_span = std::make_unique<NiceMock<Tracing::MockSpan>>();
-        EXPECT_CALL(*upstream_span, setOperation("route_upstream_op"));
-        filter->callbacks_->tracingConfig()->modifySpan(*upstream_span, true);
+    auto upstream_span = std::make_unique<NiceMock<Tracing::MockSpan>>();
+    EXPECT_CALL(*upstream_span, setOperation("route_upstream_op"));
+    filter->callbacks_->tracingConfig()->modifySpan(*upstream_span, true);
 
-        return Http::okStatus();
-      }));
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -2074,40 +2002,39 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowWithOperationF
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   // Treat request as internal, otherwise x-request-id header will be overwritten.
   use_remote_address_ = false;
   EXPECT_CALL(random_, uuid()).Times(0);
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"},
-                                         {":authority", "host"},
-                                         {":path", "/"},
-                                         {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":authority", "host"},
+                                     {":path", "/"},
+                                     {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
-        filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
-        data.drain(4);
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
+    data.drain(4);
 
-        auto upstream_span = std::make_unique<NiceMock<Tracing::MockSpan>>();
-        EXPECT_CALL(*upstream_span, setOperation("route_upstream_op"));
-        filter->callbacks_->tracingConfig()->modifySpan(*upstream_span, true);
+    auto upstream_span = std::make_unique<NiceMock<Tracing::MockSpan>>();
+    EXPECT_CALL(*upstream_span, setOperation("route_upstream_op"));
+    filter->callbacks_->tracingConfig()->modifySpan(*upstream_span, true);
 
-        return Http::okStatus();
-      }));
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -2118,18 +2045,17 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowIngressDecorat
 
   auto* span = new NiceMock<Tracing::MockSpan>();
   EXPECT_CALL(*tracer_, startSpan_(_, _, _, _))
-      .WillOnce(
-          Invoke([&](const Tracing::Config& config, Tracing::TraceContext&,
-                     const StreamInfo::StreamInfo&, const Tracing::Decision) -> Tracing::Span* {
-            EXPECT_EQ(Tracing::OperationName::Ingress, config.operationName());
+      .WillOnce([&](const Tracing::Config& config, Tracing::TraceContext&,
+                    const StreamInfo::StreamInfo&, const Tracing::Decision) -> Tracing::Span* {
+        EXPECT_EQ(Tracing::OperationName::Ingress, config.operationName());
 
-            return span;
-          }));
+        return span;
+      });
   route_config_provider_.route_config_->route_->decorator_.operation_ = "testOp";
   EXPECT_CALL(*route_config_provider_.route_config_->route_, decorator());
   EXPECT_CALL(route_config_provider_.route_config_->route_->decorator_, apply(_))
-      .WillOnce(Invoke(
-          [&](const Tracing::Span& apply_to_span) -> void { EXPECT_EQ(span, &apply_to_span); }));
+      .WillOnce(
+          [&](const Tracing::Span& apply_to_span) -> void { EXPECT_EQ(span, &apply_to_span); });
   EXPECT_EQ(true, route_config_provider_.route_config_->route_->decorator_.propagate());
   EXPECT_CALL(*span, finishSpan());
   EXPECT_CALL(*span, setTag(_, _)).Times(testing::AnyNumber());
@@ -2142,41 +2068,40 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowIngressDecorat
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   // Treat request as internal, otherwise x-request-id header will be overwritten.
   use_remote_address_ = false;
   EXPECT_CALL(random_, uuid()).Times(0);
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"},
-                                         {":authority", "host"},
-                                         {":path", "/"},
-                                         {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":authority", "host"},
+                                     {":path", "/"},
+                                     {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
-        filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   // Verify decorator operation response header has been defined.
   EXPECT_CALL(response_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ("testOp", headers.getEnvoyDecoratorOperationValue());
-      }));
+      });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -2187,20 +2112,19 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowIngressDecorat
 
   auto* span = new NiceMock<Tracing::MockSpan>();
   EXPECT_CALL(*tracer_, startSpan_(_, _, _, _))
-      .WillOnce(
-          Invoke([&](const Tracing::Config& config, Tracing::TraceContext&,
-                     const StreamInfo::StreamInfo&, const Tracing::Decision) -> Tracing::Span* {
-            EXPECT_EQ(Tracing::OperationName::Ingress, config.operationName());
+      .WillOnce([&](const Tracing::Config& config, Tracing::TraceContext&,
+                    const StreamInfo::StreamInfo&, const Tracing::Decision) -> Tracing::Span* {
+        EXPECT_EQ(Tracing::OperationName::Ingress, config.operationName());
 
-            return span;
-          }));
+        return span;
+      });
   route_config_provider_.route_config_->route_->decorator_.operation_ = "testOp";
   ON_CALL(route_config_provider_.route_config_->route_->decorator_, propagate())
       .WillByDefault(Return(false));
   EXPECT_CALL(*route_config_provider_.route_config_->route_, decorator());
   EXPECT_CALL(route_config_provider_.route_config_->route_->decorator_, apply(_))
-      .WillOnce(Invoke(
-          [&](const Tracing::Span& apply_to_span) -> void { EXPECT_EQ(span, &apply_to_span); }));
+      .WillOnce(
+          [&](const Tracing::Span& apply_to_span) -> void { EXPECT_EQ(span, &apply_to_span); });
   EXPECT_CALL(*span, finishSpan());
   EXPECT_CALL(*span, setTag(_, _)).Times(testing::AnyNumber());
   EXPECT_CALL(
@@ -2212,41 +2136,40 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowIngressDecorat
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   // Treat request as internal, otherwise x-request-id header will be overwritten.
   use_remote_address_ = false;
   EXPECT_CALL(random_, uuid()).Times(0);
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"},
-                                         {":authority", "host"},
-                                         {":path", "/"},
-                                         {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":authority", "host"},
+                                     {":path", "/"},
+                                     {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
-        filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   // Verify decorator operation response header has NOT been defined (i.e. not propagated).
   EXPECT_CALL(response_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ(nullptr, headers.EnvoyDecoratorOperation());
-      }));
+      });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -2257,18 +2180,17 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowIngressDecorat
 
   auto* span = new NiceMock<Tracing::MockSpan>();
   EXPECT_CALL(*tracer_, startSpan_(_, _, _, _))
-      .WillOnce(
-          Invoke([&](const Tracing::Config& config, Tracing::TraceContext&,
-                     const StreamInfo::StreamInfo&, const Tracing::Decision) -> Tracing::Span* {
-            EXPECT_EQ(Tracing::OperationName::Ingress, config.operationName());
+      .WillOnce([&](const Tracing::Config& config, Tracing::TraceContext&,
+                    const StreamInfo::StreamInfo&, const Tracing::Decision) -> Tracing::Span* {
+        EXPECT_EQ(Tracing::OperationName::Ingress, config.operationName());
 
-            return span;
-          }));
+        return span;
+      });
   route_config_provider_.route_config_->route_->decorator_.operation_ = "initOp";
   EXPECT_CALL(*route_config_provider_.route_config_->route_, decorator());
   EXPECT_CALL(route_config_provider_.route_config_->route_->decorator_, apply(_))
-      .WillOnce(Invoke(
-          [&](const Tracing::Span& apply_to_span) -> void { EXPECT_EQ(span, &apply_to_span); }));
+      .WillOnce(
+          [&](const Tracing::Span& apply_to_span) -> void { EXPECT_EQ(span, &apply_to_span); });
   EXPECT_CALL(*span, finishSpan());
   EXPECT_CALL(*span, setTag(_, _)).Times(testing::AnyNumber());
   EXPECT_CALL(
@@ -2280,44 +2202,43 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowIngressDecorat
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   // Treat request as internal, otherwise x-request-id header will be overwritten.
   use_remote_address_ = false;
   EXPECT_CALL(random_, uuid()).Times(0);
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"},
-                                         {":authority", "host"},
-                                         {":path", "/"},
-                                         {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"},
-                                         {"x-envoy-decorator-operation", "testOp"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":authority", "host"},
+                                     {":path", "/"},
+                                     {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"},
+                                     {"x-envoy-decorator-operation", "testOp"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
-        filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   // Should be no 'x-envoy-decorator-operation' response header, as decorator
   // was overridden by request header.
   EXPECT_CALL(response_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ(nullptr, headers.EnvoyDecoratorOperation());
-      }));
+      });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -2343,18 +2264,17 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowEgressDecorato
 
   auto* span = new NiceMock<Tracing::MockSpan>();
   EXPECT_CALL(*tracer_, startSpan_(_, _, _, _))
-      .WillOnce(
-          Invoke([&](const Tracing::Config& config, Tracing::TraceContext&,
-                     const StreamInfo::StreamInfo&, const Tracing::Decision) -> Tracing::Span* {
-            EXPECT_EQ(Tracing::OperationName::Egress, config.operationName());
+      .WillOnce([&](const Tracing::Config& config, Tracing::TraceContext&,
+                    const StreamInfo::StreamInfo&, const Tracing::Decision) -> Tracing::Span* {
+        EXPECT_EQ(Tracing::OperationName::Egress, config.operationName());
 
-            return span;
-          }));
+        return span;
+      });
   route_config_provider_.route_config_->route_->decorator_.operation_ = "testOp";
   EXPECT_CALL(*route_config_provider_.route_config_->route_, decorator());
   EXPECT_CALL(route_config_provider_.route_config_->route_->decorator_, apply(_))
-      .WillOnce(Invoke(
-          [&](const Tracing::Span& apply_to_span) -> void { EXPECT_EQ(span, &apply_to_span); }));
+      .WillOnce(
+          [&](const Tracing::Span& apply_to_span) -> void { EXPECT_EQ(span, &apply_to_span); });
   EXPECT_EQ(true, route_config_provider_.route_config_->route_->decorator_.propagate());
   EXPECT_CALL(*span, finishSpan());
   EXPECT_CALL(*span, setTag(_, _)).Times(testing::AnyNumber());
@@ -2367,44 +2287,43 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowEgressDecorato
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   // Treat request as internal, otherwise x-request-id header will be overwritten.
   use_remote_address_ = false;
   EXPECT_CALL(random_, uuid()).Times(0);
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"},
-                                         {":authority", "host"},
-                                         {":path", "/"},
-                                         {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":authority", "host"},
+                                     {":path", "/"},
+                                     {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
-        filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   EXPECT_CALL(*filter, decodeHeaders(_, true))
-      .WillOnce(Invoke([](RequestHeaderMap& headers, bool) -> FilterHeadersStatus {
+      .WillOnce([](RequestHeaderMap& headers, bool) -> FilterHeadersStatus {
         EXPECT_NE(nullptr, headers.EnvoyDecoratorOperation());
         // Verify that decorator operation has been set as request header.
         EXPECT_EQ("testOp", headers.getEnvoyDecoratorOperationValue());
         return FilterHeadersStatus::StopIteration;
-      }));
+      });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -2430,20 +2349,19 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowEgressDecorato
 
   auto* span = new NiceMock<Tracing::MockSpan>();
   EXPECT_CALL(*tracer_, startSpan_(_, _, _, _))
-      .WillOnce(
-          Invoke([&](const Tracing::Config& config, Tracing::TraceContext&,
-                     const StreamInfo::StreamInfo&, const Tracing::Decision) -> Tracing::Span* {
-            EXPECT_EQ(Tracing::OperationName::Egress, config.operationName());
+      .WillOnce([&](const Tracing::Config& config, Tracing::TraceContext&,
+                    const StreamInfo::StreamInfo&, const Tracing::Decision) -> Tracing::Span* {
+        EXPECT_EQ(Tracing::OperationName::Egress, config.operationName());
 
-            return span;
-          }));
+        return span;
+      });
   route_config_provider_.route_config_->route_->decorator_.operation_ = "testOp";
   ON_CALL(route_config_provider_.route_config_->route_->decorator_, propagate())
       .WillByDefault(Return(false));
   EXPECT_CALL(*route_config_provider_.route_config_->route_, decorator());
   EXPECT_CALL(route_config_provider_.route_config_->route_->decorator_, apply(_))
-      .WillOnce(Invoke(
-          [&](const Tracing::Span& apply_to_span) -> void { EXPECT_EQ(span, &apply_to_span); }));
+      .WillOnce(
+          [&](const Tracing::Span& apply_to_span) -> void { EXPECT_EQ(span, &apply_to_span); });
   EXPECT_CALL(*span, finishSpan());
   EXPECT_CALL(*span, setTag(_, _)).Times(testing::AnyNumber());
   EXPECT_CALL(
@@ -2455,43 +2373,42 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowEgressDecorato
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   // Treat request as internal, otherwise x-request-id header will be overwritten.
   use_remote_address_ = false;
   EXPECT_CALL(random_, uuid()).Times(0);
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"},
-                                         {":authority", "host"},
-                                         {":path", "/"},
-                                         {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":authority", "host"},
+                                     {":path", "/"},
+                                     {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
-        filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   // Verify that decorator operation has NOT been set as request header (propagate is false)
   EXPECT_CALL(*filter, decodeHeaders(_, true))
-      .WillOnce(Invoke([](RequestHeaderMap& headers, bool) -> FilterHeadersStatus {
+      .WillOnce([](RequestHeaderMap& headers, bool) -> FilterHeadersStatus {
         EXPECT_EQ(nullptr, headers.EnvoyDecoratorOperation());
         return FilterHeadersStatus::StopIteration;
-      }));
+      });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -2519,18 +2436,17 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowEgressDecorato
 
   auto* span = new NiceMock<Tracing::MockSpan>();
   EXPECT_CALL(*tracer_, startSpan_(_, _, _, _))
-      .WillOnce(
-          Invoke([&](const Tracing::Config& config, Tracing::TraceContext&,
-                     const StreamInfo::StreamInfo&, const Tracing::Decision) -> Tracing::Span* {
-            EXPECT_EQ(Tracing::OperationName::Egress, config.operationName());
+      .WillOnce([&](const Tracing::Config& config, Tracing::TraceContext&,
+                    const StreamInfo::StreamInfo&, const Tracing::Decision) -> Tracing::Span* {
+        EXPECT_EQ(Tracing::OperationName::Egress, config.operationName());
 
-            return span;
-          }));
+        return span;
+      });
   route_config_provider_.route_config_->route_->decorator_.operation_ = "initOp";
   EXPECT_CALL(*route_config_provider_.route_config_->route_, decorator());
   EXPECT_CALL(route_config_provider_.route_config_->route_->decorator_, apply(_))
-      .WillOnce(Invoke(
-          [&](const Tracing::Span& apply_to_span) -> void { EXPECT_EQ(span, &apply_to_span); }));
+      .WillOnce(
+          [&](const Tracing::Span& apply_to_span) -> void { EXPECT_EQ(span, &apply_to_span); });
   EXPECT_CALL(*span, finishSpan());
   EXPECT_CALL(*span, setTag(_, _)).Times(testing::AnyNumber());
   EXPECT_CALL(
@@ -2543,37 +2459,36 @@ TEST_F(HttpConnectionManagerImplTest, StartAndFinishSpanNormalFlowEgressDecorato
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   // Treat request as internal, otherwise x-request-id header will be overwritten.
   use_remote_address_ = false;
   EXPECT_CALL(random_, uuid()).Times(0);
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"},
-                                         {":authority", "host"},
-                                         {":path", "/"},
-                                         {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":authority", "host"},
+                                     {":path", "/"},
+                                     {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{
-            {":status", "200"}, {"x-envoy-decorator-operation", "testOp"}}};
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
-        filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{
+        {":status", "200"}, {"x-envoy-decorator-operation", "testOp"}}};
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    filter->callbacks_->activeSpan().setTag("service-cluster", "scoobydoo");
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -2605,36 +2520,35 @@ TEST_F(HttpConnectionManagerImplTest,
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   // Treat request as internal, otherwise x-request-id header will be overwritten.
   use_remote_address_ = false;
   EXPECT_CALL(random_, uuid()).Times(0);
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"},
-                                         {":authority", "host"},
-                                         {":path", "/"},
-                                         {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":authority", "host"},
+                                     {":path", "/"},
+                                     {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{
-            {":status", "200"}, {"x-envoy-decorator-operation", "testOp"}}};
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{
+        {":status", "200"}, {"x-envoy-decorator-operation", "testOp"}}};
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -2648,46 +2562,45 @@ TEST_F(HttpConnectionManagerImplTest, NoHCMTracingConfigAndActiveSpanWouldBeNull
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   // Treat request as internal, otherwise x-request-id header will be overwritten.
   use_remote_address_ = false;
   EXPECT_CALL(random_, uuid()).Times(0);
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"},
-                                         {":authority", "host"},
-                                         {":path", "/"},
-                                         {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":authority", "host"},
+                                     {":path", "/"},
+                                     {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{
-            {":status", "200"}, {"x-envoy-decorator-operation", "testOp"}}};
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{
+        {":status", "200"}, {"x-envoy-decorator-operation", "testOp"}}};
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
 
-        // Active span always be null span when there is no HCM tracing config.
-        EXPECT_EQ(&Tracing::NullSpan::instance(), &filter->callbacks_->activeSpan());
-        // Child span should also be null span.
-        Tracing::SpanPtr child_span = filter->callbacks_->activeSpan().spawnChild(
-            Tracing::EgressConfig::get(), "null_child", test_time_.systemTime());
-        Tracing::SpanPtr null_span = std::make_unique<Tracing::NullSpan>();
-        auto& child_span_ref = *child_span;
-        auto& null_span_ref = *null_span;
-        EXPECT_EQ(typeid(child_span_ref).name(), typeid(null_span_ref).name());
+    // Active span always be null span when there is no HCM tracing config.
+    EXPECT_EQ(&Tracing::NullSpan::instance(), &filter->callbacks_->activeSpan());
+    // Child span should also be null span.
+    Tracing::SpanPtr child_span = filter->callbacks_->activeSpan().spawnChild(
+        Tracing::EgressConfig::get(), "null_child", test_time_.systemTime());
+    Tracing::SpanPtr null_span = std::make_unique<Tracing::NullSpan>();
+    auto& child_span_ref = *child_span;
+    auto& null_span_ref = *null_span;
+    EXPECT_EQ(typeid(child_span_ref).name(), typeid(null_span_ref).name());
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -2706,7 +2619,7 @@ TEST_F(HttpConnectionManagerImplTest, TestAccessLog) {
   std::shared_ptr<AccessLog::MockInstance> handler(new NiceMock<AccessLog::MockInstance>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         FilterFactoryCb filter_factory = createDecoderFilterFactoryCb(filter);
         FilterFactoryCb handler_factory = createLogHandlerFactoryCb(handler);
 
@@ -2715,44 +2628,43 @@ TEST_F(HttpConnectionManagerImplTest, TestAccessLog) {
         callbacks.setFilterConfigName("");
         handler_factory(callbacks);
         return true;
-      }));
+      });
 
   EXPECT_CALL(*handler, log(_, _))
-      .WillOnce(Invoke([&](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+      .WillOnce([&](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
         EXPECT_EQ(&decoder_->streamInfo(), &stream_info);
         EXPECT_TRUE(stream_info.responseCode());
         EXPECT_EQ(stream_info.responseCode().value(), uint32_t(200));
         EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().localAddress());
         EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().remoteAddress());
         EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().directRemoteAddress());
-        EXPECT_NE(nullptr, stream_info.route());
+        EXPECT_NE(nullptr, stream_info.routeSharedPtr());
 
         EXPECT_EQ(stream_info.downstreamAddressProvider().remoteAddress()->ip()->addressAsString(),
                   xff_address);
         EXPECT_EQ(
             stream_info.downstreamAddressProvider().directRemoteAddress()->ip()->addressAsString(),
             remote_address);
-      }));
+      });
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"},
-                                         {":authority", "host"},
-                                         {":path", "/"},
-                                         {"x-forwarded-for", xff_address},
-                                         {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":authority", "host"},
+                                     {":path", "/"},
+                                     {"x-forwarded-for", xff_address},
+                                     {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -2765,7 +2677,7 @@ TEST_F(HttpConnectionManagerImplTest, TestFilterCanEnrichAccessLogs) {
   std::shared_ptr<AccessLog::MockInstance> handler(new NiceMock<AccessLog::MockInstance>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         FilterFactoryCb filter_factory = createDecoderFilterFactoryCb(filter);
         FilterFactoryCb handler_factory = createLogHandlerFactoryCb(handler);
 
@@ -2774,41 +2686,132 @@ TEST_F(HttpConnectionManagerImplTest, TestFilterCanEnrichAccessLogs) {
         callbacks.setFilterConfigName("");
         handler_factory(callbacks);
         return true;
-      }));
+      });
 
-  EXPECT_CALL(*filter, onStreamComplete()).WillOnce(Invoke([&]() {
+  EXPECT_CALL(*filter, onStreamComplete()).WillOnce([&]() {
     Protobuf::Value metadata_value;
     metadata_value.set_string_value("value");
     Protobuf::Struct metadata;
     metadata.mutable_fields()->insert({"field", metadata_value});
     filter->callbacks_->streamInfo().setDynamicMetadata("metadata_key", metadata);
-  }));
+  });
 
   EXPECT_CALL(*handler, log(_, _))
-      .WillOnce(Invoke([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+      .WillOnce([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
         auto dynamic_meta = stream_info.dynamicMetadata().filter_metadata().at("metadata_key");
-        EXPECT_EQ("value", dynamic_meta.fields().at("field").string_value());
-      }));
+        EXPECT_THAT(dynamic_meta.fields(), Contains(IsStructString("field", "value")));
+      });
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        RequestDecoder* decoder = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    RequestDecoder* decoder = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
-            {":method", "GET"}, {":authority", "host"}, {":path", "/"}}};
-        decoder->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"}, {":authority", "host"}, {":path", "/"}}};
+    decoder->decodeHeaders(std::move(headers), true);
 
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
-        response_encoder_.stream_.codec_callbacks_->onCodecEncodeComplete();
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    response_encoder_.stream_.codec_callbacks_->onCodecEncodeComplete();
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
+}
+
+TEST_F(HttpConnectionManagerImplTest, SpanTagSetInOnStreamCompleteIsFinalized) {
+  setup(SetupOpts().setTracing(true));
+
+  auto* span = new NiceMock<Tracing::MockSpan>();
+  EXPECT_CALL(*tracer_, startSpan_(_, _, _, _)).WillOnce(Return(span));
+  EXPECT_CALL(*route_config_provider_.route_config_->route_, decorator())
+      .WillRepeatedly(Return(nullptr));
+
+  // Catch-all first so gmock LIFO gives the specific setTag priority.
+  EXPECT_CALL(*span, setTag(_, _)).Times(testing::AnyNumber());
+  {
+    InSequence s;
+    EXPECT_CALL(*span, setTag(Eq("custom.endpoint"), Eq("backend-a")));
+    EXPECT_CALL(*span, finishSpan());
+  }
+
+  std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
+
+  EXPECT_CALL(filter_factory_, createFilterChain(_))
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+        FilterFactoryCb factory = createDecoderFilterFactoryCb(filter);
+        callbacks.setFilterConfigName("");
+        factory(callbacks);
+        return true;
+      });
+
+  EXPECT_CALL(*filter, onStreamComplete()).WillOnce([&]() {
+    filter->callbacks_->activeSpan().setTag("custom.endpoint", "backend-a");
+  });
+
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"}, {":authority", "host"}, {":path", "/"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
+    decoder_->streamInfo().setResponseCodeDetails("");
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    response_encoder_.stream_.codec_callbacks_->onCodecEncodeComplete();
+    data.drain(4);
+    return Http::okStatus();
+  });
+
+  Buffer::OwnedImpl fake_input("1234");
+  conn_manager_->onData(fake_input, false);
+}
+
+TEST_F(HttpConnectionManagerImplTest, SpanTagSetInOnStreamCompleteIsFinalizedOnReset) {
+  setup(SetupOpts().setTracing(true));
+
+  auto* span = new NiceMock<Tracing::MockSpan>();
+  EXPECT_CALL(*tracer_, startSpan_(_, _, _, _)).WillOnce(Return(span));
+  EXPECT_CALL(*route_config_provider_.route_config_->route_, decorator())
+      .WillRepeatedly(Return(nullptr));
+
+  // Catch-all first so gmock LIFO gives the specific setTag priority.
+  EXPECT_CALL(*span, setTag(_, _)).Times(testing::AnyNumber());
+  {
+    InSequence s;
+    EXPECT_CALL(*span, setTag(Eq("custom.endpoint"), Eq("unknown")));
+    EXPECT_CALL(*span, finishSpan());
+  }
+
+  std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
+
+  EXPECT_CALL(filter_factory_, createFilterChain(_))
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+        FilterFactoryCb factory = createDecoderFilterFactoryCb(filter);
+        callbacks.setFilterConfigName("");
+        factory(callbacks);
+        return true;
+      });
+
+  EXPECT_CALL(*filter, onStreamComplete()).WillOnce([&]() {
+    filter->callbacks_->activeSpan().setTag("custom.endpoint", "unknown");
+  });
+
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"}, {":authority", "host"}, {":path", "/"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
+    data.drain(4);
+    return Http::okStatus();
+  });
+
+  Buffer::OwnedImpl fake_input("1234");
+  conn_manager_->onData(fake_input, false);
+
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
 }
 
 TEST_F(HttpConnectionManagerImplTest, TestRemoteDownstreamDisconnectAccessLog) {
@@ -2818,7 +2821,7 @@ TEST_F(HttpConnectionManagerImplTest, TestRemoteDownstreamDisconnectAccessLog) {
   std::shared_ptr<AccessLog::MockInstance> handler(new NiceMock<AccessLog::MockInstance>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         FilterFactoryCb filter_factory = createDecoderFilterFactoryCb(filter);
         FilterFactoryCb handler_factory = createLogHandlerFactoryCb(handler);
 
@@ -2827,28 +2830,27 @@ TEST_F(HttpConnectionManagerImplTest, TestRemoteDownstreamDisconnectAccessLog) {
         callbacks.setFilterConfigName("");
         handler_factory(callbacks);
         return true;
-      }));
+      });
 
   EXPECT_CALL(*handler, log(_, _))
-      .WillOnce(Invoke([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+      .WillOnce([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
         EXPECT_FALSE(stream_info.responseCode());
         EXPECT_TRUE(stream_info.hasAnyResponseFlag());
         EXPECT_TRUE(stream_info.hasResponseFlag(
             StreamInfo::CoreResponseFlag::DownstreamConnectionTermination));
         EXPECT_EQ("downstream_remote_disconnect", stream_info.responseCodeDetails().value());
-      }));
+      });
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
-            {":method", "GET"}, {":authority", "host"}, {":path", "/"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"}, {":authority", "host"}, {":path", "/"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -2863,7 +2865,7 @@ TEST_F(HttpConnectionManagerImplTest, TestLocalDownstreamDisconnectAccessLog) {
   std::shared_ptr<AccessLog::MockInstance> handler(new NiceMock<AccessLog::MockInstance>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         FilterFactoryCb filter_factory = createDecoderFilterFactoryCb(filter);
         FilterFactoryCb handler_factory = createLogHandlerFactoryCb(handler);
 
@@ -2872,25 +2874,24 @@ TEST_F(HttpConnectionManagerImplTest, TestLocalDownstreamDisconnectAccessLog) {
         callbacks.setFilterConfigName("");
         handler_factory(callbacks);
         return true;
-      }));
+      });
 
   EXPECT_CALL(*handler, log(_, _))
-      .WillOnce(Invoke([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+      .WillOnce([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
         EXPECT_EQ("downstream_local_disconnect(reason_for_local_close)",
                   stream_info.responseCodeDetails().value());
-      }));
+      });
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
-            {":method", "GET"}, {":authority", "host"}, {":path", "/"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"}, {":authority", "host"}, {":path", "/"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -2906,7 +2907,7 @@ TEST_F(HttpConnectionManagerImplTest, TestAccessLogWithTrailers) {
   std::shared_ptr<AccessLog::MockInstance> handler(new NiceMock<AccessLog::MockInstance>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         FilterFactoryCb filter_factory = createDecoderFilterFactoryCb(filter);
         FilterFactoryCb handler_factory = createLogHandlerFactoryCb(handler);
 
@@ -2915,39 +2916,38 @@ TEST_F(HttpConnectionManagerImplTest, TestAccessLogWithTrailers) {
         callbacks.setFilterConfigName("");
         handler_factory(callbacks);
         return true;
-      }));
+      });
 
   EXPECT_CALL(*handler, log(_, _))
-      .WillOnce(Invoke([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+      .WillOnce([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
         EXPECT_TRUE(stream_info.responseCode());
         EXPECT_EQ(stream_info.responseCode().value(), uint32_t(200));
         EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().localAddress());
         EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().remoteAddress());
         EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().directRemoteAddress());
-        EXPECT_NE(nullptr, stream_info.route());
-      }));
+        EXPECT_NE(nullptr, stream_info.routeSharedPtr());
+      });
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"},
-                                         {":authority", "host"},
-                                         {":path", "/"},
-                                         {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":authority", "host"},
+                                     {":path", "/"},
+                                     {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->encodeHeaders(std::move(response_headers), false, "details");
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->encodeHeaders(std::move(response_headers), false, "details");
 
-        ResponseTrailerMapPtr response_trailers{new TestResponseTrailerMapImpl{{"x-trailer", "1"}}};
-        filter->callbacks_->encodeTrailers(std::move(response_trailers));
+    ResponseTrailerMapPtr response_trailers{new TestResponseTrailerMapImpl{{"x-trailer", "1"}}};
+    filter->callbacks_->encodeTrailers(std::move(response_trailers));
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -2960,7 +2960,7 @@ TEST_F(HttpConnectionManagerImplTest, TestAccessLogWithInvalidRequest) {
   std::shared_ptr<AccessLog::MockInstance> handler(new NiceMock<AccessLog::MockInstance>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         FilterFactoryCb filter_factory = createDecoderFilterFactoryCb(filter);
         FilterFactoryCb handler_factory = createLogHandlerFactoryCb(handler);
 
@@ -2969,33 +2969,30 @@ TEST_F(HttpConnectionManagerImplTest, TestAccessLogWithInvalidRequest) {
         callbacks.setFilterConfigName("");
         handler_factory(callbacks);
         return true;
-      }));
+      });
 
   EXPECT_CALL(*handler, log(_, _))
-      .WillOnce(
-          Invoke([this](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
-            EXPECT_TRUE(stream_info.responseCode());
-            EXPECT_EQ(stream_info.responseCode().value(), uint32_t(400));
-            EXPECT_EQ("missing_host_header", stream_info.responseCodeDetails().value());
-            EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().localAddress());
-            EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().remoteAddress());
-            EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().directRemoteAddress());
-            // Even the request is invalid, will still try to find a route before response filter
-            // chain path.
-            EXPECT_EQ(route_config_provider_.route_config_->route_, stream_info.route());
-          }));
+      .WillOnce([this](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+        EXPECT_TRUE(stream_info.responseCode());
+        EXPECT_EQ(stream_info.responseCode().value(), uint32_t(400));
+        EXPECT_EQ("missing_host_header", stream_info.responseCodeDetails().value());
+        EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().localAddress());
+        EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().remoteAddress());
+        EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().directRemoteAddress());
+        // Even the request is invalid, will still try to find a route before response filter
+        // chain path.
+        EXPECT_EQ(route_config_provider_.route_config_->route_, stream_info.routeSharedPtr());
+      });
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        // These request headers are missing the necessary ":host"
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"}, {":path", "/"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
-        data.drain(0);
-        return Http::okStatus();
-      }));
+    // These request headers are missing the necessary ":host"
+    RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{{":method", "GET"}, {":path", "/"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
+    data.drain(0);
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input;
   conn_manager_->onData(fake_input, false);
@@ -3008,7 +3005,7 @@ TEST_F(HttpConnectionManagerImplTest, TestAccessLogOnNewRequest) {
   std::shared_ptr<AccessLog::MockInstance> handler(new NiceMock<AccessLog::MockInstance>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         FilterFactoryCb filter_factory = createDecoderFilterFactoryCb(filter);
         FilterFactoryCb handler_factory = createLogHandlerFactoryCb(handler);
 
@@ -3017,19 +3014,20 @@ TEST_F(HttpConnectionManagerImplTest, TestAccessLogOnNewRequest) {
         callbacks.setFilterConfigName("");
         handler_factory(callbacks);
         return true;
-      }));
+      });
 
   flush_access_log_on_new_request_ = true;
 
   EXPECT_CALL(*handler, log(_, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [](const Formatter::Context& log_context, const StreamInfo::StreamInfo& stream_info) {
             // First call to log() is made when a new HTTP request has been received
             // On the first call it is expected that there is no response code.
             EXPECT_EQ(AccessLog::AccessLogType::DownstreamStart, log_context.accessLogType());
+            EXPECT_FALSE(log_context.requestTrailers().has_value());
             EXPECT_FALSE(stream_info.responseCode());
-          }))
-      .WillOnce(Invoke(
+          })
+      .WillOnce(
           [](const Formatter::Context& log_context, const StreamInfo::StreamInfo& stream_info) {
             // Second call to log() is made when filter is destroyed, so it is expected
             // that the response code is available and matches the response headers.
@@ -3039,27 +3037,33 @@ TEST_F(HttpConnectionManagerImplTest, TestAccessLogOnNewRequest) {
             EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().localAddress());
             EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().remoteAddress());
             EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().directRemoteAddress());
-            EXPECT_NE(nullptr, stream_info.route());
-          }));
+            EXPECT_NE(nullptr, stream_info.routeSharedPtr());
+            ASSERT_TRUE(log_context.requestTrailers().has_value());
+            const auto trailers =
+                log_context.requestTrailers()->get(Http::LowerCaseString("x-request-trailer"));
+            ASSERT_EQ(1, trailers.size());
+            EXPECT_EQ("value", trailers[0]->value().getStringView());
+          });
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"},
-                                         {":authority", "host"},
-                                         {":path", "/"},
-                                         {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":authority", "host"},
+                                     {":path", "/"},
+                                     {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
+    decoder_->decodeHeaders(std::move(headers), false);
+    RequestTrailerMapPtr trailers{new TestRequestTrailerMapImpl{{"x-request-trailer", "value"}}};
+    decoder_->decodeTrailers(std::move(trailers));
 
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -3072,27 +3076,27 @@ TEST_F(HttpConnectionManagerImplTest, TestAccessLogOnTunnelEstablished) {
   std::shared_ptr<AccessLog::MockInstance> handler(new NiceMock<AccessLog::MockInstance>());
 
   EXPECT_CALL(filter_factory_, createUpgradeFilterChain("CONNECT", _, _))
-      .WillOnce(Invoke([&](absl::string_view, const FilterChainFactory::UpgradeMap*,
-                           FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](absl::string_view, const FilterChainFactory::UpgradeMap*,
+                    FilterChainFactoryCallbacks& callbacks) -> bool {
         FilterFactoryCb filter_factory = createDecoderFilterFactoryCb(filter);
         FilterFactoryCb handler_factory = createLogHandlerFactoryCb(handler);
         callbacks.setFilterConfigName("");
         filter_factory(callbacks);
         handler_factory(callbacks);
         return true;
-      }));
+      });
 
   flush_log_on_tunnel_successfully_established_ = true;
 
   EXPECT_CALL(*handler, log(_, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [](const Formatter::Context& log_context, const StreamInfo::StreamInfo& stream_info) {
             // First call to log() is made when a new HTTP tunnel has been established.
             EXPECT_EQ(log_context.accessLogType(),
                       AccessLog::AccessLogType::DownstreamTunnelSuccessfullyEstablished);
             EXPECT_EQ(stream_info.responseCode().value(), uint32_t(200));
-          }))
-      .WillOnce(Invoke(
+          })
+      .WillOnce(
           [](const Formatter::Context& log_context, const StreamInfo::StreamInfo& stream_info) {
             // Second call to log() is made when the request is completed, so it is expected
             // that the response code is available and matches the response headers.
@@ -3102,24 +3106,23 @@ TEST_F(HttpConnectionManagerImplTest, TestAccessLogOnTunnelEstablished) {
             EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().localAddress());
             EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().remoteAddress());
             EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().directRemoteAddress());
-            EXPECT_NE(nullptr, stream_info.route());
-          }));
+            EXPECT_NE(nullptr, stream_info.routeSharedPtr());
+          });
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "CONNECT"}, {":authority", "host"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "CONNECT"}, {":authority", "host"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -3138,7 +3141,7 @@ TEST_F(HttpConnectionManagerImplTest, TestPeriodicAccessLogging) {
   std::shared_ptr<AccessLog::MockInstance> handler(new NiceMock<AccessLog::MockInstance>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         FilterFactoryCb filter_factory = createDecoderFilterFactoryCb(filter);
         FilterFactoryCb handler_factory = createLogHandlerFactoryCb(handler);
 
@@ -3147,9 +3150,9 @@ TEST_F(HttpConnectionManagerImplTest, TestPeriodicAccessLogging) {
         callbacks.setFilterConfigName("");
         handler_factory(callbacks);
         return true;
-      }));
+      });
   Event::MockTimer* periodic_log_timer;
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance& data) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
     response_encoder_.stream_.bytes_meter_->addWireBytesReceived(4);
     periodic_log_timer = setUpTimer();
     EXPECT_CALL(*periodic_log_timer, enableTimer(*access_log_flush_interval_, _));
@@ -3164,28 +3167,28 @@ TEST_F(HttpConnectionManagerImplTest, TestPeriodicAccessLogging) {
 
     data.drain(4);
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
 
   EXPECT_CALL(*handler, log(_, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](const Formatter::Context& log_context, const StreamInfo::StreamInfo& stream_info) {
             EXPECT_EQ(AccessLog::AccessLogType::DownstreamPeriodic, log_context.accessLogType());
             EXPECT_EQ(&decoder_->streamInfo(), &stream_info);
-            EXPECT_EQ(stream_info.requestComplete(), absl::nullopt);
+            EXPECT_EQ(stream_info.requestComplete(), std::nullopt);
             EXPECT_THAT(stream_info.getDownstreamBytesMeter()->bytesAtLastDownstreamPeriodicLog(),
-                        testing::IsNull());
-          }))
-      .WillOnce(Invoke(
+                        IsNull());
+          })
+      .WillOnce(
           [](const Formatter::Context& log_context, const StreamInfo::StreamInfo& stream_info) {
             EXPECT_EQ(AccessLog::AccessLogType::DownstreamPeriodic, log_context.accessLogType());
             EXPECT_EQ(stream_info.getDownstreamBytesMeter()
                           ->bytesAtLastDownstreamPeriodicLog()
                           ->wire_bytes_received,
                       4);
-          }));
+          });
   // Pretend like some 30s has passed, and the log should be written.
   EXPECT_CALL(*periodic_log_timer, enableTimer(*access_log_flush_interval_, _)).Times(2);
   periodic_log_timer->invokeCallback();
@@ -3193,18 +3196,17 @@ TEST_F(HttpConnectionManagerImplTest, TestPeriodicAccessLogging) {
   response_encoder_.stream_.bytes_meter_->addWireBytesReceived(12);
   periodic_log_timer->invokeCallback();
   EXPECT_CALL(*handler, log(_, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](const Formatter::Context& log_context, const StreamInfo::StreamInfo& stream_info) {
             EXPECT_EQ(AccessLog::AccessLogType::DownstreamEnd, log_context.accessLogType());
             EXPECT_EQ(&decoder_->streamInfo(), &stream_info);
-            EXPECT_THAT(stream_info.responseCodeDetails(),
-                        testing::Optional(testing::StrEq("details")));
-            EXPECT_THAT(stream_info.responseCode(), testing::Optional(200));
+            EXPECT_THAT(stream_info.responseCodeDetails(), Optional(StrEq("details")));
+            EXPECT_THAT(stream_info.responseCode(), Optional(200));
             EXPECT_EQ(stream_info.getDownstreamBytesMeter()
                           ->bytesAtLastDownstreamPeriodicLog()
                           ->wire_bytes_received,
                       4 + 12);
-          }));
+          });
   filter->callbacks_->streamInfo().setResponseCodeDetails("");
   ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
   EXPECT_CALL(*periodic_log_timer, disableTimer);
@@ -3218,7 +3220,7 @@ TEST_F(HttpConnectionManagerImplTest, TestAccessLogSsl) {
   std::shared_ptr<AccessLog::MockInstance> handler(new NiceMock<AccessLog::MockInstance>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         FilterFactoryCb filter_factory = createDecoderFilterFactoryCb(filter);
         FilterFactoryCb handler_factory = createLogHandlerFactoryCb(handler);
 
@@ -3227,40 +3229,39 @@ TEST_F(HttpConnectionManagerImplTest, TestAccessLogSsl) {
         callbacks.setFilterConfigName("");
         handler_factory(callbacks);
         return true;
-      }));
+      });
 
   EXPECT_CALL(*handler, log(_, _))
-      .WillOnce(Invoke([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+      .WillOnce([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
         EXPECT_TRUE(stream_info.responseCode());
         EXPECT_EQ(stream_info.responseCode().value(), uint32_t(200));
         EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().localAddress());
         EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().remoteAddress());
         EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().directRemoteAddress());
         EXPECT_NE(nullptr, stream_info.downstreamAddressProvider().sslConnection());
-        EXPECT_NE(nullptr, stream_info.route());
-      }));
+        EXPECT_NE(nullptr, stream_info.routeSharedPtr());
+      });
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"},
-                                         {":authority", "host"},
-                                         {":path", "/"},
-                                         {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":authority", "host"},
+                                     {":path", "/"},
+                                     {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->encodeHeaders(std::move(response_headers), false, "details");
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->encodeHeaders(std::move(response_headers), false, "details");
 
-        ResponseTrailerMapPtr response_trailers{new TestResponseTrailerMapImpl{{"x-trailer", "1"}}};
-        filter->callbacks_->encodeTrailers(std::move(response_trailers));
+    ResponseTrailerMapPtr response_trailers{new TestResponseTrailerMapImpl{{"x-trailer", "1"}}};
+    filter->callbacks_->encodeTrailers(std::move(response_trailers));
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -3280,32 +3281,64 @@ TEST_F(HttpConnectionManagerImplTest, DoNotStartSpanIfTracingIsNotEnabled) {
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":method", "GET"},
-                                         {":authority", "host"},
-                                         {":path", "/"},
-                                         {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
-        decoder_->decodeHeaders(std::move(headers), true);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":authority", "host"},
+                                     {":path", "/"},
+                                     {"x-request-id", "125a4afb-6f55-a4ba-ad80-413f09f48a28"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
 
-        filter->callbacks_->streamInfo().setResponseCodeDetails("");
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
-        filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+    filter->callbacks_->streamInfo().setResponseCodeDetails("");
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
+  Buffer::OwnedImpl fake_input("1234");
+  conn_manager_->onData(fake_input, false);
+}
+
+// When the active span reports exportedSpan()==false, the HCM calls
+// HttpTracerUtility::finalizeDownstreamSpan but skips tag string building and storage
+// work on spans whose driver-level export pipeline will drop them. Propagation and
+// per-request span creation are unaffected (exercised elsewhere). The span should
+// still be finished.
+TEST_F(HttpConnectionManagerImplTest, SkipFinalizeDownstreamSpanWhenNotRecording) {
+  setup(SetupOpts().setTracing(true));
+
+  auto* span = new NiceMock<Tracing::MockSpan>();
+  EXPECT_CALL(*tracer_, startSpan_(_, _, _, _)).WillOnce(Return(span));
+  EXPECT_CALL(*span, exportedSpan()).WillRepeatedly(Return(false));
+
+  // finalizeDownstreamSpan-owned methods must not fire when not wanted
+  EXPECT_CALL(*span, setTag(_, _)).Times(0);
+  EXPECT_CALL(*span, log(_, _)).Times(0);
+  // but finishSpan must still be called
+  EXPECT_CALL(*span, finishSpan());
+
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":method", "GET"}, {":authority", "host"}, {":path", "/"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+    decoder_->streamInfo().setResponseCodeDetails("");
+    response_encoder_.getStream().resetStream(StreamResetReason::LocalReset);
+    data.drain(4);
+    return Http::okStatus();
+  });
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
 }
@@ -3313,22 +3346,117 @@ TEST_F(HttpConnectionManagerImplTest, DoNotStartSpanIfTracingIsNotEnabled) {
 TEST_F(HttpConnectionManagerImplTest, NoPath) {
   setup();
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance& data) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{
         new TestRequestHeaderMapImpl{{":authority", "host"}, {":method", "NOT_CONNECT"}}};
     decoder_->decodeHeaders(std::move(headers), true);
     data.drain(4);
     return Http::okStatus();
-  }));
+  });
 
   EXPECT_CALL(response_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ("404", headers.getStatusValue());
-      }));
+      });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
+}
+
+// RFC 10008 Section 2 requires servers to fail a QUERY request whose Content-Type is missing.
+TEST_F(HttpConnectionManagerImplTest, QueryWithoutContentType) {
+  setup();
+
+  std::shared_ptr<AccessLog::MockInstance> handler(new NiceMock<AccessLog::MockInstance>());
+  EXPECT_CALL(filter_factory_, createFilterChain(_))
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+        FilterFactoryCb handler_factory = createLogHandlerFactoryCb(handler);
+        callbacks.setFilterConfigName("");
+        handler_factory(callbacks);
+        return true;
+      });
+
+  EXPECT_CALL(*handler, log(_, _))
+      .WillOnce([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+        EXPECT_EQ("query_missing_content_type", stream_info.responseCodeDetails().value());
+      });
+
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "QUERY"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
+    data.drain(4);
+    return Http::okStatus();
+  });
+
+  EXPECT_CALL(response_encoder_, encodeHeaders(_, true))
+      .WillOnce([](const ResponseHeaderMap& headers, bool) -> void {
+        EXPECT_EQ("400", headers.getStatusValue());
+      });
+
+  Buffer::OwnedImpl fake_input("1234");
+  conn_manager_->onData(fake_input, false);
+}
+
+// A present but empty Content-Type is as absent as a missing one.
+TEST_F(HttpConnectionManagerImplTest, QueryWithEmptyContentType) {
+  setup();
+
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
+        {":authority", "host"}, {":path", "/"}, {":method", "QUERY"}, {"content-type", ""}}};
+    decoder_->decodeHeaders(std::move(headers), true);
+    data.drain(4);
+    return Http::okStatus();
+  });
+
+  EXPECT_CALL(response_encoder_, encodeHeaders(_, true))
+      .WillOnce([](const ResponseHeaderMap& headers, bool) -> void {
+        EXPECT_EQ("400", headers.getStatusValue());
+      });
+
+  Buffer::OwnedImpl fake_input("1234");
+  conn_manager_->onData(fake_input, false);
+}
+
+// A QUERY request that carries a Content-Type reaches the filter chain.
+TEST_F(HttpConnectionManagerImplTest, QueryWithContentType) {
+  setup();
+
+  std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
+  EXPECT_CALL(filter_factory_, createFilterChain(_))
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+        FilterFactoryCb factory = createDecoderFilterFactoryCb(filter);
+        callbacks.setFilterConfigName("");
+        factory(callbacks);
+        return true;
+      });
+  EXPECT_CALL(*filter, decodeHeaders(_, true))
+      .WillOnce([](RequestHeaderMap& headers, bool) -> FilterHeadersStatus {
+        EXPECT_EQ("QUERY", headers.getMethodValue());
+        return FilterHeadersStatus::StopIteration;
+      });
+
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{{":authority", "host"},
+                                                             {":path", "/"},
+                                                             {":method", "QUERY"},
+                                                             {"content-type", "application/sql"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
+    data.drain(4);
+    return Http::okStatus();
+  });
+
+  Buffer::OwnedImpl fake_input("1234");
+  conn_manager_->onData(fake_input, false);
+
+  EXPECT_CALL(*filter, onStreamComplete());
+  EXPECT_CALL(*filter, onDestroy());
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
 }
 
 // No idle timeout when route idle timeout is implied at both global and
@@ -3338,17 +3466,16 @@ TEST_F(HttpConnectionManagerImplTest, PerStreamIdleTimeoutNotConfigured) {
   setup();
 
   EXPECT_CALL(filter_callbacks_.connection_.dispatcher_, createTimer_(_)).Times(0);
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
-            {":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
-        decoder_->decodeHeaders(std::move(headers), false);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
+    decoder_->decodeHeaders(std::move(headers), false);
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -3363,7 +3490,7 @@ TEST_F(HttpConnectionManagerImplTest, PerStreamIdleTimeoutGlobal) {
   stream_idle_timeout_ = std::chrono::milliseconds(10);
   setup();
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance&) -> Http::Status {
     Event::MockTimer* idle_timer = setUpTimer();
     EXPECT_CALL(*idle_timer, enableTimer(std::chrono::milliseconds(10), _));
     conn_manager_->newStream(response_encoder_);
@@ -3374,13 +3501,13 @@ TEST_F(HttpConnectionManagerImplTest, PerStreamIdleTimeoutGlobal) {
     EXPECT_CALL(*idle_timer, disableTimer());
     idle_timer->invokeCallback();
     return Http::okStatus();
-  }));
+  });
 
   // 408 direct response after timeout.
   EXPECT_CALL(response_encoder_, encodeHeaders(_, false))
-      .WillOnce(Invoke([](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ("408", headers.getStatusValue());
-      }));
+      });
   std::string response_body;
   EXPECT_CALL(response_encoder_, encodeData(_, true)).WillOnce(AddBufferToString(&response_body));
 
@@ -3398,14 +3525,14 @@ TEST_F(HttpConnectionManagerImplTest, AccessEncoderRouteBeforeHeadersArriveOnIdl
   std::shared_ptr<MockStreamEncoderFilter> filter(new NiceMock<MockStreamEncoderFilter>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         FilterFactoryCb factory = createEncoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     Event::MockTimer* idle_timer = setUpTimer();
     EXPECT_CALL(*idle_timer, enableTimer(std::chrono::milliseconds(10), _));
     conn_manager_->newStream(response_encoder_);
@@ -3417,20 +3544,19 @@ TEST_F(HttpConnectionManagerImplTest, AccessEncoderRouteBeforeHeadersArriveOnIdl
     // Simulate and idle timeout so that the filter chain gets created.
     idle_timer->invokeCallback();
     return Http::okStatus();
-  }));
+  });
 
   // This should not be called as we don't have request headers.
   EXPECT_CALL(*route_config_provider_.route_config_, route(_, _, _, _)).Times(0);
 
-  EXPECT_CALL(*filter, encodeHeaders(_, _))
-      .WillOnce(InvokeWithoutArgs([&]() -> FilterHeadersStatus {
-        // Under heavy load it is possible that stream timeout will be reached before any headers
-        // were received. Envoy will create a local reply that will go through the encoder filter
-        // chain. We want to make sure that encoder filters get a null route object.
-        auto route = filter->callbacks_->route();
-        EXPECT_EQ(route.get(), nullptr);
-        return FilterHeadersStatus::Continue;
-      }));
+  EXPECT_CALL(*filter, encodeHeaders(_, _)).WillOnce([&]() -> FilterHeadersStatus {
+    // Under heavy load it is possible that stream timeout will be reached before any headers
+    // were received. Envoy will create a local reply that will go through the encoder filter
+    // chain. We want to make sure that encoder filters get a null route object.
+    auto route = filter->callbacks_->route();
+    EXPECT_FALSE(route.has_value());
+    return FilterHeadersStatus::Continue;
+  });
   EXPECT_CALL(*filter, encodeData(_, _));
   EXPECT_CALL(*filter, encodeComplete());
 
@@ -3448,7 +3574,7 @@ TEST_F(HttpConnectionManagerImplTest, TestStreamIdleAccessLog) {
   stream_idle_timeout_ = std::chrono::milliseconds(10);
   setup();
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance&) -> Http::Status {
     Event::MockTimer* idle_timer = setUpTimer();
     EXPECT_CALL(*idle_timer, enableTimer(std::chrono::milliseconds(10), _));
     conn_manager_->newStream(response_encoder_);
@@ -3459,29 +3585,29 @@ TEST_F(HttpConnectionManagerImplTest, TestStreamIdleAccessLog) {
     EXPECT_CALL(*idle_timer, disableTimer());
     idle_timer->invokeCallback();
     return Http::okStatus();
-  }));
+  });
 
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
   std::shared_ptr<AccessLog::MockInstance> handler(new NiceMock<AccessLog::MockInstance>());
 
   // 408 direct response after timeout.
   EXPECT_CALL(response_encoder_, encodeHeaders(_, false))
-      .WillOnce(Invoke([](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ("408", headers.getStatusValue());
-      }));
+      });
 
   std::string response_body;
   EXPECT_CALL(response_encoder_, encodeData(_, true)).WillOnce(AddBufferToString(&response_body));
 
   EXPECT_CALL(*handler, log(_, _))
-      .WillOnce(Invoke([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+      .WillOnce([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
         EXPECT_TRUE(stream_info.responseCode());
         EXPECT_TRUE(stream_info.hasAnyResponseFlag());
         EXPECT_TRUE(stream_info.hasResponseFlag(StreamInfo::CoreResponseFlag::StreamIdleTimeout));
-      }));
+      });
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         FilterFactoryCb filter_factory = createDecoderFilterFactoryCb(filter);
         FilterFactoryCb handler_factory = createLogHandlerFactoryCb(handler);
 
@@ -3490,7 +3616,7 @@ TEST_F(HttpConnectionManagerImplTest, TestStreamIdleAccessLog) {
         callbacks.setFilterConfigName("");
         handler_factory(callbacks);
         return true;
-      }));
+      });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -3510,21 +3636,20 @@ TEST_F(HttpConnectionManagerImplTest, DurationTimeout) {
       .WillOnce(Return(FilterHeadersStatus::StopIteration));
 
   // Create the stream.
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        Event::MockTimer* idle_timer = setUpTimer();
-        EXPECT_CALL(*idle_timer, enableTimer(_, _));
-        RequestDecoder* decoder = &conn_manager_->newStream(response_encoder_);
-        EXPECT_CALL(*idle_timer, enableTimer(_, _));
-        EXPECT_CALL(*idle_timer, disableTimer());
-        RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
-            {":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
-        latched_headers = headers.get();
-        decoder->decodeHeaders(std::move(headers), false);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    Event::MockTimer* idle_timer = setUpTimer();
+    EXPECT_CALL(*idle_timer, enableTimer(_, _));
+    RequestDecoder* decoder = &conn_manager_->newStream(response_encoder_);
+    EXPECT_CALL(*idle_timer, enableTimer(_, _));
+    EXPECT_CALL(*idle_timer, disableTimer());
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
+    latched_headers = headers.get();
+    decoder->decodeHeaders(std::move(headers), false);
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
 
@@ -3549,7 +3674,7 @@ TEST_F(HttpConnectionManagerImplTest, DurationTimeout) {
     EXPECT_CALL(*timer, disableTimer());
     EXPECT_CALL(route_config_provider_.route_config_->route_->route_entry_, maxStreamDuration())
         .Times(1)
-        .WillRepeatedly(Return(absl::nullopt));
+        .WillRepeatedly(Return(std::nullopt));
     decoder_filters_[0]->callbacks_->downstreamCallbacks()->clearRouteCache();
     decoder_filters_[0]->callbacks_->clusterInfo();
   }
@@ -3560,10 +3685,10 @@ TEST_F(HttpConnectionManagerImplTest, DurationTimeout) {
     EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(17), _));
     EXPECT_CALL(route_config_provider_.route_config_->route_->route_entry_, maxStreamDuration())
         .Times(1)
-        .WillRepeatedly(Return(absl::nullopt));
+        .WillRepeatedly(Return(std::nullopt));
     decoder_filters_[0]->callbacks_->downstreamCallbacks()->clearRouteCache();
     decoder_filters_[0]->callbacks_->clusterInfo();
-    max_stream_duration_ = absl::nullopt;
+    max_stream_duration_ = std::nullopt;
   }
 
   // Add a gRPC header, but not a gRPC timeout and verify the timer is unchanged.
@@ -3572,7 +3697,7 @@ TEST_F(HttpConnectionManagerImplTest, DurationTimeout) {
     EXPECT_CALL(*timer, disableTimer());
     EXPECT_CALL(route_config_provider_.route_config_->route_->route_entry_, maxStreamDuration())
         .Times(1)
-        .WillRepeatedly(Return(absl::nullopt));
+        .WillRepeatedly(Return(std::nullopt));
     decoder_filters_[0]->callbacks_->downstreamCallbacks()->clearRouteCache();
     decoder_filters_[0]->callbacks_->clusterInfo();
   }
@@ -3650,14 +3775,14 @@ TEST_F(HttpConnectionManagerImplTest, DurationTimeout) {
   // With a gRPC timeout of 20ms, and 5ms used already when the route was
   // refreshed, set a timer for 15ms.
   {
-    test_time_.timeSystem().setMonotonicTime(MonotonicTime(std::chrono::milliseconds(5)));
+    test_time_.timeSystem().advanceTimeWait(std::chrono::milliseconds(5));
     EXPECT_CALL(route_config_provider_.route_config_->route_->route_entry_, grpcTimeoutHeaderMax())
         .Times(AnyNumber())
         .WillRepeatedly(Return(std::chrono::milliseconds(20)));
     EXPECT_CALL(route_config_provider_.route_config_->route_->route_entry_,
                 grpcTimeoutHeaderOffset())
         .Times(AnyNumber())
-        .WillRepeatedly(Return(absl::nullopt));
+        .WillRepeatedly(Return(std::nullopt));
     EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(15), _));
     decoder_filters_[0]->callbacks_->downstreamCallbacks()->clearRouteCache();
     decoder_filters_[0]->callbacks_->clusterInfo();
@@ -3666,14 +3791,14 @@ TEST_F(HttpConnectionManagerImplTest, DurationTimeout) {
   // With a gRPC timeout of 20ms, and 25ms used already when the route was
   // refreshed, set a timer for now (0ms)
   {
-    test_time_.timeSystem().setMonotonicTime(MonotonicTime(std::chrono::milliseconds(25)));
+    test_time_.timeSystem().advanceTimeWait(std::chrono::milliseconds(20));
     EXPECT_CALL(route_config_provider_.route_config_->route_->route_entry_, grpcTimeoutHeaderMax())
         .Times(AnyNumber())
         .WillRepeatedly(Return(std::chrono::milliseconds(20)));
     EXPECT_CALL(route_config_provider_.route_config_->route_->route_entry_,
                 grpcTimeoutHeaderOffset())
         .Times(AnyNumber())
-        .WillRepeatedly(Return(absl::nullopt));
+        .WillRepeatedly(Return(std::nullopt));
     EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(0), _));
     decoder_filters_[0]->callbacks_->downstreamCallbacks()->clearRouteCache();
     decoder_filters_[0]->callbacks_->clusterInfo();
@@ -3706,21 +3831,20 @@ TEST_F(HttpConnectionManagerImplTest, PerStreamIdleTimeoutRouteOverride) {
   ON_CALL(route_config_provider_.route_config_->route_->route_entry_, idleTimeout())
       .WillByDefault(Return(std::chrono::milliseconds(30)));
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        Event::MockTimer* idle_timer = setUpTimer();
-        EXPECT_CALL(*idle_timer, enableTimer(std::chrono::milliseconds(10), _));
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    Event::MockTimer* idle_timer = setUpTimer();
+    EXPECT_CALL(*idle_timer, enableTimer(std::chrono::milliseconds(10), _));
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
-            {":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
-        EXPECT_CALL(*idle_timer, enableTimer(std::chrono::milliseconds(30), _));
-        EXPECT_CALL(*idle_timer, disableTimer());
-        decoder_->decodeHeaders(std::move(headers), false);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
+    EXPECT_CALL(*idle_timer, enableTimer(std::chrono::milliseconds(30), _));
+    EXPECT_CALL(*idle_timer, disableTimer());
+    decoder_->decodeHeaders(std::move(headers), false);
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -3745,26 +3869,27 @@ TEST_F(HttpConnectionManagerImplTest, BufferLimitAndRefresh) {
       .WillOnce(Return(FilterHeadersStatus::StopIteration));
 
   // Create the stream.
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        Event::MockTimer* idle_timer = setUpTimer();
-        EXPECT_CALL(*idle_timer, enableTimer(_, _));
-        RequestDecoder* decoder = &conn_manager_->newStream(response_encoder_);
-        EXPECT_CALL(*idle_timer, enableTimer(_, _));
-        EXPECT_CALL(*idle_timer, disableTimer());
-        RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
-            {":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
-        decoder->decodeHeaders(std::move(headers), false);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    Event::MockTimer* idle_timer = setUpTimer();
+    EXPECT_CALL(*idle_timer, enableTimer(_, _));
+    RequestDecoder* decoder = &conn_manager_->newStream(response_encoder_);
+    EXPECT_CALL(*idle_timer, enableTimer(_, _));
+    EXPECT_CALL(*idle_timer, disableTimer());
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
+    decoder->decodeHeaders(std::move(headers), false);
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
 
   // The initial route buffer limit is not valid value and the limit from underlying stream
   // will be used.
-  { EXPECT_EQ(122U, decoder_filters_[0]->callbacks_->bufferLimit()); }
+  {
+    EXPECT_EQ(122U, decoder_filters_[0]->callbacks_->bufferLimit());
+  }
 
   // Less buffer limit from route entry will not be applied.
   {
@@ -3819,13 +3944,13 @@ protected:
   const bool global_flush_timeout_set_;
   const bool route_flush_timeout_set_;
   const bool route_idle_timeout_set_;
-  absl::optional<std::chrono::milliseconds> global_flush_timeout_{absl::nullopt};
-  absl::optional<std::chrono::milliseconds> route_flush_timeout_{absl::nullopt};
-  absl::optional<std::chrono::milliseconds> route_idle_timeout_{absl::nullopt};
+  std::optional<std::chrono::milliseconds> global_flush_timeout_{std::nullopt};
+  std::optional<std::chrono::milliseconds> route_flush_timeout_{std::nullopt};
+  std::optional<std::chrono::milliseconds> route_idle_timeout_{std::nullopt};
 };
 
 INSTANTIATE_TEST_SUITE_P(IdleAndFlushTimeoutTestFixture, IdleAndFlushTimeoutTestFixture,
-                         testing::Combine(testing::Bool(), testing::Bool(), testing::Bool()),
+                         testing::Combine(Bool(), Bool(), Bool()),
                          [](const testing::TestParamInfo<std::tuple<bool, bool, bool>>& info) {
                            return absl::StrCat(std::get<0>(info.param) ? "GlobalFlushTimeoutSet"
                                                                        : "NoGlobalFlushTimeout",
@@ -3846,45 +3971,44 @@ TEST_P(IdleAndFlushTimeoutTestFixture, TestAllCases) {
   ON_CALL(route_config_provider_.route_config_->route_->route_entry_, idleTimeout())
       .WillByDefault(Return(route_idle_timeout_));
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        // Both timers will get initialized in all cases here. The value of the flush timeout
-        // just depends on whether it was set explicitly or inherited from the idle timeout.
-        EXPECT_CALL(response_encoder_.stream_,
-                    setFlushTimeout(global_flush_timeout_set_ ? stream_flush_timeout_.value()
-                                                              : stream_idle_timeout_));
-        Event::MockTimer* idle_timer = setUpTimer();
-        EXPECT_CALL(*idle_timer, enableTimer(stream_idle_timeout_, _));
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    // Both timers will get initialized in all cases here. The value of the flush timeout
+    // just depends on whether it was set explicitly or inherited from the idle timeout.
+    EXPECT_CALL(response_encoder_.stream_,
+                setFlushTimeout(global_flush_timeout_set_ ? stream_flush_timeout_.value()
+                                                          : stream_idle_timeout_));
+    Event::MockTimer* idle_timer = setUpTimer();
+    EXPECT_CALL(*idle_timer, enableTimer(stream_idle_timeout_, _));
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
-            {":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
 
-        if (route_flush_timeout_set_) {
-          // If a route flush timeout is set it will ALWAYS be used.
-          EXPECT_CALL(response_encoder_.stream_, setFlushTimeout(route_flush_timeout_.value()));
-        } else if (!global_flush_timeout_set_ && route_idle_timeout_set_) {
-          // If no route flush timeout is set and the global flush timeout was inherited from the
-          // idle timeout, adopt the route idle timeout. This is for backwards compatibility with
-          // existing Envoy behavior.
-          EXPECT_CALL(response_encoder_.stream_, setFlushTimeout(route_idle_timeout_.value()));
-        } else {
-          // One of the following is true:
-          // 1. No route flush or idle timeout is set, so there's nothing to do here.
-          // 2. The global flush timeout is set explicitly, so the route idle timeout is ignored.
-          EXPECT_CALL(response_encoder_.stream_, setFlushTimeout(_)).Times(0);
-        }
+    if (route_flush_timeout_set_) {
+      // If a route flush timeout is set it will ALWAYS be used.
+      EXPECT_CALL(response_encoder_.stream_, setFlushTimeout(route_flush_timeout_.value()));
+    } else if (!global_flush_timeout_set_ && route_idle_timeout_set_) {
+      // If no route flush timeout is set and the global flush timeout was inherited from the
+      // idle timeout, adopt the route idle timeout. This is for backwards compatibility with
+      // existing Envoy behavior.
+      EXPECT_CALL(response_encoder_.stream_, setFlushTimeout(route_idle_timeout_.value()));
+    } else {
+      // One of the following is true:
+      // 1. No route flush or idle timeout is set, so there's nothing to do here.
+      // 2. The global flush timeout is set explicitly, so the route idle timeout is ignored.
+      EXPECT_CALL(response_encoder_.stream_, setFlushTimeout(_)).Times(0);
+    }
 
-        EXPECT_CALL(*idle_timer, disableTimer());
-        EXPECT_CALL(*idle_timer, enableTimer(route_idle_timeout_set_ ? route_idle_timeout_.value()
-                                                                     : stream_idle_timeout_,
-                                             _));
+    EXPECT_CALL(*idle_timer, disableTimer());
+    EXPECT_CALL(*idle_timer, enableTimer(route_idle_timeout_set_ ? route_idle_timeout_.value()
+                                                                 : stream_idle_timeout_,
+                                         _));
 
-        decoder_->decodeHeaders(std::move(headers), false);
+    decoder_->decodeHeaders(std::move(headers), false);
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -3900,20 +4024,19 @@ TEST_F(HttpConnectionManagerImplTest, PerStreamIdleTimeoutRouteZeroOverride) {
   ON_CALL(route_config_provider_.route_config_->route_->route_entry_, idleTimeout())
       .WillByDefault(Return(std::chrono::milliseconds(0)));
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        Event::MockTimer* idle_timer = setUpTimer();
-        EXPECT_CALL(*idle_timer, enableTimer(std::chrono::milliseconds(10), _));
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    Event::MockTimer* idle_timer = setUpTimer();
+    EXPECT_CALL(*idle_timer, enableTimer(std::chrono::milliseconds(10), _));
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
-            {":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
-        EXPECT_CALL(*idle_timer, disableTimer());
-        decoder_->decodeHeaders(std::move(headers), false);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
+    EXPECT_CALL(*idle_timer, disableTimer());
+    decoder_->decodeHeaders(std::move(headers), false);
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -3930,7 +4053,7 @@ TEST_F(HttpConnectionManagerImplTest, PerStreamIdleTimeoutAfterDownstreamHeaders
       .WillByDefault(Return(std::chrono::milliseconds(10)));
 
   // Codec sends downstream request headers.
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance& data) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
 
     Event::MockTimer* idle_timer = setUpTimer();
@@ -3947,13 +4070,13 @@ TEST_F(HttpConnectionManagerImplTest, PerStreamIdleTimeoutAfterDownstreamHeaders
 
     data.drain(4);
     return Http::okStatus();
-  }));
+  });
 
   // 408 direct response after timeout.
   EXPECT_CALL(response_encoder_, encodeHeaders(_, false))
-      .WillOnce(Invoke([](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ("408", headers.getStatusValue());
-      }));
+      });
   std::string response_body;
   EXPECT_CALL(response_encoder_, encodeData(_, true)).WillOnce(AddBufferToString(&response_body));
 
@@ -3972,7 +4095,7 @@ TEST_F(HttpConnectionManagerImplTest, PerStreamIdleTimeoutNormalTermination) {
 
   // Codec sends downstream request headers.
   Event::MockTimer* idle_timer = setUpTimer();
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance& data) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
 
     RequestHeaderMapPtr headers{
@@ -3982,7 +4105,7 @@ TEST_F(HttpConnectionManagerImplTest, PerStreamIdleTimeoutNormalTermination) {
 
     data.drain(4);
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -4001,7 +4124,7 @@ TEST_F(HttpConnectionManagerImplTest, PerStreamIdleTimeoutAfterDownstreamHeaders
       .WillByDefault(Return(std::chrono::milliseconds(10)));
 
   // Codec sends downstream request headers.
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance& data) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
 
     Event::MockTimer* idle_timer = setUpTimer();
@@ -4021,13 +4144,13 @@ TEST_F(HttpConnectionManagerImplTest, PerStreamIdleTimeoutAfterDownstreamHeaders
 
     data.drain(4);
     return Http::okStatus();
-  }));
+  });
 
   // 408 direct response after timeout.
   EXPECT_CALL(response_encoder_, encodeHeaders(_, false))
-      .WillOnce(Invoke([](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ("408", headers.getStatusValue());
-      }));
+      });
   std::string response_body;
   EXPECT_CALL(response_encoder_, encodeData(_, true)).WillOnce(AddBufferToString(&response_body));
 
@@ -4048,17 +4171,17 @@ TEST_F(HttpConnectionManagerImplTest, PerStreamIdleTimeoutAfterUpstreamHeaders) 
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
   EXPECT_CALL(filter_callbacks_.connection_.dispatcher_, deferredDelete_(_));
 
   // Codec sends downstream request headers, upstream response headers are
   // encoded.
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance& data) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
 
     Event::MockTimer* idle_timer = setUpTimer();
@@ -4076,13 +4199,13 @@ TEST_F(HttpConnectionManagerImplTest, PerStreamIdleTimeoutAfterUpstreamHeaders) 
 
     data.drain(4);
     return Http::okStatus();
-  }));
+  });
 
   // 200 upstream response.
   EXPECT_CALL(response_encoder_, encodeHeaders(_, false))
-      .WillOnce(Invoke([](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ("200", headers.getStatusValue());
-      }));
+      });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -4101,18 +4224,18 @@ TEST_F(HttpConnectionManagerImplTest, PerStreamIdleTimeoutAfterBidiData) {
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
 
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
   EXPECT_CALL(filter_callbacks_.connection_.dispatcher_, deferredDelete_(_));
 
   // Codec sends downstream request headers, upstream response headers are
   // encoded, data events happen in various directions.
   Event::MockTimer* idle_timer = setUpTimer();
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance& data) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{
         new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
@@ -4145,16 +4268,16 @@ TEST_F(HttpConnectionManagerImplTest, PerStreamIdleTimeoutAfterBidiData) {
 
     data.drain(4);
     return Http::okStatus();
-  }));
+  });
 
   // 100 continue.
   EXPECT_CALL(response_encoder_, encode1xxHeaders(_));
 
   // 200 upstream response.
   EXPECT_CALL(response_encoder_, encodeHeaders(_, false))
-      .WillOnce(Invoke([](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ("200", headers.getStatusValue());
-      }));
+      });
 
   std::string response_body;
   EXPECT_CALL(response_encoder_, encodeData(_, false)).WillOnce(AddBufferToString(&response_body));
@@ -4169,11 +4292,11 @@ TEST_F(HttpConnectionManagerImplTest, PerStreamIdleTimeoutAfterBidiData) {
 TEST_F(HttpConnectionManagerImplTest, RequestTimeoutDisabledByDefault) {
   setup();
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     EXPECT_CALL(filter_callbacks_.connection_.dispatcher_, createTimer_).Times(0);
     conn_manager_->newStream(response_encoder_);
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -4186,11 +4309,11 @@ TEST_F(HttpConnectionManagerImplTest, RequestTimeoutDisabledIfSetToZero) {
   request_timeout_ = std::chrono::milliseconds(0);
   setup();
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     EXPECT_CALL(filter_callbacks_.connection_.dispatcher_, createTimer_).Times(0);
     conn_manager_->newStream(response_encoder_);
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -4201,14 +4324,14 @@ TEST_F(HttpConnectionManagerImplTest, RequestTimeoutValidlyConfigured) {
   request_timeout_ = std::chrono::milliseconds(10);
   setup();
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     Event::MockTimer* request_timer = setUpTimer();
     EXPECT_CALL(*request_timer, enableTimer(request_timeout_, _));
     EXPECT_CALL(*request_timer, disableTimer());
 
     conn_manager_->newStream(response_encoder_);
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -4222,15 +4345,15 @@ TEST_F(HttpConnectionManagerImplTest, RequestTimeoutCallbackDisarmsAndReturns408
   setup();
 
   std::string response_body;
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     Event::MockTimer* request_timer = setUpTimer();
     EXPECT_CALL(*request_timer, enableTimer(request_timeout_, _));
     EXPECT_CALL(*request_timer, disableTimer()).Times(AtLeast(1));
 
     EXPECT_CALL(response_encoder_, encodeHeaders(_, false))
-        .WillOnce(Invoke([](const ResponseHeaderMap& headers, bool) -> void {
+        .WillOnce([](const ResponseHeaderMap& headers, bool) -> void {
           EXPECT_EQ("408", headers.getStatusValue());
-        }));
+        });
     EXPECT_CALL(response_encoder_, encodeData(_, true)).WillOnce(AddBufferToString(&response_body));
 
     conn_manager_->newStream(response_encoder_);
@@ -4238,7 +4361,7 @@ TEST_F(HttpConnectionManagerImplTest, RequestTimeoutCallbackDisarmsAndReturns408
     EXPECT_CALL(filter_callbacks_.connection_.dispatcher_, popTrackedObject(_));
     request_timer->invokeCallback();
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false); // kick off request
@@ -4251,7 +4374,7 @@ TEST_F(HttpConnectionManagerImplTest, RequestTimeoutIsNotDisarmedOnIncompleteReq
   request_timeout_ = std::chrono::milliseconds(10);
   setup();
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     Event::MockTimer* request_timer = setUpTimer();
     EXPECT_CALL(*request_timer, enableTimer(request_timeout_, _));
     EXPECT_CALL(*request_timer, disableTimer());
@@ -4263,7 +4386,7 @@ TEST_F(HttpConnectionManagerImplTest, RequestTimeoutIsNotDisarmedOnIncompleteReq
     // the second parameter 'false' leaves the stream open
     decoder_->decodeHeaders(std::move(headers), false);
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false); // kick off request
@@ -4278,7 +4401,7 @@ TEST_F(HttpConnectionManagerImplTest, RequestTimeoutIsDisarmedOnCompleteRequestW
   request_timeout_ = std::chrono::milliseconds(10);
   setup();
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     Event::MockTimer* request_timer = setUpTimer();
     EXPECT_CALL(*request_timer, enableTimer(request_timeout_, _));
 
@@ -4289,7 +4412,7 @@ TEST_F(HttpConnectionManagerImplTest, RequestTimeoutIsDisarmedOnCompleteRequestW
     EXPECT_CALL(*request_timer, disableTimer()).Times(2);
     decoder_->decodeHeaders(std::move(headers), true);
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false); // kick off request
@@ -4304,7 +4427,7 @@ TEST_F(HttpConnectionManagerImplTest, RequestTimeoutIsDisarmedOnCompleteRequestW
   request_timeout_ = std::chrono::milliseconds(10);
   setup();
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance& data) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
     Event::MockTimer* request_timer = setUpTimer();
     EXPECT_CALL(*request_timer, enableTimer(request_timeout_, _));
 
@@ -4316,7 +4439,7 @@ TEST_F(HttpConnectionManagerImplTest, RequestTimeoutIsDisarmedOnCompleteRequestW
     EXPECT_CALL(*request_timer, disableTimer()).Times(2);
     decoder_->decodeData(data, true);
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -4331,7 +4454,7 @@ TEST_F(HttpConnectionManagerImplTest, RequestTimeoutIsDisarmedOnCompleteRequestW
   request_timeout_ = std::chrono::milliseconds(10);
   setup();
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance& data) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
     Event::MockTimer* request_timer = setUpTimer();
     EXPECT_CALL(*request_timer, enableTimer(request_timeout_, _));
     decoder_ = &conn_manager_->newStream(response_encoder_);
@@ -4345,7 +4468,7 @@ TEST_F(HttpConnectionManagerImplTest, RequestTimeoutIsDisarmedOnCompleteRequestW
     RequestTrailerMapPtr trailers{new TestRequestTrailerMapImpl{{"foo", "bar"}}};
     decoder_->decodeTrailers(std::move(trailers));
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -4361,15 +4484,15 @@ TEST_F(HttpConnectionManagerImplTest, RequestTimeoutIsDisarmedOnEncodeHeaders) {
   setup();
   std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillRepeatedly(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(filter);
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
   EXPECT_CALL(response_encoder_, encodeHeaders(_, _));
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     Event::MockTimer* request_timer = setUpTimer();
     EXPECT_CALL(*request_timer, enableTimer(request_timeout_, _));
 
@@ -4384,7 +4507,7 @@ TEST_F(HttpConnectionManagerImplTest, RequestTimeoutIsDisarmedOnEncodeHeaders) {
     filter->callbacks_->streamInfo().setResponseCodeDetails("");
     filter->callbacks_->encodeHeaders(std::move(response_headers), false, "details");
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false); // kick off request
@@ -4399,14 +4522,14 @@ TEST_F(HttpConnectionManagerImplTest, RequestTimeoutIsDisarmedOnConnectionTermin
   setup();
 
   Event::MockTimer* request_timer = setUpTimer();
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{
         new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
 
     decoder_->decodeHeaders(std::move(headers), false);
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input("1234");
 
@@ -4426,13 +4549,13 @@ TEST_F(HttpConnectionManagerImplTest, RequestHeaderTimeoutDisarmedAfterHeaders) 
 
   Event::MockTimer* request_header_timer;
   EXPECT_CALL(*codec_, dispatch(_))
-      .WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+      .WillOnce([&](Buffer::Instance&) -> Http::Status {
         request_header_timer = setUpTimer();
         EXPECT_CALL(*request_header_timer, enableTimer(request_headers_timeout_, _));
 
         decoder_ = &conn_manager_->newStream(response_encoder_);
         return Http::okStatus();
-      }))
+      })
       .WillOnce(Return(Http::okStatus()))
       .WillOnce([&](Buffer::Instance&) {
         RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
@@ -4463,7 +4586,7 @@ TEST_F(HttpConnectionManagerImplTest, RequestHeaderTimeoutCallbackDisarmsAndRetu
   setup();
 
   Event::MockTimer* request_header_timer;
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     request_header_timer = setUpTimer();
     EXPECT_CALL(*request_header_timer, enableTimer(request_headers_timeout_, _));
 
@@ -4471,7 +4594,7 @@ TEST_F(HttpConnectionManagerImplTest, RequestHeaderTimeoutCallbackDisarmsAndRetu
     EXPECT_CALL(filter_callbacks_.connection_.dispatcher_, pushTrackedObject(_));
     EXPECT_CALL(filter_callbacks_.connection_.dispatcher_, popTrackedObject(_));
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input("GET /resource HTTP/1.1\r\n\r\n");
   conn_manager_->onData(fake_input, false); // kick off request
@@ -4487,11 +4610,11 @@ TEST_F(HttpConnectionManagerImplTest, MaxStreamDurationDisabledIfSetToZero) {
   max_stream_duration_ = std::chrono::milliseconds(0);
   setup();
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     EXPECT_CALL(filter_callbacks_.connection_.dispatcher_, createTimer_).Times(0);
     conn_manager_->newStream(response_encoder_);
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false); // kick off request
@@ -4502,14 +4625,14 @@ TEST_F(HttpConnectionManagerImplTest, MaxStreamDurationValidlyConfigured) {
   max_stream_duration_ = std::chrono::milliseconds(10);
   setup();
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     Event::MockTimer* duration_timer = setUpTimer();
 
     EXPECT_CALL(*duration_timer, enableTimer(max_stream_duration_.value(), _));
     EXPECT_CALL(*duration_timer, disableTimer());
     conn_manager_->newStream(response_encoder_);
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false); // kick off request
@@ -4521,11 +4644,11 @@ TEST_F(HttpConnectionManagerImplTest, MaxStreamDurationCallbackResetStream) {
   setup();
   Event::MockTimer* duration_timer = setUpTimer();
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     EXPECT_CALL(*duration_timer, enableTimer(max_stream_duration_.value(), _));
     conn_manager_->newStream(response_encoder_);
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false); // kick off request
@@ -4544,7 +4667,7 @@ TEST_F(HttpConnectionManagerImplTest, MaxStreamDurationFiredReturn408IfRequestWa
   setup();
   Event::MockTimer* duration_timer = setUpTimer();
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance& data) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
     EXPECT_CALL(*duration_timer, enableTimer(max_stream_duration_.value(), _)).Times(2);
     decoder_ = &conn_manager_->newStream(response_encoder_);
 
@@ -4554,7 +4677,7 @@ TEST_F(HttpConnectionManagerImplTest, MaxStreamDurationFiredReturn408IfRequestWa
     decoder_->decodeHeaders(std::move(headers), false);
     data.drain(4);
     return Http::okStatus();
-  }));
+  });
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
 
@@ -4562,9 +4685,9 @@ TEST_F(HttpConnectionManagerImplTest, MaxStreamDurationFiredReturn408IfRequestWa
   // Response code 408 after downstream max stream timeout because the request is not fully read by
   // the decoder.
   EXPECT_CALL(response_encoder_, encodeHeaders(_, false))
-      .WillOnce(Invoke([](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ("408", headers.getStatusValue());
-      }));
+      });
   EXPECT_CALL(response_encoder_, encodeData(_, true));
   duration_timer->invokeCallback();
 }
@@ -4574,7 +4697,7 @@ TEST_F(HttpConnectionManagerImplTest, MaxStreamDurationFiredReturn504IfRequestWa
   setup();
   Event::MockTimer* duration_timer = setUpTimer();
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance& data) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
     EXPECT_CALL(*duration_timer, enableTimer(max_stream_duration_.value(), _)).Times(2);
     decoder_ = &conn_manager_->newStream(response_encoder_);
 
@@ -4584,16 +4707,16 @@ TEST_F(HttpConnectionManagerImplTest, MaxStreamDurationFiredReturn504IfRequestWa
     decoder_->decodeHeaders(std::move(headers), true);
     data.drain(4);
     return Http::okStatus();
-  }));
+  });
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
 
   EXPECT_CALL(*duration_timer, disableTimer());
   // 504 direct response after downstream max stream timeout because the request is fully read.
   EXPECT_CALL(response_encoder_, encodeHeaders(_, false))
-      .WillOnce(Invoke([](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ("504", headers.getStatusValue());
-      }));
+      });
   EXPECT_CALL(response_encoder_, encodeData(_, true));
   duration_timer->invokeCallback();
 }
@@ -4603,11 +4726,11 @@ TEST_F(HttpConnectionManagerImplTest, MaxStreamDurationCallbackNotCalledIfResetS
   setup();
   Event::MockTimer* duration_timer = setUpTimer();
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     EXPECT_CALL(*duration_timer, enableTimer(max_stream_duration_.value(), _));
     conn_manager_->newStream(response_encoder_);
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false); // kick off request
@@ -4621,7 +4744,7 @@ TEST_F(HttpConnectionManagerImplTest, MaxStreamDurationCallbackNotCalledIfResetS
 
 TEST_F(HttpConnectionManagerImplTest, RejectWebSocketOnNonWebSocketRoute) {
   setup();
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance& data) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{{":authority", "host"},
                                                              {":method", "GET"},
@@ -4636,12 +4759,12 @@ TEST_F(HttpConnectionManagerImplTest, RejectWebSocketOnNonWebSocketRoute) {
     decoder_->decodeTrailers(std::move(trailers));
     data.drain(4);
     return Http::okStatus();
-  }));
+  });
 
   EXPECT_CALL(response_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ("403", headers.getStatusValue());
-      }));
+      });
 
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
@@ -4651,6 +4774,9 @@ TEST_F(HttpConnectionManagerImplTest, RejectWebSocketOnNonWebSocketRoute) {
 
 // Make sure for upgrades, we do not append Connection: Close when draining.
 TEST_F(HttpConnectionManagerImplTest, FooUpgradeDrainClose) {
+  // This test covers the legacy path where drain-close is decided by polling the DrainDecision.
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.use_connection_event_drain", "false"}});
   setup(SetupOpts().setTracing(false));
 
   // Store the basic request encoder during filter chain setup.
@@ -4658,53 +4784,117 @@ TEST_F(HttpConnectionManagerImplTest, FooUpgradeDrainClose) {
   EXPECT_CALL(drain_close_, drainClose(Network::DrainDirection::All)).WillOnce(Return(true));
 
   EXPECT_CALL(*filter, decodeHeaders(_, false))
-      .WillRepeatedly(Invoke([&](RequestHeaderMap&, bool) -> FilterHeadersStatus {
+      .WillRepeatedly([&](RequestHeaderMap&, bool) -> FilterHeadersStatus {
         return FilterHeadersStatus::StopIteration;
-      }));
+      });
 
   EXPECT_CALL(*filter, encodeHeaders(_, false))
-      .WillRepeatedly(Invoke(
-          [&](HeaderMap&, bool) -> FilterHeadersStatus { return FilterHeadersStatus::Continue; }));
+      .WillRepeatedly(
+          [&](HeaderMap&, bool) -> FilterHeadersStatus { return FilterHeadersStatus::Continue; });
 
   EXPECT_CALL(response_encoder_, encodeHeaders(_, false))
-      .WillOnce(Invoke([&](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([&](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_NE(nullptr, headers.Connection());
         EXPECT_EQ("upgrade", headers.getConnectionValue());
-      }));
+      });
 
   EXPECT_CALL(*filter, setDecoderFilterCallbacks(_));
   EXPECT_CALL(*filter, setEncoderFilterCallbacks(_));
 
   EXPECT_CALL(filter_factory_, createUpgradeFilterChain(_, _, _))
-      .WillRepeatedly(Invoke([&](absl::string_view, const Http::FilterChainFactory::UpgradeMap*,
-                                 FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillRepeatedly([&](absl::string_view, const Http::FilterChainFactory::UpgradeMap*,
+                          FilterChainFactoryCallbacks& callbacks) -> bool {
         callbacks.addStreamFilter(StreamFilterSharedPtr{filter});
         return true;
-      }));
+      });
 
   // When dispatch is called on the codec, we pretend to get a new stream and then fire a headers
   // only request into it. Then we respond into the filter.
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
 
-        RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{{":authority", "host"},
-                                                                 {":method", "GET"},
-                                                                 {":path", "/"},
-                                                                 {"connection", "Upgrade"},
-                                                                 {"upgrade", "foo"}}};
-        decoder_->decodeHeaders(std::move(headers), false);
+    RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{{":authority", "host"},
+                                                             {":method", "GET"},
+                                                             {":path", "/"},
+                                                             {"connection", "Upgrade"},
+                                                             {"upgrade", "foo"}}};
+    decoder_->decodeHeaders(std::move(headers), false);
 
-        filter->decoder_callbacks_->streamInfo().setResponseCodeDetails("");
-        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{
-            {":status", "101"}, {"Connection", "upgrade"}, {"upgrade", "foo"}}};
-        filter->decoder_callbacks_->encodeHeaders(std::move(response_headers), false, "details");
+    filter->decoder_callbacks_->streamInfo().setResponseCodeDetails("");
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{
+        {":status", "101"}, {"Connection", "upgrade"}, {"upgrade", "foo"}}};
+    filter->decoder_callbacks_->encodeHeaders(std::move(response_headers), false, "details");
 
-        data.drain(4);
-        return Http::okStatus();
-      }));
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   // Kick off the incoming data. Use extra data which should cause a redispatch.
+  Buffer::OwnedImpl fake_input("1234");
+  conn_manager_->onData(fake_input, false);
+
+  EXPECT_CALL(*filter, onStreamComplete());
+  EXPECT_CALL(*filter, onDestroy());
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
+}
+
+// Equivalent of FooUpgradeDrainClose using the connection-level drain path: the connection is
+// notified via onDrain() (Immediate strategy) rather than the DrainDecision being polled (which
+// must not be consulted).
+TEST_F(HttpConnectionManagerImplTest, FooUpgradeDrainCloseViaConnectionDrain) {
+  setup(SetupOpts().setTracing(false));
+
+  EXPECT_CALL(drain_close_, drainClose(_)).Times(0);
+  filter_callbacks_.connection_.raiseConnectionDrain(
+      Network::ConnectionDrainEvent{{}, Server::DrainStrategy::Immediate});
+
+  // Store the basic request encoder during filter chain setup.
+  auto* filter = new MockStreamFilter();
+
+  EXPECT_CALL(*filter, decodeHeaders(_, false))
+      .WillRepeatedly([&](RequestHeaderMap&, bool) -> FilterHeadersStatus {
+        return FilterHeadersStatus::StopIteration;
+      });
+
+  EXPECT_CALL(*filter, encodeHeaders(_, false))
+      .WillRepeatedly(
+          [&](HeaderMap&, bool) -> FilterHeadersStatus { return FilterHeadersStatus::Continue; });
+
+  EXPECT_CALL(response_encoder_, encodeHeaders(_, false))
+      .WillOnce([&](const ResponseHeaderMap& headers, bool) -> void {
+        EXPECT_NE(nullptr, headers.Connection());
+        EXPECT_EQ("upgrade", headers.getConnectionValue());
+      });
+
+  EXPECT_CALL(*filter, setDecoderFilterCallbacks(_));
+  EXPECT_CALL(*filter, setEncoderFilterCallbacks(_));
+
+  EXPECT_CALL(filter_factory_, createUpgradeFilterChain(_, _, _))
+      .WillRepeatedly([&](absl::string_view, const Http::FilterChainFactory::UpgradeMap*,
+                          FilterChainFactoryCallbacks& callbacks) -> bool {
+        callbacks.addStreamFilter(StreamFilterSharedPtr{filter});
+        return true;
+      });
+
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+
+    RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{{":authority", "host"},
+                                                             {":method", "GET"},
+                                                             {":path", "/"},
+                                                             {"connection", "Upgrade"},
+                                                             {"upgrade", "foo"}}};
+    decoder_->decodeHeaders(std::move(headers), false);
+
+    filter->decoder_callbacks_->streamInfo().setResponseCodeDetails("");
+    ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{
+        {":status", "101"}, {"Connection", "upgrade"}, {"upgrade", "foo"}}};
+    filter->decoder_callbacks_->encodeHeaders(std::move(response_headers), false, "details");
+
+    data.drain(4);
+    return Http::okStatus();
+  });
+
   Buffer::OwnedImpl fake_input("1234");
   conn_manager_->onData(fake_input, false);
 
@@ -4720,15 +4910,14 @@ TEST_F(HttpConnectionManagerImplTest, ConnectAsUpgrade) {
   EXPECT_CALL(filter_factory_, createUpgradeFilterChain("CONNECT", _, _))
       .WillRepeatedly(Return(true));
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
-        RequestHeaderMapPtr headers{
-            new TestRequestHeaderMapImpl{{":authority", "host"}, {":method", "CONNECT"}}};
-        decoder_->decodeHeaders(std::move(headers), false);
-        data.drain(4);
-        return Http::okStatus();
-      }));
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host"}, {":method", "CONNECT"}}};
+    decoder_->decodeHeaders(std::move(headers), false);
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   // Kick off the incoming data. Use extra data which should cause a redispatch.
   Buffer::OwnedImpl fake_input("1234");
@@ -4744,15 +4933,14 @@ TEST_F(HttpConnectionManagerImplTest, ConnectWithEmptyPath) {
   EXPECT_CALL(filter_factory_, createUpgradeFilterChain("CONNECT", _, _))
       .WillRepeatedly(Return(true));
 
-  EXPECT_CALL(*codec_, dispatch(_))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data) -> Http::Status {
-        decoder_ = &conn_manager_->newStream(response_encoder_);
-        RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
-            {":authority", "host"}, {":path", ""}, {":method", "CONNECT"}}};
-        decoder_->decodeHeaders(std::move(headers), false);
-        data.drain(4);
-        return Http::okStatus();
-      }));
+  EXPECT_CALL(*codec_, dispatch(_)).WillRepeatedly([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
+        {":authority", "host"}, {":path", ""}, {":method", "CONNECT"}}};
+    decoder_->decodeHeaders(std::move(headers), false);
+    data.drain(4);
+    return Http::okStatus();
+  });
 
   // Kick off the incoming data. Use extra data which should cause a redispatch.
   Buffer::OwnedImpl fake_input("1234");
@@ -4764,16 +4952,19 @@ TEST_F(HttpConnectionManagerImplTest, ConnectWithEmptyPath) {
 
 // Regression test for https://github.com/envoyproxy/envoy/issues/10138
 TEST_F(HttpConnectionManagerImplTest, DrainCloseRaceWithClose) {
+  // This test covers the legacy path where drain-close is decided by polling the DrainDecision.
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.use_connection_event_drain", "false"}});
   InSequence s;
   setup();
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{
         new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
     decoder_->decodeHeaders(std::move(headers), true);
     return Http::okStatus();
-  }));
+  });
 
   setupFilterChain(1, 0);
 
@@ -4807,18 +4998,70 @@ TEST_F(HttpConnectionManagerImplTest, DrainCloseRaceWithClose) {
   filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::LocalClose);
 }
 
-TEST_F(HttpConnectionManagerImplTest,
-       FilterThatWaitsForBodyCanBeCalledAfterFilterThatAddsBodyEvenIfItIsNotLast) {
-  InSequence s;
+// Equivalent of DrainCloseRaceWithClose using the connection-level drain path: the connection is
+// notified via onDrain() (Immediate strategy) instead of the DrainDecision being polled (which must
+// not be consulted).
+TEST_F(HttpConnectionManagerImplTest, DrainCloseRaceWithCloseViaConnectionDrain) {
   setup();
+  // Notify of drain before the request/response so the drain-close decision uses the connection
+  // event. Declared outside the sequence below since the notification is not an ordered mock call.
+  EXPECT_CALL(drain_close_, drainClose(_)).Times(0);
+  filter_callbacks_.connection_.raiseConnectionDrain(
+      Network::ConnectionDrainEvent{{}, Server::DrainStrategy::Immediate});
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  InSequence s;
+
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{
         new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
     decoder_->decodeHeaders(std::move(headers), true);
     return Http::okStatus();
-  }));
+  });
+
+  setupFilterChain(1, 0);
+
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, true))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+  EXPECT_CALL(*decoder_filters_[0], decodeComplete());
+
+  Buffer::OwnedImpl fake_input;
+  conn_manager_->onData(fake_input, false);
+
+  ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+  EXPECT_CALL(*codec_, shutdownNotice());
+  Event::MockTimer* drain_timer = setUpTimer();
+  EXPECT_CALL(*drain_timer, enableTimer(_, _));
+  expectOnDestroy();
+  decoder_filters_[0]->callbacks_->streamInfo().setResponseCodeDetails("");
+  decoder_filters_[0]->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+  response_encoder_.stream_.codec_callbacks_->onCodecEncodeComplete();
+
+  // Fake a protocol error that races with the drain timeout. This will cause a local close.
+  // Also fake the local close not closing immediately.
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Return(codecProtocolError("protocol error")));
+  EXPECT_CALL(*drain_timer, disableTimer());
+  EXPECT_CALL(filter_callbacks_.connection_,
+              close(Network::ConnectionCloseType::FlushWriteAndDelay, _))
+      .WillOnce(Return());
+  conn_manager_->onData(fake_input, false);
+
+  // Now fire the close event which should have no effect as all close work has already been done.
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::LocalClose);
+}
+
+TEST_F(HttpConnectionManagerImplTest,
+       FilterThatWaitsForBodyCanBeCalledAfterFilterThatAddsBodyEvenIfItIsNotLast) {
+  InSequence s;
+  setup();
+
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
+    return Http::okStatus();
+  });
 
   // 3 filters:
   // 1st filter adds a body
@@ -4827,27 +5070,27 @@ TEST_F(HttpConnectionManagerImplTest,
   setupFilterChain(3, 0);
 
   EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, true))
-      .WillOnce(Invoke([&](RequestHeaderMap&, bool) -> FilterHeadersStatus {
+      .WillOnce([&](RequestHeaderMap&, bool) -> FilterHeadersStatus {
         Buffer::OwnedImpl body("body");
         decoder_filters_[0]->callbacks_->addDecodedData(body, false);
         return FilterHeadersStatus::Continue;
-      }));
+      });
   EXPECT_CALL(*decoder_filters_[0], decodeComplete());
   EXPECT_CALL(*decoder_filters_[1], decodeHeaders(_, false))
-      .WillOnce(Invoke([](RequestHeaderMap&, bool) -> FilterHeadersStatus {
+      .WillOnce([](RequestHeaderMap&, bool) -> FilterHeadersStatus {
         return FilterHeadersStatus::StopIteration;
-      }));
+      });
   EXPECT_CALL(*decoder_filters_[1], decodeData(_, true))
-      .WillOnce(Invoke(
-          [](Buffer::Instance&, bool) -> FilterDataStatus { return FilterDataStatus::Continue; }));
+      .WillOnce(
+          [](Buffer::Instance&, bool) -> FilterDataStatus { return FilterDataStatus::Continue; });
   EXPECT_CALL(*decoder_filters_[1], decodeComplete());
   EXPECT_CALL(*decoder_filters_[2], decodeHeaders(_, false))
-      .WillOnce(Invoke([](RequestHeaderMap&, bool) -> FilterHeadersStatus {
+      .WillOnce([](RequestHeaderMap&, bool) -> FilterHeadersStatus {
         return FilterHeadersStatus::Continue;
-      }));
+      });
   EXPECT_CALL(*decoder_filters_[2], decodeData(_, true))
-      .WillOnce(Invoke(
-          [](Buffer::Instance&, bool) -> FilterDataStatus { return FilterDataStatus::Continue; }));
+      .WillOnce(
+          [](Buffer::Instance&, bool) -> FilterDataStatus { return FilterDataStatus::Continue; });
   EXPECT_CALL(*decoder_filters_[2], decodeComplete());
 
   Buffer::OwnedImpl fake_input;
@@ -4858,31 +5101,34 @@ TEST_F(HttpConnectionManagerImplTest,
 }
 
 TEST_F(HttpConnectionManagerImplTest, DrainClose) {
+  // This test covers the legacy path where drain-close is decided by polling the DrainDecision.
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.use_connection_event_drain", "false"}});
   setup(SetupOpts().setSsl(true));
 
   MockStreamDecoderFilter* filter = new NiceMock<MockStreamDecoderFilter>();
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(StreamDecoderFilterSharedPtr{filter});
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   EXPECT_CALL(*filter, decodeHeaders(_, true))
-      .WillOnce(Invoke([](RequestHeaderMap& headers, bool) -> FilterHeadersStatus {
+      .WillOnce([](RequestHeaderMap& headers, bool) -> FilterHeadersStatus {
         EXPECT_NE(nullptr, headers.ForwardedFor());
         EXPECT_EQ("https", headers.getForwardedProtoValue());
         return FilterHeadersStatus::StopIteration;
-      }));
+      });
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{
         new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
     decoder_->decodeHeaders(std::move(headers), true);
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input;
   conn_manager_->onData(fake_input, false);
@@ -4910,6 +5156,143 @@ TEST_F(HttpConnectionManagerImplTest, DrainClose) {
   EXPECT_EQ(1U, listener_stats_.downstream_rq_completed_.value());
 }
 
+// Equivalent of DrainClose using the connection-level drain path: the connection is notified via
+// onDrain() (Immediate strategy) and the drain-close/GOAWAY is driven from that event rather than
+// by polling the DrainDecision (which must not be consulted).
+TEST_F(HttpConnectionManagerImplTest, DrainCloseViaConnectionDrain) {
+  setup(SetupOpts().setSsl(true));
+
+  MockStreamDecoderFilter* filter = new NiceMock<MockStreamDecoderFilter>();
+  EXPECT_CALL(filter_factory_, createFilterChain(_))
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+        auto factory = createDecoderFilterFactoryCb(StreamDecoderFilterSharedPtr{filter});
+        callbacks.setFilterConfigName("");
+        factory(callbacks);
+        return true;
+      });
+
+  EXPECT_CALL(*filter, decodeHeaders(_, true)).WillOnce(Return(FilterHeadersStatus::StopIteration));
+
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
+    return Http::okStatus();
+  });
+
+  Buffer::OwnedImpl fake_input;
+  conn_manager_->onData(fake_input, false);
+
+  // Notify the connection that it is being drained. The DrainDecision must not be polled.
+  EXPECT_CALL(drain_close_, drainClose(_)).Times(0);
+  filter_callbacks_.connection_.raiseConnectionDrain(
+      Network::ConnectionDrainEvent{{}, Server::DrainStrategy::Immediate});
+
+  ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "300"}}};
+  Event::MockTimer* drain_timer = setUpTimer();
+  EXPECT_CALL(*drain_timer, enableTimer(_, _));
+  EXPECT_CALL(*codec_, shutdownNotice());
+  filter->callbacks_->streamInfo().setResponseCodeDetails("");
+  filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+  response_encoder_.stream_.codec_callbacks_->onCodecEncodeComplete();
+
+  EXPECT_CALL(*codec_, goAway());
+  EXPECT_CALL(filter_callbacks_.connection_,
+              close(Network::ConnectionCloseType::FlushWriteAndDelay, _));
+  EXPECT_CALL(*drain_timer, disableTimer());
+  drain_timer->invokeCallback();
+
+  EXPECT_EQ(1U, stats_.named_.downstream_cx_drain_close_.value());
+}
+
+// A failing health check (/healthcheck/fail) drain-closes a DEFAULT-drain-type listener's
+// connections even though no drain sequence has been started and thus no onDrain() notification was
+// delivered. This is polled rather than pushed precisely because /healthcheck/ok reverses it.
+TEST_F(HttpConnectionManagerImplTest, HealthCheckFailedDrainCloseViaConnectionDrain) {
+  setup(SetupOpts().setSsl(true));
+  EXPECT_CALL(factory_context_.server_factory_context_, healthCheckFailed())
+      .WillRepeatedly(Return(true));
+  // The DrainDecision must not be consulted, and no drain notification is delivered.
+  EXPECT_CALL(drain_close_, drainClose(_)).Times(0);
+
+  MockStreamDecoderFilter* filter = new NiceMock<MockStreamDecoderFilter>();
+  EXPECT_CALL(filter_factory_, createFilterChain(_))
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+        auto factory = createDecoderFilterFactoryCb(StreamDecoderFilterSharedPtr{filter});
+        callbacks.setFilterConfigName("");
+        factory(callbacks);
+        return true;
+      });
+  EXPECT_CALL(*filter, decodeHeaders(_, true)).WillOnce(Return(FilterHeadersStatus::StopIteration));
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
+    return Http::okStatus();
+  });
+
+  Buffer::OwnedImpl fake_input;
+  conn_manager_->onData(fake_input, false);
+
+  ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+  Event::MockTimer* drain_timer = setUpTimer();
+  EXPECT_CALL(*drain_timer, enableTimer(_, _));
+  EXPECT_CALL(*codec_, shutdownNotice());
+  filter->callbacks_->streamInfo().setResponseCodeDetails("");
+  filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+  response_encoder_.stream_.codec_callbacks_->onCodecEncodeComplete();
+
+  EXPECT_CALL(*codec_, goAway());
+  EXPECT_CALL(filter_callbacks_.connection_,
+              close(Network::ConnectionCloseType::FlushWriteAndDelay, _));
+  EXPECT_CALL(*drain_timer, disableTimer());
+  drain_timer->invokeCallback();
+
+  EXPECT_EQ(1U, stats_.named_.downstream_cx_drain_close_.value());
+}
+
+// A MODIFY_ONLY-drain-type listener ignores the health check state, matching
+// Server::DrainManagerImpl::drainClose().
+TEST_F(HttpConnectionManagerImplTest, HealthCheckFailedIgnoredForModifyOnlyListener) {
+  drain_type_ = envoy::config::listener::v3::Listener::MODIFY_ONLY;
+  setup(SetupOpts().setSsl(true));
+  EXPECT_CALL(factory_context_.server_factory_context_, healthCheckFailed())
+      .WillRepeatedly(Return(true));
+  EXPECT_CALL(drain_close_, drainClose(_)).Times(0);
+
+  MockStreamDecoderFilter* filter = new NiceMock<MockStreamDecoderFilter>();
+  EXPECT_CALL(filter_factory_, createFilterChain(_))
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+        auto factory = createDecoderFilterFactoryCb(StreamDecoderFilterSharedPtr{filter});
+        callbacks.setFilterConfigName("");
+        factory(callbacks);
+        return true;
+      });
+  EXPECT_CALL(*filter, decodeHeaders(_, true)).WillOnce(Return(FilterHeadersStatus::StopIteration));
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
+    return Http::okStatus();
+  });
+
+  Buffer::OwnedImpl fake_input;
+  conn_manager_->onData(fake_input, false);
+
+  // No GOAWAY and no drain timer: the connection is not drain-closed.
+  EXPECT_CALL(*codec_, shutdownNotice()).Times(0);
+  ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+  filter->callbacks_->streamInfo().setResponseCodeDetails("");
+  filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
+  response_encoder_.stream_.codec_callbacks_->onCodecEncodeComplete();
+
+  EXPECT_EQ(0U, stats_.named_.downstream_cx_drain_close_.value());
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
+}
+
 // Tests for the presence/absence and contents of the synthesized Proxy-Status
 // HTTP response header. NB: proxy_status_config_ persists in the test base.
 class ProxyStatusTest : public HttpConnectionManagerImplTest {
@@ -4920,9 +5303,9 @@ public:
                            /*decode_headers_stop_all=*/false);
     sendRequestHeadersAndData();
   }
-  const ResponseHeaderMap*
-  sendRequestWith(int status, StreamInfo::CoreResponseFlag response_flag, std::string details,
-                  absl::optional<std::string> proxy_status = absl::nullopt) {
+  const ResponseHeaderMap* sendRequestWith(int status, StreamInfo::CoreResponseFlag response_flag,
+                                           std::string details,
+                                           std::optional<std::string> proxy_status = std::nullopt) {
     auto response_headers = new TestResponseHeaderMapImpl{{":status", std::to_string(status)}};
     if (proxy_status.has_value()) {
       response_headers->setProxyStatus(proxy_status.value());
@@ -5082,20 +5465,20 @@ TEST_F(HttpConnectionManagerImplTest, TestFilterAccessLogBeforeConfigAccessLog) 
     InSequence s; // Create an InSequence object to enforce order
 
     EXPECT_CALL(*log_handler_, log(_, _))
-        .WillOnce(Invoke(
+        .WillOnce(
             [](const Formatter::Context& log_context, const StreamInfo::StreamInfo& stream_info) {
               EXPECT_EQ(AccessLog::AccessLogType::DownstreamEnd, log_context.accessLogType());
               EXPECT_FALSE(stream_info.hasAnyResponseFlag());
-            }));
+            });
 
     EXPECT_CALL(*handler, log(_, _))
-        .WillOnce(Invoke(
+        .WillOnce(
             [](const Formatter::Context& log_context, const StreamInfo::StreamInfo& stream_info) {
               // First call to log() is made when a new HTTP request has been received
               // On the first call it is expected that there is no response code.
               EXPECT_EQ(AccessLog::AccessLogType::DownstreamEnd, log_context.accessLogType());
               EXPECT_TRUE(stream_info.responseCode());
-            }));
+            });
   }
 
   ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
@@ -5112,25 +5495,25 @@ TEST_F(HttpConnectionManagerImplTest, ShouldDrainConnectionUponCompletionHttp2) 
 
   MockStreamDecoderFilter* filter = new NiceMock<MockStreamDecoderFilter>();
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         callbacks.setFilterConfigName("");
         auto factory = createDecoderFilterFactoryCb(StreamDecoderFilterSharedPtr{filter});
         factory(callbacks);
         return true;
-      }));
+      });
 
   EXPECT_CALL(*filter, decodeHeaders(_, true))
-      .WillOnce(Invoke([](RequestHeaderMap&, bool) -> FilterHeadersStatus {
+      .WillOnce([](RequestHeaderMap&, bool) -> FilterHeadersStatus {
         return FilterHeadersStatus::StopIteration;
-      }));
+      });
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{
         new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
     decoder_->decodeHeaders(std::move(headers), true);
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input;
   conn_manager_->onData(fake_input, false);
@@ -5165,25 +5548,25 @@ TEST_F(HttpConnectionManagerImplTest, ShouldDrainConnectionUponCompletionHttp3) 
 
   MockStreamDecoderFilter* filter = new NiceMock<MockStreamDecoderFilter>();
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         callbacks.setFilterConfigName("");
         auto factory = createDecoderFilterFactoryCb(StreamDecoderFilterSharedPtr{filter});
         factory(callbacks);
         return true;
-      }));
+      });
 
   EXPECT_CALL(*filter, decodeHeaders(_, true))
-      .WillOnce(Invoke([](RequestHeaderMap&, bool) -> FilterHeadersStatus {
+      .WillOnce([](RequestHeaderMap&, bool) -> FilterHeadersStatus {
         return FilterHeadersStatus::StopIteration;
-      }));
+      });
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{
         new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
     decoder_->decodeHeaders(std::move(headers), true);
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input;
   conn_manager_->onData(fake_input, false);
@@ -5218,25 +5601,25 @@ TEST_F(HttpConnectionManagerImplTest, ShouldDrainConnectionUponCompletionHttp11)
 
   MockStreamDecoderFilter* filter = new NiceMock<MockStreamDecoderFilter>();
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(StreamDecoderFilterSharedPtr{filter});
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   EXPECT_CALL(*filter, decodeHeaders(_, true))
-      .WillOnce(Invoke([](RequestHeaderMap&, bool) -> FilterHeadersStatus {
+      .WillOnce([](RequestHeaderMap&, bool) -> FilterHeadersStatus {
         return FilterHeadersStatus::StopIteration;
-      }));
+      });
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{
         new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
     decoder_->decodeHeaders(std::move(headers), true);
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input;
   conn_manager_->onData(fake_input, false);
@@ -5250,10 +5633,10 @@ TEST_F(HttpConnectionManagerImplTest, ShouldDrainConnectionUponCompletionHttp11)
   // automatically and the connection goes directly to Closing state.
   EXPECT_CALL(*codec_, shutdownNotice()).Times(0);
   EXPECT_CALL(response_encoder_, encodeHeaders(_, true))
-      .WillOnce(Invoke([](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([](const ResponseHeaderMap& headers, bool) -> void {
         // Verify Connection: close header is present.
         EXPECT_EQ("close", headers.getConnectionValue());
-      }));
+      });
 
   filter->callbacks_->encodeHeaders(std::move(response_headers), true, "details");
   response_encoder_.stream_.codec_callbacks_->onCodecEncodeComplete();
@@ -5266,25 +5649,25 @@ TEST_F(HttpConnectionManagerImplTest, SendGoAwayAndCloseGraceful) {
   EXPECT_CALL(*codec_, protocol()).WillRepeatedly(Return(Protocol::Http2));
   MockStreamDecoderFilter* filter = new NiceMock<MockStreamDecoderFilter>();
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(StreamDecoderFilterSharedPtr{filter});
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
   EXPECT_CALL(*filter, decodeHeaders(_, true))
-      .WillOnce(Invoke([&](RequestHeaderMap&, bool) -> FilterHeadersStatus {
+      .WillOnce([&](RequestHeaderMap&, bool) -> FilterHeadersStatus {
         // Trigger graceful shutdown during request processing
         filter->callbacks_->sendGoAwayAndClose(true);
         return FilterHeadersStatus::StopIteration;
-      }));
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+      });
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{
         new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
     decoder_->decodeHeaders(std::move(headers), true);
     return Http::okStatus();
-  }));
+  });
   // Expect graceful shutdown to start drain timer and send shutdown notice
   Event::MockTimer* drain_timer = setUpTimer();
   EXPECT_CALL(*drain_timer, enableTimer(_, _));
@@ -5304,25 +5687,25 @@ TEST_F(HttpConnectionManagerImplTest, TransportFailureReasonPropagation) {
 
   MockStreamDecoderFilter* filter = new NiceMock<MockStreamDecoderFilter>();
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(StreamDecoderFilterSharedPtr{filter});
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   EXPECT_CALL(*filter, decodeHeaders(_, true))
-      .WillOnce(Invoke([](RequestHeaderMap&, bool) -> FilterHeadersStatus {
+      .WillOnce([](RequestHeaderMap&, bool) -> FilterHeadersStatus {
         return FilterHeadersStatus::StopIteration;
-      }));
+      });
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{
         new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
     decoder_->decodeHeaders(std::move(headers), true);
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input;
   conn_manager_->onData(fake_input, false);
@@ -5359,25 +5742,25 @@ TEST_F(HttpConnectionManagerImplTest, TransportFailureReasonPropagationLocalClos
 
   MockStreamDecoderFilter* filter = new NiceMock<MockStreamDecoderFilter>();
   EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce(Invoke([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
         auto factory = createDecoderFilterFactoryCb(StreamDecoderFilterSharedPtr{filter});
         callbacks.setFilterConfigName("");
         factory(callbacks);
         return true;
-      }));
+      });
 
   EXPECT_CALL(*filter, decodeHeaders(_, true))
-      .WillOnce(Invoke([](RequestHeaderMap&, bool) -> FilterHeadersStatus {
+      .WillOnce([](RequestHeaderMap&, bool) -> FilterHeadersStatus {
         return FilterHeadersStatus::StopIteration;
-      }));
+      });
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance&) -> Http::Status {
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance&) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{
         new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
     decoder_->decodeHeaders(std::move(headers), true);
     return Http::okStatus();
-  }));
+  });
 
   Buffer::OwnedImpl fake_input;
   conn_manager_->onData(fake_input, false);
@@ -5401,6 +5784,78 @@ TEST_F(HttpConnectionManagerImplTest, TransportFailureReasonPropagationLocalClos
   // Verify the transport failure reason is still present in StreamInfo.
   EXPECT_EQ(test_failure_reason,
             filter_callbacks_.connection_.stream_info_.downstreamTransportFailureReason());
+}
+
+// Route resolution time and count are measured per stream and readable through StreamInfo.
+TEST_F(HttpConnectionManagerImplTest, RouteResolutionTimeAndCount) {
+  setup();
+  setupFilterChain(1, 0);
+
+  int route_calls = 0;
+  EXPECT_CALL(*route_config_provider_.route_config_, route(_, _, _, _))
+      .WillRepeatedly([&](const Router::RouteCallback&, const Http::RequestHeaderMap&,
+                          const Envoy::StreamInfo::StreamInfo&,
+                          uint64_t) -> Router::VirtualHostRoute {
+        // Advance the monotonic clock during resolution so the measured time is non-zero.
+        const MonotonicTime now = test_time_.timeSystem().monotonicTime();
+        const std::chrono::microseconds delta =
+            route_calls++ == 0 ? std::chrono::microseconds(100) : std::chrono::microseconds(250);
+        test_time_.timeSystem().setMonotonicTime(now + delta);
+        return Router::VirtualHostRoute{route_config_provider_.route_config_->route_->virtual_host_,
+                                        route_config_provider_.route_config_->route_};
+      });
+
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, true)).WillOnce([&]() -> FilterHeadersStatus {
+    StreamInfo::StreamInfo& stream_info = decoder_filters_[0]->callbacks_->streamInfo();
+    // The first resolution happened during decodeHeaders.
+    EXPECT_EQ(1U, stream_info.routeResolutionCount());
+    EXPECT_EQ(std::chrono::microseconds(100), stream_info.routeResolutionTime());
+
+    // Clearing and refreshing the cache resolves the route a second time.
+    decoder_filters_[0]->callbacks_->downstreamCallbacks()->clearRouteCache();
+    decoder_filters_[0]->callbacks_->clusterInfo();
+    EXPECT_EQ(2U, stream_info.routeResolutionCount());
+    EXPECT_EQ(std::chrono::microseconds(350), stream_info.routeResolutionTime());
+    return FilterHeadersStatus::StopIteration;
+  });
+
+  startRequest(true);
+  doRemoteClose();
+}
+
+// The route resolution histograms are recorded at stream end when the option is enabled.
+TEST_F(HttpConnectionManagerImplTest, RouteResolutionStatsRecordedWhenEnabled) {
+  record_route_resolution_stats_ = true;
+  setup();
+  setupFilterChain(1, 0);
+
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, true))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+
+  startRequest(true);
+  doRemoteClose();
+
+  EXPECT_TRUE(
+      fake_stats_.findHistogramByString("downstream_rq_route_resolution_time_us").has_value());
+  EXPECT_TRUE(fake_stats_.histogramRecordedValues("downstream_rq_route_resolution_time_us"));
+  EXPECT_EQ((std::vector<uint64_t>{1}),
+            fake_stats_.histogramValues("downstream_rq_route_resolutions", false));
+}
+
+// The route resolution histograms are absent when the option is left at its default.
+TEST_F(HttpConnectionManagerImplTest, RouteResolutionStatsDisabledByDefault) {
+  setup();
+  setupFilterChain(1, 0);
+
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, true))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+
+  startRequest(true);
+  doRemoteClose();
+
+  EXPECT_FALSE(
+      fake_stats_.findHistogramByString("downstream_rq_route_resolution_time_us").has_value());
+  EXPECT_FALSE(fake_stats_.findHistogramByString("downstream_rq_route_resolutions").has_value());
 }
 
 } // namespace Http

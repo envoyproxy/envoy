@@ -11,10 +11,7 @@ involved and how Envoy plays a role, read the CNCF
 [![CII Best Practices](https://bestpractices.coreinfrastructure.org/projects/1266/badge)](https://bestpractices.coreinfrastructure.org/projects/1266)
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/envoyproxy/envoy/badge)](https://securityscorecards.dev/viewer/?uri=github.com/envoyproxy/envoy)
 [![CLOMonitor](https://img.shields.io/endpoint?url=https://clomonitor.io/api/projects/cncf/envoy/badge)](https://clomonitor.io/projects/cncf/envoy)
-[![Azure Pipelines](https://dev.azure.com/cncf/envoy/_apis/build/status/11?branchName=main)](https://dev.azure.com/cncf/envoy/_build/latest?definitionId=11&branchName=main)
-[![Fuzzing Status](https://oss-fuzz-build-logs.storage.googleapis.com/badges/envoy.svg)](https://bugs.chromium.org/p/oss-fuzz/issues/list?sort=-opened&can=1&q=proj:envoy)
-[![Jenkins](https://powerci.osuosl.org/buildStatus/icon?job=build-envoy-static-master&subject=ppc64le%20build)](https://powerci.osuosl.org/job/build-envoy-static-master/)
-[![Jenkins](https://ibmz-ci.osuosl.org/buildStatus/icon?job=Envoy_IBMZ_CI&subject=s390x%20build)](https://ibmz-ci.osuosl.org/job/Envoy_IBMZ_CI/)
+[![On-call](https://storage.googleapis.com/envoy-cncf-postsubmit/oncall/oncall.svg)](https://www.envoyproxy.io/ci/#/oncall)
 
 ## Documentation
 
@@ -47,7 +44,7 @@ involved and how Envoy plays a role, read the CNCF
 * [envoy-maintainers](https://groups.google.com/forum/#!forum/envoy-maintainers): Use this list
   to reach all core Envoy maintainers.
 * [Twitter](https://twitter.com/EnvoyProxy/): Follow along on Twitter!
-* [Slack](https://envoyproxy.slack.com/): Slack, to get invited go [here](https://communityinviter.com/apps/envoyproxy/envoy).
+* [Slack](https://envoyproxy.slack.com/): Slack, to get invited go [here](https://www.envoyproxy.io/slack).
   * NOTE: Response to user questions is best effort on Slack. For a "guaranteed" response please email
     envoy-users@ per the guidance in the following linked thread.
 
@@ -80,22 +77,47 @@ date if there is no confirmed agenda.
 
 ### Security Audit
 
-There has been several third party engagements focused on Envoy security:
+There have been several third party engagements focused on Envoy security:
 * In 2018 Cure53 performed a security audit, [full report](docs/security/audit_cure53_2018.pdf).
 * In 2021 Ada Logics performed an audit on our fuzzing infrastructure with recommendations for improvements, [full report](docs/security/audit_fuzzer_adalogics_2021.pdf).
 
 ### Reporting security vulnerabilities
 
-If you've found a vulnerability or a potential vulnerability in Envoy please let us know at
-[envoy-security](mailto:envoy-security@googlegroups.com). We'll send a confirmation
-email to acknowledge your report, and we'll send an additional email when we've identified the issue
-positively or negatively.
+If you've found a vulnerability or a potential vulnerability in Envoy, please
+[open a GitHub Security Advisory](https://github.com/envoyproxy/envoy/security/advisories/new).
+This is the preferred reporting channel, as the reports can be triaged directly on GitHub.
+
+Alternatively, you may email [envoy-security@googlegroups.com](mailto:envoy-security@googlegroups.com).
 
 For further details please see our complete [security release process](SECURITY.md).
 
+## Continuous integration
+
+Whether CI passed on the newest commit of each branch which it has finished with, and how many of
+the commits it ran on fully passed in the last 7 and 30 days. Supported release branches are added,
+and the oldest removed, with each minor release.
+
+| Branch | Status | Week | Month |
+|--------|--------|------|-------|
+| `main` | [![main CI](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/main/status.svg)](https://www.envoyproxy.io/ci/#/runs/this-month/main) | [![main last week](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/main/week.svg)](https://www.envoyproxy.io/ci/#/this-week/main) | [![main last month](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/main/month.svg)](https://www.envoyproxy.io/ci/#/last-30-days/main) |
+| `release/v1.40` | [![release/v1.40 CI](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.40/status.svg)](https://www.envoyproxy.io/ci/#/runs/this-month/release/v1.40) | [![release/v1.40 last week](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.40/week.svg)](https://www.envoyproxy.io/ci/#/this-week/release/v1.40) | [![release/v1.40 last month](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.40/month.svg)](https://www.envoyproxy.io/ci/#/last-30-days/release/v1.40) |
+| `release/v1.39` | [![release/v1.39 CI](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.39/status.svg)](https://www.envoyproxy.io/ci/#/runs/this-month/release/v1.39) | [![release/v1.39 last week](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.39/week.svg)](https://www.envoyproxy.io/ci/#/this-week/release/v1.39) | [![release/v1.39 last month](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.39/month.svg)](https://www.envoyproxy.io/ci/#/last-30-days/release/v1.39) |
+| `release/v1.38` | [![release/v1.38 CI](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.38/status.svg)](https://www.envoyproxy.io/ci/#/runs/this-month/release/v1.38) | [![release/v1.38 last week](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.38/week.svg)](https://www.envoyproxy.io/ci/#/this-week/release/v1.38) | [![release/v1.38 last month](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.38/month.svg)](https://www.envoyproxy.io/ci/#/last-30-days/release/v1.38) |
+| `release/v1.37` | [![release/v1.37 CI](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.37/status.svg)](https://www.envoyproxy.io/ci/#/runs/this-month/release/v1.37) | [![release/v1.37 last week](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.37/week.svg)](https://www.envoyproxy.io/ci/#/this-week/release/v1.37) | [![release/v1.37 last month](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.37/month.svg)](https://www.envoyproxy.io/ci/#/last-30-days/release/v1.37) |
+
+### OSS fuzzing
+
+[![Fuzzing Status](https://oss-fuzz-build-logs.storage.googleapis.com/badges/envoy.svg)](https://bugs.chromium.org/p/oss-fuzz/issues/list?sort=-opened&can=1&q=proj:envoy)
+
 ### ppc64le builds
 
-Builds for the ppc64le architecture or using aws-lc are not covered by the envoy security policy. The ppc64le architecture is currently best-effort and not maintained by the Envoy maintainers.
+Builds for the ppc64le architecture are not covered by the envoy security policy. The ppc64le architecture is currently best-effort and not maintained by the Envoy maintainers.
+
+[![Jenkins](https://powerci.osuosl.org/buildStatus/icon?job=build-envoy-static-master&subject=ppc64le%20build)](https://powerci.osuosl.org/job/build-envoy-static-master/)
+
+### Other builds
+
+[![Jenkins](https://ibmz-ci.osuosl.org/buildStatus/icon?job=Envoy_IBMZ_CI&subject=s390x%20build)](https://ibmz-ci.osuosl.org/job/Envoy_IBMZ_CI/)
 
 ## Releases
 

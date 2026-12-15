@@ -64,13 +64,19 @@ struct StatsParams {
   bool used_only_{false};
   bool prometheus_text_readouts_{false};
   bool pretty_{false};
+  // When set, the stats may be returned in any order. Only Prometheus output skips sorting: it is
+  // generally read by tools, while the other /stats formats are often read by humans on the admin
+  // console, so they stay sorted.
+  // Read once per request from envoy.reloadable_features.prometheus_stats_unsorted.
+  bool unordered_{false};
   StatsFormat format_{StatsFormat::Text};
   HiddenFlag hidden_{HiddenFlag::Exclude};
   std::string filter_string_;
   std::shared_ptr<re2::RE2> re2_filter_;
+  bool filter_inverted_{false};
   Utility::HistogramBucketsMode histogram_buckets_mode_{Utility::HistogramBucketsMode::Unset};
   // If set, emit native histograms with at most this many buckets per histogram.
-  absl::optional<uint32_t> native_histogram_max_buckets_;
+  std::optional<uint32_t> native_histogram_max_buckets_;
   Http::Utility::QueryParamsMulti query_;
 
   /**
@@ -88,11 +94,13 @@ struct StatsParams {
       return false;
     }
 
-    if (re2_filter_ != nullptr && !re2::RE2::PartialMatch(metric.name(), *re2_filter_)) {
-      return false;
-    }
+    return !re2_filter_ || shouldShowMetricName(metric.name());
+  }
 
-    return true;
+  bool shouldShowMetricName(absl::string_view metric_name) const {
+    ASSERT(re2_filter_ != nullptr);
+    bool should_show = re2::RE2::PartialMatch(metric_name, *re2_filter_);
+    return should_show != filter_inverted_;
   }
 
   template <class StatType> bool shouldShowMetricWithoutFilter(const StatType& metric) const {

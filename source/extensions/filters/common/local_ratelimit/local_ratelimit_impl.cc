@@ -1,5 +1,6 @@
 #include "source/extensions/filters/common/local_ratelimit/local_ratelimit_impl.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <memory>
@@ -45,6 +46,10 @@ ShareProviderManager::ShareProviderManager(Event::Dispatcher& main_dispatcher,
 
 ShareProviderManager::~ShareProviderManager() {
   // Ensure the callback is unregistered on the main dispatcher thread.
+  if (main_dispatcher_.isThreadSafe()) {
+    handle_.reset();
+    return;
+  }
   main_dispatcher_.post([h = std::move(handle_)]() {});
 }
 
@@ -80,11 +85,59 @@ RateLimitTokenBucket::RateLimitTokenBucket(uint64_t max_tokens, uint64_t tokens_
     : token_bucket_(max_tokens, time_source,
                     // Calculate the fill rate in tokens per second.
                     tokens_per_fill / std::chrono::duration<double>(fill_interval).count()),
-      fill_interval_(fill_interval), shadow_mode_(shadow_mode) {}
-bool RateLimitTokenBucket::consume(double factor, uint64_t to_consume) {
+      fill_interval_(fill_interval), shadow_mode_(shadow_mode),
+      preserve_one_request_(Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.local_ratelimit_local_cluster_preserve_one_request")) {}
+bool RateLimitTokenBucket::consume(double factor, uint64_t to_consume, bool overdraft) {
   ASSERT(!(factor <= 0.0 || factor > 1.0));
-  auto cb = [tokens = to_consume / factor](double total) { return total < tokens ? 0.0 : tokens; };
+  const double max_tokens = token_bucket_.maxTokens();
+  // A cost of zero, such as a hits_addend that resolves to 0, is a check that consumes nothing. On
+  // the request path it passes when the bucket holds what a cost of one needs, so a request path
+  // that only checks a budget that stream completion charges still denies once the budget is spent.
+  // With overdraft it borrows nothing, so it passes.
+  const bool check_only =
+      to_consume == 0 &&
+      ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.local_ratelimit_zero_cost_probe");
+  if (check_only && overdraft) {
+    return true;
+  }
+  const uint64_t cost = check_only ? 1 : to_consume;
+  const double tokens = cost / factor;
+  // Sharing can make the cost of a request larger than the bucket. If the request fits in the
+  // bucket without sharing, admit it when the bucket holds max_tokens, but still consume the full
+  // shared cost. The bucket goes below zero and the next request waits for the refill, so the
+  // aggregate rate across the local cluster stays at the configured rate.
+  const double threshold = preserve_one_request_ && max_tokens > 0 && cost <= max_tokens
+                               ? std::min(tokens, max_tokens)
+                               : tokens;
+  if (check_only) {
+    return token_bucket_.remainingTokens() >= threshold;
+  }
+  auto cb = [tokens, threshold, overdraft, max_tokens](double total) {
+    if (overdraft) {
+      // Borrow future tokens when the bucket is short, but by at most max_tokens, so a single
+      // large cost can't block the bucket indefinitely.
+      return std::max(0.0, std::min(tokens, total + max_tokens));
+    }
+    return total >= threshold ? tokens : 0.0;
+  };
   return token_bucket_.consume(cb) != 0.0;
+}
+
+void RateLimitTokenBucket::refill(uint64_t tokens) {
+  if (tokens == 0) {
+    return;
+  }
+  // Use a negative consumed value to add tokens back, capped so we never exceed max_tokens.
+  token_bucket_.consume([tokens_to_refill = static_cast<double>(tokens),
+                         max = token_bucket_.maxTokens()](double total) -> double {
+    const double headroom = max - total;
+    if (headroom <= 0) {
+      return 0.0; // Already at or above max, nothing to refill.
+    }
+    // Return negative consumed = tokens added back, capped at available headroom.
+    return -std::min(tokens_to_refill, headroom);
+  });
 }
 
 LocalRateLimiterImpl::LocalRateLimiterImpl(
@@ -95,15 +148,22 @@ LocalRateLimiterImpl::LocalRateLimiterImpl(
     bool always_consume_default_token_bucket, ShareProviderSharedPtr shared_provider,
     uint32_t lru_size)
     : time_source_(dispatcher.timeSource()), share_provider_(std::move(shared_provider)),
-      always_consume_default_token_bucket_(always_consume_default_token_bucket) {
+      always_consume_default_token_bucket_(always_consume_default_token_bucket),
+      shadow_mode_no_short_circuit_(Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.local_ratelimit_shadow_mode_no_short_circuit")) {
   // Ignore the default token bucket if fill_interval is 0 because 0 fill_interval means nothing
   // and has undefined behavior.
   if (fill_interval.count() > 0) {
-    if (fill_interval < std::chrono::milliseconds(50)) {
-      throw EnvoyException("local rate limit token bucket fill timer must be >= 50ms");
+    if (max_tokens == 0) {
+      // max_tokens=0 means always reject; no token bucket needed.
+      always_deny_default_ = true;
+    } else {
+      if (fill_interval < std::chrono::milliseconds(50)) {
+        throw EnvoyException("local rate limit token bucket fill timer must be >= 50ms");
+      }
+      default_token_bucket_ = std::make_shared<RateLimitTokenBucket>(
+          max_tokens, tokens_per_fill, fill_interval, time_source_, false);
     }
-    default_token_bucket_ = std::make_shared<RateLimitTokenBucket>(
-        max_tokens, tokens_per_fill, fill_interval, time_source_, false);
   }
 
   for (const auto& descriptor : descriptors) {
@@ -125,8 +185,10 @@ LocalRateLimiterImpl::LocalRateLimiterImpl(
     const auto shadow_mode = descriptor.shadow_mode();
 
     // Validate that the descriptor's fill interval is logically correct (same
-    // constraint of >=50msec as for fill_interval).
-    if (per_descriptor_fill_interval < std::chrono::milliseconds(50)) {
+    // constraint of >=50msec as for fill_interval). Skip the check when max_tokens=0
+    // since the fill interval is irrelevant for an always-reject bucket.
+    if (per_descriptor_max_tokens != 0 &&
+        per_descriptor_fill_interval < std::chrono::milliseconds(50)) {
       throw EnvoyException("local rate limit descriptor token bucket fill timer must be >= 50ms");
     }
 
@@ -152,6 +214,43 @@ LocalRateLimiterImpl::LocalRateLimiterImpl(
 
 LocalRateLimiterImpl::~LocalRateLimiterImpl() = default;
 
+RateLimitTokenBucketSharedPtr
+LocalRateLimiterImpl::getBucket(const RateLimit::Descriptor& descriptor) {
+  auto iter = descriptors_.find(descriptor);
+  return iter != descriptors_.end() ? iter->second : dynamic_descriptors_.getBucket(descriptor);
+}
+
+void LocalRateLimiterImpl::consumeDescriptors(
+    absl::Span<const RateLimit::Descriptor> request_descriptors) {
+  const double share_factor =
+      share_provider_ != nullptr ? share_provider_->getTokensShareFactor() : 1.0;
+  for (const auto& descriptor : request_descriptors) {
+    auto bucket = getBucket(descriptor);
+    if (bucket == nullptr) {
+      continue;
+    }
+    if (descriptor.is_negative_hits_ && descriptor.hits_addend_.has_value()) {
+      bucket->refill(descriptor.hits_addend_.value());
+    } else {
+      bucket->consume(share_factor, descriptor.hits_addend_.value_or(1), /*overdraft=*/true);
+    }
+  }
+}
+
+namespace {
+// The cost a request pays against a descriptor. A cost of zero from the config is a check that
+// consumes nothing. A formatted cost below one, such as a request header a client sets, charges
+// one, as a cost of one does.
+uint64_t requestCost(const RateLimit::Descriptor& descriptor) {
+  const uint64_t cost = descriptor.hits_addend_.value_or(1);
+  if (cost == 0 && descriptor.hits_addend_formatted_ &&
+      ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.local_ratelimit_zero_cost_probe")) {
+    return 1;
+  }
+  return cost;
+}
+} // namespace
+
 struct MatchResult {
   RateLimitTokenBucketSharedPtr token_bucket;
   std::reference_wrapper<const RateLimit::Descriptor> request_descriptor;
@@ -166,14 +265,9 @@ LocalRateLimiterImpl::requestAllowed(absl::Span<const RateLimit::Descriptor> req
 
   // Find all matched descriptors.
   for (const auto& request_descriptor : request_descriptors) {
-    auto iter = descriptors_.find(request_descriptor);
-    if (iter != descriptors_.end()) {
-      matched_results.push_back(MatchResult{iter->second, request_descriptor});
-    } else {
-      auto token_bucket = dynamic_descriptors_.getBucket(request_descriptor);
-      if (token_bucket != nullptr) {
-        matched_results.push_back(MatchResult{token_bucket, request_descriptor});
-      }
+    auto token_bucket = getBucket(request_descriptor);
+    if (token_bucket != nullptr) {
+      matched_results.push_back(MatchResult{std::move(token_bucket), request_descriptor});
     }
   }
 
@@ -188,10 +282,24 @@ LocalRateLimiterImpl::requestAllowed(absl::Span<const RateLimit::Descriptor> req
   const double share_factor =
       share_provider_ != nullptr ? share_provider_->getTokensShareFactor() : 1.0;
 
+  std::optional<MatchResult> first_failed_shadow_result;
+
   // See if the request is forbidden by any of the matched descriptors.
   for (const auto& match_result : matched_results) {
-    if (!match_result.token_bucket->consume(
-            share_factor, match_result.request_descriptor.get().hits_addend_.value_or(1))) {
+    if (match_result.request_descriptor.get().is_negative_hits_ &&
+        match_result.request_descriptor.get().hits_addend_.has_value()) {
+      // Negative addend means refill tokens instead of consuming.
+      match_result.token_bucket->refill(match_result.request_descriptor.get().hits_addend_.value());
+    } else if (!match_result.token_bucket->consume(
+                   share_factor, requestCost(match_result.request_descriptor.get()))) {
+      if (shadow_mode_no_short_circuit_ && match_result.token_bucket->shadowMode()) {
+        // A shadow mode descriptor never denies the request by itself, so keep evaluating the
+        // remaining descriptors and the default token bucket.
+        if (!first_failed_shadow_result.has_value()) {
+          first_failed_shadow_result = match_result;
+        }
+        continue;
+      }
       // If the request is forbidden by a descriptor, return the result and the descriptor
       // token bucket.
       return {false, std::shared_ptr<TokenBucketContext>(match_result.token_bucket),
@@ -206,6 +314,28 @@ LocalRateLimiterImpl::requestAllowed(absl::Span<const RateLimit::Descriptor> req
   // See if the request is forbidden by the default token bucket.
   if (matched_results.empty() || always_consume_default_token_bucket_) {
     if (default_token_bucket_ == nullptr) {
+      if (always_deny_default_) {
+        return {false, nullptr};
+      }
+    } else {
+      if (const bool result = default_token_bucket_->consume(share_factor); !result) {
+        // If the request is forbidden by the default token bucket, return the result and the
+        // default token bucket.
+        return {false, std::shared_ptr<TokenBucketContext>(default_token_bucket_),
+                RateLimit::XRateLimitOption::RateLimit_XRateLimitOption_UNSPECIFIED};
+      }
+    }
+  }
+
+  // All enforced rate limits passed. If any shadow mode descriptor failed consume(), return that
+  // result.
+  if (first_failed_shadow_result.has_value()) {
+    return {false, std::shared_ptr<TokenBucketContext>(first_failed_shadow_result->token_bucket),
+            first_failed_shadow_result->request_descriptor.get().x_ratelimit_option_};
+  }
+
+  if (matched_results.empty() || always_consume_default_token_bucket_) {
+    if (default_token_bucket_ == nullptr) {
       return {
           true,
           matched_results.empty()
@@ -214,16 +344,7 @@ LocalRateLimiterImpl::requestAllowed(absl::Span<const RateLimit::Descriptor> req
           matched_results.empty()
               ? RateLimit::XRateLimitOption::RateLimit_XRateLimitOption_UNSPECIFIED
               : matched_results[0].request_descriptor.get().x_ratelimit_option_,
-
       };
-    }
-    ASSERT(default_token_bucket_ != nullptr);
-
-    if (const bool result = default_token_bucket_->consume(share_factor); !result) {
-      // If the request is forbidden by the default token bucket, return the result and the
-      // default token bucket.
-      return {false, std::shared_ptr<TokenBucketContext>(default_token_bucket_),
-              RateLimit::XRateLimitOption::RateLimit_XRateLimitOption_UNSPECIFIED};
     }
 
     // If the request is allowed then return the result the token bucket. The descriptor
@@ -232,7 +353,7 @@ LocalRateLimiterImpl::requestAllowed(absl::Span<const RateLimit::Descriptor> req
             matched_results.empty()
                 ? RateLimit::XRateLimitOption::RateLimit_XRateLimitOption_UNSPECIFIED
                 : matched_results[0].request_descriptor.get().x_ratelimit_option_};
-  };
+  }
 
   ASSERT(!matched_results.empty());
   std::shared_ptr<TokenBucketContext> bucket_context =
@@ -277,9 +398,9 @@ void DynamicDescriptorMap::addDescriptor(const RateLimit::LocalDescriptor& confi
 }
 
 RateLimitTokenBucketSharedPtr
-DynamicDescriptorMap::getBucket(const RateLimit::Descriptor request_descriptor) {
+DynamicDescriptorMap::getBucket(const RateLimit::Descriptor& request_descriptor) {
   for (const auto& pair : config_descriptors_) {
-    auto config_descriptor = pair.first;
+    const auto& config_descriptor = pair.first;
     if (!matchDescriptorEntries(request_descriptor.entries_, config_descriptor.entries_)) {
       continue;
     }

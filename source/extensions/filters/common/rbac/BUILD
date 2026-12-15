@@ -16,7 +16,12 @@ envoy_cc_library(
     deps = [
         ":engine_lib",
         "//envoy/stats:stats_macros",
+        "//source/common/config:well_known_names",
         "//source/common/singleton:const_singleton",
+        "//source/common/stats:utility_lib",
+        "@abseil-cpp//absl/container:inlined_vector",
+        "@abseil-cpp//absl/strings",
+        "@envoy_api//envoy/config/rbac/v3:pkg_cc_proto",
     ],
 )
 
@@ -52,7 +57,6 @@ envoy_cc_library(
         "//source/common/network:lc_trie_lib",
         "//source/extensions/filters/common/expr:evaluator_lib",
         "//source/extensions/path/match/uri_template:uri_template_match_lib",
-        "@abseil-cpp//absl/types:optional",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/rbac/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/route/v3:pkg_cc_proto",

@@ -2,6 +2,7 @@
 
 #include <numeric>
 #include <string>
+#include <type_traits>
 
 #include "envoy/api/api.h"
 #include "envoy/common/exception.h"
@@ -26,10 +27,9 @@
   ((message).has_##field_name() ? (message).field_name().value() : (default_value))
 
 // Obtain the value of a wrapped field (e.g. google.protobuf.UInt32Value) if set. Otherwise, return
-// absl::nullopt.
+// std::nullopt.
 #define PROTOBUF_GET_OPTIONAL_WRAPPED(message, field_name)                                         \
-  ((message).has_##field_name() ? absl::make_optional((message).field_name().value())              \
-                                : absl::nullopt)
+  ((message).has_##field_name() ? std::make_optional((message).field_name().value()) : std::nullopt)
 
 // Obtain the value of a wrapped field (e.g. google.protobuf.UInt32Value) if set. Otherwise, throw
 // a EnvoyException.
@@ -52,12 +52,12 @@
   (!(message).field_name().empty() ? (message).field_name() : (default_value))
 
 // Obtain the milliseconds value of a google.protobuf.Duration field if set. Otherwise, return
-// absl::nullopt.
+// std::nullopt.
 #define PROTOBUF_GET_OPTIONAL_MS(message, field_name)                                              \
   ((message).has_##field_name()                                                                    \
-       ? absl::optional<std::chrono::milliseconds>(                                                \
+       ? std::optional<std::chrono::milliseconds>(                                                 \
              DurationUtil::durationToMilliseconds((message).field_name()))                         \
-       : absl::nullopt)
+       : std::nullopt)
 
 // Obtain the milliseconds value of a google.protobuf.Duration field if set. Otherwise, throw an
 // EnvoyException.
@@ -180,7 +180,7 @@ public:
       printer.SetHideUnknownFields(true);
       for (const auto& message : source) {
         std::string text_message;
-        printer.PrintToString(message, &text_message);
+        std::ignore = printer.PrintToString(message, &text_message);
         absl::StrAppend(&text, text_message);
       }
     }
@@ -256,6 +256,15 @@ public:
    */
   static std::size_t hash(const Protobuf::Message& message);
 
+  /**
+   * Serializes a message deterministically. Equal bytes mean equal messages within a binary, but
+   * some equal messages give different bytes, such as ones whose google.protobuf.Any payloads were
+   * serialized differently.
+   * @param message the message to serialize.
+   * @return std::string the serialized message.
+   */
+  static std::string serializeDeterministically(const Protobuf::Message& message);
+
 #ifdef ENVOY_ENABLE_YAML
   static void loadFromJson(absl::string_view json, Protobuf::Message& message,
                            ProtobufMessage::ValidationVisitor& validation_visitor);
@@ -272,6 +281,8 @@ public:
   static void loadFromJson(absl::string_view json, Protobuf::Struct& message);
   static void loadFromYaml(const std::string& yaml, Protobuf::Message& message,
                            ProtobufMessage::ValidationVisitor& validation_visitor);
+  static absl::Status loadFromYamlNoThrow(const std::string& yaml, Protobuf::Message& message,
+                                          ProtobufMessage::ValidationVisitor& validation_visitor);
 #endif
 
   // This function attempts to load Envoy configuration from the specified file
@@ -377,7 +388,8 @@ public:
   static const MessageType&
   downcastAndValidate(const Protobuf::Message& config,
                       ProtobufMessage::ValidationVisitor& validation_visitor) {
-    const auto& typed_config = dynamic_cast<MessageType>(config);
+    const auto& typed_config =
+        Envoy::Protobuf::DynamicCastMessage<std::remove_reference_t<MessageType>>(config);
     validate(typed_config, validation_visitor);
     return typed_config;
   }
@@ -398,6 +410,17 @@ public:
    * @throw EnvoyException if the message does not unpack.
    */
   static void packFrom(Protobuf::Any& any_message, const Protobuf::Message& message);
+
+  /**
+   * Pack a message into a google.protobuf.Any using already-serialized bytes, avoiding
+   * re-serialization.
+   *
+   * @param any_message destination google.protobuf.Any.
+   * @param message source message (used only for its type name).
+   * @param serialized pre-serialized wire-format bytes of message.
+   */
+  static void packFromSerialized(Protobuf::Any& any_message, const Protobuf::Message& message,
+                                 std::string&& serialized);
 
   /**
    * Convert from google.protobuf.Any to a typed message. This should be used
@@ -438,29 +461,14 @@ public:
 
   /**
    * Convert from google.protobuf.Any to bytes as std::string, with additional support for
-   * google.protobuf.Struct which is serialized to JSON.
+   * google.protobuf.Struct, xds.type.v3.TypedStruct and udpa.type.v1.TypedStruct, which are
+   * serialized to JSON.
    * @param any source google.protobuf.Any message.
    *
-   * @return std::string consists of bytes (StringValue/BytesValue), JSON (Struct), or raw bytes.
+   * @return std::string consists of bytes (StringValue/BytesValue), JSON (Struct/TypedStruct), or
+   * raw bytes.
    */
-  static absl::StatusOr<std::string> knownAnyToBytes(const Protobuf::Any& any) {
-    if (any.Is<Protobuf::StringValue>()) {
-      Protobuf::StringValue s;
-      RETURN_IF_NOT_OK(MessageUtil::unpackTo(any, s));
-      return s.value();
-    }
-    if (any.Is<Protobuf::BytesValue>()) {
-      Protobuf::BytesValue b;
-      RETURN_IF_NOT_OK(MessageUtil::unpackTo(any, b));
-      return bytesToString(b.value());
-    }
-    if (any.Is<Protobuf::Struct>()) {
-      Protobuf::Struct s;
-      RETURN_IF_NOT_OK(MessageUtil::unpackTo(any, s));
-      return getJsonStringFromMessage(s);
-    }
-    return bytesToString(any.value());
-  };
+  static absl::StatusOr<std::string> knownAnyToBytes(const Protobuf::Any& any);
 
 #endif
 
@@ -627,10 +635,28 @@ public:
   static void redact(Protobuf::Message& message);
 
   /**
+   * Returns true if `str` contains only structurally valid UTF-8.
+   */
+  static bool isValidUtf8(absl::string_view str);
+
+  /**
    * Sanitizes a string to contain only valid UTF-8. Invalid UTF-8 characters will be replaced. If
    * the input string is valid UTF-8, it will be returned unmodified.
    */
   static std::string sanitizeUtf8String(absl::string_view str);
+
+  /**
+   * Sanitizes a string in-place to contain only valid UTF-8. Invalid UTF-8 bytes are replaced
+   * with '!'. If the input string is already valid UTF-8, it is left unmodified.
+   */
+  static void sanitizeUtf8StringInPlace(std::string& str);
+
+  /**
+   * Sanitizes a string in-place to contain only valid UTF-8 and truncates it to at most
+   * `max_bytes` bytes without splitting a multi-byte UTF-8 codepoint. Invalid UTF-8 bytes within
+   * the kept prefix are replaced with '!'.
+   */
+  static void sanitizeAndTruncateUtf8String(std::string& str, size_t max_bytes);
 
   /**
    * Return text proto representation of the `message`.
@@ -677,7 +703,7 @@ public:
    * @param str string to be wrapped.
    * @return wrapped string.
    */
-  static Protobuf::Value optionalStringValue(const absl::optional<std::string>& str);
+  static Protobuf::Value optionalStringValue(const std::optional<std::string>& str);
 
   /**
    * Wrap boolean into Protobuf::Value boolean value.

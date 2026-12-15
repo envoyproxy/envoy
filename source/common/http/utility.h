@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -11,19 +12,22 @@
 #include "envoy/config/core/v3/http_uri.pb.h"
 #include "envoy/config/core/v3/protocol.pb.h"
 #include "envoy/config/route/v3/route_components.pb.h"
+#include "envoy/formatter/substitution_formatter.h"
 #include "envoy/grpc/status.h"
 #include "envoy/http/codes.h"
 #include "envoy/http/filter.h"
 #include "envoy/http/message.h"
 #include "envoy/http/metadata_interface.h"
 #include "envoy/http/query_params.h"
+#include "envoy/network/connection.h"
+#include "envoy/stream_info/stream_info.h"
 
 #include "source/common/http/exception.h"
 #include "source/common/http/http_option_limits.h"
 #include "source/common/http/status.h"
 
+#include "absl/functional/function_ref.h"
 #include "absl/strings/string_view.h"
-#include "absl/types/optional.h"
 
 namespace Envoy {
 namespace Http {
@@ -229,6 +233,7 @@ absl::string_view findQueryStringStart(const HeaderString& path);
  * @return std::string the path without query string.
  */
 std::string stripQueryString(const HeaderString& path);
+absl::string_view stripQueryStringView(absl::string_view path);
 
 /**
  * Parse a particular value out of a cookie
@@ -294,9 +299,9 @@ uint64_t getResponseStatus(const ResponseHeaderMap& headers);
 /**
  * Get the response status from the response headers.
  * @param headers supplies the headers to get the status from.
- * @return absl::optional<uint64_t> the response code or absl::nullopt if the headers are invalid.
+ * @return std::optional<uint64_t> the response code or std::nullopt if the headers are invalid.
  */
-absl::optional<uint64_t> getResponseStatusOrNullopt(const ResponseHeaderMap& headers);
+std::optional<uint64_t> getResponseStatusOrNullopt(const ResponseHeaderMap& headers);
 
 /**
  * Determine whether these headers are a valid Upgrade request or response.
@@ -317,12 +322,12 @@ bool isH2UpgradeRequest(const RequestHeaderMap& headers);
 bool isH3UpgradeRequest(const RequestHeaderMap& headers);
 
 /**
- * Determine whether this is a WebSocket Upgrade request.
+ * Determine whether this is a WebSocket Upgrade request or response.
  * This function returns true if the following HTTP headers and values are present:
  * - Connection: Upgrade
  * - Upgrade: websocket
  */
-bool isWebSocketUpgradeRequest(const RequestHeaderMap& headers);
+bool isWebSocketUpgradeRequest(const RequestOrResponseHeaderMap& headers);
 
 /**
  * Removes tokens from `Upgrade` header matching one of the matchers. Removes the `Upgrade`
@@ -359,7 +364,7 @@ struct LocalReplyData {
   // Supplies the optional body text which is returned.
   absl::string_view body_text_;
   // gRPC status code to override the httpToGrpcStatus mapping with.
-  const absl::optional<Grpc::Status::GrpcStatus> grpc_status_;
+  const std::optional<Grpc::Status::GrpcStatus> grpc_status_;
   // Tells if this is a response to a HEAD request.
   bool is_head_request_ = false;
 };
@@ -379,15 +384,13 @@ struct PreparedLocalReply {
 using PreparedLocalReplyPtr = std::unique_ptr<PreparedLocalReply>;
 
 /**
- * Create a locally generated response using the provided lambdas.
-
- * @param is_reset boolean reference that indicates whether a stream has been reset. It is the
- *                 responsibility of the caller to ensure that this is set to false if onDestroy()
- *                 is invoked in the context of sendLocalReply().
- * @param encode_functions supplies the functions to encode response body and headers.
- * @param local_reply_data struct which keeps data related to generate reply.
+ * This function creates a local reply using the provided functions.
+ *
+ * @param is_aborted supplies a predicate that returns true if the stream is reset or aborted.
+ * @param encode_functions supplies the functions that encode the response headers and body.
+ * @param local_reply_data supplies the data that generates the reply.
  */
-void sendLocalReply(const bool& is_reset, const EncodeFunctions& encode_functions,
+void sendLocalReply(absl::FunctionRef<bool()> is_aborted, const EncodeFunctions& encode_functions,
                     const LocalReplyData& local_reply_data);
 
 /**
@@ -399,13 +402,14 @@ void sendLocalReply(const bool& is_reset, const EncodeFunctions& encode_function
 PreparedLocalReplyPtr prepareLocalReply(const EncodeFunctions& encode_functions,
                                         const LocalReplyData& local_reply_data);
 /**
- * Encodes a prepared local reply.
- * @param is_reset boolean reference that indicates whether a stream has been reset. It is the
- *                 responsibility of the caller to ensure that this is set to false if onDestroy()
- *                 is invoked in the context of sendLocalReply().
+ * This function encodes a prepared local reply.
+ *
+ * @param is_aborted supplies a predicate that returns true if encoding headers reset or aborted the
+ *                   stream.
  * @param prepared_local_reply supplies the local reply to encode.
  */
-void encodeLocalReply(const bool& is_reset, PreparedLocalReplyPtr prepared_local_reply);
+void encodeLocalReply(absl::FunctionRef<bool()> is_aborted,
+                      PreparedLocalReplyPtr prepared_local_reply);
 
 struct GetLastAddressFromXffInfo {
   // Last valid address pulled from the XFF header.
@@ -468,7 +472,7 @@ const std::string& getProtocolString(const Protocol p);
  * @param length to truncate the constructed URI's path
  */
 std::string buildOriginalUri(const Http::RequestHeaderMap& request_headers,
-                             absl::optional<uint32_t> max_path_length);
+                             std::optional<uint32_t> max_path_length);
 
 /**
  * Extract scheme, host and path from a URI. The host may contain a port.
@@ -515,6 +519,19 @@ RequestMessagePtr prepareHeaders(const envoy::config::core::v3::HttpUri& http_ur
  * Returns string representation of StreamResetReason.
  */
 const std::string resetReasonToString(const Http::StreamResetReason reset_reason);
+
+/**
+ * @return true if the reset reason means that the stream was reset because its connection failed
+ * or was closed, rather than because of something specific to the stream.
+ */
+bool isConnectionResetReason(const Http::StreamResetReason reset_reason);
+
+/**
+ * @return the connection's transport failure reason to pass to stream reset callbacks on a
+ * client-side connection-level reset of an internal listener connection, or empty otherwise.
+ */
+absl::string_view connectionResetDetails(const Network::Connection& connection,
+                                         const Http::StreamResetReason reset_reason);
 
 /**
  * Transforms the supplied headers from an HTTP/1 Upgrade request to an H2 style upgrade.
@@ -640,14 +657,13 @@ struct AuthorityAttributes {
   absl::string_view host_;
 
   // If parsed authority has port, that is stored here.
-  absl::optional<uint16_t> port_;
+  std::optional<uint16_t> port_;
 };
 
 /**
- * Parse passed authority, and get that is valid FQDN or IPv4/IPv6 address, hostname and port-name.
+ * Parse passed authority, and get that is valid FQDN or IPv4/IPv6 address, hostname and port value.
  * @param host host/authority
- * @param default_port If passed authority does not have port, this value is returned
- * @return hostname parse result. that includes whether host is IP Address, hostname and port-name
+ * @return hostname parse result. that includes whether host is IP Address, hostname and port value.
  */
 AuthorityAttributes parseAuthority(absl::string_view host);
 
@@ -671,6 +687,10 @@ convertCoreToRouteRetryPolicy(const envoy::config::core::v3::RetryPolicy& retry_
  * @param request_headers the request header to be looked into.
  * @return true if the request method is safe as defined in
  * https://www.rfc-editor.org/rfc/rfc7231#section-4.2.1
+ *
+ * This is narrower than the RFC definition: callers also rely on a safe request having no
+ * content, so a method that is safe but always carries content is excluded. See the TODO in the
+ * implementation.
  */
 bool isSafeRequest(const Http::RequestHeaderMap& request_headers);
 
@@ -697,6 +717,7 @@ struct RedirectConfig {
   const std::string prefix_rewrite_redirect_;
   const std::string regex_rewrite_redirect_substitution_;
   Regex::CompiledMatcherPtr regex_rewrite_redirect_;
+  Formatter::FormatterPtr path_rewrite_formatter_;
   // Keep small members (bools and enums) at the end of class, to reduce alignment overhead.
   const bool path_redirect_has_query_;
   const bool https_redirect_;
@@ -727,6 +748,15 @@ bool schemeIsHttps(const absl::string_view scheme);
  */
 std::string newUri(::Envoy::OptRef<const RedirectConfig> redirect_config,
                    const Http::RequestHeaderMap& headers);
+
+/*
+ * Compute new URI, evaluating formatter to derive the path. Falls back to newUri if the formatter
+ * produces an empty path.
+ */
+std::string newUriWithFormatter(OptRef<const RedirectConfig> redirect_config,
+                                const Http::RequestHeaderMap& headers,
+                                const Formatter::Formatter& formatter,
+                                const StreamInfo::StreamInfo& stream_info);
 
 } // namespace Utility
 } // namespace Http

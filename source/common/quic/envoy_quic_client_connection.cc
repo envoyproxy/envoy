@@ -72,15 +72,11 @@ void EnvoyQuicClientConnection::EnvoyQuicClinetPathContextFactory::CreatePathVal
     // local address of the current socket.
     Network::Address::InstanceConstSharedPtr current_local_address =
         connection_.connectionSocket()->connectionInfoProvider().localAddress();
-    if (current_local_address->ip()->version() == Network::Address::IpVersion::v4) {
-      new_local_address = std::make_shared<Network::Address::Ipv4Instance>(
-          current_local_address->ip()->addressAsString(),
-          &current_local_address->socketInterface());
-    } else {
-      new_local_address = std::make_shared<Network::Address::Ipv6Instance>(
-          current_local_address->ip()->addressAsString(),
-          &current_local_address->socketInterface());
+    if (current_local_address == nullptr) {
+      result_delegate->OnCreationFailed(network, "Missing current local address.");
+      return;
     }
+    new_local_address = Network::Utility::getAddressWithPort(*current_local_address, 0);
   }
   Network::Address::InstanceConstSharedPtr remote_address =
       (connection_.peer_address() == peer_address)
@@ -90,7 +86,16 @@ void EnvoyQuicClientConnection::EnvoyQuicClinetPathContextFactory::CreatePathVal
   QuicClientPacketWriterFactory::CreationResult result =
       writer_factory_.createSocketAndQuicPacketWriter(remote_address, network, new_local_address,
                                                       connection_.connectionSocket()->options());
+  if (result.socket_ == nullptr || !result.socket_->isOpen() || result.writer_ == nullptr ||
+      new_local_address == nullptr) {
+    result_delegate->OnCreationFailed(network, "Failed to create probing socket.");
+    return;
+  }
   connection_.setUpConnectionSocket(*result.socket_, connection_.delegate_);
+  if (!result.socket_->isOpen()) {
+    result_delegate->OnCreationFailed(network, "Failed to set up probing socket.");
+    return;
+  }
   result_delegate->OnCreationSucceeded(std::make_unique<EnvoyQuicClientPathValidationContext>(
       envoyIpAddressToQuicSocketAddress(new_local_address->ip()), peer_address, network,
       std::move(result.writer_), std::move(result.socket_), connection_.dispatcher_));
@@ -227,6 +232,9 @@ void EnvoyQuicClientConnection::setUpConnectionSocket(Network::ConnectionSocket&
 
 void EnvoyQuicClientConnection::switchConnectionSocket(
     Network::ConnectionSocketPtr&& connection_socket) {
+  if (connection_socket == nullptr || !connection_socket->isOpen()) {
+    return;
+  }
   auto writer = std::make_unique<EnvoyQuicPacketWriter>(
       std::make_unique<Network::UdpDefaultWriter>(connection_socket->ioHandle()));
   quic::QuicSocketAddress self_address = envoyIpAddressToQuicSocketAddress(
@@ -263,15 +271,12 @@ void EnvoyQuicClientConnection::probeWithNewPort(const quic::QuicSocketAddress& 
                                                  quic::PathValidationReason reason) {
   const Network::Address::InstanceConstSharedPtr& current_local_address =
       connectionSocket()->connectionInfoProvider().localAddress();
+  if (current_local_address == nullptr) {
+    return;
+  }
   // Creates an IP address with unset port. The port will be set when the new socket is created.
   Network::Address::InstanceConstSharedPtr new_local_address;
-  if (current_local_address->ip()->version() == Network::Address::IpVersion::v4) {
-    new_local_address = std::make_shared<Network::Address::Ipv4Instance>(
-        current_local_address->ip()->addressAsString(), &current_local_address->socketInterface());
-  } else {
-    new_local_address = std::make_shared<Network::Address::Ipv6Instance>(
-        current_local_address->ip()->addressAsString(), &current_local_address->socketInterface());
-  }
+  new_local_address = Network::Utility::getAddressWithPort(*current_local_address, 0);
 
   // The probing socket will have the same host but a different port.
   ASSERT(migration_helper_ == nullptr && writer_factory_.has_value());
@@ -281,7 +286,15 @@ void EnvoyQuicClientConnection::probeWithNewPort(const quic::QuicSocketAddress& 
                ? connectionSocket()->connectionInfoProvider().remoteAddress()
                : quicAddressToEnvoyAddressInstance(peer_addr)),
           quic::kInvalidNetworkHandle, new_local_address, connectionSocket()->options());
+  if (creation_result.socket_ == nullptr || !creation_result.socket_->isOpen() ||
+      creation_result.writer_ == nullptr) {
+    return;
+  }
   setUpConnectionSocket(*creation_result.socket_, delegate_);
+  if (!creation_result.socket_->isOpen() ||
+      creation_result.socket_->connectionInfoProvider().localAddress() == nullptr) {
+    return;
+  }
   auto writer = std::move(creation_result.writer_);
   quic::QuicSocketAddress self_address = envoyIpAddressToQuicSocketAddress(
       creation_result.socket_->connectionInfoProvider().localAddress()->ip());

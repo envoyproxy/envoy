@@ -1,10 +1,12 @@
 #pragma once
 
-#include <functional>
+#include <algorithm>
+#include <atomic>
 #include <iostream>
 #include <ostream>
 
 #include "source/common/common/logger.h"
+#include "source/common/common/stderr_writer.h"
 #include "source/common/version/version.h"
 
 #include "absl/debugging/stacktrace.h"
@@ -41,6 +43,18 @@ public:
   BackwardsTrace() = default;
 
   /**
+   * Construct a trace directly from raw frame pointers that were captured
+   * elsewhere. The number of frames copied is clamped to MaxStackDepth.
+   *
+   * @param frames Pointer to an array of captured frame addresses.
+   * @param depth Number of valid entries in @p frames.
+   */
+  BackwardsTrace(void* const* frames, int depth) {
+    stack_depth_ = std::min(depth, MaxStackDepth);
+    std::copy(frames, frames + stack_depth_, stack_trace_);
+  }
+
+  /**
    * Attempts to get the memory offsets of the current process, so the
    * stack trace addresses can be mapped to line numbers even after the
    * process is not running.
@@ -61,11 +75,14 @@ public:
   static absl::string_view addrMapping(bool setup = false);
 
   /**
-   * Directs the output of logTrace() to directly stderr rather than the
+   * Directs the output of logFault() and logTrace() directly to stderr rather than the
    * logging infrastructure.
    *
-   * This is intended for coverage tests, where we enable trace logs, but send
-   * them to /dev/null to avoid accumulating too much data in CI.
+   * This is used in fatal signal handlers to bypass the logger mutex, and in coverage
+   * tests where logs are sent to /dev/null to avoid accumulating too much data in CI.
+   *
+   * As it is used in fatal signal handlers, this output is written with write(2) from a fixed
+   * buffer, and neither allocates nor takes the stdio or stream locks.
    *
    * @param log_to_stderr Whether to log to stderr or the logging system.
    */
@@ -75,6 +92,20 @@ public:
    * @return whether the system directing backtraces directly to stderr.
    */
   static bool logToStderr() { return log_to_stderr_; }
+
+  /**
+   * Directs all stack trace output to be formatted as a single log line
+   * rather than one line per frame. This makes stack traces easier to
+   * consume in log aggregation systems.
+   *
+   * @param single_line Whether to log the entire stack trace on a single line.
+   */
+  static void setSingleLine(bool single_line);
+
+  /**
+   * @return whether stack traces are formatted as a single line.
+   */
+  static bool singleLine() { return single_line_; }
 
   /**
    * Capture a stack trace.
@@ -106,7 +137,30 @@ public:
    */
   void logTrace() {
     if (log_to_stderr_) {
-      printTrace(std::cerr);
+      writeStderr("Backtrace (use tools/stack_decode.py to get line numbers):\nEnvoy version: %s\n",
+                  VersionInfo::version());
+      if (!addrMapping().empty()) {
+        writeStderr("[backtrace] [stderr] Address mapping: %s\n", addrMapping());
+      }
+      visitTrace(writeStderrFrame);
+      return;
+    }
+
+    if (single_line_) {
+      std::string buf = fmt::format(
+          "Backtrace (use tools/stack_decode.py to get line numbers):\nEnvoy version: {}",
+          VersionInfo::version());
+      if (!addrMapping().empty()) {
+        fmt::format_to(std::back_inserter(buf), "\nAddress mapping: {}", addrMapping());
+      }
+      visitTrace([&buf](int index, const char* symbol, void* address) {
+        if (symbol != nullptr) {
+          fmt::format_to(std::back_inserter(buf), "\n#{}: {} [{}]", index, symbol, address);
+        } else {
+          fmt::format_to(std::back_inserter(buf), "\n#{}: [{}]", index, address);
+        }
+      });
+      ENVOY_LOG(critical, "{}", buf);
       return;
     }
 
@@ -126,21 +180,28 @@ public:
   }
 
   void logFault(const char* signame, const void* addr) {
+    if (log_to_stderr_) {
+      writeStderr("[backtrace] Caught %s, suspect faulting address %p\n", signame, addr);
+      return;
+    }
     ENVOY_LOG(critical, "Caught {}, suspect faulting address {}", signame, addr);
   }
 
   void printTrace(std::ostream& os) {
     visitTrace([&](int index, const char* symbol, void* address) {
+      os << "#" << index << " ";
       if (symbol != nullptr) {
-        os << "#" << index << " " << symbol << " [" << address << "]\n";
+        os << symbol << " [" << address << "]\n";
       } else {
-        os << "#" << index << " [" << address << "]\n";
+        os << "[" << address << "]\n";
       }
     });
   }
 
 private:
-  static bool log_to_stderr_;
+  // Set from the fatal signal handler, which can run on several threads at once.
+  static std::atomic<bool> log_to_stderr_;
+  static bool single_line_;
 
   /**
    * Visit the previously captured stack trace.
@@ -151,7 +212,7 @@ private:
    * symbolization failed.
    * 3. (void*) The address of the current frame.
    */
-  void visitTrace(const std::function<void(int, const char*, void*)>& visitor) {
+  template <typename F> void visitTrace(F visitor) {
     for (int i = 0; i < stack_depth_; ++i) {
       char out[1024];
       const bool success = absl::Symbolize(stack_trace_[i], out, sizeof(out));

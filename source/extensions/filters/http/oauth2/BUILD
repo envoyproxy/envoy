@@ -16,6 +16,10 @@ envoy_extension_package()
 envoy_cc_library(
     name = "oauth_callback_interface",
     hdrs = ["oauth.h"],
+    deps = [
+        "//envoy/http:filter_interface",
+        "//envoy/stream_info:stream_info_interface",
+    ],
 )
 
 envoy_proto_library(
@@ -35,8 +39,21 @@ envoy_cc_library(
         "//source/common/http:message_lib",
         "//source/common/http:utility_lib",
         "//source/common/protobuf:message_validator_lib",
+        "//source/common/runtime:runtime_features_lib",
         "//source/extensions/filters/http/oauth2:oauth_callback_interface",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_cc_library(
+    name = "client_assertion_lib",
+    srcs = ["client_assertion.cc"],
+    hdrs = ["client_assertion.h"],
+    external_deps = ["ssl"],
+    deps = [
+        "//source/common/common:base64_lib",
+        "//source/common/crypto:utility_lib",
+        "//source/common/json:json_sanitizer_lib",
     ],
 )
 
@@ -45,6 +62,7 @@ envoy_cc_library(
     srcs = ["filter.cc"],
     hdrs = ["filter.h"],
     deps = [
+        ":client_assertion_lib",
         ":oauth_client",
         "//envoy/server:filter_config_interface",
         "//source/common/common:assert_lib",

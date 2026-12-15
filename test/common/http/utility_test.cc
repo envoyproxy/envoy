@@ -13,18 +13,22 @@
 #include "source/common/http/utility.h"
 #include "source/common/network/address_impl.h"
 
+#include "test/common/http/header_formatter_test_utils.h"
 #include "test/mocks/http/mocks.h"
-#include "test/mocks/protobuf/mocks.h"
-#include "test/mocks/server/factory_context.h"
+#include "test/mocks/network/mocks.h"
+#include "test/mocks/server/server_factory_context.h"
 #include "test/test_common/printers.h"
+#include "test/test_common/registry.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "gtest/gtest.h"
 
+using ::Envoy::StatusHelpers::HasStatus;
+using ::Envoy::StatusHelpers::IsOk;
 using testing::_;
-using testing::Invoke;
-using testing::InvokeWithoutArgs;
+using testing::Eq;
 
 namespace Envoy {
 namespace Http {
@@ -38,7 +42,7 @@ void sendLocalReplyTestHelper(const bool& is_reset, StreamDecoderFilterCallbacks
   };
 
   Utility::sendLocalReply(
-      is_reset,
+      [&is_reset]() { return is_reset; },
       Utility::EncodeFunctions{nullptr, nullptr,
                                [&](ResponseHeaderMapPtr&& headers, bool end_stream) -> void {
                                  callbacks.encodeHeaders(std::move(headers), end_stream, details);
@@ -171,6 +175,17 @@ TEST(HttpUtility, stripQueryString) {
   EXPECT_EQ(Utility::stripQueryString(HeaderString("/foo/bar/?x=1&y=2")), "/foo/bar/");
 }
 
+TEST(HttpUtility, stripQueryStringView) {
+  EXPECT_EQ(Utility::stripQueryStringView(""), "");
+  EXPECT_EQ(Utility::stripQueryStringView("?"), "");
+  EXPECT_EQ(Utility::stripQueryStringView("/"), "/");
+  EXPECT_EQ(Utility::stripQueryStringView("/?"), "/");
+  EXPECT_EQ(Utility::stripQueryStringView("/?x=1"), "/");
+  EXPECT_EQ(Utility::stripQueryStringView("/foo"), "/foo");
+  EXPECT_EQ(Utility::stripQueryStringView("/foo/bar?a=b&b=c"), "/foo/bar");
+  EXPECT_EQ(Utility::stripQueryStringView("/foo/bar/?x=1&y=2"), "/foo/bar/");
+}
+
 TEST(HttpUtility, replaceQueryString) {
   // Replace with nothing
   auto params = Utility::QueryParamsMulti();
@@ -218,6 +233,9 @@ TEST(HttpUtility, testQueryParamModification) {
   EXPECT_EQ(params.getFirstValue("a").value(), "1");
   EXPECT_EQ(params.getFirstValue("b").value(), "foo");
   EXPECT_FALSE(params.getFirstValue("d").has_value());
+  EXPECT_EQ(params.getFirstValueView("a").value(), "1");
+  EXPECT_EQ(params.getFirstValueView("b").value(), "foo");
+  EXPECT_FALSE(params.getFirstValueView("d").has_value());
   params.remove("b");
   EXPECT_EQ(params.toString(), "?a=1&a=2&c=4");
   params.overwrite("a", "bar");
@@ -654,32 +672,6 @@ TEST(HttpUtility, parseHttp2Settings) {
   }
 
   {
-
-    TestScopedRuntime scoped_runtime;
-    scoped_runtime.mergeValues({{"envoy.reloadable_features.safe_http2_options", "false"}});
-
-    using ::Envoy::Http2::Utility::OptionsLimits;
-    auto http2_options = parseHttp2OptionsFromV3Yaml("{}");
-    EXPECT_EQ(OptionsLimits::DEFAULT_HPACK_TABLE_SIZE, http2_options.hpack_table_size().value());
-    EXPECT_EQ(OptionsLimits::DEFAULT_MAX_CONCURRENT_STREAMS_LEGACY,
-              http2_options.max_concurrent_streams().value());
-    EXPECT_EQ(OptionsLimits::DEFAULT_INITIAL_STREAM_WINDOW_SIZE_LEGACY,
-              http2_options.initial_stream_window_size().value());
-    EXPECT_EQ(OptionsLimits::DEFAULT_INITIAL_CONNECTION_WINDOW_SIZE_LEGACY,
-              http2_options.initial_connection_window_size().value());
-    EXPECT_EQ(OptionsLimits::DEFAULT_MAX_OUTBOUND_FRAMES,
-              http2_options.max_outbound_frames().value());
-    EXPECT_EQ(OptionsLimits::DEFAULT_MAX_OUTBOUND_CONTROL_FRAMES,
-              http2_options.max_outbound_control_frames().value());
-    EXPECT_EQ(OptionsLimits::DEFAULT_MAX_CONSECUTIVE_INBOUND_FRAMES_WITH_EMPTY_PAYLOAD,
-              http2_options.max_consecutive_inbound_frames_with_empty_payload().value());
-    EXPECT_EQ(OptionsLimits::DEFAULT_MAX_INBOUND_PRIORITY_FRAMES_PER_STREAM,
-              http2_options.max_inbound_priority_frames_per_stream().value());
-    EXPECT_EQ(OptionsLimits::DEFAULT_MAX_INBOUND_WINDOW_UPDATE_FRAMES_PER_DATA_FRAME_SENT,
-              http2_options.max_inbound_window_update_frames_per_data_frame_sent().value());
-  }
-
-  {
     const std::string yaml = R"EOF(
 hpack_table_size: 1
 max_concurrent_streams: 2
@@ -759,58 +751,162 @@ TEST(HttpUtility, ValidateStreamErrorsWithHcm) {
 TEST(HttpUtility, ValidateStreamErrorConfigurationForHttp1) {
   envoy::config::core::v3::Http1ProtocolOptions http1_options;
   Protobuf::BoolValue hcm_value;
-  NiceMock<Server::Configuration::MockServerFactoryContext> context;
-  NiceMock<ProtobufMessage::MockValidationVisitor> validation_visitor;
+  NiceMock<Server::Configuration::MockGenericFactoryContext> context;
+  absl::Status creation_status = absl::OkStatus();
 
   // nothing explicitly configured, default to false (i.e. default stream error behavior for HCM)
-  EXPECT_FALSE(
-      Http1::parseHttp1Settings(http1_options, context, validation_visitor, hcm_value, false)
-          .stream_error_on_invalid_http_message_);
+  EXPECT_FALSE(Http1::parseHttp1Settings(http1_options, context, hcm_value, false, creation_status)
+                   .stream_error_on_invalid_http_message_);
 
   // http1_options.stream_error overrides HCM.stream_error
   http1_options.mutable_override_stream_error_on_invalid_http_message()->set_value(true);
   hcm_value.set_value(false);
-  EXPECT_TRUE(
-      Http1::parseHttp1Settings(http1_options, context, validation_visitor, hcm_value, false)
-          .stream_error_on_invalid_http_message_);
+  EXPECT_TRUE(Http1::parseHttp1Settings(http1_options, context, hcm_value, false, creation_status)
+                  .stream_error_on_invalid_http_message_);
 
   // http1_options.stream_error overrides HCM.stream_error (flip boolean value)
   http1_options.mutable_override_stream_error_on_invalid_http_message()->set_value(false);
   hcm_value.set_value(true);
-  EXPECT_FALSE(
-      Http1::parseHttp1Settings(http1_options, context, validation_visitor, hcm_value, false)
-          .stream_error_on_invalid_http_message_);
+  EXPECT_FALSE(Http1::parseHttp1Settings(http1_options, context, hcm_value, false, creation_status)
+                   .stream_error_on_invalid_http_message_);
 
   http1_options.clear_override_stream_error_on_invalid_http_message();
 
   // fallback to HCM.stream_error
   hcm_value.set_value(true);
-  EXPECT_TRUE(
-      Http1::parseHttp1Settings(http1_options, context, validation_visitor, hcm_value, false)
-          .stream_error_on_invalid_http_message_);
+  EXPECT_TRUE(Http1::parseHttp1Settings(http1_options, context, hcm_value, false, creation_status)
+                  .stream_error_on_invalid_http_message_);
 
   // fallback to HCM.stream_error (flip boolean value)
   hcm_value.set_value(false);
-  EXPECT_FALSE(
-      Http1::parseHttp1Settings(http1_options, context, validation_visitor, hcm_value, false)
-          .stream_error_on_invalid_http_message_);
+  EXPECT_FALSE(Http1::parseHttp1Settings(http1_options, context, hcm_value, false, creation_status)
+                   .stream_error_on_invalid_http_message_);
+}
+
+// StatefulHeaderKeyFormatterFactoryConfig::createFromProto() was replaced by
+// createFactoryFromProto(), which takes a factory context and returns a status, and the old method
+// is deprecated rather than removed. An extension that only implements the deprecated method -
+// which is what every out-of-tree extension written before the change does - must still be reached
+// when Envoy calls the new one.
+class LegacyOnlyFormatterFactory : public StatefulHeaderKeyFormatterFactory {
+public:
+  StatefulHeaderKeyFormatterPtr create() override { return nullptr; }
+};
+
+class LegacyOnlyFormatterFactoryConfig : public StatefulHeaderKeyFormatterFactoryConfig {
+public:
+  std::string name() const override { return "envoy.test.legacy_only_formatter"; }
+
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::StringValue>();
+  }
+
+  // Deliberately implements only the deprecated method.
+  StatefulHeaderKeyFormatterFactorySharedPtr createFromProto(const Protobuf::Message&) override {
+    return std::make_shared<LegacyOnlyFormatterFactory>();
+  }
+};
+
+TEST(HttpUtility, StatefulFormatterDeprecatedFactoryOverloadStillReached) {
+  LegacyOnlyFormatterFactoryConfig factory;
+  Registry::InjectFactory<StatefulHeaderKeyFormatterFactoryConfig> registered(factory);
+
+  envoy::config::core::v3::Http1ProtocolOptions http1_options;
+  auto* stateful_formatter =
+      http1_options.mutable_header_key_format()->mutable_stateful_formatter();
+  stateful_formatter->set_name("envoy.test.legacy_only_formatter");
+  Protobuf::StringValue formatter_config;
+  ASSERT_TRUE(stateful_formatter->mutable_typed_config()->PackFrom(formatter_config));
+
+  NiceMock<Server::Configuration::MockGenericFactoryContext> context;
+  absl::Status creation_status = absl::OkStatus();
+  auto settings = Http1::parseHttp1Settings(http1_options, context, creation_status);
+
+  EXPECT_THAT(creation_status, IsOk());
+  EXPECT_EQ(Http1Settings::HeaderKeyFormat::StatefulFormatter, settings.header_key_format_);
+  EXPECT_NE(nullptr, settings.stateful_header_key_formatter_);
+}
+
+// A formatter that rejects its configuration must have the failure reported through
+// creation_status, and parseHttp1Settings() must return default settings rather than the
+// half-populated ones it had built before it reached the formatter.
+TEST(HttpUtility, StatefulFormatterCreationFailureIsPropagated) {
+  RejectingStatefulFormatterFactoryConfig factory;
+  Registry::InjectFactory<StatefulHeaderKeyFormatterFactoryConfig> registered(factory);
+
+  envoy::config::core::v3::Http1ProtocolOptions http1_options;
+  // Set a field that is populated before the formatter is created, so that default settings can be
+  // told apart from partially populated ones.
+  http1_options.set_allow_chunked_length(true);
+  useRejectingStatefulFormatter(http1_options);
+
+  NiceMock<Server::Configuration::MockGenericFactoryContext> context;
+  absl::Status creation_status = absl::OkStatus();
+  auto settings = Http1::parseHttp1Settings(http1_options, context, creation_status);
+
+  EXPECT_THAT(creation_status, HasStatus(absl::StatusCode::kInvalidArgument,
+                                         Eq(RejectingStatefulFormatterFactoryConfig::kError)));
+  EXPECT_EQ(Http1Settings::HeaderKeyFormat::Default, settings.header_key_format_);
+  EXPECT_EQ(nullptr, settings.stateful_header_key_formatter_);
+  EXPECT_FALSE(settings.allow_chunked_length_);
+}
+
+TEST(HttpUtility, StatefulFormatterCreationFailureIsPropagatedWithHcmOverload) {
+  RejectingStatefulFormatterFactoryConfig factory;
+  Registry::InjectFactory<StatefulHeaderKeyFormatterFactoryConfig> registered(factory);
+
+  envoy::config::core::v3::Http1ProtocolOptions http1_options;
+  http1_options.set_allow_chunked_length(true);
+  useRejectingStatefulFormatter(http1_options);
+
+  Protobuf::BoolValue hcm_value;
+  hcm_value.set_value(true);
+  NiceMock<Server::Configuration::MockGenericFactoryContext> context;
+  absl::Status creation_status = absl::OkStatus();
+  auto settings =
+      Http1::parseHttp1Settings(http1_options, context, hcm_value, true, creation_status);
+
+  EXPECT_THAT(creation_status, HasStatus(absl::StatusCode::kInvalidArgument,
+                                         Eq(RejectingStatefulFormatterFactoryConfig::kError)));
+  EXPECT_EQ(Http1Settings::HeaderKeyFormat::Default, settings.header_key_format_);
+  EXPECT_EQ(nullptr, settings.stateful_header_key_formatter_);
+  EXPECT_FALSE(settings.allow_chunked_length_);
+  EXPECT_FALSE(settings.validate_scheme_);
+  EXPECT_FALSE(settings.stream_error_on_invalid_http_message_);
 }
 
 TEST(HttpUtility, AllowCustomMethods) {
   envoy::config::core::v3::Http1ProtocolOptions http1_options;
   Protobuf::BoolValue hcm_value;
-  NiceMock<Server::Configuration::MockServerFactoryContext> context;
-  NiceMock<ProtobufMessage::MockValidationVisitor> validation_visitor;
+  NiceMock<Server::Configuration::MockGenericFactoryContext> context;
+  absl::Status creation_status = absl::OkStatus();
 
   EXPECT_FALSE(http1_options.allow_custom_methods());
-  EXPECT_FALSE(
-      Http1::parseHttp1Settings(http1_options, context, validation_visitor, hcm_value, false)
-          .allow_custom_methods_);
+  EXPECT_FALSE(Http1::parseHttp1Settings(http1_options, context, hcm_value, false, creation_status)
+                   .allow_custom_methods_);
 
   http1_options.set_allow_custom_methods(true);
-  EXPECT_TRUE(
-      Http1::parseHttp1Settings(http1_options, context, validation_visitor, hcm_value, false)
-          .allow_custom_methods_);
+  EXPECT_TRUE(Http1::parseHttp1Settings(http1_options, context, hcm_value, false, creation_status)
+                  .allow_custom_methods_);
+}
+
+TEST(HttpUtility, RejectObsoleteLineFolding) {
+  envoy::config::core::v3::Http1ProtocolOptions http1_options;
+  Protobuf::BoolValue hcm_value;
+  NiceMock<Server::Configuration::MockGenericFactoryContext> context;
+  absl::Status creation_status = absl::OkStatus();
+
+  EXPECT_FALSE(http1_options.has_reject_obsolete_line_folding());
+  EXPECT_FALSE(Http1::parseHttp1Settings(http1_options, context, hcm_value, false, creation_status)
+                   .reject_obsolete_line_folding_);
+
+  http1_options.mutable_reject_obsolete_line_folding()->set_value(true);
+  EXPECT_TRUE(Http1::parseHttp1Settings(http1_options, context, hcm_value, false, creation_status)
+                  .reject_obsolete_line_folding_);
+
+  http1_options.mutable_reject_obsolete_line_folding()->set_value(false);
+  EXPECT_FALSE(Http1::parseHttp1Settings(http1_options, context, hcm_value, false, creation_status)
+                   .reject_obsolete_line_folding_);
 }
 
 TEST(HttpUtility, getLastAddressFromXFF) {
@@ -1072,7 +1168,7 @@ TEST(HttpUtility, SendLocalReply) {
   EXPECT_CALL(callbacks, streamInfo());
   sendLocalReplyTestHelper(
       is_reset, callbacks,
-      Utility::LocalReplyData{false, Http::Code::PayloadTooLarge, "large", absl::nullopt, false});
+      Utility::LocalReplyData{false, Http::Code::PayloadTooLarge, "large", std::nullopt, false});
 }
 
 TEST(HttpUtility, SendLocalGrpcReply) {
@@ -1081,17 +1177,17 @@ TEST(HttpUtility, SendLocalGrpcReply) {
 
   EXPECT_CALL(callbacks, streamInfo());
   EXPECT_CALL(callbacks, encodeHeaders_(_, true))
-      .WillOnce(Invoke([&](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([&](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ(headers.getStatusValue(), "200");
         EXPECT_NE(headers.GrpcStatus(), nullptr);
         EXPECT_EQ(headers.getGrpcStatusValue(),
                   std::to_string(enumToInt(Grpc::Status::WellKnownGrpcStatus::Unknown)));
         EXPECT_NE(headers.GrpcMessage(), nullptr);
         EXPECT_EQ(headers.getGrpcMessageValue(), "large");
-      }));
+      });
   sendLocalReplyTestHelper(
       is_reset, callbacks,
-      Utility::LocalReplyData{true, Http::Code::PayloadTooLarge, "large", absl::nullopt, false});
+      Utility::LocalReplyData{true, Http::Code::PayloadTooLarge, "large", std::nullopt, false});
 }
 
 TEST(HttpUtility, SendLocalGrpcReplyGrpcStatusAlreadyExists) {
@@ -1100,14 +1196,14 @@ TEST(HttpUtility, SendLocalGrpcReplyGrpcStatusAlreadyExists) {
 
   EXPECT_CALL(callbacks, streamInfo());
   EXPECT_CALL(callbacks, encodeHeaders_(_, true))
-      .WillOnce(Invoke([&](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([&](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ(headers.getStatusValue(), "200");
         EXPECT_NE(headers.GrpcStatus(), nullptr);
         EXPECT_EQ(headers.getGrpcStatusValue(),
                   std::to_string(enumToInt(Grpc::Status::WellKnownGrpcStatus::InvalidArgument)));
         EXPECT_NE(headers.GrpcMessage(), nullptr);
         EXPECT_EQ(headers.getGrpcMessageValue(), "large");
-      }));
+      });
   sendLocalReplyTestHelper(
       is_reset, callbacks,
       Utility::LocalReplyData{true, Http::Code::PayloadTooLarge, "large",
@@ -1129,16 +1225,16 @@ TEST(HttpUtility, SendLocalGrpcReplyGrpcStatusPreserved) {
                                },
                                nullptr};
   EXPECT_CALL(callbacks, encodeHeaders_(_, true))
-      .WillOnce(Invoke([&](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([&](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ(headers.getStatusValue(), "200");
         EXPECT_NE(headers.GrpcStatus(), nullptr);
         EXPECT_EQ(headers.getGrpcStatusValue(),
                   std::to_string(enumToInt(Grpc::Status::WellKnownGrpcStatus::NotFound)));
         EXPECT_NE(headers.GrpcMessage(), nullptr);
         EXPECT_EQ(headers.getGrpcMessageValue(), "large");
-      }));
+      });
   Utility::sendLocalReply(
-      is_reset, encode_functions,
+      [&is_reset]() { return is_reset; }, encode_functions,
       Utility::LocalReplyData{true, Http::Code::PayloadTooLarge, "large",
                               Grpc::Status::WellKnownGrpcStatus::InvalidArgument, false});
 }
@@ -1158,7 +1254,7 @@ TEST(HttpUtility, SendLocalGrpcReplyWithUpstreamJsonPayload) {
 
   EXPECT_CALL(callbacks, streamInfo());
   EXPECT_CALL(callbacks, encodeHeaders_(_, true))
-      .WillOnce(Invoke([&](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([&](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ(headers.getStatusValue(), "200");
         EXPECT_NE(headers.GrpcStatus(), nullptr);
         EXPECT_EQ(headers.getGrpcStatusValue(),
@@ -1166,10 +1262,10 @@ TEST(HttpUtility, SendLocalGrpcReplyWithUpstreamJsonPayload) {
         EXPECT_NE(headers.GrpcMessage(), nullptr);
         const auto& encoded = Utility::PercentEncoding::encode(json);
         EXPECT_EQ(headers.getGrpcMessageValue(), encoded);
-      }));
+      });
   sendLocalReplyTestHelper(
       is_reset, callbacks,
-      Utility::LocalReplyData{true, Http::Code::Unauthorized, json, absl::nullopt, false});
+      Utility::LocalReplyData{true, Http::Code::Unauthorized, json, std::nullopt, false});
 }
 
 TEST(HttpUtility, RateLimitedGrpcStatus) {
@@ -1177,25 +1273,25 @@ TEST(HttpUtility, RateLimitedGrpcStatus) {
 
   EXPECT_CALL(callbacks, streamInfo()).Times(testing::AnyNumber());
   EXPECT_CALL(callbacks, encodeHeaders_(_, true))
-      .WillOnce(Invoke([&](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([&](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_NE(headers.GrpcStatus(), nullptr);
         EXPECT_EQ(headers.getGrpcStatusValue(),
                   std::to_string(enumToInt(Grpc::Status::WellKnownGrpcStatus::Unavailable)));
-      }));
+      });
   sendLocalReplyTestHelper(
       false, callbacks,
-      Utility::LocalReplyData{true, Http::Code::TooManyRequests, "", absl::nullopt, false});
+      Utility::LocalReplyData{true, Http::Code::TooManyRequests, "", std::nullopt, false});
 
   EXPECT_CALL(callbacks, encodeHeaders_(_, true))
-      .WillOnce(Invoke([&](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([&](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_NE(headers.GrpcStatus(), nullptr);
         EXPECT_EQ(headers.getGrpcStatusValue(),
                   std::to_string(enumToInt(Grpc::Status::WellKnownGrpcStatus::ResourceExhausted)));
-      }));
+      });
   sendLocalReplyTestHelper(
       false, callbacks,
       Utility::LocalReplyData{true, Http::Code::TooManyRequests, "",
-                              absl::make_optional<Grpc::Status::GrpcStatus>(
+                              std::make_optional<Grpc::Status::GrpcStatus>(
                                   Grpc::Status::WellKnownGrpcStatus::ResourceExhausted),
                               false});
 }
@@ -1205,13 +1301,11 @@ TEST(HttpUtility, SendLocalReplyDestroyedEarly) {
   bool is_reset = false;
 
   EXPECT_CALL(callbacks, streamInfo());
-  EXPECT_CALL(callbacks, encodeHeaders_(_, false)).WillOnce(InvokeWithoutArgs([&]() -> void {
-    is_reset = true;
-  }));
+  EXPECT_CALL(callbacks, encodeHeaders_(_, false)).WillOnce([&]() -> void { is_reset = true; });
   EXPECT_CALL(callbacks, encodeData(_, true)).Times(0);
   sendLocalReplyTestHelper(
       is_reset, callbacks,
-      Utility::LocalReplyData{false, Http::Code::PayloadTooLarge, "large", absl::nullopt, false});
+      Utility::LocalReplyData{false, Http::Code::PayloadTooLarge, "large", std::nullopt, false});
 }
 
 TEST(HttpUtility, SendLocalReplyHeadRequest) {
@@ -1219,12 +1313,12 @@ TEST(HttpUtility, SendLocalReplyHeadRequest) {
   bool is_reset = false;
   EXPECT_CALL(callbacks, streamInfo());
   EXPECT_CALL(callbacks, encodeHeaders_(_, true))
-      .WillOnce(Invoke([&](const ResponseHeaderMap& headers, bool) -> void {
+      .WillOnce([&](const ResponseHeaderMap& headers, bool) -> void {
         EXPECT_EQ(headers.getContentLengthValue(), fmt::format("{}", strlen("large")));
-      }));
+      });
   sendLocalReplyTestHelper(
       is_reset, callbacks,
-      Utility::LocalReplyData{false, Http::Code::PayloadTooLarge, "large", absl::nullopt, true});
+      Utility::LocalReplyData{false, Http::Code::PayloadTooLarge, "large", std::nullopt, true});
 }
 
 TEST(HttpUtility, TestExtractHostPathFromUri) {
@@ -1347,6 +1441,47 @@ TEST(HttpUtility, ResetReasonToString) {
             Utility::resetReasonToString(Http::StreamResetReason::OverloadManager));
 }
 
+TEST(HttpUtility, IsConnectionResetReason) {
+  EXPECT_TRUE(Utility::isConnectionResetReason(Http::StreamResetReason::LocalConnectionFailure));
+  EXPECT_TRUE(Utility::isConnectionResetReason(Http::StreamResetReason::RemoteConnectionFailure));
+  EXPECT_TRUE(Utility::isConnectionResetReason(Http::StreamResetReason::ConnectionTermination));
+  EXPECT_FALSE(Utility::isConnectionResetReason(Http::StreamResetReason::LocalReset));
+  EXPECT_FALSE(Utility::isConnectionResetReason(Http::StreamResetReason::RemoteReset));
+  EXPECT_FALSE(Utility::isConnectionResetReason(Http::StreamResetReason::ProtocolError));
+  EXPECT_FALSE(Utility::isConnectionResetReason(Http::StreamResetReason::Overflow));
+}
+
+TEST(HttpUtility, ConnectionResetDetails) {
+  NiceMock<Network::MockConnection> connection;
+  ON_CALL(connection, transportFailureReason())
+      .WillByDefault(testing::Return("connection failure"));
+
+  // Non-internal address returns empty.
+  connection.stream_info_.downstream_connection_info_provider_->setRemoteAddress(
+      std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1", 80));
+  EXPECT_EQ("", Utility::connectionResetDetails(connection,
+                                                Http::StreamResetReason::ConnectionTermination));
+
+  // Internal address returns transportFailureReason for connection-level resets only.
+  connection.stream_info_.downstream_connection_info_provider_->setRemoteAddress(
+      std::make_shared<Network::Address::EnvoyInternalInstance>("internal_listener"));
+  EXPECT_EQ("connection failure", Utility::connectionResetDetails(
+                                      connection, Http::StreamResetReason::ConnectionTermination));
+  EXPECT_EQ("connection failure", Utility::connectionResetDetails(
+                                      connection, Http::StreamResetReason::LocalConnectionFailure));
+  EXPECT_EQ("connection failure",
+            Utility::connectionResetDetails(connection,
+                                            Http::StreamResetReason::RemoteConnectionFailure));
+  EXPECT_EQ("", Utility::connectionResetDetails(connection, Http::StreamResetReason::LocalReset));
+
+  // Runtime guard disabled returns empty.
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.internal_listener_propagate_close_details", "false"}});
+  EXPECT_EQ("", Utility::connectionResetDetails(connection,
+                                                Http::StreamResetReason::ConnectionTermination));
+}
+
 class TestConfig : public Router::RouteSpecificFilterConfig {
 public:
   int state_;
@@ -1362,22 +1497,22 @@ TEST(HttpUtility, ResolveMostSpecificPerFilterConfigNilRoute) {
 }
 
 TEST(HttpUtility, CheckIsIpAddress) {
-  std::array<std::tuple<bool, std::string, std::string, absl::optional<uint32_t>>, 15> patterns{
-      std::make_tuple(true, "1.2.3.4", "1.2.3.4", absl::nullopt),
+  std::array<std::tuple<bool, std::string, std::string, std::optional<uint32_t>>, 15> patterns{
+      std::make_tuple(true, "1.2.3.4", "1.2.3.4", std::nullopt),
       std::make_tuple(true, "1.2.3.4:0", "1.2.3.4", 0),
       std::make_tuple(true, "0.0.0.0:4000", "0.0.0.0", 4000),
       std::make_tuple(true, "127.0.0.1:0", "127.0.0.1", 0),
       std::make_tuple(true, "[::]:0", "::", 0),
-      std::make_tuple(true, "[::]", "::", absl::nullopt),
+      std::make_tuple(true, "[::]", "::", std::nullopt),
       std::make_tuple(true, "[1::2:3]:0", "1::2:3", 0),
       std::make_tuple(true, "[a::1]:0", "a::1", 0),
       std::make_tuple(true, "[a:b:c:d::]:0", "a:b:c:d::", 0),
-      std::make_tuple(false, "example.com", "example.com", absl::nullopt),
+      std::make_tuple(false, "example.com", "example.com", std::nullopt),
       std::make_tuple(false, "example.com:8000", "example.com", 8000),
-      std::make_tuple(false, "example.com:abc", "example.com:abc", absl::nullopt),
+      std::make_tuple(false, "example.com:abc", "example.com:abc", std::nullopt),
       std::make_tuple(false, "localhost:10000", "localhost", 10000),
-      std::make_tuple(false, "localhost", "localhost", absl::nullopt),
-      std::make_tuple(false, "", "", absl::nullopt)};
+      std::make_tuple(false, "localhost", "localhost", std::nullopt),
+      std::make_tuple(false, "", "", std::nullopt)};
 
   for (const auto& pattern : patterns) {
     bool status_pattern = std::get<0>(pattern);
@@ -1405,10 +1540,26 @@ num_retries: 10
       Utility::convertCoreToRouteRetryPolicy(core_retry_policy,
                                              "5xx,gateway-error,connect-failure,reset");
   EXPECT_EQ(route_retry_policy.num_retries().value(), 10);
-  EXPECT_EQ(route_retry_policy.per_try_timeout().seconds(), 10);
+  EXPECT_FALSE(route_retry_policy.has_per_try_timeout());
   EXPECT_EQ(route_retry_policy.retry_back_off().base_interval().seconds(), 1);
   EXPECT_EQ(route_retry_policy.retry_back_off().max_interval().seconds(), 10);
   EXPECT_EQ(route_retry_policy.retry_on(), "5xx,gateway-error,connect-failure,reset");
+
+  const std::string core_policy_with_per_try_timeout = R"(
+retry_back_off:
+  base_interval: 1s
+  max_interval: 2s
+per_try_timeout: 3s
+num_retries: 10
+)";
+  envoy::config::core::v3::RetryPolicy core_retry_policy_with_per_try_timeout;
+  TestUtility::loadFromYaml(core_policy_with_per_try_timeout,
+                            core_retry_policy_with_per_try_timeout);
+  const envoy::config::route::v3::RetryPolicy route_retry_policy_with_per_try_timeout =
+      Utility::convertCoreToRouteRetryPolicy(core_retry_policy_with_per_try_timeout, "");
+  EXPECT_EQ(route_retry_policy_with_per_try_timeout.retry_back_off().base_interval().seconds(), 1);
+  EXPECT_EQ(route_retry_policy_with_per_try_timeout.retry_back_off().max_interval().seconds(), 2);
+  EXPECT_EQ(route_retry_policy_with_per_try_timeout.per_try_timeout().seconds(), 3);
 
   const std::string core_policy2 = R"(
 retry_back_off:
@@ -2001,6 +2152,9 @@ TEST(Utility, isSafeRequest) {
   request_headers.setMethod("DELETE");
   EXPECT_FALSE(Utility::isSafeRequest(request_headers));
   request_headers.setMethod("PATCH");
+  EXPECT_FALSE(Utility::isSafeRequest(request_headers));
+  // QUERY is safe per RFC 10008 but deliberately excluded; see the TODO in isSafeRequest().
+  request_headers.setMethod("QUERY");
   EXPECT_FALSE(Utility::isSafeRequest(request_headers));
 
   request_headers.setMethod("GET");

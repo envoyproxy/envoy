@@ -39,13 +39,24 @@ private:
   // which is very slow, particularly on ARM processors.
 
   /**
+   * Finds an existing stat by its full name without creating one. Stats marked for deletion are
+   * skipped. These take the allocator's lock, so never call them from a forEach functor or a sink
+   * predicate.
+   * @param name the full name of the stat.
+   * @return a shared pointer to the stat, or nullptr when no stat of that type has this name.
+   */
+  CounterSharedPtr findCounter(StatName name) const;
+  GaugeSharedPtr findGauge(StatName name) const;
+  TextReadoutSharedPtr findTextReadout(StatName name) const;
+
+  /**
    * @param name the full name of the stat.
    * @param tag_extracted_name the name of the stat with tag-values stripped out.
    * @param tags the tag values.
    * @return CounterSharedPtr a counter.
    */
   CounterSharedPtr makeCounter(StatName name, StatName tag_extracted_name,
-                               const StatNameTagVector& stat_name_tags);
+                               StatNameTagSpan stat_name_tags);
 
   /**
    * @param name the full name of the stat.
@@ -54,7 +65,7 @@ private:
    * @return GaugeSharedPtr a gauge.
    */
   GaugeSharedPtr makeGauge(StatName name, StatName tag_extracted_name,
-                           const StatNameTagVector& stat_name_tags, Gauge::ImportMode import_mode);
+                           StatNameTagSpan stat_name_tags, Gauge::ImportMode import_mode);
 
   /**
    * @param name the full name of the stat.
@@ -63,9 +74,7 @@ private:
    * @return TextReadoutSharedPtr a text readout.
    */
   TextReadoutSharedPtr makeTextReadout(StatName name, StatName tag_extracted_name,
-                                       const StatNameTagVector& stat_name_tags);
-
-public:
+                                       StatNameTagSpan stat_name_tags);
   SymbolTable& symbolTable() { return symbol_table_; }
   const SymbolTable& constSymbolTable() const { return symbol_table_; }
 
@@ -126,10 +135,11 @@ public:
 
 protected:
   virtual Counter* makeCounterInternal(StatName name, StatName tag_extracted_name,
-                                       const StatNameTagVector& stat_name_tags);
+                                       StatNameTagSpan stat_name_tags);
 
 private:
   template <class BaseClass> friend class StatsSharedImpl;
+  friend class DecRefCountFixture;
   friend class AllocatorTest;
   friend class CounterImpl;
   friend class GaugeImpl;

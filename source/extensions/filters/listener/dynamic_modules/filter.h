@@ -1,11 +1,15 @@
 #pragma once
 
+#include <atomic>
+#include <deque>
+
 #include "envoy/http/async_client.h"
 #include "envoy/network/filter.h"
 #include "envoy/network/listener_filter_buffer.h"
 
 #include "source/common/common/logger.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
+#include "source/extensions/dynamic_modules/scheduler.h"
 #include "source/extensions/filters/listener/dynamic_modules/filter_config.h"
 
 namespace Envoy {
@@ -39,6 +43,58 @@ public:
   Network::ListenerFilterBuffer* currentBuffer() { return current_buffer_; }
   Network::Address::InstanceConstSharedPtr& cachedOriginalDst() { return cached_original_dst_; }
 
+  // RAII guard placed at each event hook that can invoke a module filter-state getter. Nested hooks
+  // share the outermost scope, so the returned views stay valid until the outermost hook returns
+  // and are then cleared.
+  class HookScope {
+  public:
+    explicit HookScope(DynamicModuleListenerFilter& filter) : filter_(filter) {
+      ++filter_.hook_depth_;
+    }
+    ~HookScope() {
+      if (--filter_.hook_depth_ == 0) {
+        filter_.filter_state_scratch_.clear();
+      }
+    }
+
+  private:
+    DynamicModuleListenerFilter& filter_;
+  };
+
+  /**
+   * Continues the listener filter chain. While the runtime guard
+   * `listener_filter_reentrant_continue_guard` is on, the socket defers a continue made from inside
+   * onAccept or onData until that hook returns, and ignores one from onClose, so the callbacks stay
+   * valid for the rest of the hook. A successful continue from any other hook, such as a scheduled
+   * event or an HTTP callout completion, runs at once and can move the socket and the stream info
+   * out to the new connection, so the callbacks are dropped and every later callback of the module
+   * takes its no-callbacks path. A scheduler created after that stays inactive.
+   */
+  void continueFilterChain(bool success);
+
+  // Test-only accessor for the number of buffered filter-state getter results.
+  size_t filterStateScratchSizeForTest() const { return filter_state_scratch_.size(); }
+
+  // Scratch buffer for serialized typed filter-state getter results. A deque keeps stable element
+  // addresses, so consecutive getter calls in the same hook stay valid until the hook returns.
+  std::deque<std::string> filter_state_scratch_;
+
+  // Depth of nested event hooks. The scratch is cleared when the outermost hook returns.
+  uint32_t hook_depth_ = 0;
+
+  // RAII guard placed at the hooks the listener filter manager calls, onAccept, onData and onClose.
+  // The manager defers a continue made while one of them is on the stack.
+  class AcceptHookScope {
+  public:
+    explicit AcceptHookScope(DynamicModuleListenerFilter& filter) : filter_(filter) {
+      ++filter_.accept_hook_depth_;
+    }
+    ~AcceptHookScope() { --filter_.accept_hook_depth_; }
+
+  private:
+    DynamicModuleListenerFilter& filter_;
+  };
+
   // Test-only setters.
   void setCallbacksForTest(Network::ListenerFilterCallbacks* callbacks) { callbacks_ = callbacks; }
   void setCurrentBufferForTest(Network::ListenerFilterBuffer* buffer) { current_buffer_ = buffer; }
@@ -66,11 +122,21 @@ public:
   void onScheduled(uint64_t event_id);
 
   /**
-   * Get the dispatcher for the worker thread this filter is running on.
-   * Returns nullptr if callbacks are not set.
+   * Returns the worker dispatcher this filter is running on; safe to call from any thread.
+   * Returns nullptr until callbacks are wired and after the filter is destroyed.
    */
-  Event::Dispatcher* dispatcher() {
-    return callbacks_ != nullptr ? &callbacks_->dispatcher() : nullptr;
+  Event::Dispatcher* dispatcher() { return cached_dispatcher_.load(std::memory_order_acquire); }
+
+  /**
+   * Returns the target that the schedulers of this filter post through, creating it on first use.
+   * Must be called on the worker thread of the filter.
+   */
+  const DynamicModuleSchedulerTargetSharedPtr<DynamicModuleListenerFilter>& ensureSchedulerTarget();
+
+  // Test-only accessor for the scheduler target, which is null until a scheduler is created.
+  const DynamicModuleSchedulerTargetSharedPtr<DynamicModuleListenerFilter>&
+  schedulerTargetForTest() const {
+    return scheduler_target_;
   }
 
   /**
@@ -99,6 +165,7 @@ private:
   const DynamicModuleListenerFilterConfigSharedPtr config_;
   envoy_dynamic_module_type_listener_filter_module_ptr in_module_filter_ = nullptr;
 
+  // Worker-thread only; foreign threads must use `dispatcher()`.
   Network::ListenerFilterCallbacks* callbacks_ = nullptr;
 
   // Current buffer, only valid during onData callback.
@@ -109,7 +176,17 @@ private:
 
   bool destroyed_ = false;
 
-  uint32_t worker_index_;
+  // Depth of the hooks the listener filter manager calls, which it defers a continue from.
+  uint32_t accept_hook_depth_ = 0;
+
+  // Worker dispatcher published at callback-init, cleared on destroy. Read via `dispatcher()`.
+  std::atomic<Event::Dispatcher*> cached_dispatcher_{nullptr};
+
+  // Shared with the schedulers of this filter. Created when the module creates the first scheduler,
+  // initialized once the filter accepts the socket, and cleared when the filter is destroyed.
+  DynamicModuleSchedulerTargetSharedPtr<DynamicModuleListenerFilter> scheduler_target_;
+
+  uint32_t worker_index_ = 0;
 
   /**
    * This implementation of the AsyncClient::Callbacks is used to handle the response from the HTTP
@@ -145,32 +222,35 @@ private:
 };
 
 /**
+ * Adapts a shared_ptr-owned DynamicModuleListenerFilter to the unique_ptr that the listener
+ * filter manager requires. Shared ownership is needed because the async HTTP callout and
+ * scheduler paths call shared_from_this. Every ListenerFilter method forwards to the filter.
+ */
+class SharedListenerFilterAdapter : public Network::ListenerFilter {
+public:
+  explicit SharedListenerFilterAdapter(DynamicModuleListenerFilterSharedPtr filter)
+      : filter_(std::move(filter)) {}
+
+  Network::FilterStatus onAccept(Network::ListenerFilterCallbacks& cb) override {
+    return filter_->onAccept(cb);
+  }
+  Network::FilterStatus onData(Network::ListenerFilterBuffer& buffer) override {
+    return filter_->onData(buffer);
+  }
+  void onClose() override { filter_->onClose(); }
+  size_t maxReadBytes() const override { return filter_->maxReadBytes(); }
+
+private:
+  const DynamicModuleListenerFilterSharedPtr filter_;
+};
+
+/**
  * This class is used to schedule a listener filter event hook from a different thread
  * than the one it was assigned to. This is created via
  * envoy_dynamic_module_callback_listener_filter_scheduler_new and deleted via
  * envoy_dynamic_module_callback_listener_filter_scheduler_delete.
  */
-class DynamicModuleListenerFilterScheduler {
-public:
-  DynamicModuleListenerFilterScheduler(DynamicModuleListenerFilterWeakPtr filter,
-                                       Event::Dispatcher& dispatcher)
-      : filter_(std::move(filter)), dispatcher_(dispatcher) {}
-
-  void commit(uint64_t event_id) {
-    dispatcher_.post([filter = filter_, event_id]() {
-      if (DynamicModuleListenerFilterSharedPtr filter_shared = filter.lock()) {
-        filter_shared->onScheduled(event_id);
-      }
-    });
-  }
-
-private:
-  // The filter that this scheduler is associated with. Using a weak pointer to avoid unnecessarily
-  // extending the lifetime of the filter.
-  DynamicModuleListenerFilterWeakPtr filter_;
-  // The dispatcher is used to post the event to the worker thread that filter_ is assigned to.
-  Event::Dispatcher& dispatcher_;
-};
+using DynamicModuleListenerFilterScheduler = DynamicModuleScheduler<DynamicModuleListenerFilter>;
 
 } // namespace ListenerFilters
 } // namespace DynamicModules

@@ -55,47 +55,24 @@ to forward selected dynamic metadata namespaces to the external processor:
 * ``untyped`` namespaces are sent as ``google.protobuf.Struct``.
 * ``typed`` namespaces are sent as ``google.protobuf.Any``.
 
+Connection attributes
+---------------------
+
+Use
+:ref:`connection_attributes <envoy_v3_api_field_extensions.filters.network.ext_proc.v3.NetworkExternalProcessor.connection_attributes>`
+to evaluate CEL expressions against the connection's stream info and filter state (e.g. ``connection.id``, ``connection.mtls``, ``filter_state['authority']``).
+The evaluated attributes will be included in the initial
+:ref:`ProcessingRequest.attributes <envoy_v3_api_field_service.network_ext_proc.v3.ProcessingRequest.attributes>` message.
+
 Example
 -------
 
-.. code-block:: yaml
-
-  filter_chains:
-  - filters:
-    - name: envoy.filters.network.ext_proc
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.ext_proc.v3.NetworkExternalProcessor
-        stat_prefix: tcp_ext_proc
-        grpc_service:
-          envoy_grpc:
-            cluster_name: network-ext-proc
-        processing_mode:
-          process_read: STREAMED
-          process_write: STREAMED
-        message_timeout: 0.2s
-        failure_mode_allow: false
-        metadata_options:
-          forwarding_namespaces:
-            untyped:
-            - envoy.filters.listener.proxy_protocol
-
-  clusters:
-  - name: network-ext-proc
-    type: STATIC
-    typed_extension_protocol_options:
-      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
-        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
-        explicit_http_config:
-          http2_protocol_options: {}
-    load_assignment:
-      cluster_name: network-ext-proc
-      endpoints:
-      - lb_endpoints:
-        - endpoint:
-            address:
-              socket_address:
-                address: 127.0.0.1
-                port_value: 50051
+.. yamlinclude:: _include/ext-proc-network.yaml
+    :path: static_resources
+    :emphasize:
+       listeners[name=listener_0].filter_chains[0]
+          filters[name=envoy.filters.network.ext_proc]
+       clusters[name=network-ext-proc]
 
 Statistics
 ----------

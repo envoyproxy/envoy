@@ -47,15 +47,18 @@ public:
     ASSERT(false, "not supported");
     return INVALID_SOCKET;
   }
+  void setAbortiveClose() override;
   Api::IoCallUint64Result close() override;
   bool isOpen() const override;
   bool wasConnected() const override;
+  bool wasPeerFullyClosed() const override;
   Api::IoCallUint64Result readv(uint64_t max_length, Buffer::RawSlice* slices,
                                 uint64_t num_slice) override;
   Api::IoCallUint64Result read(Buffer::Instance& buffer,
-                               absl::optional<uint64_t> max_length_opt) override;
+                               std::optional<uint64_t> max_length_opt) override;
   Api::IoCallUint64Result writev(const Buffer::RawSlice* slices, uint64_t num_slice) override;
   Api::IoCallUint64Result write(Buffer::Instance& buffer) override;
+  Api::IoCallUint64Result send(const void* buffer, size_t length) override;
   Api::IoCallUint64Result sendmsg(const Buffer::RawSlice* slices, uint64_t num_slice, int flags,
                                   const Network::Address::Ip* self_ip,
                                   const Network::Address::Instance& peer_address) override;
@@ -79,7 +82,7 @@ public:
   Api::SysCallIntResult ioctl(unsigned long, void*, unsigned long, void*, unsigned long,
                               unsigned long*) override;
   Api::SysCallIntResult setBlocking(bool blocking) override;
-  absl::optional<int> domain() override;
+  std::optional<int> domain() override;
   absl::StatusOr<Network::Address::InstanceConstSharedPtr> localAddress() override;
   absl::StatusOr<Network::Address::InstanceConstSharedPtr> peerAddress() override;
 
@@ -91,9 +94,9 @@ public:
   void resetFileEvents() override;
 
   Api::SysCallIntResult shutdown(int how) override;
-  absl::optional<std::chrono::milliseconds> lastRoundTripTime() override { return absl::nullopt; }
-  absl::optional<uint64_t> congestionWindowInBytes() const override { return absl::nullopt; }
-  absl::optional<std::string> interfaceName() override { return absl::nullopt; }
+  std::optional<std::chrono::milliseconds> lastRoundTripTime() override { return std::nullopt; }
+  std::optional<uint64_t> congestionWindowInBytes() const override { return std::nullopt; }
+  std::optional<std::string> interfaceName() override { return std::nullopt; }
 
   void setWatermarks(uint32_t watermark) { pending_received_data_.setWatermarks(watermark); }
   void onBelowLowWatermark() {
@@ -112,6 +115,11 @@ public:
     receive_data_end_stream_ = true;
     setNewDataAvailable();
   }
+  void setRst() override {
+    receive_data_reset_ = true;
+    receive_data_end_stream_ = true;
+    setNewDataAvailable();
+  }
   void setNewDataAvailable() override {
     ENVOY_LOG(trace, "{} on socket {}", __FUNCTION__, static_cast<void*>(this));
     if (user_file_event_) {
@@ -121,10 +129,7 @@ public:
           (receive_data_end_stream_ ? Event::FileReadyType::Closed : 0));
     }
   }
-  void onPeerDestroy() override {
-    peer_handle_ = nullptr;
-    sent_eof_ = true;
-  }
+  void onPeerDestroy() override;
   void onPeerBufferLowWatermark() override {
     if (user_file_event_) {
       user_file_event_->activateIfEnabled(Event::FileReadyType::Write);
@@ -132,9 +137,13 @@ public:
   }
   bool canReceiveData() const override { return !pending_received_data_.highWatermarkTriggered(); }
   bool hasReceivedEof() const override { return receive_data_end_stream_; }
-  bool isWritable() const override {
-    return peer_handle_ != nullptr && !peer_handle_->hasReceivedEof() &&
-           peer_handle_->canReceiveData();
+  bool isWriteUnblocked() const override {
+    if (peer_handle_ == nullptr) {
+      // Treat closed peer handle as writable so that the connection cleans up. (Analogously,
+      // Linux sends EPOLLOUT along with EPOLLHUP if the peer is shutdown for reads.)
+      return true;
+    }
+    return !peer_handle_->hasReceivedEof() && peer_handle_->canReceiveData();
   }
   Buffer::Instance* getReceiveBuffer() override { return &pending_received_data_; }
 
@@ -155,6 +164,14 @@ public:
 
   PassthroughStateSharedPtr passthroughState() override { return passthrough_state_; }
 
+  void mergeStateInto(envoy::config::core::v3::Metadata& metadata,
+                      StreamInfo::FilterState& filter_state) override {
+    // This must be called only once as the internal listener does not allow listener handoff.
+    if (passthrough_state_) {
+      passthrough_state_->mergeInto(metadata, filter_state);
+    }
+  }
+
 private:
   friend class IoHandleFactory;
   explicit IoHandleImpl(PassthroughStateSharedPtr passthrough_state = nullptr);
@@ -171,6 +188,11 @@ private:
   // True if pending_received_data_ is not addable. Note that pending_received_data_ may have
   // pending data to drain.
   bool receive_data_end_stream_{false};
+  bool receive_data_reset_{false};
+  // Set by onPeerDestroy() when the in-process peer fully closed (close(), not shutdown(WR)).
+  // Reads still drain pending data and return a normal EOF, while ConnectionImpl queries
+  // wasPeerFullyClosed() to close half-close-enabled connections cleanly after end_stream.
+  bool peer_closed_{false};
 
   // The buffer owned by this socket. This buffer is populated by the write operations of the peer
   // socket and drained by read operations of this socket.
@@ -183,6 +205,10 @@ private:
   // Indicates whether this handle has sent EOF to the peer by calling setEof().
   bool sent_eof_{false};
 
+  // Set by setAbortiveClose() to indicate that a subsequent close() operation should propagate an
+  // RST (rather than a FIN).
+  bool rst_requested_{false};
+
   // Shared state between peer handles.
   PassthroughStateSharedPtr passthrough_state_{nullptr};
 };
@@ -193,12 +219,15 @@ public:
                   const StreamInfo::FilterState::Objects& filter_state_objects) override;
   void mergeInto(envoy::config::core::v3::Metadata& metadata,
                  StreamInfo::FilterState& filter_state) override;
+  void setCloseDetails(absl::string_view close_details) override;
+  absl::string_view closeDetails() const override { return close_details_; }
 
 protected:
   enum class State { Created, Initialized, Done };
   State state_{State::Created};
   std::unique_ptr<envoy::config::core::v3::Metadata> metadata_;
   StreamInfo::FilterState::Objects filter_state_objects_;
+  std::string close_details_;
 };
 
 using IoHandleImplPtr = std::unique_ptr<IoHandleImpl>;
@@ -219,7 +248,7 @@ public:
    * newly constructed PassthroughStateImpl will be used.
    */
   static std::pair<IoHandleImplPtr, IoHandleImplPtr>
-  createBufferLimitedIoHandlePair(uint32_t buffer_size, PassthroughStatePtr state = nullptr);
+  createBufferLimitedIoHandlePair(uint32_t buffer_size, PassthroughStateSharedPtr state = nullptr);
 };
 } // namespace UserSpace
 } // namespace IoSocket

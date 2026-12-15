@@ -31,6 +31,8 @@
 #include "test/test_common/environment.h"
 #include "test/test_common/network_utility.h"
 #include "test/test_common/printers.h"
+#include "test/test_common/status_utility.h"
+#include "test/test_common/struct_matchers.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 #include "test/test_common/utility.h"
@@ -45,11 +47,16 @@ using Envoy::Extensions::Common::ProxyProtocol::PROXY_PROTO_V2_SIGNATURE_LEN;
 using testing::_;
 using testing::AnyNumber;
 using testing::AtLeast;
+using testing::Contains;
 using testing::ElementsAre;
-using testing::Invoke;
+using testing::HasSubstr;
+using testing::IsSupersetOf;
+using testing::Key;
 using testing::NiceMock;
+using testing::Pair;
 using testing::Return;
 using testing::ReturnRef;
+using testing::UnorderedElementsAre;
 
 namespace Envoy {
 namespace Extensions {
@@ -77,7 +84,7 @@ public:
         dispatcher_(api_->allocateDispatcher("test_thread")),
         socket_(std::make_shared<Network::Test::TcpListenSocketImmediateListen>(
             Network::Test::getCanonicalLoopbackAddress(GetParam()))),
-        connection_handler_(new Server::ConnectionHandlerImpl(*dispatcher_, absl::nullopt)),
+        connection_handler_(new Server::ConnectionHandlerImpl(*dispatcher_, std::nullopt)),
         name_("proxy"), filter_chain_(Network::Test::createEmptyFilterChainWithRawBufferSockets()),
         init_manager_(nullptr),
         listener_info_(std::make_shared<NiceMock<Network::MockListenerInfo>>()) {
@@ -91,7 +98,7 @@ public:
     EXPECT_CALL(*static_cast<Network::MockListenSocketFactory*>(socket_factories_[0].get()),
                 getListenSocket(_))
         .WillOnce(Return(socket_));
-    connection_handler_->addListener(absl::nullopt, *this, runtime_, random_);
+    connection_handler_->addListener(std::nullopt, *this, runtime_, random_);
     conn_ = dispatcher_->createClientConnection(socket_->connectionInfoProvider().localAddress(),
                                                 Network::Address::InstanceConstSharedPtr(),
                                                 Network::Test::createRawBufferSocket(), nullptr,
@@ -156,7 +163,7 @@ public:
     };
 
     EXPECT_CALL(factory_, createListenerFilterChain(_))
-        .WillOnce(Invoke([&](Network::ListenerFilterManager& filter_manager) -> bool {
+        .WillOnce([&](Network::ListenerFilterManager& filter_manager) -> bool {
           filter_manager.addAcceptFilter(
               nullptr, std::make_unique<Filter>(std::make_shared<Config>(
                            *stats_store_.rootScope(),
@@ -165,21 +172,21 @@ public:
                                                            proxy_protocol::v3::ProxyProtocol())));
           maybeExitDispatcher();
           return true;
-        }));
+        });
     conn_->connect();
     if (read) {
       read_filter_ = std::make_shared<NiceMock<Network::MockReadFilter>>();
       EXPECT_CALL(factory_, createNetworkFilterChain(_, _))
-          .WillOnce(Invoke([&](Network::Connection& connection,
-                               const Envoy::Filter::NetworkFilterFactoriesList&) -> bool {
+          .WillOnce([&](Network::Connection& connection,
+                        const Envoy::Filter::NetworkFilterFactoriesList&) -> bool {
             server_connection_ = &connection;
             connection.addConnectionCallbacks(server_callbacks_);
             connection.addReadFilter(read_filter_);
             return true;
-          }));
+          });
     }
     EXPECT_CALL(connection_callbacks_, onEvent(Network::ConnectionEvent::Connected))
-        .WillOnce(Invoke([&](Network::ConnectionEvent) -> void { maybeExitDispatcher(); }));
+        .WillOnce([&](Network::ConnectionEvent) -> void { maybeExitDispatcher(); });
     dispatcher_->run(Event::Dispatcher::RunType::Block);
   }
 
@@ -196,12 +203,12 @@ public:
   void expectData(std::string expected) {
     EXPECT_CALL(*read_filter_, onNewConnection());
     EXPECT_CALL(*read_filter_, onData(_, _))
-        .WillOnce(Invoke([&](Buffer::Instance& buffer, bool) -> Network::FilterStatus {
+        .WillOnce([&](Buffer::Instance& buffer, bool) -> Network::FilterStatus {
           EXPECT_EQ(buffer.toString(), expected);
           buffer.drain(expected.length());
           dispatcher_->exit();
           return Network::FilterStatus::Continue;
-        }));
+        });
 
     dispatcher_->run(Event::Dispatcher::RunType::Block);
   }
@@ -209,7 +216,7 @@ public:
   void disconnect() {
     EXPECT_CALL(connection_callbacks_, onEvent(Network::ConnectionEvent::LocalClose));
     EXPECT_CALL(server_callbacks_, onEvent(Network::ConnectionEvent::RemoteClose))
-        .WillOnce(Invoke([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); }));
+        .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
 
     conn_->close(Network::ConnectionCloseType::NoFlush);
 
@@ -218,7 +225,7 @@ public:
 
   void expectConnectionError() {
     EXPECT_CALL(connection_callbacks_, onEvent(Network::ConnectionEvent::RemoteClose))
-        .WillOnce(Invoke([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); }));
+        .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
 
     dispatcher_->run(Event::Dispatcher::RunType::Block);
   }
@@ -503,68 +510,67 @@ TEST_P(ProxyProtocolTest, ErrorRecv_2) {
 #else
   EXPECT_CALL(os_sys_calls, readv(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t fd, const iovec* iov, int iovcnt) {
+      .WillRepeatedly([this](os_fd_t fd, const iovec* iov, int iovcnt) {
         return os_sys_calls_actual_.readv(fd, iov, iovcnt);
-      }));
+      });
 #endif
   EXPECT_CALL(os_sys_calls, recv(_, _, _, _))
       .Times(AnyNumber())
       .WillRepeatedly(Return(Api::SysCallSizeResult{-1, 0}));
   EXPECT_CALL(os_sys_calls, connect(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t sockfd, const sockaddr* addr, socklen_t addrlen) {
+      .WillRepeatedly([this](os_fd_t sockfd, const sockaddr* addr, socklen_t addrlen) {
         return os_sys_calls_actual_.connect(sockfd, addr, addrlen);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, writev(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t fd, const iovec* iov, int iovcnt) {
+      .WillRepeatedly([this](os_fd_t fd, const iovec* iov, int iovcnt) {
         return os_sys_calls_actual_.writev(fd, iov, iovcnt);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, send(_, _, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t socket, void* buffer, size_t length, int flags) {
+      .WillRepeatedly([this](os_fd_t socket, void* buffer, size_t length, int flags) {
         return os_sys_calls_actual_.send(socket, buffer, length, flags);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, getsockopt_(_, _, _, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
+      .WillRepeatedly(
           [this](os_fd_t sockfd, int level, int optname, void* optval, socklen_t* optlen) -> int {
             return os_sys_calls_actual_.getsockopt(sockfd, level, optname, optval, optlen)
                 .return_value_;
-          }));
+          });
   EXPECT_CALL(os_sys_calls, getsockname(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
+      .WillRepeatedly(
           [this](os_fd_t sockfd, sockaddr* name, socklen_t* namelen) -> Api::SysCallIntResult {
             return os_sys_calls_actual_.getsockname(sockfd, name, namelen);
-          }));
+          });
   EXPECT_CALL(os_sys_calls, shutdown(_, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
-          [this](os_fd_t sockfd, int how) { return os_sys_calls_actual_.shutdown(sockfd, how); }));
-  EXPECT_CALL(os_sys_calls, close(_)).Times(AnyNumber()).WillRepeatedly(Invoke([this](os_fd_t fd) {
+      .WillRepeatedly(
+          [this](os_fd_t sockfd, int how) { return os_sys_calls_actual_.shutdown(sockfd, how); });
+  EXPECT_CALL(os_sys_calls, close(_)).Times(AnyNumber()).WillRepeatedly([this](os_fd_t fd) {
     return os_sys_calls_actual_.close(fd);
-  }));
+  });
   EXPECT_CALL(os_sys_calls, accept(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
+      .WillRepeatedly(
           [this](os_fd_t sockfd, sockaddr* addr, socklen_t* addrlen) -> Api::SysCallSocketResult {
             return os_sys_calls_actual_.accept(sockfd, addr, addrlen);
-          }));
+          });
   EXPECT_CALL(os_sys_calls, supportsGetifaddrs())
       .Times(AnyNumber())
-      .WillRepeatedly(
-          Invoke([this]() -> bool { return os_sys_calls_actual_.supportsGetifaddrs(); }));
+      .WillRepeatedly([this]() -> bool { return os_sys_calls_actual_.supportsGetifaddrs(); });
   EXPECT_CALL(os_sys_calls, getifaddrs(_))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](Api::InterfaceAddressVector& vector) -> Api::SysCallIntResult {
+      .WillRepeatedly([this](Api::InterfaceAddressVector& vector) -> Api::SysCallIntResult {
         return os_sys_calls_actual_.getifaddrs(vector);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, socketTcpInfo(_, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t sockfd, Api::EnvoyTcpInfo* tcp_info) {
+      .WillRepeatedly([this](os_fd_t sockfd, Api::EnvoyTcpInfo* tcp_info) {
         return os_sys_calls_actual_.socketTcpInfo(sockfd, tcp_info);
-      }));
+      });
   connect(false);
   write(buffer, sizeof(buffer));
 
@@ -588,68 +594,67 @@ TEST_P(ProxyProtocolTest, ErrorRecv_1) {
 #else
   EXPECT_CALL(os_sys_calls, readv(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t fd, const iovec* iov, int iovcnt) {
+      .WillRepeatedly([this](os_fd_t fd, const iovec* iov, int iovcnt) {
         return os_sys_calls_actual_.readv(fd, iov, iovcnt);
-      }));
+      });
 #endif
   EXPECT_CALL(os_sys_calls, recv(_, _, _, _))
       .Times(AnyNumber())
       .WillRepeatedly(Return(Api::SysCallSizeResult{-1, 0}));
   EXPECT_CALL(os_sys_calls, connect(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t sockfd, const sockaddr* addr, socklen_t addrlen) {
+      .WillRepeatedly([this](os_fd_t sockfd, const sockaddr* addr, socklen_t addrlen) {
         return os_sys_calls_actual_.connect(sockfd, addr, addrlen);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, writev(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t fd, const iovec* iov, int iovcnt) {
+      .WillRepeatedly([this](os_fd_t fd, const iovec* iov, int iovcnt) {
         return os_sys_calls_actual_.writev(fd, iov, iovcnt);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, send(_, _, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t socket, void* buffer, size_t length, int flags) {
+      .WillRepeatedly([this](os_fd_t socket, void* buffer, size_t length, int flags) {
         return os_sys_calls_actual_.send(socket, buffer, length, flags);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, getsockopt_(_, _, _, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
+      .WillRepeatedly(
           [this](os_fd_t sockfd, int level, int optname, void* optval, socklen_t* optlen) -> int {
             return os_sys_calls_actual_.getsockopt(sockfd, level, optname, optval, optlen)
                 .return_value_;
-          }));
+          });
   EXPECT_CALL(os_sys_calls, getsockname(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
+      .WillRepeatedly(
           [this](os_fd_t sockfd, sockaddr* name, socklen_t* namelen) -> Api::SysCallIntResult {
             return os_sys_calls_actual_.getsockname(sockfd, name, namelen);
-          }));
+          });
   EXPECT_CALL(os_sys_calls, shutdown(_, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
-          [this](os_fd_t sockfd, int how) { return os_sys_calls_actual_.shutdown(sockfd, how); }));
-  EXPECT_CALL(os_sys_calls, close(_)).Times(AnyNumber()).WillRepeatedly(Invoke([this](os_fd_t fd) {
+      .WillRepeatedly(
+          [this](os_fd_t sockfd, int how) { return os_sys_calls_actual_.shutdown(sockfd, how); });
+  EXPECT_CALL(os_sys_calls, close(_)).Times(AnyNumber()).WillRepeatedly([this](os_fd_t fd) {
     return os_sys_calls_actual_.close(fd);
-  }));
+  });
   EXPECT_CALL(os_sys_calls, accept(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
+      .WillRepeatedly(
           [this](os_fd_t sockfd, sockaddr* addr, socklen_t* addrlen) -> Api::SysCallSocketResult {
             return os_sys_calls_actual_.accept(sockfd, addr, addrlen);
-          }));
+          });
   EXPECT_CALL(os_sys_calls, supportsGetifaddrs())
       .Times(AnyNumber())
-      .WillRepeatedly(
-          Invoke([this]() -> bool { return os_sys_calls_actual_.supportsGetifaddrs(); }));
+      .WillRepeatedly([this]() -> bool { return os_sys_calls_actual_.supportsGetifaddrs(); });
   EXPECT_CALL(os_sys_calls, getifaddrs(_))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](Api::InterfaceAddressVector& vector) -> Api::SysCallIntResult {
+      .WillRepeatedly([this](Api::InterfaceAddressVector& vector) -> Api::SysCallIntResult {
         return os_sys_calls_actual_.getifaddrs(vector);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, socketTcpInfo(_, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t sockfd, Api::EnvoyTcpInfo* tcp_info) {
+      .WillRepeatedly([this](os_fd_t sockfd, Api::EnvoyTcpInfo* tcp_info) {
         return os_sys_calls_actual_.socketTcpInfo(sockfd, tcp_info);
-      }));
+      });
   connect(false);
   write(buffer, sizeof(buffer));
 
@@ -912,91 +917,90 @@ TEST_P(ProxyProtocolTest, V2ParseExtensionsRecvError) {
 #ifdef WIN32
   EXPECT_CALL(os_sys_calls, readv(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([&](os_fd_t fd, const iovec* iov, int iovcnt) {
+      .WillRepeatedly([&](os_fd_t fd, const iovec* iov, int iovcnt) {
         const Api::SysCallSizeResult x = os_sys_calls_actual_.readv(fd, iov, iovcnt);
         if (header_writed) {
           return Api::SysCallSizeResult{-1, 0};
         }
         return x;
-      }));
+      });
 #else
   EXPECT_CALL(os_sys_calls, readv(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t fd, const iovec* iov, int iovcnt) {
+      .WillRepeatedly([this](os_fd_t fd, const iovec* iov, int iovcnt) {
         return os_sys_calls_actual_.readv(fd, iov, iovcnt);
-      }));
+      });
 #endif
   EXPECT_CALL(os_sys_calls, recv(_, _, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([&](os_fd_t fd, void* buf, size_t n, int flags) {
+      .WillRepeatedly([&](os_fd_t fd, void* buf, size_t n, int flags) {
         const Api::SysCallSizeResult x = os_sys_calls_actual_.recv(fd, buf, n, flags);
         if (header_writed) {
           return Api::SysCallSizeResult{-1, 0};
         }
         return x;
-      }));
+      });
   EXPECT_CALL(os_sys_calls, connect(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t sockfd, const sockaddr* addr, socklen_t addrlen) {
+      .WillRepeatedly([this](os_fd_t sockfd, const sockaddr* addr, socklen_t addrlen) {
         return os_sys_calls_actual_.connect(sockfd, addr, addrlen);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, writev(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t fd, const iovec* iov, int iovcnt) {
+      .WillRepeatedly([this](os_fd_t fd, const iovec* iov, int iovcnt) {
         return os_sys_calls_actual_.writev(fd, iov, iovcnt);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, send(_, _, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t socket, void* buffer, size_t length, int flags) {
+      .WillRepeatedly([this](os_fd_t socket, void* buffer, size_t length, int flags) {
         return os_sys_calls_actual_.send(socket, buffer, length, flags);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, getsockopt_(_, _, _, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
+      .WillRepeatedly(
           [this](os_fd_t sockfd, int level, int optname, void* optval, socklen_t* optlen) -> int {
             return os_sys_calls_actual_.getsockopt(sockfd, level, optname, optval, optlen)
                 .return_value_;
-          }));
+          });
   EXPECT_CALL(os_sys_calls, getsockname(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
+      .WillRepeatedly(
           [this](os_fd_t sockfd, sockaddr* name, socklen_t* namelen) -> Api::SysCallIntResult {
             return os_sys_calls_actual_.getsockname(sockfd, name, namelen);
-          }));
+          });
   EXPECT_CALL(os_sys_calls, shutdown(_, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
-          [this](os_fd_t sockfd, int how) { return os_sys_calls_actual_.shutdown(sockfd, how); }));
-  EXPECT_CALL(os_sys_calls, close(_)).Times(AnyNumber()).WillRepeatedly(Invoke([this](os_fd_t fd) {
+      .WillRepeatedly(
+          [this](os_fd_t sockfd, int how) { return os_sys_calls_actual_.shutdown(sockfd, how); });
+  EXPECT_CALL(os_sys_calls, close(_)).Times(AnyNumber()).WillRepeatedly([this](os_fd_t fd) {
     return os_sys_calls_actual_.close(fd);
-  }));
+  });
   EXPECT_CALL(os_sys_calls, accept(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
+      .WillRepeatedly(
           [this](os_fd_t sockfd, sockaddr* addr, socklen_t* addrlen) -> Api::SysCallSocketResult {
             return os_sys_calls_actual_.accept(sockfd, addr, addrlen);
-          }));
+          });
   EXPECT_CALL(os_sys_calls, supportsGetifaddrs())
       .Times(AnyNumber())
-      .WillRepeatedly(
-          Invoke([this]() -> bool { return os_sys_calls_actual_.supportsGetifaddrs(); }));
+      .WillRepeatedly([this]() -> bool { return os_sys_calls_actual_.supportsGetifaddrs(); });
   EXPECT_CALL(os_sys_calls, getifaddrs(_))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](Api::InterfaceAddressVector& vector) -> Api::SysCallIntResult {
+      .WillRepeatedly([this](Api::InterfaceAddressVector& vector) -> Api::SysCallIntResult {
         return os_sys_calls_actual_.getifaddrs(vector);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, socketTcpInfo(_, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t sockfd, Api::EnvoyTcpInfo* tcp_info) {
+      .WillRepeatedly([this](os_fd_t sockfd, Api::EnvoyTcpInfo* tcp_info) {
         return os_sys_calls_actual_.socketTcpInfo(sockfd, tcp_info);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, setsockopt_(_, SOL_SOCKET, SO_LINGER, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t sockfd, int level, int optname, const void* optval,
-                                    socklen_t optlen) -> int {
+      .WillRepeatedly([this](os_fd_t sockfd, int level, int optname, const void* optval,
+                             socklen_t optlen) -> int {
         return os_sys_calls_actual_.setsockopt(sockfd, level, optname, optval, optlen)
             .return_value_;
-      }));
+      });
   connect(false);
   write(buffer, sizeof(buffer));
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
@@ -1135,91 +1139,90 @@ TEST_P(ProxyProtocolTest, V2Fragmented4Error) {
 #ifdef WIN32
   EXPECT_CALL(os_sys_calls, readv(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([&](os_fd_t fd, const iovec* iov, int num_iov) {
+      .WillRepeatedly([&](os_fd_t fd, const iovec* iov, int num_iov) {
         const Api::SysCallSizeResult x = os_sys_calls_actual_.readv(fd, iov, num_iov);
         if (partial_writed) {
           return Api::SysCallSizeResult{-1, 0};
         }
         return x;
-      }));
+      });
 #else
   EXPECT_CALL(os_sys_calls, readv(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t fd, const iovec* iov, int iovcnt) {
+      .WillRepeatedly([this](os_fd_t fd, const iovec* iov, int iovcnt) {
         return os_sys_calls_actual_.readv(fd, iov, iovcnt);
-      }));
+      });
 #endif
   EXPECT_CALL(os_sys_calls, recv(_, _, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([&](os_fd_t fd, void* buf, size_t n, int flags) {
+      .WillRepeatedly([&](os_fd_t fd, void* buf, size_t n, int flags) {
         const Api::SysCallSizeResult x = os_sys_calls_actual_.recv(fd, buf, n, flags);
         if (partial_writed) {
           return Api::SysCallSizeResult{-1, 0};
         }
         return x;
-      }));
+      });
   EXPECT_CALL(os_sys_calls, connect(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t sockfd, const sockaddr* addr, socklen_t addrlen) {
+      .WillRepeatedly([this](os_fd_t sockfd, const sockaddr* addr, socklen_t addrlen) {
         return os_sys_calls_actual_.connect(sockfd, addr, addrlen);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, writev(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t fd, const iovec* iov, int iovcnt) {
+      .WillRepeatedly([this](os_fd_t fd, const iovec* iov, int iovcnt) {
         return os_sys_calls_actual_.writev(fd, iov, iovcnt);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, send(_, _, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t socket, void* buffer, size_t length, int flags) {
+      .WillRepeatedly([this](os_fd_t socket, void* buffer, size_t length, int flags) {
         return os_sys_calls_actual_.send(socket, buffer, length, flags);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, getsockopt_(_, _, _, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
+      .WillRepeatedly(
           [this](os_fd_t sockfd, int level, int optname, void* optval, socklen_t* optlen) -> int {
             return os_sys_calls_actual_.getsockopt(sockfd, level, optname, optval, optlen)
                 .return_value_;
-          }));
+          });
   EXPECT_CALL(os_sys_calls, getsockname(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
+      .WillRepeatedly(
           [this](os_fd_t sockfd, sockaddr* name, socklen_t* namelen) -> Api::SysCallIntResult {
             return os_sys_calls_actual_.getsockname(sockfd, name, namelen);
-          }));
+          });
   EXPECT_CALL(os_sys_calls, shutdown(_, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
-          [this](os_fd_t sockfd, int how) { return os_sys_calls_actual_.shutdown(sockfd, how); }));
-  EXPECT_CALL(os_sys_calls, close(_)).Times(AnyNumber()).WillRepeatedly(Invoke([this](os_fd_t fd) {
+      .WillRepeatedly(
+          [this](os_fd_t sockfd, int how) { return os_sys_calls_actual_.shutdown(sockfd, how); });
+  EXPECT_CALL(os_sys_calls, close(_)).Times(AnyNumber()).WillRepeatedly([this](os_fd_t fd) {
     return os_sys_calls_actual_.close(fd);
-  }));
+  });
   EXPECT_CALL(os_sys_calls, accept(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
+      .WillRepeatedly(
           [this](os_fd_t sockfd, sockaddr* addr, socklen_t* addrlen) -> Api::SysCallSocketResult {
             return os_sys_calls_actual_.accept(sockfd, addr, addrlen);
-          }));
+          });
   EXPECT_CALL(os_sys_calls, supportsGetifaddrs())
       .Times(AnyNumber())
-      .WillRepeatedly(
-          Invoke([this]() -> bool { return os_sys_calls_actual_.supportsGetifaddrs(); }));
+      .WillRepeatedly([this]() -> bool { return os_sys_calls_actual_.supportsGetifaddrs(); });
   EXPECT_CALL(os_sys_calls, getifaddrs(_))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](Api::InterfaceAddressVector& vector) -> Api::SysCallIntResult {
+      .WillRepeatedly([this](Api::InterfaceAddressVector& vector) -> Api::SysCallIntResult {
         return os_sys_calls_actual_.getifaddrs(vector);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, socketTcpInfo(_, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t sockfd, Api::EnvoyTcpInfo* tcp_info) {
+      .WillRepeatedly([this](os_fd_t sockfd, Api::EnvoyTcpInfo* tcp_info) {
         return os_sys_calls_actual_.socketTcpInfo(sockfd, tcp_info);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, setsockopt_(_, SOL_SOCKET, SO_LINGER, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t sockfd, int level, int optname, const void* optval,
-                                    socklen_t optlen) -> int {
+      .WillRepeatedly([this](os_fd_t sockfd, int level, int optname, const void* optval,
+                             socklen_t optlen) -> int {
         return os_sys_calls_actual_.setsockopt(sockfd, level, optname, optval, optlen)
             .return_value_;
-      }));
+      });
   connect(false);
   write(buffer, 17);
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
@@ -1245,91 +1248,90 @@ TEST_P(ProxyProtocolTest, V2Fragmented5Error) {
 #ifdef WIN32
   EXPECT_CALL(os_sys_calls, readv(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([&](os_fd_t fd, const iovec* iov, int num_iov) {
+      .WillRepeatedly([&](os_fd_t fd, const iovec* iov, int num_iov) {
         if (partial_write) {
           return Api::SysCallSizeResult{-1, 0};
         }
         const Api::SysCallSizeResult x = os_sys_calls_actual_.readv(fd, iov, num_iov);
         return x;
-      }));
+      });
 #else
   EXPECT_CALL(os_sys_calls, readv(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t fd, const iovec* iov, int iovcnt) {
+      .WillRepeatedly([this](os_fd_t fd, const iovec* iov, int iovcnt) {
         return os_sys_calls_actual_.readv(fd, iov, iovcnt);
-      }));
+      });
 #endif
   EXPECT_CALL(os_sys_calls, recv(_, _, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([&](os_fd_t fd, void* buf, size_t n, int flags) {
+      .WillRepeatedly([&](os_fd_t fd, void* buf, size_t n, int flags) {
         const Api::SysCallSizeResult x = os_sys_calls_actual_.recv(fd, buf, n, flags);
         if (partial_write) {
           return Api::SysCallSizeResult{-1, 0};
         }
         return x;
-      }));
+      });
   EXPECT_CALL(os_sys_calls, connect(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t sockfd, const sockaddr* addr, socklen_t addrlen) {
+      .WillRepeatedly([this](os_fd_t sockfd, const sockaddr* addr, socklen_t addrlen) {
         return os_sys_calls_actual_.connect(sockfd, addr, addrlen);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, writev(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t fd, const iovec* iov, int iovcnt) {
+      .WillRepeatedly([this](os_fd_t fd, const iovec* iov, int iovcnt) {
         return os_sys_calls_actual_.writev(fd, iov, iovcnt);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, send(_, _, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t socket, void* buffer, size_t length, int flags) {
+      .WillRepeatedly([this](os_fd_t socket, void* buffer, size_t length, int flags) {
         return os_sys_calls_actual_.send(socket, buffer, length, flags);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, getsockopt_(_, _, _, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
+      .WillRepeatedly(
           [this](os_fd_t sockfd, int level, int optname, void* optval, socklen_t* optlen) -> int {
             return os_sys_calls_actual_.getsockopt(sockfd, level, optname, optval, optlen)
                 .return_value_;
-          }));
+          });
   EXPECT_CALL(os_sys_calls, getsockname(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
+      .WillRepeatedly(
           [this](os_fd_t sockfd, sockaddr* name, socklen_t* namelen) -> Api::SysCallIntResult {
             return os_sys_calls_actual_.getsockname(sockfd, name, namelen);
-          }));
+          });
   EXPECT_CALL(os_sys_calls, shutdown(_, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
-          [this](os_fd_t sockfd, int how) { return os_sys_calls_actual_.shutdown(sockfd, how); }));
-  EXPECT_CALL(os_sys_calls, close(_)).Times(AnyNumber()).WillRepeatedly(Invoke([this](os_fd_t fd) {
+      .WillRepeatedly(
+          [this](os_fd_t sockfd, int how) { return os_sys_calls_actual_.shutdown(sockfd, how); });
+  EXPECT_CALL(os_sys_calls, close(_)).Times(AnyNumber()).WillRepeatedly([this](os_fd_t fd) {
     return os_sys_calls_actual_.close(fd);
-  }));
+  });
   EXPECT_CALL(os_sys_calls, accept(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
+      .WillRepeatedly(
           [this](os_fd_t sockfd, sockaddr* addr, socklen_t* addrlen) -> Api::SysCallSocketResult {
             return os_sys_calls_actual_.accept(sockfd, addr, addrlen);
-          }));
+          });
   EXPECT_CALL(os_sys_calls, supportsGetifaddrs())
       .Times(AnyNumber())
-      .WillRepeatedly(
-          Invoke([this]() -> bool { return os_sys_calls_actual_.supportsGetifaddrs(); }));
+      .WillRepeatedly([this]() -> bool { return os_sys_calls_actual_.supportsGetifaddrs(); });
   EXPECT_CALL(os_sys_calls, getifaddrs(_))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](Api::InterfaceAddressVector& vector) -> Api::SysCallIntResult {
+      .WillRepeatedly([this](Api::InterfaceAddressVector& vector) -> Api::SysCallIntResult {
         return os_sys_calls_actual_.getifaddrs(vector);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, socketTcpInfo(_, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t sockfd, Api::EnvoyTcpInfo* tcp_info) {
+      .WillRepeatedly([this](os_fd_t sockfd, Api::EnvoyTcpInfo* tcp_info) {
         return os_sys_calls_actual_.socketTcpInfo(sockfd, tcp_info);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, setsockopt_(_, SOL_SOCKET, SO_LINGER, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t sockfd, int level, int optname, const void* optval,
-                                    socklen_t optlen) -> int {
+      .WillRepeatedly([this](os_fd_t sockfd, int level, int optname, const void* optval,
+                             socklen_t optlen) -> int {
         return os_sys_calls_actual_.setsockopt(sockfd, level, optname, optval, optlen)
             .return_value_;
-      }));
+      });
   connect(false);
   write(buffer, 10);
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
@@ -1523,17 +1525,10 @@ TEST_P(ProxyProtocolTest, V2ParseExtensionsLargeThanInitMaxReadBytes) {
   write(data, sizeof(data));
   expectData("DATA");
 
-  EXPECT_EQ(1, server_connection_->streamInfo().dynamicMetadata().filter_metadata_size());
-  auto metadata = server_connection_->streamInfo().dynamicMetadata().filter_metadata();
-  EXPECT_EQ(1, metadata.size());
-  EXPECT_EQ(1, metadata.count(ProxyProtocol));
-
-  auto fields = metadata.at(ProxyProtocol).fields();
-  EXPECT_EQ(1, fields.size());
-
-  EXPECT_EQ(1, fields.count("PP2 type authority"));
-  auto value_s = fields.at("PP2 type authority").string_value();
-  EXPECT_EQ(tlv_data, value_s);
+  EXPECT_THAT(
+      server_connection_->streamInfo().dynamicMetadata().filter_metadata(),
+      UnorderedElementsAre(Pair(ProxyProtocol, HasStructFields(UnorderedElementsAre(IsStructString(
+                                                   "PP2 type authority", tlv_data))))));
 
   disconnect();
   EXPECT_EQ(stats_store_.counter("proxy_proto.versions.v2.found").value(), 1);
@@ -1564,18 +1559,12 @@ TEST_P(ProxyProtocolTest, V2ExtractTlvOfInterestAndEmitWithSpecifiedMetadataName
   write(data, sizeof(data));
   expectData("DATA");
 
-  EXPECT_EQ(1, server_connection_->streamInfo().dynamicMetadata().filter_metadata_size());
-
-  auto metadata = server_connection_->streamInfo().dynamicMetadata().filter_metadata();
-  EXPECT_EQ(1, metadata.size());
-  EXPECT_EQ(1, metadata.count("We need a different metadata namespace"));
-
-  auto fields = metadata.at("We need a different metadata namespace").fields();
-  EXPECT_EQ(1, fields.size());
-  EXPECT_EQ(1, fields.count("PP2 type authority"));
-
-  auto value_s = fields.at("PP2 type authority").string_value();
-  ASSERT_THAT(value_s, ElementsAre(0x66, 0x6f, 0x6f, 0x2e, 0x63, 0x6f, 0x6d));
+  EXPECT_THAT(
+      server_connection_->streamInfo().dynamicMetadata().filter_metadata(),
+      UnorderedElementsAre(Pair(
+          "We need a different metadata namespace",
+          HasStructFields(UnorderedElementsAre(IsStructString(
+              "PP2 type authority", ElementsAre(0x66, 0x6f, 0x6f, 0x2e, 0x63, 0x6f, 0x6d)))))));
   disconnect();
   EXPECT_EQ(stats_store_.counter("proxy_proto.versions.v2.found").value(), 1);
 }
@@ -1620,28 +1609,86 @@ TEST_P(ProxyProtocolTest, V2ExtractMultipleTlvsOfInterestAndSanitiseNonUtf8) {
   write(data, sizeof(data));
   expectData("DATA");
 
-  EXPECT_EQ(1, server_connection_->streamInfo().dynamicMetadata().filter_metadata_size());
-  EXPECT_EQ(1, server_connection_->streamInfo().dynamicMetadata().typed_filter_metadata_size());
-
-  auto metadata = server_connection_->streamInfo().dynamicMetadata().filter_metadata();
-  EXPECT_EQ(1, metadata.size());
-  EXPECT_EQ(1, metadata.count(ProxyProtocol));
-
-  auto fields = metadata.at(ProxyProtocol).fields();
-  EXPECT_EQ(2, fields.size());
-  EXPECT_EQ(1, fields.count("PP2 type authority"));
-  EXPECT_EQ(1, fields.count("PP2 vpc id"));
-
   const char replacement = 0x21;
-  auto value_type_authority = fields.at("PP2 type authority").string_value();
   // Non utf8 characters have been replaced with `0x21` (`!` character).
-  ASSERT_THAT(value_type_authority,
-              ElementsAre(0x66, replacement, 0x6f, 0x2e, 0x63, 0x6f, replacement));
+  EXPECT_THAT(
+      server_connection_->streamInfo().dynamicMetadata().filter_metadata(),
+      UnorderedElementsAre(Pair(
+          ProxyProtocol,
+          HasStructFields(UnorderedElementsAre(
+              IsStructString("PP2 type authority",
+                             ElementsAre(0x66, replacement, 0x6f, 0x2e, 0x63, 0x6f, replacement)),
+              IsStructString("PP2 vpc id",
+                             ElementsAre(0x01, 0x76, 0x70, 0x63, 0x2d, 0x30, replacement, 0x35,
+                                         0x74, 0x65, 0x73, 0x74, 0x32, 0x66, 0x61, 0x36, 0x63, 0x36,
+                                         0x33, 0x68, replacement, 0x37)))))));
+  disconnect();
+  EXPECT_EQ(stats_store_.counter("proxy_proto.versions.v2.found").value(), 1);
+}
 
-  auto value_vpc_id = fields.at("PP2 vpc id").string_value();
-  ASSERT_THAT(value_vpc_id,
-              ElementsAre(0x01, 0x76, 0x70, 0x63, 0x2d, 0x30, replacement, 0x35, 0x74, 0x65, 0x73,
-                          0x74, 0x32, 0x66, 0x61, 0x36, 0x63, 0x36, 0x33, 0x68, replacement, 0x37));
+TEST_P(ProxyProtocolTest, V2ExtractMultipleTlvsOfInterestAndEncodeAsBase64) {
+  // A well-formed ipv4/tcp with a pair of TLV extensions is accepted.
+  constexpr uint8_t buffer[] = {0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49,
+                                0x54, 0x0a, 0x21, 0x11, 0x00, 0x39, 0x01, 0x02, 0x03, 0x04,
+                                0x00, 0x01, 0x01, 0x02, 0x03, 0x05, 0x00, 0x02};
+  // A TLV of type 0x00 with size of 4 (1 byte is value).
+  constexpr uint8_t tlv1[] = {0x00, 0x00, 0x01, 0xff};
+  // A TLV of type 0x02 with size of 10 bytes (7 bytes are value). Second and last bytes in the
+  // value are non utf8 characters.
+  constexpr uint8_t tlv_type_authority[] = {0x02, 0x00, 0x07, 0x66, 0xfe,
+                                            0x6f, 0x2e, 0x63, 0x6f, 0xc1};
+  // A TLV of type 0x0f with size of 6 bytes (3 bytes are value).
+  constexpr uint8_t tlv3[] = {0x0f, 0x00, 0x03, 0xf0, 0x00, 0x0f};
+  // A TLV of type 0xea with size of 25 bytes (22 bytes are value). 7th and 21st bytes are non utf8
+  // characters.
+  constexpr uint8_t tlv_vpc_id[] = {0xea, 0x00, 0x16, 0x01, 0x76, 0x70, 0x63, 0x2d, 0x30,
+                                    0xc0, 0x35, 0x74, 0x65, 0x73, 0x74, 0x32, 0x66, 0x61,
+                                    0x36, 0x63, 0x36, 0x33, 0x68, 0xf9, 0x37};
+  constexpr uint8_t data[] = {'D', 'A', 'T', 'A'};
+
+  envoy::extensions::filters::listener::proxy_protocol::v3::ProxyProtocol proto_config;
+  auto rule_type_authority = proto_config.add_rules();
+  rule_type_authority->set_tlv_type(0x02);
+  rule_type_authority->mutable_on_tlv_present()->set_key("PP2 type authority");
+  rule_type_authority->mutable_on_tlv_present()->set_value_string_encoding(
+      envoy::extensions::filters::listener::proxy_protocol::v3::ProxyProtocol::KeyValuePair::
+          BASE64);
+
+  auto rule_vpc_id = proto_config.add_rules();
+  rule_vpc_id->set_tlv_type(0xea);
+  rule_vpc_id->mutable_on_tlv_present()->set_key("PP2 vpc id");
+  rule_vpc_id->mutable_on_tlv_present()->set_value_string_encoding(
+      envoy::extensions::filters::listener::proxy_protocol::v3::ProxyProtocol::KeyValuePair::
+          BASE64);
+
+  // A rule with default (SANITIZED_UTF8) encoding for comparison: the value will be sanitized
+  // to a valid UTF-8 string.
+  auto rule_tlv1 = proto_config.add_rules();
+  rule_tlv1->set_tlv_type(0x00);
+  rule_tlv1->mutable_on_tlv_present()->set_key("PP2 tlv1");
+
+  connect(true, &proto_config);
+  write(buffer, sizeof(buffer));
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+
+  write(tlv1, sizeof(tlv1));
+  write(tlv_type_authority, sizeof(tlv_type_authority));
+  write(tlv3, sizeof(tlv3));
+  write(tlv_vpc_id, sizeof(tlv_vpc_id));
+  write(data, sizeof(data));
+  expectData("DATA");
+
+  EXPECT_THAT(
+      server_connection_->streamInfo().dynamicMetadata().filter_metadata(),
+      UnorderedElementsAre(
+          Pair(ProxyProtocol,
+               HasStructFields(UnorderedElementsAre(
+                   // The raw TLV values (including the non utf8 characters) are encoded as base64.
+                   IsStructString("PP2 type authority", "Zv5vLmNvwQ=="),
+                   IsStructString("PP2 vpc id", "AXZwYy0wwDV0ZXN0MmZhNmM2M2j5Nw=="),
+                   // The default encoding sanitizes the value to a valid UTF-8 string: the non utf8
+                   // byte 0xff is replaced with the `!` character.
+                   IsStructString("PP2 tlv1", "!"))))));
   disconnect();
   EXPECT_EQ(stats_store_.counter("proxy_proto.versions.v2.found").value(), 1);
 }
@@ -1687,37 +1734,26 @@ TEST_P(ProxyProtocolTest, V2ExtractMultipleTlvsOfInterestAndEmitTypedAndUntypedM
   EXPECT_EQ(1, server_connection_->streamInfo().dynamicMetadata().filter_metadata_size());
 
   auto typed_metadata = server_connection_->streamInfo().dynamicMetadata().typed_filter_metadata();
-  EXPECT_EQ(1, typed_metadata.size());
-  EXPECT_EQ(1, typed_metadata.count(ProxyProtocol));
+  EXPECT_THAT(typed_metadata, UnorderedElementsAre(Key(ProxyProtocol)));
   envoy::data::core::v3::TlvsMetadata tlvs_metadata;
-  auto status = MessageUtil::unpackTo(typed_metadata[ProxyProtocol], tlvs_metadata);
-  EXPECT_EQ(absl::OkStatus(), status);
-  EXPECT_EQ(2, tlvs_metadata.typed_metadata().size());
+  ASSERT_OK(MessageUtil::unpackTo(typed_metadata[ProxyProtocol], tlvs_metadata));
+  ASSERT_THAT(tlvs_metadata.typed_metadata(),
+              UnorderedElementsAre(
+                  Pair("PP2 type authority", ElementsAre(0x66, 0x6f, 0x6f, 0x2e, 0x63, 0x6f, 0x6d)),
+                  Pair("PP2 vpc id", ElementsAre(0x01, 0x76, 0x70, 0x63, 0x2d, 0x30, 0x32, 0x35,
+                                                 0x74, 0x65, 0x73, 0x74, 0x32, 0x66, 0x61, 0x36,
+                                                 0x63, 0x36, 0x33, 0x68, 0x61, 0x37))));
 
-  auto value_type_authority = (tlvs_metadata.typed_metadata()).at("PP2 type authority");
-  ASSERT_THAT(value_type_authority, ElementsAre(0x66, 0x6f, 0x6f, 0x2e, 0x63, 0x6f, 0x6d));
-
-  auto value_type_vpc_id = (tlvs_metadata.typed_metadata()).at("PP2 vpc id");
-  ASSERT_THAT(value_type_vpc_id,
-              ElementsAre(0x01, 0x76, 0x70, 0x63, 0x2d, 0x30, 0x32, 0x35, 0x74, 0x65, 0x73, 0x74,
-                          0x32, 0x66, 0x61, 0x36, 0x63, 0x36, 0x33, 0x68, 0x61, 0x37));
-
-  auto metadata = server_connection_->streamInfo().dynamicMetadata().filter_metadata();
-  EXPECT_EQ(1, metadata.size());
-  EXPECT_EQ(1, metadata.count(ProxyProtocol));
-
-  auto fields = metadata.at(ProxyProtocol).fields();
-  EXPECT_EQ(2, fields.size());
-  EXPECT_EQ(1, fields.count("PP2 type authority"));
-  EXPECT_EQ(1, fields.count("PP2 vpc id"));
-
-  value_type_authority = fields.at("PP2 type authority").string_value();
-  ASSERT_THAT(value_type_authority, ElementsAre(0x66, 0x6f, 0x6f, 0x2e, 0x63, 0x6f, 0x6d));
-
-  value_type_vpc_id = fields.at("PP2 vpc id").string_value();
-  ASSERT_THAT(value_type_vpc_id,
-              ElementsAre(0x01, 0x76, 0x70, 0x63, 0x2d, 0x30, 0x32, 0x35, 0x74, 0x65, 0x73, 0x74,
-                          0x32, 0x66, 0x61, 0x36, 0x63, 0x36, 0x33, 0x68, 0x61, 0x37));
+  EXPECT_THAT(server_connection_->streamInfo().dynamicMetadata().filter_metadata(),
+              UnorderedElementsAre(Pair(
+                  ProxyProtocol,
+                  HasStructFields(UnorderedElementsAre(
+                      IsStructString("PP2 type authority",
+                                     ElementsAre(0x66, 0x6f, 0x6f, 0x2e, 0x63, 0x6f, 0x6d)),
+                      IsStructString("PP2 vpc id",
+                                     ElementsAre(0x01, 0x76, 0x70, 0x63, 0x2d, 0x30, 0x32, 0x35,
+                                                 0x74, 0x65, 0x73, 0x74, 0x32, 0x66, 0x61, 0x36,
+                                                 0x63, 0x36, 0x33, 0x68, 0x61, 0x37)))))));
   disconnect();
   EXPECT_EQ(stats_store_.counter("proxy_proto.versions.v2.found").value(), 1);
 }
@@ -1765,42 +1801,31 @@ TEST_P(ProxyProtocolTest,
 
   EXPECT_EQ(1, server_connection_->streamInfo().dynamicMetadata().filter_metadata_size());
 
-  auto metadata = server_connection_->streamInfo().dynamicMetadata().filter_metadata();
-  EXPECT_EQ(1, metadata.size());
-  EXPECT_EQ(1, metadata.count(ProxyProtocol));
-
-  auto fields = metadata.at(ProxyProtocol).fields();
-  EXPECT_EQ(2, fields.size());
-  EXPECT_EQ(1, fields.count("PP2 type authority"));
-  EXPECT_EQ(1, fields.count("PP2 vpc id"));
-
   const char replacement = 0x21;
-  auto value_type_authority = fields.at("PP2 type authority").string_value();
   // Non utf8 characters have been replaced with `0x21` (`!` character).
-  ASSERT_THAT(value_type_authority,
-              ElementsAre(0x66, replacement, 0x6f, 0x2e, 0x63, 0x6f, replacement));
-
-  auto value_type_vpc_id = fields.at("PP2 vpc id").string_value();
-  ASSERT_THAT(value_type_vpc_id,
-              ElementsAre(0x01, 0x76, 0x70, 0x63, 0x2d, 0x30, replacement, 0x35, 0x74, 0x65, 0x73,
-                          0x74, 0x32, 0x66, 0x61, 0x36, 0x63, 0x36, 0x33, 0x68, replacement, 0x37));
+  EXPECT_THAT(
+      server_connection_->streamInfo().dynamicMetadata().filter_metadata(),
+      UnorderedElementsAre(Pair(
+          ProxyProtocol,
+          HasStructFields(UnorderedElementsAre(
+              IsStructString("PP2 type authority",
+                             ElementsAre(0x66, replacement, 0x6f, 0x2e, 0x63, 0x6f, replacement)),
+              IsStructString("PP2 vpc id",
+                             ElementsAre(0x01, 0x76, 0x70, 0x63, 0x2d, 0x30, replacement, 0x35,
+                                         0x74, 0x65, 0x73, 0x74, 0x32, 0x66, 0x61, 0x36, 0x63, 0x36,
+                                         0x33, 0x68, replacement, 0x37)))))));
 
   auto typed_metadata = server_connection_->streamInfo().dynamicMetadata().typed_filter_metadata();
-  EXPECT_EQ(1, typed_metadata.size());
-  EXPECT_EQ(1, typed_metadata.count(ProxyProtocol));
+  EXPECT_THAT(typed_metadata, UnorderedElementsAre(Key(ProxyProtocol)));
 
   envoy::data::core::v3::TlvsMetadata tlvs_metadata;
-  auto status = MessageUtil::unpackTo(typed_metadata[ProxyProtocol], tlvs_metadata);
-  EXPECT_EQ(absl::OkStatus(), status);
-  EXPECT_EQ(2, tlvs_metadata.typed_metadata().size());
-
-  value_type_authority = (tlvs_metadata.typed_metadata()).at("PP2 type authority");
-  ASSERT_THAT(value_type_authority, ElementsAre(0x66, 0xfe, 0x6f, 0x2e, 0x63, 0x6f, 0xc1));
-
-  value_type_vpc_id = (tlvs_metadata.typed_metadata()).at("PP2 vpc id");
-  ASSERT_THAT(value_type_vpc_id,
-              ElementsAre(0x01, 0x76, 0x70, 0x63, 0x2d, 0x30, 0xc0, 0x35, 0x74, 0x65, 0x73, 0x74,
-                          0x32, 0x66, 0x61, 0x36, 0x63, 0x36, 0x33, 0x68, 0xf9, 0x37));
+  ASSERT_OK(MessageUtil::unpackTo(typed_metadata[ProxyProtocol], tlvs_metadata));
+  ASSERT_THAT(tlvs_metadata.typed_metadata(),
+              UnorderedElementsAre(
+                  Pair("PP2 type authority", ElementsAre(0x66, 0xfe, 0x6f, 0x2e, 0x63, 0x6f, 0xc1)),
+                  Pair("PP2 vpc id", ElementsAre(0x01, 0x76, 0x70, 0x63, 0x2d, 0x30, 0xc0, 0x35,
+                                                 0x74, 0x65, 0x73, 0x74, 0x32, 0x66, 0x61, 0x36,
+                                                 0x63, 0x36, 0x33, 0x68, 0xf9, 0x37))));
 
   disconnect();
   EXPECT_EQ(stats_store_.counter("proxy_proto.versions.v2.found").value(), 1);
@@ -1841,16 +1866,11 @@ TEST_P(ProxyProtocolTest, V2WillNotOverwriteTLV) {
 
   EXPECT_EQ(1, server_connection_->streamInfo().dynamicMetadata().filter_metadata_size());
 
-  auto metadata = server_connection_->streamInfo().dynamicMetadata().filter_metadata();
-  EXPECT_EQ(1, metadata.size());
-  EXPECT_EQ(1, metadata.count(ProxyProtocol));
-
-  auto fields = metadata.at(ProxyProtocol).fields();
-  EXPECT_EQ(1, fields.size());
-  EXPECT_EQ(1, fields.count("PP2 type authority"));
-
-  auto value_type_authority = fields.at("PP2 type authority").string_value();
-  ASSERT_THAT(value_type_authority, ElementsAre(0x66, 0x6f, 0x6f, 0x2e, 0x63, 0x6f, 0x6d));
+  EXPECT_THAT(server_connection_->streamInfo().dynamicMetadata().filter_metadata(),
+              UnorderedElementsAre(
+                  Pair(ProxyProtocol, HasStructFields(UnorderedElementsAre(IsStructString(
+                                          "PP2 type authority", ElementsAre(0x66, 0x6f, 0x6f, 0x2e,
+                                                                            0x63, 0x6f, 0x6d)))))));
 
   disconnect();
   EXPECT_EQ(stats_store_.counter("proxy_proto.versions.v2.found").value(), 1);
@@ -2097,6 +2117,77 @@ TEST_P(ProxyProtocolTest, V2ExtractTLVToFilterStateAsStringAccessor) {
   EXPECT_EQ(stats_store_.counter("proxy_proto.versions.v2.found").value(), 1);
 }
 
+TEST_P(ProxyProtocolTest, V2ExtractTLVToFilterStateWithBase64Encoding) {
+  constexpr uint8_t buffer[] = {0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49,
+                                0x54, 0x0a, 0x21, 0x11, 0x00, 0x27, 0x01, 0x02, 0x03, 0x04,
+                                0x00, 0x01, 0x01, 0x02, 0x03, 0x05, 0x00, 0x02};
+  constexpr uint8_t tlv1[] = {0x0, 0x0, 0x1, 0xff};
+  constexpr uint8_t tlv_type_authority[] = {0x02, 0x00, 0x07, 0x66, 0x6f,
+                                            0x6f, 0x2e, 0x63, 0x6f, 0x6d};
+  constexpr uint8_t tlv_vpce[] = {0xea, 0x00, 0x0a, 0x21, 0x76, 0x70, 0x63,
+                                  0x65, 0x2d, 0x30, 0x78, 0x78, 0x78};
+  constexpr uint8_t data[] = {'D', 'A', 'T', 'A'};
+
+  envoy::extensions::filters::listener::proxy_protocol::v3::ProxyProtocol proto_config;
+  proto_config.set_tlv_location(
+      envoy::extensions::filters::listener::proxy_protocol::v3::ProxyProtocol::FILTER_STATE);
+  auto rule1 = proto_config.add_rules();
+  rule1->set_tlv_type(0x02);
+  rule1->mutable_on_tlv_present()->set_key("PP2 type authority");
+  rule1->mutable_on_tlv_present()->set_value_string_encoding(
+      envoy::extensions::filters::listener::proxy_protocol::v3::ProxyProtocol::KeyValuePair::
+          BASE64);
+  auto rule2 = proto_config.add_rules();
+  rule2->set_tlv_type(0xea);
+  rule2->mutable_on_tlv_present()->set_key("aws_vpce_id");
+  rule2->mutable_on_tlv_present()->set_value_string_encoding(
+      envoy::extensions::filters::listener::proxy_protocol::v3::ProxyProtocol::KeyValuePair::
+          BASE64);
+  // A rule with default (SANITIZED_UTF8) encoding for comparison: the value will be sanitized
+  // to a valid UTF-8 string.
+  auto rule3 = proto_config.add_rules();
+  rule3->set_tlv_type(0x00);
+  rule3->mutable_on_tlv_present()->set_key("PP2 tlv1");
+  rule3->mutable_on_tlv_present()->set_value_string_encoding(
+      envoy::extensions::filters::listener::proxy_protocol::v3::ProxyProtocol::KeyValuePair::
+          SANITIZED_UTF8);
+
+  connect(true, &proto_config);
+  write(buffer, sizeof(buffer));
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+
+  write(tlv1, sizeof(tlv1));
+  write(tlv_type_authority, sizeof(tlv_type_authority));
+  write(tlv_vpce, sizeof(tlv_vpce));
+  write(data, sizeof(data));
+  expectData("DATA");
+
+  auto& filter_state = server_connection_->streamInfo().filterState();
+
+  constexpr absl::string_view kFilterStateKey = "envoy.network.proxy_protocol.tlv";
+  EXPECT_TRUE(filter_state->hasDataWithName(kFilterStateKey));
+  const auto* tlv_obj = filter_state->getDataReadOnlyGeneric(kFilterStateKey);
+  ASSERT_NE(nullptr, tlv_obj);
+
+  // The raw TLV values are encoded as base64.
+  auto field1 = tlv_obj->getField("PP2 type authority");
+  ASSERT_TRUE(absl::holds_alternative<absl::string_view>(field1));
+  EXPECT_EQ("Zm9vLmNvbQ==", absl::get<absl::string_view>(field1));
+
+  auto field2 = tlv_obj->getField("aws_vpce_id");
+  ASSERT_TRUE(absl::holds_alternative<absl::string_view>(field2));
+  EXPECT_EQ("IXZwY2UtMHh4eA==", absl::get<absl::string_view>(field2));
+
+  // The default encoding sanitizes the value to a valid UTF-8 string: the non utf8 byte
+  // 0xff is replaced with the `!` character.
+  auto field3 = tlv_obj->getField("PP2 tlv1");
+  ASSERT_TRUE(absl::holds_alternative<absl::string_view>(field3));
+  EXPECT_EQ("!", absl::get<absl::string_view>(field3));
+
+  disconnect();
+  EXPECT_EQ(stats_store_.counter("proxy_proto.versions.v2.found").value(), 1);
+}
+
 TEST_P(ProxyProtocolTest, V2ExtractTLVToFilterStateDefaultBehavior) {
   // Test that default behavior (DYNAMIC_METADATA) still works when tlv_location is not set
   constexpr uint8_t buffer[] = {0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49,
@@ -2129,13 +2220,10 @@ TEST_P(ProxyProtocolTest, V2ExtractTLVToFilterStateDefaultBehavior) {
   expectData("DATA");
 
   // Verify dynamic metadata is populated
-  EXPECT_EQ(1, server_connection_->streamInfo().dynamicMetadata().filter_metadata_size());
-  auto metadata = server_connection_->streamInfo().dynamicMetadata().filter_metadata();
-  EXPECT_EQ(1, metadata.count("envoy.filters.listener.proxy_protocol"));
-  auto fields = metadata.at("envoy.filters.listener.proxy_protocol").fields();
-  EXPECT_EQ(2, fields.size());
-  EXPECT_EQ(1, fields.count("PP2 type authority"));
-  EXPECT_EQ(1, fields.count("aws_vpce_id"));
+  EXPECT_THAT(server_connection_->streamInfo().dynamicMetadata().filter_metadata(),
+              UnorderedElementsAre(Pair("envoy.filters.listener.proxy_protocol",
+                                        HasStructFields(UnorderedElementsAre(
+                                            Key("PP2 type authority"), Key("aws_vpce_id"))))));
 
   // Verify filter state is NOT populated with TLV object
   constexpr absl::string_view kFilterStateKey = "envoy.network.proxy_protocol.tlv";
@@ -2172,12 +2260,10 @@ TEST_P(ProxyProtocolTest, V2ExtractTLVToDynamicMetadataExplicit) {
   expectData("DATA");
 
   // Verify dynamic metadata is populated
-  EXPECT_EQ(1, server_connection_->streamInfo().dynamicMetadata().filter_metadata_size());
-  auto metadata = server_connection_->streamInfo().dynamicMetadata().filter_metadata();
-  EXPECT_EQ(1, metadata.count("envoy.filters.listener.proxy_protocol"));
-  auto fields = metadata.at("envoy.filters.listener.proxy_protocol").fields();
-  EXPECT_EQ(1, fields.size());
-  EXPECT_EQ(1, fields.count("PP2 type authority"));
+  EXPECT_THAT(
+      server_connection_->streamInfo().dynamicMetadata().filter_metadata(),
+      UnorderedElementsAre(Pair("envoy.filters.listener.proxy_protocol",
+                                HasStructFields(UnorderedElementsAre(Key("PP2 type authority"))))));
 
   // Verify filter state is NOT populated with TLV object
   constexpr absl::string_view kFilterStateKey = "envoy.network.proxy_protocol.tlv";
@@ -2221,17 +2307,16 @@ TEST_P(ProxyProtocolTest, V2ExtractTLVToFilterStateSerializeMethods) {
   // Test serializeAsProto
   auto proto = tlv_obj->serializeAsProto();
   ASSERT_NE(nullptr, proto);
-  const auto* struct_proto = dynamic_cast<const Protobuf::Struct*>(proto.get());
+  const auto* struct_proto = Envoy::Protobuf::DynamicCastMessage<Protobuf::Struct>(proto.get());
   ASSERT_NE(nullptr, struct_proto);
-  EXPECT_EQ(1, struct_proto->fields().size());
-  EXPECT_EQ(1, struct_proto->fields().count("PP2 type authority"));
-  EXPECT_EQ("foo.com", struct_proto->fields().at("PP2 type authority").string_value());
+  EXPECT_THAT(struct_proto->fields(),
+              UnorderedElementsAre(IsStructString("PP2 type authority", "foo.com")));
 
   // Test serializeAsString
   auto json_str = tlv_obj->serializeAsString();
   ASSERT_TRUE(json_str.has_value());
-  EXPECT_THAT(json_str.value(), testing::HasSubstr("PP2 type authority"));
-  EXPECT_THAT(json_str.value(), testing::HasSubstr("foo.com"));
+  EXPECT_THAT(json_str.value(), HasSubstr("PP2 type authority"));
+  EXPECT_THAT(json_str.value(), HasSubstr("foo.com"));
 
   // Test getField with non-existent field
   auto non_existent = tlv_obj->getField("non_existent");
@@ -2351,7 +2436,7 @@ TEST_P(ProxyProtocolTest, Truncated) {
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 
   EXPECT_CALL(connection_callbacks_, onEvent(Network::ConnectionEvent::LocalClose))
-      .WillOnce(Invoke([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); }));
+      .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
   conn_->close(Network::ConnectionCloseType::NoFlush);
 
   dispatcher_->run(Event::Dispatcher::RunType::Block);
@@ -2363,7 +2448,7 @@ TEST_P(ProxyProtocolTest, Closed) {
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 
   EXPECT_CALL(connection_callbacks_, onEvent(Network::ConnectionEvent::LocalClose))
-      .WillOnce(Invoke([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); }));
+      .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
   conn_->close(Network::ConnectionCloseType::NoFlush);
 
   dispatcher_->run(Event::Dispatcher::RunType::Block);
@@ -2387,81 +2472,80 @@ TEST_P(ProxyProtocolTest, DrainError) {
 
   EXPECT_CALL(os_sys_calls, recv(_, _, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([&](os_fd_t fd, void* buf, size_t n, int flags) {
+      .WillRepeatedly([&](os_fd_t fd, void* buf, size_t n, int flags) {
         if (flags != MSG_PEEK) {
           return Api::SysCallSizeResult{-1, 0};
         } else {
           const Api::SysCallSizeResult x = os_sys_calls_actual_.recv(fd, buf, n, flags);
           return x;
         }
-      }));
+      });
   EXPECT_CALL(os_sys_calls, readv(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t fd, const iovec* iov, int iovcnt) {
+      .WillRepeatedly([this](os_fd_t fd, const iovec* iov, int iovcnt) {
         return os_sys_calls_actual_.readv(fd, iov, iovcnt);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, connect(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t sockfd, const sockaddr* addr, socklen_t addrlen) {
+      .WillRepeatedly([this](os_fd_t sockfd, const sockaddr* addr, socklen_t addrlen) {
         return os_sys_calls_actual_.connect(sockfd, addr, addrlen);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, writev(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t fd, const iovec* iov, int iovcnt) {
+      .WillRepeatedly([this](os_fd_t fd, const iovec* iov, int iovcnt) {
         return os_sys_calls_actual_.writev(fd, iov, iovcnt);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, send(_, _, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t socket, void* buffer, size_t length, int flags) {
+      .WillRepeatedly([this](os_fd_t socket, void* buffer, size_t length, int flags) {
         return os_sys_calls_actual_.send(socket, buffer, length, flags);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, getsockopt_(_, _, _, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
+      .WillRepeatedly(
           [this](os_fd_t sockfd, int level, int optname, void* optval, socklen_t* optlen) -> int {
             return os_sys_calls_actual_.getsockopt(sockfd, level, optname, optval, optlen)
                 .return_value_;
-          }));
+          });
   EXPECT_CALL(os_sys_calls, getsockname(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
+      .WillRepeatedly(
           [this](os_fd_t sockfd, sockaddr* name, socklen_t* namelen) -> Api::SysCallIntResult {
             return os_sys_calls_actual_.getsockname(sockfd, name, namelen);
-          }));
+          });
   EXPECT_CALL(os_sys_calls, shutdown(_, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
-          [this](os_fd_t sockfd, int how) { return os_sys_calls_actual_.shutdown(sockfd, how); }));
-  EXPECT_CALL(os_sys_calls, close(_)).Times(AnyNumber()).WillRepeatedly(Invoke([this](os_fd_t fd) {
+      .WillRepeatedly(
+          [this](os_fd_t sockfd, int how) { return os_sys_calls_actual_.shutdown(sockfd, how); });
+  EXPECT_CALL(os_sys_calls, close(_)).Times(AnyNumber()).WillRepeatedly([this](os_fd_t fd) {
     return os_sys_calls_actual_.close(fd);
-  }));
+  });
   EXPECT_CALL(os_sys_calls, accept(_, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke(
+      .WillRepeatedly(
           [this](os_fd_t sockfd, sockaddr* addr, socklen_t* addrlen) -> Api::SysCallSocketResult {
             return os_sys_calls_actual_.accept(sockfd, addr, addrlen);
-          }));
+          });
   EXPECT_CALL(os_sys_calls, supportsGetifaddrs())
       .Times(AnyNumber())
-      .WillRepeatedly(
-          Invoke([this]() -> bool { return os_sys_calls_actual_.supportsGetifaddrs(); }));
+      .WillRepeatedly([this]() -> bool { return os_sys_calls_actual_.supportsGetifaddrs(); });
   EXPECT_CALL(os_sys_calls, getifaddrs(_))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](Api::InterfaceAddressVector& vector) -> Api::SysCallIntResult {
+      .WillRepeatedly([this](Api::InterfaceAddressVector& vector) -> Api::SysCallIntResult {
         return os_sys_calls_actual_.getifaddrs(vector);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, socketTcpInfo(_, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t sockfd, Api::EnvoyTcpInfo* tcp_info) {
+      .WillRepeatedly([this](os_fd_t sockfd, Api::EnvoyTcpInfo* tcp_info) {
         return os_sys_calls_actual_.socketTcpInfo(sockfd, tcp_info);
-      }));
+      });
   EXPECT_CALL(os_sys_calls, setsockopt_(_, SOL_SOCKET, SO_LINGER, _, _))
       .Times(AnyNumber())
-      .WillRepeatedly(Invoke([this](os_fd_t sockfd, int level, int optname, const void* optval,
-                                    socklen_t optlen) -> int {
+      .WillRepeatedly([this](os_fd_t sockfd, int level, int optname, const void* optval,
+                             socklen_t optlen) -> int {
         return os_sys_calls_actual_.setsockopt(sockfd, level, optname, optval, optlen)
             .return_value_;
-      }));
+      });
 
   connect(false);
   write("PROXY TCP4 1.2.3.4 253.253.253.253 65535 1234\r\nmore data");
@@ -2754,7 +2838,7 @@ public:
         local_dst_address_(Network::Utility::getAddressWithPort(
             *Network::Test::getCanonicalLoopbackAddress(GetParam()),
             socket_->connectionInfoProvider().localAddress()->ip()->port())),
-        connection_handler_(new Server::ConnectionHandlerImpl(*dispatcher_, absl::nullopt)),
+        connection_handler_(new Server::ConnectionHandlerImpl(*dispatcher_, std::nullopt)),
         name_("proxy"), filter_chain_(Network::Test::createEmptyFilterChainWithRawBufferSockets()),
         init_manager_(nullptr),
         listener_info_(std::make_shared<NiceMock<Network::MockListenerInfo>>()) {
@@ -2768,21 +2852,21 @@ public:
     EXPECT_CALL(*static_cast<Network::MockListenSocketFactory*>(socket_factories_[0].get()),
                 getListenSocket(_))
         .WillOnce(Return(socket_));
-    connection_handler_->addListener(absl::nullopt, *this, runtime_, random_);
+    connection_handler_->addListener(std::nullopt, *this, runtime_, random_);
     conn_ = dispatcher_->createClientConnection(
         local_dst_address_, Network::Address::InstanceConstSharedPtr(),
         Network::Test::createRawBufferSocket(), nullptr, nullptr);
     conn_->addConnectionCallbacks(connection_callbacks_);
 
     EXPECT_CALL(factory_, createListenerFilterChain(_))
-        .WillOnce(Invoke([&](Network::ListenerFilterManager& filter_manager) -> bool {
+        .WillOnce([&](Network::ListenerFilterManager& filter_manager) -> bool {
           filter_manager.addAcceptFilter(
               nullptr,
               std::make_unique<Filter>(std::make_shared<Config>(
                   *stats_store_.rootScope(),
                   envoy::extensions::filters::listener::proxy_protocol::v3::ProxyProtocol())));
           return true;
-        }));
+        });
   }
 
   // Network::ListenerConfig
@@ -2834,15 +2918,15 @@ public:
     conn_->connect();
     read_filter_ = std::make_shared<NiceMock<Network::MockReadFilter>>();
     EXPECT_CALL(factory_, createNetworkFilterChain(_, _))
-        .WillOnce(Invoke([&](Network::Connection& connection,
-                             const Envoy::Filter::NetworkFilterFactoriesList&) -> bool {
+        .WillOnce([&](Network::Connection& connection,
+                      const Envoy::Filter::NetworkFilterFactoriesList&) -> bool {
           server_connection_ = &connection;
           connection.addConnectionCallbacks(server_callbacks_);
           connection.addReadFilter(read_filter_);
           return true;
-        }));
+        });
     EXPECT_CALL(connection_callbacks_, onEvent(Network::ConnectionEvent::Connected))
-        .WillOnce(Invoke([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); }));
+        .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
     dispatcher_->run(Event::Dispatcher::RunType::Block);
   }
 
@@ -2854,12 +2938,12 @@ public:
   void expectData(std::string expected) {
     EXPECT_CALL(*read_filter_, onNewConnection());
     EXPECT_CALL(*read_filter_, onData(_, _))
-        .WillOnce(Invoke([&](Buffer::Instance& buffer, bool) -> Network::FilterStatus {
+        .WillOnce([&](Buffer::Instance& buffer, bool) -> Network::FilterStatus {
           EXPECT_EQ(buffer.toString(), expected);
           buffer.drain(expected.length());
           dispatcher_->exit();
           return Network::FilterStatus::Continue;
-        }));
+        });
 
     dispatcher_->run(Event::Dispatcher::RunType::Block);
   }
@@ -2868,7 +2952,7 @@ public:
     EXPECT_CALL(connection_callbacks_, onEvent(Network::ConnectionEvent::LocalClose));
     conn_->close(Network::ConnectionCloseType::NoFlush);
     EXPECT_CALL(server_callbacks_, onEvent(Network::ConnectionEvent::RemoteClose))
-        .WillOnce(Invoke([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); }));
+        .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
 
     dispatcher_->run(Event::Dispatcher::RunType::Block);
   }
@@ -2962,14 +3046,55 @@ TEST(ProxyProtocolConfigFactoryTest, TestCreateFactory) {
   Network::MockListenerFilterManager manager;
   Network::ListenerFilterPtr added_filter;
   EXPECT_CALL(manager, addAcceptFilter_(_, _))
-      .WillOnce(Invoke([&added_filter](const Network::ListenerFilterMatcherSharedPtr&,
-                                       Network::ListenerFilterPtr& filter) {
+      .WillOnce([&added_filter](const Network::ListenerFilterMatcherSharedPtr&,
+                                Network::ListenerFilterPtr& filter) {
         added_filter = std::move(filter);
-      }));
+      });
   cb(manager);
 
   // Make sure we actually create the correct type!
   EXPECT_NE(dynamic_cast<ProxyProtocol::Filter*>(added_filter.get()), nullptr);
+}
+
+// The stats carry the stat prefix and the proxy protocol version as explicit tags, and the
+// tag-extracted name drops both segments.
+TEST(ConfigTest, StatsAreTagged) {
+  // The tags of a stat as (name, value) pairs.
+  const auto tags_of = [](const Stats::Metric& metric) {
+    std::vector<std::pair<std::string, std::string>> tags;
+    for (const Stats::Tag& tag : metric.tags()) {
+      tags.emplace_back(tag.name_, tag.value_);
+    }
+    return tags;
+  };
+
+  Stats::TestUtil::TestStore stats_store;
+  const ProxyProtocolStats stats =
+      ProxyProtocolStats::create(*stats_store.rootScope(), "test_stat_prefix");
+  EXPECT_EQ("downstream_cx_proxy_proto_error",
+            stats.legacy_.downstream_cx_proxy_proto_error_.name());
+  EXPECT_TRUE(stats.legacy_.downstream_cx_proxy_proto_error_.tags().empty());
+  EXPECT_EQ("proxy_proto.test_stat_prefix.not_found_allowed",
+            stats.general_.not_found_allowed_.name());
+  EXPECT_EQ("proxy_proto.not_found_allowed", stats.general_.not_found_allowed_.tagExtractedName());
+  EXPECT_THAT(tags_of(stats.general_.not_found_allowed_),
+              UnorderedElementsAre(Pair("envoy.proxy_protocol_prefix", "test_stat_prefix")));
+  EXPECT_EQ("proxy_proto.test_stat_prefix.versions.v2.error", stats.v2_.error_.name());
+  EXPECT_EQ("proxy_proto.error", stats.v2_.error_.tagExtractedName());
+  EXPECT_THAT(tags_of(stats.v2_.error_),
+              UnorderedElementsAre(Pair("envoy.proxy_protocol_prefix", "test_stat_prefix"),
+                                   Pair("envoy.proxy_protocol_version", "2")));
+
+  // Without a stat prefix only the version is a tag.
+  const ProxyProtocolStats plain_stats = ProxyProtocolStats::create(*stats_store.rootScope(), "");
+  EXPECT_EQ("proxy_proto.not_found_disallowed", plain_stats.general_.not_found_disallowed_.name());
+  EXPECT_EQ("proxy_proto.not_found_disallowed",
+            plain_stats.general_.not_found_disallowed_.tagExtractedName());
+  EXPECT_TRUE(plain_stats.general_.not_found_disallowed_.tags().empty());
+  EXPECT_EQ("proxy_proto.versions.v1.found", plain_stats.v1_.found_.name());
+  EXPECT_EQ("proxy_proto.found", plain_stats.v1_.found_.tagExtractedName());
+  EXPECT_THAT(tags_of(plain_stats.v1_.found_),
+              UnorderedElementsAre(Pair("envoy.proxy_protocol_version", "1")));
 }
 
 } // namespace

@@ -8,6 +8,7 @@
 #include "envoy/registry/registry.h"
 
 #include "source/common/common/fmt.h"
+#include "source/extensions/filters/network/mongo_proxy/bson_impl.h"
 #include "source/extensions/filters/network/mongo_proxy/proxy.h"
 
 namespace Envoy {
@@ -21,7 +22,6 @@ Network::FilterFactoryCb MongoProxyFilterConfigFactory::createFilterFactoryFromP
 
   ASSERT(!proto_config.stat_prefix().empty());
 
-  const std::string stat_prefix = fmt::format("mongo.{}", proto_config.stat_prefix());
   AccessLogSharedPtr access_log;
   if (!proto_config.access_log().empty()) {
     access_log = std::make_shared<AccessLog>(
@@ -40,15 +40,18 @@ Network::FilterFactoryCb MongoProxyFilterConfigFactory::createFilterFactoryFromP
         std::vector<std::string>(proto_config.commands().begin(), proto_config.commands().end());
   }
 
-  auto stats = std::make_shared<MongoStats>(context.scope(), stat_prefix, commands);
+  auto stats = std::make_shared<MongoStats>(context.scope(), proto_config.stat_prefix(), commands);
   const bool emit_dynamic_metadata = proto_config.emit_dynamic_metadata();
-  return [stat_prefix, &context, access_log, fault_config, emit_dynamic_metadata,
-          stats](Network::FilterManager& filter_manager) -> void {
+  const uint32_t max_bson_depth =
+      PROTOBUF_GET_WRAPPED_OR_DEFAULT(proto_config, max_bson_depth, 100);
+
+  return [&context, access_log, fault_config, emit_dynamic_metadata, stats,
+          max_bson_depth](Network::FilterManager& filter_manager) -> void {
     filter_manager.addFilter(std::make_shared<ProdProxyFilter>(
-        stat_prefix, context.scope(), context.serverFactoryContext().runtime(), access_log,
-        fault_config, context.drainDecision(),
+        context.serverFactoryContext().runtime(), access_log, fault_config, context.drainDecision(),
+        context.serverFactoryContext(),
         context.serverFactoryContext().mainThreadDispatcher().timeSource(), emit_dynamic_metadata,
-        stats));
+        stats, max_bson_depth));
   };
 }
 

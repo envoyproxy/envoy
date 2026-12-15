@@ -1,5 +1,7 @@
 #include "test/test_common/environment.h"
 
+#include <sys/stat.h>
+
 #include <fstream>
 #include <iostream>
 #include <regex>
@@ -22,6 +24,10 @@
 #include "source/common/signal/signal_action.h"
 #endif
 
+#ifdef WIN32
+#include <csignal>
+#endif
+
 #ifdef ENVOY_DISABLE_EXCEPTIONS
 #include "source/server/options_impl_base.h"
 #else
@@ -34,6 +40,7 @@
 #include "absl/debugging/symbolize.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/str_replace.h"
 #include "gtest/gtest.h"
 #include "spdlog/spdlog.h"
 
@@ -58,13 +65,14 @@ std::string makeTempDir(std::string basename_template) {
   RELEASE_ASSERT(dirname != nullptr, fmt::format("failed to create tempdir from template: {} {}",
                                                  name_template, errorDetails(errno)));
   TestEnvironment::createPath(dirname);
+  return absl::StrReplaceAll(dirname, {{"\\", "/"}});
 #else
   std::string name_template = "/tmp/" + basename_template;
   char* dirname = ::mkdtemp(&name_template[0]);
   RELEASE_ASSERT(dirname != nullptr, fmt::format("failed to create tempdir from template: {} {}",
                                                  name_template, errorDetails(errno)));
-#endif
   return {dirname};
+#endif
 }
 
 std::string getOrCreateUnixDomainSocketDirectory() {
@@ -88,12 +96,16 @@ std::string getTemporaryDirectory() {
     return makeTempDir("envoy_test_tmp.XXXXXX");
   }
   TestEnvironment::createPath(temp_dir);
+#ifdef WIN32
+  temp_dir = absl::StrReplaceAll(temp_dir, {{"\\", "/"}});
+#endif
   return temp_dir;
 }
 
 // Allow initializeOptions() to remember CLI args for getOptions().
 int argc_;
 char** argv_;
+std::string main_workspace_;
 
 } // namespace
 
@@ -103,7 +115,7 @@ void TestEnvironment::createPath(const std::string& path) {
   }
   const Filesystem::PathSplitResult parent =
       Filesystem::fileSystemForTest().splitPathFromFilename(path).value();
-  if (parent.file_.length() > 0) {
+  if (!parent.file_.empty()) {
     TestEnvironment::createPath(std::string(parent.directory_));
   }
 #ifndef WIN32
@@ -184,7 +196,7 @@ void TestEnvironment::createSymlink(const std::string& target, const std::string
 #endif
 }
 
-absl::optional<std::string> TestEnvironment::getOptionalEnvVar(const std::string& var) {
+std::optional<std::string> TestEnvironment::getOptionalEnvVar(const std::string& var) {
   const char* path = std::getenv(var.c_str());
   if (path == nullptr) {
     return {};
@@ -202,6 +214,12 @@ void TestEnvironment::initializeTestMain(char* program_name) {
 #ifdef WIN32
   _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 
+  // On Windows, `UCRT` abort() with `_CALL_REPORTFAULT` cleared falls back to ExitProcess(3), which
+  // runs DllMain(DLL_PROCESS_DETACH) and CRT/TLS teardown after killing background threads and can
+  // deadlock multi-threaded death tests (e.g., server_test after InstanceImpl::initialize()).
+  // Terminate immediately with exit code 3 to match POSIX SIGABRT semantics.
+  std::signal(SIGABRT, [](int) { ::TerminateProcess(::GetCurrentProcess(), 3); });
+
   _set_invalid_parameter_handler([](const wchar_t* expression, const wchar_t* function,
                                     const wchar_t* file, unsigned int line,
                                     uintptr_t pReserved) {});
@@ -209,9 +227,26 @@ void TestEnvironment::initializeTestMain(char* program_name) {
   WSADATA wsa_data;
   const WORD version_requested = MAKEWORD(2, 2);
   RELEASE_ASSERT(WSAStartup(version_requested, &wsa_data) == 0, "");
-#endif
 
+  // SymInitialize(), called by absl::InitializeSymbolizer(), fails when the executable path is 256
+  // characters or longer, and absl treats that failure as fatal. Test binaries started from a
+  // runfiles tree (for example by envoy_benchmark_test) can have paths that long, so skip the
+  // symbolizer for them; stack traces then show addresses instead of symbol names.
+  constexpr DWORD kMaxSymbolizerPathLength = 255;
+  std::vector<wchar_t> module_path(32768);
+  const DWORD module_path_length =
+      GetModuleFileNameW(nullptr, module_path.data(), static_cast<DWORD>(module_path.size()));
+  if (module_path_length > kMaxSymbolizerPathLength) {
+    std::cerr << "Not initializing the symbolizer: the executable path is " << module_path_length
+              << " characters long, over the " << kMaxSymbolizerPathLength
+              << " characters SymInitialize() supports. Stack traces will not show symbol names."
+              << std::endl;
+  } else {
+    absl::InitializeSymbolizer(program_name);
+  }
+#else
   absl::InitializeSymbolizer(program_name);
+#endif
 
 #ifdef ENVOY_HANDLE_SIGNALS
   // Enabled by default. Control with "bazel --define=signal_trace=disabled"
@@ -259,7 +294,7 @@ std::vector<spdlog::logger*> TestEnvironment::getSpdLoggersForTest() {
   std::vector<spdlog::logger*> logger_parameters;
   logger_parameters.push_back(&Logger::Registry::loggers()[0].getLogger());
   std::atomic<spdlog::logger*> flogger{nullptr};
-  getFineGrainLogContext().initFineGrainLogger(__FILE__, flogger);
+  getFineGrainLogContext().initFineGrainLogger(__FILE__, "", flogger);
   logger_parameters.push_back(flogger.load(std::memory_order_relaxed));
   return logger_parameters;
 }
@@ -298,18 +333,55 @@ const std::string& TestEnvironment::temporaryDirectory() {
   CONSTRUCT_ON_FIRST_USE(std::string, getTemporaryDirectory());
 }
 
+namespace {
+// Returns the canonical repository name for Envoy's own runfiles. Resolution order:
+// 1. main_workspace_ if set via TestEnvironment::setMainWorkspace()
+// 2. BAZEL_CURRENT_REPOSITORY as expanded while compiling environment.cc
+// 3. the TEST_WORKSPACE env var, which names the root module/repository
+// 4. fall back to "envoy" for non-test contexts (e.g. bazel run)
+std::string resolveMainWorkspace() {
+  if (!main_workspace_.empty()) {
+    return main_workspace_;
+  }
+#ifdef BAZEL_CURRENT_REPOSITORY
+  if (BAZEL_CURRENT_REPOSITORY[0] != '\0') {
+    return BAZEL_CURRENT_REPOSITORY;
+  }
+#endif
+  const auto env_val = TestEnvironment::getOptionalEnvVar("TEST_WORKSPACE");
+  if (env_val.has_value() && !env_val->empty()) {
+    return *env_val;
+  }
+  return "envoy";
+}
+} // namespace
+
 std::string TestEnvironment::runfilesDirectory(const std::string& workspace) {
   RELEASE_ASSERT(runfiles_ != nullptr, "");
-  auto path = runfiles_->Rlocation(workspace);
+  // When workspace is empty the caller wants a main-repo path. Resolve the
+  // correct canonical name (e.g. "_main" under bzlmod, "envoy" under WORKSPACE)
+  // rather than hardcoding "envoy", which does not exist in the repo mapping
+  // when Envoy is the root bzlmod module. Explicit non-empty workspace values
+  // (e.g. external repo apparent names like "aws-c-auth-testdata") are passed
+  // through unchanged so that Bazel repo mapping can resolve them normally.
+  const std::string effective_workspace = workspace.empty() ? resolveMainWorkspace() : workspace;
+  auto path = runfiles_->Rlocation(effective_workspace);
+  RELEASE_ASSERT(!path.empty(),
+                 absl::StrCat("runfiles path not found for workspace: ", effective_workspace));
 #ifdef WIN32
-  path = std::regex_replace(path, std::regex("\\\\"), "/");
+  path = absl::StrReplaceAll(path, {{"\\", "/"}});
 #endif
   return path;
 }
 
 std::string TestEnvironment::runfilesPath(const std::string& path, const std::string& workspace) {
   RELEASE_ASSERT(runfiles_ != nullptr, "");
-  return runfiles_->Rlocation(absl::StrCat(workspace, "/", path));
+  const std::string effective_workspace = workspace.empty() ? resolveMainWorkspace() : workspace;
+  std::string file_path = runfiles_->Rlocation(absl::StrCat(effective_workspace, "/", path));
+#ifdef WIN32
+  file_path = absl::StrReplaceAll(file_path, {{"\\", "/"}});
+#endif
+  return file_path;
 }
 
 const std::string TestEnvironment::unixDomainSocketDirectory() {
@@ -489,6 +561,10 @@ void TestEnvironment::unsetEnvVar(const std::string& name) {
 }
 
 void TestEnvironment::setRunfiles(Runfiles* runfiles) { runfiles_ = runfiles; }
+
+void TestEnvironment::setMainWorkspace(absl::string_view workspace) {
+  main_workspace_ = std::string(workspace);
+}
 
 Runfiles* TestEnvironment::runfiles_{};
 

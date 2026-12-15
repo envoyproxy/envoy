@@ -14,6 +14,8 @@
 #include "source/extensions/filters/http/common/pass_through_filter.h"
 #include "source/extensions/filters/http/grpc_stats/response_frame_counter.h"
 
+#include "absl/strings/str_replace.h"
+
 namespace Envoy {
 namespace Extensions {
 namespace HttpFilters {
@@ -29,10 +31,11 @@ class GrpcServiceMethodToRequestNamesMap {
 public:
   // Construct a map populated with the services/methods in method_list.
   GrpcServiceMethodToRequestNamesMap(Stats::SymbolTable& symbol_table,
-                                     const envoy::config::core::v3::GrpcMethodList& method_list)
-      : stat_name_pool_(symbol_table), map_(populate(method_list)) {}
+                                     const envoy::config::core::v3::GrpcMethodList& method_list,
+                                     bool replace_dots_in_service_name)
+      : stat_name_pool_(symbol_table), map_(populate(method_list, replace_dots_in_service_name)) {}
 
-  absl::optional<Grpc::Context::RequestStatNames>
+  std::optional<Grpc::Context::RequestStatNames>
   lookup(const Grpc::Common::RequestNames& request_names) const {
     auto it = map_.find(request_names);
     if (it != map_.end()) {
@@ -72,10 +75,14 @@ private:
   using MapType = absl::flat_hash_map<OwningKey, Grpc::Context::RequestStatNames, MapHash, MapEq>;
 
   // Helper for generating a populated MapType so that `map_` can be const.
-  MapType populate(const envoy::config::core::v3::GrpcMethodList& method_list) {
+  MapType populate(const envoy::config::core::v3::GrpcMethodList& method_list,
+                   bool replace_dots_in_service_name) {
     MapType map;
     for (const auto& service : method_list.services()) {
-      Stats::StatName stat_name_service = stat_name_pool_.add(service.name());
+      // The map is keyed by the original service name; only the stat name has dots replaced.
+      Stats::StatName stat_name_service = stat_name_pool_.add(
+          replace_dots_in_service_name ? absl::StrReplaceAll(service.name(), {{".", "_"}})
+                                       : service.name());
 
       for (const auto& method_name : service.method_names()) {
         Stats::StatName stat_name_method = stat_name_pool_.add(method_name);
@@ -92,9 +99,8 @@ private:
 
 struct Config {
   Config(const envoy::extensions::filters::http::grpc_stats::v3::FilterConfig& proto_config,
-         Server::Configuration::FactoryContext& context)
-      : context_(context.serverFactoryContext().grpcContext()),
-        emit_filter_state_(proto_config.emit_filter_state()),
+         Server::Configuration::ServerFactoryContext& context)
+      : context_(context.grpcContext()), emit_filter_state_(proto_config.emit_filter_state()),
         enable_upstream_stats_(proto_config.enable_upstream_stats()),
         replace_dots_in_grpc_service_name_(proto_config.replace_dots_in_grpc_service_name()),
         stats_for_all_methods_(
@@ -104,7 +110,8 @@ struct Config {
         envoy::extensions::filters::http::grpc_stats::v3::FilterConfig::
             kIndividualMethodStatsAllowlist) {
       allowlist_.emplace(context.scope().symbolTable(),
-                         proto_config.individual_method_stats_allowlist());
+                         proto_config.individual_method_stats_allowlist(),
+                         replace_dots_in_grpc_service_name_);
     }
   }
   Grpc::Context& context_;
@@ -112,7 +119,7 @@ struct Config {
   const bool enable_upstream_stats_;
   const bool replace_dots_in_grpc_service_name_;
   const bool stats_for_all_methods_;
-  absl::optional<GrpcServiceMethodToRequestNamesMap> allowlist_;
+  std::optional<GrpcServiceMethodToRequestNamesMap> allowlist_;
 };
 using ConfigConstSharedPtr = std::shared_ptr<const Config>;
 
@@ -125,7 +132,7 @@ public:
     connect_unary_ = Grpc::Common::isConnectRequestHeaders(headers);
     connect_streaming_request_ = Grpc::Common::isConnectStreamingRequestHeaders(headers);
     if (grpc_request_ || connect_streaming_request_ || connect_unary_) {
-      cluster_ = decoder_callbacks_->clusterInfo();
+      cluster_ = decoder_callbacks_->clusterInfoSharedPtr();
       if (cluster_) {
         if (config_->stats_for_all_methods_) {
           // Get dynamically-allocated Context::RequestStatNames from the context.
@@ -146,7 +153,7 @@ public:
           // Resolve the service and method to a string_view, then get
           // the Context::RequestStatNames out of the pre-allocated list that
           // can be produced with the allowlist being present.
-          absl::optional<Grpc::Common::RequestNames> request_names =
+          std::optional<Grpc::Common::RequestNames> request_names =
               Grpc::Common::resolveServiceAndMethod(headers.Path());
 
           if (request_names) {
@@ -183,12 +190,16 @@ public:
       uint64_t delta = request_counter_.inspect(data);
       if (delta > 0) {
         maybeWriteFilterState();
-        config_->context_.chargeRequestMessageStat(*cluster_, request_names_, delta);
+        if (doStatTracking()) {
+          config_->context_.chargeRequestMessageStat(*cluster_, request_names_, delta);
+        }
       }
     } else if (connect_unary_ && end_stream) {
       connect_unary_request_body_ = true;
       maybeWriteFilterState();
-      config_->context_.chargeRequestMessageStat(*cluster_, request_names_, 1);
+      if (doStatTracking()) {
+        config_->context_.chargeRequestMessageStat(*cluster_, request_names_, 1);
+      }
     }
     return Http::FilterDataStatus::Continue;
   }
@@ -225,9 +236,11 @@ public:
       uint64_t delta = response_counter_.inspect(data);
       if (delta > 0) {
         maybeWriteFilterState();
-        config_->context_.chargeResponseMessageStat(*cluster_, request_names_, delta);
+        if (doStatTracking()) {
+          config_->context_.chargeResponseMessageStat(*cluster_, request_names_, delta);
+        }
       }
-      if (end_stream) {
+      if (end_stream && doStatTracking()) {
         config_->context_.chargeStat(*cluster_, Grpc::Context::Protocol::Grpc, request_names_,
                                      response_counter_.connectSuccess());
         maybeChargeUpstreamStat();
@@ -235,8 +248,10 @@ public:
     } else if (connect_unary_ && end_stream) {
       connect_unary_response_body_ = true;
       maybeWriteFilterState();
-      config_->context_.chargeResponseMessageStat(*cluster_, request_names_, 1);
-      maybeChargeUpstreamStat();
+      if (doStatTracking()) {
+        config_->context_.chargeResponseMessageStat(*cluster_, request_names_, 1);
+        maybeChargeUpstreamStat();
+      }
     }
     return Http::FilterDataStatus::Continue;
   }
@@ -261,7 +276,6 @@ public:
       filter_object_ = state.get();
       decoder_callbacks_->streamInfo().filterState()->setData(
           "envoy.filters.http.grpc_stats", std::move(state),
-          StreamInfo::FilterState::StateType::Mutable,
           StreamInfo::FilterState::LifeSpan::FilterChain);
     }
     if (connect_unary_) {
@@ -274,7 +288,7 @@ public:
   }
 
   void maybeChargeUpstreamStat() {
-    if (!config_->enable_upstream_stats_) {
+    if (!config_->enable_upstream_stats_ || !doStatTracking()) {
       return;
     }
     StreamInfo::TimingUtility timing(decoder_callbacks_->streamInfo());
@@ -302,16 +316,18 @@ private:
   Grpc::FrameInspector request_counter_;
   ResponseFrameCounter response_counter_;
   Upstream::ClusterInfoConstSharedPtr cluster_;
-  absl::optional<Grpc::Context::RequestStatNames> request_names_;
+  std::optional<Grpc::Context::RequestStatNames> request_names_;
 };
 
 } // namespace
 
-Http::FilterFactoryCb GrpcStatsFilterConfigFactory::createFilterFactoryFromProtoTyped(
+absl::StatusOr<Http::FilterFactoryCb>
+GrpcStatsFilterConfigFactory::createHttpFilterFactoryFromProtoTyped(
     const envoy::extensions::filters::http::grpc_stats::v3::FilterConfig& proto_config,
-    const std::string&, Server::Configuration::FactoryContext& factory_context) {
+    Server::Configuration::ServerFactoryContext& context,
+    Server::Configuration::ExtraFactoryContext&) {
 
-  ConfigConstSharedPtr config = std::make_shared<const Config>(proto_config, factory_context);
+  ConfigConstSharedPtr config = std::make_shared<const Config>(proto_config, context);
 
   return [config](Http::FilterChainFactoryCallbacks& callbacks) {
     callbacks.addStreamFilter(std::make_shared<GrpcStatsFilter>(config));
@@ -322,6 +338,8 @@ Http::FilterFactoryCb GrpcStatsFilterConfigFactory::createFilterFactoryFromProto
  * Static registration for the gRPC stats filter. @see RegisterFactory.
  */
 REGISTER_FACTORY(GrpcStatsFilterConfigFactory, Server::Configuration::NamedHttpFilterConfigFactory);
+REGISTER_FACTORY(UpstreamGrpcStatsFilterConfigFactory,
+                 Server::Configuration::UpstreamHttpFilterConfigFactory);
 
 } // namespace GrpcStats
 } // namespace HttpFilters

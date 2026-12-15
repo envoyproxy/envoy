@@ -3,10 +3,10 @@
 #include "source/extensions/access_loggers/dynamic_modules/access_log_config.h"
 
 #include "test/extensions/dynamic_modules/util.h"
-#include "test/mocks/access_log/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/stream_info/mocks.h"
 #include "test/mocks/thread_local/mocks.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
@@ -16,6 +16,8 @@ namespace Extensions {
 namespace AccessLoggers {
 namespace DynamicModules {
 namespace {
+
+using ::Envoy::StatusHelpers::HasStatusMessage;
 
 class MockSlot : public ThreadLocal::Slot {
 public:
@@ -33,13 +35,15 @@ public:
   void SetUp() override {
     auto dynamic_module = Extensions::DynamicModules::newDynamicModule(
         Extensions::DynamicModules::testSharedObjectPath("access_log_no_op", "c"), false);
-    EXPECT_TRUE(dynamic_module.ok()) << dynamic_module.status().message();
+    EXPECT_OK(dynamic_module);
 
     auto config =
         newDynamicModuleAccessLogConfig("test_logger", "config", DefaultMetricsNamespace,
                                         std::move(dynamic_module.value()), *stats_.rootScope());
-    EXPECT_TRUE(config.ok()) << config.status().message();
+    EXPECT_OK(config);
     config_ = std::move(config.value());
+    // Re-open stat creation so tests can call `define_*` from the test thread.
+    config_->stat_creation_frozen_ = false;
   }
 
   Stats::IsolatedStoreImpl stats_;
@@ -148,9 +152,7 @@ TEST_F(DynamicModuleAccessLogTest, DynamicModuleAccessLogCreation) {
   tls.setDispatcher(&dispatcher);
 
   // Use allocateSlotMock to get a properly functioning slot.
-  EXPECT_CALL(tls, allocateSlot()).WillOnce(testing::Invoke([&tls]() {
-    return tls.allocateSlotMock();
-  }));
+  EXPECT_CALL(tls, allocateSlot()).WillOnce([&tls]() { return tls.allocateSlotMock(); });
 
   NiceMock<Server::Configuration::MockServerFactoryContext> context;
   NiceMock<Server::MockOptions> options;
@@ -168,7 +170,7 @@ TEST_F(DynamicModuleAccessLogTest, EmitLog) {
   NiceMock<ThreadLocal::MockInstance> tls;
   auto* slot = new NiceMock<MockSlot>();
 
-  EXPECT_CALL(tls, allocateSlot()).WillOnce(testing::Return(ThreadLocal::SlotPtr{slot}));
+  EXPECT_CALL(tls, allocateSlot()).WillOnce(testing::Return(ThreadLocal::SlotSharedPtr{slot}));
 
   auto access_log = std::make_unique<DynamicModuleAccessLog>(
       nullptr, config_, static_cast<ThreadLocal::SlotAllocator&>(tls));
@@ -199,11 +201,54 @@ TEST_F(DynamicModuleAccessLogTest, EmitLog) {
   EXPECT_TRUE(log_called);
 }
 
+// A log that the module triggers from its log callback, such as a flush of a network filter whose
+// connection the module closes, leaves the context of the outer log in place.
+TEST_F(DynamicModuleAccessLogTest, NestedEmitLogRestoresOuterContext) {
+  NiceMock<ThreadLocal::MockInstance> tls;
+  auto* slot = new NiceMock<MockSlot>();
+  EXPECT_CALL(tls, allocateSlot()).WillOnce(testing::Return(ThreadLocal::SlotSharedPtr{slot}));
+  auto access_log = std::make_unique<DynamicModuleAccessLog>(
+      nullptr, config_, static_cast<ThreadLocal::SlotAllocator&>(tls));
+  auto tl_logger = std::make_shared<ThreadLocalLogger>(nullptr, config_, 1);
+  tl_logger->logger_ = config_->on_logger_new_(config_->in_module_config_, tl_logger.get());
+  ON_CALL(*slot, get()).WillByDefault(testing::Return(tl_logger));
+
+  NiceMock<StreamInfo::MockStreamInfo> outer_stream_info;
+  NiceMock<StreamInfo::MockStreamInfo> inner_stream_info;
+  const Formatter::Context outer_log_context;
+  const Formatter::Context inner_log_context;
+  static DynamicModuleAccessLog* nested_access_log;
+  static const Formatter::Context* nested_log_context;
+  static StreamInfo::StreamInfo* nested_stream_info;
+  static int log_calls;
+  nested_access_log = access_log.get();
+  nested_log_context = &inner_log_context;
+  nested_stream_info = &inner_stream_info;
+  log_calls = 0;
+  config_->on_logger_log_ = [](void* ctx, envoy_dynamic_module_type_access_logger_module_ptr,
+                               envoy_dynamic_module_type_access_log_type) {
+    auto* logger = static_cast<ThreadLocalLogger*>(ctx);
+    if (log_calls++ > 0) {
+      return;
+    }
+    const Formatter::Context* log_context = logger->log_context_;
+    const StreamInfo::StreamInfo* stream_info = logger->stream_info_;
+    nested_access_log->log(*nested_log_context, *nested_stream_info);
+    EXPECT_EQ(log_context, logger->log_context_);
+    EXPECT_EQ(stream_info, logger->stream_info_);
+  };
+
+  access_log->log(outer_log_context, outer_stream_info);
+  EXPECT_EQ(2, log_calls);
+  EXPECT_EQ(nullptr, tl_logger->log_context_);
+  EXPECT_EQ(nullptr, tl_logger->stream_info_);
+}
+
 TEST_F(DynamicModuleAccessLogTest, EmitLogNullLogger) {
   NiceMock<ThreadLocal::MockInstance> tls;
   auto* slot = new NiceMock<MockSlot>();
 
-  EXPECT_CALL(tls, allocateSlot()).WillOnce(testing::Return(ThreadLocal::SlotPtr{slot}));
+  EXPECT_CALL(tls, allocateSlot()).WillOnce(testing::Return(ThreadLocal::SlotSharedPtr{slot}));
 
   auto access_log = std::make_unique<DynamicModuleAccessLog>(
       nullptr, config_, static_cast<ThreadLocal::SlotAllocator&>(tls));
@@ -225,13 +270,12 @@ TEST_F(DynamicModuleAccessLogTest, FactoryFunctionMissingSymbol) {
   auto dynamic_module = Extensions::DynamicModules::newDynamicModule(
       Extensions::DynamicModules::testSharedObjectPath("access_log_missing_config_new", "c"),
       false);
-  EXPECT_TRUE(dynamic_module.ok()) << dynamic_module.status().message();
+  EXPECT_OK(dynamic_module);
 
   auto config =
       newDynamicModuleAccessLogConfig("test_logger", "config", DefaultMetricsNamespace,
                                       std::move(dynamic_module.value()), *stats_.rootScope());
-  EXPECT_FALSE(config.ok());
-  EXPECT_THAT(config.status().message(), testing::HasSubstr("config_new"));
+  EXPECT_THAT(config, HasStatusMessage(testing::HasSubstr("config_new")));
 }
 
 TEST_F(DynamicModuleAccessLogTest, FactoryFunctionModuleReturnsNull) {
@@ -247,8 +291,7 @@ TEST_F(DynamicModuleAccessLogTest, FactoryFunctionModuleReturnsNull) {
   auto config =
       newDynamicModuleAccessLogConfig("test_logger", "config", DefaultMetricsNamespace,
                                       std::move(dynamic_module.value()), *stats_.rootScope());
-  EXPECT_FALSE(config.ok());
-  EXPECT_THAT(config.status().message(), testing::HasSubstr("Failed to initialize"));
+  EXPECT_THAT(config, HasStatusMessage(testing::HasSubstr("Failed to initialize")));
 }
 
 TEST_F(DynamicModuleAccessLogTest, MetricsCounterDefineAndIncrement) {
@@ -325,8 +368,30 @@ TEST_F(DynamicModuleAccessLogTest, MetricsInvalidId) {
             envoy_dynamic_module_callback_access_logger_set_gauge(static_cast<void*>(config_.get()),
                                                                   999, 1));
   EXPECT_EQ(envoy_dynamic_module_type_metrics_result_MetricNotFound,
+            envoy_dynamic_module_callback_access_logger_increment_gauge(
+                static_cast<void*>(config_.get()), 999, 1));
+  EXPECT_EQ(envoy_dynamic_module_type_metrics_result_MetricNotFound,
+            envoy_dynamic_module_callback_access_logger_decrement_gauge(
+                static_cast<void*>(config_.get()), 999, 1));
+  EXPECT_EQ(envoy_dynamic_module_type_metrics_result_MetricNotFound,
             envoy_dynamic_module_callback_access_logger_record_histogram_value(
                 static_cast<void*>(config_.get()), 999, 1));
+}
+
+// Verifies the factory auto-freezes stat creation so `define_*` returns `Frozen` after init.
+TEST_F(DynamicModuleAccessLogTest, MetricsFrozenAfterInit) {
+  config_->stat_creation_frozen_ = true;
+  envoy_dynamic_module_type_module_buffer name = {.ptr = "frozen_counter", .length = 14};
+  size_t out_id = 0;
+  EXPECT_EQ(envoy_dynamic_module_type_metrics_result_Frozen,
+            envoy_dynamic_module_callback_access_logger_config_define_counter(
+                static_cast<void*>(config_.get()), name, &out_id));
+  EXPECT_EQ(envoy_dynamic_module_type_metrics_result_Frozen,
+            envoy_dynamic_module_callback_access_logger_config_define_gauge(
+                static_cast<void*>(config_.get()), name, &out_id));
+  EXPECT_EQ(envoy_dynamic_module_type_metrics_result_Frozen,
+            envoy_dynamic_module_callback_access_logger_config_define_histogram(
+                static_cast<void*>(config_.get()), name, &out_id));
 }
 
 } // namespace

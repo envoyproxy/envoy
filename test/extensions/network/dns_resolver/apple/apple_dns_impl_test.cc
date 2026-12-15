@@ -18,6 +18,7 @@
 
 #include "test/mocks/event/mocks.h"
 #include "test/test_common/environment.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 #include "test/test_common/utility.h"
 
@@ -116,8 +117,8 @@ public:
       const std::string& address, const DnsLookupFamily lookup_family,
       const DnsResolver::ResolutionStatus expected_status, const bool expected_results,
       const bool exit_dispatcher = true,
-      const absl::optional<std::vector<HasTraceMatcherP<AppleDnsTrace>>>&& expected_traces =
-          absl::nullopt) {
+      const std::optional<std::vector<HasTraceMatcherP<AppleDnsTrace>>>&& expected_traces =
+          std::nullopt) {
     active_dns_query_ =
         resolver_->resolve(address, lookup_family,
                            [=, this](DnsResolver::ResolutionStatus status, absl::string_view,
@@ -125,7 +126,7 @@ public:
                              EXPECT_EQ(expected_status, status);
                              if (expected_results) {
                                EXPECT_FALSE(results.empty());
-                               absl::optional<bool> is_v4{};
+                               std::optional<bool> is_v4{};
                                for (const auto& result : results) {
                                  const auto& addrinfo = result.addrInfo();
                                  switch (lookup_family) {
@@ -623,9 +624,9 @@ public:
                 dnsServiceGetAddrInfo(_, SERVICE_FLAGS, 0, 0, StrEq(hostname.c_str()), _, _))
         .WillOnce(DoAll(
             // Have the API call synchronously call the provided callback.
-            WithArgs<5, 6>(Invoke([&](DNSServiceGetAddrInfoReply callback, void* context) -> void {
+            WithArgs<5, 6>([&](DNSServiceGetAddrInfoReply callback, void* context) -> void {
               callback(nullptr, 0, 0, error_code, hostname.c_str(), nullptr, 30, context);
-            })),
+            }),
             Return(kDNSServiceErr_NoError)));
 
     // The returned value is nullptr because the query has already been fulfilled. Verify that the
@@ -891,7 +892,7 @@ TEST_F(AppleDnsImplFakeApiTest, ErrorInProcessResult) {
   // Error in processing will cause the connection to the DNS server to be reset.
   EXPECT_CALL(dns_service_, dnsServiceProcessResult(_)).WillOnce(Return(kDNSServiceErr_Unknown));
 
-  ASSERT_TRUE(file_ready_cb_(Event::FileReadyType::Read).ok());
+  ASSERT_OK(file_ready_cb_(Event::FileReadyType::Read));
 
   EXPECT_EQ(1, TestUtility::findCounter(stats_store_, "dns.apple.processing_failure")->value());
 }
@@ -933,12 +934,12 @@ TEST_F(AppleDnsImplFakeApiTest, QuerySynchronousCompletionUnroutableFamilies) {
                                     StrEq(hostname.c_str()), _, _))
       .WillOnce(DoAll(
           // Have the API call synchronously call the provided callback.
-          WithArgs<5, 6>(Invoke([&](DNSServiceGetAddrInfoReply callback, void* context) -> void {
+          WithArgs<5, 6>([&](DNSServiceGetAddrInfoReply callback, void* context) -> void {
             callback(nullptr, kDNSServiceFlagsAdd, 0, kDNSServiceErr_NoError, hostname.c_str(),
                      address.sockAddr(), 30, context);
             callback(nullptr, kDNSServiceFlagsAdd, 0, kDNSServiceErr_NoSuchRecord, hostname.c_str(),
                      emptyV6Address().sockAddr(), 30, context);
-          })),
+          }),
           Return(kDNSServiceErr_NoError)));
 
   // The returned value is nullptr because the query has already been fulfilled. Verify that the
@@ -973,12 +974,12 @@ TEST_F(AppleDnsImplFakeApiTest, QuerySynchronousCompletion) {
               dnsServiceGetAddrInfo(_, SERVICE_FLAGS, 0, 0, StrEq(hostname.c_str()), _, _))
       .WillOnce(DoAll(
           // Have the API call synchronously call the provided callback.
-          WithArgs<5, 6>(Invoke([&](DNSServiceGetAddrInfoReply callback, void* context) -> void {
+          WithArgs<5, 6>([&](DNSServiceGetAddrInfoReply callback, void* context) -> void {
             callback(nullptr, kDNSServiceFlagsAdd, 0, kDNSServiceErr_NoError, hostname.c_str(),
                      address.sockAddr(), 30, context);
             callback(nullptr, kDNSServiceFlagsAdd, 0, kDNSServiceErr_NoSuchRecord, hostname.c_str(),
                      emptyV6Address().sockAddr(), 30, context);
-          })),
+          }),
           Return(kDNSServiceErr_NoError)));
 
   // The returned value is nullptr because the query has already been fulfilled. Verify that the
@@ -1384,10 +1385,10 @@ TEST_F(AppleDnsImplFakeApiTest, DeallocateOnDestruction) {
 
   EXPECT_CALL(dns_service_,
               dnsServiceGetAddrInfo(_, SERVICE_FLAGS, 0, 0, StrEq(hostname.c_str()), _, _))
-      .WillOnce(DoAll(
-          SaveArg<5>(&reply_callback),
-          WithArgs<0>(Invoke([](DNSServiceRef* ref) -> void { *ref = new _DNSServiceRef_t{}; })),
-          Return(kDNSServiceErr_NoError)));
+      .WillOnce(DoAll(SaveArg<5>(&reply_callback), WithArgs<0>([](DNSServiceRef* ref) -> void {
+                        *ref = new _DNSServiceRef_t{};
+                      }),
+                      Return(kDNSServiceErr_NoError)));
 
   EXPECT_CALL(dns_service_, dnsServiceRefSockFD(_)).WillOnce(Return(0));
   EXPECT_CALL(dispatcher_, createFileEvent_(0, _, _, _))

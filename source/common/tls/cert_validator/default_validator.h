@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -11,6 +12,8 @@
 #include "envoy/common/pure.h"
 #include "envoy/network/transport_socket.h"
 #include "envoy/registry/registry.h"
+#include "envoy/singleton/instance.h"
+#include "envoy/singleton/manager.h"
 #include "envoy/ssl/context.h"
 #include "envoy/ssl/context_config.h"
 #include "envoy/ssl/private_key/private_key.h"
@@ -22,8 +25,12 @@
 #include "source/common/tls/cert_validator/cert_validator.h"
 #include "source/common/tls/cert_validator/san_matcher.h"
 #include "source/common/tls/stats.h"
+#include "source/common/tls/utility.h"
 
+#include "absl/container/flat_hash_map.h"
+#include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
+#include "openssl/sha.h"
 #include "openssl/ssl.h"
 #include "openssl/x509v3.h"
 
@@ -55,9 +62,9 @@ public:
   void updateDigestForSessionId(bssl::ScopedEVP_MD_CTX& md, uint8_t hash_buffer[EVP_MAX_MD_SIZE],
                                 unsigned hash_length) override;
 
-  absl::optional<uint32_t> daysUntilFirstCertExpires() const override;
+  std::optional<uint32_t> daysUntilFirstCertExpires() const override;
   std::string getCaFileName() const override { return ca_file_path_; };
-  Envoy::Ssl::CertificateDetailsPtr getCaCertInformation() const override;
+  std::vector<Envoy::Ssl::CertificateDetailsPtr> getCaCertInformation() const override;
 
   // Utility functions.
   Envoy::Ssl::ClientValidationStatus
@@ -94,7 +101,7 @@ public:
    * @param subject_alt_names the configured subject_alt_names to match
    * @return true if the verification succeeds
    */
-  static bool verifySubjectAltName(X509* cert, const std::vector<std::string>& subject_alt_names);
+  static bool verifySubjectAltName(X509* cert, absl::Span<const std::string> subject_alt_names);
 
   /**
    * Performs subjectAltName matching with the provided matchers.
@@ -113,14 +120,24 @@ private:
                                  std::string* error_details, uint8_t* out_alert);
 
   void initializeCertExpirationStats(Stats::Scope& scope);
+  // Only used while the TLS context is created. An SDS update replaces the config before it creates
+  // a new TLS context, and this one remains in use if that fails.
   const Envoy::Ssl::CertificateValidationContextConfig* config_;
   SslStats& stats_;
   Server::Configuration::CommonFactoryContext& context_;
-  bssl::UniquePtr<X509> ca_cert_;
   std::string ca_file_path_;
+  // The name of the CA certificates, copied from config_ for the admin /certs output.
+  std::string ca_cert_name_;
   std::vector<SanMatcherPtr> subject_alt_name_matchers_;
   std::vector<std::vector<uint8_t>> verify_certificate_hash_list_;
   std::vector<std::vector<uint8_t>> verify_certificate_spki_list_;
+  // The parsed CRLs shared with other TLS contexts that reference the same CRL.
+  // This also keeps the CRL cache alive for as long as the validator uses it.
+  CrlListSharedPtr shared_crl_;
+  // The parsed trusted CA certificates shared with other TLS contexts that
+  // reference the same CA blob. This also keeps the CA cache alive for as long
+  // as the validator uses it.
+  CaCertListSharedPtr shared_ca_certs_;
   bool allow_untrusted_certificate_{false};
   bool verify_trusted_ca_{false};
   const bool auto_sni_san_match_{false};

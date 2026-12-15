@@ -4,8 +4,10 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include "envoy/buffer/buffer.h"
+#include "envoy/common/optref.h"
 #include "envoy/config/route/v3/route_components.pb.h"
 #include "envoy/event/dispatcher.h"
 #include "envoy/http/filter.h"
@@ -17,8 +19,6 @@
 #include "envoy/upstream/load_balancer.h"
 
 #include "source/common/protobuf/protobuf.h"
-
-#include "absl/types/optional.h"
 
 namespace Envoy {
 namespace Router {
@@ -70,6 +70,16 @@ public:
 class AsyncClient {
 public:
   /**
+   * Caller data attached to a request, see StreamOptions::setContext().
+   */
+  class RequestContext {
+  public:
+    virtual ~RequestContext() = default;
+  };
+
+  using RequestContextSharedPtr = std::shared_ptr<RequestContext>;
+
+  /**
    * An in-flight HTTP request.
    */
   class Request {
@@ -80,6 +90,11 @@ public:
      * Signals that the request should be cancelled.
      */
     virtual void cancel() PURE;
+
+    /**
+     * @return the context set in the options of the request, if any.
+     */
+    virtual OptRef<RequestContext> context() const { return {}; }
   };
 
   /**
@@ -279,7 +294,7 @@ public:
    * A structure to hold the options for AsyncStream object.
    */
   struct StreamOptions {
-    StreamOptions& setTimeout(const absl::optional<std::chrono::milliseconds>& v) {
+    StreamOptions& setTimeout(const std::optional<std::chrono::milliseconds>& v) {
       timeout = v;
       return *this;
     }
@@ -315,6 +330,10 @@ public:
       metadata = m;
       return *this;
     }
+    StreamOptions& setMetadata(envoy::config::core::v3::Metadata&& m) {
+      metadata = std::move(m);
+      return *this;
+    }
 
     // Set FilterState on async stream allowing upstream filters to access it.
     StreamOptions& setFilterState(Envoy::StreamInfo::FilterStateSharedPtr fs) {
@@ -347,7 +366,7 @@ public:
     // will overwrite the older one.
     StreamOptions& setRetryPolicy(Router::RetryPolicyConstSharedPtr p) {
       parsed_retry_policy = std::move(p);
-      retry_policy = absl::nullopt;
+      retry_policy = std::nullopt;
       return *this;
     }
     StreamOptions& setFilterConfig(const Router::FilterConfigSharedPtr& config) {
@@ -378,7 +397,7 @@ public:
       child_span_name_ = child_span_name;
       return *this;
     }
-    StreamOptions& setSampled(absl::optional<bool> sampled) {
+    StreamOptions& setSampled(std::optional<bool> sampled) {
       sampled_ = sampled;
       return *this;
     }
@@ -399,18 +418,26 @@ public:
       upstream_override_host_ = host;
       return *this;
     }
+    StreamOptions& setContext(RequestContextSharedPtr context) {
+      context_ = std::move(context);
+      return *this;
+    }
+    StreamOptions& setProtocol(Http::Protocol p) {
+      protocol = p;
+      return *this;
+    }
 
     // For gmock test
     bool operator==(const StreamOptions& src) const {
       return timeout == src.timeout && buffer_body_for_retry == src.buffer_body_for_retry &&
              send_xff == src.send_xff && send_internal == src.send_internal &&
              parent_span_ == src.parent_span_ && child_span_name_ == src.child_span_name_ &&
-             sampled_ == src.sampled_;
+             sampled_ == src.sampled_ && protocol == src.protocol;
     }
 
     // The timeout supplies the stream timeout, measured since when the frame with
     // end_stream flag is sent until when the first frame is received.
-    absl::optional<std::chrono::milliseconds> timeout;
+    std::optional<std::chrono::milliseconds> timeout;
 
     // The buffer_body_for_retry specifies whether the streamed body will be buffered so that
     // it can be retried. In general, this should be set to false for a true stream. However,
@@ -436,9 +463,9 @@ public:
     // Buffer memory account for tracking bytes.
     Buffer::BufferMemoryAccountSharedPtr account_{nullptr};
 
-    absl::optional<uint64_t> buffer_limit_;
+    std::optional<uint64_t> buffer_limit_;
 
-    absl::optional<envoy::config::route::v3::RetryPolicy> retry_policy;
+    std::optional<envoy::config::route::v3::RetryPolicy> retry_policy;
     Router::RetryPolicyConstSharedPtr parsed_retry_policy;
 
     Router::FilterConfigSharedPtr filter_config_;
@@ -456,11 +483,11 @@ public:
     // Only used if parent_span_ is set.
     std::string child_span_name_{""};
     // Sampling decision for the tracing span. The span is sampled by default.
-    absl::optional<bool> sampled_{true};
+    std::optional<bool> sampled_{true};
     // The pointer to sidestream watermark callbacks. Optional, nullptr by default.
     Http::SidestreamWatermarkCallbacks* sidestream_watermark_callbacks = nullptr;
 
-    // The amount of tiem to wait for server to half-close its stream after client
+    // The amount of time to wait for server to half-close its stream after client
     // has half-closed its stream.
     // Defaults to 1 second.
     std::chrono::milliseconds remote_close_timeout{1000};
@@ -470,7 +497,16 @@ public:
     std::function<void()> on_delete_callback_for_test_only;
 
     // Optional upstream override host for bypassing load balancer selection
-    absl::optional<Upstream::LoadBalancerContext::OverrideHost> upstream_override_host_;
+    Upstream::LoadBalancerContext::OverrideHost upstream_override_host_;
+
+    // Optional caller context of a request, held by the request until it is destroyed and
+    // returned by Request::context(). Not used by streams started with start().
+    RequestContextSharedPtr context_;
+
+    // The protocol context for the stream. If set, this protocol will be reported
+    // in the stream info and used by upstream clusters (such as those using
+    // use_downstream_protocol_config).
+    std::optional<Http::Protocol> protocol;
   };
 
   /**

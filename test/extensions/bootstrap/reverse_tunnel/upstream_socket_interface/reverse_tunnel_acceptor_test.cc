@@ -7,8 +7,8 @@
 
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/server/factory_context.h"
-#include "test/mocks/stats/mocks.h"
 #include "test/mocks/thread_local/mocks.h"
+#include "test/test_common/status_utility.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -52,8 +52,7 @@ protected:
 
   void setupThreadLocalSlot() {
     extension_->onServerInitialized(server_);
-    thread_local_registry_ =
-        std::make_shared<UpstreamSocketThreadLocal>(dispatcher_, extension_.get());
+    thread_local_registry_ = std::make_shared<UpstreamSocketThreadLocal>(dispatcher_, *extension_);
     tls_slot_ = ThreadLocal::TypedSlot<UpstreamSocketThreadLocal>::makeUnique(thread_local_);
     thread_local_.setDispatcher(&dispatcher_);
     tls_slot_->set([registry = thread_local_registry_](Event::Dispatcher&) { return registry; });
@@ -110,7 +109,7 @@ protected:
       const sockaddr* sockAddr() const override { return nullptr; }
       socklen_t sockAddrLen() const override { return 0; }
       absl::string_view addressType() const override { return "test"; }
-      absl::optional<std::string> networkNamespace() const override { return absl::nullopt; }
+      std::optional<std::string> networkNamespace() const override { return std::nullopt; }
       Network::Address::InstanceConstSharedPtr
       withNetworkNamespace(absl::string_view) const override {
         return nullptr;
@@ -160,7 +159,8 @@ TEST_F(TestReverseTunnelAcceptor, GetLocalRegistryWithExtension) {
 
 TEST_F(TestReverseTunnelAcceptor, CreateBootstrapExtension) {
   auto extension = socket_interface_->createBootstrapExtension(config_, context_);
-  EXPECT_NE(extension, nullptr);
+  ASSERT_OK(extension);
+  EXPECT_NE(*extension, nullptr);
 }
 
 TEST_F(TestReverseTunnelAcceptor, CreateEmptyConfigProto) {

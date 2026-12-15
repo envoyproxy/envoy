@@ -4,14 +4,13 @@
 #include <cstdint>
 #include <list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/stats/sink.h"
 #include "envoy/upstream/cluster_manager.h"
-
-#include "absl/types/optional.h"
 
 namespace Envoy {
 namespace Server {
@@ -94,6 +93,12 @@ public:
    * @return uint32_t a multiple of the flush interval to perform stats eviction, or 0 if disabled.
    */
   virtual uint32_t evictOnFlush() const PURE;
+
+  /**
+   * @return const std::string& the runtime key to read the stats eviction interval (in
+   * milliseconds) from, or empty if the interval is not runtime configurable.
+   */
+  virtual const std::string& evictionIntervalRuntimeKey() const PURE;
 };
 
 /**
@@ -163,6 +168,12 @@ public:
    * limit.
    */
   virtual bool ignoreGlobalConnLimit() const PURE;
+
+  /**
+   * @return uint32_t the soft limit on the size of each admin connection's read and write buffers,
+   * or 0 for no limit.
+   */
+  virtual uint32_t perConnectionBufferLimitBytes() const PURE;
 };
 
 /**
@@ -178,9 +189,9 @@ public:
   virtual Admin& admin() PURE;
 
   /**
-   * @return absl::optional<std::string> the path to look for flag files.
+   * @return std::optional<std::string> the path to look for flag files.
    */
-  virtual absl::optional<std::string> flagsPath() const PURE;
+  virtual std::optional<std::string> flagsPath() const PURE;
 
   /**
    * @return const envoy::config::bootstrap::v2::LayeredRuntime& runtime

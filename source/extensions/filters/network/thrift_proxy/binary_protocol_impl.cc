@@ -30,6 +30,7 @@ bool BinaryProtocolImpl::readMessageBegin(Buffer::Instance& buffer, MessageMetad
 
   // The byte at offset 2 is unused and ignored.
 
+  // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
   MessageType type = static_cast<MessageType>(buffer.peekInt<int8_t>(3));
   if (type < MessageType::Call || type > MessageType::LastMessageType) {
     throw EnvoyException(
@@ -388,11 +389,13 @@ bool LaxBinaryProtocolImpl::readMessageBegin(Buffer::Instance& buffer, MessageMe
 
   uint32_t name_len = buffer.peekBEInt<uint32_t>();
 
-  if (buffer.length() < 9 + name_len) {
+  if (buffer.length() < static_cast<uint64_t>(name_len) + 9) {
     return false;
   }
 
-  MessageType type = static_cast<MessageType>(buffer.peekInt<int8_t>(name_len + 4));
+  // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+  MessageType type =
+      static_cast<MessageType>(buffer.peekInt<int8_t>(static_cast<uint64_t>(name_len) + 4));
   if (type < MessageType::Call || type > MessageType::LastMessageType) {
     throw EnvoyException(
         fmt::format("invalid (lax) binary protocol message type {}", static_cast<int8_t>(type)));

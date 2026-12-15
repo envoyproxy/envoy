@@ -99,7 +99,7 @@ typed_config:
 // to run combinatorial iterations of each test, we can just run one.
 INSTANTIATE_TEST_SUITE_P(
     Protocols, FileServerIntegrationTest,
-    testing::ValuesIn({HttpProtocolIntegrationTest::getProtocolTestParams()[0]}),
+    testing::ValuesIn(HttpProtocolIntegrationTest::getHttp1OnlyProtocolTestParams()),
     HttpProtocolIntegrationTest::protocolTestParamsToString);
 
 TEST_P(FileServerIntegrationTest, ReadsConfiguredIndexFileOnRequestForDirectory) {
@@ -121,6 +121,26 @@ TEST_P(FileServerIntegrationTest, ReadsSpecifiedFile) {
       AllOf(ContainsHeader(":status", "200"), ContainsHeader("content-type", "text/html"),
             ContainsHeader("content-length", absl::StrCat(banana_html_contents_.length()))));
   EXPECT_THAT(response->body(), banana_html_contents_);
+}
+
+// The HCM forwards %2F unchanged by default, so routing and any path-based authorization see
+// a single segment here; the filter must not serve /path1/banana.html for it.
+TEST_P(FileServerIntegrationTest, RejectsPercentEncodedSlash) {
+  initializeFilter(testConfig());
+  Http::TestRequestHeaderMapImpl request_headers = requestPath("/path1%2Fbanana.html");
+  auto response = sendHeaderOnlyRequestAwaitResponse(request_headers);
+  EXPECT_THAT(response->headers(), ContainsHeader(":status", "400"));
+  EXPECT_THAT(response->body(), testing::Not(testing::HasSubstr(banana_html_contents_)));
+}
+
+// Decoding the slash would move this request from the /path1 mapping to the longer /path1/path2
+// mapping, which serves a different directory.
+TEST_P(FileServerIntegrationTest, RejectsPercentEncodedSlashThatWouldSelectAnotherMapping) {
+  initializeFilter(testConfig());
+  Http::TestRequestHeaderMapImpl request_headers = requestPath("/path1/path2%2Findex.html");
+  auto response = sendHeaderOnlyRequestAwaitResponse(request_headers);
+  EXPECT_THAT(response->headers(), ContainsHeader(":status", "400"));
+  EXPECT_THAT(response->body(), testing::Not(testing::HasSubstr(index_html_contents_)));
 }
 
 TEST_P(FileServerIntegrationTest, IgnoresInvalidlyFormattedRangeHeader) {

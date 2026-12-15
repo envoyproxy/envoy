@@ -27,6 +27,48 @@ stream requests from the proxy.
 The updated list of supported features can be found on the
 :ref:`reference page <envoy_v3_api_msg_extensions.filters.http.ext_proc.v3.ExternalProcessor>`.
 
+Session affinity
+----------------
+
+When the filter uses the Envoy gRPC client, requests to the external processor can use
+consistent hashing to keep sessions on the same processor endpoint. Configure the gRPC
+:ref:`initial metadata <envoy_v3_api_field_config.core.v3.GrpcService.initial_metadata>` to
+copy an affinity key from the downstream request, and configure the external processor cluster
+with a matching
+:ref:`cluster-level hash policy <envoy_v3_api_field_extensions.upstreams.http.v3.HttpProtocolOptions.hash_policy>`.
+
+For example, the filter can copy a session header into the gRPC request:
+
+.. yamlinclude:: /_configs/repo/ext-proc-session-affinity-header.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.http_filters[name=envoy.filters.http.ext_proc]
+
+The external processor cluster can then hash the copied header:
+
+.. yamlinclude:: /_configs/repo/ext-proc-session-affinity-header.yaml
+   :path: static_resources.clusters[name=ext_proc_cluster]
+
+Passive cookie affinity can be configured in the same way by copying the downstream ``cookie``
+header into the gRPC initial metadata and selecting the cookie by name in the cluster hash policy:
+
+.. yamlinclude:: /_configs/repo/ext-proc-session-affinity-cookie.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.http_filters[name=envoy.filters.http.ext_proc]
+
+.. yamlinclude:: /_configs/repo/ext-proc-session-affinity-cookie.yaml
+   :path: static_resources.clusters[name=ext_proc_cluster]
+
+The cluster must use a hash-based load balancer such as ``RING_HASH`` or ``MAGLEV``. Cookie
+affinity must be passive: generated cookies cannot be propagated from the external processor
+side stream to the original downstream client. This configuration does not apply to the native
+Google gRPC client. Cluster-level hash policies take precedence over request-level policies.
+
 Statistics
 ----------
 This filter outputs statistics in the
@@ -54,6 +96,7 @@ The following statistics are supported:
   clear_route_cache_ignored, Counter, The number of clear cache request that were ignored
   clear_route_cache_disabled, Counter, The number of clear cache requests that were rejected from being disabled
   clear_route_cache_upstream_ignored, Counter, The number of clear cache request that were ignored if the filter is in upstream
+  downstream_flow_control_pushback_skipped, Counter, The number of streams where ``FULL_DUPLEX_STREAMED`` response body data was injected while downstream was or became above high watermark and sidestream backpressure was disabled because request-path processing was not yet complete
 
 Access Log Fields
 ------------------
@@ -98,21 +141,12 @@ Available field names:
 
 Example usage in access log configuration:
 
-.. code-block:: yaml
-
-  access_log:
-    - name: envoy.access_loggers.stdout
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
-        log_format:
-          json_format:
-            # Individual field access
-            ext_proc_header_latency: "%FILTER_STATE(envoy.filters.http.ext_proc:FIELD:request_header_latency_us)%"
-            ext_proc_body_calls: "%FILTER_STATE(envoy.filters.http.ext_proc:FIELD:request_body_call_count)%"
-            # Full structured data
-            ext_proc_all_stats: "%FILTER_STATE(envoy.filters.http.ext_proc:TYPED)%"
-            # Compact format
-            ext_proc_summary: "%FILTER_STATE(envoy.filters.http.ext_proc:PLAIN)%"
+.. yamlinclude:: _include/ext-proc-filter-state-access-log.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.access_log
 
 .. note::
 

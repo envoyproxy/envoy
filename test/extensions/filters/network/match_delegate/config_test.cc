@@ -8,6 +8,7 @@
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/server/factory_context.h"
 #include "test/test_common/registry.h"
+#include "test/test_common/status_utility.h"
 
 #include "gtest/gtest.h"
 
@@ -114,7 +115,7 @@ xds_matcher:
 
   MatchDelegateConfig match_delegate_config;
   auto status_or_cb = match_delegate_config.createFilterFactoryFromProto(config, factory_context);
-  ASSERT_TRUE(status_or_cb.ok());
+  ASSERT_OK(status_or_cb);
   auto cb = status_or_cb.value();
 
   // Set up filter manager and test that filters are created and added properly
@@ -122,17 +123,16 @@ xds_matcher:
 
   // The delegate filter should be created
   EXPECT_CALL(filter_manager, addReadFilter(_))
-      .WillOnce(Invoke([](Envoy::Network::ReadFilterSharedPtr filter) {
+      .WillOnce([](Envoy::Network::ReadFilterSharedPtr filter) {
         EXPECT_NE(nullptr, dynamic_cast<DelegatingNetworkFilter*>(filter.get()));
-      }));
+      });
   EXPECT_CALL(filter_manager, addWriteFilter(_))
-      .WillOnce(Invoke([](Envoy::Network::WriteFilterSharedPtr filter) {
+      .WillOnce([](Envoy::Network::WriteFilterSharedPtr filter) {
         EXPECT_NE(nullptr, dynamic_cast<DelegatingNetworkFilter*>(filter.get()));
-      }));
-  EXPECT_CALL(filter_manager, addFilter(_))
-      .WillOnce(Invoke([](Envoy::Network::FilterSharedPtr filter) {
-        EXPECT_NE(nullptr, dynamic_cast<DelegatingNetworkFilter*>(filter.get()));
-      }));
+      });
+  EXPECT_CALL(filter_manager, addFilter(_)).WillOnce([](Envoy::Network::FilterSharedPtr filter) {
+    EXPECT_NE(nullptr, dynamic_cast<DelegatingNetworkFilter*>(filter.get()));
+  });
 
   cb(filter_manager);
 }
@@ -240,7 +240,7 @@ template <class InputType, class ActionType>
 Matcher::MatchTreeSharedPtr<Envoy::Network::MatchingData>
 createMatchingTree(const std::string& name, const std::string& value) {
   auto tree = *Matcher::ExactMapMatcher<Envoy::Network::MatchingData>::create(
-      std::make_unique<InputType>(name), absl::nullopt);
+      std::make_unique<InputType>(name), std::nullopt);
 
   tree->addChild(value, Matcher::OnMatch<Envoy::Network::MatchingData>{
                             std::make_shared<ActionType>(), nullptr, false});
@@ -282,12 +282,11 @@ TEST(DelegatingNetworkFilter, MatchTreeSkipAction) {
 
   // Setup callbacks - this should set up the match state
   EXPECT_CALL(read_callbacks, socket()).WillRepeatedly(ReturnRef(socket));
-  EXPECT_CALL(read_callbacks, connection())
-      .WillRepeatedly(testing::Invoke([&]() -> Envoy::Network::Connection& {
-        static NiceMock<Envoy::Network::MockConnection> connection;
-        ON_CALL(connection, streamInfo()).WillByDefault(testing::ReturnRef(stream_info));
-        return connection;
-      }));
+  EXPECT_CALL(read_callbacks, connection()).WillRepeatedly([&]() -> Envoy::Network::Connection& {
+    static NiceMock<Envoy::Network::MockConnection> connection;
+    ON_CALL(connection, streamInfo()).WillByDefault(testing::ReturnRef(stream_info));
+    return connection;
+  });
 
   delegating_filter->initializeReadFilterCallbacks(read_callbacks);
   delegating_filter->initializeWriteFilterCallbacks(write_callbacks);
@@ -329,12 +328,11 @@ TEST(DelegatingNetworkFilter, DelegateToFilters) {
       std::make_shared<DelegatingNetworkFilter>(match_tree, read_filter, write_filter);
 
   EXPECT_CALL(read_callbacks, socket()).WillRepeatedly(ReturnRef(socket));
-  EXPECT_CALL(read_callbacks, connection())
-      .WillRepeatedly(testing::Invoke([&]() -> Envoy::Network::Connection& {
-        static NiceMock<Envoy::Network::MockConnection> connection;
-        ON_CALL(connection, streamInfo()).WillByDefault(testing::ReturnRef(stream_info));
-        return connection;
-      }));
+  EXPECT_CALL(read_callbacks, connection()).WillRepeatedly([&]() -> Envoy::Network::Connection& {
+    static NiceMock<Envoy::Network::MockConnection> connection;
+    ON_CALL(connection, streamInfo()).WillByDefault(testing::ReturnRef(stream_info));
+    return connection;
+  });
 
   delegating_filter->initializeReadFilterCallbacks(read_callbacks);
   delegating_filter->initializeWriteFilterCallbacks(write_callbacks);
@@ -389,7 +387,7 @@ template <class InputType>
 Matcher::MatchTreeSharedPtr<Envoy::Network::MatchingData>
 createMatchingTreeWithTestAction(const std::string& name, const std::string& value) {
   auto tree = *Matcher::ExactMapMatcher<Envoy::Network::MatchingData>::create(
-      std::make_unique<InputType>(name), absl::nullopt);
+      std::make_unique<InputType>(name), std::nullopt);
 
   tree->addChild(value, Matcher::OnMatch<Envoy::Network::MatchingData>{
                             std::make_shared<TestAction>(), nullptr, false});
@@ -423,12 +421,11 @@ TEST(DelegatingNetworkFilter, NonSkipActionResult) {
 
   // Setup callbacks - this should set up the match state
   EXPECT_CALL(read_callbacks, socket()).WillRepeatedly(ReturnRef(socket));
-  EXPECT_CALL(read_callbacks, connection())
-      .WillRepeatedly(testing::Invoke([&]() -> Envoy::Network::Connection& {
-        static NiceMock<Envoy::Network::MockConnection> connection;
-        ON_CALL(connection, streamInfo()).WillByDefault(testing::ReturnRef(stream_info));
-        return connection;
-      }));
+  EXPECT_CALL(read_callbacks, connection()).WillRepeatedly([&]() -> Envoy::Network::Connection& {
+    static NiceMock<Envoy::Network::MockConnection> connection;
+    ON_CALL(connection, streamInfo()).WillByDefault(testing::ReturnRef(stream_info));
+    return connection;
+  });
 
   delegating_filter->initializeReadFilterCallbacks(read_callbacks);
   delegating_filter->initializeWriteFilterCallbacks(write_callbacks);

@@ -16,15 +16,15 @@ namespace {
 // It is an error to call this with headers that don't include vary.
 // Returns nullopt if the vary headers in the response are not
 // compatible with the VaryAllowList in the LookupRequest.
-absl::optional<Key> variedRequestKey(const LookupRequest& request,
-                                     const Http::ResponseHeaderMap& response_headers) {
+std::optional<Key> variedRequestKey(const LookupRequest& request,
+                                    const Http::ResponseHeaderMap& response_headers) {
   absl::btree_set<absl::string_view> vary_header_values =
       VaryHeaderUtils::getVaryValues(response_headers);
   ASSERT(!vary_header_values.empty());
-  const absl::optional<std::string> vary_identifier = VaryHeaderUtils::createVaryIdentifier(
+  const std::optional<std::string> vary_identifier = VaryHeaderUtils::createVaryIdentifier(
       request.varyAllowList(), vary_header_values, request.requestHeaders());
   if (!vary_identifier.has_value()) {
-    return absl::nullopt;
+    return std::nullopt;
   }
   Key varied_request_key = request.key();
   varied_request_key.add_custom_fields(vary_identifier.value());
@@ -177,9 +177,9 @@ void SimpleHttpCache::updateHeaders(const LookupContext& lookup_context,
                                     const ResponseMetadata& metadata,
                                     UpdateHeadersCallback on_complete) {
   const auto& simple_lookup_context = static_cast<const SimpleLookupContext&>(lookup_context);
-  const Key& key = simple_lookup_context.request().key();
+  const SerializedKey serialized_key = serializeKey(simple_lookup_context.request().key());
   absl::WriterMutexLock lock(mutex_);
-  auto iter = map_.find(key);
+  auto iter = map_.find(serialized_key);
   auto post_complete = [on_complete = std::move(on_complete),
                         &dispatcher = simple_lookup_context.dispatcher()](bool result) mutable {
     dispatcher.post([on_complete = std::move(on_complete), result]() mutable {
@@ -191,13 +191,13 @@ void SimpleHttpCache::updateHeaders(const LookupContext& lookup_context,
     return;
   }
   if (VaryHeaderUtils::hasVary(*iter->second.response_headers_)) {
-    absl::optional<Key> varied_key =
+    std::optional<Key> varied_key =
         variedRequestKey(simple_lookup_context.request(), *iter->second.response_headers_);
     if (!varied_key.has_value()) {
       std::move(post_complete)(false);
       return;
     }
-    iter = map_.find(varied_key.value());
+    iter = map_.find(serializeKey(varied_key.value()));
     if (iter == map_.end() || !iter->second.response_headers_) {
       std::move(post_complete)(false);
       return;
@@ -211,8 +211,9 @@ void SimpleHttpCache::updateHeaders(const LookupContext& lookup_context,
 }
 
 SimpleHttpCache::Entry SimpleHttpCache::lookup(const LookupRequest& request) {
+  const SerializedKey serialized_key = serializeKey(request.key());
   absl::ReaderMutexLock lock(mutex_);
-  auto iter = map_.find(request.key());
+  auto iter = map_.find(serialized_key);
   if (iter == map_.end()) {
     return Entry{};
   }
@@ -234,9 +235,10 @@ SimpleHttpCache::Entry SimpleHttpCache::lookup(const LookupRequest& request) {
 bool SimpleHttpCache::insert(const Key& key, Http::ResponseHeaderMapPtr&& response_headers,
                              ResponseMetadata&& metadata, std::string&& body,
                              Http::ResponseTrailerMapPtr&& trailers) {
+  SerializedKey serialized_key = serializeKey(key);
   absl::WriterMutexLock lock(mutex_);
-  map_[key] = SimpleHttpCache::Entry{std::move(response_headers), std::move(metadata),
-                                     std::move(body), std::move(trailers)};
+  map_[std::move(serialized_key)] = SimpleHttpCache::Entry{
+      std::move(response_headers), std::move(metadata), std::move(body), std::move(trailers)};
   return true;
 }
 
@@ -246,13 +248,13 @@ SimpleHttpCache::varyLookup(const LookupRequest& request,
   // This method should be called from lookup, which holds the mutex for reading.
   mutex_.AssertReaderHeld();
 
-  absl::optional<Key> varied_key = variedRequestKey(request, *response_headers);
+  std::optional<Key> varied_key = variedRequestKey(request, *response_headers);
   if (!varied_key.has_value()) {
     return SimpleHttpCache::Entry{};
   }
   Key& varied_request_key = varied_key.value();
 
-  auto iter = map_.find(varied_request_key);
+  auto iter = map_.find(serializeKey(varied_request_key));
   if (iter == map_.end()) {
     return SimpleHttpCache::Entry{};
   }
@@ -273,15 +275,13 @@ bool SimpleHttpCache::varyInsert(const Key& request_key,
                                  const Http::RequestHeaderMap& request_headers,
                                  const VaryAllowList& vary_allow_list,
                                  Http::ResponseTrailerMapPtr&& trailers) {
-  absl::WriterMutexLock lock(mutex_);
-
   absl::btree_set<absl::string_view> vary_header_values =
       VaryHeaderUtils::getVaryValues(*response_headers);
   ASSERT(!vary_header_values.empty());
 
   // Insert the varied response.
   Key varied_request_key = request_key;
-  const absl::optional<std::string> vary_identifier =
+  const std::optional<std::string> vary_identifier =
       VaryHeaderUtils::createVaryIdentifier(vary_allow_list, vary_header_values, request_headers);
   if (!vary_identifier.has_value()) {
     // Skip the insert if we are unable to create a vary key.
@@ -289,11 +289,15 @@ bool SimpleHttpCache::varyInsert(const Key& request_key,
   }
 
   varied_request_key.add_custom_fields(vary_identifier.value());
-  map_[varied_request_key] = SimpleHttpCache::Entry{
+  SerializedKey serialized_varied_request_key = serializeKey(varied_request_key);
+  SerializedKey serialized_request_key = serializeKey(request_key);
+
+  absl::WriterMutexLock lock(mutex_);
+  map_[std::move(serialized_varied_request_key)] = SimpleHttpCache::Entry{
       std::move(response_headers), std::move(metadata), std::move(body), std::move(trailers)};
 
   // Add a special entry to flag that this request generates varied responses.
-  auto iter = map_.find(request_key);
+  auto iter = map_.find(serialized_request_key);
   if (iter == map_.end()) {
     Envoy::Http::ResponseHeaderMapPtr vary_only_map =
         Envoy::Http::createHeaderMap<Envoy::Http::ResponseHeaderMapImpl>({});
@@ -304,7 +308,7 @@ bool SimpleHttpCache::varyInsert(const Key& request_key,
     // have inserted for that resource. For the first entry simply use vary_identifier as the
     // entry_list; for future entries append vary_identifier to existing list.
     std::string entry_list;
-    map_[request_key] =
+    map_[std::move(serialized_request_key)] =
         SimpleHttpCache::Entry{std::move(vary_only_map), {}, std::move(entry_list), {}};
   }
   return true;
@@ -341,8 +345,8 @@ public:
   // From HttpCacheFactory
   std::shared_ptr<HttpCache>
   getCache(const envoy::extensions::filters::http::cache::v3::CacheConfig&,
-           Server::Configuration::FactoryContext& context) override {
-    return context.serverFactoryContext().singletonManager().getTyped<SimpleHttpCache>(
+           Server::Configuration::ServerFactoryContext& context) override {
+    return context.singletonManager().getTyped<SimpleHttpCache>(
         SINGLETON_MANAGER_REGISTERED_NAME(simple_http_cache_singleton), &createCache);
   }
 

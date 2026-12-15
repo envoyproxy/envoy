@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "envoy/config/core/v3/extension.pb.h"
@@ -105,7 +106,7 @@ public:
                    Upstream::HostDescriptionConstSharedPtr host) override;
 
 private:
-  absl::optional<Envoy::Upstream::TcpPoolData> conn_pool_data_;
+  std::optional<Envoy::Upstream::TcpPoolData> conn_pool_data_;
   Envoy::Tcp::ConnectionPool::Cancellable* upstream_handle_{};
   Router::GenericConnectionPoolCallbacks* callbacks_{};
   Envoy::Tcp::ConnectionPool::ConnectionDataPtr upstream_conn_data_;
@@ -168,6 +169,7 @@ public:
   const StreamInfo::BytesMeterSharedPtr& bytesMeter() override { return bytes_meter_; }
 
   void trySendProxyData(bool send_data_to_upstream, bool end_stream);
+  void writeToUpstream(Buffer::Instance& data, bool end_stream);
   void encodeDataGo(Buffer::Instance& data, bool end_stream);
   void sendDataToDownstream(Buffer::Instance& data, bool end_stream);
 
@@ -188,6 +190,8 @@ public:
   const Router::RouteEntry* route_entry_;
 
 private:
+  void closeUpstreamConnection();
+
   Router::UpstreamToDownstream* upstream_request_;
   Envoy::Tcp::ConnectionPool::ConnectionDataPtr upstream_conn_data_;
   StreamInfo::BytesMeterSharedPtr bytes_meter_{std::make_shared<StreamInfo::BytesMeter>()};
@@ -199,6 +203,8 @@ private:
   // anchor a string temporarily, make sure it won't be freed before copied to Go.
   std::string str_value_;
   bool upstream_conn_self_half_close_{false};
+  // The bytes the plugin sent that the socket has not taken yet.
+  std::shared_ptr<uint64_t> unsent_upstream_bytes_;
 };
 
 } // namespace Golang

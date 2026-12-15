@@ -44,7 +44,6 @@
 
 #include "gmock/gmock.h"
 
-using testing::InvokeWithoutArgs;
 using testing::Return;
 
 namespace Envoy {
@@ -54,12 +53,13 @@ class FuzzConfig : public ConnectionManagerConfig {
 public:
   FuzzConfig(envoy::extensions::filters::network::http_connection_manager::v3::
                  HttpConnectionManager::ForwardClientCertDetails forward_client_cert)
-      : stats_({ALL_HTTP_CONN_MAN_STATS(POOL_COUNTER(*fake_stats_.rootScope()),
-                                        POOL_GAUGE(fake_stats_),
-                                        POOL_HISTOGRAM(*fake_stats_.rootScope()))},
-               "", *fake_stats_.rootScope()),
+      : stats_({ALL_HTTP_CONN_MAN_STATS(
+                   POOL_COUNTER(*fake_stats_.rootScope()), POOL_GAUGE(fake_stats_),
+                   POOL_HISTOGRAM(*fake_stats_.rootScope()), POOL_COUNTER(fake_stats_))},
+               *fake_stats_.rootScope()),
         tracing_stats_{CONN_MAN_TRACING_STATS(POOL_COUNTER(fake_stats_))},
-        listener_stats_{CONN_MAN_LISTENER_STATS(POOL_COUNTER(fake_stats_))},
+        listener_stats_{
+            CONN_MAN_LISTENER_STATS(POOL_COUNTER(fake_stats_), POOL_COUNTER(fake_stats_))},
         local_reply_(LocalReply::Factory::createDefault()) {
     ON_CALL(route_config_provider_, lastUpdated()).WillByDefault(Return(time_system_.systemTime()));
     ON_CALL(scoped_route_config_provider_, lastUpdated())
@@ -77,23 +77,23 @@ public:
     encoder_filter_ = new NiceMock<MockStreamEncoderFilter>();
 
     EXPECT_CALL(filter_factory_, createFilterChain(_))
-        .WillOnce(Invoke([this](FilterChainFactoryCallbacks& callbacks) -> bool {
+        .WillOnce([this](FilterChainFactoryCallbacks& callbacks) -> bool {
           callbacks.setFilterConfigName("");
           callbacks.addStreamDecoderFilter(StreamDecoderFilterSharedPtr{decoder_filter_});
           callbacks.addStreamEncoderFilter(StreamEncoderFilterSharedPtr{encoder_filter_});
           return true;
-        }));
+        });
     EXPECT_CALL(*decoder_filter_, setDecoderFilterCallbacks(_))
-        .WillOnce(Invoke([this](StreamDecoderFilterCallbacks& callbacks) -> void {
+        .WillOnce([this](StreamDecoderFilterCallbacks& callbacks) -> void {
           decoder_filter_->callbacks_ = &callbacks;
           callbacks.streamInfo().setResponseCodeDetails("");
-        }));
+        });
     EXPECT_CALL(*encoder_filter_, setEncoderFilterCallbacks(_));
     EXPECT_CALL(filter_factory_, createUpgradeFilterChain(_, _, _))
-        .WillRepeatedly(Invoke([&](absl::string_view, const Http::FilterChainFactory::UpgradeMap*,
-                                   FilterChainFactoryCallbacks& callbacks) -> bool {
+        .WillRepeatedly([&](absl::string_view, const Http::FilterChainFactory::UpgradeMap*,
+                            FilterChainFactoryCallbacks& callbacks) -> bool {
           return filter_factory_.createFilterChain(callbacks);
-        }));
+        });
   }
 
   Http::ForwardClientCertType
@@ -127,7 +127,7 @@ public:
   bool flushAccessLogOnTunnelSuccessfullyEstablished() const override {
     return flush_access_log_on_tunnel_successfully_established_;
   }
-  const absl::optional<std::chrono::milliseconds>& accessLogFlushInterval() override {
+  const std::optional<std::chrono::milliseconds>& accessLogFlushInterval() override {
     return access_log_flush_interval_;
   }
   ServerConnectionPtr createCodec(Network::Connection&, const Buffer::Instance&,
@@ -142,19 +142,19 @@ public:
   bool alwaysSetRequestIdInResponse() const override { return false; }
   uint32_t maxRequestHeadersKb() const override { return max_request_headers_kb_; }
   uint32_t maxRequestHeadersCount() const override { return max_request_headers_count_; }
-  absl::optional<std::chrono::milliseconds> idleTimeout() const override { return idle_timeout_; }
+  std::optional<std::chrono::milliseconds> idleTimeout() const override { return idle_timeout_; }
   bool isRoutable() const override { return true; }
-  absl::optional<std::chrono::milliseconds> maxConnectionDuration() const override {
+  std::optional<std::chrono::milliseconds> maxConnectionDuration() const override {
     return max_connection_duration_;
   }
   bool http1SafeMaxConnectionDuration() const override {
     return http1_safe_max_connection_duration_;
   }
-  absl::optional<std::chrono::milliseconds> maxStreamDuration() const override {
+  std::optional<std::chrono::milliseconds> maxStreamDuration() const override {
     return max_stream_duration_;
   }
   std::chrono::milliseconds streamIdleTimeout() const override { return stream_idle_timeout_; }
-  absl::optional<std::chrono::milliseconds> streamFlushTimeout() const override {
+  std::optional<std::chrono::milliseconds> streamFlushTimeout() const override {
     return stream_flush_timeout_;
   }
   std::chrono::milliseconds requestTimeout() const override { return request_timeout_; }
@@ -185,7 +185,7 @@ public:
   serverHeaderTransformation() const override {
     return server_transformation_;
   }
-  const absl::optional<std::string>& schemeToSet() const override { return scheme_; }
+  const std::optional<std::string>& schemeToSet() const override { return scheme_; }
   bool shouldSchemeMatchUpstream() const override { return scheme_match_upstream_; }
   ConnectionManagerStats& stats() override { return stats_; }
   ConnectionManagerTracingStats& tracingStats() override { return tracing_stats_; }
@@ -200,11 +200,12 @@ public:
   const std::vector<Http::ClientCertDetailsType>& setCurrentClientCertDetails() const override {
     return set_current_client_cert_details_;
   }
+  Http::ClientCertFormat clientCertFormat() const override { return Http::ClientCertFormat::Text; }
   const Matcher::MatchTreePtr<Http::HttpMatchingData>& forwardClientCertMatcher() const override {
     return forward_client_cert_matcher_;
   }
   const Network::Address::Instance& localAddress() override { return local_address_; }
-  const absl::optional<std::string>& userAgent() override { return user_agent_; }
+  const std::optional<std::string>& userAgent() override { return user_agent_; }
   Tracing::TracerSharedPtr tracer() override { return tracer_; }
   const TracingConnectionManagerConfig* tracingConfig() override { return tracing_config_.get(); }
   ConnectionManagerListenerStats& listenerStats() override { return listener_stats_; }
@@ -216,6 +217,7 @@ public:
   bool shouldNormalizePath() const override { return false; }
   bool shouldMergeSlashes() const override { return false; }
   bool shouldStripTrailingHostDot() const override { return false; }
+  bool recordRouteResolutionStats() const override { return false; }
   Http::StripPortType stripPortType() const override { return Http::StripPortType::None; }
   envoy::config::core::v3::HttpProtocolOptions::HeadersWithUnderscoresAction
   headersWithUnderscoresAction() const override {
@@ -263,7 +265,7 @@ public:
   AccessLog::InstanceSharedPtrVector access_logs_;
   bool flush_access_log_on_new_request_ = false;
   bool flush_access_log_on_tunnel_successfully_established_ = false;
-  absl::optional<std::chrono::milliseconds> access_log_flush_interval_;
+  std::optional<std::chrono::milliseconds> access_log_flush_interval_;
   MockServerConnection* codec_{};
   MockStreamDecoderFilter* decoder_filter_{};
   MockStreamEncoderFilter* encoder_filter_{};
@@ -277,7 +279,7 @@ public:
   std::string server_name_;
   HttpConnectionManagerProto::ServerHeaderTransformation server_transformation_{
       HttpConnectionManagerProto::OVERWRITE};
-  absl::optional<std::string> scheme_;
+  std::optional<std::string> scheme_;
   bool scheme_match_upstream_{};
   Stats::IsolatedStoreImpl fake_stats_;
   ConnectionManagerStats stats_;
@@ -285,10 +287,10 @@ public:
   ConnectionManagerListenerStats listener_stats_;
   uint32_t max_request_headers_kb_{Http::DEFAULT_MAX_REQUEST_HEADERS_KB};
   uint32_t max_request_headers_count_{Http::DEFAULT_MAX_HEADERS_COUNT};
-  absl::optional<std::chrono::milliseconds> idle_timeout_;
-  absl::optional<std::chrono::milliseconds> max_connection_duration_;
+  std::optional<std::chrono::milliseconds> idle_timeout_;
+  std::optional<std::chrono::milliseconds> max_connection_duration_;
   bool http1_safe_max_connection_duration_{false};
-  absl::optional<std::chrono::milliseconds> max_stream_duration_;
+  std::optional<std::chrono::milliseconds> max_stream_duration_;
   std::chrono::milliseconds stream_idle_timeout_{};
   std::chrono::milliseconds stream_flush_timeout_{};
   std::chrono::milliseconds request_timeout_{};
@@ -299,7 +301,7 @@ public:
   std::vector<Http::ClientCertDetailsType> set_current_client_cert_details_;
   Matcher::MatchTreePtr<Http::HttpMatchingData> forward_client_cert_matcher_;
   Network::Address::Ipv4Instance local_address_{"127.0.0.1"};
-  absl::optional<std::string> user_agent_;
+  std::optional<std::string> user_agent_;
   Tracing::TracerSharedPtr tracer_{std::make_shared<NiceMock<Tracing::MockTracer>>()};
   TracingConnectionManagerConfigPtr tracing_config_;
   bool proxy_100_continue_{true};
@@ -340,39 +342,34 @@ public:
     response_state_ = StreamState::PendingHeaders;
     decoder_filter_ = config.decoder_filter_;
     encoder_filter_ = config.encoder_filter_;
-    EXPECT_CALL(*config_.codec_, dispatch(_))
-        .WillOnce(InvokeWithoutArgs([this, &request_headers, end_stream] {
-          decoder_ = &conn_manager_.newStream(encoder_);
-          auto headers = std::make_unique<TestRequestHeaderMapImpl>(request_headers);
-          if (headers->Method() == nullptr) {
-            headers->setReferenceKey(Headers::get().Method, "GET");
-          }
-          if (headers->Host() != nullptr &&
-              !HeaderUtility::authorityIsValid(headers->getHostValue())) {
-            // Sanitize host header so we don't fail at ASSERTs that verify header sanity checks
-            // which should have been performed by the codec.
-            headers->setHost(Fuzz::replaceInvalidHostCharacters(headers->getHostValue()));
-          }
-          // If sendLocalReply is called:
-          ON_CALL(encoder_, encodeHeaders(_, true))
-              .WillByDefault(Invoke([this](const ResponseHeaderMap&, bool end_stream) -> void {
-                response_state_ =
-                    end_stream ? StreamState::Closed : StreamState::PendingDataOrTrailers;
-              }));
-          ON_CALL(encoder_, encodeData(_, true))
-              .WillByDefault(Invoke([this](const Buffer::Instance&, bool end_stream) -> void {
-                response_state_ =
-                    end_stream ? StreamState::Closed : StreamState::PendingDataOrTrailers;
-              }));
-          decoder_->decodeHeaders(std::move(headers), end_stream);
-          return Http::okStatus();
-        }));
+    EXPECT_CALL(*config_.codec_, dispatch(_)).WillOnce([this, &request_headers, end_stream] {
+      decoder_ = &conn_manager_.newStream(encoder_);
+      auto headers = std::make_unique<TestRequestHeaderMapImpl>(request_headers);
+      if (headers->Method() == nullptr) {
+        headers->setReferenceKey(Headers::get().Method, "GET");
+      }
+      if (headers->Host() != nullptr && !HeaderUtility::authorityIsValid(headers->getHostValue())) {
+        // Sanitize host header so we don't fail at ASSERTs that verify header sanity checks
+        // which should have been performed by the codec.
+        headers->setHost(Fuzz::replaceInvalidHostCharacters(headers->getHostValue()));
+      }
+      // If sendLocalReply is called:
+      ON_CALL(encoder_, encodeHeaders(_, true))
+          .WillByDefault([this](const ResponseHeaderMap&, bool end_stream) -> void {
+            response_state_ = end_stream ? StreamState::Closed : StreamState::PendingDataOrTrailers;
+          });
+      ON_CALL(encoder_, encodeData(_, true))
+          .WillByDefault([this](const Buffer::Instance&, bool end_stream) -> void {
+            response_state_ = end_stream ? StreamState::Closed : StreamState::PendingDataOrTrailers;
+          });
+      decoder_->decodeHeaders(std::move(headers), end_stream);
+      return Http::okStatus();
+    });
     ON_CALL(*decoder_filter_, decodeHeaders(_, _))
-        .WillByDefault(
-            InvokeWithoutArgs([this, decode_header_status]() -> Http::FilterHeadersStatus {
-              header_status_ = fromHeaderStatus(decode_header_status);
-              return *header_status_;
-            }));
+        .WillByDefault([this, decode_header_status]() -> Http::FilterHeadersStatus {
+          header_status_ = fromHeaderStatus(decode_header_status);
+          return *header_status_;
+        });
     fakeOnData();
     FUZZ_ASSERT(testing::Mock::VerifyAndClearExpectations(config_.codec_));
   }
@@ -447,18 +444,18 @@ public:
       if (state == StreamState::PendingDataOrTrailers) {
         const auto& data_action = request_action.data();
         ON_CALL(*decoder_filter_, decodeData(_, _))
-            .WillByDefault(InvokeWithoutArgs([this, &data_action]() -> Http::FilterDataStatus {
+            .WillByDefault([this, &data_action]() -> Http::FilterDataStatus {
               if (data_action.has_decoder_filter_callback_action()) {
                 decoderFilterCallbackAction(data_action.decoder_filter_callback_action());
               }
               data_status_ = fromDataStatus(data_action.status());
               return *data_status_;
-            }));
-        EXPECT_CALL(*config_.codec_, dispatch(_)).WillOnce(InvokeWithoutArgs([this, &data_action] {
+            });
+        EXPECT_CALL(*config_.codec_, dispatch(_)).WillOnce([this, &data_action] {
           Buffer::OwnedImpl buf(std::string(data_action.size() % (1024 * 1024), 'a'));
           decoder_->decodeData(buf, data_action.end_stream());
           return Http::okStatus();
-        }));
+        });
         fakeOnData();
         FUZZ_ASSERT(testing::Mock::VerifyAndClearExpectations(config_.codec_));
         state = data_action.end_stream() ? StreamState::Closed : StreamState::PendingDataOrTrailers;
@@ -470,20 +467,18 @@ public:
       if (state == StreamState::PendingDataOrTrailers) {
         const auto& trailers_action = request_action.trailers();
         ON_CALL(*decoder_filter_, decodeTrailers(_))
-            .WillByDefault(
-                InvokeWithoutArgs([this, &trailers_action]() -> Http::FilterTrailersStatus {
-                  if (trailers_action.has_decoder_filter_callback_action()) {
-                    decoderFilterCallbackAction(trailers_action.decoder_filter_callback_action());
-                  }
-                  trailers_status_ = fromTrailerStatus(trailers_action.status());
-                  return *trailers_status_;
-                }));
-        EXPECT_CALL(*config_.codec_, dispatch(_))
-            .WillOnce(InvokeWithoutArgs([this, &trailers_action] {
-              decoder_->decodeTrailers(std::make_unique<TestRequestTrailerMapImpl>(
-                  Fuzz::fromHeaders<TestRequestTrailerMapImpl>(trailers_action.headers())));
-              return Http::okStatus();
-            }));
+            .WillByDefault([this, &trailers_action]() -> Http::FilterTrailersStatus {
+              if (trailers_action.has_decoder_filter_callback_action()) {
+                decoderFilterCallbackAction(trailers_action.decoder_filter_callback_action());
+              }
+              trailers_status_ = fromTrailerStatus(trailers_action.status());
+              return *trailers_status_;
+            });
+        EXPECT_CALL(*config_.codec_, dispatch(_)).WillOnce([this, &trailers_action] {
+          decoder_->decodeTrailers(std::make_unique<TestRequestTrailerMapImpl>(
+              Fuzz::fromHeaders<TestRequestTrailerMapImpl>(trailers_action.headers())));
+          return Http::okStatus();
+        });
         fakeOnData();
         FUZZ_ASSERT(testing::Mock::VerifyAndClearExpectations(config_.codec_));
         state = StreamState::Closed;
@@ -606,9 +601,9 @@ public:
   MockStreamEncoderFilter* encoder_filter_{};
   StreamState request_state_;
   StreamState response_state_;
-  absl::optional<Http::FilterHeadersStatus> header_status_;
-  absl::optional<Http::FilterDataStatus> data_status_;
-  absl::optional<Http::FilterTrailersStatus> trailers_status_;
+  std::optional<Http::FilterHeadersStatus> header_status_;
+  std::optional<Http::FilterDataStatus> data_status_;
+  std::optional<Http::FilterTrailersStatus> trailers_status_;
   bool decoding_done_{};
 };
 
@@ -632,15 +627,18 @@ DEFINE_PROTO_FUZZER(const test::common::http::ConnManagerImplTestCase& input) {
   NiceMock<Upstream::MockClusterManager> cluster_manager;
   NiceMock<Network::MockReadFilterCallbacks> filter_callbacks;
   NiceMock<Server::MockOverloadManager> overload_manager;
+  NiceMock<Server::Configuration::MockServerFactoryContext> server_factory_context;
   auto ssl_connection = std::make_shared<Ssl::MockConnectionInfo>();
   bool connection_alive = true;
 
   ON_CALL(filter_callbacks.connection_, ssl()).WillByDefault(Return(ssl_connection));
   ON_CALL(Const(filter_callbacks.connection_), ssl()).WillByDefault(Return(ssl_connection));
-  ON_CALL(filter_callbacks.connection_, close(_))
-      .WillByDefault(InvokeWithoutArgs([&connection_alive] { connection_alive = false; }));
-  ON_CALL(filter_callbacks.connection_, close(_, _))
-      .WillByDefault(InvokeWithoutArgs([&connection_alive] { connection_alive = false; }));
+  ON_CALL(filter_callbacks.connection_, close(_)).WillByDefault([&connection_alive] {
+    connection_alive = false;
+  });
+  ON_CALL(filter_callbacks.connection_, close(_, _)).WillByDefault([&connection_alive] {
+    connection_alive = false;
+  });
   filter_callbacks.connection_.stream_info_.downstream_connection_info_provider_->setLocalAddress(
       std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1"));
   filter_callbacks.connection_.stream_info_.downstream_connection_info_provider_->setRemoteAddress(
@@ -648,7 +646,8 @@ DEFINE_PROTO_FUZZER(const test::common::http::ConnManagerImplTestCase& input) {
 
   ConnectionManagerImpl conn_manager(config, drain_close, random, http_context, runtime, local_info,
                                      cluster_manager, overload_manager, config->time_system_,
-                                     envoy::config::core::v3::TrafficDirection::UNSPECIFIED);
+                                     envoy::config::core::v3::TrafficDirection::UNSPECIFIED,
+                                     server_factory_context);
   conn_manager.initializeReadFilterCallbacks(filter_callbacks);
 
   std::vector<FuzzStreamPtr> streams;

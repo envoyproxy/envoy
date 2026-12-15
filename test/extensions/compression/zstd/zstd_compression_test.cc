@@ -6,13 +6,12 @@
 #include "test/mocks/filesystem/mocks.h"
 #include "test/mocks/server/factory_context.h"
 #include "test/test_common/environment.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
-using testing::Invoke;
-using testing::InvokeWithoutArgs;
 using testing::ReturnRef;
 
 namespace Envoy {
@@ -40,19 +39,18 @@ protected:
 
   Event::DispatcherPtr setupDispatcher() {
     auto dispatcher = std::make_unique<Event::MockDispatcher>();
-    EXPECT_CALL(*dispatcher, createFilesystemWatcher_()).WillRepeatedly(InvokeWithoutArgs([this] {
+    EXPECT_CALL(*dispatcher, createFilesystemWatcher_()).WillRepeatedly([this] {
       Filesystem::MockWatcher* mock_watcher = new Filesystem::MockWatcher();
       EXPECT_CALL(
           *mock_watcher,
           addWatch(_, Filesystem::Watcher::Events::MovedTo | Filesystem::Watcher::Events::Modified,
                    _))
-          .WillRepeatedly(
-              Invoke([this](absl::string_view, uint32_t, Filesystem::Watcher::OnChangedCb cb) {
-                watch_cbs_.push_back(cb);
-                return absl::OkStatus();
-              }));
+          .WillRepeatedly([this](absl::string_view, uint32_t, Filesystem::Watcher::OnChangedCb cb) {
+            watch_cbs_.push_back(cb);
+            return absl::OkStatus();
+          });
       return mock_watcher;
-    }));
+    });
     return dispatcher;
   }
 
@@ -245,7 +243,7 @@ TEST_F(ZstdCompressionDictionaryTest, UpdateCompressorDictionary) {
   verifyByDictPath(compressor_dictionary_, dictionary_1_path_, true);
 
   writeTmpFile(dictionary_2_path_, compressor_dictionary_);
-  ASSERT_TRUE(watch_cbs_[0](Filesystem::Watcher::Events::MovedTo).ok());
+  ASSERT_OK(watch_cbs_[0](Filesystem::Watcher::Events::MovedTo));
   verifyByCompressions(false);
 }
 
@@ -254,7 +252,7 @@ TEST_F(ZstdCompressionDictionaryTest, UpdateDecompressorDictionary) {
   verifyByDictPath(dictionary_1_path_, decompressor_dictionary_, true);
 
   writeTmpFile(dictionary_2_path_, decompressor_dictionary_);
-  ASSERT_TRUE(watch_cbs_[1](Filesystem::Watcher::Events::MovedTo).ok());
+  ASSERT_OK(watch_cbs_[1](Filesystem::Watcher::Events::MovedTo));
   verifyByCompressions(true);
 }
 
@@ -264,11 +262,11 @@ TEST_F(ZstdCompressionDictionaryTest, UpdateCompressorBeforeDecompressorDictiona
   verifyByDictPath(compressor_dictionary_, decompressor_dictionary_, true);
 
   writeTmpFile(dictionary_2_path_, compressor_dictionary_);
-  ASSERT_TRUE(watch_cbs_[0](Filesystem::Watcher::Events::MovedTo).ok());
+  ASSERT_OK(watch_cbs_[0](Filesystem::Watcher::Events::MovedTo));
   verifyByCompressions(false);
 
   writeTmpFile(dictionary_2_path_, decompressor_dictionary_);
-  ASSERT_TRUE(watch_cbs_[1](Filesystem::Watcher::Events::MovedTo).ok());
+  ASSERT_OK(watch_cbs_[1](Filesystem::Watcher::Events::MovedTo));
   verifyByCompressions(true);
 }
 
@@ -278,11 +276,11 @@ TEST_F(ZstdCompressionDictionaryTest, UpdateCompressorAfterDecompressorDictionar
   verifyByDictPath(compressor_dictionary_, decompressor_dictionary_, true);
 
   writeTmpFile(dictionary_2_path_, decompressor_dictionary_);
-  ASSERT_TRUE(watch_cbs_[1](Filesystem::Watcher::Events::MovedTo).ok());
+  ASSERT_OK(watch_cbs_[1](Filesystem::Watcher::Events::MovedTo));
   verifyByCompressions(true);
 
   writeTmpFile(dictionary_2_path_, compressor_dictionary_);
-  ASSERT_TRUE(watch_cbs_[0](Filesystem::Watcher::Events::MovedTo).ok());
+  ASSERT_OK(watch_cbs_[0](Filesystem::Watcher::Events::MovedTo));
   verifyByCompressions(true);
 }
 

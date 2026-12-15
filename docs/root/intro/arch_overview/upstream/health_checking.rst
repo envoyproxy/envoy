@@ -62,22 +62,9 @@ to set a :ref:`cluster member<envoy_v3_api_msg_config.endpoint.v3.Endpoint>`'s a
 :ref:`address<envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.address>` and
 :ref:`port<envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.port_value>` is:
 
-.. code-block:: yaml
-
-  load_assignment:
-    endpoints:
-    - lb_endpoints:
-      - endpoint:
-          health_check_config:
-            port_value: 8080
-            address:
-              socket_address:
-                address: 127.0.0.1
-                port_value: 80
-          address:
-            socket_address:
-              address: localhost
-              port_value: 80
+.. yamlinclude:: _include/health-checking-endpoint.yaml
+    :path: static_resources.clusters[name=service].load_assignment
+    :emphasize: endpoints[0].lb_endpoints[0].endpoint.health_check_config
 
 .. _arch_overview_health_check_logging:
 

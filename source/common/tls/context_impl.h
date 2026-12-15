@@ -6,6 +6,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -22,7 +23,9 @@
 #include "source/common/tls/cert_validator/cert_validator.h"
 #include "source/common/tls/context_manager_impl.h"
 #include "source/common/tls/stats.h"
+#include "source/common/tls/utility.h"
 
+#include "absl/container/inlined_vector.h"
 #include "absl/synchronization/mutex.h"
 #include "openssl/ssl.h"
 #include "openssl/x509v3.h"
@@ -32,7 +35,7 @@
 #endif
 
 namespace Envoy {
-#if !defined OPENSSL_IS_BORINGSSL && !defined OPENSSL_IS_AWSLC
+#ifndef OPENSSL_IS_BORINGSSL
 #error Envoy requires BoringSSL
 #endif
 
@@ -40,20 +43,46 @@ namespace Ssl {
 
 const int EC_CURVE_INVALID_NID = -1;
 
+// EVP_PKEY_* key types.
+using PkeyTypeVector = absl::InlinedVector<int, 4>;
+
 struct TlsContext {
   // Each certificate specified for the context has its own SSL_CTX. `SSL_CTXs`
   // are identical with the exception of certificate material, and can be
   // safely substituted via SSL_set_SSL_CTX() during the
   // SSL_CTX_set_select_certificate_cb() callback following ClientHello.
   bssl::UniquePtr<SSL_CTX> ssl_ctx_;
+  // Per-certificate TLS params applied to the SSL* after SSL_set_SSL_CTX, which only transfers
+  // certificate material and does not propagate cipher/version/curve settings.
+  std::optional<Ssl::TlsParams> tls_params_;
+  // Mirrors ContextImpl::capabilities_ so applyTlsParamsToSsl can skip fields that a custom
+  // handshaker manages instead of BoringSSL.
+  bool provides_ciphers_and_curves_{false};
+  bool provides_sigalgs_{false};
   bssl::UniquePtr<X509> cert_chain_;
   std::string cert_chain_file_path_;
+  // The name of the certificate in the certificate stats and the /certs admin output.
+  std::string certificate_name_;
   std::unique_ptr<OcspResponseWrapper> ocsp_response_;
   // We initialize the curve name variable to EC_CURVE_INVALID_NID which is used as a sentinel value
   // for "not an ECDSA context".
   CurveNID ec_group_curve_name_ = EC_CURVE_INVALID_NID;
+  // The EVP_PKEY_* type of the certificate's public key.
+  int pkey_type_ = EVP_PKEY_NONE;
+  // The size of the certificate's public key in bits, as returned by EVP_PKEY_bits(): the modulus
+  // size for RSA and the curve size for ECDSA.
+  int pkey_bits_ = 0;
   bool is_must_staple_{};
-  Ssl::PrivateKeyMethodProviderSharedPtr private_key_method_provider_{};
+  // The ssl.certificate.<cert_name>.selected counter of a server certificate, incremented each time
+  // the certificate is selected for a connection. Null for client certificates. It belongs to the
+  // certificate stats scope of the context that owns this TlsContext, so it is only valid while
+  // that context is.
+  Stats::Counter* selected_counter_{};
+  Ssl::PrivateKeyMethodProviderSharedPtr private_key_method_provider_;
+  // The parsed certificate chain and private key, held for this context's lifetime so that cached
+  // entries stay reusable by sibling contexts and the next xDS generation.
+  Extensions::TransportSockets::Tls::CertChainSharedPtr shared_cert_chain_;
+  Extensions::TransportSockets::Tls::PrivateKeySharedPtr shared_private_key_;
 
 #ifdef ENVOY_ENABLE_QUIC
   quiche::QuicheReferenceCountedPointer<quic::ProofSource::Chain> quic_cert_;
@@ -61,17 +90,21 @@ struct TlsContext {
 #endif
 
   std::string getCertChainFileName() const { return cert_chain_file_path_; };
-  bool isCipherEnabled(uint16_t cipher_id, uint16_t client_version) const;
+  // Returns the cipher suite `cipher_id` if it is enabled and can be used by a client with the
+  // maximum version `client_version`, or else nullptr.
+  const SSL_CIPHER* getEnabledCipher(uint16_t cipher_id, uint16_t client_version) const;
   Envoy::Ssl::PrivateKeyMethodProviderSharedPtr getPrivateKeyMethodProvider() {
     return private_key_method_provider_;
   }
-  absl::Status loadCertificateChain(const std::string& data, const std::string& data_path);
+  // When non-null, the cache shares the parsed material across contexts with
+  // identical PEM; null selects a per-context parse.
+  absl::Status loadCertificateChain(const std::string& data, const std::string& data_path,
+                                    Extensions::TransportSockets::Tls::CertChainCache* cache);
   absl::Status loadPrivateKey(const std::string& data, const std::string& data_path,
-                              const std::string& password, bool fips_mode);
+                              const std::string& password, bool fips_mode,
+                              Extensions::TransportSockets::Tls::PrivateKeyCache* cache);
   absl::Status loadPkcs12(const std::string& data, const std::string& data_path,
                           const std::string& password, bool fips_mode);
-  absl::Status checkPrivateKey(const bssl::UniquePtr<EVP_PKEY>& pkey, const std::string& key_path,
-                               bool fips_mode);
 };
 } // namespace Ssl
 
@@ -102,10 +135,10 @@ public:
 
   static int sslSocketIndex();
   // Ssl::Context
-  absl::optional<uint32_t> daysUntilFirstCertExpires() const override;
-  Envoy::Ssl::CertificateDetailsPtr getCaCertInformation() const override;
+  std::optional<uint32_t> daysUntilFirstCertExpires() const override;
+  std::vector<Envoy::Ssl::CertificateDetailsPtr> getCaCertInformation() const override;
   std::vector<Envoy::Ssl::CertificateDetailsPtr> getCertChainInformation() const override;
-  absl::optional<uint64_t> secondsUntilFirstOcspResponseExpires() const override;
+  std::optional<uint64_t> secondsUntilFirstOcspResponseExpires() const override;
 
   std::vector<Ssl::PrivateKeyMethodProviderSharedPtr> getPrivateKeyMethodProviders();
 
@@ -117,6 +150,13 @@ public:
       const std::string& host_name);
 
   static void keylogCallback(const SSL* ssl, const char* line);
+
+  // Apply the configured local/remote IP-list filters and, if they match,
+  // write a single NSS Key Log line. Shared by the TCP TLS key log callback
+  // and by the QUIC TLS key log callback in EnvoyTlsServerHandshaker. The
+  // call is a no-op when no key log file has been opened.
+  void maybeWriteKeyLog(const char* line, const Network::Address::Instance* local_addr,
+                        const Network::Address::Instance* remote_addr) const;
 
 protected:
   friend class ContextImplPeer;
@@ -136,12 +176,17 @@ protected:
   // A SSL_CTX_set_custom_verify callback for asynchronous cert validation.
   static enum ssl_verify_result_t customVerifyCallback(SSL* ssl, uint8_t* out_alert);
 
+  // A SSL_CTX_set_info_callback callback that saves the signature algorithm of the local
+  // handshake signature for logHandshake(), as BoringSSL discards it once the handshake is done.
+  static void infoCallback(const SSL* ssl, int type, int value);
+
   bool parseAndSetAlpn(const std::vector<std::string>& alpn, SSL& ssl, absl::Status& parse_status);
   std::vector<uint8_t> parseAlpnProtocols(const std::string& alpn_protocols,
                                           absl::Status& parse_status);
 
-  void incCounter(const Stats::StatName name, absl::string_view value,
-                  const Stats::StatName fallback) const;
+  // Increments the "<name>.<value>" counter of the scope, with the value as its tag_name tag.
+  void incCounter(const Stats::StatName name, const Stats::StatName tag_name,
+                  absl::string_view value, const Stats::StatName fallback) const;
 
   // Helper function to validate cert for TCP connections asynchronously.
   ValidationResults customVerifyCertChain(
@@ -149,6 +194,24 @@ protected:
       const Network::TransportSocketOptionsConstSharedPtr& transport_socket_options, SSL* ssl);
 
   void populateServerNamesMap(Ssl::TlsContext& ctx, const int pkey_id);
+
+  absl::Status setCompliancePolicy(
+      envoy::extensions::transport_sockets::tls::v3::TlsParameters::CompliancePolicy policy);
+
+  // The scope of the per-certificate stats of this context, ssl.certificate.<cert_name>.*, for its
+  // certificates and the CA certificates of its validator.
+  Stats::Scope& certificateStatsScope() const {
+    return certificate_stats_scope_ != nullptr ? *certificate_stats_scope_ : scope_;
+  }
+
+  // A scope with the prefix of the scope that the context is created in, so the per-certificate
+  // stats keep their names, but released with the context. The stats of certificates that are no
+  // longer configured are then removed, instead of lasting as long as the listener or cluster.
+  // Another context that has the same certificate names shares the stats, so their values carry
+  // over to the context that replaces this one. Null if the runtime guard is off, and then the
+  // stats are in scope_. Declared before the members that hold references to the stats, so it
+  // outlives them.
+  const Stats::ScopeSharedPtr certificate_stats_scope_;
 
   // This is always non-empty, with the first context used for all new SSL
   // objects. For server contexts, once we have ClientHello, we
@@ -163,15 +226,8 @@ protected:
   std::string cert_chain_file_path_;
   Server::Configuration::CommonFactoryContext& factory_context_;
   const unsigned tls_max_version_;
-  mutable Stats::StatNameSetPtr stat_name_set_;
-  const Stats::StatName unknown_ssl_cipher_;
-  const Stats::StatName unknown_ssl_curve_;
-  const Stats::StatName unknown_ssl_algorithm_;
-  const Stats::StatName unknown_ssl_version_;
-  const Stats::StatName ssl_ciphers_;
-  const Stats::StatName ssl_versions_;
-  const Stats::StatName ssl_curves_;
-  const Stats::StatName ssl_sigalgs_;
+  // Server-wide shared TLS stat name builtins, kept alive for this context's lifetime.
+  const std::shared_ptr<TlsBuiltinStatNames> builtin_stat_names_;
   const Ssl::HandshakerCapabilities capabilities_;
   const Network::Address::IpList tls_keylog_local_;
   const Network::Address::IpList tls_keylog_remote_;

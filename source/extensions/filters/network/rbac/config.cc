@@ -6,6 +6,7 @@
 #include "envoy/network/connection.h"
 #include "envoy/registry/registry.h"
 
+#include "source/extensions/filters/common/rbac/utility.h"
 #include "source/extensions/filters/network/rbac/rbac_filter.h"
 #include "source/extensions/filters/network/well_known_names.h"
 
@@ -16,73 +17,15 @@ namespace Extensions {
 namespace NetworkFilters {
 namespace RBACFilter {
 
-static void validateFail(const std::string& header) {
-  throw EnvoyException(fmt::format("Found header({}) rule,"
-                                   "not supported by RBAC network filter",
-                                   header));
-}
-
-static void validatePermission(const envoy::config::rbac::v3::Permission& permission) {
-  if (permission.has_header()) {
-    validateFail(permission.header().DebugString());
-  }
-  if (permission.has_and_rules()) {
-    for (const auto& r : permission.and_rules().rules()) {
-      validatePermission(r);
-    }
-  }
-  if (permission.has_or_rules()) {
-    for (const auto& r : permission.or_rules().rules()) {
-      validatePermission(r);
-    }
-  }
-  if (permission.has_not_rule()) {
-    validatePermission(permission.not_rule());
-  }
-}
-
-static void validatePrincipal(const envoy::config::rbac::v3::Principal& principal) {
-  if (principal.has_header()) {
-    validateFail(principal.header().DebugString());
-  }
-  if (principal.has_and_ids()) {
-    for (const auto& r : principal.and_ids().ids()) {
-      validatePrincipal(r);
-    }
-  }
-  if (principal.has_or_ids()) {
-    for (const auto& r : principal.or_ids().ids()) {
-      validatePrincipal(r);
-    }
-  }
-  if (principal.has_not_id()) {
-    validatePrincipal(principal.not_id());
-  }
-}
-
-/**
- * Validate the RBAC rules doesn't include any header or metadata rule.
- */
-static void validateRbacRules(const envoy::config::rbac::v3::RBAC& rules) {
-  for (const auto& policy : rules.policies()) {
-    for (const auto& permission : policy.second.permissions()) {
-      validatePermission(permission);
-    }
-    for (const auto& principal : policy.second.principals()) {
-      validatePrincipal(principal);
-    }
-  }
-}
-
-Network::FilterFactoryCb
+absl::StatusOr<Network::FilterFactoryCb>
 RoleBasedAccessControlNetworkFilterConfigFactory::createFilterFactoryFromProtoTyped(
     const envoy::extensions::filters::network::rbac::v3::RBAC& proto_config,
     Server::Configuration::FactoryContext& context) {
   if (proto_config.has_rules()) {
-    validateRbacRules(proto_config.rules());
+    RETURN_IF_NOT_OK(Filters::Common::RBAC::validateRbacRules(proto_config.rules()));
   }
   if (proto_config.has_shadow_rules()) {
-    validateRbacRules(proto_config.shadow_rules());
+    RETURN_IF_NOT_OK(Filters::Common::RBAC::validateRbacRules(proto_config.shadow_rules()));
   }
   RoleBasedAccessControlFilterConfigSharedPtr config(
       std::make_shared<RoleBasedAccessControlFilterConfig>(proto_config, context.scope(),

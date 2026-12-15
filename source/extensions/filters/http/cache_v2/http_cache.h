@@ -32,7 +32,7 @@ struct LookupResult {
   std::unique_ptr<Http::ResponseHeaderMap> response_headers_;
   std::unique_ptr<Http::ResponseTrailerMap> response_trailers_;
   ResponseMetadata response_metadata_;
-  absl::optional<uint64_t> body_length_;
+  std::optional<uint64_t> body_length_;
   bool populated() const { return body_length_.has_value(); }
 };
 
@@ -42,12 +42,17 @@ struct LookupResult {
 // leaves alpha, any improvements to stableHashKey that would change its output
 // for existing callers is a breaking change.
 //
-// For non-persistent storage, use MessageUtil, which has no long-term stability
-// guarantees.
+// For non-persistent storage, key by serializeKey(), whose bytes are stable
+// only within one binary.
 //
 // When providing a cached response, Caches must ensure that the keys (and not
 // just their hashes) match.
 size_t stableHashKey(const Key& key);
+
+// The deterministic serialization of a Key, which in-memory maps and sets of
+// Keys use as their key.
+using SerializedKey = std::string;
+SerializedKey serializeKey(const Key& key);
 
 // LookupRequest holds everything about a request that's needed to look for a
 // response in a cache, to evaluate whether an entry from a cache is usable, and
@@ -147,11 +152,11 @@ public:
   // Returns a CacheSessions initialized with an HttpCache that will remain
   // valid indefinitely (at least as long as the calling CacheFilter).
   //
-  // Pass factory context to allow HttpCache to use async client, stats scope
+  // Pass the server factory context to allow HttpCache to use async client, stats scope
   // etc.
   virtual absl::StatusOr<std::shared_ptr<CacheSessions>>
   getCache(const envoy::extensions::filters::http::cache_v2::v3::CacheV2Config& config,
-           Server::Configuration::FactoryContext& context) PURE;
+           Server::Configuration::ServerFactoryContext& context) PURE;
 
 private:
   const std::string name_;

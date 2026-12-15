@@ -1,29 +1,61 @@
+#include <atomic>
+#include <map>
+#include <random>
+#include <set>
+#include <thread>
+
 #include "envoy/config/cluster/v3/cluster.pb.h"
 #include "envoy/extensions/clusters/dynamic_modules/v3/cluster.pb.h"
+#include "envoy/registry/registry.h"
 
 #include "source/common/config/metadata.h"
 #include "source/common/http/message_impl.h"
+#include "source/common/router/string_accessor_impl.h"
+#include "source/common/stream_info/filter_state_impl.h"
+#include "source/common/upstream/host_lookup_map.h"
+#include "source/common/upstream/host_utility.h"
 #include "source/extensions/clusters/dynamic_modules/cluster.h"
+#include "source/extensions/clusters/dynamic_modules/persistent_host_set.h"
+#include "source/extensions/dynamic_modules/dynamic_modules.h"
 
 #include "test/common/upstream/utility.h"
 #include "test/extensions/dynamic_modules/util.h"
-#include "test/mocks/event/mocks.h"
 #include "test/mocks/http/mocks.h"
 #include "test/mocks/network/connection.h"
-#include "test/mocks/server/instance.h"
+#include "test/mocks/server/server_factory_context.h"
+#include "test/mocks/stream_info/mocks.h"
 #include "test/mocks/upstream/cluster_manager.h"
+#include "test/mocks/upstream/health_checker.h"
 #include "test/mocks/upstream/load_balancer_context.h"
 #include "test/mocks/upstream/priority_set.h"
 #include "test/mocks/upstream/thread_local_cluster.h"
 #include "test/test_common/environment.h"
+#include "test/test_common/logging.h"
+#include "test/test_common/status_utility.h"
+#include "test/test_common/struct_matchers.h"
+#include "test/test_common/test_runtime.h"
+#include "test/test_common/thread_factory_for_test.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_replace.h"
 #include "gtest/gtest.h"
 
 namespace Envoy {
 namespace Extensions {
 namespace Clusters {
 namespace DynamicModules {
+
+using ::Envoy::StatusHelpers::HasStatusMessage;
+using ::Envoy::StatusHelpers::IsOk;
+using ::testing::_;
+using ::testing::An;
+using ::testing::Contains;
+using ::testing::HasSubstr;
+using ::testing::IsSupersetOf;
+using ::testing::Not;
+using ::testing::Return;
+using ::testing::UnorderedElementsAre;
 
 // Test peer class to access private members of DynamicModuleCluster.
 // This must be outside the anonymous namespace to match the friend declaration.
@@ -35,17 +67,51 @@ public:
   }
 
   static size_t getHostMapSize(DynamicModuleCluster& cluster) {
-    absl::ReaderMutexLock lock(&cluster.host_map_lock_);
+    absl::ReaderMutexLock lock(cluster.host_map_lock_);
     return cluster.host_map_.size();
   }
 
   static void clearInModuleCluster(DynamicModuleCluster& cluster) {
     cluster.in_module_cluster_ = nullptr;
   }
-};
 
-using ::testing::_;
-using ::testing::Return;
+  // Injects a pre-populated HttpCalloutCallback into the cluster's pending-callouts map under the
+  // given id, so the destructor's cancellation loop sees a pending entry.
+  static void injectPendingHttpCallout(DynamicModuleCluster& cluster, uint64_t callout_id,
+                                       Http::AsyncClient::Request* request) {
+    auto callback =
+        std::make_unique<DynamicModuleCluster::HttpCalloutCallback>(cluster, callout_id);
+    callback->request_ = request;
+    cluster.http_callouts_.emplace(callout_id, std::move(callback));
+  }
+
+  // Simulates the module's on_cluster_lb_new returning nullptr after the LB has already been
+  // constructed: clears in_module_lb_ so chooseHost exercises the early-return path.
+  static void clearInModuleLb(DynamicModuleLoadBalancer& lb) { lb.in_module_lb_ = nullptr; }
+
+  // Returns whether the load balancer registered the host membership update callback.
+  static bool hasMemberUpdateCb(const DynamicModuleLoadBalancer& lb) {
+    return lb.member_update_cb_ != nullptr;
+  }
+
+  // Sets the borrowed host vectors that back the member update host accessors. These are only
+  // populated by Envoy during an on_host_membership_update callback, so this lets the accessors
+  // be exercised deterministically from a unit test.
+  static void setMemberUpdateHosts(DynamicModuleLoadBalancer& lb, const Upstream::HostVector* added,
+                                   const Upstream::HostVector* removed) {
+    lb.hosts_added_ = added;
+    lb.hosts_removed_ = removed;
+  }
+
+  // Sets the priorities the current membership update touched, which the priority update callback
+  // records during a real update, and drops the health-changed hosts built for an earlier one.
+  static void setUpdatedPriorities(DynamicModuleLoadBalancer& lb,
+                                   std::vector<uint32_t> priorities) {
+    lb.updated_priorities_ = std::move(priorities);
+    lb.health_changed_hosts_.reset();
+    lb.health_changed_hosts_known_ = false;
+  }
+};
 
 namespace {
 
@@ -65,6 +131,11 @@ public:
     Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr, false);
     DynamicModuleClusterFactory factory;
     return factory.create(cluster_config, factory_context);
+  }
+
+  // Re-opens stat creation so tests can call `define_*` from the test thread.
+  static void unfreezeStatCreation(DynamicModuleClusterConfig& config) {
+    config.stat_creation_frozen_ = false;
   }
 
   std::string makeYamlConfig(const std::string& module_name,
@@ -105,6 +176,13 @@ cluster_type:
                        module_name, cluster_name, cluster_config);
   }
 
+  // Expects one post to the load balancer's thread and keeps it in `posted` instead of running it,
+  // so the test decides when the async host selection result is delivered.
+  void expectPostCaptured(Event::PostCb& posted) {
+    EXPECT_CALL(server_context_.thread_local_.dispatcher_, post(_))
+        .WillOnce([&posted](Event::PostCb cb) { posted = std::move(cb); });
+  }
+
   NiceMock<Server::Configuration::MockServerFactoryContext> server_context_;
 };
 
@@ -118,9 +196,40 @@ bool addSimpleHosts(DynamicModuleCluster& cluster, const std::vector<std::string
 }
 
 // Test that creating a cluster with a valid no-op module succeeds.
+// Pull the shared dynamic-modules test helper into scope.
+using ::Envoy::Extensions::DynamicModules::failureCounter;
+
 TEST_F(DynamicModuleClusterTest, BasicCreation) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
+  EXPECT_NE(nullptr, result->first);
+  EXPECT_NE(nullptr, result->second);
+
+  // The happy path emits no load-failure counters.
+  EXPECT_EQ(0U, failureCounter(server_context_.serverScope(), "module_load_error", "test"));
+  EXPECT_EQ(0U, failureCounter(server_context_.serverScope(), "config_init_error", "test"));
+}
+
+// Test that creating a cluster by loading the module via ``module.local.filename`` succeeds.
+TEST_F(DynamicModuleClusterTest, BasicCreationWithLocalFile) {
+  const std::string yaml =
+      fmt::format(R"EOF(
+name: test_cluster
+connect_timeout: 0.25s
+lb_policy: CLUSTER_PROVIDED
+cluster_type:
+  name: envoy.clusters.dynamic_modules
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_modules.v3.ClusterConfig
+    dynamic_module_config:
+      module:
+        local:
+          filename: {}
+    cluster_name: test
+)EOF",
+                  Extensions::DynamicModules::testSharedObjectPath("cluster_no_op", "c"));
+  auto result = createCluster(yaml);
+  ASSERT_OK(result);
   EXPECT_NE(nullptr, result->first);
   EXPECT_NE(nullptr, result->second);
 }
@@ -129,13 +238,84 @@ TEST_F(DynamicModuleClusterTest, BasicCreation) {
 TEST_F(DynamicModuleClusterTest, CreationWithClusterConfig) {
   auto result =
       createCluster(makeYamlConfigWithClusterConfig("cluster_no_op", "test", "some_config"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
   EXPECT_NE(nullptr, result->first);
   EXPECT_NE(nullptr, result->second);
 }
 
-// Test that a non-CLUSTER_PROVIDED lb_policy is rejected.
-TEST_F(DynamicModuleClusterTest, InvalidLbPolicy) {
+// Test that CLUSTER_PROVIDED lb_policy returns a non-null thread-aware LB.
+TEST_F(DynamicModuleClusterTest, ClusterProvidedLbPolicy) {
+  const std::string yaml = R"EOF(
+name: test_cluster
+connect_timeout: 0.25s
+lb_policy: CLUSTER_PROVIDED
+cluster_type:
+  name: envoy.clusters.dynamic_modules
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_modules.v3.ClusterConfig
+    dynamic_module_config:
+      name: cluster_no_op
+    cluster_name: test
+)EOF";
+
+  auto result = createCluster(yaml);
+  ASSERT_TRUE(result.ok()) << result.status().message();
+  EXPECT_NE(nullptr, result->first);
+  // CLUSTER_PROVIDED should return a non-null thread-aware LB (module LB).
+  EXPECT_NE(nullptr, result->second);
+}
+
+// A module that provides a load balancer and the membership hook registers the callback.
+TEST_F(DynamicModuleClusterTest, ValidLoadBalancerRegistersMembershipCallback) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(
+      std::dynamic_pointer_cast<DynamicModuleCluster>(cluster));
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+
+  EXPECT_TRUE(DynamicModuleClusterTestPeer::hasMemberUpdateCb(*lb_instance));
+}
+
+// A module returning a null load balancer must not register the host membership update callback,
+// so a later membership change cannot invoke the module hook against a null load balancer.
+TEST_F(DynamicModuleClusterTest, NullLoadBalancerSkipsMembershipCallback) {
+  auto result = createCluster(makeYamlConfig("cluster_null_lb"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(
+      std::dynamic_pointer_cast<DynamicModuleCluster>(cluster));
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+
+  EXPECT_FALSE(DynamicModuleClusterTestPeer::hasMemberUpdateCb(*lb_instance));
+}
+
+// Test that LEAST_REQUEST lb_policy is accepted and returns nullptr thread-aware LB.
+TEST_F(DynamicModuleClusterTest, LeastRequestLbPolicy) {
+  const std::string yaml = R"EOF(
+name: test_cluster
+connect_timeout: 0.25s
+lb_policy: LEAST_REQUEST
+cluster_type:
+  name: envoy.clusters.dynamic_modules
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_modules.v3.ClusterConfig
+    dynamic_module_config:
+      name: cluster_no_op
+    cluster_name: test
+)EOF";
+
+  auto result = createCluster(yaml);
+  ASSERT_TRUE(result.ok()) << result.status().message();
+  EXPECT_NE(nullptr, result->first);
+  // Native LB policies should return nullptr thread-aware LB.
+  EXPECT_EQ(nullptr, result->second);
+}
+
+// Test that ROUND_ROBIN lb_policy is accepted and returns nullptr thread-aware LB.
+TEST_F(DynamicModuleClusterTest, RoundRobinLbPolicy) {
   const std::string yaml = R"EOF(
 name: test_cluster
 connect_timeout: 0.25s
@@ -150,37 +330,175 @@ cluster_type:
 )EOF";
 
   auto result = createCluster(yaml);
-  ASSERT_FALSE(result.ok());
-  EXPECT_THAT(result.status().message(), testing::HasSubstr("CLUSTER_PROVIDED"));
+  ASSERT_TRUE(result.ok()) << result.status().message();
+  EXPECT_NE(nullptr, result->first);
+  // Native LB policies should return nullptr thread-aware LB.
+  EXPECT_EQ(nullptr, result->second);
+}
+
+// Test that RANDOM lb_policy is accepted and returns nullptr thread-aware LB.
+TEST_F(DynamicModuleClusterTest, RandomLbPolicy) {
+  const std::string yaml = R"EOF(
+name: test_cluster
+connect_timeout: 0.25s
+lb_policy: RANDOM
+cluster_type:
+  name: envoy.clusters.dynamic_modules
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_modules.v3.ClusterConfig
+    dynamic_module_config:
+      name: cluster_no_op
+    cluster_name: test
+)EOF";
+
+  auto result = createCluster(yaml);
+  ASSERT_TRUE(result.ok()) << result.status().message();
+  EXPECT_NE(nullptr, result->first);
+  // Native LB policies should return nullptr thread-aware LB.
+  EXPECT_EQ(nullptr, result->second);
+}
+
+// Test that RING_HASH lb_policy is accepted and returns nullptr thread-aware LB.
+TEST_F(DynamicModuleClusterTest, RingHashLbPolicy) {
+  const std::string yaml = R"EOF(
+name: test_cluster
+connect_timeout: 0.25s
+lb_policy: RING_HASH
+cluster_type:
+  name: envoy.clusters.dynamic_modules
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_modules.v3.ClusterConfig
+    dynamic_module_config:
+      name: cluster_no_op
+    cluster_name: test
+)EOF";
+
+  auto result = createCluster(yaml);
+  ASSERT_TRUE(result.ok()) << result.status().message();
+  EXPECT_NE(nullptr, result->first);
+  // Native LB policies should return nullptr thread-aware LB.
+  EXPECT_EQ(nullptr, result->second);
+}
+
+// Test that MAGLEV lb_policy is accepted and returns nullptr thread-aware LB.
+TEST_F(DynamicModuleClusterTest, MaglevLbPolicy) {
+  const std::string yaml = R"EOF(
+name: test_cluster
+connect_timeout: 0.25s
+lb_policy: MAGLEV
+cluster_type:
+  name: envoy.clusters.dynamic_modules
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_modules.v3.ClusterConfig
+    dynamic_module_config:
+      name: cluster_no_op
+    cluster_name: test
+)EOF";
+
+  auto result = createCluster(yaml);
+  ASSERT_TRUE(result.ok()) << result.status().message();
+  EXPECT_NE(nullptr, result->first);
+  // Native LB policies should return nullptr thread-aware LB.
+  EXPECT_EQ(nullptr, result->second);
 }
 
 // Test that a missing module fails gracefully.
 TEST_F(DynamicModuleClusterTest, MissingModule) {
   auto result = createCluster(makeYamlConfig("nonexistent_module"));
-  ASSERT_FALSE(result.ok());
-  EXPECT_THAT(result.status().message(), testing::HasSubstr("Failed to load dynamic module"));
+  ASSERT_THAT(result, HasStatusMessage(HasSubstr("Failed to load dynamic module")));
+
+  EXPECT_EQ(1U, failureCounter(server_context_.serverScope(), "module_load_error", "test"));
 }
 
 // Test that on_cluster_config_new returning nullptr fails.
 TEST_F(DynamicModuleClusterTest, ConfigNewFail) {
   auto result = createCluster(makeYamlConfig("cluster_config_new_fail"));
-  ASSERT_FALSE(result.ok());
-  EXPECT_THAT(result.status().message(),
-              testing::HasSubstr("Failed to create in-module cluster configuration"));
+  ASSERT_THAT(result,
+              HasStatusMessage(HasSubstr("Failed to create in-module cluster configuration")));
+
+  // The module loads fine but its config creation fails, counted as config_init_error.
+  EXPECT_EQ(1U, failureCounter(server_context_.serverScope(), "config_init_error", "test"));
+  EXPECT_EQ(0U, failureCounter(server_context_.serverScope(), "module_load_error", "test"));
 }
 
 // Test that on_cluster_new returning nullptr fails.
 TEST_F(DynamicModuleClusterTest, ClusterNewFail) {
   auto result = createCluster(makeYamlConfig("cluster_new_fail"));
-  ASSERT_FALSE(result.ok());
-  EXPECT_THAT(result.status().message(),
-              testing::HasSubstr("Failed to create in-module cluster instance"));
+  ASSERT_THAT(result, HasStatusMessage(HasSubstr("Failed to create in-module cluster instance")));
+}
+
+absl::StatusOr<Envoy::Extensions::DynamicModules::DynamicModulePtr> loadGoClusterTestModule() {
+  TestEnvironment::setEnvVar(
+      "ENVOY_DYNAMIC_MODULES_SEARCH_PATH",
+      TestEnvironment::runfilesPath("test/extensions/dynamic_modules/test_data/go"), 1);
+  // Pin the Go runtime across configurations and tests.
+  return Envoy::Extensions::DynamicModules::newDynamicModule(
+      Envoy::Extensions::DynamicModules::testSharedObjectPath("cluster_integration_test", "go"),
+      /*do_not_close=*/true);
+}
+
+TEST_F(DynamicModuleClusterTest, GoConstructionFailures) {
+  auto module = loadGoClusterTestModule();
+  ASSERT_OK(module);
+  EXPECT_CALL(server_context_.dispatcher_, post(_)).Times(0);
+  for (const std::string mode :
+       {"create_error", "create_nil", "create_panic", "new_nil", "new_panic"}) {
+    SCOPED_TRACE(mode);
+    auto result =
+        createCluster(makeYamlConfigWithClusterConfig("cluster_integration_test", "test", mode));
+    const std::string expected = mode.rfind("create_", 0) == 0
+                                     ? "Failed to create in-module cluster configuration"
+                                     : "Failed to create in-module cluster instance";
+    ASSERT_THAT(result, HasStatusMessage(HasSubstr(expected)));
+  }
+}
+
+TEST_F(DynamicModuleClusterTest, GoSchedulerAfterDestructionIsNoOp) {
+  auto module = loadGoClusterTestModule();
+  ASSERT_OK(module);
+  auto schedule =
+      module.value()->getFunctionPointer<void (*)()>("go_cluster_test_schedule_after_destroy");
+  ASSERT_OK(schedule);
+  EXPECT_CALL(server_context_.dispatcher_, post(_)).Times(0);
+  {
+    auto result = createCluster(
+        makeYamlConfigWithClusterConfig("cluster_integration_test", "test", "init_sync"));
+    ASSERT_OK(result);
+    bool initialized = false;
+    result->first->initialize([&initialized]() {
+      initialized = true;
+      return absl::OkStatus();
+    });
+    EXPECT_TRUE(initialized);
+  }
+  (*schedule.value())();
+}
+
+// The cluster_config Any cannot be unpacked. This is parsed before the module is loaded, so it is
+// counted as config_init_error and module_load_error stays zero. A malformed Any must be built
+// programmatically because a cluster_config parsed from YAML is always valid.
+TEST_F(DynamicModuleClusterTest, MalformedClusterConfig) {
+  auto cluster = Upstream::parseClusterFromV3Yaml(makeYamlConfig("cluster_no_op"));
+  envoy::extensions::clusters::dynamic_modules::v3::ClusterConfig cluster_config;
+  ASSERT_TRUE(cluster.cluster_type().typed_config().UnpackTo(&cluster_config));
+  auto* any = cluster_config.mutable_cluster_config();
+  any->set_type_url("type.googleapis.com/google.protobuf.StringValue");
+  any->set_value("invalid_binary_data_that_cannot_be_unpacked_as_string_value");
+  std::ignore = cluster.mutable_cluster_type()->mutable_typed_config()->PackFrom(cluster_config);
+
+  Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr, false);
+  DynamicModuleClusterFactory factory;
+  auto result = factory.create(cluster, factory_context);
+  ASSERT_THAT(result, Not(IsOk()));
+
+  EXPECT_EQ(1U, failureCounter(server_context_.serverScope(), "config_init_error", "test"));
+  EXPECT_EQ(0U, failureCounter(server_context_.serverScope(), "module_load_error", "test"));
 }
 
 // Test batch host addition and removal via the public API.
 TEST_F(DynamicModuleClusterTest, HostManagement) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -219,7 +537,7 @@ TEST_F(DynamicModuleClusterTest, HostManagement) {
 // Test batch addition with a single host.
 TEST_F(DynamicModuleClusterTest, HostManagementSingleHost) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -238,7 +556,7 @@ TEST_F(DynamicModuleClusterTest, HostManagementSingleHost) {
 // Test that batch remove of multiple hosts works correctly.
 TEST_F(DynamicModuleClusterTest, BatchRemoveMultipleHosts) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -254,10 +572,102 @@ TEST_F(DynamicModuleClusterTest, BatchRemoveMultipleHosts) {
   EXPECT_EQ(0, DynamicModuleClusterTestPeer::getHostMapSize(*cluster));
 }
 
+// Removing a host that was added at a higher priority must republish that priority so the worker
+// load balancers drop the stale endpoint. Republishing only priority 0 would leave it in place.
+TEST_F(DynamicModuleClusterTest, RemoveHostsRepublishesHigherPriority) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  std::vector<Upstream::HostSharedPtr> p0_hosts;
+  ASSERT_TRUE(
+      addSimpleHosts(*cluster, {"127.0.0.1:10001", "127.0.0.1:10002"}, {1, 1}, p0_hosts, 0));
+  std::vector<Upstream::HostSharedPtr> p1_hosts;
+  ASSERT_TRUE(
+      addSimpleHosts(*cluster, {"127.0.0.1:10003", "127.0.0.1:10004"}, {1, 1}, p1_hosts, 1));
+
+  EXPECT_EQ(2, cluster->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  EXPECT_EQ(2, cluster->prioritySet().hostSetsPerPriority()[1]->hosts().size());
+
+  // Capture priority 0's partition identity. An unaffected priority must not be rebuilt, and a
+  // rebuild would allocate new partition vectors and change this pointer.
+  const auto* p0_hosts_ptr_before =
+      cluster->prioritySet().hostSetsPerPriority()[0]->hostsPtr().get();
+
+  // Remove one host from priority 1.
+  EXPECT_EQ(1, cluster->removeHosts({p1_hosts[0]}));
+
+  // Priority 1 is republished without the removed host and priority 0 is untouched.
+  EXPECT_EQ(2, cluster->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  EXPECT_EQ(1, cluster->prioritySet().hostSetsPerPriority()[1]->hosts().size());
+  EXPECT_EQ(p1_hosts[1].get(), cluster->prioritySet().hostSetsPerPriority()[1]->hosts()[0].get());
+  EXPECT_EQ(3, DynamicModuleClusterTestPeer::getHostMapSize(*cluster));
+  EXPECT_EQ(p0_hosts_ptr_before, cluster->prioritySet().hostSetsPerPriority()[0]->hostsPtr().get());
+
+  // The removed host is gone from the cross-priority map and the remaining one still resolves.
+  EXPECT_EQ(nullptr, cluster->findHostByAddress("127.0.0.1:10003"));
+  EXPECT_NE(nullptr, cluster->findHostByAddress("127.0.0.1:10004"));
+
+  // A single removal spanning priorities updates both host sets, including draining priority 1.
+  EXPECT_EQ(2, cluster->removeHosts({p0_hosts[0], p1_hosts[1]}));
+  EXPECT_EQ(1, cluster->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  EXPECT_EQ(0, cluster->prioritySet().hostSetsPerPriority()[1]->hosts().size());
+  EXPECT_EQ(1, DynamicModuleClusterTestPeer::getHostMapSize(*cluster));
+}
+
+// Test that addresses already present in the host set are skipped on a subsequent batch.
+TEST_F(DynamicModuleClusterTest, DuplicateHostDetection) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  // Add two hosts.
+  std::vector<Upstream::HostSharedPtr> hosts;
+  ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10001", "127.0.0.1:10002"}, {1, 1}, hosts));
+  EXPECT_EQ(2, hosts.size());
+  EXPECT_EQ(2, DynamicModuleClusterTestPeer::getHostMapSize(*cluster));
+  EXPECT_EQ(2, cluster->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+
+  // Add a batch with one existing address and one new address. Only the new one is created.
+  std::vector<Upstream::HostSharedPtr> hosts2;
+  ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10002", "127.0.0.1:10003"}, {1, 1}, hosts2));
+  EXPECT_EQ(1, hosts2.size());
+  EXPECT_EQ("127.0.0.1:10003", hosts2[0]->address()->asString());
+  EXPECT_EQ(3, DynamicModuleClusterTestPeer::getHostMapSize(*cluster));
+  EXPECT_EQ(3, cluster->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+
+  // Capture the host-set partition identity before a no-op push. A rebuild would replace these
+  // shared_ptrs (partitionHosts allocates new vectors), so identity is a precise "did we rebuild"
+  // signal. Also subscribe a membership callback: a republish fires it even with a (0,0) diff.
+  const auto* hosts_ptr_before = cluster->prioritySet().hostSetsPerPriority()[0]->hostsPtr().get();
+  const auto* healthy_ptr_before =
+      cluster->prioritySet().hostSetsPerPriority()[0]->healthyHostsPtr().get();
+  int membership_updates = 0;
+  auto cb_handle = cluster->prioritySet().addMemberUpdateCb(
+      [&](const Upstream::HostVector&, const Upstream::HostVector&) { ++membership_updates; });
+
+  // A batch of only existing addresses adds nothing but still succeeds, and must not rebuild or
+  // republish the host set.
+  std::vector<Upstream::HostSharedPtr> hosts3;
+  ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10001", "127.0.0.1:10003"}, {1, 1}, hosts3));
+  EXPECT_EQ(0, hosts3.size());
+  EXPECT_EQ(3, DynamicModuleClusterTestPeer::getHostMapSize(*cluster));
+  EXPECT_EQ(3, cluster->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  // No rebuild: the partition shared_ptrs are unchanged and no membership callback fired.
+  EXPECT_EQ(hosts_ptr_before, cluster->prioritySet().hostSetsPerPriority()[0]->hostsPtr().get());
+  EXPECT_EQ(healthy_ptr_before,
+            cluster->prioritySet().hostSetsPerPriority()[0]->healthyHostsPtr().get());
+  EXPECT_EQ(0, membership_updates);
+}
+
 // Test that invalid addresses cause the entire batch to fail.
 TEST_F(DynamicModuleClusterTest, InvalidAddress) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -276,7 +686,7 @@ TEST_F(DynamicModuleClusterTest, InvalidAddress) {
 // Test that invalid weights cause the entire batch to fail.
 TEST_F(DynamicModuleClusterTest, InvalidWeight) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -294,14 +704,14 @@ TEST_F(DynamicModuleClusterTest, InvalidWeight) {
 // Test the load balancer lifecycle.
 TEST_F(DynamicModuleClusterTest, LoadBalancerLifecycle) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
 
   auto& talb = result->second;
   ASSERT_NE(nullptr, talb);
-  EXPECT_TRUE(talb->initialize().ok());
+  EXPECT_OK(talb->initialize());
 
   auto lb_factory = talb->factory();
   ASSERT_NE(nullptr, lb_factory);
@@ -335,7 +745,7 @@ TEST_F(DynamicModuleClusterTest, LoadBalancerLifecycle) {
 // Test the load balancer with hosts and the priority set access.
 TEST_F(DynamicModuleClusterTest, LoadBalancerWithHosts) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -348,12 +758,11 @@ TEST_F(DynamicModuleClusterTest, LoadBalancerWithHosts) {
   // Create the LB.
   auto& talb = result->second;
   ASSERT_NE(nullptr, talb);
-  EXPECT_TRUE(talb->initialize().ok());
+  EXPECT_OK(talb->initialize());
 
   auto lb_factory = talb->factory();
   ASSERT_NE(nullptr, lb_factory);
-  NiceMock<Upstream::MockPrioritySet> mock_ps;
-  auto lb = lb_factory->create({mock_ps});
+  auto lb = lb_factory->create({cluster->prioritySet()});
   ASSERT_NE(nullptr, lb);
 
   // Verify priority set access via the LB.
@@ -364,10 +773,24 @@ TEST_F(DynamicModuleClusterTest, LoadBalancerWithHosts) {
   EXPECT_EQ(2, ps.hostSetsPerPriority()[0]->healthyHosts().size());
 }
 
+// prioritySet() answers host queries from the worker local set supplied at construction.
+TEST_F(DynamicModuleClusterTest, PrioritySetUsesWorkerLocalSet) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+
+  NiceMock<Upstream::MockPrioritySet> worker_ps;
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, worker_ps);
+
+  EXPECT_EQ(static_cast<const Upstream::PrioritySet*>(&worker_ps), &lb_instance->prioritySet());
+  EXPECT_NE(&cluster->prioritySet(), &lb_instance->prioritySet());
+}
+
 // Test that the cluster initializes with the Primary phase.
 TEST_F(DynamicModuleClusterTest, InitializePhase) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -377,7 +800,7 @@ TEST_F(DynamicModuleClusterTest, InitializePhase) {
 // Test that the cluster can be initialized and the in-module cluster is set.
 TEST_F(DynamicModuleClusterTest, InModuleClusterIsSet) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -389,7 +812,7 @@ TEST_F(DynamicModuleClusterTest, InModuleClusterIsSet) {
 // Test the ABI callback implementations for batch host management directly.
 TEST_F(DynamicModuleClusterTest, AbiCallbacksHostManagement) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -407,6 +830,10 @@ TEST_F(DynamicModuleClusterTest, AbiCallbacksHostManagement) {
                                                               nullptr, 0, 2, host_ptrs));
   EXPECT_NE(nullptr, host_ptrs[0]);
   EXPECT_NE(nullptr, host_ptrs[1]);
+  EXPECT_EQ(cluster->info()->name() + addr1,
+            static_cast<Upstream::Host*>(host_ptrs[0])->hostname());
+  EXPECT_EQ(cluster->info()->name() + addr2,
+            static_cast<Upstream::Host*>(host_ptrs[1])->hostname());
 
   // Test add_hosts with invalid address causes entire batch to fail.
   std::string bad_addr = "invalid";
@@ -433,10 +860,88 @@ TEST_F(DynamicModuleClusterTest, AbiCallbacksHostManagement) {
   EXPECT_EQ(0, envoy_dynamic_module_callback_cluster_remove_hosts(cluster.get(), host_ptrs, 2));
 }
 
+TEST_F(DynamicModuleClusterTest, AddHostsWithHostnamesABI) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  envoy_dynamic_module_type_module_buffer addresses[] = {{"127.0.0.1:10001", 15},
+                                                         {"127.0.0.1:10002", 15}};
+  envoy_dynamic_module_type_module_buffer hostnames[] = {{"api.example.com", 15}, {nullptr, 0}};
+  uint32_t weights[] = {1, 1};
+  envoy_dynamic_module_type_module_buffer empty_localities[] = {{nullptr, 0}, {nullptr, 0}};
+  envoy_dynamic_module_type_cluster_host_envoy_ptr host_ptrs[2] = {nullptr, nullptr};
+
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_add_hosts_with_hostnames(
+      cluster.get(), 0, addresses, hostnames, weights, empty_localities, empty_localities,
+      empty_localities, nullptr, 0, 2, host_ptrs));
+  ASSERT_NE(nullptr, host_ptrs[0]);
+  ASSERT_NE(nullptr, host_ptrs[1]);
+
+  const auto& hosts = cluster->prioritySet().hostSetsPerPriority()[0]->hosts();
+  ASSERT_EQ(2, hosts.size());
+  EXPECT_EQ("api.example.com", hosts[0]->hostname());
+  EXPECT_EQ("test_cluster127.0.0.1:10002", hosts[1]->hostname());
+}
+
+TEST_F(DynamicModuleClusterTest, AddHostsWithHostnamesDeduplicatesIncrementalSharedAddress) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  envoy_dynamic_module_type_module_buffer address = {"127.0.0.1:10001", 15};
+  envoy_dynamic_module_type_module_buffer hostnames[] = {{"service-a.test", 14},
+                                                         {"service-b.test", 14}};
+  uint32_t weight = 1;
+  envoy_dynamic_module_type_module_buffer empty_locality = {nullptr, 0};
+  envoy_dynamic_module_type_cluster_host_envoy_ptr host_ptrs[] = {nullptr, nullptr};
+
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_add_hosts_with_hostnames(
+      cluster.get(), 0, &address, &hostnames[0], &weight, &empty_locality, &empty_locality,
+      &empty_locality, nullptr, 0, 1, &host_ptrs[0]));
+  ASSERT_NE(nullptr, host_ptrs[0]);
+
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_add_hosts_with_hostnames(
+      cluster.get(), 0, &address, &hostnames[1], &weight, &empty_locality, &empty_locality,
+      &empty_locality, nullptr, 0, 1, &host_ptrs[1]));
+  EXPECT_EQ(nullptr, host_ptrs[1]);
+
+  const auto& hosts = cluster->prioritySet().hostSetsPerPriority()[0]->hosts();
+  ASSERT_EQ(1, hosts.size());
+  EXPECT_EQ("service-a.test", hosts[0]->hostname());
+  EXPECT_EQ(1, envoy_dynamic_module_callback_cluster_remove_hosts(cluster.get(), &host_ptrs[0], 1));
+}
+
+TEST_F(DynamicModuleClusterTest, AddHostsWithNullHostnamesABIUsesExistingSynthesizedHostname) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  envoy_dynamic_module_type_module_buffer address = {"127.0.0.1:10001", 15};
+  uint32_t weight = 1;
+  envoy_dynamic_module_type_module_buffer empty_locality = {nullptr, 0};
+  envoy_dynamic_module_type_cluster_host_envoy_ptr host_ptr = nullptr;
+
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_add_hosts_with_hostnames(
+      cluster.get(), 0, &address, nullptr, &weight, &empty_locality, &empty_locality,
+      &empty_locality, nullptr, 0, 1, &host_ptr));
+  ASSERT_NE(nullptr, host_ptr);
+
+  const auto& hosts = cluster->prioritySet().hostSetsPerPriority()[0]->hosts();
+  ASSERT_EQ(1, hosts.size());
+  EXPECT_EQ("test_cluster127.0.0.1:10001", hosts[0]->hostname());
+}
+
 // Test the LB ABI callback implementations directly.
 TEST_F(DynamicModuleClusterTest, LbAbiCallbacks) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -448,10 +953,9 @@ TEST_F(DynamicModuleClusterTest, LbAbiCallbacks) {
 
   // Create the LB.
   auto& talb = result->second;
-  EXPECT_TRUE(talb->initialize().ok());
+  EXPECT_OK(talb->initialize());
   auto lb_factory = talb->factory();
-  NiceMock<Upstream::MockPrioritySet> mock_ps;
-  auto lb = lb_factory->create({mock_ps});
+  auto lb = lb_factory->create({cluster->prioritySet()});
   auto* dm_lb = dynamic_cast<DynamicModuleLoadBalancer*>(lb.get());
   ASSERT_NE(nullptr, dm_lb);
 
@@ -470,12 +974,81 @@ TEST_F(DynamicModuleClusterTest, LbAbiCallbacks) {
   EXPECT_EQ(nullptr, envoy_dynamic_module_callback_cluster_lb_get_healthy_host(dm_lb, 0, 2));
   // Invalid priority.
   EXPECT_EQ(nullptr, envoy_dynamic_module_callback_cluster_lb_get_healthy_host(dm_lb, 99, 0));
+
+  // The bulk getter reports the size for a zero-capacity probe and writes nothing.
+  size_t healthy_size = 12345;
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_get_healthy_hosts(dm_lb, 0, nullptr, 0,
+                                                                          &healthy_size));
+  EXPECT_EQ(2, healthy_size);
+
+  // A buffer that is one short writes nothing, so a caller cannot act on a partial healthy set.
+  envoy_dynamic_module_type_cluster_host_envoy_ptr too_small[1] = {nullptr};
+  healthy_size = 0;
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_get_healthy_hosts(dm_lb, 0, too_small, 1,
+                                                                          &healthy_size));
+  EXPECT_EQ(2, healthy_size);
+  EXPECT_EQ(nullptr, too_small[0]);
+
+  // A large enough buffer is filled in the indexed accessor's order.
+  envoy_dynamic_module_type_cluster_host_envoy_ptr filled[4] = {nullptr, nullptr, nullptr, nullptr};
+  healthy_size = 0;
+  EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_get_healthy_hosts(dm_lb, 0, filled, 4,
+                                                                         &healthy_size));
+  EXPECT_EQ(2, healthy_size);
+  EXPECT_EQ(hosts[0].get(), filled[0]);
+  EXPECT_EQ(hosts[1].get(), filled[1]);
+  EXPECT_EQ(nullptr, filled[2]);
+
+  // A buffer sized exactly to the partition is filled completely.
+  envoy_dynamic_module_type_cluster_host_envoy_ptr exact[2] = {nullptr, nullptr};
+  healthy_size = 0;
+  EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_get_healthy_hosts(dm_lb, 0, exact, 2,
+                                                                         &healthy_size));
+  EXPECT_EQ(2, healthy_size);
+  EXPECT_EQ(hosts[0].get(), exact[0]);
+  EXPECT_EQ(hosts[1].get(), exact[1]);
+
+  // An unknown priority level reports zero and fails, distinguishing it from an empty partition.
+  healthy_size = 12345;
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_get_healthy_hosts(dm_lb, 99, filled, 4,
+                                                                          &healthy_size));
+  EXPECT_EQ(0, healthy_size);
+
+  // A null load balancer pointer is rejected rather than dereferenced.
+  healthy_size = 12345;
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_get_healthy_hosts(nullptr, 0, filled, 4,
+                                                                          &healthy_size));
+  EXPECT_EQ(0, healthy_size);
+
+  // A null size output pointer is rejected rather than dereferenced.
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_cluster_lb_get_healthy_hosts(dm_lb, 0, filled, 4, nullptr));
+
+  // A null buffer that claims capacity is rejected rather than written through.
+  healthy_size = 0;
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_get_healthy_hosts(dm_lb, 0, nullptr, 4,
+                                                                          &healthy_size));
+  EXPECT_EQ(2, healthy_size);
+
+  // Draining every host leaves priority 0 in the set but empty, so the getter reports success with
+  // size zero, which a caller must not confuse with an unknown priority.
+  EXPECT_EQ(2, cluster->removeHosts(hosts));
+  healthy_size = 12345;
+  EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_get_healthy_hosts(dm_lb, 0, filled, 4,
+                                                                         &healthy_size));
+  EXPECT_EQ(0, healthy_size);
+
+  // A zero-capacity probe on the same empty partition also succeeds and writes nothing.
+  healthy_size = 12345;
+  EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_get_healthy_hosts(dm_lb, 0, nullptr, 0,
+                                                                         &healthy_size));
+  EXPECT_EQ(0, healthy_size);
 }
 
 // Test the LB host information ABI callbacks.
 TEST_F(DynamicModuleClusterTest, LbHostInformationCallbacks) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -488,10 +1061,9 @@ TEST_F(DynamicModuleClusterTest, LbHostInformationCallbacks) {
 
   // Create the LB.
   auto& talb = result->second;
-  EXPECT_TRUE(talb->initialize().ok());
+  EXPECT_OK(talb->initialize());
   auto lb_factory = talb->factory();
-  NiceMock<Upstream::MockPrioritySet> mock_ps;
-  auto lb = lb_factory->create({mock_ps});
+  auto lb = lb_factory->create({cluster->prioritySet()});
   auto* dm_lb = dynamic_cast<DynamicModuleLoadBalancer*>(lb.get());
   ASSERT_NE(nullptr, dm_lb);
 
@@ -677,7 +1249,7 @@ TEST_F(DynamicModuleClusterTest, LbHostInformationCallbacks) {
 // and with empty locality.
 TEST_F(DynamicModuleClusterTest, LbHostInformationWithMetadataAndLocality) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -727,14 +1299,13 @@ TEST_F(DynamicModuleClusterTest, LbHostInformationWithMetadataAndLocality) {
   // Update the cluster's priority set directly with locality data.
   cluster->prioritySet().updateHosts(
       0, Upstream::HostSetImpl::partitionHosts(all_hosts, hosts_per_locality), locality_weights,
-      {host_a1, host_a2, host_b1}, {}, absl::nullopt, absl::nullopt);
+      {host_a1, host_a2, host_b1}, {}, std::nullopt, std::nullopt);
 
   // Create the LB.
   auto& talb = result->second;
-  EXPECT_TRUE(talb->initialize().ok());
+  EXPECT_OK(talb->initialize());
   auto lb_factory = talb->factory();
-  NiceMock<Upstream::MockPrioritySet> mock_ps;
-  auto lb = lb_factory->create({mock_ps});
+  auto lb = lb_factory->create({cluster->prioritySet()});
   auto* dm_lb = dynamic_cast<DynamicModuleLoadBalancer*>(lb.get());
   ASSERT_NE(nullptr, dm_lb);
 
@@ -879,7 +1450,7 @@ TEST_F(DynamicModuleClusterTest, LbHostInformationWithMetadataAndLocality) {
       Upstream::HostVector{degraded_host, unhealthy_host});
   cluster->prioritySet().updateHosts(
       1, Upstream::HostSetImpl::partitionHosts(p1_hosts, p1_hosts_per_locality), nullptr,
-      {degraded_host, unhealthy_host}, {}, absl::nullopt, absl::nullopt);
+      {degraded_host, unhealthy_host}, {}, std::nullopt, std::nullopt);
 
   EXPECT_EQ(envoy_dynamic_module_type_host_health_Degraded,
             envoy_dynamic_module_callback_cluster_lb_get_host_health(dm_lb, 1, 0));
@@ -902,9 +1473,7 @@ TEST_F(DynamicModuleClusterTest, LbHostInformationWithMetadataAndLocality) {
 TEST_F(DynamicModuleClusterTest, MissingClusterSymbol) {
   // The "no_op" module exports on_program_init but not cluster symbols.
   auto result = createCluster(makeYamlConfig("no_op"));
-  ASSERT_FALSE(result.ok());
-  EXPECT_THAT(result.status().message(),
-              testing::HasSubstr("envoy_dynamic_module_on_cluster_config_new"));
+  ASSERT_THAT(result, HasStatusMessage(HasSubstr("envoy_dynamic_module_on_cluster_config_new")));
 }
 
 // Test that creating a cluster with BytesValue config type works.
@@ -926,7 +1495,7 @@ cluster_type:
 )EOF";
 
   auto result = createCluster(yaml);
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
   EXPECT_NE(nullptr, result->first);
 }
 
@@ -951,7 +1520,7 @@ cluster_type:
 )EOF";
 
   auto result = createCluster(yaml);
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
   EXPECT_NE(nullptr, result->first);
 }
 
@@ -976,7 +1545,7 @@ cluster_type:
 )EOF";
 
   auto result = createCluster(yaml);
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
   EXPECT_NE(nullptr, result->first);
 }
 
@@ -984,7 +1553,7 @@ cluster_type:
 // preInitComplete triggers onPreInitComplete which invokes the completion callback.
 TEST_F(DynamicModuleClusterTest, PreInitFlow) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -1009,7 +1578,7 @@ TEST_F(DynamicModuleClusterTest, PreInitFlow) {
 // Test that the scheduler can be created and deleted via ABI callbacks.
 TEST_F(DynamicModuleClusterTest, SchedulerLifecycle) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -1025,7 +1594,7 @@ TEST_F(DynamicModuleClusterTest, SchedulerLifecycle) {
 // Test that the scheduler commit posts to the dispatcher.
 TEST_F(DynamicModuleClusterTest, SchedulerCommit) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -1037,13 +1606,12 @@ TEST_F(DynamicModuleClusterTest, SchedulerCommit) {
   // Capture the posted callback from commit.
   Event::PostCb captured_cb;
   bool first_captured = false;
-  ON_CALL(server_context_.dispatcher_, post(_))
-      .WillByDefault(testing::Invoke([&](Event::PostCb cb) {
-        if (!first_captured) {
-          captured_cb = std::move(cb);
-          first_captured = true;
-        }
-      }));
+  ON_CALL(server_context_.dispatcher_, post(_)).WillByDefault([&](Event::PostCb cb) {
+    if (!first_captured) {
+      captured_cb = std::move(cb);
+      first_captured = true;
+    }
+  });
 
   // Commit an event via the ABI callback.
   envoy_dynamic_module_callback_cluster_scheduler_commit(scheduler_ptr, 42);
@@ -1063,7 +1631,7 @@ TEST_F(DynamicModuleClusterTest, SchedulerCommit) {
 // Test that onScheduled is called when the posted callback executes.
 TEST_F(DynamicModuleClusterTest, OnScheduledCallback) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -1075,13 +1643,12 @@ TEST_F(DynamicModuleClusterTest, OnScheduledCallback) {
   // Capture the posted callback from commit.
   Event::PostCb captured_cb;
   bool first_captured = false;
-  ON_CALL(server_context_.dispatcher_, post(_))
-      .WillByDefault(testing::Invoke([&](Event::PostCb cb) {
-        if (!first_captured) {
-          captured_cb = std::move(cb);
-          first_captured = true;
-        }
-      }));
+  ON_CALL(server_context_.dispatcher_, post(_)).WillByDefault([&](Event::PostCb cb) {
+    if (!first_captured) {
+      captured_cb = std::move(cb);
+      first_captured = true;
+    }
+  });
 
   // Commit an event via the ABI callback.
   envoy_dynamic_module_callback_cluster_scheduler_commit(scheduler_ptr, 123);
@@ -1096,6 +1663,30 @@ TEST_F(DynamicModuleClusterTest, OnScheduledCallback) {
   result = absl::InternalError("cleanup");
 }
 
+// Worker timer creation returns null before any chooseHost has captured a worker dispatcher.
+TEST_F(DynamicModuleClusterTest, WorkerTimerNewReturnsNullWithoutDispatcher) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  NiceMock<Upstream::MockPrioritySet> worker_ps;
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
+  auto lb = std::make_unique<DynamicModuleLoadBalancer>(handle, worker_ps);
+
+  EXPECT_EQ(nullptr, envoy_dynamic_module_callback_cluster_worker_timer_new(lb.get()));
+}
+
+// Deleting a worker timer off a worker thread (here, the test thread) trips an Envoy bug and skips
+// the deletion, since the underlying timer may only be destroyed on its worker dispatcher thread.
+TEST_F(DynamicModuleClusterTest, WorkerTimerDeleteOffWorkerThreadIsEnvoyBug) {
+  auto* timer = new DynamicModuleClusterWorkerTimer();
+  EXPECT_ENVOY_BUG(envoy_dynamic_module_callback_cluster_worker_timer_delete(timer),
+                   "must be called on a worker thread");
+  // The callback skipped deletion on the test thread, so free it directly.
+  delete timer;
+}
+
 // Test that onScheduled handles the case when cluster is already destroyed.
 TEST_F(DynamicModuleClusterTest, OnScheduledAfterClusterDestroyed) {
   Event::PostCb captured_cb;
@@ -1103,7 +1694,7 @@ TEST_F(DynamicModuleClusterTest, OnScheduledAfterClusterDestroyed) {
 
   {
     auto result = createCluster(makeYamlConfig("cluster_no_op"));
-    ASSERT_TRUE(result.ok()) << result.status().message();
+    ASSERT_OK(result);
 
     auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
     ASSERT_NE(nullptr, cluster);
@@ -1113,13 +1704,12 @@ TEST_F(DynamicModuleClusterTest, OnScheduledAfterClusterDestroyed) {
     EXPECT_NE(scheduler_ptr, nullptr);
 
     // Capture the posted callback from commit.
-    ON_CALL(server_context_.dispatcher_, post(_))
-        .WillByDefault(testing::Invoke([&](Event::PostCb cb) {
-          if (!first_captured) {
-            captured_cb = std::move(cb);
-            first_captured = true;
-          }
-        }));
+    ON_CALL(server_context_.dispatcher_, post(_)).WillByDefault([&](Event::PostCb cb) {
+      if (!first_captured) {
+        captured_cb = std::move(cb);
+        first_captured = true;
+      }
+    });
 
     // Commit an event via the ABI callback.
     envoy_dynamic_module_callback_cluster_scheduler_commit(scheduler_ptr, 456);
@@ -1140,10 +1730,30 @@ TEST_F(DynamicModuleClusterTest, OnScheduledAfterClusterDestroyed) {
   captured_cb();
 }
 
+// `commit` must not touch the dispatcher once the owning cluster has been destroyed.
+TEST_F(DynamicModuleClusterTest, CommitAfterClusterDestroyedDoesNotTouchDispatcher) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  auto* scheduler_ptr = envoy_dynamic_module_callback_cluster_scheduler_new(cluster.get());
+  EXPECT_NE(scheduler_ptr, nullptr);
+
+  cluster.reset();
+  result = absl::InternalError("cleanup");
+
+  EXPECT_CALL(server_context_.dispatcher_, post(_)).Times(0);
+
+  envoy_dynamic_module_callback_cluster_scheduler_commit(scheduler_ptr, 42);
+
+  envoy_dynamic_module_callback_cluster_scheduler_delete(scheduler_ptr);
+}
+
 // Test calling onScheduled directly.
 TEST_F(DynamicModuleClusterTest, OnScheduledDirect) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -1152,19 +1762,706 @@ TEST_F(DynamicModuleClusterTest, OnScheduledDirect) {
   cluster->onScheduled(789);
 }
 
-// Test the DynamicModuleClusterHandle destructor dispatches to main thread.
-TEST_F(DynamicModuleClusterTest, HandleDestructorDispatchesToMainThread) {
-  auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+// Loads the cluster_init_in_hooks module. The handle keeps the module loaded, so its accessors stay
+// valid after the clusters that use it are destroyed.
+Envoy::Extensions::DynamicModules::DynamicModulePtr initInHooksModule() {
+  auto module = Envoy::Extensions::DynamicModules::newDynamicModule(
+      Envoy::Extensions::DynamicModules::testSharedObjectPath("cluster_init_in_hooks", "c"),
+      /*do_not_close=*/false);
+  EXPECT_OK(module);
+  return std::move(module.value());
+}
 
+// Returns a test accessor exported by the cluster_init_in_hooks module.
+template <class FunctionType>
+FunctionType initInHooksFunction(Envoy::Extensions::DynamicModules::DynamicModule& module,
+                                 const std::string& function_name) {
+  auto function = module.getFunctionPointer<FunctionType>(function_name);
+  EXPECT_OK(function);
+  return function.value();
+}
+
+// A lifecycle registration handle that counts its releases and checks that they run on the main
+// thread.
+class MainThreadReleasedHandle : public Server::ServerLifecycleNotifier::Handle,
+                                 public Envoy::Common::CallbackHandle {
+public:
+  explicit MainThreadReleasedHandle(std::atomic<int>& releases) : releases_(releases) {}
+  ~MainThreadReleasedHandle() override {
+    EXPECT_TRUE(Thread::MainThread::isMainOrTestThread());
+    ++releases_;
+  }
+
+private:
+  std::atomic<int>& releases_;
+};
+
+// Test that a scheduler created in on_cluster_new delivers its events, since a shared_ptr already
+// owns the cluster when the hook runs.
+TEST_F(DynamicModuleClusterTest, SchedulerCreatedInOnClusterNewDeliversEvents) {
+  auto module = initInHooksModule();
+  Event::PostCb captured_cb;
+  EXPECT_CALL(server_context_.dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+    captured_cb = std::move(cb);
+  });
+  auto result = createCluster(
+      makeYamlConfigWithClusterConfig("cluster_init_in_hooks", "test", "scheduler_in_new"));
+  ASSERT_OK(result);
+  ASSERT_NE(nullptr, captured_cb);
+
+  captured_cb();
+  EXPECT_EQ(42, initInHooksFunction<uint64_t (*)()>(
+                    *module, "cluster_init_in_hooks_test_last_scheduled_event_id")());
+  result = absl::InternalError("cleanup");
+}
+
+// Test that an HTTP callout started in on_cluster_new is sent.
+TEST_F(DynamicModuleClusterTest, HttpCalloutStartedInOnClusterNewIsSent) {
+  auto module = initInHooksModule();
+  NiceMock<Upstream::MockThreadLocalCluster> thread_local_cluster;
+  EXPECT_CALL(server_context_.cluster_manager_, getThreadLocalCluster("callout_cluster"))
+      .WillOnce(testing::Return(&thread_local_cluster));
+  Http::MockAsyncClientRequest request(&thread_local_cluster.async_client_);
+  EXPECT_CALL(thread_local_cluster.async_client_, send_(_, _, _))
+      .WillOnce(testing::Return(&request));
+  auto result = createCluster(
+      makeYamlConfigWithClusterConfig("cluster_init_in_hooks", "test", "callout_in_new"));
+  ASSERT_OK(result);
+  EXPECT_EQ(
+      envoy_dynamic_module_type_http_callout_init_result_Success,
+      initInHooksFunction<int (*)()>(*module, "cluster_init_in_hooks_test_callout_init_result")());
+  EXPECT_CALL(request, cancel());
+  result = absl::InternalError("cleanup");
+}
+
+// Test that an HTTP callout started in on_cluster_destroy is cancelled with the cluster.
+TEST_F(DynamicModuleClusterTest, HttpCalloutStartedInOnClusterDestroyIsCancelled) {
+  auto module = initInHooksModule();
+  NiceMock<Upstream::MockThreadLocalCluster> thread_local_cluster;
+  EXPECT_CALL(server_context_.cluster_manager_, getThreadLocalCluster("callout_cluster"))
+      .WillOnce(testing::Return(&thread_local_cluster));
+  Http::MockAsyncClientRequest request(&thread_local_cluster.async_client_);
+  EXPECT_CALL(thread_local_cluster.async_client_, send_(_, _, _))
+      .WillOnce(testing::Return(&request));
+  auto result = createCluster(
+      makeYamlConfigWithClusterConfig("cluster_init_in_hooks", "test", "callout_in_destroy"));
+  ASSERT_OK(result);
+
+  EXPECT_CALL(request, cancel());
+  result = absl::InternalError("destroyed");
+  EXPECT_EQ(
+      envoy_dynamic_module_type_http_callout_init_result_Success,
+      initInHooksFunction<int (*)()>(*module, "cluster_init_in_hooks_test_callout_init_result")());
+}
+
+// Test that pre_init_complete called inside on_cluster_init takes effect once the hook returns.
+TEST_F(DynamicModuleClusterTest, PreInitCompleteInsideOnClusterInitTakesEffectAfterTheHook) {
+  auto module = initInHooksModule();
+  auto result = createCluster(
+      makeYamlConfigWithClusterConfig("cluster_init_in_hooks", "test", "pre_init_in_init"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  const auto returned_from_pre_init_complete = initInHooksFunction<int (*)()>(
+      *module, "cluster_init_in_hooks_test_returned_from_pre_init_complete");
+
+  bool initialized = false;
+  cluster->initialize([&]() {
+    initialized = true;
+    EXPECT_EQ(1, returned_from_pre_init_complete());
+    return absl::OkStatus();
+  });
+  EXPECT_TRUE(initialized);
+}
+
+// Test that pre_init_complete called inside on_cluster_http_callout_done takes effect from a posted
+// callback, for a callout that succeeds and for one whose failure is reported from a posted
+// callback.
+TEST_F(DynamicModuleClusterTest, PreInitCompleteInsideOnClusterHttpCalloutDoneIsPosted) {
+  auto module = initInHooksModule();
+  const auto returned_from_pre_init_complete = initInHooksFunction<int (*)()>(
+      *module, "cluster_init_in_hooks_test_returned_from_pre_init_complete");
+  for (const bool succeed : {true, false}) {
+    NiceMock<Upstream::MockThreadLocalCluster> thread_local_cluster;
+    EXPECT_CALL(server_context_.cluster_manager_, getThreadLocalCluster("callout_cluster"))
+        .WillOnce(testing::Return(&thread_local_cluster));
+    Http::MockAsyncClientRequest request(&thread_local_cluster.async_client_);
+    Http::AsyncClient::Callbacks* callbacks = nullptr;
+    EXPECT_CALL(thread_local_cluster.async_client_, send_(_, _, _))
+        .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                      const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+          callbacks = &cb;
+          return &request;
+        });
+    auto result = createCluster(makeYamlConfigWithClusterConfig("cluster_init_in_hooks", "test",
+                                                                "pre_init_in_callout_done"));
+    ASSERT_OK(result);
+    auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+
+    bool initialized = false;
+    cluster->initialize([&]() {
+      initialized = true;
+      EXPECT_EQ(1, returned_from_pre_init_complete());
+      return absl::OkStatus();
+    });
+    ASSERT_NE(nullptr, callbacks);
+    EXPECT_FALSE(initialized);
+    Event::PostCb posted_cb;
+    EXPECT_CALL(server_context_.dispatcher_, post(_))
+        .Times(succeed ? 1 : 2)
+        .WillRepeatedly([&](Event::PostCb cb) { posted_cb = std::move(cb); });
+    if (succeed) {
+      Http::ResponseMessagePtr response(new Http::ResponseMessageImpl(
+          Http::ResponseHeaderMapPtr{new Http::TestResponseHeaderMapImpl{{":status", "200"}}}));
+      callbacks->onSuccess(request, std::move(response));
+    } else {
+      callbacks->onFailure(request, Http::AsyncClient::FailureReason::Reset);
+      Event::PostCb report_failure_cb = std::move(posted_cb);
+      report_failure_cb();
+    }
+    EXPECT_FALSE(initialized) << succeed;
+    ASSERT_NE(nullptr, posted_cb);
+    posted_cb();
+    EXPECT_TRUE(initialized) << succeed;
+  }
+}
+
+// Test that pre_init_complete called inside the scheduled and lifecycle hooks takes effect from a
+// posted callback, since the cluster that it replaces could otherwise be freed while Envoy runs a
+// callback list.
+TEST_F(DynamicModuleClusterTest, PreInitCompleteInsideHooksIsPosted) {
+  auto module = initInHooksModule();
+  const auto returned_from_pre_init_complete = initInHooksFunction<int (*)()>(
+      *module, "cluster_init_in_hooks_test_returned_from_pre_init_complete");
+  for (const absl::string_view hook :
+       {"scheduled", "server_initialized", "drain_started", "shutdown"}) {
+    Server::ServerLifecycleNotifier::StageCallback server_initialized_cb;
+    Server::DrainManager::DrainCloseCb drain_cb;
+    Server::ServerLifecycleNotifier::StageCallbackWithCompletion shutdown_cb;
+    EXPECT_CALL(server_context_.lifecycle_notifier_,
+                registerCallback(Server::ServerLifecycleNotifier::Stage::PostInit,
+                                 An<Server::ServerLifecycleNotifier::StageCallback>()))
+        .WillOnce(
+            testing::DoAll(testing::SaveArg<1>(&server_initialized_cb), testing::Return(nullptr)));
+    EXPECT_CALL(server_context_.drain_manager_, addOnDrainCloseCb(Network::DrainDirection::All, _))
+        .WillOnce(testing::DoAll(testing::SaveArg<1>(&drain_cb), testing::Return(nullptr)));
+    EXPECT_CALL(
+        server_context_.lifecycle_notifier_,
+        registerCallback(Server::ServerLifecycleNotifier::Stage::ShutdownExit,
+                         An<Server::ServerLifecycleNotifier::StageCallbackWithCompletion>()))
+        .WillOnce(testing::DoAll(testing::SaveArg<1>(&shutdown_cb), testing::Return(nullptr)));
+    auto result = createCluster(makeYamlConfigWithClusterConfig(
+        "cluster_init_in_hooks", "test", absl::StrCat("pre_init_in_", hook)));
+    ASSERT_OK(result);
+    auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+
+    bool initialized = false;
+    cluster->initialize([&]() {
+      initialized = true;
+      EXPECT_EQ(1, returned_from_pre_init_complete());
+      return absl::OkStatus();
+    });
+    EXPECT_FALSE(initialized) << hook;
+    Event::PostCb posted_cb;
+    EXPECT_CALL(server_context_.dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+      posted_cb = std::move(cb);
+    });
+    if (hook == "scheduled") {
+      cluster->onScheduled(1);
+    } else if (hook == "server_initialized") {
+      server_initialized_cb();
+    } else if (hook == "drain_started") {
+      EXPECT_OK(drain_cb(std::chrono::milliseconds(0)));
+    } else {
+      bool completed = false;
+      shutdown_cb([&completed]() { completed = true; });
+      EXPECT_TRUE(completed);
+    }
+    EXPECT_FALSE(initialized) << hook;
+    ASSERT_NE(nullptr, posted_cb) << hook;
+    posted_cb();
+    EXPECT_TRUE(initialized) << hook;
+  }
+}
+
+// Test that pre_init_complete called before on_cluster_init takes effect once on_cluster_init
+// returns.
+TEST_F(DynamicModuleClusterTest, PreInitCompleteBeforeOnClusterInitIsHeld) {
+  auto result = createCluster(
+      makeYamlConfigWithClusterConfig("cluster_init_in_hooks", "test", "pre_init_in_new"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+
+  bool initialized = false;
+  cluster->initialize([&]() {
+    initialized = true;
+    return absl::OkStatus();
+  });
+  EXPECT_TRUE(initialized);
+}
+
+// Test that run_on_all_workers called inside on_cluster_new starts once the hook returns, since the
+// workers read the in-module cluster that the hook returns.
+TEST_F(DynamicModuleClusterTest, RunOnAllWorkersInsideOnClusterNewStartsOnceTheHookReturns) {
+  auto module = initInHooksModule();
+  // The thread local mock runs callbacks on the test thread. Run them on a worker first.
+  EXPECT_CALL(server_context_.thread_local_, runOnAllThreads(_))
+      .WillOnce([](std::function<void()> cb) {
+        std::thread worker(cb);
+        worker.join();
+        cb();
+      });
+  auto result = createCluster(makeYamlConfigWithClusterConfig("cluster_init_in_hooks", "test",
+                                                              "run_on_all_workers_in_new"));
+  ASSERT_OK(result);
+  EXPECT_EQ(7, initInHooksFunction<uint64_t (*)()>(
+                   *module, "cluster_init_in_hooks_test_last_worker_event_id")());
+}
+
+// Test that a cluster neither finishes initializing nor starts its health checks once the cluster
+// manager released it.
+TEST_F(DynamicModuleClusterTest, ReleasedClusterDoesNotFinishInitializing) {
+  for (const absl::string_view lb_policy : {"CLUSTER_PROVIDED", "ROUND_ROBIN"}) {
+    auto result = createCluster(absl::StrReplaceAll(
+        makeYamlConfigWithClusterConfig("cluster_init_in_hooks", "test", "pre_init_in_scheduled"),
+        {{"CLUSTER_PROVIDED", lb_policy}}));
+    ASSERT_OK(result);
+    auto* cluster = dynamic_cast<DynamicModuleCluster*>(result->first.get());
+    ASSERT_NE(nullptr, cluster);
+    auto health_checker = std::make_shared<NiceMock<Upstream::MockHealthChecker>>();
+    EXPECT_CALL(*health_checker, start()).Times(0);
+    cluster->setHealthChecker(health_checker);
+
+    bool initialized = false;
+    cluster->initialize([&]() {
+      initialized = true;
+      return absl::OkStatus();
+    });
+    // Keep the released cluster alive, as a hook that runs on it would.
+    std::shared_ptr<DynamicModuleCluster> alive = cluster->shared_from_this();
+    result = absl::InternalError("released");
+    cluster->onScheduled(1);
+    envoy_dynamic_module_callback_cluster_pre_init_complete(cluster);
+    EXPECT_FALSE(initialized) << lb_policy;
+  }
+}
+
+// Test that health checks do not finish the initialization of a cluster that the cluster manager
+// released.
+TEST_F(DynamicModuleClusterTest, HealthChecksDoNotFinishTheInitializationOfAReleasedCluster) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto* cluster = dynamic_cast<DynamicModuleCluster*>(result->first.get());
+  ASSERT_NE(nullptr, cluster);
+  auto health_checker = std::make_shared<NiceMock<Upstream::MockHealthChecker>>();
+  cluster->setHealthChecker(health_checker);
+  std::vector<Upstream::HostSharedPtr> hosts;
+  ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10001"}, {1}, hosts));
+
+  // The initialization waits for the first health check of the host.
+  bool initialized = false;
+  cluster->initialize([&initialized] {
+    initialized = true;
+    return absl::OkStatus();
+  });
+  envoy_dynamic_module_callback_cluster_pre_init_complete(cluster);
+  ASSERT_FALSE(initialized);
+
+  // Keep the released cluster alive, as its load balancer would.
+  std::shared_ptr<DynamicModuleCluster> alive = cluster->shared_from_this();
+  result = absl::InternalError("released");
+  health_checker->runCallbacks(hosts[0], Upstream::HealthTransition::Changed,
+                               Upstream::HealthState::Healthy);
+  EXPECT_FALSE(initialized);
+}
+
+// Test that a cluster with a native load balancer is destroyed as soon as the cluster manager
+// releases it.
+TEST_F(DynamicModuleClusterTest, NativeLbClusterIsDestroyedWhenReleased) {
+  auto result = createCluster(
+      absl::StrReplaceAll(makeYamlConfig("cluster_no_op"), {{"CLUSTER_PROVIDED", "ROUND_ROBIN"}}));
+  ASSERT_OK(result);
+  ASSERT_EQ(nullptr, result->second);
+  // The cluster destructor cancels this callout, which shows when the cluster is destroyed.
+  NiceMock<Upstream::MockThreadLocalCluster> thread_local_cluster;
+  Http::MockAsyncClientRequest request(&thread_local_cluster.async_client_);
+  DynamicModuleClusterTestPeer::injectPendingHttpCallout(
+      dynamic_cast<DynamicModuleCluster&>(*result->first), /*callout_id=*/1, &request);
+  bool cancelled = false;
+  EXPECT_CALL(request, cancel()).WillOnce([&cancelled]() { cancelled = true; });
+  // Hold what is handed to the main thread, so that a deferred destruction would not run yet.
+  std::vector<Event::DispatcherThreadDeletableConstPtr> deletables;
+  EXPECT_CALL(server_context_.dispatcher_, deleteInDispatcherThread(_))
+      .WillRepeatedly([&deletables](Event::DispatcherThreadDeletableConstPtr deletable) {
+        deletables.push_back(std::move(deletable));
+      });
+  EXPECT_CALL(server_context_.dispatcher_, post(_)).Times(0);
+  result = absl::InternalError("released");
+  EXPECT_TRUE(cancelled);
+  // Destroying a deletable can hand over another one.
+  while (!deletables.empty()) {
+    Event::DispatcherThreadDeletableConstPtr deletable = std::move(deletables.back());
+    deletables.pop_back();
+  }
+}
+
+// Test that an HTTP callout in flight does not keep a released cluster alive.
+TEST_F(DynamicModuleClusterTest, HttpCalloutInFlightDoesNotKeepTheClusterAlive) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+
+  NiceMock<Upstream::MockThreadLocalCluster> thread_local_cluster;
+  EXPECT_CALL(server_context_.cluster_manager_, getThreadLocalCluster("test_cluster"))
+      .WillOnce(testing::Return(&thread_local_cluster));
+  Http::MockAsyncClientRequest request(&thread_local_cluster.async_client_);
+  EXPECT_CALL(thread_local_cluster.async_client_, send_(_, _, _))
+      .WillOnce(testing::Return(&request));
+  uint64_t callout_id = 0;
+  std::vector<envoy_dynamic_module_type_module_http_header> headers = {
+      {":method", 7, "GET", 3},
+      {":path", 5, "/test", 5},
+      {"host", 4, "example.com", 11},
+  };
+  EXPECT_EQ(envoy_dynamic_module_type_http_callout_init_result_Success,
+            envoy_dynamic_module_callback_cluster_http_callout(cluster.get(), &callout_id,
+                                                               {"test_cluster", 12}, headers.data(),
+                                                               headers.size(), {nullptr, 0}, 5000));
+
+  std::weak_ptr<DynamicModuleCluster> weak_cluster = cluster->weak_from_this();
+  EXPECT_CALL(request, cancel());
+  cluster.reset();
+  result = absl::InternalError("cleanup");
+  EXPECT_TRUE(weak_cluster.expired());
+}
+
+// Test run_on_all_workers is safe to call with no payload published and allocates the slot
+// lazily.
+TEST_F(DynamicModuleClusterTest, RunOnAllWorkersIsSafeOnUnpopulatedSlot) {
+  auto result = createCluster(makeYamlConfig("cluster_run_on_all_workers"));
+  ASSERT_OK(result);
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
 
-  // Create a handle and let it go out of scope.
+  envoy_dynamic_module_callback_cluster_run_on_all_workers(cluster.get(), /*event_id=*/42);
+  envoy_dynamic_module_callback_cluster_run_on_all_workers(cluster.get(), /*event_id=*/7);
+
+  cluster.reset();
+  result = absl::InternalError("cleanup");
+}
+
+// Test worker_slot_set / worker_slot_get round-trip and destroy on overwrite and teardown.
+TEST_F(DynamicModuleClusterTest, WorkerSlotSetGetAndDestroy) {
+  auto result = createCluster(makeYamlConfig("cluster_run_on_all_workers"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  auto module_handle = Envoy::Extensions::DynamicModules::newDynamicModule(
+      Envoy::Extensions::DynamicModules::testSharedObjectPath("cluster_run_on_all_workers", "c"),
+      /*do_not_close=*/true);
+  ASSERT_OK(module_handle);
+  using GetCountFn = size_t (*)();
+  auto get_destroy_count = module_handle.value()->getFunctionPointer<GetCountFn>(
+      "cluster_run_on_all_workers_test_get_destroy_count");
+  ASSERT_OK(get_destroy_count);
+
+  // Publish payload1; the module's destroy hook will free() it.
+  uint64_t* payload1 = static_cast<uint64_t*>(std::malloc(sizeof(uint64_t)));
+  *payload1 = 0xABCD;
+  envoy_dynamic_module_callback_cluster_worker_slot_set(cluster.get(), payload1);
+  EXPECT_EQ(0u, (*get_destroy_count.value())());
+
+  void* observed = envoy_dynamic_module_callback_cluster_worker_slot_get(cluster.get());
+  ASSERT_NE(nullptr, observed);
+  EXPECT_EQ(0xABCDu, *static_cast<uint64_t*>(observed));
+
+  // Overwrite fires the destroy hook for payload1.
+  uint64_t* payload2 = static_cast<uint64_t*>(std::malloc(sizeof(uint64_t)));
+  *payload2 = 0xBEEF;
+  envoy_dynamic_module_callback_cluster_worker_slot_set(cluster.get(), payload2);
+  EXPECT_EQ(1u, (*get_destroy_count.value())());
+
+  observed = envoy_dynamic_module_callback_cluster_worker_slot_get(cluster.get());
+  ASSERT_NE(nullptr, observed);
+  EXPECT_EQ(0xBEEFu, *static_cast<uint64_t*>(observed));
+
+  // Teardown fires the destroy hook for payload2.
+  cluster.reset();
+  result = absl::InternalError("cleanup");
+  EXPECT_EQ(2u, (*get_destroy_count.value())());
+}
+
+// Test run_on_all_workers is a no-op when the module does not implement the worker event hook.
+// The cluster_no_op fixture intentionally omits envoy_dynamic_module_on_cluster_worker_event, so
+// on_cluster_worker_event_ is nullptr and the fan-out must early-return without allocating the
+// slot or scheduling any work.
+TEST_F(DynamicModuleClusterTest, RunOnAllWorkersIsNoOpWithoutWorkerEventHook) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  envoy_dynamic_module_callback_cluster_run_on_all_workers(cluster.get(), /*event_id=*/42);
+
+  // Slot must remain unallocated when no worker event hook was registered.
+  EXPECT_EQ(nullptr, envoy_dynamic_module_callback_cluster_worker_slot_get(cluster.get()));
+}
+
+// Test that the worker event runs on worker threads and not on the main thread, whether or not the
+// main dispatcher runs yet.
+TEST_F(DynamicModuleClusterTest, RunOnAllWorkersRunsOnWorkerThreads) {
+  auto module_handle = Envoy::Extensions::DynamicModules::newDynamicModule(
+      Envoy::Extensions::DynamicModules::testSharedObjectPath("cluster_run_on_all_workers", "c"),
+      /*do_not_close=*/true);
+  ASSERT_OK(module_handle);
+  auto result = createCluster(makeYamlConfig("cluster_run_on_all_workers"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  // Before the main loop runs, the main dispatcher reports every thread as thread safe.
+  ON_CALL(server_context_.dispatcher_, isThreadSafe()).WillByDefault(testing::Return(true));
+  // The thread local mock runs callbacks on the test thread. Run them on a worker first.
+  EXPECT_CALL(server_context_.thread_local_, runOnAllThreads(_))
+      .WillOnce([](std::function<void()> cb) {
+        std::thread worker(cb);
+        worker.join();
+        cb();
+      });
+  envoy_dynamic_module_callback_cluster_run_on_all_workers(cluster.get(), /*event_id=*/42);
+
+  using GetCountFn = size_t (*)();
+  using GetEventIdFn = uint64_t (*)();
+  EXPECT_EQ(1, (*module_handle.value()->getFunctionPointer<GetCountFn>(
+                   "cluster_run_on_all_workers_test_get_count"))());
+  EXPECT_EQ(42, (*module_handle.value()->getFunctionPointer<GetEventIdFn>(
+                    "cluster_run_on_all_workers_test_get_last_event_id"))());
+}
+
+// Test that run_on_all_workers and worker_slot_set do not reach the workers once thread local
+// storage shut down, and that worker_slot_set then releases the data right away.
+TEST_F(DynamicModuleClusterTest, WorkerCallbacksDoNotReachTheWorkersAfterThreadLocalShutdown) {
+  auto module_handle = Envoy::Extensions::DynamicModules::newDynamicModule(
+      Envoy::Extensions::DynamicModules::testSharedObjectPath("cluster_run_on_all_workers", "c"),
+      /*do_not_close=*/true);
+  ASSERT_OK(module_handle);
+  auto get_destroy_count = module_handle.value()->getFunctionPointer<size_t (*)()>(
+      "cluster_run_on_all_workers_test_get_destroy_count");
+  ASSERT_OK(get_destroy_count);
+  auto result = createCluster(makeYamlConfig("cluster_run_on_all_workers"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+  const size_t destroy_count = (*get_destroy_count.value())();
+
+  server_context_.thread_local_.shutdownGlobalThreading();
+  EXPECT_CALL(server_context_.thread_local_, runOnAllThreads(_)).Times(0);
+  envoy_dynamic_module_callback_cluster_run_on_all_workers(cluster.get(), /*event_id=*/1);
+  uint64_t* payload = static_cast<uint64_t*>(std::malloc(sizeof(uint64_t)));
+  envoy_dynamic_module_callback_cluster_worker_slot_set(cluster.get(), payload);
+  EXPECT_EQ(destroy_count + 1, (*get_destroy_count.value())());
+  EXPECT_EQ(nullptr, envoy_dynamic_module_callback_cluster_worker_slot_get(cluster.get()));
+}
+
+// Test worker_slot_get returns nullptr when the slot has never been allocated (no prior
+// worker_slot_set or run_on_all_workers call).
+TEST_F(DynamicModuleClusterTest, WorkerSlotGetReturnsNullptrBeforeAllocation) {
+  auto result = createCluster(makeYamlConfig("cluster_run_on_all_workers"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  EXPECT_EQ(nullptr, envoy_dynamic_module_callback_cluster_worker_slot_get(cluster.get()));
+}
+
+// Test worker_slot_get returns nullptr when the slot has been allocated (by run_on_all_workers)
+// but no payload has been published via worker_slot_set.
+TEST_F(DynamicModuleClusterTest, WorkerSlotGetReturnsNullptrWhenSlotAllocatedButEmpty) {
+  auto result = createCluster(makeYamlConfig("cluster_run_on_all_workers"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  // Allocates the slot via ensureWorkerSlot() but seeds it with a null-payload factory.
+  envoy_dynamic_module_callback_cluster_run_on_all_workers(cluster.get(), /*event_id=*/1);
+
+  EXPECT_EQ(nullptr, envoy_dynamic_module_callback_cluster_worker_slot_get(cluster.get()));
+}
+
+// Test cluster_get_name returns the cluster's CDS name from the cluster-side context.
+TEST_F(DynamicModuleClusterTest, ClusterGetNameReturnsCdsName) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  envoy_dynamic_module_type_envoy_buffer buffer{nullptr, 0};
+  envoy_dynamic_module_callback_cluster_get_name(cluster.get(), &buffer);
+  EXPECT_EQ("test_cluster", absl::string_view(buffer.ptr, buffer.length));
+}
+
+// Test that the DynamicModuleClusterHandle destructor releases the cluster through
+// deleteInDispatcherThread instead of a posted callback.
+TEST_F(DynamicModuleClusterTest, HandleDestructorDispatchesToMainThread) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+
+  std::shared_ptr<DynamicModuleCluster> cluster =
+      dynamic_cast<DynamicModuleCluster&>(*result->first).shared_from_this();
+
+  // The internal handle held by the thread-aware load balancer also hands the cluster over when
+  // `result` is torn down, so capture only the first handover.
+  Event::DispatcherThreadDeletableConstPtr release;
+  EXPECT_CALL(server_context_.dispatcher_, post(_)).Times(0);
+  EXPECT_CALL(server_context_.dispatcher_, deleteInDispatcherThread(_))
+      .WillOnce([&](Event::DispatcherThreadDeletableConstPtr deletable) {
+        release = std::move(deletable);
+      })
+      .WillRepeatedly([](Event::DispatcherThreadDeletableConstPtr) {});
   auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
-  // The handle destructor should post to the dispatcher. The mock dispatcher will execute
-  // the posted callback inline.
+  const long use_count = cluster.use_count();
   handle.reset();
+  ASSERT_NE(nullptr, release);
+  EXPECT_EQ(use_count, cluster.use_count());
+  release.reset();
+  EXPECT_EQ(use_count - 1, cluster.use_count());
+}
+
+// Covers that a worker-thread handle destruction defers the full teardown to the main dispatcher.
+TEST_F(DynamicModuleClusterTest, HandleDestructorFromWorkerThreadDefersAllTeardownToMainThread) {
+  std::atomic<int> lifecycle_releases = 0;
+  auto lifecycle_handle = [&lifecycle_releases](auto, auto) {
+    return std::make_unique<MainThreadReleasedHandle>(lifecycle_releases);
+  };
+  ON_CALL(server_context_.lifecycle_notifier_,
+          registerCallback(_, An<Server::ServerLifecycleNotifier::StageCallback>()))
+      .WillByDefault(lifecycle_handle);
+  ON_CALL(server_context_.lifecycle_notifier_,
+          registerCallback(_, An<Server::ServerLifecycleNotifier::StageCallbackWithCompletion>()))
+      .WillByDefault(lifecycle_handle);
+  ON_CALL(server_context_.drain_manager_, addOnDrainCloseCb(_, _)).WillByDefault(lifecycle_handle);
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  std::shared_ptr<DynamicModuleCluster> cluster =
+      dynamic_cast<DynamicModuleCluster&>(*result->first).shared_from_this();
+
+  // The internal handle held by the thread-aware load balancer also hands the cluster over when
+  // `result` is torn down, so capture only the first handover, from the worker-thread handle
+  // destruction.
+  Event::DispatcherThreadDeletableConstPtr release;
+  EXPECT_CALL(server_context_.dispatcher_, post(_)).Times(0);
+  EXPECT_CALL(server_context_.dispatcher_, deleteInDispatcherThread(_))
+      .WillOnce([&](Event::DispatcherThreadDeletableConstPtr deletable) {
+        release = std::move(deletable);
+      })
+      .WillRepeatedly([](Event::DispatcherThreadDeletableConstPtr) {});
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
+  auto& thread_factory = Thread::threadFactoryForTest();
+  auto thread = thread_factory.createThread([&]() { handle.reset(); });
+  thread->join();
+
+  ASSERT_NE(nullptr, release);
+  EXPECT_NE(cluster.use_count(), 1);
+  // The server initialized, shutdown and drain registrations are released on the main thread.
+  EXPECT_EQ(0, lifecycle_releases.load());
+  release.reset();
+  EXPECT_EQ(3, lifecycle_releases.load());
+  cluster.reset();
+  result = absl::InternalError("cleanup");
+}
+
+// Test that a worker that drops the last reference to a cluster hands the cluster to the main
+// thread, which destroys it.
+TEST_F(DynamicModuleClusterTest, LastReferenceDroppedOnAWorkerDestroysTheClusterOnTheMainThread) {
+  auto result = createCluster(
+      absl::StrReplaceAll(makeYamlConfig("cluster_no_op"), {{"CLUSTER_PROVIDED", "ROUND_ROBIN"}}));
+  ASSERT_OK(result);
+  std::shared_ptr<DynamicModuleCluster> worker_reference =
+      dynamic_cast<DynamicModuleCluster&>(*result->first).shared_from_this();
+  result = absl::InternalError("released");
+
+  // The cluster destructor cancels this callout, which shows the thread that destroys the cluster.
+  NiceMock<Upstream::MockThreadLocalCluster> thread_local_cluster;
+  Http::MockAsyncClientRequest request(&thread_local_cluster.async_client_);
+  DynamicModuleClusterTestPeer::injectPendingHttpCallout(*worker_reference, /*callout_id=*/1,
+                                                         &request);
+  EXPECT_CALL(request, cancel()).WillOnce([]() {
+    EXPECT_TRUE(Thread::MainThread::isMainOrTestThread());
+  });
+
+  // The cluster info that the cluster destroys is handed to the main thread too.
+  Event::DispatcherThreadDeletableConstPtr release;
+  EXPECT_CALL(server_context_.dispatcher_, deleteInDispatcherThread(_))
+      .WillOnce([&](Event::DispatcherThreadDeletableConstPtr deletable) {
+        release = std::move(deletable);
+      })
+      .WillRepeatedly([](Event::DispatcherThreadDeletableConstPtr) {});
+  auto thread = Thread::threadFactoryForTest().createThread([&]() { worker_reference.reset(); });
+  thread->join();
+  ASSERT_NE(nullptr, release);
+  release.reset();
+}
+
+// Test that a callout that completes while the cluster waits for the main thread to destroy it is
+// dropped, since nothing owns the cluster anymore.
+TEST_F(DynamicModuleClusterTest, CalloutCompletingWhileTheClusterAwaitsDestructionIsDropped) {
+  auto module = initInHooksModule();
+  const auto callout_done_count = initInHooksFunction<size_t (*)()>(
+      *module, "cluster_init_in_hooks_test_http_callout_done_count");
+  for (const bool succeed : {true, false}) {
+    auto result = createCluster(absl::StrReplaceAll(
+        makeYamlConfigWithClusterConfig("cluster_init_in_hooks", "test", "pre_init_in_new"),
+        {{"CLUSTER_PROVIDED", "ROUND_ROBIN"}}));
+    ASSERT_OK(result);
+    std::shared_ptr<DynamicModuleCluster> worker_reference =
+        dynamic_cast<DynamicModuleCluster&>(*result->first).shared_from_this();
+
+    NiceMock<Upstream::MockThreadLocalCluster> thread_local_cluster;
+    EXPECT_CALL(server_context_.cluster_manager_, getThreadLocalCluster("test_cluster"))
+        .WillOnce(testing::Return(&thread_local_cluster));
+    Http::MockAsyncClientRequest request(&thread_local_cluster.async_client_);
+    Http::AsyncClient::Callbacks* callbacks = nullptr;
+    EXPECT_CALL(thread_local_cluster.async_client_, send_(_, _, _))
+        .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& cb,
+                      const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+          callbacks = &cb;
+          return &request;
+        });
+    uint64_t callout_id = 0;
+    std::vector<envoy_dynamic_module_type_module_http_header> headers = {
+        {":method", 7, "GET", 3}, {":path", 5, "/test", 5}, {"host", 4, "example.com", 11}};
+    EXPECT_EQ(envoy_dynamic_module_type_http_callout_init_result_Success,
+              envoy_dynamic_module_callback_cluster_http_callout(
+                  worker_reference.get(), &callout_id, {"test_cluster", 12}, headers.data(),
+                  headers.size(), {nullptr, 0}, 5000));
+    ASSERT_NE(nullptr, callbacks);
+
+    // The cluster manager releases the cluster, and then a worker drops the last reference.
+    result = absl::InternalError("released");
+    Event::DispatcherThreadDeletableConstPtr release;
+    EXPECT_CALL(server_context_.dispatcher_, deleteInDispatcherThread(_))
+        .WillOnce([&](Event::DispatcherThreadDeletableConstPtr deletable) {
+          release = std::move(deletable);
+        })
+        .WillRepeatedly([](Event::DispatcherThreadDeletableConstPtr) {});
+    auto thread = Thread::threadFactoryForTest().createThread([&]() { worker_reference.reset(); });
+    thread->join();
+    ASSERT_NE(nullptr, release);
+
+    EXPECT_CALL(server_context_.dispatcher_, post(_)).Times(0);
+    EXPECT_CALL(request, cancel()).Times(0);
+    if (succeed) {
+      callbacks->onSuccess(request,
+                           std::make_unique<Http::ResponseMessageImpl>(Http::ResponseHeaderMapPtr{
+                               new Http::TestResponseHeaderMapImpl{{":status", "200"}}}));
+    } else {
+      callbacks->onFailure(request, Http::AsyncClient::FailureReason::Reset);
+    }
+    EXPECT_EQ(0, callout_done_count()) << succeed;
+    release.reset();
+    testing::Mock::VerifyAndClearExpectations(&server_context_.dispatcher_);
+  }
 }
 
 // Test that the server_initialized lifecycle callback is invoked.
@@ -1173,11 +2470,11 @@ TEST_F(DynamicModuleClusterTest, ServerInitializedCallback) {
   Server::ServerLifecycleNotifier::StageCallback captured_cb;
   EXPECT_CALL(server_context_.lifecycle_notifier_,
               registerCallback(Server::ServerLifecycleNotifier::Stage::PostInit,
-                               testing::An<Server::ServerLifecycleNotifier::StageCallback>()))
+                               An<Server::ServerLifecycleNotifier::StageCallback>()))
       .WillOnce(testing::DoAll(testing::SaveArg<1>(&captured_cb), testing::Return(nullptr)));
 
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   // Invoke the captured callback to exercise the server initialized path.
   captured_cb();
@@ -1191,25 +2488,24 @@ TEST_F(DynamicModuleClusterTest, DrainStartedCallback) {
       .WillOnce(testing::DoAll(testing::SaveArg<1>(&captured_drain_cb), testing::Return(nullptr)));
 
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   // Invoke the captured drain callback to exercise the drain notification path.
-  EXPECT_TRUE(captured_drain_cb(std::chrono::milliseconds(0)).ok());
+  EXPECT_OK(captured_drain_cb(std::chrono::milliseconds(0)));
 }
 
 // Test that the shutdown lifecycle callback is invoked with completion.
 TEST_F(DynamicModuleClusterTest, ShutdownCallbackWithCompletion) {
   // Capture the shutdown callback registered during cluster construction.
   Server::ServerLifecycleNotifier::StageCallbackWithCompletion captured_shutdown_cb;
-  EXPECT_CALL(
-      server_context_.lifecycle_notifier_,
-      registerCallback(Server::ServerLifecycleNotifier::Stage::ShutdownExit,
-                       testing::An<Server::ServerLifecycleNotifier::StageCallbackWithCompletion>()))
+  EXPECT_CALL(server_context_.lifecycle_notifier_,
+              registerCallback(Server::ServerLifecycleNotifier::Stage::ShutdownExit,
+                               An<Server::ServerLifecycleNotifier::StageCallbackWithCompletion>()))
       .WillOnce(
           testing::DoAll(testing::SaveArg<1>(&captured_shutdown_cb), testing::Return(nullptr)));
 
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   // Invoke the captured shutdown callback with a completion callback.
   bool completion_called = false;
@@ -1217,19 +2513,46 @@ TEST_F(DynamicModuleClusterTest, ShutdownCallbackWithCompletion) {
   EXPECT_TRUE(completion_called);
 }
 
+TEST_F(DynamicModuleClusterTest, GoDrainAndRetainedShutdown) {
+  Server::DrainManager::DrainCloseCb drain;
+  EXPECT_CALL(server_context_.drain_manager_, addOnDrainCloseCb(Network::DrainDirection::All, _))
+      .WillOnce(testing::DoAll(testing::SaveArg<1>(&drain), Return(nullptr)));
+  Server::ServerLifecycleNotifier::StageCallbackWithCompletion shutdown;
+  EXPECT_CALL(server_context_.lifecycle_notifier_,
+              registerCallback(Server::ServerLifecycleNotifier::Stage::ShutdownExit,
+                               An<Server::ServerLifecycleNotifier::StageCallbackWithCompletion>()))
+      .WillOnce(testing::DoAll(testing::SaveArg<1>(&shutdown), Return(nullptr)));
+  auto module = loadGoClusterTestModule();
+  ASSERT_OK(module);
+  auto finish = module.value()->getFunctionPointer<void (*)()>("go_cluster_test_finish_shutdown");
+  ASSERT_OK(finish);
+  auto result = createCluster(
+      makeYamlConfigWithClusterConfig("cluster_integration_test", "test", "retain_shutdown"));
+  ASSERT_OK(result);
+
+  ASSERT_TRUE(drain);
+  EXPECT_LOG_CONTAINS("info", "Go cluster drain started",
+                      EXPECT_OK(drain(std::chrono::milliseconds(0))));
+  ASSERT_TRUE(shutdown);
+  uint32_t completions = 0;
+  shutdown([&completions]() { ++completions; });
+  EXPECT_EQ(0, completions);
+  finish.value()();
+  EXPECT_EQ(1, completions);
+}
+
 // Test that shutdown completion is still called when the in-module cluster is null.
 TEST_F(DynamicModuleClusterTest, ShutdownCallbackAfterClusterDestroy) {
   // Capture the shutdown callback registered during cluster construction.
   Server::ServerLifecycleNotifier::StageCallbackWithCompletion captured_shutdown_cb;
-  EXPECT_CALL(
-      server_context_.lifecycle_notifier_,
-      registerCallback(Server::ServerLifecycleNotifier::Stage::ShutdownExit,
-                       testing::An<Server::ServerLifecycleNotifier::StageCallbackWithCompletion>()))
+  EXPECT_CALL(server_context_.lifecycle_notifier_,
+              registerCallback(Server::ServerLifecycleNotifier::Stage::ShutdownExit,
+                               An<Server::ServerLifecycleNotifier::StageCallbackWithCompletion>()))
       .WillOnce(
           testing::DoAll(testing::SaveArg<1>(&captured_shutdown_cb), testing::Return(nullptr)));
 
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -1253,23 +2576,22 @@ TEST_F(DynamicModuleClusterTest, AllLifecycleCallbacksRegistered) {
 
   EXPECT_CALL(server_context_.lifecycle_notifier_,
               registerCallback(Server::ServerLifecycleNotifier::Stage::PostInit,
-                               testing::An<Server::ServerLifecycleNotifier::StageCallback>()))
+                               An<Server::ServerLifecycleNotifier::StageCallback>()))
       .WillOnce(testing::DoAll(testing::SaveArg<1>(&captured_init_cb), testing::Return(nullptr)));
   EXPECT_CALL(server_context_.drain_manager_, addOnDrainCloseCb(Network::DrainDirection::All, _))
       .WillOnce(testing::DoAll(testing::SaveArg<1>(&captured_drain_cb), testing::Return(nullptr)));
-  EXPECT_CALL(
-      server_context_.lifecycle_notifier_,
-      registerCallback(Server::ServerLifecycleNotifier::Stage::ShutdownExit,
-                       testing::An<Server::ServerLifecycleNotifier::StageCallbackWithCompletion>()))
+  EXPECT_CALL(server_context_.lifecycle_notifier_,
+              registerCallback(Server::ServerLifecycleNotifier::Stage::ShutdownExit,
+                               An<Server::ServerLifecycleNotifier::StageCallbackWithCompletion>()))
       .WillOnce(
           testing::DoAll(testing::SaveArg<1>(&captured_shutdown_cb), testing::Return(nullptr)));
 
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   // Invoke all lifecycle callbacks to verify the full lifecycle flow.
   captured_init_cb();
-  EXPECT_TRUE(captured_drain_cb(std::chrono::milliseconds(0)).ok());
+  EXPECT_OK(captured_drain_cb(std::chrono::milliseconds(0)));
   bool completion_called = false;
   captured_shutdown_cb([&completion_called]() { completion_called = true; });
   EXPECT_TRUE(completion_called);
@@ -1282,10 +2604,11 @@ TEST_F(DynamicModuleClusterTest, AllLifecycleCallbacksRegistered) {
 // Test defining and incrementing a scalar counter via the ABI callbacks.
 TEST_F(DynamicModuleClusterTest, MetricsDefineAndIncrementCounter) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   auto* config = cluster->config().get();
+  unfreezeStatCreation(*config);
 
   // Define a scalar counter.
   size_t counter_id = 0;
@@ -1302,13 +2625,141 @@ TEST_F(DynamicModuleClusterTest, MetricsDefineAndIncrementCounter) {
   EXPECT_EQ(inc_result, envoy_dynamic_module_type_metrics_result_Success);
 }
 
-// Test defining and using a scalar gauge via the ABI callbacks.
-TEST_F(DynamicModuleClusterTest, MetricsDefineAndUseGauge) {
+// A resolved handle records against the same stat the id-plus-labels path writes, and records
+// without resolving the label tuple again.
+TEST_F(DynamicModuleClusterTest, MetricsResolveAndRecordByHandle) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   auto* config = cluster->config().get();
+  unfreezeStatCreation(*config);
+
+  envoy_dynamic_module_type_module_buffer label_name = {const_cast<char*>("outcome"),
+                                                        strlen("outcome")};
+  envoy_dynamic_module_type_module_buffer label_value = {const_cast<char*>("resolved"),
+                                                         strlen("resolved")};
+
+  // Counter vec.
+  size_t counter_id = 0;
+  envoy_dynamic_module_type_module_buffer counter_name = {const_cast<char*>("handle_counter"),
+                                                          strlen("handle_counter")};
+  ASSERT_EQ(envoy_dynamic_module_type_metrics_result_Success,
+            envoy_dynamic_module_callback_cluster_config_define_counter(
+                config, counter_name, &label_name, 1, &counter_id));
+  envoy_dynamic_module_type_cluster_metric_counter_envoy_ptr counter = nullptr;
+  EXPECT_EQ(envoy_dynamic_module_type_metrics_result_Success,
+            envoy_dynamic_module_callback_cluster_config_resolve_counter_vec(
+                config, counter_id, &label_value, 1, &counter));
+  ASSERT_NE(nullptr, counter);
+  envoy_dynamic_module_callback_cluster_metric_counter_add(counter, 5);
+  // The id path writes the same child, so the two add up on one stat.
+  EXPECT_EQ(envoy_dynamic_module_type_metrics_result_Success,
+            envoy_dynamic_module_callback_cluster_config_increment_counter(config, counter_id,
+                                                                           &label_value, 1, 3));
+  auto counter_stat = server_context_.store_.findCounterByString(
+      "dynamicmodulescustom.handle_counter.outcome.resolved");
+  ASSERT_TRUE(counter_stat.has_value());
+  EXPECT_EQ(8, counter_stat->value());
+
+  // Resolving the same tuple again yields the same child, which is what makes a cached handle
+  // equivalent to the id path rather than a second stat.
+  envoy_dynamic_module_type_cluster_metric_counter_envoy_ptr counter_again = nullptr;
+  EXPECT_EQ(envoy_dynamic_module_type_metrics_result_Success,
+            envoy_dynamic_module_callback_cluster_config_resolve_counter_vec(
+                config, counter_id, &label_value, 1, &counter_again));
+  EXPECT_EQ(counter, counter_again);
+
+  // Gauge vec.
+  size_t gauge_id = 0;
+  envoy_dynamic_module_type_module_buffer gauge_name = {const_cast<char*>("handle_gauge"),
+                                                        strlen("handle_gauge")};
+  ASSERT_EQ(envoy_dynamic_module_type_metrics_result_Success,
+            envoy_dynamic_module_callback_cluster_config_define_gauge(config, gauge_name,
+                                                                      &label_name, 1, &gauge_id));
+  envoy_dynamic_module_type_cluster_metric_gauge_envoy_ptr gauge = nullptr;
+  EXPECT_EQ(envoy_dynamic_module_type_metrics_result_Success,
+            envoy_dynamic_module_callback_cluster_config_resolve_gauge_vec(
+                config, gauge_id, &label_value, 1, &gauge));
+  ASSERT_NE(nullptr, gauge);
+  envoy_dynamic_module_callback_cluster_metric_gauge_set(gauge, 10);
+  envoy_dynamic_module_callback_cluster_metric_gauge_add(gauge, 5);
+  envoy_dynamic_module_callback_cluster_metric_gauge_sub(gauge, 3);
+  auto gauge_stat = server_context_.store_.findGaugeByString(
+      "dynamicmodulescustom.handle_gauge.outcome.resolved");
+  ASSERT_TRUE(gauge_stat.has_value());
+  EXPECT_EQ(12, gauge_stat->value());
+
+  // Histogram vec. The record forwards the value to the resolved child, which the isolated store
+  // delivers to sinks, so intercept that to assert the tagged child receives the value.
+  size_t histogram_id = 0;
+  envoy_dynamic_module_type_module_buffer histogram_name = {const_cast<char*>("handle_histogram"),
+                                                            strlen("handle_histogram")};
+  ASSERT_EQ(envoy_dynamic_module_type_metrics_result_Success,
+            envoy_dynamic_module_callback_cluster_config_define_histogram(
+                config, histogram_name, &label_name, 1, &histogram_id));
+  envoy_dynamic_module_type_cluster_metric_histogram_envoy_ptr histogram = nullptr;
+  EXPECT_EQ(envoy_dynamic_module_type_metrics_result_Success,
+            envoy_dynamic_module_callback_cluster_config_resolve_histogram_vec(
+                config, histogram_id, &label_value, 1, &histogram));
+  ASSERT_NE(nullptr, histogram);
+  EXPECT_CALL(server_context_.store_,
+              deliverHistogramToSinks(
+                  testing::Property(&Stats::Metric::name,
+                                    "dynamicmodulescustom.handle_histogram.outcome.resolved"),
+                  42));
+  envoy_dynamic_module_callback_cluster_metric_histogram_record(histogram, 42);
+}
+
+// Resolution rejects an unknown id and a label count that does not match the definition, and the
+// record callbacks ignore a null handle rather than dereferencing it.
+TEST_F(DynamicModuleClusterTest, MetricsResolveRejectsBadInputAndIgnoresNullHandles) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  auto* config = cluster->config().get();
+  unfreezeStatCreation(*config);
+
+  envoy_dynamic_module_type_module_buffer label_name = {const_cast<char*>("outcome"),
+                                                        strlen("outcome")};
+  envoy_dynamic_module_type_module_buffer label_value = {const_cast<char*>("resolved"),
+                                                         strlen("resolved")};
+  size_t counter_id = 0;
+  envoy_dynamic_module_type_module_buffer counter_name = {const_cast<char*>("arity_counter"),
+                                                          strlen("arity_counter")};
+  ASSERT_EQ(envoy_dynamic_module_type_metrics_result_Success,
+            envoy_dynamic_module_callback_cluster_config_define_counter(
+                config, counter_name, &label_name, 1, &counter_id));
+
+  envoy_dynamic_module_type_cluster_metric_counter_envoy_ptr counter = nullptr;
+  // Unknown id.
+  EXPECT_EQ(envoy_dynamic_module_type_metrics_result_MetricNotFound,
+            envoy_dynamic_module_callback_cluster_config_resolve_counter_vec(
+                config, 999, &label_value, 1, &counter));
+  EXPECT_EQ(nullptr, counter);
+  // Wrong label count for a counter that declares one label.
+  EXPECT_EQ(envoy_dynamic_module_type_metrics_result_InvalidLabels,
+            envoy_dynamic_module_callback_cluster_config_resolve_counter_vec(config, counter_id,
+                                                                             nullptr, 0, &counter));
+  EXPECT_EQ(nullptr, counter);
+
+  // A null handle is ignored on every record path.
+  envoy_dynamic_module_callback_cluster_metric_counter_add(nullptr, 1);
+  envoy_dynamic_module_callback_cluster_metric_gauge_set(nullptr, 1);
+  envoy_dynamic_module_callback_cluster_metric_gauge_add(nullptr, 1);
+  envoy_dynamic_module_callback_cluster_metric_gauge_sub(nullptr, 1);
+  envoy_dynamic_module_callback_cluster_metric_histogram_record(nullptr, 1);
+}
+
+// Test defining and using a scalar gauge via the ABI callbacks.
+TEST_F(DynamicModuleClusterTest, MetricsDefineAndUseGauge) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  auto* config = cluster->config().get();
+  unfreezeStatCreation(*config);
 
   // Define a scalar gauge.
   size_t gauge_id = 0;
@@ -1334,10 +2785,11 @@ TEST_F(DynamicModuleClusterTest, MetricsDefineAndUseGauge) {
 // Test defining and recording a scalar histogram via the ABI callbacks.
 TEST_F(DynamicModuleClusterTest, MetricsDefineAndRecordHistogram) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   auto* config = cluster->config().get();
+  unfreezeStatCreation(*config);
 
   // Define a scalar histogram.
   size_t histogram_id = 0;
@@ -1357,10 +2809,11 @@ TEST_F(DynamicModuleClusterTest, MetricsDefineAndRecordHistogram) {
 // Test metric not found errors for invalid IDs.
 TEST_F(DynamicModuleClusterTest, MetricsNotFoundForInvalidId) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   auto* config = cluster->config().get();
+  unfreezeStatCreation(*config);
 
   // Increment a counter that was never defined.
   EXPECT_EQ(
@@ -1390,10 +2843,11 @@ TEST_F(DynamicModuleClusterTest, MetricsNotFoundForInvalidId) {
 // Test defining and using a counter vec with labels.
 TEST_F(DynamicModuleClusterTest, MetricsCounterVecWithLabels) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   auto* config = cluster->config().get();
+  unfreezeStatCreation(*config);
 
   // Define a counter vec with two labels.
   size_t counter_id = 0;
@@ -1434,10 +2888,11 @@ TEST_F(DynamicModuleClusterTest, MetricsCounterVecWithLabels) {
 // Test defining and using a gauge vec with labels.
 TEST_F(DynamicModuleClusterTest, MetricsGaugeVecWithLabels) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   auto* config = cluster->config().get();
+  unfreezeStatCreation(*config);
 
   // Define a gauge vec.
   size_t gauge_id = 0;
@@ -1469,10 +2924,11 @@ TEST_F(DynamicModuleClusterTest, MetricsGaugeVecWithLabels) {
 // Test defining and using a histogram vec with labels.
 TEST_F(DynamicModuleClusterTest, MetricsHistogramVecWithLabels) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   auto* config = cluster->config().get();
+  unfreezeStatCreation(*config);
 
   // Define a histogram vec.
   size_t histogram_id = 0;
@@ -1500,10 +2956,11 @@ TEST_F(DynamicModuleClusterTest, MetricsHistogramVecWithLabels) {
 // Test that using a vec metric ID with zero labels returns InvalidLabels.
 TEST_F(DynamicModuleClusterTest, MetricsVecScalarIdConflictErrors) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   auto* config = cluster->config().get();
+  unfreezeStatCreation(*config);
 
   envoy_dynamic_module_type_module_buffer label_name = {const_cast<char*>("lbl"), strlen("lbl")};
 
@@ -1554,10 +3011,11 @@ TEST_F(DynamicModuleClusterTest, MetricsVecScalarIdConflictErrors) {
 // Test that providing wrong number of label values returns InvalidLabels.
 TEST_F(DynamicModuleClusterTest, MetricsVecWrongLabelCount) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   auto* config = cluster->config().get();
+  unfreezeStatCreation(*config);
 
   // Define a gauge vec with one label.
   envoy_dynamic_module_type_module_buffer gauge_name = {const_cast<char*>("gwl"), strlen("gwl")};
@@ -1598,10 +3056,11 @@ TEST_F(DynamicModuleClusterTest, MetricsVecWrongLabelCount) {
 // Test that using non-existent vec IDs with labels returns MetricNotFound.
 TEST_F(DynamicModuleClusterTest, MetricsVecNotFoundWithLabels) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   auto* config = cluster->config().get();
+  unfreezeStatCreation(*config);
 
   envoy_dynamic_module_type_module_buffer label_val = {const_cast<char*>("val"), strlen("val")};
 
@@ -1629,7 +3088,7 @@ TEST_F(DynamicModuleClusterTest, MetricsVecNotFoundWithLabels) {
 // Test compute_hash_key with a valid hash.
 TEST_F(DynamicModuleClusterTest, LbContextComputeHashKey) {
   NiceMock<Upstream::MockLoadBalancerContext> context;
-  ON_CALL(context, computeHashKey()).WillByDefault(Return(absl::optional<uint64_t>(12345)));
+  ON_CALL(context, computeHashKey()).WillByDefault(Return(std::optional<uint64_t>(12345)));
 
   auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
   uint64_t hash = 0;
@@ -1641,7 +3100,7 @@ TEST_F(DynamicModuleClusterTest, LbContextComputeHashKey) {
 // Test compute_hash_key when no hash is available.
 TEST_F(DynamicModuleClusterTest, LbContextComputeHashKeyNoHash) {
   NiceMock<Upstream::MockLoadBalancerContext> context;
-  ON_CALL(context, computeHashKey()).WillByDefault(Return(absl::nullopt));
+  ON_CALL(context, computeHashKey()).WillByDefault(Return(std::nullopt));
 
   auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
   uint64_t hash = 0;
@@ -1830,7 +3289,7 @@ TEST_F(DynamicModuleClusterTest, LbContextGetHostSelectionRetryCountNullContext)
 // Test should_select_another_host.
 TEST_F(DynamicModuleClusterTest, LbContextShouldSelectAnotherHost) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -1839,10 +3298,9 @@ TEST_F(DynamicModuleClusterTest, LbContextShouldSelectAnotherHost) {
   ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10001", "127.0.0.1:10002"}, {1, 2}, hosts));
 
   auto& talb = result->second;
-  EXPECT_TRUE(talb->initialize().ok());
+  EXPECT_OK(talb->initialize());
   auto lb_factory = talb->factory();
-  NiceMock<Upstream::MockPrioritySet> mock_ps;
-  auto lb = lb_factory->create({mock_ps});
+  auto lb = lb_factory->create({cluster->prioritySet()});
   auto* dm_lb = dynamic_cast<DynamicModuleLoadBalancer*>(lb.get());
   ASSERT_NE(nullptr, dm_lb);
 
@@ -1857,7 +3315,7 @@ TEST_F(DynamicModuleClusterTest, LbContextShouldSelectAnotherHost) {
 // Test should_select_another_host returns false.
 TEST_F(DynamicModuleClusterTest, LbContextShouldSelectAnotherHostReturnsFalse) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -1866,10 +3324,9 @@ TEST_F(DynamicModuleClusterTest, LbContextShouldSelectAnotherHostReturnsFalse) {
   ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10001"}, {1}, hosts));
 
   auto& talb = result->second;
-  EXPECT_TRUE(talb->initialize().ok());
+  EXPECT_OK(talb->initialize());
   auto lb_factory = talb->factory();
-  NiceMock<Upstream::MockPrioritySet> mock_ps;
-  auto lb = lb_factory->create({mock_ps});
+  auto lb = lb_factory->create({cluster->prioritySet()});
   auto* dm_lb = dynamic_cast<DynamicModuleLoadBalancer*>(lb.get());
   ASSERT_NE(nullptr, dm_lb);
 
@@ -1884,7 +3341,7 @@ TEST_F(DynamicModuleClusterTest, LbContextShouldSelectAnotherHostReturnsFalse) {
 // Test should_select_another_host with invalid priority and index.
 TEST_F(DynamicModuleClusterTest, LbContextShouldSelectAnotherHostInvalidArgs) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -1893,10 +3350,9 @@ TEST_F(DynamicModuleClusterTest, LbContextShouldSelectAnotherHostInvalidArgs) {
   ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10001"}, {1}, hosts));
 
   auto& talb = result->second;
-  EXPECT_TRUE(talb->initialize().ok());
+  EXPECT_OK(talb->initialize());
   auto lb_factory = talb->factory();
-  NiceMock<Upstream::MockPrioritySet> mock_ps;
-  auto lb = lb_factory->create({mock_ps});
+  auto lb = lb_factory->create({cluster->prioritySet()});
   auto* dm_lb = dynamic_cast<DynamicModuleLoadBalancer*>(lb.get());
   ASSERT_NE(nullptr, dm_lb);
 
@@ -1914,10 +3370,10 @@ TEST_F(DynamicModuleClusterTest, LbContextShouldSelectAnotherHostInvalidArgs) {
 // Test should_select_another_host with nullptr context.
 TEST_F(DynamicModuleClusterTest, LbContextShouldSelectAnotherHostNullContext) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto& talb = result->second;
-  EXPECT_TRUE(talb->initialize().ok());
+  EXPECT_OK(talb->initialize());
   auto lb_factory = talb->factory();
   NiceMock<Upstream::MockPrioritySet> mock_ps;
   auto lb = lb_factory->create({mock_ps});
@@ -1933,9 +3389,10 @@ TEST_F(DynamicModuleClusterTest, LbContextShouldSelectAnotherHostNullContext) {
 // Test get_override_host with an override set.
 TEST_F(DynamicModuleClusterTest, LbContextGetOverrideHostPresent) {
   NiceMock<Upstream::MockLoadBalancerContext> context;
+  Upstream::LoadBalancerContext::OverrideHost override_host{"10.0.0.1:8080", true};
   ON_CALL(context, overrideHostToSelect())
-      .WillByDefault(Return(
-          absl::optional<Upstream::LoadBalancerContext::OverrideHost>({"10.0.0.1:8080", true})));
+      .WillByDefault(
+          Return(OptRef<const Upstream::LoadBalancerContext::OverrideHost>(override_host)));
 
   auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
   envoy_dynamic_module_type_envoy_buffer address;
@@ -1949,9 +3406,10 @@ TEST_F(DynamicModuleClusterTest, LbContextGetOverrideHostPresent) {
 // Test get_override_host non-strict.
 TEST_F(DynamicModuleClusterTest, LbContextGetOverrideHostNonStrict) {
   NiceMock<Upstream::MockLoadBalancerContext> context;
+  Upstream::LoadBalancerContext::OverrideHost override_host{"10.0.0.2:9090", false};
   ON_CALL(context, overrideHostToSelect())
-      .WillByDefault(Return(
-          absl::optional<Upstream::LoadBalancerContext::OverrideHost>({"10.0.0.2:9090", false})));
+      .WillByDefault(
+          Return(OptRef<const Upstream::LoadBalancerContext::OverrideHost>(override_host)));
 
   auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
   envoy_dynamic_module_type_envoy_buffer address;
@@ -1965,7 +3423,8 @@ TEST_F(DynamicModuleClusterTest, LbContextGetOverrideHostNonStrict) {
 // Test get_override_host when not set.
 TEST_F(DynamicModuleClusterTest, LbContextGetOverrideHostNotSet) {
   NiceMock<Upstream::MockLoadBalancerContext> context;
-  ON_CALL(context, overrideHostToSelect()).WillByDefault(Return(absl::nullopt));
+  ON_CALL(context, overrideHostToSelect())
+      .WillByDefault(Return(OptRef<const Upstream::LoadBalancerContext::OverrideHost>()));
 
   auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
   envoy_dynamic_module_type_envoy_buffer address;
@@ -2049,11 +3508,698 @@ TEST_F(DynamicModuleClusterTest, LbContextGetDownstreamConnectionSniNullResult) 
       context_ptr, nullptr));
 }
 
+namespace {
+
+// A filter state object that does not support serializeAsString — used to exercise the typed-get
+// "object does not support serialization" failure branch.
+class UnserializableFilterStateObject : public StreamInfo::FilterState::Object {};
+
+} // namespace
+
+// ObjectFactory used by the typed set_filter_state tests: the cluster writes through this factory
+// via envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_typed. It returns nullptr
+// for "BAD_VALUE" to exercise the factory-failure branch.
+class ClusterTestTypedObjectFactory : public StreamInfo::FilterState::ObjectFactory {
+public:
+  std::string name() const override { return "envoy.test.cluster_set_typed_object"; }
+  std::unique_ptr<StreamInfo::FilterState::Object>
+  createFromBytes(absl::string_view data) const override {
+    if (data == "BAD_VALUE") {
+      return nullptr;
+    }
+    return std::make_unique<Router::StringAccessorImpl>(data);
+  }
+};
+
+REGISTER_FACTORY(ClusterTestTypedObjectFactory, StreamInfo::FilterState::ObjectFactory);
+
+// Test get_filter_state_bytes with nullptr context.
+TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateBytesNullContext) {
+  std::string key = "k";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_envoy_buffer result;
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
+      nullptr, key_buf, &result));
+}
+
+// Test get_filter_state_bytes with nullptr result.
+TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateBytesNullResult) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "k";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
+      context_ptr, key_buf, nullptr));
+}
+
+// Test get_filter_state_bytes when the request has no stream info.
+TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateBytesNoStreamInfo) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(nullptr));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "k";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_envoy_buffer result;
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
+      context_ptr, key_buf, &result));
+}
+
+// Test get_filter_state_bytes when the key is not present.
+TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateBytesNotFound) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "missing";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_envoy_buffer result;
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
+      context_ptr, key_buf, &result));
+}
+
+// Test get_filter_state_bytes happy path: producer stored a StringAccessor; cluster reads it.
+TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateBytesFound) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  stream_info.filter_state_->setData("k", std::make_unique<Router::StringAccessorImpl>("v"));
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "k";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_envoy_buffer result;
+  EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
+      context_ptr, key_buf, &result));
+  EXPECT_EQ("v", absl::string_view(result.ptr, result.length));
+}
+
+// Test get_filter_state_typed with nullptr context.
+TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateTypedNullContext) {
+  std::string key = "k";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_envoy_buffer result;
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_typed(
+      nullptr, key_buf, &result));
+}
+
+// Test get_filter_state_typed with nullptr result.
+TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateTypedNullResult) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "k";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_typed(
+      context_ptr, key_buf, nullptr));
+}
+
+// Test get_filter_state_typed when the request has no stream info.
+TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateTypedNoStreamInfo) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(nullptr));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "k";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_envoy_buffer result;
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_typed(
+      context_ptr, key_buf, &result));
+}
+
+// Test get_filter_state_typed when the key is not present.
+TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateTypedNotFound) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "missing";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_envoy_buffer result;
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_typed(
+      context_ptr, key_buf, &result));
+}
+
+// Test get_filter_state_typed when the stored object does not support serialization.
+TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateTypedNotSerializable) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  stream_info.filter_state_->setData("k", std::make_unique<UnserializableFilterStateObject>());
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "k";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_envoy_buffer result;
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_typed(
+      context_ptr, key_buf, &result));
+}
+
+// Test get_filter_state_typed happy path: producer stored a serializable object; cluster reads it.
+TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateTypedFound) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  stream_info.filter_state_->setData("k", std::make_unique<Router::StringAccessorImpl>("typed-v"));
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "k";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_envoy_buffer result;
+  EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_typed(
+      context_ptr, key_buf, &result));
+  EXPECT_EQ("typed-v", absl::string_view(result.ptr, result.length));
+}
+
+// The typed getter keeps every serialized value alive for the whole host selection callback so a
+// module can hold several views at once, and the scope guard clears them when the outermost
+// callback returns.
+TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateTypedConsecutiveGettersStayValid) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  stream_info.filter_state_->setData("k1",
+                                     std::make_unique<Router::StringAccessorImpl>("value-one"));
+  stream_info.filter_state_->setData("k2",
+                                     std::make_unique<Router::StringAccessorImpl>("value-two"));
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+
+  std::string key1 = "k1";
+  std::string key2 = "k2";
+  envoy_dynamic_module_type_module_buffer key1_buf = {key1.data(), key1.size()};
+  envoy_dynamic_module_type_module_buffer key2_buf = {key2.data(), key2.size()};
+  envoy_dynamic_module_type_envoy_buffer result1;
+  envoy_dynamic_module_type_envoy_buffer result2;
+  {
+    ClusterLbFilterStateScratchGuard guard;
+    EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_typed(
+        context_ptr, key1_buf, &result1));
+    EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_typed(
+        context_ptr, key2_buf, &result2));
+    // The first view is not clobbered by the second call.
+    EXPECT_EQ("value-one", absl::string_view(result1.ptr, result1.length));
+    EXPECT_EQ("value-two", absl::string_view(result2.ptr, result2.length));
+    EXPECT_EQ(2U, clusterLbFilterStateScratchSizeForTest());
+  }
+  EXPECT_EQ(0U, clusterLbFilterStateScratchSizeForTest());
+}
+
+// A nested guard keeps the outer scratch, and only the outermost guard clears it.
+TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateTypedNestedGuardClearsAtOutermost) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  stream_info.filter_state_->setData("k1",
+                                     std::make_unique<Router::StringAccessorImpl>("value-one"));
+  stream_info.filter_state_->setData("k2",
+                                     std::make_unique<Router::StringAccessorImpl>("value-two"));
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+
+  std::string key1 = "k1";
+  std::string key2 = "k2";
+  envoy_dynamic_module_type_module_buffer key1_buf = {key1.data(), key1.size()};
+  envoy_dynamic_module_type_module_buffer key2_buf = {key2.data(), key2.size()};
+  envoy_dynamic_module_type_envoy_buffer result;
+  {
+    ClusterLbFilterStateScratchGuard outer;
+    EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_typed(
+        context_ptr, key1_buf, &result));
+    {
+      ClusterLbFilterStateScratchGuard inner;
+      EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_typed(
+          context_ptr, key2_buf, &result));
+      EXPECT_EQ(2U, clusterLbFilterStateScratchSizeForTest());
+    }
+    // A nested guard does not clear the scratch.
+    EXPECT_EQ(2U, clusterLbFilterStateScratchSizeForTest());
+  }
+  // The outermost guard clears the scratch.
+  EXPECT_EQ(0U, clusterLbFilterStateScratchSizeForTest());
+}
+
+// Test set_filter_state_bytes with nullptr context.
+TEST_F(DynamicModuleClusterTest, LbContextSetFilterStateBytesNullContext) {
+  std::string key = "k";
+  std::string value = "v";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_module_buffer value_buf = {value.data(), value.size()};
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_bytes(
+      nullptr, key_buf, value_buf));
+}
+
+// Test set_filter_state_bytes when the request has no stream info.
+TEST_F(DynamicModuleClusterTest, LbContextSetFilterStateBytesNoStreamInfo) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(nullptr));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "k";
+  std::string value = "v";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_module_buffer value_buf = {value.data(), value.size()};
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_bytes(
+      context_ptr, key_buf, value_buf));
+}
+
+// Test set_filter_state_bytes happy path: the value is stored and readable via the bytes getter.
+TEST_F(DynamicModuleClusterTest, LbContextSetFilterStateBytes) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "k";
+  std::string value = "v";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_module_buffer value_buf = {value.data(), value.size()};
+  EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_bytes(
+      context_ptr, key_buf, value_buf));
+
+  envoy_dynamic_module_type_envoy_buffer result;
+  EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
+      context_ptr, key_buf, &result));
+  EXPECT_EQ("v", absl::string_view(result.ptr, result.length));
+}
+
+// Test set_filter_state_typed with nullptr context.
+TEST_F(DynamicModuleClusterTest, LbContextSetFilterStateTypedNullContext) {
+  std::string key = "envoy.test.cluster_set_typed_object";
+  std::string value = "v";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_module_buffer value_buf = {value.data(), value.size()};
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_typed(
+      nullptr, key_buf, value_buf));
+}
+
+// Test set_filter_state_typed when the request has no stream info.
+TEST_F(DynamicModuleClusterTest, LbContextSetFilterStateTypedNoStreamInfo) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(nullptr));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "envoy.test.cluster_set_typed_object";
+  std::string value = "v";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_module_buffer value_buf = {value.data(), value.size()};
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_typed(
+      context_ptr, key_buf, value_buf));
+}
+
+// Test set_filter_state_typed when no ObjectFactory is registered for the key.
+TEST_F(DynamicModuleClusterTest, LbContextSetFilterStateTypedNoFactory) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "nonexistent.factory.key";
+  std::string value = "v";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_module_buffer value_buf = {value.data(), value.size()};
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_typed(
+      context_ptr, key_buf, value_buf));
+}
+
+// Test set_filter_state_typed when the factory rejects the value.
+TEST_F(DynamicModuleClusterTest, LbContextSetFilterStateTypedBadValue) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "envoy.test.cluster_set_typed_object";
+  std::string value = "BAD_VALUE";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_module_buffer value_buf = {value.data(), value.size()};
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_typed(
+      context_ptr, key_buf, value_buf));
+}
+
+// Test set_filter_state_typed happy path: the value is stored via the factory and readable via
+// the typed getter.
+TEST_F(DynamicModuleClusterTest, LbContextSetFilterStateTyped) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "envoy.test.cluster_set_typed_object";
+  std::string value = "typed-v";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_module_buffer value_buf = {value.data(), value.size()};
+  EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_typed(
+      context_ptr, key_buf, value_buf));
+
+  envoy_dynamic_module_type_envoy_buffer result;
+  EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_typed(
+      context_ptr, key_buf, &result));
+  EXPECT_EQ("typed-v", absl::string_view(result.ptr, result.length));
+}
+
+// Test get_host_stat reads counters and gauges from the host's HostStats.
+TEST_F(DynamicModuleClusterTest, LbContextGetHostStat) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+
+  NiceMock<Upstream::MockHost> host;
+  ON_CALL(host, stats()).WillByDefault(testing::ReturnRef(host.stats_));
+  for (int i = 0; i < 42; ++i) {
+    Upstream::HostUtility::chargeRequestIssued(host);
+  }
+  host.stats_.rq_active_.set(7);
+  host.stats_.cx_active_.add(3);
+  auto* host_ptr = static_cast<envoy_dynamic_module_type_cluster_host_envoy_ptr>(&host);
+
+  EXPECT_EQ(7, envoy_dynamic_module_callback_cluster_lb_context_get_host_stat(
+                   context_ptr, host_ptr, envoy_dynamic_module_type_host_stat_RqActive));
+  EXPECT_EQ(3, envoy_dynamic_module_callback_cluster_lb_context_get_host_stat(
+                   context_ptr, host_ptr, envoy_dynamic_module_type_host_stat_CxActive));
+  EXPECT_EQ(42, envoy_dynamic_module_callback_cluster_lb_context_get_host_stat(
+                    context_ptr, host_ptr, envoy_dynamic_module_type_host_stat_RqTotal));
+
+  // Other counters/gauges weren't touched; they should read as 0.
+  EXPECT_EQ(0, envoy_dynamic_module_callback_cluster_lb_context_get_host_stat(
+                   context_ptr, host_ptr, envoy_dynamic_module_type_host_stat_RqError));
+  EXPECT_EQ(0, envoy_dynamic_module_callback_cluster_lb_context_get_host_stat(
+                   context_ptr, host_ptr, envoy_dynamic_module_type_host_stat_CxConnectFail));
+}
+
+// Test get_host_stat with nullptr context or host returns 0.
+TEST_F(DynamicModuleClusterTest, LbContextGetHostStatNullPointers) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+
+  NiceMock<Upstream::MockHost> host;
+  auto* host_ptr = static_cast<envoy_dynamic_module_type_cluster_host_envoy_ptr>(&host);
+
+  EXPECT_EQ(0, envoy_dynamic_module_callback_cluster_lb_context_get_host_stat(
+                   nullptr, host_ptr, envoy_dynamic_module_type_host_stat_RqActive));
+  EXPECT_EQ(0, envoy_dynamic_module_callback_cluster_lb_context_get_host_stat(
+                   context_ptr, nullptr, envoy_dynamic_module_type_host_stat_RqActive));
+  EXPECT_EQ(0, envoy_dynamic_module_callback_cluster_lb_context_get_host_stat(
+                   nullptr, nullptr, envoy_dynamic_module_type_host_stat_RqActive));
+}
+
+// Test that the index-based `get_host_stat` maps each stat enum to the matching `HostStats` field.
+TEST_F(DynamicModuleClusterTest, LbGetHostStatReadsValues) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+
+  std::vector<Upstream::HostSharedPtr> hosts;
+  ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10001"}, {1}, hosts));
+  ASSERT_EQ(1, hosts.size());
+
+  // Distinct values per field so a mismatched enum mapping is caught.
+  auto& stats = hosts[0]->stats();
+  stats.cx_connect_fail_.add(1);
+  stats.cx_total_.add(2);
+  for (int i = 0; i < 3; ++i) {
+    Upstream::HostUtility::chargeRequestError(*hosts[0]);
+  }
+  for (int i = 0; i < 4; ++i) {
+    Upstream::HostUtility::chargeRequestSuccess(*hosts[0]);
+  }
+  stats.rq_timeout_.add(5);
+  for (int i = 0; i < 6; ++i) {
+    Upstream::HostUtility::chargeRequestIssued(*hosts[0]);
+  }
+  stats.cx_active_.add(7);
+  stats.rq_active_.set(8);
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+  auto* lb_ptr = static_cast<void*>(lb_instance.get());
+
+  EXPECT_EQ(1, envoy_dynamic_module_callback_cluster_lb_get_host_stat(
+                   lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxConnectFail));
+  EXPECT_EQ(2, envoy_dynamic_module_callback_cluster_lb_get_host_stat(
+                   lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxTotal));
+  EXPECT_EQ(3, envoy_dynamic_module_callback_cluster_lb_get_host_stat(
+                   lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqError));
+  EXPECT_EQ(4, envoy_dynamic_module_callback_cluster_lb_get_host_stat(
+                   lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqSuccess));
+  EXPECT_EQ(5, envoy_dynamic_module_callback_cluster_lb_get_host_stat(
+                   lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTimeout));
+  EXPECT_EQ(6, envoy_dynamic_module_callback_cluster_lb_get_host_stat(
+                   lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTotal));
+  EXPECT_EQ(7, envoy_dynamic_module_callback_cluster_lb_get_host_stat(
+                   lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxActive));
+  EXPECT_EQ(8, envoy_dynamic_module_callback_cluster_lb_get_host_stat(
+                   lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqActive));
+}
+
+// Test set_dynamic_metadata_number with nullptr context returns false.
+TEST_F(DynamicModuleClusterTest, LbContextSetDynamicMetadataNumberNullContext) {
+  std::string ns = "n";
+  std::string key = "k";
+  envoy_dynamic_module_type_module_buffer ns_buf = {ns.data(), ns.size()};
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_number(
+      nullptr, ns_buf, key_buf, 1.0));
+}
+
+// Test set_dynamic_metadata_number when the request has no stream info.
+TEST_F(DynamicModuleClusterTest, LbContextSetDynamicMetadataNumberNoStreamInfo) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(nullptr));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string ns = "n";
+  std::string key = "k";
+  envoy_dynamic_module_type_module_buffer ns_buf = {ns.data(), ns.size()};
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_number(
+      context_ptr, ns_buf, key_buf, 1.0));
+}
+
+// Test set_dynamic_metadata_number happy path: the number lands on the request's stream info.
+TEST_F(DynamicModuleClusterTest, LbContextSetDynamicMetadataNumber) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  ON_CALL(stream_info, setDynamicMetadata(_, _))
+      .WillByDefault([&](const std::string& name, const Protobuf::Struct& value) {
+        (*stream_info.metadata_.mutable_filter_metadata())[name].MergeFrom(value);
+      });
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string ns = "dynamic_modules.test";
+  std::string key = "number_key";
+  envoy_dynamic_module_type_module_buffer ns_buf = {ns.data(), ns.size()};
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_number(
+      context_ptr, ns_buf, key_buf, 42.0));
+  const auto& fields = stream_info.metadata_.filter_metadata().at(ns).fields();
+  EXPECT_THAT(fields, Contains(IsStructNumber(key, 42.0)));
+}
+
+// Test set_dynamic_metadata_string with nullptr context returns false.
+TEST_F(DynamicModuleClusterTest, LbContextSetDynamicMetadataStringNullContext) {
+  std::string ns = "n";
+  std::string key = "k";
+  std::string value = "v";
+  envoy_dynamic_module_type_module_buffer ns_buf = {ns.data(), ns.size()};
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_module_buffer value_buf = {value.data(), value.size()};
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_string(
+      nullptr, ns_buf, key_buf, value_buf));
+}
+
+// Test set_dynamic_metadata_string when the request has no stream info.
+TEST_F(DynamicModuleClusterTest, LbContextSetDynamicMetadataStringNoStreamInfo) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(nullptr));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string ns = "n";
+  std::string key = "k";
+  std::string value = "v";
+  envoy_dynamic_module_type_module_buffer ns_buf = {ns.data(), ns.size()};
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_module_buffer value_buf = {value.data(), value.size()};
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_string(
+      context_ptr, ns_buf, key_buf, value_buf));
+}
+
+// Test set_dynamic_metadata_string happy path: the string lands on the request's stream info.
+TEST_F(DynamicModuleClusterTest, LbContextSetDynamicMetadataString) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  ON_CALL(stream_info, setDynamicMetadata(_, _))
+      .WillByDefault([&](const std::string& name, const Protobuf::Struct& value) {
+        (*stream_info.metadata_.mutable_filter_metadata())[name].MergeFrom(value);
+      });
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string ns = "dynamic_modules.test";
+  std::string key = "string_key";
+  std::string value = "test_value";
+  envoy_dynamic_module_type_module_buffer ns_buf = {ns.data(), ns.size()};
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_module_buffer value_buf = {value.data(), value.size()};
+  EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_string(
+      context_ptr, ns_buf, key_buf, value_buf));
+  const auto& fields = stream_info.metadata_.filter_metadata().at(ns).fields();
+  EXPECT_THAT(fields, Contains(IsStructString(key, "test_value")));
+}
+
+// The batch setter resolves the namespace and merges once for many keys.
+TEST_F(DynamicModuleClusterTest, LbContextSetDynamicMetadataStringBatch) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  size_t set_calls = 0;
+  ON_CALL(stream_info, setDynamicMetadata(_, _))
+      .WillByDefault([&](const std::string& name, const Protobuf::Struct& value) {
+        set_calls++;
+        (*stream_info.metadata_.mutable_filter_metadata())[name].MergeFrom(value);
+      });
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+
+  std::string ns = "dynamic_modules.test";
+  envoy_dynamic_module_type_module_buffer ns_buf = {ns.data(), ns.size()};
+  std::string k1 = "l1_decision";
+  std::string v1 = "resolved";
+  std::string k2 = "l2_selector";
+  std::string v2 = "dicer";
+  const envoy_dynamic_module_type_module_key_value_pair entries[2] = {
+      {k1.data(), k1.size(), v1.data(), v1.size()},
+      {k2.data(), k2.size(), v2.data(), v2.size()},
+  };
+  EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_string_batch(
+      context_ptr, ns_buf, entries, 2));
+
+  // One merge for both keys, not one per key.
+  EXPECT_EQ(1, set_calls);
+  const auto& fields = stream_info.metadata_.filter_metadata().at(ns).fields();
+  EXPECT_THAT(fields, Contains(IsStructString(k1, "resolved")));
+  EXPECT_THAT(fields, Contains(IsStructString(k2, "dicer")));
+
+  // A later entry in the same call wins.
+  std::string v1b = "park";
+  const envoy_dynamic_module_type_module_key_value_pair dupes[2] = {
+      {k1.data(), k1.size(), v1.data(), v1.size()},
+      {k1.data(), k1.size(), v1b.data(), v1b.size()},
+  };
+  EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_string_batch(
+      context_ptr, ns_buf, dupes, 2));
+  EXPECT_THAT(stream_info.metadata_.filter_metadata().at(ns).fields(),
+              Contains(IsStructString(k1, "park")));
+
+  // The merge leaves keys the second batch did not mention intact.
+  EXPECT_THAT(stream_info.metadata_.filter_metadata().at(ns).fields(),
+              Contains(IsStructString(k2, "dicer")));
+}
+
+// An empty batch must not create the namespace, and a missing context or stream info fails.
+TEST_F(DynamicModuleClusterTest, LbContextSetDynamicMetadataStringBatchEdgeCases) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  size_t set_calls = 0;
+  ON_CALL(stream_info, setDynamicMetadata(_, _))
+      .WillByDefault([&](const std::string&, const Protobuf::Struct&) { set_calls++; });
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+
+  std::string ns = "dynamic_modules.test";
+  envoy_dynamic_module_type_module_buffer ns_buf = {ns.data(), ns.size()};
+
+  // An empty batch reports success and touches nothing, so the namespace stays absent.
+  EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_string_batch(
+      context_ptr, ns_buf, nullptr, 0));
+  EXPECT_EQ(0, set_calls);
+  EXPECT_EQ(0, stream_info.metadata_.filter_metadata().count(ns));
+
+  // A null context is rejected rather than dereferenced.
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_string_batch(
+      nullptr, ns_buf, nullptr, 0));
+
+  // A request with no stream info fails instead of writing nowhere.
+  NiceMock<Upstream::MockLoadBalancerContext> no_info_context;
+  ON_CALL(no_info_context, requestStreamInfo()).WillByDefault(Return(nullptr));
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_string_batch(
+      static_cast<Upstream::LoadBalancerContext*>(&no_info_context), ns_buf, nullptr, 0));
+}
+
+// The struct setter merges a serialized google.protobuf.Struct into the namespace and treats an
+// empty struct as a no-op. A buffer that does not parse and a missing context or stream info fail.
+TEST_F(DynamicModuleClusterTest, LbContextSetDynamicMetadataStruct) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string ns = "dynamic_modules.test";
+  envoy_dynamic_module_type_module_buffer ns_buf = {ns.data(), ns.size()};
+  // Only the non-empty struct that parses reaches the stream info.
+  EXPECT_CALL(stream_info, setDynamicMetadata(ns, _));
+
+  Protobuf::Struct value;
+  (*value.mutable_fields())["key"].set_string_value("value");
+  std::string serialized;
+  ASSERT_TRUE(value.SerializeToString(&serialized));
+  EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_struct(
+      context_ptr, ns_buf, {serialized.data(), serialized.size()}));
+  EXPECT_THAT(stream_info.metadata_.filter_metadata().at(ns).fields(),
+              Contains(IsStructString("key", "value")));
+
+  EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_struct(
+      context_ptr, {"empty.ns", 8}, {nullptr, 0}));
+  EXPECT_FALSE(stream_info.metadata_.filter_metadata().contains("empty.ns"));
+
+  const std::string invalid = serialized + '\x0f';
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_struct(
+      context_ptr, ns_buf, {invalid.data(), invalid.size()}));
+
+  // A null pointer with a non-zero length violates the ABI contract and is rejected.
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_struct(
+      context_ptr, ns_buf, {nullptr, 8}));
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_struct(
+      context_ptr, {nullptr, 8}, {serialized.data(), serialized.size()}));
+
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_struct(
+      nullptr, ns_buf, {serialized.data(), serialized.size()}));
+  NiceMock<Upstream::MockLoadBalancerContext> no_info_context;
+  ON_CALL(no_info_context, requestStreamInfo()).WillByDefault(Return(nullptr));
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_struct(
+      static_cast<Upstream::LoadBalancerContext*>(&no_info_context), ns_buf,
+      {serialized.data(), serialized.size()}));
+}
+
+// The typed setter sets the typed metadata of the namespace from a serialized
+// google.protobuf.Any. An Any without a type URL, a buffer that does not parse and a missing
+// context or stream info fail.
+TEST_F(DynamicModuleClusterTest, LbContextSetDynamicTypedMetadata) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string ns = "dynamic_modules.test";
+  envoy_dynamic_module_type_module_buffer ns_buf = {ns.data(), ns.size()};
+
+  Protobuf::StringValue payload;
+  payload.set_value("hello");
+  Protobuf::Any any;
+  ASSERT_TRUE(any.PackFrom(payload));
+  std::string serialized;
+  ASSERT_TRUE(any.SerializeToString(&serialized));
+  EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_typed_metadata(
+      context_ptr, ns_buf, {serialized.data(), serialized.size()}));
+  Protobuf::StringValue unpacked;
+  ASSERT_TRUE(stream_info.metadata_.typed_filter_metadata().at(ns).UnpackTo(&unpacked));
+  EXPECT_EQ("hello", unpacked.value());
+
+  const std::string invalid = serialized + '\x0f';
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_typed_metadata(
+      context_ptr, ns_buf, {nullptr, 0}));
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_typed_metadata(
+      context_ptr, ns_buf, {invalid.data(), invalid.size()}));
+
+  // A null pointer with a non-zero length violates the ABI contract and is rejected.
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_typed_metadata(
+      context_ptr, ns_buf, {nullptr, 8}));
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_typed_metadata(
+      context_ptr, {nullptr, 8}, {serialized.data(), serialized.size()}));
+
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_typed_metadata(
+      nullptr, ns_buf, {serialized.data(), serialized.size()}));
+  NiceMock<Upstream::MockLoadBalancerContext> no_info_context;
+  ON_CALL(no_info_context, requestStreamInfo()).WillByDefault(Return(nullptr));
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_typed_metadata(
+      static_cast<Upstream::LoadBalancerContext*>(&no_info_context), ns_buf,
+      {serialized.data(), serialized.size()}));
+}
+
 // =================================================================================================
 // Async Host Selection Tests
 // =================================================================================================
 
-// Test DynamicModuleAsyncHostSelectionHandle cancel calls the module's cancel function.
+// Test DynamicModuleAsyncHostSelectionHandle cancel sets the selection's cancellation flag.
 TEST_F(DynamicModuleClusterTest, AsyncHostSelectionHandleCancel) {
   auto* dummy_async_handle =
       reinterpret_cast<envoy_dynamic_module_type_cluster_lb_async_handle_module_ptr>(0xCAFE);
@@ -2065,22 +4211,10 @@ TEST_F(DynamicModuleClusterTest, AsyncHostSelectionHandleCancel) {
   EXPECT_TRUE(cancelled->load());
 }
 
-// Test DynamicModuleAsyncHostSelectionHandle cancel with null cancel_fn.
-TEST_F(DynamicModuleClusterTest, AsyncHostSelectionHandleCancelNullFn) {
-  auto* dummy_async_handle =
-      reinterpret_cast<envoy_dynamic_module_type_cluster_lb_async_handle_module_ptr>(0xCAFE);
-  auto* dummy_lb = reinterpret_cast<envoy_dynamic_module_type_cluster_lb_module_ptr>(0xBEEF);
-
-  auto cancelled = std::make_shared<std::atomic<bool>>(false);
-  DynamicModuleAsyncHostSelectionHandle handle(dummy_async_handle, dummy_lb, nullptr, cancelled);
-  // Should not crash with nullptr cancel function.
-  handle.cancel();
-}
-
 // Test async host selection complete callback with a valid host.
 TEST_F(DynamicModuleClusterTest, AsyncHostSelectionCompleteWithHost) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok());
+  ASSERT_OK(result);
   auto& [cluster, lb] = result.value();
 
   auto& module_cluster = dynamic_cast<DynamicModuleCluster&>(*cluster);
@@ -2101,10 +4235,14 @@ TEST_F(DynamicModuleClusterTest, AsyncHostSelectionCompleteWithHost) {
   // Create a handle for the async completion callback.
   auto handle = std::make_shared<DynamicModuleClusterHandle>(
       std::dynamic_pointer_cast<DynamicModuleCluster>(cluster));
-  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
 
   auto* lb_envoy_ptr = static_cast<void*>(lb_instance.get());
-  auto* context_ptr = static_cast<void*>(&context);
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+
+  // chooseHost registers the selection on the async path. Register it directly here so the
+  // completion has the in-flight entry it looks itself up by.
+  lb_instance->asyncSelections()->add(context_ptr, std::make_shared<std::atomic<bool>>(false));
 
   envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
       lb_envoy_ptr, context_ptr, raw_host_ptr, {"resolved", 8});
@@ -2113,7 +4251,7 @@ TEST_F(DynamicModuleClusterTest, AsyncHostSelectionCompleteWithHost) {
 // Test async host selection complete callback with null host.
 TEST_F(DynamicModuleClusterTest, AsyncHostSelectionCompleteNullHost) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok());
+  ASSERT_OK(result);
   auto& [cluster, lb] = result.value();
 
   NiceMock<Upstream::MockLoadBalancerContext> context;
@@ -2125,10 +4263,11 @@ TEST_F(DynamicModuleClusterTest, AsyncHostSelectionCompleteNullHost) {
 
   auto handle = std::make_shared<DynamicModuleClusterHandle>(
       std::dynamic_pointer_cast<DynamicModuleCluster>(cluster));
-  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
 
   auto* lb_envoy_ptr = static_cast<void*>(lb_instance.get());
-  auto* context_ptr = static_cast<void*>(&context);
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  lb_instance->asyncSelections()->add(context_ptr, std::make_shared<std::atomic<bool>>(false));
 
   envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
       lb_envoy_ptr, context_ptr, nullptr, {"dns_failure", 11});
@@ -2137,7 +4276,7 @@ TEST_F(DynamicModuleClusterTest, AsyncHostSelectionCompleteNullHost) {
 // Test async host selection complete callback with empty details.
 TEST_F(DynamicModuleClusterTest, AsyncHostSelectionCompleteEmptyDetails) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok());
+  ASSERT_OK(result);
   auto& [cluster, lb] = result.value();
 
   NiceMock<Upstream::MockLoadBalancerContext> context;
@@ -2149,13 +4288,609 @@ TEST_F(DynamicModuleClusterTest, AsyncHostSelectionCompleteEmptyDetails) {
 
   auto handle = std::make_shared<DynamicModuleClusterHandle>(
       std::dynamic_pointer_cast<DynamicModuleCluster>(cluster));
-  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
 
   auto* lb_envoy_ptr = static_cast<void*>(lb_instance.get());
-  auto* context_ptr = static_cast<void*>(&context);
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  lb_instance->asyncSelections()->add(context_ptr, std::make_shared<std::atomic<bool>>(false));
 
   envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(lb_envoy_ptr, context_ptr,
                                                                          nullptr, {nullptr, 0});
+}
+
+// Two concurrent async host selections on one load balancer must not share cancellation state. With
+// the old single cancellation slot the second chooseHost overwrote the first selection's flag, so
+// the first selection's completion read a cancelled flag and was dropped while its stream waited
+// for the route deadline.
+TEST_F(DynamicModuleClusterTest, ConcurrentAsyncSelectionsDoNotShareCancellation) {
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+
+  auto& module_cluster = dynamic_cast<DynamicModuleCluster&>(*cluster);
+  std::vector<Upstream::HostSharedPtr> result_hosts;
+  ASSERT_TRUE(addSimpleHosts(module_cluster, {"127.0.0.1:8080"}, {1}, result_hosts));
+  ASSERT_EQ(result_hosts.size(), 1);
+  auto* raw_host_ptr = const_cast<Upstream::Host*>(result_hosts[0].get());
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(
+      std::dynamic_pointer_cast<DynamicModuleCluster>(cluster));
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+
+  // The completion posts to the load balancer's dispatcher, whose mock runs posted callbacks inline
+  // to keep the test deterministic.
+  NiceMock<Upstream::MockLoadBalancerContext> first;
+  NiceMock<Upstream::MockLoadBalancerContext> second;
+
+  // Both selections park, so both get a `cancelable` and both stay in flight.
+  auto first_response = lb_instance->chooseHost(&first);
+  auto second_response = lb_instance->chooseHost(&second);
+  ASSERT_NE(first_response.cancelable, nullptr);
+  ASSERT_NE(second_response.cancelable, nullptr);
+  EXPECT_EQ(2, lb_instance->asyncSelections()->sizeForTest());
+
+  // The router cancels the second selection, for example on a stream timeout.
+  second_response.cancelable->cancel();
+
+  // The first selection resolves. It must still complete.
+  bool first_completed = false;
+  EXPECT_CALL(first, onAsyncHostSelection(_, _))
+      .WillOnce([&](Upstream::HostConstSharedPtr&& host, std::string&&) {
+        EXPECT_EQ(host.get(), raw_host_ptr);
+        first_completed = true;
+      });
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+      static_cast<void*>(lb_instance.get()), static_cast<Upstream::LoadBalancerContext*>(&first),
+      raw_host_ptr, {"resolved", 8});
+  EXPECT_TRUE(first_completed);
+
+  // The cancelled selection must not complete.
+  EXPECT_CALL(second, onAsyncHostSelection(_, _)).Times(0);
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+      static_cast<void*>(lb_instance.get()), static_cast<Upstream::LoadBalancerContext*>(&second),
+      raw_host_ptr, {"resolved", 8});
+}
+
+// A selection without a downstream connection, as on an async client stream, still completes
+// through the load balancer's dispatcher, and the post drops a selection cancelled before it runs.
+TEST_F(DynamicModuleClusterTest, AsyncSelectionCompletionWithoutConnectionHonorsCancel) {
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(
+      std::dynamic_pointer_cast<DynamicModuleCluster>(cluster));
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  auto response = lb_instance->chooseHost(context_ptr);
+  ASSERT_NE(response.cancelable, nullptr);
+
+  EXPECT_CALL(context, onAsyncHostSelection(_, _)).Times(0);
+  Event::PostCb posted;
+  expectPostCaptured(posted);
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+      static_cast<void*>(lb_instance.get()), context_ptr, nullptr, {"resolved", 8});
+  ASSERT_NE(posted, nullptr);
+
+  response.cancelable->cancel();
+  posted();
+}
+
+// A module that completes from its own thread, for a context with no downstream connection as on an
+// async client stream or the main thread's load balancer, must not run the router on that thread.
+// The result reaches the context only when the load balancer's dispatcher runs the post.
+TEST_F(DynamicModuleClusterTest, AsyncSelectionCompletedOnAnotherThreadIsPosted) {
+  NiceMock<Event::MockDispatcher> other_dispatcher;
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+
+  auto& module_cluster = dynamic_cast<DynamicModuleCluster&>(*cluster);
+  std::vector<Upstream::HostSharedPtr> result_hosts;
+  ASSERT_TRUE(addSimpleHosts(module_cluster, {"127.0.0.1:8080"}, {1}, result_hosts));
+  ASSERT_EQ(result_hosts.size(), 1);
+  auto* raw_host_ptr = const_cast<Upstream::Host*>(result_hosts[0].get());
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(
+      std::dynamic_pointer_cast<DynamicModuleCluster>(cluster));
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+  // The post must go to the dispatcher the load balancer was built with, not to whichever one the
+  // thread-local instance reports when the module completes.
+  ON_CALL(server_context_.thread_local_, dispatcher())
+      .WillByDefault(testing::ReturnRef(other_dispatcher));
+  EXPECT_CALL(other_dispatcher, post(_)).Times(0);
+
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  auto response = lb_instance->chooseHost(context_ptr);
+  ASSERT_NE(response.cancelable, nullptr);
+
+  EXPECT_CALL(context, onAsyncHostSelection(_, _)).Times(0);
+  Event::PostCb posted;
+  expectPostCaptured(posted);
+  auto module_thread = Thread::threadFactoryForTest().createThread([&]() {
+    envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+        static_cast<void*>(lb_instance.get()), context_ptr, raw_host_ptr, {"resolved", 8});
+  });
+  module_thread->join();
+  ASSERT_NE(posted, nullptr);
+  testing::Mock::VerifyAndClearExpectations(&context);
+
+  EXPECT_CALL(context, onAsyncHostSelection(_, _))
+      .WillOnce([&](Upstream::HostConstSharedPtr&& host, std::string&& details) {
+        EXPECT_EQ(host.get(), raw_host_ptr);
+        EXPECT_EQ(details, "resolved");
+      });
+  posted();
+}
+
+// A module may complete inside choose_host. The result must not reach the router before chooseHost
+// returns its `cancelable`, so it waits for the load balancer's dispatcher to run the post.
+TEST_F(DynamicModuleClusterTest, AsyncSelectionCompletedInsideChooseHostIsPosted) {
+  // A lambda with no captures is required to match the C function pointer type, so the load
+  // balancer the hook completes through is reached through a static.
+  static DynamicModuleLoadBalancer* completing_lb = nullptr;
+
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+  auto module_cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(cluster);
+  module_cluster->config()->on_cluster_lb_choose_host_ =
+      [](envoy_dynamic_module_type_cluster_lb_module_ptr,
+         envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
+         envoy_dynamic_module_type_cluster_host_envoy_ptr* host_out,
+         envoy_dynamic_module_type_cluster_lb_async_handle_module_ptr* async_handle_out) {
+        envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+            completing_lb, context_envoy_ptr, nullptr, {"inline", 6});
+        *host_out = nullptr;
+        *async_handle_out = context_envoy_ptr;
+      };
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(module_cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+  completing_lb = lb_instance.get();
+
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  EXPECT_CALL(context, onAsyncHostSelection(_, _)).Times(0);
+  Event::PostCb posted;
+  expectPostCaptured(posted);
+  auto response = lb_instance->chooseHost(&context);
+  ASSERT_NE(response.cancelable, nullptr);
+  ASSERT_NE(posted, nullptr);
+  testing::Mock::VerifyAndClearExpectations(&context);
+
+  EXPECT_CALL(context, onAsyncHostSelection(_, _))
+      .WillOnce([](Upstream::HostConstSharedPtr&& host, std::string&& details) {
+        EXPECT_EQ(host, nullptr);
+        EXPECT_EQ(details, "inline");
+      });
+  posted();
+}
+
+// A module that completes inside choose_host and then returns a host synchronously leaves nothing
+// waiting for the completion. The posted completion is dropped instead of reaching a router that
+// never parked, where it would call a host selected callback the router never set.
+TEST_F(DynamicModuleClusterTest, CompletionInsideSynchronousChooseHostIsDropped) {
+  // A lambda with no captures is required to match the C function pointer type, so the load
+  // balancer and the host the hook uses are reached through statics.
+  static DynamicModuleLoadBalancer* completing_lb = nullptr;
+  static envoy_dynamic_module_type_cluster_host_envoy_ptr selected_host = nullptr;
+
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+  auto module_cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(cluster);
+  std::vector<Upstream::HostSharedPtr> result_hosts;
+  ASSERT_TRUE(addSimpleHosts(*module_cluster, {"127.0.0.1:8080"}, {1}, result_hosts));
+  ASSERT_EQ(result_hosts.size(), 1);
+  selected_host = const_cast<Upstream::Host*>(result_hosts[0].get());
+  module_cluster->config()->on_cluster_lb_choose_host_ =
+      [](envoy_dynamic_module_type_cluster_lb_module_ptr,
+         envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
+         envoy_dynamic_module_type_cluster_host_envoy_ptr* host_out,
+         envoy_dynamic_module_type_cluster_lb_async_handle_module_ptr* async_handle_out) {
+        envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+            completing_lb, context_envoy_ptr, selected_host, {"inline", 6});
+        *host_out = selected_host;
+        *async_handle_out = nullptr;
+      };
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(module_cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+  completing_lb = lb_instance.get();
+
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  EXPECT_CALL(context, onAsyncHostSelection(_, _)).Times(0);
+  Event::PostCb posted;
+  expectPostCaptured(posted);
+  auto response = lb_instance->chooseHost(&context);
+  EXPECT_EQ(response.cancelable, nullptr);
+  EXPECT_EQ(response.host, result_hosts[0]);
+  ASSERT_NE(posted, nullptr);
+  posted();
+}
+
+// Envoy calls the module's cancel hook once for every async handle, when the `cancelable` is
+// destroyed, after a delivered result as well as after a cancellation, and never from cancel().
+TEST_F(DynamicModuleClusterTest, AsyncSelectionCancelHookRunsOnceForEveryHandle) {
+  // A lambda with no captures is required to match the C function pointer type, so the count is
+  // reached through a static.
+  static int cancel_hook_calls = 0;
+  cancel_hook_calls = 0;
+
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+  auto module_cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(cluster);
+  module_cluster->config()->on_cluster_lb_cancel_host_selection_ =
+      [](envoy_dynamic_module_type_cluster_lb_module_ptr,
+         envoy_dynamic_module_type_cluster_lb_async_handle_module_ptr) { ++cancel_hook_calls; };
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(module_cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+
+  NiceMock<Upstream::MockLoadBalancerContext> delivered;
+  auto* delivered_ptr = static_cast<Upstream::LoadBalancerContext*>(&delivered);
+  auto delivered_response = lb_instance->chooseHost(delivered_ptr);
+  ASSERT_NE(delivered_response.cancelable, nullptr);
+  EXPECT_CALL(delivered, onAsyncHostSelection(_, _));
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+      static_cast<void*>(lb_instance.get()), delivered_ptr, nullptr, {"resolved", 8});
+  EXPECT_EQ(0, cancel_hook_calls);
+  delivered_response.cancelable.reset();
+  EXPECT_EQ(1, cancel_hook_calls);
+
+  NiceMock<Upstream::MockLoadBalancerContext> cancelled;
+  auto cancelled_response = lb_instance->chooseHost(&cancelled);
+  ASSERT_NE(cancelled_response.cancelable, nullptr);
+  cancelled_response.cancelable->cancel();
+  EXPECT_EQ(1, cancel_hook_calls);
+  cancelled_response.cancelable.reset();
+  EXPECT_EQ(2, cancel_hook_calls);
+}
+
+// A module that completes one selection twice before the first result is delivered gets one
+// delivery. The router destroys the `cancelable` inside the first delivery, and that drops the
+// second completion, which was already posted.
+TEST_F(DynamicModuleClusterTest, SecondCompletionPostedBeforeDeliveryIsDropped) {
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(
+      std::dynamic_pointer_cast<DynamicModuleCluster>(cluster));
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  auto response = lb_instance->chooseHost(context_ptr);
+  ASSERT_NE(response.cancelable, nullptr);
+
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(server_context_.thread_local_.dispatcher_, post(_))
+      .Times(2)
+      .WillRepeatedly([&posted](Event::PostCb cb) { posted.push_back(std::move(cb)); });
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+      static_cast<void*>(lb_instance.get()), context_ptr, nullptr, {"first", 5});
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+      static_cast<void*>(lb_instance.get()), context_ptr, nullptr, {"second", 6});
+  ASSERT_EQ(2, posted.size());
+
+  // The router destroys the `cancelable` inside the delivery, as onAsyncHostSelection does.
+  EXPECT_CALL(context, onAsyncHostSelection(_, _))
+      .WillOnce([&response](Upstream::HostConstSharedPtr&&, std::string&& details) {
+        EXPECT_EQ(details, "first");
+        response.cancelable.reset();
+      });
+  posted[0]();
+  posted[1]();
+}
+
+// A context that keeps its `cancelable` after a delivery still gets one result for a selection the
+// module completes twice, since the post claims the selection when it runs.
+TEST_F(DynamicModuleClusterTest, SecondCompletionIsDroppedWhenTheContextKeepsItsCancelable) {
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(
+      std::dynamic_pointer_cast<DynamicModuleCluster>(cluster));
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  auto response = lb_instance->chooseHost(context_ptr);
+  ASSERT_NE(response.cancelable, nullptr);
+
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(server_context_.thread_local_.dispatcher_, post(_))
+      .Times(2)
+      .WillRepeatedly([&posted](Event::PostCb cb) { posted.push_back(std::move(cb)); });
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+      static_cast<void*>(lb_instance.get()), context_ptr, nullptr, {"first", 5});
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+      static_cast<void*>(lb_instance.get()), context_ptr, nullptr, {"second", 6});
+  ASSERT_EQ(2, posted.size());
+
+  EXPECT_CALL(context, onAsyncHostSelection(_, _))
+      .WillOnce([](Upstream::HostConstSharedPtr&&, std::string&& details) {
+        EXPECT_EQ(details, "first");
+      });
+  posted[0]();
+  posted[1]();
+}
+
+// A module thread can complete a selection while the load balancer's thread destroys the load
+// balancer. Nothing reaches the load balancer's dispatcher once the destructor has returned, which
+// a TSan run of this test also checks for the registry's dispatcher pointer.
+TEST_F(DynamicModuleClusterTest, AsyncSelectionCompletionRacesLoadBalancerDestruction) {
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(
+      std::dynamic_pointer_cast<DynamicModuleCluster>(cluster));
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+  void* lb_raw = lb_instance.get();
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  lb_instance->asyncSelections()->add(context_ptr, std::make_shared<std::atomic<bool>>(false));
+
+  std::atomic<bool> destroyed{false};
+  EXPECT_CALL(server_context_.thread_local_.dispatcher_, post(_))
+      .WillRepeatedly([&destroyed](Event::PostCb) { EXPECT_FALSE(destroyed.load()); });
+  std::atomic<int> attempts{0};
+  std::atomic<bool> stop{false};
+  auto module_thread = Thread::threadFactoryForTest().createThread([&]() {
+    while (!stop.load()) {
+      envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(lb_raw, context_ptr,
+                                                                             nullptr, {"late", 4});
+      attempts.fetch_add(1);
+    }
+  });
+  while (attempts.load() == 0) {
+    std::this_thread::yield();
+  }
+  lb_instance.reset();
+  destroyed.store(true);
+  const int attempts_at_destroy = attempts.load();
+  while (attempts.load() <= attempts_at_destroy) {
+    std::this_thread::yield();
+  }
+  stop.store(true);
+  module_thread->join();
+}
+
+// Destroying a `cancelable` drops its selection, so a late completion for that context is dropped
+// instead of reaching a LoadBalancerContext the router has reclaimed.
+TEST_F(DynamicModuleClusterTest, AsyncSelectionCompleteAfterCancelableDestroyedDropsEvent) {
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(
+      std::dynamic_pointer_cast<DynamicModuleCluster>(cluster));
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  auto response = lb_instance->chooseHost(&context);
+  ASSERT_NE(response.cancelable, nullptr);
+  EXPECT_EQ(1, lb_instance->asyncSelections()->sizeForTest());
+
+  response.cancelable.reset();
+  EXPECT_EQ(0, lb_instance->asyncSelections()->sizeForTest());
+
+  EXPECT_CALL(context, onAsyncHostSelection(_, _)).Times(0);
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+      static_cast<void*>(lb_instance.get()), static_cast<Upstream::LoadBalancerContext*>(&context),
+      nullptr, {"late", 4});
+}
+
+// A `cancelable` may outlive its load balancer. Its destructor must still be able to drop its
+// entry, which is why the registry is shared rather than owned by the load balancer.
+TEST_F(DynamicModuleClusterTest, AsyncSelectionCancelableOutlivesLoadBalancer) {
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(
+      std::dynamic_pointer_cast<DynamicModuleCluster>(cluster));
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  auto response = lb_instance->chooseHost(&context);
+  ASSERT_NE(response.cancelable, nullptr);
+
+  lb_instance.reset();
+  // Cancelling and destroying after the load balancer is gone must not touch freed memory.
+  response.cancelable->cancel();
+  response.cancelable.reset();
+}
+
+// The router can keep a `cancelable` past a CDS removal of its cluster. The `cancelable` holds the
+// cluster config, which owns the module, so the module stays loaded until the cancel hook that the
+// `cancelable` calls on destruction has run.
+TEST_F(DynamicModuleClusterTest, AsyncSelectionCancelableKeepsModuleLoaded) {
+  // A lambda with no captures is required to match the C function pointer type, so the config and
+  // what the hook saw are reached through statics.
+  static auto* config_weak = new std::weak_ptr<DynamicModuleClusterConfig>();
+  static int hook_calls = 0;
+  static int hook_calls_with_config_alive = 0;
+  hook_calls = 0;
+  hook_calls_with_config_alive = 0;
+
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  std::unique_ptr<Upstream::AsyncHostSelectionHandle> cancelable;
+  {
+    auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+    ASSERT_OK(result);
+    auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+    ASSERT_NE(cluster, nullptr);
+    *config_weak = cluster->config();
+    cluster->config()->on_cluster_lb_cancel_host_selection_ =
+        [](envoy_dynamic_module_type_cluster_lb_module_ptr,
+           envoy_dynamic_module_type_cluster_lb_async_handle_module_ptr) {
+          ++hook_calls;
+          if (!config_weak->expired()) {
+            ++hook_calls_with_config_alive;
+          }
+        };
+    auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
+    auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+    cancelable = std::move(lb_instance->chooseHost(&context).cancelable);
+    ASSERT_NE(cancelable, nullptr);
+  }
+
+  EXPECT_FALSE(config_weak->expired());
+  // The test thread counts as the main thread, so the last release destroys the config in place.
+  EXPECT_CALL(server_context_.dispatcher_, deleteInDispatcherThread(_)).Times(0);
+  cancelable.reset();
+  EXPECT_EQ(1, hook_calls);
+  EXPECT_EQ(1, hook_calls_with_config_alive);
+  EXPECT_TRUE(config_weak->expired());
+}
+
+// A completion posted to a dispatcher that never runs it, as the main dispatcher after its loop has
+// exited, must not keep the cluster alive, since destroying the post would then tear the cluster
+// down during server teardown. A post that runs after the cluster is gone resolves no host.
+TEST_F(DynamicModuleClusterTest, PostedAsyncSelectionCompletionHoldsTheClusterWeakly) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::weak_ptr<DynamicModuleCluster> cluster_weak;
+  std::unique_ptr<Upstream::AsyncHostSelectionHandle> cancelable;
+  Event::PostCb posted;
+  {
+    auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+    ASSERT_OK(result);
+    auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+    ASSERT_NE(cluster, nullptr);
+    std::vector<Upstream::HostSharedPtr> result_hosts;
+    ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:8080"}, {1}, result_hosts));
+    cluster_weak = cluster->weak_from_this();
+    auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
+    auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+    cancelable = std::move(lb_instance->chooseHost(context_ptr).cancelable);
+    ASSERT_NE(cancelable, nullptr);
+
+    expectPostCaptured(posted);
+    envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+        static_cast<void*>(lb_instance.get()), context_ptr,
+        const_cast<Upstream::Host*>(result_hosts[0].get()), {"resolved", 8});
+    ASSERT_NE(posted, nullptr);
+  }
+
+  EXPECT_TRUE(cluster_weak.expired());
+  EXPECT_CALL(context, onAsyncHostSelection(_, _))
+      .WillOnce([](Upstream::HostConstSharedPtr&& host, std::string&& details) {
+        EXPECT_EQ(host, nullptr);
+        EXPECT_EQ(details, "resolved");
+      });
+  posted();
+}
+
+// A pending selection can hold the last reference to the cluster config after the cluster is gone,
+// and the router can release it on a worker. The config's destroy hook then runs on the main
+// thread, when the main dispatcher destroys the config it was handed.
+TEST_F(DynamicModuleClusterTest, ClusterConfigReleasedOffMainIsDestroyedOnMain) {
+  // A lambda with no captures is required to match the C function pointer type, so the count is
+  // reached through a static.
+  static int config_destroys = 0;
+  config_destroys = 0;
+
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  std::unique_ptr<Upstream::AsyncHostSelectionHandle> cancelable;
+  {
+    auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+    ASSERT_OK(result);
+    auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+    ASSERT_NE(cluster, nullptr);
+    cluster->config()->on_cluster_config_destroy_ =
+        [](envoy_dynamic_module_type_cluster_config_module_ptr) { ++config_destroys; };
+    cluster->config()->on_cluster_lb_cancel_host_selection_ =
+        [](envoy_dynamic_module_type_cluster_lb_module_ptr,
+           envoy_dynamic_module_type_cluster_lb_async_handle_module_ptr) {};
+    auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
+    auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+    cancelable = std::move(lb_instance->chooseHost(&context).cancelable);
+    ASSERT_NE(cancelable, nullptr);
+  }
+  EXPECT_EQ(0, config_destroys);
+
+  Event::DispatcherThreadDeletableConstPtr deferred;
+  EXPECT_CALL(server_context_.dispatcher_, deleteInDispatcherThread(_))
+      .WillOnce([&deferred](Event::DispatcherThreadDeletableConstPtr deletable) {
+        deferred = std::move(deletable);
+      });
+  auto worker = Thread::threadFactoryForTest().createThread([&]() { cancelable.reset(); });
+  worker->join();
+  ASSERT_NE(deferred, nullptr);
+  EXPECT_EQ(0, config_destroys);
+
+  deferred.reset();
+  EXPECT_EQ(1, config_destroys);
+}
+
+// A synchronous chooseHost result leaves nothing in flight, so a module that later completes that
+// context is ignored rather than driving a context Envoy already finished with.
+TEST_F(DynamicModuleClusterTest, SynchronousChooseHostLeavesNoInFlightSelection) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(
+      std::dynamic_pointer_cast<DynamicModuleCluster>(cluster));
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  auto response = lb_instance->chooseHost(&context);
+  EXPECT_EQ(response.cancelable, nullptr);
+  EXPECT_EQ(0, lb_instance->asyncSelections()->sizeForTest());
+
+  EXPECT_CALL(context, onAsyncHostSelection(_, _)).Times(0);
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+      static_cast<void*>(lb_instance.get()), static_cast<Upstream::LoadBalancerContext*>(&context),
+      nullptr, {"unsolicited", 11});
+}
+
+// Covers that `async_host_selection_complete` drops the event when the owning load balancer has
+// already been destroyed.
+TEST_F(DynamicModuleClusterTest, AsyncHostSelectionCompleteAfterLbDestroyedDropsEvent) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(
+      std::dynamic_pointer_cast<DynamicModuleCluster>(cluster));
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+  void* raw_lb_ptr = lb_instance.get();
+
+  lb_instance.reset();
+
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  EXPECT_CALL(context, onAsyncHostSelection(_, _)).Times(0);
+
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+      raw_lb_ptr, static_cast<Upstream::LoadBalancerContext*>(&context), nullptr, {"dropped", 7});
+}
+
+// Covers pointer reuse: a new load balancer allocated at the same address as a freed one must
+// still be found by the registry.
+TEST_F(DynamicModuleClusterTest, AsyncHostSelectionCompleteRegistersFreshInstancePerLb) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(
+      std::dynamic_pointer_cast<DynamicModuleCluster>(cluster));
+
+  auto first = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+  first.reset();
+  auto second = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+
+  bool found = DynamicModuleLoadBalancer::withActiveInstance(
+      second.get(), [](const DynamicModuleLoadBalancer&) {});
+  EXPECT_TRUE(found);
 }
 
 // =============================================================================
@@ -2165,7 +4900,7 @@ TEST_F(DynamicModuleClusterTest, AsyncHostSelectionCompleteEmptyDetails) {
 // Test HTTP callout with cluster not found.
 TEST_F(DynamicModuleClusterTest, HttpCalloutClusterNotFound) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok());
+  ASSERT_OK(result);
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(cluster, nullptr);
 
@@ -2192,7 +4927,7 @@ TEST_F(DynamicModuleClusterTest, HttpCalloutClusterNotFound) {
 // Test HTTP callout with missing required headers.
 TEST_F(DynamicModuleClusterTest, HttpCalloutMissingHeaders) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok());
+  ASSERT_OK(result);
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(cluster, nullptr);
 
@@ -2215,7 +4950,7 @@ TEST_F(DynamicModuleClusterTest, HttpCalloutMissingHeaders) {
 // Test HTTP callout success with response headers and body.
 TEST_F(DynamicModuleClusterTest, HttpCalloutSuccess) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok());
+  ASSERT_OK(result);
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(cluster, nullptr);
 
@@ -2229,12 +4964,11 @@ TEST_F(DynamicModuleClusterTest, HttpCalloutSuccess) {
   Http::MockAsyncClientRequest request(&thread_local_cluster.async_client_);
   Http::AsyncClient::Callbacks* callbacks_captured = nullptr;
   EXPECT_CALL(thread_local_cluster.async_client_, send_(_, _, _))
-      .WillOnce(testing::Invoke(
-          [&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
-              const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            callbacks_captured = &callbacks;
-            return &request;
-          }));
+      .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
+                    const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        callbacks_captured = &callbacks;
+        return &request;
+      });
 
   uint64_t callout_id = 0;
   envoy_dynamic_module_type_module_buffer cluster_name = {"test_cluster", 12};
@@ -2260,7 +4994,7 @@ TEST_F(DynamicModuleClusterTest, HttpCalloutSuccess) {
 // Test HTTP callout failure with reset.
 TEST_F(DynamicModuleClusterTest, HttpCalloutFailureReset) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok());
+  ASSERT_OK(result);
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(cluster, nullptr);
 
@@ -2274,12 +5008,11 @@ TEST_F(DynamicModuleClusterTest, HttpCalloutFailureReset) {
   Http::MockAsyncClientRequest request(&thread_local_cluster.async_client_);
   Http::AsyncClient::Callbacks* callbacks_captured = nullptr;
   EXPECT_CALL(thread_local_cluster.async_client_, send_(_, _, _))
-      .WillOnce(testing::Invoke(
-          [&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
-              const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            callbacks_captured = &callbacks;
-            return &request;
-          }));
+      .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
+                    const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        callbacks_captured = &callbacks;
+        return &request;
+      });
 
   uint64_t callout_id = 0;
   envoy_dynamic_module_type_module_buffer cluster_name = {"test_cluster", 12};
@@ -2300,7 +5033,7 @@ TEST_F(DynamicModuleClusterTest, HttpCalloutFailureReset) {
 // Test HTTP callout failure with exceed response buffer limit.
 TEST_F(DynamicModuleClusterTest, HttpCalloutFailureExceedBufferLimit) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok());
+  ASSERT_OK(result);
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(cluster, nullptr);
 
@@ -2314,12 +5047,11 @@ TEST_F(DynamicModuleClusterTest, HttpCalloutFailureExceedBufferLimit) {
   Http::MockAsyncClientRequest request(&thread_local_cluster.async_client_);
   Http::AsyncClient::Callbacks* callbacks_captured = nullptr;
   EXPECT_CALL(thread_local_cluster.async_client_, send_(_, _, _))
-      .WillOnce(testing::Invoke(
-          [&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
-              const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            callbacks_captured = &callbacks;
-            return &request;
-          }));
+      .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
+                    const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        callbacks_captured = &callbacks;
+        return &request;
+      });
 
   uint64_t callout_id = 0;
   envoy_dynamic_module_type_module_buffer cluster_name = {"test_cluster", 12};
@@ -2339,9 +5071,41 @@ TEST_F(DynamicModuleClusterTest, HttpCalloutFailureExceedBufferLimit) {
 }
 
 // Test HTTP callout when async client cannot create request.
+// Test that a callout that the async client completes inside send does not call back into the
+// module, which learns about it from the return value.
+TEST_F(DynamicModuleClusterTest, HttpCalloutCompletedInsideSendDoesNotReachTheModule) {
+  auto module = initInHooksModule();
+  auto result = createCluster(
+      makeYamlConfigWithClusterConfig("cluster_init_in_hooks", "test", "pre_init_in_shutdown"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+  NiceMock<Upstream::MockThreadLocalCluster> thread_local_cluster;
+  EXPECT_CALL(server_context_.cluster_manager_, getThreadLocalCluster("test_cluster"))
+      .WillOnce(testing::Return(&thread_local_cluster));
+  Http::MockAsyncClientRequest request(&thread_local_cluster.async_client_);
+  EXPECT_CALL(thread_local_cluster.async_client_, send_(_, _, _))
+      .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
+                    const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        callbacks.onSuccess(request,
+                            std::make_unique<Http::ResponseMessageImpl>(Http::ResponseHeaderMapPtr{
+                                new Http::TestResponseHeaderMapImpl{{":status", "503"}}}));
+        return nullptr;
+      });
+  uint64_t callout_id = 0;
+  std::vector<envoy_dynamic_module_type_module_http_header> headers = {
+      {":method", 7, "GET", 3}, {":path", 5, "/test", 5}, {"host", 4, "example.com", 11}};
+  EXPECT_EQ(envoy_dynamic_module_type_http_callout_init_result_CannotCreateRequest,
+            envoy_dynamic_module_callback_cluster_http_callout(cluster.get(), &callout_id,
+                                                               {"test_cluster", 12}, headers.data(),
+                                                               headers.size(), {nullptr, 0}, 5000));
+  EXPECT_EQ(0, initInHooksFunction<size_t (*)()>(
+                   *module, "cluster_init_in_hooks_test_http_callout_done_count")());
+}
+
 TEST_F(DynamicModuleClusterTest, HttpCalloutCannotCreateRequest) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok());
+  ASSERT_OK(result);
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(cluster, nullptr);
 
@@ -2371,7 +5135,7 @@ TEST_F(DynamicModuleClusterTest, HttpCalloutCannotCreateRequest) {
 // Test HTTP callout with request body.
 TEST_F(DynamicModuleClusterTest, HttpCalloutWithBody) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok());
+  ASSERT_OK(result);
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(cluster, nullptr);
 
@@ -2385,14 +5149,13 @@ TEST_F(DynamicModuleClusterTest, HttpCalloutWithBody) {
   Http::MockAsyncClientRequest request(&thread_local_cluster.async_client_);
   Http::AsyncClient::Callbacks* callbacks_captured = nullptr;
   EXPECT_CALL(thread_local_cluster.async_client_, send_(_, _, _))
-      .WillOnce(testing::Invoke(
-          [&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& callbacks,
-              const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            // Verify the body was attached.
-            EXPECT_EQ(message->body().toString(), "request_body");
-            callbacks_captured = &callbacks;
-            return &request;
-          }));
+      .WillOnce([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks& callbacks,
+                    const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        // Verify the body was attached.
+        EXPECT_EQ(message->body().toString(), "request_body");
+        callbacks_captured = &callbacks;
+        return &request;
+      });
 
   uint64_t callout_id = 0;
   envoy_dynamic_module_type_module_buffer cluster_name = {"test_cluster", 12};
@@ -2416,7 +5179,7 @@ TEST_F(DynamicModuleClusterTest, HttpCalloutWithBody) {
 // Test HTTP callout success after in-module cluster is cleared.
 TEST_F(DynamicModuleClusterTest, HttpCalloutSuccessAfterInModuleClusterCleared) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok());
+  ASSERT_OK(result);
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(cluster, nullptr);
 
@@ -2430,12 +5193,11 @@ TEST_F(DynamicModuleClusterTest, HttpCalloutSuccessAfterInModuleClusterCleared) 
   Http::MockAsyncClientRequest request(&thread_local_cluster.async_client_);
   Http::AsyncClient::Callbacks* callbacks_captured = nullptr;
   EXPECT_CALL(thread_local_cluster.async_client_, send_(_, _, _))
-      .WillOnce(testing::Invoke(
-          [&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
-              const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            callbacks_captured = &callbacks;
-            return &request;
-          }));
+      .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
+                    const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        callbacks_captured = &callbacks;
+        return &request;
+      });
 
   uint64_t callout_id = 0;
   envoy_dynamic_module_type_module_buffer cluster_name = {"test_cluster", 12};
@@ -2462,7 +5224,7 @@ TEST_F(DynamicModuleClusterTest, HttpCalloutSuccessAfterInModuleClusterCleared) 
 // Test HTTP callout failure after in-module cluster is cleared.
 TEST_F(DynamicModuleClusterTest, HttpCalloutFailureAfterInModuleClusterCleared) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok());
+  ASSERT_OK(result);
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(cluster, nullptr);
 
@@ -2476,12 +5238,11 @@ TEST_F(DynamicModuleClusterTest, HttpCalloutFailureAfterInModuleClusterCleared) 
   Http::MockAsyncClientRequest request(&thread_local_cluster.async_client_);
   Http::AsyncClient::Callbacks* callbacks_captured = nullptr;
   EXPECT_CALL(thread_local_cluster.async_client_, send_(_, _, _))
-      .WillOnce(testing::Invoke(
-          [&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
-              const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
-            callbacks_captured = &callbacks;
-            return &request;
-          }));
+      .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
+                    const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        callbacks_captured = &callbacks;
+        return &request;
+      });
 
   uint64_t callout_id = 0;
   envoy_dynamic_module_type_module_buffer cluster_name = {"test_cluster", 12};
@@ -2503,10 +5264,66 @@ TEST_F(DynamicModuleClusterTest, HttpCalloutFailureAfterInModuleClusterCleared) 
   callbacks_captured->onFailure(request, Http::AsyncClient::FailureReason::Reset);
 }
 
+// Test that an HTTP callout failure reaches the module from a posted callback, and only while the
+// cluster is alive.
+TEST_F(DynamicModuleClusterTest, HttpCalloutFailureIsReportedFromAPostedCallback) {
+  auto module = initInHooksModule();
+  const auto callout_done_count = initInHooksFunction<size_t (*)()>(
+      *module, "cluster_init_in_hooks_test_http_callout_done_count");
+  for (const bool destroy_cluster : {false, true}) {
+    auto result = createCluster(
+        makeYamlConfigWithClusterConfig("cluster_init_in_hooks", "test", "pre_init_in_new"));
+    ASSERT_OK(result);
+    auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+
+    NiceMock<Upstream::MockThreadLocalCluster> thread_local_cluster;
+    EXPECT_CALL(server_context_.cluster_manager_, getThreadLocalCluster("test_cluster"))
+        .WillOnce(testing::Return(&thread_local_cluster));
+    Http::MockAsyncClientRequest request(&thread_local_cluster.async_client_);
+    Http::AsyncClient::Callbacks* callbacks_captured = nullptr;
+    EXPECT_CALL(thread_local_cluster.async_client_, send_(_, _, _))
+        .WillOnce([&](Http::RequestMessagePtr&, Http::AsyncClient::Callbacks& callbacks,
+                      const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+          callbacks_captured = &callbacks;
+          return &request;
+        });
+    uint64_t callout_id = 0;
+    std::vector<envoy_dynamic_module_type_module_http_header> headers = {
+        {":method", 7, "GET", 3},
+        {":path", 5, "/test", 5},
+        {"host", 4, "example.com", 11},
+    };
+    EXPECT_EQ(envoy_dynamic_module_type_http_callout_init_result_Success,
+              envoy_dynamic_module_callback_cluster_http_callout(
+                  cluster.get(), &callout_id, {"test_cluster", 12}, headers.data(), headers.size(),
+                  {nullptr, 0}, 5000));
+    ASSERT_NE(callbacks_captured, nullptr);
+
+    Event::PostCb posted_cb;
+    EXPECT_CALL(server_context_.dispatcher_, post(_))
+        .WillOnce([&](Event::PostCb cb) { posted_cb = std::move(cb); })
+        .WillRepeatedly([](Event::PostCb cb) { cb(); });
+    callbacks_captured->onFailure(request, Http::AsyncClient::FailureReason::Reset);
+    EXPECT_EQ(0, callout_done_count());
+
+    if (destroy_cluster) {
+      cluster.reset();
+      result = absl::InternalError("cleanup");
+    }
+    posted_cb();
+    EXPECT_EQ(destroy_cluster ? 0 : 1, callout_done_count());
+    if (!destroy_cluster) {
+      EXPECT_EQ(envoy_dynamic_module_type_http_callout_result_Reset,
+                initInHooksFunction<int (*)()>(
+                    *module, "cluster_init_in_hooks_test_last_http_callout_result")());
+    }
+  }
+}
+
 // Test adding hosts with locality information.
 TEST_F(DynamicModuleClusterTest, AddHostsWithLocality) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -2535,10 +5352,37 @@ TEST_F(DynamicModuleClusterTest, AddHostsWithLocality) {
   EXPECT_EQ(2, cluster->prioritySet().hostSetsPerPriority()[0]->hosts().size());
 }
 
+// Hosts in the same locality share one Locality object, within and across addHosts calls.
+TEST_F(DynamicModuleClusterTest, AddHostsSharesLocalityObject) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  std::vector<std::vector<std::tuple<std::string, std::string, std::string>>> metadata;
+  std::vector<Upstream::HostSharedPtr> hosts;
+  ASSERT_TRUE(cluster->addHosts({"127.0.0.1:10001", "127.0.0.1:10002", "127.0.0.1:10003"},
+                                {1, 1, 1}, {"us-east-1", "us-east-1", "us-east-1"},
+                                {"us-east-1a", "us-east-1a", "us-east-1b"}, {"", "", ""}, metadata,
+                                hosts));
+  ASSERT_EQ(3, hosts.size());
+  EXPECT_EQ(&hosts[0]->locality(), &hosts[1]->locality());
+  EXPECT_NE(&hosts[0]->locality(), &hosts[2]->locality());
+  EXPECT_EQ("us-east-1a", hosts[1]->locality().zone());
+  EXPECT_EQ("us-east-1b", hosts[2]->locality().zone());
+
+  std::vector<Upstream::HostSharedPtr> more_hosts;
+  ASSERT_TRUE(cluster->addHosts({"127.0.0.1:10004"}, {1}, {"us-east-1"}, {"us-east-1a"}, {""},
+                                metadata, more_hosts));
+  ASSERT_EQ(1, more_hosts.size());
+  EXPECT_EQ(&hosts[0]->locality(), &more_hosts[0]->locality());
+}
+
 // Test adding hosts with locality and metadata.
 TEST_F(DynamicModuleClusterTest, AddHostsWithLocalityAndMetadata) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -2560,14 +5404,14 @@ TEST_F(DynamicModuleClusterTest, AddHostsWithLocalityAndMetadata) {
   const auto& filter_metadata = hosts[0]->metadata()->filter_metadata();
   auto it = filter_metadata.find("envoy.lb");
   ASSERT_NE(it, filter_metadata.end());
-  EXPECT_EQ("42", it->second.fields().at("shard").string_value());
-  EXPECT_EQ("my-service", it->second.fields().at("service").string_value());
+  EXPECT_THAT(it->second.fields(), UnorderedElementsAre(IsStructString("shard", "42"),
+                                                        IsStructString("service", "my-service")));
 }
 
 // Test adding hosts with locality via the ABI callback.
 TEST_F(DynamicModuleClusterTest, AddHostsWithLocalityABI) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   ASSERT_NE(nullptr, cluster);
@@ -2604,7 +5448,7 @@ TEST_F(DynamicModuleClusterTest, AddHostsWithLocalityABI) {
 // Test adding hosts with locality and metadata via the ABI callback.
 TEST_F(DynamicModuleClusterTest, AddHostsWithLocalityAndMetadataABI) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   auto* cluster_ptr = static_cast<void*>(cluster.get());
@@ -2628,7 +5472,7 @@ TEST_F(DynamicModuleClusterTest, AddHostsWithLocalityAndMetadataABI) {
 
   // Verify metadata through the LB host metadata ABI callbacks.
   auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
-  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
   auto* lb_ptr = static_cast<void*>(lb_instance.get());
 
   envoy_dynamic_module_type_envoy_buffer meta_result = {nullptr, 0};
@@ -2643,7 +5487,7 @@ TEST_F(DynamicModuleClusterTest, AddHostsWithLocalityAndMetadataABI) {
 // Test updating host health status.
 TEST_F(DynamicModuleClusterTest, UpdateHostHealth) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
 
@@ -2674,7 +5518,7 @@ TEST_F(DynamicModuleClusterTest, UpdateHostHealth) {
 // Test update_host_health via the ABI callback.
 TEST_F(DynamicModuleClusterTest, UpdateHostHealthABI) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   auto* cluster_ptr = static_cast<void*>(cluster.get());
@@ -2693,7 +5537,7 @@ TEST_F(DynamicModuleClusterTest, UpdateHostHealthABI) {
 
   // Verify via the LB health callback.
   auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
-  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
   auto* lb_ptr = static_cast<void*>(lb_instance.get());
 
   EXPECT_EQ(envoy_dynamic_module_type_host_health_Unhealthy,
@@ -2709,7 +5553,7 @@ TEST_F(DynamicModuleClusterTest, UpdateHostHealthABI) {
 // Test finding a host by address.
 TEST_F(DynamicModuleClusterTest, FindHostByAddress) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
 
@@ -2734,7 +5578,7 @@ TEST_F(DynamicModuleClusterTest, FindHostByAddress) {
 // Test find_host_by_address via the ABI callback.
 TEST_F(DynamicModuleClusterTest, FindHostByAddressABI) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   auto* cluster_ptr = static_cast<void*>(cluster.get());
@@ -2761,14 +5605,14 @@ TEST_F(DynamicModuleClusterTest, FindHostByAddressABI) {
 // Test that the cluster LB on_host_membership_update callback fires and provides host addresses.
 TEST_F(DynamicModuleClusterTest, LbHostMembershipUpdate) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
 
   // Create an LB. The cluster_no_op module implements on_cluster_lb_on_host_membership_update,
   // so the LB should register for membership updates.
   auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
-  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
 
   // Add hosts - this should trigger the membership update callback on the LB.
   std::vector<Upstream::HostSharedPtr> hosts;
@@ -2786,11 +5630,11 @@ TEST_F(DynamicModuleClusterTest, LbHostMembershipUpdate) {
 // Test get_member_update_host_address callback returns correct addresses during update.
 TEST_F(DynamicModuleClusterTest, LbMemberUpdateHostAddress) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
-  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
   auto* lb_ptr = static_cast<void*>(lb_instance.get());
 
   // When not in a membership update callback, the function should return false.
@@ -2807,10 +5651,129 @@ TEST_F(DynamicModuleClusterTest, LbMemberUpdateHostAddress) {
       lb_ptr, 0, true, nullptr));
 }
 
+// Test get_member_update_host returns the host pointers borrowed during a membership update.
+TEST_F(DynamicModuleClusterTest, LbMemberUpdateHostPointer) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+  auto* lb_ptr = static_cast<void*>(lb_instance.get());
+
+  std::vector<Upstream::HostSharedPtr> hosts;
+  ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10001", "127.0.0.1:10002", "127.0.0.1:10003"},
+                             {1, 1, 1}, hosts));
+  ASSERT_EQ(3, hosts.size());
+
+  // Outside a membership update callback the borrowed vectors are null.
+  EXPECT_EQ(nullptr,
+            envoy_dynamic_module_callback_cluster_lb_get_member_update_host(lb_ptr, 0, true));
+  EXPECT_EQ(nullptr,
+            envoy_dynamic_module_callback_cluster_lb_get_member_update_host(lb_ptr, 0, false));
+
+  // Simulate the vectors that Envoy borrows for the duration of the callback.
+  Upstream::HostVector added{hosts[0], hosts[1]};
+  Upstream::HostVector removed{hosts[2]};
+  DynamicModuleClusterTestPeer::setMemberUpdateHosts(*lb_instance, &added, &removed);
+
+  EXPECT_EQ(hosts[0].get(),
+            envoy_dynamic_module_callback_cluster_lb_get_member_update_host(lb_ptr, 0, true));
+  EXPECT_EQ(hosts[1].get(),
+            envoy_dynamic_module_callback_cluster_lb_get_member_update_host(lb_ptr, 1, true));
+  EXPECT_EQ(hosts[2].get(),
+            envoy_dynamic_module_callback_cluster_lb_get_member_update_host(lb_ptr, 0, false));
+
+  // Out-of-bounds index returns nullptr.
+  EXPECT_EQ(nullptr,
+            envoy_dynamic_module_callback_cluster_lb_get_member_update_host(lb_ptr, 2, true));
+  EXPECT_EQ(nullptr,
+            envoy_dynamic_module_callback_cluster_lb_get_member_update_host(lb_ptr, 1, false));
+
+  // Null load balancer returns nullptr.
+  EXPECT_EQ(nullptr,
+            envoy_dynamic_module_callback_cluster_lb_get_member_update_host(nullptr, 0, true));
+
+  // Once the callback ends the borrowed vectors are cleared and lookups return nullptr again.
+  DynamicModuleClusterTestPeer::setMemberUpdateHosts(*lb_instance, nullptr, nullptr);
+  EXPECT_EQ(nullptr,
+            envoy_dynamic_module_callback_cluster_lb_get_member_update_host(lb_ptr, 0, true));
+}
+
+// Test get_member_update_host_packed_address returns the packed IP/port during a membership update.
+TEST_F(DynamicModuleClusterTest, LbMemberUpdateHostPackedAddress) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+  auto* lb_ptr = static_cast<void*>(lb_instance.get());
+
+  // Distinctive octets so every byte position is pinned, and the upper twelve bytes must stay
+  // zeroed (no leftover from a previous v6 read), exercising the memset.
+  auto v4_host = Upstream::makeTestHost(cluster->info(), "tcp://1.2.3.4:10001");
+  // Distinctive bytes at both ends and the interior so a reversed/byte-swapped copy is caught.
+  auto v6_host = Upstream::makeTestHost(cluster->info(), "tcp://[2001:db8:1122:3344::1]:10002");
+  auto pipe_host = Upstream::makeTestHost(cluster->info(), "unix:///tmp/dynamic_modules_test");
+
+  envoy_dynamic_module_type_packed_address addr{};
+
+  // Outside a membership update callback the borrowed vectors are null, so the getter fails.
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_get_member_update_host_packed_address(
+      lb_ptr, 0, true, &addr));
+
+  Upstream::HostVector added{v4_host, v6_host};
+  Upstream::HostVector removed{pipe_host};
+  DynamicModuleClusterTestPeer::setMemberUpdateHosts(*lb_instance, &added, &removed);
+
+  // IPv6 host first: all sixteen bytes hold the address in network byte order. Reading it before
+  // the IPv4 host leaves non-zero bytes in the buffer, so the IPv4 read below must zero them.
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_get_member_update_host_packed_address(
+      lb_ptr, 1, true, &addr));
+  EXPECT_EQ(6, addr.family);
+  EXPECT_EQ(10002, addr.port);
+  const uint8_t expected_v6[16] = {0x20, 0x01, 0x0d, 0xb8, 0x11, 0x22, 0x33, 0x44,
+                                   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
+  for (size_t i = 0; i < 16; ++i) {
+    EXPECT_EQ(expected_v6[i], addr.address_bytes[i]) << "v6 byte " << i;
+  }
+
+  // IPv4 host: address in the first four bytes (network byte order), the upper twelve zeroed by the
+  // memset (which must clear the leftover IPv6 bytes above), port in host byte order.
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_get_member_update_host_packed_address(
+      lb_ptr, 0, true, &addr));
+  EXPECT_EQ(4, addr.family);
+  EXPECT_EQ(10001, addr.port);
+  const uint8_t expected_v4[16] = {1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  for (size_t i = 0; i < 16; ++i) {
+    EXPECT_EQ(expected_v4[i], addr.address_bytes[i]) << "v4 byte " << i;
+  }
+
+  // A pipe (non-IP) address returns false.
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_get_member_update_host_packed_address(
+      lb_ptr, 0, false, &addr));
+
+  // Out-of-bounds index returns false.
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_get_member_update_host_packed_address(
+      lb_ptr, 2, true, &addr));
+
+  // Null load balancer and null result return false.
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_get_member_update_host_packed_address(
+      nullptr, 0, true, &addr));
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_get_member_update_host_packed_address(
+      lb_ptr, 0, true, nullptr));
+
+  // Once the callback ends the borrowed vectors are cleared and the getter fails again.
+  DynamicModuleClusterTestPeer::setMemberUpdateHosts(*lb_instance, nullptr, nullptr);
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_get_member_update_host_packed_address(
+      lb_ptr, 0, true, &addr));
+}
+
 // Test hosts-per-locality is correctly maintained with locality-aware hosts.
 TEST_F(DynamicModuleClusterTest, HostsPerLocalityWithLocality) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
 
@@ -2827,7 +5790,7 @@ TEST_F(DynamicModuleClusterTest, HostsPerLocalityWithLocality) {
 
   // Verify through the LB that locality grouping works.
   auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
-  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
   auto* lb_ptr = static_cast<void*>(lb_instance.get());
 
   // Should have 2 locality buckets (the healthy hosts per locality).
@@ -2844,7 +5807,7 @@ TEST_F(DynamicModuleClusterTest, HostsPerLocalityWithLocality) {
 // Test that update_host_health affects the healthy host list.
 TEST_F(DynamicModuleClusterTest, UpdateHostHealthAffectsHealthyHosts) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
 
@@ -2852,7 +5815,7 @@ TEST_F(DynamicModuleClusterTest, UpdateHostHealthAffectsHealthyHosts) {
   ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10001", "127.0.0.1:10002"}, {1, 1}, hosts));
 
   auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
-  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
   auto* lb_ptr = static_cast<void*>(lb_instance.get());
 
   // Both hosts should be healthy initially.
@@ -2872,7 +5835,7 @@ TEST_F(DynamicModuleClusterTest, UpdateHostHealthAffectsHealthyHosts) {
 // Test find_host_by_address on the cluster LB (worker thread).
 TEST_F(DynamicModuleClusterTest, LbFindHostByAddress) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
 
@@ -2880,7 +5843,7 @@ TEST_F(DynamicModuleClusterTest, LbFindHostByAddress) {
   ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10001", "127.0.0.1:10002"}, {1, 2}, hosts));
 
   auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
-  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
   auto* lb_ptr = static_cast<void*>(lb_instance.get());
 
   // Find existing host by address via the LB callback.
@@ -2909,7 +5872,7 @@ TEST_F(DynamicModuleClusterTest, LbFindHostByAddress) {
 // Test get_host returns a host pointer by index from all hosts regardless of health.
 TEST_F(DynamicModuleClusterTest, LbGetHost) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
 
@@ -2917,7 +5880,7 @@ TEST_F(DynamicModuleClusterTest, LbGetHost) {
   ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10001", "127.0.0.1:10002"}, {1, 2}, hosts));
 
   auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
-  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
   auto* lb_ptr = static_cast<void*>(lb_instance.get());
 
   // Get host by index from all hosts.
@@ -2942,7 +5905,7 @@ TEST_F(DynamicModuleClusterTest, LbGetHost) {
 // Test get_host returns unhealthy hosts that get_healthy_host does not.
 TEST_F(DynamicModuleClusterTest, LbGetHostIncludesUnhealthy) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
 
@@ -2953,7 +5916,7 @@ TEST_F(DynamicModuleClusterTest, LbGetHostIncludesUnhealthy) {
   EXPECT_TRUE(cluster->updateHostHealth(hosts[0], envoy_dynamic_module_type_host_health_Unhealthy));
 
   auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
-  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
   auto* lb_ptr = static_cast<void*>(lb_instance.get());
 
   // get_host should still return both hosts.
@@ -2965,12 +5928,21 @@ TEST_F(DynamicModuleClusterTest, LbGetHostIncludesUnhealthy) {
   EXPECT_EQ(1, envoy_dynamic_module_callback_cluster_lb_get_healthy_host_count(lb_ptr, 0));
   EXPECT_NE(nullptr, envoy_dynamic_module_callback_cluster_lb_get_healthy_host(lb_ptr, 0, 0));
   EXPECT_EQ(nullptr, envoy_dynamic_module_callback_cluster_lb_get_healthy_host(lb_ptr, 0, 1));
+
+  // The bulk getter reads the same healthy partition and returns only the healthy host.
+  envoy_dynamic_module_type_cluster_host_envoy_ptr healthy[2] = {nullptr, nullptr};
+  size_t healthy_size = 0;
+  EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_get_healthy_hosts(lb_ptr, 0, healthy, 2,
+                                                                         &healthy_size));
+  EXPECT_EQ(1, healthy_size);
+  EXPECT_EQ(hosts[1].get(), healthy[0]);
+  EXPECT_EQ(nullptr, healthy[1]);
 }
 
 // Test that add_hosts supports adding hosts at a specific priority level.
 TEST_F(DynamicModuleClusterTest, AddHostsToPriority) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
 
@@ -2984,7 +5956,7 @@ TEST_F(DynamicModuleClusterTest, AddHostsToPriority) {
       addSimpleHosts(*cluster, {"127.0.0.1:10002", "127.0.0.1:10003"}, {1, 1}, hosts_p1, 1));
 
   auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
-  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
   auto* lb_ptr = static_cast<void*>(lb_instance.get());
 
   // Verify hosts at each priority level.
@@ -2998,7 +5970,7 @@ TEST_F(DynamicModuleClusterTest, AddHostsToPriority) {
 // Test add_hosts with priority via ABI callback.
 TEST_F(DynamicModuleClusterTest, AddHostsWithPriorityABI) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   auto* cluster_ptr = static_cast<void*>(cluster.get());
@@ -3022,7 +5994,7 @@ TEST_F(DynamicModuleClusterTest, AddHostsWithPriorityABI) {
 
   // Verify via LB.
   auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
-  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
   auto* lb_ptr = static_cast<void*>(lb_instance.get());
 
   EXPECT_EQ(1, envoy_dynamic_module_callback_cluster_lb_get_hosts_count(lb_ptr, 0));
@@ -3039,7 +6011,7 @@ TEST_F(DynamicModuleClusterTest, AddHostsWithPriorityABI) {
 // Test add_hosts with locality and priority via ABI callback.
 TEST_F(DynamicModuleClusterTest, AddHostsWithLocalityAndPriorityABI) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
   auto* cluster_ptr = static_cast<void*>(cluster.get());
@@ -3058,7 +6030,7 @@ TEST_F(DynamicModuleClusterTest, AddHostsWithLocalityAndPriorityABI) {
 
   // Verify via LB.
   auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
-  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
   auto* lb_ptr = static_cast<void*>(lb_instance.get());
 
   EXPECT_EQ(0, envoy_dynamic_module_callback_cluster_lb_get_hosts_count(lb_ptr, 0));
@@ -3075,7 +6047,7 @@ TEST_F(DynamicModuleClusterTest, AddHostsWithLocalityAndPriorityABI) {
 // Test that update_host_health works correctly for hosts at non-zero priority levels.
 TEST_F(DynamicModuleClusterTest, UpdateHostHealthAtNonZeroPriority) {
   auto result = createCluster(makeYamlConfig("cluster_no_op"));
-  ASSERT_TRUE(result.ok()) << result.status().message();
+  ASSERT_OK(result);
 
   auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
 
@@ -3087,7 +6059,7 @@ TEST_F(DynamicModuleClusterTest, UpdateHostHealthAtNonZeroPriority) {
       addSimpleHosts(*cluster, {"127.0.0.1:10002", "127.0.0.1:10003"}, {1, 1}, hosts_p1, 1));
 
   auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
-  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
   auto* lb_ptr = static_cast<void*>(lb_instance.get());
 
   // All hosts should be healthy initially.
@@ -3109,6 +6081,961 @@ TEST_F(DynamicModuleClusterTest, UpdateHostHealthAtNonZeroPriority) {
   EXPECT_TRUE(
       cluster->updateHostHealth(hosts_p1[0], envoy_dynamic_module_type_host_health_Healthy));
   EXPECT_EQ(2, envoy_dynamic_module_callback_cluster_lb_get_healthy_host_count(lb_ptr, 1));
+}
+
+// The load balancer must register its membership update callback on the priority set supplied at
+// construction, which production callers always fill with the worker local set from
+// ``LoadBalancerParams``. Reference equality against the constructor argument proves the
+// subscription target and would fail if the registration moved back to the cluster main set.
+TEST_F(DynamicModuleClusterTest, LbMemberUpdateCbRegistersOnWorkerLocalPrioritySet) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
+
+  Upstream::PrioritySetImpl worker_local;
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, worker_local);
+
+  EXPECT_EQ(&lb_instance->memberUpdatePrioritySet(), &worker_local);
+  EXPECT_NE(&lb_instance->memberUpdatePrioritySet(), &cluster->prioritySet());
+}
+
+// Repeated construct, update, destroy cycle on the worker local priority set to cover the
+// subscribe and unsubscribe paths under sanitizer builds.
+TEST_F(DynamicModuleClusterTest, LbRepeatedConstructTeardownWithUpdates) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+
+  Upstream::PrioritySetImpl worker_priority_set;
+  worker_priority_set.getOrCreateHostSet(0);
+
+  std::vector<Upstream::HostSharedPtr> hosts;
+  ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10101", "127.0.0.1:10102"}, {1, 1}, hosts));
+
+  for (int i = 0; i < 16; ++i) {
+    auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
+    auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, worker_priority_set);
+
+    Upstream::HostVectorSharedPtr all_hosts(new Upstream::HostVector{hosts[0]});
+    worker_priority_set.updateHosts(
+        0,
+        Upstream::HostSetImpl::partitionHosts(all_hosts, Upstream::HostsPerLocalityImpl::empty()),
+        {}, {hosts[0]}, {}, std::nullopt, std::nullopt);
+
+    all_hosts = std::make_shared<Upstream::HostVector>(Upstream::HostVector{hosts[0], hosts[1]});
+    worker_priority_set.updateHosts(
+        0,
+        Upstream::HostSetImpl::partitionHosts(all_hosts, Upstream::HostsPerLocalityImpl::empty()),
+        {}, {hosts[1]}, {}, std::nullopt, std::nullopt);
+  }
+}
+
+// =============================================================================
+// Off-main-thread guard tests for cluster ABI callbacks.
+// =============================================================================
+
+// Verifies that `cluster_add_hosts` is fail-closed when called off the main thread.
+TEST_F(DynamicModuleClusterTest, AddHostsOffMainThreadFailsClosed) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  envoy_dynamic_module_type_module_buffer addr = {"127.0.0.1:10001", 15};
+  uint32_t weight = 1;
+  envoy_dynamic_module_type_module_buffer empty = {"", 0};
+  envoy_dynamic_module_type_cluster_host_envoy_ptr host_ptr = nullptr;
+  void* cluster_ptr = cluster.get();
+
+  EXPECT_ENVOY_BUG(
+      {
+        std::thread t([&] {
+          EXPECT_FALSE(envoy_dynamic_module_callback_cluster_add_hosts(
+              cluster_ptr, 0, &addr, &weight, &empty, &empty, &empty, nullptr, 0, 1, &host_ptr));
+        });
+        t.join();
+      },
+      "envoy_dynamic_module_callback_cluster_add_hosts must be called on the main thread");
+}
+
+TEST_F(DynamicModuleClusterTest, AddHostsWithHostnamesOffMainThreadFailsClosed) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  envoy_dynamic_module_type_module_buffer address = {"127.0.0.1:10001", 15};
+  envoy_dynamic_module_type_module_buffer hostname = {"api.example.com", 15};
+  uint32_t weight = 1;
+  envoy_dynamic_module_type_module_buffer empty = {nullptr, 0};
+  envoy_dynamic_module_type_cluster_host_envoy_ptr host_ptr = nullptr;
+  void* cluster_ptr = cluster.get();
+
+  EXPECT_ENVOY_BUG(
+      {
+        std::thread t([&] {
+          EXPECT_FALSE(envoy_dynamic_module_callback_cluster_add_hosts_with_hostnames(
+              cluster_ptr, 0, &address, &hostname, &weight, &empty, &empty, &empty, nullptr, 0, 1,
+              &host_ptr));
+        });
+        t.join();
+      },
+      "envoy_dynamic_module_callback_cluster_add_hosts_with_hostnames must be called on the main "
+      "thread");
+}
+
+// Verifies that `cluster_remove_hosts` is fail-closed when called off the main thread.
+TEST_F(DynamicModuleClusterTest, RemoveHostsOffMainThreadFailsClosed) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  envoy_dynamic_module_type_cluster_host_envoy_ptr host_ptrs[1] = {nullptr};
+  void* cluster_ptr = cluster.get();
+
+  EXPECT_ENVOY_BUG(
+      {
+        std::thread t([&] {
+          EXPECT_EQ(0u,
+                    envoy_dynamic_module_callback_cluster_remove_hosts(cluster_ptr, host_ptrs, 1));
+        });
+        t.join();
+      },
+      "envoy_dynamic_module_callback_cluster_remove_hosts must be called on the main thread");
+}
+
+// Verifies that `cluster_update_host_health` is fail-closed when called off the main thread.
+TEST_F(DynamicModuleClusterTest, UpdateHostHealthOffMainThreadFailsClosed) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  void* cluster_ptr = cluster.get();
+
+  EXPECT_ENVOY_BUG(
+      {
+        std::thread t([&] {
+          EXPECT_FALSE(envoy_dynamic_module_callback_cluster_update_host_health(
+              cluster_ptr, nullptr, envoy_dynamic_module_type_host_health_Healthy));
+        });
+        t.join();
+      },
+      "envoy_dynamic_module_callback_cluster_update_host_health must be called on the main "
+      "thread");
+}
+
+// Verifies that `cluster_pre_init_complete` is a safe no-op when called off the main thread.
+TEST_F(DynamicModuleClusterTest, PreInitCompleteOffMainThreadFailsClosed) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  void* cluster_ptr = cluster.get();
+
+  EXPECT_ENVOY_BUG(
+      {
+        std::thread t(
+            [&] { envoy_dynamic_module_callback_cluster_pre_init_complete(cluster_ptr); });
+        t.join();
+      },
+      "envoy_dynamic_module_callback_cluster_pre_init_complete must be called on the main thread");
+}
+
+// Verifies that `cluster_http_callout` fails closed off the main thread.
+TEST_F(DynamicModuleClusterTest, HttpCalloutOffMainThreadFailsClosed) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+  void* cluster_ptr = cluster.get();
+  EXPECT_CALL(server_context_.cluster_manager_, getThreadLocalCluster(_)).Times(0);
+
+  EXPECT_ENVOY_BUG(
+      {
+        std::thread t([&] {
+          uint64_t callout_id = 0;
+          EXPECT_EQ(
+              envoy_dynamic_module_type_http_callout_init_result_CannotCreateRequest,
+              envoy_dynamic_module_callback_cluster_http_callout(
+                  cluster_ptr, &callout_id, {"test_cluster", 12}, nullptr, 0, {nullptr, 0}, 1000));
+        });
+        t.join();
+      },
+      "envoy_dynamic_module_callback_cluster_http_callout must be called on the main thread");
+}
+
+// Verifies that `cluster_use_persistent_host_map` is a safe no-op when called off the main thread.
+TEST_F(DynamicModuleClusterTest, UsePersistentHostMapOffMainThreadFailsClosed) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  void* cluster_ptr = cluster.get();
+
+  EXPECT_ENVOY_BUG(
+      {
+        std::thread t(
+            [&] { envoy_dynamic_module_callback_cluster_use_persistent_host_map(cluster_ptr); });
+        t.join();
+      },
+      "envoy_dynamic_module_callback_cluster_use_persistent_host_map must be called on the main "
+      "thread");
+
+  // The flat backing stays in use.
+  std::vector<Upstream::HostSharedPtr> hosts;
+  ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10001"}, {1}, hosts));
+  EXPECT_EQ(nullptr, dynamic_cast<const Upstream::PersistentHostLookupMap*>(
+                         cluster->prioritySet().crossPriorityHostMap().get()));
+}
+
+// Verifies that the cross-priority host map keeps working once `cluster_use_persistent_host_map`
+// selects the persistent backing.
+TEST_F(DynamicModuleClusterTest, UsePersistentHostMap) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  envoy_dynamic_module_callback_cluster_use_persistent_host_map(cluster.get());
+
+  std::vector<std::string> addresses = {"127.0.0.1:10001", "127.0.0.1:10002"};
+  std::vector<uint32_t> weights = {1, 2};
+  std::vector<Upstream::HostSharedPtr> hosts;
+  ASSERT_TRUE(addSimpleHosts(*cluster, addresses, weights, hosts));
+  const auto host_map = cluster->prioritySet().crossPriorityHostMap();
+  EXPECT_NE(nullptr, dynamic_cast<const Upstream::PersistentHostLookupMap*>(host_map.get()));
+  EXPECT_EQ(2, host_map->size());
+  EXPECT_EQ(hosts[0], cluster->findHostByAddress("127.0.0.1:10001"));
+  EXPECT_EQ(hosts[1], cluster->findHostByAddress("127.0.0.1:10002"));
+
+  // Adding an address again is skipped based on the cross-priority host map.
+  std::vector<Upstream::HostSharedPtr> duplicate_hosts;
+  ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10001"}, {1}, duplicate_hosts));
+  EXPECT_TRUE(duplicate_hosts.empty());
+  EXPECT_EQ(2, cluster->prioritySet().crossPriorityHostMap()->size());
+
+  EXPECT_EQ(1, cluster->removeHosts({hosts[0]}));
+  EXPECT_EQ(1, cluster->prioritySet().crossPriorityHostMap()->size());
+  EXPECT_EQ(nullptr, cluster->findHostByAddress("127.0.0.1:10001"));
+  EXPECT_EQ(hosts[1], cluster->findHostByAddress("127.0.0.1:10002"));
+}
+
+// Verifies that `cluster_find_host_by_address` is fail-closed when called off the main thread.
+TEST_F(DynamicModuleClusterTest, FindHostByAddressOffMainThreadFailsClosed) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  void* cluster_ptr = cluster.get();
+  envoy_dynamic_module_type_module_buffer addr = {"127.0.0.1:10001", 15};
+
+  EXPECT_ENVOY_BUG(
+      {
+        std::thread t([&] {
+          EXPECT_EQ(nullptr,
+                    envoy_dynamic_module_callback_cluster_find_host_by_address(cluster_ptr, addr));
+        });
+        t.join();
+      },
+      "envoy_dynamic_module_callback_cluster_find_host_by_address must be called on the main "
+      "thread");
+}
+
+// Verifies the factory auto-freezes stat creation so `define_*` returns `Frozen` after init.
+TEST_F(DynamicModuleClusterTest, MetricsFrozenAfterInit) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  auto* config = cluster->config().get();
+  EXPECT_TRUE(config->stat_creation_frozen_);
+
+  envoy_dynamic_module_type_module_buffer name = {const_cast<char*>("frozen_counter"), 14};
+  envoy_dynamic_module_type_module_buffer label = {const_cast<char*>("label"), 5};
+  size_t out_id = 0;
+  EXPECT_EQ(envoy_dynamic_module_type_metrics_result_Frozen,
+            envoy_dynamic_module_callback_cluster_config_define_counter(config, name, nullptr, 0,
+                                                                        &out_id));
+  EXPECT_EQ(envoy_dynamic_module_type_metrics_result_Frozen,
+            envoy_dynamic_module_callback_cluster_config_define_counter(config, name, &label, 1,
+                                                                        &out_id));
+  EXPECT_EQ(
+      envoy_dynamic_module_type_metrics_result_Frozen,
+      envoy_dynamic_module_callback_cluster_config_define_gauge(config, name, nullptr, 0, &out_id));
+  EXPECT_EQ(envoy_dynamic_module_type_metrics_result_Frozen,
+            envoy_dynamic_module_callback_cluster_config_define_histogram(config, name, nullptr, 0,
+                                                                          &out_id));
+}
+
+// Drives concurrent labeled increments from multiple threads to verify no data race in the
+// registry's shared stat name pool. Run under `--config=tsan` to verify.
+TEST_F(DynamicModuleClusterTest, MetricsConcurrentIncrementCounterVecNoRace) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  auto* config = cluster->config().get();
+  unfreezeStatCreation(*config);
+
+  envoy_dynamic_module_type_module_buffer name = {const_cast<char*>("race_counter"), 12};
+  envoy_dynamic_module_type_module_buffer label_names = {const_cast<char*>("status"), 6};
+  size_t counter_id = 0;
+  ASSERT_EQ(envoy_dynamic_module_type_metrics_result_Success,
+            envoy_dynamic_module_callback_cluster_config_define_counter(config, name, &label_names,
+                                                                        1, &counter_id));
+
+  constexpr int kNumThreads = 8;
+  constexpr int kIncrementsPerThread = 2000;
+
+  // Pre-warm the test scope's counter cache so workers only hit the cache. `TestScope` uses an
+  // unsynchronized map for counter caching that would otherwise race independently of the path
+  // under test.
+  for (int t = 0; t < kNumThreads; ++t) {
+    const std::string label_value_str = absl::StrCat("worker_", t);
+    envoy_dynamic_module_type_module_buffer label_value = {
+        const_cast<char*>(label_value_str.data()), label_value_str.size()};
+    ASSERT_EQ(envoy_dynamic_module_type_metrics_result_Success,
+              envoy_dynamic_module_callback_cluster_config_increment_counter(config, counter_id,
+                                                                             &label_value, 1, 0));
+  }
+
+  std::vector<std::thread> threads;
+  threads.reserve(kNumThreads);
+  std::atomic<int> ready{0};
+  std::atomic<bool> go{false};
+  for (int t = 0; t < kNumThreads; ++t) {
+    threads.emplace_back([&, t]() {
+      const std::string label_value_str = absl::StrCat("worker_", t);
+      envoy_dynamic_module_type_module_buffer label_value = {
+          const_cast<char*>(label_value_str.data()), label_value_str.size()};
+      ready.fetch_add(1, std::memory_order_relaxed);
+      while (!go.load(std::memory_order_acquire)) {
+      }
+      for (int i = 0; i < kIncrementsPerThread; ++i) {
+        ASSERT_EQ(envoy_dynamic_module_type_metrics_result_Success,
+                  envoy_dynamic_module_callback_cluster_config_increment_counter(
+                      config, counter_id, &label_value, 1, 1));
+      }
+    });
+  }
+  while (ready.load(std::memory_order_acquire) < kNumThreads) {
+  }
+  go.store(true, std::memory_order_release);
+  for (auto& th : threads) {
+    th.join();
+  }
+}
+
+// setHostData / getHostData return false when the priority is out of range.
+TEST_F(DynamicModuleClusterTest, SetGetHostDataPriorityOutOfRange) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+
+  // No priority has been populated, so any priority is out of range.
+  EXPECT_FALSE(lb_instance->setHostData(/*priority=*/5, /*index=*/0, /*data=*/123));
+
+  uintptr_t data = 0xAAA;
+  EXPECT_FALSE(lb_instance->getHostData(/*priority=*/5, /*index=*/0, &data));
+  // Output unchanged on the priority-out-of-range early return.
+  EXPECT_EQ(0xAAAu, data);
+}
+
+// updateHostHealth returns false when the supplied host is not present in any priority set.
+TEST_F(DynamicModuleClusterTest, UpdateHostHealthHostNotInAnyPriority) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  // Build a real host that is *not* part of any priority set. Reuse the cluster's own info object
+  // so the host is well-formed.
+  auto foreign_host = Upstream::makeTestHost(cluster->info(), "tcp://127.0.0.1:55555");
+  EXPECT_FALSE(
+      cluster->updateHostHealth(foreign_host, envoy_dynamic_module_type_host_health_Unhealthy));
+}
+
+// sendHttpCallout returns CannotCreateRequest synchronously when the module did not export
+// on_cluster_http_callout_done, since there is no path for the response to be delivered.
+TEST_F(DynamicModuleClusterTest, HttpCalloutRequestedWithoutDoneHook) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  // Strip the done hook to simulate a module that didn't implement it.
+  cluster->config()->on_cluster_http_callout_done_ = nullptr;
+
+  // No call to cluster_manager_.getThreadLocalCluster should occur — the early return fires first.
+  EXPECT_CALL(server_context_.cluster_manager_, getThreadLocalCluster(_)).Times(0);
+
+  uint64_t callout_id = 0;
+  envoy_dynamic_module_type_module_buffer cluster_name = {"test_cluster", 12};
+  std::vector<envoy_dynamic_module_type_module_http_header> headers = {
+      {":method", 7, "GET", 3},
+      {":path", 5, "/test", 5},
+      {"host", 4, "example.com", 11},
+  };
+  envoy_dynamic_module_type_module_buffer body = {nullptr, 0};
+  auto callout_result = envoy_dynamic_module_callback_cluster_http_callout(
+      cluster.get(), &callout_id, cluster_name, headers.data(), headers.size(), body, 5000);
+  EXPECT_EQ(callout_result, envoy_dynamic_module_type_http_callout_init_result_CannotCreateRequest);
+}
+
+// chooseHost returns {nullptr} synchronously when the LB has no in-module instance (i.e. the
+// module's on_cluster_lb_new returned null and in_module_lb_ remains unset).
+TEST_F(DynamicModuleClusterTest, ChooseHostShortCircuitsWhenInModuleLbIsNull) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+  DynamicModuleClusterTestPeer::clearInModuleLb(*lb_instance);
+
+  auto response = lb_instance->chooseHost(nullptr);
+  EXPECT_EQ(nullptr, response.host);
+  EXPECT_EQ(nullptr, response.cancelable);
+}
+
+// DynamicModuleClusterHandle destruction is a no-op when the wrapped cluster pointer is already
+// null (e.g. the handle was constructed from an empty shared_ptr).
+TEST_F(DynamicModuleClusterTest, HandleDestructorIsNoOpWhenClusterIsNull) {
+  // Nothing reaches the dispatcher because the destructor returns early.
+  EXPECT_CALL(server_context_.dispatcher_, post(_)).Times(0);
+  EXPECT_CALL(server_context_.dispatcher_, deleteInDispatcherThread(_)).Times(0);
+  {
+    DynamicModuleClusterHandle handle(nullptr);
+  }
+}
+
+// The cluster destructor cancels any pending HTTP callouts before clearing them.
+TEST_F(DynamicModuleClusterTest, DestructorCancelsPendingHttpCallouts) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op"));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  ASSERT_NE(nullptr, cluster);
+
+  // Mock request whose cancel() we expect to be invoked when the cluster is destroyed.
+  NiceMock<Upstream::MockThreadLocalCluster> thread_local_cluster;
+  Http::MockAsyncClientRequest request(&thread_local_cluster.async_client_);
+  EXPECT_CALL(request, cancel());
+
+  DynamicModuleClusterTestPeer::injectPendingHttpCallout(*cluster, /*callout_id=*/42, &request);
+
+  cluster.reset();
+  // The thread-aware LB inside `result` still holds an internal handle to the cluster; reset it so
+  // the cluster is actually destroyed inside this test body, where the EXPECT_CALL is in scope.
+  result = absl::InternalError("cleanup");
+}
+
+std::string localityKey(const Upstream::Host& host) {
+  return absl::StrCat(host.locality().region(), "/", host.locality().zone(), "/",
+                      host.locality().sub_zone());
+}
+
+std::set<std::string> addressesOf(const Upstream::HostVector& hosts) {
+  std::set<std::string> addresses;
+  for (const auto& host : hosts) {
+    addresses.insert(host->address()->asString());
+  }
+  return addresses;
+}
+
+// Addresses per locality across the buckets of a HostsPerLocality, plus its bucket count.
+std::pair<size_t, std::map<std::string, std::set<std::string>>>
+bucketsOf(const Upstream::HostsPerLocality& hosts_per_locality) {
+  std::map<std::string, std::set<std::string>> buckets;
+  for (const auto& bucket : hosts_per_locality.get()) {
+    for (const auto& host : bucket) {
+      buckets[localityKey(*host)].insert(host->address()->asString());
+    }
+  }
+  return {hosts_per_locality.get().size(), std::move(buckets)};
+}
+
+// Persistent partitions keep a different host order than a rebuild, so the comparison is by
+// address.
+void expectSamePartitions(const Upstream::HostSet& flat, const Upstream::HostSet& persistent) {
+  EXPECT_EQ(addressesOf(flat.hosts()), addressesOf(persistent.hosts()));
+  EXPECT_EQ(addressesOf(flat.healthyHosts()), addressesOf(persistent.healthyHosts()));
+  EXPECT_EQ(addressesOf(flat.degradedHosts()), addressesOf(persistent.degradedHosts()));
+  EXPECT_EQ(addressesOf(flat.excludedHosts()), addressesOf(persistent.excludedHosts()));
+  EXPECT_EQ(flat.hostCounts().hosts, persistent.hostCounts().hosts);
+  EXPECT_EQ(flat.hostCounts().healthy, persistent.hostCounts().healthy);
+  EXPECT_EQ(flat.hostCounts().degraded, persistent.hostCounts().degraded);
+  EXPECT_EQ(flat.hostCounts().excluded, persistent.hostCounts().excluded);
+  EXPECT_EQ(bucketsOf(flat.hostsPerLocality()), bucketsOf(persistent.hostsPerLocality()));
+  EXPECT_EQ(bucketsOf(flat.healthyHostsPerLocality()),
+            bucketsOf(persistent.healthyHostsPerLocality()));
+  EXPECT_EQ(bucketsOf(flat.degradedHostsPerLocality()),
+            bucketsOf(persistent.degradedHostsPerLocality()));
+  EXPECT_EQ(bucketsOf(flat.excludedHostsPerLocality()),
+            bucketsOf(persistent.excludedHostsPerLocality()));
+  EXPECT_FALSE(persistent.hostsPerLocality().hasLocalLocality());
+}
+
+class DynamicModuleClusterPersistentPartitionsTest : public DynamicModuleClusterTest {
+public:
+  std::shared_ptr<DynamicModuleCluster> createDecCluster() {
+    std::string yaml = makeYamlConfig("cluster_no_op");
+    if (use_persistent_host_partitions_) {
+      yaml += "    use_persistent_host_partitions: true\n";
+    }
+    auto result = createCluster(yaml);
+    EXPECT_TRUE(result.ok()) << result.status().message();
+    auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+    clusters_.push_back(std::move(*result));
+    return cluster;
+  }
+
+  void enablePersistentPartitions() { use_persistent_host_partitions_ = true; }
+
+  static bool isPersistent(const Upstream::HostSet& host_set) {
+    return dynamic_cast<const PersistentHostSet*>(&host_set) != nullptr;
+  }
+
+  bool use_persistent_host_partitions_{};
+  std::vector<std::pair<Upstream::ClusterSharedPtr, Upstream::ThreadAwareLoadBalancerPtr>>
+      clusters_;
+};
+
+// The cluster opts in only when its config sets use_persistent_host_partitions.
+TEST_F(DynamicModuleClusterPersistentPartitionsTest, OptInFollowsConfig) {
+  auto flat = createDecCluster();
+  enablePersistentPartitions();
+  auto persistent = createDecCluster();
+
+  EXPECT_FALSE(isPersistent(*flat->prioritySet().hostSetsPerPriority()[0]));
+  EXPECT_TRUE(isPersistent(*persistent->prioritySet().hostSetsPerPriority()[0]));
+
+  std::vector<Upstream::HostSharedPtr> hosts;
+  ASSERT_TRUE(addSimpleHosts(*persistent, {"127.0.0.1:10001"}, {1}, hosts, 1));
+  EXPECT_TRUE(isPersistent(*persistent->prioritySet().hostSetsPerPriority()[1]));
+  EXPECT_NE(nullptr, persistent->prioritySet().hostSetsPerPriority()[1]->snapshot());
+  EXPECT_EQ(nullptr, flat->prioritySet().hostSetsPerPriority()[0]->snapshot());
+}
+
+// Membership callbacks carry the same delta as the rebuild path, and a health change reports an
+// empty delta.
+TEST_F(DynamicModuleClusterPersistentPartitionsTest, CallbacksCarryTheDelta) {
+  enablePersistentPartitions();
+  auto cluster = createDecCluster();
+
+  std::vector<std::pair<std::set<std::string>, std::set<std::string>>> member_updates;
+  auto member_cb = cluster->prioritySet().addMemberUpdateCb(
+      [&](const Upstream::HostVector& added, const Upstream::HostVector& removed) {
+        member_updates.emplace_back(addressesOf(added), addressesOf(removed));
+      });
+  std::vector<uint32_t> priority_updates;
+  auto priority_cb = cluster->prioritySet().addPriorityUpdateCb(
+      [&](uint32_t priority, const Upstream::HostVector&, const Upstream::HostVector&) {
+        priority_updates.push_back(priority);
+      });
+
+  std::vector<Upstream::HostSharedPtr> p0_hosts;
+  ASSERT_TRUE(
+      addSimpleHosts(*cluster, {"127.0.0.1:10001", "127.0.0.1:10002"}, {1, 1}, p0_hosts, 0));
+  std::vector<Upstream::HostSharedPtr> p1_hosts;
+  ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10003"}, {1}, p1_hosts, 1));
+  EXPECT_TRUE(
+      cluster->updateHostHealth(p0_hosts[0], envoy_dynamic_module_type_host_health_Unhealthy));
+  EXPECT_EQ(2, cluster->removeHosts({p0_hosts[1], p1_hosts[0]}));
+
+  const std::vector<std::pair<std::set<std::string>, std::set<std::string>>> expected_members = {
+      {{"127.0.0.1:10001", "127.0.0.1:10002"}, {}},
+      {{"127.0.0.1:10003"}, {}},
+      {{}, {}},
+      {{}, {"127.0.0.1:10002"}},
+      {{}, {"127.0.0.1:10003"}},
+  };
+  EXPECT_EQ(expected_members, member_updates);
+  EXPECT_EQ((std::vector<uint32_t>{0, 1, 0, 0, 1}), priority_updates);
+
+  EXPECT_EQ(nullptr, cluster->findHostByAddress("127.0.0.1:10002"));
+  EXPECT_EQ(nullptr, cluster->findHostByAddress("127.0.0.1:10003"));
+  EXPECT_EQ(p0_hosts[0], cluster->findHostByAddress("127.0.0.1:10001"));
+  EXPECT_EQ(1, DynamicModuleClusterTestPeer::getHostMapSize(*cluster));
+}
+
+// A change at one priority leaves the other priority's flat views untouched, and the load balancer
+// callbacks read the patched partitions.
+TEST_F(DynamicModuleClusterPersistentPartitionsTest, OtherPrioritiesAreNotRebuilt) {
+  enablePersistentPartitions();
+  auto cluster = createDecCluster();
+
+  std::vector<Upstream::HostSharedPtr> p0_hosts;
+  ASSERT_TRUE(
+      addSimpleHosts(*cluster, {"127.0.0.1:10001", "127.0.0.1:10002"}, {1, 1}, p0_hosts, 0));
+  std::vector<Upstream::HostSharedPtr> p1_hosts;
+  ASSERT_TRUE(
+      addSimpleHosts(*cluster, {"127.0.0.1:10003", "127.0.0.1:10004"}, {1, 1}, p1_hosts, 1));
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+  auto* lb_ptr = static_cast<void*>(lb_instance.get());
+  const auto* p0_hosts_ptr = cluster->prioritySet().hostSetsPerPriority()[0]->hostsPtr().get();
+
+  EXPECT_TRUE(
+      cluster->updateHostHealth(p1_hosts[0], envoy_dynamic_module_type_host_health_Unhealthy));
+  EXPECT_EQ(1, envoy_dynamic_module_callback_cluster_lb_get_healthy_host_count(lb_ptr, 1));
+  EXPECT_EQ(2, envoy_dynamic_module_callback_cluster_lb_get_hosts_count(lb_ptr, 1));
+
+  EXPECT_TRUE(
+      cluster->updateHostHealth(p1_hosts[1], envoy_dynamic_module_type_host_health_Degraded));
+  EXPECT_EQ(0, envoy_dynamic_module_callback_cluster_lb_get_healthy_host_count(lb_ptr, 1));
+  EXPECT_EQ(1, cluster->prioritySet().hostSetsPerPriority()[1]->hostCounts().degraded);
+
+  EXPECT_EQ(1, cluster->removeHosts({p1_hosts[0]}));
+  EXPECT_EQ(1, envoy_dynamic_module_callback_cluster_lb_get_hosts_count(lb_ptr, 1));
+  EXPECT_EQ(p0_hosts_ptr, cluster->prioritySet().hostSetsPerPriority()[0]->hostsPtr().get());
+  EXPECT_EQ(2, envoy_dynamic_module_callback_cluster_lb_get_healthy_host_count(lb_ptr, 0));
+}
+
+// Callers resolve a health update's host through the cluster, so a host outside it is a bug. The
+// update fails without scanning the host sets.
+TEST_F(DynamicModuleClusterPersistentPartitionsTest, HealthUpdateForForeignHost) {
+  enablePersistentPartitions();
+  auto cluster = createDecCluster();
+  std::vector<Upstream::HostSharedPtr> hosts;
+  ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10001"}, {1}, hosts));
+
+  auto foreign_host = Upstream::makeTestHost(cluster->info(), "tcp://127.0.0.1:55555");
+  EXPECT_ENVOY_BUG(EXPECT_FALSE(cluster->updateHostHealth(
+                       foreign_host, envoy_dynamic_module_type_host_health_Unhealthy)),
+                   "health update for a host the persistent host set does not hold");
+  EXPECT_EQ(1, cluster->prioritySet().hostSetsPerPriority()[0]->hostCounts().healthy);
+}
+
+// The module opts the cluster in from on_cluster_config_new, without the config field.
+TEST_F(DynamicModuleClusterPersistentPartitionsTest, ModuleOptInDuringConfigNew) {
+  auto result = createCluster(makeYamlConfig("cluster_no_op", "use_persistent_host_partitions"));
+  ASSERT_TRUE(result.ok()) << result.status().message();
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  clusters_.push_back(std::move(*result));
+
+  EXPECT_EQ(reinterpret_cast<envoy_dynamic_module_type_cluster_config_module_ptr>(0x5),
+            cluster->config()->in_module_config_);
+  EXPECT_TRUE(cluster->config()->use_persistent_host_partitions_);
+  EXPECT_TRUE(isPersistent(*cluster->prioritySet().hostSetsPerPriority()[0]));
+  std::vector<Upstream::HostSharedPtr> hosts;
+  ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10001"}, {1}, hosts, 1));
+  EXPECT_TRUE(isPersistent(*cluster->prioritySet().hostSetsPerPriority()[1]));
+  EXPECT_NE(nullptr, cluster->prioritySet().hostSetsPerPriority()[1]->snapshot());
+}
+
+// The host sets exist once on_cluster_config_new returns, so a later request is refused.
+TEST_F(DynamicModuleClusterPersistentPartitionsTest, ModuleOptInAfterConfigNewIsRefused) {
+  auto cluster = createDecCluster();
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_config_use_persistent_host_partitions(
+      cluster->config().get()));
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_cluster_config_use_persistent_host_partitions(nullptr));
+  EXPECT_FALSE(cluster->config()->use_persistent_host_partitions_);
+  EXPECT_FALSE(isPersistent(*cluster->prioritySet().hostSetsPerPriority()[0]));
+}
+
+// Native load balancing policies read the flat host vectors on every update, so the module's
+// request is refused and the cluster keeps flat host sets.
+TEST_F(DynamicModuleClusterPersistentPartitionsTest, ModuleOptInRefusedForNativeLbPolicy) {
+  const std::string yaml = R"EOF(
+name: test_cluster
+connect_timeout: 0.25s
+lb_policy: ROUND_ROBIN
+cluster_type:
+  name: envoy.clusters.dynamic_modules
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_modules.v3.ClusterConfig
+    dynamic_module_config:
+      name: cluster_no_op
+    cluster_name: use_persistent_host_partitions
+)EOF";
+  auto result = createCluster(yaml);
+  ASSERT_TRUE(result.ok()) << result.status().message();
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+  clusters_.push_back(std::move(*result));
+
+  EXPECT_EQ(reinterpret_cast<envoy_dynamic_module_type_cluster_config_module_ptr>(0x6),
+            cluster->config()->in_module_config_);
+  EXPECT_FALSE(cluster->config()->use_persistent_host_partitions_);
+  EXPECT_FALSE(isPersistent(*cluster->prioritySet().hostSetsPerPriority()[0]));
+}
+
+// Native load balancing policies read the flat host vectors on every update, so the option is
+// rejected for them.
+TEST_F(DynamicModuleClusterPersistentPartitionsTest, RequiresClusterProvidedLbPolicy) {
+  for (const std::string policy :
+       {"ROUND_ROBIN", "LEAST_REQUEST", "RANDOM", "RING_HASH", "MAGLEV"}) {
+    SCOPED_TRACE(policy);
+    const std::string yaml = fmt::format(R"EOF(
+name: test_cluster
+connect_timeout: 0.25s
+lb_policy: {}
+cluster_type:
+  name: envoy.clusters.dynamic_modules
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_modules.v3.ClusterConfig
+    dynamic_module_config:
+      name: cluster_no_op
+    cluster_name: test
+    use_persistent_host_partitions: true
+)EOF",
+                                         policy);
+    EXPECT_THAT(
+        createCluster(yaml),
+        HasStatusMessage(HasSubstr(
+            "use_persistent_host_partitions requires LB policy CLUSTER_PROVIDED, got " + policy)));
+  }
+}
+
+// With a health checker, initialization and health check results re-partition inside the
+// persistent host sets, so every priority keeps handing workers snapshots.
+TEST_F(DynamicModuleClusterPersistentPartitionsTest, HealthCheckerKeepsPersistentPartitions) {
+  enablePersistentPartitions();
+  auto cluster = createDecCluster();
+  auto health_checker = std::make_shared<NiceMock<Upstream::MockHealthChecker>>();
+  cluster->setHealthChecker(health_checker);
+  std::vector<Upstream::HostSharedPtr> p0_hosts;
+  ASSERT_TRUE(
+      addSimpleHosts(*cluster, {"127.0.0.1:10001", "127.0.0.1:10002"}, {1, 1}, p0_hosts, 0));
+  std::vector<Upstream::HostSharedPtr> p1_hosts;
+  ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10003"}, {1}, p1_hosts, 1));
+  const auto& host_sets = cluster->prioritySet().hostSetsPerPriority();
+  const auto expect_snapshots = [&]() {
+    for (const auto& host_set : host_sets) {
+      EXPECT_TRUE(isPersistent(*host_set));
+      EXPECT_NE(nullptr, host_set->snapshot());
+    }
+  };
+
+  // Initialization waits for the first check of every host, then reloads every priority.
+  bool initialized = false;
+  cluster->initialize([&initialized] {
+    initialized = true;
+    return absl::OkStatus();
+  });
+  envoy_dynamic_module_callback_cluster_pre_init_complete(cluster.get());
+  p0_hosts[0]->healthFlagSet(Upstream::Host::HealthFlag::FAILED_ACTIVE_HC);
+  for (const auto& host : {p0_hosts[0], p0_hosts[1], p1_hosts[0]}) {
+    health_checker->runCallbacks(host, Upstream::HealthTransition::Unchanged,
+                                 Upstream::HealthState::Healthy);
+  }
+  ASSERT_TRUE(initialized);
+  expect_snapshots();
+  EXPECT_EQ(1, host_sets[0]->hostCounts().healthy);
+  EXPECT_EQ(1, host_sets[1]->hostCounts().healthy);
+
+  // A changed result for a member re-partitions that host.
+  p0_hosts[0]->healthFlagClear(Upstream::Host::HealthFlag::FAILED_ACTIVE_HC);
+  health_checker->runCallbacks(p0_hosts[0], Upstream::HealthTransition::Changed,
+                               Upstream::HealthState::Healthy);
+  expect_snapshots();
+  EXPECT_EQ(2, host_sets[0]->hostCounts().healthy);
+
+  // A changed result for a host the cluster no longer holds changes nothing.
+  auto foreign_host = Upstream::makeTestHost(cluster->info(), "tcp://127.0.0.1:55555");
+  foreign_host->healthFlagSet(Upstream::Host::HealthFlag::FAILED_ACTIVE_HC);
+  health_checker->runCallbacks(foreign_host, Upstream::HealthTransition::Changed,
+                               Upstream::HealthState::Unhealthy);
+  expect_snapshots();
+  EXPECT_EQ(2, host_sets[0]->hostCounts().healthy);
+}
+
+// During a membership update the load balancer reports the hosts whose health changed, with their
+// priority and current health, when every updated priority keeps persistent partitions.
+TEST_F(DynamicModuleClusterPersistentPartitionsTest, HealthChangedHostsDuringMemberUpdate) {
+  enablePersistentPartitions();
+  auto cluster = createDecCluster();
+  std::vector<Upstream::HostSharedPtr> p0_hosts;
+  ASSERT_TRUE(
+      addSimpleHosts(*cluster, {"127.0.0.1:10001", "127.0.0.1:10002"}, {1, 1}, p0_hosts, 0));
+  std::vector<Upstream::HostSharedPtr> p1_hosts;
+  ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10003"}, {1}, p1_hosts, 1));
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+  auto* lb_ptr = static_cast<void*>(lb_instance.get());
+  const Upstream::HostVector none;
+  size_t count = 0;
+  uint32_t priority = 0;
+  envoy_dynamic_module_type_host_health health = envoy_dynamic_module_type_host_health_Healthy;
+
+  // Outside the callback nothing is reported.
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host_count(
+      lb_ptr, &count));
+  EXPECT_EQ(nullptr, envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host(
+                         lb_ptr, 0, &priority, &health));
+
+  EXPECT_TRUE(
+      cluster->updateHostHealth(p0_hosts[0], envoy_dynamic_module_type_host_health_Degraded));
+  EXPECT_TRUE(
+      cluster->updateHostHealth(p1_hosts[0], envoy_dynamic_module_type_host_health_Unhealthy));
+  DynamicModuleClusterTestPeer::setMemberUpdateHosts(*lb_instance, &none, &none);
+  DynamicModuleClusterTestPeer::setUpdatedPriorities(*lb_instance, {0, 1});
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host_count(
+      lb_ptr, &count));
+  EXPECT_EQ(2, count);
+  EXPECT_EQ(p0_hosts[0].get(),
+            envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host(
+                lb_ptr, 0, &priority, &health));
+  EXPECT_EQ(0, priority);
+  EXPECT_EQ(envoy_dynamic_module_type_host_health_Degraded, health);
+  EXPECT_EQ(p1_hosts[0].get(),
+            envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host(
+                lb_ptr, 1, &priority, &health));
+  EXPECT_EQ(1, priority);
+  EXPECT_EQ(envoy_dynamic_module_type_host_health_Unhealthy, health);
+  EXPECT_EQ(nullptr, envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host(
+                         lb_ptr, 2, &priority, &health));
+
+  // Null arguments are rejected.
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host_count(
+      nullptr, &count));
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host_count(
+      lb_ptr, nullptr));
+  EXPECT_EQ(nullptr, envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host(
+                         nullptr, 0, &priority, &health));
+  EXPECT_EQ(nullptr, envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host(
+                         lb_ptr, 0, nullptr, &health));
+  EXPECT_EQ(nullptr, envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host(
+                         lb_ptr, 0, &priority, nullptr));
+
+  // Until the cluster manager hands the snapshot out, a membership update still reports the health
+  // changes before it. The real membership callback it fires ends the simulated one, so start
+  // another.
+  EXPECT_EQ(1, cluster->removeHosts({p0_hosts[1]}));
+  DynamicModuleClusterTestPeer::setMemberUpdateHosts(*lb_instance, &none, &none);
+  DynamicModuleClusterTestPeer::setUpdatedPriorities(*lb_instance, {0});
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host_count(
+      lb_ptr, &count));
+  EXPECT_EQ(1, count);
+
+  // After a hand-out, a membership-only update reports no health changes.
+  cluster->prioritySet().hostSetsPerPriority()[0]->snapshot();
+  std::vector<Upstream::HostSharedPtr> more_hosts;
+  ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10004"}, {1}, more_hosts, 0));
+  DynamicModuleClusterTestPeer::setMemberUpdateHosts(*lb_instance, &none, &none);
+  DynamicModuleClusterTestPeer::setUpdatedPriorities(*lb_instance, {0});
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host_count(
+      lb_ptr, &count));
+  EXPECT_EQ(0, count);
+
+  // A priority that does not exist makes the answer unknown.
+  DynamicModuleClusterTestPeer::setUpdatedPriorities(*lb_instance, {5});
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host_count(
+      lb_ptr, &count));
+  DynamicModuleClusterTestPeer::setMemberUpdateHosts(*lb_instance, nullptr, nullptr);
+}
+
+// A cluster without persistent partitions cannot say which hosts changed health.
+TEST_F(DynamicModuleClusterPersistentPartitionsTest, HealthChangedHostsUnknownWithoutOptIn) {
+  auto cluster = createDecCluster();
+  std::vector<Upstream::HostSharedPtr> hosts;
+  ASSERT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10001"}, {1}, hosts));
+  EXPECT_TRUE(cluster->updateHostHealth(hosts[0], envoy_dynamic_module_type_host_health_Degraded));
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+  auto* lb_ptr = static_cast<void*>(lb_instance.get());
+  const Upstream::HostVector none;
+  DynamicModuleClusterTestPeer::setMemberUpdateHosts(*lb_instance, &none, &none);
+  DynamicModuleClusterTestPeer::setUpdatedPriorities(*lb_instance, {0});
+  size_t count = 0;
+  uint32_t priority = 0;
+  envoy_dynamic_module_type_host_health health = envoy_dynamic_module_type_host_health_Healthy;
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host_count(
+      lb_ptr, &count));
+  EXPECT_EQ(nullptr, envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host(
+                         lb_ptr, 0, &priority, &health));
+  DynamicModuleClusterTestPeer::setMemberUpdateHosts(*lb_instance, nullptr, nullptr);
+}
+
+// Random adds, removals and health changes across priorities and localities leave a persistent
+// cluster with the same partitions as a cluster that rebuilds them.
+TEST_F(DynamicModuleClusterPersistentPartitionsTest, RandomUpdatesMatchRebuild) {
+  auto flat = createDecCluster();
+  enablePersistentPartitions();
+  auto persistent = createDecCluster();
+  ASSERT_TRUE(isPersistent(*persistent->prioritySet().hostSetsPerPriority()[0]));
+
+  std::vector<std::pair<std::set<std::string>, std::set<std::string>>> flat_updates;
+  std::vector<std::pair<std::set<std::string>, std::set<std::string>>> persistent_updates;
+  auto flat_cb = flat->prioritySet().addMemberUpdateCb(
+      [&](const Upstream::HostVector& added, const Upstream::HostVector& removed) {
+        flat_updates.emplace_back(addressesOf(added), addressesOf(removed));
+      });
+  auto persistent_cb = persistent->prioritySet().addMemberUpdateCb(
+      [&](const Upstream::HostVector& added, const Upstream::HostVector& removed) {
+        persistent_updates.emplace_back(addressesOf(added), addressesOf(removed));
+      });
+
+  const std::vector<std::string> zones = {"zone-a", "zone-b", "zone-c"};
+  const std::vector<envoy_dynamic_module_type_host_health> health_states = {
+      envoy_dynamic_module_type_host_health_Healthy, envoy_dynamic_module_type_host_health_Degraded,
+      envoy_dynamic_module_type_host_health_Unhealthy};
+  std::mt19937 rng(42);
+  auto address = [](size_t i) { return absl::StrCat("127.0.0.1:", 20000 + i); };
+
+  for (int step = 0; step < 300; ++step) {
+    const uint32_t op = rng() % 3;
+    if (op == 0) {
+      std::vector<std::string> addresses, regions, zone_names, sub_zones;
+      std::vector<uint32_t> weights;
+      const size_t count = 1 + rng() % 4;
+      for (size_t i = 0; i < count; ++i) {
+        addresses.push_back(address(rng() % 60));
+        weights.push_back(1 + rng() % 3);
+        regions.push_back("us-east-1");
+        zone_names.push_back(zones[rng() % zones.size()]);
+        sub_zones.push_back("");
+      }
+      const uint32_t priority = rng() % 2;
+      std::vector<Upstream::HostSharedPtr> flat_added, persistent_added;
+      ASSERT_TRUE(flat->addHosts(addresses, weights, regions, zone_names, sub_zones, {}, flat_added,
+                                 priority));
+      ASSERT_TRUE(persistent->addHosts(addresses, weights, regions, zone_names, sub_zones, {},
+                                       persistent_added, priority));
+      ASSERT_EQ(flat_added.size(), persistent_added.size());
+    } else if (op == 1) {
+      std::vector<Upstream::HostSharedPtr> flat_removed, persistent_removed;
+      const size_t count = 1 + rng() % 3;
+      for (size_t i = 0; i < count; ++i) {
+        const std::string target = address(rng() % 60);
+        flat_removed.push_back(flat->findHostByAddress(target));
+        persistent_removed.push_back(persistent->findHostByAddress(target));
+      }
+      ASSERT_EQ(flat->removeHosts(flat_removed), persistent->removeHosts(persistent_removed));
+    } else {
+      const std::string target = address(rng() % 60);
+      const auto health = health_states[rng() % health_states.size()];
+      auto flat_host = flat->findHostByAddress(target);
+      auto persistent_host = persistent->findHostByAddress(target);
+      ASSERT_EQ(flat_host == nullptr, persistent_host == nullptr);
+      if (flat_host != nullptr) {
+        ASSERT_TRUE(flat->updateHostHealth(flat_host, health));
+        ASSERT_TRUE(persistent->updateHostHealth(persistent_host, health));
+      }
+    }
+
+    const auto& flat_sets = flat->prioritySet().hostSetsPerPriority();
+    const auto& persistent_sets = persistent->prioritySet().hostSetsPerPriority();
+    ASSERT_EQ(flat_sets.size(), persistent_sets.size());
+    for (size_t p = 0; p < flat_sets.size(); ++p) {
+      SCOPED_TRACE(absl::StrCat("step ", step, " priority ", p));
+      expectSamePartitions(*flat_sets[p], *persistent_sets[p]);
+    }
+    ASSERT_EQ(flat_updates, persistent_updates) << "step " << step;
+  }
 }
 
 } // namespace

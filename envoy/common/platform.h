@@ -12,6 +12,9 @@
 
 #ifdef _MSC_VER
 
+#include <sdkddkver.h>
+#define _WIN32_WINNT _WIN32_WINNT_WIN10
+#define NTDDI_VERSION NTDDI_WIN10_FE
 #include <windows.h>
 #include <winsock2.h>
 
@@ -70,10 +73,19 @@ typedef DWORD signal_t;            // NOLINT(modernize-use-using)
 typedef unsigned int sa_family_t;
 
 // Posix structure for scatter/gather I/O, not present on Windows.
+// QUICHE (`quiche_iovec_impl.h`) and gRPC (`gsec.h`) also define an
+// identically-laid-out `struct iovec` on Windows, each guarded by a different
+// sentinel. Honor and set all of them so that whichever header is included
+// first wins and the others become no-ops regardless of include order.
+#if !defined(_IOVEC_DEFINED_) && !defined(_STRUCT_IOVEC) && !defined(__DEFINED_struct_iovec)
+#define _IOVEC_DEFINED_
+#define _STRUCT_IOVEC
+#define __DEFINED_struct_iovec
 struct iovec {
   void* iov_base;
   size_t iov_len;
 };
+#endif
 
 // Posix structure for describing messages sent by 'sendmsg` and received by
 // 'recvmsg'
@@ -150,6 +162,7 @@ struct msghdr {
 #define SOCKET_ERROR_ADDR_IN_USE WSAEADDRINUSE
 #define SOCKET_ERROR_BADF WSAEBADF
 #define SOCKET_ERROR_CONNRESET WSAECONNRESET
+#define SOCKET_ERROR_CONNABORTED WSAECONNABORTED
 #define SOCKET_ERROR_NETUNREACH WSAENETUNREACH
 #define SOCKET_ERROR_NOBUFS ENOBUFS
 
@@ -269,6 +282,7 @@ typedef int signal_t;           // NOLINT(modernize-use-using)
 #define SOCKET_ERROR_ADDR_IN_USE EADDRINUSE
 #define SOCKET_ERROR_BADF EBADF
 #define SOCKET_ERROR_CONNRESET ECONNRESET
+#define SOCKET_ERROR_CONNABORTED ECONNABORTED
 #define SOCKET_ERROR_NETUNREACH ENETUNREACH
 #define SOCKET_ERROR_NOBUFS ENOBUFS
 

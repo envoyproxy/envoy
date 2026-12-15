@@ -1,26 +1,52 @@
 #include "source/server/hot_restarting_child.h"
 
+#include <chrono>
+
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/utility.h"
 #include "source/common/network/utility.h"
+#include "source/common/runtime/runtime_features.h"
 
 namespace Envoy {
 namespace Server {
 
 using HotRestartMessage = envoy::HotRestartMessage;
 
+std::string HotRestartingChild::UdpForwardingContext::key(absl::string_view network_namespace,
+                                                          absl::string_view address) {
+  return absl::StrCat(network_namespace, "|", address);
+}
+
 void HotRestartingChild::UdpForwardingContext::registerListener(
     Network::Address::InstanceConstSharedPtr address,
     std::shared_ptr<Network::UdpListenerConfig> listener_config) {
+  // TODO(filipcacky): A listener replaced by a non-filter-chain-only LDS update isn't registered,
+  // as the old entry keeps its address. It can't replace the entry here, as addSocketFactory()
+  // registers before update failures and warming. Maybe register when it is added to the workers
+  // instead.
   const bool inserted =
-      listener_map_.try_emplace(address->asString(), ForwardEntry{address, listener_config}).second;
+      listener_map_
+          .try_emplace(key(address->networkNamespace().value_or(""), address->asString()),
+                       WeakForwardEntry{address, listener_config})
+          .second;
   ASSERT(inserted, "Two udp listeners on the same address shouldn't be possible");
 }
 
-absl::optional<HotRestartingChild::UdpForwardingContext::ForwardEntry>
+HotRestartingChild::UdpForwardingContext::ListenerMap::iterator
+HotRestartingChild::UdpForwardingContext::findListener(const std::string& map_key) {
+  auto it = listener_map_.find(map_key);
+  if (it != listener_map_.end() && it->second.second.expired()) {
+    listener_map_.erase(it);
+    return listener_map_.end();
+  }
+  return it;
+}
+
+std::optional<HotRestartingChild::UdpForwardingContext::ForwardEntry>
 HotRestartingChild::UdpForwardingContext::getListenerForDestination(
     const Network::Address::Instance& address) {
-  auto it = listener_map_.find(address.asString());
+  const std::string ns = address.networkNamespace().value_or("");
+  auto it = findListener(key(ns, address.asString()));
   if (it == listener_map_.end()) {
     // If no listener on the specific address was found, check for a default route.
     // If the address is IPv6, check default route IPv6 only, otherwise check default
@@ -28,11 +54,11 @@ HotRestartingChild::UdpForwardingContext::getListenerForDestination(
     // packet.
     uint32_t port = address.ip()->port();
     if (address.ip()->version() == Network::Address::IpVersion::v6) {
-      it = listener_map_.find(absl::StrCat("[::]:", port));
+      it = findListener(key(ns, absl::StrCat("[::]:", port)));
     } else {
-      it = listener_map_.find(absl::StrCat("0.0.0.0:", port));
+      it = findListener(key(ns, absl::StrCat("0.0.0.0:", port)));
       if (it == listener_map_.end()) {
-        it = listener_map_.find(absl::StrCat("[::]:", port));
+        it = findListener(key(ns, absl::StrCat("[::]:", port)));
         if (it != listener_map_.end() && it->second.first->ip()->ipv6()->v6only()) {
           // If there is a default IPv6 route but it's set v6only, don't use it.
           it = listener_map_.end();
@@ -41,9 +67,9 @@ HotRestartingChild::UdpForwardingContext::getListenerForDestination(
     }
   }
   if (it == listener_map_.end()) {
-    return absl::nullopt;
+    return std::nullopt;
   }
-  return it->second;
+  return ForwardEntry{it->second.first, it->second.second.lock()};
 }
 
 // If restart_epoch is 0 there is no parent, so it's effectively already
@@ -54,7 +80,7 @@ HotRestartingChild::HotRestartingChild(int base_id, int restart_epoch,
     : HotRestartingBase(base_id), restart_epoch_(restart_epoch),
       parent_terminated_(restart_epoch == 0), parent_drained_(restart_epoch == 0),
       skip_hot_restart_on_no_parent_(skip_hot_restart_on_no_parent),
-      skip_parent_stats_(skip_parent_stats) {
+      skip_parent_stats_(skip_parent_stats), parent_stop_accepting_requested_(restart_epoch == 0) {
   main_rpc_stream_.initDomainSocketAddress(&parent_address_);
   std::string socket_path_udp = socket_path + "_udp";
   udp_forwarding_rpc_stream_.initDomainSocketAddress(&parent_address_udp_forwarding_);
@@ -82,6 +108,7 @@ bool HotRestartingChild::abortDueToFailedParentConnection() {
 }
 
 void HotRestartingChild::initialize(Event::Dispatcher& dispatcher) {
+  time_source_ = &dispatcher.timeSource();
   if (abortDueToFailedParentConnection()) {
     ENVOY_LOG(warn, "hot restart sendmsg() connection refused, falling back to regular restart");
     absl::MutexLock lock(registry_mu_);
@@ -99,15 +126,19 @@ void HotRestartingChild::initialize(Event::Dispatcher& dispatcher) {
 
 void HotRestartingChild::shutdown() { socket_event_udp_forwarding_.reset(); }
 
-void HotRestartingChild::onForwardedUdpPacket(uint32_t worker_index, Network::UdpRecvData&& data) {
-  auto addr_and_listener =
-      udp_forwarding_context_.getListenerForDestination(*data.addresses_.local_);
+void HotRestartingChild::onForwardedUdpPacket(uint32_t worker_index,
+                                              const Network::Address::Instance& listener_address,
+                                              Network::UdpRecvData&& data) {
+  auto addr_and_listener = udp_forwarding_context_.getListenerForDestination(listener_address);
   if (addr_and_listener.has_value()) {
     auto [addr, listener_config] = *addr_and_listener;
     // We send to the worker index from the parent instance.
     // In the case that the number of workers changes between instances,
     // or the quic connection id generator changes how it selects worker
-    // ids, the hot restart packet transfer will fail.
+    // ids, packets may reach a different worker than the one this instance
+    // would have picked. A parent index this instance does not have (the
+    // parent ran more workers) is mapped by the router onto index % concurrency
+    // rather than read past its workers.
     //
     // One option would be to dispatch an onData call to have the receiving
     // worker forward the packet if the calculated destination differs from
@@ -127,7 +158,7 @@ void HotRestartingChild::onForwardedUdpPacket(uint32_t worker_index, Network::Ud
 int HotRestartingChild::duplicateParentListenSocket(const std::string& address,
                                                     uint32_t worker_index,
                                                     absl::string_view network_namespace) {
-  if (parent_terminated_) {
+  if (parent_terminated_ || parent_unresponsive_) {
     return -1;
   }
 
@@ -136,10 +167,12 @@ int HotRestartingChild::duplicateParentListenSocket(const std::string& address,
   wrapped_request.mutable_request()->mutable_pass_listen_socket()->set_worker_index(worker_index);
   wrapped_request.mutable_request()->mutable_pass_listen_socket()->set_network_namespace(
       network_namespace);
-  main_rpc_stream_.sendHotRestartMessage(parent_address_, wrapped_request);
+  if (!main_rpc_stream_.sendHotRestartMessage(parent_address_, wrapped_request)) {
+    onParentUnreachable("the listen socket request could not be sent");
+    return -1;
+  }
 
-  std::unique_ptr<HotRestartMessage> wrapped_reply =
-      main_rpc_stream_.receiveHotRestartMessage(RpcStream::Blocking::Yes);
+  std::unique_ptr<HotRestartMessage> wrapped_reply = waitForParentReply();
   if (!main_rpc_stream_.replyIsExpectedType(wrapped_reply.get(),
                                             HotRestartMessage::Reply::kPassListenSocket)) {
     return -1;
@@ -147,17 +180,93 @@ int HotRestartingChild::duplicateParentListenSocket(const std::string& address,
   return wrapped_reply->reply().pass_listen_socket().fd();
 }
 
+std::unique_ptr<HotRestartMessage> HotRestartingChild::waitForParentReply() {
+  // A monotonic clock, so that a step of the wall clock cannot move the deadline.
+  ASSERT(time_source_ != nullptr);
+  const MonotonicTime start = time_source_->monotonicTime();
+  auto next_probe = start + parent_probe_interval_;
+  while (true) {
+    // Returns after RECEIVE_TIMEOUT_SLICE without data, so the loop below runs regularly.
+    std::unique_ptr<HotRestartMessage> reply =
+        main_rpc_stream_.receiveHotRestartMessage(RpcStream::Blocking::Yes);
+    if (reply != nullptr) {
+      return reply;
+    }
+    // Keep the parent's UDP forwarding flowing while we wait, so the parent never stalls on us.
+    const absl::Status status = onSocketEventUdpForwarding();
+    if (!status.ok()) {
+      ENVOY_LOG_PERIODIC(error, std::chrono::seconds(5),
+                         "error servicing forwarded udp packets while waiting for the hot restart "
+                         "parent: {}",
+                         status.message());
+    }
+    const MonotonicTime now = time_source_->monotonicTime();
+    if (now - start >= parent_reply_timeout_) {
+      onParentUnreachable(fmt::format("no reply within {}ms", parent_reply_timeout_.count()));
+      return nullptr;
+    }
+    if (now >= next_probe) {
+      // The parent ignores this request; sending it only tells us whether its socket still
+      // exists. It cannot block us for longer than the stream's send timeout.
+      HotRestartMessage probe;
+      probe.mutable_request()->mutable_test_connection();
+      switch (main_rpc_stream_.trySendHotRestartMessage(parent_address_, probe)) {
+      case RpcStream::SendResult::Sent:
+        next_probe = now + parent_probe_interval_;
+        break;
+      case RpcStream::SendResult::ConnectionRefused:
+        onParentGone("its socket refused a liveness probe while a reply was pending");
+        return nullptr;
+      case RpcStream::SendResult::TimedOut:
+        onParentUnreachable("its socket is full and not being drained while a reply is pending");
+        return nullptr;
+      }
+    }
+  }
+}
+
+void HotRestartingChild::onParentUnreachable(absl::string_view reason) {
+  if (parent_unresponsive_) {
+    return;
+  }
+  parent_unresponsive_ = true;
+  ENVOY_LOG(error,
+            "hot restart parent is unresponsive ({}); continuing without it: parent stats will not "
+            "be merged and new listeners will bind their own sockets. The parent will still be "
+            "asked to terminate at the end of the drain period.",
+            reason);
+}
+
+void HotRestartingChild::onParentGone(absl::string_view reason) {
+  ENVOY_LOG(error, "hot restart parent is gone ({}); completing the drain from it", reason);
+  onParentUnreachable(reason);
+  if (parent_terminated_) {
+    return;
+  }
+  allDrainsImplicitlyComplete();
+  parent_terminated_ = true;
+  if (stat_merger_ != nullptr) {
+    stat_merger_->retainParentGaugeValue(hot_restart_generation_stat_name_);
+    stat_merger_.reset();
+  }
+}
+
 std::unique_ptr<HotRestartMessage> HotRestartingChild::getParentStats() {
-  if (parent_terminated_ || skip_parent_stats_) {
+  if (parent_terminated_ || parent_unresponsive_ || skip_parent_stats_) {
     return nullptr;
   }
 
   HotRestartMessage wrapped_request;
   wrapped_request.mutable_request()->mutable_stats();
-  main_rpc_stream_.sendHotRestartMessage(parent_address_, wrapped_request);
+  if (!main_rpc_stream_.sendHotRestartMessage(parent_address_, wrapped_request)) {
+    onParentUnreachable("the stats request could not be sent");
+    return nullptr;
+  }
 
-  std::unique_ptr<HotRestartMessage> wrapped_reply =
-      main_rpc_stream_.receiveHotRestartMessage(RpcStream::Blocking::Yes);
+  std::unique_ptr<HotRestartMessage> wrapped_reply = waitForParentReply();
+  if (wrapped_reply == nullptr) {
+    return nullptr;
+  }
   RELEASE_ASSERT(
       main_rpc_stream_.replyIsExpectedType(wrapped_reply.get(), HotRestartMessage::Reply::kStats),
       "Hot restart parent did not respond as expected to get stats request.");
@@ -165,13 +274,18 @@ std::unique_ptr<HotRestartMessage> HotRestartingChild::getParentStats() {
 }
 
 void HotRestartingChild::drainParentListeners() {
-  if (parent_terminated_) {
-    return;
+  if (!parent_terminated_) {
+    // No reply expected. A parent that is gone or wedged has nothing to drain for us.
+    HotRestartMessage wrapped_request;
+    wrapped_request.mutable_request()->mutable_drain_listeners();
+    main_rpc_stream_.sendHotRestartMessage(parent_address_, wrapped_request,
+                                           /*allow_failure=*/true);
   }
-  // No reply expected.
-  HotRestartMessage wrapped_request;
-  wrapped_request.mutable_request()->mutable_drain_listeners();
-  main_rpc_stream_.sendHotRestartMessage(parent_address_, wrapped_request);
+
+  // Latch that the drain-listeners request was sent. The parent stops its listeners synchronously
+  // when it processes the RPC, but delivery is asynchronous, so callers that must not race the
+  // parent's accept queue should wait briefly after this flips before dialing (see reverse_tunnel).
+  parent_stop_accepting_requested_.store(true);
 }
 
 void HotRestartingChild::registerUdpForwardingListener(
@@ -201,18 +315,23 @@ void HotRestartingChild::allDrainsImplicitlyComplete() {
   parent_drained_ = true;
 }
 
-absl::optional<HotRestart::AdminShutdownResponse>
+std::optional<HotRestart::AdminShutdownResponse>
 HotRestartingChild::sendParentAdminShutdownRequest() {
-  if (parent_terminated_) {
-    return absl::nullopt;
+  if (parent_terminated_ || parent_unresponsive_) {
+    return std::nullopt;
   }
 
   HotRestartMessage wrapped_request;
   wrapped_request.mutable_request()->mutable_shutdown_admin();
-  main_rpc_stream_.sendHotRestartMessage(parent_address_, wrapped_request);
+  if (!main_rpc_stream_.sendHotRestartMessage(parent_address_, wrapped_request)) {
+    onParentUnreachable("the admin shutdown request could not be sent");
+    return std::nullopt;
+  }
 
-  std::unique_ptr<HotRestartMessage> wrapped_reply =
-      main_rpc_stream_.receiveHotRestartMessage(RpcStream::Blocking::Yes);
+  std::unique_ptr<HotRestartMessage> wrapped_reply = waitForParentReply();
+  if (wrapped_reply == nullptr) {
+    return std::nullopt;
+  }
   RELEASE_ASSERT(main_rpc_stream_.replyIsExpectedType(wrapped_reply.get(),
                                                       HotRestartMessage::Reply::kShutdownAdmin),
                  "Hot restart parent did not respond as expected to ShutdownParentAdmin.");
@@ -230,7 +349,9 @@ void HotRestartingChild::sendParentTerminateRequest() {
 
   HotRestartMessage wrapped_request;
   wrapped_request.mutable_request()->mutable_terminate();
-  main_rpc_stream_.sendHotRestartMessage(parent_address_, wrapped_request);
+  // A parent that is already gone cannot be told, and one that is wedged will not listen.
+  main_rpc_stream_.sendHotRestartMessage(parent_address_, wrapped_request,
+                                         /*allow_failure=*/true);
   parent_terminated_ = true;
 
   // Note that the 'generation' counter needs to retain the contribution from
@@ -265,7 +386,35 @@ void HotRestartingChild::mergeParentStats(Stats::Store& stats_store,
       spans.push_back(Stats::DynamicSpan(span_proto.first(), span_proto.last()));
     }
   }
-  stat_merger_->mergeStats(stats_proto.counter_deltas(), stats_proto.gauges(), dynamics);
+
+  // Convert the protobuf tag metadata into the store-neutral structure StatMerger consumes, so the
+  // programmatic tags the parent recorded are re-applied to the merged stats. Gated by a runtime
+  // flag so the prior name-derived behavior can be restored; when disabled the maps stay empty and
+  // StatMerger falls back to deriving tags from the name.
+  const auto convert_tags =
+      [](const Protobuf::Map<std::string, HotRestartMessage::Reply::Stats::MetricTags>&
+             proto_tags) {
+        Stats::StatMerger::TagsMap tags_map;
+        tags_map.reserve(proto_tags.size());
+        for (const auto& iter : proto_tags) {
+          Stats::StatMerger::ParentTags& parent_tags = tags_map[iter.first];
+          parent_tags.base_name_ = iter.second.base_name();
+          parent_tags.tags_.reserve(iter.second.tags_size());
+          for (const auto& tag : iter.second.tags()) {
+            parent_tags.tags_.emplace_back(tag.name(), tag.value());
+          }
+        }
+        return tags_map;
+      };
+  Stats::StatMerger::TagsMap counter_tags;
+  Stats::StatMerger::TagsMap gauge_tags;
+  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.hot_restart_propagate_stat_tags")) {
+    counter_tags = convert_tags(stats_proto.counter_tags());
+    gauge_tags = convert_tags(stats_proto.gauge_tags());
+  }
+
+  stat_merger_->mergeStats(stats_proto.counter_deltas(), stats_proto.gauges(), dynamics,
+                           counter_tags, gauge_tags);
 }
 
 absl::Status HotRestartingChild::onSocketEventUdpForwarding() {
@@ -294,7 +443,17 @@ absl::Status HotRestartingChild::onSocketEventUdpForwarding() {
       packet.receive_time_ =
           MonotonicTime(std::chrono::microseconds{req.receive_time_epoch_microseconds()});
       packet.buffer_ = std::make_unique<Buffer::OwnedImpl>(req.payload());
-      onForwardedUdpPacket(req.worker_index(), std::move(packet));
+      // Parents that predate the listener address fields only send the packet's destination.
+      Network::Address::InstanceConstSharedPtr listener_address = packet.addresses_.local_;
+      if (!req.listener_addr().empty()) {
+        auto listener_or_error = Network::Utility::resolveUrl(req.listener_addr());
+        RETURN_IF_NOT_OK(listener_or_error.status());
+        listener_address = *listener_or_error;
+        if (!req.network_namespace().empty() && listener_address->ip() != nullptr) {
+          listener_address = listener_address->withNetworkNamespace(req.network_namespace());
+        }
+      }
+      onForwardedUdpPacket(req.worker_index(), *listener_address, std::move(packet));
       break;
     }
     default: {

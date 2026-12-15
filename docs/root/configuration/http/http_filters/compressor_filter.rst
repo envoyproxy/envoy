@@ -19,6 +19,12 @@ determine whether or not the content should be compressed. The content is
 compressed and then sent to the client with the appropriate headers, if
 response and request allow.
 
+When an otherwise compressible request or response has no ``content-length``
+header, the filter delays compression until it receives nonempty body data. Headers are held until that data
+arrives or the stream ends. If the stream ends without body data, including when
+it ends with trailers, the filter leaves the body uncompressed and does not add a
+``content-encoding`` header.
+
 Currently the filter supports :ref:`gzip <envoy_v3_api_msg_extensions.compression.gzip.compressor.v3.Gzip>`,
 :ref:`brotli <envoy_v3_api_msg_extensions.compression.brotli.compressor.v3.Brotli>`
 and :ref:`zstd <envoy_v3_api_msg_extensions.compression.zstd.compressor.v3.Zstd>`
@@ -26,12 +32,12 @@ compression only. Other compression libraries can be supported as extensions.
 
 An example configuration of the filter may look like the following:
 
-.. literalinclude:: _include/compressor-filter.yaml
-    :language: yaml
-    :linenos:
-    :lineno-start: 37
-    :lines: 37-60
-    :caption: :download:`compressor-filter.yaml <_include/compressor-filter.yaml>`
+.. yamlinclude:: _include/compressor-filter.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
 
 By *default* request compression is disabled, but when enabled it will be *skipped* if:
 
@@ -82,6 +88,8 @@ By *default* response compression is enabled, but it will be *skipped* when:
 - Response size is smaller than 30 bytes (only applicable when ``transfer-encoding``
   is not chunked).
 - A response code is on the list of uncompressible response codes, which is empty by default.
+- A response contains an ``ETag`` header and ``disable_on_etag_header`` is enabled (see
+  :ref:`ETag handling <config_http_filters_compressor_etag>`).
 
 Please note that in case the filter is configured to use a compression library extension
 other than gzip it looks for content encoding in the ``accept-encoding`` header provided by
@@ -93,6 +101,7 @@ When response compression is *applied*:
 - Response headers contain ``transfer-encoding: chunked``, and
   ``content-encoding`` with the compression scheme used (e.g., ``gzip``).
 - The ``vary: accept-encoding`` header is inserted on every response.
+- The ``ETag`` header is handled as described in :ref:`ETag handling <config_http_filters_compressor_etag>`.
 
 Also the ``vary: accept-encoding`` header may be inserted even if compression is **not**
 applied due to incompatible ``accept-encoding`` header in a request. This happens
@@ -106,6 +115,47 @@ When request compression is *applied*:
 - ``content-length`` is removed from request headers.
 - ``content-encoding`` with the compression scheme used (e.g., ``gzip``) is added to
   request headers.
+
+.. _config_http_filters_compressor_etag:
+
+ETag handling
+-------------
+
+When a response has an ``ETag`` header, the filter's behavior depends on
+``response_direction_config``:
+
+- **When both ``disable_on_etag_header`` and ``weaken_etag_on_compress`` are ``true``** —
+  ``weaken_etag_on_compress`` takes precedence. Compression is applied and the strong
+  ``ETag`` is weakened.
+
+- **``disable_on_etag_header: true``** (and ``weaken_etag_on_compress`` is ``false``) —
+  Compression is *skipped* for responses that contain an ``ETag``. The response is sent
+  unchanged (including the original ``ETag``). This avoids changing the entity tag when
+  the body would be modified by compression.
+
+- **``disable_on_etag_header: false``** (default) — Compression is allowed. When compression
+  is applied:
+
+  - **``weaken_etag_on_compress: false``** (default) — Weak ``ETag`` values (RFC 7232: ``W/`` prefix,
+    case-insensitive ``W``) are preserved. Any other value is treated as strong and is *removed*
+    from the response when compressing, since it would no longer match the compressed body.
+
+  - **``weaken_etag_on_compress: true``** — Weak ``ETag`` values are preserved. Strong
+    ``ETag`` values are *weakened* by prepending ``W/`` to the value (e.g. ``"abc123"``
+    becomes ``W/"abc123"``) instead of being removed. This allows caches and conditional
+    requests to keep working while indicating that the representation was modified by
+    compression. This behavior matches common practice in other proxies (e.g. Varnish).
+
+To weaken strong ETags when compressing instead of removing them, set
+``weaken_etag_on_compress`` in ``response_direction_config``:
+
+.. yamlinclude:: _include/compressor-filter-weaken-etag.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.compressor]
+       typed_config.response_direction_config
 
 Compression Status Header
 -------------------------
@@ -128,7 +178,8 @@ Possible status values:
    - Additional Parameter: ``OriginalLength=<value>``, where ``<value>`` is the original value of the ``Content-Length`` header before compression.
 - ``ContentLengthTooSmall``: Compression was skipped because the content length is below the configured minimum threshold.
 - ``ContentTypeNotAllowed``: Compression was skipped because the response ``Content-Type`` is not in the allowed list.
-- ``EtagNotAllowed``: Compression was skipped because the response contains an ``ETag`` header and the ``disable_on_etag_header`` option is enabled.
+- ``EtagNotAllowed``: Compression was skipped because the response contains an ``ETag``
+  header and ``disable_on_etag_header`` is enabled (see :ref:`ETag handling <config_http_filters_compressor_etag>`).
 - ``StatusCodeNotAllowed``: Compression was skipped because the response status code is in the list of uncompressible status codes.
 
 Behavior Notes:
@@ -142,33 +193,25 @@ Per-Route Configuration
 Response compression can be enabled and disabled on individual virtual hosts and routes.
 For example, to disable response compression for a particular virtual host, but enable response compression for its ``/static`` route:
 
-.. literalinclude:: _include/compressor-filter.yaml
-    :language: yaml
-    :linenos:
-    :lineno-start: 14
-    :lines: 14-36
-    :caption: :download:`compressor-filter.yaml <_include/compressor-filter.yaml>`
+.. yamlinclude:: _include/compressor-filter.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config
 
 Additionally, the compressor library can be overridden on a per-route basis. This allows
 different routes to use different compression algorithms (e.g., gzip, brotli, zstd) while
 maintaining the same filter configuration. For example, to use brotli compression for a
 specific route while using gzip as the default:
 
-.. code-block:: yaml
-
-  routes:
-  - match:
-      prefix: "/api"
-    route:
-      cluster: service
-    typed_per_filter_config:
-      envoy.filters.http.compressor:
-        "@type": type.googleapis.com/envoy.extensions.filters.http.compressor.v3.CompressorPerRoute
-        overrides:
-          compressor_library:
-            name: brotli
-            typed_config:
-              "@type": type.googleapis.com/envoy.extensions.compression.brotli.compressor.v3.Brotli
+.. yamlinclude:: _include/compressor-filter-per-route-library.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0]
 
 Using different compressors for requests and responses
 --------------------------------------------------------
@@ -176,11 +219,25 @@ Using different compressors for requests and responses
 If different compression libraries are desired for requests and responses, it is possible to install
 multiple compressor filters enabled only for requests or responses. For instance:
 
-.. literalinclude:: _include/compressor-filter-request-response.yaml
-    :language: yaml
-    :linenos:
-    :lines: 25-64
-    :caption: :download:`compressor-filter-request-response.yaml <_include/compressor-filter-request-response.yaml>`
+.. yamlinclude:: _include/compressor-filter-request-response.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
+
+Upstream HTTP Filter Support
+----------------------------
+
+The compressor filter can also be configured as an upstream HTTP filter.
+This is useful, for example, to compress requests before they are sent to the upstream service.
+
+An example configuration of the filter as an upstream HTTP filter for OTLP request compression may look like the following:
+
+.. yamlinclude:: /_configs/repo/envoy-otel-http.yaml
+    :path:
+       static_resources.clusters[name=otel_collector]
+       typed_extension_protocol_options
 
 .. _compressor-statistics:
 
@@ -214,7 +271,8 @@ specific to responses only:
   header_compressor_overshadowed, Counter, Number of requests skipped by this filter instance because they were handled by another filter in the same filter chain.
   header_wildcard, Counter, Number of requests sent with ``\*`` set as the ``accept-encoding``.
   header_not_valid, Counter, Number of requests sent with a not valid ``accept-encoding`` header (aka ``q=0`` or an unsupported encoding type).
-  not_compressed_etag, Counter, Number of requests that were not compressed due to the etag header. ``disable_on_etag_header`` must be turned on for this to happen.
+  not_compressed_etag, Counter, Number of responses that were not compressed because they
+  contained an ``ETag`` header and ``disable_on_etag_header`` is enabled.
 
 .. attention::
 

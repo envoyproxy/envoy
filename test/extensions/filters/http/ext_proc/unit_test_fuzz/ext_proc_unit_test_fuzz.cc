@@ -1,3 +1,6 @@
+// Changing the default behavior of ext_proc is generally not allowed. While you may add tests, you
+// generally should not change or remove existing tests.
+
 #include "source/extensions/filters/http/ext_proc/ext_proc.h"
 
 #include "test/extensions/filters/http/common/fuzz/http_filter_fuzzer.h"
@@ -33,11 +36,9 @@ public:
     ON_CALL(decoder_callbacks_, bufferLimit()).WillByDefault(Return(1024));
     ON_CALL(encoder_callbacks_, bufferLimit()).WillByDefault(Return(1024));
     ON_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, _))
-        .WillByDefault(
-            Invoke([&](Buffer::Instance& data, bool) -> void { data.drain(data.length()); }));
+        .WillByDefault([&](Buffer::Instance& data, bool) -> void { data.drain(data.length()); });
     ON_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, _))
-        .WillByDefault(
-            Invoke([&](Buffer::Instance& data, bool) -> void { data.drain(data.length()); }));
+        .WillByDefault([&](Buffer::Instance& data, bool) -> void { data.drain(data.length()); });
   }
 
   NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks_;
@@ -98,9 +99,14 @@ DEFINE_PROTO_FUZZER(
     auto builder_ptr = Envoy::Extensions::Filters::Common::Expr::createBuilder({});
     auto builder = std::make_shared<Envoy::Extensions::Filters::Common::Expr::BuilderInstance>(
         std::move(builder_ptr));
+    absl::Status creation_status = absl::OkStatus();
     config = std::make_shared<ExternalProcessing::FilterConfig>(
         proto_config, std::chrono::milliseconds(200), 200, *stats_store.rootScope(), "", false,
-        builder, mocks.factory_context_);
+        builder, mocks.factory_context_, creation_status);
+    if (!creation_status.ok()) {
+      ENVOY_LOG_MISC(debug, "Error creating ext_proc filter config: {}", creation_status.message());
+      return;
+    }
   } catch (const EnvoyException& e) {
     ENVOY_LOG_MISC(debug, "EnvoyException during ext_proc filter config validation: {}", e.what());
     return;
@@ -113,24 +119,23 @@ DEFINE_PROTO_FUZZER(
   filter->setEncoderFilterCallbacks(mocks.encoder_callbacks_);
 
   EXPECT_CALL(*client, start(_, _, _, _))
-      .WillRepeatedly(Invoke([&](ExternalProcessing::ExternalProcessorCallbacks&,
-                                 const Grpc::GrpcServiceConfigWithHashKey&,
-                                 const Envoy::Http::AsyncClient::StreamOptions&,
-                                 Envoy::Http::StreamFilterSidestreamWatermarkCallbacks&)
-                                 -> ExternalProcessing::ExternalProcessorStreamPtr {
+      .WillRepeatedly([&](ExternalProcessing::ExternalProcessorCallbacks&,
+                          const Grpc::GrpcServiceConfigWithHashKey&,
+                          const Envoy::Http::AsyncClient::StreamOptions&,
+                          Envoy::Http::StreamFilterSidestreamWatermarkCallbacks&)
+                          -> ExternalProcessing::ExternalProcessorStreamPtr {
         auto stream = std::make_unique<ExternalProcessing::MockStream>();
         EXPECT_CALL(*stream, send(_, _))
-            .WillRepeatedly(Invoke([&](envoy::service::ext_proc::v3::ProcessingRequest&&,
-                                       bool) -> void {
+            .WillRepeatedly([&](envoy::service::ext_proc::v3::ProcessingRequest&&, bool) -> void {
               auto response = std::make_unique<envoy::service::ext_proc::v3::ProcessingResponse>(
                   input.response());
               filter->onReceiveMessage(std::move(response));
-            }));
+            });
         EXPECT_CALL(*stream, streamInfo())
             .WillRepeatedly(ReturnRef(mocks.async_client_stream_info_));
         EXPECT_CALL(*stream, close()).WillRepeatedly(Return(false));
         return stream;
-      }));
+      });
 
   Envoy::Extensions::HttpFilters::HttpFilterFuzzer fuzzer;
   fuzzer.runData(static_cast<Envoy::Http::StreamDecoderFilter*>(filter.get()), input.request());

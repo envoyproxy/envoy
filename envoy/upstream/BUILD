@@ -30,6 +30,8 @@ envoy_cc_library(
         "//envoy/server:admin_interface",
         "//envoy/server:options_interface",
         "//envoy/singleton:manager_interface",
+        "//envoy/stats:stats_interface",
+        "//envoy/stats:store_interface",
         "//envoy/tcp:conn_pool_interface",
         "//envoy/thread_local:thread_local_interface",
         "@abseil-cpp//absl/container:node_hash_map",
@@ -63,6 +65,16 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
+    name = "admin_endpoint_provider_interface",
+    hdrs = ["admin_endpoint_provider.h"],
+    deps = [
+        "//envoy/common:pure_lib",
+        "//envoy/network:address_interface",
+        "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_cc_library(
     name = "host_description_interface",
     hdrs = ["host_description.h"],
     deps = [
@@ -84,6 +96,7 @@ envoy_cc_library(
     deps = [
         ":upstream_interface",
         "//envoy/router:router_interface",
+        "//envoy/server:upstream_factory_context_interface",
         "//envoy/upstream:types_interface",
         "@envoy_api//envoy/config/cluster/v3:pkg_cc_proto",
     ],
@@ -111,7 +124,6 @@ envoy_cc_library(
     hdrs = ["outlier_detection.h"],
     deps = [
         "//envoy/common:time_interface",
-        "@abseil-cpp//absl/types:optional",
         "@envoy_api//envoy/data/cluster/v3:pkg_cc_proto",
     ],
 )
@@ -124,6 +136,7 @@ envoy_cc_library(
         "//envoy/stream_info:stream_info_interface",
         "//envoy/upstream:types_interface",
         "//envoy/upstream:upstream_interface",
+        "@abseil-cpp//absl/status:statusor",
     ],
 )
 
@@ -171,7 +184,7 @@ envoy_cc_library(
         "//envoy/ssl:context_interface",
         "//envoy/ssl:context_manager_interface",
         "//envoy/upstream:types_interface",
-        "@abseil-cpp//absl/types:optional",
+        "@abseil-cpp//absl/functional:function_ref",
         "@envoy_api//envoy/config/cluster/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
     ],
@@ -196,6 +209,7 @@ envoy_cc_library(
         "//envoy/ssl:context_interface",
         "//envoy/ssl:context_manager_interface",
         "@envoy_api//envoy/config/cluster/v3:pkg_cc_proto",
+        "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
     ],
 )
 

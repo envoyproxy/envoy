@@ -6,7 +6,6 @@
 #include "source/extensions/filters/listener/local_ratelimit/local_ratelimit.h"
 
 #include "test/mocks/network/mocks.h"
-#include "test/mocks/stats/mocks.h"
 
 #include "absl/strings/str_format.h"
 #include "gmock/gmock.h"
@@ -155,6 +154,23 @@ runtime_enabled:
   EXPECT_EQ(1, TestUtility::findCounter(
                    stats_store_, "listener_local_ratelimit.local_rate_limit_stats.rate_limited")
                    ->value());
+}
+
+// The stats carry the stat prefix as an explicit tag.
+TEST_F(LocalRateLimitTest, StatsAreTagged) {
+  initialize(R"EOF(
+stat_prefix: local_rate_limit_stats
+token_bucket:
+  max_tokens: 1
+  fill_interval: 1s
+)EOF");
+
+  const Stats::Counter& rate_limited = config_->stats().rate_limited_;
+  EXPECT_EQ("listener_local_ratelimit.local_rate_limit_stats.rate_limited", rate_limited.name());
+  EXPECT_EQ("listener_local_ratelimit.rate_limited", rate_limited.tagExtractedName());
+  ASSERT_EQ(1U, rate_limited.tags().size());
+  EXPECT_EQ("envoy.local_listener_ratelimit_prefix", rate_limited.tags()[0].name_);
+  EXPECT_EQ("local_rate_limit_stats", rate_limited.tags()[0].value_);
 }
 
 } // namespace

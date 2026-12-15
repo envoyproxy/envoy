@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "envoy/access_log/access_log.h"
@@ -22,6 +23,8 @@
 #include "envoy/router/internal_redirect.h"
 #include "envoy/router/path_matcher.h"
 #include "envoy/router/path_rewriter.h"
+#include "envoy/router/retry.h"
+#include "envoy/stats/stats_macros.h"
 #include "envoy/stream_info/stream_info.h"
 #include "envoy/tcp/conn_pool.h"
 #include "envoy/tracing/tracer.h"
@@ -32,15 +35,19 @@
 #include "source/common/protobuf/protobuf.h"
 #include "source/common/protobuf/utility.h"
 
-#include "absl/types/optional.h"
-
 namespace Envoy {
 namespace Formatter {
 class Formatter;
 }
+namespace Server {
+namespace Configuration {
+class ServerFactoryContext;
+} // namespace Configuration
+} // namespace Server
 namespace Upstream {
 class ClusterManager;
 class LoadBalancerContext;
+class ProtocolOptionsConfig;
 class ThreadLocalCluster;
 } // namespace Upstream
 
@@ -96,7 +103,8 @@ public:
    * @return std::string the redirect URL if this DirectResponseEntry is a redirect,
    *         or an empty string otherwise.
    */
-  virtual std::string newUri(const Http::RequestHeaderMap& headers) const PURE;
+  virtual std::string newUri(const Http::RequestHeaderMap& headers,
+                             const StreamInfo::StreamInfo& stream_info) const PURE;
 
   /**
    * Format the response body for direct responses. Users should pass
@@ -175,14 +183,14 @@ public:
   virtual const std::string& maxAge() const PURE;
 
   /**
-   * @return const absl::optional<bool>& Whether access-control-allow-credentials should be true.
+   * @return const std::optional<bool>& Whether access-control-allow-credentials should be true.
    */
-  virtual const absl::optional<bool>& allowCredentials() const PURE;
+  virtual const std::optional<bool>& allowCredentials() const PURE;
 
   /**
-   * @return const absl::optional<bool>& How to handle access-control-request-private-network.
+   * @return const std::optional<bool>& How to handle access-control-request-private-network.
    */
-  virtual const absl::optional<bool>& allowPrivateNetworkAccess() const PURE;
+  virtual const std::optional<bool>& allowPrivateNetworkAccess() const PURE;
 
   /**
    * @return bool Whether CORS is enabled for the route or virtual host.
@@ -198,146 +206,8 @@ public:
    * @return bool whether preflight requests with origin not matching
    * configured allowed origins should be forwarded upstream.
    */
-  virtual const absl::optional<bool>& forwardNotMatchingPreflights() const PURE;
+  virtual const std::optional<bool>& forwardNotMatchingPreflights() const PURE;
 };
-
-/**
- * An interface to be implemented by rate limited reset header parsers.
- */
-class ResetHeaderParser {
-public:
-  virtual ~ResetHeaderParser() = default;
-
-  /**
-   * Iterate over the headers, choose the first one that matches by name, and try to parse its
-   * value.
-   */
-  virtual absl::optional<std::chrono::milliseconds>
-  parseInterval(TimeSource& time_source, const Http::HeaderMap& headers) const PURE;
-};
-
-using ResetHeaderParserSharedPtr = std::shared_ptr<ResetHeaderParser>;
-
-class RetryPolicy;
-using RetryPolicyConstSharedPtr = std::shared_ptr<const RetryPolicy>;
-
-/**
- * Route level retry policy.
- */
-class RetryPolicy {
-public:
-  // clang-format off
-  static constexpr uint32_t RETRY_ON_5XX                                = 0x1;
-  static constexpr uint32_t RETRY_ON_GATEWAY_ERROR                      = 0x2;
-  static constexpr uint32_t RETRY_ON_CONNECT_FAILURE                    = 0x4;
-  static constexpr uint32_t RETRY_ON_RETRIABLE_4XX                      = 0x8;
-  static constexpr uint32_t RETRY_ON_REFUSED_STREAM                     = 0x10;
-  static constexpr uint32_t RETRY_ON_GRPC_CANCELLED                     = 0x20;
-  static constexpr uint32_t RETRY_ON_GRPC_DEADLINE_EXCEEDED             = 0x40;
-  static constexpr uint32_t RETRY_ON_GRPC_RESOURCE_EXHAUSTED            = 0x80;
-  static constexpr uint32_t RETRY_ON_GRPC_UNAVAILABLE                   = 0x100;
-  static constexpr uint32_t RETRY_ON_GRPC_INTERNAL                      = 0x200;
-  static constexpr uint32_t RETRY_ON_RETRIABLE_STATUS_CODES             = 0x400;
-  static constexpr uint32_t RETRY_ON_RESET                              = 0x800;
-  static constexpr uint32_t RETRY_ON_RETRIABLE_HEADERS                  = 0x1000;
-  static constexpr uint32_t RETRY_ON_ENVOY_RATE_LIMITED                 = 0x2000;
-  static constexpr uint32_t RETRY_ON_HTTP3_POST_CONNECT_FAILURE         = 0x4000;
-  static constexpr uint32_t RETRY_ON_RESET_BEFORE_REQUEST               = 0x8000;
-  // clang-format on
-
-  virtual ~RetryPolicy() = default;
-
-  /**
-   * @return std::chrono::milliseconds timeout per retry attempt. 0 is disabled.
-   */
-  virtual std::chrono::milliseconds perTryTimeout() const PURE;
-
-  /**
-   * @return std::chrono::milliseconds the optional per try idle timeout. 0 is disabled.
-   */
-  virtual std::chrono::milliseconds perTryIdleTimeout() const PURE;
-
-  /**
-   * @return uint32_t the number of retries to allow against the route.
-   */
-  virtual uint32_t numRetries() const PURE;
-
-  /**
-   * @return uint32_t a local OR of RETRY_ON values above.
-   */
-  virtual uint32_t retryOn() const PURE;
-
-  /**
-   * Initializes a new set of RetryHostPredicates to be used when retrying with this retry policy.
-   * @return list of RetryHostPredicates to use
-   */
-  virtual std::vector<Upstream::RetryHostPredicateSharedPtr> retryHostPredicates() const PURE;
-
-  /**
-   * Initializes a RetryPriority to be used when retrying with this retry policy.
-   * @return the RetryPriority to use when determining priority load for retries, or nullptr
-   * if none should be used.
-   */
-  virtual Upstream::RetryPrioritySharedPtr retryPriority() const PURE;
-
-  /**
-   * @return the retry options predicates for this policy. Each policy will be applied prior
-   * to retrying a request, allowing for request behavior to be customized.
-   */
-  virtual absl::Span<const Upstream::RetryOptionsPredicateConstSharedPtr>
-  retryOptionsPredicates() const PURE;
-
-  /**
-   * Number of times host selection should be reattempted when selecting a host
-   * for a retry attempt.
-   */
-  virtual uint32_t hostSelectionMaxAttempts() const PURE;
-
-  /**
-   * List of status codes that should trigger a retry when the retriable-status-codes retry
-   * policy is enabled.
-   */
-  virtual const std::vector<uint32_t>& retriableStatusCodes() const PURE;
-
-  /**
-   * @return std::vector<Http::HeaderMatcherSharedPtr>& list of response header matchers that
-   * will be checked when the 'retriable-headers' retry policy is enabled.
-   */
-  virtual const std::vector<Http::HeaderMatcherSharedPtr>& retriableHeaders() const PURE;
-
-  /**
-   * @return std::vector<Http::HeaderMatcherSharedPt>& list of request header
-   * matchers that will be checked before enabling retries.
-   */
-  virtual const std::vector<Http::HeaderMatcherSharedPtr>& retriableRequestHeaders() const PURE;
-
-  /**
-   * @return absl::optional<std::chrono::milliseconds> base retry interval
-   */
-  virtual absl::optional<std::chrono::milliseconds> baseInterval() const PURE;
-
-  /**
-   * @return absl::optional<std::chrono::milliseconds> maximum retry interval
-   */
-  virtual absl::optional<std::chrono::milliseconds> maxInterval() const PURE;
-
-  /**
-   * @return std::vector<Http::ResetHeaderParserSharedPtr>& list of reset header
-   * parsers that will be used to extract a retry back-off interval from response headers.
-   */
-  virtual const std::vector<ResetHeaderParserSharedPtr>& resetHeaders() const PURE;
-
-  /**
-   * @return std::chrono::milliseconds upper limit placed on a retry
-   * back-off interval parsed from response headers.
-   */
-  virtual std::chrono::milliseconds resetMaxInterval() const PURE;
-};
-
-/**
- * RetryStatus whether request should be retried or not.
- */
-enum class RetryStatus { No, NoOverflow, NoRetryLimitExceeded, Yes };
 
 /**
  * InternalRedirectPolicy from the route configuration.
@@ -383,147 +253,24 @@ public:
 };
 
 /**
- * Wraps retry state for an active routed request.
+ * All mirror policy stats. @see stats_macro.h
  */
-class RetryState {
-public:
-  enum class RetryDecision {
-    // Retry the request immediately.
-    RetryImmediately,
-    // Retry the request with timed backoff delay.
-    RetryWithBackoff,
-    // Do not retry.
-    NoRetry,
-  };
+#define ALL_SHADOW_POLICY_STATS(COUNTER)                                                           \
+  COUNTER(rq_cancelled)                                                                            \
+  COUNTER(rq_failure)                                                                              \
+  COUNTER(rq_no_cluster)                                                                           \
+  COUNTER(rq_sampled)                                                                              \
+  COUNTER(rq_started)                                                                              \
+  COUNTER(rq_success)
 
-  enum class Http3Used {
-    Unknown,
-    Yes,
-    No,
-  };
-
-  using DoRetryCallback = std::function<void()>;
-  /**
-   * @param disabled_http3 indicates whether the retry should disable http3 or not.
-   */
-  using DoRetryResetCallback = std::function<void(bool disable_http3)>;
-  /**
-   * @param disable_early_data indicates whether the retry should disable early data or not.
-   */
-  using DoRetryHeaderCallback = std::function<void(bool disable_early_data)>;
-
-  virtual ~RetryState() = default;
-
-  /**
-   * @return true if a policy is in place for the active request that allows retries.
-   */
-  virtual bool enabled() PURE;
-
-  /**
-   * Attempts to parse any matching rate limited reset headers (RFC 7231), either in the form of an
-   * interval directly, or in the form of a unix timestamp relative to the current system time.
-   * @return the interval if parsing was successful.
-   */
-  virtual absl::optional<std::chrono::milliseconds>
-  parseResetInterval(const Http::ResponseHeaderMap& response_headers) const PURE;
-
-  /**
-   * Determine whether a request should be retried based on the response headers.
-   * @param response_headers supplies the response headers.
-   * @param original_request supplies the original request headers.
-   * @param callback supplies the callback that will be invoked when the retry should take place.
-   *                 This is used to add timed backoff, etc. The callback will never be called
-   *                 inline.
-   * @return RetryStatus if a retry should take place. @param callback will be called at some point
-   *         in the future. Otherwise a retry should not take place and the callback will never be
-   *         called. Calling code should proceed with error handling.
-   */
-  virtual RetryStatus shouldRetryHeaders(const Http::ResponseHeaderMap& response_headers,
-                                         const Http::RequestHeaderMap& original_request,
-                                         DoRetryHeaderCallback callback) PURE;
-
-  /**
-   * Determines whether given response headers would be retried by the retry policy, assuming
-   * sufficient retry budget and circuit breaker headroom. This is useful in cases where
-   * the information about whether a response is "good" or not is useful, but a retry should
-   * not be attempted for other reasons.
-   * @param response_headers supplies the response headers.
-   * @param original_request supplies the original request headers.
-   * @param retry_as_early_data output argument to tell the caller if a retry should be sent as
-   *        early data if it is warranted.
-   * @return RetryDecision if a retry would be warranted based on the retry policy and if it would
-   *         be warranted with timed backoff.
-   */
-  virtual RetryDecision wouldRetryFromHeaders(const Http::ResponseHeaderMap& response_headers,
-                                              const Http::RequestHeaderMap& original_request,
-                                              bool& retry_as_early_data) PURE;
-
-  /**
-   * Determine whether a request should be retried after a reset based on the reason for the reset.
-   * @param reset_reason supplies the reset reason.
-   * @param http3_used whether the reset request was sent over http3 as alternate protocol or
-   *                   not. nullopt means it wasn't sent at all before getting reset.
-   * @param callback supplies the callback that will be invoked when the retry should take place.
-   *                 This is used to add timed backoff, etc. The callback will never be called
-   *                 inline.
-   * @param upstream_request_started indicates whether the first byte has been transmitted to the
-   *                                 upstream server.
-   *
-   * @return RetryStatus if a retry should take place. @param callback will be called at some point
-   *         in the future. Otherwise a retry should not take place and the callback will never be
-   *         called. Calling code should proceed with error handling.
-   */
-  virtual RetryStatus shouldRetryReset(Http::StreamResetReason reset_reason, Http3Used http3_used,
-                                       DoRetryResetCallback callback,
-                                       bool upstream_request_started) PURE;
-
-  /**
-   * Determine whether a "hedged" retry should be sent after the per try
-   * timeout expires. This means the original request is not canceled, but a
-   * new one is sent to hedge against the original request taking even longer.
-   * @param callback supplies the callback that will be invoked when the retry should take place.
-   *                 This is used to add timed backoff, etc. The callback will never be called
-   * inline.
-   * @return RetryStatus if a retry should take place. @param callback will be called at some point
-   *         in the future. Otherwise a retry should not take place and the callback will never be
-   *         called. Calling code should proceed with error handling.
-   */
-  virtual RetryStatus shouldHedgeRetryPerTryTimeout(DoRetryCallback callback) PURE;
-
-  /**
-   * Called when a host was attempted but the request failed and is eligible for another retry.
-   * Should be used to update whatever internal state depends on previously attempted hosts.
-   * @param host the previously attempted host.
-   */
-  virtual void onHostAttempted(Upstream::HostDescriptionConstSharedPtr host) PURE;
-
-  /**
-   * Determine whether host selection should be reattempted. Applies to host selection during
-   * retries, and is used to provide configurable host selection for retries.
-   * @param host the host under consideration
-   * @return whether host selection should be reattempted
-   */
-  virtual bool shouldSelectAnotherHost(const Upstream::Host& host) PURE;
-
-  /**
-   * Returns a reference to the PriorityLoad that should be used for the next retry.
-   * @param stream_info request stream information.
-   * @param priority_set current priority set.
-   * @param original_priority_load original priority load.
-   * @param priority_mapping_func see @Upstream::RetryPriority::PriorityMappingFunc.
-   * @return HealthyAndDegradedLoad that should be used to select a priority for the next retry.
-   */
-  virtual const Upstream::HealthyAndDegradedLoad& priorityLoadForRetry(
-      StreamInfo::StreamInfo* stream_info, const Upstream::PrioritySet& priority_set,
-      const Upstream::HealthyAndDegradedLoad& original_priority_load,
-      const Upstream::RetryPriority::PriorityMappingFunc& priority_mapping_func) PURE;
-  /**
-   * return how many times host selection should be reattempted during host selection.
-   */
-  virtual uint32_t hostSelectionMaxAttempts() const PURE;
+/**
+ * Struct definition for all mirror policy stats. @see stats_macro.h
+ */
+struct ShadowPolicyStats {
+  ALL_SHADOW_POLICY_STATS(GENERATE_COUNTER_STRUCT)
 };
 
-using RetryStatePtr = std::unique_ptr<RetryState>;
+using ShadowPolicyStatsSharedPtr = std::shared_ptr<const ShadowPolicyStats>;
 
 /**
  * Per route policy for request shadowing.
@@ -563,7 +310,7 @@ public:
   /**
    * @return true if the trace span should be sampled.
    */
-  virtual absl::optional<bool> traceSampled() const PURE;
+  virtual std::optional<bool> traceSampled() const PURE;
 
   /**
    * @return true if host name should be suffixed with "-shadow".
@@ -579,6 +326,24 @@ public:
    * @return the literal value to rewrite the host header with, or empty if no rewrite.
    */
   virtual absl::string_view hostRewriteLiteral() const PURE;
+
+  /**
+   * @return the stats of this policy, or nullptr if the policy has no stat prefix. The returned
+   *         pointer keeps the stats alive, so it can be held by a mirror request that outlives
+   *         the route configuration.
+   */
+  virtual const ShadowPolicyStatsSharedPtr& stats() const PURE;
+
+  /**
+   * @return the retry policy of the mirrored requests, or nullptr if they are not retried.
+   */
+  virtual const RetryPolicyConstSharedPtr& retryPolicy() const PURE;
+
+  /**
+   * @return the timeout of the mirrored requests, or nullopt to use the timeout of the primary
+   *         request.
+   */
+  virtual std::optional<std::chrono::milliseconds> timeout() const PURE;
 };
 
 using ShadowPolicyPtr = std::shared_ptr<ShadowPolicy>;
@@ -614,13 +379,13 @@ using ShadowPolicyPtr = std::shared_ptr<ShadowPolicy>;
  * Struct definition for all virtual cluster stats. @see stats_macro.h
  */
 MAKE_STAT_NAMES_STRUCT(VirtualClusterStatNames, ALL_VIRTUAL_CLUSTER_STATS);
-MAKE_STATS_STRUCT(VirtualClusterStats, VirtualClusterStatNames, ALL_VIRTUAL_CLUSTER_STATS);
+MAKE_STATS_STRUCT_LITE(VirtualClusterStats, VirtualClusterStatNames, ALL_VIRTUAL_CLUSTER_STATS);
 
 /**
  * Struct definition for all route level stats. @see stats_macro.h
  */
 MAKE_STAT_NAMES_STRUCT(RouteStatNames, ALL_ROUTE_STATS);
-MAKE_STATS_STRUCT(RouteStats, RouteStatNames, ALL_ROUTE_STATS);
+MAKE_STATS_STRUCT_LITE(RouteStats, RouteStatNames, ALL_ROUTE_STATS);
 
 /**
  * RouteStatsContext defines config needed to generate all route level stats.
@@ -641,7 +406,7 @@ public:
   /**
    * @return the string name of the virtual cluster.
    */
-  virtual const absl::optional<std::string>& name() const PURE;
+  virtual const std::optional<std::string>& name() const PURE;
 
   /**
    * @return the stat-name of the virtual cluster.
@@ -655,7 +420,8 @@ public:
 
   static VirtualClusterStats generateStats(Stats::Scope& scope,
                                            const VirtualClusterStatNames& stat_names) {
-    return {stat_names, scope};
+    Stats::LiteScopeHelper helper(scope);
+    return {stat_names, helper};
   }
 };
 
@@ -836,13 +602,13 @@ public:
   /**
    * @return bool indicating whether the client presented credentials.
    */
-  virtual const absl::optional<bool>& presented() const PURE;
+  virtual const std::optional<bool>& presented() const PURE;
 
   /**
    * @return bool indicating whether the client credentials successfully validated against the TLS
    * context validation context.
    */
-  virtual const absl::optional<bool>& validated() const PURE;
+  virtual const std::optional<bool>& validated() const PURE;
 };
 
 using TlsContextMatchCriteriaConstPtr = std::unique_ptr<const TlsContextMatchCriteria>;
@@ -1055,13 +821,13 @@ public:
    * @return optional<std::chrono::milliseconds> the route's idle timeout. Zero indicates a
    *         disabled idle timeout, while nullopt indicates deference to the global timeout.
    */
-  virtual absl::optional<std::chrono::milliseconds> idleTimeout() const PURE;
+  virtual std::optional<std::chrono::milliseconds> idleTimeout() const PURE;
 
   /**
    * @return optional<std::chrono::milliseconds> the route's flush timeout. Zero indicates a
    *         disabled idle timeout, while nullopt indicates deference to the global timeout.
    */
-  virtual absl::optional<std::chrono::milliseconds> flushTimeout() const PURE;
+  virtual std::optional<std::chrono::milliseconds> flushTimeout() const PURE;
 
   /**
    * @return true if new style max_stream_duration config should be used over the old style.
@@ -1071,32 +837,32 @@ public:
   /**
    * @return optional<std::chrono::milliseconds> the route's maximum stream duration.
    */
-  virtual absl::optional<std::chrono::milliseconds> maxStreamDuration() const PURE;
+  virtual std::optional<std::chrono::milliseconds> maxStreamDuration() const PURE;
 
   /**
    * @return optional<std::chrono::milliseconds> the max grpc-timeout this route will allow.
    */
-  virtual absl::optional<std::chrono::milliseconds> grpcTimeoutHeaderMax() const PURE;
+  virtual std::optional<std::chrono::milliseconds> grpcTimeoutHeaderMax() const PURE;
 
   /**
    * @return optional<std::chrono::milliseconds> the delta between grpc-timeout and enforced grpc
    *         timeout.
    */
-  virtual absl::optional<std::chrono::milliseconds> grpcTimeoutHeaderOffset() const PURE;
+  virtual std::optional<std::chrono::milliseconds> grpcTimeoutHeaderOffset() const PURE;
 
   /**
-   * @return absl::optional<std::chrono::milliseconds> the maximum allowed timeout value derived
+   * @return std::optional<std::chrono::milliseconds> the maximum allowed timeout value derived
    * from 'grpc-timeout' header of a gRPC request. Non-present value disables use of 'grpc-timeout'
    * header, while 0 represents infinity.
    */
-  virtual absl::optional<std::chrono::milliseconds> maxGrpcTimeout() const PURE;
+  virtual std::optional<std::chrono::milliseconds> maxGrpcTimeout() const PURE;
 
   /**
-   * @return absl::optional<std::chrono::milliseconds> the timeout offset to apply to the timeout
+   * @return std::optional<std::chrono::milliseconds> the timeout offset to apply to the timeout
    * provided by the 'grpc-timeout' header of a gRPC request. This value will be positive and should
    * be subtracted from the value provided by the header.
    */
-  virtual absl::optional<std::chrono::milliseconds> grpcTimeoutOffset() const PURE;
+  virtual std::optional<std::chrono::milliseconds> grpcTimeoutOffset() const PURE;
 
   /**
    * @return bool true if the :authority header should be overwritten with the upstream hostname.
@@ -1289,7 +1055,7 @@ public:
    * @return true if the filter is disabled for this route, false if the filter is enabled.
    *         nullopt if no decision can be made explicitly for the filter.
    */
-  virtual absl::optional<bool> filterDisabled(absl::string_view config_name) const PURE;
+  virtual std::optional<bool> filterDisabled(absl::string_view config_name) const PURE;
 
   /**
    * This is a helper to get the route's per-filter config if it exists, up along the config
@@ -1323,11 +1089,15 @@ public:
   virtual const std::string& routeName() const PURE;
 
   /**
-   * @return const VirtualHostConstSharedPtr& the virtual host that owns the route.
-   *
-   * NOTE: This MUST not be null.
+   * @return const VirtualHost& the virtual host that owns the route.
    */
-  virtual const VirtualHostConstSharedPtr& virtualHost() const PURE;
+  virtual const VirtualHost& virtualHost() const PURE;
+
+  /**
+   * @return VirtualHostConstSharedPtr the virtual host that owns the route, extended to allow a
+   * caller to extend or transfer ownership.
+   */
+  virtual VirtualHostConstSharedPtr virtualHostSharedPtr() const PURE;
 };
 
 using RouteConstSharedPtr = std::shared_ptr<const Route>;
@@ -1424,6 +1194,11 @@ public:
    * for this route configuration.
    */
   virtual const Envoy::Config::TypedMetadata& typedMetadata() const PURE;
+
+  /**
+   * @return bool whether to ignore path parameters in path matching.
+   */
+  virtual bool ignorePathParametersInPathMatching() const PURE;
 };
 
 struct VirtualHostRoute {
@@ -1518,7 +1293,15 @@ public:
    * @return returns if the connection pool was initialized successfully.
    */
   virtual bool valid() const PURE;
+
+  /**
+   * @return true if the upstream can end the response before the request without the stream being
+   * reset, as with TCP upstreams.
+   */
+  virtual bool supportsIndependentHalfClose() const { return false; }
 };
+
+using GenericConnPoolPtr = std::unique_ptr<GenericConnPool>;
 
 /**
  * An API for the interactions the upstream stream needs to have with the downstream stream
@@ -1576,7 +1359,7 @@ public:
                            Upstream::HostDescriptionConstSharedPtr host,
                            const Network::ConnectionInfoProvider& connection_info_provider,
                            StreamInfo::StreamInfo& info,
-                           absl::optional<Http::Protocol> protocol) PURE;
+                           std::optional<Http::Protocol> protocol) PURE;
 
   // @return the UpstreamToDownstream interface for this stream.
   //
@@ -1621,7 +1404,7 @@ public:
 
   // TODO(vikaschoudhary16): Remove this api.
   // This api is only used to enable TCP tunneling semantics in the upstream codec.
-  // TCP proxy extension uses this API when proxyingn TCP tunnel via HTTP CONNECT or POST.
+  // TCP proxy extension uses this API when proxying TCP tunnel via HTTP CONNECT or POST.
   /**
    * Enable TCP tunneling semantics on the upstream codec. Reading a remote half-close
    * will not fully close the connection. This is off by default.
@@ -1648,8 +1431,6 @@ public:
   virtual const StreamInfo::BytesMeterSharedPtr& bytesMeter() PURE;
 };
 
-using GenericConnPoolPtr = std::unique_ptr<GenericConnPool>;
-
 /*
  * A factory for creating generic connection pools.
  */
@@ -1669,8 +1450,23 @@ public:
   virtual GenericConnPoolPtr createGenericConnPool(
       Upstream::HostConstSharedPtr host, Upstream::ThreadLocalCluster& thread_local_cluster,
       GenericConnPoolFactory::UpstreamProtocol upstream_protocol,
-      Upstream::ResourcePriority priority, absl::optional<Http::Protocol> downstream_protocol,
+      Upstream::ResourcePriority priority, std::optional<Http::Protocol> downstream_protocol,
       Upstream::LoadBalancerContext* ctx, const Protobuf::Message& config) const PURE;
+
+  /**
+   * Creates the options that the connection pools of a cluster with this upstream config share. A
+   * cluster calls it on the main thread when it is created, and is rejected when it returns an
+   * error. The cluster exposes the options through extensionProtocolOptions() under the name of
+   * this factory.
+   * @param typed_config the typed config of the upstream config of the cluster.
+   * @param context the server factory context.
+   * @return the options, or nullptr when the factory keeps none.
+   */
+  virtual absl::StatusOr<std::shared_ptr<const Upstream::ProtocolOptionsConfig>>
+  createClusterOptions(const Protobuf::Any& /* typed_config */,
+                       Server::Configuration::ServerFactoryContext& /* context */) const {
+    return nullptr;
+  }
 };
 
 using GenericConnPoolFactoryPtr = std::unique_ptr<GenericConnPoolFactory>;

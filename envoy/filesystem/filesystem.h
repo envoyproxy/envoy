@@ -3,6 +3,7 @@
 #include <bitset>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "envoy/api/io_error.h"
@@ -12,7 +13,6 @@
 
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "absl/types/optional.h"
 
 namespace Envoy {
 namespace Filesystem {
@@ -27,14 +27,14 @@ struct FileInfo {
   const std::string name_;
   // the size of the file in bytes, or `nullopt` if the size could not be determined
   //         (e.g. for directories, or windows symlinks.)
-  const absl::optional<uint64_t> size_;
+  const std::optional<uint64_t> size_;
   // Note that if the file represented by name_ is a symlink, type_ will be the file type of the
   // target. For example, if name_ is a symlink to a directory, its file type will be Directory.
   // A broken symlink on posix will have `FileType::Regular`.
   const FileType file_type_;
-  const absl::optional<SystemTime> time_created_;
-  const absl::optional<SystemTime> time_last_accessed_;
-  const absl::optional<SystemTime> time_last_modified_;
+  const std::optional<SystemTime> time_created_;
+  const std::optional<SystemTime> time_last_accessed_;
+  const std::optional<SystemTime> time_last_modified_;
 };
 
 /**
@@ -168,7 +168,7 @@ public:
   /**
    * @return bool whether a file exists on disk and can be opened for read.
    */
-  virtual bool fileExists(const std::string& path) PURE;
+  virtual bool fileExists(absl::string_view path) PURE;
 
   /**
    * @return FileInfo containing information about the file, or an error status.
@@ -186,20 +186,20 @@ public:
   /**
    * @return bool whether a directory exists on disk and can be opened for read.
    */
-  virtual bool directoryExists(const std::string& path) PURE;
+  virtual bool directoryExists(absl::string_view path) PURE;
 
   /**
    * @return ssize_t the size in bytes of the specified file, or -1 if the file size
    *                 cannot be determined for any reason, including without limitation
    *                 the non-existence of the file.
    */
-  virtual ssize_t fileSize(const std::string& path) PURE;
+  virtual ssize_t fileSize(absl::string_view path) PURE;
 
   /**
    * @return full file content as a string or an error if the file can not be read.
    * Be aware, this is not most highly performing file reading method.
    */
-  virtual absl::StatusOr<std::string> fileReadToEnd(const std::string& path) PURE;
+  virtual absl::StatusOr<std::string> fileReadToEnd(absl::string_view path) PURE;
 
   /**
    * @path file path to split
@@ -217,7 +217,7 @@ public:
    * @param path some filesystem path.
    * @return is the path on the deny list?
    */
-  virtual bool illegalPath(const std::string& path) PURE;
+  virtual bool illegalPath(absl::string_view path) PURE;
 };
 
 using InstancePtr = std::unique_ptr<Instance>;
@@ -233,7 +233,7 @@ struct DirectoryEntry {
 
   // The file size in bytes for regular files. nullopt for FileType::Directory and FileType::Other,
   // and, on Windows, also nullopt for symlinks, and on Linux nullopt for broken symlinks.
-  absl::optional<uint64_t> size_bytes_;
+  std::optional<uint64_t> size_bytes_;
 
   bool operator==(const DirectoryEntry& rhs) const {
     return name_ == rhs.name_ && type_ == rhs.type_ && size_bytes_ == rhs.size_bytes_;
@@ -246,7 +246,7 @@ class DirectoryIteratorImpl;
 // and after each increment, if error-handling is desired.
 class DirectoryIterator {
 public:
-  DirectoryIterator() : entry_({"", FileType::Other, absl::nullopt}) {}
+  DirectoryIterator() : entry_({"", FileType::Other, std::nullopt}) {}
   virtual ~DirectoryIterator() = default;
 
   const DirectoryEntry& operator*() const { return entry_; }

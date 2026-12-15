@@ -1,3 +1,8 @@
+#include <format>
+
+#include "envoy/extensions/filters/network/tcp_proxy/v3/tcp_proxy.pb.h"
+#include "envoy/extensions/transport_sockets/starttls/v3/starttls.pb.h"
+
 #include "source/common/network/connection_impl.h"
 #include "source/common/tls/client_ssl_socket.h"
 #include "source/common/tls/server_context_config_impl.h"
@@ -7,18 +12,23 @@
 #include "test/integration/fake_upstream.h"
 #include "test/integration/integration.h"
 #include "test/integration/utility.h"
+#include "test/mocks/network/connection.h"
 #include "test/mocks/network/mocks.h"
+#include "test/mocks/server/server_factory_context.h"
 #include "test/test_common/network_utility.h"
 #include "test/test_common/registry.h"
 
 #include "contrib/envoy/extensions/filters/network/postgres_proxy/v3alpha/postgres_proxy.pb.h"
 #include "contrib/envoy/extensions/filters/network/postgres_proxy/v3alpha/postgres_proxy.pb.validate.h"
+#include "contrib/postgres/protocol/postgres_protocol.h"
 #include "contrib/postgres_proxy/filters/network/test/postgres_integration_test.pb.h"
 #include "contrib/postgres_proxy/filters/network/test/postgres_integration_test.pb.validate.h"
 #include "contrib/postgres_proxy/filters/network/test/postgres_test_utils.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+using testing::Eq;
+using testing::NiceMock;
 namespace Envoy {
 namespace Extensions {
 namespace NetworkFilters {
@@ -41,18 +51,20 @@ public:
 
   std::string postgresConfig(SSLConfig downstream_ssl_config, UpstreamSSLConfig upstream_ssl_config,
                              std::string additional_filters) {
-    std::string main_config = fmt::format(
-        fmt::runtime(TestEnvironment::readFileToStringForTest(TestEnvironment::runfilesPath(
-            "contrib/postgres_proxy/filters/network/test/postgres_test_config.yaml-template"))),
-        Platform::null_device_path, Network::Test::getLoopbackAddressString(GetParam()),
-        Network::Test::getLoopbackAddressString(GetParam()),
-        std::get<1>(upstream_ssl_config), // upstream SSL transport socket
-        Network::Test::getAnyAddressString(GetParam()),
-        std::get<0>(downstream_ssl_config),  // downstream SSL termination
-        std::get<0>(upstream_ssl_config),    // upstream_SSL option
-        std::get<2>(downstream_ssl_config),  // require downstream SSL
-        additional_filters,                  // additional filters to insert after postgres
-        std::get<1>(downstream_ssl_config)); // downstream SSL transport socket
+    std::string loopback_address = Network::Test::getLoopbackAddressString(GetParam());
+    std::string any_address = Network::Test::getAnyAddressString(GetParam());
+    std::string main_config = std::vformat(
+        TestEnvironment::readFileToStringForTest(TestEnvironment::runfilesPath(
+            "contrib/postgres_proxy/filters/network/test/postgres_test_config.yaml-template")),
+        std::make_format_args(
+            Platform::null_device_path, loopback_address, loopback_address,
+            std::get<1>(upstream_ssl_config), // upstream SSL transport socket
+            any_address,
+            std::get<0>(downstream_ssl_config),   // downstream SSL termination
+            std::get<0>(upstream_ssl_config),     // upstream_SSL option
+            std::get<2>(downstream_ssl_config),   // require downstream SSL
+            additional_filters,                   // additional filters to insert after postgres
+            std::get<1>(downstream_ssl_config))); // downstream SSL transport socket
 
     return main_config;
   }
@@ -121,7 +133,7 @@ TEST_P(BasicPostgresIntegrationTest, Login) {
   ASSERT_TRUE(fake_upstream_connection->waitForDisconnect());
 
   // Make sure that the successful login bumped up the number of sessions.
-  test_server_->waitForCounterEq("postgres.postgres_stats.sessions", 1);
+  test_server_->waitForCounter("postgres.postgres_stats.sessions", Eq(1));
 }
 INSTANTIATE_TEST_SUITE_P(IpVersions, BasicPostgresIntegrationTest,
                          testing::ValuesIn(TestEnvironment::getIpVersionsForTest()));
@@ -133,7 +145,7 @@ public:
       : PostgresBaseIntegrationTest(
             std::make_tuple(
                 "terminate_ssl: true",
-                fmt::format(
+                std::format(
                     R"EOF(transport_socket:
         name: "starttls"
         typed_config:
@@ -180,7 +192,7 @@ TEST_P(DownstreamSSLPostgresIntegrationTest, TerminateSSL) {
   ASSERT_TRUE(fake_upstream_connection->waitForDisconnect());
 
   // Make sure that the successful login bumped up the number of sessions.
-  test_server_->waitForCounterEq("postgres.postgres_stats.sessions_terminated_ssl", 1);
+  test_server_->waitForCounter("postgres.postgres_stats.sessions_terminated_ssl", Eq(1));
 }
 
 // Test verifies that Postgres filter replies with error code upon
@@ -193,8 +205,11 @@ TEST_P(DownstreamSSLPostgresIntegrationTest, RequireSSL) {
   ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
 
   // Send the non SSL message.
+  // The filter replies with an error and closes the connection as soon as it has the message,
+  // which can be before the write returns: so the write is not verified, as a disconnect by then
+  // would fail it.
   createInitialPostgresRequest(data);
-  ASSERT_TRUE(tcp_client->write(data.toString()));
+  ASSERT_TRUE(tcp_client->write(data.toString(), false, false));
   data.drain(data.length());
 
   // Message will be processed by Postgres filter which
@@ -244,7 +259,7 @@ TEST_P(DownstreamSSLWrongConfigPostgresIntegrationTest, TerminateSSLNoStartTlsTr
   tcp_client->waitForDisconnect();
   ASSERT_TRUE(fake_upstream_connection->waitForDisconnect());
 
-  test_server_->waitForCounterEq("postgres.postgres_stats.sessions_terminated_ssl", 0);
+  test_server_->waitForCounter("postgres.postgres_stats.sessions_terminated_ssl", Eq(0));
 }
 
 INSTANTIATE_TEST_SUITE_P(IpVersions, DownstreamSSLWrongConfigPostgresIntegrationTest,
@@ -353,11 +368,10 @@ public:
     ON_CALL(mock_factory_ctx.server_context_, api()).WillByDefault(testing::ReturnRef(*api_));
     auto cfg = *Extensions::TransportSockets::Tls::ServerContextConfigImpl::create(
         downstream_tls_context, mock_factory_ctx, {}, false);
-    static auto* client_stats_store = new Stats::TestIsolatedStoreImpl();
     Network::DownstreamTransportSocketFactoryPtr tls_context =
         Network::DownstreamTransportSocketFactoryPtr{
             *Extensions::TransportSockets::Tls::ServerSslSocketFactory::create(
-                std::move(cfg), *tls_context_manager, *(client_stats_store->rootScope()))};
+                std::move(cfg), *tls_context_manager, server_factory_context_.serverScope())};
 
     Network::TransportSocketPtr ts = tls_context->createDownstreamTransportSocket();
     // Synchronization object used to suspend execution
@@ -414,8 +428,8 @@ TEST_P(UpstreamSSLDisabledPostgresIntegrationTest, BasicConnectivityTest) {
   tcp_client->close();
   ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
 
-  test_server_->waitForCounterEq("postgres.postgres_stats.sessions_upstream_ssl_success", 0);
-  test_server_->waitForCounterEq("postgres.postgres_stats.sessions_upstream_ssl_failed", 0);
+  test_server_->waitForCounter("postgres.postgres_stats.sessions_upstream_ssl_success", Eq(0));
+  test_server_->waitForCounter("postgres.postgres_stats.sessions_upstream_ssl_failed", Eq(0));
 }
 
 INSTANTIATE_TEST_SUITE_P(IpVersions, UpstreamSSLDisabledPostgresIntegrationTest,
@@ -477,8 +491,8 @@ TEST_P(UpstreamSSLRequirePostgresIntegrationTest, ServerAgreesForSSLTest) {
   tcp_client->close();
   ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
 
-  test_server_->waitForCounterEq("postgres.postgres_stats.sessions_upstream_ssl_success", 1);
-  test_server_->waitForCounterEq("postgres.postgres_stats.sessions_upstream_ssl_failed", 0);
+  test_server_->waitForCounter("postgres.postgres_stats.sessions_upstream_ssl_success", Eq(1));
+  test_server_->waitForCounter("postgres.postgres_stats.sessions_upstream_ssl_failed", Eq(0));
 }
 
 // Test verifies that postgres filter will not continue when upstream SSL
@@ -513,8 +527,8 @@ TEST_P(UpstreamSSLRequirePostgresIntegrationTest, ServerDeniesSSLTest) {
   tcp_client->waitForDisconnect();
   ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
 
-  test_server_->waitForCounterEq("postgres.postgres_stats.sessions_upstream_ssl_success", 0);
-  test_server_->waitForCounterEq("postgres.postgres_stats.sessions_upstream_ssl_failed", 1);
+  test_server_->waitForCounter("postgres.postgres_stats.sessions_upstream_ssl_success", Eq(0));
+  test_server_->waitForCounter("postgres.postgres_stats.sessions_upstream_ssl_failed", Eq(1));
 }
 
 INSTANTIATE_TEST_SUITE_P(IpVersions, UpstreamSSLRequirePostgresIntegrationTest,
@@ -537,7 +551,7 @@ public:
             // configure downstream SSL
             std::make_tuple(
                 "terminate_ssl: true",
-                fmt::format(
+                std::format(
                     R"EOF(transport_socket:
         name: "starttls"
         typed_config:
@@ -572,11 +586,10 @@ public:
     ON_CALL(mock_factory_ctx.server_context_, api()).WillByDefault(testing::ReturnRef(*api_));
     auto cfg = *Extensions::TransportSockets::Tls::ClientContextConfigImpl::create(
         upstream_tls_context, mock_factory_ctx);
-    static auto* client_stats_store = new Stats::TestIsolatedStoreImpl();
     Network::UpstreamTransportSocketFactoryPtr tls_context =
         Network::UpstreamTransportSocketFactoryPtr{
             *Extensions::TransportSockets::Tls::ClientSslSocketFactory::create(
-                std::move(cfg), *tls_context_manager, *(client_stats_store->rootScope()))};
+                std::move(cfg), *tls_context_manager, server_factory_context_.serverScope())};
 
     Network::TransportSocketOptionsConstSharedPtr options;
 
@@ -663,9 +676,9 @@ TEST_P(UpstreamAndDownstreamSSLIntegrationTest, ServerAgreesForSSL) {
   tcp_client->close();
   ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
 
-  test_server_->waitForCounterEq("postgres.postgres_stats.sessions_terminated_ssl", 1);
-  test_server_->waitForCounterEq("postgres.postgres_stats.sessions_upstream_ssl_success", 1);
-  test_server_->waitForCounterEq("postgres.postgres_stats.sessions_upstream_ssl_failed", 0);
+  test_server_->waitForCounter("postgres.postgres_stats.sessions_terminated_ssl", Eq(1));
+  test_server_->waitForCounter("postgres.postgres_stats.sessions_upstream_ssl_success", Eq(1));
+  test_server_->waitForCounter("postgres.postgres_stats.sessions_upstream_ssl_failed", Eq(0));
 }
 
 // Integration test when both downstream and upstream SSL is enabled.
@@ -733,12 +746,156 @@ TEST_P(UpstreamAndDownstreamSSLIntegrationTest, ServerRejectsSSL) {
   tcp_client->waitForDisconnect();
   ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
 
-  test_server_->waitForCounterEq("postgres.postgres_stats.sessions_terminated_ssl", 1);
-  test_server_->waitForCounterEq("postgres.postgres_stats.sessions_upstream_ssl_success", 0);
-  test_server_->waitForCounterEq("postgres.postgres_stats.sessions_upstream_ssl_failed", 1);
+  test_server_->waitForCounter("postgres.postgres_stats.sessions_terminated_ssl", Eq(1));
+  test_server_->waitForCounter("postgres.postgres_stats.sessions_upstream_ssl_success", Eq(0));
+  test_server_->waitForCounter("postgres.postgres_stats.sessions_upstream_ssl_failed", Eq(1));
 }
 
 INSTANTIATE_TEST_SUITE_P(IpVersions, UpstreamAndDownstreamSSLIntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()));
+
+class RbacPostgresIntegrationTest : public DownstreamSSLPostgresIntegrationTest {
+public:
+  void SetUp() override {}
+
+  void initializeRbac(const std::string& identity, bool defer_upstream = false) {
+    config_helper_.addConfigModifier([identity, defer_upstream](
+                                         envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      auto* chain =
+          bootstrap.mutable_static_resources()->mutable_listeners(0)->mutable_filter_chains(0);
+      envoy::extensions::filters::network::postgres_proxy::v3alpha::PostgresProxy postgres;
+      ASSERT_TRUE(chain->filters(0).typed_config().UnpackTo(&postgres));
+      postgres.mutable_enable_sql_parsing()->set_value(false);
+      auto& policy = (*postgres.mutable_rules()->mutable_policies())["client"];
+      policy.add_principals()->mutable_authenticated()->mutable_principal_name()->set_exact(
+          identity);
+      auto* metadata =
+          policy.add_permissions()->mutable_sourced_metadata()->mutable_metadata_matcher();
+      metadata->set_filter("envoy.filters.network.postgres_proxy");
+      metadata->add_path()->set_key("database");
+      metadata->mutable_value()->mutable_string_match()->set_exact("testdb");
+      ASSERT_THAT(chain->mutable_filters(0)->mutable_typed_config()->PackFrom(postgres), true);
+      if (defer_upstream) {
+        envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy tcp;
+        ASSERT_TRUE(chain->filters(1).typed_config().UnpackTo(&tcp));
+        tcp.set_upstream_connect_mode(
+            envoy::extensions::filters::network::tcp_proxy::v3::ON_DOWNSTREAM_DATA);
+        tcp.mutable_max_early_data_bytes()->set_value(16384);
+        ASSERT_THAT(chain->mutable_filters(1)->mutable_typed_config()->PackFrom(tcp), true);
+      }
+
+      envoy::extensions::transport_sockets::starttls::v3::StartTlsConfig starttls;
+      ASSERT_TRUE(chain->transport_socket().typed_config().UnpackTo(&starttls));
+      auto* tls = starttls.mutable_tls_socket_config();
+      tls->mutable_require_client_certificate()->set_value(true);
+      tls->mutable_common_tls_context()
+          ->mutable_validation_context()
+          ->mutable_trusted_ca()
+          ->set_filename(TestEnvironment::runfilesPath("test/config/integration/certs/cacert.pem"));
+      ASSERT_THAT(chain->mutable_transport_socket()->mutable_typed_config()->PackFrom(starttls),
+                  true);
+    });
+    BaseIntegrationTest::initialize();
+  }
+
+  void enableClientTls(const IntegrationTcpClientPtr& client) {
+    auto manager = std::make_unique<Extensions::TransportSockets::Tls::ContextManagerImpl>(
+        server_factory_context_);
+    envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext tls;
+    auto* cert = tls.mutable_common_tls_context()->add_tls_certificates();
+    cert->mutable_certificate_chain()->set_filename(
+        TestEnvironment::runfilesPath("test/config/integration/certs/clientcert.pem"));
+    cert->mutable_private_key()->set_filename(
+        TestEnvironment::runfilesPath("test/config/integration/certs/clientkey.pem"));
+    NiceMock<Server::Configuration::MockTransportSocketFactoryContext> context;
+    ON_CALL(context.server_context_, api()).WillByDefault(testing::ReturnRef(*api_));
+    auto config = *Extensions::TransportSockets::Tls::ClientContextConfigImpl::create(tls, context);
+    auto factory = *Extensions::TransportSockets::Tls::ClientSslSocketFactory::create(
+        std::move(config), *manager, server_factory_context_.serverScope());
+    auto* connection = dynamic_cast<Network::ConnectionImpl*>(client->connection());
+    connection->transportSocket() = factory->createTransportSocket(
+        nullptr, connection->streamInfo().upstreamInfo()->upstreamHost());
+    connection->transportSocket()->setTransportSocketCallbacks(*connection);
+  }
+
+  void checkAuthorization(const std::string& identity, bool allowed) {
+    initializeRbac(identity);
+    auto client = makeTcpConnection(lookupPort("listener_0"));
+    FakeRawConnectionPtr upstream;
+    ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(upstream));
+    Buffer::OwnedImpl ssl_request;
+    ssl_request.writeBEInt<uint32_t>(8);
+    ssl_request.writeBEInt<uint32_t>(Postgres::Protocol::SSL_REQUEST_CODE);
+    ASSERT_TRUE(client->write(ssl_request.toString(), false, allowed));
+    ASSERT_TRUE(client->waitForData(1, TestUtility::DefaultTimeout));
+    ASSERT_THAT(client->data(), "S");
+    enableClientTls(client);
+
+    using namespace std::literals::string_literals;
+    const std::string attributes = "user\0postgres\0database\0testdb\0\0"s;
+    Buffer::OwnedImpl startup;
+    startup.writeBEInt<uint32_t>(8 + attributes.size());
+    startup.writeBEInt<uint32_t>(0x00030000);
+    startup.add(attributes);
+    ASSERT_TRUE(client->write(startup.toString(), false, allowed));
+    if (allowed) {
+      std::string received;
+      ASSERT_TRUE(upstream->waitForData(startup.length(), &received));
+      ASSERT_THAT(received, startup.toString());
+      test_server_->waitForCounter("postgres.postgres_stats.authorization_allowed", Eq(1));
+      client->close();
+    } else {
+      client->waitForData("28000", false);
+      client->waitForDisconnect();
+      ASSERT_THAT(client->data(), testing::HasSubstr("28000"));
+      test_server_->waitForCounter("postgres.postgres_stats.authorization_denied", Eq(1));
+    }
+    ASSERT_TRUE(upstream->waitForDisconnect());
+    if (!allowed) {
+      std::string received;
+      ASSERT_TRUE(upstream->waitForData(0, &received));
+      ASSERT_THAT(received, "");
+    }
+  }
+};
+
+TEST_P(RbacPostgresIntegrationTest, AllowsValidatedUriSan) {
+  checkAuthorization("spiffe://lyft.com/frontend-team", true);
+}
+
+TEST_P(RbacPostgresIntegrationTest, AllowsValidatedDnsSan) {
+  checkAuthorization("www.lyft.com", true);
+}
+
+TEST_P(RbacPostgresIntegrationTest, FlushesDenialForUnmatchedIdentity) {
+  checkAuthorization("spiffe://example.com/other", false);
+}
+
+TEST_P(RbacPostgresIntegrationTest, DenialDoesNotOpenDeferredUpstream) {
+  initializeRbac("spiffe://example.com/other", true);
+  auto client = makeTcpConnection(lookupPort("listener_0"));
+  Buffer::OwnedImpl ssl_request;
+  ssl_request.writeBEInt<uint32_t>(8);
+  ssl_request.writeBEInt<uint32_t>(Postgres::Protocol::SSL_REQUEST_CODE);
+  ASSERT_TRUE(client->write(ssl_request.toString(), false, false));
+  ASSERT_TRUE(client->waitForData(1, TestUtility::DefaultTimeout));
+  ASSERT_THAT(client->data(), "S");
+  enableClientTls(client);
+  using namespace std::literals::string_literals;
+  const std::string attributes = "user\0postgres\0database\0testdb\0\0"s;
+  Buffer::OwnedImpl startup;
+  startup.writeBEInt<uint32_t>(8 + attributes.size());
+  startup.writeBEInt<uint32_t>(0x00030000);
+  startup.add(attributes);
+  ASSERT_TRUE(client->write(startup.toString(), false, false));
+  client->waitForData("28000", false);
+  client->waitForDisconnect();
+  ASSERT_THAT(client->data(), testing::HasSubstr("28000"));
+  test_server_->waitForCounter("postgres.postgres_stats.authorization_denied", Eq(1));
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_total", Eq(0));
+}
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, RbacPostgresIntegrationTest,
                          testing::ValuesIn(TestEnvironment::getIpVersionsForTest()));
 
 } // namespace PostgresProxy

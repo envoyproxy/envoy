@@ -1,5 +1,7 @@
 #include "source/extensions/tracers/opentelemetry/tracer.h"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <string>
 
@@ -9,9 +11,13 @@
 #include "source/common/common/hex.h"
 #include "source/common/tracing/common_values.h"
 #include "source/common/tracing/trace_context_impl.h"
+#include "source/common/tracing/tracer_impl.h"
 #include "source/common/version/version.h"
+#include "source/extensions/tracers/opentelemetry/b3_span_context.h"
 #include "source/extensions/tracers/opentelemetry/otlp_utils.h"
+#include "source/extensions/tracers/opentelemetry/span_context_extractor.h"
 
+#include "absl/strings/numbers.h"
 #include "opentelemetry/proto/collector/trace/v1/trace_service.pb.h"
 #include "opentelemetry/proto/trace/v1/trace.pb.h"
 
@@ -21,6 +27,9 @@ namespace Tracers {
 namespace OpenTelemetry {
 
 constexpr absl::string_view kDefaultVersion = "00";
+// The sampled bit of the W3C trace flags carried in the low 8 bits of the OTLP span flags.
+// See https://www.w3.org/TR/trace-context/#sampled-flag.
+constexpr uint32_t TraceFlagsSampledMask = 0x1;
 
 using opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest;
 
@@ -34,8 +43,8 @@ const Tracing::TraceContextHandler& traceStateHeader() {
   CONSTRUCT_ON_FIRST_USE(Tracing::TraceContextHandler, "tracestate");
 }
 
-void callSampler(SamplerSharedPtr sampler, const StreamInfo::StreamInfo& stream_info,
-                 const absl::optional<SpanContext> span_context, Span& new_span,
+void callSampler(const SamplerSharedPtr& sampler, const StreamInfo::StreamInfo& stream_info,
+                 const std::optional<SpanContext> span_context, Span& new_span,
                  const std::string& operation_name,
                  OptRef<const Tracing::TraceContext> trace_context) {
   if (!sampler) {
@@ -48,7 +57,7 @@ void callSampler(SamplerSharedPtr sampler, const StreamInfo::StreamInfo& stream_
 
   if (sampling_result.attributes) {
     for (auto const& attribute : *sampling_result.attributes) {
-      new_span.setAttribute(attribute.first, attribute.second);
+      new_span.setSamplerAttribute(attribute.first, attribute.second);
     }
   }
   if (!sampling_result.tracestate.empty()) {
@@ -75,33 +84,112 @@ Tracing::SpanPtr Span::spawnChild(const Tracing::Config&, const std::string& nam
                                   SystemTime start_time) {
   // Build span_context from the current span, then generate the child span from that context.
   SpanContext span_context(kDefaultVersion, getTraceId(), spanId(), sampled(),
-                           std::string(tracestate()));
+                           std::string(tracestate()), /*is_remote=*/false);
   return parent_tracer_.startSpan(name, stream_info_, start_time, span_context, {},
-                                  ::opentelemetry::proto::trace::v1::Span::SPAN_KIND_CLIENT);
+                                  ::opentelemetry::proto::trace::v1::Span::SPAN_KIND_CLIENT,
+                                  preserve_headers_);
+}
+
+void Span::updateParent(const Tracing::TraceContext& trace_context, bool preserve_headers) {
+  SpanContextExtractor extractor(trace_context);
+  absl::StatusOr<SpanContext> context = extractor.extractSpanContext();
+  if (!context.ok()) {
+    ENVOY_LOG(debug, "Unable to extract span context in updateParent: {}", context.status());
+    return;
+  }
+  preserve_headers_ = preserve_headers;
+
+  setParentContextIsRemote(context->isRemote());
+  setTraceId(context->traceId());
+  setParentId(context->spanId());
+  setTracestate("");
+
+  // Don't let a route refresh reset the sampled flag. See
+  // `ConnectionManagerImpl::ActiveStream::refreshTracing()`.
+  disableLocalDecision();
+
+  const Tracing::Decision tracing_decision =
+      Tracing::TracerUtility::shouldTraceRequest(stream_info_);
+
+  // Resample now that we have the correct trace context.
+  if (parent_tracer_.sampler() != nullptr) {
+    ENVOY_LOG(debug, "Resampling in updateParent");
+    clearSamplerAttributes();
+    callSampler(parent_tracer_.sampler(), stream_info_,
+                /*span_context=*/*context,
+                /*new_span=*/*this, std::string(name()), trace_context);
+    if (!tracing_decision.traced) {
+      setSampled(false);
+    }
+    return;
+  }
+
+  if (!context->tracestate().empty()) {
+    setTracestate(context->tracestate());
+  }
+  setSampled(tracing_decision.traced && context->sampled());
 }
 
 void Span::finishSpan() {
   // Call into the parent tracer so we can access the shared exporter.
   span_.set_end_time_unix_nano(
       std::chrono::nanoseconds(time_source_.systemTime().time_since_epoch()).count());
+  // Bits 0-7 of the span flags carry the W3C trace flags; bits 8 and 9 encode the tri-state
+  // "is the parent context remote" (unknown/local/remote). The parent's remoteness is always
+  // known here, so the HAS_IS_REMOTE bit is set unconditionally.
+  uint32_t flags = static_cast<uint32_t>(
+      ::opentelemetry::proto::trace::v1::SPAN_FLAGS_CONTEXT_HAS_IS_REMOTE_MASK);
+  if (parent_context_is_remote_) {
+    flags |=
+        static_cast<uint32_t>(::opentelemetry::proto::trace::v1::SPAN_FLAGS_CONTEXT_IS_REMOTE_MASK);
+  }
+  if (sampled()) {
+    flags |= TraceFlagsSampledMask;
+  }
+  span_.set_flags(flags);
+  ENVOY_LOG(trace, "Span finished: name={}, trace_id={}, span_id={}, sampled={}, duration_us={}",
+            span_.name(), getTraceId(), getSpanId(), sampled(),
+            (span_.end_time_unix_nano() - span_.start_time_unix_nano()) / 1000);
   if (sampled()) {
     parent_tracer_.sendSpan(span_);
+  } else {
+    ENVOY_LOG(debug, "Span not sampled, skipping export: trace_id={}, span_id={}", getTraceId(),
+              getSpanId());
   }
 }
 
 void Span::setOperation(absl::string_view operation) { span_.set_name(operation); };
 
-void Span::injectContext(Tracing::TraceContext& trace_context, const Tracing::UpstreamContext&) {
+void Span::injectContext(Tracing::TraceContext& trace_context,
+                         const Tracing::UpstreamContext& upstream) {
+  if (preserve_headers_ && !upstream.async_client_span_) {
+    return;
+  }
   std::string trace_id_hex = absl::BytesToHexString(span_.trace_id());
   std::string span_id_hex = absl::BytesToHexString(span_.span_id());
-  std::vector<uint8_t> trace_flags_vec{sampled()};
-  std::string trace_flags_hex = Hex::encode(trace_flags_vec);
-  std::string traceparent_header_value =
-      absl::StrCat(kDefaultVersion, "-", trace_id_hex, "-", span_id_hex, "-", trace_flags_hex);
-  // Set the traceparent in the trace_context.
-  traceParentHeader().setRefKey(trace_context, traceparent_header_value);
-  // Also set the tracestate.
-  traceStateHeader().setRefKey(trace_context, span_.trace_state());
+  for (const TraceContextFormat format : parent_tracer_.outgoingTraceContext()) {
+    switch (format) {
+    case envoy::config::trace::v3::OpenTelemetryConfig::TRACE_CONTEXT: {
+      std::vector<uint8_t> trace_flags_vec{sampled()};
+      std::string trace_flags_hex = Hex::encode(trace_flags_vec);
+      std::string traceparent_header_value =
+          absl::StrCat(kDefaultVersion, "-", trace_id_hex, "-", span_id_hex, "-", trace_flags_hex);
+      // Set the traceparent in the trace_context.
+      traceParentHeader().setRefKey(trace_context, traceparent_header_value);
+      // Also set the tracestate.
+      traceStateHeader().setRefKey(trace_context, span_.trace_state());
+      break;
+    }
+    case envoy::config::trace::v3::OpenTelemetryConfig::B3:
+      injectB3SingleHeader(trace_context, trace_id_hex, span_id_hex, sampled());
+      break;
+    case envoy::config::trace::v3::OpenTelemetryConfig::B3_MULTI:
+      injectB3MultiHeaders(trace_context, trace_id_hex, span_id_hex, sampled());
+      break;
+    default:
+      PANIC_DUE_TO_CORRUPT_ENUM;
+    }
+  }
 }
 
 void Span::setAttribute(absl::string_view name, const OTelAttribute& attribute_value) {
@@ -126,6 +214,21 @@ void Span::setAttribute(absl::string_view name, const OTelAttribute& attribute_v
   key_value.set_key(std::string{name});
   *key_value.mutable_value() = value_proto;
   *span_.add_attributes() = key_value;
+}
+
+void Span::setSamplerAttribute(absl::string_view name, const OTelAttribute& value) {
+  setAttribute(name, value);
+  sampler_attribute_keys_.emplace(name);
+}
+
+void Span::clearSamplerAttributes() {
+  auto* attributes = span_.mutable_attributes();
+  attributes->erase(std::remove_if(attributes->begin(), attributes->end(),
+                                   [this](const opentelemetry::proto::common::v1::KeyValue& kv) {
+                                     return sampler_attribute_keys_.contains(kv.key());
+                                   }),
+                    attributes->end());
+  sampler_attribute_keys_.clear();
 }
 
 ::opentelemetry::proto::trace::v1::Status_StatusCode
@@ -162,6 +265,13 @@ convertGrpcStatusToTraceStatusCode(::opentelemetry::proto::trace::v1::Span_SpanK
 }
 
 void Span::setTag(absl::string_view name, absl::string_view value) {
+  if (name == Tracing::Tags::get().HttpMethod) {
+    static constexpr std::array<absl::string_view, 10> KnownMethods{
+        "CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "QUERY", "TRACE"};
+    if (std::find(KnownMethods.begin(), KnownMethods.end(), value) == KnownMethods.end()) {
+      value = "_OTHER";
+    }
+  }
   if (name == Tracing::Tags::get().GrpcStatusCode) {
     span_.mutable_status()->set_code(convertGrpcStatusToTraceStatusCode(span_.kind(), value));
   } else if (name == Tracing::Tags::get().HttpStatusCode) {
@@ -183,6 +293,44 @@ void Span::setTag(absl::string_view name, absl::string_view value) {
   setAttribute(name, value);
 }
 
+void Span::setTypedTag(absl::string_view name, absl::string_view value,
+                       Tracing::TagValueType type) {
+  switch (type) {
+  case Tracing::TagValueType::Int: {
+    int64_t int_value = 0;
+    if (absl::SimpleAtoi(value, &int_value)) {
+      setAttribute(name, int_value);
+      return;
+    }
+    break;
+  }
+  case Tracing::TagValueType::Double: {
+    double double_value = 0;
+    if (absl::SimpleAtod(value, &double_value)) {
+      setAttribute(name, double_value);
+      return;
+    }
+    break;
+  }
+  case Tracing::TagValueType::Bool: {
+    bool bool_value = false;
+    if (absl::SimpleAtob(value, &bool_value)) {
+      setAttribute(name, bool_value);
+      return;
+    }
+    break;
+  }
+  case Tracing::TagValueType::String:
+    break;
+  }
+  setTag(name, value);
+}
+
+void Span::reserveTags(size_t size) {
+  auto* attributes = span_.mutable_attributes();
+  attributes->Reserve(attributes->size() + size);
+}
+
 void Span::log(SystemTime timestamp, const std::string& event) {
   if (event.empty()) {
     return;
@@ -200,10 +348,12 @@ Tracer::Tracer(OpenTelemetryTraceExporterPtr exporter, Envoy::TimeSource& time_s
                Random::RandomGenerator& random, Runtime::Loader& runtime,
                Event::Dispatcher& dispatcher, OpenTelemetryTracerStats tracing_stats,
                const ResourceConstSharedPtr resource, SamplerSharedPtr sampler,
-               uint64_t max_cache_size)
+               uint64_t max_cache_size, bool set_instrumentation_scope,
+               TraceContextFormats outgoing_trace_context)
     : exporter_(std::move(exporter)), time_source_(time_source), random_(random), runtime_(runtime),
       tracing_stats_(tracing_stats), resource_(resource), sampler_(sampler),
-      max_cache_size_(max_cache_size) {
+      max_cache_size_(max_cache_size), set_instrumentation_scope_(set_instrumentation_scope),
+      outgoing_trace_context_(std::move(outgoing_trace_context)) {
   flush_timer_ = dispatcher.createTimer([this]() -> void {
     tracing_stats_.timer_flushed_.inc();
     flushSpans();
@@ -220,6 +370,16 @@ void Tracer::enableTimer() {
 
 void Tracer::flushSpans() {
   if (span_buffer_.empty()) {
+    return;
+  }
+
+  if (!exporter_) {
+    ENVOY_LOG_EVERY_POW_2(warn,
+                          "Skipping log request to OpenTelemetry: no exporter "
+                          "configured; dropping {} spans",
+                          span_buffer_.size());
+    tracing_stats_.spans_dropped_.add(span_buffer_.size());
+    span_buffer_.clear();
     return;
   }
 
@@ -242,21 +402,22 @@ void Tracer::flushSpans() {
 
   ::opentelemetry::proto::trace::v1::ScopeSpans* scope_span = resource_span->add_scope_spans();
 
-  // set the instrumentation scope name and version
-  *scope_span->mutable_scope()->mutable_name() = "envoy";
-  *scope_span->mutable_scope()->mutable_version() = Envoy::VersionInfo::version();
+  if (set_instrumentation_scope_) {
+    // set the instrumentation scope name and version
+    *scope_span->mutable_scope()->mutable_name() = "envoy";
+    *scope_span->mutable_scope()->mutable_version() = Envoy::VersionInfo::version();
+  }
 
   for (const auto& pending_span : span_buffer_) {
     (*scope_span->add_spans()) = pending_span;
   }
-  if (exporter_) {
-    tracing_stats_.spans_sent_.add(span_buffer_.size());
-    if (!exporter_->log(request)) {
-      // TODO: should there be any sort of retry or reporting here?
-      ENVOY_LOG(trace, "Unsuccessful log request to OpenTelemetry trace collector.");
-    }
-  } else {
-    ENVOY_LOG(info, "Skipping log request to OpenTelemetry: no exporter configured");
+  tracing_stats_.spans_sent_.add(span_buffer_.size());
+  ENVOY_LOG(debug, "Exporting {} span(s) to OpenTelemetry trace collector", span_buffer_.size());
+  if (!exporter_->log(request)) {
+    // TODO: should there be any sort of retry here?
+    tracing_stats_.spans_export_failed_.add(span_buffer_.size());
+    ENVOY_LOG(debug, "Unsuccessful log request to OpenTelemetry trace collector; {} span(s) lost",
+              span_buffer_.size());
   }
   span_buffer_.clear();
 }
@@ -274,6 +435,8 @@ void Tracer::sendSpan(::opentelemetry::proto::trace::v1::Span& span) {
   span_buffer_.push_back(span);
   const uint64_t min_flush_spans =
       runtime_.snapshot().getInteger("tracing.opentelemetry.min_flush_spans", 5U);
+  ENVOY_LOG(trace, "Span buffered for export: name={}, buffered={}, min_flush_spans={}",
+            span.name(), span_buffer_.size(), min_flush_spans);
   if (span_buffer_.size() >= min_flush_spans) {
     flushSpans();
   }
@@ -298,10 +461,15 @@ Tracing::SpanPtr Tracer::startSpan(const std::string& operation_name,
   uint64_t span_id = random_.random();
   new_span->setId(Hex::uint64ToHex(span_id));
   if (sampler_) {
-    callSampler(sampler_, stream_info, absl::nullopt, *new_span, operation_name, trace_context);
+    callSampler(sampler_, stream_info, std::nullopt, *new_span, operation_name, trace_context);
   } else {
     new_span->setSampled(tracing_decision.traced);
   }
+  ENVOY_LOG(trace,
+            "Span created (new trace): name={}, trace_id={}, span_id={}, kind={}, sampled={}, "
+            "sampler={}",
+            operation_name, new_span->getTraceId(), new_span->getSpanId(),
+            static_cast<int>(span_kind), new_span->sampled(), sampler_ ? "custom" : "local");
   return new_span;
 }
 
@@ -309,13 +477,15 @@ Tracing::SpanPtr Tracer::startSpan(const std::string& operation_name,
                                    const StreamInfo::StreamInfo& stream_info, SystemTime start_time,
                                    const SpanContext& parent_context,
                                    OptRef<const Tracing::TraceContext> trace_context,
-                                   OTelSpanKind span_kind) {
+                                   OTelSpanKind span_kind, bool preserve_headers) {
   // If reached here, then this is main span for request with a parent context or this is
   // subsequent spans. Ignore the Envoy tracing decision anyway.
 
   // Create a new span and populate details from the span context.
   auto new_span = std::make_unique<Span>(operation_name, stream_info, start_time, time_source_,
                                          *this, span_kind, false);
+  new_span->setPreserveHeaders(preserve_headers);
+  new_span->setParentContextIsRemote(parent_context.isRemote());
   new_span->setTraceId(parent_context.traceId());
   if (!parent_context.spanId().empty()) {
     new_span->setParentId(parent_context.spanId());
@@ -333,6 +503,12 @@ Tracing::SpanPtr Tracer::startSpan(const std::string& operation_name,
       new_span->setTracestate(parent_context.tracestate());
     }
   }
+  ENVOY_LOG(trace,
+            "Span created (from parent context): name={}, trace_id={}, span_id={}, "
+            "parent_span_id={}, parent_is_remote={}, kind={}, sampled={}, sampler={}",
+            operation_name, new_span->getTraceId(), new_span->getSpanId(), parent_context.spanId(),
+            parent_context.isRemote(), static_cast<int>(span_kind), new_span->sampled(),
+            sampler_ ? "custom" : "local");
   return new_span;
 }
 

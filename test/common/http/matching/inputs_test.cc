@@ -48,8 +48,32 @@ TEST(MatchingData, HttpRequestHeadersDataInput) {
     data.onRequestHeaders(request_headers);
     auto result = input.get(data);
     EXPECT_EQ(result.availability(), Matcher::DataAvailability::AllDataAvailable);
-    EXPECT_EQ(result.stringData(), absl::nullopt);
+    EXPECT_EQ(result.stringData(), std::nullopt);
   }
+}
+
+TEST(MatchingData, HttpRequestHeadersDataInputSingleValueIsView) {
+  HttpRequestHeadersDataInput input("header");
+  HttpMatchingDataImpl data(createStreamInfo());
+  const std::string value(64, 'a');
+  TestRequestHeaderMapImpl request_headers({{"header", value}});
+  data.onRequestHeaders(request_headers);
+
+  const auto result = input.get(data);
+  const absl::string_view header_value =
+      request_headers.get(LowerCaseString("header"))[0]->value().getStringView();
+  ASSERT_TRUE(result.stringData().has_value());
+  EXPECT_EQ(result.stringData()->data(), header_value.data());
+  EXPECT_EQ(*result.stringData(), value);
+}
+
+TEST(MatchingData, HttpRequestHeadersDataInputMultipleValues) {
+  HttpRequestHeadersDataInput input("header");
+  HttpMatchingDataImpl data(createStreamInfo());
+  TestRequestHeaderMapImpl request_headers({{"header", "foo"}, {"header", "bar"}});
+  data.onRequestHeaders(request_headers);
+
+  EXPECT_EQ(input.get(data).stringData().value(), "foo,bar");
 }
 
 TEST(MatchingData, HttpRequestTrailersDataInput) {
@@ -69,7 +93,7 @@ TEST(MatchingData, HttpRequestTrailersDataInput) {
     data.onRequestTrailers(request_trailers);
     auto result = input.get(data);
     EXPECT_EQ(result.availability(), Matcher::DataAvailability::AllDataAvailable);
-    EXPECT_EQ(result.stringData(), absl::nullopt);
+    EXPECT_EQ(result.stringData(), std::nullopt);
   }
 }
 
@@ -93,7 +117,7 @@ TEST(MatchingData, HttpResponseHeadersDataInput) {
     data.onResponseHeaders(response_headers);
     auto result = input.get(data);
     EXPECT_EQ(result.availability(), Matcher::DataAvailability::AllDataAvailable);
-    EXPECT_EQ(result.stringData(), absl::nullopt);
+    EXPECT_EQ(result.stringData(), std::nullopt);
   }
 }
 
@@ -117,7 +141,7 @@ TEST(MatchingData, HttpResponseTrailersDataInput) {
     data.onResponseTrailers(response_trailers);
     auto result = input.get(data);
     EXPECT_EQ(result.availability(), Matcher::DataAvailability::AllDataAvailable);
-    EXPECT_EQ(result.stringData(), absl::nullopt);
+    EXPECT_EQ(result.stringData(), std::nullopt);
   }
 }
 
@@ -131,7 +155,7 @@ TEST(MatchingData, HttpRequestQueryParamsDataInput) {
     HttpRequestQueryParamsDataInput input("arg");
     auto result = input.get(data);
     EXPECT_EQ(result.availability(), Matcher::DataAvailability::NotAvailable);
-    EXPECT_EQ(result.stringData(), absl::nullopt);
+    EXPECT_EQ(result.stringData(), std::nullopt);
   }
 
   {
@@ -158,7 +182,7 @@ TEST(MatchingData, HttpRequestQueryParamsDataInput) {
     const auto result = input.get(data);
 
     EXPECT_EQ(result.availability(), Matcher::DataAvailability::AllDataAvailable);
-    EXPECT_EQ(result.stringData(), absl::nullopt);
+    EXPECT_EQ(result.stringData(), std::nullopt);
   }
 
   {
@@ -169,7 +193,7 @@ TEST(MatchingData, HttpRequestQueryParamsDataInput) {
     const auto result = input.get(data);
 
     EXPECT_EQ(result.availability(), Matcher::DataAvailability::NotAvailable);
-    EXPECT_EQ(result.stringData(), absl::nullopt);
+    EXPECT_EQ(result.stringData(), std::nullopt);
   }
 }
 
@@ -181,23 +205,23 @@ TEST(MatchingData, FilterStateInput) {
     Network::Matching::FilterStateInput<HttpMatchingData> input("filter_state_key");
     const auto result = input.get(data);
     EXPECT_EQ(result.availability(), Matcher::DataAvailability::AllDataAvailable);
-    EXPECT_EQ(result.stringData(), absl::nullopt);
+    EXPECT_EQ(result.stringData(), std::nullopt);
   }
 
-  stream_info.filterState()->setData(
-      "unknown_key", std::make_shared<Router::StringAccessorImpl>("some_value"),
-      StreamInfo::FilterState::StateType::Mutable, StreamInfo::FilterState::LifeSpan::Connection);
+  stream_info.filterState()->setData("unknown_key",
+                                     std::make_shared<Router::StringAccessorImpl>("some_value"),
+                                     StreamInfo::FilterState::LifeSpan::Connection);
 
   {
     Network::Matching::FilterStateInput<HttpMatchingData> input("filter_state_key");
     const auto result = input.get(data);
     EXPECT_EQ(result.availability(), Matcher::DataAvailability::AllDataAvailable);
-    EXPECT_EQ(result.stringData(), absl::nullopt);
+    EXPECT_EQ(result.stringData(), std::nullopt);
   }
 
   stream_info.filterState()->setData(
       "filter_state_key", std::make_shared<Router::StringAccessorImpl>("filter_state_value"),
-      StreamInfo::FilterState::StateType::Mutable, StreamInfo::FilterState::LifeSpan::Connection);
+      StreamInfo::FilterState::LifeSpan::Connection);
 
   {
     Network::Matching::FilterStateInput<HttpMatchingData> input("filter_state_key");

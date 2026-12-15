@@ -1,7 +1,11 @@
 # Security Reporting Process
 
-Please report any security issue or Envoy crash report to
-envoy-security@googlegroups.com where the issue will be triaged appropriately.
+If you have found a security issue or an Envoy crash, please
+[open a GitHub Security Advisory](https://github.com/envoyproxy/envoy/security/advisories/new).
+This is the preferred reporting channel, as reports can be triaged directly on GitHub.
+
+Alternatively, you may email [envoy-security@googlegroups.com](mailto:envoy-security@googlegroups.com).
+
 Thank you in advance for helping to keep Envoy secure.
 
 # Security Release Process
@@ -43,6 +47,14 @@ private disclosure process (for example if the full exploit details have not yet
 the reporter denies the request for private disclosure, the PST will move swiftly with the fix and
 release process. In extreme cases GitHub can be asked to delete the issue but this generally isn't
 necessary and is unlikely to make a public disclosure less damaging.
+
+### Handling of Easily or Widely Discovered Vulnerabilities
+
+The PST may, at it's discretion, decide that a privately disclosed vulnerability should be immediately
+made public, if it is decided that the vulnerability is likely to be found by others. Some examples
+are if the same issue is reported multiple times, or if the issue appears obvious to the PST and likely
+to quickly be discovered by others. In this case, the vulnerability will be published and handled
+in the same way as a zero day vulnerability.
 
 ## Patch, Release, and Public Communication
 
@@ -114,8 +126,6 @@ These steps should be completed within the first 24 hours of disclosure.
 
 ### Fix Development Process
 
-These steps should be completed within the 1-7 days of Disclosure.
-
 - The Fix Lead and the Fix Team will create a
   [CVSS](https://www.first.org/cvss/specification-document) using the [CVSS
   Calculator](https://www.first.org/cvss/calculator/3.0). The Fix Lead makes the final call on the
@@ -139,8 +149,8 @@ holiday periods or end-of-quarter (e.g. impacting downstream Istio releases), wh
 
 ### Fix and disclosure SLOs
 
-* All reports to envoy-security@googlegroups.com will be triaged and have an
-  initial response within 1 business day.
+* All reports to envoy-security@googlegroups.com or https://github.com/envoyproxy/envoy/security/advisories/new
+  will be triaged and have an initial response within 15 business days.
 
 * Privately disclosed issues will be fixed or publicly disclosed within 90 days
   by the Envoy security team. In exceptional circumstances we reserve the right
@@ -221,18 +231,6 @@ List for the purpose of testing and internal vulnerability mitigation. They must
 accept the embargo policy below in order for this to occur. If the vulnerability
 reporter is also responsible for developing fix patches, they may make use of
 the patches internally in their organization at any point in the fix cycle.
-
-### Retrospective
-
-These steps should be completed 1-3 days after the Release Date. The retrospective process
-[should be blameless](https://landing.google.com/sre/book/chapters/postmortem-culture.html).
-
-- The Fix Lead will send a retrospective of the process to envoy-dev@googlegroups.com including
-  details on everyone involved, the timeline of the process, links to relevant PRs that introduced
-  the issue, if relevant, and any critiques of the response and release process.
-- Maintainers and Fix Team are also encouraged to send their own feedback on the process to
-  envoy-dev@googlegroups.com. Honest critique is the only way we are going to get good at this as a
-  community.
 
 ## Private Distributors List
 
@@ -365,7 +363,7 @@ use of Envoy should:
     an individual user address, but instead a list that can be maintained by your organization as
     individuals come and go. A good example is envoy-security@seven.com, a bad example is
     acidburn@seven.com. You must accept the invite sent to this address or you will not receive any
-    e-mail updates. This e-mail address will be [shared with the Envoy community](#Members).
+    e-mail updates. This e-mail address will be [shared with the Envoy community](#members).
 
 Note that Envoy maintainers are members of the Envoy security team. [Members of the Envoy security
 team](OWNERS.md#envoy-security-team) and the organizations that they represent are implicitly
@@ -482,3 +480,4 @@ and security team to ensure they still qualify for inclusion on the list.
 | Spotify       | Yes      | 02/21       |
 | Netflix       | Yes      | 07/24       |
 | Slack         | Yes      | 07/24       |
+| Datadog       | Yes      | 07/26       |

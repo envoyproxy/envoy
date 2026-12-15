@@ -8,11 +8,16 @@
 #include <unordered_set>
 #include <vector>
 
+#include "envoy/buffer/buffer.h"
 #include "envoy/extensions/filters/http/mcp/v3/mcp.pb.h"
 
 #include "source/common/common/logger.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/extensions/filters/common/mcp/constants.h"
+
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -59,8 +64,18 @@ public:
   // Add method configuration
   void addMethodConfig(absl::string_view method, std::vector<AttributeExtractionRule> fields);
 
-  // Get all global fields to always extract
+  // Global fields to always extract
   const absl::flat_hash_set<std::string>& getAlwaysExtract() const { return always_extract_; }
+
+  // Get all registered method fields for all methods
+  const absl::flat_hash_map<std::string, std::vector<AttributeExtractionRule>>&
+  getAllMethodFields() const {
+    return method_fields_;
+  }
+
+  // Security configuration
+  bool rejectDuplicateKeys() const { return reject_duplicate_keys_; }
+  void setRejectDuplicateKeys(bool v) { reject_duplicate_keys_ = v; }
 
   // Get the group metadata key (empty if disabled)
   const std::string& groupMetadataKey() const { return group_metadata_key_; }
@@ -71,6 +86,10 @@ public:
 
   // Create default config (minimal extraction)
   static McpParserConfig createDefault();
+
+  // Get the attribute path corresponding to Mcp-Name for a method.
+  // Returns empty when the method has no name-like attribute.
+  static absl::string_view getNameAttributePath(const absl::string_view method);
 
 private:
   void initializeDefaults();
@@ -91,12 +110,15 @@ private:
   // Global fields to always extract
   absl::flat_hash_set<std::string> always_extract_;
 
+  // Security settings
+  bool reject_duplicate_keys_{false};
+
   FieldRequirements default_requirements_;
   absl::flat_hash_map<std::string, FieldRequirements> method_requirements_;
 };
 
 /**
- * MCP JSON field extractor with early stopping optimization
+ * MCP JSON field extractor for streaming JSON parsing.
  */
 class McpFieldExtractor : public ProtobufUtil::converter::ObjectWriter,
                           public Logger::Loggable<Logger::Id::mcp> {
@@ -119,11 +141,17 @@ public:
   McpFieldExtractor* RenderNull(absl::string_view name) override;
   McpFieldExtractor* RenderBytes(absl::string_view name, absl::string_view value) override;
 
-  // Check if we can stop parsing early
+  // Check if parsing is complete (root object has closed)
   bool shouldStopParsing() const { return can_stop_parsing_; }
+
+  // Check if duplicate keys were detected
+  bool hasDuplicateKeys() const { return has_duplicate_keys_; }
 
   // Finalize extraction after parsing complete
   void finalizeExtraction();
+
+  // Invalidate any extracted attributes after a parse error (e.g. trailing non-whitespace bytes).
+  void invalidate();
 
   // Check if optional fields are configured for the current method
   bool hasOptionalFields();
@@ -133,11 +161,12 @@ public:
 
   // MCP validation getters
   bool isValidMcp() const { return is_valid_mcp_; }
+  bool isResponse() const { return !has_method_ && (has_result_ || has_error_); }
   const std::string& getMethod() const { return method_; }
 
 private:
-  // Check if we have all fields we need for early stop
-  void checkEarlyStop();
+  // Check for duplicate key in current scope. Returns true if key was a duplicate.
+  bool checkDuplicateKey(absl::string_view name);
 
   // Update required/optional field lists once method is known
   void updateFieldRequirements();
@@ -146,17 +175,27 @@ private:
   bool requiredFieldsCollected() const;
 
   // Store field in temp storage
-  void storeField(const std::string& path, const Protobuf::Value& value);
+  void storeField(absl::string_view name, const Protobuf::Value& value);
 
   // Copy selected fields from temp to final
   void copySelectedFields();
-  void copyFieldByPath(const std::string& path);
+  void copyFieldByPath(absl::string_view path);
 
   // Validate required fields
   void validateRequiredFields();
 
-  // Helper to build full path from cache
-  std::string buildFullPath(absl::string_view name) const;
+  // Selective extraction filtering helpers
+  bool matchesTargetPrefix(const std::vector<std::string>& target_segments, absl::string_view leaf,
+                           size_t len) const;
+  bool isPathInteresting(absl::string_view leaf = {}) const;
+  const std::string* findExactTargetPath(absl::string_view leaf = {}) const;
+  void updateActiveTargetPaths();
+
+  struct TargetPathInfo {
+    std::string path;
+    std::vector<std::string> segments;
+  };
+  std::vector<TargetPathInfo> active_target_paths_;
 
   Protobuf::Struct temp_storage_;   // Store all fields temporarily
   Protobuf::Struct& root_metadata_; // Final filtered metadata
@@ -169,10 +208,16 @@ private:
   };
   std::stack<NestedContext> context_stack_;
 
-  // Current path tracking
-  std::vector<std::string> path_stack_;
+  // Current path tracking: one frame per open object (root and empty-key
+  // objects included), so StartObject/EndObject always pair up. Each frame
+  // stores the segment count to restore on EndObject.
+  struct PathFrame {
+    size_t segments_size_before;
+  };
+  std::vector<PathFrame> path_stack_;
 
-  // Track collected fields
+  // Track collected target paths (canonical dot-joined config strings, inserted
+  // only on exact segment-by-segment matches against active_target_paths_).
   absl::flat_hash_set<std::string> collected_fields_;
   absl::flat_hash_set<std::string> extracted_fields_;
 
@@ -181,9 +226,16 @@ private:
   bool is_valid_mcp_{false};
   bool has_jsonrpc_{false};
   bool has_method_{false};
+  bool has_result_{false};
+  bool has_error_{false};
 
-  // Early stop optimization
+  // Parsing completion state
   bool can_stop_parsing_{false};
+  bool finalized_{false};
+
+  // Duplicate key detection
+  bool has_duplicate_keys_{false};
+  std::vector<absl::flat_hash_set<std::string>> scope_key_sets_;
 
   // Validation
   std::vector<std::string> missing_required_fields_;
@@ -192,7 +244,7 @@ private:
   int array_depth_{0};
 
   // Performance optimization caches
-  std::string current_path_cache_;
+  std::vector<std::string> current_path_segments_;
   size_t fields_needed_{0};
   size_t required_fields_needed_{0};
   size_t fields_collected_count_{0};
@@ -222,13 +274,20 @@ public:
   // Check if this is a valid MCP request
   bool isValidMcpRequest() const;
 
-  bool isAllFieldsCollected() const { return all_fields_collected_; }
+  // Check if parsing is complete (root JSON object has closed)
+  bool isParsingComplete() const { return extractor_ && extractor_->shouldStopParsing(); }
 
   // Check if optional fields are configured for the current method
   bool hasOptionalFields();
 
+  // Check if duplicate keys were detected
+  bool hasDuplicateKeys() const;
+
   // Check if all required fields have been collected
   bool hasAllRequiredFields();
+
+  // Check if this is a JSON-RPC response (has result/error, no method).
+  bool isResponse() const;
 
   // Get the method string
   const std::string& getMethod() const;
@@ -237,10 +296,17 @@ public:
   const Protobuf::Struct& metadata() const { return metadata_; }
 
   // Helper to get nested value from metadata
-  const Protobuf::Value* getNestedValue(const std::string& dotted_path) const;
+  const Protobuf::Value* getNestedValue(absl::string_view dotted_path) const;
 
   // Reset parser for reuse
   void reset();
+
+  // Rewrites the MCP request body's `params._meta.traceparent` and
+  // `params._meta.tracestate` values with `new_parent_id` and `new_tracestate`
+  // respectively. No-op when either `new_parent_id` or `new_tracestate` is
+  // empty.
+  static absl::Status rewriteTraceContext(Buffer::Instance& body, absl::string_view new_parent_id,
+                                          std::string new_tracestate);
 
 private:
   McpParserConfig config_;
@@ -248,7 +314,6 @@ private:
   std::unique_ptr<McpFieldExtractor> extractor_;
   std::unique_ptr<ProtobufUtil::converter::JsonStreamParser> stream_parser_;
   bool parsing_started_{false};
-  bool all_fields_collected_{false};
 };
 
 // Compatibility aliases

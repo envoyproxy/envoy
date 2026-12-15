@@ -5,6 +5,7 @@
 #include <utility>
 #include <vector>
 
+#include "envoy/common/platform.h"
 #include "envoy/config/accesslog/v3/accesslog.pb.h"
 #include "envoy/extensions/access_loggers/file/v3/file.pb.h"
 #include "envoy/extensions/filters/network/tcp_proxy/v3/tcp_proxy.pb.h"
@@ -32,9 +33,7 @@
 #include "test/common/upstream/utility.h"
 #include "test/mocks/buffer/mocks.h"
 #include "test/mocks/network/mocks.h"
-#include "test/mocks/runtime/mocks.h"
 #include "test/mocks/server/factory_context.h"
-#include "test/mocks/server/instance.h"
 #include "test/mocks/ssl/mocks.h"
 #include "test/mocks/stream_info/mocks.h"
 #include "test/mocks/tcp/mocks.h"
@@ -53,9 +52,9 @@ namespace TcpProxy {
 namespace {
 
 using ::testing::_;
+using testing::AnyOf;
 using ::testing::DoAll;
-using ::testing::Invoke;
-using ::testing::InvokeWithoutArgs;
+using testing::HasSubstr;
 using ::testing::NiceMock;
 using ::testing::Return;
 using ::testing::ReturnPointee;
@@ -67,11 +66,11 @@ public:
   TcpProxyTest() {
     EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
                 chooseHost(_))
-        .WillRepeatedly(Invoke([this] {
+        .WillRepeatedly([this] {
           return Upstream::HostSelectionResponse{
               factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_.lb_
                   .host_};
-        }));
+        });
   }
   using TcpProxyTestBase::setup;
 
@@ -103,7 +102,6 @@ public:
     filter_callbacks_.connection().streamInfo().filterState()->setData(
         TcpProxy::ReceiveBeforeConnectKey,
         std::make_unique<StreamInfo::BoolAccessorImpl>(receive_before_connect),
-        StreamInfo::FilterState::StateType::ReadOnly,
         StreamInfo::FilterState::LifeSpan::Connection);
 
     // Create and initialize filter.
@@ -120,8 +118,7 @@ public:
     if (config.has_on_demand()) {
       EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_,
                   allocateOdCdsApi(_, _, _, _))
-          .WillOnce(
-              Invoke([this]() { return Upstream::MockOdCdsApiHandlePtr(mock_odcds_api_handle_); }));
+          .WillOnce([this]() { return Upstream::MockOdCdsApiHandlePtr(mock_odcds_api_handle_); });
     }
 
     configure(config);
@@ -155,16 +152,16 @@ public:
             .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)))
             .RetiresOnSaturation();
         EXPECT_CALL(conn_pool_, newConnection(_))
-            .WillOnce(Invoke(
+            .WillOnce(
                 [=, this](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
                   conn_pool_callbacks_.push_back(&cb);
                   return onNewConnection(conn_pool_handles_.at(i).get());
-                }))
+                })
             .RetiresOnSaturation();
       }
       EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
                   tcpConnPool(_, _, _))
-          .WillRepeatedly(Return(absl::nullopt));
+          .WillRepeatedly(Return(std::nullopt));
     }
 
     {
@@ -177,7 +174,6 @@ public:
         filter_callbacks_.connection_.streamInfo().filterState()->setData(
             Network::UpstreamSocketOptionsFilterState::key(),
             std::make_unique<Network::UpstreamSocketOptionsFilterState>(),
-            StreamInfo::FilterState::StateType::Mutable,
             StreamInfo::FilterState::LifeSpan::Connection);
         filter_callbacks_.connection_.streamInfo()
             .filterState()
@@ -190,7 +186,6 @@ public:
       filter_callbacks_.connection().streamInfo().filterState()->setData(
           TcpProxy::ReceiveBeforeConnectKey,
           std::make_unique<StreamInfo::BoolAccessorImpl>(receive_before_connect),
-          StreamInfo::FilterState::StateType::ReadOnly,
           StreamInfo::FilterState::LifeSpan::Connection);
 
       filter_ = std::make_unique<Filter>(config_,
@@ -211,7 +206,7 @@ public:
                                                    ? Network::FilterStatus::Continue
                                                    : Network::FilterStatus::StopIteration;
       EXPECT_EQ(expected_status_on_new_connection, filter_->onNewConnection());
-      EXPECT_EQ(absl::optional<uint64_t>(), filter_->computeHashKey());
+      EXPECT_EQ(std::optional<uint64_t>(), filter_->computeHashKey());
       EXPECT_EQ(&filter_callbacks_.connection_, filter_->downstreamConnection());
       EXPECT_EQ(nullptr, filter_->metadataMatchCriteria());
     }
@@ -266,6 +261,172 @@ TEST_P(TcpProxyTest, HalfCloseProxy) {
   upstream_callbacks_->onEvent(Network::ConnectionEvent::RemoteClose);
 }
 
+TEST_P(TcpProxyTest, DrainCloseIgnoredWhenFlagDisabled) {
+  setup(1);
+
+  EXPECT_CALL(factory_context_.drain_manager_, drainClose(Network::DrainDirection::All)).Times(0);
+  EXPECT_CALL(filter_callbacks_.connection_, close(_, _)).Times(0);
+
+  raiseEventUpstreamConnected(0);
+
+  Buffer::OwnedImpl buffer("hello");
+  EXPECT_CALL(*upstream_connections_.at(0), write(BufferEqual(&buffer), false));
+  filter_->onData(buffer, false);
+}
+
+TEST_P(TcpProxyTest, DrainCloseAfterDownstreamRead) {
+  // This test covers the legacy path where drain-close is decided by polling the DrainDecision.
+  scoped_runtime_.mergeValues({{"envoy.reloadable_features.use_connection_event_drain", "false"}});
+  auto config = defaultConfig();
+  config.mutable_check_drain_close()->set_value(true);
+  setup(1, config);
+
+  EXPECT_CALL(factory_context_.drain_manager_, drainClose(Network::DrainDirection::All))
+      .WillOnce(Return(true));
+  EXPECT_CALL(filter_callbacks_.connection_,
+              close(Network::ConnectionCloseType::FlushWrite,
+                    StreamInfo::LocalCloseReasons::get().TcpProxyDrainClose));
+
+  raiseEventUpstreamConnected(0);
+
+  Buffer::OwnedImpl buffer("hello");
+  EXPECT_CALL(*upstream_connections_.at(0), write(BufferEqual(&buffer), false));
+  filter_->onData(buffer, false);
+}
+
+TEST_P(TcpProxyTest, DrainCloseUsesInboundOnlyScopeForInboundListeners) {
+  // This test covers the legacy path where drain-close is decided by polling the DrainDecision.
+  scoped_runtime_.mergeValues({{"envoy.reloadable_features.use_connection_event_drain", "false"}});
+  auto config = defaultConfig();
+  config.mutable_check_drain_close()->set_value(true);
+  EXPECT_CALL(factory_context_.listener_info_, direction())
+      .WillRepeatedly(Return(envoy::config::core::v3::TrafficDirection::INBOUND));
+  setup(1, config);
+
+  EXPECT_CALL(factory_context_.drain_manager_, drainClose(Network::DrainDirection::InboundOnly))
+      .WillOnce(Return(true));
+  EXPECT_CALL(filter_callbacks_.connection_,
+              close(Network::ConnectionCloseType::FlushWrite,
+                    StreamInfo::LocalCloseReasons::get().TcpProxyDrainClose));
+
+  raiseEventUpstreamConnected(0);
+
+  Buffer::OwnedImpl buffer("hello");
+  EXPECT_CALL(*upstream_connections_.at(0), write(BufferEqual(&buffer), false));
+  filter_->onData(buffer, false);
+}
+
+TEST_P(TcpProxyTest, DrainCloseAfterDownstreamWrite) {
+  // This test covers the legacy path where drain-close is decided by polling the DrainDecision.
+  scoped_runtime_.mergeValues({{"envoy.reloadable_features.use_connection_event_drain", "false"}});
+  auto config = defaultConfig();
+  config.mutable_check_drain_close()->set_value(true);
+  setup(1, config);
+
+  raiseEventUpstreamConnected(0);
+
+  Buffer::OwnedImpl buffer("world");
+  EXPECT_CALL(factory_context_.drain_manager_, drainClose(Network::DrainDirection::All))
+      .WillOnce(Return(true));
+  EXPECT_CALL(filter_callbacks_.connection_, write(BufferEqual(&buffer), false));
+  EXPECT_CALL(filter_callbacks_.connection_,
+              close(Network::ConnectionCloseType::FlushWrite,
+                    StreamInfo::LocalCloseReasons::get().TcpProxyDrainClose));
+  upstream_callbacks_->onUpstreamData(buffer, false);
+}
+
+// Equivalent of DrainCloseAfterDownstreamRead using the connection-level drain path: the connection
+// is notified via onDrain() (Immediate strategy) and the drain-close decision is derived from that
+// event instead of polling the DrainDecision (which must not be consulted).
+TEST_P(TcpProxyTest, DrainCloseAfterDownstreamReadViaConnectionDrain) {
+  auto config = defaultConfig();
+  config.mutable_check_drain_close()->set_value(true);
+  setup(1, config);
+
+  EXPECT_CALL(factory_context_.drain_manager_, drainClose(_)).Times(0);
+  filter_callbacks_.connection_.raiseConnectionDrain(
+      Network::ConnectionDrainEvent{{}, Server::DrainStrategy::Immediate});
+  EXPECT_CALL(filter_callbacks_.connection_,
+              close(Network::ConnectionCloseType::FlushWrite,
+                    StreamInfo::LocalCloseReasons::get().TcpProxyDrainClose));
+
+  raiseEventUpstreamConnected(0);
+
+  Buffer::OwnedImpl buffer("hello");
+  EXPECT_CALL(*upstream_connections_.at(0), write(BufferEqual(&buffer), false));
+  filter_->onData(buffer, false);
+}
+
+// Equivalent of DrainCloseAfterDownstreamWrite using the connection-level drain path.
+TEST_P(TcpProxyTest, DrainCloseAfterDownstreamWriteViaConnectionDrain) {
+  auto config = defaultConfig();
+  config.mutable_check_drain_close()->set_value(true);
+  setup(1, config);
+
+  EXPECT_CALL(factory_context_.drain_manager_, drainClose(_)).Times(0);
+  filter_callbacks_.connection_.raiseConnectionDrain(
+      Network::ConnectionDrainEvent{{}, Server::DrainStrategy::Immediate});
+
+  raiseEventUpstreamConnected(0);
+
+  Buffer::OwnedImpl buffer("world");
+  EXPECT_CALL(filter_callbacks_.connection_, write(BufferEqual(&buffer), false));
+  EXPECT_CALL(filter_callbacks_.connection_,
+              close(Network::ConnectionCloseType::FlushWrite,
+                    StreamInfo::LocalCloseReasons::get().TcpProxyDrainClose));
+  upstream_callbacks_->onUpstreamData(buffer, false);
+}
+
+// A failing health check (/healthcheck/fail) drain-closes a DEFAULT-drain-type listener's
+// connections even though no drain sequence has been started and thus no onDrain() notification was
+// delivered. This is polled rather than pushed precisely because /healthcheck/ok reverses it.
+TEST_P(TcpProxyTest, DrainCloseOnHealthCheckFailure) {
+  auto config = defaultConfig();
+  config.mutable_check_drain_close()->set_value(true);
+  setup(1, config);
+
+  // The DrainDecision must not be consulted, and no drain notification is delivered.
+  EXPECT_CALL(factory_context_.drain_manager_, drainClose(_)).Times(0);
+  ON_CALL(factory_context_.server_factory_context_, healthCheckFailed())
+      .WillByDefault(Return(true));
+  EXPECT_CALL(filter_callbacks_.connection_,
+              close(Network::ConnectionCloseType::FlushWrite,
+                    StreamInfo::LocalCloseReasons::get().TcpProxyDrainClose));
+
+  raiseEventUpstreamConnected(0);
+
+  Buffer::OwnedImpl buffer("hello");
+  EXPECT_CALL(*upstream_connections_.at(0), write(BufferEqual(&buffer), false));
+  filter_->onData(buffer, false);
+}
+
+// A MODIFY_ONLY-drain-type listener ignores the health check state, matching
+// Server::DrainManagerImpl::drainClose(). The drain type is read from the listener that accepted
+// the connection, so setting it on the connection is what flips the behavior.
+TEST_P(TcpProxyTest, HealthCheckFailureIgnoredForModifyOnlyListener) {
+  auto listener_info = std::make_shared<NiceMock<Network::MockListenerInfo>>();
+  ON_CALL(*listener_info, drainType())
+      .WillByDefault(Return(envoy::config::listener::v3::Listener::MODIFY_ONLY));
+  filter_callbacks_.connection_.stream_info_.downstream_connection_info_provider_->setListenerInfo(
+      listener_info);
+
+  auto config = defaultConfig();
+  config.mutable_check_drain_close()->set_value(true);
+  setup(1, config);
+
+  // MODIFY_ONLY suppresses the connection-level decision, and the DrainDecision is not polled.
+  EXPECT_CALL(factory_context_.drain_manager_, drainClose(_)).Times(0);
+  ON_CALL(factory_context_.server_factory_context_, healthCheckFailed())
+      .WillByDefault(Return(true));
+  EXPECT_CALL(filter_callbacks_.connection_, close(_, _)).Times(0);
+
+  raiseEventUpstreamConnected(0);
+
+  Buffer::OwnedImpl buffer("hello");
+  EXPECT_CALL(*upstream_connections_.at(0), write(BufferEqual(&buffer), false));
+  filter_->onData(buffer, false);
+}
+
 // Test with an explicitly configured upstream.
 TEST_P(TcpProxyTest, ExplicitFactory) {
   // Explicitly configure an HTTP upstream, to test factory creation.
@@ -273,7 +434,7 @@ TEST_P(TcpProxyTest, ExplicitFactory) {
                    .cluster_.info_;
   info->upstream_config_ = std::make_unique<envoy::config::core::v3::TypedExtensionConfig>();
   envoy::extensions::upstreams::tcp::generic::v3::GenericConnectionPoolProto generic_config;
-  info->upstream_config_->mutable_typed_config()->PackFrom(generic_config);
+  std::ignore = info->upstream_config_->mutable_typed_config()->PackFrom(generic_config);
   setup(1);
 
   raiseEventUpstreamConnected(0);
@@ -297,7 +458,7 @@ TEST_P(TcpProxyTest, BadFactory) {
   info->upstream_config_ = std::make_unique<envoy::config::core::v3::TypedExtensionConfig>();
   // The HTTP Generic connection pool is not a valid type for TCP upstreams.
   envoy::extensions::upstreams::http::generic::v3::GenericConnectionPoolProto generic_config;
-  info->upstream_config_->mutable_typed_config()->PackFrom(generic_config);
+  std::ignore = info->upstream_config_->mutable_typed_config()->PackFrom(generic_config);
 
   envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();
 
@@ -353,7 +514,7 @@ TEST_P(TcpProxyTest, UpstreamRemoteDisconnect) {
   timeSystem().advanceTimeWait(std::chrono::microseconds(20));
   raiseEventUpstreamConnected(0);
 
-  const absl::optional<std::chrono::nanoseconds> upstream_connection_establishment_latency =
+  const std::optional<std::chrono::nanoseconds> upstream_connection_establishment_latency =
       filter_->getStreamInfo().upstreamInfo()->upstreamTiming().connectionPoolCallbackLatency();
   ASSERT_TRUE(upstream_connection_establishment_latency.has_value());
   EXPECT_EQ(std::chrono::microseconds(20), upstream_connection_establishment_latency.value());
@@ -365,6 +526,46 @@ TEST_P(TcpProxyTest, UpstreamRemoteDisconnect) {
   Buffer::OwnedImpl response("world");
   EXPECT_CALL(filter_callbacks_.connection_, write(BufferEqual(&response), _));
   upstream_callbacks_->onUpstreamData(response, false);
+
+  EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::FlushWrite));
+  upstream_callbacks_->onEvent(Network::ConnectionEvent::RemoteClose);
+}
+
+// Test that upstream RemoteClose propagates AbortReset when upstream detected close type is
+// RemoteReset.
+TEST_P(TcpProxyTest, UpstreamRemoteCloseWithRstPropagation) {
+  setup(1);
+  raiseEventUpstreamConnected(0);
+
+  Buffer::OwnedImpl buffer("hello");
+  EXPECT_CALL(*upstream_connections_.at(0), write(BufferEqual(&buffer), false));
+  filter_->onData(buffer, false);
+
+  auto upstream_info = upstream_connections_.at(0)->stream_info_.upstreamInfo();
+  EXPECT_CALL(*dynamic_cast<StreamInfo::MockUpstreamInfo*>(upstream_info.get()),
+              upstreamDetectedCloseType())
+      .WillRepeatedly(testing::Return(StreamInfo::DetectedCloseType::RemoteReset));
+
+  EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::AbortReset));
+  upstream_callbacks_->onEvent(Network::ConnectionEvent::RemoteClose);
+
+  EXPECT_TRUE(
+      filter_->getStreamInfo().hasResponseFlag(StreamInfo::CoreResponseFlag::UpstreamRemoteReset));
+}
+
+// Test that upstream LocalClose still uses FlushWrite (FIN).
+TEST_P(TcpProxyTest, UpstreamLocalCloseStillUsesFin) {
+  setup(1);
+  raiseEventUpstreamConnected(0);
+
+  EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::FlushWrite));
+  upstream_callbacks_->onEvent(Network::ConnectionEvent::LocalClose);
+}
+
+// Test that upstream RemoteClose with Normal close type uses FlushWrite.
+TEST_P(TcpProxyTest, UpstreamRemoteCloseNormalCloseTypeUsesFin) {
+  setup(1);
+  raiseEventUpstreamConnected(0);
 
   EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::FlushWrite));
   upstream_callbacks_->onEvent(Network::ConnectionEvent::RemoteClose);
@@ -393,12 +594,53 @@ TEST_P(TcpProxyTest, ConnectAttemptsUpstreamLocalFailNoBackoffOptions) {
                     .cluster_.info_->stats_store_.counter("upstream_cx_connect_attempts_exceeded")
                     .value());
   EXPECT_EQ(2U, filter_->getStreamInfo().attemptCount().value());
-  const absl::optional<std::chrono::nanoseconds> upstream_connection_establishment_latency =
+  const std::optional<std::chrono::nanoseconds> upstream_connection_establishment_latency =
       filter_->getStreamInfo().upstreamInfo()->upstreamTiming().connectionPoolCallbackLatency();
   ASSERT_TRUE(upstream_connection_establishment_latency.has_value());
   EXPECT_EQ(std::chrono::microseconds(50), upstream_connection_establishment_latency.value());
 
   EXPECT_CALL(*retry_timer, disableTimer());
+}
+
+// Verify that when an earlier connect attempt fails with a transport failure reason and a retry
+// succeeds, the stale failure reason is cleared, and a subsequent upstream close does not use
+// TcpProxyInitializationFailure.
+TEST_P(TcpProxyTest, ConnectRetryClearsStaleTransportFailureReason) {
+  envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();
+  config.mutable_idle_timeout()->set_seconds(0);
+  config.mutable_max_connect_attempts()->set_value(2);
+
+  Event::MockTimer* retry_timer = new Event::MockTimer(&filter_callbacks_.connection_.dispatcher_);
+  setup(2, config);
+
+  EXPECT_CALL(*retry_timer, enableTimer(std::chrono::milliseconds(0), _));
+  raiseEventUpstreamConnectFailed(0, ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
+                                  "tunnel_response:403");
+  EXPECT_EQ("tunnel_response:403",
+            filter_->getStreamInfo().upstreamInfo()->upstreamTransportFailureReason());
+
+  retry_timer->invokeCallback();
+  raiseEventUpstreamConnected(1);
+  EXPECT_EQ("", filter_->getStreamInfo().upstreamInfo()->upstreamTransportFailureReason());
+
+  // Closing the established upstream closes downstream with FlushWrite and no init-failure reason.
+  EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::FlushWrite));
+  upstream_callbacks_->onEvent(Network::ConnectionEvent::RemoteClose);
+  EXPECT_CALL(*retry_timer, disableTimer());
+}
+
+// Verify that TcpProxyInitializationFailure is used when upstream connection establishment fails.
+TEST_P(TcpProxyTest, InitFailureCloseReasonBeforeUpstreamEstablished) {
+  envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();
+  config.mutable_idle_timeout()->set_seconds(0);
+  setup(1, config);
+
+  EXPECT_CALL(
+      filter_callbacks_.connection_,
+      close(Network::ConnectionCloseType::NoFlush,
+            absl::StrCat(StreamInfo::LocalCloseReasons::get().TcpProxyInitializationFailure, "0")));
+  raiseEventUpstreamConnectFailed(0, ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
+                                  "tunnel_response:403");
 }
 
 // Test that reconnect is attempted after a local connect failure, backoff options configured.
@@ -426,7 +668,7 @@ TEST_P(TcpProxyTest, ConnectAttemptsUpstreamLocalFailWithBackoffOptions) {
                     .cluster_.info_->stats_store_.counter("upstream_cx_connect_attempts_exceeded")
                     .value());
   EXPECT_EQ(2U, filter_->getStreamInfo().attemptCount().value());
-  const absl::optional<std::chrono::nanoseconds> upstream_connection_establishment_latency =
+  const std::optional<std::chrono::nanoseconds> upstream_connection_establishment_latency =
       filter_->getStreamInfo().upstreamInfo()->upstreamTiming().connectionPoolCallbackLatency();
   ASSERT_TRUE(upstream_connection_establishment_latency.has_value());
   EXPECT_EQ(std::chrono::microseconds(50), upstream_connection_establishment_latency.value());
@@ -638,7 +880,7 @@ TEST_P(TcpProxyTest, ConnectAttemptsLimitNoBackoffOptions) {
   timeSystem().advanceTimeWait(std::chrono::microseconds(15));
   raiseEventUpstreamConnectFailed(2, ConnectionPool::PoolFailureReason::RemoteConnectionFailure);
 
-  const absl::optional<std::chrono::nanoseconds> upstream_connection_establishment_latency =
+  const std::optional<std::chrono::nanoseconds> upstream_connection_establishment_latency =
       filter_->getStreamInfo().upstreamInfo()->upstreamTiming().connectionPoolCallbackLatency();
   ASSERT_TRUE(upstream_connection_establishment_latency.has_value());
   EXPECT_EQ(std::chrono::microseconds(25), upstream_connection_establishment_latency.value());
@@ -687,7 +929,7 @@ TEST_P(TcpProxyTest, ConnectAttemptsLimitWithBackoffOptions) {
   timeSystem().advanceTimeWait(std::chrono::microseconds(15));
   raiseEventUpstreamConnectFailed(2, ConnectionPool::PoolFailureReason::RemoteConnectionFailure);
 
-  const absl::optional<std::chrono::nanoseconds> upstream_connection_establishment_latency =
+  const std::optional<std::chrono::nanoseconds> upstream_connection_establishment_latency =
       filter_->getStreamInfo().upstreamInfo()->upstreamTiming().connectionPoolCallbackLatency();
   ASSERT_TRUE(upstream_connection_establishment_latency.has_value());
   EXPECT_EQ(std::chrono::microseconds(25), upstream_connection_establishment_latency.value());
@@ -805,7 +1047,7 @@ TEST_P(TcpProxyTest, ReceiveBeforeConnectBuffersOnEarlyData) {
   filter_->onData(early_data_buffer, /*end_stream=*/false);
 
   // Now when upstream connection is established, early buffer will be sent.
-  EXPECT_CALL(*upstream_connections_.at(0), write(BufferStringEqual(early_data), false));
+  EXPECT_CALL(*upstream_connections_.at(0), write(BufferString(early_data), false));
   raiseEventUpstreamConnected(/*conn_index=*/0);
 
   // Any further communications between client and server can resume normally.
@@ -829,8 +1071,7 @@ TEST_P(TcpProxyTest, ReceiveBeforeConnectEarlyDataWithEndStream) {
   filter_->onData(early_data_buffer, /*end_stream=*/true);
 
   // Now when upstream connection is established, early buffer will be sent.
-  EXPECT_CALL(*upstream_connections_.at(0),
-              write(BufferStringEqual(early_data), /*end_stream*/ true));
+  EXPECT_CALL(*upstream_connections_.at(0), write(BufferString(early_data), /*end_stream*/ true));
   raiseEventUpstreamConnected(/*conn_index=*/0);
 
   // Any further communications between client and server can resume normally.
@@ -845,14 +1086,16 @@ TEST_P(TcpProxyTest, ReceiveBeforeConnectEarlyDataWithEndStream) {
 TEST_P(TcpProxyTest, ReceiveBeforeConnectDownstreamClosesWithoutData) {
   setup(/*connections=*/1, /*set_redirect_records=*/false, /*receive_before_connect=*/true);
 
-  // Downstream closes without sending any data.
+  // Downstream closes without sending any data. The upstream connect is already in flight
+  // (IMMEDIATE), so the downstream must not be closed here; the FIN is buffered for the upstream.
   Buffer::OwnedImpl empty_buffer;
   EXPECT_CALL(*upstream_connections_.at(0), write(_, _)).Times(0);
+  EXPECT_CALL(filter_callbacks_.connection_, close(_, _)).Times(0);
   filter_->onData(empty_buffer, /*end_stream=*/true);
 
   // When upstream connection is established, the end_stream signal should be sent even though
   // the buffer is empty. This ensures the upstream connection is properly closed.
-  EXPECT_CALL(*upstream_connections_.at(0), write(BufferStringEqual(""), /*end_stream*/ true));
+  EXPECT_CALL(*upstream_connections_.at(0), write(BufferString(""), /*end_stream*/ true));
   raiseEventUpstreamConnected(/*conn_index=*/0);
 }
 
@@ -867,7 +1110,7 @@ TEST_P(TcpProxyTest, ReceiveBeforeConnectEmptyBufferWithEndStream) {
   filter_->onData(empty_buffer, /*end_stream=*/true);
 
   // When upstream connection is established, end_stream should be propagated.
-  EXPECT_CALL(*upstream_connections_.at(0), write(BufferStringEqual(""), /*end_stream*/ true));
+  EXPECT_CALL(*upstream_connections_.at(0), write(BufferString(""), /*end_stream*/ true));
   raiseEventUpstreamConnected(/*conn_index=*/0);
 
   // Upstream can still send data back.
@@ -919,7 +1162,43 @@ TEST_P(TcpProxyTest, DownstreamDisconnectRemote) {
   EXPECT_CALL(filter_callbacks_.connection_, write(BufferEqual(&response), _));
   upstream_callbacks_->onUpstreamData(response, false);
 
-  EXPECT_CALL(*upstream_connections_.at(0), close(Network::ConnectionCloseType::FlushWrite, _));
+  EXPECT_CALL(
+      *upstream_connections_.at(0),
+      close(Network::ConnectionCloseType::FlushWrite,
+            StreamInfo::LocalCloseReasons::get().ClosingUpstreamTcpDueToDownstreamRemoteClose));
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
+}
+
+#if ENVOY_PLATFORM_ENABLE_SEND_RST
+TEST_P(TcpProxyTest, DownstreamRemoteResetPropagatesAbortReset) {
+  setup(1);
+
+  raiseEventUpstreamConnected(0);
+
+  filter_callbacks_.connection_.stream_info_.setDownstreamDetectedCloseType(
+      StreamInfo::DetectedCloseType::RemoteReset);
+  EXPECT_CALL(
+      *upstream_connections_.at(0),
+      close(Network::ConnectionCloseType::AbortReset,
+            StreamInfo::LocalCloseReasons::get().ClosingUpstreamTcpDueToDownstreamResetClose));
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
+}
+
+#endif
+
+TEST_P(TcpProxyTest, DownstreamRemoteResetUsesFinWhenRuntimeGuardDisabled) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.propagate_downstream_rst_to_upstream", "false"}});
+  setup(1);
+
+  raiseEventUpstreamConnected(0);
+
+  filter_callbacks_.connection_.stream_info_.setDownstreamDetectedCloseType(
+      StreamInfo::DetectedCloseType::RemoteReset);
+  EXPECT_CALL(
+      *upstream_connections_.at(0),
+      close(Network::ConnectionCloseType::FlushWrite,
+            StreamInfo::LocalCloseReasons::get().ClosingUpstreamTcpDueToDownstreamRemoteClose));
   filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
 }
 
@@ -1011,7 +1290,7 @@ TEST_P(TcpProxyTest, StreamDecoderFilterCallbacks) {
   EXPECT_NO_THROW(stream_decoder_callbacks.mostSpecificPerFilterConfig());
   EXPECT_NO_THROW(stream_decoder_callbacks.account());
   EXPECT_NO_THROW(stream_decoder_callbacks.setUpstreamOverrideHost(
-      Upstream::LoadBalancerContext::OverrideHost(std::make_pair("foo", true))));
+      Upstream::LoadBalancerContext::OverrideHost{"foo", true}));
   EXPECT_NO_THROW(stream_decoder_callbacks.http1StreamEncoderOptions());
   EXPECT_NO_THROW(stream_decoder_callbacks.downstreamCallbacks());
   EXPECT_NO_THROW(stream_decoder_callbacks.upstreamCallbacks());
@@ -1023,6 +1302,7 @@ TEST_P(TcpProxyTest, StreamDecoderFilterCallbacks) {
   Buffer::OwnedImpl inject_data;
   EXPECT_NO_THROW(stream_decoder_callbacks.addDecodedData(inject_data, false));
   EXPECT_NO_THROW(stream_decoder_callbacks.injectDecodedDataToFilterChain(inject_data, false));
+  EXPECT_NO_THROW(stream_decoder_callbacks.injectDecodedHeadersToFilterChain(false));
   EXPECT_NO_THROW(stream_decoder_callbacks.addDecodedData(inject_data, false));
   EXPECT_NO_THROW(stream_decoder_callbacks.addDecodedTrailers());
   EXPECT_NO_THROW(stream_decoder_callbacks.addDecodedMetadata());
@@ -1130,7 +1410,7 @@ TEST_P(TcpProxyTest, WeightedClusterWithMetadataMatch) {
         .WillOnce(Return(0));
     EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
                 tcpConnPool(_, _, _))
-        .WillOnce(DoAll(SaveArg<2>(&context), Return(absl::nullopt)));
+        .WillOnce(DoAll(SaveArg<2>(&context), Return(std::nullopt)));
     EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onNewConnection());
 
     EXPECT_NE(nullptr, context);
@@ -1161,7 +1441,7 @@ TEST_P(TcpProxyTest, WeightedClusterWithMetadataMatch) {
         .WillOnce(Return(2));
     EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
                 tcpConnPool(_, _, _))
-        .WillOnce(DoAll(SaveArg<2>(&context), Return(absl::nullopt)));
+        .WillOnce(DoAll(SaveArg<2>(&context), Return(std::nullopt)));
     EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onNewConnection());
 
     EXPECT_NE(nullptr, context);
@@ -1202,7 +1482,7 @@ TEST_P(TcpProxyTest, StreamInfoDynamicMetadata) {
 
   EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
               tcpConnPool(_, _, _))
-      .WillOnce(DoAll(SaveArg<2>(&context), Return(absl::nullopt)));
+      .WillOnce(DoAll(SaveArg<2>(&context), Return(std::nullopt)));
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onNewConnection());
 
   EXPECT_NE(nullptr, context);
@@ -1259,7 +1539,7 @@ TEST_P(TcpProxyTest, StreamInfoDynamicMetadataAndConfigMerged) {
 
   EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
               tcpConnPool(_, _, _))
-      .WillOnce(DoAll(SaveArg<2>(&context), Return(absl::nullopt)));
+      .WillOnce(DoAll(SaveArg<2>(&context), Return(std::nullopt)));
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onNewConnection());
 
   EXPECT_NE(nullptr, context);
@@ -1312,7 +1592,7 @@ TEST_P(TcpProxyTest, UpstreamConnectFailure) {
   timeSystem().advanceTimeWait(std::chrono::microseconds(20));
   raiseEventUpstreamConnectFailed(0, ConnectionPool::PoolFailureReason::RemoteConnectionFailure);
 
-  const absl::optional<std::chrono::nanoseconds> upstream_connection_establishment_latency =
+  const std::optional<std::chrono::nanoseconds> upstream_connection_establishment_latency =
       filter_->getStreamInfo().upstreamInfo()->upstreamTiming().connectionPoolCallbackLatency();
   ASSERT_TRUE(upstream_connection_establishment_latency.has_value());
   EXPECT_EQ(std::chrono::microseconds(20), upstream_connection_establishment_latency.value());
@@ -1370,7 +1650,7 @@ TEST_P(TcpProxyTest, IdleTimeoutWithFilterStateOverride) {
   filter_callbacks_.connection_.streamInfo().filterState()->setData(
       TcpProxy::PerConnectionIdleTimeoutMs,
       std::make_unique<StreamInfo::UInt64AccessorImpl>(idle_timeout_override),
-      StreamInfo::FilterState::StateType::ReadOnly, StreamInfo::FilterState::LifeSpan::Connection);
+      StreamInfo::FilterState::LifeSpan::Connection);
 
   Event::MockTimer* idle_timer = new Event::MockTimer(&filter_callbacks_.connection_.dispatcher_);
   EXPECT_CALL(*idle_timer, enableTimer(std::chrono::milliseconds(idle_timeout_override), _));
@@ -1397,6 +1677,26 @@ TEST_P(TcpProxyTest, IdleTimeoutWithFilterStateOverride) {
   EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::NoFlush, _));
   EXPECT_CALL(*idle_timer, disableTimer());
   idle_timer->invokeCallback();
+}
+
+TEST_P(TcpProxyTest, IdleTimeoutDisabledWithFilterStateOverride) {
+  envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();
+  config.mutable_idle_timeout()->set_seconds(1);
+
+  filter_callbacks_.connection_.streamInfo().filterState()->setData(
+      TcpProxy::PerConnectionIdleTimeoutMs, std::make_unique<StreamInfo::UInt64AccessorImpl>(0),
+      StreamInfo::FilterState::LifeSpan::Connection);
+
+  EXPECT_CALL(filter_callbacks_.connection_.dispatcher_, createTimer_(_)).Times(0);
+  setup(1, config);
+  raiseEventUpstreamConnected(0);
+
+  Buffer::OwnedImpl buffer("hello");
+  filter_->onData(buffer, false);
+  buffer.add("hello2");
+  upstream_callbacks_->onUpstreamData(buffer, false);
+  filter_callbacks_.connection_.raiseBytesSentCallbacks(1);
+  upstream_connections_.at(0)->raiseBytesSentCallbacks(2);
 }
 
 // Tests that the idle timer closes both connections, and gets updated when either
@@ -1503,8 +1803,7 @@ TEST_P(TcpProxyTest, IdleTimeoutWithOutstandingDataFlushed) {
   // connection.
   EXPECT_CALL(filter_callbacks_.connection_, readDisable(true)).Times(0);
   EXPECT_CALL(*upstream_connections_.at(0), close(Network::ConnectionCloseType::NoFlush, _))
-      .WillOnce(InvokeWithoutArgs(
-          [&]() -> void { upstream_connections_.at(0)->runLowWatermarkCallbacks(); }));
+      .WillOnce([&]() -> void { upstream_connections_.at(0)->runLowWatermarkCallbacks(); });
 
   EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::NoFlush, _));
   EXPECT_CALL(*idle_timer, disableTimer());
@@ -1548,6 +1847,47 @@ TEST_P(TcpProxyTest, AccessLogUpstreamLocalAddress) {
   filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
   filter_.reset();
   EXPECT_EQ(access_log_data_, "2.2.2.2:50000");
+}
+
+// Test that the COMMON_DURATION downstream and upstream connection time points are populated for
+// TCP connections, with the upstream connect timing plumbed back from the upstream connection.
+TEST_P(TcpProxyTest, AccessLogCommonDuration) {
+  // Put the downstream connection begin on the test clock so the DS_CX_* time points render
+  // deterministically.
+  filter_callbacks_.connection_.stream_info_.start_time_monotonic_ =
+      timeSystem().monotonicTime() - std::chrono::microseconds(10);
+
+  setup(1, accessLogConfig("%COMMON_DURATION(DS_CX_BEG:US_CX_BEG:us)% "
+                           "%COMMON_DURATION(US_CX_BEG:US_CX_END:us)% "
+                           "%COMMON_DURATION(DS_CX_BEG:DS_CX_END:us)%"));
+
+  // Record the real connect timing on the upstream connection so it is plumbed back to the
+  // downstream stream info, mirroring how the HTTP router records upstream connect timing.
+  auto& upstream_timing =
+      upstream_connections_.at(0)->stream_info_.upstreamInfo()->upstreamTiming();
+  upstream_timing.onUpstreamConnectStart(timeSystem());
+  timeSystem().advanceTimeWait(std::chrono::microseconds(40));
+  upstream_timing.onUpstreamConnectComplete(timeSystem());
+  raiseEventUpstreamConnected(0);
+
+  timeSystem().advanceTimeWait(std::chrono::microseconds(60));
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
+  filter_.reset();
+
+  EXPECT_EQ(access_log_data_, "10 40 110");
+}
+
+// Test that when the upstream connection is never established the US_CX time points stay unset and
+// render as "-", so a failed pool attempt is not logged as a real connect.
+TEST_P(TcpProxyTest, AccessLogCommonDurationUpstreamConnectFailure) {
+  setup(1, accessLogConfig("%COMMON_DURATION(DS_CX_BEG:US_CX_BEG:us)% "
+                           "%COMMON_DURATION(US_CX_BEG:US_CX_END:us)%"));
+
+  EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::NoFlush, _));
+  raiseEventUpstreamConnectFailed(0, ConnectionPool::PoolFailureReason::Timeout);
+
+  filter_.reset();
+  EXPECT_EQ(access_log_data_, "- -");
 }
 
 // Test that access log fields %DOWNSTREAM_PEER_URI_SAN% is correctly logged.
@@ -1628,14 +1968,14 @@ TEST_P(TcpProxyTest, IntermediateLogEntry) {
   EXPECT_CALL(*flush_timer, enableTimer(std::chrono::milliseconds(1000), _));
   filter_callbacks_.connection_.stream_info_.downstream_bytes_meter_->addWireBytesReceived(10);
   EXPECT_CALL(*mock_access_logger_, log(_, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [](const Formatter::Context& log_context, const StreamInfo::StreamInfo& stream_info) {
             EXPECT_EQ(log_context.accessLogType(), AccessLog::AccessLogType::TcpPeriodic);
 
             EXPECT_EQ(stream_info.getDownstreamBytesMeter()->wireBytesReceived(), 10);
             EXPECT_THAT(stream_info.getDownstreamBytesMeter()->bytesAtLastDownstreamPeriodicLog(),
                         testing::IsNull());
-          }));
+          });
   flush_timer->invokeCallback();
 
   // No valid duration until the connection is closed.
@@ -1643,7 +1983,7 @@ TEST_P(TcpProxyTest, IntermediateLogEntry) {
 
   filter_callbacks_.connection_.stream_info_.downstream_bytes_meter_->addWireBytesReceived(9);
   EXPECT_CALL(*mock_access_logger_, log(_, _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [](const Formatter::Context& log_context, const StreamInfo::StreamInfo& stream_info) {
             EXPECT_EQ(log_context.accessLogType(), AccessLog::AccessLogType::TcpPeriodic);
 
@@ -1652,14 +1992,14 @@ TEST_P(TcpProxyTest, IntermediateLogEntry) {
                           ->bytesAtLastDownstreamPeriodicLog()
                           ->wire_bytes_received,
                       10);
-          }));
+          });
   EXPECT_CALL(*flush_timer, enableTimer(std::chrono::milliseconds(1000), _));
   flush_timer->invokeCallback();
 
   EXPECT_CALL(*mock_access_logger_, log(_, _))
-      .WillOnce(Invoke([](const Formatter::Context& log_context, const StreamInfo::StreamInfo&) {
+      .WillOnce([](const Formatter::Context& log_context, const StreamInfo::StreamInfo&) {
         EXPECT_EQ(log_context.accessLogType(), AccessLog::AccessLogType::TcpConnectionEnd);
-      }));
+      });
 
   filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
   filter_.reset();
@@ -1855,7 +2195,7 @@ TEST_P(TcpProxyTest, ShareFilterState) {
 
   upstream_connections_.at(0)->streamInfo().filterState()->setData(
       "envoy.tcp_proxy.cluster", std::make_unique<PerConnectionCluster>("filter_state_cluster"),
-      StreamInfo::FilterState::StateType::Mutable, StreamInfo::FilterState::LifeSpan::Connection);
+      StreamInfo::FilterState::LifeSpan::Connection);
   raiseEventUpstreamConnected(0);
   EXPECT_EQ("filter_state_cluster",
             filter_callbacks_.connection_.streamInfo()
@@ -1979,10 +2319,10 @@ TEST_P(TcpProxyTest, OnDemandCallbackStickToTheSelectedClusterNoBackoffOptions) 
 
   Upstream::ClusterDiscoveryCallbackPtr cluster_discovery_callback;
   EXPECT_CALL(*mock_odcds_api_handle_, requestOnDemandClusterDiscovery("fake_cluster_0", _, _))
-      .WillOnce(Invoke([&](auto&&, auto&& cb, auto&&) {
+      .WillOnce([&](auto&&, auto&& cb, auto&&) {
         cluster_discovery_callback = std::move(cb);
         return std::make_unique<Upstream::MockClusterDiscoveryCallbackHandle>();
-      }));
+      });
 
   Event::MockTimer* retry_timer = new Event::MockTimer(&filter_callbacks_.connection_.dispatcher_);
   setup(1, config);
@@ -2009,9 +2349,9 @@ TEST_P(TcpProxyTest, OnDemandCallbackStickToTheSelectedClusterNoBackoffOptions) 
       .RetiresOnSaturation();
 
   EXPECT_CALL(*mock_odcds_api_handle_, requestOnDemandClusterDiscovery("fake_cluster_1", _, _))
-      .WillOnce(Invoke([&](auto&&, auto&&, auto&&) {
+      .WillOnce([&](auto&&, auto&&, auto&&) {
         return std::make_unique<Upstream::MockClusterDiscoveryCallbackHandle>();
-      }));
+      });
 
   retry_timer->invokeCallback();
   EXPECT_EQ(0U, factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_
@@ -2048,10 +2388,10 @@ TEST_P(TcpProxyTest, OnDemandCallbackStickToTheSelectedClusterWithBackoffOptions
 
   Upstream::ClusterDiscoveryCallbackPtr cluster_discovery_callback;
   EXPECT_CALL(*mock_odcds_api_handle_, requestOnDemandClusterDiscovery("fake_cluster_0", _, _))
-      .WillOnce(Invoke([&](auto&&, auto&& cb, auto&&) {
+      .WillOnce([&](auto&&, auto&& cb, auto&&) {
         cluster_discovery_callback = std::move(cb);
         return std::make_unique<Upstream::MockClusterDiscoveryCallbackHandle>();
-      }));
+      });
 
   Event::MockTimer* retry_timer = new Event::MockTimer(&filter_callbacks_.connection_.dispatcher_);
   setup(1, config);
@@ -2079,9 +2419,9 @@ TEST_P(TcpProxyTest, OnDemandCallbackStickToTheSelectedClusterWithBackoffOptions
       .RetiresOnSaturation();
 
   EXPECT_CALL(*mock_odcds_api_handle_, requestOnDemandClusterDiscovery("fake_cluster_1", _, _))
-      .WillOnce(Invoke([&](auto&&, auto&&, auto&&) {
+      .WillOnce([&](auto&&, auto&&, auto&&) {
         return std::make_unique<Upstream::MockClusterDiscoveryCallbackHandle>();
-      }));
+      });
 
   retry_timer->invokeCallback();
   EXPECT_EQ(0U, factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_
@@ -2125,9 +2465,9 @@ TEST_P(TcpProxyTest, OdcdsCancelIfConnectionClose) {
       .RetiresOnSaturation();
 
   EXPECT_CALL(*mock_odcds_api_handle_, requestOnDemandClusterDiscovery("fake_cluster", _, _))
-      .WillOnce(Invoke([&](auto&&, auto&&, auto&&) {
+      .WillOnce([&](auto&&, auto&&, auto&&) {
         return std::make_unique<Upstream::MockClusterDiscoveryCallbackHandle>();
-      }));
+      });
   setup(0, config);
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onNewConnection());
 
@@ -2151,17 +2491,17 @@ TEST_P(TcpProxyTest, OdcdsBasicDownstreamLocalClose) {
   timeSystem().advanceTimeWait(std::chrono::microseconds(20));
   Upstream::ClusterDiscoveryCallbackPtr cluster_discovery_callback;
   EXPECT_CALL(*mock_odcds_api_handle_, requestOnDemandClusterDiscovery("fake_cluster", _, _))
-      .WillOnce(Invoke([&](auto&&, auto&& cb, auto&&) {
+      .WillOnce([&](auto&&, auto&& cb, auto&&) {
         cluster_discovery_callback = std::move(cb);
         return std::make_unique<Upstream::MockClusterDiscoveryCallbackHandle>();
-      }));
+      });
 
   setup(1, config);
   std::invoke(*cluster_discovery_callback, Upstream::ClusterDiscoveryStatus::Available);
   timeSystem().advanceTimeWait(std::chrono::microseconds(10));
 
   raiseEventUpstreamConnected(0);
-  const absl::optional<std::chrono::nanoseconds> upstream_connection_establishment_latency =
+  const std::optional<std::chrono::nanoseconds> upstream_connection_establishment_latency =
       filter_->getStreamInfo().upstreamInfo()->upstreamTiming().connectionPoolCallbackLatency();
   ASSERT_TRUE(upstream_connection_establishment_latency.has_value());
   // OdCds resolution time isn't included in time to connect to upstream.
@@ -2191,10 +2531,10 @@ TEST_P(TcpProxyTest, OdcdsClusterMissingCauseConnectionClose) {
 
   Upstream::ClusterDiscoveryCallbackPtr cluster_discovery_callback;
   EXPECT_CALL(*mock_odcds_api_handle_, requestOnDemandClusterDiscovery("fake_cluster", _, _))
-      .WillOnce(Invoke([&](auto&&, auto&& cb, auto&&) {
+      .WillOnce([&](auto&&, auto&& cb, auto&&) {
         cluster_discovery_callback = std::move(cb);
         return std::make_unique<Upstream::MockClusterDiscoveryCallbackHandle>();
-      }));
+      });
 
   setup(0, config);
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onNewConnection());
@@ -2203,15 +2543,89 @@ TEST_P(TcpProxyTest, OdcdsClusterMissingCauseConnectionClose) {
   std::invoke(*cluster_discovery_callback, Upstream::ClusterDiscoveryStatus::Missing);
 
   // No upstream connection was attempted, so no latency should be recorded.
-  const absl::optional<std::chrono::nanoseconds> upstream_connection_establishment_latency =
+  const std::optional<std::chrono::nanoseconds> upstream_connection_establishment_latency =
       filter_->getStreamInfo().upstreamInfo()->upstreamTiming().connectionPoolCallbackLatency();
   ASSERT_FALSE(upstream_connection_establishment_latency.has_value());
 }
 
+// An empty FIN that arrives while an on demand cluster lookup is pending in IMMEDIATE mode must not
+// close the downstream. It is buffered as end_stream and flushed upstream once the connection is
+// established. The close is limited to ON_DOWNSTREAM_DATA, which is the only mode that never
+// connects upstream on its own.
+TEST_P(TcpProxyTest, ImmediateEmptyFinWhileOnDemandClusterPendingIsFlushedUpstream) {
+  auto config = onDemandConfig();
+  config.mutable_max_early_data_bytes()->set_value(1024);
+  mock_odcds_api_handle_ = Upstream::MockOdCdsApiHandle::create().release();
+
+  // The first lookup finds no cluster and triggers on demand discovery. The second lookup, after
+  // discovery completes, finds the cluster.
+  EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_,
+              getThreadLocalCluster("fake_cluster"))
+      .WillOnce(Return(nullptr))
+      .WillOnce(
+          Return(&factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_))
+      .RetiresOnSaturation();
+
+  Upstream::ClusterDiscoveryCallbackPtr cluster_discovery_callback;
+  EXPECT_CALL(*mock_odcds_api_handle_, requestOnDemandClusterDiscovery("fake_cluster", _, _))
+      .WillOnce([&](auto&&, auto&& cb, auto&&) {
+        cluster_discovery_callback = std::move(cb);
+        return std::make_unique<Upstream::MockClusterDiscoveryCallbackHandle>();
+      });
+
+  // Use connections=0 so setup() does not call onNewConnection(). With ODCDS missing the cluster,
+  // onNewConnection returns StopIteration even though max_early_data_bytes enables
+  // receive_before_connect, so setup(1, ...) cannot reconcile those expectations.
+  setup(0, /*set_redirect_records=*/false, /*receive_before_connect=*/true, config);
+
+  upstream_connections_.push_back(std::make_unique<NiceMock<Network::MockClientConnection>>());
+  upstream_connection_data_.push_back(
+      std::make_unique<NiceMock<Tcp::ConnectionPool::MockConnectionData>>());
+  ON_CALL(*upstream_connection_data_.back(), connection())
+      .WillByDefault(ReturnRef(*upstream_connections_.back()));
+  upstream_hosts_.push_back(std::make_shared<NiceMock<Upstream::MockHost>>());
+  conn_pool_handles_.push_back(
+      std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>());
+  ON_CALL(*upstream_hosts_.at(0), address())
+      .WillByDefault(Return(*Network::Utility::resolveUrl("tcp://127.0.0.1:80")));
+  EXPECT_CALL(*upstream_connections_.at(0), dispatcher())
+      .WillRepeatedly(ReturnRef(filter_callbacks_.connection_.dispatcher_));
+
+  {
+    testing::InSequence sequence;
+    EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
+                tcpConnPool(_, _, _))
+        .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)))
+        .RetiresOnSaturation();
+    EXPECT_CALL(conn_pool_, newConnection(_))
+        .WillOnce(
+            [=, this](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
+              conn_pool_callbacks_.push_back(&cb);
+              return onNewConnection(conn_pool_handles_.at(0).get());
+            })
+        .RetiresOnSaturation();
+    EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
+                tcpConnPool(_, _, _))
+        .WillRepeatedly(Return(std::nullopt));
+  }
+
+  // ODCDS is pending, so onNewConnection stops iteration even with receive_before_connect.
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onNewConnection());
+
+  // The downstream half-closes while the lookup is still pending. Nothing may close it.
+  EXPECT_CALL(filter_callbacks_.connection_, close(_, _)).Times(0);
+  Buffer::OwnedImpl empty_data;
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(empty_data, true));
+
+  // Discovery completes. The buffered end_stream must reach the upstream on connect.
+  std::invoke(*cluster_discovery_callback, Upstream::ClusterDiscoveryStatus::Available);
+  EXPECT_CALL(*upstream_connections_.at(0), write(BufferString(""), /*end_stream*/ true));
+  // Empty FIN with max_early_data_bytes > 0 does not read-disable the downstream.
+  raiseEventUpstreamConnected(0, /*expect_read_enable=*/false);
+}
+
 // Test that upstream transport failure message is reflected in access logs.
 TEST_P(TcpProxyTest, UpstreamConnectFailureStreamInfoAccessLog) {
-  envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();
-
   setup(1, accessLogConfig("%UPSTREAM_TRANSPORT_FAILURE_REASON%"));
 
   raiseEventUpstreamConnectFailed(0, ConnectionPool::PoolFailureReason::LocalConnectionFailure,
@@ -2446,7 +2860,7 @@ TEST_P(TcpProxyTest, SetDynamicTLVWithFilterState) {
   // Set filter state on the connection streamInfo.
   filter_callbacks_.connection_.stream_info_.filter_state_->setData(
       "test.key", std::make_unique<Router::StringAccessorImpl>("filter_state_value"),
-      StreamInfo::FilterState::StateType::ReadOnly, StreamInfo::FilterState::LifeSpan::Connection);
+      StreamInfo::FilterState::LifeSpan::Connection);
 
   setup(1, config);
   raiseEventUpstreamConnected(0);
@@ -2496,8 +2910,7 @@ TEST_P(TcpProxyTest, SetDynamicTLVWithStartTime) {
   const std::string timestamp_value(tlvs[0].value.begin(), tlvs[0].value.end());
   EXPECT_FALSE(timestamp_value.empty());
   // Should contain date-like characters.
-  EXPECT_TRUE(timestamp_value.find("-") != std::string::npos ||
-              timestamp_value.find(":") != std::string::npos);
+  EXPECT_THAT(timestamp_value, AnyOf(HasSubstr("-"), HasSubstr(":")));
 }
 
 // Test buffer overflow behavior - should only readDisable, not re-trigger connection.
@@ -2520,13 +2933,12 @@ TEST_P(TcpProxyTest, BufferOverflowOnlyReadDisables) {
               tcpConnPool(_, _, _))
       .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
   EXPECT_CALL(conn_pool_, newConnection(_))
-      .WillOnce(
-          Invoke([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
-            conn_pool_callbacks_.push_back(&cb);
-            return conn_pool_handles_
-                .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
-                .get();
-          }));
+      .WillOnce([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
+        conn_pool_callbacks_.push_back(&cb);
+        return conn_pool_handles_
+            .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
+            .get();
+      });
 
   // First data chunk - should trigger connection.
   // Since buffer (5 bytes) < max (10 bytes), we don't read-disable yet.
@@ -2563,18 +2975,17 @@ TEST_P(TcpProxyTest, SingleConnectionTriggerWithMultipleDataChunks) {
   int connection_attempts = 0;
   EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
               tcpConnPool(_, _, _))
-      .WillRepeatedly(Invoke([&](auto, auto, auto) {
+      .WillRepeatedly([&](auto, auto, auto) {
         connection_attempts++;
         return Upstream::TcpPoolData([]() {}, &conn_pool_);
-      }));
+      });
   EXPECT_CALL(conn_pool_, newConnection(_))
-      .WillRepeatedly(
-          Invoke([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
-            conn_pool_callbacks_.push_back(&cb);
-            return conn_pool_handles_
-                .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
-                .get();
-          }));
+      .WillRepeatedly([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
+        conn_pool_callbacks_.push_back(&cb);
+        return conn_pool_handles_
+            .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
+            .get();
+      });
 
   // For new API with max_early_data_bytes=1024, readDisable(true) is only called when buffer
   // exceeds limit. Each chunk is 6 bytes, so we won't exceed 1024, so readDisable shouldn't be
@@ -2599,7 +3010,8 @@ TEST_P(TcpProxyTest, SingleConnectionTriggerWithMultipleDataChunks) {
   EXPECT_EQ(connection_attempts, 1);
 }
 
-// Test empty data with end_stream doesn't trigger connection in ON_DOWNSTREAM_DATA mode.
+// Test empty data with end_stream doesn't trigger connection in ON_DOWNSTREAM_DATA mode, and
+// closes the downstream connection instead of leaving it open until idle_timeout.
 TEST_P(TcpProxyTest, EmptyDataWithEndStreamDoesNotTriggerConnection) {
   envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();
   config.set_upstream_connect_mode(
@@ -2612,12 +3024,178 @@ TEST_P(TcpProxyTest, EmptyDataWithEndStreamDoesNotTriggerConnection) {
 
   EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
 
-  // Empty data with end_stream should NOT trigger connection.
+  // An empty FIN must not create an upstream connection or read-disable the downstream. It must
+  // close the downstream with the dedicated local close reason.
+  EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
+              tcpConnPool(_, _, _))
+      .Times(0);
+  EXPECT_CALL(filter_callbacks_.connection_, readDisable(_)).Times(0);
+  EXPECT_CALL(filter_callbacks_.connection_,
+              close(Network::ConnectionCloseType::FlushWrite,
+                    StreamInfo::LocalCloseReasons::get().TcpProxyDownstreamClosedWithoutData));
   Buffer::OwnedImpl empty_data;
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(empty_data, true));
+}
 
-  // No connection should be established.
-  EXPECT_TRUE(conn_pool_callbacks_.empty());
+// Same as above with max_early_data_bytes set to 0. The downstream is read-disabled on every
+// early-data read in this configuration, so the close must happen before that point.
+TEST_P(TcpProxyTest, EmptyDataWithEndStreamZeroEarlyDataBytesDoesNotReadDisable) {
+  envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();
+  config.set_upstream_connect_mode(
+      envoy::extensions::filters::network::tcp_proxy::v3::ON_DOWNSTREAM_DATA);
+  config.mutable_max_early_data_bytes()->set_value(0);
+
+  setupOnDownstreamDataMode(config, true);
+
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
+              tcpConnPool(_, _, _))
+      .Times(0);
+  EXPECT_CALL(filter_callbacks_.connection_, readDisable(_)).Times(0);
+  EXPECT_CALL(filter_callbacks_.connection_,
+              close(Network::ConnectionCloseType::FlushWrite,
+                    StreamInfo::LocalCloseReasons::get().TcpProxyDownstreamClosedWithoutData));
+  Buffer::OwnedImpl empty_data;
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(empty_data, true));
+}
+
+// Test load shedding in onData() when receive_before_connect is enabled.
+TEST_P(TcpProxyTest, OnDataLoadShedPointCanCloseConnection) {
+  // Mock load shed point
+  Server::MockLoadShedPoint on_data_loadshed_point;
+  EXPECT_CALL(factory_context_.server_factory_context_.overload_manager_,
+              getLoadShedPoint(Server::LoadShedPointName::get().TcpProxyOnData))
+      .WillOnce(Return(&on_data_loadshed_point));
+  EXPECT_CALL(factory_context_.server_factory_context_.overload_manager_,
+              getLoadShedPoint(Server::LoadShedPointName::get().TcpProxyUpstreamConnect))
+      .WillOnce(Return(nullptr));
+
+  // Configure TCP Proxy
+  envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();
+  config.set_upstream_connect_mode(
+      envoy::extensions::filters::network::tcp_proxy::v3::ON_DOWNSTREAM_DATA);
+  config.mutable_max_early_data_bytes()->set_value(1024);
+  setupOnDownstreamDataMode(config, true);
+
+  // Verify if TCP filter ready to receive downstream data
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  // Mock TCP memory overload
+  EXPECT_CALL(on_data_loadshed_point, shouldShedLoad()).WillOnce(Return(true));
+  EXPECT_CALL(filter_callbacks_.connection_,
+              close(Network::ConnectionCloseType::NoFlush,
+                    StreamInfo::LocalCloseReasons::get().OverloadManagerClose));
+
+  // Mock TCP package data
+  Buffer::OwnedImpl data("hello");
+
+  // Verify TCP connection dropped when memory overloaded
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(data, false));
+  EXPECT_EQ(1U, config_->stats().downstream_cx_overload_close_.value());
+  EXPECT_TRUE(filter_callbacks_.connection_.stream_info_.hasResponseFlag(
+      StreamInfo::CoreResponseFlag::OverloadManager));
+}
+
+// Test that early downstream data triggers upstream connection when not overloaded.
+TEST_P(TcpProxyTest, OnDataLoadShedPointNotTriggeredWhenNotOverloaded) {
+  Server::MockLoadShedPoint on_data_loadshed_point;
+  EXPECT_CALL(factory_context_.server_factory_context_.overload_manager_,
+              getLoadShedPoint(Server::LoadShedPointName::get().TcpProxyOnData))
+      .WillOnce(Return(&on_data_loadshed_point));
+  EXPECT_CALL(factory_context_.server_factory_context_.overload_manager_,
+              getLoadShedPoint(Server::LoadShedPointName::get().TcpProxyUpstreamConnect))
+      .WillOnce(Return(nullptr));
+
+  envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();
+  config.set_upstream_connect_mode(
+      envoy::extensions::filters::network::tcp_proxy::v3::ON_DOWNSTREAM_DATA);
+  config.mutable_max_early_data_bytes()->set_value(1024);
+  setupOnDownstreamDataMode(config, true);
+
+  // Verify if TCP filter ready to receive downstream data
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  EXPECT_CALL(on_data_loadshed_point, shouldShedLoad()).WillOnce(Return(false));
+  EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
+              tcpConnPool(_, _, _))
+      .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
+  EXPECT_CALL(conn_pool_, newConnection(_))
+      .WillOnce([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
+        conn_pool_callbacks_.push_back(&cb);
+        return conn_pool_handles_
+            .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
+            .get();
+      });
+
+  Buffer::OwnedImpl data("hello");
+
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(data, false));
+  // Verify that the load shedding is not triggered and the TCP connection is not dropped
+  EXPECT_EQ(0U, config_->stats().downstream_cx_overload_close_.value());
+  // Verifies that the connection was not flagged with an overload failure
+  EXPECT_FALSE(filter_callbacks_.connection_.stream_info_.hasResponseFlag(
+      StreamInfo::CoreResponseFlag::OverloadManager));
+  EXPECT_EQ(conn_pool_callbacks_.size(), 1);
+}
+
+// Test load shedding in onData() when upstream is already connected.
+TEST_P(TcpProxyTest, OnDataLoadShedPointCanCloseConnectionWhenUpstreamConnected) {
+  Server::MockLoadShedPoint on_data_loadshed_point;
+  EXPECT_CALL(factory_context_.server_factory_context_.overload_manager_,
+              getLoadShedPoint(Server::LoadShedPointName::get().TcpProxyOnData))
+      .WillOnce(Return(&on_data_loadshed_point));
+  EXPECT_CALL(factory_context_.server_factory_context_.overload_manager_,
+              getLoadShedPoint(Server::LoadShedPointName::get().TcpProxyUpstreamConnect))
+      .WillOnce(Return(nullptr));
+
+  setup(1);
+  raiseEventUpstreamConnected(0);
+
+  EXPECT_CALL(on_data_loadshed_point, shouldShedLoad()).WillOnce(Return(true));
+  EXPECT_CALL(filter_callbacks_.connection_,
+              close(Network::ConnectionCloseType::NoFlush,
+                    StreamInfo::LocalCloseReasons::get().OverloadManagerClose));
+
+  Buffer::OwnedImpl data("hello");
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(data, false));
+  EXPECT_EQ(1U, config_->stats().downstream_cx_overload_close_.value());
+  EXPECT_TRUE(filter_callbacks_.connection_.stream_info_.hasResponseFlag(
+      StreamInfo::CoreResponseFlag::OverloadManager));
+}
+
+// Test that overload manager is bypassed when context.shouldBypassOverloadManager() returns true.
+TEST_P(TcpProxyTest, OnDataLoadShedPointBypassedWhenOverloadManagerBypassed) {
+  EXPECT_CALL(factory_context_, shouldBypassOverloadManager()).WillRepeatedly(Return(true));
+  EXPECT_CALL(factory_context_.server_factory_context_.overload_manager_, getLoadShedPoint(_))
+      .Times(0);
+
+  envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();
+  config.set_upstream_connect_mode(
+      envoy::extensions::filters::network::tcp_proxy::v3::ON_DOWNSTREAM_DATA);
+  config.mutable_max_early_data_bytes()->set_value(1024);
+  setupOnDownstreamDataMode(config, true);
+
+  EXPECT_EQ(nullptr, config_->tcpProxyOnDataLoadShedPoint());
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
+              tcpConnPool(_, _, _))
+      .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
+  EXPECT_CALL(conn_pool_, newConnection(_))
+      .WillOnce([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
+        conn_pool_callbacks_.push_back(&cb);
+        return conn_pool_handles_
+            .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
+            .get();
+      });
+
+  Buffer::OwnedImpl data("hello");
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(data, false));
+  EXPECT_EQ(0U, config_->stats().downstream_cx_overload_close_.value());
+  EXPECT_FALSE(filter_callbacks_.connection_.stream_info_.hasResponseFlag(
+      StreamInfo::CoreResponseFlag::OverloadManager));
+  EXPECT_EQ(conn_pool_callbacks_.size(), 1);
 }
 
 // Test that StopIteration in ON_DOWNSTREAM_DATA mode still allows reading.
@@ -2639,13 +3217,12 @@ TEST_P(TcpProxyTest, StopIterationAllowsReading) {
               tcpConnPool(_, _, _))
       .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
   EXPECT_CALL(conn_pool_, newConnection(_))
-      .WillOnce(
-          Invoke([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
-            conn_pool_callbacks_.push_back(&cb);
-            return conn_pool_handles_
-                .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
-                .get();
-          }));
+      .WillOnce([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
+        conn_pool_callbacks_.push_back(&cb);
+        return conn_pool_handles_
+            .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
+            .get();
+      });
 
   // For new API with max_early_data_bytes=1024, readDisable(true) is only called when buffer
   // exceeds limit. "test_data" is 9 bytes, so we won't exceed 1024, so readDisable shouldn't be
@@ -2675,13 +3252,12 @@ TEST_P(TcpProxyTest, LargeBufferScenario) {
               tcpConnPool(_, _, _))
       .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
   EXPECT_CALL(conn_pool_, newConnection(_))
-      .WillOnce(
-          Invoke([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
-            conn_pool_callbacks_.push_back(&cb);
-            return conn_pool_handles_
-                .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
-                .get();
-          }));
+      .WillOnce([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
+        conn_pool_callbacks_.push_back(&cb);
+        return conn_pool_handles_
+            .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
+            .get();
+      });
 
   // With new API, readDisable is only called when buffer exceeds limit, not when it reaches it.
   // So with 65536 bytes and limit 65536, readDisable should NOT be called.
@@ -2696,7 +3272,8 @@ TEST_P(TcpProxyTest, LargeBufferScenario) {
   EXPECT_FALSE(conn_pool_callbacks_.empty());
 }
 
-INSTANTIATE_TEST_SUITE_P(WithOrWithoutUpstream, TcpProxyTest, ::testing::Bool());
+INSTANTIATE_TEST_SUITE_P(WithOrWithoutUpstream, TcpProxyTest,
+                         ::testing::ValuesIn(TcpProxyTestBase::getRuntimeFlagsForTest()));
 
 TEST(PerConnectionCluster, ObjectFactory) {
   const std::string name = "envoy.tcp_proxy.cluster";
@@ -2891,7 +3468,6 @@ public:
     filter_callbacks_.connection().streamInfo().filterState()->setData(
         TcpProxy::ReceiveBeforeConnectKey,
         std::make_unique<StreamInfo::BoolAccessorImpl>(receive_before_connect),
-        StreamInfo::FilterState::StateType::ReadOnly,
         StreamInfo::FilterState::LifeSpan::Connection);
 
     // Create and initialize filter.
@@ -2937,13 +3513,61 @@ TEST_P(TcpProxyTlsHandshakeTest, TlsHandshakeMode_WithTlsConnection_WaitsForHand
               tcpConnPool(_, _, _))
       .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
   EXPECT_CALL(conn_pool_, newConnection(_))
-      .WillOnce(
-          Invoke([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
-            conn_pool_callbacks_.push_back(&cb);
-            return conn_pool_handles_
-                .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
-                .get();
-          }));
+      .WillOnce([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
+        conn_pool_callbacks_.push_back(&cb);
+        return conn_pool_handles_
+            .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
+            .get();
+      });
+
+  // Simulate TLS handshake completion.
+  filter_->onDownstreamTlsHandshakeComplete();
+
+  // Verify connection establishment was triggered.
+  EXPECT_FALSE(conn_pool_callbacks_.empty());
+}
+
+TEST_P(TcpProxyTlsHandshakeTest,
+       TlsHandshakeMode_WithTlsConnectionAndDelayedSelection_SelectsOnHandshake) {
+  // Setup SSL connection before initializing the filter.
+  auto ssl_connection = std::make_shared<NiceMock<Ssl::MockConnectionInfo>>();
+  EXPECT_CALL(filter_callbacks_.connection_, ssl()).WillRepeatedly(Return(ssl_connection));
+  setupTlsMode();
+
+  if (scoped_runtime_.loader().snapshot().runtimeFeatureEnabled(
+          "envoy.reloadable_features.tcp_proxy_delay_route_selection")) {
+    EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_,
+                getThreadLocalCluster("state_fake_cluster"))
+        .WillOnce(Return(
+            &factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_));
+  } else {
+    EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_,
+                getThreadLocalCluster("fake_cluster"))
+        .WillOnce(Return(
+            &factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_));
+  }
+
+  // Call onNewConnection() to initialize the filter.
+  // With max_early_data_bytes: 0, receive_before_connect=true, so it returns Continue.
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  // Simulate setting the filter state after the onNewConnection
+  filter_callbacks_.connection_.stream_info_.filter_state_->setData(
+      Envoy::TcpProxy::PerConnectionCluster::key(),
+      std::make_shared<Envoy::TcpProxy::PerConnectionCluster>("state_fake_cluster"),
+      StreamInfo::FilterState::LifeSpan::Connection);
+
+  // Set up connection pool expectations for when TLS handshake completes.
+  EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
+              tcpConnPool(_, _, _))
+      .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
+  EXPECT_CALL(conn_pool_, newConnection(_))
+      .WillOnce([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
+        conn_pool_callbacks_.push_back(&cb);
+        return conn_pool_handles_
+            .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
+            .get();
+      });
 
   // Simulate TLS handshake completion.
   filter_->onDownstreamTlsHandshakeComplete();
@@ -2960,13 +3584,12 @@ TEST_P(TcpProxyTlsHandshakeTest, TlsHandshakeMode_WithNonTlsConnection_Immediate
               tcpConnPool(_, _, _))
       .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
   EXPECT_CALL(conn_pool_, newConnection(_))
-      .WillOnce(
-          Invoke([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
-            conn_pool_callbacks_.push_back(&cb);
-            return conn_pool_handles_
-                .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
-                .get();
-          }));
+      .WillOnce([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
+        conn_pool_callbacks_.push_back(&cb);
+        return conn_pool_handles_
+            .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
+            .get();
+      });
 
   setupTlsMode();
 
@@ -3001,13 +3624,12 @@ TEST_P(TcpProxyTlsHandshakeTest, EarlyDataBufferExceedsMaxSize) {
               tcpConnPool(_, _, _))
       .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
   EXPECT_CALL(conn_pool_, newConnection(_))
-      .WillOnce(
-          Invoke([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
-            conn_pool_callbacks_.push_back(&cb);
-            return conn_pool_handles_
-                .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
-                .get();
-          }));
+      .WillOnce([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
+        conn_pool_callbacks_.push_back(&cb);
+        return conn_pool_handles_
+            .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
+            .get();
+      });
 
   // First, send small amount of data. We should buffer it and trigger connection.
   // Since buffer (5 bytes) < max (10 bytes), we don't read-disable yet.
@@ -3041,13 +3663,12 @@ TEST_P(TcpProxyTlsHandshakeTest, TlsHandshakeViaConnectedEvent) {
               tcpConnPool(_, _, _))
       .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
   EXPECT_CALL(conn_pool_, newConnection(_))
-      .WillOnce(
-          Invoke([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
-            conn_pool_callbacks_.push_back(&cb);
-            return conn_pool_handles_
-                .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
-                .get();
-          }));
+      .WillOnce([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
+        conn_pool_callbacks_.push_back(&cb);
+        return conn_pool_handles_
+            .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
+            .get();
+      });
 
   // Simulate TLS handshake completion via Connected event.
   // This triggers the DownstreamCallbacks which calls onDownstreamEvent internally.
@@ -3059,7 +3680,7 @@ TEST_P(TcpProxyTlsHandshakeTest, TlsHandshakeViaConnectedEvent) {
 
 // Instantiate parameterized tests with both values of the runtime feature flag.
 INSTANTIATE_TEST_SUITE_P(TcpProxyTlsHandshakeTestParams, TcpProxyTlsHandshakeTest,
-                         testing::Values(false, true));
+                         ::testing::ValuesIn(TcpProxyTestBase::getRuntimeFlagsForTest()));
 
 // Test that IMMEDIATE mode can be combined with max_early_data_bytes.
 TEST(TcpProxyConfigTest, OrthogonalityImmediateModeWithEarlyData) {
@@ -3140,13 +3761,12 @@ TEST_P(TcpProxyTest, BufferExactlyAtLimitDoesNotReadDisable) {
               tcpConnPool(_, _, _))
       .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
   EXPECT_CALL(conn_pool_, newConnection(_))
-      .WillOnce(
-          Invoke([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
-            conn_pool_callbacks_.push_back(&cb);
-            return conn_pool_handles_
-                .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
-                .get();
-          }));
+      .WillOnce([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
+        conn_pool_callbacks_.push_back(&cb);
+        return conn_pool_handles_
+            .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
+            .get();
+      });
 
   // Send exactly 5 bytes. It should trigger connection but NOT readDisable.
   Buffer::OwnedImpl exact_data("hello"); // 5 bytes exactly
@@ -3187,13 +3807,64 @@ TEST_P(TcpProxyTest, MultipleTinyChunksSetInitialDataReceivedOnce) {
               tcpConnPool(_, _, _))
       .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
   EXPECT_CALL(conn_pool_, newConnection(_))
-      .WillOnce(
-          Invoke([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
-            conn_pool_callbacks_.push_back(&cb);
-            return conn_pool_handles_
-                .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
-                .get();
-          }));
+      .WillOnce([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
+        conn_pool_callbacks_.push_back(&cb);
+        return conn_pool_handles_
+            .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
+            .get();
+      });
+
+  // First tiny chunk. It should trigger connection but NOT readDisable.
+  Buffer::OwnedImpl chunk1("h");
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(chunk1, false));
+  EXPECT_EQ(conn_pool_callbacks_.size(), 1);
+
+  // Second tiny chunk. It should NOT trigger connection again.
+  Buffer::OwnedImpl chunk2("e");
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(chunk2, false));
+  EXPECT_EQ(conn_pool_callbacks_.size(), 1); // Still only one connection attempt.
+}
+
+// Test that delay route selection picks the correct cluster when filter state is set
+TEST_P(TcpProxyTest, DelayRouteSelectionAllowsFilterStateChanges) {
+  envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();
+  config.set_upstream_connect_mode(
+      envoy::extensions::filters::network::tcp_proxy::v3::ON_DOWNSTREAM_DATA);
+  config.mutable_max_early_data_bytes()->set_value(1024);
+
+  if (scoped_runtime_.loader().snapshot().runtimeFeatureEnabled(
+          "envoy.reloadable_features.tcp_proxy_delay_route_selection")) {
+    EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_,
+                getThreadLocalCluster("state_fake_cluster"))
+        .WillOnce(Return(
+            &factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_));
+  } else {
+    EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_,
+                getThreadLocalCluster("fake_cluster"))
+        .WillOnce(Return(
+            &factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_));
+  }
+
+  // Use setupOnDownstreamDataMode to avoid conflicting expectations from base setup.
+  setupOnDownstreamDataMode(config, false /* receive_before_connect */);
+  EXPECT_EQ(Network::FilterStatus::Continue, filter_->onNewConnection());
+
+  // Simulate setting the filter state after the onNewConnection
+  filter_callbacks_.connection_.stream_info_.filter_state_->setData(
+      Envoy::TcpProxy::PerConnectionCluster::key(),
+      std::make_shared<Envoy::TcpProxy::PerConnectionCluster>("state_fake_cluster"),
+      StreamInfo::FilterState::LifeSpan::Connection);
+
+  EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
+              tcpConnPool(_, _, _))
+      .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
+  EXPECT_CALL(conn_pool_, newConnection(_))
+      .WillOnce([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
+        conn_pool_callbacks_.push_back(&cb);
+        return conn_pool_handles_
+            .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
+            .get();
+      });
 
   // First tiny chunk. It should trigger connection but NOT readDisable.
   Buffer::OwnedImpl chunk1("h");
@@ -3222,13 +3893,12 @@ TEST_P(TcpProxyTest, ZeroBufferTriggersReadDisable) {
               tcpConnPool(_, _, _))
       .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
   EXPECT_CALL(conn_pool_, newConnection(_))
-      .WillOnce(
-          Invoke([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
-            conn_pool_callbacks_.push_back(&cb);
-            return conn_pool_handles_
-                .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
-                .get();
-          }));
+      .WillOnce([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
+        conn_pool_callbacks_.push_back(&cb);
+        return conn_pool_handles_
+            .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
+            .get();
+      });
 
   // Data should trigger connection and readDisable (since buffer will be at limit).
   // With max_buffered_bytes=0, any data will cause readDisable.
@@ -3253,13 +3923,12 @@ TEST_P(TcpProxyTest, ReadDisableFalseOnlyWhenActuallyDisabled) {
               tcpConnPool(_, _, _))
       .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
   EXPECT_CALL(conn_pool_, newConnection(_))
-      .WillOnce(
-          Invoke([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
-            conn_pool_callbacks_.push_back(&cb);
-            return conn_pool_handles_
-                .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
-                .get();
-          }));
+      .WillOnce([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
+        conn_pool_callbacks_.push_back(&cb);
+        return conn_pool_handles_
+            .emplace_back(std::make_unique<NiceMock<Envoy::ConnectionPool::MockCancellable>>())
+            .get();
+      });
 
   // Send data that exceeds buffer (11 bytes > 10 byte limit). readDisable(true) should be called.
   Buffer::OwnedImpl data("hello world"); // 11 bytes
@@ -3307,7 +3976,7 @@ TEST_P(TcpProxyTest, MergeWithDownstreamTlvsWithDownstreamState) {
           Network::ProxyProtocolDataWithVersion{
               {downstream_src_addr, downstream_dst_addr, downstream_tlvs},
               Network::ProxyProtocolVersion::V2}),
-      StreamInfo::FilterState::StateType::Mutable, StreamInfo::FilterState::LifeSpan::Connection);
+      StreamInfo::FilterState::LifeSpan::Connection);
 
   setup(1, config);
   raiseEventUpstreamConnected(0);
@@ -3362,7 +4031,7 @@ TEST_P(TcpProxyTest, MergeWithDownstreamTlvsPrecedence) {
           Network::ProxyProtocolDataWithVersion{
               {downstream_src_addr, downstream_dst_addr, downstream_tlvs},
               Network::ProxyProtocolVersion::V2}),
-      StreamInfo::FilterState::StateType::Mutable, StreamInfo::FilterState::LifeSpan::Connection);
+      StreamInfo::FilterState::LifeSpan::Connection);
 
   setup(1, config);
   raiseEventUpstreamConnected(0);
@@ -3408,7 +4077,7 @@ TEST_P(TcpProxyTest, NoMergeWithDownstreamTlvsWhenDisabled) {
           Network::ProxyProtocolDataWithVersion{
               {downstream_src_addr, downstream_dst_addr, downstream_tlvs},
               Network::ProxyProtocolVersion::V2}),
-      StreamInfo::FilterState::StateType::Mutable, StreamInfo::FilterState::LifeSpan::Connection);
+      StreamInfo::FilterState::LifeSpan::Connection);
 
   setup(1, config);
   raiseEventUpstreamConnected(0);
@@ -3457,7 +4126,7 @@ TEST_P(TcpProxyTest, MergeWithDownstreamTlvsWithDynamicTlv) {
           Network::ProxyProtocolDataWithVersion{
               {downstream_src_addr, downstream_dst_addr, downstream_tlvs},
               Network::ProxyProtocolVersion::V2}),
-      StreamInfo::FilterState::StateType::Mutable, StreamInfo::FilterState::LifeSpan::Connection);
+      StreamInfo::FilterState::LifeSpan::Connection);
 
   setup(1, config);
   raiseEventUpstreamConnected(0);
@@ -3509,7 +4178,7 @@ TEST_P(TcpProxyTest, AppendToDownstreamTlvsPreservesDuplicates) {
           Network::ProxyProtocolDataWithVersion{
               {downstream_src_addr, downstream_dst_addr, downstream_tlvs},
               Network::ProxyProtocolVersion::V2}),
-      StreamInfo::FilterState::StateType::Mutable, StreamInfo::FilterState::LifeSpan::Connection);
+      StreamInfo::FilterState::LifeSpan::Connection);
 
   setup(1, config);
   raiseEventUpstreamConnected(0);
@@ -3540,6 +4209,52 @@ TEST_P(TcpProxyTest, AppendToDownstreamTlvsPreservesDuplicates) {
 
   EXPECT_EQ(0xF0, tlvs[4].type);
   EXPECT_EQ("tcp_proxy_f0", std::string(tlvs[4].value.begin(), tlvs[4].value.end()));
+}
+
+// Test load shedding in establishUpstreamConnection() during onNewConnection().
+TEST_P(TcpProxyTest, UpstreamConnectLoadShedPointCanCloseConnection) {
+  Server::MockLoadShedPoint upstream_connect_loadshed_point;
+  EXPECT_CALL(factory_context_.server_factory_context_.overload_manager_,
+              getLoadShedPoint(Server::LoadShedPointName::get().TcpProxyOnData))
+      .WillOnce(Return(nullptr));
+  EXPECT_CALL(factory_context_.server_factory_context_.overload_manager_,
+              getLoadShedPoint(Server::LoadShedPointName::get().TcpProxyUpstreamConnect))
+      .WillOnce(Return(&upstream_connect_loadshed_point));
+
+  // Use setup(0) to instantiate and initialize filter_ without automatically calling
+  // onNewConnection(), preventing setup() from triggering the connection flow before mock
+  // expectations are configured and allowing this test to explicitly verify onNewConnection().
+  setup(0);
+
+  EXPECT_CALL(upstream_connect_loadshed_point, shouldShedLoad()).WillOnce(Return(true));
+  EXPECT_CALL(filter_callbacks_.connection_,
+              close(Network::ConnectionCloseType::NoFlush,
+                    StreamInfo::LocalCloseReasons::get().OverloadManagerClose));
+
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onNewConnection());
+
+  EXPECT_EQ(1U, config_->stats().downstream_cx_overload_close_.value());
+  EXPECT_TRUE(filter_callbacks_.connection_.stream_info_.hasResponseFlag(
+      StreamInfo::CoreResponseFlag::OverloadManager));
+}
+
+// Test load shedding in establishUpstreamConnection() is bypassed when shouldShedLoad() returns
+// false.
+TEST_P(TcpProxyTest, UpstreamConnectLoadShedPointBypassedWhenFalse) {
+  Server::MockLoadShedPoint upstream_connect_loadshed_point;
+  EXPECT_CALL(factory_context_.server_factory_context_.overload_manager_,
+              getLoadShedPoint(Server::LoadShedPointName::get().TcpProxyOnData))
+      .WillOnce(Return(nullptr));
+  EXPECT_CALL(factory_context_.server_factory_context_.overload_manager_,
+              getLoadShedPoint(Server::LoadShedPointName::get().TcpProxyUpstreamConnect))
+      .WillOnce(Return(&upstream_connect_loadshed_point));
+
+  EXPECT_CALL(upstream_connect_loadshed_point, shouldShedLoad()).WillOnce(Return(false));
+  setup(1);
+
+  EXPECT_EQ(0U, config_->stats().downstream_cx_overload_close_.value());
+  EXPECT_FALSE(filter_callbacks_.connection_.stream_info_.hasResponseFlag(
+      StreamInfo::CoreResponseFlag::OverloadManager));
 }
 
 } // namespace

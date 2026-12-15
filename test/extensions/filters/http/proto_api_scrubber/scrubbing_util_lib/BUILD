@@ -15,6 +15,17 @@ envoy_cc_test(
         "//test/extensions/filters/http/proto_api_scrubber:scrubber_test_proto_descriptor",
         "//test/proto:apikeys_proto_descriptor",
     ],
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+        "tsan": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
     deps = [
         "//envoy/common:optref_lib",
         "//source/common/protobuf",
@@ -23,10 +34,10 @@ envoy_cc_test(
         "//source/extensions/matching/http/cel_input:cel_input_lib",
         "//source/extensions/matching/input_matchers/cel_matcher:config",
         "//test/mocks/http:http_mocks",
-        "//test/mocks/runtime:runtime_mocks",
         "//test/mocks/server:factory_context_mocks",
         "//test/proto:apikeys_proto_cc_proto",
         "//test/test_common:environment_lib",
+        "//test/test_common:logging_lib",
         "//test/test_common:simulated_time_system_lib",
         "//test/test_common:utility_lib",
         "@proto-processing//proto_processing_lib/proto_scrubber",

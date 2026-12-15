@@ -14,17 +14,21 @@
 
 #include "test/common/upstream/utility.h"
 #include "test/mocks/protobuf/mocks.h"
-#include "test/mocks/server/instance.h"
+#include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/upstream/cluster_manager.h"
 #include "test/mocks/upstream/cluster_priority_set.h"
 #include "test/test_common/printers.h"
+#include "test/test_common/status_utility.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+using ::Envoy::StatusHelpers::IsOk;
 using testing::_;
 using testing::InSequence;
+using ::testing::Not;
 using testing::Return;
 using testing::StrEq;
 using testing::Throw;
@@ -37,6 +41,30 @@ MATCHER_P(WithName, expectedName, "") { return arg.name() == expectedName; }
 
 class CdsApiImplTest : public testing::Test {
 protected:
+  // Tests default to the legacy removal path.
+  CdsApiImplTest() { setSotwTracking(false); }
+
+  void setSotwTracking(bool enabled) {
+    scoped_runtime_.mergeValues(
+        {{"envoy.reloadable_features.cds_sotw_track_resources", enabled ? "true" : "false"}});
+  }
+
+  std::vector<Config::DecodedResourceRef>
+  sotwUpdate(const std::string& version, const std::vector<std::string>& cluster_names) {
+    envoy::service::discovery::v3::DiscoveryResponse response;
+    response.set_version_info(version);
+    for (const auto& name : cluster_names) {
+      envoy::config::cluster::v3::Cluster cluster;
+      cluster.set_name(name);
+      std::ignore = response.add_resources()->PackFrom(cluster);
+    }
+    responses_.push_back(
+        std::make_unique<envoy::service::discovery::v3::DiscoveryResponse>(response));
+    decoded_.push_back(std::make_unique<Config::DecodedResourcesWrapper>(
+        TestUtility::decodeResources<envoy::config::cluster::v3::Cluster>(*responses_.back())));
+    return decoded_.back()->refvec_;
+  }
+
   void setup(bool support_multi_ads_sources = false) {
     envoy::config::core::v3::ConfigSource cds_config;
     cds_ = *CdsApiImpl::create(cds_config, nullptr, cm_, *scope_.rootScope(), validation_visitor_,
@@ -79,6 +107,9 @@ protected:
   Config::SubscriptionCallbacks* cds_callbacks_{};
   ReadyWatcher initialized_;
   NiceMock<ProtobufMessage::MockValidationVisitor> validation_visitor_;
+  TestScopedRuntime scoped_runtime_;
+  std::vector<std::unique_ptr<envoy::service::discovery::v3::DiscoveryResponse>> responses_;
+  std::vector<std::unique_ptr<Config::DecodedResourcesWrapper>> decoded_;
 };
 
 // Regression test against only updating versionInfo() if at least one cluster
@@ -109,8 +140,7 @@ resources:
 
   const auto decoded_resources =
       TestUtility::decodeResources<envoy::config::cluster::v3::Cluster>(response1);
-  EXPECT_TRUE(
-      cds_callbacks_->onConfigUpdate(decoded_resources.refvec_, response1.version_info()).ok());
+  EXPECT_OK(cds_callbacks_->onConfigUpdate(decoded_resources.refvec_, response1.version_info()));
   EXPECT_EQ("0", cds_->versionInfo());
 
   const std::string response2_yaml = R"EOF(
@@ -123,8 +153,7 @@ resources:
   EXPECT_CALL(cm_, removeCluster("cluster1", false)).WillOnce(Return(true));
   const auto decoded_resources_2 =
       TestUtility::decodeResources<envoy::config::cluster::v3::Cluster>(response2);
-  EXPECT_TRUE(
-      cds_callbacks_->onConfigUpdate(decoded_resources_2.refvec_, response2.version_info()).ok());
+  EXPECT_OK(cds_callbacks_->onConfigUpdate(decoded_resources_2.refvec_, response2.version_info()));
   EXPECT_EQ("1", cds_->versionInfo());
 }
 
@@ -153,7 +182,7 @@ TEST_F(CdsApiImplTest, EmptyConfigUpdate) {
   EXPECT_CALL(cm_, clusters()).WillOnce(Return(makeClusterInfoMaps({})));
   EXPECT_CALL(initialized_, ready());
 
-  EXPECT_TRUE(cds_callbacks_->onConfigUpdate({}, "").ok());
+  EXPECT_OK(cds_callbacks_->onConfigUpdate({}, ""));
   EXPECT_EQ(0UL, scope_.counter("cluster_manager.cds.config_reload").value());
   EXPECT_EQ(
       0UL,
@@ -178,7 +207,7 @@ TEST_F(CdsApiImplTest, ConfigUpdateWith2ValidClusters) {
   expectAdd("cluster_2");
 
   const auto decoded_resources = TestUtility::decodeResources({cluster_1, cluster_2});
-  EXPECT_TRUE(cds_callbacks_->onConfigUpdate(decoded_resources.refvec_, "").ok());
+  EXPECT_OK(cds_callbacks_->onConfigUpdate(decoded_resources.refvec_, ""));
 }
 
 TEST_F(CdsApiImplTest, DeltaConfigUpdate) {
@@ -195,7 +224,7 @@ TEST_F(CdsApiImplTest, DeltaConfigUpdate) {
       cluster.set_name("cluster_1");
       expectAdd("cluster_1", "v1");
       auto* resource = resources.Add();
-      resource->mutable_resource()->PackFrom(cluster);
+      std::ignore = resource->mutable_resource()->PackFrom(cluster);
       resource->set_name("cluster_1");
       resource->set_version("v1");
     }
@@ -204,13 +233,13 @@ TEST_F(CdsApiImplTest, DeltaConfigUpdate) {
       cluster.set_name("cluster_2");
       expectAdd("cluster_2", "v1");
       auto* resource = resources.Add();
-      resource->mutable_resource()->PackFrom(cluster);
+      std::ignore = resource->mutable_resource()->PackFrom(cluster);
       resource->set_name("cluster_2");
       resource->set_version("v1");
     }
     const auto decoded_resources =
         TestUtility::decodeResources<envoy::config::cluster::v3::Cluster>(resources);
-    EXPECT_TRUE(cds_callbacks_->onConfigUpdate(decoded_resources.refvec_, {}, "v1").ok());
+    EXPECT_OK(cds_callbacks_->onConfigUpdate(decoded_resources.refvec_, {}, "v1"));
   }
 
   {
@@ -220,7 +249,7 @@ TEST_F(CdsApiImplTest, DeltaConfigUpdate) {
       cluster.set_name("cluster_3");
       expectAdd("cluster_3", "v3");
       auto* resource = resources.Add();
-      resource->mutable_resource()->PackFrom(cluster);
+      std::ignore = resource->mutable_resource()->PackFrom(cluster);
       resource->set_name("cluster_3");
       resource->set_version("v3");
     }
@@ -229,7 +258,7 @@ TEST_F(CdsApiImplTest, DeltaConfigUpdate) {
     EXPECT_CALL(cm_, removeCluster(StrEq("cluster_1"), false)).WillOnce(Return(true));
     const auto decoded_resources =
         TestUtility::decodeResources<envoy::config::cluster::v3::Cluster>(resources);
-    EXPECT_TRUE(cds_callbacks_->onConfigUpdate(decoded_resources.refvec_, removed, "v2").ok());
+    EXPECT_OK(cds_callbacks_->onConfigUpdate(decoded_resources.refvec_, removed, "v2"));
   }
 }
 
@@ -293,8 +322,7 @@ resources:
   EXPECT_EQ("", cds_->versionInfo());
   const auto decoded_resources =
       TestUtility::decodeResources<envoy::config::cluster::v3::Cluster>(response1);
-  EXPECT_TRUE(
-      cds_callbacks_->onConfigUpdate(decoded_resources.refvec_, response1.version_info()).ok());
+  EXPECT_OK(cds_callbacks_->onConfigUpdate(decoded_resources.refvec_, response1.version_info()));
   EXPECT_EQ("0", cds_->versionInfo());
 
   const std::string response2_yaml = R"EOF(
@@ -324,8 +352,7 @@ resources:
   EXPECT_CALL(cm_, removeCluster("cluster2", false));
   const auto decoded_resources_2 =
       TestUtility::decodeResources<envoy::config::cluster::v3::Cluster>(response2);
-  EXPECT_TRUE(
-      cds_callbacks_->onConfigUpdate(decoded_resources_2.refvec_, response2.version_info()).ok());
+  EXPECT_OK(cds_callbacks_->onConfigUpdate(decoded_resources_2.refvec_, response2.version_info()));
 
   EXPECT_EQ("1", cds_->versionInfo());
   EXPECT_EQ(2UL, scope_.counter("cluster_manager.cds.config_reload").value());
@@ -365,8 +392,8 @@ resources:
   EXPECT_CALL(initialized_, ready());
   const auto decoded_resources =
       TestUtility::decodeResources<envoy::config::cluster::v3::Cluster>(response1);
-  EXPECT_FALSE(
-      cds_callbacks_->onConfigUpdate(decoded_resources.refvec_, response1.version_info()).ok());
+  EXPECT_THAT(cds_callbacks_->onConfigUpdate(decoded_resources.refvec_, response1.version_info()),
+              Not(IsOk()));
   EXPECT_EQ("", cds_->versionInfo());
 }
 
@@ -402,8 +429,7 @@ resources:
 
   expectAdd("sotw_cluster_1", "0");
   EXPECT_CALL(initialized_, ready());
-  EXPECT_TRUE(
-      cds_callbacks_->onConfigUpdate(decoded_resources1.refvec_, response1.version_info()).ok());
+  EXPECT_OK(cds_callbacks_->onConfigUpdate(decoded_resources1.refvec_, response1.version_info()));
   EXPECT_EQ("0", cds_->versionInfo());
 
   // 2. A second SotW update removes "sotw_cluster_1" and adds "sotw_cluster_2".
@@ -426,8 +452,7 @@ resources:
   EXPECT_CALL(cm_, removeCluster("sotw_cluster_1", false));
   EXPECT_CALL(cm_, removeCluster("od_cluster_1", false)).Times(0);
 
-  EXPECT_TRUE(
-      cds_callbacks_->onConfigUpdate(decoded_resources2.refvec_, response2.version_info()).ok());
+  EXPECT_OK(cds_callbacks_->onConfigUpdate(decoded_resources2.refvec_, response2.version_info()));
   EXPECT_EQ("1", cds_->versionInfo());
 }
 
@@ -451,8 +476,7 @@ resources:
 
   expectAdd("sotw_cluster_1", "0");
   EXPECT_CALL(initialized_, ready());
-  EXPECT_TRUE(
-      cds_callbacks_->onConfigUpdate(decoded_resources1.refvec_, response1.version_info()).ok());
+  EXPECT_OK(cds_callbacks_->onConfigUpdate(decoded_resources1.refvec_, response1.version_info()));
 
   // 2. A second SotW update still contains "sotw_cluster_1".
   // An on-demand cluster "od_cluster_1" has also been added.
@@ -472,9 +496,68 @@ resources:
   // No clusters should be removed.
   EXPECT_CALL(cm_, removeCluster(_, false)).Times(0);
 
-  EXPECT_TRUE(
-      cds_callbacks_->onConfigUpdate(decoded_resources2.refvec_, response2.version_info()).ok());
+  EXPECT_OK(cds_callbacks_->onConfigUpdate(decoded_resources2.refvec_, response2.version_info()));
   EXPECT_EQ("1", cds_->versionInfo());
+}
+
+// The runtime guard alone keeps OD-CDS clusters on a SotW update.
+TEST_F(CdsApiImplTest, SotwTrackingRuntimeGuardKeepsOnDemandClusters) {
+  InSequence s;
+  setSotwTracking(true);
+  setup(false);
+
+  expectAdd("sotw_cluster_1", "0");
+  EXPECT_CALL(initialized_, ready());
+  EXPECT_OK(cds_callbacks_->onConfigUpdate(sotwUpdate("0", {"sotw_cluster_1"}), "0"));
+
+  expectAdd("sotw_cluster_2", "1");
+  EXPECT_CALL(cm_, clusters()).Times(0);
+  EXPECT_CALL(cm_, removeCluster("sotw_cluster_1", false));
+  EXPECT_CALL(cm_, removeCluster("od_cluster_1", false)).Times(0);
+  EXPECT_OK(cds_callbacks_->onConfigUpdate(sotwUpdate("1", {"sotw_cluster_2"}), "1"));
+  EXPECT_EQ("1", cds_->versionInfo());
+}
+
+// With the guard disabled, a SotW update removes every dynamic cluster not in it.
+TEST_F(CdsApiImplTest, SotwTrackingRuntimeGuardDisabledRemovesAllMissingClusters) {
+  InSequence s;
+  setup(false);
+
+  EXPECT_CALL(cm_, clusters()).WillOnce(Return(makeClusterInfoMaps({})));
+  expectAdd("sotw_cluster_1", "0");
+  EXPECT_CALL(initialized_, ready());
+  EXPECT_OK(cds_callbacks_->onConfigUpdate(sotwUpdate("0", {"sotw_cluster_1"}), "0"));
+
+  EXPECT_CALL(cm_, clusters())
+      .WillOnce(Return(makeClusterInfoMaps({"sotw_cluster_1", "od_cluster_1"})));
+  expectAdd("sotw_cluster_2", "1");
+  // The removal order depends on the hash map iteration order.
+  std::vector<std::string> removed;
+  EXPECT_CALL(cm_, removeCluster(_, false))
+      .Times(2)
+      .WillRepeatedly([&removed](absl::string_view name, bool) {
+        removed.emplace_back(name);
+        return true;
+      });
+  EXPECT_OK(cds_callbacks_->onConfigUpdate(sotwUpdate("1", {"sotw_cluster_2"}), "1"));
+  EXPECT_THAT(removed, testing::UnorderedElementsAre("sotw_cluster_1", "od_cluster_1"));
+}
+
+// Clusters received while the guard was disabled are still tracked.
+TEST_F(CdsApiImplTest, SotwTrackingEnabledAtRuntimeRemovesPreviouslyReceivedClusters) {
+  InSequence s;
+  setup(false);
+
+  EXPECT_CALL(cm_, clusters()).WillOnce(Return(makeClusterInfoMaps({})));
+  expectAdd("sotw_cluster_1", "0");
+  EXPECT_CALL(initialized_, ready());
+  EXPECT_OK(cds_callbacks_->onConfigUpdate(sotwUpdate("0", {"sotw_cluster_1"}), "0"));
+
+  setSotwTracking(true);
+  expectAdd("sotw_cluster_2", "1");
+  EXPECT_CALL(cm_, clusters()).Times(0);
+  EXPECT_CALL(cm_, removeCluster("sotw_cluster_1", false));
+  EXPECT_OK(cds_callbacks_->onConfigUpdate(sotwUpdate("1", {"sotw_cluster_2"}), "1"));
 }
 
 } // namespace

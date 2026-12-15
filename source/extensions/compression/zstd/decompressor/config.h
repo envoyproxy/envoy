@@ -39,6 +39,8 @@ public:
 private:
   Stats::Scope& scope_;
   const uint32_t chunk_size_;
+  const uint32_t max_inflate_ratio_;
+  const uint32_t max_block_size_;
   ZstdDDictManagerPtr ddict_manager_{nullptr};
 };
 
@@ -51,7 +53,7 @@ public:
 private:
   Envoy::Compression::Decompressor::DecompressorFactoryPtr createDecompressorFactoryFromProtoTyped(
       const envoy::extensions::compression::zstd::decompressor::v3::Zstd& proto_config,
-      Server::Configuration::FactoryContext& context) override;
+      Server::Configuration::GenericFactoryContext& context) override;
 };
 
 DECLARE_FACTORY(ZstdDecompressorLibraryFactory);

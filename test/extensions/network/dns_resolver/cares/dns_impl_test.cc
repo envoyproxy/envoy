@@ -1,4 +1,5 @@
 #include <ares.h>
+#include <sys/types.h>
 
 #include <list>
 #include <memory>
@@ -32,6 +33,7 @@
 #include "test/test_common/environment.h"
 #include "test/test_common/network_utility.h"
 #include "test/test_common/printers.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 #include "test/test_common/utility.h"
 
@@ -438,6 +440,17 @@ protected:
   Api::ApiPtr api_;
   Event::DispatcherPtr dispatcher_;
   envoy::config::core::v3::DnsResolverOptions dns_resolver_options_;
+
+  envoy::config::core::v3::TypedExtensionConfig getCaresDnsResolverConfig(uint32_t qcache_max_ttl) {
+    envoy::extensions::network::dns_resolver::cares::v3::CaresDnsResolverConfig cares;
+    cares.mutable_dns_resolver_options()->MergeFrom(dns_resolver_options_);
+    cares.mutable_qcache_max_ttl()->set_value(qcache_max_ttl);
+
+    envoy::config::core::v3::TypedExtensionConfig typed_dns_resolver_config;
+    std::ignore = typed_dns_resolver_config.mutable_typed_config()->PackFrom(cares);
+    typed_dns_resolver_config.set_name(std::string(Network::CaresDnsResolver));
+    return typed_dns_resolver_config;
+  }
 };
 
 TEST_F(DnsImplConstructor, SupportsCustomResolvers) {
@@ -463,7 +476,7 @@ TEST_F(DnsImplConstructor, SupportsCustomResolvers) {
   cares.mutable_dns_resolver_options()->MergeFrom(dns_resolver_options_);
 
   envoy::config::core::v3::TypedExtensionConfig typed_dns_resolver_config;
-  typed_dns_resolver_config.mutable_typed_config()->PackFrom(cares);
+  std::ignore = typed_dns_resolver_config.mutable_typed_config()->PackFrom(cares);
   typed_dns_resolver_config.set_name(std::string(Network::CaresDnsResolver));
   Network::DnsResolverFactory& dns_resolver_factory =
       createDnsResolverFactoryFromTypedConfig(typed_dns_resolver_config);
@@ -497,7 +510,7 @@ TEST_F(DnsImplConstructor, SupportsCustomResolversAsFallback) {
     cares.mutable_dns_resolver_options()->MergeFrom(dns_resolver_options_);
 
     envoy::config::core::v3::TypedExtensionConfig typed_dns_resolver_config;
-    typed_dns_resolver_config.mutable_typed_config()->PackFrom(cares);
+    std::ignore = typed_dns_resolver_config.mutable_typed_config()->PackFrom(cares);
     typed_dns_resolver_config.set_name(std::string(Network::CaresDnsResolver));
     Network::DnsResolverFactory& dns_resolver_factory =
         createDnsResolverFactoryFromTypedConfig(typed_dns_resolver_config);
@@ -520,7 +533,7 @@ TEST_F(DnsImplConstructor, SupportsCustomResolversAsFallback) {
   // copy over dns_resolver_options_
   cares.mutable_dns_resolver_options()->MergeFrom(dns_resolver_options_);
   envoy::config::core::v3::TypedExtensionConfig typed_dns_resolver_config;
-  typed_dns_resolver_config.mutable_typed_config()->PackFrom(cares);
+  std::ignore = typed_dns_resolver_config.mutable_typed_config()->PackFrom(cares);
   typed_dns_resolver_config.set_name(std::string(Network::CaresDnsResolver));
   Network::DnsResolverFactory& dns_resolver_factory =
       createDnsResolverFactoryFromTypedConfig(typed_dns_resolver_config);
@@ -582,7 +595,7 @@ TEST_F(DnsImplConstructor, SupportsMultipleCustomResolversAndDnsOptions) {
   cares.mutable_dns_resolver_options()->MergeFrom(dns_resolver_options_);
 
   envoy::config::core::v3::TypedExtensionConfig typed_dns_resolver_config;
-  typed_dns_resolver_config.mutable_typed_config()->PackFrom(cares);
+  std::ignore = typed_dns_resolver_config.mutable_typed_config()->PackFrom(cares);
   typed_dns_resolver_config.set_name(std::string(Network::CaresDnsResolver));
   Network::DnsResolverFactory& dns_resolver_factory =
       createDnsResolverFactoryFromTypedConfig(typed_dns_resolver_config);
@@ -639,7 +652,7 @@ public:
   const sockaddr* sockAddr() const override { return instance_.sockAddr(); }
   socklen_t sockAddrLen() const override { return instance_.sockAddrLen(); }
   absl::string_view addressType() const override { PANIC("not implemented"); }
-  absl::optional<std::string> networkNamespace() const override { return absl::nullopt; }
+  std::optional<std::string> networkNamespace() const override { return std::nullopt; }
   Address::InstanceConstSharedPtr withNetworkNamespace(absl::string_view) const override {
     return nullptr;
   }
@@ -670,7 +683,7 @@ TEST_F(DnsImplConstructor, SupportCustomAddressInstances) {
   cares.mutable_dns_resolver_options()->MergeFrom(dns_resolver_options_);
 
   envoy::config::core::v3::TypedExtensionConfig typed_dns_resolver_config;
-  typed_dns_resolver_config.mutable_typed_config()->PackFrom(cares);
+  std::ignore = typed_dns_resolver_config.mutable_typed_config()->PackFrom(cares);
   typed_dns_resolver_config.set_name(std::string(Network::CaresDnsResolver));
   Network::DnsResolverFactory& dns_resolver_factory =
       createDnsResolverFactoryFromTypedConfig(typed_dns_resolver_config);
@@ -697,7 +710,7 @@ TEST_F(DnsImplConstructor, BadCustomResolvers) {
   cares.mutable_dns_resolver_options()->MergeFrom(dns_resolver_options_);
 
   envoy::config::core::v3::TypedExtensionConfig typed_dns_resolver_config;
-  typed_dns_resolver_config.mutable_typed_config()->PackFrom(cares);
+  std::ignore = typed_dns_resolver_config.mutable_typed_config()->PackFrom(cares);
   typed_dns_resolver_config.set_name(std::string(Network::CaresDnsResolver));
   Network::DnsResolverFactory& dns_resolver_factory =
       createDnsResolverFactoryFromTypedConfig(typed_dns_resolver_config);
@@ -744,7 +757,7 @@ public:
     // Copy over the dns_resolver_options_.
     cares.mutable_dns_resolver_options()->MergeFrom(dns_resolver_options);
     // setup the typed config
-    typed_dns_resolver_config.mutable_typed_config()->PackFrom(cares);
+    std::ignore = typed_dns_resolver_config.mutable_typed_config()->PackFrom(cares);
     typed_dns_resolver_config.set_name(std::string(Network::CaresDnsResolver));
 
     return typed_dns_resolver_config;
@@ -827,7 +840,7 @@ public:
                                           const DnsResolver::ResolutionStatus expected_status,
                                           const std::list<std::string>& expected_results,
                                           const std::list<std::string>& expected_absent_results,
-                                          const absl::optional<std::chrono::seconds> expected_ttl) {
+                                          const std::optional<std::chrono::seconds> expected_ttl) {
     return resolver_->resolve(
         address, lookup_family,
         [=, this](DnsResolver::ResolutionStatus status, absl::string_view,
@@ -922,17 +935,17 @@ public:
       if (getifaddrs_supported) {
         if (getifaddrs_success) {
           EXPECT_CALL(os_sys_calls, getifaddrs(_))
-              .WillOnce(Invoke([&](Api::InterfaceAddressVector& vector) -> Api::SysCallIntResult {
+              .WillOnce([&](Api::InterfaceAddressVector& vector) -> Api::SysCallIntResult {
                 for (uint32_t i = 0; i < ifaddrs.size(); i++) {
                   auto addr = Network::Utility::parseInternetAddressAndPortNoThrow(ifaddrs[i]);
                   vector.emplace_back(fmt::format("interface_{}", i), 0, addr);
                 }
                 return {0, 0};
-              }));
+              });
         } else {
           EXPECT_CALL(os_sys_calls, getifaddrs(_))
-              .WillOnce(Invoke(
-                  [&](Api::InterfaceAddressVector&) -> Api::SysCallIntResult { return {-1, 1}; }));
+              .WillOnce(
+                  [&](Api::InterfaceAddressVector&) -> Api::SysCallIntResult { return {-1, 1}; });
         }
       }
     } else {
@@ -942,36 +955,34 @@ public:
 
     // These passthrough calls are needed to let the resolver communicate with the DNS server
     EXPECT_CALL(os_sys_calls, accept(_, _, _))
-        .WillRepeatedly(Invoke(
+        .WillRepeatedly(
             [&](os_fd_t sockfd, sockaddr* addr, socklen_t* addrlen) -> Api::SysCallSocketResult {
               return real_syscall.accept(sockfd, addr, addrlen);
-            }));
+            });
     EXPECT_CALL(os_sys_calls, readv(_, _, _))
-        .WillRepeatedly(
-            Invoke([&](os_fd_t fd, const iovec* iov, int num_iov) -> Api::SysCallSizeResult {
-              return real_syscall.readv(fd, iov, num_iov);
-            }));
+        .WillRepeatedly([&](os_fd_t fd, const iovec* iov, int num_iov) -> Api::SysCallSizeResult {
+          return real_syscall.readv(fd, iov, num_iov);
+        });
     EXPECT_CALL(os_sys_calls, writev(_, _, _))
-        .WillRepeatedly(
-            Invoke([&](os_fd_t fd, const iovec* iov, int num_iov) -> Api::SysCallSizeResult {
-              return real_syscall.writev(fd, iov, num_iov);
-            }));
+        .WillRepeatedly([&](os_fd_t fd, const iovec* iov, int num_iov) -> Api::SysCallSizeResult {
+          return real_syscall.writev(fd, iov, num_iov);
+        });
     EXPECT_CALL(os_sys_calls, send(_, _, _, _))
-        .WillRepeatedly(Invoke(
+        .WillRepeatedly(
             [&](os_fd_t socket, void* buffer, size_t length, int flags) -> Api::SysCallSizeResult {
               return real_syscall.send(socket, buffer, length, flags);
-            }));
+            });
     EXPECT_CALL(os_sys_calls, close(_))
-        .WillRepeatedly(Invoke(
-            [&](os_fd_t sockfd) -> Api::SysCallIntResult { return real_syscall.close(sockfd); }));
+        .WillRepeatedly(
+            [&](os_fd_t sockfd) -> Api::SysCallIntResult { return real_syscall.close(sockfd); });
     EXPECT_CALL(os_sys_calls, getaddrinfo(_, _, _, _))
-        .WillRepeatedly(Invoke([&](const char* node, const char* service,
-                                   const struct addrinfo* hints, struct addrinfo** res) {
+        .WillRepeatedly([&](const char* node, const char* service, const struct addrinfo* hints,
+                            struct addrinfo** res) {
           return real_syscall.getaddrinfo(node, service, hints, res);
-        }));
+        });
 
     resolveWithExpectations("some.good.domain", lookup_family, resolution_status,
-                            expected_addresses, {}, absl::nullopt);
+                            expected_addresses, {}, std::nullopt);
     dispatcher_->run(Event::Dispatcher::RunType::Block);
   }
 
@@ -1051,7 +1062,7 @@ TEST_P(DnsImplTest, DestructCallback) {
 
   EXPECT_NE(nullptr,
             resolveWithExpectations("some.domain", DnsLookupFamily::Auto,
-                                    DnsResolver::ResolutionStatus::Failure, {}, {}, absl::nullopt));
+                                    DnsResolver::ResolutionStatus::Failure, {}, {}, std::nullopt));
 
   // This simulates destruction thanks to another query setting the dirty_channel_ bit, thus causing
   // a subsequent result to call ares_destroy.
@@ -1073,7 +1084,7 @@ TEST_P(DnsImplTest, LocalLookup) {
   if (GetParam() == Address::IpVersion::v4) {
     EXPECT_EQ(nullptr, resolveWithExpectations("localhost", DnsLookupFamily::V4Only,
                                                DnsResolver::ResolutionStatus::Completed,
-                                               {"127.0.0.1"}, {"::1"}, absl::nullopt));
+                                               {"127.0.0.1"}, {"::1"}, std::nullopt));
   }
 
   if (GetParam() == Address::IpVersion::v6) {
@@ -1082,12 +1093,12 @@ TEST_P(DnsImplTest, LocalLookup) {
         "in /etc/hosts, since this misconfiguration is a common cause of these failures.";
     EXPECT_EQ(nullptr, resolveWithExpectations("localhost", DnsLookupFamily::V6Only,
                                                DnsResolver::ResolutionStatus::Completed, {"::1"},
-                                               {"127.0.0.1"}, absl::nullopt))
+                                               {"127.0.0.1"}, std::nullopt))
         << error_msg;
 
     EXPECT_EQ(nullptr, resolveWithExpectations("localhost", DnsLookupFamily::Auto,
                                                DnsResolver::ResolutionStatus::Completed, {"::1"},
-                                               {"127.0.0.1"}, absl::nullopt))
+                                               {"127.0.0.1"}, std::nullopt))
         << error_msg;
   }
 }
@@ -1096,14 +1107,14 @@ TEST_P(DnsImplTest, DnsIpAddressVersion) {
   server_->addHosts("some.good.domain", {"1.2.3.4"}, RecordType::A);
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::Auto,
                                              DnsResolver::ResolutionStatus::Completed, {"1.2.3.4"},
-                                             {}, absl::nullopt));
+                                             {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(2 /*resolve_total*/, 0 /*pending_resolutions*/, 1 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::V4Only,
                                              DnsResolver::ResolutionStatus::Completed, {"1.2.3.4"},
-                                             {}, absl::nullopt));
+                                             {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(3 /*resolve_total*/, 0 /*pending_resolutions*/, 1 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1118,7 +1129,7 @@ TEST_P(DnsImplTest, DnsIpAddressVersionV6) {
   server_->addHosts("some.good.domain", {"1::2"}, RecordType::AAAA);
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::Auto,
                                              DnsResolver::ResolutionStatus::Completed, {"1::2"}, {},
-                                             absl::nullopt));
+                                             std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(1 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1130,7 +1141,7 @@ TEST_P(DnsImplTest, DnsIpAddressVersionV6) {
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::V6Only,
                                              DnsResolver::ResolutionStatus::Completed, {"1::2"}, {},
-                                             absl::nullopt));
+                                             std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(3 /*resolve_total*/, 0 /*pending_resolutions*/, 1 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1163,7 +1174,7 @@ TEST_P(DnsImplTest, ReinitChannelOnResetNetworking) {
   server_->addHosts("some.good.domain", {"201.134.56.7"}, RecordType::A);
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::Auto,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {"201.134.56.7"}, {}, absl::nullopt));
+                                             {"201.134.56.7"}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(2 /*resolve_total*/, 0 /*pending_resolutions*/, 1 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1176,7 +1187,7 @@ TEST_P(DnsImplTest, ReinitChannelOnResetNetworking) {
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::Auto,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {"201.134.56.7"}, {}, absl::nullopt));
+                                             {"201.134.56.7"}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(4 /*resolve_total*/, 0 /*pending_resolutions*/, 2 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 1 /*reinitializations*/);
@@ -1197,7 +1208,7 @@ TEST_P(DnsImplTest, ReinitializeChannelOnRefused) {
 
   EXPECT_NE(nullptr,
             resolveWithExpectations("unresolvable.name", DnsLookupFamily::V4Only,
-                                    DnsResolver::ResolutionStatus::Failure, {}, {}, absl::nullopt));
+                                    DnsResolver::ResolutionStatus::Failure, {}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   // The c-ares channel should have reinitialized because the TestDnsServer replied with return code
   // REFUSED; This test, and the way the TestDnsServerQuery is setup, relies on the fact that
@@ -1216,7 +1227,7 @@ TEST_P(DnsImplTest, ReinitializeChannelOnRefused) {
   // This will succeed.
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::V4Only,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {"201.134.56.7"}, {}, absl::nullopt));
+                                             {"201.134.56.7"}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
   // The reinitialized channel retains original settings. Therefore it should still be able
@@ -1237,7 +1248,7 @@ TEST_P(DnsImplTest, RemoteAsyncLookup) {
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::Auto,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {"201.134.56.7"}, {}, absl::nullopt));
+                                             {"201.134.56.7"}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(4 /*resolve_total*/, 0 /*pending_resolutions*/, 3 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1250,7 +1261,7 @@ TEST_P(DnsImplTest, MultiARecordLookup) {
   EXPECT_NE(nullptr,
             resolveWithExpectations("some.good.domain", DnsLookupFamily::Auto,
                                     DnsResolver::ResolutionStatus::Completed,
-                                    {"201.134.56.7", "123.4.5.6", "6.5.4.3"}, {}, absl::nullopt));
+                                    {"201.134.56.7", "123.4.5.6", "6.5.4.3"}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(2 /*resolve_total*/, 0 /*pending_resolutions*/, 1 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1289,22 +1300,26 @@ TEST_P(DnsImplTest, CNameARecordLookupV4InvalidTTL) {
   server_->addCName("root.cnam.domain", "result.cname.domain");
   server_->addHosts("result.cname.domain", {"201.134.56.7"}, RecordType::A);
 
-  // Case 1: Negative TTL
+  // c-ares (>= 1.34.7) clamps TTLs that do not fit in a signed int to INT_MAX rather than letting
+  // them wrap negative, so an out-of-range record TTL never shortens the result.
+
+  // Case 1: Negative TTL on the A record; the CNAME TTL wins.
   server_->setRecordTtl(std::chrono::seconds(-5));
   server_->setCnameTtl(std::chrono::seconds(60));
 
   EXPECT_NE(nullptr, resolveWithExpectations("root.cnam.domain", DnsLookupFamily::V4Only,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {"201.134.56.7"}, {}, std::chrono::seconds::zero()));
+                                             {"201.134.56.7"}, {}, std::chrono::seconds(60)));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
-  // Case 2: TTL Overflow
+  // Case 2: TTL Overflow; both clamp to INT_MAX.
   server_->setRecordTtl(std::chrono::seconds(2147483648));
   server_->setCnameTtl(std::chrono::seconds(2147483648));
 
-  EXPECT_NE(nullptr, resolveWithExpectations("root.cnam.domain", DnsLookupFamily::V4Only,
-                                             DnsResolver::ResolutionStatus::Completed,
-                                             {"201.134.56.7"}, {}, std::chrono::seconds::zero()));
+  EXPECT_NE(nullptr,
+            resolveWithExpectations("root.cnam.domain", DnsLookupFamily::V4Only,
+                                    DnsResolver::ResolutionStatus::Completed, {"201.134.56.7"}, {},
+                                    std::chrono::seconds(2147483647)));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
   // Case 3: Max TTL
@@ -1327,21 +1342,21 @@ TEST_P(DnsImplTest, MultiARecordLookupWithV6) {
   EXPECT_NE(nullptr,
             resolveWithExpectations("some.good.domain", DnsLookupFamily::V4Only,
                                     DnsResolver::ResolutionStatus::Completed,
-                                    {"201.134.56.7", "123.4.5.6", "6.5.4.3"}, {}, absl::nullopt));
+                                    {"201.134.56.7", "123.4.5.6", "6.5.4.3"}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(1 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::Auto,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {{"1::2", "1::2:3", "1::2:3:4"}}, {}, absl::nullopt));
+                                             {{"1::2", "1::2:3", "1::2:3:4"}}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(2 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::V6Only,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {{"1::2", "1::2:3", "1::2:3:4"}}, {}, absl::nullopt));
+                                             {{"1::2", "1::2:3", "1::2:3:4"}}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(3 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1353,7 +1368,7 @@ TEST_P(DnsImplTest, AutoOnlyV6IfBothV6andV4) {
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::Auto,
                                              DnsResolver::ResolutionStatus::Completed, {{"1::2"}},
-                                             {}, absl::nullopt));
+                                             {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(1 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1364,7 +1379,7 @@ TEST_P(DnsImplTest, AutoV6IfOnlyV6) {
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::Auto,
                                              DnsResolver::ResolutionStatus::Completed, {{"1::2"}},
-                                             {}, absl::nullopt));
+                                             {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(1 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1374,7 +1389,7 @@ TEST_P(DnsImplTest, AutoV4IfOnlyV4) {
   server_->addHosts("some.good.domain", {"201.134.56.7"}, RecordType::A);
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::Auto,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {{"201.134.56.7"}}, {}, absl::nullopt));
+                                             {{"201.134.56.7"}}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(2 /*resolve_total*/, 0 /*pending_resolutions*/, 1 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1386,7 +1401,7 @@ TEST_P(DnsImplTest, V4PreferredOnlyV4IfBothV6andV4) {
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::V4Preferred,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {{"201.134.56.7"}}, {}, absl::nullopt));
+                                             {{"201.134.56.7"}}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(1 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1397,7 +1412,7 @@ TEST_P(DnsImplTest, V4PreferredV6IfOnlyV6) {
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::V4Preferred,
                                              DnsResolver::ResolutionStatus::Completed, {{"1::2"}},
-                                             {}, absl::nullopt));
+                                             {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(2 /*resolve_total*/, 0 /*pending_resolutions*/, 1 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1407,7 +1422,7 @@ TEST_P(DnsImplTest, V4PreferredV4IfOnlyV4) {
   server_->addHosts("some.good.domain", {"201.134.56.7"}, RecordType::A);
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::V4Preferred,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {{"201.134.56.7"}}, {}, absl::nullopt));
+                                             {{"201.134.56.7"}}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(1 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1419,7 +1434,7 @@ TEST_P(DnsImplTest, AllIfBothV6andV4) {
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::All,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {{"201.134.56.7"}, {"1::2"}}, {}, absl::nullopt));
+                                             {{"201.134.56.7"}, {"1::2"}}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(1 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1430,7 +1445,7 @@ TEST_P(DnsImplTest, AllV6IfOnlyV6) {
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::All,
                                              DnsResolver::ResolutionStatus::Completed, {{"1::2"}},
-                                             {}, absl::nullopt));
+                                             {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(1 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1440,7 +1455,7 @@ TEST_P(DnsImplTest, AllV4IfOnlyV4) {
   server_->addHosts("some.good.domain", {"201.134.56.7"}, RecordType::A);
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::All,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {{"201.134.56.7"}}, {}, absl::nullopt));
+                                             {{"201.134.56.7"}}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(1 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1455,7 +1470,7 @@ TEST_P(DnsImplTest, Cancel) {
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::Auto,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {"201.134.56.7"}, {}, absl::nullopt));
+                                             {"201.134.56.7"}, {}, std::nullopt));
 
   ASSERT_NE(nullptr, query);
   query->cancel(Network::ActiveDnsQuery::CancelReason::QueryAbandoned);
@@ -1560,6 +1575,10 @@ TEST_P(DnsImplTest, PendingTimerEnable) {
   resolver_ = std::make_shared<DnsResolverImpl>(config, dispatcher, "127.0.0.1:53",
                                                 *stats_store_.rootScope());
   Event::FileEvent* file_event = new NiceMock<Event::MockFileEvent>();
+  // c-ares (>= 1.34.9) delivers the socket state callback when ares_getaddrinfo() returns, with
+  // the query already pending: onAresSocketStateChange() arms the timer before it creates the
+  // file event, and resolve() arms it again once the resolution has started.
+  EXPECT_CALL(*timer, enableTimer(_, _));
   EXPECT_CALL(dispatcher, createFileEvent_(_, _, _, _)).WillOnce(Return(file_event));
   EXPECT_CALL(*timer, enableTimer(_, _));
   EXPECT_NE(nullptr, resolveWithUnreferencedParameters("some.bad.domain.invalid",
@@ -1573,7 +1592,7 @@ TEST_P(DnsImplTest, PendingResolutions) {
   server_->addHosts("some.good.domain", {"201.134.56.7"}, RecordType::A);
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::V4Only,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {{"201.134.56.7"}}, {}, absl::nullopt));
+                                             {{"201.134.56.7"}}, {}, std::nullopt));
 
   checkStats(0 /*resolve_total*/, 1 /*pending_resolutions*/, 0 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1614,7 +1633,7 @@ TEST_P(DnsImplTest, WithARecord) {
   server_->addHosts("some.good.domain", {"201.134.56.7"}, RecordType::A);
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::V4Only,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {"201.134.56.7"}, {}, absl::nullopt));
+                                             {"201.134.56.7"}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(1 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1626,21 +1645,21 @@ TEST_P(DnsImplTest, WithARecord) {
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::Auto,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {"201.134.56.7"}, {}, absl::nullopt));
+                                             {"201.134.56.7"}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(4 /*resolve_total*/, 0 /*pending_resolutions*/, 2 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::V4Preferred,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {"201.134.56.7"}, {}, absl::nullopt));
+                                             {"201.134.56.7"}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(5 /*resolve_total*/, 0 /*pending_resolutions*/, 2 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::All,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {"201.134.56.7"}, {}, absl::nullopt));
+                                             {"201.134.56.7"}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(6 /*resolve_total*/, 0 /*pending_resolutions*/, 2 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1655,28 +1674,28 @@ TEST_P(DnsImplTest, WithAAAARecord) {
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::V6Only,
                                              DnsResolver::ResolutionStatus::Completed, {"1::2"}, {},
-                                             absl::nullopt));
+                                             std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(2 /*resolve_total*/, 0 /*pending_resolutions*/, 1 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::Auto,
                                              DnsResolver::ResolutionStatus::Completed, {"1::2"}, {},
-                                             absl::nullopt));
+                                             std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(3 /*resolve_total*/, 0 /*pending_resolutions*/, 1 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::V4Preferred,
                                              DnsResolver::ResolutionStatus::Completed, {"1::2"}, {},
-                                             absl::nullopt));
+                                             std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(5 /*resolve_total*/, 0 /*pending_resolutions*/, 2 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::All,
                                              DnsResolver::ResolutionStatus::Completed, {"1::2"}, {},
-                                             absl::nullopt));
+                                             std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(6 /*resolve_total*/, 0 /*pending_resolutions*/, 2 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1687,45 +1706,45 @@ TEST_P(DnsImplTest, WithBothAAndAAAARecord) {
   server_->addHosts("some.good.domain", {"1::2"}, RecordType::AAAA);
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::V4Only,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {"201.134.56.7"}, {}, absl::nullopt));
+                                             {"201.134.56.7"}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(1 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::V6Only,
                                              DnsResolver::ResolutionStatus::Completed, {"1::2"}, {},
-                                             absl::nullopt));
+                                             std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(2 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::Auto,
                                              DnsResolver::ResolutionStatus::Completed, {"1::2"}, {},
-                                             absl::nullopt));
+                                             std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(3 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::V4Preferred,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {"201.134.56.7"}, {}, absl::nullopt));
+                                             {"201.134.56.7"}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(4 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::All,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {"201.134.56.7", "1::2"}, {}, absl::nullopt));
+                                             {"201.134.56.7", "1::2"}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(5 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              0 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 }
 
-TEST_P(DnsImplTest, FallbackToNodataWithErrorOnA) {
+TEST_P(DnsImplTest, NoRecordsDoNotMaskErrorOnA) {
   server_->setErrorOnQtypeA(true);
   EXPECT_NE(nullptr,
             resolveWithExpectations("some.good.domain", DnsLookupFamily::V4Only,
-                                    DnsResolver::ResolutionStatus::Failure, {}, {}, absl::nullopt));
+                                    DnsResolver::ResolutionStatus::Failure, {}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(1 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              1 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1735,13 +1754,16 @@ TEST_P(DnsImplTest, FallbackToNodataWithErrorOnA) {
   checkStats(2 /*resolve_total*/, 0 /*pending_resolutions*/, 1 /*not_found*/,
              1 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 
-  EXPECT_NE(nullptr, resolveWithNoRecordsExpectation("some.good.domain", DnsLookupFamily::Auto));
+  EXPECT_NE(nullptr,
+            resolveWithExpectations("some.good.domain", DnsLookupFamily::Auto,
+                                    DnsResolver::ResolutionStatus::Failure, {}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(4 /*resolve_total*/, 0 /*pending_resolutions*/, 2 /*not_found*/,
              2 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 
   EXPECT_NE(nullptr,
-            resolveWithNoRecordsExpectation("some.good.domain", DnsLookupFamily::V4Preferred));
+            resolveWithExpectations("some.good.domain", DnsLookupFamily::V4Preferred,
+                                    DnsResolver::ResolutionStatus::Failure, {}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(6 /*resolve_total*/, 0 /*pending_resolutions*/, 3 /*not_found*/,
              3 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1752,11 +1774,11 @@ TEST_P(DnsImplTest, FallbackToNodataWithErrorOnA) {
              3 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 }
 
-TEST_P(DnsImplTest, FallbackToNodataWithErrorOnAAAA) {
+TEST_P(DnsImplTest, NoRecordsDoNotMaskErrorOnAAAA) {
   server_->setErrorOnQtypeAAAA(true);
   EXPECT_NE(nullptr,
             resolveWithExpectations("some.good.domain", DnsLookupFamily::V6Only,
-                                    DnsResolver::ResolutionStatus::Failure, {}, {}, absl::nullopt));
+                                    DnsResolver::ResolutionStatus::Failure, {}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(1 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              1 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1766,13 +1788,16 @@ TEST_P(DnsImplTest, FallbackToNodataWithErrorOnAAAA) {
   checkStats(2 /*resolve_total*/, 0 /*pending_resolutions*/, 1 /*not_found*/,
              1 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 
-  EXPECT_NE(nullptr, resolveWithNoRecordsExpectation("some.good.domain", DnsLookupFamily::Auto));
+  EXPECT_NE(nullptr,
+            resolveWithExpectations("some.good.domain", DnsLookupFamily::Auto,
+                                    DnsResolver::ResolutionStatus::Failure, {}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(4 /*resolve_total*/, 0 /*pending_resolutions*/, 2 /*not_found*/,
              2 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 
   EXPECT_NE(nullptr,
-            resolveWithNoRecordsExpectation("some.good.domain", DnsLookupFamily::V4Preferred));
+            resolveWithExpectations("some.good.domain", DnsLookupFamily::V4Preferred,
+                                    DnsResolver::ResolutionStatus::Failure, {}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(6 /*resolve_total*/, 0 /*pending_resolutions*/, 3 /*not_found*/,
              3 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1782,10 +1807,43 @@ TEST_P(DnsImplTest, FallbackToNodataWithErrorOnAAAA) {
   // will fail.
   EXPECT_NE(nullptr,
             resolveWithExpectations("some.good.domain", DnsLookupFamily::All,
-                                    DnsResolver::ResolutionStatus::Failure, {}, {}, absl::nullopt));
+                                    DnsResolver::ResolutionStatus::Failure, {}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(7 /*resolve_total*/, 0 /*pending_resolutions*/, 3 /*not_found*/,
              4 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
+}
+
+TEST_P(DnsImplTest, SuccessfulFallbackAfterError) {
+  server_->addHosts("some.good.domain", {"201.134.56.7"}, RecordType::A);
+  server_->addHosts("some.good.domain", {"1::2"}, RecordType::AAAA);
+
+  for (const auto family : {DnsLookupFamily::Auto, DnsLookupFamily::V4Preferred}) {
+    SCOPED_TRACE(static_cast<int>(family));
+    server_->setErrorOnQtypeA(family == DnsLookupFamily::V4Preferred);
+    server_->setErrorOnQtypeAAAA(family == DnsLookupFamily::Auto);
+    EXPECT_NE(nullptr,
+              resolveWithExpectations(
+                  "some.good.domain", family, DnsResolver::ResolutionStatus::Completed,
+                  family == DnsLookupFamily::Auto ? IpList{"201.134.56.7"} : IpList{"1::2"}, {},
+                  std::nullopt));
+    dispatcher_->run(Event::Dispatcher::RunType::Block);
+  }
+}
+
+// With the runtime guard disabled, a no-records response from one family masks a failure from
+// the other family and the resolution completes with an empty result.
+TEST_P(DnsImplTest, NoRecordsMaskErrorWithRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.cares_dual_resolution_preserve_failure", "false"}});
+  server_->setErrorOnQtypeA(true);
+
+  // Auto sees no records on AAAA before the A error, while V4Preferred sees the A error first.
+  for (const auto family : {DnsLookupFamily::Auto, DnsLookupFamily::V4Preferred}) {
+    SCOPED_TRACE(static_cast<int>(family));
+    EXPECT_NE(nullptr, resolveWithNoRecordsExpectation("some.good.domain", family));
+    dispatcher_->run(Event::Dispatcher::RunType::Block);
+  }
 }
 
 TEST_P(DnsImplTest, ErrorWithAcceptNodataEnabled) {
@@ -1793,35 +1851,35 @@ TEST_P(DnsImplTest, ErrorWithAcceptNodataEnabled) {
   server_->setErrorOnQtypeAAAA(true);
   EXPECT_NE(nullptr,
             resolveWithExpectations("some.good.domain", DnsLookupFamily::V4Only,
-                                    DnsResolver::ResolutionStatus::Failure, {}, {}, absl::nullopt));
+                                    DnsResolver::ResolutionStatus::Failure, {}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(1 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              1 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 
   EXPECT_NE(nullptr,
             resolveWithExpectations("some.good.domain", DnsLookupFamily::V6Only,
-                                    DnsResolver::ResolutionStatus::Failure, {}, {}, absl::nullopt));
+                                    DnsResolver::ResolutionStatus::Failure, {}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(2 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              2 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 
   EXPECT_NE(nullptr,
             resolveWithExpectations("some.good.domain", DnsLookupFamily::Auto,
-                                    DnsResolver::ResolutionStatus::Failure, {}, {}, absl::nullopt));
+                                    DnsResolver::ResolutionStatus::Failure, {}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(4 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              4 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 
   EXPECT_NE(nullptr,
             resolveWithExpectations("some.good.domain", DnsLookupFamily::V4Preferred,
-                                    DnsResolver::ResolutionStatus::Failure, {}, {}, absl::nullopt));
+                                    DnsResolver::ResolutionStatus::Failure, {}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(6 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              6 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
 
   EXPECT_NE(nullptr,
             resolveWithExpectations("some.good.domain", DnsLookupFamily::All,
-                                    DnsResolver::ResolutionStatus::Failure, {}, {}, absl::nullopt));
+                                    DnsResolver::ResolutionStatus::Failure, {}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(7 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
              7 /*get_addr_failure*/, 0 /*timeouts*/, 0 /*reinitializations*/);
@@ -1987,7 +2045,7 @@ TEST_P(DnsImplZeroTimeoutTest, Timeout) {
 
   EXPECT_NE(nullptr,
             resolveWithExpectations("some.good.domain", DnsLookupFamily::V4Only,
-                                    DnsResolver::ResolutionStatus::Failure, {}, {}, absl::nullopt));
+                                    DnsResolver::ResolutionStatus::Failure, {}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   // After `ARES_ETIMEOUT`, the channel should reinitialize.
   checkStats(1 /*resolve_total*/, 0 /*pending_resolutions*/, 0 /*not_found*/,
@@ -2129,7 +2187,7 @@ TEST_P(DnsImplCustomResolverTest, CustomResolverValidAfterChannelReinitializatio
 
   EXPECT_NE(nullptr,
             resolveWithExpectations("some.good.domain", DnsLookupFamily::V4Only,
-                                    DnsResolver::ResolutionStatus::Failure, {}, {}, absl::nullopt));
+                                    DnsResolver::ResolutionStatus::Failure, {}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   // The c-ares channel should have reinitialized because the TestDnsServer replied with
   // return code REFUSED;
@@ -2150,7 +2208,7 @@ TEST_P(DnsImplCustomResolverTest, CustomResolverValidAfterChannelReinitializatio
   // point to the test dns server, and the query should succeed.
   EXPECT_NE(nullptr, resolveWithExpectations("some.good.domain", DnsLookupFamily::Auto,
                                              DnsResolver::ResolutionStatus::Completed,
-                                             {"201.134.56.7"}, {}, absl::nullopt));
+                                             {"201.134.56.7"}, {}, std::nullopt));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   checkStats(3 /*resolve_total*/, 0 /*pending_resolutions*/, 1 /*not_found*/,
              1 /*get_addr_failure*/, 0 /*timeouts*/, 1 /*reinitializations*/);
@@ -2179,7 +2237,7 @@ TEST_F(DnsImplConstructor, VerifyDefaultTimeoutAndTries) {
   cares.mutable_dns_resolver_options()->MergeFrom(dns_resolver_options_);
 
   envoy::config::core::v3::TypedExtensionConfig typed_dns_resolver_config;
-  typed_dns_resolver_config.mutable_typed_config()->PackFrom(cares);
+  std::ignore = typed_dns_resolver_config.mutable_typed_config()->PackFrom(cares);
   typed_dns_resolver_config.set_name(std::string(Network::CaresDnsResolver));
   Network::DnsResolverFactory& dns_resolver_factory =
       createDnsResolverFactoryFromTypedConfig(typed_dns_resolver_config);
@@ -2236,7 +2294,7 @@ TEST_F(DnsImplConstructor, VerifyCustomTimeoutAndTries) {
   cares.mutable_dns_resolver_options()->MergeFrom(dns_resolver_options_);
 
   envoy::config::core::v3::TypedExtensionConfig typed_dns_resolver_config;
-  typed_dns_resolver_config.mutable_typed_config()->PackFrom(cares);
+  std::ignore = typed_dns_resolver_config.mutable_typed_config()->PackFrom(cares);
   typed_dns_resolver_config.set_name(std::string(Network::CaresDnsResolver));
   Network::DnsResolverFactory& dns_resolver_factory =
       createDnsResolverFactoryFromTypedConfig(typed_dns_resolver_config);
@@ -2261,6 +2319,24 @@ TEST_F(DnsImplConstructor, VerifyCustomTimeoutAndTries) {
   EXPECT_TRUE(opts.timeout == 9000);
   EXPECT_TRUE(opts.tries == 7);
   ares_free_data(resolvers);
+  ares_destroy_options(&opts);
+}
+
+TEST_F(DnsImplConstructor, VerifyCustomQcacheMaxTtl) {
+  auto typed_dns_resolver_config = getCaresDnsResolverConfig(123);
+
+  Network::DnsResolverFactory& dns_resolver_factory =
+      createDnsResolverFactoryFromTypedConfig(typed_dns_resolver_config);
+  auto resolver =
+      dns_resolver_factory.createDnsResolver(*dispatcher_, *api_, typed_dns_resolver_config)
+          .value();
+
+  auto peer = std::make_unique<DnsResolverImplPeer>(dynamic_cast<DnsResolverImpl*>(resolver.get()));
+  ares_options opts{};
+  int optmask = 0;
+  EXPECT_EQ(ARES_SUCCESS, ares_save_options(peer->channel(), &opts, &optmask));
+  EXPECT_TRUE((optmask & ARES_OPT_QUERY_CACHE) == ARES_OPT_QUERY_CACHE);
+  EXPECT_EQ(123, opts.qcache_max_ttl);
   ares_destroy_options(&opts);
 }
 

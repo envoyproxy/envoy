@@ -9,7 +9,6 @@
 #include "source/extensions/filters/http/cache/http_cache.h"
 
 #include "test/mocks/http/mocks.h"
-#include "test/test_common/simulated_time_system.h"
 #include "test/test_common/utility.h"
 
 #include "absl/cleanup/cleanup.h"
@@ -101,7 +100,7 @@ LookupContextPtr HttpCacheImplementationTest::lookup(absl::string_view request_p
 
 absl::Status HttpCacheImplementationTest::insert(
     LookupContextPtr lookup, const Http::TestResponseHeaderMapImpl& headers,
-    const absl::string_view body, const absl::optional<Http::TestResponseTrailerMapImpl> trailers) {
+    const absl::string_view body, const std::optional<Http::TestResponseTrailerMapImpl> trailers) {
   // For responses with body, we must wait for insertBody's callback before
   // calling insertTrailers or completing. Note, in a multipart body test this
   // would need to check for the callback having been called for *every* body part,
@@ -325,7 +324,7 @@ TEST_P(HttpCacheImplementationTest, Fresh) {
       {"date", time_value_1}, {"cache-control", "public, max-age=3600"}};
   // TODO(toddmgreer): Test with various date headers.
   ASSERT_THAT(insert("/", response_headers, ""), IsOk());
-  time_system_.advanceTimeWait(Seconds(3600));
+  time_system_.advanceTimeWait(Seconds(3599));
   lookup("/");
   EXPECT_EQ(CacheEntryStatus::Ok, lookup_result_.cache_entry_status_);
 }
@@ -343,7 +342,7 @@ TEST_P(HttpCacheImplementationTest, StaleUnusable) {
                                                    {"cache-control", "public, max-age=3600"}};
   ASSERT_THAT(insert("/", headers, ""), IsOk());
 
-  time_system_.advanceTimeWait(Seconds(3601));
+  time_system_.advanceTimeWait(Seconds(3600));
 
   LookupContextPtr a_lookup = lookup("/");
   a_lookup->onDestroy();
@@ -362,7 +361,7 @@ TEST_P(HttpCacheImplementationTest, StaleRequiresValidation) {
                                                    {"cache-control", "public, max-age=3600"}};
   ASSERT_THAT(insert("/", headers, ""), IsOk());
 
-  time_system_.advanceTimeWait(Seconds(3601));
+  time_system_.advanceTimeWait(Seconds(3600));
 
   LookupContextPtr a_lookup = lookup("/");
   a_lookup->onDestroy();

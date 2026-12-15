@@ -3,15 +3,21 @@
 #include <string>
 #include <unordered_map>
 
+#ifndef WASM_TEST_CPP_HEADERS_ONLY
 #include "test/extensions/filters/http/wasm/test_data/test.pb.h"
+#endif
 
 #ifndef NULL_PLUGIN
+#ifndef WASM_TEST_CPP_HEADERS_ONLY
 #include "proxy_wasm_intrinsics_lite.h"
 
 #include "source/extensions/common/wasm/ext/declare_property.pb.h"
 #include "source/extensions/common/wasm/ext/envoy_proxy_wasm_api.h"
 #include "source/extensions/common/wasm/ext/sign.pb.h"
 #include "source/extensions/common/wasm/ext/verify_signature.pb.h"
+#else
+#include "proxy_wasm_intrinsics.h"
+#endif
 #else
 #include "source/extensions/common/wasm/ext/envoy_null_plugin.h"
 
@@ -186,6 +192,7 @@ FilterHeadersStatus TestContext::onRequestHeaders(uint32_t, bool) {
       }
     }
 
+#ifndef WASM_TEST_CPP_HEADERS_ONLY
     {
       // Validate a valid CEL expression
       const std::string expr = R"(
@@ -209,6 +216,7 @@ FilterHeadersStatus TestContext::onRequestHeaders(uint32_t, bool) {
         }
       }
     }
+#endif
 
     {
       // Create a syntactically wrong CEL expression
@@ -388,6 +396,7 @@ void TestContext::onLog() {
                  &cluster_metadata)) {
       logWarn("cluster metadata: " + cluster_metadata);
     }
+#ifndef WASM_TEST_CPP_HEADERS_ONLY
   } else if (test == "property") {
     setFilterState("wasm_state", "wasm_value");
     auto path = getRequestHeader(":path");
@@ -506,7 +515,7 @@ void TestContext::onLog() {
 
       // validate setting a filter state
       std::string in;
-      test_proto.SerializeToString(&in);
+      std::ignore = test_proto.SerializeToString(&in);
       if (setFilterState("protobuf_state", in) != WasmResult::Ok) {
         logWarn("setProperty(protobuf_state) failed");
       }
@@ -594,10 +603,14 @@ void TestContext::onLog() {
     }
     {
       // Some properties are defined in the stream context.
+      // The null plugin uses host byte order; a Wasm build uses little-endian memory.
+      const uint64_t connection_id_val = 4;
+      const std::string connection_id_bytes(reinterpret_cast<const char*>(&connection_id_val),
+                                            sizeof(uint64_t));
       std::vector<std::pair<std::vector<std::string>, std::string>> properties = {
           {{"plugin_name"}, "plugin_name"},
           {{"plugin_vm_id"}, "vm_id"},
-          {{"connection_id"}, std::string("\x4\0\0\0\0\0\0\0\0", 8)},
+          {{"connection_id"}, connection_id_bytes},
           {{"connection", "requested_server_name"}, "w3.org"},
           {{"source", "address"}, "127.0.0.1:0"},
           {{"destination", "address"}, "127.0.0.2:0"},
@@ -613,6 +626,7 @@ void TestContext::onLog() {
         }
       }
     }
+#endif
   }
 }
 
@@ -652,6 +666,7 @@ void TestRootContext::onTick() {
     if (getValue({"xds", "node", "metadata", "wasm_node_list_key", "1"}, &list_value)) {
       logDebug("unexpected list value outside the range");
     }
+#ifndef WASM_TEST_CPP_HEADERS_ONLY
   } else if (test_ == "property") {
     uint64_t t;
     if (WasmResult::Ok != proxy_get_current_time_nanoseconds(&t)) {
@@ -689,7 +704,7 @@ void TestRootContext::onTick() {
           0x00, 0x00, 0x00, 0x09, 0x01, 0x00, 0x00, 0x00, 0x69, 0x00, 0x00, 0x00};
       args.set_schema(bfbsData, 192);
       std::string in;
-      args.SerializeToString(&in);
+      std::ignore = args.SerializeToString(&in);
       char* out = nullptr;
       size_t out_size = 0;
       if (WasmResult::Ok != proxy_call_foreign_function(function.data(), function.size(), in.data(),
@@ -705,7 +720,7 @@ void TestRootContext::onTick() {
       args.set_span(envoy::source::extensions::common::wasm::LifeSpan::FilterChain);
       args.set_readonly(true);
       std::string in;
-      args.SerializeToString(&in);
+      std::ignore = args.SerializeToString(&in);
       char* out = nullptr;
       size_t out_size = 0;
       if (WasmResult::Ok != proxy_call_foreign_function(function.data(), function.size(), in.data(),
@@ -720,7 +735,7 @@ void TestRootContext::onTick() {
       args.set_type(envoy::source::extensions::common::wasm::WasmType::Bytes);
       args.set_span(envoy::source::extensions::common::wasm::LifeSpan::DownstreamRequest);
       std::string in;
-      args.SerializeToString(&in);
+      std::ignore = args.SerializeToString(&in);
       char* out = nullptr;
       size_t out_size = 0;
       if (WasmResult::Ok != proxy_call_foreign_function(function.data(), function.size(), in.data(),
@@ -734,7 +749,7 @@ void TestRootContext::onTick() {
       envoy::source::extensions::common::wasm::DeclarePropertyArguments args;
       args.set_name("bytes_state");
       std::string in;
-      args.SerializeToString(&in);
+      std::ignore = args.SerializeToString(&in);
       char* out = nullptr;
       size_t out_size = 0;
       if (WasmResult::BadArgument != proxy_call_foreign_function(function.data(), function.size(),
@@ -751,7 +766,7 @@ void TestRootContext::onTick() {
       args.set_span(envoy::source::extensions::common::wasm::LifeSpan::DownstreamRequest);
       args.set_schema("type.googleapis.com/wasmtest.TestProto");
       std::string in;
-      args.SerializeToString(&in);
+      std::ignore = args.SerializeToString(&in);
       char* out = nullptr;
       size_t out_size = 0;
       if (WasmResult::Ok != proxy_call_foreign_function(function.data(), function.size(), in.data(),
@@ -826,7 +841,7 @@ void TestRootContext::onTick() {
       args.set_hash_function(hashFunc);
 
       std::string in;
-      args.SerializeToString(&in);
+      std::ignore = args.SerializeToString(&in);
       char* out = nullptr;
       size_t out_size = 0;
 
@@ -850,7 +865,7 @@ void TestRootContext::onTick() {
       args.set_hash_function("unknown");
 
       std::string in;
-      args.SerializeToString(&in);
+      std::ignore = args.SerializeToString(&in);
       char* out = nullptr;
       size_t out_size = 0;
       if (WasmResult::Ok == proxy_call_foreign_function(function.data(), function.size(), in.data(),
@@ -873,7 +888,7 @@ void TestRootContext::onTick() {
       args.set_hash_function(hashFunc.data());
 
       std::string in;
-      args.SerializeToString(&in);
+      std::ignore = args.SerializeToString(&in);
       char* out = nullptr;
       size_t out_size = 0;
       if (WasmResult::Ok == proxy_call_foreign_function(function.data(), function.size(), in.data(),
@@ -897,7 +912,7 @@ void TestRootContext::onTick() {
       args.set_hash_function(hashFunc.data());
 
       std::string in;
-      args.SerializeToString(&in);
+      std::ignore = args.SerializeToString(&in);
       char* out = nullptr;
       size_t out_size = 0;
       if (WasmResult::Ok == proxy_call_foreign_function(function.data(), function.size(), in.data(),
@@ -997,14 +1012,15 @@ void TestRootContext::onTick() {
       args.set_hash_function(hashFunc);
 
       std::string in;
-      args.SerializeToString(&in);
+      std::ignore = args.SerializeToString(&in);
       char* out = nullptr;
       size_t out_size = 0;
 
       if (WasmResult::Ok == proxy_call_foreign_function(function.data(), function.size(), in.data(),
                                                         in.size(), &out, &out_size)) {
         envoy::source::extensions::common::wasm::SignResult result;
-        if (result.ParseFromString(absl::string_view(out, static_cast<int>(out_size))) && result.result()) {
+        if (result.ParseFromString(absl::string_view(out, static_cast<int>(out_size))) &&
+            result.result()) {
           logInfo("signature created successfully");
         } else {
           logError(result.error());
@@ -1021,13 +1037,14 @@ void TestRootContext::onTick() {
       args.set_hash_function("unknown");
 
       std::string in;
-      args.SerializeToString(&in);
+      std::ignore = args.SerializeToString(&in);
       char* out = nullptr;
       size_t out_size = 0;
       if (WasmResult::Ok == proxy_call_foreign_function(function.data(), function.size(), in.data(),
                                                         in.size(), &out, &out_size)) {
         envoy::source::extensions::common::wasm::SignResult result;
-        if (result.ParseFromString(absl::string_view(out, static_cast<int>(out_size))) && result.result()) {
+        if (result.ParseFromString(absl::string_view(out, static_cast<int>(out_size))) &&
+            result.result()) {
           logCritical("signature should not be ok");
         } else {
           logError(result.error());
@@ -1044,13 +1061,14 @@ void TestRootContext::onTick() {
       args.set_hash_function(hashFunc);
 
       std::string in;
-      args.SerializeToString(&in);
+      std::ignore = args.SerializeToString(&in);
       char* out = nullptr;
       size_t out_size = 0;
       if (WasmResult::Ok == proxy_call_foreign_function(function.data(), function.size(), in.data(),
                                                         in.size(), &out, &out_size)) {
         envoy::source::extensions::common::wasm::SignResult result;
-        if (result.ParseFromString(absl::string_view(out, static_cast<int>(out_size))) && result.result()) {
+        if (result.ParseFromString(absl::string_view(out, static_cast<int>(out_size))) &&
+            result.result()) {
           logCritical("signature should not be ok");
         } else {
           logError(result.error());
@@ -1164,7 +1182,7 @@ void TestRootContext::onTick() {
       sign_args.set_hash_function(hashFunc);
 
       std::string sign_in;
-      sign_args.SerializeToString(&sign_in);
+      std::ignore = sign_args.SerializeToString(&sign_in);
       char* sign_out = nullptr;
       size_t sign_out_size = 0;
 
@@ -1172,7 +1190,8 @@ void TestRootContext::onTick() {
                                                         sign_in.data(), sign_in.size(), &sign_out,
                                                         &sign_out_size)) {
         envoy::source::extensions::common::wasm::SignResult sign_result;
-        if (sign_result.ParseFromString(absl::string_view(sign_out, static_cast<int>(sign_out_size))) &&
+        if (sign_result.ParseFromString(
+                absl::string_view(sign_out, static_cast<int>(sign_out_size))) &&
             sign_result.result()) {
           logInfo("signature created successfully, length: " +
                   std::to_string(sign_result.signature().size()));
@@ -1186,7 +1205,7 @@ void TestRootContext::onTick() {
             verify_args.set_hash_function(hashFunc);
 
             std::string verify_in;
-            verify_args.SerializeToString(&verify_in);
+            std::ignore = verify_args.SerializeToString(&verify_in);
             char* verify_out = nullptr;
             size_t verify_out_size = 0;
 
@@ -1195,7 +1214,8 @@ void TestRootContext::onTick() {
                                                               verify_in.data(), verify_in.size(),
                                                               &verify_out, &verify_out_size)) {
               envoy::source::extensions::common::wasm::VerifySignatureResult verify_result;
-              if (verify_result.ParseFromString(absl::string_view(verify_out, static_cast<int>(verify_out_size))) &&
+              if (verify_result.ParseFromString(
+                      absl::string_view(verify_out, static_cast<int>(verify_out_size))) &&
                   verify_result.result()) {
                 logInfo("end-to-end test passed: signature created and verified successfully");
               } else {
@@ -1226,7 +1246,7 @@ void TestRootContext::onTick() {
       args.set_hash_function(hashFunc);
 
       std::string in;
-      args.SerializeToString(&in);
+      std::ignore = args.SerializeToString(&in);
       char* out = nullptr;
       size_t out_size = 0;
 
@@ -1239,6 +1259,7 @@ void TestRootContext::onTick() {
       }
       ::free(out);
     }
+#endif
   }
 }
 

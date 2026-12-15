@@ -42,20 +42,31 @@ Http::FilterHeadersStatus Http1BridgeFilter::decodeHeaders(Http::RequestHeaderMa
   }
 
   const bool grpc_request = Grpc::Common::isGrpcRequestHeaders(headers);
-  const absl::optional<Http::Protocol>& protocol = decoder_callbacks_->streamInfo().protocol();
+  const std::optional<Http::Protocol>& protocol = decoder_callbacks_->streamInfo().protocol();
   ASSERT(protocol);
   if (protocol.value() < Http::Protocol::Http2 && grpc_request) {
     do_bridging_ = true;
   }
 
-  if (do_bridging_ && ignore_query_parameters_) {
-    ignoreQueryParams(headers);
+  if (do_bridging_) {
+    headers.setReferenceTE(Http::Headers::get().TEValues.Trailers);
+    if (ignore_query_parameters_) {
+      ignoreQueryParams(headers);
+    }
   }
   return Http::FilterHeadersStatus::Continue;
 }
 
 Http::FilterDataStatus Http1BridgeFilter::decodeData(Buffer::Instance& data, bool end_stream) {
   if (!do_bridging_ || !do_framing_) {
+    return Http::FilterDataStatus::Continue;
+  }
+
+  if (end_stream && !buffering_request_) {
+    // The whole body arrived in this frame (possibly empty, e.g. a chunked request with no
+    // chunks), so frame it in place. Adding it to the buffer while iterating would only reach
+    // further filters if the filter manager forwards the buffered data instead of this frame.
+    Grpc::Common::prependGrpcFrameHeader(data);
     return Http::FilterDataStatus::Continue;
   }
 
@@ -66,6 +77,7 @@ Http::FilterDataStatus Http1BridgeFilter::decodeData(Buffer::Instance& data, boo
     return Http::FilterDataStatus::Continue;
   }
 
+  buffering_request_ = true;
   return Http::FilterDataStatus::StopIterationAndBuffer;
 }
 

@@ -13,6 +13,7 @@
 #include "source/common/common/empty_string.h"
 #include "source/common/http/header_map_impl.h"
 #include "source/common/http/headers.h"
+#include "source/common/http/utility.h"
 #include "source/extensions/filters/http/fault/fault_filter.h"
 
 #include "test/common/http/common.h"
@@ -82,6 +83,59 @@ public:
       numerator: 100
       denominator: HUNDRED
     http_status: 429
+  )EOF";
+
+  const std::string abort_with_response_body_yaml = R"EOF(
+  abort:
+    percentage:
+      numerator: 100
+      denominator: HUNDRED
+    http_status: 429
+    response_body: "custom response body"
+  )EOF";
+
+  const std::string abort_with_response_headers_yaml = R"EOF(
+  abort:
+    percentage:
+      numerator: 100
+      denominator: HUNDRED
+    http_status: 429
+    response_body: '{"error":"fault filter abort"}'
+    response_headers_to_add:
+    - header:
+        key: content-type
+        value: application/json
+      append_action: OVERWRITE_IF_EXISTS_OR_ADD
+    - header:
+        key: x-fault-abort
+        value: injected
+  )EOF";
+
+  const std::string abort_dry_run_yaml = R"EOF(
+  abort:
+    percentage:
+      numerator: 100
+      denominator: HUNDRED
+    http_status: 429
+    dry_run: true
+  filter_metadata:
+    hello: "world"
+  )EOF";
+
+  const std::string fixed_delay_and_abort_dry_run_yaml = R"EOF(
+  delay:
+    percentage:
+      numerator: 100
+      denominator: HUNDRED
+    fixed_delay: 5s
+  abort:
+    percentage:
+      numerator: 100
+      denominator: HUNDRED
+    http_status: 503
+    dry_run: true
+  filter_metadata:
+    hello: "world"
   )EOF";
 
   const std::string fixed_delay_and_abort_yaml = R"EOF(
@@ -285,6 +339,87 @@ TEST_F(FaultFilterTest, AbortWithHttpStatus) {
   EXPECT_EQ("fault_filter_abort", decoder_filter_callbacks_.details());
 }
 
+TEST_F(FaultFilterTest, AbortWithHttpStatusAndResponseBody) {
+  setUpTest(abort_with_response_body_yaml);
+
+  EXPECT_CALL(runtime_.snapshot_,
+              getInteger("fault.http.max_active_faults", std::numeric_limits<uint64_t>::max()))
+      .WillOnce(Return(std::numeric_limits<uint64_t>::max()));
+
+  EXPECT_CALL(decoder_filter_callbacks_, continueDecoding()).Times(0);
+  EXPECT_CALL(decoder_filter_callbacks_.stream_info_,
+              setResponseFlag(StreamInfo::CoreResponseFlag::DelayInjected))
+      .Times(0);
+
+  // Abort related calls
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("fault.http.abort.abort_percent",
+                     testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(100))))
+      .WillOnce(Return(true));
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger("fault.http.abort.http_status", 429))
+      .WillOnce(Return(429));
+
+  Http::TestResponseHeaderMapImpl response_headers{
+      {":status", "429"}, {"content-length", "20"}, {"content-type", "text/plain"}};
+  EXPECT_CALL(decoder_filter_callbacks_,
+              encodeHeaders_(HeaderMapEqualRef(&response_headers), false));
+  EXPECT_CALL(decoder_filter_callbacks_, encodeData(_, true))
+      .WillOnce(
+          [](Buffer::Instance& data, bool) { EXPECT_EQ("custom response body", data.toString()); });
+
+  EXPECT_CALL(decoder_filter_callbacks_.stream_info_,
+              setResponseFlag(StreamInfo::CoreResponseFlag::FaultInjected));
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+  Http::MetadataMap metadata_map{{"metadata", "metadata"}};
+  EXPECT_EQ(Http::FilterMetadataStatus::Continue, filter_->decodeMetadata(metadata_map));
+  EXPECT_EQ(1UL, config_->stats().active_faults_.value());
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(data_, false));
+  EXPECT_EQ(Http::FilterTrailersStatus::Continue, filter_->decodeTrailers(request_trailers_));
+  filter_->onDestroy();
+
+  EXPECT_EQ(0UL, config_->stats().delays_injected_.value());
+  EXPECT_EQ(1UL, config_->stats().aborts_injected_.value());
+  EXPECT_EQ(0UL, config_->stats().active_faults_.value());
+  EXPECT_EQ("fault_filter_abort", decoder_filter_callbacks_.details());
+}
+
+TEST_F(FaultFilterTest, AbortWithHttpStatusAndResponseHeaders) {
+  setUpTest(abort_with_response_headers_yaml);
+
+  EXPECT_CALL(runtime_.snapshot_,
+              getInteger("fault.http.max_active_faults", std::numeric_limits<uint64_t>::max()))
+      .WillOnce(Return(std::numeric_limits<uint64_t>::max()));
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("fault.http.abort.abort_percent",
+                     testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(100))))
+      .WillOnce(Return(true));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("fault.http.abort.http_status", 429))
+      .WillOnce(Return(429));
+
+  Http::TestResponseHeaderMapImpl response_headers{{":status", "429"},
+                                                   {"content-length", "30"},
+                                                   {"content-type", "application/json"},
+                                                   {"x-fault-abort", "injected"}};
+  EXPECT_CALL(decoder_filter_callbacks_,
+              encodeHeaders_(HeaderMapEqualRef(&response_headers), false));
+  EXPECT_CALL(decoder_filter_callbacks_, encodeData(_, true));
+  EXPECT_CALL(decoder_filter_callbacks_.stream_info_,
+              setResponseFlag(StreamInfo::CoreResponseFlag::FaultInjected));
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+  filter_->onDestroy();
+
+  EXPECT_EQ(1UL, config_->stats().aborts_injected_.value());
+  EXPECT_EQ(0UL, config_->stats().active_faults_.value());
+  EXPECT_EQ("fault_filter_abort", decoder_filter_callbacks_.details());
+}
+
 TEST_F(FaultFilterTest, HeaderAbortWithHttpStatus) {
   setUpTest(header_abort_only_yaml);
 
@@ -350,7 +485,37 @@ TEST_F(FaultFilterTest, AbortWithGrpcStatus) {
   fault.mutable_abort()->mutable_percentage()->set_denominator(
       envoy::type::v3::FractionalPercent::HUNDRED);
   fault.mutable_abort()->set_grpc_status(5);
+  auto* content_type = fault.mutable_abort()->add_response_headers_to_add();
+  content_type->mutable_header()->set_key("content-type");
+  content_type->mutable_header()->set_value("application/json");
+  content_type->set_append_action(
+      envoy::config::core::v3::HeaderValueOption::OVERWRITE_IF_EXISTS_OR_ADD);
+  auto* custom_header = fault.mutable_abort()->add_response_headers_to_add();
+  custom_header->mutable_header()->set_key("x-fault-abort");
+  custom_header->mutable_header()->set_value("injected");
   setUpTest(fault);
+
+  EXPECT_CALL(decoder_filter_callbacks_, sendLocalReply(_, _, _, _, _))
+      .WillOnce(testing::Invoke(
+          [this](Http::Code code, absl::string_view body,
+                 std::function<void(Http::ResponseHeaderMap & headers)> modify_headers,
+                 const std::optional<Grpc::Status::GrpcStatus> grpc_status,
+                 absl::string_view details) {
+            Http::Utility::sendLocalReply(
+                [this]() { return decoder_filter_callbacks_.stream_destroyed_; },
+                Http::Utility::EncodeFunctions{
+                    modify_headers, nullptr,
+                    [this, details](Http::ResponseHeaderMapPtr&& headers, bool end_stream) {
+                      decoder_filter_callbacks_.encodeHeaders(std::move(headers), end_stream,
+                                                              details);
+                    },
+                    [this](Buffer::Instance& data, bool end_stream) {
+                      decoder_filter_callbacks_.encodeData(data, end_stream);
+                    }},
+                Http::Utility::LocalReplyData{decoder_filter_callbacks_.is_grpc_request_, code,
+                                              body, grpc_status,
+                                              decoder_filter_callbacks_.is_head_request_});
+          }));
 
   EXPECT_CALL(runtime_.snapshot_,
               getInteger("fault.http.max_active_faults", std::numeric_limits<uint64_t>::max()))
@@ -373,6 +538,7 @@ TEST_F(FaultFilterTest, AbortWithGrpcStatus) {
 
   Http::TestResponseHeaderMapImpl response_headers{{":status", "200"},
                                                    {"content-type", "application/grpc"},
+                                                   {"x-fault-abort", "injected"},
                                                    {"grpc-status", "5"},
                                                    {"grpc-message", "fault filter abort"}};
   EXPECT_CALL(decoder_filter_callbacks_,
@@ -496,6 +662,104 @@ TEST_F(FaultFilterTest, HeaderAbortWithHttpAndGrpcStatus) {
   EXPECT_EQ(1UL, config_->stats().aborts_injected_.value());
   EXPECT_EQ(0UL, config_->stats().active_faults_.value());
   EXPECT_EQ("fault_filter_abort", decoder_filter_callbacks_.details());
+}
+
+TEST_F(FaultFilterTest, AbortDryRunWithHttpStatus) {
+  setUpTest(abort_dry_run_yaml);
+
+  request_headers_.addCopy("x-envoy-downstream-service-cluster", "cluster");
+
+  envoy::config::core::v3::Metadata dynamic_metadata;
+  envoy::config::core::v3::Metadata expected_metadata;
+  auto& filter_metadata = *expected_metadata.mutable_filter_metadata();
+  (*(*filter_metadata["envoy.filters.http.fault"].mutable_fields())["dry_run_abort"]
+        .mutable_struct_value()
+        ->mutable_fields())["http_status"]
+      .set_number_value(429);
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger("fault.http.max_active_faults", _)).Times(0);
+  EXPECT_CALL(decoder_filter_callbacks_, continueDecoding()).Times(0);
+  EXPECT_CALL(decoder_filter_callbacks_.stream_info_, setResponseFlag(_)).Times(0);
+  EXPECT_CALL(decoder_filter_callbacks_, encodeHeaders_(_, _)).Times(0);
+  EXPECT_CALL(decoder_filter_callbacks_, encodeData(_, _)).Times(0);
+
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("fault.http.cluster.abort.abort_percent",
+                     testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(100))))
+      .WillOnce(Return(true));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("fault.http.abort.http_status", 429))
+      .WillOnce(Return(429));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("fault.http.cluster.abort.http_status", 429))
+      .WillOnce(Return(429));
+  EXPECT_CALL(decoder_filter_callbacks_.stream_info_, dynamicMetadata())
+      .WillOnce(ReturnRef(dynamic_metadata));
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_EQ(0UL, config_->stats().active_faults_.value());
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(data_, false));
+  EXPECT_EQ(Http::FilterTrailersStatus::Continue, filter_->decodeTrailers(request_trailers_));
+  filter_->onDestroy();
+
+  EXPECT_EQ(0UL, config_->stats().delays_injected_.value());
+  EXPECT_EQ(0UL, config_->stats().aborts_injected_.value());
+  EXPECT_EQ(1UL, config_->stats().aborts_dry_run_.value());
+  EXPECT_EQ(0UL, stats_.counter("prefix.fault.cluster.aborts_injected").value());
+  EXPECT_EQ(1UL, stats_.counter("prefix.fault.cluster.aborts_dry_run").value());
+  EXPECT_EQ(0UL, config_->stats().active_faults_.value());
+  EXPECT_THAT(dynamic_metadata, ProtoEq(expected_metadata));
+}
+
+TEST_F(FaultFilterTest, AbortDryRunWithGrpcStatus) {
+  decoder_filter_callbacks_.is_grpc_request_ = true;
+
+  envoy::extensions::filters::http::fault::v3::HTTPFault fault;
+  fault.mutable_abort()->mutable_percentage()->set_numerator(100);
+  fault.mutable_abort()->mutable_percentage()->set_denominator(
+      envoy::type::v3::FractionalPercent::HUNDRED);
+  fault.mutable_abort()->set_grpc_status(5);
+  fault.mutable_abort()->set_dry_run(true);
+  setUpTest(fault);
+
+  envoy::config::core::v3::Metadata dynamic_metadata;
+  (*(*(*dynamic_metadata.mutable_filter_metadata())["envoy.filters.http.fault"]
+          .mutable_fields())["dry_run_abort"]
+        .mutable_struct_value()
+        ->mutable_fields())["http_status"]
+      .set_number_value(429);
+  envoy::config::core::v3::Metadata expected_metadata;
+  auto& filter_metadata = *expected_metadata.mutable_filter_metadata();
+  (*(*filter_metadata["envoy.filters.http.fault"].mutable_fields())["dry_run_abort"]
+        .mutable_struct_value()
+        ->mutable_fields())["grpc_status"]
+      .set_number_value(5);
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger("fault.http.max_active_faults", _)).Times(0);
+  EXPECT_CALL(decoder_filter_callbacks_, continueDecoding()).Times(0);
+  EXPECT_CALL(decoder_filter_callbacks_.stream_info_, setResponseFlag(_)).Times(0);
+  EXPECT_CALL(decoder_filter_callbacks_, encodeHeaders_(_, _)).Times(0);
+
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("fault.http.abort.abort_percent",
+                     testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(100))))
+      .WillOnce(Return(true));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("fault.http.abort.grpc_status", 5))
+      .WillOnce(Return(5));
+  EXPECT_CALL(decoder_filter_callbacks_.stream_info_, dynamicMetadata())
+      .WillOnce(ReturnRef(dynamic_metadata));
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_EQ(0UL, config_->stats().active_faults_.value());
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(data_, false));
+  EXPECT_EQ(Http::FilterTrailersStatus::Continue, filter_->decodeTrailers(request_trailers_));
+  filter_->onDestroy();
+
+  EXPECT_EQ(0UL, config_->stats().delays_injected_.value());
+  EXPECT_EQ(0UL, config_->stats().aborts_injected_.value());
+  EXPECT_EQ(1UL, config_->stats().aborts_dry_run_.value());
+  EXPECT_EQ(0UL, config_->stats().active_faults_.value());
+  EXPECT_THAT(dynamic_metadata, ProtoEq(expected_metadata));
 }
 
 TEST_F(FaultFilterTest, FixedDelayZeroDuration) {
@@ -928,6 +1192,73 @@ TEST_F(FaultFilterTest, FixedDelayAndAbort) {
 
   EXPECT_EQ(1UL, config_->stats().delays_injected_.value());
   EXPECT_EQ(1UL, config_->stats().aborts_injected_.value());
+}
+
+TEST_F(FaultFilterTest, FixedDelayAndAbortDryRun) {
+  setUpTest(fixed_delay_and_abort_dry_run_yaml);
+
+  envoy::config::core::v3::Metadata dynamic_metadata;
+  ON_CALL(decoder_filter_callbacks_.stream_info_, dynamicMetadata())
+      .WillByDefault(ReturnRef(dynamic_metadata));
+
+  envoy::config::core::v3::Metadata expected_metadata;
+  auto& filter_metadata = *expected_metadata.mutable_filter_metadata();
+  auto& fault_fields = *filter_metadata["envoy.filters.http.fault"].mutable_fields();
+  fault_fields["hello"].set_string_value("world");
+  (*fault_fields["dry_run_abort"].mutable_struct_value()->mutable_fields())["http_status"]
+      .set_number_value(503);
+
+  EXPECT_CALL(runtime_.snapshot_,
+              getInteger("fault.http.max_active_faults", std::numeric_limits<uint64_t>::max()))
+      .WillOnce(Return(std::numeric_limits<uint64_t>::max()));
+
+  // Delay related calls.
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("fault.http.delay.fixed_delay_percent",
+                     testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(100))))
+      .WillOnce(Return(true));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("fault.http.delay.fixed_duration_ms", 5000))
+      .WillOnce(Return(5000UL));
+
+  SCOPED_TRACE("FixedDelayAndAbortDryRun");
+  expectDelayTimer(5000UL);
+
+  EXPECT_CALL(decoder_filter_callbacks_.stream_info_,
+              setResponseFlag(StreamInfo::CoreResponseFlag::DelayInjected));
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+  EXPECT_EQ(1UL, config_->stats().active_faults_.value());
+
+  // Abort dry-run calls after delay expires.
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("fault.http.abort.abort_percent",
+                     testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(100))))
+      .WillOnce(Return(true));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("fault.http.abort.http_status", 503))
+      .WillOnce(Return(503));
+
+  EXPECT_CALL(decoder_filter_callbacks_, encodeHeaders_(_, _)).Times(0);
+  EXPECT_CALL(decoder_filter_callbacks_, encodeData(_, _)).Times(0);
+  EXPECT_CALL(decoder_filter_callbacks_.stream_info_,
+              setResponseFlag(StreamInfo::CoreResponseFlag::FaultInjected))
+      .Times(0);
+  EXPECT_CALL(decoder_filter_callbacks_, continueDecoding());
+
+  timer_->invokeCallback();
+
+  EXPECT_EQ(0UL, config_->stats().active_faults_.value());
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(data_, false));
+  EXPECT_EQ(Http::FilterTrailersStatus::Continue, filter_->decodeTrailers(request_trailers_));
+  EXPECT_THAT(dynamic_metadata, ProtoEq(expected_metadata));
+  filter_->onDestroy();
+
+  EXPECT_EQ(1UL, config_->stats().delays_injected_.value());
+  EXPECT_EQ(0UL, config_->stats().aborts_injected_.value());
+  EXPECT_EQ(1UL, config_->stats().aborts_dry_run_.value());
+  EXPECT_EQ(0UL, config_->stats().active_faults_.value());
 }
 
 TEST_F(FaultFilterTest, FixedDelayAndAbortDownstreamNodes) {
@@ -1420,7 +1751,7 @@ TEST_F(FaultFilterRateLimitTest, ResponseRateLimitEnabled) {
   EXPECT_CALL(*token_timer, enableTimer(std::chrono::milliseconds(0), _));
   EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(data1, false));
   EXPECT_CALL(encoder_filter_callbacks_,
-              injectEncodedDataToFilterChain(BufferStringEqual("hello"), false));
+              injectEncodedDataToFilterChain(BufferString("hello"), false));
   token_timer->invokeCallback();
 
   // Advance time by 1s which should refill all tokens.
@@ -1435,14 +1766,14 @@ TEST_F(FaultFilterRateLimitTest, ResponseRateLimitEnabled) {
   EXPECT_CALL(*token_timer, enableTimer(std::chrono::milliseconds(50), _));
   EXPECT_CALL(encoder_filter_callbacks_, onEncoderFilterBelowWriteBufferLowWatermark());
   EXPECT_CALL(encoder_filter_callbacks_,
-              injectEncodedDataToFilterChain(BufferStringEqual(std::string(1024, 'a')), false));
+              injectEncodedDataToFilterChain(BufferString(std::string(1024, 'a')), false));
   token_timer->invokeCallback();
 
   // Fire timer, also advance time.
   time_system_.advanceTimeWait(std::chrono::milliseconds(50));
   EXPECT_CALL(*token_timer, enableTimer(std::chrono::milliseconds(50), _));
   EXPECT_CALL(encoder_filter_callbacks_,
-              injectEncodedDataToFilterChain(BufferStringEqual(std::string(51, 'a')), false));
+              injectEncodedDataToFilterChain(BufferString(std::string(51, 'a')), false));
   token_timer->invokeCallback();
 
   // Get new data with current data buffered, not end_stream.
@@ -1453,13 +1784,13 @@ TEST_F(FaultFilterRateLimitTest, ResponseRateLimitEnabled) {
   time_system_.advanceTimeWait(std::chrono::milliseconds(50));
   EXPECT_CALL(*token_timer, enableTimer(std::chrono::milliseconds(50), _));
   EXPECT_CALL(encoder_filter_callbacks_,
-              injectEncodedDataToFilterChain(BufferStringEqual(std::string(51, 'a')), false));
+              injectEncodedDataToFilterChain(BufferString(std::string(51, 'a')), false));
   token_timer->invokeCallback();
 
   // Fire timer, also advance time. No time enable because there is nothing buffered.
   time_system_.advanceTimeWait(std::chrono::milliseconds(50));
   EXPECT_CALL(encoder_filter_callbacks_,
-              injectEncodedDataToFilterChain(BufferStringEqual(std::string(51, 'b')), false));
+              injectEncodedDataToFilterChain(BufferString(std::string(51, 'b')), false));
   token_timer->invokeCallback();
 
   // Advance time by 1s for a full refill.
@@ -1470,7 +1801,7 @@ TEST_F(FaultFilterRateLimitTest, ResponseRateLimitEnabled) {
   Buffer::OwnedImpl data4(std::string(1024, 'c'));
   EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(data4, true));
   EXPECT_CALL(encoder_filter_callbacks_,
-              injectEncodedDataToFilterChain(BufferStringEqual(std::string(1024, 'c')), true));
+              injectEncodedDataToFilterChain(BufferString(std::string(1024, 'c')), true));
   token_timer->invokeCallback();
 
   filter_->onDestroy();
@@ -1514,6 +1845,47 @@ TEST_F(FaultFilterSettingsTest, CheckOverrideRuntimeKeys) {
   EXPECT_EQ("fault.max_active_faults_runtime", settings.maxActiveFaultsRuntime());
   EXPECT_EQ("fault.response_rate_limit_percent_runtime",
             settings.responseRateLimitPercentRuntime());
+}
+
+TEST_F(FaultFilterTest, StatsAreTagged) {
+  NiceMock<Stats::MockIsolatedStatsStore> store;
+  FaultFilterConfig config(convertYamlStrToProtoConfig(fixed_delay_only_yaml), "prefix.",
+                           *store.rootScope(), context_);
+
+  // The plain filter stats carry no tags of their own.
+  EXPECT_EQ("prefix.fault.aborts_dry_run", config.stats().aborts_dry_run_.name());
+  EXPECT_EQ("prefix.fault.aborts_dry_run", config.stats().aborts_dry_run_.tagExtractedName());
+  EXPECT_TRUE(config.stats().aborts_dry_run_.tags().empty());
+  EXPECT_EQ("prefix.fault.aborts_injected", config.stats().aborts_injected_.name());
+  EXPECT_EQ("prefix.fault.aborts_injected", config.stats().aborts_injected_.tagExtractedName());
+  EXPECT_TRUE(config.stats().aborts_injected_.tags().empty());
+
+  // The per-downstream-cluster stats carry the cluster as a tag and drop it from the
+  // tag-extracted name.
+  Stats::StatNameDynamicStorage cluster("cluster", store.symbolTable());
+  config.incAbortsDryRun(cluster.statName());
+  config.incAborts(cluster.statName());
+  config.incDelays(cluster.statName());
+  const Stats::CounterSharedPtr aborts_dry_run =
+      TestUtility::findCounter(store, "prefix.fault.cluster.aborts_dry_run");
+  ASSERT_NE(aborts_dry_run, nullptr);
+  EXPECT_EQ(1U, aborts_dry_run->value());
+  EXPECT_EQ("prefix.fault.aborts_dry_run", aborts_dry_run->tagExtractedName());
+  ASSERT_EQ(1U, aborts_dry_run->tags().size());
+  EXPECT_EQ("envoy.fault_downstream_cluster", aborts_dry_run->tags()[0].name_);
+  EXPECT_EQ("cluster", aborts_dry_run->tags()[0].value_);
+  const Stats::CounterSharedPtr aborts =
+      TestUtility::findCounter(store, "prefix.fault.cluster.aborts_injected");
+  ASSERT_NE(aborts, nullptr);
+  EXPECT_EQ(1U, aborts->value());
+  EXPECT_EQ("prefix.fault.aborts_injected", aborts->tagExtractedName());
+  ASSERT_EQ(1U, aborts->tags().size());
+  EXPECT_EQ("envoy.fault_downstream_cluster", aborts->tags()[0].name_);
+  EXPECT_EQ("cluster", aborts->tags()[0].value_);
+  const Stats::CounterSharedPtr delays =
+      TestUtility::findCounter(store, "prefix.fault.cluster.delays_injected");
+  ASSERT_NE(delays, nullptr);
+  EXPECT_EQ("prefix.fault.delays_injected", delays->tagExtractedName());
 }
 
 } // namespace
