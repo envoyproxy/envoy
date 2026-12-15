@@ -417,6 +417,16 @@ void MessageUtil::packFrom(Protobuf::Any& any_message, const Protobuf::Message& 
 #endif
 }
 
+void MessageUtil::packFromSerialized(Protobuf::Any& any_message, const Protobuf::Message& message,
+                                     std::string&& serialized) {
+#if defined(ENVOY_ENABLE_FULL_PROTOS)
+  any_message.set_type_url(TypeUtil::descriptorFullNameToTypeUrl(message.GetTypeName()));
+#else
+  any_message.set_type_url(message.GetTypeName());
+#endif
+  any_message.set_value(std::move(serialized));
+}
+
 absl::Status MessageUtil::unpackTo(const Protobuf::Any& any_message, Protobuf::Message& message) {
 #if defined(ENVOY_ENABLE_FULL_PROTOS)
   if (!any_message.UnpackTo(&message)) {

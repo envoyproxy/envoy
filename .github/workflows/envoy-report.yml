@@ -102,14 +102,20 @@ env:
   _TS_0: &ts-envoy-ci-report envoyproxy/toolshed/actions/envoy/ci/report@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
   _TS_1: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
   # The CI site, which is released with the toolshed's bins. It is deployed when this changes.
-  CI_SITE_RELEASE: bins-v0.2.41
+  CI_SITE_RELEASE: bins-v0.2.42
   CI_SITE_VERSION: 0.4.0
-  CI_SITE_SHA256: a760964ee43077341695de50a3ad998d45a512c196517f0cb95ae6dd79944090
+  CI_SITE_SHA256: b53bad7e739f3558afd3f62ce173c9cbe33eb2b9d61dd19935c7be1e2b845fcd
   # `oncall`, which is released with them as well, and publishes the on-call rotation which the
   # site reads.
-  ONCALL_RELEASE: bins-v0.2.41
+  ONCALL_RELEASE: bins-v0.2.42
   ONCALL_VERSION: 0.4.0
-  ONCALL_SHA256: 0799ad45dc564bf33371b70f25105cf3235892a811f72ae589359c4048402cb1
+  ONCALL_SHA256: 3be210b20e62acbfa7a71260bb8b0055d8a9217c229283bc0c1dccd30028a82e
+  # `yearindex`, which is released with them too, and writes the index of each year which the
+  # site's year pages read. Without a pin there is no index, and the site reads the reports of
+  # the months instead.
+  YEARINDEX_RELEASE: bins-v0.2.42
+  YEARINDEX_VERSION: 0.4.0
+  YEARINDEX_SHA256: 10715babe2d60c6ba3dc2df7499c76642d27964f8fa89c3aee6e71eb5f16f07b
   # Where the report data is kept within the postsubmit artifact bucket
   PREFIX: stats
   # Where what was fetched of the reviews of the open PRs is kept within it, for the next run
@@ -394,12 +400,21 @@ jobs:
         jobs: ${{ hashFiles('known-jobs.json') != '' && 'known-jobs.json' || '' }}
         jobs-path: ci-report-jobs.json
         summary: false
+    - name: When the reports were checked
+      # Written every time, whether or not the report changed, as on-call takes an old report
+      # as current only if the reports are still being checked (`stats/checked.json`).
+      run: |
+        jq -e '.generated | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")' \
+            ci-report.json > /dev/null
+        jq '{checked: .generated}' ci-report.json > checked.json
+        cat checked.json
     - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
       with:
         name: ci-report-live
         path: |
           ci-report.json
           ci-report-jobs.json
+          checked.json
         retention-days: 1
 
   junit:
@@ -627,6 +642,42 @@ jobs:
                + "\(.triage | length) to triage, \(.deploys | length) to approve"' \
             out/tasks.json >> "${GITHUB_STEP_SUMMARY}"
         echo "tasks=true" >> "${GITHUB_OUTPUT}"
+    - name: Draw the on-call badge
+      # The on-call badge for the README: an SVG of who is on-call and how the rotation is going,
+      # which adapts to light and dark. Best-effort, so a failure here does not fail the deploy.
+      id: badge
+      if: steps.tasks.outputs.tasks
+      run: |
+        USAGE="$(./oncall 2>&1 || :)"
+        if ! grep -q '^  badge ' <<< "$USAGE"; then
+            echo "::notice::Skipping the on-call badge: this oncall release has no badge command"
+            exit 0
+        fi
+        draw () {
+            local login args=() reports=badge-reports month
+            mkdir -p "$reports"
+            # This month and the one before, for the colour, as the site uses them.
+            for month in "$(date -u +%Y-%m)" "$(date -u -d "$(date -u +%Y-%m-01) -1 month" +%Y-%m)"; do
+                curl -sSfL -o "${reports}/${month}.json" \
+                    "https://storage.googleapis.com/${BUCKET}/${PREFIX}/month/${month}.json" || :
+            done
+            if curl -sSfL -o badge-checked.json \
+                    "https://storage.googleapis.com/${BUCKET}/${PREFIX}/checked.json"; then
+                args+=(--checked badge-checked.json)
+            fi
+            login="$(./oncall who source/tools/oncall/rotation.yaml)" || return 1
+            if curl -sSfL -o badge-avatar "https://github.com/${login}.png"; then
+                args+=(--avatar badge-avatar --avatar-of "$login")
+            fi
+            ./oncall badge --rotation source/tools/oncall/rotation.yaml \
+                --tasks out/tasks.json --reports "$reports" "${args[@]}" --out out/oncall.svg
+        }
+        if draw; then
+            echo "badge=true" >> "${GITHUB_OUTPUT}"
+            echo "On-call badge drawn" >> "${GITHUB_STEP_SUMMARY}"
+        else
+            echo "::warning::Could not draw the on-call badge"
+        fi
     - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
       if: steps.publish.outputs.published || steps.tasks.outputs.tasks
       with:
@@ -640,9 +691,113 @@ jobs:
         path: reviews
         retention-days: 1
 
+  year:
+    # The index of each year whose reports changed, which the CI site's year pages read rather
+    # than the reports of every month. Made with `yearindex` from the reports in the bucket,
+    # when a month before this one changed or there is no index (`ci/report/years.sh`), so not
+    # on most runs. Uses the `yearindex` release pinned above, or the one from a toolshed CI run
+    # when `toolshed-run` is set.
+    if: >-
+      github.repository == 'envoyproxy/envoy'
+      && (github.event.schedule == '2,7,12,17,27,32,37,42,47,52,57 * * * *'
+          || github.event.schedule == '22 1-5,7-11,13-17,19-23 * * *'
+          || github.event.schedule == '22 */6 * * *'
+          || inputs.live)
+    concurrency:
+      group: ${{ github.workflow }}-year
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      made: ${{ steps.index.outputs.made }}
+    env:
+      BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
+      TOOLSHED_RUN: ${{ inputs.toolshed-run }}
+    steps:
+    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+      with:
+        sparse-checkout: |
+          ci/report
+        path: source
+    - name: Which years have changed
+      id: wanted
+      run: |
+        set -o pipefail
+        if [[ -z "$BUCKET" ]]; then
+            echo "::error::No artifact bucket configured"
+            exit 1
+        fi
+        if [[ -z "$TOOLSHED_RUN" && ( -z "$YEARINDEX_RELEASE" || -z "$YEARINDEX_SHA256" ) ]]; then
+            echo "::notice::No release of yearindex is pinned, so no index of a year is made"
+            exit 0
+        fi
+        YEARS="$(source/ci/report/years.sh "$(date -u +%Y-%m)" | xargs)"
+        echo "Years to index: ${YEARS:-none}"
+        echo "years=${YEARS}" >> "${GITHUB_OUTPUT}"
+    - name: Fetch the released yearindex
+      if: steps.wanted.outputs.years && env.TOOLSHED_RUN == ''
+      run: |
+        curl -sSfL -o yearindex \
+            "https://github.com/envoyproxy/toolshed/releases/download/${YEARINDEX_RELEASE}/yearindex-${YEARINDEX_VERSION}-amd64"
+        echo "${YEARINDEX_SHA256}  yearindex" | sha256sum -c
+        chmod +x yearindex
+    - name: Fetch yearindex from a run of the toolshed's CI
+      if: steps.wanted.outputs.years && env.TOOLSHED_RUN != ''
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        pattern: rust-artifacts-yearindex-*
+        merge-multiple: true
+        path: preview
+        repository: envoyproxy/toolshed
+        run-id: ${{ env.TOOLSHED_RUN }}
+        github-token: ${{ github.token }}
+    - name: Unpack yearindex from a run of the toolshed's CI
+      if: steps.wanted.outputs.years && env.TOOLSHED_RUN != ''
+      run: |
+        shopt -s nullglob
+        bins=(preview/yearindex-*-amd64)
+        if [[ ${#bins[@]} -ne 1 ]]; then
+            echo "::error::Expected one yearindex in the run's artifacts, found ${#bins[@]}"
+            exit 1
+        fi
+        cp "${bins[0]}" yearindex
+        chmod +x yearindex
+    - name: Make the indexes
+      id: index
+      if: steps.wanted.outputs.years
+      env:
+        YEARS: ${{ steps.wanted.outputs.years }}
+      run: |
+        set -o pipefail
+        API="https://storage.googleapis.com/storage/v1/b/${BUCKET}/o"
+        mkdir -p data/stats/month
+        # Each report as it is there now, and not as a cache has it, so that the hash which the
+        # index has of it is the one which the manifest lists.
+        for year in $YEARS; do
+            curl -sSf --retry 3 "${API}?prefix=${PREFIX}/month/${year}-&fields=items(name),nextPageToken" \
+                | jq -r --arg prefix "${PREFIX}/month/" '
+                    if .nextPageToken then error("more than a page of reports") else . end
+                    | .items // [] | .[].name | select(ltrimstr($prefix) | test("^[0-9]{4}-[0-9]{2}\\.json$"))'
+        done > months
+        while read -r name; do
+            source/ci/report/kept.sh "$name" > "data/stats/month/$(basename "$name")"
+        done < months
+        ./yearindex data
+        ls -l data/stats/year
+        echo "made=true" >> "${GITHUB_OUTPUT}"
+    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+      if: steps.index.outputs.made
+      with:
+        name: year-index
+        path: data/stats/year
+        retention-days: 1
+
   publish-ci:
-    # What `live` and `oncall` made is uploaded here, with the site, by one job which sees the
-    # bucket's key, so that a runner is started and signed in once for all of it rather than once
+    # What `live`, `oncall` and `year` made is uploaded here, with the site, by one job which sees
+    # the bucket's key, so that a runner is started and signed in once for all of it rather than once
     # for each. What a job did not make, as it failed or had nothing new, is left as it is in the
     # bucket, and the rest is uploaded all the same. The run fails if any part of this does.
     #
@@ -653,6 +808,7 @@ jobs:
     needs:
     - live
     - oncall
+    - year
     if: >-
       always()
       && !cancelled()
@@ -725,6 +881,14 @@ jobs:
         pattern: oncall-reviews
         path: artifacts/oncall-reviews
         merge-multiple: true
+    - id: year-artifact
+      if: >-
+        !cancelled()
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        pattern: year-index
+        path: artifacts/year-index
+        merge-multiple: true
 
     # This month so far. Uploaded only if it changed, but for when it was made, with those of the
     # badges which changed, which are of it and of the months before.
@@ -791,6 +955,13 @@ jobs:
         same () { cmp -s <(jq -S "$3" "$1") <(jq -S "$3" "$2"); }
         same "${LIVE}/ci-report.json" kept-report.json 'del(.generated)' || echo "report=true" >> "${GITHUB_OUTPUT}"
         same "${LIVE}/ci-report-jobs.json" kept-jobs.json '.' || echo "jobs=true" >> "${GITHUB_OUTPUT}"
+        # When the reports were checked, which is uploaded whether or not the report changed.
+        if jq -e 'keys == ["checked"] and (.checked | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))' \
+                "${LIVE}/checked.json" > /dev/null 2>&1; then
+            echo "checked=true" >> "${GITHUB_OUTPUT}"
+        else
+            echo "::warning::There is no time the reports were checked, or it is not one, so stats/checked.json is left as it is"
+        fi
         echo "month=${MONTH}" >> "${GITHUB_OUTPUT}"
         echo "upload=true" >> "${GITHUB_OUTPUT}"
 
@@ -814,9 +985,11 @@ jobs:
         # Only these files, as what is uploaded is read with the bucket's key, and a link could
         # point at anything on the runner, the key included.
         others="$(find "$ONCALL" -mindepth 1 \
-                      ! \( -type f \( -name rotation.json -o -name rotation.ics -o -name published.txt -o -name tasks.json \) \))"
+                      ! \( -type f \( \
+                          -name rotation.json -o -name rotation.ics -o -name published.txt \
+                          -o -name tasks.json -o -name oncall.svg \) \))"
         if [[ -n "$others" ]]; then
-            echo "::error::Expected rotation.json, rotation.ics, published.txt and tasks.json, and found: ${others//$'\n'/, }"
+            echo "::error::Expected rotation.json, rotation.ics, published.txt, tasks.json and oncall.svg, and found: ${others//$'\n'/, }"
             exit 1
         fi
         if [[ "$PUBLISHED" == "true" ]]; then
@@ -827,6 +1000,11 @@ jobs:
             jq -e '(.rotation | length) > 0' "${ONCALL}/rotation.json" > /dev/null
             grep -q '^BEGIN:VCALENDAR' "${ONCALL}/rotation.ics"
             echo "published=true" >> "${GITHUB_OUTPUT}"
+        fi
+        if [[ -f "${ONCALL}/oncall.svg" ]]; then
+            head -c4 "${ONCALL}/oncall.svg" | grep -q '^<svg' \
+                || { echo "::error::oncall.svg is not an SVG"; exit 1; }
+            echo "badge=true" >> "${GITHUB_OUTPUT}"
         fi
         if [[ "$TASKS" == "true" ]]; then
             jq -e '(.repo | type) == "string"
@@ -876,9 +1054,38 @@ jobs:
             echo "upload=true" >> "${GITHUB_OUTPUT}"
         fi
 
+    # The index of each year which was made again, which the CI site reads from `../stats/year/`.
+    - name: Check what there is of the indexes of years
+      id: year
+      if: >-
+        !cancelled()
+        && steps.year-artifact.outcome == 'success'
+        && needs.year.outputs.made
+      run: |
+        YEAR=artifacts/year-index
+        if [[ ! -d "$YEAR" ]]; then
+            # As when the job failed after it said what it had made, and before it was kept.
+            echo "::warning::There is no artifact of the indexes of years, so there is nothing of them to upload"
+            exit 0
+        fi
+        # Only these files, as what is uploaded is read with the bucket's key, and a link could
+        # point at anything on the runner, the key included.
+        others="$(find "$YEAR" -mindepth 1 ! \( -type f -regextype posix-extended -regex '.*/[0-9]{4}\.json' \))"
+        if [[ -n "$others" ]]; then
+            echo "::error::Expected only <YYYY>.json, and found: ${others//$'\n'/, }"
+            exit 1
+        fi
+        for index in "$YEAR"/*.json; do
+            jq -e --arg year "$(basename "$index" .json)" \
+                '.version == 1 and (.year | tostring) == $year and (.hashes | type) == "object"' \
+                "$index" > /dev/null
+        done
+        echo "upload=true" >> "${GITHUB_OUTPUT}"
+
     # The CI site, deployed beside the data it is of, which it reads from `../stats/` and
-    # `../junit/`, when the release of it which is pinned above is not the one there. Or that of
-    # a run of the toolshed's CI, to try it out, in `ci-preview/`.
+    # `../junit/`, when the release of it which is pinned above, or its configuration
+    # (`ci/report/site/`), is not the one there. Or that of a run of the toolshed's CI, to try it
+    # out, in `ci-preview/`, with the same configuration.
     - name: Fetch the site from a run of the toolshed's CI
       if: >-
         !cancelled()
@@ -898,6 +1105,11 @@ jobs:
         !cancelled()
       run: |
         mkdir -p site
+        # The configuration of the site: its title, its logo and the plugins it loads, which are
+        # listed so that a plugin which is released with it is not loaded unless it is asked for.
+        CONFIG=source/ci/report/site
+        jq -e '(.plugins | type) == "array"' "${CONFIG}/config.json" > /dev/null
+        CONFIGURED="$(cat "${CONFIG}/config.json" "${CONFIG}/logo.svg" | sha256sum | cut -c1-16)"
         if [[ -n "$TOOLSHED_RUN" ]]; then
             DESTINATION=ci-preview
             shopt -s nullglob
@@ -913,16 +1125,18 @@ jobs:
                 echo "::warning::No release of the site is pinned"
                 exit 0
             fi
+            RELEASE="${CI_SITE_RELEASE} ${CI_SITE_SHA256} ${CONFIGURED}"
             THERE="$(curl -sSfL "https://storage.googleapis.com/${BUCKET}/ci/release.txt" || :)"
-            if [[ "$THERE" == "${CI_SITE_RELEASE} ${CI_SITE_SHA256}" ]]; then
+            if [[ "$THERE" == "$RELEASE" ]]; then
                 exit 0
             fi
             curl -sSfL -o site.tar.gz \
                 "https://github.com/envoyproxy/toolshed/releases/download/${CI_SITE_RELEASE}/crusti-${CI_SITE_VERSION}.tar.gz"
             echo "${CI_SITE_SHA256}  site.tar.gz" | sha256sum -c
             tar xzf site.tar.gz -C site
-            echo "${CI_SITE_RELEASE} ${CI_SITE_SHA256}" > site/ci/release.txt
+            echo "$RELEASE" > site/ci/release.txt
         fi
+        cp "${CONFIG}/config.json" "${CONFIG}/logo.svg" site/ci/
         # Only files and directories, as what is uploaded is read with the bucket's key, and a
         # link could point at anything on the runner, the key included.
         others="$(find site ! -type f ! -type d)"
@@ -932,6 +1146,12 @@ jobs:
         fi
         if [[ ! -f site/ci/index.html ]]; then
             echo "::error::The site has no index.html"
+            exit 1
+        fi
+        # All of it is in the one directory, as it is uploaded file by file below.
+        dirs="$(find site/ci -mindepth 1 -type d)"
+        if [[ -n "$dirs" ]]; then
+            echo "::error::The site has directories in it: ${dirs//$'\n'/, }"
             exit 1
         fi
         ls -l site/ci
@@ -946,8 +1166,8 @@ jobs:
       with:
         key: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_TRUSTED }}
     - name: Upload what changed
-      # The report, the badges, on-call and what is kept of the reviews, at once, as it is
-      # starting to upload which takes the time. Each fails this if it fails, and not the others.
+      # The report, the badges, on-call, what is kept of the reviews and the indexes of years, at
+      # once, as it is starting to upload which takes the time. Each fails this if it fails, and not the others.
       if: >-
         !cancelled()
         && steps.gcp.outcome == 'success'
@@ -956,9 +1176,11 @@ jobs:
         MONTH: ${{ steps.changed.outputs.month }}
         REPORT: ${{ steps.changed.outputs.report }}
         JOBS: ${{ steps.changed.outputs.jobs }}
+        CHECKED: ${{ steps.changed.outputs.checked }}
         PUBLISHED: ${{ steps.oncall.outputs.published }}
         TASKS: ${{ steps.oncall.outputs.tasks }}
         REVIEWS: ${{ steps.reviews.outputs.upload }}
+        YEAR: ${{ steps.year.outputs.upload }}
       run: |
         # Short-lived in caches, as each is replaced in place.
         CACHE="public, max-age=60"
@@ -980,6 +1202,11 @@ jobs:
                 # it is told to. Each as what it is, which is said by its extension, as they are
                 # JSON and SVG.
                 gcloud storage cp --recursive --cache-control=no-cache changed/badge "${url}/"
+            fi
+            # Last, as it says that the report is as it is now.
+            if [[ "$CHECKED" == "true" ]]; then
+                gcloud storage cp --content-type=application/json --cache-control="$CACHE" \
+                    artifacts/ci-report-live/checked.json "${url}/checked.json"
             fi
         }
         oncall () {
@@ -1005,12 +1232,21 @@ jobs:
                 gcloud storage cp --content-type=text/plain --cache-control=no-cache \
                     artifacts/oncall/published.txt "${url}/published.txt"
             fi
+            if [[ -f artifacts/oncall/oncall.svg ]]; then
+                # The README badge. Not cached, as GitHub's image proxy keeps it as it is told to.
+                gcloud storage cp --content-type=image/svg+xml --cache-control=no-cache \
+                    artifacts/oncall/oncall.svg "${url}/oncall.svg"
+            fi
             echo "Uploaded to \`${url}\`" >> "${GITHUB_STEP_SUMMARY}"
         }
         reviews () {
             # Not cached, as it is replaced in place, and read by the next run.
             gcloud storage cp --content-type=application/json --cache-control=no-cache \
                 artifacts/oncall-reviews/reviews.json "gs://${BUCKET}/${REVIEWS_KEPT}"
+        }
+        year () {
+            gcloud storage cp --content-type=application/json --cache-control="$CACHE" \
+                artifacts/year-index/*.json "gs://${BUCKET}/${PREFIX}/year/"
         }
         parts=()
         if [[ "$LIVE" == "true" ]]; then
@@ -1023,6 +1259,10 @@ jobs:
         fi
         if [[ "$REVIEWS" == "true" ]]; then
             reviews &
+            parts+=($!)
+        fi
+        if [[ "$YEAR" == "true" ]]; then
+            year &
             parts+=($!)
         fi
         failed=0
@@ -1039,13 +1279,34 @@ jobs:
         DESTINATION: ${{ steps.site.outputs.destination }}
       run: |
         URL="gs://${BUCKET}/${DESTINATION}"
-        # The files other than the page are named for what is in them, so the page is uploaded
-        # last, and not cached, so that it never refers to files which are not there yet. Then
-        # what was released, which says that it is there. Those of earlier releases are left, as
-        # a page which is open, or being loaded, may still refer to them, and they are small.
-        gcloud storage rsync --exclude='^(index\.html|release\.txt)$' site/ci "${URL}"
-        for wasm in site/ci/*.wasm; do
-            gcloud storage objects update "${URL}/$(basename "$wasm")" --content-type=application/wasm
+        # The code of the site and of its plugins is named for what is in it, so it is cached
+        # for good. The page is uploaded last, and not cached, so that it never refers to files
+        # which are not there yet. Then what was released, which says that it is there. Those of
+        # the deploy before this one are kept, as a page which is open, or being loaded, may
+        # still refer to them, and those of earlier deploys are deleted (see below).
+        IMMUTABLE="public, max-age=31536000, immutable"
+        HASHED='-[0-9a-f]{12,16}(_bg)?\.(wasm|js|css)$'
+        # The files of the deploy which is there now, which becomes the one before this.
+        PREVIOUS="$(curl -sSf "https://storage.googleapis.com/${BUCKET}/${DESTINATION}/deployed.txt" || :)"
+        mkdir -p hashed
+        others=()
+        for file in site/ci/*; do
+            name="$(basename "$file")"
+            if [[ "$name" =~ $HASHED ]]; then
+                cp "$file" hashed/
+            elif [[ "$name" != index.html && "$name" != release.txt ]]; then
+                others+=("$file")
+            fi
+        done
+        gcloud storage rsync --cache-control="$IMMUTABLE" hashed "${URL}"
+        for wasm in hashed/*.wasm; do
+            gcloud storage objects update "${URL}/$(basename "$wasm")" \
+                --content-type=application/wasm --cache-control="$IMMUTABLE"
+        done
+        # The rest, as the configuration and the logo, have the same name in each release, so
+        # they are not cached.
+        for file in "${others[@]}"; do
+            gcloud storage cp --cache-control=no-cache "$file" "${URL}/$(basename "$file")"
         done
         gcloud storage cp --cache-control=no-cache --content-type=text/html \
             site/ci/index.html "${URL}/index.html"
@@ -1053,6 +1314,39 @@ jobs:
             gcloud storage cp --cache-control=no-cache --content-type=text/plain \
                 site/ci/release.txt "${URL}/release.txt"
         fi
+        # What this deploy is made of, which the next one keeps.
+        (cd hashed && find . -maxdepth 1 -type f -printf '%f\n' | sort) > deployed.txt
+        gcloud storage cp --cache-control=no-cache --content-type=text/plain \
+            deployed.txt "${URL}/deployed.txt"
+        # The code of deploys before the one before this, so that it does not pile up: only
+        # files named for what is in them, directly in this directory, and neither this
+        # deploy's nor the last one's. Nothing is deleted if what the last one was made of is
+        # not known, as the first time. If any of it fails, it is left for the next deploy.
+        cleanup () {
+            local listed name old=()
+            if [[ -z "$PREVIOUS" || ! -s deployed.txt ]]; then
+                echo "What this deploy or the last one is made of is not known, so none of the code there is deleted"
+                return 0
+            fi
+            listed="$(gcloud storage ls "${URL}/")" || return 1
+            while read -r name; do
+                name="${name#"${URL}/"}"
+                if [[ -z "$name" || "$name" == */* || ! "$name" =~ $HASHED ]]; then
+                    continue
+                fi
+                if grep -qxF "$name" deployed.txt || grep -qxF "$name" <<< "$PREVIOUS"; then
+                    echo "Kept ${name}"
+                    continue
+                fi
+                old+=("${URL}/${name}")
+            done <<< "$listed"
+            echo "${#old[@]} files of earlier deploys to delete"
+            if [[ ${#old[@]} -gt 0 ]]; then
+                printf 'Deleting %s\n' "${old[@]}"
+                gcloud storage rm "${old[@]}" || return 1
+            fi
+        }
+        cleanup || echo "::warning::The code of earlier deploys in ${URL} could not be deleted, and is left for the next deploy"
         PAGE="https://storage.googleapis.com/${BUCKET}/${DESTINATION}/index.html"
         echo "Deployed to ${PAGE}" >> "$GITHUB_STEP_SUMMARY"
     - name: Upload the manifest
