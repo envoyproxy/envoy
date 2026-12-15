@@ -298,7 +298,8 @@ function check_terminate_drained_parent() {
       --base-id-path "${BASE_ID_PATH}" --service-cluster cluster --service-node node \
       --admin-address-path "${ADMIN_ADDRESS_PATH}"
   SERVER_0_PID=$BACKGROUND_PID
-  while [ ! -s "${ADMIN_ADDRESS_PATH}" ]; do
+  for _ in $(seq 60); do
+    [ -s "${ADMIN_ADDRESS_PATH}" ] && break
     sleep 0.5
   done
   # A child can only start once the parent has finished initializing (server.state LIVE).

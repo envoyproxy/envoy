@@ -79,13 +79,22 @@ protected:
   NiceMock<MockInstance> server_;
 };
 
+TEST_F(DrainManagerImplTest, DoesNotPollParentByDefault) {
+  DrainManagerImpl drain_manager(server_, envoy::config::listener::v3::Listener::DEFAULT,
+                                 server_.dispatcher());
+  Event::MockTimer* shutdown_timer = new Event::MockTimer(&server_.dispatcher_);
+  EXPECT_CALL(*shutdown_timer, enableTimer(std::chrono::milliseconds(900000), _));
+  EXPECT_CALL(server_.hot_restart_, parentReadyToTerminate()).Times(0);
+  drain_manager.startParentShutdownSequence();
+}
+
 TEST_F(DrainManagerImplTest, TerminatesDrainedParentEarly) {
   ON_CALL(server_.options_, terminateDrainedParent()).WillByDefault(Return(true));
   ON_CALL(*server_.stats_config_, flushInterval())
       .WillByDefault(Return(std::chrono::milliseconds(5000)));
   DrainManagerImpl drain_manager(server_, envoy::config::listener::v3::Listener::DEFAULT,
                                  server_.dispatcher());
-  // Timers are matched newest first, so the shutdown timer is created first.
+  // MockTimer expectations match newest first, and the shutdown timer is created first.
   Event::MockTimer* status_timer = new Event::MockTimer(&server_.dispatcher_);
   Event::MockTimer* shutdown_timer = new Event::MockTimer(&server_.dispatcher_);
   EXPECT_CALL(*shutdown_timer, enableTimer(std::chrono::milliseconds(900000), _));
