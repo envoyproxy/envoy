@@ -35,6 +35,13 @@ namespace Envoy {
 namespace Config {
 
 constexpr absl::string_view Wildcard = "*";
+// Placeholder resource name (used alone as "-" or as a final segment "<prefix>/-") that
+// subscriptions operating in on-demand mode may send on startup instead of an empty legacy
+// wildcard. This is an ordinary, legal xDS resource name with no special protocol semantics: any
+// Delta xDS control plane can process it like any other resource name (listing it in
+// removed_resources when no such resource exists, while optionally pushing initial baseline
+// resources).
+constexpr absl::string_view OnDemandPlaceholder = "-";
 
 /**
  * Constant Api Type Values, used by envoy::config::core::v3::ApiConfigSource.

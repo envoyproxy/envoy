@@ -102,9 +102,11 @@ VhdsSubscription::VhdsSubscription(const envoy::config::route::v3::RouteConfigur
                      if (Runtime::runtimeFeatureEnabled(
                              "envoy.reloadable_features.vhds_initial_placeholder_subscription")) {
                        // Subscribe to a placeholder resource rather than the legacy wildcard.
-                       subscription_->start({route_config_name_.empty()
-                                                 ? std::string("-")
-                                                 : absl::StrCat(route_config_name_, "/-")});
+                       subscription_->start(
+                           {route_config_name_.empty()
+                                ? std::string(Envoy::Config::OnDemandPlaceholder)
+                                : absl::StrCat(route_config_name_, "/",
+                                               Envoy::Config::OnDemandPlaceholder)});
                      } else {
                        subscription_->start({});
                      }
