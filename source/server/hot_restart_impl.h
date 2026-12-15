@@ -113,7 +113,7 @@ public:
   std::optional<AdminShutdownResponse> sendParentAdminShutdownRequest() override;
   void sendParentTerminateRequest() override;
   bool parentReadyToTerminate() override { return as_child_.parentReadyToTerminate(); }
-  ServerStatsFromParent mergeParentStatsIfAny(Stats::StoreRoot& stats_store) override;
+  ServerStatsFromParent mergeParentStatsIfAny(Stats::Store& stats_store) override;
   void shutdown() override;
   uint32_t baseId() override;
   std::string version() override;

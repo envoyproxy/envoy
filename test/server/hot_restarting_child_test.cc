@@ -467,6 +467,13 @@ TEST_F(HotRestartingChildWaitingForParentTest, ParentReadyToTerminateAfterUdpTak
   EXPECT_EQ(stop_udp_listeners, (std::vector<bool>{false, true, true}));
 }
 
+TEST_F(HotRestartingChildWaitingForParentTest, ParentThatExitedIsNotReadyToTerminate) {
+  EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _))
+      .WillOnce(Return(Api::SysCallSizeResult{-1, ECONNREFUSED}));
+  EXPECT_FALSE(hot_restarting_child_->parentReadyToTerminate());
+  EXPECT_TRUE(helper_->parentUnresponsive());
+}
+
 TEST_F(HotRestartingChildWaitingForParentTest, OlderParentIsAskedForDrainStatusOnce) {
   EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _)).WillOnce([](int, const msghdr* msg, int) {
     return Api::SysCallSizeResult{static_cast<ssize_t>(msg->msg_iov[0].iov_len), 0};

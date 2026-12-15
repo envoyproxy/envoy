@@ -240,8 +240,8 @@ void DrainManagerImpl::startParentShutdownSequence() {
       return;
     }
     ENVOY_LOG(info, "shutting down drained parent");
-    // Merge and sink the parent's final stats before it exits.
-    server_.flushStats();
+    // Merge the parent's final stats before it exits.
+    server_.hotRestart().mergeParentStatsIfAny(server_.stats());
     server_.hotRestart().sendParentTerminateRequest();
     parent_shutdown_timer_->disableTimer();
   });

@@ -33,7 +33,7 @@ public:
   }
   void sendParentTerminateRequest() override {}
   bool parentReadyToTerminate() override { return false; }
-  ServerStatsFromParent mergeParentStatsIfAny(Stats::StoreRoot&) override { return {}; }
+  ServerStatsFromParent mergeParentStatsIfAny(Stats::Store&) override { return {}; }
   void shutdown() override {}
   uint32_t baseId() override { return 0; }
   std::string version() override { return "disabled"; }

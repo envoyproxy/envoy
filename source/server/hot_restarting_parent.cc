@@ -343,16 +343,16 @@ void HotRestartingParent::Internal::exportDrainStatusToChild(
       return;
     }
   }
-  if (has_udp_listener && !udp_stop_requested_) {
+  const bool udp_listeners_active = has_udp_listener && !udp_stop_requested_;
+  if (udp_listeners_active) {
     Network::ExtraShutdownListenerOptions options;
     options.non_dispatched_udp_packet_handler_ = *this;
     options.check_hot_restart_drain_ = true;
     server_->listenerManager().stopListeners(ListenerManager::StopListenersType::All, options);
   }
   if (!Network::HotRestartDrainTracker::hasPendingWork()) {
-    const bool udp_listeners_drained = has_udp_listener && !udp_stop_requested_;
-    status->set_udp_listeners_drained(udp_listeners_drained);
-    ready_at_last_check_ = !udp_listeners_drained;
+    status->set_udp_listeners_drained(udp_listeners_active);
+    ready_at_last_check_ = !udp_listeners_active;
     // Wait one more check for async work that outlives connections, such as access logs.
     status->set_ready_to_terminate(was_ready && ready_at_last_check_);
   }
