@@ -63,6 +63,11 @@ public:
       proto_config_.set_disable_x_envoy_ratelimited_header(disable_x_envoy_ratelimited_header_);
       setGrpcService(*proto_config_.mutable_rate_limit_service()->mutable_grpc_service(),
                      "ratelimit_cluster", fake_upstreams_.back()->localAddress());
+      if (grpc_retry_policy_.has_value()) {
+        *proto_config_.mutable_rate_limit_service()
+             ->mutable_grpc_service()
+             ->mutable_retry_policy() = *grpc_retry_policy_;
+      }
       proto_config_.mutable_rate_limit_service()->set_transport_api_version(
           envoy::config::core::v3::ApiVersion::V3);
       if (proto_config_.rate_limits().empty()) {
@@ -220,6 +225,7 @@ public:
       envoy::config::route::v3::RateLimit::UNSPECIFIED;
 
   bool disable_x_envoy_ratelimited_header_ = false;
+  std::optional<envoy::config::core::v3::RetryPolicy> grpc_retry_policy_;
   envoy::extensions::filters::http::ratelimit::v3::RateLimit proto_config_;
   std::string base_filter_config_ = R"EOF(
     domain: some_domain
@@ -1264,6 +1270,75 @@ TEST_P(RatelimitIntegrationTest, ResponseConsumerAllowReroutesAndConsumesOnSelec
   EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.ratelimit.ok")->value());
   EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.ratelimit.over_limit_overridden")->value());
   EXPECT_EQ(nullptr, test_server_->counter("cluster.cluster_0.ratelimit.over_limit"));
+}
+
+TEST_P(RatelimitIntegrationTest, ConsumeDoesNotRetryWhenGrpcServiceHasRetryPolicy) {
+  if (clientType() != Grpc::ClientType::EnvoyGrpc) {
+    return;
+  }
+
+  envoy::config::core::v3::RetryPolicy retry_policy;
+  retry_policy.set_retry_on("reset");
+  retry_policy.mutable_num_retries()->set_value(2);
+  retry_policy.mutable_retry_back_off()->mutable_base_interval()->set_nanos(1000000);
+  grpc_retry_policy_ = retry_policy;
+
+  base_filter_config_ = R"EOF(
+    domain: some_domain
+    timeout: 5s
+    request_quota_mode: CHECK
+    stream_done_quota_mode: CONSUME
+    rate_limits:
+    - actions:
+      - generic_key:
+          descriptor_value: on-request
+    - actions:
+      - generic_key:
+          descriptor_value: on-stream-done
+      apply_on_stream_done: true
+  )EOF";
+
+  initialize();
+  autonomous_upstream_ = true;
+  initiateClientConnection();
+
+  // 1) CHECK inherits GrpcService.retry_policy: resetting the first attempt triggers a retry.
+  envoy::service::ratelimit::v3::RateLimitRequest expected_check;
+  expected_check.set_domain("some_domain");
+  expected_check.set_quota_mode(envoy::service::ratelimit::v3::QuotaMode::CHECK);
+  auto* check_entry = expected_check.add_descriptors()->add_entries();
+  check_entry->set_key("generic_key");
+  check_entry->set_value("on-request");
+  waitForRatelimitRequest(expected_check);
+  ratelimit_requests_[0]->encodeResetStream();
+  FakeStreamPtr reset_check_stream = std::move(ratelimit_requests_[0]);
+
+  waitForRatelimitRequest(expected_check);
+  sendRateLimitResponse(envoy::service::ratelimit::v3::RateLimitResponse::OK, {},
+                        Http::TestResponseHeaderMapImpl{}, Http::TestRequestHeaderMapImpl{}, 0,
+                        envoy::service::ratelimit::v3::QuotaMode::CHECK);
+  FakeStreamPtr ok_check_stream = std::move(ratelimit_requests_[0]);
+
+  waitForSuccessfulUpstreamResponse(0);
+
+  // 2) CONSUME explicitly disables retries: resetting the CONSUME stream records stream_done_error
+  // without replaying the deduction.
+  envoy::service::ratelimit::v3::RateLimitRequest expected_consume;
+  expected_consume.set_domain("some_domain");
+  expected_consume.set_quota_mode(envoy::service::ratelimit::v3::QuotaMode::CONSUME);
+  auto* consume_entry = expected_consume.add_descriptors()->add_entries();
+  consume_entry->set_key("generic_key");
+  consume_entry->set_value("on-stream-done");
+  waitForRatelimitRequest(expected_consume);
+  ratelimit_requests_[0]->encodeResetStream();
+
+  test_server_->waitForCounter("cluster.cluster_0.ratelimit.stream_done_error", testing::Eq(1U));
+  cleanup();
+
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.ratelimit.ok")->value());
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.ratelimit.stream_done_error")->value());
+  EXPECT_EQ(1, test_server_->counter("cluster.ratelimit_cluster.upstream_rq_retry")->value());
+  EXPECT_EQ(3, test_server_->counter("cluster.ratelimit_cluster.upstream_rq_total")->value());
 }
 
 } // namespace

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "envoy/config/core/v3/grpc_service.pb.h"
+#include "envoy/config/route/v3/route_components.pb.h"
 #include "envoy/extensions/common/ratelimit/v3/ratelimit.pb.h"
 #include "envoy/stats/scope.h"
 
@@ -109,6 +110,13 @@ void GrpcClientImpl::limit(RequestCallbacks& callbacks, const std::string& domai
 
   auto options = Http::AsyncClient::RequestOptions().setTimeout(timeout_).setParentContext(
       Http::AsyncClient::ParentContext{&stream_info});
+  if (quota_mode == envoy::service::ratelimit::v3::QuotaMode::CONSUME) {
+    // CONSUME is non-idempotent: override any GrpcService.retry_policy so transport errors or
+    // resets cannot automatically replay a usage deduction.
+    envoy::config::route::v3::RetryPolicy no_retry_policy;
+    no_retry_policy.mutable_num_retries()->set_value(0);
+    options.setRetryPolicy(no_retry_policy);
+  }
   auto inflight_request =
       async_client_->send(service_method_, request, *this, parent_span, options);
   if (inflight_request != nullptr) {

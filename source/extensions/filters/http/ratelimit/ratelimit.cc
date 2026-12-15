@@ -509,9 +509,12 @@ void Filter::complete(Filters::Common::RateLimit::LimitStatus status,
         break;
       case Envoy::RateLimit::ResponseDecision::Reject:
         if (status == Filters::Common::RateLimit::LimitStatus::OK) {
-          // Raw evaluation was under limit, so no descriptor is exhausted to report in
-          // X-RateLimit-* headers.
+          // Raw evaluation was under limit, so suppress both generated and backend-supplied
+          // X-RateLimit-* and Retry-After headers while preserving unrelated response headers.
           skip_x_ratelimit_headers = true;
+          if (response_headers_to_add_ != nullptr) {
+            removeRateLimitHeaders(*response_headers_to_add_);
+          }
         }
         status = Filters::Common::RateLimit::LimitStatus::OverLimit;
         break;
@@ -568,7 +571,8 @@ void Filter::complete(Filters::Common::RateLimit::LimitStatus status,
   }
 
   if (status == Filters::Common::RateLimit::LimitStatus::OverLimit && is_enforced()) {
-    if (descriptor_statuses != nullptr && !descriptor_statuses->empty()) {
+    if (!skip_x_ratelimit_headers && descriptor_statuses != nullptr &&
+        !descriptor_statuses->empty()) {
       if (response_headers_to_add_ == nullptr) {
         response_headers_to_add_ = Http::ResponseHeaderMapImpl::create();
       }

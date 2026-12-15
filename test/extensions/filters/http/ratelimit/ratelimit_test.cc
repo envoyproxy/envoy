@@ -3516,14 +3516,22 @@ rate_limits:
   EXPECT_CALL(filter_callbacks_, continueDecoding()).Times(0);
   EXPECT_CALL(filter_callbacks_.stream_info_,
               setResponseFlag(StreamInfo::CoreResponseFlag::RateLimited));
-  // No X-RateLimit-* or Retry-After headers are emitted on OK -> Reject.
+  // No generated or backend-supplied X-RateLimit-* or Retry-After headers are emitted on
+  // OK -> Reject, while unrelated backend response headers are preserved.
+  auto backend_resp_headers = std::make_unique<Http::TestResponseHeaderMapImpl>(
+      Http::TestResponseHeaderMapImpl{{"x-ratelimit-limit", "100"},
+                                      {"x-ratelimit-remaining", "10"},
+                                      {"x-ratelimit-reset", "30"},
+                                      {"retry-after", "30"},
+                                      {"x-rls-custom", "keep"}});
   Http::TestResponseHeaderMapImpl expected_headers{
       {":status", "429"},
+      {"x-rls-custom", "keep"},
       {"x-envoy-ratelimited", Http::Headers::get().EnvoyRateLimitedValues.True}};
   EXPECT_CALL(filter_callbacks_, encodeHeaders_(HeaderMapEqualRef(&expected_headers), true));
 
   request_callbacks_->complete(Filters::Common::RateLimit::LimitStatus::OK, std::move(statuses),
-                               nullptr, nullptr, "", nullptr);
+                               std::move(backend_resp_headers), nullptr, "", nullptr);
 
   ASSERT_EQ(calls->size(), 1);
   EXPECT_EQ((*calls)[0].overall_status, Envoy::RateLimit::OverallStatus::Ok);

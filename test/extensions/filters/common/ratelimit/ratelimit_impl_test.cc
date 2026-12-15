@@ -335,20 +335,32 @@ TEST_F(RateLimitGrpcClientTest, QuotaModeRequestAndResponseEchoValidation) {
   using QuotaMode = envoy::service::ratelimit::v3::QuotaMode;
 
   // 1) CHECK, CONSUME, and CHECK_AND_CONSUME are serialized into RateLimitRequest.quota_mode and
-  // succeed when the server echoes the exact requested mode.
+  // succeed when the server echoes the exact requested mode. CONSUME explicitly disables retries
+  // in RequestOptions so it never inherits GrpcService.retry_policy, while other modes leave
+  // retry_policy unset.
   for (QuotaMode mode : {QuotaMode::CHECK, QuotaMode::CONSUME, QuotaMode::CHECK_AND_CONSUME}) {
     envoy::service::ratelimit::v3::RateLimitRequest request;
     GrpcClientImpl::createRequest(request, "foo", {{{{"foo", "bar"}}}}, 0, mode);
     EXPECT_EQ(request.quota_mode(), mode);
 
     EXPECT_CALL(*async_client_, sendRaw(_, _, Grpc::ProtoBufferEq(request), Ref(client_), _, _))
-        .WillOnce([this](absl::string_view service_full_name, absl::string_view method_name,
+        .WillOnce(
+            [this, mode](absl::string_view service_full_name, absl::string_view method_name,
                          Buffer::InstancePtr&&, Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
-                         const Http::AsyncClient::RequestOptions&) -> Grpc::AsyncRequest* {
-          EXPECT_EQ("envoy.service.ratelimit.v3.RateLimitService", service_full_name);
-          EXPECT_EQ("ShouldRateLimit", method_name);
-          return &async_request_;
-        });
+                         const Http::AsyncClient::RequestOptions& options) -> Grpc::AsyncRequest* {
+              EXPECT_EQ("envoy.service.ratelimit.v3.RateLimitService", service_full_name);
+              EXPECT_EQ("ShouldRateLimit", method_name);
+              if (mode == QuotaMode::CONSUME) {
+                EXPECT_TRUE(options.retry_policy.has_value());
+                EXPECT_TRUE(options.retry_policy->retry_on().empty());
+                EXPECT_EQ(0U, options.retry_policy->num_retries().value());
+                EXPECT_EQ(nullptr, options.parsed_retry_policy);
+              } else {
+                EXPECT_FALSE(options.retry_policy.has_value());
+                EXPECT_EQ(nullptr, options.parsed_retry_policy);
+              }
+              return &async_request_;
+            });
 
     client_.limit(request_callbacks_, "foo", {{{{"foo", "bar"}}}}, Tracing::NullSpan::instance(),
                   stream_info_, 0, mode);
@@ -367,7 +379,13 @@ TEST_F(RateLimitGrpcClientTest, QuotaModeRequestAndResponseEchoValidation) {
     envoy::service::ratelimit::v3::RateLimitRequest request;
     GrpcClientImpl::createRequest(request, "foo", {{{{"foo", "bar"}}}}, 0, mode);
     EXPECT_CALL(*async_client_, sendRaw(_, _, Grpc::ProtoBufferEq(request), Ref(client_), _, _))
-        .WillOnce(Return(&async_request_));
+        .WillOnce([this](absl::string_view, absl::string_view, Buffer::InstancePtr&&,
+                         Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
+                         const Http::AsyncClient::RequestOptions& options) -> Grpc::AsyncRequest* {
+          EXPECT_FALSE(options.retry_policy.has_value());
+          EXPECT_EQ(nullptr, options.parsed_retry_policy);
+          return &async_request_;
+        });
 
     client_.limit(request_callbacks_, "foo", {{{{"foo", "bar"}}}}, Tracing::NullSpan::instance(),
                   stream_info_, 0, mode);
@@ -387,7 +405,13 @@ TEST_F(RateLimitGrpcClientTest, QuotaModeRequestAndResponseEchoValidation) {
     GrpcClientImpl::createRequest(request, "foo", {{{{"foo", "bar"}}}}, 0);
     EXPECT_EQ(request.quota_mode(), QuotaMode::DEFAULT);
     EXPECT_CALL(*async_client_, sendRaw(_, _, Grpc::ProtoBufferEq(request), Ref(client_), _, _))
-        .WillOnce(Return(&async_request_));
+        .WillOnce([this](absl::string_view, absl::string_view, Buffer::InstancePtr&&,
+                         Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
+                         const Http::AsyncClient::RequestOptions& options) -> Grpc::AsyncRequest* {
+          EXPECT_FALSE(options.retry_policy.has_value());
+          EXPECT_EQ(nullptr, options.parsed_retry_policy);
+          return &async_request_;
+        });
 
     client_.limit(request_callbacks_, "foo", {{{{"foo", "bar"}}}}, Tracing::NullSpan::instance(),
                   stream_info_, 0);
