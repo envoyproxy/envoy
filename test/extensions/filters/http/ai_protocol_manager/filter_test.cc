@@ -3505,6 +3505,7 @@ TEST_F(AiProtocolManagerFilterTest, RequestOnlyAiFiltersPreserveTokenUsageExtrac
 // (e.g. gzip or zstd) skips holding/parsing and counts `request_unsupported_content_encoding`
 // only for eligible JSON requests; identity-only variants proceed normally.
 TEST_F(AiProtocolManagerFilterTest, RequestContentEncodingMatrix) {
+  constexpr char kGzipBytes[] = {'\x1f', '\x8b', '\x08', '\x00', 'g', 'z', 'i', 'p'};
   // Declared named route with gzip.
   {
     createFilter();
@@ -3515,7 +3516,7 @@ TEST_F(AiProtocolManagerFilterTest, RequestContentEncodingMatrix) {
                                                       {"content-encoding", "gzip"}};
     EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
               Http::FilterHeadersStatus::Continue);
-    Buffer::OwnedImpl compressed("\x1f\x8b\x08\x00not-json");
+    Buffer::OwnedImpl compressed(kGzipBytes, sizeof(kGzipBytes));
     EXPECT_EQ(filter_->decodeData(compressed, /*end_stream=*/true),
               Http::FilterDataStatus::Continue);
     EXPECT_EQ(local_reply_calls_, 0);
@@ -3548,17 +3549,39 @@ TEST_F(AiProtocolManagerFilterTest, RequestContentEncodingMatrix) {
               Http::FilterHeadersStatus::Continue);
     EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 3);
   }
-  // Empty list element is malformed and skips holding the request.
+  // Empty list element, empty value, and whitespace-only value are malformed and skipped.
   {
-    createFilter();
-    setRouteConfig();
+    uint64_t expected_count = 3;
+    for (const absl::string_view value : {"identity,,identity", "", "   "}) {
+      createFilter();
+      setRouteConfig();
+      request_headers_ = Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                        {":path", "/v1/messages"},
+                                                        {"content-type", "application/json"},
+                                                        {"content-encoding", std::string(value)}};
+      EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+                Http::FilterHeadersStatus::Continue)
+          << value;
+      EXPECT_EQ(counterValue("request_unsupported_content_encoding"), ++expected_count) << value;
+    }
+  }
+  // Unnamed per-route `request {}` (BestEffort) with gzip skips without buffering or passthrough.
+  {
+    createFilter(/*parse_unconfigured_routes=*/false);
+    PerRouteProto unnamed;
+    unnamed.mutable_request();
+    setRouteConfig(unnamed);
     request_headers_ = Http::TestRequestHeaderMapImpl{{":method", "POST"},
                                                       {":path", "/v1/messages"},
                                                       {"content-type", "application/json"},
-                                                      {"content-encoding", "identity,,identity"}};
+                                                      {"content-encoding", "gzip"}};
     EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
               Http::FilterHeadersStatus::Continue);
-    EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 4);
+    Buffer::OwnedImpl compressed(kGzipBytes, sizeof(kGzipBytes));
+    EXPECT_EQ(filter_->decodeData(compressed, /*end_stream=*/true),
+              Http::FilterDataStatus::Continue);
+    EXPECT_EQ(counterValue("request_passthrough"), 0);
+    EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 7);
   }
   // Best-effort unconfigured route with compressed JSON skips without buffering.
   {
@@ -3570,7 +3593,19 @@ TEST_F(AiProtocolManagerFilterTest, RequestContentEncodingMatrix) {
                                                       {"content-encoding", "gzip"}};
     EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
               Http::FilterHeadersStatus::Continue);
-    EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 5);
+    EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 8);
+  }
+  // Headers-only compressed JSON request has no body to inspect: skipped with no stat increment.
+  {
+    createFilter();
+    setRouteConfig();
+    request_headers_ = Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                      {":path", "/v1/messages"},
+                                                      {"content-type", "application/json"},
+                                                      {"content-encoding", "gzip"}};
+    EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/true),
+              Http::FilterHeadersStatus::Continue);
+    EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 8); // Unchanged.
   }
   // Unconfigured route with parse_unconfigured_routes=false: ineligible, so no stat increment.
   {
@@ -3582,7 +3617,7 @@ TEST_F(AiProtocolManagerFilterTest, RequestContentEncodingMatrix) {
                                                       {"content-encoding", "gzip"}};
     EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
               Http::FilterHeadersStatus::Continue);
-    EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 5); // Unchanged.
+    EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 8); // Unchanged.
   }
   // Non-JSON content type with gzip on a declared route: ineligible, so no stat increment.
   {
@@ -3594,7 +3629,7 @@ TEST_F(AiProtocolManagerFilterTest, RequestContentEncodingMatrix) {
                                                       {"content-encoding", "gzip"}};
     EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
               Http::FilterHeadersStatus::Continue);
-    EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 5); // Unchanged.
+    EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 8); // Unchanged.
   }
   // Identity-only codings (case-insensitive, repeated, with optional whitespace) proceed normally.
   {
@@ -3613,7 +3648,7 @@ TEST_F(AiProtocolManagerFilterTest, RequestContentEncodingMatrix) {
     drain();
     EXPECT_EQ(local_reply_calls_, 0);
     EXPECT_EQ(counterValue("request_parsed"), 1);
-    EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 5); // Unchanged.
+    EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 8); // Unchanged.
   }
 }
 
@@ -3634,7 +3669,8 @@ TEST_F(AiProtocolManagerFilterTest, FilterStateDeclaredCompressedJsonRequestSkip
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::Continue);
 
-  Buffer::OwnedImpl compressed("\x1f\x8b\x08\x00binary-gzip-bytes");
+  constexpr char kGzipBytes[] = {'\x1f', '\x8b', '\x08', '\x00', 'g', 'z', 'i', 'p'};
+  Buffer::OwnedImpl compressed(kGzipBytes, sizeof(kGzipBytes));
   EXPECT_EQ(filter_->decodeData(compressed, /*end_stream=*/true), Http::FilterDataStatus::Continue);
   EXPECT_EQ(local_reply_calls_, 0);
   EXPECT_EQ(counterValue("request_parse_error"), 0);
@@ -3674,7 +3710,8 @@ TEST_F(AiProtocolManagerFilterTest, CompressedRequestPreservesResponseTokenUsage
                                                     {"content-encoding", "gzip"}};
   EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::Continue);
-  Buffer::OwnedImpl compressed("\x1f\x8b\x08\x00binary-gzip-bytes");
+  constexpr char kGzipBytes[] = {'\x1f', '\x8b', '\x08', '\x00', 'g', 'z', 'i', 'p'};
+  Buffer::OwnedImpl compressed(kGzipBytes, sizeof(kGzipBytes));
   EXPECT_EQ(filter_->decodeData(compressed, /*end_stream=*/true), Http::FilterDataStatus::Continue);
   EXPECT_EQ(counterValue("request_unsupported_content_encoding"), 1);
 

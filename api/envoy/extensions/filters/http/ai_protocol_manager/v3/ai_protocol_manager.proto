@@ -66,13 +66,14 @@ message AiProtocolManager {
 // excluding gRPC, gRPC-Web, Connect streaming, ``application/stream+json``,
 // upgrades, CONNECT, and non-identity ``Content-Encoding``); non-JSON,
 // compressed, full-duplex, and tunnel requests pass through untouched on every
-// route. To inspect compressed JSON requests, place Envoy's decompressor filter
-// ahead of this filter on the decode path. Because AI filters (including
-// :ref:`schema validation
+// route. To inspect compressed JSON requests, place Envoy's (downstream-only)
+// decompressor filter ahead of this filter on the downstream decode path.
+// Because AI filters (including :ref:`schema validation
 // <envoy_v3_api_msg_extensions.http.ai_filters.schema_validation.v3.SchemaValidation>`)
 // only run on unencoded, unframed JSON requests, deployments relying on them
 // for fail-closed enforcement must enforce ``Content-Type`` and
-// ``Content-Encoding`` (or decompress) at the route, filter chain, or upstream.
+// ``Content-Encoding`` (or decompress and reject any remaining non-identity
+// ``Content-Encoding``) at the route, filter chain, or upstream.
 // A route whose :ref:`per-route request declaration
 // <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.AiProtocolManagerPerRoute.request>`
 // names a wire API parses JSON payloads strictly: a body that is not
@@ -270,13 +271,14 @@ message TokenUsageExtractionLimits {
 // <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.TokenUsageExtraction.default_llm_protocol>`,
 // then auto-detection.
 message AiProtocolManagerPerRoute {
-  // Request-side route configuration. Its presence opts the route's unframed
-  // HTTP JSON payloads into request inspection (when :ref:`request_handling
+  // Request-side route configuration. Its presence opts the route's unencoded,
+  // unframed HTTP JSON payloads into request inspection (when
+  // :ref:`request_handling
   // <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.AiProtocolManager.request_handling>`
   // is enabled): strictly when ``llm_protocol`` (or the
   // ``envoy.ai.llm_protocol.request`` filter state) names a wire API, and
-  // best-effort otherwise. Non-JSON, full-duplex, and tunnel requests pass
-  // through untouched.
+  // best-effort otherwise. Non-JSON, compressed, full-duplex, and tunnel
+  // requests pass through untouched.
   RequestPerRoute request = 1;
 
   // Optional response-side route configuration. When absent, response

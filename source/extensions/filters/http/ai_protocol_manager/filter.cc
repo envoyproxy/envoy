@@ -53,7 +53,7 @@ bool contentTypeMatches(absl::string_view content_type, absl::string_view expect
 
 // Unframed HTTP JSON (`application/json` or any `+json` structured-syntax suffix),
 // excluding length-prefixed framed RPC envelopes (`application/grpc+json`,
-// `application/grpc-web+json`, `application/grpc-web-text+json`,
+// `application/grpc-web+json`, base64-encoded `application/grpc-web-text+json`,
 // `application/connect+json`) and multi-document streaming JSON
 // (`application/stream+json`). Parameters and case are ignored.
 bool isUnframedJsonContentType(absl::string_view content_type) {
@@ -86,8 +86,9 @@ bool canHoldJsonRequest(const Http::RequestHeaderMap& headers) {
 }
 
 // Whether a response carries an unframed unary JSON body (`application/json`
-// or a `+json` structured-syntax suffix, excluding gRPC / gRPC-Web / Connect
-// streaming envelopes and upgraded connections).
+// or a `+json` structured-syntax suffix, excluding gRPC / gRPC-Web /
+// gRPC-Web-Text / Connect streaming envelopes, `application/stream+json`, and
+// upgraded connections).
 bool isJsonResponse(const Http::ResponseHeaderMap& headers, bool end_stream) {
   if (Grpc::Common::isGrpcResponseHeaders(headers, end_stream) ||
       Grpc::Common::isConnectStreamingResponseHeaders(headers)) {

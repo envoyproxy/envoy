@@ -58,10 +58,15 @@ uploads), compressed requests (non-identity ``content-encoding``, counted by
 ``request_unsupported_content_encoding``), and full-duplex or tunnel streams
 pass through untouched. To inspect compressed JSON requests, place the
 :ref:`decompressor filter <config_http_filters_decompressor>` ahead of this
-filter on the decode path; deployments relying on AI filters such as
+filter on the downstream decode path (Envoy's decompressor is downstream-only,
+so upstream ``ai_protocol_manager`` installations rely on the downstream HTTP
+filter chain to decompress first); deployments relying on AI filters such as
 :ref:`schema validation <config_http_ai_filters_schema_validation>` for
 fail-closed enforcement must enforce ``Content-Type`` and ``Content-Encoding``
-(or decompress) at the route, filter chain, or upstream. Parsing is incremental
+(or decompress and reject any remaining non-identity ``Content-Encoding``, as
+each decompressor handles a single coding and respects
+``Cache-Control: no-transform`` unless ``ignore_no_transform_header`` is set)
+at the route, filter chain, or upstream. Parsing is incremental
 and shares the offload's byte
 stream, so an invalid payload fails as soon as the offending byte arrives rather
 than after the whole upload. Oversized string values are left in the external
@@ -168,10 +173,10 @@ schema.
 Setting this filter state marks a request as an AI endpoint without per-route
 config (for a static default, use :ref:`RouteConfiguration.typed_per_filter_config
 <envoy_v3_api_field_config.route.v3.RouteConfiguration.typed_per_filter_config>`).
-Like a named per-route config, it holds unframed HTTP JSON payloads and parses
-them strictly. Conversely, when ``request_handling`` is enabled, a
-route-declared endpoint populates this object on held unframed JSON requests
-when unset so upstream filter chains can read the client's API.
+Like a named per-route config, it holds unencoded, unframed HTTP JSON payloads
+and parses them strictly. Conversely, when ``request_handling`` is enabled, a
+route-declared endpoint populates this object on held unencoded, unframed JSON
+requests when unset so upstream filter chains can read the client's API.
 
 Other routes pass through untouched unless :ref:`parse_unconfigured_routes
 <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.RequestHandling.parse_unconfigured_routes>`
