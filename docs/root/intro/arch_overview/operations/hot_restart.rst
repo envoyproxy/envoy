@@ -29,7 +29,8 @@ The hot restart functionality has the following general architecture:
   With :option:`--terminate-drained-parent`, the new process checks the parent's drain status at
   the stats flush interval and terminates it once connections, UDP and QUIC sessions, and pending
   writes have drained on two consecutive checks. Internal listeners, restored-destination handoff,
-  UDP filters without drain readiness, and older parent binaries retain the shutdown timeout.
+  UDP filters without drain readiness, UDP listeners when the new process runs fewer workers, and
+  older parent binaries retain the shutdown timeout.
 * Any remaining connections to the old Envoy process are closed. The hot restart functionality
   does not transfer existing connections to the new process.
 * Envoy’s hot restart support was designed so that it will work correctly even if the new Envoy

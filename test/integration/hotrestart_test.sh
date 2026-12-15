@@ -291,7 +291,7 @@ run_testsuite "${HOT_RESTART_JSON_V4}" "${SOCKET_DIR}/envoy_domain_socket" "600"
 # A drained parent must exit long before --parent-shutdown-time-s once the child runs with
 # --terminate-drained-parent.
 function check_terminate_drained_parent() {
-  local ADMIN_ADDRESS_PATH BASE_ID BASE_ID_PATH SERVER_0_PID SERVER_1_PID wait_status
+  local ADMIN_ADDRESS_PATH BASE_ID BASE_ID_PATH CHILD_JSON SERVER_0_PID SERVER_1_PID wait_status
   BASE_ID_PATH=$(mktemp 'envoy_test_base_id.XXXXXX')
   ADMIN_ADDRESS_PATH=$(mktemp 'envoy_test_admin.XXXXXX')
   run_in_background_saving_pid "${ENVOY_BIN}" -c "$1" --restart-epoch 0 --use-dynamic-base-id \
@@ -306,9 +306,13 @@ function check_terminate_drained_parent() {
   wait_status=$(wait_for_stat "$(cat "${ADMIN_ADDRESS_PATH}")" "server.state" -eq 0 30)
   [[ "$wait_status" == success* ]] || handle_failure timeout
   BASE_ID=$(cat "${BASE_ID_PATH}")
+  # Use the parent's actual ports so the child inherits its sockets.
+  CHILD_JSON="${TEST_TMPDIR}/terminate_drained_parent_child.yaml"
+  "${ENVOY_SRCDIR}"/tools/socket_passing/socket_passing "-o" "$1" "-a" "${ADMIN_ADDRESS_PATH}" \
+    "-u" "${CHILD_JSON}"
 
-  run_in_background_saving_pid "${ENVOY_BIN}" -c "$1" --restart-epoch 1 --base-id "${BASE_ID}" \
-      --service-cluster cluster --service-node node --parent-shutdown-time-s 600 \
+  run_in_background_saving_pid "${ENVOY_BIN}" -c "${CHILD_JSON}" --restart-epoch 1 \
+      --base-id "${BASE_ID}" --service-cluster cluster --service-node node --parent-shutdown-time-s 600 \
       --terminate-drained-parent
   SERVER_1_PID=$BACKGROUND_PID
 
@@ -333,7 +337,10 @@ static_resources:
   listeners:
   - name: udp
     address:
-      socket_address: {protocol: UDP, address: 127.0.0.1, port_value: 0}
+      socket_address:
+        address: 127.0.0.1
+        port_value: 0
+        protocol: UDP
     listener_filters:
     - name: udp_proxy
       typed_config:

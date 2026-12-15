@@ -66,6 +66,8 @@ public:
     HotRestartMessageSender& udp_sender_;
     bool draining_{false};
     bool udp_stop_requested_{false};
+    // Number of workers whose UDP sockets the child inherited.
+    uint32_t udp_workers_inherited_{0};
     bool ready_at_last_check_{false};
   };
 

@@ -252,6 +252,10 @@ HotRestartingParent::Internal::getListenSocketsForChild(const HotRestartMessage:
                 socket_factory->getListenSocket(request.pass_listen_socket().worker_index())
                     ->ioHandle()
                     .fdDoNotUse());
+            if (*socket_type == Network::Socket::Type::Datagram) {
+              udp_workers_inherited_ =
+                  std::max(udp_workers_inherited_, request.pass_listen_socket().worker_index() + 1);
+            }
           }
           break;
         }
@@ -321,6 +325,11 @@ void HotRestartingParent::Internal::exportDrainStatusToChild(
       return;
     }
     if (listener.udpListenerConfig().has_value()) {
+      // A child with fewer workers leaves some of our sockets uninherited. Closing them would drop
+      // their queued datagrams, so keep reading until the shutdown timeout instead.
+      if (udp_workers_inherited_ < server_->options().concurrency()) {
+        return;
+      }
       has_udp_listener = true;
       continue;
     }
