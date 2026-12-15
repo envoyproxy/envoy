@@ -45,15 +45,16 @@ ActiveUdpListenerBase::~ActiveUdpListenerBase() {
 }
 
 void ActiveUdpListenerBase::post(Network::UdpRecvData&& data) {
-  ASSERT(!udp_dispatcher_.isThreadSafe(),
+  ASSERT(!udp_listener_->dispatcher().isThreadSafe(),
          "Shouldn't be posting if thread safe; use onWorkerData() instead.");
 
   auto address = listen_socket_.connectionInfoProvider().localAddress();
   // Keep packets in flight to another worker in hot restart drain accounting.
   auto pending =
       check_hot_restart_drain_ ? std::make_shared<Network::HotRestartDrainTracker>() : nullptr;
-  udp_dispatcher_.post([data = std::move(data), tag = config_->listenerTag(), &parent = parent_,
-                        address, pending = std::move(pending)]() mutable {
+  udp_listener_->dispatcher().post([data = std::move(data), tag = config_->listenerTag(),
+                                    &parent = parent_, address,
+                                    pending = std::move(pending)]() mutable {
     Network::UdpListenerCallbacksOptRef listener = parent.getUdpListenerCallbacks(tag, *address);
     if (listener.has_value()) {
       listener->onDataWorker(std::move(data));
@@ -120,8 +121,7 @@ ActiveRawUdpListener::ActiveRawUdpListener(uint32_t worker_index, uint32_t concu
 }
 
 void ActiveRawUdpListener::onDataWorker(Network::UdpRecvData&& data) {
-  // A drained hot restart parent stops reading but still forwards packets queued by other workers.
-  if (udp_listener_ == nullptr && !check_hot_restart_drain_) {
+  if (udp_listener_ == nullptr) {
     // Already shut down.
     return;
   }

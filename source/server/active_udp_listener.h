@@ -59,7 +59,6 @@ protected:
   Network::UdpConnectionHandler& parent_;
   Network::Socket& listen_socket_;
   Network::UdpListenerPtr udp_listener_;
-  Event::Dispatcher& udp_dispatcher_{udp_listener_->dispatcher()};
   UdpListenerStats udp_stats_;
   Network::UdpListenerWorkerRouter& udp_listener_worker_router_;
   std::optional<Network::HotRestartDrainTracker> hot_restart_drain_tracker_{std::in_place};
@@ -107,8 +106,19 @@ public:
 
   // ActiveListenerImplBase
   void pauseListening() override { udp_listener_->disable(); }
-  void resumeListening() override { udp_listener_->enable(); }
+  void resumeListening() override {
+    // Once the child reads the socket, an overload action must not resume our reads.
+    if (!udp_reading_stopped_) {
+      udp_listener_->enable();
+    }
+  }
   void shutdownListener(const Network::ExtraShutdownListenerOptions& options) override {
+    if (options.stop_udp_reading_) {
+      // Keep the listener so packets queued by other workers are still forwarded to the child.
+      udp_listener_->disable();
+      udp_reading_stopped_ = true;
+      return;
+    }
     if (options.non_dispatched_udp_packet_handler_) {
       // Keep the listener alive during hot restart drain. Early termination requires forwarding
       // unknown sessions to the child; otherwise honor the handoff guard.
@@ -170,6 +180,7 @@ private:
   // Destroying the filters unregisters their sessions, which touches active_sessions_ above.
   std::list<Network::UdpListenerReadFilterPtr> read_filters_;
   Network::UdpPacketWriterPtr udp_packet_writer_;
+  bool udp_reading_stopped_{false};
   OptRef<Network::NonDispatchedUdpPacketHandler> non_dispatched_udp_packet_handler_;
 };
 

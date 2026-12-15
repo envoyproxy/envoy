@@ -265,6 +265,8 @@ TEST_P(ActiveUdpListenerTest, ShutdownReleasesHotRestartDrainTracker) {
 TEST_P(ActiveUdpListenerTest, HotRestartDrainCheckForwardsAndTracksQueuedPackets) {
   TestScopedRuntime runtime;
   runtime.mergeValues({{"envoy.reloadable_features.udp_hot_restart_session_handoff", "false"}});
+  auto* file_event = new NiceMock<Event::MockFileEvent>();
+  EXPECT_CALL(dispatcher_, createFileEvent_(_, _, _, _)).WillOnce(Return(file_event));
   setup();
 
   auto test_filter = std::make_unique<NiceMock<Network::MockUdpListenerReadFilter>>(cb_);
@@ -296,8 +298,11 @@ TEST_P(ActiveUdpListenerTest, HotRestartDrainCheckForwardsAndTracksQueuedPackets
   EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
   Network::ExtraShutdownListenerOptions stop;
   stop.stop_udp_reading_ = true;
+  // Reads stop for good, even if an overload action resumes listeners.
+  EXPECT_CALL(*file_event, setEnabled(0));
   active_listener_->shutdownListener(stop);
-  EXPECT_EQ(active_listener_->listener(), nullptr);
+  EXPECT_CALL(*file_event, setEnabled(_)).Times(0);
+  active_listener_->resumeListening();
   posted();
   posted = nullptr;
   active_listener_->post(makeRecvData(2000));
