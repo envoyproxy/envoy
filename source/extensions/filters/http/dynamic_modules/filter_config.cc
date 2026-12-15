@@ -150,6 +150,27 @@ bool DynamicModuleHttpFilterConfig::disableHooks(uint64_t hooks) {
   return true;
 }
 
+bool DynamicModuleHttpFilterConfig::setRejectionMessage(absl::string_view message) {
+  // The factory reads the message once on the main thread, so a call from another thread would
+  // race it.
+  if (!Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_http_filter_config_set_rejection_message must be "
+                 "called on the main thread");
+    return false;
+  }
+  // Acquire-load pairs with the release-store in ``newDynamicModuleHttpFilterConfig``. See
+  // filter_config.h for the memory-order contract.
+  if (rejection_message_frozen_.load(std::memory_order_acquire)) {
+    ENVOY_LOG(error,
+              "dynamic module http filter config '{}' can only set a rejection message while it is "
+              "created",
+              filter_name_);
+    return false;
+  }
+  rejection_message_ = std::string(message);
+  return true;
+}
+
 DynamicModuleHttpFilterConfig::~DynamicModuleHttpFilterConfig() {
   // Stop the schedulers before the destroy hook, which may join a module thread that is committing
   // an event.
@@ -362,6 +383,10 @@ absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilte
       static_cast<void*>(config.get()), {filter_name.data(), filter_name.size()},
       {filter_config.data(), filter_config.size()});
   if (filter_config_envoy_ptr == nullptr) {
+    if (!config->rejection_message_.empty()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Failed to initialize dynamic module: ", config->rejection_message_));
+    }
     return absl::InvalidArgumentError("Failed to initialize dynamic module");
   }
 
@@ -377,6 +402,8 @@ absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilte
   config->secret_subscription_frozen_.store(true, std::memory_order_release);
   // Same contract again for disabling hooks, which the code below applies once.
   config->hook_disabling_frozen_.store(true, std::memory_order_release);
+  // Same contract again for the rejection message, which only the failure path above reads.
+  config->rejection_message_frozen_.store(true, std::memory_order_release);
   config->init_manager_ = std::nullopt;
 
   config->in_module_config_ = filter_config_envoy_ptr;

@@ -643,6 +643,16 @@ pub trait EnvoyHttpFilterConfig {
   /// that thread as a bug. A module that calls this needs an Envoy that defines the callback.
   fn disable_hooks(&mut self, hooks: u64) -> bool;
 
+  /// Sets the rejection message of this configuration. If [`HttpFilterConfig`]'s constructor then
+  /// returns `None`, Envoy includes the message in the error with which it rejects the
+  /// configuration. An empty message is the same as none.
+  ///
+  /// This can only be called while the filter config is being created, i.e. from
+  /// [`HttpFilterConfig`]'s constructor, and only on that thread. Returns `false` and records
+  /// nothing when called at any other time, and `true` otherwise. Envoy also reports a call off
+  /// that thread as a bug. A module that calls this needs an Envoy that defines the callback.
+  fn set_rejection_message(&mut self, message: &str) -> bool;
+
   /// Get the current value of a previously subscribed generic secret from the config context.
   ///
   /// Unlike [`EnvoyHttpFilter::get_generic_secret`], this does not require a per-stream filter and
@@ -949,6 +959,15 @@ impl EnvoyHttpFilterConfig for EnvoyHttpFilterConfigImpl {
     // than the bits this SDK defines.
     unsafe {
       abi::envoy_dynamic_module_callback_http_filter_config_disable_hooks(self.raw_ptr, hooks)
+    }
+  }
+
+  fn set_rejection_message(&mut self, message: &str) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_http_filter_config_set_rejection_message(
+        self.raw_ptr,
+        str_to_module_buffer(message),
+      )
     }
   }
 
