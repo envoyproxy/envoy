@@ -126,6 +126,20 @@ message ClusterLoadAssignment {
   string cluster_name = 1 [(validate.rules).string = {min_len: 1}];
 
   // List of endpoints to load balance to.
+  //
+  // .. note::
+  //
+  //   For EDS clusters, hosts are identified by address. If more than one endpoint, across all
+  //   localities and priorities, has the same address, only the first one is used and the others
+  //   are dropped, along with their locality, priority, weight and metadata. The exception is an
+  //   endpoint that selects a different transport socket, through
+  //   :ref:`transport_socket_matches <envoy_v3_api_field_config.cluster.v3.Cluster.transport_socket_matches>`
+  //   or :ref:`transport_socket_matcher <envoy_v3_api_field_config.cluster.v3.Cluster.transport_socket_matcher>`,
+  //   than every earlier endpoint with its address: it is kept as a separate host. This exception
+  //   doesn't apply if ``transport_socket_matcher`` uses filter state, because the transport
+  //   socket then depends on the downstream connection. Each dropped endpoint increments the
+  //   ``update_duplicate_host``
+  //   :ref:`cluster statistic <config_cluster_manager_cluster_stats>`.
   repeated LocalityLbEndpoints endpoints = 2;
 
   // Map of named endpoints that can be referenced in LocalityLbEndpoints.
