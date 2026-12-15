@@ -16,6 +16,7 @@
 #include "source/common/grpc/common.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/router/config_impl.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/prefix_utility.h"
 
 namespace Envoy {
@@ -98,7 +99,15 @@ VhdsSubscription::VhdsSubscription(const envoy::config::route::v3::RouteConfigur
                      // "<route_config_name>/<vhost>" -- are routed back to this subscription's
                      // watch without being subscribed on the wire.
                      subscription_->accept({route_config_name_ + "/*"});
-                     subscription_->start({});
+                     if (Runtime::runtimeFeatureEnabled(
+                             "envoy.reloadable_features.vhds_initial_placeholder_subscription")) {
+                       // Subscribe to a placeholder resource rather than the legacy wildcard.
+                       subscription_->start({route_config_name_.empty()
+                                                 ? std::string("-")
+                                                 : absl::StrCat(route_config_name_, "/-")});
+                     } else {
+                       subscription_->start({});
+                     }
                      if (!wait_for_warm_on_init_) {
                        init_target_.ready();
                      }

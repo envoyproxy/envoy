@@ -237,8 +237,8 @@ public:
     RELEASE_ASSERT(result, result.message());
     vhds_stream_->startGrpcStream();
 
-    EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
-                                             vhds_stream_.get()));
+    EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost,
+                                             initial_vhds_subscribe_, {}, vhds_stream_.get()));
   }
 
   // Delivers the initial VHDS response that the route configuration is warming up on, and waits
@@ -334,6 +334,8 @@ public:
 
   FakeStreamPtr vhds_stream_;
   bool use_rds_with_vhosts{false};
+  // Resource names expected in the initial VHDS DeltaDiscoveryRequest.
+  std::vector<std::string> initial_vhds_subscribe_;
 };
 
 // VHDS Integration tests are similar to other xDS-dynamic config tests, but
