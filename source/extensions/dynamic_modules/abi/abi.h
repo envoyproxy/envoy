@@ -720,9 +720,10 @@ typedef void* envoy_dynamic_module_type_load_shed_point_envoy_ptr;
 typedef struct envoy_dynamic_module_type_memory_usage {
   // The bytes that the module has reserved for its allocations, which its memory limit caps. This
   // can exceed its live allocations by the memory that its allocator holds in reserve, such as the
-  // idle credit of each thread in the Rust SDK's TrackingAllocator, up to two batches of 64 KiB per
-  // active thread without a limit. A module without a memory limit, or one that does not reserve
-  // memory for its allocations, reports its best count of the heap bytes that it holds.
+  // idle credit in the thread slots of the Rust SDK's TrackingAllocator, up to two batches of
+  // 64 KiB per slot without a limit, which a slot keeps after its thread exits. A module without a
+  // memory limit, or one that does not reserve memory for its allocations, reports its best count
+  // of the heap bytes that it holds.
   uint64_t reserved_bytes;
   // The allocations that the module refused under its memory limit since it was loaded.
   uint64_t refused_allocations;

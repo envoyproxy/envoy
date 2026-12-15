@@ -262,7 +262,7 @@ file is named after it. A module built with the Rust SDK reports these statistic
   :header: Name, Type, Description
   :widths: 1, 1, 2
 
-  reserved_bytes, Gauge, "Bytes that the module has reserved for its allocations, which its memory limit caps. This includes the memory that its allocator holds in reserve, such as the idle credit of each thread in the Rust SDK's ``TrackingAllocator``, up to two batches of 64 KiB per active thread without a limit. It returns to 0 when no loaded object holds the module, even if the module stays resident."
+  reserved_bytes, Gauge, "Bytes that the module has reserved for its allocations, which its memory limit caps. This includes the memory that its allocator holds in reserve, such as the idle credit in the thread slots of the Rust SDK's ``TrackingAllocator``, up to two batches of 64 KiB per slot without a limit, which a slot keeps after its thread exits. It returns to 0 when no loaded object holds the module, even if the module stays resident."
   refused_allocations, Counter, "Total allocations that the module refused under its memory limit since the process first loaded it."
 
 Logging
