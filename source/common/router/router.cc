@@ -1627,7 +1627,7 @@ void Filter::onPerTryTimeout(UpstreamRequest& upstream_request) {
 
 void Filter::onPerTryTimeoutCommon(UpstreamRequest& upstream_request, Stats::Counter& error_counter,
                                    const std::string& response_code_details) {
-  if (hedging_params_.hedge_on_per_try_timeout_) {
+  if (hedging_params_.hedge_on_per_try_timeout_ && !downstream_response_started_) {
     onSoftPerTryTimeout(upstream_request);
     return;
   }
