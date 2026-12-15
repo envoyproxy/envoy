@@ -415,6 +415,23 @@ public:
     return calls;
   }
 
+  // Makes the request headers hook, and the response headers hook unless the configuration
+  // disables it, stop its direction, so a test can show what a later hook does to a stopped one.
+  static void stopAtHeaders(DynamicModuleHttpFilterConfig& config) {
+    config.on_http_filter_request_headers_ =
+        +[](envoy_dynamic_module_type_http_filter_envoy_ptr,
+            envoy_dynamic_module_type_http_filter_module_ptr, bool) {
+          return envoy_dynamic_module_type_on_http_filter_request_headers_status_StopIteration;
+        };
+    if (config.on_http_filter_response_headers_ != nullptr) {
+      config.on_http_filter_response_headers_ =
+          +[](envoy_dynamic_module_type_http_filter_envoy_ptr,
+              envoy_dynamic_module_type_http_filter_module_ptr, bool) {
+            return envoy_dynamic_module_type_on_http_filter_response_headers_status_StopIteration;
+          };
+    }
+  }
+
   // Expects every hook a configuration can disable to be resolved.
   static void expectEveryHook(const DynamicModuleHttpFilterConfig& config) {
     EXPECT_NE(nullptr, config.on_http_filter_request_body_);
@@ -588,62 +605,68 @@ TEST_F(DynamicModuleHttpDisabledHooksTest, RustModuleDisablesTheHooksItsConfigur
 }
 
 // A disabled hook leaves its direction continued, as a hook that returned Continue does, so a
-// later continueDecoding() or continueEncoding() stays a no-op for that direction only.
+// later continueDecoding() or continueEncoding() stays a no-op for that direction only. Both
+// directions start continued, so each case first stops them on their headers.
 TEST_F(DynamicModuleHttpDisabledHooksTest, DisabledHookContinuesItsDirection) {
-  auto config = newConfig("http_disabled_hooks", std::to_string(EverySkippableHook));
-  {
+  // The response headers hook stays enabled here, so it can stop the response.
+  auto config = newConfig(
+      "http_disabled_hooks",
+      std::to_string(
+          EverySkippableHook &
+          ~uint64_t{envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders}));
+  stopAtHeaders(*config);
+  TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+  const std::vector<std::pair<bool, std::function<void(DynamicModuleHttpFilter&)>>> cases = {
+      {true,
+       [](DynamicModuleHttpFilter& filter) {
+         Buffer::OwnedImpl data;
+         EXPECT_EQ(FilterDataStatus::Continue, filter.decodeData(data, false));
+       }},
+      {true,
+       [](DynamicModuleHttpFilter& filter) {
+         TestRequestTrailerMapImpl trailers;
+         EXPECT_EQ(FilterTrailersStatus::Continue, filter.decodeTrailers(trailers));
+       }},
+      {false,
+       [](DynamicModuleHttpFilter& filter) {
+         Buffer::OwnedImpl data;
+         EXPECT_EQ(FilterDataStatus::Continue, filter.encodeData(data, false));
+       }},
+      {false,
+       [](DynamicModuleHttpFilter& filter) {
+         TestResponseTrailerMapImpl trailers;
+         EXPECT_EQ(FilterTrailersStatus::Continue, filter.encodeTrailers(trailers));
+       }},
+  };
+  for (size_t i = 0; i < cases.size(); ++i) {
+    SCOPED_TRACE(i);
+    const bool decodes = cases[i].first;
     auto filter = newFilter(config);
-    Buffer::OwnedImpl data;
-    EXPECT_EQ(FilterDataStatus::Continue, filter->decodeData(data, false));
-    EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
-    EXPECT_CALL(encoder_callbacks_, continueEncoding());
+    EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->decodeHeaders(request_headers, false));
+    EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->encodeHeaders(response_headers, false));
+    cases[i].second(*filter);
+    EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(decodes ? 0 : 1);
+    EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(decodes ? 1 : 0);
     filter->continueDecoding();
     filter->continueEncoding();
     filter->onDestroy();
     testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
     testing::Mock::VerifyAndClearExpectations(&encoder_callbacks_);
   }
-  {
-    auto filter = newFilter(config);
-    TestRequestTrailerMapImpl trailers;
-    EXPECT_EQ(FilterTrailersStatus::Continue, filter->decodeTrailers(trailers));
-    EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
-    filter->continueDecoding();
-    filter->onDestroy();
-    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
-  }
-  {
-    auto filter = newFilter(config);
-    TestResponseHeaderMapImpl headers{{":status", "200"}};
-    EXPECT_EQ(FilterHeadersStatus::Continue, filter->encodeHeaders(headers, false));
-    EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
-    EXPECT_CALL(decoder_callbacks_, continueDecoding());
-    filter->continueEncoding();
-    filter->continueDecoding();
-    filter->onDestroy();
-    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
-    testing::Mock::VerifyAndClearExpectations(&encoder_callbacks_);
-  }
-  {
-    auto filter = newFilter(config);
-    Buffer::OwnedImpl data;
-    EXPECT_EQ(FilterDataStatus::Continue, filter->encodeData(data, false));
-    EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
-    EXPECT_CALL(decoder_callbacks_, continueDecoding());
-    filter->continueEncoding();
-    filter->continueDecoding();
-    filter->onDestroy();
-    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
-    testing::Mock::VerifyAndClearExpectations(&encoder_callbacks_);
-  }
-  {
-    auto filter = newFilter(config);
-    TestResponseTrailerMapImpl trailers;
-    EXPECT_EQ(FilterTrailersStatus::Continue, filter->encodeTrailers(trailers));
-    EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
-    filter->continueEncoding();
-    filter->onDestroy();
-  }
+
+  // A disabled response headers hook continues the response, and the stopped request stays
+  // resumable.
+  auto headers_disabled = newConfig("http_disabled_hooks", std::to_string(EverySkippableHook));
+  stopAtHeaders(*headers_disabled);
+  auto filter = newFilter(headers_disabled);
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->decodeHeaders(request_headers, false));
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter->encodeHeaders(response_headers, false));
+  EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  filter->continueEncoding();
+  filter->continueDecoding();
+  filter->onDestroy();
 }
 
 // A disabled stream complete hook still marks the stream completed, so a module call that would
@@ -692,7 +715,7 @@ TEST_F(DynamicModuleHttpDisabledHooksTest, HookScopeWrapsOnlyTheCall) {
 }
 
 // A filter whose module failed to create it still fails the request closed, and the response of a
-// local reply the module sent still passes through without continuing the encode direction.
+// local reply the module sent passes through and leaves the encode direction continued.
 TEST_F(DynamicModuleHttpDisabledHooksTest, EarlierGuardsWinOverDisabledHooks) {
   auto config = newConfig("http_disabled_hooks", std::to_string(EverySkippableHook));
   {
@@ -734,7 +757,7 @@ TEST_F(DynamicModuleHttpDisabledHooksTest, EarlierGuardsWinOverDisabledHooks) {
     EXPECT_EQ(FilterDataStatus::Continue, filter->encodeData(data, false));
     TestResponseTrailerMapImpl trailers;
     EXPECT_EQ(FilterTrailersStatus::Continue, filter->encodeTrailers(trailers));
-    EXPECT_CALL(encoder_callbacks_, continueEncoding());
+    EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
     filter->continueEncoding();
     filter->onDestroy();
   }
