@@ -4808,6 +4808,41 @@ TEST_F(DynamicModuleHttpFilterContinueTest, ReplayedResponseBodyThatStopsKeepsIt
   filter_->continueEncoding();
 }
 
+// The replay carries the buffered trailers too. A trailers hook that stops again keeps its stop, so
+// the module's next continue still resumes the request.
+TEST_F(DynamicModuleHttpFilterContinueTest, ReplayedRequestTrailersThatStopKeepTheirStop) {
+  Buffer::OwnedImpl body("body");
+  EXPECT_CALL(decoder_callbacks_, continueDecoding())
+      .WillOnce([&]() {
+        EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(body, false));
+        EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->decodeTrailers(request_trailers_));
+      })
+      .WillOnce(testing::Return());
+
+  test_request_headers_status =
+      envoy_dynamic_module_type_on_http_filter_request_headers_status_StopAllIterationAndBuffer;
+  EXPECT_EQ(FilterHeadersStatus::StopAllIterationAndBuffer,
+            filter_->decodeHeaders(request_headers_, false));
+
+  test_request_trailers_status =
+      envoy_dynamic_module_type_on_http_filter_request_trailers_status_StopIteration;
+  filter_->continueDecoding();
+  filter_->continueDecoding();
+}
+
+// A 1xx response never changes the filter's iteration state, so the 1xx hook leaves a stopped
+// response resumable. The filter manager sends 1xx headers before the final ones, so this order
+// only pins that the 1xx hook does not write the flag.
+TEST_F(DynamicModuleHttpFilterContinueTest, Encode1xxHeadersLeavesAStopAlone) {
+  EXPECT_CALL(encoder_callbacks_, continueEncoding());
+  test_response_headers_status =
+      envoy_dynamic_module_type_on_http_filter_response_headers_status_StopIteration;
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  TestResponseHeaderMapImpl continue_headers{{":status", "100"}};
+  EXPECT_EQ(Filter1xxHeadersStatus::Continue, filter_->encode1xxHeaders(continue_headers));
+  filter_->continueEncoding();
+}
+
 // The filter manager keeps iterating after ``ContinueAndDontEndStream``, so a later continue from
 // the module would be a repeat continue.
 TEST_F(DynamicModuleHttpFilterContinueTest, ContinueAndDontEndStreamCountsAsContinued) {
