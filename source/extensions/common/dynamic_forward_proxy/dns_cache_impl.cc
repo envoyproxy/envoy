@@ -6,6 +6,7 @@
 
 #include "source/common/common/dns_utils.h"
 #include "source/common/common/stl_helpers.h"
+#include "source/common/common/utility.h"
 #include "source/common/config/utility.h"
 #include "source/common/http/utility.h"
 #include "source/common/network/dns_resolver/dns_factory_util.h"
@@ -22,15 +23,6 @@ namespace {
 // A DNS TTL is a 32-bit value and resolvers report it unclamped, so any value up to this can have
 // been stored; the bound keeps the time arithmetic on a loaded entry in range.
 constexpr uint64_t MaxDnsTtlSeconds = std::numeric_limits<uint32_t>::max();
-
-// Unlike the monotonic clock, wall-clock seconds since the Unix epoch survive a restart of the
-// process or the host.
-uint64_t systemTimeSeconds(TimeSource& time_source) {
-  const int64_t seconds =
-      std::chrono::duration_cast<std::chrono::seconds>(time_source.systemTime().time_since_epoch())
-          .count();
-  return seconds > 0 ? static_cast<uint64_t>(seconds) : 0;
-}
 
 } // namespace
 
@@ -748,7 +740,8 @@ void DnsCacheImpl::addCacheEntry(
   if (!key_value_store_ || address_list.empty()) {
     return;
   }
-  const uint64_t seconds_since_epoch = systemTimeSeconds(main_thread_dispatcher_.timeSource());
+  // Wall-clock time, unlike the monotonic clock, survives a restart of the process or the host.
+  const uint64_t seconds_since_epoch = DateUtil::nowToSeconds(main_thread_dispatcher_.timeSource());
   std::string value = absl::StrJoin(address_list, "\n", [&](std::string* out, const auto& addr) {
     absl::StrAppend(out, addr->asString(), "|", ttl.count(), "|", seconds_since_epoch);
   });
@@ -818,7 +811,7 @@ void DnsCacheImpl::loadCacheEntries(
     // time in the future (the clock moved back, or the entry is corrupt) has an unknown age and
     // is loaded as older than any TTL. Entries written by earlier versions stored monotonic time,
     // which reads as a time long ago.
-    const uint64_t now_seconds = systemTimeSeconds(main_thread_dispatcher_.timeSource());
+    const uint64_t now_seconds = DateUtil::nowToSeconds(main_thread_dispatcher_.timeSource());
     const uint64_t age_seconds =
         resolved_at_seconds <= now_seconds
             ? std::min(now_seconds - resolved_at_seconds, MaxDnsTtlSeconds + 1)
