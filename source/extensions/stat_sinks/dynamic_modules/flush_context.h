@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "envoy/common/time.h"
+#include "envoy/event/dispatcher.h"
 #include "envoy/stats/histogram.h"
 #include "envoy/stats/primitive_stats.h"
 #include "envoy/stats/sink.h"
@@ -51,18 +52,25 @@ class DynamicModuleStatsSinkRetainedSnapshot;
  * linear.
  */
 struct DynamicModuleStatsSinkFlushContext {
-  DynamicModuleStatsSinkFlushContext(Stats::MetricSnapshot& snapshot, Stats::TagSpan fixed_tags)
-      : snapshot_(snapshot), fixed_tags_(fixed_tags) {}
   DynamicModuleStatsSinkFlushContext(Stats::MetricSnapshot& snapshot, Stats::TagSpan fixed_tags,
+                                     Event::Dispatcher& main_thread_dispatcher)
+      : snapshot_(snapshot), fixed_tags_(fixed_tags),
+        main_thread_dispatcher_(main_thread_dispatcher) {}
+  DynamicModuleStatsSinkFlushContext(Stats::MetricSnapshot& snapshot, Stats::TagSpan fixed_tags,
+                                     Event::Dispatcher& main_thread_dispatcher,
                                      const DynamicModuleStatsSinkFrozenValues& frozen,
                                      DynamicModuleStatsSinkRetainedSnapshot& owner)
-      : snapshot_(snapshot), fixed_tags_(fixed_tags), frozen_(&frozen), owner_(&owner) {}
+      : snapshot_(snapshot), fixed_tags_(fixed_tags),
+        main_thread_dispatcher_(main_thread_dispatcher), frozen_(&frozen), owner_(&owner) {}
 
   Stats::MetricSnapshot& snapshot_;
   // Tags that apply to every metric. They are reported before each metric's own tags. For the
   // flush hook's handle they borrow the store's fixed tags for the duration of the hook; for a
   // retained snapshot they borrow the snapshot's own copy.
   Stats::TagSpan fixed_tags_;
+  // The dispatcher of the main thread, on which a retained snapshot released on another thread is
+  // deleted.
+  Event::Dispatcher& main_thread_dispatcher_;
   // Set only for a retained snapshot.
   const DynamicModuleStatsSinkFrozenValues* frozen_ = nullptr;
   DynamicModuleStatsSinkRetainedSnapshot* owner_ = nullptr;
@@ -90,14 +98,15 @@ struct DynamicModuleStatsSinkFlushContext {
  * flush returns. Values are copied at retain time into DynamicModuleStatsSinkFrozenValues.
  *
  * It is created by envoy_dynamic_module_callback_stat_sink_snapshot_retain, on the main thread from
- * the flush hook's handle or on any thread from another retained handle, and deleted by
- * envoy_dynamic_module_callback_stat_sink_snapshot_release, which the module may call on any
- * thread. Reads after construction only touch the frozen values and the immutable name and tag
- * storage of the referenced stats, so one thread at a time may read it anywhere.
+ * the flush hook's handle or on any thread from another retained handle, and deleted on the main
+ * thread once the module releases it with envoy_dynamic_module_callback_stat_sink_snapshot_release,
+ * which the module may call on any thread. Reads after construction only touch the frozen values
+ * and the immutable name and tag storage of the referenced stats, so one thread at a time may read
+ * it anywhere.
  *
- * Dropping the stat references off the main thread is supported: counters, gauges, and text
- * readouts take the allocator lock for their final decrement, and histograms hand their cache
- * cleanup back to the main thread.
+ * Its references may be the last ones to stats whose scopes were removed or that were evicted, and
+ * stats must be destroyed on the main thread while stats threading is active. So a release on any
+ * other thread posts the deletion to the main thread.
  */
 class DynamicModuleStatsSinkRetainedSnapshot : public Stats::MetricSnapshot {
 public:
@@ -146,7 +155,7 @@ private:
   // is declared before context_, which borrows it.
   const Stats::TagVector fixed_tags_;
   DynamicModuleStatsSinkFrozenValues frozen_;
-  DynamicModuleStatsSinkFlushContext context_{*this, fixed_tags_, frozen_, *this};
+  DynamicModuleStatsSinkFlushContext context_;
 };
 
 } // namespace DynamicModules

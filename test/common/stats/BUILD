@@ -416,6 +416,7 @@ envoy_cc_test(
         "//test/test_common:test_time_lib",
         "//test/test_common:thread_factory_for_test_lib",
         "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/synchronization",
         "@envoy_api//envoy/config/metrics/v3:pkg_cc_proto",
     ],
 )

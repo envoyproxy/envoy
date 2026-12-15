@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "envoy/event/dispatcher.h"
 #include "envoy/stats/histogram.h"
 #include "envoy/stats/stats.h"
 
@@ -214,7 +216,8 @@ namespace DynamicModules {
 DynamicModuleStatsSinkRetainedSnapshot::DynamicModuleStatsSinkRetainedSnapshot(
     DynamicModuleStatsSinkFlushContext& source)
     : snapshot_time_(source.snapshot_.snapshotTime()),
-      fixed_tags_(source.fixed_tags_.begin(), source.fixed_tags_.end()) {
+      fixed_tags_(source.fixed_tags_.begin(), source.fixed_tags_.end()),
+      context_(*this, fixed_tags_, source.main_thread_dispatcher_, frozen_, *this) {
   // The flush hook's handle reads live stats, and its histogram statistics are only stable on the
   // main thread. A retained source only exposes its frozen values and stats it already references,
   // so adding references to them is a lock-free increment from a count of at least one, which is
@@ -306,12 +309,20 @@ envoy_dynamic_module_callback_stat_sink_snapshot_retain(
 
 void envoy_dynamic_module_callback_stat_sink_snapshot_release(
     envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr retained_snapshot_envoy_ptr) {
-  DynamicModuleStatsSinkRetainedSnapshot* owner =
-      toFlushContext(retained_snapshot_envoy_ptr)->owner_;
+  std::unique_ptr<DynamicModuleStatsSinkRetainedSnapshot> owner(
+      toFlushContext(retained_snapshot_envoy_ptr)->owner_);
   // Releasing the borrowed flush handle is a module bug. Ignore it rather than free Envoy's own
   // snapshot.
   ASSERT(owner != nullptr);
-  delete owner;
+  if (owner == nullptr) {
+    return;
+  }
+  // The snapshot may hold the last references to some of its stats, which must be destroyed on the
+  // main thread, so a release on any other thread hands the snapshot to the main thread to delete.
+  Envoy::Event::Dispatcher& dispatcher = owner->context().main_thread_dispatcher_;
+  if (!dispatcher.isThreadSafe()) {
+    dispatcher.post([owner = std::move(owner)]() mutable { owner.reset(); });
+  }
 }
 
 size_t envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_count(

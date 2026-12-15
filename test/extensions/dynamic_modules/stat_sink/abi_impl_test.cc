@@ -1,13 +1,18 @@
 #include <string>
+#include <thread>
 
 #include "source/common/stats/histogram_impl.h"
+#include "source/common/stats/thread_local_store.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/stat_sinks/dynamic_modules/flush_context.h"
 #include "source/extensions/stat_sinks/dynamic_modules/sink_config.h"
 
+#include "test/common/stats/stat_test_utility.h"
 #include "test/extensions/dynamic_modules/stat_sink/test_util.h"
+#include "test/mocks/event/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/stats/mocks.h"
+#include "test/mocks/thread_local/mocks.h"
 #include "test/test_common/thread_factory_for_test.h"
 #include "test/test_common/utility.h"
 
@@ -45,7 +50,8 @@ public:
 
   NiceMock<Stats::MockMetricSnapshot> snapshot_;
   Stats::TagVector fixed_tags_;
-  DynamicModuleStatsSinkFlushContext context_{snapshot_, fixed_tags_};
+  NiceMock<Event::MockDispatcher> dispatcher_;
+  DynamicModuleStatsSinkFlushContext context_{snapshot_, fixed_tags_, dispatcher_};
 
   NiceMock<Stats::MockCounter> c0_, c1_, c2_;
   NiceMock<Stats::MockGauge> g0_, g1_;
@@ -1196,12 +1202,17 @@ TEST_F(DynamicModuleStatsSinkRetainAbiTest, RetainedHandleKeepsRemovedStatAlive)
 }
 
 // A retained handle is read and released on a thread other than the one that retained it, which is
-// how a module hands a flush to a background runtime.
+// how a module hands a flush to a background runtime. The release hands the snapshot to the main
+// thread, which drops its references.
 TEST_F(DynamicModuleStatsSinkRetainAbiTest, RetainedHandleReadAndReleasedOnAnotherThread) {
   populateSnapshot();
   auto* retained = envoy_dynamic_module_callback_stat_sink_snapshot_retain(snapshotHandle());
   advanceLiveStats();
 
+  Event::PostCb release_on_main_thread;
+  EXPECT_CALL(dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+    release_on_main_thread = std::move(cb);
+  });
   std::string name;
   uint64_t value = 0;
   uint64_t delta = 0;
@@ -1214,6 +1225,9 @@ TEST_F(DynamicModuleStatsSinkRetainAbiTest, RetainedHandleReadAndReleasedOnAnoth
   EXPECT_EQ("cluster.foo.rq_total", name);
   EXPECT_EQ(100u, value);
   EXPECT_EQ(7u, delta);
+  EXPECT_EQ(2u, c0_.use_count());
+  ASSERT_NE(nullptr, release_on_main_thread);
+  release_on_main_thread();
   EXPECT_EQ(1u, c0_.use_count());
   EXPECT_EQ(1u, h0_.use_count());
   EXPECT_EQ(1u, h1_.use_count());
@@ -1237,6 +1251,10 @@ TEST_F(DynamicModuleStatsSinkRetainAbiTest, RetainedHandleRetainedOnAnotherThrea
   uint64_t value = 0;
   uint64_t delta = 0;
   uint64_t sample_count = 0;
+  Event::PostCb release_first_on_main_thread;
+  EXPECT_CALL(dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+    release_first_on_main_thread = std::move(cb);
+  });
   Thread::ThreadPtr thread = Thread::threadFactoryForTest().createThread([&]() {
     second = envoy_dynamic_module_callback_stat_sink_snapshot_retain(first);
     use_count_after_retain = c0_.use_count();
@@ -1253,6 +1271,9 @@ TEST_F(DynamicModuleStatsSinkRetainAbiTest, RetainedHandleRetainedOnAnotherThrea
   ASSERT_NE(nullptr, second);
   EXPECT_NE(first, second);
   EXPECT_EQ(3u, use_count_after_retain);
+  EXPECT_EQ(3u, c0_.use_count());
+  ASSERT_NE(nullptr, release_first_on_main_thread);
+  release_first_on_main_thread();
   EXPECT_EQ(2u, c0_.use_count());
   EXPECT_EQ("cluster.foo.rq_total", name);
   EXPECT_EQ(100u, value);
@@ -1263,6 +1284,52 @@ TEST_F(DynamicModuleStatsSinkRetainAbiTest, RetainedHandleRetainedOnAnotherThrea
   EXPECT_EQ(1u, c0_.use_count());
   EXPECT_EQ(1u, h0_.use_count());
   EXPECT_EQ(1u, h1_.use_count());
+}
+
+// Retains stats from a real store, whose stats must be destroyed on the main thread, which here is
+// the test thread. The allocator records the thread that destroys each counter, so the check also
+// holds in release builds, which compile out the store's assertions.
+class DynamicModuleStatsSinkRetainStoreTest : public DynamicModuleStatsSinkAbiTest {
+public:
+  DynamicModuleStatsSinkRetainStoreTest() { store_->initializeThreading(dispatcher_, tls_); }
+
+  ~DynamicModuleStatsSinkRetainStoreTest() override {
+    tls_.shutdownGlobalThreading();
+    store_->shutdownThreading();
+    tls_.shutdownThread();
+  }
+
+  const std::thread::id main_thread_id_{std::this_thread::get_id()};
+  std::thread::id counter_destroyed_on_;
+  Stats::SymbolTableImpl symbol_table_;
+  NiceMock<ThreadLocal::MockInstance> tls_;
+  Stats::TestUtil::HookedCounterAllocator alloc_{
+      symbol_table_, [this]() { counter_destroyed_on_ = std::this_thread::get_id(); }};
+  Stats::ThreadLocalStoreImplPtr store_{std::make_unique<Stats::ThreadLocalStoreImpl>(alloc_)};
+};
+
+// A retained handle can hold the last reference to a stat whose scope was removed. Releasing the
+// handle on another thread must still destroy that stat on the main thread.
+TEST_F(DynamicModuleStatsSinkRetainStoreTest, ReleaseOnAnotherThreadDestroysStatsOnMainThread) {
+  Stats::ScopeSharedPtr scope = store_->createScope("scope.");
+  snapshot_.counters_.push_back({/*delta=*/1, scope->counterFromString("c")});
+  auto* retained = envoy_dynamic_module_callback_stat_sink_snapshot_retain(snapshotHandle());
+  snapshot_.counters_.clear();
+  scope.reset();
+  EXPECT_NE(nullptr, TestUtility::findCounter(*store_, "scope.c"));
+
+  Event::PostCb release_on_main_thread;
+  EXPECT_CALL(dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+    release_on_main_thread = std::move(cb);
+  });
+  Thread::ThreadPtr thread = Thread::threadFactoryForTest().createThread(
+      [retained]() { envoy_dynamic_module_callback_stat_sink_snapshot_release(retained); });
+  thread->join();
+  EXPECT_EQ(std::thread::id(), counter_destroyed_on_);
+
+  ASSERT_NE(nullptr, release_on_main_thread);
+  release_on_main_thread();
+  EXPECT_EQ(main_thread_id_, counter_destroyed_on_);
 }
 
 // =============================================================================

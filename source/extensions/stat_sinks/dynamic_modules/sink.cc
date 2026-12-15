@@ -17,7 +17,8 @@ DynamicModuleStatsSink::DynamicModuleStatsSink(DynamicModuleStatsSinkConfigShare
 
 void DynamicModuleStatsSink::flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan fixed_tags) {
   ASSERT(config_->on_flush_ != nullptr);
-  DynamicModuleStatsSinkFlushContext context(snapshot, fixed_tags);
+  DynamicModuleStatsSinkFlushContext context(snapshot, fixed_tags,
+                                             config_->main_thread_dispatcher_);
   config_->on_flush_(config_->in_module_config_, &context);
 }
 
