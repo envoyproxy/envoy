@@ -37,6 +37,7 @@ using ::Envoy::StatusHelpers::IsOk;
 using testing::_;
 using testing::AnyNumber;
 using testing::Eq;
+using testing::InSequence;
 using testing::NiceMock;
 using ::testing::Not;
 using testing::Return;
@@ -52,8 +53,9 @@ public:
   AsyncClientImplTest()
       : http_context_(stats_store_.symbolTable()), router_context_(stats_store_.symbolTable()),
         router_config_(std::make_shared<Router::FilterConfig>(
-            factory_context_, http_context_.asyncClientStatPrefix(), *stats_store_.rootScope(), cm_,
-            factory_context_.runtime(), factory_context_.api().randomGenerator(),
+            factory_context_, *stats_store_.rootScope(), http_context_.asyncClientStatPrefix(),
+            *stats_store_.rootScope(), cm_, factory_context_.runtime(),
+            factory_context_.api().randomGenerator(),
             Router::ShadowWriterPtr{new NiceMock<Router::MockShadowWriter>()}, true, false, false,
             false, false, false, false, Protobuf::RepeatedPtrField<std::string>{},
             dispatcher_.timeSource(), http_context_, router_context_)),
@@ -539,10 +541,9 @@ TEST_F(AsyncClientImplTest, OngoingRequestWithWatermarking) {
   request->sendData(empty, true);
 
   ResponseHeaderMapPtr response_headers(new TestResponseHeaderMapImpl{{":status", "200"}});
-  // On request end, we expect to run the low watermark callbacks and remove the
-  // downstream watermark callbacks.
+  // On request end, we expect to run the low watermark callbacks. Downstream watermark callbacks
+  // were never added because onPoolReady ran before setWatermarkCallbacks.
   EXPECT_CALL(watermark_callbacks, onSidestreamBelowLowWatermark());
-  EXPECT_CALL(watermark_callbacks, removeDownstreamWatermarkCallbacks(_));
   response_decoder_->decodeHeaders(std::move(response_headers), true);
 }
 
@@ -585,10 +586,7 @@ TEST_F(AsyncClientImplTest, OngoingRequestWithWatermarkingAndReset) {
   EXPECT_CALL(watermark_callbacks, onSidestreamAboveHighWatermark());
   dynamic_cast<MockStream&>(stream_encoder_.getStream()).runHighWatermarkCallbacks();
 
-  // Reset the stream, which will call the low watermark callbacks and remove
-  // the downstream watermark callbacks.
   EXPECT_CALL(watermark_callbacks, onSidestreamBelowLowWatermark());
-  EXPECT_CALL(watermark_callbacks, removeDownstreamWatermarkCallbacks(_));
   expectSuccess(request, 503);
   stream_encoder_.getStream().resetStream(StreamResetReason::RemoteReset);
 }
@@ -1769,6 +1767,7 @@ TEST_F(AsyncClientImplTest, CancelRequest) {
   EXPECT_CALL(callbacks_, onBeforeFinalizeUpstreamSpan(_, _));
   AsyncClient::Request* request =
       client_.send(std::move(message_), callbacks_, AsyncClient::RequestOptions());
+  EXPECT_FALSE(request->context().has_value());
   request->cancel();
 }
 
@@ -2000,6 +1999,155 @@ TEST_F(AsyncClientImplTest, PoolFailureWithBody) {
   EXPECT_EQ(
       1UL,
       cm_.thread_local_cluster_.cluster_.info_->stats_store_.counter("upstream_rq_503").value());
+}
+
+class MockRequestContext : public AsyncClient::RequestContext {
+public:
+  ~MockRequestContext() override { onDestroy(); }
+  MOCK_METHOD(void, onDestroy, ());
+};
+
+TEST_F(AsyncClientImplTest, ContextSuccess) {
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce(
+          [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
+              const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
+            callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
+                                  stream_info_, {});
+            response_decoder_ = &decoder;
+            return nullptr;
+          });
+  EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&message_->headers()), true));
+
+  StrictMock<MockAsyncClientCallbacks> callbacks;
+  auto context = std::make_shared<StrictMock<MockRequestContext>>();
+  MockRequestContext& context_ref = *context;
+  AsyncClient::Request* request = client_.send(
+      std::move(message_), callbacks, AsyncClient::RequestOptions().setContext(std::move(context)));
+  ASSERT_NE(nullptr, request);
+  EXPECT_EQ(&context_ref, request->context().ptr());
+
+  EXPECT_CALL(callbacks, onBeforeFinalizeUpstreamSpan(_, _));
+  EXPECT_CALL(callbacks, onSuccess_(_, _))
+      .WillOnce([&](const AsyncClient::Request& inner_request, ResponseMessage*) {
+        EXPECT_EQ(&context_ref, inner_request.context().ptr());
+      });
+  response_decoder_->decodeHeaders(
+      ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "200"}}), true);
+
+  // The request is the last owner of the context and is deferred deleted.
+  EXPECT_CALL(context_ref, onDestroy());
+  dispatcher_.clearDeferredDeleteList();
+}
+
+TEST_F(AsyncClientImplTest, ContextCancel) {
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce(
+          [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
+              const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
+            callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
+                                  stream_info_, {});
+            return nullptr;
+          });
+  EXPECT_CALL(stream_encoder_, encodeHeaders(HeaderMapEqualRef(&message_->headers()), true));
+  EXPECT_CALL(stream_encoder_.stream_, resetStream(_));
+
+  StrictMock<MockAsyncClientCallbacks> callbacks;
+  auto context = std::make_shared<StrictMock<MockRequestContext>>();
+  MockRequestContext& context_ref = *context;
+  AsyncClient::Request* request = client_.send(
+      std::move(message_), callbacks, AsyncClient::RequestOptions().setContext(std::move(context)));
+  ASSERT_NE(nullptr, request);
+
+  EXPECT_CALL(callbacks, onBeforeFinalizeUpstreamSpan(_, _));
+  request->cancel();
+
+  EXPECT_CALL(context_ref, onDestroy());
+  dispatcher_.clearDeferredDeleteList();
+}
+
+TEST_F(AsyncClientImplTest, ContextOngoingRequestReset) {
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce(
+          [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
+              const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
+            callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
+                                  stream_info_, {});
+            return nullptr;
+          });
+  EXPECT_CALL(stream_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(stream_encoder_.stream_, resetStream(_));
+
+  auto headers = std::make_unique<TestRequestHeaderMapImpl>();
+  HttpTestUtility::addDefaultHeaders(*headers);
+  StrictMock<MockAsyncClientCallbacks> callbacks;
+  auto context = std::make_shared<StrictMock<MockRequestContext>>();
+  MockRequestContext& context_ref = *context;
+  AsyncClient::OngoingRequest* request = client_.startRequest(
+      std::move(headers), callbacks, AsyncClient::RequestOptions().setContext(std::move(context)));
+  ASSERT_NE(nullptr, request);
+
+  EXPECT_CALL(callbacks, onBeforeFinalizeUpstreamSpan(_, _));
+  EXPECT_CALL(callbacks, onFailure(_, AsyncClient::FailureReason::Reset))
+      .WillOnce([&](const AsyncClient::Request& inner_request, AsyncClient::FailureReason) {
+        EXPECT_EQ(&context_ref, inner_request.context().ptr());
+      });
+  request->reset();
+
+  EXPECT_CALL(context_ref, onDestroy());
+  dispatcher_.clearDeferredDeleteList();
+}
+
+// The request fails while it is being started and is destroyed before send() returns.
+TEST_F(AsyncClientImplTest, ContextImmediateFailure) {
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce(
+          [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
+              const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
+            callbacks.onPoolFailure(ConnectionPool::PoolFailureReason::Overflow,
+                                    absl::string_view(), nullptr);
+            return nullptr;
+          });
+
+  StrictMock<MockAsyncClientCallbacks> callbacks;
+  auto context = std::make_shared<StrictMock<MockRequestContext>>();
+  MockRequestContext& context_ref = *context;
+  AsyncClient::RequestOptions options;
+  options.setContext(std::move(context));
+  {
+    InSequence s;
+    EXPECT_CALL(callbacks, onBeforeFinalizeUpstreamSpan(_, _));
+    EXPECT_CALL(callbacks, onSuccess_(_, _))
+        .WillOnce([&](const AsyncClient::Request& inner_request, ResponseMessage* response) {
+          EXPECT_EQ(&context_ref, inner_request.context().ptr());
+          EXPECT_EQ(503, Utility::getResponseStatus(response->headers()));
+        });
+  }
+  EXPECT_EQ(nullptr, client_.send(std::move(message_), callbacks, options));
+
+  // The options are now the last owner of the context.
+  EXPECT_CALL(context_ref, onDestroy());
+  options.setContext(nullptr);
+}
+
+// The request cannot be created: the callbacks are not called and the context is released.
+TEST_F(AsyncClientImplTest, ContextCreationFailure) {
+  envoy::config::route::v3::RetryPolicy retry_policy;
+  TestUtility::loadFromYaml(R"EOF(
+retry_back_off:
+  base_interval: 10s
+  max_interval: 3s
+)EOF",
+                            retry_policy);
+  StrictMock<MockAsyncClientCallbacks> callbacks;
+  auto context = std::make_shared<StrictMock<MockRequestContext>>();
+  MockRequestContext& context_ref = *context;
+  AsyncClient::RequestOptions options;
+  options.setRetryPolicy(retry_policy).setContext(std::move(context));
+  EXPECT_EQ(nullptr, client_.send(std::move(message_), callbacks, options));
+
+  EXPECT_CALL(context_ref, onDestroy());
+  options.setContext(nullptr);
 }
 
 TEST_F(AsyncClientImplTest, StreamTimeout) {
@@ -2298,6 +2446,61 @@ TEST_F(AsyncClientImplTest, RemoveWatermarkCallbacks) {
   EXPECT_CALL(stream_callbacks_, onReset());
 }
 
+// Verify that AsyncStreamImpl forwards downstream watermark registration and removal directly.
+TEST_F(AsyncClientImplTest, DownstreamWatermarkCallbacksDirectForwarding) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.async_client_downstream_flow_control2", "true"}});
+
+  StrictMock<MockSidestreamWatermarkCallbacks> sidestream_watermark_callbacks;
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  stream->setWatermarkCallbacks(sidestream_watermark_callbacks);
+  stream->sendHeaders(headers_, false);
+
+  StrictMock<MockDownstreamWatermarkCallbacks> downstream_watermark_callbacks;
+  Http::StreamDecoderFilterCallbacks* filter_callbacks =
+      dynamic_cast<Http::AsyncStreamImpl*>(stream);
+
+  EXPECT_CALL(sidestream_watermark_callbacks,
+              addDownstreamWatermarkCallbacks(testing::Ref(downstream_watermark_callbacks)));
+  filter_callbacks->addDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+
+  EXPECT_CALL(sidestream_watermark_callbacks,
+              removeDownstreamWatermarkCallbacks(testing::Ref(downstream_watermark_callbacks)));
+  stream->removeWatermarkCallbacks();
+
+  // Subsequent teardown removal after removeWatermarkCallbacks() is a no-op.
+  filter_callbacks->removeDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+  EXPECT_CALL(stream_callbacks_, onReset());
+}
+
+// Verify flipping async_client_downstream_flow_control2 off mid-stream still unregisters cleanly.
+TEST_F(AsyncClientImplTest, RemoveDownstreamWatermarkCallbacksAfterRuntimeFlagFlippedOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.async_client_downstream_flow_control2", "true"}});
+
+  StrictMock<MockSidestreamWatermarkCallbacks> sidestream_watermark_callbacks;
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  stream->setWatermarkCallbacks(sidestream_watermark_callbacks);
+  stream->sendHeaders(headers_, false);
+
+  StrictMock<MockDownstreamWatermarkCallbacks> downstream_watermark_callbacks;
+  Http::StreamDecoderFilterCallbacks* filter_callbacks =
+      dynamic_cast<Http::AsyncStreamImpl*>(stream);
+
+  EXPECT_CALL(sidestream_watermark_callbacks, addDownstreamWatermarkCallbacks(_));
+  filter_callbacks->addDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+
+  // Flip flag off mid-stream.
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.async_client_downstream_flow_control2", "false"}});
+
+  EXPECT_CALL(sidestream_watermark_callbacks, removeDownstreamWatermarkCallbacks(_));
+  filter_callbacks->removeDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+  EXPECT_CALL(stream_callbacks_, onReset());
+}
+
 TEST_F(AsyncClientImplTest, RdsGettersTest) {
   AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
   stream->sendHeaders(headers_, false);
@@ -2408,6 +2611,103 @@ TEST_F(AsyncClientImplTest, MetadataMatchCriteriaWithValidRouteEntry) {
             dynamic_cast<const StreamInfo::StreamInfo*>(&parent_stream_info));
   EXPECT_EQ(stream->streamInfo().route()->routeEntry()->metadataMatchCriteria(),
             metadata_criteria.get());
+}
+
+TEST_F(AsyncClientImplTest, StreamOptionsProtocol) {
+  AsyncClient::Stream* stream = client_.start(
+      stream_callbacks_, AsyncClient::StreamOptions().setProtocol(Http::Protocol::Http2));
+  EXPECT_EQ(stream->streamInfo().protocol(), Http::Protocol::Http2);
+
+  EXPECT_CALL(stream_callbacks_, onReset());
+}
+
+TEST_F(AsyncClientImplTest, StreamOptionsEquality) {
+  AsyncClient::StreamOptions opts1;
+  AsyncClient::StreamOptions opts2;
+  EXPECT_EQ(opts1, opts2);
+
+  opts1.setProtocol(Http::Protocol::Http2);
+  EXPECT_NE(opts1, opts2);
+
+  opts2.setProtocol(Http::Protocol::Http2);
+  EXPECT_EQ(opts1, opts2);
+}
+
+TEST_F(AsyncClientImplTest, GrpcStreamSetsHttp2Protocol) {
+  Buffer::InstancePtr body{new Buffer::OwnedImpl("test body")};
+
+  EXPECT_CALL(cm_.thread_local_cluster_,
+              httpConnPool(_, _, Eq(std::make_optional(Http::Protocol::Http2)), _));
+
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce(
+          [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
+              const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
+            callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
+                                  stream_info_, {});
+            response_decoder_ = &decoder;
+            return nullptr;
+          });
+
+  TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  headers.setContentType("application/grpc");
+
+  EXPECT_CALL(stream_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferEqual(body.get()), true));
+
+  expectResponseHeaders(stream_callbacks_, 200, false);
+  EXPECT_CALL(stream_callbacks_, onData(BufferEqual(body.get()), true));
+  EXPECT_CALL(stream_callbacks_, onComplete());
+
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  EXPECT_EQ(stream->streamInfo().protocol(), Http::Protocol::Http11);
+
+  stream->sendHeaders(headers, false);
+  EXPECT_EQ(stream->streamInfo().protocol(), Http::Protocol::Http2);
+  stream->sendData(*body, true);
+
+  response_decoder_->decodeHeaders(
+      ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "200"}}), false);
+  response_decoder_->decodeData(*body, true);
+}
+
+TEST_F(AsyncClientImplTest, NonGrpcStreamRetainsHttp11Protocol) {
+  Buffer::InstancePtr body{new Buffer::OwnedImpl("test body")};
+
+  EXPECT_CALL(cm_.thread_local_cluster_,
+              httpConnPool(_, _, Eq(std::make_optional(Http::Protocol::Http11)), _));
+
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce(
+          [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
+              const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
+            callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
+                                  stream_info_, {});
+            response_decoder_ = &decoder;
+            return nullptr;
+          });
+
+  TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+
+  EXPECT_CALL(stream_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferEqual(body.get()), true));
+
+  expectResponseHeaders(stream_callbacks_, 200, false);
+  EXPECT_CALL(stream_callbacks_, onData(BufferEqual(body.get()), true));
+  EXPECT_CALL(stream_callbacks_, onComplete());
+
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  EXPECT_EQ(stream->streamInfo().protocol(), Http::Protocol::Http11);
+
+  stream->sendHeaders(headers, false);
+  EXPECT_EQ(stream->streamInfo().protocol(), Http::Protocol::Http11);
+  stream->sendData(*body, true);
+
+  response_decoder_->decodeHeaders(
+      ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "200"}}), false);
+  response_decoder_->decodeData(*body, true);
 }
 
 } // namespace

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 
 #include "envoy/access_log/access_log.h"
 #include "envoy/config/core/v3/base.pb.h"
@@ -9,6 +10,7 @@
 #include "envoy/filter/config_provider_manager.h"
 #include "envoy/network/drain_decision.h"
 #include "envoy/network/filter.h"
+#include "envoy/network/io_handle.h"
 #include "envoy/network/listener.h"
 #include "envoy/server/drain_manager.h"
 #include "envoy/server/filter_config.h"
@@ -259,12 +261,14 @@ public:
    * @param workers_started supplies whether the listener is being added before or after workers
    *        have been started. This controls various behavior related to init management.
    * @param hash supplies the hash to use for duplicate checking.
+   * @param serialized_hash supplies the hash of the deterministic serialization of config, which
+   *        duplicate checking compares before hash.
    * @param concurrency is the number of listeners instances to be created.
    */
   static absl::StatusOr<std::unique_ptr<ListenerImpl>>
   create(const envoy::config::listener::v3::Listener& config, const std::string& version_info,
          ListenerManagerImpl& parent, const std::string& name, bool added_via_api,
-         bool workers_started, uint64_t hash);
+         bool workers_started, uint64_t hash, uint64_t serialized_hash);
   ~ListenerImpl() override;
 
   // The kind of in place update that supportUpdateFilterChain() allows.
@@ -280,7 +284,7 @@ public:
   absl::StatusOr<std::unique_ptr<ListenerImpl>>
   newListenerWithFilterChain(const envoy::config::listener::v3::Listener& config,
                              const std::string& version_info, bool workers_started, uint64_t hash,
-                             InPlaceUpdate in_place_update);
+                             uint64_t serialized_hash, InPlaceUpdate in_place_update);
   /**
    * Determine if in place filter chain update could be executed at this moment.
    * @return the kind of in place update to the new config, or None if it must replace the entire
@@ -337,6 +341,16 @@ public:
   }
   bool blockRemove() { return !added_via_api_; }
 
+  /**
+   * @return the hash of the deterministic serialization of the config this listener was built from,
+   *         or of the last update that blockLdsUpdate() blocked, which the revert and duplicate
+   *         checks compare before MessageUtil::hash().
+   */
+  uint64_t serializedConfigHash() const { return serialized_config_hash_; }
+  void setSerializedConfigHash(uint64_t serialized_config_hash) {
+    serialized_config_hash_ = serialized_config_hash;
+  }
+
   const std::vector<Network::Address::InstanceConstSharedPtr>& addresses() const {
     return addresses_;
   }
@@ -361,6 +375,17 @@ public:
   static bool getReusePortOrDefault(Server::Instance& server,
                                     const envoy::config::listener::v3::Listener& config,
                                     Network::Socket::Type socket_type);
+  // Whether a listener compares the IPV6_V6ONLY mode of a socket bound to the address with the
+  // ipv4_compat of the address, since the kernel accepts the option only before a socket binds and
+  // the mode decides whether a socket on `::` accepts IPv4 connections. A socket bound to another
+  // IPv6 address accepts only that address whatever its mode, and Linux sets the mode of such a
+  // socket at bind while other platforms may not. A socket binds to an IPv4-mapped address only
+  // without the option, and a socket that forceV6() or a socket interface other than the process
+  // default makes may not set it. The runtime guard
+  // envoy.reloadable_features.listener_socket_reuse_compares_v6only turns the comparison off.
+  static bool comparesV6only(const Network::Address::Instance& address);
+  // The value of a socket option that holds a flag, or nullopt when it cannot be read.
+  static std::optional<bool> socketFlag(Network::IoHandle& io_handle, int level, int optname);
 
   // Check whether a new listener can share sockets with this listener.
   bool hasCompatibleAddress(const ListenerImpl& other) const;
@@ -429,6 +454,7 @@ public:
 
   // FilterChainUpdateCallbacks
   void drainFilterChain(Network::DrainableFilterChainSharedPtr draining) override;
+  std::optional<uint64_t> fcdsDrainKey() const override { return listenerTag(); }
 
   void ensureSocketOptions(Network::Socket::OptionsSharedPtr& options) {
     if (options == nullptr) {
@@ -452,10 +478,18 @@ public:
   SystemTime last_updated_;
 
 private:
+  // Whether the socket_options of an address set IPV6_V6ONLY, which then decides the mode of its
+  // sockets rather than ipv4_compat.
+  bool socketOptionsSetV6only(uint32_t address_index) const;
+  // Whether the sockets of every address of the listener set SO_REUSEPORT, as the first worker's
+  // socket of each address reads, which holds for a listener that holds no socket yet.
+  bool socketsReusePort() const;
+
   ListenerImpl(const envoy::config::listener::v3::Listener& config, const std::string& version_info,
                ListenerManagerImpl& parent, const std::string& name, bool added_via_api,
-               bool workers_started, uint64_t hash, Stats::ScopeSharedPtr scope,
-               Stats::ScopeSharedPtr listener_scope, absl::Status& creation_status);
+               bool workers_started, uint64_t hash, uint64_t serialized_hash,
+               Stats::ScopeSharedPtr scope, Stats::ScopeSharedPtr listener_scope,
+               absl::Status& creation_status);
   struct UdpListenerConfigImpl : public Network::UdpListenerConfig {
     UdpListenerConfigImpl(const envoy::config::listener::v3::UdpListenerConfig config)
         : config_(config) {}
@@ -507,7 +541,8 @@ private:
   ListenerImpl(ListenerImpl& origin, const envoy::config::listener::v3::Listener& config,
                const std::string& version_info, ListenerManagerImpl& parent,
                const std::string& name, bool added_via_api, bool workers_started, uint64_t hash,
-               bool in_place_address_update, absl::Status& creation_status);
+               uint64_t serialized_hash, bool in_place_address_update,
+               absl::Status& creation_status);
   // Determine if the in place update could also change the addresses of this listener.
   bool supportUpdateAddresses(const envoy::config::listener::v3::Listener& new_config) const;
   // Helpers for constructor.
@@ -573,6 +608,10 @@ private:
   // The hash does not cover the FCDS filter chains. It is only used to skip the LDS updates that
   // do not change the listener config.
   const uint64_t maybe_stale_hash_;
+  // The hash of the deterministic serialization of the config this listener was built from, or of
+  // the last update that blockLdsUpdate() blocked. A push of the same bytes matches it without
+  // MessageUtil::hash().
+  uint64_t serialized_config_hash_;
   const uint32_t tcp_backlog_size_;
   const uint32_t max_connections_to_accept_per_socket_event_;
   ProtobufMessage::ValidationVisitor& validation_visitor_;
@@ -596,6 +635,9 @@ private:
   const std::string version_info_;
   // Using std::vector instead of hash map for supporting multiple zero port addresses.
   std::vector<Network::Socket::OptionsSharedPtr> listen_socket_options_list_;
+  // Whether the socket options that buildAddresses() applied to each address set IPV6_V6ONLY. An in
+  // place filter chain update keeps the addresses of its origin, so it keeps these too.
+  std::vector<bool> v6only_set_by_socket_options_;
   const std::chrono::milliseconds listener_filters_timeout_;
   const bool continue_on_listener_filters_timeout_;
   std::shared_ptr<UdpListenerConfigImpl> udp_listener_config_;

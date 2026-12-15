@@ -11,6 +11,7 @@
 #include "datadog/dict_writer.h"
 #include "datadog/sampling_priority.h"
 #include "datadog/span_config.h"
+#include "datadog/trace_id.h"
 #include "datadog/trace_segment.h"
 
 namespace Envoy {
@@ -33,8 +34,10 @@ private:
 
 } // namespace
 
-Span::Span(datadog::tracing::Span&& span, bool use_local_decision)
-    : span_(std::move(span)), use_local_decision_(use_local_decision) {}
+Span::Span(datadog::tracing::Span&& span, bool use_local_decision,
+           absl::string_view service_name_override_tag)
+    : span_(std::move(span)), use_local_decision_(use_local_decision),
+      service_name_override_tag_(service_name_override_tag) {}
 
 const datadog::tracing::Optional<datadog::tracing::Span>& Span::impl() const { return span_; }
 
@@ -63,6 +66,11 @@ void Span::setTag(absl::string_view name, absl::string_view value) {
     // resource name directly; so, here if the tag name is "resource.name", we
     // actually set the resource name instead of setting a tag.
     span_->set_resource_name(value);
+  } else if (name == service_name_override_tag_) {
+    // The tag named by service_name_override_tag (e.g. set via custom_tags) also
+    // sets the Datadog service name. The tag is kept for anyone filtering on it.
+    span_->set_service_name(value);
+    span_->set_tag(name, value);
   } else if (name == Tags.Error) {
     // Envoy marks spans as containing errors by setting the "error" tag.
     // Here we translate into the dd-trace-cpp equivalent.
@@ -114,7 +122,7 @@ Tracing::SpanPtr Span::spawnChild(const Tracing::Config&, const std::string& nam
   config.resource = name;
   config.start = estimateTime(start_time);
 
-  return std::make_unique<Span>(span_->create_child(config));
+  return std::make_unique<Span>(span_->create_child(config), false, service_name_override_tag_);
 }
 
 void Span::setSampled(bool sampled) {
@@ -147,12 +155,14 @@ std::string Span::getTraceId() const {
   if (!span_) {
     return EMPTY_STRING;
   }
-  return absl::StrCat(absl::Hex(span_->id()));
+  return span_->trace_id().hex_padded();
 }
 
 std::string Span::getSpanId() const {
-  // TODO(#34412): This method is not yet implemented for Datadog.
-  return EMPTY_STRING;
+  if (!span_) {
+    return EMPTY_STRING;
+  }
+  return absl::StrCat(absl::Hex(span_->id(), absl::kZeroPad16));
 }
 
 } // namespace Datadog

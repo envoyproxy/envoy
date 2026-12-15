@@ -22,11 +22,12 @@ RouterTestBase::RouterTestBase(bool start_child_span, bool suppress_envoy_header
     : pool_(stats_store_.symbolTable()), http_context_(stats_store_.symbolTable()),
       router_context_(stats_store_.symbolTable()), shadow_writer_(new MockShadowWriter()),
       config_(std::make_shared<FilterConfig>(
-          factory_context_, pool_.add("test"), *stats_store_.rootScope(), cm_, runtime_, random_,
-          ShadowWriterPtr{shadow_writer_}, true, start_child_span, suppress_envoy_headers, false,
-          suppress_grpc_request_failure_code_stats, flush_upstream_log_on_upstream_stream,
-          false /* reject_connect_request_early_data */, std::move(strict_headers_to_check),
-          test_time_.timeSystem(), http_context_, router_context_)),
+          factory_context_, *stats_store_.rootScope(), pool_.add("test"), *stats_store_.rootScope(),
+          cm_, runtime_, random_, ShadowWriterPtr{shadow_writer_}, true, start_child_span,
+          suppress_envoy_headers, false, suppress_grpc_request_failure_code_stats,
+          flush_upstream_log_on_upstream_stream, false /* reject_connect_request_early_data */,
+          std::move(strict_headers_to_check), test_time_.timeSystem(), http_context_,
+          router_context_)),
       router_(std::make_unique<RouterTestFilter>(config_, config_->default_stats_)) {
   router_->setDecoderFilterCallbacks(callbacks_);
   upstream_locality_.set_zone("to_az");
@@ -87,15 +88,15 @@ void RouterTestBase::expectMaxStreamDurationTimerCreate(std::chrono::millisecond
 }
 
 AssertionResult RouterTestBase::verifyHostUpstreamStats(uint64_t success, uint64_t error) {
-  if (success != cm_.thread_local_cluster_.conn_pool_.host_->stats_.rq_success_.value()) {
+  if (success != cm_.thread_local_cluster_.conn_pool_.host_->stats_.rqSuccess().value()) {
     return AssertionFailure() << fmt::format(
                "rq_success {} does not match expected {}",
-               cm_.thread_local_cluster_.conn_pool_.host_->stats_.rq_success_.value(), success);
+               cm_.thread_local_cluster_.conn_pool_.host_->stats_.rqSuccess().value(), success);
   }
-  if (error != cm_.thread_local_cluster_.conn_pool_.host_->stats_.rq_error_.value()) {
+  if (error != cm_.thread_local_cluster_.conn_pool_.host_->stats_.rqError().value()) {
     return AssertionFailure() << fmt::format(
                "rq_error {} does not match expected {}",
-               cm_.thread_local_cluster_.conn_pool_.host_->stats_.rq_error_.value(), error);
+               cm_.thread_local_cluster_.conn_pool_.host_->stats_.rqError().value(), error);
   }
   return AssertionSuccess();
 }

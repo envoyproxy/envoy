@@ -1,3 +1,4 @@
+#include <limits>
 #include <memory>
 
 #include "envoy/config/cluster/v3/cluster.pb.h"
@@ -7,7 +8,9 @@
 #include "envoy/service/discovery/v3/discovery.pb.h"
 #include "envoy/stats/scope.h"
 
+#include "source/common/common/base64.h"
 #include "source/common/config/utility.h"
+#include "source/common/network/address_impl.h"
 #include "source/common/singleton/manager_impl.h"
 #include "source/extensions/clusters/eds/eds.h"
 #include "source/server/transport_socket_config_impl.h"
@@ -415,6 +418,283 @@ TEST_F(EdsTest, EndpointWeightChangeCausesRebuild) {
   EXPECT_EQ(new_hosts[0]->weight(), 31);
 }
 
+// Verify that an unchanged endpoint keeps its host, and that changes still apply, with host reuse
+// on and off.
+class EdsHostReuseTest : public EdsTest, public testing::WithParamInterface<bool> {};
+
+INSTANTIATE_TEST_SUITE_P(ReuseUnchangedHosts, EdsHostReuseTest, testing::Bool());
+
+TEST_P(EdsHostReuseTest, UnchangedEndpointKeepsHost) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.eds_reuse_unchanged_hosts", GetParam() ? "true" : "false"}});
+  envoy::config::endpoint::v3::ClusterLoadAssignment cluster_load_assignment;
+  cluster_load_assignment.set_cluster_name("fare");
+  auto* endpoints = cluster_load_assignment.add_endpoints();
+  endpoints->mutable_locality()->set_zone("z1");
+  auto* endpoint = endpoints->add_lb_endpoints();
+  endpoint->mutable_endpoint()->mutable_address()->mutable_socket_address()->set_address("1.2.3.4");
+  endpoint->mutable_endpoint()->mutable_address()->mutable_socket_address()->set_port_value(80);
+  endpoint->mutable_endpoint()->set_hostname("foo");
+  endpoint->mutable_load_balancing_weight()->set_value(30);
+  (*endpoint->mutable_metadata()->mutable_filter_metadata())["x"] =
+      MessageUtil::keyValueStruct("k", "v");
+
+  initialize();
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+  const HostSharedPtr host = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0];
+
+  // Building a host resolves its transport socket, so the default match count shows whether
+  // the unchanged push built a new host.
+  const uint64_t matches =
+      stats_.findCounterByString("cluster.name.default.total_match_count").value().get().value();
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+  EXPECT_EQ(
+      matches + (GetParam() ? 0 : 1),
+      stats_.findCounterByString("cluster.name.default.total_match_count").value().get().value());
+  EXPECT_EQ(1UL,
+            stats_.findCounterByString("cluster.name.update_no_rebuild").value().get().value());
+  ASSERT_EQ(1, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  EXPECT_EQ(host, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0]);
+
+  endpoint->mutable_load_balancing_weight()->set_value(31);
+  endpoint->set_health_status(envoy::config::core::v3::DEGRADED);
+  (*endpoint->mutable_metadata()->mutable_filter_metadata())["x"] =
+      MessageUtil::keyValueStruct("k", "w");
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+  const HostSharedPtr updated = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0];
+  EXPECT_EQ(31, updated->weight());
+  EXPECT_EQ(Host::HealthStatus::DEGRADED, updated->edsHealthStatus());
+  EXPECT_EQ("w",
+            Config::Metadata::metadataValue(updated->metadata().get(), "x", "k").string_value());
+
+  endpoint->mutable_endpoint()->set_hostname("bar");
+  endpoints->mutable_locality()->set_zone("z2");
+  endpoints->set_priority(1);
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+  EXPECT_TRUE(cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().empty());
+  const HostSharedPtr moved = cluster_->prioritySet().hostSetsPerPriority()[1]->hosts()[0];
+  EXPECT_EQ("bar", moved->hostname());
+  EXPECT_EQ("z2", moved->locality().zone());
+  EXPECT_EQ(1, moved->priority());
+}
+
+// Every endpoint field a host is built from must either be compared or force a new host.
+TEST_F(EdsTest, EndpointMatchesHostComparesEveryField) {
+  using LbEndpoint = envoy::config::endpoint::v3::LbEndpoint;
+  using Locality = envoy::config::endpoint::v3::LocalityLbEndpoints;
+
+  // Each host is built from its own endpoint: first the ones a host can be reused for, then the
+  // ones that always get a new host.
+  struct HostCase {
+    std::function<void(LbEndpoint&)> setup;
+    bool reusable;
+  };
+  const std::vector<HostCase> host_cases = {
+      {[](LbEndpoint&) {}, true},
+      {[](LbEndpoint& e) {
+         (*e.mutable_metadata()->mutable_filter_metadata())["x"] =
+             MessageUtil::keyValueStruct("k", "v");
+       },
+       true},
+      {[](LbEndpoint& e) {
+         e.mutable_endpoint()->set_observability_name("obs0");
+         e.set_health_status(envoy::config::core::v3::DEGRADED);
+         e.mutable_load_balancing_weight()->set_value(40);
+       },
+       true},
+      {[](LbEndpoint& e) {
+         e.mutable_endpoint()->mutable_health_check_config()->set_port_value(81);
+       },
+       false},
+      {[](LbEndpoint& e) {
+         e.mutable_endpoint()->mutable_health_check_config()->set_hostname("hc");
+       },
+       false},
+      {[](LbEndpoint& e) {
+         e.mutable_endpoint()->mutable_health_check_config()->set_disable_active_health_check(true);
+       },
+       false},
+      {[](LbEndpoint& e) {
+         auto* address = e.mutable_endpoint()
+                             ->add_additional_addresses()
+                             ->mutable_address()
+                             ->mutable_socket_address();
+         address->set_address("10.0.0.1");
+         address->set_port_value(80);
+       },
+       false},
+  };
+
+  envoy::config::endpoint::v3::ClusterLoadAssignment cluster_load_assignment;
+  cluster_load_assignment.set_cluster_name("fare");
+  auto* endpoints = cluster_load_assignment.add_endpoints();
+  endpoints->mutable_locality()->set_zone("z1");
+  for (size_t i = 0; i < host_cases.size(); ++i) {
+    auto* endpoint = endpoints->add_lb_endpoints();
+    auto* address = endpoint->mutable_endpoint()->mutable_address()->mutable_socket_address();
+    address->set_address(absl::StrCat("1.2.3.", i + 1));
+    address->set_port_value(80);
+    endpoint->mutable_endpoint()->set_hostname("foo");
+    endpoint->mutable_load_balancing_weight()->set_value(30);
+    host_cases[i].setup(*endpoint);
+  }
+  // A second locality with a non-default priority.
+  auto* other_endpoints = cluster_load_assignment.add_endpoints();
+  other_endpoints->set_priority(1);
+  other_endpoints->mutable_locality()->set_region("r1");
+  other_endpoints->mutable_locality()->set_zone("z2");
+  other_endpoints->mutable_locality()->set_sub_zone("s1");
+  auto* other_endpoint = other_endpoints->add_lb_endpoints();
+  other_endpoint->mutable_endpoint()->mutable_address()->mutable_socket_address()->set_address(
+      "1.2.4.1");
+  other_endpoint->mutable_endpoint()->mutable_address()->mutable_socket_address()->set_port_value(
+      80);
+
+  initialize();
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+  const auto host_map = cluster_->prioritySet().crossPriorityHostMap();
+  const auto metadata_pool = cluster_->constMetadataSharedPool();
+
+  const std::vector<std::function<void(LbEndpoint&)>> endpoint_changes = {
+      [](LbEndpoint& e) { e.mutable_endpoint()->set_hostname("bar"); },
+      [](LbEndpoint& e) { e.mutable_endpoint()->set_observability_name("changed"); },
+      [](LbEndpoint& e) { e.mutable_load_balancing_weight()->set_value(77); },
+      [](LbEndpoint& e) { e.set_health_status(envoy::config::core::v3::UNHEALTHY); },
+      [](LbEndpoint& e) {
+        (*e.mutable_metadata()->mutable_filter_metadata())["x"] =
+            MessageUtil::keyValueStruct("k", "changed");
+      },
+  };
+  const std::vector<std::function<void(Locality&)>> locality_changes = {
+      [](Locality& l) { l.set_priority(7); },
+      [](Locality& l) { l.mutable_locality()->set_region("changed"); },
+      [](Locality& l) { l.mutable_locality()->set_zone("changed"); },
+      [](Locality& l) { l.mutable_locality()->set_sub_zone("changed"); },
+  };
+  const auto check_case = [&](const LbEndpoint& lb_endpoint, const Locality& locality,
+                              bool reusable) {
+    const std::string address = lb_endpoint.endpoint().address().socket_address().address();
+    const HostSharedPtr host = host_map->findHost(absl::StrCat(address, ":80"));
+    ASSERT_NE(nullptr, host);
+    EXPECT_EQ(reusable, EdsClusterImpl::endpointMatchesHost(lb_endpoint, locality, *host->address(),
+                                                            *host, metadata_pool))
+        << lb_endpoint.DebugString();
+    if (!reusable) {
+      // Only the host side can reject an endpoint with neither health check config nor
+      // additional addresses.
+      LbEndpoint plain = lb_endpoint;
+      plain.mutable_endpoint()->clear_health_check_config();
+      plain.mutable_endpoint()->clear_additional_addresses();
+      EXPECT_FALSE(EdsClusterImpl::endpointMatchesHost(plain, locality, *host->address(), *host,
+                                                       metadata_pool))
+          << lb_endpoint.DebugString();
+      return;
+    }
+    for (const auto& change : endpoint_changes) {
+      LbEndpoint changed = lb_endpoint;
+      change(changed);
+      EXPECT_FALSE(EdsClusterImpl::endpointMatchesHost(changed, locality, *host->address(), *host,
+                                                       metadata_pool))
+          << changed.DebugString();
+    }
+    for (const auto& change : locality_changes) {
+      Locality changed = locality;
+      change(changed);
+      EXPECT_FALSE(EdsClusterImpl::endpointMatchesHost(lb_endpoint, changed, *host->address(),
+                                                       *host, metadata_pool))
+          << changed.DebugString();
+    }
+    // Removing metadata, or adding it to an endpoint that has none, must not match either.
+    LbEndpoint toggled_metadata = lb_endpoint;
+    if (lb_endpoint.has_metadata()) {
+      toggled_metadata.clear_metadata();
+    } else {
+      (*toggled_metadata.mutable_metadata()->mutable_filter_metadata())["x"] =
+          MessageUtil::keyValueStruct("k", "v");
+    }
+    EXPECT_FALSE(EdsClusterImpl::endpointMatchesHost(toggled_metadata, locality, *host->address(),
+                                                     *host, metadata_pool));
+    // Same address string, different network namespace.
+    const Network::Address::Ipv4Instance other_namespace(address, 80, nullptr,
+                                                         std::string("/var/run/netns/other"));
+    EXPECT_FALSE(EdsClusterImpl::endpointMatchesHost(lb_endpoint, locality, other_namespace, *host,
+                                                     metadata_pool));
+  };
+
+  for (size_t i = 0; i < host_cases.size(); ++i) {
+    check_case(endpoints->lb_endpoints(i), *endpoints, host_cases[i].reusable);
+  }
+  check_case(other_endpoints->lb_endpoints(0), *other_endpoints, true);
+}
+
+// A new field in these messages may need a check in endpointMatchesHost() or a rule in
+// updateDynamicHostList(). Update both, then the count here.
+TEST(EdsEndpointFieldsTest, EndpointMatchesHostCoversEveryField) {
+  EXPECT_EQ(5, envoy::config::endpoint::v3::Endpoint::descriptor()->field_count());
+  EXPECT_EQ(4,
+            envoy::config::endpoint::v3::Endpoint::HealthCheckConfig::descriptor()->field_count());
+  EXPECT_EQ(5, envoy::config::endpoint::v3::LbEndpoint::descriptor()->field_count());
+  EXPECT_EQ(8, envoy::config::endpoint::v3::LocalityLbEndpoints::descriptor()->field_count());
+}
+
+// An address repeated in one push registers one host for it, whether or not the host is reused.
+TEST_P(EdsHostReuseTest, RepeatedAddressRegistersOneHost) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.eds_reuse_unchanged_hosts", GetParam() ? "true" : "false"}});
+  envoy::config::endpoint::v3::ClusterLoadAssignment cluster_load_assignment;
+  cluster_load_assignment.set_cluster_name("fare");
+  auto* endpoints = cluster_load_assignment.add_endpoints();
+  const auto add_endpoint = [endpoints](const std::string& address) {
+    auto* socket_address = endpoints->add_lb_endpoints()
+                               ->mutable_endpoint()
+                               ->mutable_address()
+                               ->mutable_socket_address();
+    socket_address->set_address(address);
+    socket_address->set_port_value(80);
+  };
+  add_endpoint("1.2.3.4");
+
+  initialize();
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+  add_endpoint("1.2.3.4");
+  add_endpoint("1.2.3.5");
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+  EXPECT_EQ(2, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+}
+
+// A namespace added to an existing endpoint is rejected as at creation, whether or not the host
+// could otherwise be reused.
+TEST_P(EdsHostReuseTest, NamespaceAddedToExistingEndpointIsRejected) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.eds_reuse_unchanged_hosts", GetParam() ? "true" : "false"}});
+  envoy::config::endpoint::v3::ClusterLoadAssignment cluster_load_assignment;
+  cluster_load_assignment.set_cluster_name("fare");
+  auto* socket_address = cluster_load_assignment.add_endpoints()
+                             ->add_lb_endpoints()
+                             ->mutable_endpoint()
+                             ->mutable_address()
+                             ->mutable_socket_address();
+  socket_address->set_address("1.2.3.4");
+  socket_address->set_port_value(80);
+
+  initialize();
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+  const HostSharedPtr host = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0];
+
+  socket_address->set_network_namespace_filepath("/var/run/netns/blue");
+  const auto decoded_resources =
+      TestUtility::decodeResources({cluster_load_assignment}, "cluster_name");
+  EXPECT_THROW_WITH_MESSAGE(
+      EXPECT_TRUE(eds_callbacks_->onConfigUpdate(decoded_resources.refvec_, "").ok()),
+      EnvoyException,
+      "Invalid host configuration: hosts cannot specify network namespaces with their address");
+  ASSERT_EQ(1, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  EXPECT_EQ(host, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0]);
+}
+
 // Verify that host weight changes cause a full rebuild.
 TEST_F(EdsTest, DualStackEndpoint) {
   envoy::config::endpoint::v3::ClusterLoadAssignment cluster_load_assignment;
@@ -648,6 +928,34 @@ TEST_F(EdsTest, EndpointMetadata) {
                                             Config::MetadataFilters::get().ENVOY_LB, "version")
                 .string_value(),
             "v3");
+}
+
+// Validate that onConfigUpdate() keeps the endpoint metadata when only the serialization of its Any
+// payload changes.
+TEST_F(EdsTest, EndpointMetadataWithReserializedAnyIsKept) {
+  envoy::config::endpoint::v3::ClusterLoadAssignment cluster_load_assignment;
+  cluster_load_assignment.set_cluster_name("fare");
+  auto* endpoint = cluster_load_assignment.add_endpoints()->add_lb_endpoints();
+  endpoint->mutable_endpoint()->mutable_address()->mutable_socket_address()->set_address("1.2.3.4");
+  endpoint->mutable_endpoint()->mutable_address()->mutable_socket_address()->set_port_value(80);
+  // The same struct with its two fields serialized in two orders.
+  Protobuf::Any& any =
+      (*endpoint->mutable_metadata()->mutable_typed_filter_metadata())["custom_namespace"];
+  any.set_type_url("type.googleapis.com/google.protobuf.Struct");
+  any.set_value(Base64::decode("CgsKA2NkZRIEGgJpagoLCgJhYhIFGgNmZ2g="));
+
+  initialize();
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+  EXPECT_EQ(0UL,
+            stats_.findCounterByString("cluster.name.update_no_rebuild").value().get().value());
+  const MetadataConstSharedPtr metadata =
+      cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0]->metadata();
+
+  any.set_value(Base64::decode("CgsKAmFiEgUaA2ZnaAoLCgNjZGUSBBoCaWo="));
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+  EXPECT_EQ(1UL,
+            stats_.findCounterByString("cluster.name.update_no_rebuild").value().get().value());
+  EXPECT_EQ(metadata, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0]->metadata());
 }
 
 // Test verifies that updating metadata updates
@@ -1592,6 +1900,31 @@ TEST_F(EdsGracefulHostRemovalTest, ImpliesIgnoreHealthOnHostRemovalAndWarmHosts)
   EXPECT_FALSE(cluster_->info()->gracefulHostRemoval());
   EXPECT_FALSE(cluster_->info()->drainConnectionsOnHostRemoval());
   EXPECT_FALSE(cluster_->info()->warmHosts());
+
+  const auto conflicting_cluster = parseClusterFromV3Yaml(R"EOF(
+      name: name
+      connect_timeout: 0.25s
+      type: EDS
+      lb_policy: ROUND_ROBIN
+      common_lb_config:
+        close_connections_on_host_set_change: true
+      eds_cluster_config:
+        service_name: fare
+        graceful_host_removal: true
+        eds_config:
+          api_config_source:
+            api_type: REST
+            cluster_names:
+            - eds
+            refresh_delay: 1s
+  )EOF");
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                             true);
+  const auto cluster_or_error = EdsClusterImpl::create(conflicting_cluster, factory_context);
+  EXPECT_FALSE(cluster_or_error.ok());
+  EXPECT_EQ(absl::StatusCode::kInvalidArgument, cluster_or_error.status().code());
+  EXPECT_EQ("graceful_host_removal cannot be combined with close_connections_on_host_set_change",
+            cluster_or_error.status().message());
 }
 
 // Validate that when healthy endpoints are replaced by new endpoints awaiting their initial active
@@ -1606,38 +1939,42 @@ TEST_F(EdsGracefulHostRemovalTest, RemovedHostsRetainedUntilNewHostIsHealthy) {
   EXPECT_TRUE(initialized_);
   EXPECT_EQ(2UL, hostSet(0).healthyHosts().size());
 
-  // Replace both endpoints with a new endpoint, which is excluded until its initial active health
-  // check completes.
+  // Replace both endpoints with two new endpoints, which are excluded until their initial active
+  // health check completes.
   cluster_load_assignment_.clear_endpoints();
   addEndpoint(82);
+  addEndpoint(83);
   updateEndpoints();
-  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:82", "1.2.3.4:80", "1.2.3.4:81"));
+  EXPECT_THAT(hostAddresses(0),
+              testing::ElementsAre("1.2.3.4:82", "1.2.3.4:83", "1.2.3.4:80", "1.2.3.4:81"));
   EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81"));
   const HostSharedPtr new_host = findHost("1.2.3.4:82");
   EXPECT_TRUE(new_host->healthFlagGet(Host::HealthFlag::PENDING_ACTIVE_HC));
   EXPECT_EQ(2UL, hostSet(0).healthyHosts().size());
-  ASSERT_EQ(1UL, hostSet(0).excludedHosts().size());
+  ASSERT_EQ(2UL, hostSet(0).excludedHosts().size());
   EXPECT_EQ(new_host, hostSet(0).excludedHosts()[0]);
 
-  // A subsequent update while the new host is warming up keeps the removed hosts retained.
+  // A subsequent update while the new hosts are warming up keeps the removed hosts retained.
   updateEndpoints();
-  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:82", "1.2.3.4:80", "1.2.3.4:81"));
+  EXPECT_THAT(hostAddresses(0),
+              testing::ElementsAre("1.2.3.4:82", "1.2.3.4:83", "1.2.3.4:80", "1.2.3.4:81"));
   EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81"));
   EXPECT_EQ(new_host, hostSet(0).hosts()[0]);
 
-  // Once the new host passes its initial active health check, it is healthy right away, and the
-  // retained hosts are removed on the next event loop iteration.
+  // Once 82 passes its initial active health check (1/2 = 50% >= 50%), it is healthy right away,
+  // and the retained hosts are removed on the next event loop iteration.
   Event::MockTimer* timer = expectGracefulHostRemovalTimer();
   passActiveHealthCheck(new_host);
   EXPECT_TRUE(timer->enabled());
-  EXPECT_EQ(3UL, hostSet(0).hosts().size());
+  EXPECT_EQ(4UL, hostSet(0).hosts().size());
   EXPECT_EQ(3UL, hostSet(0).healthyHosts().size());
 
   timer->invokeCallback();
-  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:82"));
+  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:82", "1.2.3.4:83"));
   EXPECT_EQ(1UL, hostSet(0).healthyHosts().size());
+  EXPECT_EQ(1UL, hostSet(0).excludedHosts().size());
   ASSERT_EQ(1UL, hostSet(0).hostsPerLocality().get().size());
-  EXPECT_EQ(1UL, hostSet(0).hostsPerLocality().get()[0].size());
+  EXPECT_EQ(2UL, hostSet(0).hostsPerLocality().get()[0].size());
 }
 
 // Validate that when replacing multiple endpoints, removed hosts remain retained until the healthy
@@ -1741,20 +2078,21 @@ TEST_F(EdsGracefulHostRemovalTest, RetainedHostFailingActiveHealthCheckRemoved) 
 
   cluster_load_assignment_.clear_endpoints();
   addEndpoint(82);
+  addEndpoint(83);
   updateEndpoints();
   EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81"));
 
-  // 80 fails active health checking while 82 is warming up: it is excluded from the healthy hosts
-  // right away, and removed on the next event loop iteration.
+  // 80 fails active health checking while 82 and 83 are warming up: it is excluded from the
+  // healthy hosts right away, and removed on the next event loop iteration.
   Event::MockTimer* timer = expectGracefulHostRemovalTimer();
   const HostSharedPtr host_80 = findHost("1.2.3.4:80");
   host_80->healthFlagSet(Host::HealthFlag::FAILED_ACTIVE_HC);
   health_checker_->runCallbacks(host_80, HealthTransition::Changed, HealthState::Unhealthy);
-  EXPECT_EQ(3UL, hostSet(0).hosts().size());
+  EXPECT_EQ(4UL, hostSet(0).hosts().size());
   EXPECT_EQ(1UL, hostSet(0).healthyHosts().size());
 
   timer->invokeCallback();
-  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:82", "1.2.3.4:81"));
+  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:82", "1.2.3.4:83", "1.2.3.4:81"));
   EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:81"));
 }
 
@@ -1773,23 +2111,26 @@ TEST_F(EdsGracefulHostRemovalTest, RetainedHostBecomingDegradedRemoved) {
 
   cluster_load_assignment_.clear_endpoints();
   addEndpoint(83);
+  addEndpoint(84);
+  addEndpoint(85);
   updateEndpoints();
   EXPECT_THAT(retainedHostAddresses(0),
               testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81", "1.2.3.4:82"));
 
-  // 80 becomes degraded via active health checking while 83 is warming up: it moves out of
+  // 80 becomes degraded via active health checking while 83..85 are warming up: it moves out of
   // healthyHosts() immediately and is removed on the next event loop iteration.
   Event::MockTimer* timer = expectGracefulHostRemovalTimer();
   const HostSharedPtr host_80 = findHost("1.2.3.4:80");
   host_80->healthFlagSet(Host::HealthFlag::DEGRADED_ACTIVE_HC);
   health_checker_->runCallbacks(host_80, HealthTransition::Changed, HealthState::Healthy);
-  EXPECT_EQ(4UL, hostSet(0).hosts().size());
+  EXPECT_EQ(6UL, hostSet(0).hosts().size());
   EXPECT_EQ(2UL, hostSet(0).healthyHosts().size());
   EXPECT_EQ(1UL, hostSet(0).degradedHosts().size());
   EXPECT_TRUE(timer->enabled());
 
   timer->invokeCallback();
-  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:83", "1.2.3.4:81", "1.2.3.4:82"));
+  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:83", "1.2.3.4:84", "1.2.3.4:85",
+                                                     "1.2.3.4:81", "1.2.3.4:82"));
   EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:81", "1.2.3.4:82"));
   EXPECT_TRUE(hostSet(0).degradedHosts().empty());
 
@@ -1797,13 +2138,14 @@ TEST_F(EdsGracefulHostRemovalTest, RetainedHostBecomingDegradedRemoved) {
   const HostSharedPtr host_81 = findHost("1.2.3.4:81");
   host_81->healthFlagSet(Host::HealthFlag::DEGRADED_OUTLIER_DETECTION);
   outlier_detector->runCallbacks(host_81);
-  EXPECT_EQ(3UL, hostSet(0).hosts().size());
+  EXPECT_EQ(5UL, hostSet(0).hosts().size());
   EXPECT_EQ(1UL, hostSet(0).healthyHosts().size());
   EXPECT_EQ(1UL, hostSet(0).degradedHosts().size());
   EXPECT_TRUE(timer->enabled());
 
   timer->invokeCallback();
-  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:83", "1.2.3.4:82"));
+  EXPECT_THAT(hostAddresses(0),
+              testing::ElementsAre("1.2.3.4:83", "1.2.3.4:84", "1.2.3.4:85", "1.2.3.4:82"));
   EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:82"));
   EXPECT_TRUE(hostSet(0).degradedHosts().empty());
 }
@@ -2107,18 +2449,16 @@ TEST_F(EdsGracefulHostRemovalTest, DegradedAdvertisedHostsDoNotCountTowardHealth
   passActiveHealthCheck(findHost("1.2.3.4:84"));
 
   // Also validate cross-priority evaluation: empty priority 0 while priority 1 has 1 degraded host
-  // (91) and 1 warming healthy host (92). Because priority 1 has 0/2 < 50% strictly healthy hosts,
-  // priority 0 retains 82..84 until 92 becomes healthy.
+  // (91) and 1 warming healthy host (92). Because priority 1 has 0/2 < 50% strictly healthy hosts
+  // (cluster warming deficit 2), priority 0 retains 82 and 83 until 92 becomes healthy.
   cluster_load_assignment_.clear_endpoints();
   addEndpoint(91, 1, 0, "", 0, "", envoy::config::core::v3::DEGRADED);
   addEndpoint(92, 1);
   updateEndpoints();
-  EXPECT_THAT(retainedHostAddresses(0),
-              testing::ElementsAre("1.2.3.4:82", "1.2.3.4:83", "1.2.3.4:84"));
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:82", "1.2.3.4:83"));
 
   passActiveHealthCheck(findHost("1.2.3.4:91"));
-  EXPECT_THAT(retainedHostAddresses(0),
-              testing::ElementsAre("1.2.3.4:82", "1.2.3.4:83", "1.2.3.4:84"));
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:82", "1.2.3.4:83"));
 
   passActiveHealthCheck(findHost("1.2.3.4:92"));
   EXPECT_TRUE(timer->enabled());
@@ -2218,10 +2558,10 @@ TEST_F(EdsGracefulHostRemovalTest, RetainedHostsRemovedWhenUpdateMarksHostHealth
 }
 
 // Validate that in a multi-priority fallback cluster, rotating endpoints in priority 0 retains
-// priority 0's removed hosts during warmup until priority 0 reaches the healthy panic threshold
+// priority 0's removed hosts during warm-up until priority 0 reaches the healthy panic threshold
 // even when priority 1 has a healthy fallback host (rather than spilling traffic to priority 1),
-// and rotating priority 1's fallback endpoint retains priority 1's previous host during warmup even
-// when priority 0 is healthy.
+// and rotating priority 1's fallback endpoint retains priority 1's previous host during warm-up
+// even when priority 0 is healthy.
 TEST_F(EdsGracefulHostRemovalTest, MultiPriorityFallbackRetainsPerPriorityIndependently) {
   initializeCluster();
   addEndpoint(80, 0);
@@ -2610,24 +2950,26 @@ TEST_F(EdsGracefulHostRemovalTest, LocalityWeightFromConfigurationForLocalitiesW
   updateEndpoints();
   passActiveHealthCheckForAllHosts();
 
-  // Replace 80 with 81 in locality a, which loses its weight, and replace 90 with 91 in locality b
-  // with a new weight of 50. While 80 and 90 are retained, locality a preserves its previous
-  // non-zero weight 100 and locality b uses its updated non-zero weight 50.
+  // Replace 80 with 81 in locality a, which loses its weight, and replace 90 with warming 91 and
+  // 92 in locality b (routable warming deficit 2) with a new weight of 50. While 80 and 90 are
+  // retained, locality a preserves its previous non-zero weight 100 and locality b uses its
+  // updated non-zero weight 50.
   cluster_load_assignment_.clear_endpoints();
   addEndpoint(81, 0, 0, "a");
   addEndpoint(91, 0, 0, "b", 50);
+  addEndpoint(92, 0, 0, "b", 50);
   updateEndpoints();
-  EXPECT_EQ(4UL, hostSet(0).hosts().size());
+  EXPECT_EQ(5UL, hostSet(0).hosts().size());
   ASSERT_EQ(2UL, hostSet(0).hostsPerLocality().get().size());
   ASSERT_NE(nullptr, hostSet(0).localityWeights());
   EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(100, 50));
 
-  // Once 91 in routable locality b passes active health checking, retained hosts 80 and 90 are
-  // removed and locality a's configured weight of 0 takes effect.
+  // Once 91 in routable locality b passes active health checking (1/2 = 50% >= 50%), retained
+  // hosts 80 and 90 are removed and locality a's configured weight of 0 takes effect.
   Event::MockTimer* timer = expectGracefulHostRemovalTimer();
   passActiveHealthCheck(findHost("1.2.3.4:91"));
   timer->invokeCallback();
-  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:81", "1.2.3.4:91"));
+  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:81", "1.2.3.4:91", "1.2.3.4:92"));
   EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(0, 50));
 }
 
@@ -2661,9 +3003,12 @@ TEST_F(EdsGracefulHostRemovalTest, HostsOfPriorityRemovedFromConfigurationRetain
   updateEndpoints();
   passActiveHealthCheckForAllHosts();
 
-  // Replace 80 with 81 in priority 0, and remove priority 1 from the configuration.
+  // Replace 80 with warming 81 and 82 in priority 0 (warming deficit 2), and remove priority 1
+  // from the configuration: priority 0 retains 80 and priority 1 retains 90 along with its
+  // locality weight using the remaining cluster-wide warming deficit.
   cluster_load_assignment_.clear_endpoints();
   addEndpoint(81, 0, 0, "a", 80);
+  addEndpoint(82, 0, 0, "a", 80);
   updateEndpoints();
   ASSERT_EQ(2UL, cluster_->prioritySet().hostSetsPerPriority().size());
   EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
@@ -2675,7 +3020,7 @@ TEST_F(EdsGracefulHostRemovalTest, HostsOfPriorityRemovedFromConfigurationRetain
   Event::MockTimer* timer = expectGracefulHostRemovalTimer();
   passActiveHealthCheck(findHost("1.2.3.4:81"));
   timer->invokeCallback();
-  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:81"));
+  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:81", "1.2.3.4:82"));
   EXPECT_TRUE(hostSet(1).hosts().empty());
 }
 
@@ -2689,12 +3034,14 @@ TEST_F(EdsGracefulHostRemovalTest, ZeroWeightEmptyLocalitiesKeepTheirWeights) {
   updateEndpoints();
   passActiveHealthCheckForAllHosts();
 
-  // List localities a and b without any host and with a weight of 0, and replace 90 with 91 in
-  // locality c.
+  // List localities a and b without any host and with a weight of 0, and replace 90 with warming
+  // 91..93 in locality c (routable warming deficit 3).
   cluster_load_assignment_.clear_endpoints();
   addLocalityWithoutEndpoints("a", 0);
   addLocalityWithoutEndpoints("b", 0);
   addEndpoint(91, 0, 0, "c", 10);
+  addEndpoint(92, 0, 0, "c", 10);
+  addEndpoint(93, 0, 0, "c", 10);
   updateEndpoints();
   EXPECT_THAT(retainedHostAddresses(0),
               testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81", "1.2.3.4:90"));
@@ -2805,7 +3152,7 @@ TEST_F(EdsGracefulHostRemovalTest,
 // Validate that when merging a retained locality's weight with a newly configured locality's weight
 // would exceed UINT32_MAX, the effective weights are scaled within UINT32_MAX (avoiding
 // IS_ENVOY_BUG in ThreadAwareLoadBalancerBase::normalizeLocalityWeights), repeated updates do not
-// decay weights, and the exact configured weight is restored once warmup completes.
+// decay weights, and the exact configured weight is restored once warm-up completes.
 TEST_F(EdsGracefulHostRemovalTest, CombinedLocalityWeightsExceedingUint32MaxScaledDuringWarmup) {
   resetRingHashClusterLocalityWeighted();
   ThreadAwareLoadBalancerPtr thread_aware_lb = createThreadAwareLoadBalancer();
@@ -2826,7 +3173,7 @@ TEST_F(EdsGracefulHostRemovalTest, CombinedLocalityWeightsExceedingUint32MaxScal
   LoadBalancerPtr lb = thread_aware_lb->factory()->create({cluster_->prioritySet(), nullptr});
   EXPECT_EQ(host_80, lb->chooseHost(nullptr).host);
 
-  // A repeated update during warmup preserves the same scaled weights without cumulative decay.
+  // A repeated update during warm-up preserves the same scaled weights without cumulative decay.
   updateEndpoints();
   EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(2147483647U, 2147483647U));
 
@@ -2852,9 +3199,11 @@ TEST_F(EdsGracefulHostRemovalTest, LocalLocalityPreservedWhenPruningEmptyNonLoca
   passActiveHealthCheckForAllHosts();
   EXPECT_TRUE(hostSet(0).hostsPerLocality().hasLocalLocality());
 
-  // Replace 80 in local zone us-east-1a with warming 81 and remove non-local zone us-east-1b.
+  // Replace 80 in local zone us-east-1a with warming 81 and 82, and remove non-local zone
+  // us-east-1b.
   cluster_load_assignment_.clear_endpoints();
   addEndpointInZone(81, "us-east-1a");
+  addEndpointInZone(82, "us-east-1a");
   updateEndpoints();
   EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80", "1.2.3.4:90"));
   ASSERT_EQ(2UL, hostSet(0).hostsPerLocality().get().size());
@@ -2863,7 +3212,7 @@ TEST_F(EdsGracefulHostRemovalTest, LocalLocalityPreservedWhenPruningEmptyNonLoca
   Event::MockTimer* timer = expectGracefulHostRemovalTimer();
   passActiveHealthCheck(findHost("1.2.3.4:81"));
   timer->invokeCallback();
-  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:81"));
+  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:81", "1.2.3.4:82"));
   ASSERT_EQ(1UL, hostSet(0).hostsPerLocality().get().size());
   EXPECT_EQ("us-east-1a", hostSet(0).hostsPerLocality().get()[0][0]->locality().zone());
   EXPECT_TRUE(hostSet(0).hostsPerLocality().hasLocalLocality());
@@ -3338,6 +3687,65 @@ TEST_F(EdsGracefulHostRemovalTest, CrossPriorityRetentionUsesHealthyPanicThresho
   EXPECT_EQ(2UL, hostSet(1).healthyHosts().size());
 }
 
+// Validate that cross-priority retention is bounded by the remaining cluster-wide warming deficit,
+// preferring own-warming priorities first, then freshly removed healthy hosts over previously
+// retained hosts in priority order.
+TEST_F(EdsGracefulHostRemovalTest, CrossPriorityRetentionCappedByClusterWarmingDeficit) {
+  initializeCluster();
+  addEndpoint(80, 0);
+  addEndpoint(81, 0);
+  addEndpoint(90, 1);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Replace priority 0 with a single warming host (82, deficit 1) and remove priority 1: priority
+  // 0 consumes the single cluster deficit to retain 80, dropping 81 and priority 1's 90.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(82, 0);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  EXPECT_TRUE(hostSet(1).hosts().empty());
+
+  // Complete warming, restore 80, 81 in priority 0 and 90 in priority 1.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(80, 0);
+  addEndpoint(81, 0);
+  addEndpoint(90, 1);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Shift to priority 2 with 2 warming hosts (100, 101; deficit 2): freshly removed hosts are
+  // retained in priority order (80, 81 from priority 0), dropping 90 from priority 1.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(100, 2);
+  addEndpoint(101, 2);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81"));
+  EXPECT_TRUE(hostSet(1).hosts().empty());
+  EXPECT_THAT(hostAddresses(2), testing::ElementsAre("1.2.3.4:100", "1.2.3.4:101"));
+
+  // Add a 3rd warming host in priority 2 and let 100 pass HC below the 50% panic threshold
+  // (1/3 = 33% < 50%), then churn to priority 3 with 2 warming hosts (110, 111; deficit 2):
+  // freshly removed 100 in priority 2 is preferred over previously retained hosts in priority 0,
+  // keeping 100 (P2) and 80 (P0) while evicting 81 (P0).
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(100, 2);
+  addEndpoint(101, 2);
+  addEndpoint(102, 2);
+  updateEndpoints();
+  passActiveHealthCheck(findHost("1.2.3.4:100"));
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81"));
+
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(110, 3);
+  addEndpoint(111, 3);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  EXPECT_TRUE(hostSet(1).hosts().empty());
+  EXPECT_THAT(retainedHostAddresses(2), testing::ElementsAre("1.2.3.4:100"));
+  EXPECT_THAT(hostAddresses(3), testing::ElementsAre("1.2.3.4:110", "1.2.3.4:111"));
+}
+
 // Validate that if a reload was deferred during an active batch update, a subsequent single-host
 // health transition reloads all priorities rather than taking the single-priority fast path.
 TEST_F(EdsGracefulHostRemovalTest,
@@ -3380,6 +3788,349 @@ TEST_F(EdsGracefulHostRemovalTest, MaxHostWeightDefaultsToOneWhenAllHostsRemoved
   cluster_load_assignment_.clear_endpoints();
   updateEndpoints();
   EXPECT_EQ(1UL, cluster_->info()->endpointStats().max_host_weight_.value());
+}
+
+// Validate that retained hosts per priority are capped under repeated EDS churn when fewer than
+// healthy_panic_threshold endpoints pass active health checking before the next push replaces them,
+// and that freshly removed healthy hosts are preferred over previously retained hosts.
+TEST_F(EdsGracefulHostRemovalTest, RetainedHostsCappedUnderEdsChurn) {
+  initializeCluster();
+  for (uint32_t port = 80; port <= 83; ++port) {
+    addEndpoint(port);
+  }
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Batch 1 replaces 80..83 with 84..87 (4 eligible, 0 healthy -> cap 4). All 4 are retained.
+  cluster_load_assignment_.clear_endpoints();
+  for (uint32_t port = 84; port <= 87; ++port) {
+    addEndpoint(port);
+  }
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0),
+              testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81", "1.2.3.4:82", "1.2.3.4:83"));
+
+  // Only 84 passes HC (1/4 = 25% < 50%), then Batch 2 replaces 84..87 with 88..91 before the rest
+  // warm up. Cap remains 4; freshly removed healthy 84 is preferred over older retained hosts,
+  // evicting 83 alongside un-healthy 85..87.
+  passActiveHealthCheck(findHost("1.2.3.4:84"));
+  std::vector<std::string> removed_addresses;
+  auto member_cb = cluster_->prioritySet().addMemberUpdateCb(
+      [&](const HostVector&, const HostVector& hosts_removed) {
+        removed_addresses.clear();
+        for (const HostSharedPtr& host : hosts_removed) {
+          removed_addresses.push_back(host->address()->asString());
+        }
+        return absl::OkStatus();
+      });
+  cluster_load_assignment_.clear_endpoints();
+  for (uint32_t port = 88; port <= 91; ++port) {
+    addEndpoint(port);
+  }
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0),
+              testing::ElementsAre("1.2.3.4:84", "1.2.3.4:80", "1.2.3.4:81", "1.2.3.4:82"));
+  EXPECT_THAT(removed_addresses, testing::UnorderedElementsAre("1.2.3.4:85", "1.2.3.4:86",
+                                                               "1.2.3.4:87", "1.2.3.4:83"));
+  EXPECT_EQ(8UL, hostSet(0).hosts().size());
+
+  // Another churn round: 88 passes HC (1/4 < 50%), Batch 3 replaces 88..91 with 92..95.
+  // Retained hosts remain capped at 4 (88, 84, 80, 81), evicting 82.
+  passActiveHealthCheck(findHost("1.2.3.4:88"));
+  cluster_load_assignment_.clear_endpoints();
+  for (uint32_t port = 92; port <= 95; ++port) {
+    addEndpoint(port);
+  }
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0),
+              testing::ElementsAre("1.2.3.4:88", "1.2.3.4:84", "1.2.3.4:80", "1.2.3.4:81"));
+  EXPECT_THAT(removed_addresses, testing::UnorderedElementsAre("1.2.3.4:89", "1.2.3.4:90",
+                                                               "1.2.3.4:91", "1.2.3.4:82"));
+  EXPECT_EQ(8UL, hostSet(0).hosts().size());
+}
+
+// Validate that the retention cap accounts for already-healthy endpoints in the updated priority
+// configuration (eligible_hosts - healthy_hosts), so total healthy hosts never exceed
+// eligible_hosts.
+TEST_F(EdsGracefulHostRemovalTest, RetainedHostsCappedWithPartiallyHealthyConfiguredEndpoints) {
+  resetClusterWithHealthyPanicThreshold(75.0);
+  initializeCluster();
+  for (uint32_t port = 80; port <= 85; ++port) {
+    addEndpoint(port);
+  }
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Keep 80 and 81 healthy, replace 82..85 with warming 86..87 (4 eligible, 2 healthy -> 50% <
+  // 75%, max_retained_hosts = 4 - 2 = 2). Only 82 and 83 are retained; 84 and 85 are dropped.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(80);
+  addEndpoint(81);
+  addEndpoint(86);
+  addEndpoint(87);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:82", "1.2.3.4:83"));
+  EXPECT_EQ(4UL, hostSet(0).healthyHosts().size());
+  EXPECT_EQ(6UL, hostSet(0).hosts().size());
+}
+
+// Validate that when scaling down a priority to fewer warming endpoints, retained hosts are capped
+// at the new priority's eligible advertised size.
+TEST_F(EdsGracefulHostRemovalTest, RetainedHostsCappedOnScaleDown) {
+  initializeCluster();
+  for (uint32_t port = 80; port <= 83; ++port) {
+    addEndpoint(port);
+  }
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(84);
+  addEndpoint(85);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81"));
+  EXPECT_EQ(2UL, hostSet(0).healthyHosts().size());
+  EXPECT_EQ(4UL, hostSet(0).hosts().size());
+}
+
+// Validate that when an entire locality is removed from EDS and its hosts are retained with
+// PENDING_DYNAMIC_REMOVAL, the removed locality's weight is preserved until its retained hosts are
+// dropped, and then cleaned up cleanly.
+TEST_F(EdsGracefulHostRemovalTest, RetainedLocalityWeightPreservedUntilRetainedHostRemoved) {
+  initializeCluster();
+  addEndpoint(80, 0, 0, "loc_a", 70);
+  addEndpoint(81, 0, 0, "loc_b", 30);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Remove loc_a completely from EDS and replace 81 in loc_b with warming 82 and 83.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(82, 0, 0, "loc_b", 30);
+  addEndpoint(83, 0, 0, "loc_b", 30);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81"));
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(70, 30));
+
+  // Once 82 passes HC (1/2 = 50%), 80 and 81 are dropped and loc_a is pruned along with its
+  // weight.
+  Event::MockTimer* timer = expectGracefulHostRemovalTimer();
+  passActiveHealthCheck(findHost("1.2.3.4:82"));
+  timer->invokeCallback();
+  EXPECT_THAT(retainedHostAddresses(0), testing::IsEmpty());
+  ASSERT_EQ(1UL, hostSet(0).hostsPerLocality().get().size());
+  EXPECT_EQ("loc_b", hostSet(0).hostsPerLocality().get()[0][0]->locality().region());
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(30));
+
+  // A subsequent identical update does not rebuild the cluster (verifying locality_weights_map_ was
+  // also pruned of loc_a).
+  const uint64_t update_no_rebuild = updateNoRebuildCount();
+  updateEndpoints();
+  EXPECT_EQ(update_no_rebuild + 1, updateNoRebuildCount());
+}
+
+// Validate that when a locality remains present in EDS during an endpoint rotation but
+// intentionally omits load_balancing_weight, its previous weight is preserved while its retained
+// host is kept during warm-up and cleanly reverts to 0 (with no leak or subsequent rebuild) once
+// retained hosts are dropped.
+TEST_F(EdsGracefulHostRemovalTest, OmittedLocalityWeightRevertedToZeroAfterRetainedHostsRemoved) {
+  initializeCluster();
+  addEndpoint(80, 0, 0, "loc_a", 70);
+  addEndpoint(81, 0, 0, "loc_b", 30);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Keep loc_a in the assignment with a new warming endpoint 82 while omitting its
+  // load_balancing_weight (meaning weight 0), and rotate loc_b to warming endpoints 83 and 84
+  // (routable warming deficit 2). Both 80 and 81 are retained and loc_a preserves weight 70 while
+  // 80 is retained.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(82, 0, 0, "loc_a", 0);
+  addEndpoint(83, 0, 0, "loc_b", 30);
+  addEndpoint(84, 0, 0, "loc_b", 30);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81"));
+  ASSERT_EQ(2UL, hostSet(0).hostsPerLocality().get().size());
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+  for (size_t i = 0; i < hostSet(0).hostsPerLocality().get().size(); ++i) {
+    const std::string& region = hostSet(0).hostsPerLocality().get()[i][0]->locality().region();
+    if (region == "loc_a") {
+      EXPECT_EQ(70U, (*hostSet(0).localityWeights())[i]);
+    } else {
+      EXPECT_EQ("loc_b", region);
+      EXPECT_EQ(30U, (*hostSet(0).localityWeights())[i]);
+    }
+  }
+
+  // Once 83 passes HC (1/2 = 50% of routable loc_b), 80 and 81 are dropped while loc_a still has
+  // endpoint 82. Verify loc_a cleanly reverts to weight 0 (no leaked stale weight 70).
+  Event::MockTimer* timer = expectGracefulHostRemovalTimer();
+  passActiveHealthCheck(findHost("1.2.3.4:83"));
+  timer->invokeCallback();
+  EXPECT_THAT(retainedHostAddresses(0), testing::IsEmpty());
+  ASSERT_EQ(2UL, hostSet(0).hostsPerLocality().get().size());
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+  for (size_t i = 0; i < hostSet(0).hostsPerLocality().get().size(); ++i) {
+    const std::string& region = hostSet(0).hostsPerLocality().get()[i][0]->locality().region();
+    if (region == "loc_a") {
+      EXPECT_EQ(0U, (*hostSet(0).localityWeights())[i]);
+    } else {
+      EXPECT_EQ("loc_b", region);
+      EXPECT_EQ(30U, (*hostSet(0).localityWeights())[i]);
+    }
+  }
+
+  // A subsequent identical update does not rebuild the cluster.
+  const uint64_t update_no_rebuild = updateNoRebuildCount();
+  updateEndpoints();
+  EXPECT_EQ(update_no_rebuild + 1, updateNoRebuildCount());
+}
+
+// Validate that when preserving weights of absent retained localities pushes the combined locality
+// weight sum above UINT32_MAX, weights are scaled proportionally into <= UINT32_MAX.
+TEST_F(EdsGracefulHostRemovalTest, RetainedLocalityWeightsScaledWhenSumExceedsUint32Max) {
+  initializeCluster();
+  addEndpoint(80, 0, 0, "loc_a", 3000000000U);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Replace loc_a (weight 3e9) with loc_b (weight 3e9) and loc_c (weight 1e9). The incoming
+  // assignment sums to 4e9 <= UINT32_MAX, while the combined sum with retained loc_a is 7e9.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(81, 0, 0, "loc_b", 3000000000U);
+  addEndpoint(82, 0, 0, "loc_c", 1000000000U);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  ASSERT_EQ(3UL, hostSet(0).hostsPerLocality().get().size());
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+
+  uint64_t total_weight = 0;
+  uint32_t loc_a_weight = 0;
+  uint32_t loc_b_weight = 0;
+  uint32_t loc_c_weight = 0;
+  for (size_t i = 0; i < hostSet(0).hostsPerLocality().get().size(); ++i) {
+    const std::string& region = hostSet(0).hostsPerLocality().get()[i][0]->locality().region();
+    const uint32_t weight = (*hostSet(0).localityWeights())[i];
+    EXPECT_GE(weight, 1U);
+    total_weight += weight;
+    if (region == "loc_a") {
+      loc_a_weight = weight;
+    } else if (region == "loc_b") {
+      loc_b_weight = weight;
+    } else {
+      EXPECT_EQ("loc_c", region);
+      loc_c_weight = weight;
+    }
+  }
+  EXPECT_LE(total_weight, std::numeric_limits<uint32_t>::max());
+  EXPECT_EQ(loc_a_weight, loc_b_weight);
+  EXPECT_GT(loc_b_weight, loc_c_weight);
+
+  // Once 81 passes HC (1/2 = 50%), 80 is dropped, loc_a is pruned, and surviving localities
+  // restore their exact unscaled configured weights.
+  Event::MockTimer* timer = expectGracefulHostRemovalTimer();
+  passActiveHealthCheck(findHost("1.2.3.4:81"));
+  timer->invokeCallback();
+  EXPECT_THAT(retainedHostAddresses(0), testing::IsEmpty());
+  ASSERT_EQ(2UL, hostSet(0).hostsPerLocality().get().size());
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+  for (size_t i = 0; i < hostSet(0).hostsPerLocality().get().size(); ++i) {
+    const std::string& region = hostSet(0).hostsPerLocality().get()[i][0]->locality().region();
+    if (region == "loc_b") {
+      EXPECT_EQ(3000000000U, (*hostSet(0).localityWeights())[i]);
+    } else {
+      EXPECT_EQ("loc_c", region);
+      EXPECT_EQ(1000000000U, (*hostSet(0).localityWeights())[i]);
+    }
+  }
+
+  // A subsequent identical update does not rebuild the cluster.
+  const uint64_t update_no_rebuild = updateNoRebuildCount();
+  updateEndpoints();
+  EXPECT_EQ(update_no_rebuild + 1, updateNoRebuildCount());
+}
+
+// Validate that when one retained high-weight locality drops while another retained locality still
+// pushes the unscaled sum over UINT32_MAX, surviving localities are re-scaled cleanly and then
+// restored to their exact unscaled configured weights once all retained hosts are dropped.
+TEST_F(EdsGracefulHostRemovalTest, RetainedLocalityWeightsRescaledOnPartialDropThenRestored) {
+  initializeCluster();
+  addEndpoint(80, 0, 0, "loc_a", 2000000000U);
+  addEndpoint(81, 0, 0, "loc_b", 2000000000U);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Replace loc_a and loc_b with two warming hosts in loc_c (weight 3e9). Combined unscaled sum is
+  // 2e9 + 2e9 + 3e9 = 7e9 > UINT32_MAX.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(82, 0, 0, "loc_c", 3000000000U);
+  addEndpoint(83, 0, 0, "loc_c", 3000000000U);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81"));
+  ASSERT_EQ(3UL, hostSet(0).hostsPerLocality().get().size());
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+
+  uint32_t initial_loc_b_weight = 0;
+  uint32_t initial_loc_c_weight = 0;
+  uint64_t total_weight = 0;
+  for (size_t i = 0; i < hostSet(0).hostsPerLocality().get().size(); ++i) {
+    const std::string& region = hostSet(0).hostsPerLocality().get()[i][0]->locality().region();
+    const uint32_t weight = (*hostSet(0).localityWeights())[i];
+    total_weight += weight;
+    if (region == "loc_b") {
+      initial_loc_b_weight = weight;
+    } else if (region == "loc_c") {
+      initial_loc_c_weight = weight;
+    }
+  }
+  EXPECT_LE(total_weight, std::numeric_limits<uint32_t>::max());
+  EXPECT_GT(initial_loc_c_weight, initial_loc_b_weight);
+
+  // Retained host 80 in loc_a fails active HC and drops while 81 in loc_b stays retained.
+  // Remaining unscaled sum is 2e9 + 3e9 = 5e9 > UINT32_MAX, so loc_b and loc_c re-scale upward
+  // while staying <= UINT32_MAX.
+  Event::MockTimer* timer = expectGracefulHostRemovalTimer();
+  const HostSharedPtr retained_80 = findHost("1.2.3.4:80");
+  retained_80->healthFlagSet(Host::HealthFlag::FAILED_ACTIVE_HC);
+  health_checker_->runCallbacks(retained_80, HealthTransition::Changed, HealthState::Unhealthy);
+  timer->invokeCallback();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:81"));
+  ASSERT_EQ(2UL, hostSet(0).hostsPerLocality().get().size());
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+
+  uint32_t rescaled_loc_b_weight = 0;
+  uint32_t rescaled_loc_c_weight = 0;
+  total_weight = 0;
+  for (size_t i = 0; i < hostSet(0).hostsPerLocality().get().size(); ++i) {
+    const std::string& region = hostSet(0).hostsPerLocality().get()[i][0]->locality().region();
+    const uint32_t weight = (*hostSet(0).localityWeights())[i];
+    total_weight += weight;
+    if (region == "loc_b") {
+      rescaled_loc_b_weight = weight;
+    } else {
+      EXPECT_EQ("loc_c", region);
+      rescaled_loc_c_weight = weight;
+    }
+  }
+  EXPECT_LE(total_weight, std::numeric_limits<uint32_t>::max());
+  EXPECT_GT(rescaled_loc_b_weight, initial_loc_b_weight);
+  EXPECT_GT(rescaled_loc_c_weight, initial_loc_c_weight);
+  EXPECT_GT(rescaled_loc_c_weight, rescaled_loc_b_weight);
+
+  // Once 82 passes HC (1/2 = 50%), 81 drops, loc_b is pruned, and loc_c restores its exact
+  // unscaled configured weight (3e9).
+  passActiveHealthCheck(findHost("1.2.3.4:82"));
+  timer->invokeCallback();
+  EXPECT_THAT(retainedHostAddresses(0), testing::IsEmpty());
+  ASSERT_EQ(1UL, hostSet(0).hostsPerLocality().get().size());
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(3000000000U));
+
+  // A subsequent identical update does not rebuild the cluster.
+  const uint64_t update_no_rebuild = updateNoRebuildCount();
+  updateEndpoints();
+  EXPECT_EQ(update_no_rebuild + 1, updateNoRebuildCount());
 }
 
 // Validate that a removed host whose locality weight was 0 before the update and remains 0 in the
