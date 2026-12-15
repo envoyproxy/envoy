@@ -112,6 +112,44 @@ size_t DynamicModuleHttpFilterConfig::subscribeGenericSecret(absl::string_view n
   return generic_secrets_.size();
 }
 
+bool DynamicModuleHttpFilterConfig::disableHooks(uint64_t hooks) {
+  // The factory reads the hooks once on the main thread, so a call from another thread would race
+  // it.
+  if (!Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_http_filter_config_disable_hooks must be called on "
+                 "the main thread");
+    return false;
+  }
+  // Acquire-load pairs with the release-store in ``newDynamicModuleHttpFilterConfig``. See
+  // filter_config.h for the memory-order contract.
+  if (hook_disabling_frozen_.load(std::memory_order_acquire)) {
+    ENVOY_LOG(error,
+              "dynamic module http filter config '{}' can only disable hooks while it is "
+              "created",
+              filter_name_);
+    return false;
+  }
+  constexpr uint64_t skippable_hooks =
+      envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody |
+      envoy_dynamic_module_type_http_filter_skippable_hook_RequestTrailers |
+      envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders |
+      envoy_dynamic_module_type_http_filter_skippable_hook_ResponseBody |
+      envoy_dynamic_module_type_http_filter_skippable_hook_ResponseTrailers |
+      envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete;
+  if ((hooks & ~skippable_hooks) != 0) {
+    // A bit this Envoy does not define may name a hook it would otherwise call, so a set that holds
+    // one disables nothing.
+    ENVOY_LOG(
+        warn,
+        "dynamic module http filter config '{}' asks to disable the hooks {:#x}, which hold a "
+        "bit this Envoy does not define, so it disables none",
+        filter_name_, hooks);
+    return false;
+  }
+  disabled_hooks_ |= hooks;
+  return true;
+}
+
 DynamicModuleHttpFilterConfig::~DynamicModuleHttpFilterConfig() {
   // Stop the schedulers before the destroy hook, which may join a module thread that is committing
   // an event.
@@ -337,6 +375,8 @@ absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilte
   // Same contract for secret subscriptions, which are likewise only allowed while the module's
   // ``config_new`` hook is running. The init manager reference does not outlive that hook either.
   config->secret_subscription_frozen_.store(true, std::memory_order_release);
+  // Same contract again for disabling hooks, which the code below applies once.
+  config->hook_disabling_frozen_.store(true, std::memory_order_release);
   config->init_manager_ = std::nullopt;
 
   config->in_module_config_ = filter_config_envoy_ptr;
@@ -384,6 +424,31 @@ absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilte
       on_downstream_below_write_buffer_low_watermark.value();
   if (on_local_reply.ok()) {
     config->on_http_filter_local_reply_ = on_local_reply.value();
+  }
+  const uint64_t disabled_hooks = config->disabled_hooks_;
+  if (disabled_hooks != 0) {
+    // Once per configuration load, so an operator can see which hooks Envoy no longer calls.
+    ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), info,
+                        "dynamic module http filter config '{}' disables the hooks {:#x}",
+                        filter_name, disabled_hooks);
+  }
+  if (disabled_hooks & envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody) {
+    config->on_http_filter_request_body_ = nullptr;
+  }
+  if (disabled_hooks & envoy_dynamic_module_type_http_filter_skippable_hook_RequestTrailers) {
+    config->on_http_filter_request_trailers_ = nullptr;
+  }
+  if (disabled_hooks & envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders) {
+    config->on_http_filter_response_headers_ = nullptr;
+  }
+  if (disabled_hooks & envoy_dynamic_module_type_http_filter_skippable_hook_ResponseBody) {
+    config->on_http_filter_response_body_ = nullptr;
+  }
+  if (disabled_hooks & envoy_dynamic_module_type_http_filter_skippable_hook_ResponseTrailers) {
+    config->on_http_filter_response_trailers_ = nullptr;
+  }
+  if (disabled_hooks & envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete) {
+    config->on_http_filter_stream_complete_ = nullptr;
   }
   return config;
 }
