@@ -115,17 +115,7 @@ public:
     receive_data_end_stream_ = true;
     setNewDataAvailable();
   }
-  void setRst() override {
-    if (receive_data_end_stream_) {
-      // Peer already sent FIN (equivalent to TCP_CLOSE_WAIT / SOCK_DONE on Linux): read()
-      // continues to drain pending data and return EOF (0), while write() reports EPIPE.
-      write_broken_pipe_ = true;
-    } else {
-      receive_data_reset_ = true;
-      receive_data_end_stream_ = true;
-    }
-    setNewDataAvailable();
-  }
+  void setRst() override;
   void setNewDataAvailable() override {
     ENVOY_LOG(trace, "{} on socket {}", __FUNCTION__, static_cast<void*>(this));
     if (user_file_event_) {

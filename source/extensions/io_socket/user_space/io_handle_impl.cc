@@ -56,11 +56,10 @@ bool shouldReturnConnReset(bool receive_data_reset, uint64_t pending_data_length
 }
 
 int closedPeerWriteError(bool receive_data_reset, bool write_broken_pipe) {
-  if (receive_data_reset) {
-    return SOCKET_ERROR_CONNRESET;
-  }
-  if (write_broken_pipe) {
-    return SOCKET_ERROR_PIPE;
+  if ((receive_data_reset || write_broken_pipe) &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.user_space_socket_rst_on_unread_data")) {
+    return receive_data_reset ? SOCKET_ERROR_CONNRESET : SOCKET_ERROR_PIPE;
   }
   return SOCKET_ERROR_INVAL;
 }
@@ -88,6 +87,20 @@ void IoHandleImpl::setAbortiveClose() {
           "envoy.reloadable_features.enable_send_rst_on_user_space_socket")) {
     rst_requested_ = true;
   }
+}
+
+void IoHandleImpl::setRst() {
+  if (receive_data_end_stream_ &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.user_space_socket_rst_on_unread_data")) {
+    // Peer already sent FIN (equivalent to TCP_CLOSE_WAIT / SOCK_DONE on Linux): read()
+    // continues to drain pending data and return EOF (0), while write() reports EPIPE.
+    write_broken_pipe_ = true;
+  } else {
+    receive_data_reset_ = true;
+    receive_data_end_stream_ = true;
+  }
+  setNewDataAvailable();
 }
 
 void IoHandleImpl::onPeerDestroy() {
@@ -118,6 +131,8 @@ Api::IoCallUint64Result IoHandleImpl::close() {
       if (rst_requested_) {
         peer_handle_->setRst();
       } else if (pending_received_data_.length() > 0 &&
+                 Runtime::runtimeFeatureEnabled(
+                     "envoy.reloadable_features.enable_send_rst_on_user_space_socket") &&
                  Runtime::runtimeFeatureEnabled(
                      "envoy.reloadable_features.user_space_socket_rst_on_unread_data") &&
                  Runtime::runtimeFeatureEnabled(

@@ -1779,6 +1779,33 @@ TEST_F(IoHandleImplTest, CloseWithUnreadDataEmitsEofGuardDisabled) {
             write_after_close.err_->getErrorCode());
 }
 
+// A calls write(), then B calls close() without reading while
+// enable_send_rst_on_user_space_socket is disabled (even with user_space_socket_rst_on_unread_data
+// enabled). B sends a normal EOF instead of RST, so A's read() returns EOF (0) and write() returns
+// InvalidArgument.
+TEST_F(IoHandleImplTest, CloseWithUnreadDataEmitsEofWhenSendRstGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "false"},
+       {"envoy.reloadable_features.user_space_socket_rst_on_unread_data", "true"}});
+
+  Buffer::OwnedImpl buf_to_write("hello");
+  ASSERT_TRUE(io_handle_->write(buf_to_write).ok());
+  io_handle_peer_->close();
+
+  Buffer::OwnedImpl read_buf;
+  auto read_res = io_handle_->read(read_buf, 1024);
+  EXPECT_TRUE(read_res.ok());
+  EXPECT_EQ(0, read_res.return_value_);
+  EXPECT_EQ(nullptr, read_res.err_);
+
+  Buffer::OwnedImpl more_data("world");
+  auto write_res = io_handle_->write(more_data);
+  EXPECT_FALSE(write_res.ok());
+  ASSERT_NE(nullptr, write_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::InvalidArgument, write_res.err_->getErrorCode());
+}
+
 // A calls write("hello world"), B reads only 5 bytes and calls close() with unread bytes
 // remaining. B sends an RST to A, so A's read() returns ECONNRESET.
 TEST_F(IoHandleImplTest, CloseWithPartiallyReadDataEmitsConnectionReset) {
@@ -2013,6 +2040,62 @@ TEST_F(IoHandleImplTest, ResetCloseAfterPeerShutdownWriteEmitsEofOnReadAndBroken
   EXPECT_FALSE(write_res.ok());
   ASSERT_NE(nullptr, write_res.err_);
   EXPECT_EQ(Network::IoSocketError::IoErrorCode::BrokenPipe, write_res.err_->getErrorCode());
+}
+
+// B calls setAbortiveClose() and close() while user_space_socket_rst_on_unread_data is disabled.
+// A's read() still returns ECONNRESET, while write()/writev() retain the prior InvalidArgument
+// behavior for full rollback.
+TEST_F(IoHandleImplTest, ResetCloseWriteReturnsInvalidArgumentGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"},
+       {"envoy.reloadable_features.user_space_socket_rst_on_unread_data", "false"}});
+
+  io_handle_peer_->setAbortiveClose();
+  io_handle_peer_->close();
+
+  Buffer::OwnedImpl read_buf;
+  auto read_res = io_handle_->read(read_buf, 1024);
+  EXPECT_FALSE(read_res.ok());
+  ASSERT_NE(nullptr, read_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, read_res.err_->getErrorCode());
+
+  Buffer::OwnedImpl buf_to_write("hello");
+  auto write_res = io_handle_->write(buf_to_write);
+  EXPECT_FALSE(write_res.ok());
+  ASSERT_NE(nullptr, write_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::InvalidArgument, write_res.err_->getErrorCode());
+
+  auto [guard, slice] = allocateOneSlice(1024);
+  auto writev_res = io_handle_->writev(&slice, 1);
+  EXPECT_FALSE(writev_res.ok());
+  ASSERT_NE(nullptr, writev_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::InvalidArgument, writev_res.err_->getErrorCode());
+}
+
+// B calls shutdown(WR), setAbortiveClose(), and close() while user_space_socket_rst_on_unread_data
+// is disabled. A's read() returns ECONNRESET and write() returns InvalidArgument (prior behavior).
+TEST_F(IoHandleImplTest, ResetCloseAfterPeerShutdownWriteEmitsResetGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"},
+       {"envoy.reloadable_features.user_space_socket_rst_on_unread_data", "false"}});
+
+  EXPECT_EQ(0, io_handle_peer_->shutdown(ENVOY_SHUT_WR).return_value_);
+  io_handle_peer_->setAbortiveClose();
+  io_handle_peer_->close();
+
+  Buffer::OwnedImpl read_buf;
+  auto read_res = io_handle_->read(read_buf, 1024);
+  EXPECT_FALSE(read_res.ok());
+  ASSERT_NE(nullptr, read_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, read_res.err_->getErrorCode());
+
+  Buffer::OwnedImpl buf_to_write("hello");
+  auto write_res = io_handle_->write(buf_to_write);
+  EXPECT_FALSE(write_res.ok());
+  ASSERT_NE(nullptr, write_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::InvalidArgument, write_res.err_->getErrorCode());
 }
 } // namespace
 } // namespace UserSpace

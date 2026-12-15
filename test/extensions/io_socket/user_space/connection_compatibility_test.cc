@@ -146,6 +146,9 @@ TEST_P(InternalFlushWriteConnectionImplTest, FlushWriteCompletesWhenBlockedPeerC
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
   EXPECT_EQ(Network::Connection::State::Closed, client_->state());
   EXPECT_TRUE(*pending_write_drained);
+  EXPECT_EQ(GetParam() ? StreamInfo::DetectedCloseType::RemoteReset
+                       : StreamInfo::DetectedCloseType::Normal,
+            client_->detectedCloseType());
 }
 
 INSTANTIATE_TEST_SUITE_P(ResetEmulation, InternalFlushWriteConnectionImplTest, testing::Bool());
@@ -871,6 +874,83 @@ TEST_F(InternalClientConnectionImplTest,
   // read() returns EOF, so client_ closes cleanly as DetectedCloseType::Normal.
   EXPECT_CALL(connection_callbacks, onEvent(Network::ConnectionEvent::RemoteClose))
       .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
+  io_handle_peer_->close();
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+
+  EXPECT_EQ(StreamInfo::DetectedCloseType::Normal, client_->detectedCloseType());
+}
+
+TEST_F(InternalClientConnectionImplTest,
+       PeerCloseWithUnreadDataEmitsNormalWhenSendRstGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "false"},
+       {"envoy.reloadable_features.user_space_socket_rst_on_unread_data", "true"}});
+
+  client_ = std::make_unique<Network::ClientConnectionImpl>(
+      *dispatcher_,
+      std::make_unique<Network::ConnectionSocketImpl>(std::move(io_handle_), local_addr_,
+                                                      remote_addr_),
+      nullptr, std::make_unique<Network::RawBufferSocket>(), nullptr, nullptr);
+  client_->addConnectionCallbacks(connection_callbacks);
+  client_->connect();
+  client_->noDelay(true);
+
+  EXPECT_CALL(connection_callbacks, onEvent(Network::ConnectionEvent::Connected))
+      .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+
+  Buffer::OwnedImpl payload("hello");
+  client_->write(payload, /*end_stream=*/false);
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  ASSERT_EQ(5, io_handle_peer_->getReceiveBuffer()->length());
+
+  // With enable_send_rst_on_user_space_socket disabled, unread-data close stays Normal even when
+  // user_space_socket_rst_on_unread_data is enabled.
+  EXPECT_CALL(connection_callbacks, onEvent(Network::ConnectionEvent::RemoteClose))
+      .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
+  io_handle_peer_->close();
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+
+  EXPECT_EQ(StreamInfo::DetectedCloseType::Normal, client_->detectedCloseType());
+}
+
+TEST_F(InternalClientConnectionImplTest, AbortResetWhileBackpressuredEmitsNormalGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"},
+       {"envoy.reloadable_features.user_space_socket_rst_on_unread_data", "false"}});
+
+  client_ = std::make_unique<Network::ClientConnectionImpl>(
+      *dispatcher_,
+      std::make_unique<Network::ConnectionSocketImpl>(std::move(io_handle_), local_addr_,
+                                                      remote_addr_),
+      nullptr, std::make_unique<Network::RawBufferSocket>(), nullptr, nullptr);
+  client_->addConnectionCallbacks(connection_callbacks);
+  client_->connect();
+  client_->noDelay(true);
+
+  EXPECT_CALL(connection_callbacks, onEvent(Network::ConnectionEvent::Connected))
+      .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+
+  // Fill the peer's receive buffer so a subsequent write stays queued in write_buffer_.
+  io_handle_peer_->setWatermarks(128);
+  Buffer::OwnedImpl initial_data(std::string(256, 'a'));
+  client_->write(initial_data, /*end_stream=*/false);
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  ASSERT_FALSE(io_handle_peer_->canReceiveData());
+
+  Buffer::OwnedImpl queued_data("more");
+  client_->write(queued_data, /*end_stream=*/false);
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  ASSERT_EQ(Network::Connection::State::Open, client_->state());
+
+  // With user_space_socket_rst_on_unread_data disabled, write() keeps returning InvalidArgument
+  // on an explicit AbortReset so a write-blocked client retains the prior Normal close type.
+  EXPECT_CALL(connection_callbacks, onEvent(Network::ConnectionEvent::RemoteClose))
+      .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
+  io_handle_peer_->setAbortiveClose();
   io_handle_peer_->close();
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
