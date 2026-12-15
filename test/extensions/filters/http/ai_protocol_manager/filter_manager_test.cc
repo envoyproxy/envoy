@@ -849,6 +849,8 @@ public:
   BidirectionalTracingFilter(std::string name, std::vector<std::string>& trace)
       : name_(std::move(name)), trace_(trace) {}
 
+  bool handlesResponse() const override { return true; }
+
   Coroutine::Task<absl::Status> decode(AiRequestReceiver receive_request,
                                        AiRequestPropagator propagate_request,
                                        LocalReplier) override {
@@ -916,6 +918,23 @@ TEST_F(FilterManagerTest, RequestAndResponseShareFilterInstancesInReverseOrder) 
   EXPECT_EQ(parsed_resp["B_saw_model"], "gpt-4");
 
   resp_out_manager.onDestroy();
+}
+
+TEST_F(FilterManagerTest, HasResponseFiltersReflectsChain) {
+  {
+    FilterManager empty_manager({});
+    EXPECT_FALSE(empty_manager.hasResponseFilters());
+  }
+  {
+    FilterManager request_only_manager({std::make_shared<TestMutationFilter>("gpt-4o")});
+    EXPECT_FALSE(request_only_manager.hasResponseFilters());
+  }
+  {
+    std::vector<std::string> trace;
+    FilterManager mixed_manager({std::make_shared<TestMutationFilter>("gpt-4o"),
+                                 std::make_shared<BidirectionalTracingFilter>("B", trace)});
+    EXPECT_TRUE(mixed_manager.hasResponseFilters());
+  }
 }
 
 } // namespace

@@ -2501,6 +2501,42 @@ TEST_F(AiProtocolManagerFilterTest, UnnamedRequestRouteSkipsNonJsonAndFailsOpen)
   EXPECT_EQ(counterValue("request_parse_error"), 0);
 }
 
+// On an unnamed `request {}` route, filter state naming a wire API upgrades JSON requests to
+// strict parsing while still skipping non-JSON payloads.
+TEST_F(AiProtocolManagerFilterTest, UnnamedRequestRouteWithFilterStateApiIsStrictOnJson) {
+  PerRouteProto unnamed;
+  unnamed.mutable_request();
+
+  // Non-JSON payload passes through even when filter state names an API.
+  createFilter(/*parse_unconfigured_routes=*/false);
+  setRouteConfig(unnamed);
+  callbacks_.stream_info_.filterState()->setData(
+      FilterStateKeys::LlmProtocolRequest,
+      std::make_shared<RequestLlmProtocol>(LLMProtocol::OpenAiChatCompletions),
+      StreamInfo::FilterState::LifeSpan::FilterChain);
+  Http::TestRequestHeaderMapImpl form_headers{
+      {":method", "POST"}, {":path", "/login"}, {"content-type", "text/plain"}};
+  EXPECT_EQ(filter_->decodeHeaders(form_headers, /*end_stream=*/false),
+            Http::FilterHeadersStatus::Continue);
+
+  // JSON payload is parsed strictly: malformed JSON is rejected with 400.
+  createFilter(/*parse_unconfigured_routes=*/false);
+  setRouteConfig(unnamed);
+  callbacks_.stream_info_.filterState()->setData(
+      FilterStateKeys::LlmProtocolRequest,
+      std::make_shared<RequestLlmProtocol>(LLMProtocol::OpenAiChatCompletions),
+      StreamInfo::FilterState::LifeSpan::FilterChain);
+  EXPECT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl bad_json(R"({"model":)");
+  EXPECT_EQ(filter_->decodeData(bad_json, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+
+  EXPECT_EQ(local_reply_calls_, 1);
+  EXPECT_EQ(local_reply_code_, Http::Code::BadRequest);
+  EXPECT_EQ(counterValue("request_parse_error"), 1);
+}
+
 // A declared endpoint is strict regardless of the filter-level
 // parse_unconfigured_routes setting: the request declaration is what says
 // this payload has to be well formed.
@@ -2637,6 +2673,34 @@ TEST_F(AiProtocolManagerFilterTest, ResponseToUndetectedRequestPassesThrough) {
   EXPECT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
 
   Buffer::OwnedImpl req_body(R"({"model":"gpt-4"})");
+  EXPECT_EQ(filter_->decodeData(req_body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  ASSERT_TRUE(injected_end_stream_);
+
+  Http::TestResponseHeaderMapImpl resp_headers{
+      {":status", "200"}, {"content-type", "application/json"}, {"content-length", "8"}};
+  EXPECT_EQ(filter_->encodeHeaders(resp_headers, false), Http::FilterHeadersStatus::Continue);
+  EXPECT_EQ(resp_headers.getContentLengthValue(), "8");
+
+  Buffer::OwnedImpl resp_body("not json");
+  EXPECT_EQ(filter_->encodeData(resp_body, true), Http::FilterDataStatus::Continue);
+  EXPECT_EQ(resp_body.toString(), "not json");
+  EXPECT_EQ(encode_local_reply_calls_, 0);
+}
+
+// An unnamed `request {}` route acts as best-effort: when a JSON request parses cleanly but no AI
+// filter detects an API, the response passes through untouched even if a response-handling AI
+// filter is installed.
+TEST_F(AiProtocolManagerFilterTest, UnnamedRequestRouteUndetectedResponsePassesThrough) {
+  createFilterWithAiFilters({[](const AiFilterContext&) -> AiFilterSharedPtr {
+    return std::make_shared<SseTaggingAiFilter>("tagged");
+  }});
+  PerRouteProto unnamed;
+  unnamed.mutable_request();
+  setRouteConfig(unnamed);
+  EXPECT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl req_body(R"({"hello":"world"})");
   EXPECT_EQ(filter_->decodeData(req_body, true), Http::FilterDataStatus::StopIterationNoBuffer);
   drain();
   ASSERT_TRUE(injected_end_stream_);
@@ -3285,6 +3349,30 @@ TEST_F(AiProtocolManagerFilterTest, RequestOnlyAiFiltersDoNotInterceptResponse) 
   Buffer::OwnedImpl resp_body("not json");
   EXPECT_EQ(filter_->encodeData(resp_body, true), Http::FilterDataStatus::Continue);
   EXPECT_EQ(resp_body.toString(), "not json");
+  EXPECT_EQ(encode_local_reply_calls_, 0);
+}
+
+// Request-only AI filters also leave SSE responses untouched.
+TEST_F(AiProtocolManagerFilterTest, RequestOnlyAiFiltersDoNotInterceptSseResponse) {
+  createFilterWithAiFilters({[](const AiFilterContext&) -> AiFilterSharedPtr {
+    return std::make_shared<PassThroughAiFilter>();
+  }});
+  setRouteConfig();
+  EXPECT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl req_body(R"({"model":"gpt-4","messages":[{"role":"user","content":"hi"}]})");
+  EXPECT_EQ(filter_->decodeData(req_body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  ASSERT_TRUE(injected_end_stream_);
+
+  Http::TestResponseHeaderMapImpl resp_headers{
+      {":status", "200"}, {"content-type", "text/event-stream"}, {"content-length", "14"}};
+  EXPECT_EQ(filter_->encodeHeaders(resp_headers, false), Http::FilterHeadersStatus::Continue);
+  EXPECT_EQ(resp_headers.getContentLengthValue(), "14");
+
+  Buffer::OwnedImpl resp_body("data: raw\n\n");
+  EXPECT_EQ(filter_->encodeData(resp_body, true), Http::FilterDataStatus::Continue);
+  EXPECT_EQ(resp_body.toString(), "data: raw\n\n");
   EXPECT_EQ(encode_local_reply_calls_, 0);
 }
 

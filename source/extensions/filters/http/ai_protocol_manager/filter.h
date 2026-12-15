@@ -164,22 +164,19 @@ private:
 // Feeding first also fails a malformed payload the moment the bad byte arrives,
 // not after the whole upload.
 //
-// A route carrying a per-route request declaration naming a wire API is a
-// strict AI endpoint: its payload is parsed strictly regardless of
-// Content-Type, with a malformed one rejected so Envoy and the backend cannot
-// read the same body differently. A route carrying an unnamed `request {}`
-// (LLM_PROTOCOL_UNSPECIFIED) with no API in filter state acts as best-effort:
-// non-JSON Content-Type passes through and malformed JSON is forwarded
-// unchanged. A filter ahead can declare the endpoint instead, by naming the
-// client's API in `envoy.ai.llm_protocol.request` filter state; such a request
-// is held only if it carries a JSON content type, since the writer may not
-// have looked at its payload type. A route without either is parsed only if
-// the filter opted into parse_unconfigured_routes -- offered for routes that
-// declare no API, where a parse failure is never a reason to fail a request --
-// and is otherwise untouched. Full-duplex and tunnel streams (gRPC, Connect
-// streaming, upgrades, and CONNECT) are never held on any route, since holding
-// their headers until end of stream can stall them and their payloads are not
-// HTTP JSON bodies.
+// Request processing runs in one of three modes (RequestMode):
+// - Strict: a route naming a wire API (`request.llm_protocol`) parses strictly
+//   regardless of Content-Type; a filter ahead naming `envoy.ai.llm_protocol.request`
+//   in filter state parses strictly on JSON payloads. Malformed JSON is rejected
+//   with a 400 so Envoy and the backend cannot read the same body differently.
+// - BestEffort: an unnamed per-route `request {}` (`LLM_PROTOCOL_UNSPECIFIED`)
+//   with no API in filter state, or an unconfigured route when
+//   `parse_unconfigured_routes` is enabled. Only JSON payloads are held, and
+//   malformed JSON is forwarded unchanged.
+// - Skip: everything else passes through untouched. Full-duplex and tunnel
+//   streams (gRPC, Connect streaming, upgrades, and CONNECT) are always skipped
+//   on every route, since holding their headers until end of stream can stall
+//   them and their payloads are not HTTP JSON bodies.
 //
 // At end of payload the configured AI filters run over the parsed document
 // (filter_manager.h); payload schema validation is one of them. Normalization
@@ -214,6 +211,15 @@ public:
   Http::FilterTrailersStatus encodeTrailers(Http::ResponseTrailerMap& trailers) override;
 
 private:
+  // How decodeHeaders() classified this stream's request payload.
+  enum class RequestMode {
+    Skip,       // Pass through untouched.
+    BestEffort, // Hold JSON only; malformed JSON fails open; responses run AI filters only if
+                // an AI filter detects an API.
+    Strict,     // Hold and validate strictly; malformed JSON -> 400; responses run AI filters
+                // when any filter in the chain handles responses.
+  };
+
   // Feeds one body frame to the parser in place. Returns false only if the
   // payload was rejected, in which case the caller must not offload or replay
   // it; a best-effort parse that fails abandons parsing and returns true.
@@ -222,13 +228,8 @@ private:
   // Terminates the stream with a 400 for a payload that failed to parse.
   void rejectInvalidPayload(const absl::Status& status);
 
-  // Whether the request payload was handed to the filter -- by the route's
-  // declaration or by filter state naming the client's API -- which is also
-  // what makes a parse failure fatal.
-  bool isAiEndpoint() const { return route_has_request_; }
-
-  // The inline-string threshold for this stream: the route's payload schema
-  // when it pins one, otherwise the filter's configured default.
+  // The inline-string threshold for this stream: the declared API's payload
+  // schema when it pins one, otherwise the filter's configured default.
   uint32_t inlineStringThresholdBytes() const;
 
   // Publish the accumulated token usage as dynamic metadata and account stats.
@@ -260,7 +261,7 @@ private:
   // Copied out of the route configuration rather than held by pointer: the route
   // can be re-resolved mid-stream, which would leave a cached pointer dangling,
   // and these are scalars or shared.
-  bool route_has_request_{false};
+  RequestMode request_mode_{RequestMode::Skip};
   LLMProtocol request_protocol_{LLMProtocol::Unspecified};
   LLMProtocol route_response_protocol_{LLMProtocol::Unspecified};
   LlmBindingConstSharedPtr route_request_binding_;
