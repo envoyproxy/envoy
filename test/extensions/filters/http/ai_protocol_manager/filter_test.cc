@@ -1469,6 +1469,8 @@ private:
 // Receives the request and passes it on without editing it.
 class PassThroughAiFilter : public AiFilter {
 public:
+  bool handlesResponse() const override { return false; }
+
   Coroutine::Task<absl::Status> decode(AiRequestReceiver receive_request,
                                        AiRequestPropagator propagate_request,
                                        LocalReplier) override {
@@ -2445,7 +2447,16 @@ TEST_F(AiProtocolManagerFilterTest, DeclaredEndpointSkipsNonJsonAndFullDuplexReq
                                        {"content-type", "application/grpc+json"}},
         Http::TestRequestHeaderMapImpl{{":method", "POST"},
                                        {":path", "/pkg.Svc/Call"},
+                                       {"content-type", "Application/gRPC+json"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/pkg.Svc/Call"},
+                                       {"content-type", "application/grpc-web+json"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/pkg.Svc/Call"},
                                        {"content-type", "application/connect+json"}},
+        Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/pkg.Svc/Call"},
+                                       {"content-type", "Application/Connect+json"}},
         Http::TestRequestHeaderMapImpl{{":method", "GET"},
                                        {":path", "/ws"},
                                        {"content-type", "application/json"},
@@ -2462,6 +2473,11 @@ TEST_F(AiProtocolManagerFilterTest, DeclaredEndpointSkipsNonJsonAndFullDuplexReq
     EXPECT_EQ(RequestLlmProtocol::fromFilterState(*callbacks_.stream_info_.filterState()),
               LLMProtocol::Unspecified)
         << request_headers_.getPathValue();
+
+    Http::TestResponseHeaderMapImpl resp_headers{
+        {":status", "200"}, {"content-type", "application/json"}, {"content-length", "2"}};
+    EXPECT_EQ(filter_->encodeHeaders(resp_headers, false), Http::FilterHeadersStatus::Continue);
+    EXPECT_EQ(resp_headers.getContentLengthValue(), "2");
   }
 }
 
@@ -2608,8 +2624,6 @@ class SseTaggingAiFilter : public AiFilter {
 public:
   explicit SseTaggingAiFilter(std::string tag, bool fail = false)
       : tag_(std::move(tag)), fail_(fail) {}
-
-  bool handlesResponse() const override { return true; }
 
   Coroutine::Task<absl::Status> decode(AiRequestReceiver receive_request,
                                        AiRequestPropagator propagate_request,
@@ -2766,6 +2780,40 @@ TEST_F(AiProtocolManagerFilterTest, ResponseToDetectedRequestRunsAiFilters) {
   EXPECT_EQ(encoded_injected_.toString(), "data: {\"a\":1,\"tagged\":true}\n\n");
 }
 
+// On an unnamed `request {}` route, once an AI filter detects the request's API, response-capable
+// AI filters engage on the response just as on an unconfigured route with detection.
+TEST_F(AiProtocolManagerFilterTest, UnnamedRequestRouteDetectedResponseRunsAiFilters) {
+  createFilterWithAiFilters({[](const AiFilterContext&) -> AiFilterSharedPtr {
+                               return std::make_shared<ApiNamingAiFilter>();
+                             },
+                             [](const AiFilterContext&) -> AiFilterSharedPtr {
+                               return std::make_shared<SseTaggingAiFilter>("tagged");
+                             }});
+  PerRouteProto unnamed;
+  unnamed.mutable_request();
+  setRouteConfig(unnamed);
+  ON_CALL(encoder_callbacks_, streamInfo())
+      .WillByDefault(testing::ReturnRef(callbacks_.stream_info_));
+  EXPECT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl req_body(R"({"model":"claude"})");
+  EXPECT_EQ(filter_->decodeData(req_body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  ASSERT_TRUE(injected_end_stream_);
+  EXPECT_EQ(RequestLlmProtocol::fromFilterState(*callbacks_.stream_info_.filterState()),
+            LLMProtocol::AnthropicMessages);
+
+  Http::TestResponseHeaderMapImpl resp_headers{{":status", "200"},
+                                               {"content-type", "text/event-stream"}};
+  EXPECT_EQ(filter_->encodeHeaders(resp_headers, false), Http::FilterHeadersStatus::Continue);
+  Buffer::OwnedImpl sse_chunk("data: {\"a\":1}\n\n");
+  EXPECT_EQ(filter_->encodeData(sse_chunk, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+
+  EXPECT_EQ(encode_local_reply_calls_, 0);
+  EXPECT_EQ(encoded_injected_.toString(), "data: {\"a\":1,\"tagged\":true}\n\n");
+}
+
 TEST_F(AiProtocolManagerFilterTest, SseResponseEndedByTrailersContinuesEncoding) {
   createFilterWithAiFilters({[](const AiFilterContext&) -> AiFilterSharedPtr {
     return std::make_shared<SseTaggingAiFilter>("tagged");
@@ -2822,8 +2870,6 @@ public:
   explicit UnaryTaggingAiFilter(std::string tag, std::vector<std::string>* order = nullptr,
                                 bool fail = false)
       : tag_(std::move(tag)), order_(order), fail_(fail) {}
-
-  bool handlesResponse() const override { return true; }
 
   Coroutine::Task<absl::Status> decode(AiRequestReceiver receive_request,
                                        AiRequestPropagator propagate_request,
@@ -2956,18 +3002,18 @@ TEST_F(AiProtocolManagerFilterTest, UnaryJsonResponseEngagesOnStructuredSuffixAn
   drain();
   ASSERT_TRUE(injected_end_stream_);
 
-  // Framed RPC responses (`application/grpc+json`, `application/connect+json`) carry a 5-byte
-  // binary envelope and must pass through without starting the unary JSON pipeline.
-  Http::TestResponseHeaderMapImpl grpc_json_headers{
-      {":status", "200"}, {"content-type", "application/grpc+json"}, {"content-length", "50"}};
-  EXPECT_EQ(filter_->encodeHeaders(grpc_json_headers, false), Http::FilterHeadersStatus::Continue);
-  EXPECT_EQ(grpc_json_headers.getContentLengthValue(), "50");
-
-  Http::TestResponseHeaderMapImpl connect_json_headers{
-      {":status", "200"}, {"content-type", "application/connect+json"}, {"content-length", "50"}};
-  EXPECT_EQ(filter_->encodeHeaders(connect_json_headers, false),
-            Http::FilterHeadersStatus::Continue);
-  EXPECT_EQ(connect_json_headers.getContentLengthValue(), "50");
+  // Framed RPC responses (`application/grpc+json`, `application/grpc-web+json`,
+  // `application/connect+json`, case-insensitively) carry a 5-byte binary envelope and must pass
+  // through without starting the unary JSON pipeline.
+  for (const absl::string_view framed_ct :
+       {"application/grpc+json", "Application/gRPC+json", "application/grpc-web+json",
+        "application/connect+json", "Application/Connect+json"}) {
+    Http::TestResponseHeaderMapImpl framed_headers{
+        {":status", "200"}, {"content-type", std::string(framed_ct)}, {"content-length", "50"}};
+    EXPECT_EQ(filter_->encodeHeaders(framed_headers, false), Http::FilterHeadersStatus::Continue)
+        << framed_ct;
+    EXPECT_EQ(framed_headers.getContentLengthValue(), "50") << framed_ct;
+  }
 
   // A structured `+json` response suffix engages unary JSON filtering.
   Http::TestResponseHeaderMapImpl vendor_json_headers{
@@ -3380,6 +3426,65 @@ TEST_F(AiProtocolManagerFilterTest, RequestOnlyAiFiltersDoNotInterceptSseRespons
   EXPECT_EQ(filter_->encodeData(resp_body, true), Http::FilterDataStatus::Continue);
   EXPECT_EQ(resp_body.toString(), "data: raw\n\n");
   EXPECT_EQ(encode_local_reply_calls_, 0);
+}
+
+// A request-only AI filter chain combined with `response_handling.token_usage` on the same HTTP
+// filter skips response filtering (preserving Content-Length and never mutating the body) while
+// still extracting and publishing `envoy.ai.token_usage` metadata.
+TEST_F(AiProtocolManagerFilterTest, RequestOnlyAiFiltersPreserveTokenUsageExtraction) {
+  if (filter_ != nullptr) {
+    filter_->onDestroy();
+  }
+  envoy::extensions::filters::http::ai_protocol_manager::v3::AiProtocolManager proto;
+  proto.mutable_request_handling();
+  proto.mutable_response_handling()->mutable_token_usage();
+  filter_ = std::make_unique<AiProtocolManagerFilter>(std::make_shared<const FilterConfig>(
+      proto, *stats_store_.rootScope(),
+      AiFilterFactories{[](const AiFilterContext&) -> AiFilterSharedPtr {
+        return std::make_shared<PassThroughAiFilter>();
+      }},
+      factory_));
+  filter_->setDecoderFilterCallbacks(callbacks_);
+  filter_->setEncoderFilterCallbacks(encoder_callbacks_);
+
+  setRouteConfig();
+  ON_CALL(encoder_callbacks_, streamInfo())
+      .WillByDefault(testing::ReturnRef(callbacks_.stream_info_));
+  std::string published_ns;
+  Protobuf::Any published_any;
+  ON_CALL(callbacks_.stream_info_, setDynamicTypedMetadata(_, _))
+      .WillByDefault(testing::Invoke([&](const std::string& ns, const Protobuf::Any& value) {
+        published_ns = ns;
+        published_any = value;
+      }));
+  EXPECT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl req_body(R"({"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]})");
+  EXPECT_EQ(filter_->decodeData(req_body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  ASSERT_TRUE(injected_end_stream_);
+
+  const std::string usage_json =
+      R"({"id":"chatcmpl-1","model":"gpt-4o","usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}})";
+  Http::TestResponseHeaderMapImpl resp_headers{
+      {":status", "200"},
+      {"content-type", "application/json"},
+      {"content-length", std::to_string(usage_json.size())}};
+  EXPECT_EQ(filter_->encodeHeaders(resp_headers, false), Http::FilterHeadersStatus::Continue);
+  EXPECT_EQ(resp_headers.getContentLengthValue(), std::to_string(usage_json.size()));
+
+  Buffer::OwnedImpl resp_body(usage_json);
+  EXPECT_EQ(filter_->encodeData(resp_body, true), Http::FilterDataStatus::Continue);
+  EXPECT_EQ(resp_body.toString(), usage_json);
+  EXPECT_EQ(encode_local_reply_calls_, 0);
+  EXPECT_EQ(counterValue("token_usage_found"), 1);
+
+  EXPECT_EQ(published_ns, "envoy.ai.token_usage");
+  envoy::data::ai::v3::TokenUsage published;
+  ASSERT_TRUE(published_any.UnpackTo(&published));
+  EXPECT_EQ(published.input_tokens().value(), 10);
+  EXPECT_EQ(published.output_tokens().value(), 5);
+  EXPECT_EQ(published.total_tokens().value(), 15);
 }
 
 } // namespace

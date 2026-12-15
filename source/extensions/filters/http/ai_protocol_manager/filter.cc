@@ -51,12 +51,21 @@ bool contentTypeMatches(absl::string_view content_type, absl::string_view expect
   return absl::EqualsIgnoreCase(normalized, expected);
 }
 
-// application/json or any +json structured-syntax suffix; parameters and
-// case are ignored.
-bool isJsonContentType(absl::string_view content_type) {
+// Unframed HTTP JSON (`application/json` or any `+json` structured-syntax suffix),
+// excluding length-prefixed framed RPC envelopes (`application/grpc+json`,
+// `application/grpc-web+json`, `application/connect+json`). Parameters and case
+// are ignored.
+bool isUnframedJsonContentType(absl::string_view content_type) {
   const absl::string_view normalized = StringUtil::trim(StringUtil::cropRight(content_type, ";"));
-  return absl::EqualsIgnoreCase(normalized, "application/json") ||
-         absl::EndsWithIgnoreCase(normalized, "+json");
+  if (absl::EqualsIgnoreCase(normalized, "application/json")) {
+    return true;
+  }
+  if (!absl::EndsWithIgnoreCase(normalized, "+json")) {
+    return false;
+  }
+  return !absl::StartsWithIgnoreCase(normalized, "application/grpc+") &&
+         !absl::StartsWithIgnoreCase(normalized, "application/grpc-web+") &&
+         !absl::StartsWithIgnoreCase(normalized, "application/connect+");
 }
 
 // Whether the request carries an unframed HTTP JSON body that can be held to
@@ -70,12 +79,12 @@ bool canHoldJsonRequest(const Http::RequestHeaderMap& headers) {
       Http::Utility::isUpgrade(headers) || Http::HeaderUtility::isConnect(headers)) {
     return false;
   }
-  return isJsonContentType(headers.getContentTypeValue());
+  return isUnframedJsonContentType(headers.getContentTypeValue());
 }
 
 // Whether a response carries an unframed unary JSON body (`application/json`
-// or a `+json` structured-syntax suffix, excluding gRPC / Connect streaming
-// envelopes and upgraded connections).
+// or a `+json` structured-syntax suffix, excluding gRPC / gRPC-Web / Connect
+// streaming envelopes and upgraded connections).
 bool isJsonResponse(const Http::ResponseHeaderMap& headers, bool end_stream) {
   if (Grpc::Common::isGrpcResponseHeaders(headers, end_stream) ||
       Grpc::Common::isConnectStreamingResponseHeaders(headers)) {
@@ -84,7 +93,7 @@ bool isJsonResponse(const Http::ResponseHeaderMap& headers, bool end_stream) {
   if (Http::Utility::isUpgrade(headers)) {
     return false;
   }
-  return isJsonContentType(headers.getContentTypeValue());
+  return isUnframedJsonContentType(headers.getContentTypeValue());
 }
 
 // Extraction requires an unencoded body: every entry and comma-separated

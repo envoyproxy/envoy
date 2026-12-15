@@ -112,9 +112,10 @@ public:
   virtual BindingUse bindingUse() const { return {}; }
 
   // Whether this filter inspects or transforms responses (`encodeSSE` / `encodeUnary`).
-  // Request-only filters leave this false so the HTTP filter does not buffer, parse, or
-  // re-serialize responses when no filter in the chain handles them.
-  virtual bool handlesResponse() const { return false; }
+  // Defaults to true so response-capable filters fail safe; request-only filters (such as
+  // `SyncAiFilter` subclasses) override this to false so the HTTP filter skips response
+  // buffering, parsing, and re-serialization when no filter in the chain handles responses.
+  virtual bool handlesResponse() const { return true; }
 
   // Invoked when an AI request arrives.
   // Returns absl::OkStatus() on normal completion, or an error status on failure.
@@ -125,8 +126,6 @@ public:
   // Invoked for Server-Sent Events (SSE) streaming responses. The coroutine runs for the entire
   // lifetime of the response stream, receiving and propagating discrete frames.
   //
-  // Subclasses overriding `encodeSSE()` must also override `handlesResponse()` to return `true`.
-  //
   // Frames in and frames out need not correspond: a filter may merge several into one, split one
   // into several, or drop one outright. Returning early is one more form of that choice -- what
   // it holds at that point is not forwarded, and later frames pass through it untouched.
@@ -136,8 +135,6 @@ public:
 
   // Invoked for unary JSON HTTP responses. The coroutine runs for the lifetime of the response,
   // receiving and propagating batches of flattened leaf JSON fields in a streaming fashion.
-  //
-  // Subclasses overriding `encodeUnary()` must also override `handlesResponse()` to return `true`.
   //
   // Returning early splices the filter out of the pipeline so subsequent field batches flow past
   // it untouched.

@@ -97,8 +97,8 @@ public:
   // Fails on a binding that does not parse, or one on a side that names no API.
   static absl::StatusOr<std::unique_ptr<RouteConfig>> create(const PerRouteProto& proto);
 
-  // Whether the route hands its request payload to the filter to hold and
-  // validate.
+  // Whether the route opts its unframed HTTP JSON request payloads into filter
+  // inspection (strictly when an API is named, best-effort otherwise).
   bool hasRequest() const { return has_request_; }
   LLMProtocol requestProtocol() const { return request_protocol_; }
   LLMProtocol responseProtocol() const { return response_protocol_; }
@@ -165,8 +165,8 @@ private:
 // not after the whole upload.
 //
 // Request processing only holds unframed HTTP JSON payloads (`application/json`
-// or a `+json` suffix, excluding gRPC, Connect streaming, upgrades, and
-// CONNECT); all other requests pass through untouched on every route. Eligible
+// or a `+json` suffix, excluding gRPC, gRPC-Web, Connect streaming, upgrades,
+// and CONNECT); all other requests pass through untouched on every route. Eligible
 // JSON requests run in one of three modes (RequestMode):
 // - Strict: a route naming a wire API (`request.llm_protocol`) or a filter
 //   ahead naming `envoy.ai.llm_protocol.request` in filter state. Malformed
