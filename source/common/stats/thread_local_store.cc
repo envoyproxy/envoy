@@ -285,9 +285,6 @@ void ThreadLocalStoreImpl::initializeThreading(Event::Dispatcher& main_thread_di
 }
 
 void ThreadLocalStoreImpl::shutdownThreading() {
-  // Worker threads may still release stats from here on, because `InstanceBase::terminate()`
-  // shuts down stats threading before it stops the workers.
-  //alloc_.setRequireMainThreadDeletion(false);
   ASSERT(!tls_.has_value() || tls_->isShutdown());
   sync_.syncPoint(ShutdownThreadingSync);
 
@@ -426,13 +423,9 @@ ThreadLocalStoreImpl::TlsCache::insertScope(uint64_t scope_id) {
   return scope_cache_[scope_id];
 }
 
-void ThreadLocalStoreImpl::TlsCache::eraseScopes(const std::vector<uint64_t>& scope_ids, std::vector<TlsCacheEntry>& tls_cache_entries) {
+void ThreadLocalStoreImpl::TlsCache::eraseScopes(const std::vector<uint64_t>& scope_ids) {
   for (uint64_t scope_id : scope_ids) {
-    auto iter = scope_cache_.find(scope_id);
-    if (iter != scope_cache_.end()) {
-      tls_cache_entries.emplace_back(std::move(iter->second));
-      scope_cache_.erase(iter);
-    }
+    scope_cache_.erase(scope_id);
   }
 }
 
@@ -449,8 +442,6 @@ void ThreadLocalStoreImpl::clearScopesFromCaches() {
   // If we are shutting down we no longer perform cache flushes as workers may be shutting down
   // at the same time.
   if (!shutting_down_) {
-    ASSERT_IS_MAIN_OR_TEST_THREAD();
-
     // Perform a cache flush on all threads.
 
     // Capture all the pending scope ids in a local, clearing the list held in
@@ -468,18 +459,9 @@ void ThreadLocalStoreImpl::clearScopesFromCaches() {
       central_cache_entries_to_cleanup_.clear();
     }
 
-    auto tls_cache_entries = std::make_shared<std::vector<TlsCacheEntry>>();
-    auto tls_mutex = std::make_shared<absl::Mutex>();
     tls_cache_->runOnAllThreads(
-        [scope_ids, tls_cache_entries, tls_mutex](OptRef<TlsCache> tls_cache) {
-          absl::MutexLock lock(tls_mutex.get());
-          tls_cache->eraseScopes(*scope_ids, *tls_cache_entries);
-        },
-        [central_caches, tls_cache_entries, this]() {
-          /* Holds onto central_caches until all tls caches are clear */
-          main_thread_dispatcher_->post([central_caches, tls_cache_entries]() {
-          });
-        });
+        [scope_ids](OptRef<TlsCache> tls_cache) { tls_cache->eraseScopes(*scope_ids); },
+        [central_caches]() { /* Holds onto central_caches until all tls caches are clear */ });
   }
 }
 
@@ -1501,26 +1483,24 @@ void ThreadLocalStoreImpl::evictUnused() {
           // Publish invalidation on this thread before the completion callback can release metrics.
           ++tls_cache->eviction_generation_;
         },
-        [evicted_metrics, this]() {
-          main_thread_dispatcher_->post([evicted_metrics]() {
-            // We want to delete stale stats on the main thread since stat
-            // destructors lock the stats allocator. Note that we might have
-            // received fresh values on the stale cache-local stats after deleting them from the
-            // central cache.. Eventually, we might also want to defer the deletion further in the
-            // allocator until the values are flushed to the sinks.
-            size_t scopes = 0, counters = 0, gauges = 0, readouts = 0, histograms = 0;
-            for (const auto& metrics : *evicted_metrics) {
-              scopes += 1;
-              counters += metrics.counters_.size();
-              gauges += metrics.gauges_.size();
-              readouts += metrics.text_readouts_.size();
-              histograms += metrics.histograms_.size();
-            }
-            ENVOY_LOG(debug,
-                      "deleted stale {} counters, {} gauges, {} text readouts, {} histograms from "
-                      "{} scopes",
-                      counters, gauges, readouts, histograms, scopes);
-          });
+        [evicted_metrics]() {
+          // We want to delete stale stats on the main thread since stat
+          // destructors lock the stats allocator. Note that we might have
+          // received fresh values on the stale cache-local stats after deleting them from the
+          // central cache.. Eventually, we might also want to defer the deletion further in the
+          // allocator until the values are flushed to the sinks.
+          size_t scopes = 0, counters = 0, gauges = 0, readouts = 0, histograms = 0;
+          for (const auto& metrics : *evicted_metrics) {
+            scopes += 1;
+            counters += metrics.counters_.size();
+            gauges += metrics.gauges_.size();
+            readouts += metrics.text_readouts_.size();
+            histograms += metrics.histograms_.size();
+          }
+          ENVOY_LOG(debug,
+                    "deleted stale {} counters, {} gauges, {} text readouts, {} histograms from "
+                    "{} scopes",
+                    counters, gauges, readouts, histograms, scopes);
         });
   }
 }
