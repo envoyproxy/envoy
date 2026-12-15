@@ -242,6 +242,9 @@ pub trait HttpFilterConfig<EHF: EnvoyHttpFilter>: Sync {
 /// response for a request hook and a reset for the others, and does not call the filter again,
 /// `on_stream_complete` and the callout stream hooks included. A panic in `on_stream_complete`, in
 /// a watermark hook or in `on_local_reply` is only logged, and the filter keeps running.
+///
+/// Envoy calls every hook unless the configuration disabled it with
+/// [`EnvoyHttpFilterConfig::disable_hooks`], and never calls a disabled one.
 pub trait HttpFilter<EHF: EnvoyHttpFilter> {
   /// This is called when the request headers are received.
   /// The `envoy_filter` can be used to interact with the underlying Envoy filter object.
@@ -327,7 +330,9 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
   /// This is called when the stream is complete.
   /// The `envoy_filter` can be used to interact with the underlying Envoy filter object.
   ///
-  /// This is called before this [`HttpFilter`] object is dropped and access logs are flushed.
+  /// This is called before this [`HttpFilter`] object is dropped and access logs are flushed,
+  /// unless the configuration disabled it with [`EnvoyHttpFilterConfig::disable_hooks`], in which
+  /// case the filter learns that the stream ended only when it is dropped.
   ///
   /// The stream is already complete, so Envoy drops a call to send a response, reset or recreate
   /// the stream, send an immediate go away, continue the filter chain or append to a buffered body
@@ -463,6 +468,85 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
   }
 }
 
+/// Checks a set of hooks for [`EnvoyHttpFilterConfig::disable_hooks`] against a filter the
+/// configuration creates, for a module's unit tests.
+///
+/// It calls each hook that `disabled_hooks` names on `filter`, the response headers hook and both
+/// body hooks once with `end_of_stream` false and once with it true, through a
+/// [`MockEnvoyHttpFilter`] that expects no call. It panics when `disabled_hooks` holds a bit it
+/// does not check, and when a named hook returns anything but `Continue` or calls into Envoy, which
+/// covers a filter that changes the response headers or reads, buffers or rewrites a body or
+/// trailers. It cannot see a hook that only changes the filter's own state, or one whose answer
+/// depends on state that another hook sets, such as a body hook that keeps the request stopped
+/// while a callout its `on_request_headers` started is pending, so keep a hook's default when in
+/// doubt. Pass the filter itself, not a [`crate::CatchUnwind`] wrapper of it, since the wrapper
+/// catches the panic of an unexpected call into the mock, and its `on_stream_complete` returns
+/// nothing the check could read.
+#[cfg(any(test, feature = "mock"))]
+pub fn assert_disabled_hooks_are_no_ops(
+  disabled_hooks: u64,
+  filter: &dyn HttpFilter<MockEnvoyHttpFilter>,
+) {
+  use abi::envoy_dynamic_module_type_http_filter_skippable_hook as Hook;
+  let disabled = |hook: Hook| (disabled_hooks & hook as u64) != 0;
+  let checked_hooks = [
+    Hook::RequestBody,
+    Hook::RequestTrailers,
+    Hook::ResponseHeaders,
+    Hook::ResponseBody,
+    Hook::ResponseTrailers,
+    Hook::StreamComplete,
+  ]
+  .iter()
+  .fold(0, |hooks, hook| hooks | *hook as u64);
+  assert_eq!(
+    disabled_hooks & !checked_hooks,
+    0,
+    "disabled_hooks holds a bit this check does not know"
+  );
+  let mut envoy_filter = MockEnvoyHttpFilter::default();
+  for end_of_stream in [false, true] {
+    if disabled(Hook::ResponseHeaders) {
+      assert_eq!(
+        filter.on_response_headers(&mut envoy_filter, end_of_stream),
+        abi::envoy_dynamic_module_type_on_http_filter_response_headers_status::Continue,
+        "on_response_headers is disabled but does not return Continue"
+      );
+    }
+    if disabled(Hook::RequestBody) {
+      assert_eq!(
+        filter.on_request_body(&mut envoy_filter, end_of_stream),
+        abi::envoy_dynamic_module_type_on_http_filter_request_body_status::Continue,
+        "on_request_body is disabled but does not return Continue"
+      );
+    }
+    if disabled(Hook::ResponseBody) {
+      assert_eq!(
+        filter.on_response_body(&mut envoy_filter, end_of_stream),
+        abi::envoy_dynamic_module_type_on_http_filter_response_body_status::Continue,
+        "on_response_body is disabled but does not return Continue"
+      );
+    }
+  }
+  if disabled(Hook::RequestTrailers) {
+    assert_eq!(
+      filter.on_request_trailers(&mut envoy_filter),
+      abi::envoy_dynamic_module_type_on_http_filter_request_trailers_status::Continue,
+      "on_request_trailers is disabled but does not return Continue"
+    );
+  }
+  if disabled(Hook::ResponseTrailers) {
+    assert_eq!(
+      filter.on_response_trailers(&mut envoy_filter),
+      abi::envoy_dynamic_module_type_on_http_filter_response_trailers_status::Continue,
+      "on_response_trailers is disabled but does not return Continue"
+    );
+  }
+  if disabled(Hook::StreamComplete) {
+    filter.on_stream_complete(&mut envoy_filter);
+  }
+}
+
 /// An opaque object that represents the underlying Envoy Http filter config. This has one to one
 /// mapping with the Envoy Http filter config object as well as [`HttpFilterConfig`] object.
 ///
@@ -529,6 +613,35 @@ pub trait EnvoyHttpFilterConfig {
     name: &str,
     sds_config_source: Option<&str>,
   ) -> Option<EnvoyGenericSecretId>;
+
+  /// Tells Envoy not to call some per-stream hooks for every [`HttpFilter`] this configuration
+  /// creates, given as the bitwise OR of
+  /// [`abi::envoy_dynamic_module_type_http_filter_skippable_hook`] values. Envoy does not call a
+  /// disabled hook, and goes on with the stream as if the hook had returned `Continue`, which
+  /// saves a call into the module for the response headers, each body chunk, each set of trailers
+  /// and each stream end. A call adds its hooks to those that earlier calls disabled.
+  ///
+  /// Disabling the response headers hook, either body hook or either trailers hook also drops the
+  /// end of stream it reports, and a filter whose configuration disables `on_stream_complete`
+  /// learns that the stream ended only when it is dropped.
+  ///
+  /// The SDK cannot see which [`HttpFilter`] methods a filter overrides, so it disables nothing on
+  /// its own. Disable a hook only when every filter this configuration creates answers it with
+  /// `Continue` and does nothing else, as the trait's default method does. A filter wrapped in
+  /// [`crate::CatchUnwind`] qualifies when the filter it wraps does. Envoy does not call a disabled
+  /// hook even when a filter implements it, so that work is silently lost. A disabled hook
+  /// continues its direction, so a filter that can stop a direction, such as one whose
+  /// `on_request_headers` waits for a callout, must not disable that direction's later hooks. The
+  /// hooks stay disabled for every filter, whatever per-route configuration it resolves. The
+  /// `assert_disabled_hooks_are_no_ops` test helper of the `mock` feature checks a filter, the one
+  /// inside a [`crate::CatchUnwind`] for a wrapped filter, against a set of hooks.
+  ///
+  /// This can only be called while the filter config is being created, i.e. from
+  /// [`HttpFilterConfig`]'s constructor, and only on that thread. Returns `false` and disables
+  /// nothing when called at any other time or when `hooks` holds a bit that the Envoy running the
+  /// module does not define, and `true` otherwise, including for `0`. Envoy also reports a call off
+  /// that thread as a bug. A module that calls this needs an Envoy that defines the callback.
+  fn disable_hooks(&mut self, hooks: u64) -> bool;
 
   /// Get the current value of a previously subscribed generic secret from the config context.
   ///
@@ -828,6 +941,14 @@ impl EnvoyHttpFilterConfig for EnvoyHttpFilterConfigImpl {
       None
     } else {
       Some(EnvoyGenericSecretId(id))
+    }
+  }
+
+  fn disable_hooks(&mut self, hooks: u64) -> bool {
+    // Passed on as is, so a value with a bit Envoy does not define disables nothing there, rather
+    // than the bits this SDK defines.
+    unsafe {
+      abi::envoy_dynamic_module_callback_http_filter_config_disable_hooks(self.raw_ptr, hooks)
     }
   }
 

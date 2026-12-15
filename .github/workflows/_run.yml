@@ -182,8 +182,11 @@ on:
       template-docker-configure:
         type: string
         default: |
+          # Keep what is there: some hosted runners set the DNS server that containers need.
           sudo mkdir -p /etc/docker
-          echo '\(tojson)' | sudo tee /etc/docker/daemon.json
+          sudo test -s /etc/docker/daemon.json || echo '{}' | sudo tee /etc/docker/daemon.json
+          sudo jq '. * \(tojson)' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.new
+          sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json
           sudo systemctl restart docker
       timeout-minutes:
         type: number
