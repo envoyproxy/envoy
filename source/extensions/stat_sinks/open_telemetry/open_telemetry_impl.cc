@@ -1,7 +1,10 @@
 #include "source/extensions/stat_sinks/open_telemetry/open_telemetry_impl.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/tracing/null_span_impl.h"
 
 namespace Envoy {
@@ -20,6 +23,23 @@ using NumberDataPoint = opentelemetry::proto::metrics::v1::NumberDataPoint;
 using HistogramDataPoint = opentelemetry::proto::metrics::v1::HistogramDataPoint;
 using KeyValue = opentelemetry::proto::common::v1::KeyValue;
 using Resource = opentelemetry::proto::resource::v1::Resource;
+
+namespace {
+
+// Envoy stats are unsigned, but the OTLP `NumberDataPoint.as_int` is a signed 64 bit integer, so a
+// value above INT64_MAX would be exported as a negative number. Export it as a double instead,
+// which keeps it non-negative (and monotonic for counters) at the cost of precision above 2^53.
+void setNumberDataPointValue(NumberDataPoint* point, uint64_t value) {
+  if (value > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.otlp_stat_sink_large_values_as_double")) {
+    point->set_as_double(static_cast<double>(value));
+    return;
+  }
+  point->set_as_int(value);
+}
+
+} // namespace
 
 ResourceRegistry::ResourceRegistry(const Protobuf::RepeatedPtrField<KeyValue>& sink_attributes) {
   *resources_.emplace_back().mutable_attributes() = sink_attributes;
@@ -253,7 +273,7 @@ void RequestStreamer::addGauge(std::string&& name, uint64_t value,
   sendIfFullAndPrepareRequest();
   auto* metric = findOrCreateMetric(std::move(name), resource_index);
   auto* point = metric->mutable_gauge()->add_data_points();
-  point->set_as_int(value);
+  setNumberDataPointValue(point, value);
   setCommonFields(point, std::move(attributes),
                   AggregationTemporality::AGGREGATION_TEMPORALITY_UNSPECIFIED);
   dp_num_++;
@@ -273,7 +293,7 @@ void RequestStreamer::addCounter(std::string&& name, uint64_t value,
     metric->mutable_sum()->set_aggregation_temporality(temp);
   }
   auto* point = metric->mutable_sum()->add_data_points();
-  point->set_as_int(value);
+  setNumberDataPointValue(point, value);
   setCommonFields(point, std::move(attributes), temp);
   dp_num_++;
 }
