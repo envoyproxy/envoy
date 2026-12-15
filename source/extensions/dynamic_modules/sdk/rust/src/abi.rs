@@ -4018,10 +4018,11 @@ unsafe extern "C" {
 unsafe extern "C" {
     /** envoy_dynamic_module_callback_http_filter_continue_decoding is called by the module to continue
  decoding the HTTP request after a request headers, body or trailers event hook stopped it. Call
- it from outside the hook that stopped the request, such as from a scheduled event or a callout
- completion. A call is ignored while the request is iterating, which includes a call from inside a
- hook that is about to return a stop. A call from inside a later hook, after an earlier hook
- stopped the request, is forwarded to the filter manager before that hook returns.
+ it from outside those hooks, such as from the scheduled or the HTTP callout done event hook. A
+ call is ignored while the request is iterating, which includes a call from inside the request
+ headers hook. To resume the request from inside a body or trailers hook, return Continue from
+ that hook instead. A call from the local reply hook, or from or after the stream complete hook,
+ is dropped too.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.*/
@@ -4033,10 +4034,11 @@ unsafe extern "C" {
 unsafe extern "C" {
     /** envoy_dynamic_module_callback_http_filter_continue_encoding is called by the module to continue
  encoding the HTTP response after a response headers, body or trailers event hook stopped it. Call
- it from outside the hook that stopped the response, such as from a scheduled event or a callout
- completion. A call is ignored while the response is iterating, which includes a call from inside
- a hook that is about to return a stop. A call from inside a later hook, after an earlier hook
- stopped the response, is forwarded to the filter manager before that hook returns.
+ it from outside those hooks, such as from the scheduled or the HTTP callout done event hook. A
+ call is ignored while the response is iterating, which includes a call from inside the response
+ headers hook. To resume the response from inside a body or trailers hook, return Continue from
+ that hook instead. A call from the local reply hook, or from or after the stream complete hook,
+ is dropped too.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.*/

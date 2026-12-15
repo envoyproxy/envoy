@@ -1051,6 +1051,30 @@ typed_config:
   EXPECT_EQ("200", response->headers().Status()->value().getStringView());
 }
 
+// A module stops all iteration at the request headers, and its continue replays the buffered body
+// into its body hook, which appends one byte and stops the request again. The module's second
+// continue resumes it.
+TEST_P(DynamicModulesIntegrationTest, ContinueAfterAReplayedBodyStopsAgain) {
+  if (GetParam() != "rust" && GetParam() != "rust_static") {
+    GTEST_SKIP() << "the continue_replay_stops_again filter is only in the rust test module";
+  }
+  initializeFilter("continue_replay_stops_again");
+  codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
+
+  auto encoder_decoder = codec_client_->startRequest(default_request_headers_);
+  auto response = std::move(encoder_decoder.second);
+  codec_client_->sendData(encoder_decoder.first, 10, true);
+
+  waitForNextUpstreamRequest();
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  EXPECT_EQ(11U, upstream_request_->bodyLength());
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().Status()->value().getStringView());
+}
+
 // A module spawns a child span in on_request_headers, does off-thread work, and finishes the span
 // from the scheduled event hook. The request completes and the tracer confirms the span was
 // finished, proving a span can outlive the event hook that created it.
