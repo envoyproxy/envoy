@@ -502,6 +502,10 @@ bool McpFieldExtractor::checkDuplicateKey(absl::string_view name) {
   if (scope_stack_.empty() || !scope_stack_.back().is_object) {
     return false;
   }
+  if (array_depth_ == 0 && current_path_segments_.empty() &&
+      (name == JSONRPC_FIELD || name == METHOD_FIELD)) {
+    has_seen_mcp_key_ = true;
+  }
   auto& current_scope = scope_stack_.back().keys;
   if (!current_scope.insert(std::string(name)).second) {
     has_duplicate_keys_ = true;
@@ -1073,6 +1077,8 @@ bool McpJsonParser::hasAllRequiredFields() {
 bool McpJsonParser::hasDuplicateKeys() const {
   return extractor_ && extractor_->hasDuplicateKeys();
 }
+
+bool McpJsonParser::hasSeenMcpKey() const { return extractor_ && extractor_->hasSeenMcpKey(); }
 
 const std::string& McpJsonParser::getMethod() const {
   static const std::string empty;

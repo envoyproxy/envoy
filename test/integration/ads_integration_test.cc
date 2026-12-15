@@ -62,6 +62,48 @@ TEST_P(AdsIntegrationTest, BasicClusterInitialWarming) {
   test_server_->waitForGauge("cluster.cluster_0.warming_state", Eq(0));
 }
 
+class AdsReuseUnchangedResourcesIntegrationTest : public AdsIntegrationTest {};
+
+INSTANTIATE_TEST_SUITE_P(
+    IpVersionsClientTypeDeltaUnified, AdsReuseUnchangedResourcesIntegrationTest,
+    testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                     testing::ValuesIn(TestEnvironment::getsGrpcVersionsForTest()),
+                     testing::Values(Grpc::SotwOrDelta::Sotw, Grpc::SotwOrDelta::UnifiedSotw,
+                                     Grpc::SotwOrDelta::Delta, Grpc::SotwOrDelta::UnifiedDelta)),
+    AdsReuseUnchangedResourcesIntegrationTest::protocolTestParamsToString);
+
+// With reuse_unchanged_resources on the ADS config, a resend of an unchanged cluster reuses its
+// decode on the unified SotW mux only.
+TEST_P(AdsReuseUnchangedResourcesIntegrationTest, ReuseUnchangedResources) {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    bootstrap.mutable_dynamic_resources()->mutable_ads_config()->set_reuse_unchanged_resources(
+        true);
+  });
+  initialize();
+  const auto cds_type_url = Config::getTypeUrl<envoy::config::cluster::v3::Cluster>();
+  const auto eds_type_url =
+      Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>();
+
+  EXPECT_TRUE(compareDiscoveryRequest(cds_type_url, "", {}, {}, {}, true));
+  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
+      cds_type_url, {buildCluster("cluster_0")}, {buildCluster("cluster_0")}, {}, "1");
+  EXPECT_TRUE(compareDiscoveryRequest(eds_type_url, "", {"cluster_0"}, {"cluster_0"}, {}));
+  sendDiscoveryResponse<envoy::config::endpoint::v3::ClusterLoadAssignment>(
+      eds_type_url, {buildClusterLoadAssignment("cluster_0")},
+      {buildClusterLoadAssignment("cluster_0")}, {}, "1");
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+
+  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
+      cds_type_url, {buildCluster("cluster_0")}, {buildCluster("cluster_0")}, {}, "2");
+  test_server_->waitForCounter("cluster_manager.cds.update_success", Ge(2));
+
+  if (sotwOrDelta() == Grpc::SotwOrDelta::UnifiedSotw) {
+    EXPECT_EQ(1, test_server_->counter("control_plane.resource_reuse_hit")->value());
+  } else {
+    EXPECT_EQ(nullptr, test_server_->counter("control_plane.resource_reuse_hit"));
+  }
+}
+
 // Basic CDS/EDS update that warms and makes active a single cluster.
 TEST_P(AdsIntegrationTest, BasicClusterInitialWarmingWithResourceWrapper) {
   initialize();
@@ -278,14 +320,15 @@ TEST_P(AdsIntegrationTest, DeltaSdsRemovals) {
   sendDeltaDiscoveryResponse<envoy::config::cluster::v3::Cluster>(cds_type_url, {cluster}, {}, "1");
 
   // The cluster needs this secret, so it's going to request it.
-  EXPECT_TRUE(
-      compareDeltaDiscoveryRequest(sds_type_url, {"validation_context"}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {"validation_context"}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
 
   // Cluster should start off warming as the secret is being requested.
   test_server_->waitForGauge("cluster.cluster_0.warming_state", Eq(1));
 
   // Ack the original CDS sub.
-  EXPECT_TRUE(compareDeltaDiscoveryRequest(cds_type_url, {}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(cds_type_url, {}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
 
   // Before we send the secret, we'll send a delta removal to make sure we don't get a NACK.
   sendDeltaDiscoveryResponse<envoy::extensions::transport_sockets::tls::v3::Secret>(
@@ -296,10 +339,12 @@ TEST_P(AdsIntegrationTest, DeltaSdsRemovals) {
   test_server_->waitForGauge("cluster.cluster_0.warming_state", Eq(0));
 
   // Ack the original LDS subscription.
-  EXPECT_TRUE(compareDeltaDiscoveryRequest(lds_type_url, {}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(lds_type_url, {}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
 
   // Ack the removal itself.
-  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
 
   envoy::extensions::transport_sockets::tls::v3::Secret validation_context;
   TestUtility::loadFromYaml(fmt::format(R"EOF(
@@ -317,7 +362,8 @@ TEST_P(AdsIntegrationTest, DeltaSdsRemovals) {
       sds_type_url, {validation_context}, {}, "2");
 
   // Ack the secret we just sent.
-  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
 
   // Remove the cluster that owns the secret.
   sendDeltaDiscoveryResponse<envoy::config::cluster::v3::Cluster>(cds_type_url, {}, {"cluster_0"},
@@ -327,9 +373,11 @@ TEST_P(AdsIntegrationTest, DeltaSdsRemovals) {
       sds_type_url, {}, {"validation_context"}, "3");
   test_server_->waitForCounter("cluster_manager.cluster_removed", Eq(1));
   // Ack the CDS removal.
-  EXPECT_TRUE(compareDeltaDiscoveryRequest(cds_type_url, {}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(cds_type_url, {}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
   // Should be an ACK, not a NACK since the SDS removal is ignored.
-  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
 }
 
 // Make sure two clusters sharing same secret are both kept warming before secret

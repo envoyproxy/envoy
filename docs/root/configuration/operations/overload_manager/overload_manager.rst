@@ -364,9 +364,9 @@ A load shed point is a place in the processing of connections and requests where
 load, with a probability of its state. A connection or request that passes one point can still be
 shed at a later one.
 
-Overload actions are applied by the main thread, and posted to the workers. Load shed points are
-checked by the workers, when they reach them, so they react faster, such as to a sudden spike of
-traffic. Overload actions suit load that the workers are not processing, such as
+The main thread works out the state of overload actions, and posts it to the workers. Load shed
+points are checked by the workers, when they reach them, so they react faster, such as to a sudden
+spike of traffic. Overload actions suit load that the workers are not processing, such as
 ``reset_high_memory_stream`` resetting streams that are not making progress.
 
 Extensions can have load shed points of their own, by name. For example, the :ref:`dynamic module
