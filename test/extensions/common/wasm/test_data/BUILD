@@ -111,6 +111,7 @@ envoy_wasm_cc_binary(
     srcs = ["test_redis_call_cpp.cc"],
     precompile = envoy_select_wasm_v8_bool(),
     deps = [
+        "//source/extensions/common/wasm/ext:envoy_proxy_wasm_api_lib",
         "//source/extensions/common/wasm/ext:redis_call_cc_proto",
     ],
 )
