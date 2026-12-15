@@ -2449,12 +2449,12 @@ namespace {
 
 // Returns the YAML of a server context with an RSA and then an ECDSA certificate, inlined so that
 // their names differ, which the test certificate selector selects in `selector_mode`, with
-// `tls_params` and, for the ECDSA certificate, `ecdsa_tls_params`. Sets `rsa_stat` and
+// `tls_params` and, for each certificate, `certificate_tls_params`. Sets `rsa_stat` and
 // `ecdsa_stat` to their ssl.certificate.<cert_name>.selected counters.
 std::string certificateCredentialsServerCtxYaml(
     Server::Configuration::MockTransportSocketFactoryContext& factory_context,
     absl::string_view selector_mode, absl::string_view tls_params,
-    absl::string_view ecdsa_tls_params, std::string& rsa_stat, std::string& ecdsa_stat) {
+    absl::string_view certificate_tls_params, std::string& rsa_stat, std::string& ecdsa_stat) {
   envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
   for (const auto& [cert, key] : std::vector<std::pair<std::string, std::string>>{
            {"selfsigned_cert.pem", "selfsigned_key.pem"},
@@ -2465,12 +2465,10 @@ std::string certificateCredentialsServerCtxYaml(
             absl::StrCat("{{ test_rundir }}/test/common/tls/test_data/", cert))));
     tls_certificate->mutable_private_key()->set_filename(TestEnvironment::substitute(
         absl::StrCat("{{ test_rundir }}/test/common/tls/test_data/", key)));
-  }
-  if (!ecdsa_tls_params.empty()) {
-    TestUtility::loadFromYaml(std::string(ecdsa_tls_params),
-                              *server_tls_context.mutable_common_tls_context()
-                                   ->mutable_tls_certificates(1)
-                                   ->mutable_tls_params());
+    if (!certificate_tls_params.empty()) {
+      TestUtility::loadFromYaml(std::string(certificate_tls_params),
+                                *tls_certificate->mutable_tls_params());
+    }
   }
   auto* selector =
       server_tls_context.mutable_common_tls_context()->mutable_custom_tls_certificate_selector();
@@ -2590,7 +2588,7 @@ BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsOnlySelected) {
 }
 
 // Credentials sign with the TLS library's default signing algorithms. So the certificates of a
-// context that sets signature_algorithms, or of which a certificate sets them, have no credentials:
+// context that sets signature_algorithms, or whose certificates set them, have no credentials:
 // selecting several of them fails, and a single one is applied by switching to its SSL_CTX, which
 // signs with the configured algorithms.
 BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsNeedDefaultSigningAlgorithms) {
@@ -2600,17 +2598,15 @@ BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsNeedDefaultSigningAlgorith
 signature_algorithms:
 - rsa_pss_rsae_sha384
 - ecdsa_secp256r1_sha256)EOF";
-  const std::string ecdsa_sigalgs = R"EOF(
-signature_algorithms:
-- ecdsa_secp256r1_sha256)EOF";
   std::string rsa_stat;
   std::string ecdsa_stat;
-  for (const auto& [tls_params, ecdsa_tls_params] :
+  // The per-certificate params are the same for both certificates, as selecting several requires.
+  for (const auto& [tls_params, certificate_tls_params] :
        std::vector<std::pair<std::string, std::string>>{{context_sigalgs, ""},
-                                                        {"", ecdsa_sigalgs}}) {
-    SCOPED_TRACE(absl::StrCat(tls_params, ecdsa_tls_params));
+                                                        {"", context_sigalgs}}) {
+    SCOPED_TRACE(absl::StrCat(tls_params, certificate_tls_params));
     const std::string server_ctx_yaml = certificateCredentialsServerCtxYaml(
-        factory_context_, "all", tls_params, ecdsa_tls_params, rsa_stat, ecdsa_stat);
+        factory_context_, "all", tls_params, certificate_tls_params, rsa_stat, ecdsa_stat);
     TestUtilOptions test_options("common_tls_context: {}", server_ctx_yaml, false, version_);
     testUtil(test_options.setExpectedServerStats("ssl.connection_error"));
   }
@@ -2683,8 +2679,16 @@ BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsStapleOcspResponse) {
   const std::string expected_response =
       TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
           "{{ test_rundir }}/test/common/tls/ocsp/test_data/good_ocsp_resp.der"));
-  TestUtilOptions test_options("common_tls_context: {}", server_ctx_yaml, true, version_);
-  testUtil(test_options.enableOcspStapling().setExpectedOcspResponse(expected_response));
+  // The request and the stapled response are both counted, by the listener, although this
+  // certificate selector counts no OCSP stats.
+  for (const std::string stat : {"ssl.ocsp_staple_requests", "ssl.ocsp_staple_responses"}) {
+    SCOPED_TRACE(stat);
+    TestUtilOptions test_options("common_tls_context: {}", server_ctx_yaml, true, version_);
+    testUtil(test_options.enableOcspStapling()
+                 .setExpectedOcspResponse(expected_response)
+                 .setExpectedServerStats(stat)
+                 .setNotExpectedServerStats("ssl.ocsp_staple_omitted"));
+  }
 }
 
 // Without SNI, a certificate that fails the OCSP policy is replaced by the next one with the same

@@ -491,9 +491,8 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_odcds_missing_cluster_cache);
 // Selects TLS certificates by the type and size of their keys, and applies the certificates
 // selected for a downstream TLS connection as SSL_CREDENTIALs, from which the TLS library selects,
 // instead of switching the connection to the selected certificate's SSL_CTX.
-// TODO(ggreenway): flip to true once the order of key preference is configurable, the default
-// certificate selector selects more than one certificate, and QUIC selects certificates the same
-// way. See https://github.com/envoyproxy/envoy/issues/49895.
+// TODO(ggreenway): flip to true once the order of key preference is configurable and QUIC selects
+// certificates the same way. See https://github.com/envoyproxy/envoy/issues/49895.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_tls_certificate_selection_v2);
 
 // Block of non-boolean flags. Use of int flags is deprecated. Do not add more.

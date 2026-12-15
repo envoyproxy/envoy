@@ -259,8 +259,8 @@ public:
   /**
    * Select TLS context based on the client hello in non-QUIC TLS handshake.
    *
-   * @return selected_ctx should only not be null when status is SelectionStatus::Success, and it
-   * will have the same lifetime as ``ServerContextImpl``.
+   * @return the selection, whose certificates are only set when status is SelectionStatus::Success.
+   * Their TLS contexts will have the same lifetime as ``ServerContextImpl``.
    *
    * @param ssl_client_hello low-level SSL object, only valid during the callback.
    */

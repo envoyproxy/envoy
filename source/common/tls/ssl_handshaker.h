@@ -18,6 +18,7 @@
 
 #include "source/common/common/logger.h"
 #include "source/common/tls/connection_info_impl_base.h"
+#include "source/common/tls/stats.h"
 #include "source/common/tls/utility.h"
 
 #include "absl/container/node_hash_map.h"
@@ -136,6 +137,9 @@ private:
   // The certificate that the TLS library selected from credentials, once it has. Its selection is
   // counted once.
   bssl::UniquePtr<X509> credential_certificate_;
+  // The stats of the context that the connection was created from, which selected the certificates
+  // applied as credentials, where whether the OCSP response was stapled is counted.
+  SslStats* credential_selection_stats_{};
   // Stores the detailed certificate validation error message.
   std::string cert_validation_error_;
   // Stores additional per-connection data needed by the certificate selector.

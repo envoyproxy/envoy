@@ -186,7 +186,9 @@ DefaultTlsCertificateSelector::selectTlsContext(const SSL_CLIENT_HELLO& ssl_clie
       sni, client_ecdsa_capabilities, client_key_types, client_ocsp_capable, selection_v2, nullptr);
 
   auto stats = server_ctx_.stats();
-  if (client_ocsp_capable) {
+  // With envoy.reloadable_features.tls_certificate_selection_v2, the server context counts the
+  // requests.
+  if (client_ocsp_capable && !selection_v2) {
     stats.ocsp_staple_requests_.inc();
   }
 
@@ -288,15 +290,12 @@ Ssl::SelectionResult DefaultTlsCertificateSelector::selectCertificates(absl::str
     }
   }
 
-  auto stats = server_ctx_.stats();
-  if (client_ocsp_capable) {
-    stats.ocsp_staple_requests_.inc();
-  }
+  // The server context counts the request, and whether the response is stapled is counted once
+  // the TLS library selects a certificate.
   if (certificates.empty()) {
-    stats.ocsp_staple_failed_.inc();
+    server_ctx_.stats().ocsp_staple_failed_.inc();
     return {Ssl::SelectionResult::SelectionStatus::Failed};
   }
-  // Whether the OCSP response is stapled is counted once the TLS library selects a certificate.
   return {Ssl::SelectionResult::SelectionStatus::Success, std::move(certificates)};
 }
 

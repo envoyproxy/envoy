@@ -199,8 +199,6 @@ ServerContextImpl::ServerContextImpl(
     for (size_t i = 0; i < tls_certificates.size(); ++i) {
       tls_contexts_[i].selected_counter_ = &createCertificateSelectedCounter(
           certificateStatsScope(), tls_certificates[i].get().certificateName());
-      tls_contexts_[i].ocsp_staple_responses_counter_ = &stats_.ocsp_staple_responses_;
-      tls_contexts_[i].ocsp_staple_omitted_counter_ = &stats_.ocsp_staple_omitted_;
     }
   }
 
@@ -749,6 +747,13 @@ ServerContextImpl::selectTlsContext(const SSL_CLIENT_HELLO* ssl_client_hello) {
 
   ENVOY_LOG(trace, "TLS context selection result: {}, before selectTlsContext",
             static_cast<int>(selection_result));
+
+  // With the TLS library selecting certificates, OCSP stapling requests are counted here for any
+  // certificate selector, and whether the response was stapled once the TLS library selects one.
+  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.tls_certificate_selection_v2") &&
+      isClientOcspCapable(*ssl_client_hello)) {
+    stats_.ocsp_staple_requests_.inc();
+  }
 
   const auto result = tls_certificate_selector_->selectTlsContext(
       *ssl_client_hello, extended_socket_info->createCertificateSelectionCallback());

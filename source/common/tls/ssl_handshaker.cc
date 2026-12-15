@@ -1,5 +1,7 @@
 #include "source/common/tls/ssl_handshaker.h"
 
+#include <algorithm>
+
 #include "envoy/stats/scope.h"
 
 #include "source/common/common/assert.h"
@@ -146,6 +148,15 @@ bool SslExtendedSocketInfoImpl::applySelectedCertificates(
   if (certificates.size() > 1 ||
       (first.credential(certificates.front().staple) != nullptr &&
        Runtime::runtimeFeatureEnabled("envoy.reloadable_features.tls_certificate_selection_v2"))) {
+    // The certificates must be of one server context, which owns their SSL_CTXs, and have the same
+    // per-certificate params, since those of the first apply whichever the TLS library selects.
+    ASSERT(std::all_of(certificates.begin(), certificates.end(),
+                       [&first](const Ssl::SelectedCertificate& certificate) {
+                         return SSL_CTX_get_app_data(certificate.tls_context->ssl_ctx_.get()) ==
+                                    SSL_CTX_get_app_data(first.ssl_ctx_.get()) &&
+                                certificate.tls_context->tls_params_ == first.tls_params_;
+                       }),
+           "TLS certificates of different contexts or per-certificate params were selected");
     std::vector<const SSL_CREDENTIAL*> credentials;
     for (const Ssl::SelectedCertificate& certificate : certificates) {
       const SSL_CREDENTIAL* credential = certificate.tls_context->credential(certificate.staple);
@@ -159,8 +170,15 @@ bool SslExtendedSocketInfoImpl::applySelectedCertificates(
       }
       credentials.push_back(credential);
     }
+    // The context that the connection was created from selected the certificates, so its stats
+    // count the OCSP stapling, as they count the other handshake stats.
+    if (auto* context = static_cast<ContextImpl*>(SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl)));
+        context != nullptr) {
+      credential_selection_stats_ = &context->stats();
+    }
     // Switch to the first certificate's SSL_CTX, as without credentials, so that the settings of
-    // its context apply, such as its session ticket keys and its validation of client certificates.
+    // its context apply. That includes its validation of client certificates, and the callbacks
+    // that find the context through the SSL_CTX, such as the one for its session ticket keys.
     // This must be done before applying the per-certificate params, which it can reset.
     RELEASE_ASSERT(SSL_set_SSL_CTX(ssl, first.ssl_ctx_.get()) != nullptr, "");
     if (!applyTlsParams(first, ssl)) {
@@ -217,16 +235,16 @@ void SslExtendedSocketInfoImpl::onCredentialSelected(const Ssl::TlsContext& sele
     selected_ctx.selected_counter_->inc();
   }
   // The selector doesn't know which certificate the TLS library selects, so whether its OCSP
-  // response is stapled is counted here. The TLS library only sends the response of a stapling
-  // credential to a client that requested OCSP stapling.
+  // response is stapled is counted here, in the stats of the context that selected it, as are the
+  // requests. The TLS library only sends the response of a stapling credential to a client that
+  // requested OCSP stapling.
   SSL* ssl = ssl_handshaker_.ssl();
-  if (SSL_get_tlsext_status_type(ssl) == TLSEXT_STATUSTYPE_ocsp) {
-    Stats::Counter* counter =
-        SSL_get0_selected_credential(ssl) == selected_ctx.stapling_credential_.get()
-            ? selected_ctx.ocsp_staple_responses_counter_
-            : selected_ctx.ocsp_staple_omitted_counter_;
-    if (counter != nullptr) {
-      counter->inc();
+  if (credential_selection_stats_ != nullptr &&
+      SSL_get_tlsext_status_type(ssl) == TLSEXT_STATUSTYPE_ocsp) {
+    if (SSL_get0_selected_credential(ssl) == selected_ctx.stapling_credential_.get()) {
+      credential_selection_stats_->ocsp_staple_responses_.inc();
+    } else {
+      credential_selection_stats_->ocsp_staple_omitted_.inc();
     }
   }
 }

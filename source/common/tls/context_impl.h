@@ -78,12 +78,6 @@ struct TlsContext {
   // certificate stats scope of the context that owns this TlsContext, so it is only valid while
   // that context is.
   Stats::Counter* selected_counter_{};
-  // The ssl.ocsp_staple_responses and ssl.ocsp_staple_omitted counters of the context that owns
-  // this TlsContext. When the TLS library selects this certificate from credentials for a client
-  // that requested OCSP stapling, one of them counts whether its response was stapled. Null for
-  // client certificates.
-  Stats::Counter* ocsp_staple_responses_counter_{};
-  Stats::Counter* ocsp_staple_omitted_counter_{};
   Ssl::PrivateKeyMethodProviderSharedPtr private_key_method_provider_;
   // The parsed certificate chain and private key, held for this context's lifetime so that cached
   // entries stay reusable by sibling contexts and the next xDS generation.
