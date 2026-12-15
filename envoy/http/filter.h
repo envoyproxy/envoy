@@ -1152,6 +1152,11 @@ public:
 
   /**
    * Called at the end of the stream, when all data has been decoded.
+   *
+   * Note: filters must not call addDecodedData(), addDecodedTrailers(), or synchronously call
+   * continueDecoding() from decodeComplete(). Calling sendLocalReply(), resetStream(), or
+   * sendGoAwayAndClose() aborts further decoder filter chain iteration, with local replies
+   * deferred until decodeComplete() returns.
    */
   virtual void decodeComplete() {}
 };
@@ -1400,6 +1405,10 @@ public:
 
   /**
    * Called at the end of the stream, when all data has been encoded.
+   *
+   * Note: filters must not call addEncodedData(), addEncodedTrailers(), or synchronously call
+   * continueEncoding() from encodeComplete(). Calling sendLocalReply(), resetStream(), or
+   * sendGoAwayAndClose() aborts further encoder filter chain iteration.
    */
   virtual void encodeComplete() {}
 };
