@@ -1,1934 +1,1147 @@
-.. substitution_formatter:
+.. _config_advanced_substitution_formatter:
 
-Substitution Formatter
+Substitution formatter
 ======================
 
-The substitution formatter allows you to define custom substitutions that can be used
-in various configuration fields throughout Envoy. This feature enables dynamic content generation
-based on runtime data, making configurations more flexible and adaptable to different environments.
+A substitution format is text with *command operators*, such as ``%RESPONSE_CODE%``, which Envoy
+replaces with values from the request, connection or session that it is handling.
 
-For example, you can define a substitution that retrieves the current timestamp or the value of an
-environment variable, and use it in logging formats, headers, or other configuration parameters.
+.. The substitution formatter was first used for access logging, so many labels on this page
+   contain "access_log". They are kept, for the links to them.
 
-.. The substitution formatter is used for access logging initially. So there are lots of labels
-   containing "access_log" in the following sections. We keep the labels unchanged for backward
-   compatibility, even though the substitution formatter can be used in other places beyond
-   access logging.
+Where it is used
+----------------
 
+:ref:`Access logs <config_access_log_format>`
+    What each entry has in it.
+:ref:`Header values <envoy_v3_api_field_config.core.v3.HeaderValue.value>`
+    Such as in ``request_headers_to_add`` and ``response_headers_to_add``.
+:ref:`Local replies <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.LocalReplyConfig.body_format>`
+    The bodies of responses that Envoy sends itself.
+:ref:`Tracing tags <envoy_v3_api_field_type.tracing.v3.CustomTag.value>`
+    The values of custom tags.
+Other fields
+    Such as filter state values and PROXY protocol TLVs. Their docs say so.
+
+Where a field takes a
+:ref:`SubstitutionFormatString <envoy_v3_api_msg_config.core.v3.SubstitutionFormatString>`, its
+:ref:`formatters <envoy_v3_api_field_config.core.v3.SubstitutionFormatString.formatters>` can add
+:ref:`operators from extensions <config_advanced_substitution_extensions>`.
+
+.. _config_advanced_substitution_syntax:
+
+Syntax
+------
+
+An operator is one of:
+
+.. code-block:: none
+
+  %COMMAND%
+  %COMMAND(ARGUMENT)%
+  %COMMAND:LENGTH%
+  %COMMAND(ARGUMENT):LENGTH%
+
+``COMMAND``
+    Upper case letters, digits and ``_``. An unknown command is a configuration error.
+``ARGUMENT``
+    Required, optional or not allowed, as each operator says. It ends at the first ``)`` that is
+    followed by ``%`` or ``:LENGTH%``, so it can contain other ``)`` characters, such as in
+    ``%CEL(request.url_path.contains('v1beta3'))%``.
+``LENGTH``
+    The most characters to write. Longer values are cut short. Only operators shown with ``:Z``
+    take it, with or without an argument: ``%PATH:10%`` is valid.
+
+``%%`` writes a ``%``.
+
+Values
+------
+
+What an operator gives depends on what Envoy is handling: an HTTP request, a TCP connection or a
+UDP session (or a Thrift request). Each operator says which it applies to, where that is not all
+of them.
+
+Where an operator does not apply, or has no value, it writes ``-``, or ``0`` where its description
+says so. Header values and tracing tags write nothing instead.
+
+Some operators give a value even when there is nothing to give, so these rules do not apply to
+them: ``CONNECTION_ID`` and ``UPSTREAM_CONNECTION_ID`` give ``0``, ``RESPONSE_FLAGS`` gives ``-``,
+and ``LOCAL_REPLY_BODY`` gives an empty string.
+
+Values are strings, except in JSON, where an operator is the whole value of a key. There, an
+operator with no value writes ``null``, and operators that give numbers, booleans, objects or
+lists keep their types, as their descriptions say. So ``"%DURATION%"`` gives a number, but
+``"%DURATION%.0"`` gives a string. See :ref:`format dictionaries
+<config_access_log_format_dictionaries>`.
+
+These are the defaults. With :ref:`omit_empty_values
+<envoy_v3_api_field_config.core.v3.SubstitutionFormatString.omit_empty_values>`, an operator with
+no value writes nothing instead of ``-``, and in JSON, a key whose whole value has no value is left
+out.
 
 .. _config_advanced_substitution_operators:
 
-Supported commands
-------------------
+Command operators
+-----------------
 
-Current supported substitution commands include:
+Time
+^^^^
 
 .. _config_access_log_format_start_time:
 
 ``%START_TIME%``
-  HTTP/THRIFT
-    Request start time including milliseconds.
+  When the request, connection or session started, in UTC, with milliseconds:
 
+  HTTP and Thrift
+    The start of the request.
   TCP
-    Downstream connection start time including milliseconds.
-
+    The start of the downstream connection.
   UDP
-    UDP proxy session start time including milliseconds.
+    The start of the session.
 
-  ``START_TIME`` can be customized using a `format string <https://en.cppreference.com/w/cpp/io/manip/put_time>`_.
-  In addition, ``START_TIME`` also accepts the following specifiers:
+  Takes an optional `format string <https://en.cppreference.com/w/cpp/io/manip/put_time>`_, which
+  can also use:
 
-  +------------------------+-------------------------------------------------------------+
-  | Specifier              | Explanation                                                 |
-  +========================+=============================================================+
-  | ``%s``                 | The number of seconds since the Epoch                       |
-  +------------------------+-------------------------------------------------------------+
-  | ``%f``, ``%[1-9]f``    | Fractional seconds digits, default is 9 digits (nanosecond) |
-  |                        +-------------------------------------------------------------+
-  |                        | - ``%3f`` millisecond (3 digits)                            |
-  |                        | - ``%6f`` microsecond (6 digits)                            |
-  |                        | - ``%9f`` nanosecond (9 digits)                             |
-  +------------------------+-------------------------------------------------------------+
+  ``%s``
+    Seconds since the epoch.
+  ``%f``, ``%1f`` to ``%9f``
+    Fractions of a second, with that many digits (9 by default): ``%3f`` for milliseconds, ``%6f``
+    for microseconds, ``%9f`` for nanoseconds.
 
-  Examples of formatting ``START_TIME`` are as follows:
+  For example:
 
   .. code-block:: none
 
     %START_TIME(%Y/%m/%dT%H:%M:%S%z)%
-
     %START_TIME(%s)%
-
-    # To include millisecond fraction of the second (.000 ... .999). E.g. 1527590590.528.
+    # Seconds, with milliseconds, such as 1527590590.528
     %START_TIME(%s.%3f)%
-
     %START_TIME(%s.%6f)%
-
     %START_TIME(%s.%9f)%
 
-  In typed JSON logs, ``START_TIME`` is always rendered as a string.
+  A string in JSON.
 
 .. _config_access_log_format_start_time_local:
 
 ``%START_TIME_LOCAL%``
-  Same as :ref:`START_TIME <config_access_log_format_start_time>`, but use local time zone.
+  As :ref:`START_TIME <config_access_log_format_start_time>`, in the local time zone.
 
 .. _config_access_log_format_emit_time:
 
 ``%EMIT_TIME%``
-  The time when log entry is emitted including milliseconds.
-
-  ``EMIT_TIME`` can be customized using a `format string <https://en.cppreference.com/w/cpp/io/manip/put_time>`_.
-  See :ref:`START_TIME <config_access_log_format_start_time>` for additional format specifiers and examples.
+  When the entry is written, with milliseconds. Takes the same format strings as
+  :ref:`START_TIME <config_access_log_format_start_time>`.
 
 .. _config_access_log_format_emit_time_local:
 
 ``%EMIT_TIME_LOCAL%``
-  Same as :ref:`EMIT_TIME <config_access_log_format_emit_time>`, but use local time zone.
+  As :ref:`EMIT_TIME <config_access_log_format_emit_time>`, in the local time zone.
 
-``%REQUEST_HEADERS_BYTES%``
-  HTTP
-    Uncompressed bytes of request headers.
+Durations
+^^^^^^^^^
 
-  TCP/UDP
-    Not implemented. It will appear as ``0`` in the access logs.
-
-.. _config_access_log_format_bytes_received:
-
-``%BYTES_RECEIVED%``
-  HTTP/THRIFT
-    Body bytes received from the downstream, i.e. the size of the request body. This value is
-    independent of :ref:`%BYTES_SENT% <config_access_log_format_bytes_sent>`, which reflects the
-    response body sent to the downstream, so the two may differ significantly (e.g. a large file
-    upload with a small response, or vice versa).
-
-  TCP
-    Downstream bytes received on connection.
-
-  UDP
-    Bytes received from the downstream in the UDP session.
-
-  Renders a numeric value in typed JSON logs.
-
-``%BYTES_RETRANSMITTED%``
-  HTTP/3 (QUIC)
-    Body bytes retransmitted.
-
-  HTTP/1 and HTTP/2
-    Not implemented. It will appear as ``0`` in the access logs.
-
-  TCP/UDP
-    Not implemented. It will appear as ``0`` in the access logs.
-
-  Renders a numeric value in typed JSON logs.
-
-``%PACKETS_RETRANSMITTED%``
-  HTTP/3 (QUIC)
-    Number of packets retransmitted.
-
-  HTTP/1 and HTTP/2
-    Not implemented. It will appear as ``0`` in the access logs.
-
-  TCP/UDP
-    Not implemented. It will appear as ``0`` in the access logs.
-
-  Renders a numeric value in typed JSON logs.
-
-``%PROTOCOL%``
-  HTTP
-    Protocol. Currently either **HTTP/1.1**, **HTTP/2** or **HTTP/3**.
-
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-  In typed JSON logs, ``PROTOCOL`` will render the string ``"-"`` if the protocol is not
-  available (e.g., in TCP logs).
-
-``%UPSTREAM_PROTOCOL%``
-  HTTP
-    Upstream protocol. Currently either **HTTP/1.1**, **HTTP/2** or **HTTP/3**.
-
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-  In typed JSON logs, ``UPSTREAM_PROTOCOL`` will render the string ``"-"`` if the protocol is not
-  available (e.g., in TCP logs).
-
-``%RESPONSE_CODE%``
-  HTTP
-    HTTP response code.
-
-    .. note::
-
-      A response code of ``0`` means that the server never sent the beginning of a response.
-      This generally means that the (downstream) client disconnected.
-
-    .. note::
-
-      In the case of ``100``-continue responses, only the response code of the final headers
-      will be logged. If a ``100``-continue is followed by a ``200``, the logged response will be ``200``.
-      If a ``100``-continue results in a disconnect, the ``100`` will be logged.
-
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-  Renders a numeric value in typed JSON logs.
-
-.. _config_access_log_format_response_code_details:
-
-``%RESPONSE_CODE_DETAILS(X)%``
-  HTTP
-    HTTP response code details provides additional information about the response code, such as
-    who set it (the upstream or Envoy) and why. The string will not contain any whitespaces, which
-    will be converted to underscore '_', unless optional parameter ``X`` is ``ALLOW_WHITESPACES``.
-
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-.. _config_access_log_format_connection_termination_details:
-
-``%CONNECTION_TERMINATION_DETAILS%``
-  HTTP and TCP
-    Connection termination details may provide additional information about why the connection was
-    terminated by Envoy for L4 reasons.
-
-``%RESPONSE_HEADERS_BYTES%``
-  HTTP
-    Uncompressed bytes of response headers.
-
-  TCP/UDP
-    Not implemented. It will appear as ``0`` in the access logs.
-
-``%RESPONSE_TRAILERS_BYTES%``
-  HTTP
-    Uncompressed bytes of response trailers.
-
-  TCP/UDP
-    Not implemented. It will appear as ``0`` in the access logs.
-
-.. _config_access_log_format_bytes_sent:
-
-``%BYTES_SENT%``
-  HTTP/THRIFT
-    Body bytes sent to the downstream, i.e. the size of the response body (which is typically
-    produced by the upstream). For WebSocket connection it will also include response header
-    bytes. This value is independent of :ref:`%BYTES_RECEIVED% <config_access_log_format_bytes_received>`,
-    which reflects the request body received from the downstream, so the two may differ
-    significantly (e.g. a large file upload with a small response, or vice versa).
-
-  TCP
-    Downstream bytes sent on connection.
-
-  UDP
-    Bytes sent to the downstream in the UDP session.
-
-``%UPSTREAM_REQUEST_ATTEMPT_COUNT%``
-  HTTP
-    Number of times the request is attempted upstream.
-
-    .. note::
-
-      An attempt count of ``0`` means that the request was never attempted upstream.
-
-  TCP
-    Number of times the connection request is attempted upstream.
-
-    .. note::
-
-      An attempt count of ``0`` means that the connection request was never attempted upstream.
-
-  UDP
-    Not implemented. It will appear as ``0`` in the access logs.
-
-  Renders a numeric value in typed JSON logs.
-
-``%UPSTREAM_WIRE_BYTES_SENT%``
-  HTTP
-    Total number of bytes sent to the upstream by the HTTP stream.
-
-  TCP
-    Total number of bytes sent to the upstream by the tcp proxy.
-
-  UDP
-    Total number of bytes sent to the upstream stream, For UDP tunneling flows. Not supported for non-tunneling.
-
-``%UPSTREAM_WIRE_BYTES_RECEIVED%``
-  HTTP
-    Total number of bytes received from the upstream by the HTTP stream.
-
-  TCP
-    Total number of bytes received from the upstream by the tcp proxy.
-
-  UDP
-    Total number of bytes received from the upstream stream, For UDP tunneling flows. Not supported for non-tunneling.
-
-``%UPSTREAM_HEADER_BYTES_SENT%``
-  HTTP
-    Number of header bytes sent to the upstream by the HTTP stream.
-
-  TCP
-    Total number of HTTP header bytes sent to the upstream stream, for TCP tunneling flows. Not supported for non-tunneling.
-
-  UDP
-    Total number of HTTP header bytes sent to the upstream stream, For UDP tunneling flows. Not supported for non-tunneling.
-
-``%UPSTREAM_DECOMPRESSED_HEADER_BYTES_SENT%``
-  HTTP
-    Number of decompressed header bytes sent to the upstream by the HTTP stream.
-
-  TCP/UDP
-    Not implemented. It will appear as ``0`` in the access logs.
-
-``%UPSTREAM_HEADER_BYTES_RECEIVED%``
-  HTTP
-    Number of header bytes received from the upstream by the HTTP stream.
-
-  TCP
-    Total number of HTTP header bytes received from the upstream stream, for TCP tunneling flows. Not supported for non-tunneling.
-
-  UDP
-    Total number of HTTP header bytes received from the upstream stream, For UDP tunneling flows. Not supported for non-tunneling.
-
-``%UPSTREAM_DECOMPRESSED_HEADER_BYTES_RECEIVED%``
-  HTTP
-    Number of decompressed header bytes received from the upstream by the HTTP stream.
-
-  TCP/UDP
-    Not implemented. It will appear as ``0`` in the access logs.
-
-
-``%DOWNSTREAM_WIRE_BYTES_SENT%``
-  HTTP
-    Total number of bytes sent to the downstream by the HTTP stream.
-
-  TCP
-    Total number of bytes sent to the downstream by the tcp proxy.
-
-  UDP
-    Not implemented. It will appear as ``0`` in the access logs.
-
-``%DOWNSTREAM_WIRE_BYTES_RECEIVED%``
-  HTTP
-    Total number of bytes received from the downstream by the HTTP stream. Envoy over counts sizes of received HTTP/1.1 pipelined requests by adding up bytes of requests in the pipeline to the one currently being processed.
-
-  TCP
-    Total number of bytes received from the downstream by the tcp proxy.
-
-  UDP
-    Not implemented. It will appear as ``0`` in the access logs.
-
-``%DOWNSTREAM_HEADER_BYTES_SENT%``
-  HTTP
-    Number of header bytes sent to the downstream by the HTTP stream.
-
-  TCP/UDP
-    Not implemented. It will appear as ``0`` in the access logs.
-
-``%DOWNSTREAM_DECOMPRESSED_HEADER_BYTES_SENT%``
-  HTTP
-    Number of decompressed header bytes sent to the downstream by the HTTP stream.
-
-  TCP/UDP
-    Not implemented. It will appear as ``0`` in the access logs.
-
-``%DOWNSTREAM_HEADER_BYTES_RECEIVED%``
-  HTTP
-    Number of header bytes received from the downstream by the HTTP stream.
-
-  TCP/UDP
-    Not implemented. It will appear as ``0`` in the access logs.
-
-  Renders a numeric value in typed JSON logs.
-
-``%DOWNSTREAM_DECOMPRESSED_HEADER_BYTES_RECEIVED%``
-  HTTP
-    Number of decompressed header bytes received from the downstream by the HTTP stream.
-
-  TCP/UDP
-    Not implemented. It will appear as ``0`` in the access logs.
+All are numbers in JSON.
 
 .. _config_access_log_format_duration:
 
 ``%DURATION%``
-  HTTP/THRIFT
-    Total duration in milliseconds of the request from the start time to the last byte out.
+  Milliseconds:
+
+  HTTP and Thrift
+    From the start of the request to the last byte of the response sent.
+  TCP
+    The length of the downstream connection.
+  UDP
+    The length of the session.
+
+``%REQUEST_DURATION%``
+  Milliseconds from the start of the request to the last byte of it received from the downstream.
+
+  HTTP only.
+
+``%REQUEST_TX_DURATION%``
+  Milliseconds from the start of the request to the last byte of it sent upstream.
+
+  HTTP only.
+
+``%RESPONSE_DURATION%``
+  Milliseconds from the start of the request to the first byte of the response received from the
+  upstream.
+
+  HTTP only.
+
+``%RESPONSE_TX_DURATION%``
+  Milliseconds from the first byte of the response received from the upstream to the last byte
+  sent downstream.
+
+  HTTP only.
+
+``%ROUNDTRIP_DURATION%``
+  Milliseconds from the start of the request to the final acknowledgement from the downstream.
+
+  HTTP/3 only.
+
+``%DOWNSTREAM_HANDSHAKE_DURATION%``
+  Milliseconds from the start to the end of the TLS handshake:
 
   TCP
-    Total duration in milliseconds of the downstream connection.
+    From the start of the connection.
+  HTTP
+    From the start of the request, so it is negative, as the handshake ends before the request
+    starts. Use ``%COMMON_DURATION(DS_CX_BEG:DS_HS_END:ms)%`` for the connection's.
 
-  UDP
-    Not implemented. It will appear as ``0`` in the access logs.
+``%DOWNSTREAM_CX_RTT%``
+  The last round trip time of the downstream connection, in milliseconds, as the transport (such as
+  the kernel's TCP stack) measures it.
 
-  Renders a numeric value in typed JSON logs.
+  HTTP and TCP.
+
+``%UPSTREAM_CONNECTION_POOL_READY_DURATION%``
+  Milliseconds from when the upstream request was created to when the connection pool was ready.
+
+  HTTP and TCP.
 
 .. _config_access_log_format_common_duration:
 
 ``%COMMON_DURATION(START:END:PRECISION)%``
-  HTTP
-    Total duration between the ``START`` time point and the ``END`` time point in specific ``PRECISION``.
-    The ``START`` and ``END`` time points are specified by the following values (all values
-    here are case-sensitive):
+  The time from ``START`` to ``END``, in ``PRECISION``: ``ms``, ``us`` or ``ns``.
 
-    * ``DS_CX_BEG``: The time point at which the downstream connection was established (accepted)
-      by Envoy, i.e. the connection start time. Note this is unlike ``US_CX_BEG``/``US_CX_END``,
-      which mark the begin and end of the upstream connection *establishment*; ``DS_CX_BEG`` is the
-      single time point at which the already-established downstream connection begins.
-    * ``DS_CX_END``: The time point at which the downstream connection was closed, i.e. the
-      connection close time. Note this is unlike ``US_CX_END``, which marks the end of the upstream
-      connection *establishment* rather than the connection close.
-    * ``DS_HS_BEG``: The time point of the downstream TLS handshake begin, i.e. when the
-      ClientHello was received.
-    * ``DS_HS_END``: The time point of the downstream TLS handshake end.
-    * ``DS_RX_BEG``: The time point of the downstream request receiving begin.
-    * ``DS_RX_HDR_END``: The time point of the downstream request header receiving end.
-    * ``DS_RX_END``: The time point of the downstream request receiving end.
-    * ``US_CX_BEG``: The time point of the upstream TCP connect begin.
-    * ``US_CX_END``: The time point of the upstream TCP connect end.
-    * ``US_HS_END``: The time point of the upstream TLS handshake end.
-    * ``US_TX_BEG``: The time point of the upstream request sending begin.
-    * ``US_TX_END``: The time point of the upstream request sending end.
-    * ``US_RX_BEG``: The time point of the upstream response receiving begin.
-    * ``US_RX_BODY_BEG``: The time point of the upstream response body receiving begin.
-    * ``US_RX_END``: The time point of the upstream response receiving end.
-    * ``DS_TX_BEG``: The time point of the downstream response sending begin.
-    * ``DS_TX_END``: The time point of the downstream response sending end.
-    * Dynamic value: Other values will be treated as custom time points that are set by named keys.
+  ``START`` and ``END`` are (case-sensitive):
 
-    .. note::
+  ``DS_CX_BEG``, ``DS_CX_END``
+    When the downstream connection was accepted, and closed. Unlike the ``US_CX_*`` points, these
+    are the start and end of the connection itself, not of making it.
+  ``DS_HS_BEG``, ``DS_HS_END``
+    The start (when the ``ClientHello`` was received) and end of the downstream TLS handshake.
+  ``DS_RX_BEG``, ``DS_RX_HDR_END``, ``DS_RX_END``
+    The start of receiving the downstream request, the end of its headers, and its end.
+  ``US_CX_BEG``, ``US_CX_END``
+    The start and end of making the upstream TCP connection.
+  ``US_HS_END``
+    The end of the upstream TLS handshake.
+  ``US_TX_BEG``, ``US_TX_END``
+    The start and end of sending the upstream request.
+  ``US_RX_BEG``, ``US_RX_BODY_BEG``, ``US_RX_END``
+    The start of receiving the upstream response, the start of its body, and its end.
+  ``DS_TX_BEG``, ``DS_TX_END``
+    The start and end of sending the downstream response.
+  Anything else
+    A custom time point, set by a filter with that name.
 
-      Upstream connection establishment time points (``US_CX_*``, ``US_HS_END``) repeat for all requests
-      in a given connection.
+  For HTTP, all are available. For TCP, only ``DS_CX_*``, ``DS_HS_*`` and ``US_CX_*``. Not for UDP.
 
-    .. note::
+  .. note::
 
-      The ``DS_CX_BEG`` time point reflects the downstream connection begin and repeats for all
-      requests on a given connection. The ``DS_CX_END`` time point is only populated for requests
-      that are active when the downstream connection closes and renders as ``"-"`` otherwise.
+    The connection points (``DS_CX_BEG``, ``US_CX_*``, ``US_HS_END``) are the same for each request on
+    a connection. ``DS_CX_END`` is only set for requests that are active when the connection closes.
 
-    The ``PRECISION`` is specified by the following values (all values here are case-sensitive):
+  .. note::
 
-    * ``ms``: Millisecond precision.
-    * ``us``: Microsecond precision.
-    * ``ns``: Nanosecond precision.
+    With independent half-close for HTTP/2 and HTTP/3, a ``*_TX_END`` can be before a ``*_RX_END``,
+    when the upstream half-closes before the downstream. Where ``END`` is before ``START``, there is
+    no value (``-``, or ``null`` in JSON).
 
-    .. note::
+Bytes
+^^^^^
 
-      Enabling independent half-close behavior for H/2 and H/3 protocols can produce
-      ``*_TX_END`` values lower than ``*_RX_END`` values, in cases where upstream peer has half-closed
-      its stream before downstream peer. In these cases the ``COMMON_DURATION`` value will become negative.
+All are numbers in JSON. Where there is nothing to count, they give ``0``.
 
+.. _config_access_log_format_bytes_received:
+
+``%BYTES_RECEIVED%``
+  HTTP and Thrift
+    The bytes of the request body received from the downstream.
   TCP
-    Total duration between the ``START`` time point and the ``END`` time point in specific ``PRECISION``.
-    The connection time points are populated for TCP connections and specified by the following
-    values (all values here are case-sensitive):
-
-    * ``DS_CX_BEG``: The time point at which the downstream connection was established (accepted)
-      by Envoy, i.e. the connection start time. Note this is unlike ``US_CX_BEG``/``US_CX_END``,
-      which mark the begin and end of the upstream connection *establishment*; ``DS_CX_BEG`` is the
-      single time point at which the already-established downstream connection begins.
-    * ``DS_CX_END``: The time point at which the downstream connection was closed, i.e. the
-      connection close time. Note this is unlike ``US_CX_END``, which marks the end of the upstream
-      connection *establishment* rather than the connection close.
-    * ``DS_HS_BEG``: The time point of the downstream TLS handshake begin, i.e. when the
-      ClientHello was received.
-    * ``DS_HS_END``: The time point of the downstream TLS handshake end.
-    * ``US_CX_BEG``: The time point of the upstream TCP connect begin.
-    * ``US_CX_END``: The time point of the upstream TCP connect end.
-
-    The ``PRECISION`` is the same as the HTTP case above.
-
+    The bytes received from the downstream on the connection.
   UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+    The bytes received from the downstream in the session.
 
-``%REQUEST_DURATION%``
-  HTTP
-    Total duration in milliseconds of the request from the start time to the last byte of
-    the request received from the downstream.
+.. _config_access_log_format_bytes_sent:
 
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-  Renders a numeric value in typed JSON logs.
-
-``%REQUEST_TX_DURATION%``
-  HTTP
-    Total duration in milliseconds of the request from the start time to the last byte sent upstream.
-
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-  Renders a numeric value in typed JSON logs.
-
-``%RESPONSE_DURATION%``
-  HTTP
-    Total duration in milliseconds of the request from the start time to the first byte read from the
-    upstream host.
-
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-  Renders a numeric value in typed JSON logs.
-
-``%ROUNDTRIP_DURATION%``
-  HTTP/3 (QUIC)
-    Total duration in milliseconds of the request from the start time to receiving the final ack from
-    the downstream.
-
-  HTTP/1 and HTTP/2
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-  Renders a numeric value in typed JSON logs.
-
-``%RESPONSE_TX_DURATION%``
-  HTTP
-    Total duration in milliseconds of the request from the first byte read from the upstream host to the last
-    byte sent downstream.
-
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-  Renders a numeric value in typed JSON logs.
-
-``%ROUTE_RESOLUTION_TIME_US%``
-  HTTP
-    Total wall time in microseconds spent resolving the route for the request. A request that never
-    resolved a route will appear as ``"-"`` in the access logs.
-
-  Renders a numeric value in typed JSON logs.
-
-``%ROUTE_RESOLUTION_COUNT%``
-  HTTP
-    Number of times the route was resolved for the request. A request that never resolved a route
-    will appear as ``0``.
-
-  Renders a numeric value in typed JSON logs.
-
-``%DOWNSTREAM_HANDSHAKE_DURATION%``
-  HTTP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
+``%BYTES_SENT%``
+  HTTP and Thrift
+    The bytes of the response body sent to the downstream, and for WebSocket connections, the
+    response headers.
   TCP
-    Total duration in milliseconds from the start of the connection to the TLS handshake being completed.
-
+    The bytes sent to the downstream on the connection.
   UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+    The bytes sent to the downstream in the session.
 
-  Renders a numeric value in typed JSON logs.
+  The bytes sent and received are independent, so can be very different: for example a large
+  upload with a small response.
 
-``%DOWNSTREAM_CX_RTT%``
-  HTTP/TCP
-    The last measured round trip time in milliseconds of the downstream connection, as reported by
-    the underlying transport (e.g. the kernel TCP stack). It will appear as ``"-"`` in the access
-    logs if the round trip time is not available.
+``%REQUEST_HEADERS_BYTES%``, ``%RESPONSE_HEADERS_BYTES%``, ``%RESPONSE_TRAILERS_BYTES%``
+  The uncompressed bytes of the request headers, response headers, or response trailers.
 
+  HTTP only; elsewhere ``0``.
+
+``%DOWNSTREAM_WIRE_BYTES_SENT%``, ``%DOWNSTREAM_WIRE_BYTES_RECEIVED%``
+  The bytes sent to, or received from, the downstream, on the wire:
+
+  HTTP
+    By the stream. For pipelined HTTP/1.1 requests, the bytes received include those of the
+    requests after this one in the pipeline.
+  TCP
+    By the TCP proxy.
   UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+    ``0``.
 
-  Renders a numeric value in typed JSON logs.
+``%DOWNSTREAM_HEADER_BYTES_SENT%``, ``%DOWNSTREAM_HEADER_BYTES_RECEIVED%``
+  The header bytes sent to, or received from, the downstream, by the stream.
 
-``%UPSTREAM_CONNECTION_POOL_READY_DURATION%``
-  HTTP/TCP
-    Total duration in milliseconds from when the upstream request was created to when the connection pool is ready.
+  HTTP only; elsewhere ``0``.
 
+``%DOWNSTREAM_DECOMPRESSED_HEADER_BYTES_SENT%``, ``%DOWNSTREAM_DECOMPRESSED_HEADER_BYTES_RECEIVED%``
+  As ``DOWNSTREAM_HEADER_BYTES_*``, decompressed.
+
+  HTTP only; elsewhere ``0``.
+
+``%UPSTREAM_WIRE_BYTES_SENT%``, ``%UPSTREAM_WIRE_BYTES_RECEIVED%``
+  The bytes sent to, or received from, the upstream:
+
+  HTTP
+    By the stream.
+  TCP
+    By the TCP proxy.
   UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+    By the stream, when tunneling over HTTP.
 
-  Renders a numeric value in typed JSON logs.
+``%UPSTREAM_HEADER_BYTES_SENT%``, ``%UPSTREAM_HEADER_BYTES_RECEIVED%``
+  The header bytes sent to, or received from, the upstream:
+
+  HTTP
+    By the stream.
+  TCP and UDP
+    When tunneling over HTTP.
+
+``%UPSTREAM_DECOMPRESSED_HEADER_BYTES_SENT%``, ``%UPSTREAM_DECOMPRESSED_HEADER_BYTES_RECEIVED%``
+  As ``UPSTREAM_HEADER_BYTES_*``, decompressed.
+
+  HTTP only; elsewhere ``0``.
+
+``%BYTES_RETRANSMITTED%``, ``%PACKETS_RETRANSMITTED%``
+  The body bytes, or packets, that were retransmitted.
+
+  HTTP/3 only; elsewhere ``0``.
+
+Request and response
+^^^^^^^^^^^^^^^^^^^^
+
+``%PROTOCOL%``, ``%UPSTREAM_PROTOCOL%``
+  The downstream, or upstream, protocol: ``HTTP/1.0``, ``HTTP/1.1``, ``HTTP/2`` or ``HTTP/3``.
+
+  HTTP only.
+
+``%RESPONSE_CODE%``
+  The HTTP response code. ``0`` if no response was started, which usually means that the client
+  disconnected, and for TCP and UDP.
+
+  For ``100-continue``, the code of the final response: ``200`` if a ``100`` is followed by a
+  ``200``, but ``100`` if the connection was then closed.
+
+  A number in JSON.
+
+.. _config_access_log_format_response_code_details:
+
+``%RESPONSE_CODE_DETAILS(X)%``
+  Why the response has its code, and what set it: the upstream or Envoy. Spaces are replaced with
+  ``_``, unless ``X`` is ``ALLOW_WHITESPACES``.
+
+  HTTP only.
 
 .. _config_access_log_format_response_flags:
 
-``%RESPONSE_FLAGS%`` / ``%RESPONSE_FLAGS_LONG%``
-  Additional details about the response or connection, if any. For TCP connections, the response codes mentioned in
-  the descriptions do not apply. ``%RESPONSE_FLAGS%`` will output a short string. ``%RESPONSE_FLAGS_LONG%`` will output a Pascal case string.
-  Possible values are:
+``%RESPONSE_FLAGS%``, ``%RESPONSE_FLAGS_LONG%``
+  More about the response or connection, if anything, with the short or long names below. For
+  TCP, the response codes in the descriptions do not apply.
 
-  HTTP and TCP
-
-  .. csv-table::
-    :header: Long name, Short name, Description
-    :widths: 1, 1, 3
-
-    ``NoHealthyUpstream``, ``UH``, No healthy upstream hosts in upstream cluster in addition to ``503`` response code.
-    ``UpstreamConnectionFailure``, ``UF``, Upstream connection failure in addition to ``503`` response code.
-    ``UpstreamOverflow``, ``UO``, Upstream overflow (:ref:`circuit breaking <arch_overview_circuit_break>`) in addition to ``503`` response code.
-    ``NoRouteFound``, ``NR``, No :ref:`route configured <arch_overview_http_routing>` for a given request in addition to ``404`` response code or no matching filter chain for a downstream connection.
-    ``UpstreamRetryLimitExceeded``, ``URX``, The request was rejected because the :ref:`upstream retry limit (HTTP) <envoy_v3_api_field_config.route.v3.RetryPolicy.num_retries>`  or :ref:`maximum connect attempts (TCP) <envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.max_connect_attempts>` was reached.
-    ``NoClusterFound``, ``NC``, Upstream cluster not found.
-    ``DurationTimeout``, ``DT``, When a request or connection exceeded :ref:`max_connection_duration <envoy_v3_api_field_config.core.v3.HttpProtocolOptions.max_connection_duration>` or :ref:`max_downstream_connection_duration <envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.max_downstream_connection_duration>`.
-
-  HTTP only
+  HTTP and TCP:
 
   .. csv-table::
     :header: Long name, Short name, Description
     :widths: 1, 1, 3
 
-    ``DownstreamConnectionTermination``, ``DC``, Downstream connection termination.
-    ``FailedLocalHealthCheck``, ``LH``, Local service failed :ref:`health check request <arch_overview_health_checking>` in addition to ``503`` response code.
-    ``UpstreamRequestTimeout``, ``UT``, Upstream request timeout in addition to ``504`` response code.
-    ``LocalReset``, ``LR``, Connection local reset in addition to ``503`` response code.
-    ``UpstreamRemoteReset``, ``UR``, Upstream remote reset in addition to ``503`` response code.
-    ``UpstreamConnectionTermination``, ``UC``, Upstream connection termination in addition to ``503`` response code.
-    ``DelayInjected``, ``DI``, The request processing was delayed for a period specified via :ref:`fault injection <config_http_filters_fault_injection>`.
-    ``FaultInjected``, ``FI``, The request was aborted with a response code specified via :ref:`fault injection <config_http_filters_fault_injection>`.
-    ``RateLimited``, ``RL``, The request was rate-limited locally by the :ref:`HTTP rate limit filter <config_http_filters_rate_limit>` in addition to ``429`` response code.
-    ``UnauthorizedExternalService``, ``UAEX``, The request was denied by the external authorization service.
-    ``RateLimitServiceError``, ``RLSE``, The request was rejected because there was an error in rate limit service.
-    ``InvalidEnvoyRequestHeaders``, ``IH``, The request was rejected because it set an invalid value for a :ref:`strictly-checked header <envoy_v3_api_field_extensions.filters.http.router.v3.Router.strict_check_headers>` in addition to ``400`` response code.
-    ``StreamIdleTimeout``, ``SI``, Stream idle timeout in addition to ``408`` or ``504`` response code.
-    ``DownstreamProtocolError``, ``DPE``, The downstream request had an HTTP protocol error.
-    ``UpstreamProtocolError``, ``UPE``, The upstream response had an HTTP protocol error.
-    ``UpstreamMaxStreamDurationReached``, ``UMSDR``, The upstream request reached max stream duration.
-    ``ResponseFromCacheFilter``, ``RFCF``, The response was served from an Envoy cache filter.
-    ``NoFilterConfigFound``, ``NFCF``, The request is terminated because filter configuration was not received within the permitted warming deadline.
-    ``OverloadManagerTerminated``, ``OM``, Overload Manager terminated the request.
-    ``DnsResolutionFailed``, ``DF``, The request was terminated due to DNS resolution failure.
-    ``DropOverload``, ``DO``, The request was terminated in addition to ``503`` response code due to :ref:`drop_overloads<envoy_v3_api_field_config.endpoint.v3.ClusterLoadAssignment.Policy.drop_overloads>`.
-    ``DownstreamRemoteReset``, ``DR``, The response details are ``http2.remote_reset`` or ``http2.remote_refuse``.
-    ``UnconditionalDropOverload``, ``UDO``, The request was terminated in addition to ``503`` response code due to :ref:`drop_overloads<envoy_v3_api_field_config.endpoint.v3.ClusterLoadAssignment.Policy.drop_overloads>` is set to ``100%``.
+    ``NoHealthyUpstream``, ``UH``, "No healthy upstream hosts in the upstream cluster, with a ``503`` response code."
+    ``UpstreamConnectionFailure``, ``UF``, "Upstream connection failure, with a ``503`` response code."
+    ``UpstreamOverflow``, ``UO``, "Upstream overflow (:ref:`circuit breaking <arch_overview_circuit_break>`), with a ``503`` response code."
+    ``NoRouteFound``, ``NR``, "No :ref:`route configured <arch_overview_http_routing>` for the request, with a ``404`` response code; or no matching filter chain for a downstream connection."
+    ``UpstreamRetryLimitExceeded``, ``URX``, "The :ref:`upstream retry limit (HTTP) <envoy_v3_api_field_config.route.v3.RetryPolicy.num_retries>` or :ref:`maximum connect attempts (TCP) <envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.max_connect_attempts>` was reached."
+    ``NoClusterFound``, ``NC``, "Upstream cluster not found."
+    ``DurationTimeout``, ``DT``, "The request or connection exceeded :ref:`max_connection_duration <envoy_v3_api_field_config.core.v3.HttpProtocolOptions.max_connection_duration>` or :ref:`max_downstream_connection_duration <envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.max_downstream_connection_duration>`."
 
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+  HTTP only:
+
+  .. csv-table::
+    :header: Long name, Short name, Description
+    :widths: 1, 1, 3
+
+    ``DownstreamConnectionTermination``, ``DC``, "Downstream connection termination."
+    ``FailedLocalHealthCheck``, ``LH``, "The local service failed its :ref:`health check <arch_overview_health_checking>`, with a ``503`` response code."
+    ``UpstreamRequestTimeout``, ``UT``, "Upstream request timeout, with a ``504`` response code."
+    ``LocalReset``, ``LR``, "Connection local reset, with a ``503`` response code."
+    ``UpstreamRemoteReset``, ``UR``, "Upstream remote reset, with a ``503`` response code."
+    ``UpstreamConnectionTermination``, ``UC``, "Upstream connection termination, with a ``503`` response code."
+    ``DelayInjected``, ``DI``, "The request was delayed by :ref:`fault injection <config_http_filters_fault_injection>`."
+    ``FaultInjected``, ``FI``, "The request was aborted with a response code from :ref:`fault injection <config_http_filters_fault_injection>`."
+    ``RateLimited``, ``RL``, "The request was rate limited locally by the :ref:`HTTP rate limit filter <config_http_filters_rate_limit>`, with a ``429`` response code."
+    ``UnauthorizedExternalService``, ``UAEX``, "The request was denied by the external authorization service."
+    ``RateLimitServiceError``, ``RLSE``, "The request was rejected because of an error in the rate limit service."
+    ``InvalidEnvoyRequestHeaders``, ``IH``, "The request set an invalid value for a :ref:`strictly checked header <envoy_v3_api_field_extensions.filters.http.router.v3.Router.strict_check_headers>`, with a ``400`` response code."
+    ``StreamIdleTimeout``, ``SI``, "Stream idle timeout, with a ``408`` or ``504`` response code."
+    ``DownstreamProtocolError``, ``DPE``, "The downstream request had an HTTP protocol error."
+    ``UpstreamProtocolError``, ``UPE``, "The upstream response had an HTTP protocol error."
+    ``UpstreamMaxStreamDurationReached``, ``UMSDR``, "The upstream request reached its maximum stream duration."
+    ``ResponseFromCacheFilter``, ``RFCF``, "The response was served from an Envoy cache filter."
+    ``NoFilterConfigFound``, ``NFCF``, "The request was ended because a filter's configuration was not received in time."
+    ``OverloadManagerTerminated``, ``OM``, "The overload manager ended the request."
+    ``DnsResolutionFailed``, ``DF``, "The request was ended because DNS resolution failed."
+    ``DropOverload``, ``DO``, "The request was dropped by :ref:`drop_overloads <envoy_v3_api_field_config.endpoint.v3.ClusterLoadAssignment.Policy.drop_overloads>`, with a ``503`` response code."
+    ``DownstreamRemoteReset``, ``DR``, "The response details are ``http2.remote_reset`` or ``http2.remote_refuse``."
+    ``UnconditionalDropOverload``, ``UDO``, "The request was dropped because :ref:`drop_overloads <envoy_v3_api_field_config.endpoint.v3.ClusterLoadAssignment.Policy.drop_overloads>` is ``100%``, with a ``503`` response code."
+
+``%GRPC_STATUS(X)%``
+  The `gRPC status <https://github.com/googleapis/googleapis/blob/master/google/rpc/code.proto>`_,
+  as ``X``: ``CAMEL_STRING`` (the default, such as ``InvalidArgument``), ``SNAKE_STRING`` (such as
+  ``INVALID_ARGUMENT``) or ``NUMBER`` (such as ``3``).
+
+``%GRPC_STATUS_NUMBER%``
+  The gRPC status, as a number.
+
+``%LOCAL_REPLY_BODY%``
+  The body of a response that Envoy sent itself.
+
+``%CUSTOM_FLAGS%``
+  Flags set by filters, separated by commas, for logging their own events.
+
+Headers, path and query
+^^^^^^^^^^^^^^^^^^^^^^^
+
+All are HTTP only.
+
+.. _config_access_log_format_req:
+
+``%REQUEST_HEADER(X?Y):Z%``, or ``%REQ(X?Y):Z%``
+  The request header ``X``, or if it is not set, ``Y`` (which is optional). Only the first value of
+  the header is written.
+
+``%REQUEST_HEADER_MULTI(X?Y):Z%``, or ``%REQ_MULTI(X?Y):Z%``
+  As ``REQUEST_HEADER``, but with all values of the header, separated by commas.
+
+``%RESPONSE_HEADER(X?Y):Z%``, or ``%RESP(X?Y):Z%``
+  As ``REQUEST_HEADER``, from the response headers.
+
+``%RESPONSE_HEADER_MULTI(X?Y):Z%``, or ``%RESP_MULTI(X?Y):Z%``
+  As ``REQUEST_HEADER_MULTI``, from the response headers.
+
+``%RESPONSE_TRAILER(X?Y):Z%``, or ``%TRAILER(X?Y):Z%``
+  As ``REQUEST_HEADER``, from the response trailers.
+
+``%RESPONSE_TRAILER_MULTI(X?Y):Z%``, or ``%TRAILER_MULTI(X?Y):Z%``
+  As ``REQUEST_HEADER_MULTI``, from the response trailers.
+
+``%PATH(X:Y):Z%``
+  The request path. Both arguments are optional.
+
+  ``X`` is:
+
+  ``WQ``
+    With the query (the default).
+  ``NQ``
+    Without the query.
+
+  ``Y`` is where the path is taken from:
+
+  ``ORIG``
+    The ``x-envoy-original-path`` header.
+  ``PATH``
+    The ``:path`` header.
+  ``ORIG_OR_PATH``
+    The ``x-envoy-original-path`` header if it is set, otherwise ``:path`` (the default).
+
+``%QUERY_PARAM(X):Z%``
+  The query parameter ``X``.
+
+``%QUERY_PARAMS(X):Z%``
+  All of the query parameters, as ``X``, which is optional:
+
+  ``ORIG``
+    As they are in the path (the default).
+  ``DECODED``
+    URL decoded.
+
+Routing and upstream hosts
+^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 ``%ROUTE_NAME%``
-  HTTP/TCP
-    Name of the route.
+  The name of the route.
 
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+  HTTP and TCP.
 
 ``%VIRTUAL_CLUSTER_NAME%``
-  HTTP*/gRPC
-    Name of the matched Virtual Cluster (if any).
+  The name of the matched virtual cluster, if any.
 
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+  HTTP only.
+
+``%ROUTE_RESOLUTION_TIME_US%``
+  The wall time, in microseconds, spent resolving the route for the request.
+
+  HTTP only. A number in JSON.
+
+``%ROUTE_RESOLUTION_COUNT%``
+  How many times the route was resolved for the request.
+
+  HTTP only; ``0`` if it was not. A number in JSON.
+
+``%UPSTREAM_CLUSTER%``
+  The upstream cluster of the upstream host, by its :ref:`alt_stat_name
+  <envoy_v3_api_field_config.cluster.v3.Cluster.alt_stat_name>` if it has one.
+
+``%UPSTREAM_CLUSTER_RAW%``
+  The upstream cluster of the upstream host, by its name, whether or not it has an
+  ``alt_stat_name``.
 
 .. _config_access_log_format_upstream_host:
 
 ``%UPSTREAM_HOST%``
-  Main address of upstream host (e.g., ip:port for TCP connections).
+  The main address of the upstream host, such as ``ip:port``.
 
 .. _config_access_log_format_upstream_host_name:
 
 ``%UPSTREAM_HOST_NAME%``
-  Upstream host name (e.g., DNS name). If no DNS name is available, the main address of the upstream host
-  (e.g., ip:port for TCP connections) will be used.
+  The name of the upstream host (such as its DNS name), or if it has none, its main address.
 
 .. _config_access_log_format_upstream_host_name_without_port:
 
 ``%UPSTREAM_HOST_NAME_WITHOUT_PORT%``
-  Upstream host name (e.g., DNS name) without port component. If no DNS name is available,
-  the main address of the upstream host (e.g., ip for TCP connections) will be used.
+  As ``UPSTREAM_HOST_NAME``, without the port.
 
 .. _config_access_log_format_upstream_hosts_attempted:
 
 ``%UPSTREAM_HOSTS_ATTEMPTED%``
-  Comma-separated list of upstream host addresses (e.g., ip:port) that were attempted during the request,
-  including retries. This is useful for debugging retry behavior and understanding which hosts were tried
-  before a successful connection or final failure.
+  The addresses of the upstream hosts that were tried for the request, including retries, separated
+  by commas.
 
 .. _config_access_log_format_upstream_hosts_attempted_without_port:
 
 ``%UPSTREAM_HOSTS_ATTEMPTED_WITHOUT_PORT%``
-  Same as ``%UPSTREAM_HOSTS_ATTEMPTED%`` but without port components.
+  As ``UPSTREAM_HOSTS_ATTEMPTED``, without the ports.
 
 .. _config_access_log_format_upstream_host_names_attempted:
 
 ``%UPSTREAM_HOST_NAMES_ATTEMPTED%``
-  Comma-separated list of upstream host names (e.g., DNS names) that were attempted during the request,
-  including retries. If no DNS name is available for a host, its main address (e.g., ip:port) will be used.
-  This is useful for debugging retry behavior with human-readable host names.
+  As ``UPSTREAM_HOSTS_ATTEMPTED``, with the name of each host (such as its DNS name), or if it has
+  none, its main address.
 
 .. _config_access_log_format_upstream_host_names_attempted_without_port:
 
 ``%UPSTREAM_HOST_NAMES_ATTEMPTED_WITHOUT_PORT%``
-  Same as ``%UPSTREAM_HOST_NAMES_ATTEMPTED%`` but without port components.
+  As ``UPSTREAM_HOST_NAMES_ATTEMPTED``, without the ports.
 
-``%UPSTREAM_CLUSTER%``
-  Upstream cluster to which the upstream host belongs to. :ref:`alt_stat_name
-  <envoy_v3_api_field_config.cluster.v3.Cluster.alt_stat_name>` will be used if provided.
+``%UPSTREAM_REQUEST_ATTEMPT_COUNT%``
+  How many times the request (HTTP), connection (TCP) or tunnel (UDP tunneling over HTTP) was
+  tried upstream. ``0`` if it was not, and for UDP without tunneling. A number in JSON.
 
-``%UPSTREAM_CLUSTER_RAW%``
-  Upstream cluster to which the upstream host belongs to. :ref:`alt_stat_name
-  <envoy_v3_api_field_config.cluster.v3.Cluster.alt_stat_name>` does NOT modify this value.
+Addresses
+^^^^^^^^^
 
-``%UPSTREAM_LOCAL_ADDRESS%``
-  Local address of the upstream connection. If the address is an IP address, it includes both
-  address and port.
+Addresses with ports are IP addresses: other kinds of address have no port.
 
-``%UPSTREAM_LOCAL_ADDRESS_WITHOUT_PORT(MASK_PREFIX_LEN)%``
-  Local address of the upstream connection, without any port component.
-  IP addresses are the only address type with a port component.
+Downstream addresses can be from the :ref:`PROXY protocol <config_listener_filters_proxy_protocol>`,
+and the downstream remote address from :ref:`x-forwarded-for
+<config_http_conn_man_headers_x-forwarded-for>`, rather than the connection itself. The
+``DOWNSTREAM_DIRECT_*`` operators always give those of the connection itself.
 
-  - If ``MASK_PREFIX_LEN`` is specified, the IP address is masked to that many bits and returned in CIDR notation.
-  - If ``MASK_PREFIX_LEN`` is omitted, the unmasked address is returned (without port).
-  - For IPv4, ``MASK_PREFIX_LEN`` must be between 0-32.
-  - For IPv6, ``MASK_PREFIX_LEN`` must be between 0-128.
+The ``*_WITHOUT_PORT(MASK_PREFIX_LEN)`` operators take an optional prefix length: ``0`` to ``32`` for
+IPv4, or ``0`` to ``128`` for IPv6. With it, the address is masked to that many bits, in CIDR
+notation. For example, for ``10.1.10.23``:
 
-  Examples:
+* ``%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%`` gives ``10.1.10.23``
+* ``%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT(16)%`` gives ``10.1.0.0/16``
 
-  - ``%UPSTREAM_LOCAL_ADDRESS_WITHOUT_PORT(16)%`` returns ``10.1.0.0/16`` for source IP ``10.1.10.23``
-  - ``%UPSTREAM_LOCAL_ADDRESS_WITHOUT_PORT(64)%`` returns ``2001:db8:1234:5678::/64`` for source IP ``2001:db8:1234:5678:9abc:def0:1234:5678``
-  - ``%UPSTREAM_LOCAL_ADDRESS_WITHOUT_PORT%`` returns ``10.1.10.23`` for source IP ``10.1.10.23``
+and for ``2001:db8:1234:5678:9abc:def0:1234:5678``,
+``%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT(64)%`` gives ``2001:db8:1234:5678::/64``.
 
-``%UPSTREAM_LOCAL_PORT%``
-  Local port of the upstream connection.
-  IP addresses are the only address type with a port component.
+``%DOWNSTREAM_REMOTE_ADDRESS%``, ``%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT(MASK_PREFIX_LEN)%``, ``%DOWNSTREAM_REMOTE_PORT%``
+  The remote (client) address of the downstream connection, which can be from the PROXY protocol
+  or ``x-forwarded-for``.
+
+``%DOWNSTREAM_DIRECT_REMOTE_ADDRESS%``, ``%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT(MASK_PREFIX_LEN)%``, ``%DOWNSTREAM_DIRECT_REMOTE_PORT%``
+  The remote address of the downstream connection itself.
+
+``%DOWNSTREAM_LOCAL_ADDRESS%``, ``%DOWNSTREAM_LOCAL_ADDRESS_WITHOUT_PORT(MASK_PREFIX_LEN)%``, ``%DOWNSTREAM_LOCAL_PORT%``
+  The local address of the downstream connection, which can be from the PROXY protocol.
+
+  For connections redirected by iptables ``REDIRECT``, this is the original destination, as restored
+  by the :ref:`original destination filter <config_listener_filters_original_dst>`. For connections
+  redirected by iptables ``TPROXY`` to a listener with ``transparent`` set, it is the original
+  destination too.
+
+``%DOWNSTREAM_DIRECT_LOCAL_ADDRESS%``, ``%DOWNSTREAM_DIRECT_LOCAL_ADDRESS_WITHOUT_PORT(MASK_PREFIX_LEN)%``, ``%DOWNSTREAM_DIRECT_LOCAL_PORT%``
+  The local address of the downstream connection itself (the port is the listener's).
+
+``%DOWNSTREAM_LOCAL_ADDRESS_ENDPOINT_ID%``, ``%DOWNSTREAM_DIRECT_LOCAL_ADDRESS_ENDPOINT_ID%``
+  The endpoint ID of the local address, for a downstream connection through an :ref:`internal
+  listener <config_internal_listener>`. Only Envoy internal addresses have an endpoint ID.
+
+``%UPSTREAM_LOCAL_ADDRESS%``, ``%UPSTREAM_LOCAL_ADDRESS_WITHOUT_PORT(MASK_PREFIX_LEN)%``, ``%UPSTREAM_LOCAL_PORT%``
+  The local address of the upstream connection.
 
 .. _config_access_log_format_upstream_remote_address:
 
-``%UPSTREAM_REMOTE_ADDRESS%``
-  Remote address of the upstream connection. If the address is an IP address, it includes both
-  address and port. Identical to the :ref:`UPSTREAM_HOST <config_access_log_format_upstream_host>` value if the upstream
-  host only has one address and connection is established successfully.
-
-``%UPSTREAM_REMOTE_ADDRESS_WITHOUT_PORT(MASK_PREFIX_LEN)%``
-  Remote address of the upstream connection, without any port component.
-  IP addresses are the only address type with a port component.
-
-  - If ``MASK_PREFIX_LEN`` is specified, the IP address is masked to that many bits and returned in CIDR notation.
-  - If ``MASK_PREFIX_LEN`` is omitted, the unmasked address is returned (without port).
-  - For IPv4, ``MASK_PREFIX_LEN`` must be between 0-32.
-  - For IPv6, ``MASK_PREFIX_LEN`` must be between 0-128.
-
-  Examples:
-
-  - ``%UPSTREAM_REMOTE_ADDRESS_WITHOUT_PORT(16)%`` returns ``10.1.0.0/16`` for upstream IP ``10.1.10.23``
-  - ``%UPSTREAM_REMOTE_ADDRESS_WITHOUT_PORT(64)%`` returns ``2001:db8:1234:5678::/64`` for upstream IP ``2001:db8:1234:5678:9abc:def0:1234:5678``
-  - ``%UPSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%`` returns ``10.1.10.23`` for upstream IP ``10.1.10.23``
-
-``%UPSTREAM_REMOTE_PORT%``
-  Remote port of the upstream connection.
-  IP addresses are the only address type with a port component.
+``%UPSTREAM_REMOTE_ADDRESS%``, ``%UPSTREAM_REMOTE_ADDRESS_WITHOUT_PORT(MASK_PREFIX_LEN)%``, ``%UPSTREAM_REMOTE_PORT%``
+  The remote address of the upstream connection. The same as :ref:`UPSTREAM_HOST
+  <config_access_log_format_upstream_host>` if the host has one address, and the connection was
+  made.
 
 ``%UPSTREAM_REMOTE_ADDRESS_ENDPOINT_ID%``
-  The endpoint ID of the Envoy internal address used to establish an upstream connection through an
-  :ref:`internal listener <config_internal_listener>`. Envoy internal addresses are the only address
-  type with an endpoint ID component.
-
-.. _config_access_log_format_upstream_transport_failure_reason:
-
-``%UPSTREAM_TRANSPORT_FAILURE_REASON%``
-  HTTP
-    If upstream connection failed due to transport socket (e.g., TLS handshake), provides the failure
-    reason from the transport socket. The format of this field depends on the configured upstream
-    transport socket. Common TLS failures are in :ref:`TLS troubleshooting <arch_overview_ssl_trouble_shooting>`.
-
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-.. _config_access_log_format_upstream_detected_close_type:
-
-``%UPSTREAM_DETECTED_CLOSE_TYPE%``
-    The detected close type of the upstream connection. This is only available on access logs recorded after the connection has been closed.
-    Possible values are ``Normal``, ``LocalReset``, and ``RemoteReset``.
-
-.. _config_access_log_format_upstream_local_close_reason:
-
-``%UPSTREAM_LOCAL_CLOSE_REASON%``
-  HTTP/TCP
-    If upstream connection was closed locally, provides the reason.
-
-  UDP
-    Not implemented ("-")
-
-.. _config_access_log_format_downstream_transport_failure_reason:
-
-``%DOWNSTREAM_TRANSPORT_FAILURE_REASON%``
-  HTTP/TCP
-    If downstream connection failed due to transport socket (e.g., TLS handshake), provides the failure
-    reason from the transport socket. The format of this field depends on the configured downstream
-    transport socket. Common TLS failures are in :ref:`TLS troubleshooting <arch_overview_ssl_trouble_shooting>`.
-
-    .. note::
-      It only works in listener access config, and the HTTP or TCP access logs would observe empty values.
-
-.. _config_access_log_format_downstream_local_close_reason:
-
-``%DOWNSTREAM_LOCAL_CLOSE_REASON%``
-  HTTP/TCP
-    If downstream connection was closed locally, provides the reason.
-
-  UDP
-    Not implemented ("-")
-
-.. _config_access_log_format_downstream_detected_close_type:
-
-``%DOWNSTREAM_DETECTED_CLOSE_TYPE%``
-  HTTP/TCP
-    The detected close type of the downstream connection. This is only available on access logs recorded after the connection has been closed.
-    Possible values are ``Normal``, ``LocalReset``, and ``RemoteReset``.
-
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_REMOTE_ADDRESS%``
-  Remote address of the downstream connection. If the address is an IP address, it includes both
-  address and port.
-
-  .. note::
-
-    This may not be the physical remote address of the peer if the address has been inferred from
-    :ref:`Proxy Protocol filter <config_listener_filters_proxy_protocol>` or :ref:`x-forwarded-for
-    <config_http_conn_man_headers_x-forwarded-for>`.
-
-``%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT(MASK_PREFIX_LEN)%``
-  Remote address of the downstream connection, without any port component.
-  IP addresses are the only address type with a port component.
-
-  - If ``MASK_PREFIX_LEN`` is specified, the IP address is masked to that many bits and returned in CIDR notation.
-  - If ``MASK_PREFIX_LEN`` is omitted, the unmasked address is returned (without port).
-  - For IPv4, ``MASK_PREFIX_LEN`` must be between 0-32.
-  - For IPv6, ``MASK_PREFIX_LEN`` must be between 0-128.
-
-  Examples:
-
-  - ``%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT(16)%`` returns ``10.1.0.0/16`` for client IP ``10.1.10.23``
-  - ``%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT(64)%`` returns ``2001:db8:1234:5678::/64`` for client IP ``2001:db8:1234:5678:9abc:def0:1234:5678``
-  - ``%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%`` returns ``10.1.10.23`` for client IP ``10.1.10.23``
-
-  .. note::
-
-    This may not be the physical remote address of the peer if the address has been inferred from
-    :ref:`Proxy Protocol filter <config_listener_filters_proxy_protocol>` or :ref:`x-forwarded-for
-    <config_http_conn_man_headers_x-forwarded-for>`.
-
-``%DOWNSTREAM_REMOTE_PORT%``
-  Remote port of the downstream connection.
-  IP addresses are the only address type with a port component.
-
-  .. note::
-
-    This may not be the physical remote address of the peer if the address has been inferred from
-    :ref:`Proxy Protocol filter <config_listener_filters_proxy_protocol>` or :ref:`x-forwarded-for
-    <config_http_conn_man_headers_x-forwarded-for>`.
-
-``%DOWNSTREAM_DIRECT_REMOTE_ADDRESS%``
-  Direct remote address of the downstream connection. If the address is an IP address, it includes both
-  address and port.
-
-  .. note::
-
-    This is always the physical remote address of the peer even if the downstream remote address has
-    been inferred from :ref:`Proxy Protocol filter <config_listener_filters_proxy_protocol>`
-    or :ref:`x-forwarded-for <config_http_conn_man_headers_x-forwarded-for>`.
-
-``%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT(MASK_PREFIX_LEN)%``
-  Direct remote address of the downstream connection, without any port component.
-  IP addresses are the only address type with a port component.
-
-  - If ``MASK_PREFIX_LEN`` is specified, the IP address is masked to that many bits and returned in CIDR notation.
-  - If ``MASK_PREFIX_LEN`` is omitted, the unmasked address is returned (without port).
-  - For IPv4, ``MASK_PREFIX_LEN`` must be between 0-32.
-  - For IPv6, ``MASK_PREFIX_LEN`` must be between 0-128.
-
-  Examples:
-
-  - ``%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT(16)%`` returns ``10.1.0.0/16`` for client IP ``10.1.10.23``
-  - ``%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT(64)%`` returns ``2001:db8:1234:5678::/64`` for client IP ``2001:db8:1234:5678:9abc:def0:1234:5678``
-  - ``%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%`` returns ``10.1.10.23`` for client IP ``10.1.10.23``
-
-  .. note::
-
-    This is always the physical remote address of the peer even if the downstream remote address has
-    been inferred from :ref:`Proxy Protocol filter <config_listener_filters_proxy_protocol>`
-    or :ref:`x-forwarded-for <config_http_conn_man_headers_x-forwarded-for>`.
-
-``%DOWNSTREAM_DIRECT_REMOTE_PORT%``
-  Direct remote port of the downstream connection.
-  IP addresses are the only address type with a port component.
-
-  .. note::
-
-    This is always the physical remote address of the peer even if the downstream remote address has
-    been inferred from :ref:`Proxy Protocol filter <config_listener_filters_proxy_protocol>`
-    or :ref:`x-forwarded-for <config_http_conn_man_headers_x-forwarded-for>`.
-
-``%DOWNSTREAM_LOCAL_ADDRESS%``
-  Local address of the downstream connection. If the address is an IP address, it includes both
-  address and port.
-
-  If the original connection was redirected by iptables REDIRECT, this represents
-  the original destination address restored by the
-  :ref:`Original Destination Filter <config_listener_filters_original_dst>` using SO_ORIGINAL_DST socket option.
-  If the original connection was redirected by iptables TPROXY, and the listener's transparent
-  option was set to true, this represents the original destination address and port.
-
-  .. note::
-
-    This may not be the physical remote address of the peer if the address has been inferred from
-    :ref:`Proxy Protocol filter <config_listener_filters_proxy_protocol>`.
-
-``%DOWNSTREAM_DIRECT_LOCAL_ADDRESS%``
-  Direct local address of the downstream connection.
-
-  .. note::
-
-    This is always the physical local address even if the downstream remote address has been inferred from
-    :ref:`Proxy Protocol filter <config_listener_filters_proxy_protocol>`.
-
-``%DOWNSTREAM_LOCAL_ADDRESS_WITHOUT_PORT(MASK_PREFIX_LEN)%``
-  Local address of the downstream connection, without any port component.
-  IP addresses are the only address type with a port component.
-
-  - If ``MASK_PREFIX_LEN`` is specified, the IP address is masked to that many bits and returned in CIDR notation.
-  - If ``MASK_PREFIX_LEN`` is omitted, the unmasked address is returned (without port).
-  - For IPv4, ``MASK_PREFIX_LEN`` must be between 0-32.
-  - For IPv6, ``MASK_PREFIX_LEN`` must be between 0-128.
-
-  Examples:
-
-  - ``%DOWNSTREAM_LOCAL_ADDRESS_WITHOUT_PORT(16)%`` returns ``10.1.0.0/16`` for local IP ``10.1.10.23``
-  - ``%DOWNSTREAM_LOCAL_ADDRESS_WITHOUT_PORT(64)%`` returns ``2001:db8:1234:5678::/64`` for local IP ``2001:db8:1234:5678:9abc:def0:1234:5678``
-  - ``%DOWNSTREAM_LOCAL_ADDRESS_WITHOUT_PORT%`` returns ``10.1.10.23`` for local IP ``10.1.10.23``
-
-  .. note::
-
-    This may not be the physical local address if the downstream local address has been inferred from
-    :ref:`Proxy Protocol filter <config_listener_filters_proxy_protocol>`.
-
-``%DOWNSTREAM_DIRECT_LOCAL_ADDRESS_WITHOUT_PORT(MASK_PREFIX_LEN)%``
-  Direct local address of the downstream connection, without any port component.
-
-  - If ``MASK_PREFIX_LEN`` is specified, the IP address is masked to that many bits and returned in CIDR notation.
-  - If ``MASK_PREFIX_LEN`` is omitted, the unmasked address is returned (without port).
-  - For IPv4, ``MASK_PREFIX_LEN`` must be between 0-32.
-  - For IPv6, ``MASK_PREFIX_LEN`` must be between 0-128.
-
-  Examples:
-
-  - ``%DOWNSTREAM_DIRECT_LOCAL_ADDRESS_WITHOUT_PORT(16)%`` returns ``10.1.0.0/16`` for local IP ``10.1.10.23``
-  - ``%DOWNSTREAM_DIRECT_LOCAL_ADDRESS_WITHOUT_PORT(64)%`` returns ``2001:db8:1234:5678::/64`` for local IP ``2001:db8:1234:5678:9abc:def0:1234:5678``
-  - ``%DOWNSTREAM_DIRECT_LOCAL_ADDRESS_WITHOUT_PORT%`` returns ``10.1.10.23`` for local IP ``10.1.10.23``
-
-  .. note::
-
-    This is always the physical local address even if the downstream local address has been inferred from
-    :ref:`Proxy Protocol filter <config_listener_filters_proxy_protocol>`.
-
-``%DOWNSTREAM_LOCAL_PORT%``
-  Local port of the downstream connection.
-  IP addresses are the only address type with a port component.
-
-  .. note::
-
-    This may not be the physical port if the downstream local address has been inferred from
-    :ref:`Proxy Protocol filter <config_listener_filters_proxy_protocol>`.
-
-``%DOWNSTREAM_DIRECT_LOCAL_PORT%``
-  Direct local port of the downstream connection.
-  IP addresses are the only address type with a port component.
-
-  .. note::
-
-    This is always the listener port even if the downstream local address has been inferred from
-    :ref:`Proxy Protocol filter <config_listener_filters_proxy_protocol>`.
-
-``%DOWNSTREAM_LOCAL_ADDRESS_ENDPOINT_ID%``
-  The endpoint ID of the local Envoy internal address on a downstream connection through an
-  :ref:`internal listener <config_internal_listener>`. Envoy internal addresses are the only address
-  type with an endpoint ID component.
-
-  .. note::
-
-    This may not be the endpoint ID if the downstream local address has been inferred from the
-    :ref:`Proxy Protocol filter <config_listener_filters_proxy_protocol>`.
-
-``%DOWNSTREAM_DIRECT_LOCAL_ADDRESS_ENDPOINT_ID%``
-  The endpoint ID of the direct local Envoy internal address on a downstream connection through an
-  :ref:`internal listener <config_internal_listener>`. Envoy internal addresses are the only address
-  type with an endpoint ID component.
-
-  .. note::
-
-    This is always the endpoint ID even if the downstream local address has been inferred from the
-    :ref:`Proxy Protocol filter <config_listener_filters_proxy_protocol>`.
+  The endpoint ID of the address of an upstream connection through an :ref:`internal listener
+  <config_internal_listener>`.
+
+Connections and streams
+^^^^^^^^^^^^^^^^^^^^^^^
 
 .. _config_access_log_format_connection_id:
 
 ``%CONNECTION_ID%``
-  An identifier for the downstream connection. It can be used to
-  cross-reference TCP access logs across multiple log sinks, or to
-  cross-reference timer-based reports for the same connection. The identifier
-  is unique with high likelihood within an execution, but can duplicate across
-  multiple instances or between restarts.
+  An ID of the downstream connection, for matching entries for it across logs, or its periodic
+  entries. Very likely unique within a run of Envoy, but not across instances or restarts.
 
 .. _config_access_log_format_upstream_connection_id:
 
 ``%UPSTREAM_CONNECTION_ID%``
-  An identifier for the upstream connection. It can be used to
-  cross-reference TCP access logs across multiple log sinks, or to
-  cross-reference timer-based reports for the same connection. The identifier
-  is unique with high likelihood within an execution, but can duplicate across
-  multiple instances or between restarts.
+  As ``CONNECTION_ID``, for the upstream connection.
 
 .. _config_access_log_format_upstream_connection_ids_attempted:
 
 ``%UPSTREAM_CONNECTION_IDS_ATTEMPTED%``
-  Comma-separated list of upstream connection IDs that were attempted during the request, including retries.
-  This is useful for cross-referencing with other logs to understand connection reuse and retry behavior.
+  The IDs of the upstream connections that were tried for the request, including retries,
+  separated by commas.
 
 .. _config_access_log_format_stream_id:
 
 ``%STREAM_ID%``
-  An identifier for the stream (HTTP request, long-live HTTP2 stream, TCP connection, etc.). It can be used to
-  cross-reference TCP access logs across multiple log sinks, or to cross-reference timer-based reports for the same connection.
-  Unlike ``%CONNECTION_ID%``, the identifier should be unique across multiple instances or between restarts.
-  And its value should be the same as ``%REQUEST_HEADER(X-REQUEST-ID)%`` for HTTP requests.
-  This should be used to replace ``%CONNECTION_ID%`` and ``%REQUEST_HEADER(X-REQUEST-ID)%`` in most cases.
-
-``%GRPC_STATUS(X)%``
-  `gRPC status code <https://github.com/googleapis/googleapis/blob/master/google/rpc/code.proto>`_ formatted according to the optional parameter ``X``, which can be ``CAMEL_STRING``, ``SNAKE_STRING`` and ``NUMBER``.
-  For example, if the grpc status is ``INVALID_ARGUMENT`` (represented by number 3), the formatter will return ``InvalidArgument`` for ``CAMEL_STRING``, ``INVALID_ARGUMENT`` for ``SNAKE_STRING`` and ``3`` for ``NUMBER``.
-  If ``X`` isn't provided, ``CAMEL_STRING`` will be used.
+  An ID of the stream (an HTTP request, a TCP connection, and so on), for matching entries for it
+  across logs, or its periodic entries. Unlike ``CONNECTION_ID``, it is meant to be unique across
+  instances and restarts. For HTTP, it is the same as the ``x-request-id`` header. Use it rather
+  than ``CONNECTION_ID`` or ``%REQ(X-REQUEST-ID)%`` in most cases.
 
-``%GRPC_STATUS_NUMBER%``
-  gRPC status code.
+``%LISTENER_NAME%``
+  The :ref:`name <envoy_v3_api_field_config.listener.v3.Listener.name>` of the listener that
+  accepted the downstream connection.
 
-.. _config_access_log_format_req:
+``%FILTER_CHAIN_NAME%``
+  The :ref:`name <envoy_v3_api_field_config.listener.v3.FilterChain.name>` of the network filter
+  chain of the downstream connection.
 
-``%REQUEST_HEADER(X?Y):Z%`` / ``%REQ(X?Y):Z%``
-  HTTP
-    An HTTP request header where ``X`` is the main HTTP header, ``Y`` is the alternative one, and ``Z`` is an
-    optional parameter denoting string truncation up to ``Z`` characters long. The value is taken from
-    the HTTP request header named ``X`` first and if it's not set, then request header ``Y`` is used. Only the
-    first occurrence of the header is logged. If none of the headers are present ``"-"`` symbol will be in the log.
+.. _config_access_log_format_downstream_detected_close_type:
 
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+``%DOWNSTREAM_DETECTED_CLOSE_TYPE%``
+  How the downstream connection was closed: ``Normal``, ``LocalReset`` or ``RemoteReset``. Only in
+  entries written after it was closed.
 
-``%REQUEST_HEADER_MULTI(X?Y):Z%`` / ``%REQ_MULTI(X?Y):Z%``
-  HTTP
-    An HTTP request header where ``X`` is the main HTTP header, ``Y`` is the alternative one, and ``Z`` is an
-    optional parameter denoting string truncation up to ``Z`` characters long. The value is taken from
-    the HTTP request header named ``X`` first and if it's not set, then request header ``Y`` is used. If
-    none of the headers are present ``"-"`` symbol will be in the log. Unlike ``REQUEST_HEADER`` and ``REQ``,
-    this command will log all occurrences of the resolved header delimited by the header name.
+  HTTP and TCP.
 
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+.. _config_access_log_format_upstream_detected_close_type:
 
-``%RESPONSE_HEADER(X?Y):Z%`` / ``%RESP(X?Y):Z%``
-  HTTP
-    Same as ``%REQUEST_HEADER(X?Y):Z%`` but taken from HTTP response headers.
+``%UPSTREAM_DETECTED_CLOSE_TYPE%``
+  As ``DOWNSTREAM_DETECTED_CLOSE_TYPE``, for the upstream connection.
 
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+.. _config_access_log_format_downstream_local_close_reason:
 
-``%RESPONSE_HEADER_MULTI(X?Y):Z%`` / ``%RESP_MULTI(X?Y):Z%``
-  HTTP
-    Same as ``%REQUEST_HEADER_MULTI(X?Y):Z%`` but taken from HTTP response headers.
+``%DOWNSTREAM_LOCAL_CLOSE_REASON%``
+  Why Envoy closed the downstream connection, if it did.
 
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+  HTTP and TCP.
 
-``%RESPONSE_TRAILER(X?Y):Z%`` / ``%TRAILER(X?Y):Z%``
-  HTTP
-    Same as ``%REQUEST_HEADER(X?Y):Z%`` but taken from HTTP response trailers.
+.. _config_access_log_format_upstream_local_close_reason:
 
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+``%UPSTREAM_LOCAL_CLOSE_REASON%``
+  Why Envoy closed the upstream connection, if it did.
 
-``%RESPONSE_TRAILER_MULTI(X?Y):Z%`` / ``%TRAILER_MULTI(X?Y):Z%``
-  HTTP
-    Same as ``%REQUEST_HEADER_MULTI(X?Y):Z%`` but taken from HTTP response trailers.
+  HTTP and TCP.
 
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+.. _config_access_log_format_connection_termination_details:
 
-.. _config_access_log_format_dynamic_metadata:
+``%CONNECTION_TERMINATION_DETAILS%``
+  Why Envoy ended the connection, for L4 reasons, if it gives one.
 
-``%DYNAMIC_METADATA(NAMESPACE:KEY*):Z%``
-  HTTP
-    :ref:`Dynamic Metadata <envoy_v3_api_msg_config.core.v3.Metadata>` info,
-    where ``NAMESPACE`` is the filter namespace used when setting the metadata, ``KEY`` is an optional
-    lookup key in the namespace with the option of specifying nested keys separated by ':', and ``Z`` is an
-    optional parameter denoting truncation of the rendered value up to ``Z`` characters long. In typed
-    output (for example JSON access logs), only string values are truncated; values of any other type
-    (numbers, booleans, structs and lists) keep their type and are logged in full.
-    Dynamic Metadata can be set by filters using the :repo:`StreamInfo <envoy/stream_info/stream_info.h>` API:
-    *setDynamicMetadata*. The data will be logged as a JSON string. For example, for the following dynamic metadata:
+  HTTP and TCP.
 
-    ``com.test.my_filter: {"test_key": "foo", "test_object": {"inner_key": "bar"}}``
+.. _config_access_log_format_downstream_transport_failure_reason:
 
-    * ``%DYNAMIC_METADATA(com.test.my_filter)%`` will log: ``{"test_key": "foo", "test_object": {"inner_key": "bar"}}``
-    * ``%DYNAMIC_METADATA(com.test.my_filter:test_key)%`` will log: ``foo``
-    * ``%DYNAMIC_METADATA(com.test.my_filter:test_object)%`` will log: ``{"inner_key": "bar"}``
-    * ``%DYNAMIC_METADATA(com.test.my_filter:test_object:inner_key)%`` will log: ``bar``
-    * ``%DYNAMIC_METADATA(com.unknown_filter)%`` will log: ``-``
-    * ``%DYNAMIC_METADATA(com.test.my_filter:unknown_key)%`` will log: ``-``
-    * ``%DYNAMIC_METADATA(com.test.my_filter:test_object):2%`` will log (no truncation for struct): ``{"inner_key": "bar"}``
-    * ``%DYNAMIC_METADATA(com.test.my_filter:test_key):2%`` will log (truncation at 2 characters): ``fo``
+``%DOWNSTREAM_TRANSPORT_FAILURE_REASON%``
+  Why the downstream connection failed in its transport socket (such as in the TLS handshake), as
+  the transport socket gives it. See :ref:`TLS troubleshooting
+  <arch_overview_ssl_trouble_shooting>` for common TLS failures.
 
-  TCP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-  UDP
-    For :ref:`UDP Proxy <config_udp_listener_filters_udp_proxy>`,
-    when ``NAMESPACE`` is set to "udp.proxy.session", the following optional ``KEY`` values are available:
+  Only in :ref:`listener access logs <envoy_v3_api_field_config.listener.v3.Listener.access_log>`.
 
-    * ``cluster_name``: Name of the cluster.
-    * ``bytes_sent``: Total number of bytes sent to the downstream in the session.
-
-      .. deprecated:: 1.32.0
+.. _config_access_log_format_upstream_transport_failure_reason:
 
-       Please use ``%BYTES_SENT%`` instead.
+``%UPSTREAM_TRANSPORT_FAILURE_REASON%``
+  Why the upstream connection failed in its transport socket (such as in the TLS handshake), as
+  the transport socket gives it. See :ref:`TLS troubleshooting
+  <arch_overview_ssl_trouble_shooting>` for common TLS failures.
 
-    * ``bytes_received``: Total number of bytes received from the downstream in the session.
+  HTTP, TCP, and UDP tunneling over HTTP.
 
-      .. deprecated:: 1.32.0
+TLS
+^^^
 
-       Please use ``%BYTES_RECEIVED%`` instead.
-
-    * ``errors_sent``: Number of errors that have occurred when sending datagrams to the downstream in the session.
-    * ``datagrams_sent``: Number of datagrams sent to the downstream in the session.
-    * ``datagrams_received``: Number of datagrams received from the downstream in the session.
-
-    Recommended session access log format for UDP proxy:
-
-    .. code-block:: none
-
-      [%START_TIME%] %DYNAMIC_METADATA(udp.proxy.session:cluster_name)%
-      %DYNAMIC_METADATA(udp.proxy.session:bytes_sent)%
-      %DYNAMIC_METADATA(udp.proxy.session:bytes_received)%
-      %DYNAMIC_METADATA(udp.proxy.session:errors_sent)%
-      %DYNAMIC_METADATA(udp.proxy.session:datagrams_sent)%
-      %DYNAMIC_METADATA(udp.proxy.session:datagrams_received)%
-
-    when ``NAMESPACE`` is set to "udp.proxy.proxy", the following optional ``KEY`` values are available:
-
-    * ``bytes_sent``: Total number of bytes sent to the downstream in UDP proxy.
-
-      .. deprecated:: 1.32.0
-
-       Please use ``%BYTES_SENT%`` instead.
-
-    * ``bytes_received``: Total number of bytes received from the downstream in UDP proxy.
-
-      .. deprecated:: 1.32.0
-
-       Please use ``%BYTES_RECEIVED%`` instead.
-
-    * ``errors_sent``: Number of errors that have occurred when sending datagrams to the downstream in UDP proxy.
-    * ``errors_received``: Number of errors that have occurred when receiving datagrams from the downstream in UDP proxy.
-    * ``datagrams_sent``: Number of datagrams sent to the downstream in UDP proxy.
-    * ``datagrams_received``: Number of datagrams received from the downstream in UDP proxy.
-    * ``no_route``: Number of times that no upstream cluster found in UDP proxy.
-    * ``session_total``: Total number of sessions in UDP proxy.
-    * ``idle_timeout``: Number of times that sessions idle timeout occurred in UDP proxy.
-
-    Recommended proxy access log format for UDP proxy:
-
-    .. code-block:: none
-
-      [%START_TIME%]
-      %DYNAMIC_METADATA(udp.proxy.proxy:bytes_sent)%
-      %DYNAMIC_METADATA(udp.proxy.proxy:bytes_received)%
-      %DYNAMIC_METADATA(udp.proxy.proxy:errors_sent)%
-      %DYNAMIC_METADATA(udp.proxy.proxy:errors_received)%
-      %DYNAMIC_METADATA(udp.proxy.proxy:datagrams_sent)%
-      %DYNAMIC_METADATA(udp.proxy.proxy:datagrams_received)%
-      %DYNAMIC_METADATA(udp.proxy.proxy:session_total)%
-
-  THRIFT
-    For :ref:`Thrift Proxy <config_network_filters_thrift_proxy>`,
-    ``NAMESPACE`` should be always set to "thrift.proxy", the following optional ``KEY`` values are available:
-
-    * ``method``: Name of the method.
-    * ``cluster_name``: Name of the cluster.
-    * ``passthrough``: Passthrough support for the request and response.
-    * ``request:transport_type``: The transport type of the request.
-    * ``request:protocol_type``: The protocol type of the request.
-    * ``request:message_type``: The message type of the request.
-    * ``response:transport_type``: The transport type of the response.
-    * ``response:protocol_type``: The protocol type of the response.
-    * ``response:message_type``: The message type of the response.
-    * ``response:reply_type``: The reply type of the response.
-
-    Recommended access log format for Thrift proxy:
-
-    .. code-block:: none
-
-      [%START_TIME%] %DYNAMIC_METADATA(thrift.proxy:method)%
-      %DYNAMIC_METADATA(thrift.proxy:cluster)%
-      %DYNAMIC_METADATA(thrift.proxy:request:transport_type)%
-      %DYNAMIC_METADATA(thrift.proxy:request:protocol_type)%
-      %DYNAMIC_METADATA(thrift.proxy:request:message_type)%
-      %DYNAMIC_METADATA(thrift.proxy:response:transport_type)%
-      %DYNAMIC_METADATA(thrift.proxy:response:protocol_type)%
-      %DYNAMIC_METADATA(thrift.proxy:response:message_type)%
-      %DYNAMIC_METADATA(thrift.proxy:response:reply_type)%
-      %BYTES_RECEIVED%
-      %BYTES_SENT%
-      %DURATION%
-      %UPSTREAM_HOST%
-
-  .. note::
-
-    For typed JSON logs, this operator renders a single value with string, numeric, or boolean type
-    when the referenced key is a simple value. If the referenced key is a struct or list value, a
-    JSON struct or list is rendered. Structs and lists may be nested. In any event, the maximum
-    length is ignored.
-
-  .. note::
-
-   The ``DYNAMIC_METADATA`` command operator will be deprecated in the future in favor of :ref:`METADATA<envoy_v3_api_msg_extensions.formatter.metadata.v3.Metadata>` operator.
-
-.. _config_access_log_format_cluster_metadata:
-
-``%CLUSTER_METADATA(NAMESPACE:KEY*):Z%``
-  HTTP
-    :ref:`Upstream cluster Metadata <envoy_v3_api_msg_config.core.v3.Metadata>` info,
-    where ``NAMESPACE`` is the filter namespace used when setting the metadata, ``KEY`` is an optional
-    lookup key in the namespace with the option of specifying nested keys separated by ':',
-    and ``Z`` is an optional parameter denoting string truncation up to ``Z`` characters long. The data
-    will be logged as a JSON string. For example, for the following dynamic metadata:
-
-    ``com.test.my_filter: {"test_key": "foo", "test_object": {"inner_key": "bar"}}``
-
-    * ``%CLUSTER_METADATA(com.test.my_filter)%`` will log: ``{"test_key": "foo", "test_object": {"inner_key": "bar"}}``
-    * ``%CLUSTER_METADATA(com.test.my_filter:test_key)%`` will log: ``foo``
-    * ``%CLUSTER_METADATA(com.test.my_filter:test_object)%`` will log: ``{"inner_key": "bar"}``
-    * ``%CLUSTER_METADATA(com.test.my_filter:test_object:inner_key)%`` will log: ``bar``
-    * ``%CLUSTER_METADATA(com.unknown_filter)%`` will log: ``-``
-    * ``%CLUSTER_METADATA(com.test.my_filter:unknown_key)%`` will log: ``-``
-    * ``%CLUSTER_METADATA(com.test.my_filter):25%`` will log (truncation at 25 characters): ``{"test_key": "foo", "test``
-
-  TCP/UDP/THRIFT
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-  .. note::
-
-    For typed JSON logs, this operator renders a single value with string, numeric, or boolean type
-    when the referenced key is a simple value. If the referenced key is a struct or list value, a
-    JSON struct or list is rendered. Structs and lists may be nested. In any event, the maximum
-    length is ignored.
-
-  .. note::
-
-   The ``CLUSTER_METADATA`` command operator will be deprecated in the future in favor of :ref:`METADATA<envoy_v3_api_msg_extensions.formatter.metadata.v3.Metadata>` operator.
-
-.. _config_access_log_format_upstream_host_metadata:
-
-``%UPSTREAM_METADATA(NAMESPACE:KEY*):Z%``
-  HTTP/TCP
-    :ref:`Upstream host Metadata <envoy_v3_api_msg_config.core.v3.Metadata>` info,
-    where ``NAMESPACE`` is the filter namespace used when setting the metadata, ``KEY`` is an optional
-    lookup key in the namespace with the option of specifying nested keys separated by ':',
-    and ``Z`` is an optional parameter denoting string truncation up to ``Z`` characters long. The data
-    will be logged as a JSON string. For example, for the following upstream host metadata:
-
-    ``com.test.my_filter: {"test_key": "foo", "test_object": {"inner_key": "bar"}}``
-
-    * ``%UPSTREAM_METADATA(com.test.my_filter)%`` will log: ``{"test_key": "foo", "test_object": {"inner_key": "bar"}}``
-    * ``%UPSTREAM_METADATA(com.test.my_filter:test_key)%`` will log: ``foo``
-    * ``%UPSTREAM_METADATA(com.test.my_filter:test_object)%`` will log: ``{"inner_key": "bar"}``
-    * ``%UPSTREAM_METADATA(com.test.my_filter:test_object:inner_key)%`` will log: ``bar``
-    * ``%UPSTREAM_METADATA(com.unknown_filter)%`` will log: ``-``
-    * ``%UPSTREAM_METADATA(com.test.my_filter:unknown_key)%`` will log: ``-``
-    * ``%UPSTREAM_METADATA(com.test.my_filter):25%`` will log (truncation at 25 characters): ``{"test_key": "foo", "test``
-
-  UDP/THRIFT
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-  .. note::
-
-    For typed JSON logs, this operator renders a single value with string, numeric, or boolean type
-    when the referenced key is a simple value. If the referenced key is a struct or list value, a
-    JSON struct or list is rendered. Structs and lists may be nested. In any event, the maximum
-    length is ignored.
-
-  .. note::
-
-   The ``UPSTREAM_METADATA`` command operator will be deprecated in the future in favor of :ref:`METADATA<envoy_v3_api_msg_extensions.formatter.metadata.v3.Metadata>` operator.
-
-.. _config_access_log_format_filter_state:
-
-``%FILTER_STATE(KEY:F:FIELD?):Z%``
-  HTTP
-    :ref:`Filter State <arch_overview_data_sharing_between_filters>` info, where the ``KEY`` is required to
-    look up the filter state object. The serialized proto will be logged as JSON string if possible.
-    If the serialized proto is unknown to Envoy it will be logged as protobuf debug string.
-    ``Z`` is an optional parameter denoting string truncation up to ``Z`` characters long.
-    ``F`` is an optional parameter used to indicate which method FilterState uses for serialization.
-    If ``PLAIN`` is set, the filter state object will be serialized as an unstructured string.
-    If ``TYPED`` is set or no ``F`` provided, the filter state object will be serialized as an JSON string.
-    If ``F`` is set to ``FIELD``, the filter state object field with the name ``FIELD`` will be serialized.
-    ``FIELD`` parameter should only be used with ``F`` set to ``FIELD``.
-
-  TCP/UDP
-    Same as HTTP, the filter state is from connection instead of a L7 request.
-
-  .. note::
-
-    For typed JSON logs, this operator renders a single value with string, numeric, or boolean type
-    when the referenced key is a simple value. If the referenced key is a struct or list value, a
-    JSON struct or list is rendered. Structs and lists may be nested. In any event, the maximum
-    length is ignored
-
-``%UPSTREAM_FILTER_STATE(KEY:F:FIELD?):Z%``
-  HTTP
-    Extracts filter state from upstream components like cluster or transport socket extensions.
-
-    :ref:`Filter State <arch_overview_data_sharing_between_filters>` info, where the ``KEY`` is required to
-    look up the filter state object. The serialized proto will be logged as JSON string if possible.
-    If the serialized proto is unknown to Envoy it will be logged as protobuf debug string.
-    ``Z`` is an optional parameter denoting string truncation up to ``Z`` characters long.
-    ``F`` is an optional parameter used to indicate which method FilterState uses for serialization.
-    If ``PLAIN`` is set, the filter state object will be serialized as an unstructured string.
-    If ``TYPED`` is set or no ``F`` provided, the filter state object will be serialized as an JSON string.
-    If ``F`` is set to ``FIELD``, the filter state object field with the name ``FIELD`` will be serialized.
-    ``FIELD`` parameter should only be used with ``F`` set to ``FIELD``.
-
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-  .. note::
-
-    The ``UPSTREAM_FILTER_STATE`` command operator is only available for :ref:`upstream_log <envoy_v3_api_field_extensions.filters.http.router.v3.Router.upstream_log>`.
+These apply to HTTP, TCP and Thrift, where the connection uses TLS, except that
+``REQUESTED_SERVER_NAME`` can give the host of a plaintext HTTP request, and ``XFCC_VALUE`` reads a
+request header.
 
 ``%REQUESTED_SERVER_NAME(X:Y)%``
-  HTTP/TCP/THRIFT
-    String value set on ssl connection socket for Server Name Indication (SNI) or host header.
-    The parameter ``X`` is used to specify whether the output should fallback to the host header when SNI is not set.
-    The parameter ``Y`` is used to specify the source of the request host. Both ``X`` and ``Y`` are optional. ``Y`` makes no sense
-    when ``X`` is set to ``SNI_ONLY``.
+  The server name (SNI) the downstream asked for, or the request's host. Both arguments are
+  optional.
 
-    The ``X`` parameter can be:
+  ``X`` is:
 
-    * ``SNI_ONLY``: String value set on ssl connection socket for Server Name Indication (SNI), this is the default value of ``X``.
-    * ``SNI_FIRST``: The output will retrieve from ``:authority`` or ``x-envoy-original-host`` header when SNI is not set.
-    * ``HOST_FIRST``: The output will retrieve from ``:authority`` or ``x-envoy-original-host`` header.
+  ``SNI_ONLY``
+    The SNI (the default).
+  ``SNI_FIRST``
+    The SNI, or if it is not set, the host.
+  ``HOST_FIRST``
+    The host, or if there is none (such as for TCP), the SNI.
 
-    The ``Y`` parameter can be:
+  ``Y`` is where the host is taken from:
 
-    * ``ORIG``: Get the request host from the ``x-envoy-original-host`` header.
-    * ``HOST``: Get the request host from the ``:authority`` header.
-    * ``ORIG_OR_HOST``: Get the request host from the ``x-envoy-original-host`` header if it is
-      present, otherwise get it from the ``:authority`` header. If the ``Y`` is not present, ``ORIG_OR_HOST``
-      will be used.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_LOCAL_IP_SAN%``
-  HTTP/TCP/THRIFT
-    The ip addresses present in the SAN of the local certificate used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_PEER_IP_SAN%``
-  HTTP/TCP/THRIFT
-    The ip addresses present in the SAN of the peer certificate received from the downstream client to establish the
-    TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_LOCAL_DNS_SAN%``
-  HTTP/TCP/THRIFT
-    The DNS names present in the SAN of the local certificate used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_PEER_DNS_SAN%``
-  HTTP/TCP/THRIFT
-    The DNS names present in the SAN of the peer certificate received from the downstream client to establish the
-    TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_LOCAL_URI_SAN%``
-  HTTP/TCP/THRIFT
-    The URIs present in the SAN of the local certificate used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_PEER_URI_SAN%``
-  HTTP/TCP/THRIFT
-    The URIs present in the SAN of the peer certificate used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_LOCAL_EMAIL_SAN%``
-  HTTP/TCP/THRIFT
-    The emails present in the SAN of the local certificate used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_PEER_EMAIL_SAN%``
-  HTTP/TCP/THRIFT
-    The emails present in the SAN of the peer certificate used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_LOCAL_OTHERNAME_SAN%``
-  HTTP/TCP/THRIFT
-    The OtherNames present in the SAN of the local certificate used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_PEER_OTHERNAME_SAN%``
-  HTTP/TCP/THRIFT
-    The OtherNames present in the SAN of the peer certificate used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_LOCAL_SUBJECT%``
-  HTTP/TCP/THRIFT
-    The subject present in the local certificate used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_PEER_SUBJECT%``
-  HTTP/TCP/THRIFT
-    The subject present in the peer certificate used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_PEER_ISSUER%``
-  HTTP/TCP/THRIFT
-    The issuer present in the peer certificate used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_TLS_SESSION_ID%``
-  HTTP/TCP/THRIFT
-    The session ID for the established downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``0`` in the access logs.
-
-``%DOWNSTREAM_TLS_CIPHER%``
-  HTTP/TCP/THRIFT
-    The OpenSSL name for the set of ciphers used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_TLS_GROUP%``
-  HTTP/TCP/THRIFT
-    The name of the TLS group used for the key agreement to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_TLS_VERSION%``
-  HTTP/TCP/THRIFT
-    The TLS version (e.g., ``TLSv1.2``, ``TLSv1.3``) used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_PEER_FINGERPRINT_256%``
-  HTTP/TCP/THRIFT
-    The hex-encoded SHA256 fingerprint of the client certificate used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_PEER_FINGERPRINT_1%``
-  HTTP/TCP/THRIFT
-    The hex-encoded SHA1 fingerprint of the client certificate used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_PEER_SERIAL%``
-  HTTP/TCP/THRIFT
-    The serial number of the client certificate used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_PEER_CHAIN_FINGERPRINTS_256%``
-  HTTP/TCP/THRIFT
-    The comma-separated hex-encoded SHA256 fingerprints of all client certificates used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_PEER_CHAIN_FINGERPRINTS_1%``
-  HTTP/TCP/THRIFT
-    The comma-separated hex-encoded SHA1 fingerprints of all client certificates used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_PEER_CHAIN_SERIALS%``
-  HTTP/TCP/THRIFT
-    The comma-separated serial numbers of all client certificates used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_PEER_ISSUER_FINGERPRINT_256%``
-  HTTP/TCP/THRIFT
-    The hex-encoded SHA256 fingerprint of the verified issuer (CA) certificate from the
-    validated downstream TLS peer certificate. Requires a validated peer certificate chain
-    (e.g., mTLS with ``require_client_certificate: true`` and a ``validation_context``). Returns
-    ``"-"`` if there is no validated peer certificate chain or no issuer certificate can be found.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_PEER_ISSUER_SERIAL%``
-  HTTP/TCP/THRIFT
-    The serial number of the verified issuer (CA) certificate from the validated downstream TLS
-    peer certificate. Requires a validated peer certificate chain (e.g., mTLS with
-    ``require_client_certificate: true`` and a ``validation_context``). Returns ``"-"`` if there
-    is no validated peer certificate chain or no issuer certificate can be found.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_PEER_CERT%``
-  HTTP/TCP/THRIFT
-    The client certificate in the URL-encoded PEM format used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%DOWNSTREAM_PEER_CERT_CHAIN%``
-  HTTP/TCP/THRIFT
-    The client certificate chain used to establish the downstream TLS connection in URL-encoded PEM format.
-    The certificate chain includes the leaf certificate.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%TLS_JA3_FINGERPRINT%``
-  HTTP/TCP/Thrift
-    The JA3 fingerprint (MD5 hash) of the TLS Client Hello message from the downstream connection.
-    Provides a way to fingerprint TLS clients based on various Client Hello parameters like cipher suites,
-    extensions, elliptic curves, etc. Will be ``"-"`` if TLS is not used or the handshake is incomplete.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%TLS_JA4_FINGERPRINT%``
-  HTTP/TCP/THRIFT
-    The JA4 fingerprint of the TLS Client Hello message from the downstream connection. JA4 is an advanced TLS client
-    fingerprinting method that provides more granularity than JA3 by including the protocol version, cipher preference
-    order, and ALPN (Application-Layer Protocol Negotiation) protocols. This enhanced fingerprinting facilitates
-    improved threat hunting and security analysis.
-
-    The JA4 fingerprint follows the format ``a_b_c``, where:
-
-    - **a**: Represents the TLS protocol version and cipher preference order.
-    - **b**: Encodes the list of cipher suites offered by the client.
-    - **c**: Contains the ALPN protocols advertised by the client.
-
-    This structured format allows for detailed analysis of client applications based on their TLS handshake
-    characteristics. It enables the identification of specific applications, underlying TLS libraries, and even
-    potential malicious activities by comparing fingerprints against known profiles.
-
-    If TLS is not used or the handshake is incomplete, the value of ``%TLS_JA4_FINGERPRINT%`` will be ``"-"``.
-
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-.. _config_access_log_format_downstream_peer_cert_v_start:
-
-``%DOWNSTREAM_PEER_CERT_V_START%``
-  HTTP/TCP/THRIFT
-    The validity start date of the client certificate used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-  ``DOWNSTREAM_PEER_CERT_V_START`` can be customized using a `format string <https://en.cppreference.com/w/cpp/io/manip/put_time>`_.
-  See :ref:`START_TIME <config_access_log_format_start_time>` for additional format specifiers and examples.
-
-.. _config_access_log_format_downstream_peer_cert_v_end:
-
-``%DOWNSTREAM_PEER_CERT_V_END%``
-  HTTP/TCP/THRIFT
-    The validity end date of the client certificate used to establish the downstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-  ``DOWNSTREAM_PEER_CERT_V_END`` can be customized using a `format string <https://en.cppreference.com/w/cpp/io/manip/put_time>`_.
-  See :ref:`START_TIME <config_access_log_format_start_time>` for additional format specifiers and examples.
-
-``%UPSTREAM_PEER_SUBJECT%``
-  HTTP/TCP/THRIFT
-    The subject present in the peer certificate used to establish the upstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%UPSTREAM_PEER_ISSUER%``
-  HTTP/TCP/THRIFT
-    The issuer present in the peer certificate used to establish the upstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%UPSTREAM_TLS_SESSION_ID%``
-  HTTP/TCP/THRIFT
-    The session ID for the established upstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``0`` in the access logs.
-
-``%UPSTREAM_TLS_CIPHER%``
-  HTTP/TCP/THRIFT
-    The OpenSSL name for the set of ciphers used to establish the upstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%UPSTREAM_TLS_GROUP%``
-  HTTP/TCP/THRIFT
-    The name of the TLS group used for the key agreement to establish the upstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%UPSTREAM_TLS_VERSION%``
-  HTTP/TCP/THRIFT
-    The TLS version (e.g., ``TLSv1.2``, ``TLSv1.3``) used to establish the upstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+  ``ORIG``
+    The ``x-envoy-original-host`` header.
+  ``HOST``
+    The ``:authority`` header.
+  ``ORIG_OR_HOST``
+    The ``x-envoy-original-host`` header if it is set, otherwise ``:authority`` (the default).
 
 .. _config_access_log_format_upstream_server_name:
 
 ``%UPSTREAM_SERVER_NAME%``
-  HTTP/TCP/THRIFT
-    The TLS SNI value used to establish the upstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+  The SNI sent to the upstream.
+
+``%DOWNSTREAM_TLS_VERSION%``, ``%UPSTREAM_TLS_VERSION%``
+  The TLS version of the downstream, or upstream, connection, such as ``TLSv1.3``.
+
+``%DOWNSTREAM_TLS_CIPHER%``, ``%UPSTREAM_TLS_CIPHER%``
+  The OpenSSL name of the cipher suite of the downstream, or upstream, connection.
+
+``%DOWNSTREAM_TLS_GROUP%``, ``%UPSTREAM_TLS_GROUP%``
+  The TLS group used for key agreement on the downstream, or upstream, connection.
+
+``%DOWNSTREAM_TLS_SESSION_ID%``, ``%UPSTREAM_TLS_SESSION_ID%``
+  The TLS session ID of the downstream, or upstream, connection.
+
+``%TLS_JA3_FINGERPRINT%``
+  The `JA3 <https://github.com/salesforce/ja3>`_ fingerprint (an MD5 hash) of the downstream
+  ``ClientHello``, which identifies kinds of client by their cipher suites, extensions, curves and so
+  on.
+
+``%TLS_JA4_FINGERPRINT%``
+  The `JA4 <https://github.com/FoxIO-LLC/ja4>`_ fingerprint of the downstream ``ClientHello``. Unlike
+  JA3, it does not depend on the order of the cipher suites and extensions. Its format is
+  ``a_b_c``:
+
+  ``a``
+    The protocol (``t`` for TLS, ``q`` for QUIC), the TLS version, whether there is an SNI, the
+    number of cipher suites and of extensions, and the first and last characters of the first ALPN
+    protocol.
+  ``b``
+    A hash of the sorted cipher suites.
+  ``c``
+    A hash of the sorted extensions and the signature algorithms.
+
+The certificates of the downstream connection:
+
+``%DOWNSTREAM_PEER_SUBJECT%``, ``%DOWNSTREAM_LOCAL_SUBJECT%``
+  The subject of the peer (client), or local, certificate.
+
+``%DOWNSTREAM_PEER_ISSUER%``
+  The issuer of the client certificate.
+
+``%DOWNSTREAM_PEER_SERIAL%``
+  The serial number of the client certificate.
+
+``%DOWNSTREAM_PEER_FINGERPRINT_256%``, ``%DOWNSTREAM_PEER_FINGERPRINT_1%``
+  The SHA256, or SHA1, fingerprint of the client certificate, hex encoded.
+
+``%DOWNSTREAM_PEER_CHAIN_FINGERPRINTS_256%``, ``%DOWNSTREAM_PEER_CHAIN_FINGERPRINTS_1%``, ``%DOWNSTREAM_PEER_CHAIN_SERIALS%``
+  As the operators above, for each of the client certificates, separated by commas.
+
+``%DOWNSTREAM_PEER_ISSUER_FINGERPRINT_256%``, ``%DOWNSTREAM_PEER_ISSUER_SERIAL%``
+  The SHA256 fingerprint (hex encoded), or serial number, of the issuer (CA) certificate of a
+  validated client certificate. The client certificate has to be validated: for example with
+  ``require_client_certificate`` and a ``validation_context``.
+
+``%DOWNSTREAM_PEER_CERT%``
+  The client certificate, URL-encoded PEM.
+
+``%DOWNSTREAM_PEER_CERT_CHAIN%``
+  The client certificate chain, including the client certificate, URL-encoded PEM.
+
+.. _config_access_log_format_downstream_peer_cert_v_start:
+
+.. _config_access_log_format_downstream_peer_cert_v_end:
+
+``%DOWNSTREAM_PEER_CERT_V_START%``, ``%DOWNSTREAM_PEER_CERT_V_END%``
+  When the client certificate is valid from, and to. Take the same format strings as
+  :ref:`START_TIME <config_access_log_format_start_time>`.
+
+``%DOWNSTREAM_PEER_URI_SAN%``, ``%DOWNSTREAM_PEER_DNS_SAN%``, ``%DOWNSTREAM_PEER_IP_SAN%``, ``%DOWNSTREAM_PEER_EMAIL_SAN%``, ``%DOWNSTREAM_PEER_OTHERNAME_SAN%``
+  The URIs, DNS names, IP addresses, emails or OtherNames in the SAN of the client certificate.
+
+``%DOWNSTREAM_LOCAL_URI_SAN%``, ``%DOWNSTREAM_LOCAL_DNS_SAN%``, ``%DOWNSTREAM_LOCAL_IP_SAN%``, ``%DOWNSTREAM_LOCAL_EMAIL_SAN%``, ``%DOWNSTREAM_LOCAL_OTHERNAME_SAN%``
+  As above, for the local certificate.
+
+``%XFCC_VALUE(KEY)%``
+  The value of ``KEY`` from the :ref:`x-forwarded-client-cert
+  <config_http_conn_man_headers_x-forwarded-client-cert>` header, from the first (oldest) element
+  that has it. ``KEY`` is one of ``By``, ``Hash``, ``Cert``, ``Chain``, ``Subject``, ``URI`` or
+  ``DNS``, in any case.
+
+  HTTP only.
+
+The certificates of the upstream connection:
+
+``%UPSTREAM_PEER_SUBJECT%``
+  The subject of the server certificate.
+
+``%UPSTREAM_PEER_ISSUER%``
+  The issuer of the server certificate.
 
 ``%UPSTREAM_PEER_CERT%``
-  HTTP/TCP/THRIFT
-    The server certificate in the URL-encoded PEM format used to establish the upstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+  The server certificate, URL-encoded PEM.
 
 .. _config_access_log_format_upstream_peer_cert_v_start:
 
-``%UPSTREAM_PEER_CERT_V_START%``
-  HTTP/TCP/THRIFT
-    The validity start date of the upstream server certificate used to establish the upstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-  ``UPSTREAM_PEER_CERT_V_START`` can be customized using a `format string <https://en.cppreference.com/w/cpp/io/manip/put_time>`_.
-  See :ref:`START_TIME <config_access_log_format_start_time>` for additional format specifiers and examples.
-
 .. _config_access_log_format_upstream_peer_cert_v_end:
 
-``%UPSTREAM_PEER_CERT_V_END%``
-  HTTP/TCP/THRIFT
-    The validity end date of the upstream server certificate used to establish the upstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+``%UPSTREAM_PEER_CERT_V_START%``, ``%UPSTREAM_PEER_CERT_V_END%``
+  When the server certificate is valid from, and to. Take the same format strings as
+  :ref:`START_TIME <config_access_log_format_start_time>`.
 
-  ``UPSTREAM_PEER_CERT_V_END`` can be customized using a `format string <https://en.cppreference.com/w/cpp/io/manip/put_time>`_.
-  See :ref:`START_TIME <config_access_log_format_start_time>` for additional format specifiers and examples.
+``%UPSTREAM_PEER_URI_SAN%``, ``%UPSTREAM_PEER_DNS_SAN%``, ``%UPSTREAM_PEER_IP_SAN%``
+  The URIs, DNS names or IP addresses in the SAN of the server certificate.
 
-``%UPSTREAM_PEER_URI_SAN%``
-  HTTP/TCP/THRIFT
-    The URIs present in the SAN of the peer certificate used to establish the upstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+``%UPSTREAM_LOCAL_URI_SAN%``, ``%UPSTREAM_LOCAL_DNS_SAN%``, ``%UPSTREAM_LOCAL_IP_SAN%``
+  As above, for the local certificate.
 
-``%UPSTREAM_PEER_DNS_SAN%``
-  HTTP/TCP/THRIFT
-    The DNS names present in the SAN of the peer certificate used to establish the upstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+Metadata and filter state
+^^^^^^^^^^^^^^^^^^^^^^^^^
 
-``%UPSTREAM_PEER_IP_SAN%``
-  HTTP/TCP/THRIFT
-    The ip addresses present in the SAN of the peer certificate used to establish the upstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+The metadata operators take a ``NAMESPACE``, and optionally a ``KEY``, with nested keys separated by
+``:``. For example, with this metadata:
 
-``%UPSTREAM_LOCAL_URI_SAN%``
-  HTTP/TCP/THRIFT
-    The URIs present in the SAN of the local certificate used to establish the upstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+.. code-block:: none
 
-``%UPSTREAM_LOCAL_DNS_SAN%``
-  HTTP/TCP/THRIFT
-    The DNS names present in the SAN of the local certificate used to establish the upstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+  com.test.my_filter: {"test_key": "foo", "test_object": {"inner_key": "bar"}}
 
-``%UPSTREAM_LOCAL_IP_SAN%``
-  HTTP/TCP/THRIFT
-    The ip addresses present in the SAN of the local certificate used to establish the upstream TLS connection.
-  UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+.. list-table::
+  :header-rows: 1
+
+  * - Operator
+    - Gives
+  * - ``%METADATA(ROUTE:com.test.my_filter)%``
+    - ``{"test_key": "foo", "test_object": {"inner_key": "bar"}}``
+  * - ``%METADATA(ROUTE:com.test.my_filter:test_key)%``
+    - ``foo``
+  * - ``%METADATA(ROUTE:com.test.my_filter:test_object)%``
+    - ``{"inner_key": "bar"}``
+  * - ``%METADATA(ROUTE:com.test.my_filter:test_object:inner_key)%``
+    - ``bar``
+  * - ``%METADATA(ROUTE:com.unknown_filter)%``, ``%METADATA(ROUTE:com.test.my_filter:unknown_key)%``
+    - ``-``
+  * - ``%METADATA(ROUTE:com.test.my_filter):25%``
+    - ``{"test_key": "foo", "test``
+
+In text, objects and lists are written as JSON. In JSON, values keep their types (strings,
+numbers, booleans, objects and lists), and only strings are cut short to ``Z``.
+
+``%METADATA(TYPE:NAMESPACE:KEY*):Z%``
+  :ref:`Metadata <envoy_v3_api_msg_config.core.v3.Metadata>` of ``TYPE``, which is one of
+  (case-sensitive):
+
+  ``DYNAMIC``
+    Dynamic metadata, set by filters.
+  ``CLUSTER``
+    The upstream cluster's.
+  ``ROUTE``
+    The route's.
+  ``UPSTREAM_HOST``
+    The upstream host's.
+  ``LISTENER``
+    The listener's.
+  ``LISTENER_FILTER_CHAIN``
+    The listener filter chain's.
+  ``VIRTUAL_HOST``
+    The virtual host's.
+
+  Each type is available where its source is: dynamic, listener and filter chain metadata for HTTP,
+  TCP and UDP; route and virtual host metadata for HTTP; cluster and upstream host metadata where
+  there is an upstream.
+
+.. _config_access_log_format_dynamic_metadata:
+
+``%DYNAMIC_METADATA(NAMESPACE:KEY*):Z%``
+  :ref:`Dynamic metadata <envoy_v3_api_msg_config.core.v3.Metadata>`, set by filters with
+  *setDynamicMetadata* on :repo:`StreamInfo <envoy/stream_info/stream_info.h>`. The same as
+  ``%METADATA(DYNAMIC:...)%``, which will replace it.
+
+
+  The UDP proxy sets metadata in the ``udp.proxy.session`` namespace for each session, with the
+  keys:
+
+  ``cluster_name``
+    The name of the cluster.
+  ``bytes_sent``, ``bytes_received``
+    The bytes sent to, and received from, the downstream. Deprecated since 1.32.0: use
+    ``%BYTES_SENT%`` and ``%BYTES_RECEIVED%``.
+  ``errors_sent``
+    How many errors there were sending datagrams to the downstream.
+  ``datagrams_sent``, ``datagrams_received``
+    The datagrams sent to, and received from, the downstream.
+
+  and in the ``udp.proxy.proxy`` namespace for the UDP proxy as a whole, with the keys:
+
+  ``bytes_sent``, ``bytes_received``
+    The bytes sent to, and received from, the downstream. Deprecated since 1.32.0: use
+    ``%BYTES_SENT%`` and ``%BYTES_RECEIVED%``.
+  ``errors_sent``, ``errors_received``
+    How many errors there were sending datagrams to, and receiving them from, the downstream.
+  ``datagrams_sent``, ``datagrams_received``
+    The datagrams sent to, and received from, the downstream.
+  ``no_route``
+    How many times no upstream cluster was found.
+  ``session_total``
+    How many sessions there have been.
+  ``idle_timeout``
+    How many sessions have reached their idle timeout.
+
+  For example:
+
+  .. code-block:: none
+
+    [%START_TIME%] %DYNAMIC_METADATA(udp.proxy.session:cluster_name)%
+    %DYNAMIC_METADATA(udp.proxy.session:datagrams_sent)%
+    %DYNAMIC_METADATA(udp.proxy.session:datagrams_received)%
+    %DYNAMIC_METADATA(udp.proxy.session:errors_sent)%
+
+  The :ref:`Thrift proxy <config_network_filters_thrift_proxy>` sets metadata in the
+  ``thrift.proxy`` namespace, with the keys:
+
+  ``method``
+    The name of the method.
+  ``cluster``
+    The name of the cluster.
+  ``passthrough``
+    Whether passthrough is supported for the request and response.
+  ``request:transport_type``, ``request:protocol_type``, ``request:message_type``
+    The transport, protocol and message type of the request.
+  ``response:transport_type``, ``response:protocol_type``, ``response:message_type``, ``response:reply_type``
+    The transport, protocol, message and reply type of the response.
+
+  For example:
+
+  .. code-block:: none
+
+    [%START_TIME%] %DYNAMIC_METADATA(thrift.proxy:method)%
+    %DYNAMIC_METADATA(thrift.proxy:cluster)%
+    %DYNAMIC_METADATA(thrift.proxy:request:message_type)%
+    %DYNAMIC_METADATA(thrift.proxy:response:reply_type)%
+    %BYTES_RECEIVED% %BYTES_SENT% %DURATION% %UPSTREAM_HOST%
+
+.. _config_access_log_format_cluster_metadata:
+
+``%CLUSTER_METADATA(NAMESPACE:KEY*)%``
+  The upstream cluster's :ref:`metadata <envoy_v3_api_msg_config.core.v3.Metadata>`. The same as
+  ``%METADATA(CLUSTER:...)%``, which will replace it. It does not take a length: use
+  ``%METADATA(CLUSTER:...):Z%`` to cut it short.
+
+  Where there is an upstream cluster.
+
+.. _config_access_log_format_upstream_host_metadata:
+
+``%UPSTREAM_METADATA(NAMESPACE:KEY*)%``
+  The upstream host's :ref:`metadata <envoy_v3_api_msg_config.core.v3.Metadata>`. The same as
+  ``%METADATA(UPSTREAM_HOST:...)%``, which will replace it. It does not take a length: use
+  ``%METADATA(UPSTREAM_HOST:...):Z%`` to cut it short.
+
+  Where there is an upstream host.
+
+.. _config_access_log_format_filter_state:
+
+``%FILTER_STATE(KEY:F:FIELD?):Z%``
+  The :ref:`filter state <arch_overview_data_sharing_between_filters>` object ``KEY``: of the
+  request for HTTP, or of the connection for TCP and UDP.
+
+  ``F`` is optional, and is how the object is written:
+
+  ``TYPED``
+    As JSON (the default). If it cannot be written as JSON, such as when it has a type that Envoy
+    does not know, it has no value.
+  ``PLAIN``
+    As a string.
+  ``FIELD``
+    Only its field ``FIELD``, as a string.
+
+  With ``TYPED``, in JSON, values keep their types and are written in full: ``Z`` does not apply,
+  even to strings. ``PLAIN`` and ``FIELD`` always give strings.
+
+``%UPSTREAM_FILTER_STATE(KEY:F:FIELD?):Z%``
+  As ``FILTER_STATE``, from the upstream connection's filter state, set by upstream components,
+  such as clusters or transport sockets.
+
+  Where there is upstream filter state: in the router's :ref:`upstream_log
+  <envoy_v3_api_field_extensions.filters.http.router.v3.Router.upstream_log>`, and in TCP proxy
+  access logs.
+
+Tracing and IDs
+^^^^^^^^^^^^^^^
+
+``%TRACE_ID%``
+  The trace ID of the request.
+
+  HTTP only.
+
+``%SPAN_ID%``
+  The span ID of the active (downstream) span. Not all tracers give one.
+
+  HTTP only.
+
+``%UNIQUE_ID%``
+  A new UUID.
+
+Envoy and its environment
+^^^^^^^^^^^^^^^^^^^^^^^^^
 
 ``%HOSTNAME%``
-  The system hostname.
+  The system host name.
 
 ``%ENVOY_VERSION%``
-  The version string of the Envoy binary, including the repository revision and the build type.
+  The version of Envoy, with the repository revision and build type.
 
-``%LOCAL_REPLY_BODY%``
-  The body text for the requests rejected by the Envoy.
-
-``%FILTER_CHAIN_NAME%``
-  The :ref:`network filter chain name <envoy_v3_api_field_config.listener.v3.FilterChain.name>` of the downstream connection.
-
-``%LISTENER_NAME%``
-  The :ref:`name <envoy_v3_api_field_config.listener.v3.Listener.name>` of the listener that accepted the downstream connection.
+``%ENVIRONMENT(X):Z%``
+  The environment variable ``X``, read when the configuration is loaded. If it is not set, ``-``,
+  in JSON, header values and tracing tags too.
 
 .. _config_access_log_format_access_log_type:
 
 ``%ACCESS_LOG_TYPE%``
-  The type of the access log, which indicates when the access log was recorded. If a non-supported log (from the list below)
-  uses this substitution string, then the value will be an empty string.
+  Which kind of access log entry this is, and so when it was written. ``NotSet`` for other entries.
 
-  * ``TcpUpstreamConnected`` - When TCP Proxy filter has successfully established an upstream connection.
-  * ``TcpPeriodic`` - On any TCP Proxy filter periodic log record.
-  * ``TcpConnectionEnd`` - When a TCP connection is ended on TCP Proxy filter.
-  * ``TcpConnectionStart`` - When a TCP connection is accepted by the TCP Proxy filter.
-  * ``DownstreamStart`` - When HTTP Connection Manager filter receives a new HTTP request.
-  * ``DownstreamTunnelSuccessfullyEstablished`` - When the HTTP Connection Manager sends response headers indicating a successful HTTP tunnel.
-  * ``DownstreamPeriodic`` - On any HTTP Connection Manager periodic log record.
-  * ``DownstreamEnd`` - When an HTTP stream is ended on HTTP Connection Manager filter.
-  * ``UpstreamPoolReady`` - When a new HTTP request is received by the HTTP Router filter.
-  * ``UpstreamPeriodic`` - On any HTTP Router filter periodic log record.
-  * ``UpstreamEnd`` - When an HTTP request is finished on the HTTP Router filter.
-  * ``UdpTunnelUpstreamConnected`` - When UDP Proxy filter has successfully established an upstream connection.
+  ``TcpConnectionStart``
+    When the TCP proxy accepted a connection.
+  ``TcpUpstreamConnected``
+    When the TCP proxy connected upstream.
+  ``TcpPeriodic``
+    A periodic entry of the TCP proxy.
+  ``TcpConnectionEnd``
+    When a connection of the TCP proxy ended.
+  ``DownstreamStart``
+    When the HTTP connection manager received a request.
+  ``DownstreamTunnelSuccessfullyEstablished``
+    When the HTTP connection manager sent response headers that establish a tunnel.
+  ``DownstreamPeriodic``
+    A periodic entry of the HTTP connection manager.
+  ``DownstreamEnd``
+    When a stream of the HTTP connection manager ended.
+  ``UpstreamPoolReady``
+    When the router was given an upstream stream for the request.
+  ``UpstreamPeriodic``
+    A periodic entry of the router.
+  ``UpstreamEnd``
+    When a request of the router ended.
+  ``UdpTunnelUpstreamConnected``
+    When the UDP proxy connected upstream, when tunneling over HTTP.
+  ``UdpPeriodic``
+    A periodic entry of the UDP proxy.
+  ``UdpSessionEnd``
+    When a session of the UDP proxy ended.
 
-    .. note::
+  See :ref:`when entries are written <arch_overview_access_log_start>`.
 
-      It is only relevant for UDP tunneling over HTTP.
+Expressions and fallbacks
+^^^^^^^^^^^^^^^^^^^^^^^^^
 
-  * ``UdpPeriodic`` - On any UDP Proxy filter periodic log record.
-  * ``UdpSessionEnd`` - When a UDP session is ended on UDP Proxy filter.
+``%CEL(EXPRESSION):Z%``
+  The value of a `CEL <https://github.com/google/cel-spec>`_ expression of Envoy's
+  :ref:`attributes <arch_overview_attributes>`, as a string. Errors give ``-``. For example:
 
-``%UNIQUE_ID%``
-   A unique identifier (UUID) that is generated dynamically.
+  .. code-block:: none
 
-``%ENVIRONMENT(X):Z%``
-  Environment value of environment variable ``X``. If no valid environment variable ``X``, ``"-"`` symbol will be used.
-  ``Z`` is an optional parameter denoting string truncation up to ``Z`` characters long.
+    %CEL(response.code)%
+    %CEL(connection.mtls)%
+    %CEL(request.headers['x-envoy-original-path']):10%
+    %CEL(request.headers['x-log-mtls'] || request.url_path.contains('v1beta3'))%
 
-``%TRACE_ID%``
-  HTTP
-    The trace ID of the request. If the request does not have a trace ID, this will be an empty string.
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+  Available where the attributes it uses are: request and response attributes for HTTP, and
+  connection, metadata and filter state attributes for TCP and UDP too.
 
-``%SPAN_ID%``
-  HTTP
-    The span ID of the active (downstream) span for the request. If the request does not have a span ID,
-    this will be an empty string. Note that span ID availability depends on the tracing provider; not all
-    providers implement span ID retrieval.
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+``%TYPED_CEL(EXPRESSION):Z%``
+  As ``CEL``, but in JSON keeping the type of the value. Types that JSON does not have are written
+  as:
 
-``%QUERY_PARAM(X):Z%``
-  HTTP
-    The value of the query parameter ``X``. If the query parameter ``X`` is not present, ``"-"`` symbol will be used.
-    ``Z`` is an optional parameter denoting string truncation up to ``Z`` characters long.
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+  Bytes
+    Base64 encoded strings.
+  Durations
+    Seconds, as strings: ``duration("1h30m")`` gives ``"5400s"``.
+  Timestamps
+    UTC, as strings: ``timestamp("2023-08-26T12:39:00-07:00")`` gives
+    ``"2023-08-26T19:39:00+00:00"``.
+  Maps and lists
+    Objects and lists, if their keys can be strings and their values can be JSON.
 
-``%QUERY_PARAMS(X):Z%``
-  HTTP
-    All of the query parameters. The parameter ``X`` is used to specify how the query parameters are presented
-    and is optional, with ``ORIG`` then being the default.
+  Typed dynamic metadata is in ``metadata.typed_filter_metadata``. For example,
+  ``%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.token_usage'].output_tokens)%`` gives the
+  output token count from the :ref:`AI protocol manager
+  <config_http_filters_ai_protocol_manager_token_usage_cel>`, as a number.
 
-    The ``X`` parameter can be:
-
-    * ``ORIG``: The output will be original query params string part of the path with no treatment.
-    * ``DECODED``: The query params will be URL decoded.
-
-    ``Z`` is an optional parameter denoting string truncation up to ``Z`` characters long.
-
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%PATH(X:Y):Z%``
-  HTTP
-    The value of the request path. The parameter ``X`` is used to specify whether the output contains
-    the query or not. The parameter ``Y`` is used to specify the source of the request path. Both ``X`` and ``Y``
-    are optional. And ``Z`` is an optional parameter denoting string truncation up to ``Z`` characters long.
-
-    The ``X`` parameter can be:
-
-    * ``WQ``: The output will be the full request path which contains the query parameters. If the ``X``
-      is not present, ``WQ`` will be used.
-    * ``NQ``: The output will be the request path without the query parameters.
-
-    The ``Y`` parameter can be:
-
-    * ``ORIG``: Get the request path from the ``x-envoy-original-path`` header.
-    * ``PATH``: Get the request path from the ``:path`` header.
-    * ``ORIG_OR_PATH``: Get the request path from the ``x-envoy-original-path`` header if it is
-      present, otherwise get it from the ``:path`` header. If the ``Y`` is not present, ``ORIG_OR_PATH``
-      will be used.
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%CUSTOM_FLAGS%``
-  Custom flags set into the stream info. This could be used to log any custom event from the filters.
-  Multiple flags are separated by comma.
+  Available where the attributes it uses are, as for ``CEL``.
 
 .. _config_access_log_format_coalesce:
 
 ``%COALESCE(JSON_CONFIG):Z%``
-  HTTP
-    A higher-order formatter operator that evaluates multiple formatter operators in sequence and
-    returns the first non-null result. This is useful for implementing fallback behavior,
-    such as using SNI when available but falling back to the ``:authority`` header when SNI is not set.
+  The first of several operators that has a value. For example, the SNI, or if there is none, the
+  ``:authority`` header:
 
-    An operator that produces a value which is present but empty is accepted as the result. Set the
-    runtime guard ``envoy.reloadable_features.coalesce_formatter_accept_empty_values`` to ``false``
-    to restore the legacy behavior, where an empty value is skipped and the next operator is
-    evaluated.
+  .. code-block:: none
 
-    The ``JSON_CONFIG`` parameter is a JSON object with an ``operators`` array. Each operator can be
-    specified as either:
+    %COALESCE({"operators": ["REQUESTED_SERVER_NAME", {"command": "REQ", "param": ":authority"}]})%
 
-    * A string representing a simple command name that does not require a parameter.
-    * An object with the following fields:
+  ``JSON_CONFIG`` is a JSON object with a list of ``operators``. Each is either the name of a
+  command that takes no argument, or an object with:
 
-      * ``command`` (required): The command name (e.g., ``REQ``, ``REQUESTED_SERVER_NAME``).
-      * ``param`` (optional): The command parameter (e.g., ``:authority`` for the ``REQ`` command).
-      * ``max_length`` (optional): Maximum length for this operator's output.
+  ``command``
+    The name of the command, such as ``REQ``. Required.
+  ``param``
+    Its argument, such as ``:authority``.
+  ``max_length``
+    The most characters to write.
 
-    ``Z`` is an optional parameter denoting string truncation up to ``Z`` characters for the final output.
+  Any built-in command can be used. ``Z`` applies to the result.
 
-    .. note::
+  An empty value counts as a value. The runtime guard
+  ``envoy.reloadable_features.coalesce_formatter_accept_empty_values`` set to ``false`` restores the
+  old behavior, where empty values are skipped.
 
-      The JSON parameter cannot contain literal ``)`` characters as they would interfere with the
-      command parser. If you need a ``)`` character in a string value, use the Unicode escape
-      sequence ``\u0029``.
+  A ``)`` in ``JSON_CONFIG`` can end the operator early (see :ref:`syntax
+  <config_advanced_substitution_syntax>`): write it as ``\u0029``.
 
-    **Example: SNI with fallback to authority header**
+  Available where the operators in it are.
 
-    .. code-block:: none
+.. _config_advanced_substitution_extensions:
 
-      %COALESCE({"operators": ["REQUESTED_SERVER_NAME", {"command": "REQ", "param": ":authority"}]})%
+Formatter extensions
+--------------------
 
-    This returns the Server Name Indication (SNI) if available, otherwise falls back to the
-    ``:authority`` header.
-
-    **Example: Cascade fallback with multiple headers**
-
-    .. code-block:: none
-
-      %COALESCE({"operators": ["REQUESTED_SERVER_NAME", {"command": "REQ", "param": ":authority"}, {"command": "REQ", "param": "x-envoy-original-host"}]})%
-
-    This tries SNI first, then ``:authority``, then ``x-envoy-original-host``.
-
-    **Example: With length truncation**
-
-    .. code-block:: none
-
-      %COALESCE({"operators": [{"command": "REQ", "param": ":authority"}]}):50%
-
-    This returns the ``:authority`` header value truncated to 50 characters.
-
-    **Supported Commands**
-
-    The ``COALESCE`` operator supports any built-in formatter command.
-
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-
-``%METADATA(TYPE:NAMESPACE:KEY*):Z%``
-  HTTP
-    :ref:`Metadata <envoy_v3_api_msg_config.core.v3.Metadata>` info,
-    where ``TYPE`` is the type of metadata, ``NAMESPACE`` is the filter namespace used when setting
-    the metadata, ``KEY`` is an optional lookup key in the namespace with the option of specifying
-    nested keys separated by ':', and ``Z`` is an optional parameter denoting string truncation up to
-    ``Z`` characters long. The data will be logged as a JSON string.
-
-    The ``TYPE`` parameter can be one of the following (case-sensitive):
-
-    * ``DYNAMIC``: Dynamic metadata
-    * ``CLUSTER``: Upstream cluster metadata
-    * ``ROUTE``: Route metadata
-    * ``UPSTREAM_HOST``: Upstream host metadata
-    * ``LISTENER``: Listener metadata
-    * ``LISTENER_FILTER_CHAIN``: Listener filter chain metadata
-    * ``VIRTUAL_HOST``: Virtual host metadata
-
-    For example, for the following ROUTE metadata:
-
-    ``com.test.my_filter: {"test_key": "foo", "test_object": {"inner_key": "bar"}}``
-
-    * ``%METADATA(ROUTE:com.test.my_filter)%`` will log: ``{"test_key": "foo", "test_object": {"inner_key": "bar"}}``
-    * ``%METADATA(ROUTE:com.test.my_filter:test_key)%`` will log: ``foo``
-    * ``%METADATA(ROUTE:com.test.my_filter:test_object)%`` will log: ``{"inner_key": "bar"}``
-    * ``%METADATA(ROUTE:com.test.my_filter:test_object:inner_key)%`` will log: ``bar``
-    * ``%METADATA(ROUTE:com.unknown_filter)%`` will log: ``-``
-    * ``%METADATA(ROUTE:com.test.my_filter:unknown_key)%`` will log: ``-``
-    * ``%METADATA(ROUTE:com.test.my_filter):25%`` will log (truncation at 25 characters): ``{"test_key": "foo", "test``
-
-    .. note::
-
-      For typed JSON logs, this operator renders a single value with string, numeric, or boolean type
-      when the referenced key is a simple value. If the referenced key is a struct or list value, a
-      JSON struct or list is rendered. Structs and lists may be nested. In any event, the maximum
-      length is ignored.
-
-    .. note::
-
-      ``%METADATA(DYNAMIC:NAMESPACE:KEY):Z%`` is equivalent to ``%DYNAMIC_METADATA(NAMESPACE:KEY):Z%``
-
-      ``%METADATA(CLUSTER:NAMESPACE:KEY):Z%`` is equivalent to ``%CLUSTER_METADATA(NAMESPACE:KEY):Z%``
-
-      ``%METADATA(UPSTREAM_HOST:NAMESPACE:KEY):Z%`` is equivalent to ``%UPSTREAM_METADATA(NAMESPACE:KEY):Z%``
-
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%CEL(EXPRESSION):Z%``
-  HTTP
-    Evaluates a Common Expression Language (CEL) expression based on Envoy :ref:`attributes <arch_overview_attributes>`.
-    Expression errors are rendered as ``"-"``. ``Z`` is an optional parameter denoting string truncation up to ``Z`` characters long.
-
-    Examples:
-
-    .. code-block:: none
-
-      %CEL(response.code)%
-      %CEL(connection.mtls)%
-      %CEL(request.headers['x-envoy-original-path']):10%
-      %CEL(request.headers['x-log-mtls'] || request.url_path.contains('v1beta3'))%
-
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%TYPED_CEL(EXPRESSION):Z%``
-  HTTP
-    Evaluates a Common Expression Language (CEL) expression and emits values of non-string types
-    (number, boolean, null) in non-text access log formats like JSON. Otherwise functions the same as ``%CEL%``.
-    CEL types not native to JSON are coerced as follows:
-
-    * Bytes are base64 encoded to produce a string.
-    * Durations are stringified as a count of seconds (e.g., ``duration("1h30m")`` becomes ``"5400s"``).
-    * Timestamps are formatted to UTC (e.g., ``timestamp("2023-08-26T12:39:00-07:00")`` becomes ``"2023-08-26T19:39:00+00:00"``).
-    * Maps become objects, provided all keys can be coerced to strings and all values can coerce to JSON-representable types.
-    * Lists become lists, provided all values can coerce to JSON-representable types.
-
-    ``Z`` is an optional parameter denoting string truncation up to ``Z`` characters long.
-
-    Typed dynamic metadata is read through ``metadata.typed_filter_metadata``. For example,
-    ``%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.token_usage'].output_tokens)%`` logs the
-    output token count published by the :ref:`AI Protocol Manager
-    <config_http_filters_ai_protocol_manager_token_usage_cel>` as a number.
-
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
-
-``%REQ_WITHOUT_QUERY(X?Y):Z%``
-  HTTP
-    An HTTP request header where ``X`` is the main HTTP header, ``Y`` is the alternative one, and ``Z`` is an
-    optional parameter denoting string truncation up to ``Z`` characters long. The value is taken from
-    the HTTP request header named ``X`` first and if it's not set, then request header ``Y`` is used. If
-    none of the headers are present ``"-"`` symbol will be in the log.
-
-    .. warning::
-
-      This operator is deprecated. Please use ``%PATH%`` instead.
-
-  TCP/UDP
-    Not implemented. It will appear as ``"-"`` in the access logs.
+These operators are from extensions, which have to be configured in the
+:ref:`formatters <envoy_v3_api_field_config.core.v3.SubstitutionFormatString.formatters>` of the
+format. (``CEL``, ``TYPED_CEL``, ``METADATA`` and ``XFCC_VALUE`` are extensions too, but are
+available without configuration.)
 
 ``%FILE_CONTENT(X:Y):Z%``
-  Evaluates to the content of the file at path ``X``. The file is reloaded whenever it changes.
-
-  Optionally specify a directory ``Y`` to watch, and reload the file when changes occur. See
-  :ref:`watched_directory <envoy_v3_api_field_config.core.v3.DataSource.watched_directory>`
-  for more detailed semantics.
-
-  Takes an optional parameter ``Z`` to denote the maximum string length after which the
-  string is truncated.
-
-  This formatter is an extension, which must be explictly configured with:
+  The content of the file at path ``X``, which is reloaded when it changes. ``Y`` is optional: a
+  directory to watch, and reload the file when it changes (see :ref:`watched_directory
+  <envoy_v3_api_field_config.core.v3.DataSource.watched_directory>`).
 
   .. validated-code-block:: yaml
     :type-name: envoy.config.core.v3.TypedExtensionConfig
@@ -1938,9 +1151,7 @@ Current supported substitution commands include:
       "@type": type.googleapis.com/envoy.extensions.formatter.file_content.v3.FileContent
 
 ``%SECRET(X):Z%``
-  Evaluates to a secret value ``X`` in the configuration for this formatter, with an optional
-  maximum length ``Z`` after which the data is truncated. The format string ``%SECRET(my-api-token)%``
-  could we used with the following formatter extension configuration:
+  The secret ``X`` of the extension's configuration. For example, ``%SECRET(my-api-token)%`` with:
 
   .. validated-code-block:: yaml
     :type-name: envoy.config.core.v3.TypedExtensionConfig
@@ -1954,4 +1165,7 @@ Current supported substitution commands include:
           sds_config:
             ads: {}
 
-  This formatter is an extension and must be explicitly configured.
+``%REQ_WITHOUT_QUERY(X?Y):Z%``
+  As ``REQUEST_HEADER``, without the query. Deprecated: use ``%PATH(NQ)%``.
+
+  HTTP only.

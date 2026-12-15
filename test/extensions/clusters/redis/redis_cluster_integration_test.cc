@@ -595,6 +595,29 @@ TEST_P(RedisClusterWithReadPolicyIntegrationTest, SingleSlotPrimaryReplicaReadRe
   simpleRequestAndResponse(1, makeBulkStringArray({"get", "foo"}), "$3\r\nbar\r\n", true);
 }
 
+// Hash field write commands must be routed to the primary even when reads prefer replicas.
+TEST_P(RedisClusterWithReadPolicyIntegrationTest, HashFieldWritesReadReplica) {
+  random_index_ = 0;
+
+  on_server_init_function_ = [this]() {
+    std::string cluster_slot_response = singleSlotPrimaryReplica(
+        fake_upstreams_[0]->localAddress()->ip(), fake_upstreams_[1]->localAddress()->ip());
+    expectCallClusterSlot(random_index_, cluster_slot_response);
+  };
+
+  initialize();
+
+  // foo hashes to slot 12182 which has primary node in upstream 0 and replica in upstream 1.
+  simpleRequestAndResponse(
+      0, makeBulkStringArray({"hsetex", "foo", "ex", "10", "fields", "1", "field1", "value1"}),
+      ":1\r\n", true);
+  simpleRequestAndResponse(
+      0, makeBulkStringArray({"hgetex", "foo", "ex", "10", "fields", "1", "field1"}),
+      "*1\r\n$5\r\nvalue\r\n", true);
+  simpleRequestAndResponse(0, makeBulkStringArray({"hgetdel", "foo", "fields", "1", "field1"}),
+                           "*1\r\n$5\r\nvalue\r\n", true);
+}
+
 // This test sends a simple "get foo" command from a fake
 // downstream client through the proxy to a fake upstream
 // Redis cluster with a single slot with primary and replica.

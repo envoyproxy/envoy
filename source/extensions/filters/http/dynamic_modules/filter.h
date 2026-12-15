@@ -337,7 +337,8 @@ private:
 
   // True when the decode or encode direction is in the continue state. Tracked per direction to
   // avoid prohibited repeat continueDecoding() or continueEncoding() calls, and so a continue in
-  // one direction never suppresses a resume in the other.
+  // one direction never suppresses a resume in the other. The metadata hooks leave both alone,
+  // since passing a metadata frame on does not resume a direction the module stopped.
   bool decode_in_continue_ = false;
   bool encode_in_continue_ = false;
 
@@ -349,8 +350,8 @@ private:
   // streaming-response ABI (sendResponseHeaders and friends) sets it for the same reason.
   bool sent_local_reply_ = false;
 
-  // True while the module's local reply hook runs, and after its stream complete hook has been
-  // called. See streamControlBlocked().
+  // True while the module's local reply hook runs, and once the stream completed, whether or not
+  // the configuration disabled the stream complete hook. See streamControlBlocked().
   bool in_local_reply_hook_ = false;
   bool stream_completed_ = false;
 

@@ -131,6 +131,40 @@ TEST_P(AiProtocolManagerIntegrationTest, UpstreamHeaderAndBody) {
   runHeaderAndBody();
 }
 
+// Lowering max_in_memory_bytes below the listener's stream window still round-trips both
+// in-memory payloads and multi-chunk spilled payloads cleanly across HTTP/1, HTTP/2, and HTTP/3.
+TEST_P(AiProtocolManagerIntegrationTest, SpillsEarlyWithMaxInMemoryBytes) {
+  config_helper_.prependFilter(R"EOF(
+name: envoy.filters.http.ai_protocol_manager
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.ai_protocol_manager.v3.AiProtocolManager
+  request_handling:
+    parse_unconfigured_routes: true
+    limits:
+      max_in_memory_bytes: 1024
+)EOF");
+  initialize();
+
+  for (const uint64_t body_size : {512u, 1024u, 1025u, 64u * 1024u}) {
+    codec_client_ = makeHttpConnection(lookupPort("http"));
+    const std::string body(body_size, 'm');
+    auto response = codec_client_->makeRequestWithBody(requestHeaders(), body);
+
+    waitForNextUpstreamRequest();
+    EXPECT_TRUE(upstream_request_->complete());
+    EXPECT_EQ(body_size, upstream_request_->bodyLength());
+    EXPECT_EQ(body, upstream_request_->body().toString());
+
+    upstream_request_->encodeHeaders(default_response_headers_, true);
+    ASSERT_TRUE(response->waitForEndStream());
+    ASSERT_TRUE(response->complete());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+
+    cleanupUpstreamAndDownstream();
+    test_server_->waitForGauge("cluster.cluster_0.upstream_cx_active", testing::Eq(0));
+  }
+}
+
 // Header + body sent as several explicit frames before end_stream. Verifies the
 // filter reassembles a body delivered across multiple decodeData() calls.
 void AiProtocolManagerIntegrationTest::runHeaderAndBodyMultipleFrames() {
