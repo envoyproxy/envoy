@@ -306,6 +306,12 @@ public:
   virtual Network::Address::InstanceConstSharedPtr healthCheckAddress() const PURE;
 
   /**
+   * @return the address list health checks use for happy eyeballs, or nullptr if health checks
+   *         connect to healthCheckAddress() alone.
+   */
+  virtual SharedConstAddressVector sortedHealthCheckAddressListOrNull() const PURE;
+
+  /**
    * @return the address used to dial ORCA out-of-band load reporting streams
    *         (xds.service.orca.v3.OpenRcaService).
    */

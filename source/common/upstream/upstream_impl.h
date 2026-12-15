@@ -366,6 +366,9 @@ public:
     return address_;
   }
   SharedConstAddressVector addressListOrNull() const override { return address_list_or_null_; }
+  SharedConstAddressVector sortedHealthCheckAddressListOrNull() const override {
+    return sorted_health_check_address_list_or_null_;
+  }
   absl::string_view observabilityName() const override {
     if (observability_name_.empty()) {
       ASSERT(address_ != nullptr);
@@ -618,14 +621,6 @@ public:
     return createHealthCheckConnectionImpl(dispatcher, std::move(transport_socket_options),
                                            metadata, healthCheckAddress(),
                                            sorted_health_check_address_list_or_null_);
-  }
-
-  /**
-   * @return the address list health checks use for happy eyeballs, or nullptr if health checks
-   * connect to healthCheckAddress() alone.
-   */
-  SharedConstAddressVector sortedHealthCheckAddressListOrNull() const {
-    return sorted_health_check_address_list_or_null_;
   }
 
 protected:

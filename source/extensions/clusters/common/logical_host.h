@@ -62,7 +62,7 @@ public:
 
   // The address list health checks use for happy eyeballs, or nullptr if health checks connect to
   // healthCheckAddress() alone. Exposed so that tests can verify it follows address refreshes.
-  SharedConstAddressVector sortedHealthCheckAddressListOrNull() const;
+  SharedConstAddressVector sortedHealthCheckAddressListOrNull() const override;
 
   // Upstream::HostImplBase
   // Public (protected in the base class) so that tests can verify the sorted list is
@@ -140,6 +140,10 @@ public:
     return logical_host_->localityZoneStatName();
   }
   Network::Address::InstanceConstSharedPtr healthCheckAddress() const override {
+    // Should never be called since real hosts are used only for forwarding.
+    return nullptr;
+  }
+  SharedConstAddressVector sortedHealthCheckAddressListOrNull() const override {
     // Should never be called since real hosts are used only for forwarding.
     return nullptr;
   }

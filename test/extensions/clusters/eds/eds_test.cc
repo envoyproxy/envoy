@@ -3186,6 +3186,59 @@ TEST_F(EdsWithHealthCheckUpdateTest, EndpointUpdateHealthCheckConfig) {
   }
 }
 
+// Adding an additional address replaces the host so that health checks use the new happy
+// eyeballs address list. Active health status is kept since the health check address is unchanged.
+TEST_F(EdsWithHealthCheckUpdateTest, AdditionalAddressUpdatesHealthCheckAddressList) {
+  initializeCluster({80, 81}, false);
+
+  auto* additional_address = cluster_load_assignment_.mutable_endpoints(0)
+                                 ->mutable_lb_endpoints(0)
+                                 ->mutable_endpoint()
+                                 ->add_additional_addresses()
+                                 ->mutable_address()
+                                 ->mutable_socket_address();
+  additional_address->set_address("::1");
+  additional_address->set_port_value(80);
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment_);
+
+  auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+  // The replacement host is added; the old host stays until it is removed.
+  ASSERT_EQ(hosts.size(), 3);
+  EXPECT_THAT(hosts[0]->sortedHealthCheckAddressListOrNull(),
+              testing::Pointee(testing::ElementsAre(AddressStringIs("1.2.3.4:80"),
+                                                    AddressStringIs("[::1]:80"))));
+  EXPECT_FALSE(hosts[0]->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
+  EXPECT_EQ(hosts[2]->sortedHealthCheckAddressListOrNull(), nullptr);
+}
+
+// Adding an explicit health check address equal to the primary address replaces the host so that
+// health checks stop using the additional addresses.
+TEST_F(EdsWithHealthCheckUpdateTest, ExplicitHealthCheckAddressDisablesHealthCheckAddressList) {
+  addEndpoint(80);
+  auto* endpoint =
+      cluster_load_assignment_.mutable_endpoints(0)->mutable_lb_endpoints(0)->mutable_endpoint();
+  auto* additional_address =
+      endpoint->add_additional_addresses()->mutable_address()->mutable_socket_address();
+  additional_address->set_address("::1");
+  additional_address->set_port_value(80);
+  initializeCluster({81}, false);
+  {
+    auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+    ASSERT_NE(hosts[0]->sortedHealthCheckAddressListOrNull(), nullptr);
+  }
+
+  *endpoint->mutable_health_check_config()->mutable_address() = endpoint->address();
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment_);
+
+  auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+  // The replacement host is added; the old host stays until it is removed.
+  ASSERT_EQ(hosts.size(), 3);
+  EXPECT_EQ(hosts[0]->healthCheckAddress()->asString(), "1.2.3.4:80");
+  EXPECT_EQ(hosts[0]->sortedHealthCheckAddressListOrNull(), nullptr);
+  EXPECT_FALSE(hosts[0]->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
+  EXPECT_NE(hosts[2]->sortedHealthCheckAddressListOrNull(), nullptr);
+}
+
 TEST_F(EdsWithHealthCheckUpdateTest, EndpointUpdateHealthCheckConfigWithDrainConnectionsOnRemoval) {
   const std::vector<uint32_t> endpoint_ports = {80, 81};
   const uint32_t new_health_check_port = 8000;

@@ -550,6 +550,19 @@ createUpstreamLocalAddressSelector(
   return selector_or_error.value();
 }
 
+bool addressListsEqual(const HostDescription::SharedConstAddressVector& lhs,
+                       const HostDescription::SharedConstAddressVector& rhs) {
+  if (lhs == rhs) {
+    return true;
+  }
+  if (lhs == nullptr || rhs == nullptr) {
+    return false;
+  }
+  return std::equal(lhs->begin(), lhs->end(), rhs->begin(), rhs->end(),
+                    [](const Network::Address::InstanceConstSharedPtr& a,
+                       const Network::Address::InstanceConstSharedPtr& b) { return *a == *b; });
+}
+
 } // namespace
 
 // Allow disabling ALPN checks for transport sockets. See
@@ -2769,6 +2782,12 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
     const bool health_check_address_changed =
         (health_checker_ != nullptr && existing_host_found &&
          *existing_host->healthCheckAddress() != *host->healthCheckAddress());
+    // The health check address list is immutable on HostImpl, so replace the host when it changes,
+    // e.g. when an additional address or an explicit health check address is added.
+    const bool health_check_address_list_changed =
+        (health_checker_ != nullptr && existing_host_found &&
+         !addressListsEqual(existing_host->sortedHealthCheckAddressListOrNull(),
+                            host->sortedHealthCheckAddressListOrNull()));
     bool locality_changed = false;
     locality_changed =
         (existing_host_found && (!LocalityEqualTo()(host->locality(), existing_host->locality())));
@@ -2788,7 +2807,8 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
         (existing_host_found && health_checker_ != nullptr &&
          host->hostnameForHealthChecks() != existing_host->hostnameForHealthChecks());
     const bool hostname_changed = endpoint_hostname_changed || health_check_hostname_changed;
-    const bool skip_inplace_host_update = health_check_address_changed || locality_changed ||
+    const bool skip_inplace_host_update = health_check_address_changed ||
+                                          health_check_address_list_changed || locality_changed ||
                                           active_health_check_flag_changed || hostname_changed;
 
     // When there is a match and we decided to do in-place update, we potentially update the

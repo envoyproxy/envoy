@@ -98,6 +98,7 @@ public:
   MOCK_METHOD(Network::Address::InstanceConstSharedPtr, address, (), (const));
   MOCK_METHOD(SharedConstAddressVector, addressListOrNull, (), (const));
   MOCK_METHOD(Network::Address::InstanceConstSharedPtr, healthCheckAddress, (), (const));
+  MOCK_METHOD(SharedConstAddressVector, sortedHealthCheckAddressListOrNull, (), (const));
   MOCK_METHOD(Network::Address::InstanceConstSharedPtr, orcaReportingAddress, (), (const));
   MOCK_METHOD(bool, canary, (), (const));
   MOCK_METHOD(void, canary, (bool new_canary));
@@ -196,6 +197,7 @@ public:
   MOCK_METHOD(Network::Address::InstanceConstSharedPtr, address, (), (const));
   MOCK_METHOD(SharedConstAddressVector, addressListOrNull, (), (const));
   MOCK_METHOD(Network::Address::InstanceConstSharedPtr, healthCheckAddress, (), (const));
+  MOCK_METHOD(SharedConstAddressVector, sortedHealthCheckAddressListOrNull, (), (const));
   MOCK_METHOD(Network::Address::InstanceConstSharedPtr, orcaReportingAddress, (), (const));
   MOCK_METHOD(bool, canary, (), (const));
   MOCK_METHOD(void, canary, (bool new_canary));
