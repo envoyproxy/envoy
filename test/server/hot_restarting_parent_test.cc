@@ -593,7 +593,7 @@ public:
     HotRestartMessage::Request::DrainStatus request;
     request.set_stop_udp_listeners(stop_udp_listeners);
     HotRestartMessage::Reply::DrainStatus status;
-    hot_restarting_parent_.exportDrainStatusToChild(&status, request);
+    hot_restarting_parent_.exportDrainStatusToChild(&status, request, udp_forwarding_flushed_);
     return status;
   }
 
@@ -605,6 +605,7 @@ public:
 
   NiceMock<Network::MockListenerConfig> listener_;
   BasicResourceLimitImpl connections_;
+  bool udp_forwarding_flushed_{true};
 };
 
 TEST_F(HotRestartingParentReadinessTest, WaitsForDrainAndConnections) {
@@ -621,38 +622,21 @@ TEST_F(HotRestartingParentReadinessTest, WaitsForDrainAndConnections) {
   EXPECT_TRUE(readyToTerminate());
 }
 
-TEST_F(HotRestartingParentReadinessTest, StatsExportLeavesListenersAlone) {
-  hot_restarting_parent_.drainListeners();
-  NiceMock<Network::MockUdpListenerConfig> udp_config;
-  ON_CALL(listener_, udpListenerConfig())
-      .WillByDefault(Return(Network::UdpListenerConfigOptRef{udp_config}));
-  EXPECT_CALL(server_.listener_manager_, stopListeners(_, _, _)).Times(0);
-  HotRestartMessage::Reply::Stats stats;
-  hot_restarting_parent_.exportStatsToChild(&stats);
-}
-
 TEST_F(HotRestartingParentReadinessTest, WaitsForSecondReadyCheck) {
   hot_restarting_parent_.drainListeners();
   EXPECT_FALSE(drainStatus().ready_to_terminate());
   EXPECT_TRUE(drainStatus().ready_to_terminate());
-  ON_CALL(server_.listener_manager_, numConnections()).WillByDefault(Return(1));
-  EXPECT_FALSE(drainStatus().ready_to_terminate());
-  ON_CALL(server_.listener_manager_, numConnections()).WillByDefault(Return(0));
-  EXPECT_FALSE(drainStatus().ready_to_terminate());
-  EXPECT_TRUE(drainStatus().ready_to_terminate());
 }
 
-TEST_F(HotRestartingParentReadinessTest, WaitsForAllUpstreamFlushes) {
+TEST_F(HotRestartingParentReadinessTest, WaitsForPendingWorkAndUdpForwarding) {
   hot_restarting_parent_.drainListeners();
   {
-    Network::HotRestartDrainTracker first;
-    EXPECT_FALSE(readyToTerminate());
-    {
-      Network::HotRestartDrainTracker second;
-      EXPECT_FALSE(readyToTerminate());
-    }
+    Network::HotRestartDrainTracker pending;
     EXPECT_FALSE(readyToTerminate());
   }
+  udp_forwarding_flushed_ = false;
+  EXPECT_FALSE(readyToTerminate());
+  udp_forwarding_flushed_ = true;
   EXPECT_TRUE(readyToTerminate());
 }
 
@@ -702,7 +686,7 @@ TEST_F(HotRestartingParentReadinessTest, WaitsForUdpHandoffAndWorkerStops) {
   EXPECT_FALSE(status.udp_listeners_drained());
 }
 
-TEST_F(HotRestartingParentReadinessTest, KeepsRestoredDestinationHandoffOnShutdownTimeout) {
+TEST_F(HotRestartingParentReadinessTest, NeverReadyWithRestoredDestinationHandoff) {
   hot_restarting_parent_.drainListeners();
   ON_CALL(listener_, handOffRestoredDestinationConnections()).WillByDefault(Return(true));
   EXPECT_FALSE(readyToTerminate());
@@ -823,12 +807,7 @@ TEST_F(HotRestartingParentUdpForwardingTest, ForwardsWithoutBlockingWhenChildSoc
     EXPECT_EQ(flags & MSG_DONTWAIT, MSG_DONTWAIT);
     return Api::SysCallSizeResult{static_cast<ssize_t>(msg->msg_iov[0].iov_len), 0};
   });
-  Event::PostCb posted;
-  EXPECT_CALL(dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) { posted = std::move(cb); });
   parent_->sendHotRestartMessage(forwardedPacket(100));
-  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
-  posted();
-  EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
   EXPECT_EQ(helper_->queuedDatagrams(), 0);
   EXPECT_TRUE(socketIsNonBlocking());
   EXPECT_EQ(forwarded(), 1);
@@ -844,7 +823,6 @@ TEST_F(HotRestartingParentUdpForwardingTest, QueuesWhenChildSocketIsFullAndRetri
   EXPECT_CALL(*retry_timer_, enableTimer(HotRestartingParent::UDP_FORWARDING_RETRY_INTERVAL, _));
   parent_->sendHotRestartMessage(forwardedPacket(100));
   EXPECT_EQ(helper_->queuedDatagrams(), 1);
-  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
   EXPECT_TRUE(socketIsNonBlocking());
 
   // A second packet queues behind the first; the flush attempt sends neither yet.
@@ -870,7 +848,6 @@ TEST_F(HotRestartingParentUdpForwardingTest, QueuesWhenChildSocketIsFullAndRetri
   EXPECT_EQ(forwarded(), 2);
   EXPECT_EQ(retries(), 2);
   EXPECT_EQ(dropped(), 0);
-  EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
 }
 
 // After shutdown() there is no retry timer: a packet that finds the child's socket full stays

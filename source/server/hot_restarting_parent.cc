@@ -59,8 +59,7 @@ HotRestartingParent::HotRestartingParent(int base_id, int restart_epoch,
 
 void HotRestartingParent::sendHotRestartMessage(envoy::HotRestartMessage&& msg) {
   ASSERT(dispatcher_.has_value());
-  dispatcher_->post([this, msg = std::move(msg),
-                     pending = std::make_shared<Network::HotRestartDrainTracker>()]() mutable {
+  dispatcher_->post([this, msg = std::move(msg)]() {
     if (!udp_forwarding_rpc_stream_.queueHotRestartMessage(child_address_udp_forwarding_, msg)) {
       udp_forwarding_dropped_->inc();
       ENVOY_LOG_PERIODIC(warn, std::chrono::seconds(5),
@@ -70,7 +69,6 @@ void HotRestartingParent::sendHotRestartMessage(envoy::HotRestartMessage&& msg) 
                          udp_forwarding_rpc_stream_.sendQueueDatagrams());
       return;
     }
-    pending_udp_forwarding_ = std::move(pending);
     flushUdpForwarding();
   });
 }
@@ -80,7 +78,6 @@ void HotRestartingParent::flushUdpForwarding() {
   const bool flushed = udp_forwarding_rpc_stream_.flushSendQueue();
   const uint64_t queued_after = udp_forwarding_rpc_stream_.sendQueueDatagrams();
   if (flushed) {
-    pending_udp_forwarding_.reset();
     // Either everything went, or the stream dropped its queue on a fatal send error.
     udp_forwarding_datagrams_->add(queued_before - queued_after -
                                    udp_forwarding_rpc_stream_.lastFlushDropped());
@@ -170,7 +167,8 @@ void HotRestartingParent::onSocketEvent() {
     case HotRestartMessage::Request::kDrainStatus: {
       HotRestartMessage wrapped_reply;
       internal_->exportDrainStatusToChild(wrapped_reply.mutable_reply()->mutable_drain_status(),
-                                          wrapped_request->request().drain_status());
+                                          wrapped_request->request().drain_status(),
+                                          udp_forwarding_rpc_stream_.sendQueueDatagrams() == 0);
       main_rpc_stream_.sendHotRestartMessage(child_address_, wrapped_reply);
       break;
     }
@@ -293,9 +291,9 @@ void HotRestartingParent::Internal::exportStatsToChild(HotRestartMessage::Reply:
 
 void HotRestartingParent::Internal::exportDrainStatusToChild(
     HotRestartMessage::Reply::DrainStatus* status,
-    const HotRestartMessage::Request::DrainStatus& request) {
+    const HotRestartMessage::Request::DrainStatus& request, bool udp_forwarding_flushed) {
   const bool was_ready = std::exchange(ready_at_last_check_, false);
-  if (!draining_ || server_->listenerManager().numConnections() != 0 ||
+  if (!draining_ || !udp_forwarding_flushed || server_->listenerManager().numConnections() != 0 ||
       !server_->listenerManager().listeners(ListenerManager::ListenerState::WARMING).empty()) {
     return;
   }

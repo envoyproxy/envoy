@@ -478,7 +478,20 @@ TEST_P(ActiveQuicListenerTest, ReceiveCHLO) {
       static_cast<const EnvoyQuicServerConnection*>(session->connection())->actuallyDeferSend());
 #endif
   readFromClientSockets();
+}
 
+// A hot restart parent's drain check waits for sessions and time-wait state, and keeps the listener
+// from accepting new connections.
+TEST_P(ActiveQuicListenerTest, HotRestartDrainCheckWaitsForSessionsAndTimeWait) {
+  initialize();
+  maybeConfigureMocks(/* connection_count = */ 1);
+  quic::QuicConnectionId connection_id = quic::test::TestConnectionId(1);
+  sendCHLO(connection_id);
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+  const quic::QuicSession* session =
+      quic::test::QuicDispatcherPeer::FindSession(quic_dispatcher_, connection_id);
+  ASSERT_NE(session, nullptr);
+  readFromClientSockets();
   Network::MockNonDispatchedUdpPacketHandler packet_handler;
   Network::ExtraShutdownListenerOptions options;
   options.non_dispatched_udp_packet_handler_ = packet_handler;

@@ -51,7 +51,8 @@ public:
     void exportStatsToChild(envoy::HotRestartMessage::Reply::Stats* stats);
     // Checks whether the parent has drained, stopping UDP listeners as the child takes them over.
     void exportDrainStatusToChild(envoy::HotRestartMessage::Reply::DrainStatus* status,
-                                  const envoy::HotRestartMessage::Request::DrainStatus& request);
+                                  const envoy::HotRestartMessage::Request::DrainStatus& request,
+                                  bool udp_forwarding_flushed);
     void recordDynamics(envoy::HotRestartMessage::Reply::Stats* stats, const std::string& name,
                         Stats::StatName stat_name);
     void drainListeners();
@@ -80,7 +81,6 @@ private:
   Event::TimerPtr udp_forwarding_retry_timer_;
   OptRef<Event::Dispatcher> dispatcher_;
   std::unique_ptr<Internal> internal_;
-  std::shared_ptr<void> pending_udp_forwarding_;
   // Forwarded UDP datagrams handed to the child's socket, flush attempts that found it full, and
   // datagrams dropped (queue full, or the child gone). See sendHotRestartMessage().
   Stats::Counter* udp_forwarding_datagrams_{};
