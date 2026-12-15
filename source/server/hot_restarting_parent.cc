@@ -299,19 +299,10 @@ void HotRestartingParent::Internal::exportDrainStatusToChild(
     udp_stop_requested_ = true;
     Network::ExtraShutdownListenerOptions options;
     options.stop_udp_reading_ = true;
-    // Pending until every worker has stopped reading. Then close the sockets so that sockets the
-    // child did not inherit leave the SO_REUSEPORT group instead of queueing unread datagrams.
+    // Pending until every worker has stopped reading.
     server_->listenerManager().stopListeners(
         ListenerManager::StopListenersType::All, options,
-        [this, stopping = std::make_shared<Network::HotRestartDrainTracker>()]() mutable {
-          for (Network::ListenerConfig& listener :
-               server_->listenerManager().listeners(ListenerManager::ListenerState::ALL)) {
-            if (listener.udpListenerConfig().has_value()) {
-              for (auto& factory : listener.listenSocketFactories()) {
-                factory->closeAllSockets();
-              }
-            }
-          }
+        [stopping = std::make_shared<Network::HotRestartDrainTracker>()]() mutable {
           stopping.reset();
         });
   }
