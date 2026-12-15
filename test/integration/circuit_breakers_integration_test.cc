@@ -500,7 +500,7 @@ circuit_breakers:
   thresholds:
   - max_connections: 1
 queuing_policies:
-  pending_rq_timeout: 0.25s
+  pending_rq_timeout: 0.5s
 outlier_detection:
   split_external_local_origin_errors: true
   consecutive_local_origin_failure: 1

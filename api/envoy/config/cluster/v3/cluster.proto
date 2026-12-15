@@ -773,26 +773,24 @@ message Cluster {
     core.v3.TypedExtensionConfig pending_rq_policy = 1;
 
     // The maximum time a request may wait in one of this cluster's connection pool queues for an
-    // upstream connection or a stream on one, timed from when it entered that queue whatever the
-    // queue policy. It applies to the HTTP and TCP connection pools and must be at least one
-    // millisecond. The bound is per connection pool attempt, not per request, so a retry and each
-    // further connection pool an HTTP/3 request tries start a new wait. Each queued request holds
-    // one timer while it waits. If unset, a pending request waits until it gets a connection, its
-    // connection attempt fails or its caller gives up, such as on the route's
-    // :ref:`timeout <envoy_v3_api_field_config.route.v3.RouteAction.timeout>`.
+    // upstream connection or a stream on one, from when it entered that queue. A request still
+    // waiting when the timeout passes is failed, even while a connection is being established for
+    // it. The bound is per connection pool attempt, not per request, so a retry and each further
+    // connection pool an HTTP/3 request tries start a new wait. It must be at least one
+    // millisecond. If unset, a request waits until it gets a connection, its connection attempt
+    // fails or its caller gives up, such as on the route's :ref:`timeout
+    // <envoy_v3_api_field_config.route.v3.RouteAction.timeout>`.
     //
-    // The timeout applies while the connection pool has an established connection to the host that
-    // is not draining, busy or not. A request whose timeout passes while the pool is still
-    // establishing one waits for it to connect or fail, which the cluster's :ref:`connect_timeout
-    // <envoy_v3_api_field_config.cluster.v3.Cluster.connect_timeout>` bounds, so that a host that
-    // never accepts a connection is still reported to outlier detection, and is failed once any
-    // connection connects without serving it. A request still queued when this timeout passes is
-    // otherwise failed by the connection pool, which keeps any connection still being established
-    // for the next request unless the pool is being drained for removal and no other request is
-    // queued. Since a long wait says the pool is saturated rather than that the host failed, the
-    // failure may be retried and is not reported to outlier detection. See :ref:`pending request
-    // queueing <config_cluster_manager_pending_request_queueing>` for how the router and the TCP
-    // proxy handle the failure and for the statistic that counts it.
+    // A long wait says the pool lacked capacity rather than that the host failed, so the failure
+    // may be retried and is not reported to outlier detection. A connect failure reaches outlier
+    // detection only through the requests still waiting when it happens, so with a timeout below
+    // the cluster's :ref:`connect_timeout
+    // <envoy_v3_api_field_config.cluster.v3.Cluster.connect_timeout>`, passive outlier detection
+    // sees fewer connect failures of a host that never accepts a connection, and none when no
+    // request is waiting as its connect attempt fails. Each failure counts in the
+    // ``upstream_rq_pending_timeout`` cluster statistic. See :ref:`pending request queueing
+    // <config_cluster_manager_pending_request_queueing>` for how the connection pool and each
+    // filter handle it.
     google.protobuf.Duration pending_rq_timeout = 2
         [(validate.rules).duration = {gte {nanos: 1000000}}];
   }

@@ -17,9 +17,6 @@ PendingStream::PendingStream(ConnPoolImplBase& parent, bool can_send_early_data)
 }
 
 PendingStream::~PendingStream() {
-  if (deadline_passed_) {
-    parent_.onPendingStreamPastDeadlineDestroyed();
-  }
   parent_.host()->cluster().trafficStats()->upstream_rq_pending_active_.dec();
   parent_.host()->stats().rq_pending_active_.dec();
   parent_.host()->cluster().resourceManager(parent_.priority()).pendingRequests().dec();

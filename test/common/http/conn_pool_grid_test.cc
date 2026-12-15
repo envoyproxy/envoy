@@ -590,8 +590,8 @@ TEST_F(ConnectivityGridTest, ParallelConnectionsNoTcpDelayQuicFailsTcpSucceeds) 
                       grid_->callbacks(0)->onPoolReady(encoder_, host_, info_, std::nullopt));
 }
 
-// A pending request timeout in the HTTP/3 pool says the pool has or had an established connection
-// but lacked capacity, so TCP succeeding afterwards does not mark HTTP/3 broken.
+// A pending request timeout in the HTTP/3 pool says the pool lacked capacity, not that HTTP/3
+// failed to connect, so TCP succeeding afterwards does not mark HTTP/3 broken.
 TEST_F(ConnectivityGridTest, ParallelConnectionsQuicPendingTimeoutTcpSucceeds) {
   TestScopedRuntime scoped_runtime;
   // Without the second QUIC attempt, a QUIC connect failure here would mark HTTP/3 broken.
@@ -616,10 +616,10 @@ TEST_F(ConnectivityGridTest, ParallelConnectionsQuicPendingTimeoutTcpSucceeds) {
   EXPECT_FALSE(grid_->isHttp3Broken());
 }
 
-// When TCP fails to connect and the HTTP/3 attempt then ends with a pending request timeout, HTTP/3
-// has or had an established connection, so the caller sees the pending timeout, which charges no
-// host, as when HTTP/3 serves the request, and the details keep the TCP failure.
-TEST_F(ConnectivityGridTest, ParallelConnectionsTcpFailsQuicPendingTimeoutReportsPendingTimeout) {
+// A pending timeout says nothing about the host, so when TCP fails to connect and the HTTP/3
+// attempt then ends with a pending timeout, the caller sees the TCP failure, which it can charge
+// to the host, and the details keep the pending timeout.
+TEST_F(ConnectivityGridTest, ParallelConnectionsTcpFailsQuicPendingTimeoutReportsTcpFailure) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_no_tcp_delay", "true"},
                               {"envoy.reloadable_features.http3_happy_eyeballs", "false"}});
@@ -637,15 +637,15 @@ TEST_F(ConnectivityGridTest, ParallelConnectionsTcpFailsQuicPendingTimeoutReport
   EXPECT_CALL(callbacks_.pool_failure_, ready());
   grid_->callbacks(0)->onPoolFailure(ConnectionPool::PoolFailureReason::PendingTimeout,
                                      "pending request timeout", host_);
-  EXPECT_EQ(ConnectionPool::PoolFailureReason::PendingTimeout, callbacks_.reason_);
+  EXPECT_EQ(ConnectionPool::PoolFailureReason::LocalConnectionFailure, callbacks_.reason_);
   EXPECT_EQ(callbacks_.transport_failure_reason_,
-            "pending request timeout (with earlier attempt failure reason 1, TCP: reason)");
+            "reason (with other attempt failure reason 4, QUIC: pending request timeout)");
 }
 
-// When HTTP/3 fails to connect and the TCP attempt then ends with a pending request timeout, TCP
-// has or had an established connection, so the caller sees the pending timeout rather than the
-// HTTP/3 failure.
-TEST_F(ConnectivityGridTest, ParallelConnectionsQuicTimeoutTcpPendingTimeoutReportsPendingTimeout) {
+// When HTTP/3 fails to connect and the TCP attempt then ends with a pending timeout, the caller
+// sees the HTTP/3 failure, and the TCP pending timeout is no evidence that TCP works, so HTTP/3 is
+// not marked broken.
+TEST_F(ConnectivityGridTest, ParallelConnectionsQuicTimeoutTcpPendingTimeoutReportsQuicTimeout) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_no_tcp_delay", "true"},
                               {"envoy.reloadable_features.http3_happy_eyeballs", "false"}});
@@ -662,40 +662,15 @@ TEST_F(ConnectivityGridTest, ParallelConnectionsQuicTimeoutTcpPendingTimeoutRepo
   EXPECT_CALL(callbacks_.pool_failure_, ready());
   grid_->callbacks(1)->onPoolFailure(ConnectionPool::PoolFailureReason::PendingTimeout,
                                      "pending request timeout", host_);
-  EXPECT_EQ(ConnectionPool::PoolFailureReason::PendingTimeout, callbacks_.reason_);
+  EXPECT_EQ(ConnectionPool::PoolFailureReason::Timeout, callbacks_.reason_);
   EXPECT_EQ(callbacks_.transport_failure_reason_,
-            "pending request timeout (with earlier attempt failure reason 3, QUIC: reason)");
-  // TCP's pending timeout shows that TCP works while HTTP/3 failed to connect.
-  EXPECT_TRUE(grid_->isHttp3Broken());
-}
-
-// When TCP ends with a pending request timeout and HTTP/3 then fails to connect, TCP works, so
-// HTTP/3 is marked broken and the caller sees the pending timeout.
-TEST_F(ConnectivityGridTest, ParallelConnectionsTcpPendingTimeoutQuicTimeoutMarksHttp3Broken) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_no_tcp_delay", "true"},
-                              {"envoy.reloadable_features.http3_happy_eyeballs", "false"}});
-
-  initialize();
-  grid_->alternate_immediate_ = false;
-  addHttp3AlternateProtocol();
-  grid_->newStream(decoder_, callbacks_,
-                   {/*can_send_early_data=*/false,
-                    /*can_use_http3_=*/true});
-  ASSERT_EQ(grid_->callbackSize(), 2);
-
-  grid_->callbacks(1)->onPoolFailure(ConnectionPool::PoolFailureReason::PendingTimeout,
-                                     "pending request timeout", host_);
+            "reason (with other attempt failure reason 4, TCP: pending request timeout)");
   EXPECT_FALSE(grid_->isHttp3Broken());
-  EXPECT_CALL(callbacks_.pool_failure_, ready());
-  grid_->callbacks(0)->onPoolFailure(ConnectionPool::PoolFailureReason::Timeout, "reason", host_);
-  EXPECT_EQ(ConnectionPool::PoolFailureReason::PendingTimeout, callbacks_.reason_);
-  EXPECT_TRUE(grid_->isHttp3Broken());
 }
 
-// When the HTTP/3 attempt ends with a pending request timeout and TCP then fails to connect, the
-// caller still sees the pending timeout, whichever attempt ended last.
-TEST_F(ConnectivityGridTest, ParallelConnectionsQuicPendingTimeoutTcpFailsReportsPendingTimeout) {
+// When TCP ends with a pending timeout and HTTP/3 then fails to connect, the caller sees the HTTP/3
+// failure, and HTTP/3 is not marked broken, since TCP did not show that it works.
+TEST_F(ConnectivityGridTest, ParallelConnectionsTcpPendingTimeoutQuicTimeoutReportsQuicTimeout) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_no_tcp_delay", "true"},
                               {"envoy.reloadable_features.http3_happy_eyeballs", "false"}});
@@ -708,19 +683,19 @@ TEST_F(ConnectivityGridTest, ParallelConnectionsQuicPendingTimeoutTcpFailsReport
                     /*can_use_http3_=*/true});
   ASSERT_EQ(grid_->callbackSize(), 2);
 
-  grid_->callbacks(0)->onPoolFailure(ConnectionPool::PoolFailureReason::PendingTimeout,
+  grid_->callbacks(1)->onPoolFailure(ConnectionPool::PoolFailureReason::PendingTimeout,
                                      "pending request timeout", host_);
   EXPECT_CALL(callbacks_.pool_failure_, ready());
-  grid_->callbacks(1)->onPoolFailure(ConnectionPool::PoolFailureReason::LocalConnectionFailure,
-                                     "reason", host_);
-  EXPECT_EQ(ConnectionPool::PoolFailureReason::PendingTimeout, callbacks_.reason_);
+  grid_->callbacks(0)->onPoolFailure(ConnectionPool::PoolFailureReason::Timeout, "reason", host_);
+  EXPECT_EQ(ConnectionPool::PoolFailureReason::Timeout, callbacks_.reason_);
   EXPECT_EQ(callbacks_.transport_failure_reason_,
-            "pending request timeout (with other attempt failure reason 1, TCP: reason)");
+            "reason (with earlier attempt failure reason 4, TCP: pending request timeout)");
+  EXPECT_FALSE(grid_->isHttp3Broken());
 }
 
-// A remote connect failure after a pending request timeout is reported as the pending timeout too.
-TEST_F(ConnectivityGridTest,
-       ParallelConnectionsQuicPendingTimeoutTcpRemoteFailureReportsPendingTimeout) {
+// When the HTTP/3 attempt ends with a pending timeout and TCP then fails to connect, the caller
+// sees the TCP failure.
+TEST_F(ConnectivityGridTest, ParallelConnectionsQuicPendingTimeoutTcpFailsReportsTcpFailure) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_no_tcp_delay", "true"},
                               {"envoy.reloadable_features.http3_happy_eyeballs", "false"}});
@@ -738,7 +713,9 @@ TEST_F(ConnectivityGridTest,
   EXPECT_CALL(callbacks_.pool_failure_, ready());
   grid_->callbacks(1)->onPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
                                      "reason", host_);
-  EXPECT_EQ(ConnectionPool::PoolFailureReason::PendingTimeout, callbacks_.reason_);
+  EXPECT_EQ(ConnectionPool::PoolFailureReason::RemoteConnectionFailure, callbacks_.reason_);
+  EXPECT_EQ(callbacks_.transport_failure_reason_,
+            "reason (with earlier attempt failure reason 4, QUIC: pending request timeout)");
 }
 
 // An overflow says nothing about the host's connectivity, so an overflow after a pending request
@@ -763,9 +740,35 @@ TEST_F(ConnectivityGridTest, ParallelConnectionsQuicPendingTimeoutTcpOverflowRep
   EXPECT_EQ(ConnectionPool::PoolFailureReason::Overflow, callbacks_.reason_);
 }
 
-// When the HTTP/3 attempt ends with a pending request timeout before TCP starts and TCP then times
-// out connecting, the caller still sees the pending timeout.
-TEST_F(ConnectivityGridTest, SerialQuicPendingTimeoutTcpTimeoutReportsPendingTimeout) {
+// When HTTP/3 fails to connect before TCP starts and TCP then ends with a pending timeout, the
+// caller still sees the HTTP/3 failure, though no other attempt was in flight when it failed.
+TEST_F(ConnectivityGridTest, SerialQuicFailureTcpPendingTimeoutReportsQuicFailure) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.http3_happy_eyeballs", "false"}});
+
+  initialize();
+  addHttp3AlternateProtocol();
+  grid_->newStream(decoder_, callbacks_,
+                   {/*can_send_early_data=*/false,
+                    /*can_use_http3_=*/true});
+  ASSERT_EQ(grid_->callbackSize(), 1);
+
+  // The HTTP/3 failure starts TCP, with no other attempt in flight.
+  grid_->callbacks(0)->onPoolFailure(ConnectionPool::PoolFailureReason::LocalConnectionFailure,
+                                     "reason", host_);
+  ASSERT_NE(grid_->http2Pool(), nullptr);
+  EXPECT_CALL(callbacks_.pool_failure_, ready());
+  grid_->callbacks(1)->onPoolFailure(ConnectionPool::PoolFailureReason::PendingTimeout,
+                                     "pending request timeout", host_);
+  EXPECT_EQ(ConnectionPool::PoolFailureReason::LocalConnectionFailure, callbacks_.reason_);
+  EXPECT_EQ(callbacks_.transport_failure_reason_,
+            "reason (with other attempt failure reason 4, TCP: pending request timeout)");
+  EXPECT_FALSE(grid_->isHttp3Broken());
+}
+
+// When the HTTP/3 attempt ends with a pending timeout before TCP starts and TCP then times out
+// connecting, the caller sees the TCP connect timeout.
+TEST_F(ConnectivityGridTest, SerialQuicPendingTimeoutTcpTimeoutReportsTcpTimeout) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.http3_happy_eyeballs", "false"}});
 
@@ -782,13 +785,12 @@ TEST_F(ConnectivityGridTest, SerialQuicPendingTimeoutTcpTimeoutReportsPendingTim
   ASSERT_NE(grid_->http2Pool(), nullptr);
   EXPECT_CALL(callbacks_.pool_failure_, ready());
   grid_->callbacks(1)->onPoolFailure(ConnectionPool::PoolFailureReason::Timeout, "reason", host_);
-  EXPECT_EQ(ConnectionPool::PoolFailureReason::PendingTimeout, callbacks_.reason_);
-  EXPECT_EQ(callbacks_.transport_failure_reason_,
-            "pending request timeout (with other attempt failure reason 3, TCP: reason)");
+  EXPECT_EQ(ConnectionPool::PoolFailureReason::Timeout, callbacks_.reason_);
 }
 
-// With HTTP/3 happy eyeballs, a pending request timeout on the first HTTP/3 address says HTTP/3
-// works, so the alternate address failing and TCP then succeeding does not mark HTTP/3 broken.
+// With HTTP/3 happy eyeballs, a pending request timeout on the first HTTP/3 address is no evidence
+// that HTTP/3 fails to connect, so the alternate address failing and TCP then succeeding does not
+// mark HTTP/3 broken.
 TEST_F(ConnectivityGridTest, ParallelConnectionsQuicPendingTimeoutAlternateFailsTcpSucceeds) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.http3_happy_eyeballs", "true"}});
@@ -816,6 +818,41 @@ TEST_F(ConnectivityGridTest, ParallelConnectionsQuicPendingTimeoutAlternateFails
   EXPECT_FALSE(grid_->isHttp3Broken());
   EXPECT_CALL(callbacks_.pool_ready_, ready());
   grid_->callbacks(1)->onPoolReady(encoder_, host_, info_, std::nullopt);
+  EXPECT_FALSE(grid_->isHttp3Broken());
+}
+
+// With three attempts, a pending timeout between the first HTTP/3 address's connect failure and the
+// last attempt's pending timeout does not hide that connect failure from the caller.
+TEST_F(ConnectivityGridTest, ParallelConnectionsQuicFailsThenTwoPendingTimeoutsReportsQuicFailure) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.http3_happy_eyeballs", "true"}});
+
+  initialize();
+  grid_->alternate_immediate_ = false;
+  addHttp3AlternateProtocol();
+
+  // This timer will be returned and armed as the grid creates the wrapper's failover timer.
+  Event::MockTimer* failover_timer = new StrictMock<MockTimer>(&dispatcher_);
+  EXPECT_CALL(*failover_timer, enableTimer(std::chrono::milliseconds(300), nullptr)).Times(2);
+  EXPECT_CALL(*failover_timer, enabled()).WillRepeatedly(Return(false));
+
+  grid_->newStream(decoder_, callbacks_,
+                   {/*can_send_early_data=*/false,
+                    /*can_use_http3_=*/true});
+  // The failover timer starts the alternate HTTP/3 address and TCP.
+  failover_timer->invokeCallback();
+  ASSERT_EQ(grid_->callbackSize(), 3);
+
+  grid_->callbacks(0)->onPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
+                                     "reason", host_);
+  grid_->callbacks(2)->onPoolFailure(ConnectionPool::PoolFailureReason::PendingTimeout,
+                                     "pending request timeout", host_);
+  EXPECT_CALL(callbacks_.pool_failure_, ready());
+  grid_->callbacks(1)->onPoolFailure(ConnectionPool::PoolFailureReason::PendingTimeout,
+                                     "pending request timeout", host_);
+  EXPECT_EQ(ConnectionPool::PoolFailureReason::RemoteConnectionFailure, callbacks_.reason_);
+  EXPECT_EQ(callbacks_.transport_failure_reason_,
+            "reason (with other attempt failure reason 4, TCP: pending request timeout)");
   EXPECT_FALSE(grid_->isHttp3Broken());
 }
 

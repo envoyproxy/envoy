@@ -139,16 +139,15 @@ void ConnectivityGrid::WrapperCallbacks::onConnectionAttemptFailed(
             describePool(attempt->pool()), host != nullptr ? host->hostname() : "unknown");
   grid_.dispatcher_.deferredDelete(attempt->removeFromList(connection_attempts_));
 
-  if (reason == ConnectionPool::PoolFailureReason::PendingTimeout) {
-    attempt_pending_timeout_ = true;
-    pending_timeout_details_ = std::string(transport_failure_reason);
-    if (!grid_.isPoolHttp3(attempt->pool())) {
-      tcp_attempt_pending_timeout_ = true;
-    }
+  const bool connect_failure =
+      reason == ConnectionPool::PoolFailureReason::LocalConnectionFailure ||
+      reason == ConnectionPool::PoolFailureReason::RemoteConnectionFailure ||
+      reason == ConnectionPool::PoolFailureReason::Timeout;
+  if (connect_failure && !first_connect_failure_.has_value()) {
+    first_connect_failure_ = {reason, std::string(transport_failure_reason), host};
   }
 
-  // A pending timeout says the HTTP/3 pool has or had an established connection but lacked
-  // capacity, not that HTTP/3 failed to connect.
+  // A pending timeout says the HTTP/3 pool lacked capacity, not that HTTP/3 failed to connect.
   if (grid_.isPoolHttp3(attempt->pool()) &&
       reason == ConnectionPool::PoolFailureReason::PendingTimeout) {
     http3_attempt_pending_timeout_ = true;
@@ -184,20 +183,18 @@ void ConnectivityGrid::WrapperCallbacks::onConnectionAttemptFailed(
   }
 
   // If this point is reached, all pools have been tried. Pass the pool failure up to the
-  // original caller, if the caller hasn't already been notified. A pending timeout shows that its
-  // protocol has or had an established connection to the host, so a connect failure of the other
-  // one does not charge the host, as when that protocol serves the request, whichever attempt ended
-  // last.
-  if (attempt_pending_timeout_ &&
-      (reason == ConnectionPool::PoolFailureReason::LocalConnectionFailure ||
-       reason == ConnectionPool::PoolFailureReason::RemoteConnectionFailure ||
-       reason == ConnectionPool::PoolFailureReason::Timeout)) {
-    const std::string details =
-        fmt::format("{} (with other attempt failure reason {}, {}: {})", pending_timeout_details_,
-                    static_cast<int>(reason), grid_.isPoolHttp3(attempt->pool()) ? "QUIC" : "TCP",
-                    transport_failure_reason);
+  // original caller, if the caller hasn't already been notified. A pending timeout says the pool
+  // lacked capacity, not that the host failed, so an earlier connect failure of another attempt is
+  // the one reported, whichever order the attempts ended in.
+  if (reason == ConnectionPool::PoolFailureReason::PendingTimeout &&
+      first_connect_failure_.has_value()) {
+    const std::string details = fmt::format(
+        "{} (with other attempt failure reason {}, {}: {})", first_connect_failure_->details,
+        static_cast<int>(reason), grid_.isPoolHttp3(attempt->pool()) ? "QUIC" : "TCP",
+        transport_failure_reason);
     prev_pool_failure_reason_.reset();
-    signalFailureAndDeleteSelf(ConnectionPool::PoolFailureReason::PendingTimeout, details, host);
+    signalFailureAndDeleteSelf(first_connect_failure_->reason, details,
+                               first_connect_failure_->host);
     return;
   }
   signalFailureAndDeleteSelf(reason, transport_failure_reason, host);
@@ -283,9 +280,7 @@ void ConnectivityGrid::WrapperCallbacks::onConnectionAttemptReady(
 }
 
 void ConnectivityGrid::WrapperCallbacks::maybeMarkHttp3Broken() {
-  // A TCP pending timeout shows that the TCP pool has or had an established connection, so TCP
-  // works, as when it serves the request.
-  if (http3_attempt_failed_ && (tcp_attempt_succeeded_ || tcp_attempt_pending_timeout_)) {
+  if (http3_attempt_failed_ && tcp_attempt_succeeded_) {
     ENVOY_LOG(trace, "Marking HTTP/3 broken for host '{}'.", grid_.origin_.hostname_);
     grid_.markHttp3Broken();
   }
