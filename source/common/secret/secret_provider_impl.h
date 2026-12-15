@@ -38,6 +38,11 @@ public:
     return nullptr;
   }
 
+  ABSL_MUST_USE_RESULT Common::CallbackHandlePtr
+  addUpdateFailureCallback(std::function<void()>) override {
+    return nullptr;
+  }
+
   void start() override {}
 
 private:
