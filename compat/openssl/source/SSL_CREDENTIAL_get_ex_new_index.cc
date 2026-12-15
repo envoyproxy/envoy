@@ -1,8 +1,10 @@
 #include <openssl/ssl.h>
+#include <ossl.h>
 
-// OpenSSL has no SSL_CREDENTIAL API, so there is no ex_data, but the index is valid, so that the
-// placeholder credentials can be built. See SSL_CREDENTIAL_new_x509().
-extern "C" int SSL_CREDENTIAL_get_ex_new_index(long, void*, CRYPTO_EX_unused*, CRYPTO_EX_dup*,
-                                               CRYPTO_EX_free*) {
-  return 0;
+#include "SSL_CREDENTIAL.h"
+
+extern "C" int SSL_CREDENTIAL_get_ex_new_index(long argl, void* argp, CRYPTO_EX_unused*,
+                                               CRYPTO_EX_dup*, CRYPTO_EX_free* free_func) {
+  return ossl.ossl_CRYPTO_get_ex_new_index(BSSL_COMPAT_CREDENTIAL_EX_INDEX, argl, argp, nullptr,
+                                           nullptr, free_func);
 }

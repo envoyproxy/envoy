@@ -1,8 +1,8 @@
 #include <openssl/ssl.h>
 
-// OpenSSL has no SSL_CREDENTIAL API. The placeholder credential accepts the method, without using
-// it. See SSL_CREDENTIAL_new_x509().
+// Private key methods aren't supported, as with SSL_CTX_set_private_key_method(), so a credential
+// can only have a private key. See SSL_CREDENTIAL.h.
 extern "C" int SSL_CREDENTIAL_set_private_key_method(SSL_CREDENTIAL*,
                                                      const SSL_PRIVATE_KEY_METHOD*) {
-  return 1;
+  return 0;
 }

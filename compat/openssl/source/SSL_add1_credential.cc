@@ -1,5 +1,7 @@
 #include <openssl/ssl.h>
 
-// OpenSSL has no SSL_CREDENTIAL API, so the placeholder credential can't be used in a handshake.
-// See SSL_CREDENTIAL_new_x509().
-extern "C" int SSL_add1_credential(SSL*, const SSL_CREDENTIAL*) { return 0; }
+#include "SSL_CREDENTIAL.h"
+
+extern "C" int SSL_add1_credential(SSL* ssl, const SSL_CREDENTIAL* credential) {
+  return bssl_compat_add_credential(ssl, const_cast<SSL_CREDENTIAL*>(credential)) ? 1 : 0;
+}

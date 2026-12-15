@@ -1,4 +1,12 @@
 #include <openssl/ssl.h>
+#include <ossl.h>
 
-// SSL_CREDENTIAL_new_x509() only returns a static placeholder, so there is nothing to free.
-extern "C" void SSL_CREDENTIAL_free(SSL_CREDENTIAL*) {}
+#include "SSL_CREDENTIAL.h"
+
+extern "C" void SSL_CREDENTIAL_free(SSL_CREDENTIAL* credential) {
+  if (credential == nullptr || --credential->references > 0) {
+    return;
+  }
+  ossl.ossl_CRYPTO_free_ex_data(BSSL_COMPAT_CREDENTIAL_EX_INDEX, credential, &credential->ex_data);
+  delete credential;
+}

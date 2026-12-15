@@ -1,5 +1,12 @@
 #include <openssl/ssl.h>
 
-// OpenSSL has no SSL_CREDENTIAL API. The placeholder credential accepts the key, without using it.
-// See SSL_CREDENTIAL_new_x509().
-extern "C" int SSL_CREDENTIAL_set1_private_key(SSL_CREDENTIAL*, EVP_PKEY*) { return 1; }
+#include "SSL_CREDENTIAL.h"
+
+extern "C" int SSL_CREDENTIAL_set1_private_key(SSL_CREDENTIAL* credential, EVP_PKEY* key) {
+  if (key == nullptr) {
+    return 0;
+  }
+  EVP_PKEY_up_ref(key);
+  credential->private_key.reset(key);
+  return 1;
+}

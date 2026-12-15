@@ -1,6 +1,7 @@
 #include <openssl/ssl.h>
 #include <ossl.h>
 
+#include "SSL_CREDENTIAL.h"
 #include "log.h"
 
 /**
@@ -107,10 +108,15 @@ static int ssl_ctx_client_hello_cb(SSL* ssl, int* alert, void* arg) {
     result = callback(&client_hello);
   }
 
+  // OpenSSL consumes the cipher suites before the credentials are applied, so save them now.
   switch (result) {
   case ssl_select_cert_success:
+    bssl_compat_save_client_cipher_suites(ssl, client_hello.cipher_suites,
+                                          client_hello.cipher_suites_len, /*pending=*/false);
     return ossl_SSL_CLIENT_HELLO_SUCCESS;
   case ssl_select_cert_retry:
+    bssl_compat_save_client_cipher_suites(ssl, client_hello.cipher_suites,
+                                          client_hello.cipher_suites_len, /*pending=*/true);
     return ossl_SSL_CLIENT_HELLO_RETRY;
   case ssl_select_cert_error:
     return ossl_SSL_CLIENT_HELLO_ERROR;
@@ -133,8 +139,16 @@ static int ssl_ctx_client_hello_cb(SSL* ssl, int* alert, void* arg) {
  * BoringSSL semantics that SSL_get_servername() works on resumed server connections. The name has
  * already been validated by the ClientHello callback above, so unconditionally acknowledging it is
  * correct.
+ *
+ * OpenSSL calls this callback for every ClientHello, including those that resume a session, once
+ * it has parsed the extensions and before it selects the cipher suite and signature algorithm. So
+ * this is also where the certificate is selected from the credentials that the ClientHello
+ * callback added with SSL_add1_credential(), as BoringSSL does at the same point of the handshake.
  */
-static int default_servername_cb(SSL* /*ssl*/, int* /*out_alert*/, void* /*arg*/) {
+static int default_servername_cb(SSL* ssl, int* out_alert, void* /*arg*/) {
+  if (!bssl_compat_apply_credentials(ssl, out_alert)) {
+    return ossl_SSL_TLSEXT_ERR_ALERT_FATAL;
+  }
   return ossl_SSL_TLSEXT_ERR_OK;
 }
 

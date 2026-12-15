@@ -1,5 +1,8 @@
 #include <openssl/ssl.h>
+#include <ossl.h>
 
-// OpenSSL has no SSL_CREDENTIAL API. The placeholder credential accepts the data, without storing
-// it. See SSL_CREDENTIAL_new_x509().
-extern "C" int SSL_CREDENTIAL_set_ex_data(SSL_CREDENTIAL*, int, void*) { return 1; }
+#include "SSL_CREDENTIAL.h"
+
+extern "C" int SSL_CREDENTIAL_set_ex_data(SSL_CREDENTIAL* credential, int index, void* arg) {
+  return ossl.ossl_CRYPTO_set_ex_data(&credential->ex_data, index, arg);
+}

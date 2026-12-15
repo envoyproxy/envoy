@@ -983,8 +983,11 @@ cc_library(
     ] + [
         "include/ext/openssl/ssl.h",
         "source/CRYPTO_BUFFER.h",
+        "source/SSL_CREDENTIAL.cc",
+        "source/SSL_CREDENTIAL.h",
         "source/SSL_CTX_set_select_certificate_cb.h",
         "source/SSL_get_curve_name.cc",
+        "source/SSL_set_ocsp_response.h",
         "source/custom_bio.cc",
         "source/custom_bio.h",
         "source/err.cc",

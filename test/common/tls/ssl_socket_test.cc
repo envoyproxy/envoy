@@ -2502,7 +2502,7 @@ void setCertificateSelectionV2Enabled(TestScopedRuntime& scoped_runtime, bool en
 // A certificate selector can select several certificates, of which the TLS library selects the
 // first that the client supports, by its own protocol rules, with or without the runtime guard. The
 // selection is counted for the certificate that the TLS library selects.
-BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsSelectedByTlsLibrary) {
+TEST_P(SslSocketTest, CertificateCredentialsSelectedByTlsLibrary) {
   std::string rsa_stat;
   std::string ecdsa_stat;
   const std::string server_ctx_yaml =
@@ -2559,7 +2559,7 @@ BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsSelectedByTlsLibrary) {
 // first certificate, here RSA, isn't used for a client that only supports RSA when it isn't
 // selected. Without the runtime guard, the single selected certificate is applied by switching to
 // its SSL_CTX, so its selection is counted although the handshake can't use it.
-BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsOnlySelected) {
+TEST_P(SslSocketTest, CertificateCredentialsOnlySelected) {
   std::string rsa_stat;
   std::string ecdsa_stat;
   const std::string server_ctx_yaml = certificateCredentialsServerCtxYaml(
@@ -2591,7 +2591,7 @@ BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsOnlySelected) {
 // context that sets signature_algorithms, or whose certificates set them, have no credentials:
 // selecting several of them fails, and a single one is applied by switching to its SSL_CTX, which
 // signs with the configured algorithms.
-BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsNeedDefaultSigningAlgorithms) {
+TEST_P(SslSocketTest, CertificateCredentialsNeedDefaultSigningAlgorithms) {
   TestScopedRuntime scoped_runtime;
   setCertificateSelectionV2Enabled(scoped_runtime, true);
   const std::string context_sigalgs = R"EOF(
@@ -2657,7 +2657,7 @@ BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsSelectedAsynchronously) {
 
 // An asynchronous selection can also select several certificates, of which the TLS library selects
 // the first that the client supports.
-BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsSeveralSelectedAsynchronously) {
+TEST_P(SslSocketTest, CertificateCredentialsSeveralSelectedAsynchronously) {
   TestScopedRuntime scoped_runtime;
   setCertificateSelectionV2Enabled(scoped_runtime, true);
   std::string rsa_stat;
@@ -2679,7 +2679,7 @@ BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsSeveralSelectedAsynchronou
 
 // The OCSP response of a selected certificate is stapled as part of its credential if the selector
 // asks for it.
-BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsStapleOcspResponse) {
+TEST_P(SslSocketTest, CertificateCredentialsStapleOcspResponse) {
   TestScopedRuntime scoped_runtime;
   setCertificateSelectionV2Enabled(scoped_runtime, true);
   const std::string server_ctx_yaml = R"EOF(
@@ -2716,7 +2716,7 @@ BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsStapleOcspResponse) {
 // Without SNI, a certificate that fails the OCSP policy is replaced by the next one with the same
 // type and size of key. Here the first RSA 2048 certificate is must-staple with an expired
 // response.
-BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsOcspFallbackWithinKeyType) {
+TEST_P(SslSocketTest, CertificateCredentialsOcspFallbackWithinKeyType) {
   TestScopedRuntime scoped_runtime;
   setCertificateSelectionV2Enabled(scoped_runtime, true);
   const std::string server_ctx_yaml = R"EOF(
@@ -2747,7 +2747,7 @@ BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsOcspFallbackWithinKeyType)
 
 // With lenient stapling, a certificate whose response is expired is served without it, which is
 // counted once the certificate is selected for a client that requested stapling.
-BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsOcspStapleOmitted) {
+TEST_P(SslSocketTest, CertificateCredentialsOcspStapleOmitted) {
   TestScopedRuntime scoped_runtime;
   setCertificateSelectionV2Enabled(scoped_runtime, true);
   const std::string server_ctx_yaml = R"EOF(
@@ -2771,7 +2771,7 @@ BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsOcspStapleOmitted) {
 // With the runtime guard, OCSP stapling is counted once, by the listener, for any certificate
 // selector, also for a context without credentials, whose certificate is applied by switching to
 // its SSL_CTX. The default selector staples the response; the test selector doesn't.
-BORINGSSL_TEST_P(SslSocketTest, CertificateSelectionOcspStatsWithoutCredentials) {
+TEST_P(SslSocketTest, CertificateSelectionOcspStatsWithoutCredentials) {
   TestScopedRuntime scoped_runtime;
   setCertificateSelectionV2Enabled(scoped_runtime, true);
   // signature_algorithms keeps the certificate from getting credentials.
@@ -2862,7 +2862,7 @@ BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsWithPrivateKeyProvider) {
 }
 
 // A credential sends the intermediates of its certificate, loaded from PEM or PKCS12.
-BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsSendIntermediates) {
+TEST_P(SslSocketTest, CertificateCredentialsSendIntermediates) {
   TestScopedRuntime scoped_runtime;
   setCertificateSelectionV2Enabled(scoped_runtime, true);
   const std::string client_ctx_yaml = R"EOF(
@@ -2930,7 +2930,7 @@ BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsApplyTlsParams) {
 
 // The connection reports the certificate that the TLS library selected from credentials as its
 // local certificate.
-BORINGSSL_TEST_P(SslSocketTest, CertificateCredentialsLocalCertificate) {
+TEST_P(SslSocketTest, CertificateCredentialsLocalCertificate) {
   TestScopedRuntime scoped_runtime;
   setCertificateSelectionV2Enabled(scoped_runtime, true);
   const std::string server_ctx_yaml = R"EOF(
@@ -3330,8 +3330,9 @@ TEST_P(SslSocketTest, MultiCertPreferStrongerKeys) {
     signature_algorithms:
     - ecdsa_secp256r1_sha256)EOF",
        TEST_SAN_DNS_ECDSA_1_CERT_256_HASH},
+#ifndef ENVOY_SSL_OPENSSL
       // RSA key exchange signs nothing, so the RSA certificate is selected without a signature
-      // algorithm.
+      // algorithm. OpenSSL requires a signature algorithm for any certificate in TLS 1.2.
       {"TLS 1.2 RSA key exchange without RSA signature algorithms",
        R"EOF(
     tls_minimum_protocol_version: TLSv1_2
@@ -3349,6 +3350,7 @@ TEST_P(SslSocketTest, MultiCertPreferStrongerKeys) {
       - ECDHE-ECDSA-AES128-GCM-SHA256
       - AES128-GCM-SHA256
 )EOF"},
+#endif
   };
   for (const auto& test_case : test_cases) {
     SCOPED_TRACE(test_case.description);
