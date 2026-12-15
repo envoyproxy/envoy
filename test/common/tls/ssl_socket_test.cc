@@ -3069,6 +3069,74 @@ TEST_P(SslSocketTest, MultiCertKeyPreferenceDisabled) {
   }
 }
 
+// A configured order of keys prefers the listed key types, in the listed order, and then the others
+// in the default order. It applies regardless of the runtime guard, along with the support check.
+TEST_P(SslSocketTest, MultiCertConfiguredKeyPreference) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "false"}});
+  const auto server_ctx_yaml = [](absl::string_view key_type_priority) {
+    return absl::StrCat(kServer1EcdsaAndRsaCerts, R"EOF(
+    custom_tls_certificate_selector:
+      name: envoy.tls.certificate_selectors.default
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_selectors.default_selector.v3.Config
+        key_type_priority: )EOF",
+                        key_type_priority, "\n");
+  };
+  struct TestCase {
+    std::string description;
+    std::string key_type_priority;
+    std::string tls_params;
+    std::string expected_cert_hash;
+  };
+  const std::vector<TestCase> test_cases = {
+      {"listed P-256 over P-384", "[ECDSA_P256]", std::string(kTls13WithP256AndP384),
+       TEST_SAN_DNS_ECDSA_1_CERT_256_HASH},
+      // Unlisted key types follow in the default order, which prefers P-384 over RSA 4096.
+      {"unlisted key types", "[ECDSA_P256]", R"EOF(
+    tls_minimum_protocol_version: TLSv1_3
+    tls_maximum_protocol_version: TLSv1_3
+    signature_algorithms:
+    - ecdsa_secp384r1_sha384
+    - rsa_pss_rsae_sha256)EOF",
+       TEST_SAN_DNS_ECDSA_P384_1_CERT_256_HASH},
+      // Each RSA key type covers a range of sizes: a listed RSA_2048 is preferred over the larger,
+      // unlisted RSA 4096 key, and RSA_3072 doesn't cover it.
+      {"listed RSA 4096", "[RSA_4096]", std::string(kTls13WithP256AndP384),
+       TEST_SAN_DNS_RSA_4096_1_CERT_256_HASH},
+      {"listed RSA 2048", "[RSA_2048]", std::string(kTls13WithP256AndP384),
+       TEST_SAN_DNS_RSA_1_CERT_256_HASH},
+      {"RSA 3072 doesn't cover RSA 4096", "[RSA_3072, ECDSA_P256]",
+       std::string(kTls13WithP256AndP384), TEST_SAN_DNS_ECDSA_1_CERT_256_HASH},
+      {"second listed key type", "[RSA_4096, ECDSA_P256]", R"EOF(
+    tls_minimum_protocol_version: TLSv1_3
+    tls_maximum_protocol_version: TLSv1_3
+    signature_algorithms:
+    - ecdsa_secp256r1_sha256
+    - ecdsa_secp384r1_sha384)EOF",
+       TEST_SAN_DNS_ECDSA_1_CERT_256_HASH},
+      // A TLS 1.2 client that offers no RSA cipher suite does not support RSA.
+      {"TLS 1.2 without RSA cipher suites", "[RSA_4096]", R"EOF(
+    tls_minimum_protocol_version: TLSv1_2
+    tls_maximum_protocol_version: TLSv1_2
+    cipher_suites:
+    - ECDHE-ECDSA-AES128-GCM-SHA256
+    ecdh_curves:
+    - P-256
+    - P-384)EOF",
+       TEST_SAN_DNS_ECDSA_P384_1_CERT_256_HASH},
+  };
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(test_case.description);
+    TestUtilOptions test_options(keyPreferenceClientCtxYaml("server1.example.com",
+                                                            test_case.tls_params,
+                                                            test_case.expected_cert_hash),
+                                 server_ctx_yaml(test_case.key_type_priority), true, version_);
+    testUtil(test_options);
+  }
+}
+
 // If the client supports none of the certificates for its server name, a certificate for the name
 // that is not ECDSA is used rather than one for another name, since the client's support for it is
 // only inferred from the ClientHello. Here the RSA certificate enables an RSA cipher suite in its

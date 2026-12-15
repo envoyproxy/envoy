@@ -474,6 +474,7 @@ proto_library(
         "//envoy/extensions/transport_sockets/tls/cert_mappers/filter_state_override/v3:pkg",
         "//envoy/extensions/transport_sockets/tls/cert_mappers/sni/v3:pkg",
         "//envoy/extensions/transport_sockets/tls/cert_mappers/static_name/v3:pkg",
+        "//envoy/extensions/transport_sockets/tls/cert_selectors/default_selector/v3:pkg",
         "//envoy/extensions/transport_sockets/tls/cert_selectors/dynamic_modules/v3:pkg",
         "//envoy/extensions/transport_sockets/tls/cert_selectors/on_demand_secret/v3:pkg",
         "//envoy/extensions/transport_sockets/tls/cert_validator/dynamic_modules/v3:pkg",

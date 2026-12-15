@@ -2,6 +2,10 @@
 
 #include <openssl/ssl.h>
 
+#include <utility>
+#include <vector>
+
+#include "envoy/extensions/transport_sockets/tls/cert_selectors/default_selector/v3/default_selector.pb.h"
 #include "envoy/ssl/handshaker.h"
 
 #include "source/common/tls/context_impl.h"
@@ -16,6 +20,11 @@ namespace Tls {
 // Defined in server_context_impl.h
 class ServerContextImpl;
 
+using DefaultTlsCertificateSelectorConfig =
+    envoy::extensions::transport_sockets::tls::cert_selectors::default_selector::v3::Config;
+// The key types in order of priority, highest first.
+using KeyTypePriority = std::vector<DefaultTlsCertificateSelectorConfig::KeyType>;
+
 Ssl::OcspStapleAction
 ocspStapleAction(const Ssl::TlsContext& ctx, bool client_ocsp_capable,
                  Ssl::ServerContextConfig::OcspStaplePolicy ocsp_staple_policy);
@@ -26,8 +35,11 @@ ocspStapleAction(const Ssl::TlsContext& ctx, bool client_ocsp_capable,
 class DefaultTlsCertificateSelector : public Ssl::TlsCertificateSelector,
                                       protected Logger::Loggable<Logger::Id::connection> {
 public:
+  // With `key_type_priority`, the key preference is used regardless of
+  // envoy.reloadable_features.tls_certificate_key_preference, with those key types first.
   DefaultTlsCertificateSelector(const Ssl::ServerContextConfig& config,
-                                Ssl::TlsCertificateSelectorContext& selector_ctx);
+                                Ssl::TlsCertificateSelectorContext& selector_ctx,
+                                const KeyTypePriority& key_type_priority = {});
 
   Ssl::SelectionResult selectTlsContext(const SSL_CLIENT_HELLO& ssl_client_hello,
                                         Ssl::CertificateSelectionCallbackPtr cb) override;
@@ -64,12 +76,9 @@ private:
                      const Ssl::PkeyTypeVector& client_key_types, bool client_ocsp_capable,
                      bool key_preference, bool* cert_matched_sni);
 
-  // Returns the place of the certificate's key in the order of preference, as a class of keys and
-  // then a size, higher being preferred. With `key_preference`, ECDSA with P-384 or P-521 is
-  // preferred, then RSA with 3072-bit or larger keys, then the weaker ones: ECDSA with P-256, any
-  // other key type such as Ed25519, and smaller RSA keys. Larger keys are preferred over smaller
-  // ones in the same position. Without `key_preference`, ECDSA keys are preferred over all others.
-  static std::pair<int, int> keyPreference(const Ssl::TlsContext& ctx, bool key_preference);
+  // Returns whether to use the key preference: if a key type priority is configured, or else if
+  // envoy.reloadable_features.tls_certificate_key_preference is enabled.
+  bool useKeyPreference() const;
 
   // Returns whether the keys of `a` and `b` have the same type, and with `key_preference`, the
   // same size. At most one certificate with each type and size of key is used for each server
@@ -85,6 +94,11 @@ private:
   // ServerContext own this selector, it's safe to use itself here.
   ServerContextImpl& server_ctx_;
   const std::vector<Ssl::TlsContext>& tls_contexts_;
+  // Whether key_type_priority_ starts with a configured priority.
+  const bool key_type_priority_configured_;
+  // Every key type, in order of priority: the configured ones, then the others in the default
+  // order.
+  const KeyTypePriority key_type_priority_;
   // envoy.reloadable_features.tls_certificate_key_preference is read for each handshake, so that
   // flipping it applies to existing contexts. The selection order for each of its values is built
   // up front.
@@ -98,30 +112,31 @@ private:
 
 class DefaultTlsCertificateSelectorFactory : public Ssl::TlsCertificateSelectorFactory {
 public:
-  explicit DefaultTlsCertificateSelectorFactory(const Ssl::ServerContextConfig& config)
-      : config_(config) {}
+  explicit DefaultTlsCertificateSelectorFactory(const Ssl::ServerContextConfig& config,
+                                                KeyTypePriority key_type_priority = {})
+      : config_(config), key_type_priority_(std::move(key_type_priority)) {}
   Ssl::TlsCertificateSelectorPtr create(Ssl::TlsCertificateSelectorContext& selector_ctx) override {
-    return std::make_unique<DefaultTlsCertificateSelector>(config_, selector_ctx);
+    return std::make_unique<DefaultTlsCertificateSelector>(config_, selector_ctx,
+                                                           key_type_priority_);
   };
   absl::Status onConfigUpdate() override { return absl::OkStatus(); }
 
 private:
   // TLS context config owns this factory instance.
   const Ssl::ServerContextConfig& config_;
+  const KeyTypePriority key_type_priority_;
 };
 
 class TlsCertificateSelectorConfigFactoryImpl : public Ssl::TlsCertificateSelectorConfigFactory {
 public:
   std::string name() const override { return "envoy.tls.certificate_selectors.default"; }
   absl::StatusOr<Ssl::TlsCertificateSelectorFactoryPtr>
-  createTlsCertificateSelectorFactory(const Protobuf::Message&,
-                                      Server::Configuration::GenericFactoryContext&,
-                                      const Ssl::ServerContextConfig& config, bool) override {
-    return std::make_unique<DefaultTlsCertificateSelectorFactory>(config);
-  }
+  createTlsCertificateSelectorFactory(const Protobuf::Message& proto_config,
+                                      Server::Configuration::GenericFactoryContext& factory_context,
+                                      const Ssl::ServerContextConfig& config, bool) override;
 
   ProtobufTypes::MessagePtr createEmptyConfigProto() override {
-    return std::make_unique<Protobuf::Struct>();
+    return std::make_unique<DefaultTlsCertificateSelectorConfig>();
   }
 
   static Ssl::TlsCertificateSelectorConfigFactory* getDefaultTlsCertificateSelectorConfigFactory() {

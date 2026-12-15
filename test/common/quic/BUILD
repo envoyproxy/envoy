@@ -559,6 +559,7 @@ envoy_cc_test(
         "//source/common/quic:quic_transport_socket_factory_lib",
         "//source/common/tls:context_config_lib",
         "//source/common/tls:context_lib",
+        "//source/extensions/transport_sockets/tls/cert_selectors/default_selector:config",
         "//test/mocks/server:factory_context_mocks",
         "//test/mocks/ssl:ssl_mocks",
         "//test/test_common:environment_lib",

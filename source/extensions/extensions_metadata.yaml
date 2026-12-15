@@ -2671,6 +2671,13 @@ envoy.filters.http.dynamic_modules:
   status_upstream: stable
   type_urls:
   - envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
+envoy.tls.certificate_selectors.default:
+  categories:
+  - envoy.tls.certificate_selectors
+  security_posture: robust_to_untrusted_downstream
+  status: stable
+  type_urls:
+  - envoy.extensions.transport_sockets.tls.cert_selectors.default_selector.v3.Config
 envoy.tls.certificate_selectors.dynamic_modules:
   categories:
   - envoy.tls.certificate_selectors

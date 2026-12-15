@@ -209,12 +209,14 @@ public:
     auto factory = Extensions::TransportSockets::Tls::TlsCertificateSelectorConfigFactoryImpl::
         getDefaultTlsCertificateSelectorConfigFactory();
     ASSERT_TRUE(factory);
-    const Protobuf::Any any;
+    const Extensions::TransportSockets::Tls::DefaultTlsCertificateSelectorConfig selector_config;
 
     Server::Configuration::MockGenericFactoryContext ctx;
     ON_CALL(ctx, serverFactoryContext()).WillByDefault(ReturnRef(factory_context_));
-    auto tls_certificate_selector_factory_cb =
-        factory->createTlsCertificateSelectorFactory(any, ctx, *mock_context_config_, true);
+    // The default selector's config is validated.
+    EXPECT_CALL(ctx, messageValidationVisitor()).Times(testing::AnyNumber());
+    auto tls_certificate_selector_factory_cb = factory->createTlsCertificateSelectorFactory(
+        selector_config, ctx, *mock_context_config_, true);
     EXPECT_CALL(*mock_context_config_, tlsCertificateSelectorFactory())
         .WillRepeatedly(ReturnRef(*tls_certificate_selector_factory_cb.value()));
 
