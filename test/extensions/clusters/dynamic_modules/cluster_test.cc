@@ -4688,7 +4688,8 @@ TEST_F(DynamicModuleClusterTest, AsyncSelectionCompleteAfterCancelableDestroyedD
 }
 
 // A `cancelable` may outlive its load balancer. Its destructor must still be able to drop its
-// entry, which is why the registry is shared rather than owned by the load balancer.
+// entry, which is why the registry is shared rather than owned by the load balancer. Destroying it
+// before the posted failure runs means the failure is not delivered.
 TEST_F(DynamicModuleClusterTest, AsyncSelectionCancelableOutlivesLoadBalancer) {
   auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
   ASSERT_OK(result);
@@ -4702,10 +4703,15 @@ TEST_F(DynamicModuleClusterTest, AsyncSelectionCancelableOutlivesLoadBalancer) {
   auto response = lb_instance->chooseHost(&context);
   ASSERT_NE(response.cancelable, nullptr);
 
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(server_context_.thread_local_.dispatcher_, post(_))
+      .WillRepeatedly([&posted](Event::PostCb cb) { posted.push_back(std::move(cb)); });
+  EXPECT_CALL(context, onAsyncHostSelection(_, _)).Times(0);
   lb_instance.reset();
-  // Cancelling and destroying after the load balancer is gone must not touch freed memory.
-  response.cancelable->cancel();
+  ASSERT_EQ(posted.size(), 1);
+  // Destroying after the load balancer is gone must not touch freed memory.
   response.cancelable.reset();
+  posted[0]();
 }
 
 // Destroying the load balancer fails each selection still in flight with no host on its thread, so
@@ -4743,7 +4749,7 @@ TEST_F(DynamicModuleClusterTest, LoadBalancerDestroyFailsInFlightSelections) {
   EXPECT_CALL(in_flight, onAsyncHostSelection(_, _))
       .WillOnce([&](Upstream::HostConstSharedPtr&& host, std::string&& details) {
         EXPECT_EQ(host, nullptr);
-        EXPECT_EQ(details, "cluster_lb_destroyed");
+        EXPECT_EQ(details, "load_balancer_destroyed");
         in_flight_response.cancelable.reset();
       });
   EXPECT_CALL(cancelled, onAsyncHostSelection(_, _)).Times(0);

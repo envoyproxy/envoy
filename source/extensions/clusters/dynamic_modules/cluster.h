@@ -516,13 +516,14 @@ public:
     }
     absl::MutexLock lock(&dispatcher_mutex_);
     for (auto& [context, cancelled] : in_flight) {
+      // Posted rather than called inline, so the router never runs inside load balancer teardown.
       dispatcher_->post([context, cancelled = std::move(cancelled)]() {
         // A selection the router cancelled or the module completed first is not touched.
         if (cancelled->exchange(true, std::memory_order_acq_rel)) {
           return;
         }
         static_cast<Upstream::LoadBalancerContext*>(context)->onAsyncHostSelection(
-            nullptr, "cluster_lb_destroyed");
+            nullptr, "load_balancer_destroyed");
       });
     }
     dispatcher_ = nullptr;
