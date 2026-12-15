@@ -13,7 +13,6 @@
 #include "source/common/common/assert.h"
 #include "source/common/common/logger.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
-#include "source/extensions/dynamic_modules/config_new_rejection.h"
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/synchronization/mutex.h"
@@ -136,15 +135,6 @@ bool envoy_dynamic_module_callback_is_validation_mode() {
     return false;
   }
   return context->options().mode() == Server::Mode::Validate;
-}
-
-bool envoy_dynamic_module_callback_http_filter_config_new_set_rejection_message(
-    envoy_dynamic_module_type_module_buffer rejection_message) {
-  if (rejection_message.ptr == nullptr && rejection_message.length != 0) {
-    return false;
-  }
-  return Envoy::Extensions::DynamicModules::ConfigNewRejectionScope::setMessage(
-      absl::string_view(rejection_message.ptr, rejection_message.length));
 }
 
 // ---------------------- Runtime callbacks --------------------------------
@@ -3862,6 +3852,10 @@ WEAK_STUB(envoy_dynamic_module_type_load_shed_point_envoy_ptr,
 
 WEAK_STUB(bool, envoy_dynamic_module_callback_http_filter_config_disable_hooks, false,
           envoy_dynamic_module_type_http_filter_config_envoy_ptr, uint64_t)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_http_filter_config_set_rejection_message, false,
+          envoy_dynamic_module_type_http_filter_config_envoy_ptr,
+          envoy_dynamic_module_type_module_buffer)
 
 WEAK_STUB_VOID(envoy_dynamic_module_callback_listener_filter_set_detected_transport_protocol,
                envoy_dynamic_module_type_listener_filter_envoy_ptr,

@@ -56,16 +56,6 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
-    name = "config_new_rejection_lib",
-    srcs = ["config_new_rejection.cc"],
-    hdrs = ["config_new_rejection.h"],
-    deps = [
-        "//source/common/protobuf:utility_lib",
-        "@abseil-cpp//absl/strings",
-    ],
-)
-
-envoy_cc_library(
     name = "metric_registry",
     hdrs = ["metric_registry.h"],
     deps = [
@@ -117,7 +107,6 @@ envoy_cc_library(
     name = "abi_impl",
     srcs = ["abi_impl.cc"],
     deps = [
-        ":config_new_rejection_lib",
         ":dynamic_modules_lib",
         "//envoy/runtime:runtime_interface",
         "//envoy/server:factory_context_interface",

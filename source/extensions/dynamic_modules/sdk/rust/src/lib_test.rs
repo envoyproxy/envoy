@@ -189,30 +189,6 @@ fn test_runtime_string_callback() {
   assert_eq!(get_runtime_string("missing.key"), None);
 }
 
-// Records the message the SDK wrapper passes across the ABI boundary.
-static MOCK_CONFIG_NEW_REJECTION_MESSAGE: std::sync::Mutex<Option<String>> =
-  std::sync::Mutex::new(None);
-
-#[no_mangle]
-pub extern "C" fn envoy_dynamic_module_callback_http_filter_config_new_set_rejection_message(
-  rejection_message: abi::envoy_dynamic_module_type_module_buffer,
-) -> bool {
-  *MOCK_CONFIG_NEW_REJECTION_MESSAGE.lock().unwrap() =
-    Some(module_buffer_to_string(rejection_message));
-  true
-}
-
-#[test]
-fn test_set_http_filter_config_new_rejection_message() {
-  assert!(set_http_filter_config_new_rejection_message(
-    "line 3: unknown operator"
-  ));
-  assert_eq!(
-    MOCK_CONFIG_NEW_REJECTION_MESSAGE.lock().unwrap().as_deref(),
-    Some("line 3: unknown operator")
-  );
-}
-
 #[test]
 fn test_runtime_callbacks() {
   *MOCK_RUNTIME_BOOLS.lock().unwrap() = Some(std::collections::HashMap::from([
@@ -17647,6 +17623,25 @@ pub extern "C" fn envoy_dynamic_module_callback_http_filter_config_disable_hooks
   hooks != u64::MAX
 }
 
+// The calls the HTTP filter config set rejection message stub received.
+static HTTP_FILTER_CONFIG_SET_REJECTION_MESSAGE_CALLS: std::sync::Mutex<Vec<(usize, String)>> =
+  std::sync::Mutex::new(Vec::new());
+
+// Accepts any message but one, so the test sees both results pass through.
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_http_filter_config_set_rejection_message(
+  filter_config_envoy_ptr: abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr,
+  rejection_message: abi::envoy_dynamic_module_type_module_buffer,
+) -> bool {
+  let message = module_buffer_to_string(rejection_message);
+  let recorded = message != "late";
+  HTTP_FILTER_CONFIG_SET_REJECTION_MESSAGE_CALLS
+    .lock()
+    .unwrap()
+    .push((filter_config_envoy_ptr as usize, message));
+  recorded
+}
+
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
   filter_config_envoy_ptr: abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr,
@@ -17710,6 +17705,24 @@ fn test_http_filter_config_disable_hooks() {
   assert_eq!(
     *HTTP_FILTER_CONFIG_DISABLE_HOOKS_CALLS.lock().unwrap(),
     vec![(0x5eed, 0x3f), (0x5eed, u64::MAX)]
+  );
+}
+
+// The SDK passes the message and the result through as they are.
+#[test]
+fn test_http_filter_config_set_rejection_message() {
+  let raw_ptr = 0x5eed as abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr;
+  let mut config = EnvoyHttpFilterConfigImpl { raw_ptr };
+  assert!(config.set_rejection_message("invalid directive at line 3"));
+  assert!(!config.set_rejection_message("late"));
+  assert_eq!(
+    *HTTP_FILTER_CONFIG_SET_REJECTION_MESSAGE_CALLS
+      .lock()
+      .unwrap(),
+    vec![
+      (0x5eed, "invalid directive at line 3".to_string()),
+      (0x5eed, "late".to_string()),
+    ]
   );
 }
 

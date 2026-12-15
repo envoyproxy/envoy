@@ -2,7 +2,6 @@ load(
     "//bazel:envoy_build_system.bzl",
     "envoy_cc_benchmark_dyn_module_binary",
     "envoy_package",
-    "envoy_select_admin_functionality",
 )
 load(
     "//test/extensions:extensions_build_system.bzl",
@@ -55,12 +54,11 @@ envoy_extension_cc_test(
     ],
 )
 
-envoy_extension_cc_dyn_module_test(
+envoy_extension_cc_test(
     name = "factory_test",
     srcs = ["factory_test.cc"],
     data = [
         "//test/extensions/dynamic_modules/test_data/c:http_filter_config_new_fail",
-        "//test/extensions/dynamic_modules/test_data/c:http_filter_config_new_fail_with_reason",
         "//test/extensions/dynamic_modules/test_data/c:http_filter_per_route_config_new_fail",
         "//test/extensions/dynamic_modules/test_data/c:no_http_config_destroy",
         "//test/extensions/dynamic_modules/test_data/c:no_http_config_new",
@@ -101,7 +99,6 @@ envoy_extension_cc_dyn_module_test(
     srcs = ["filter_test.cc"],
     data = [
         "//test/extensions/dynamic_modules/test_data/c:http_disabled_hooks",
-        "//test/extensions/dynamic_modules/test_data/c:http_filter_config_new_fail_with_reason",
         "//test/extensions/dynamic_modules/test_data/c:no_op",
         "//test/extensions/dynamic_modules/test_data/c:no_op_no_optional_abi",
         "//test/extensions/dynamic_modules/test_data/go:http",
@@ -192,29 +189,6 @@ envoy_extension_cc_test(
         "//test/test_common:utility_lib",
         "@abseil-cpp//absl/synchronization",
         "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",
-    ],
-)
-
-envoy_extension_cc_dyn_module_test(
-    name = "config_rejection_integration_test",
-    size = "large",
-    srcs = envoy_select_admin_functionality(["config_rejection_integration_test.cc"]),
-    data = [
-        "//test/extensions/dynamic_modules/test_data/c:http_filter_config_new_fail_with_reason",
-    ],
-    extension_names = ["envoy.filters.http.dynamic_modules"],
-    deps = [
-        "//source/extensions/dynamic_modules:abi_impl",
-        "//source/extensions/filters/http/dynamic_modules:abi_impl",
-        "//source/extensions/filters/http/dynamic_modules:factory_registration",
-        "//test/integration:ads_integration_lib",
-        "//test/test_common:environment_lib",
-        "//test/test_common:resources_lib",
-        "//test/test_common:utility_lib",
-        "@envoy_api//envoy/admin/v3:pkg_cc_proto",
-        "@envoy_api//envoy/config/listener/v3:pkg_cc_proto",
-        "@envoy_api//envoy/extensions/filters/http/dynamic_modules/v3:pkg_cc_proto",
-        "@envoy_api//envoy/extensions/filters/network/http_connection_manager/v3:pkg_cc_proto",
     ],
 )
 

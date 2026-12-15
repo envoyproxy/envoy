@@ -98,9 +98,18 @@ fn new_http_filter_config_fn<EC: EnvoyHttpFilterConfig, EHF: EnvoyHttpFilter>(
     "filter_state_callbacks" => Some(Box::new(FilterStateCallbacksFilterConfig {})),
     "body_callbacks" => Some(Box::new(BodyCallbacksFilterConfig {})),
     "response_flags_callbacks" => Some(Box::new(ResponseFlagsCallbacksFilterConfig {})),
-    "config_init_failure" => {
-      set_http_filter_config_new_rejection_message("config init failure");
+    "config_init_failure" => None,
+    "config_rejection_message" => {
+      envoy_filter_config.set_rejection_message("rejected by the module");
       None
+    },
+    "config_empty_rejection_message" => {
+      envoy_filter_config.set_rejection_message("");
+      None
+    },
+    "config_rejection_message_accepted" => {
+      envoy_filter_config.set_rejection_message("not used");
+      Some(Box::new(HeaderCallbacksFilterConfig {}))
     },
     _ => panic!("Unknown filter name: {name}"),
   }
