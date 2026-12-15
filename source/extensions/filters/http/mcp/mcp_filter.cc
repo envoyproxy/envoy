@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -37,6 +38,7 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
@@ -623,7 +625,7 @@ Http::FilterDataStatus McpFilter::decodeData(Buffer::Instance& data, bool end_st
           return Http::FilterDataStatus::StopIterationNoBuffer;
         } else {
           passthrough_reason_ = Filters::Common::Mcp::Status::NotJsonRpc;
-          return completeParsing(data);
+          return completeParsing(data, end_stream);
         }
       }
 
@@ -636,7 +638,7 @@ Http::FilterDataStatus McpFilter::decodeData(Buffer::Instance& data, bool end_st
         // partial-parse error is expected and intentionally ignored.
         const absl::Status finalize_status = parser_->finishParse();
         ENVOY_LOG(trace, "mcp early termination finalize status: {}", finalize_status.message());
-        return completeParsing(data);
+        return completeParsing(data, end_stream);
       }
     }
 
@@ -666,7 +668,7 @@ Http::FilterDataStatus McpFilter::decodeData(Buffer::Instance& data, bool end_st
         return Http::FilterDataStatus::StopIterationNoBuffer;
       }
       passthrough_reason_ = Filters::Common::Mcp::Status::NotJsonRpc;
-      return completeParsing(data);
+      return completeParsing(data, end_stream);
     }
     if (!final_status.ok() || truncated_by_limit) {
       if (!shouldRejectRequest()) {
@@ -677,7 +679,7 @@ Http::FilterDataStatus McpFilter::decodeData(Buffer::Instance& data, bool end_st
           ENVOY_LOG(debug, "parse error in PASS_THROUGH mode; proceeding");
           passthrough_reason_ = Filters::Common::Mcp::Status::ParseError;
         }
-        return completeParsing(data);
+        return completeParsing(data, end_stream);
       }
       Filters::Common::Mcp::Status status = Filters::Common::Mcp::Status::ParseError;
       if (truncated_by_limit) {
@@ -687,7 +689,7 @@ Http::FilterDataStatus McpFilter::decodeData(Buffer::Instance& data, bool end_st
       sendErrorReply("reached end_stream or configured body size, don't get enough data.", status);
       return Http::FilterDataStatus::StopIterationNoBuffer;
     }
-    return completeParsing(data);
+    return completeParsing(data, end_stream);
   }
 
   return Http::FilterDataStatus::StopIterationAndWatermark;
@@ -893,7 +895,7 @@ McpFilter::ProtocolVersionValidationResult McpFilter::validateProtocolVersion() 
   return ProtocolVersionValidationResult::Ok;
 }
 
-Http::FilterDataStatus McpFilter::completeParsing(Buffer::Instance& data) {
+Http::FilterDataStatus McpFilter::completeParsing(Buffer::Instance& data, bool end_stream) {
   parsing_complete_ = true;
   is_mcp_request_ = parser_->isValidMcpRequest();
 
@@ -999,7 +1001,7 @@ Http::FilterDataStatus McpFilter::completeParsing(Buffer::Instance& data) {
       const auto& meta_fields = meta_value->struct_value().fields();
       if (config_->propagateTraceContext().has_value()) {
         injectTraceContextIntoHeaders(meta_fields, *headers);
-        maybeReparentActiveSpan(meta_fields, *headers, data);
+        maybeReparentActiveSpan(meta_fields, *headers, data, end_stream);
       }
 
       if (config_->propagateBaggage().has_value()) {
@@ -1111,7 +1113,7 @@ void McpFilter::setDynamicMetadataStatus(Protobuf::Struct metadata) {
 // traceparent. We must rewrite the body so any upstream spans are descendants of the active span.
 void McpFilter::maybeReparentActiveSpan(
     const Protobuf::Map<std::string, Protobuf::Value>& meta_fields, Http::RequestHeaderMap& headers,
-    Buffer::Instance& data) {
+    Buffer::Instance& data, bool end_stream) {
   bool update_parent = false;
   bool rewrite_body_and_headers = false;
 
@@ -1159,12 +1161,36 @@ void McpFilter::maybeReparentActiveSpan(
       [&decoding_buffer](Buffer::Instance& b) { decoding_buffer = &b; });
   ASSERT(decoding_buffer != nullptr);
 
+  const uint64_t original_length = decoding_buffer->length();
   if (absl::Status status = JsonPathParser::rewriteTraceContext(*decoding_buffer, new_parent_id,
                                                                 active_span.getTracestate());
       !status.ok()) {
     ENVOY_LOG_EVERY_POW_2(warn, "MCP filter failed to rewrite traceparent: {}", status.ToString());
-  } else {
+    return;
+  } else if (end_stream) {
     headers.setContentLength(decoding_buffer->length());
+  } else if (headers.ContentLength() != nullptr) {
+    const uint64_t rewritten_length{decoding_buffer->length()};
+    if (rewritten_length != original_length) {
+      uint64_t content_length = 0;
+      if (!absl::SimpleAtoi(headers.getContentLengthValue(), &content_length)) {
+        headers.removeContentLength();
+      } else if (rewritten_length > original_length) {
+        const uint64_t increase = rewritten_length - original_length;
+        if (content_length <= std::numeric_limits<uint64_t>::max() - increase) {
+          headers.setContentLength(content_length + increase);
+        } else {
+          headers.removeContentLength();
+        }
+      } else {
+        const uint64_t decrease = original_length - rewritten_length;
+        if (content_length >= decrease) {
+          headers.setContentLength(content_length - decrease);
+        } else {
+          headers.removeContentLength();
+        }
+      }
+    }
   }
 }
 

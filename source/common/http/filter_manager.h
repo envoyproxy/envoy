@@ -28,6 +28,7 @@
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/stream_info/stream_info_impl.h"
 
+#include "absl/base/attributes.h"
 #include "absl/container/inlined_vector.h"
 
 namespace Envoy {
@@ -819,6 +820,8 @@ public:
             [this]() -> void { responseDataDrained(); }),
         forward_held_trailers_(Runtime::runtimeFeatureEnabled(
             "envoy.reloadable_features.filter_manager_forward_held_trailers")),
+        grpc_local_reply_requires_post_(Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.grpc_local_reply_requires_post")),
         buffer_limit_(buffer_limit) {}
 
   ~FilterManager() override {
@@ -975,12 +978,16 @@ public:
   uint32_t upstreamHighWatermarkCount() const { return upstream_watermark_callbacks_.depth(); }
 
   void requestHeadersInitialized() {
-    if (Http::Headers::get().MethodValues.Head ==
-        filter_manager_callbacks_.requestHeaders()->getMethodValue()) {
+    const RequestHeaderMap& headers = filter_manager_callbacks_.requestHeaders().ref();
+    if (Http::Headers::get().MethodValues.Head == headers.getMethodValue()) {
       state_.is_head_request_ = true;
     }
-    state_.is_grpc_request_ =
-        Grpc::Common::isGrpcRequestHeaders(filter_manager_callbacks_.requestHeaders().ref());
+    // Only a POST request can be a gRPC request. A GET or HEAD request that carries a gRPC
+    // content type gets an ordinary HTTP local reply instead of a trailers-only 200 that an HTTP
+    // cache could store (https://github.com/envoyproxy/envoy/issues/48070).
+    state_.is_grpc_request_ = grpc_local_reply_requires_post_
+                                  ? Grpc::Common::isGrpcPostRequestHeaders(headers)
+                                  : Grpc::Common::isGrpcRequestHeaders(headers);
   }
 
   /**
@@ -1222,33 +1229,39 @@ protected:
 
 private:
   friend class DownstreamFilterManager;
+  friend class FilterManagerTestPeer;
   class FilterChainFactoryCallbacksImpl : public Http::FilterChainFactoryCallbacks {
   public:
     FilterChainFactoryCallbacksImpl(FilterManager& manager)
         : manager_(manager), route_(manager_.streamInfo().route()) {}
 
     void addStreamDecoderFilter(Http::StreamDecoderFilterSharedPtr filter) override {
-      manager_.filters_.push_back(filter.get());
+      appendFilter(manager_.filters_, filter.get());
 
-      manager_.decoder_filters_.entries_.emplace_back(std::make_unique<ActiveStreamDecoderFilter>(
-          manager_, std::move(filter), filter_config_name_));
+      appendFilter(manager_.decoder_filters_.entries_,
+                   std::make_unique<ActiveStreamDecoderFilter>(manager_, std::move(filter),
+                                                               filter_config_name_));
     }
 
     void addStreamEncoderFilter(Http::StreamEncoderFilterSharedPtr filter) override {
-      manager_.filters_.push_back(filter.get());
+      appendFilter(manager_.filters_, filter.get());
 
-      manager_.encoder_filters_.entries_.emplace_back(std::make_unique<ActiveStreamEncoderFilter>(
-          manager_, std::move(filter), filter_config_name_));
+      appendFilter(manager_.encoder_filters_.entries_,
+                   std::make_unique<ActiveStreamEncoderFilter>(manager_, std::move(filter),
+                                                               filter_config_name_));
     }
 
     void addStreamFilter(Http::StreamFilterSharedPtr filter) override {
-      manager_.filters_.push_back(filter.get());
+      appendFilter(manager_.filters_, filter.get());
 
-      manager_.decoder_filters_.entries_.emplace_back(
-          std::make_unique<ActiveStreamDecoderFilter>(manager_, filter, filter_config_name_));
-      manager_.encoder_filters_.entries_.emplace_back(std::make_unique<ActiveStreamEncoderFilter>(
-          manager_, std::move(filter), filter_config_name_));
+      appendFilter(manager_.decoder_filters_.entries_, std::make_unique<ActiveStreamDecoderFilter>(
+                                                           manager_, filter, filter_config_name_));
+      appendFilter(manager_.encoder_filters_.entries_,
+                   std::make_unique<ActiveStreamEncoderFilter>(manager_, std::move(filter),
+                                                               filter_config_name_));
     }
+
+    void reserveFilters(uint32_t filter_count) override { filter_count_hint_ = filter_count; }
 
     void addAccessLogHandler(AccessLog::InstanceSharedPtr handler) override {
       manager_.access_log_handlers_.push_back(std::move(handler));
@@ -1273,11 +1286,26 @@ private:
     }
 
   private:
+    // Reserves the hinted count when a vector takes its first filter, so a chain never allocates a
+    // vector it leaves empty, such as the encoder vector of a router-only chain. A vector that
+    // takes fewer filters than the hint keeps the unused slots for the stream's life. A
+    // decoder-heavy chain's encoder vector does, and so does every vector when a route disables
+    // most factories. Clang emits this template out of line otherwise, so it is forced inline, and
+    // the hint costs one capacity compare per vector append.
+    template <class T, class U>
+    ABSL_ATTRIBUTE_ALWAYS_INLINE void appendFilter(std::vector<T>& filters, U&& filter) {
+      if (filters.capacity() == 0) {
+        filters.reserve(filter_count_hint_);
+      }
+      filters.emplace_back(std::forward<U>(filter));
+    }
+
     FilterManager& manager_;
     absl::string_view filter_config_name_;
     // Reference here is safe because the callbacks are only used during filter chain creation,
     // at which point the route cannot change.
     OptRef<const Router::Route> route_;
+    uint32_t filter_count_hint_{0};
   };
 
   // Indicates which filter to start the iteration with.
@@ -1374,6 +1402,9 @@ private:
 
   bool isTerminalDecoderFilter(const ActiveStreamDecoderFilter& filter) const;
 
+  // Executes any prepared local reply and disarms the request timeout on an aborted decode path.
+  void finishAbortedDecode(bool end_stream);
+
   /**
    * Called before local reply is made by the filter manager.
    * @param data the data associated with the local reply.
@@ -1437,6 +1468,9 @@ private:
   // Runtime flag latched when the filter manager is created, so the trailers handling stays
   // consistent for the lifetime of the stream.
   const bool forward_held_trailers_;
+  // Runtime flag latched when the filter manager is created: whether a request must use the POST
+  // method to be treated as gRPC when formatting local replies.
+  const bool grpc_local_reply_requires_post_;
 
   StreamDecoderFilters decoder_filters_;
   StreamEncoderFilters encoder_filters_;
@@ -1637,10 +1671,15 @@ private:
     // 2. The filter manager is in [En|De]codeHeaders and is processing a
     //    header-only request or response.
     static constexpr uint32_t EndOfStream = 0x200;
+    static constexpr uint32_t DecodeComplete = 0x400;
+    static constexpr uint32_t EncodeComplete = 0x800;
 
     // Masks for filter call state.
-    static constexpr uint32_t IsDecodingMask = DecodeHeaders | DecodeData | DecodeMetadata | DecodeTrailers;
-    static constexpr uint32_t IsEncodingMask = EncodeHeaders | Encode1xxHeaders | EncodeData | EncodeMetadata | EncodeTrailers;
+    static constexpr uint32_t IsDecodingMask =
+        DecodeHeaders | DecodeData | DecodeMetadata | DecodeTrailers | DecodeComplete;
+    static constexpr uint32_t IsEncodingMask =
+        EncodeHeaders | Encode1xxHeaders | EncodeData | EncodeMetadata | EncodeTrailers |
+        EncodeComplete;
   };
   // clang-format on
 

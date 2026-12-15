@@ -42,6 +42,7 @@ struct Http1ResponseCodeDetailValues {
   const absl::string_view HeadersTooLarge = "http1.headers_too_large";
   const absl::string_view HttpCodecError = "http1.codec_error";
   const absl::string_view InvalidCharacters = "http1.invalid_characters";
+  const absl::string_view ObsoleteLineFolding = "http1.obsolete_line_folding";
   const absl::string_view ConnectionHeaderSanitization = "http1.connection_header_rejected";
   const absl::string_view InvalidUrl = "http1.invalid_url";
   const absl::string_view InvalidTransferEncoding = "http1.invalid_transfer_encoding";
@@ -546,7 +547,8 @@ ConnectionImpl::ConnectionImpl(Network::Connection& connection, CodecStats& stat
       encode_only_header_key_formatter_(encodeOnlyFormatterFromSettings(settings)),
       max_headers_kb_(max_headers_kb), max_headers_count_(max_headers_count) {
   parser_ = std::make_unique<BalsaParser>(type, this, max_headers_kb_ * 1024, enableTrailers(),
-                                          codec_settings_.allow_custom_methods_);
+                                          codec_settings_.allow_custom_methods_,
+                                          codec_settings_.reject_obsolete_line_folding_);
 }
 
 Status ConnectionImpl::completeCurrentHeader() {
@@ -727,6 +729,8 @@ Envoy::StatusOr<size_t> ConnectionImpl::dispatchSlice(const char* slice, size_t 
       error = Http1ResponseCodeDetails::get().HeadersTooLarge;
     } else if (parser_->errorMessage() == "header value contains invalid chars") {
       error = Http1ResponseCodeDetails::get().InvalidCharacters;
+    } else if (parser_->errorMessage() == "obsolete line folding") {
+      error = Http1ResponseCodeDetails::get().ObsoleteLineFolding;
     }
 
     RETURN_IF_ERROR(sendProtocolError(error));
