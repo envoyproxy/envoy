@@ -194,6 +194,14 @@ ContextConfigImpl::ContextConfigImpl(
       factory_context_(factory_context), tls_keylog_path_(config.key_log().path()),
       compliance_policy_(Utility::compliancePolicyFromProto(config.tls_params())) {
   SET_AND_RETURN_IF_NOT_OK(creation_status, creation_status);
+  if (config.has_close_notify_drain_timeout() && close_notify_drain_timeout_.count() == 0 &&
+      (config.close_notify_drain_timeout().seconds() != 0 ||
+       config.close_notify_drain_timeout().nanos() != 0)) {
+    SET_AND_RETURN_IF_NOT_OK(
+        absl::InvalidArgumentError("close_notify_drain_timeout must be at least 1 millisecond; "
+                                   "smaller values are not supported (unset or 0 disables it)"),
+        creation_status);
+  }
   auto list_or_error = Network::Address::IpList::create(config.key_log().local_address_range());
   SET_AND_RETURN_IF_NOT_OK(list_or_error.status(), creation_status);
   tls_keylog_local_ = std::move(list_or_error.value());

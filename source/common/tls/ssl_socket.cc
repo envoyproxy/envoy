@@ -173,6 +173,12 @@ Network::IoResult SslSocket::doRead(Buffer::Instance& read_buffer) {
 
   ENVOY_CONN_LOG(trace, "ssl read {} bytes", callbacks_->connection(), bytes_read);
 
+  if (end_stream) {
+    // The peer answered the close_notify (or closed the socket), so the drain watchdog has
+    // nothing left to guard.
+    close_notify_drain_timer_.reset();
+  }
+
   return {action, bytes_read, end_stream, detected_io_error_};
 }
 
@@ -474,6 +480,9 @@ void SslSocket::closeSocket(Network::ConnectionEvent, bool abort_reset) {
     // outstanding alerts
     shutdownBasic();
   }
+  // The shutdown attempt above may have armed the drain watchdog; the connection is already
+  // tearing down, so it must not fire later against a closed connection.
+  close_notify_drain_timer_.reset();
 }
 
 std::string SslSocket::protocol() const { return ssl()->alpn(); }

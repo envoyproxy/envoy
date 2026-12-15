@@ -376,10 +376,11 @@ message CommonTlsContext {
   google.protobuf.UInt32Value max_send_fragment = 17
       [(validate.rules).uint32 = {lte: 16384 gte: 512}];
 
-  // Maximum time to wait for the peer close_notify (or FIN) after a close_notify has been sent
-  // on this connection. If the peer does not respond within this duration, the connection is
+  // Maximum time to wait for the peer ``close_notify`` (or FIN) after a ``close_notify`` has been
+  // sent on this connection. If the peer does not respond within this duration, the connection is
   // force-closed. Bounds how long a TLS half-close can linger when the peer never completes the
-  // shutdown handshake (e.g. TLS 1.3 one-way close_notify semantics). If unset, the connection
-  // waits indefinitely (previous behavior).
+  // shutdown handshake (e.g. TLS 1.3 one-way ``close_notify`` semantics). If unset or zero, the
+  // connection waits indefinitely (previous behavior). Values below 1 millisecond are rejected
+  // at config load.
   google.protobuf.Duration close_notify_drain_timeout = 18;
 }

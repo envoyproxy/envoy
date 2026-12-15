@@ -74,6 +74,7 @@ envoy_cc_library(
         ":io_handle_bio_lib",
         ":ssl_handshaker_lib",
         ":utility_lib",
+        "//envoy/event:timer_interface",
         "//envoy/network:connection_interface",
         "//envoy/network:transport_socket_interface",
         "//envoy/ssl:handshaker_interface",
