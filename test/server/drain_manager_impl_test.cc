@@ -107,8 +107,11 @@ TEST_F(DrainManagerImplTest, TerminatesDrainedParentEarly) {
       .WillOnce(Return(true));
   status_timer->invokeCallback();
 
-  EXPECT_CALL(server_, flushStats());
-  EXPECT_CALL(server_.hot_restart_, sendParentTerminateRequest());
+  {
+    InSequence s;
+    EXPECT_CALL(server_.hot_restart_, mergeParentStatsIfAny(_));
+    EXPECT_CALL(server_.hot_restart_, sendParentTerminateRequest());
+  }
   EXPECT_CALL(*shutdown_timer, disableTimer());
   status_timer->invokeCallback();
 }

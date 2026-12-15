@@ -670,7 +670,6 @@ TEST_F(HotRestartingParentReadinessTest, WaitsForUdpHandoffAndWorkerStops) {
         workers_stopped = std::move(completion);
       });
   EXPECT_FALSE(drainStatus(true).ready_to_terminate());
-  EXPECT_FALSE(drainStatus(true).ready_to_terminate());
   EXPECT_CALL(*static_cast<Network::MockListenSocketFactory*>(listener_.socket_factories_[0].get()),
               closeAllSockets());
   workers_stopped();
