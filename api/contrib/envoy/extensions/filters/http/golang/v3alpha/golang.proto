@@ -99,7 +99,8 @@ message Config {
   //
   // With ``CONTINUE``, the request or response goes on as the plugin left it, so header and body
   // changes made before the panic are kept. The ``panic_continued`` counter is incremented next to
-  // ``panic_error``. A panic in a goroutine that does not recover it still crashes the process.
+  // ``panic_error``. A panic outside the plugin's callbacks that the plugin does not recover still
+  // crashes the process.
   PanicPolicy panic_policy = 7 [(validate.rules).enum = {defined_only: true}];
 }
 

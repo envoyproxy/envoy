@@ -828,8 +828,18 @@ typed_config:
     ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
     ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
     ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
-    // Give the plugin's goroutine time to hit CAPINotInGo before DecodeData is due.
-    timeSystem().realSleepDoNotUseWithoutScrutiny(std::chrono::milliseconds(500));
+    // A second request releases the plugin's goroutine and returns once the goroutine recovered
+    // its CAPINotInGo panic, so the panic is recorded before DecodeData is due.
+    IntegrationCodecClientPtr release_client =
+        makeHttpConnection(makeClientConnection(lookupPort("http")));
+    auto release_response = release_client->makeHeaderOnlyRequest(
+        Http::TestRequestHeaderMapImpl{{":method", "GET"},
+                                       {":path", "/test?panic=not-in-go-release"},
+                                       {":scheme", "http"},
+                                       {":authority", "test.com"}});
+    ASSERT_TRUE(release_response->waitForEndStream());
+    EXPECT_EQ("200", release_response->headers().getStatusValue());
+    release_client->close();
     codec_client_->sendData(request_encoder, "hello", true);
 
     ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
@@ -2045,6 +2055,12 @@ constexpr absl::string_view RewrittenRequestBody = "prepend_HELLO_append";
 
 TEST_P(GolangIntegrationTest, PanicContinue_DecodeHeader) {
   testPanicContinue("/test?panic=decode-header", "hello", "bye");
+}
+
+// The plugin continues the callback whose panic was already continued. That second completion is
+// dropped.
+TEST_P(GolangIntegrationTest, PanicContinue_DecodeHeader_ThenContinue) {
+  testPanicContinue("/test?panic=decode-header-then-continue", "hello", "bye");
 }
 
 TEST_P(GolangIntegrationTest, PanicContinue_DecodeHeader_Async) {

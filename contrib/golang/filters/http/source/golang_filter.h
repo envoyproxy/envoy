@@ -430,9 +430,9 @@ private:
   Event::Dispatcher* dispatcher_{nullptr};
   std::thread::id worker_thread_id_;
 
-  // Set on the worker thread once a plugin panic was continued (panic_policy CONTINUE). From then
-  // on the plugin is not called again for this stream, except to destroy it.
-  bool bypass_go_{false};
+  // Set once a plugin panic is continued (panic_policy CONTINUE), possibly from a Go thread. From
+  // then on the plugin is not called again for this stream, except to destroy it.
+  std::atomic<bool> bypass_go_{false};
 
   // mutex_ has three distinct roles:
   //

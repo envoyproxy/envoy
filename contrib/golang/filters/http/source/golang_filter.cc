@@ -533,8 +533,8 @@ Filter::sendLocalReply(ProcessorState& state, Http::Code response_code, std::str
 CAPIStatus Filter::sendPanicReply(ProcessorState& state, absl::string_view details) {
   config_->stats().panic_error_.inc();
   if (config_->continueOnPanic()) {
-    config_->stats().panic_continued_.inc();
-    // A plugin that panics on every request would flood the log, since the stream goes on.
+    // A plugin that panics on every request no longer ends them, so this summary is sampled. The
+    // Go shim still logs each panic with its stack trace.
     ENVOY_LOG_EVERY_POW_2(error, "[go_plugin_http][{}] {}", config_->pluginName(),
                           absl::StrCat("filter paniced, continuing with error details: ", details));
     return continueAfterPanic(state);
@@ -567,6 +567,11 @@ CAPIStatus Filter::continueStatus(ProcessorState& state, GolangStatus status) {
   auto weak_ptr = weak_from_this();
   postToWorker([this, &state, weak_ptr, status] {
     if (auto self = weak_ptr.lock(); self != nullptr && !hasDestroyed()) {
+      // A continued panic may already have finished the callback that this Continue was for.
+      if (bypass_go_ && !state.isProcessingInGo()) {
+        ENVOY_LOG(debug, "golang filter ignores a continue after a continued panic");
+        return;
+      }
       continueStatusInternal(state, status);
     } else {
       ENVOY_LOG(debug, "golang filter has gone or destroyed in continueStatus event");
@@ -588,6 +593,10 @@ CAPIStatus Filter::continueAfterPanic(ProcessorState& state) {
     return CAPIStatus::CAPINotInGo;
   }
 
+  // Set before the post, so that a callback the worker runs in the meantime, such as an early
+  // response in the other direction, does not call Go either.
+  bypass_go_ = true;
+
   auto weak_ptr = weak_from_this();
   postToWorker([this, &state, weak_ptr] {
     auto self = weak_ptr.lock();
@@ -595,12 +604,11 @@ CAPIStatus Filter::continueAfterPanic(ProcessorState& state) {
       ENVOY_LOG(debug, "golang filter has gone or destroyed in continueAfterPanic event");
       return;
     }
-    // Set on the worker thread, since the panic may be reported from a goroutine.
-    bypass_go_ = true;
     // The plugin may have continued or sent a local reply itself before it panicked.
     if (!state.isProcessingInGo()) {
       return;
     }
+    config_->stats().panic_continued_.inc();
     continueStatusInternal(state, GolangStatus::Continue);
     if (hasDestroyed()) {
       return;
