@@ -75,6 +75,15 @@ void UpstreamFilterState::setData(absl::string_view data_name, std::shared_ptr<O
                                     StreamInfo::StreamSharingMayImpactPooling::None);
 }
 
+void UpstreamFilterState::clearData(absl::string_view data_name,
+                                    StreamInfo::FilterState::LifeSpan life_span) {
+  if (committed_ || life_span > StreamInfo::FilterState::LifeSpan::FilterChain) {
+    downstream_filter_state_->clearData(data_name, life_span);
+    return;
+  }
+  local_filter_chain_state_.clearData(data_name, life_span);
+}
+
 bool UpstreamFilterState::hasDataWithName(absl::string_view data_name) const {
   if (!committed_ && local_filter_chain_state_.hasLocalDataWithName(data_name)) {
     return true;
@@ -128,6 +137,15 @@ void UpstreamFilterState::setIndexedData(
     StreamInfo::FilterState::LifeSpan life_span,
     StreamInfo::StreamSharingMayImpactPooling /*stream_sharing*/) {
   setIndexedDataImpl(index, std::move(data), /*is_canonical=*/false, life_span);
+}
+
+void UpstreamFilterState::clearIndexedData(StreamInfo::FilterStateIndex index,
+                                           StreamInfo::FilterState::LifeSpan life_span) {
+  if (committed_ || life_span > StreamInfo::FilterState::LifeSpan::FilterChain) {
+    downstream_filter_state_->clearIndexedData(index, life_span);
+    return;
+  }
+  local_filter_chain_state_.clearIndexedData(index, life_span);
 }
 
 void UpstreamFilterState::setIndexedDataGeneric(

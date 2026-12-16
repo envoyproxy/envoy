@@ -247,6 +247,17 @@ struct ActiveTestRequest {
 TEST_F(Http1ConnPoolImplTest, Host) { EXPECT_EQ(cluster_.get(), &conn_pool_->host()->cluster()); }
 
 /**
+ * Verify that an HTTP/1 pool refuses to open an idle connection and creates none.
+ */
+TEST_F(Http1ConnPoolImplTest, OpenIdleConnectionNotSupported) {
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).Times(0);
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::NotSupported,
+            conn_pool_->openIdleConnection());
+  EXPECT_TRUE(conn_pool_->isIdle());
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 0 /*capacity*/);
+}
+
+/**
  * Verify that connections are drained when requested.
  */
 TEST_F(Http1ConnPoolImplTest, DrainConnections) {

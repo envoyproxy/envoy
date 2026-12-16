@@ -35,12 +35,13 @@ This provider should be configured with the type URL ``type.googleapis.com/envoy
 Configuration example
 ---------------------
 
-.. literalinclude:: _include/geoip-filter.yaml
-    :language: yaml
-    :lines: 27-44
-    :lineno-start: 27
-    :linenos:
-    :caption: :download:`geoip-filter.yaml <_include/geoip-filter.yaml>`
+.. yamlinclude:: _include/geoip-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.geoip]
+       typed_config
 
 Statistics
 -------------

@@ -20,6 +20,7 @@ package(default_visibility = [
     "//test/extensions/http/header_formatters/dynamic_modules:__pkg__",
     "//test/extensions/local_address_selectors/dynamic_modules:__pkg__",
     "//test/extensions/resource_monitors/dynamic_modules:__pkg__",
+    "//test/extensions/network/socket_interface/dynamic_modules:__pkg__",
     "//test/extensions/router/cluster_specifiers/dynamic_modules:__pkg__",
     "//test/extensions/router/route_specifiers/dynamic_modules:__pkg__",
     "//test/extensions/transport_sockets/dynamic_modules:__pkg__",
@@ -46,6 +47,8 @@ test_program(name = "abi_version_mismatch")
 test_program(name = "http")
 
 test_program(name = "http_integration_test")
+
+test_program(name = "http_disabled_hooks")
 
 test_program(name = "http_stream_callouts_test")
 
@@ -132,3 +135,9 @@ test_program(name = "tls_certificate_selector_integration_test")
 test_program(name = "resource_monitor_test")
 
 test_program(name = "memory_tracking_integration_test")
+
+# Its socket constants and sockaddr_in layout are Linux's.
+test_program(
+    name = "socket_interface_test",
+    target_compatible_with = ["@platforms//os:linux"],
+)

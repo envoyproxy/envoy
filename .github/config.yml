@@ -4,12 +4,12 @@ build-image:
   repo: docker.io/envoyproxy/envoy-build
   repo-gcr: gcr.io/envoy-ci/envoy-build
   # default ci caching (ci)
-  sha: f829ffef96a0581f2e28087dfb410e329633a04bfce8694f3b02eef846b00eac
-  sha-ci: f829ffef96a0581f2e28087dfb410e329633a04bfce8694f3b02eef846b00eac
-  sha-devtools: 4481bdf19efae2c0bfe78e697ff2ee94647466a719a971bd31d16cc78144e110
-  sha-docker: 44182686c29799856c32421a2310e8583b8ffb106fd32143538f4109a8f08e27
-  sha-worker: 7f5d034a792dd8a4af66c547f685a92d2c22cac3c8c0d55ec5b122a2afc96844
-  tag: v0.2.6
+  sha: fc8c92ac655f34f3f3ebf489eda3a66ccb3f67b66007d835782530c4fb3a0b83
+  sha-ci: fc8c92ac655f34f3f3ebf489eda3a66ccb3f67b66007d835782530c4fb3a0b83
+  sha-devtools: afd930a5a3dd5a600ccd114723d690a8d5ec4accb861bef1eae0d2fc2500a3c0
+  sha-docker: 079f671f8ce0fe32cc915971193dce38f5a4b12d3d89423fd04bb9e5f09f231d
+  sha-worker: cdc9388c68eb9d38360949a608a4d8e3baf4fa2e9ca2ab7cd2123aeb6127bfd2
+  tag: v0.2.8
 
 config:
   envoy:

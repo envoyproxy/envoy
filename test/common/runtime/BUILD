@@ -19,9 +19,13 @@ envoy_cc_test(
     srcs = ["breaking_changes_test.cc"],
     rbe_pool = "linux_x64_small",
     deps = [
+        "//envoy/runtime:extensible_runtime_interface",
         "//source/common/runtime:breaking_changes",
         "//source/common/runtime:runtime_features_lib",
+        "//source/common/singleton:threadsafe_singleton",
         "//source/common/stream_info:filter_state_lib",
+        "//test/mocks/runtime:runtime_mocks",
+        "//test/mocks/stream_info:stream_info_mocks",
         "@abseil-cpp//absl/flags:flag",
     ],
 )

@@ -105,8 +105,9 @@ InstanceBase::InstanceBase(Init::Manager& init_manager, const Options& options,
           process_context ? ProcessContextOptRef(std::ref(*process_context)) : std::nullopt,
           watermark_factory)),
       dispatcher_(api_->allocateDispatcher("main_thread")),
-      access_log_manager_(options.fileFlushIntervalMsec(), options.fileFlushMinSizeKB(), *api_,
-                          *dispatcher_, access_log_lock, store),
+      access_log_manager_(options.fileFlushIntervalMsec(), options.fileFlushMinSizeKB(),
+                          options.fileBufferMaxSizeKB(), *api_, *dispatcher_, access_log_lock,
+                          store),
       handler_(getHandler(*dispatcher_)), worker_factory_(thread_local_, *api_, hooks),
       mutex_tracer_(options.mutexTracingEnabled() ? &Envoy::MutexTracerImpl::getOrCreateTracer()
                                                   : nullptr),
@@ -718,8 +719,10 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
 
   OptRef<Server::ConfigTracker> config_tracker;
 #ifdef ENVOY_ADMIN_FUNCTIONALITY
-  auto admin_impl = std::make_shared<AdminImpl>(initial_config.admin().profilePath(), *this,
-                                                initial_config.admin().ignoreGlobalConnLimit());
+  const Configuration::Admin& admin_config = initial_config.admin();
+  auto admin_impl = std::make_shared<AdminImpl>(admin_config.profilePath(), *this,
+                                                admin_config.ignoreGlobalConnLimit(),
+                                                admin_config.perConnectionBufferLimitBytes());
 
   for (const auto& allowlisted_path : bootstrap_.admin().allow_paths()) {
     admin_impl->addAllowlistedPath(

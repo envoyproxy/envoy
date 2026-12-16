@@ -411,6 +411,35 @@ TEST_F(CompactProtocolTest, ReadFieldBegin) {
     EXPECT_EQ(field_id, 17);
     EXPECT_EQ(buffer.length(), 0);
   }
+
+  // Short-form field header reaching INT16_MAX succeeds, while overflowing INT16_MAX throws
+  {
+    Buffer::OwnedImpl buffer;
+    std::string name = "-";
+    FieldType field_type = FieldType::String;
+    int16_t field_id = 1;
+
+    buffer.writeByte(0x05);
+    addSeq(buffer, {0xFC, 0xFF, 0x03}); // zigzag(65532) = 32766
+    EXPECT_TRUE(proto.readFieldBegin(buffer, name, field_type, field_id));
+    EXPECT_EQ(field_id, 32766);
+    EXPECT_EQ(buffer.length(), 0);
+
+    buffer.writeByte(0x15); // delta = 1, I32 -> id = 32767 (INT16_MAX)
+    EXPECT_TRUE(proto.readFieldBegin(buffer, name, field_type, field_id));
+    EXPECT_EQ(field_id, 32767);
+    EXPECT_EQ(buffer.length(), 0);
+
+    name = "-";
+    field_type = FieldType::String;
+    buffer.writeByte(0x15); // delta = 1, I32 -> id = 32768 (overflows INT16_MAX)
+    EXPECT_THROW_WITH_MESSAGE(proto.readFieldBegin(buffer, name, field_type, field_id),
+                              EnvoyException, "invalid compact protocol field id 32768");
+    EXPECT_EQ(name, "-");
+    EXPECT_EQ(field_type, FieldType::String);
+    EXPECT_EQ(field_id, 32767);
+    EXPECT_EQ(buffer.length(), 1);
+  }
 }
 
 TEST_F(CompactProtocolTest, ReadFieldEnd) {
