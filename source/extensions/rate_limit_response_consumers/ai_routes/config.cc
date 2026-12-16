@@ -117,10 +117,14 @@ public:
     if (const auto existing_it = typed_metadata.find(metadata_namespace_);
         existing_it != typed_metadata.end() &&
         TypeUtil::typeUrlToDescriptorFullName(existing_it->second.type_url()) ==
-            existing_quota.GetTypeName() &&
-        MessageUtil::unpackTo(existing_it->second, existing_quota).ok()) {
-      for (const std::string& target : existing_quota.over_quota_targets()) {
-        over_quota_targets.insert(target);
+            existing_quota.GetTypeName()) {
+      if (MessageUtil::unpackTo(existing_it->second, existing_quota).ok()) {
+        for (const std::string& target : existing_quota.over_quota_targets()) {
+          over_quota_targets.insert(target);
+        }
+      } else {
+        // Clear any fields partially populated before wire parsing failed.
+        existing_quota.Clear();
       }
     }
 

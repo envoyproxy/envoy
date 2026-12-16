@@ -237,6 +237,43 @@ TEST_F(AiRoutesConsumerTest, MergesPreExistingQuotaMetadataAcrossStackedConsumer
     EXPECT_THAT(readQuotaStatus().over_quota_targets(), ElementsAre("m1"));
     EXPECT_EQ(headers.getEnvoyMaxRetriesValue(), "0");
   }
+
+  // 4) Malformed matching-type Any with a valid prefix is discarded completely so partially
+  // decoded targets do not leak into the published RouteQuotaStatus.
+  {
+    stream_info_.dynamicMetadata().clear_typed_filter_metadata();
+    setRoutes({"m1", "m2"});
+
+    envoy::data::ai::v3::RouteQuotaStatus partial_quota;
+    partial_quota.add_over_quota_targets("m2");
+    Protobuf::Any malformed_any;
+    MessageUtil::packFrom(malformed_any, partial_quota);
+    // Append a truncated length-delimited field 1 header claiming 5 bytes with only 2 present.
+    malformed_any.mutable_value()->append("\x0a\x05"
+                                          "ab",
+                                          4);
+    envoy::data::ai::v3::RouteQuotaStatus probe;
+    ASSERT_FALSE(MessageUtil::unpackTo(malformed_any, probe).ok());
+    (*stream_info_.dynamicMetadata().mutable_typed_filter_metadata())["envoy.ai.route_quota"] =
+        malformed_any;
+
+    std::vector<RateLimit::Descriptor> descriptors{
+        {{{"ai_target", "m1"}}},
+        {{{"ai_target", "m2"}}},
+    };
+    std::vector<RateLimit::DescriptorStatus> statuses{
+        {RateLimit::DescriptorStatus::Code::OverLimit},
+        {RateLimit::DescriptorStatus::Code::Ok},
+    };
+    Http::TestRequestHeaderMapImpl headers;
+    EXPECT_EQ(consumer
+                  ->consume(RateLimit::OverallStatus::OverLimit, descriptors, statuses, headers,
+                            stream_info_)
+                  .decision,
+              RateLimit::ResponseDecision::Allow);
+    EXPECT_THAT(readQuotaStatus().over_quota_targets(), ElementsAre("m1"));
+    EXPECT_EQ(headers.getEnvoyMaxRetriesValue(), "0");
+  }
 }
 
 TEST_F(AiRoutesConsumerTest, MaxRetriesHeaderHandling) {
