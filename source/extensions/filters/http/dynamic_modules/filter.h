@@ -339,9 +339,10 @@ private:
 
   // True when the decode or encode direction is in the continue state. Tracked per direction to
   // avoid prohibited repeat continueDecoding() or continueEncoding() calls, and so a continue in
-  // one direction never suppresses a resume in the other. Each headers, body or trailers hook sets
-  // its direction's flag from the module's status, true when the filter manager keeps the filter
-  // iterating and false when it stops it, and true when the configuration disables the hook.
+  // one direction never suppresses a resume in the other. Each headers, body or trailers hook that
+  // calls the module sets its direction's flag from the module's status, true when the filter
+  // manager keeps the filter iterating and false when it stops it, and one the configuration
+  // disables sets it true.
   // continueDecoding() or continueEncoding() set it true before calling the filter manager, and the
   // encodeData() and encodeTrailers() early returns, which skip the module after a local reply or
   // when it has no filter, set the encode flag true, since their Continue resumes the filter. The

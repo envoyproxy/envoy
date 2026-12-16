@@ -450,12 +450,10 @@ void DynamicModuleHttpFilter::continueDecoding() {
   if (decode_in_continue_) {
     // A module that continues from inside its request headers hook and then stops lands here,
     // and its stream stalls, so say why.
-    if (hasConfig()) {
-      ENVOY_STREAM_LOG(debug,
-                       "dynamic module continue_decoding ignored, the request is iterating, "
-                       "filter_name={}",
-                       *decoder_callbacks_, getFilterConfig().filterName());
-    }
+    ENVOY_STREAM_LOG(debug,
+                     "dynamic module continue_decoding ignored, the request is iterating, "
+                     "filter_name={}",
+                     *decoder_callbacks_, getFilterConfig().filterName());
     return;
   }
   // Set before the call, since the filter manager can replay the buffered body and trailers into
@@ -469,12 +467,10 @@ void DynamicModuleHttpFilter::continueEncoding() {
     return;
   }
   if (encode_in_continue_) {
-    if (hasConfig()) {
-      ENVOY_STREAM_LOG(debug,
-                       "dynamic module continue_encoding ignored, the response is iterating, "
-                       "filter_name={}",
-                       *encoder_callbacks_, getFilterConfig().filterName());
-    }
+    ENVOY_STREAM_LOG(debug,
+                     "dynamic module continue_encoding ignored, the response is iterating, "
+                     "filter_name={}",
+                     *encoder_callbacks_, getFilterConfig().filterName());
     return;
   }
   // Set before the call for the same reason as in continueDecoding().

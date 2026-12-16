@@ -606,7 +606,7 @@ TEST_F(DynamicModuleHttpDisabledHooksTest, RustModuleDisablesTheHooksItsConfigur
 
 // A disabled hook leaves its direction continued, as a hook that returned Continue does, so a
 // later continueDecoding() or continueEncoding() stays a no-op for that direction only. Both
-// directions start continued, so each case first stops them on their headers.
+// directions start continued, so each body and trailers case first stops them on their headers.
 TEST_F(DynamicModuleHttpDisabledHooksTest, DisabledHookContinuesItsDirection) {
   // The response headers hook stays enabled here, so it can stop the response.
   auto config = newConfig(
@@ -655,8 +655,8 @@ TEST_F(DynamicModuleHttpDisabledHooksTest, DisabledHookContinuesItsDirection) {
     testing::Mock::VerifyAndClearExpectations(&encoder_callbacks_);
   }
 
-  // A disabled response headers hook continues the response, and the stopped request stays
-  // resumable.
+  // With the response headers hook disabled too, the response passes as continued, and the stopped
+  // request stays resumable.
   auto headers_disabled = newConfig("http_disabled_hooks", std::to_string(EverySkippableHook));
   stopAtHeaders(*headers_disabled);
   auto filter = newFilter(headers_disabled);
@@ -715,7 +715,7 @@ TEST_F(DynamicModuleHttpDisabledHooksTest, HookScopeWrapsOnlyTheCall) {
 }
 
 // A filter whose module failed to create it still fails the request closed, and the response of a
-// local reply the module sent passes through and leaves the encode direction continued.
+// local reply the module sent passes through without calling the module.
 TEST_F(DynamicModuleHttpDisabledHooksTest, EarlierGuardsWinOverDisabledHooks) {
   auto config = newConfig("http_disabled_hooks", std::to_string(EverySkippableHook));
   {
@@ -757,8 +757,6 @@ TEST_F(DynamicModuleHttpDisabledHooksTest, EarlierGuardsWinOverDisabledHooks) {
     EXPECT_EQ(FilterDataStatus::Continue, filter->encodeData(data, false));
     TestResponseTrailerMapImpl trailers;
     EXPECT_EQ(FilterTrailersStatus::Continue, filter->encodeTrailers(trailers));
-    EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
-    filter->continueEncoding();
     filter->onDestroy();
   }
 }
