@@ -1,6 +1,7 @@
 #include "source/extensions/clusters/reverse_connection/reverse_connection.h"
 
 #include <chrono>
+#include <limits>
 #include <list>
 #include <string>
 #include <vector>
@@ -29,6 +30,34 @@ namespace Extensions {
 namespace ReverseConnection {
 
 namespace BootstrapReverseConnection = Envoy::Extensions::Bootstrap::ReverseConnection;
+
+namespace {
+
+using Thresholds =
+    Protobuf::RepeatedPtrField<envoy::config::cluster::v3::CircuitBreakers::Thresholds>;
+
+// The default-priority entry the resource manager reads, which is the first one.
+const envoy::config::cluster::v3::CircuitBreakers::Thresholds*
+defaultPriorityThresholds(const Thresholds& thresholds) {
+  for (const auto& threshold : thresholds) {
+    if (threshold.priority() == envoy::config::core::v3::DEFAULT) {
+      return &threshold;
+    }
+  }
+  return nullptr;
+}
+
+bool hasRatioOtherThanOne(bool has_ratio, const Protobuf::DoubleValue& ratio) {
+  return has_ratio && ratio.value() != 1.0;
+}
+
+absl::Status refuseOnboarding(const envoy::config::cluster::v3::Cluster& cluster,
+                              absl::string_view reason) {
+  return absl::InvalidArgumentError(fmt::format(
+      "reverse connection cluster '{}' sets onboarding, so it {}", cluster.name(), reason));
+}
+
+} // namespace
 
 Upstream::HostSelectionResponse
 RevConCluster::LoadBalancer::chooseHost(Upstream::LoadBalancerContext* context) {
@@ -106,15 +135,29 @@ RevConCluster::LoadBalancer::chooseHost(Upstream::LoadBalancerContext* context) 
   auto response = parent_->checkAndCreateHost(final_host_id, post_add_pending_hosts);
 
   if (post_add_pending_hosts) {
-    std::weak_ptr<RevConCluster> weak_parent = parent_;
-    parent_->dispatcher_.post([weak_parent]() {
-      if (auto parent = weak_parent.lock()) {
-        parent->addPendingHosts();
-      }
-    });
+    postAddPendingHosts();
   }
 
   return response;
+}
+
+BootstrapReverseConnection::TunnelOnboardingResult
+RevConCluster::LoadBalancer::onboardTunnel(const std::string& node_id) {
+  bool post_add_pending_hosts = false;
+  const auto result = parent_->onboardTunnel(node_id, post_add_pending_hosts);
+  if (post_add_pending_hosts) {
+    postAddPendingHosts();
+  }
+  return result;
+}
+
+void RevConCluster::LoadBalancer::postAddPendingHosts() {
+  std::weak_ptr<RevConCluster> weak_parent = parent_;
+  parent_->dispatcher_.post([weak_parent]() {
+    if (auto parent = weak_parent.lock()) {
+      parent->addPendingHosts();
+    }
+  });
 }
 
 Upstream::HostSelectionResponse RevConCluster::checkAndCreateHost(absl::string_view host_id,
@@ -138,35 +181,46 @@ Upstream::HostSelectionResponse RevConCluster::checkAndCreateHost(absl::string_v
     absl::ReaderMutexLock rlock(host_map_lock_);
     // Check if node_id is already present in host_map_ or not. This ensures,
     // that envoy reuses a conn_pool_container for an endpoint.
-    auto host_itr = host_map_.find(node_id);
-    if (host_itr != host_map_.end()) {
+    if (Upstream::HostSharedPtr host = findHost(node_id); host != nullptr) {
       ENVOY_LOG(debug, "reverse_connection: reusing existing host for {}.", node_id);
-      HostEntry& entry = host_itr->second;
-      // Store only when the bit is clear, so requests to one node write the entry once per round.
-      if (!entry.chosen_.load(std::memory_order_relaxed)) {
-        entry.chosen_.store(true, std::memory_order_relaxed);
-      }
-      return {entry.host_};
+      return {std::move(host)};
     }
   }
 
   absl::WriterMutexLock wlock(host_map_lock_);
 
   // Re-check under writer lock to avoid duplicate creation under contention.
-  auto host_itr2 = host_map_.find(node_id);
-  if (host_itr2 != host_map_.end()) {
+  if (Upstream::HostSharedPtr host = findHost(node_id); host != nullptr) {
     ENVOY_LOG(debug, "reverse_connection: host already created for {} during contention.", node_id);
-    host_itr2->second.chosen_.store(true, std::memory_order_relaxed);
-    return {host_itr2->second.host_};
+    return {std::move(host)};
   }
+  return {createHost(node_id, *socket_manager, post_add_pending_hosts)};
+}
 
+Upstream::HostSharedPtr RevConCluster::findHost(absl::string_view node_id) {
+  auto host_itr = host_map_.find(node_id);
+  if (host_itr == host_map_.end()) {
+    return nullptr;
+  }
+  HostEntry& entry = host_itr->second;
+  // Store only when the bit is clear, so requests to one node write the entry once per round.
+  if (!entry.chosen_.load(std::memory_order_relaxed)) {
+    entry.chosen_.store(true, std::memory_order_relaxed);
+  }
+  return entry.host_;
+}
+
+Upstream::HostSharedPtr
+RevConCluster::createHost(const std::string& node_id,
+                          BootstrapReverseConnection::UpstreamSocketManager& socket_manager,
+                          bool& post_add_pending_hosts) {
   // Create a custom address that uses the UpstreamReverseSocketInterface.
   Network::Address::InstanceConstSharedPtr host_address(
       std::make_shared<UpstreamReverseConnectionAddress>(node_id));
 
   // Hostname "[tenant:]cluster:node" matches the synthetic admin endpoint, so /clusters shows
   // the spoke cluster.
-  const std::string cluster_id = socket_manager->getClusterForNode(node_id);
+  const std::string cluster_id = socket_manager.getClusterForNode(node_id);
   auto host_result = Upstream::HostImpl::create(
       info(),
       BootstrapReverseConnection::ReverseConnectionUtility::buildClusterScopedIdentifier(
@@ -183,7 +237,126 @@ Upstream::HostSelectionResponse RevConCluster::checkAndCreateHost(absl::string_v
   host_map_.try_emplace(node_id, host);
   pending_hosts_.push_back(host);
   post_add_pending_hosts = pending_hosts_.size() == 1;
-  return {host};
+  return host;
+}
+
+BootstrapReverseConnection::TunnelOnboardingResult
+RevConCluster::onboardTunnel(const std::string& node_id, bool& post_add_pending_hosts) {
+  using BootstrapReverseConnection::TunnelOnboardingResult;
+  post_add_pending_hosts = false;
+  if (!onboarding_) {
+    return TunnelOnboardingResult::NotEnabled;
+  }
+  // Only a socket manager's onboardSocket() hands a tunnel over. Without its armed slot the
+  // pool's connect would take the node's oldest parked socket, unchecked.
+  BootstrapReverseConnection::UpstreamSocketManager* socket_manager = localSocketManager();
+  if (socket_manager == nullptr || !socket_manager->onboardingSlotArmed()) {
+    return TunnelOnboardingResult::NotParked;
+  }
+  Upstream::ThreadLocalCluster* thread_local_cluster =
+      cluster_manager_.getThreadLocalCluster(info()->name());
+  // A cluster that replaced this one under the same name has its own hosts, pools and bounds.
+  if (thread_local_cluster == nullptr || thread_local_cluster->info() != info()) {
+    return TunnelOnboardingResult::PoolUnavailable;
+  }
+  constexpr Upstream::ResourcePriority priority = Upstream::ResourcePriority::Default;
+  Upstream::ResourceManager& resources = info()->resourceManager(priority);
+  // The factory refuses max_connection_pools at load, but a runtime override can set one, and the
+  // limit evicts the pool this call fills.
+  if (resources.connectionPools().max() != std::numeric_limits<uint64_t>::max()) {
+    return TunnelOnboardingResult::PoolUnavailable;
+  }
+
+  Upstream::HostSharedPtr host;
+  {
+    absl::WriterMutexLock wlock(host_map_lock_);
+    host = findHost(node_id);
+    if (host == nullptr || !host_map_.find(node_id)->second.onboarding_counted_) {
+      if (!resources.connections().canCreate()) {
+        return TunnelOnboardingResult::Overflow;
+      }
+      if (onboarded_hosts_ >= resources.connections().max()) {
+        return TunnelOnboardingResult::HostLimit;
+      }
+      if (host == nullptr) {
+        host = createHost(node_id, *socket_manager, post_add_pending_hosts);
+      }
+    }
+    HostEntry& entry = host_map_.find(node_id)->second;
+    if (!entry.onboarding_counted_) {
+      entry.onboarding_counted_ = true;
+      ++onboarded_hosts_;
+    }
+    ++entry.onboardings_in_flight_;
+  }
+
+  TunnelOnboardingResult result = openIdleConnection(*thread_local_cluster, host);
+  // A connection the pool opened without the slotted socket fails its connect.
+  if (result == TunnelOnboardingResult::Onboarded && !socket_manager->onboardingSlotTaken()) {
+    result = TunnelOnboardingResult::ConnectFailed;
+  }
+
+  absl::WriterMutexLock wlock(host_map_lock_);
+  // cleanup() may have removed the host meanwhile, and a request or another call made a new one.
+  auto host_itr = host_map_.find(node_id);
+  if (host_itr != host_map_.end() && host_itr->second.host_ == host) {
+    HostEntry& entry = host_itr->second;
+    --entry.onboardings_in_flight_;
+    if (result == TunnelOnboardingResult::Onboarded) {
+      entry.onboarded_ = true;
+    }
+    // Give the count back only when no call for this host has opened a connection or still may.
+    if (entry.onboarding_counted_ && !entry.onboarded_ && entry.onboardings_in_flight_ == 0) {
+      entry.onboarding_counted_ = false;
+      --onboarded_hosts_;
+    }
+  }
+  return result;
+}
+
+BootstrapReverseConnection::UpstreamSocketManager* RevConCluster::localSocketManager() const {
+  const auto* acceptor = dynamic_cast<const BootstrapReverseConnection::ReverseTunnelAcceptor*>(
+      Network::socketInterface("envoy.bootstrap.reverse_tunnel.upstream_socket_interface"));
+  auto* registry = acceptor != nullptr ? acceptor->getLocalRegistry() : nullptr;
+  return registry != nullptr ? registry->socketManager() : nullptr;
+}
+
+BootstrapReverseConnection::TunnelOnboardingResult
+RevConCluster::openIdleConnection(Upstream::ThreadLocalCluster& thread_local_cluster,
+                                  const Upstream::HostSharedPtr& host) {
+  using BootstrapReverseConnection::TunnelOnboardingResult;
+  constexpr Upstream::ResourcePriority priority = Upstream::ResourcePriority::Default;
+  if (!host->canCreateConnection(priority)) {
+    return TunnelOnboardingResult::Overflow;
+  }
+  // Fetched for this call alone, since fetching another pool for the host can destroy this one.
+  // With no load balancer context the pool key is the one a request with no socket or transport
+  // socket options uses.
+  auto pool = thread_local_cluster.httpConnPool(host, priority, std::nullopt, nullptr);
+  if (!pool.has_value()) {
+    return TunnelOnboardingResult::PoolUnavailable;
+  }
+  const Http::ConnectionPool::OpenIdleConnectionResult opened = pool->openIdleConnection();
+  // A refusal leaves the pool this call may have created, and the pool's container holds a handle
+  // on the host, so cleanup() would never remove it. Deleting an empty pool releases the handle,
+  // and leaves a pool that serves connections alone.
+  if (opened != Http::ConnectionPool::OpenIdleConnectionResult::Opened && pool->isIdle()) {
+    pool->drainConnections(Envoy::ConnectionPool::DrainBehavior::DrainAndDelete);
+  }
+  switch (opened) {
+  case Http::ConnectionPool::OpenIdleConnectionResult::Opened:
+    return TunnelOnboardingResult::Onboarded;
+  case Http::ConnectionPool::OpenIdleConnectionResult::Overflow:
+    return TunnelOnboardingResult::Overflow;
+  case Http::ConnectionPool::OpenIdleConnectionResult::LoadShed:
+    return TunnelOnboardingResult::LoadShed;
+  case Http::ConnectionPool::OpenIdleConnectionResult::ConnectionFailure:
+    return TunnelOnboardingResult::ConnectFailed;
+  case Http::ConnectionPool::OpenIdleConnectionResult::NotSupported:
+  case Http::ConnectionPool::OpenIdleConnectionResult::Draining:
+    return TunnelOnboardingResult::PoolUnavailable;
+  }
+  PANIC_DUE_TO_CORRUPT_ENUM;
 }
 
 void RevConCluster::addPendingHosts() {
@@ -226,6 +399,9 @@ void RevConCluster::cleanup() {
       HostEntry& entry = iter->second;
       if (!entry.chosen_.exchange(false, std::memory_order_relaxed) && !entry.host_->used()) {
         ENVOY_LOG(debug, "Removing stale host: {}", *entry.host_);
+        if (entry.onboarding_counted_) {
+          --onboarded_hosts_;
+        }
         to_be_removed.push_back(entry.host_);
         host_map_.erase(iter++);
       } else {
@@ -315,6 +491,8 @@ RevConCluster::RevConCluster(
         rev_con_config)
     : ClusterImplBase(config, context, creation_status),
       dispatcher_(context.serverFactoryContext().mainThreadDispatcher()),
+      cluster_manager_(context.serverFactoryContext().clusterManager()),
+      onboarding_(rev_con_config.onboarding()),
       cleanup_interval_(std::chrono::milliseconds(
           PROTOBUF_GET_MS_OR_DEFAULT(rev_con_config, cleanup_interval, 60000))),
       cleanup_timer_(dispatcher_.createTimer([this]() -> void { cleanup(); })) {
@@ -411,12 +589,167 @@ RevConClusterFactory::createClusterWithConfig(
     RETURN_IF_NOT_OK_REF(tenant_validation_or_error.status());
   }
 
+  if (proto_config.onboarding()) {
+    RETURN_IF_NOT_OK(validateOnboardingProto(
+        cluster, context.serverFactoryContext().clusterManager().bindConfig()));
+  }
+
   absl::Status creation_status = absl::OkStatus();
   auto new_cluster =
       std::make_shared<RevConCluster>(cluster, context, creation_status, proto_config);
   RETURN_IF_NOT_OK(creation_status);
+  if (proto_config.onboarding()) {
+    RETURN_IF_NOT_OK(validateOnboardingInfo(cluster, *new_cluster->info()));
+  }
   auto lb = std::make_unique<RevConCluster::ThreadAwareLoadBalancer>(new_cluster);
   return std::make_pair(new_cluster, std::move(lb));
+}
+
+// Onboarding fills one pool per host, the default-priority HTTP/2 pool of a request with no socket
+// or transport socket options, and the breakers bound it. Every option that splits that pool from
+// a request's, drains, retires or evicts it, closes its connections or leaves it unbounded, must be
+// refused here or in validateOnboardingInfo(). This half reads the proto alone, before the cluster
+// is built.
+absl::Status RevConClusterFactory::validateOnboardingProto(
+    const envoy::config::cluster::v3::Cluster& cluster,
+    const std::optional<envoy::config::core::v3::BindConfig>& bootstrap_bind_config) {
+  // An unset max_connections resolves to a default, so the proto says whether it is set.
+  const auto& breakers = cluster.circuit_breakers();
+  const auto* thresholds = defaultPriorityThresholds(breakers.thresholds());
+  if (thresholds == nullptr || !thresholds->has_max_connections() ||
+      thresholds->max_connections().value() == 0) {
+    return refuseOnboarding(cluster, "needs a default-priority max_connections above 0");
+  }
+  const auto* per_host_thresholds = defaultPriorityThresholds(breakers.per_host_thresholds());
+  if (per_host_thresholds == nullptr || !per_host_thresholds->has_max_connections() ||
+      per_host_thresholds->max_connections().value() == 0) {
+    return refuseOnboarding(cluster,
+                            "needs a default-priority per_host_thresholds max_connections above 0");
+  }
+  for (const auto& threshold : breakers.thresholds()) {
+    if (threshold.has_max_connection_pools()) {
+      return refuseOnboarding(cluster, "must not set max_connection_pools");
+    }
+  }
+  const auto& preconnect = cluster.preconnect_policy();
+  if (hasRatioOtherThanOne(preconnect.has_per_upstream_preconnect_ratio(),
+                           preconnect.per_upstream_preconnect_ratio()) ||
+      hasRatioOtherThanOne(preconnect.has_predictive_preconnect_ratio(),
+                           preconnect.predictive_preconnect_ratio())) {
+    return refuseOnboarding(cluster, "must leave the preconnect ratios at 1");
+  }
+  if (cluster.health_checks_size() > 0) {
+    return refuseOnboarding(cluster, "must not set health checks");
+  }
+  if (cluster.has_outlier_detection()) {
+    return refuseOnboarding(cluster, "must not set outlier detection");
+  }
+  // A matcher resolves the transport socket per request, and a transport socket that hashes a
+  // request's options into the pool key splits the pool, so only these two are accepted.
+  if (cluster.transport_socket_matches_size() > 0 || cluster.has_transport_socket_matcher()) {
+    return refuseOnboarding(cluster,
+                            "must not set transport_socket_matches or transport_socket_matcher");
+  }
+  // The transport socket's and the upstream config's types are read as Envoy reads them to pick
+  // their factories, through a TypedStruct.
+  if (cluster.has_transport_socket()) {
+    const absl::StatusOr<std::string> type =
+        Config::Utility::getFactoryTypeOrStatus(cluster.transport_socket().typed_config());
+    RETURN_IF_NOT_OK_REF(type.status());
+    if (*type != "envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer" &&
+        *type != "envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext") {
+      return refuseOnboarding(
+          cluster, absl::StrCat("must use a raw_buffer or tls transport socket, not ", *type));
+    }
+  }
+  // Only these two factories hand a request whose route has no connect_config to the cluster's
+  // HTTP pool, so any other is refused.
+  if (cluster.has_upstream_config()) {
+    const absl::StatusOr<std::string> type =
+        Config::Utility::getFactoryTypeOrStatus(cluster.upstream_config().typed_config());
+    RETURN_IF_NOT_OK_REF(type.status());
+    if (*type != "envoy.extensions.upstreams.http.generic.v3.GenericConnectionPoolProto" &&
+        *type != "envoy.extensions.upstreams.http.http.v3.HttpConnectionPoolProto") {
+      return refuseOnboarding(
+          cluster, absl::StrCat("must use the generic or http upstream_config, not ", *type));
+    }
+  }
+  // Any protocol options extension can replace the connection's codec, so only the HTTP protocol
+  // options and the reverse tunnel codec are accepted until another is reviewed. Envoy picks a
+  // protocol options factory by its key, whatever type the value names, and reads the HTTP
+  // protocol options only under their own name.
+  for (const auto& [name, options] : cluster.typed_extension_protocol_options()) {
+    if (name != "envoy.extensions.upstreams.http.v3.HttpProtocolOptions" &&
+        name !=
+            "envoy.extensions.upstreams.http.reverse_tunnel.v3.ReverseTunnelUpstreamCodecOptions") {
+      return refuseOnboarding(
+          cluster,
+          absl::StrCat("must set only the http and reverse tunnel codec protocol options, not ",
+                       name));
+    }
+  }
+  if (cluster.connection_pool_per_downstream_connection()) {
+    return refuseOnboarding(cluster, "must not set connection_pool_per_downstream_connection");
+  }
+  // A connection binds its source address before its connect, and binding a connected tunnel
+  // fails, so the connection would close at once. A local address selector can return a source
+  // address too. The cluster's bind config overrides the bootstrap's.
+  const envoy::config::core::v3::BindConfig* bind_config =
+      cluster.has_upstream_bind_config()
+          ? &cluster.upstream_bind_config()
+          : (bootstrap_bind_config.has_value() ? &*bootstrap_bind_config : nullptr);
+  if (bind_config != nullptr &&
+      (bind_config->has_source_address() || bind_config->additional_source_addresses_size() > 0 ||
+       bind_config->extra_source_addresses_size() > 0 ||
+       bind_config->has_local_address_selector())) {
+    return refuseOnboarding(cluster,
+                            "must not bind a source address or set a local_address_selector");
+  }
+  if (cluster.common_lb_config().close_connections_on_host_set_change()) {
+    return refuseOnboarding(cluster, "must not set close_connections_on_host_set_change");
+  }
+  return absl::OkStatus();
+}
+
+// The half that reads the resolved info, which merges the typed HTTP protocol options with the
+// deprecated cluster-level aliases.
+absl::Status
+RevConClusterFactory::validateOnboardingInfo(const envoy::config::cluster::v3::Cluster& cluster,
+                                             const Upstream::ClusterInfo& info) {
+  using Features = Upstream::ClusterInfo::Features;
+  // auto_config sets HTTP2 too, and can negotiate HTTP/1.1 or HTTP/3 instead.
+  if ((info.features() & Features::USE_ALPN) != 0) {
+    return refuseOnboarding(cluster, "must not use auto_config");
+  }
+  // HTTP/2 alone. Any other feature bit, one added later included, is refused until it is
+  // reviewed for onboarding. Closing connections on a health failure needs health checks or
+  // outlier detection, which are refused.
+  if ((info.features() & ~Features::CLOSE_CONNECTIONS_ON_HOST_HEALTH_FAILURE) != Features::HTTP2) {
+    return refuseOnboarding(cluster, "must use explicit HTTP/2");
+  }
+  const auto& keepalive = info.httpProtocolOptions().http2Options().connection_keepalive();
+  if (!keepalive.has_interval() || keepalive.interval().seconds() < 1) {
+    return refuseOnboarding(cluster,
+                            "needs an HTTP/2 connection_keepalive interval of at least 1s");
+  }
+  // An unset idle_timeout resolves to an hour, and only an explicit 0 resolves to none.
+  if (info.idleTimeout().has_value()) {
+    return refuseOnboarding(cluster, "needs an idle_timeout of 0");
+  }
+  if (info.maxRequestsPerConnection() != 0) {
+    return refuseOnboarding(cluster, "must not set max_requests_per_connection");
+  }
+  if (info.maxConnectionDuration().has_value()) {
+    return refuseOnboarding(cluster, "must not set max_connection_duration");
+  }
+  const auto& upstream_options = info.httpProtocolOptions().upstreamHttpProtocolOptions();
+  if (upstream_options.has_value() &&
+      (upstream_options->auto_sni() || !upstream_options->override_auto_sni_header().empty() ||
+       upstream_options->auto_san_validation())) {
+    return refuseOnboarding(
+        cluster, "must not set auto_sni, override_auto_sni_header or auto_san_validation");
+  }
+  return absl::OkStatus();
 }
 
 /**

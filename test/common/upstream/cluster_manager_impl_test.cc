@@ -2028,6 +2028,10 @@ TEST_F(ClusterManagerImplTest, HttpPoolDataForwardsCallsToConnectionPool) {
   EXPECT_EQ(Http::ConnectionPool::OpenIdleConnectionResult::Overflow,
             opt_cp.value().openIdleConnection());
 
+  EXPECT_CALL(*pool_mock, isIdle()).WillOnce(Return(true)).WillOnce(Return(false));
+  EXPECT_TRUE(opt_cp.value().isIdle());
+  EXPECT_FALSE(opt_cp.value().isIdle());
+
   ConnectionPool::Instance::IdleCb drained_cb = []() {};
   EXPECT_CALL(*pool_mock, addIdleCallback(_));
   opt_cp.value().addIdleCallback(drained_cb);
