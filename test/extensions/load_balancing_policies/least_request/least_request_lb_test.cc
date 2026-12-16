@@ -635,10 +635,13 @@ TEST_P(LeastRequestLoadBalancerTest, SlowStartWindowEndRebuildsOnPeek) {
   EXPECT_EQ(0, EdfLoadBalancerBasePeer::edfSchedulerCount(lb_2));
 }
 
-// Hosts whose weights differ still have an EDF schedule after the window ends.
+// Hosts whose weights differ keep an EDF schedule after the window ends, rebuilt with the full
+// weights. Without the rebuild the heavy host takes every one of the first eight picks with the
+// seed pinned at 0.
 TEST_P(LeastRequestLoadBalancerTest, SlowStartWindowEndKeepsWeightedSchedule) {
   envoy::extensions::load_balancing_policies::least_request::v3::LeastRequest lr_lb_config;
   lr_lb_config.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(60);
+  EXPECT_CALL(random_, random()).WillRepeatedly(Return(0));
   hostSet().healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80", 1),
                               makeTestHost(info_, "tcp://127.0.0.1:81", 3)};
   hostSet().hosts_ = hostSet().healthy_hosts_;
@@ -648,7 +651,16 @@ TEST_P(LeastRequestLoadBalancerTest, SlowStartWindowEndKeepsWeightedSchedule) {
   EXPECT_LT(0, schedulers);
 
   simTime().advanceTimeWait(std::chrono::seconds(61));
-  EXPECT_NE(nullptr, lb_2.chooseHost(nullptr).host);
+  int light = 0;
+  int heavy = 0;
+  for (int i = 0; i < 8; ++i) {
+    const auto host = lb_2.chooseHost(nullptr).host;
+    light += host == hostSet().healthy_hosts_[0] ? 1 : 0;
+    heavy += host == hostSet().healthy_hosts_[1] ? 1 : 0;
+  }
+  EXPECT_GE(light, 1);
+  EXPECT_GE(heavy, 5);
+  EXPECT_EQ(8, light + heavy);
   EXPECT_EQ(schedulers, EdfLoadBalancerBasePeer::edfSchedulerCount(lb_2));
 }
 

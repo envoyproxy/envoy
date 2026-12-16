@@ -1829,8 +1829,8 @@ TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndRestoresUnweightedPick) {
 }
 
 // With the guard off, neither a peek nor a pick after the window rebuilds the schedulers or drops
-// the peeks, so round robin keeps the schedule it built during the window. Turning the guard back
-// on rebuilds them at the next peek.
+// the peeks, so round robin keeps the schedule it built during the window. Turning the guard on
+// rebuilds them at the next peek.
 TEST_P(RoundRobinLoadBalancerTest, SlowStartWindowEndKeepsEdfWhenGuardDisabled) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(

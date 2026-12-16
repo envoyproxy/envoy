@@ -1120,8 +1120,8 @@ bool EdfLoadBalancerBase::noHostsAreInSlowStart() const {
 }
 
 void EdfLoadBalancerBase::refreshIfSlowStartEnded() {
-  // The guard is read before the clock, so while it is off this check reads no clock, and turning
-  // it on reaches a balancer whose window has already ended.
+  // The guard is read before the clock, so while it is off this check reads no clock. Only the
+  // rebuild clears the mark, so turning the guard on reaches a balancer whose window has ended.
   if (!rebuild_after_slow_start_ ||
       !ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.edf_lb_refresh_after_slow_start") ||
       !noHostsAreInSlowStart()) {
