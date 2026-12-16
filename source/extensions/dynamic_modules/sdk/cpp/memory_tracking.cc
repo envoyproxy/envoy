@@ -35,12 +35,12 @@
 // C++ standard library elsewhere reports no memory and rejects every limit, since nothing would
 // enforce it. The module must therefore link the C++ standard library and every C++ library that
 // the module uses statically, so that exactly its own allocations go through this operator new. A
-// module loaded globally whose operator new comes first in the global scope rejects every limit,
-// since the modules loaded after it would reach that operator new. The checks see only the calls of
-// the module itself, so they cannot tell when a C++ library that the module uses is shared, and the
-// count then misses or
-// miscounts that library's allocations without an error. The library works only on Linux, and it
-// keeps the module loaded as if do_not_close were set, since exiting threads run its code.
+// module loaded globally rejects every limit when the global scope resolves any operator that it
+// replaces into it, since the modules loaded after it would reach that operator. The checks see
+// only the calls of the module itself, so they cannot tell when a C++ library that the module uses
+// is shared, and the count then misses or miscounts that library's allocations without an error.
+// The library works only on Linux, and it keeps the module loaded as if do_not_close were set,
+// since exiting threads run its code.
 //
 // Every thread reserves credit for its allocations from a shared pool in batches and spends it in a
 // slot that only it writes, with a plain load and store, so counting costs no atomic
@@ -265,23 +265,55 @@ void acceptLimit(int64_t new_limit) {
   limit_reached.store(false, std::memory_order_relaxed);
 }
 
-// Whether the operator new of this module is the first one in the global scope, which the modules
-// loaded after it reach, as it is when the module is loaded globally and nothing before it in that
-// scope exports one. The global scope takes the module in only after its constructors ran, so this
-// is checked when a limit is set rather than at load.
+// The mangled names of the operators that this library replaces, where size_t is unsigned long, as
+// on every 64-bit Linux target.
+static_assert(std::is_same_v<size_t, unsigned long>);
+constexpr const char* ReplacedOperators[] = {
+    "_Znwm",
+    "_Znam",
+    "_ZnwmRKSt9nothrow_t",
+    "_ZnamRKSt9nothrow_t",
+    "_ZnwmSt11align_val_t",
+    "_ZnamSt11align_val_t",
+    "_ZnwmSt11align_val_tRKSt9nothrow_t",
+    "_ZnamSt11align_val_tRKSt9nothrow_t",
+    "_ZdlPv",
+    "_ZdaPv",
+    "_ZdlPvRKSt9nothrow_t",
+    "_ZdaPvRKSt9nothrow_t",
+    "_ZdlPvm",
+    "_ZdaPvm",
+    "_ZdlPvSt11align_val_t",
+    "_ZdaPvSt11align_val_t",
+    "_ZdlPvSt11align_val_tRKSt9nothrow_t",
+    "_ZdaPvSt11align_val_tRKSt9nothrow_t",
+    "_ZdlPvmSt11align_val_t",
+    "_ZdaPvmSt11align_val_t",
+};
+
+// Whether the global scope resolves any operator that this library replaces into this module, so
+// that the modules loaded after it reach that operator, as they do when the module is loaded
+// globally and nothing before it in that scope exports the operator. The global scope takes the
+// module in only after its constructors ran, so this is checked when a limit is set rather than at
+// load.
 bool loadedGlobally() {
+  Dl_info own;
+  if (dladdr(reinterpret_cast<void*>(&readMemoryUsage), &own) == 0) {
+    return true;
+  }
   void* program = dlopen(nullptr, RTLD_NOW | RTLD_NOLOAD);
   if (program == nullptr) {
     return true;
   }
-  // `_Znwm` and `_Znam` are operator new(size_t) and operator new[](size_t) where size_t is
-  // unsigned long, as on every 64-bit Linux target.
-  static_assert(std::is_same_v<size_t, unsigned long>);
-  const bool global =
-      dlsym(program, "_Znwm") ==
-          reinterpret_cast<void*>(static_cast<void* (*)(size_t)>(&::operator new)) ||
-      dlsym(program, "_Znam") ==
-          reinterpret_cast<void*>(static_cast<void* (*)(size_t)>(&::operator new[]));
+  bool global = false;
+  for (const char* name : ReplacedOperators) {
+    Dl_info found;
+    void* symbol = dlsym(program, name);
+    if (symbol != nullptr && dladdr(symbol, &found) != 0 && found.dli_fbase == own.dli_fbase) {
+      global = true;
+      break;
+    }
+  }
   dlclose(program);
   return global;
 }

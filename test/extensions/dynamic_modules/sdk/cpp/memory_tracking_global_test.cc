@@ -20,12 +20,13 @@ namespace {
 
 using SetMemoryLimit = bool (*)(uint64_t);
 
-SetMemoryLimit loadSetMemoryLimit(const char* variable, int mode) {
+void* load(const char* variable, int mode) {
   const char* path = std::getenv(variable);
-  if (path == nullptr) {
-    return nullptr;
-  }
-  void* handle = dlopen(path, RTLD_NOW | mode);
+  return path == nullptr ? nullptr : dlopen(path, RTLD_NOW | mode);
+}
+
+SetMemoryLimit loadSetMemoryLimit(const char* variable, int mode) {
+  void* handle = load(variable, mode);
   if (handle == nullptr) {
     return nullptr;
   }
@@ -42,11 +43,13 @@ TEST(MemoryTrackingGlobalTest, TakesLimitWhenLoadedLocally) {
 }
 
 // A module loaded globally puts its operator new first in the global scope, where the modules
-// loaded after it would reach it, so it rejects every limit and still takes the removal of one. An
-// object loaded globally before it that exports the same hook, as a module of another SDK does,
-// does not change that.
+// loaded after it would reach it, so it rejects every limit and still takes the removal of one.
+// Objects loaded globally before it that export the same hook, as a module of another SDK does, or
+// only some forms of operator new, as a module linked with a static libstdc++ does, leave later
+// modules reaching its other forms, and do not change that.
 TEST(MemoryTrackingGlobalTest, RejectsLimitWhenLoadedGlobally) {
   ASSERT_NE(nullptr, loadSetMemoryLimit("MEMORY_TRACKING_HOOK_ONLY_MODULE", RTLD_GLOBAL));
+  ASSERT_NE(nullptr, load("MEMORY_TRACKING_NEW_ONLY_MODULE", RTLD_GLOBAL));
   SetMemoryLimit set_memory_limit =
       loadSetMemoryLimit("MEMORY_TRACKING_GLOBAL_MODULE", RTLD_GLOBAL);
   ASSERT_NE(nullptr, set_memory_limit);

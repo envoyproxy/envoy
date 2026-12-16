@@ -177,17 +177,29 @@ cc_binary(
     linkshared = True,
 )
 
+# An object that exports operator new and operator new[] and no other form, as a module linked with
+# a static libstdc++ exports only the forms it uses, for the test that loads it globally before the
+# memory tracking module.
+cc_binary(
+    name = "libmemory_tracking_new_only.so",
+    testonly = True,
+    srcs = ["memory_tracking_new_only.cc"],
+    linkshared = True,
+)
+
 cc_test(
     name = "memory_tracking_global_test",
     srcs = ["memory_tracking_global_test.cc"],
     data = [
         ":libmemory_tracking_global.so",
         ":libmemory_tracking_hook_only.so",
+        ":libmemory_tracking_new_only.so",
         ":libmemory_tracking_symbolic.so",
     ],
     env = {
         "MEMORY_TRACKING_GLOBAL_MODULE": "$(rootpath :libmemory_tracking_global.so)",
         "MEMORY_TRACKING_HOOK_ONLY_MODULE": "$(rootpath :libmemory_tracking_hook_only.so)",
+        "MEMORY_TRACKING_NEW_ONLY_MODULE": "$(rootpath :libmemory_tracking_new_only.so)",
         "MEMORY_TRACKING_LOCAL_MODULE": "$(rootpath :libmemory_tracking_symbolic.so)",
     },
     # Exports the log callback alone, as Envoy exports its callbacks and not its operator new.

@@ -305,8 +305,9 @@ shared one, reports no memory and rejects every limit, since nothing would enfor
 error saying so when it loads. The module must therefore be a shared object that links the C++
 standard library and every C++ library that it uses statically, and a module :ref:`loaded globally
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.load_globally>` rejects every
-limit when the modules loaded after it would reach its ``operator new``, as they do unless Envoy or a
-module loaded globally before it exports one, and its reserved bytes can include their allocations.
+limit when the modules loaded after it would reach any ``operator new`` or ``operator delete`` that
+it replaces, as they do unless Envoy or the modules loaded globally before it export every form, and
+its reserved bytes can include their allocations.
 The library cannot tell when a C++ library that the module uses is shared, and then miscounts that
 library's allocations
 without an error. The library works only on Linux, and keeps the module loaded as if

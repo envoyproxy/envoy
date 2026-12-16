@@ -15,5 +15,5 @@ refusal in a destructor, a ``noexcept`` function or a thread that the module own
 process, so such code does not allocate, or allocates only with a ``std::nothrow`` form and checks
 for null. The library works on Linux in a module that links the C++ standard library and its C++
 libraries statically, and a module loaded globally rejects every limit when the modules loaded after
-it would reach its ``operator new``, as :ref:`the memory statistics
-<arch_overview_dynamic_modules_stats>` describe.
+it would reach an ``operator new`` or ``operator delete`` that it replaces, as :ref:`the memory
+statistics <arch_overview_dynamic_modules_stats>` describe.
