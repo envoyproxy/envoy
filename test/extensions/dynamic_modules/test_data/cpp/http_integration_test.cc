@@ -192,6 +192,85 @@ public:
 
 REGISTER_HTTP_FILTER_CONFIG_FACTORY(ThrowOnNewConfigFactory, "throw_on_filter_new");
 
+// Throws from the hook that the configuration names, so the tests can check how the SDK ends the
+// stream. Every hook that runs after the throw logs it, which the tests check never happens.
+class ThrowInHookFilter : public HttpFilter {
+public:
+  ThrowInHookFilter(HttpFilterHandle& handle, std::string hook)
+      : handle_(handle), hook_(std::move(hook)) {}
+
+  HeadersStatus onRequestHeaders(HeaderMap&, bool) override {
+    reached("request_headers");
+    if (hook_ == "scheduled") {
+      handle_.getScheduler()->schedule([this]() { reached("scheduled"); });
+      return HeadersStatus::Stop;
+    }
+    if (hook_ == "request_headers_after_local_reply") {
+      handle_.sendLocalResponse(403, {}, "denied", "throw_in_hook_denied");
+      reached("request_headers_after_local_reply");
+    }
+    return HeadersStatus::Continue;
+  }
+  BodyStatus onRequestBody(BodyBuffer&, bool) override {
+    reached("request_body");
+    return BodyStatus::Continue;
+  }
+  TrailersStatus onRequestTrailers(HeaderMap&) override {
+    reached("request_trailers");
+    return TrailersStatus::Continue;
+  }
+  HeadersStatus onResponseHeaders(HeaderMap&, bool) override {
+    reached("response_headers");
+    return HeadersStatus::Continue;
+  }
+  BodyStatus onResponseBody(BodyBuffer&, bool) override {
+    reached("response_body");
+    return BodyStatus::Continue;
+  }
+  TrailersStatus onResponseTrailers(HeaderMap&) override {
+    reached("response_trailers");
+    return TrailersStatus::Continue;
+  }
+  void onStreamComplete() override { reached("stream_complete"); }
+  void onDestroy() override {}
+
+private:
+  void reached(std::string_view hook) {
+    if (threw_) {
+      DYM_LOG(handle_, LogLevel::Error, "throw_in_hook: {} ran after the filter threw", hook);
+    }
+    if (hook == hook_) {
+      threw_ = true;
+      throw std::runtime_error("throw_in_hook: thrown on purpose");
+    }
+  }
+
+  HttpFilterHandle& handle_;
+  const std::string hook_;
+  bool threw_ = false;
+};
+
+class ThrowInHookFilterFactory : public HttpFilterFactory {
+public:
+  explicit ThrowInHookFilterFactory(std::string hook) : hook_(std::move(hook)) {}
+  std::unique_ptr<HttpFilter> create(HttpFilterHandle& handle) override {
+    return std::make_unique<ThrowInHookFilter>(handle, hook_);
+  }
+
+private:
+  const std::string hook_;
+};
+
+class ThrowInHookConfigFactory : public HttpFilterConfigFactory {
+public:
+  std::unique_ptr<HttpFilterFactory> create(HttpFilterConfigHandle&,
+                                            std::string_view config) override {
+    return std::make_unique<ThrowInHookFilterFactory>(std::string(config));
+  }
+};
+
+REGISTER_HTTP_FILTER_CONFIG_FACTORY(ThrowInHookConfigFactory, "throw_in_hook");
+
 // Only records that its response-headers callback ran. Used to check that the callback still fires
 // when the response is a local reply the module did not send, such as a `direct_response` route.
 class LocalReplyResponseHeadersFilter : public HttpFilter {

@@ -160,6 +160,10 @@ filter_config:
         fmt::format(filter_config, module_name, filter_name, type_url, config), !upstream_filter);
     initialize();
   }
+
+  void expectCppRequestHookExceptionSendsA500(const std::string& hook);
+  void expectCppHookExceptionResetsTheStream(const std::string& hook);
+
   void runHeaderCallbacksTest(bool upstream_filter) {
     initializeFilter("header_callbacks", "dog:cat", "",
                      "type.googleapis.com/google.protobuf.StringValue", upstream_filter);
@@ -316,6 +320,95 @@ TEST_P(DynamicModulesIntegrationTest, HttpFilterConstructorExceptionFailsClosed)
 
   EXPECT_TRUE(response->complete());
   EXPECT_EQ("500", response->headers().Status()->value().getStringView());
+}
+
+// A C++ filter that throws from a request hook gets a 500, and its later hooks never run, so a body
+// hook cannot continue the request headers that the throwing hook stopped.
+void DynamicModulesIntegrationTest::expectCppRequestHookExceptionSendsA500(
+    const std::string& hook) {
+  initializeFilter("throw_in_hook", hook);
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  IntegrationStreamDecoderPtr response;
+  EXPECT_LOG_NOT_CONTAINS("error", "ran after the filter threw", {
+    auto encoder_decoder = codec_client_->startRequest(Http::TestRequestHeaderMapImpl{
+        {":method", "POST"}, {":path", "/"}, {":scheme", "http"}, {":authority", "host"}});
+    response = std::move(encoder_decoder.second);
+    codec_client_->sendData(encoder_decoder.first, 10, true);
+    ASSERT_TRUE(response->waitForEndStream());
+  });
+
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("500", response->headers().Status()->value().getStringView());
+  EXPECT_EQ("Internal Server Error: filter exception", response->body());
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.upstream_rq_total")->value());
+}
+
+// A C++ filter that throws from a response hook or an asynchronous hook resets the stream, since a
+// response may already be on its way downstream, and its later hooks never run.
+void DynamicModulesIntegrationTest::expectCppHookExceptionResetsTheStream(const std::string& hook) {
+  initializeFilter("throw_in_hook", hook);
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  IntegrationStreamDecoderPtr response;
+  EXPECT_LOG_NOT_CONTAINS("error", "ran after the filter threw", {
+    response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+    if (hook != "scheduled") {
+      waitForNextUpstreamRequest();
+      upstream_request_->encodeHeaders(default_response_headers_, false);
+      upstream_request_->encodeData(10, true);
+    }
+    ASSERT_TRUE(response->waitForReset());
+  });
+  EXPECT_FALSE(response->complete());
+}
+
+TEST_P(DynamicModulesIntegrationTest, CppHttpFilterRequestHeadersExceptionSendsA500) {
+  if (GetParam() != "cpp") {
+    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+  }
+  expectCppRequestHookExceptionSendsA500("request_headers");
+}
+
+TEST_P(DynamicModulesIntegrationTest, CppHttpFilterRequestBodyExceptionSendsA500) {
+  if (GetParam() != "cpp") {
+    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+  }
+  expectCppRequestHookExceptionSendsA500("request_body");
+}
+
+// A request hook that throws after the filter sent its own local reply keeps that reply.
+TEST_P(DynamicModulesIntegrationTest, CppHttpFilterExceptionAfterLocalReplyKeepsTheReply) {
+  if (GetParam() != "cpp") {
+    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+  }
+  initializeFilter("throw_in_hook", "request_headers_after_local_reply");
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_TRUE(response->waitForEndStream());
+
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("403", response->headers().Status()->value().getStringView());
+  EXPECT_EQ("denied", response->body());
+}
+
+TEST_P(DynamicModulesIntegrationTest, CppHttpFilterResponseHeadersExceptionResetsTheStream) {
+  if (GetParam() != "cpp") {
+    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+  }
+  expectCppHookExceptionResetsTheStream("response_headers");
+}
+
+TEST_P(DynamicModulesIntegrationTest, CppHttpFilterResponseBodyExceptionResetsTheStream) {
+  if (GetParam() != "cpp") {
+    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+  }
+  expectCppHookExceptionResetsTheStream("response_body");
+}
+
+TEST_P(DynamicModulesIntegrationTest, CppHttpFilterScheduledExceptionResetsTheStream) {
+  if (GetParam() != "cpp") {
+    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+  }
+  expectCppHookExceptionResetsTheStream("scheduled");
 }
 
 TEST_P(DynamicModulesIntegrationTest, GenericSecretCallbacks) {
