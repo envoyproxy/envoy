@@ -300,7 +300,14 @@ bool DynamicModuleHttpFilter::sendShedLocalReply() {
   if (!shed_load_ || sent_local_reply_) {
     return false;
   }
-  decoder_callbacks_->streamInfo().setResponseFlag(StreamInfo::CoreResponseFlag::OverloadManager);
+  // In an upstream filter chain the flag goes where the router keeps the state of the local replies
+  // of upstream filters, so that a retried attempt leaves none on the downstream stream.
+  const OptRef<UpstreamStreamFilterCallbacks> upstream_callbacks =
+      decoder_callbacks_->upstreamCallbacks();
+  StreamInfo::StreamInfo& stream_info = upstream_callbacks.has_value()
+                                            ? upstream_callbacks->localReplyStreamInfo()
+                                            : decoder_callbacks_->streamInfo();
+  stream_info.setResponseFlag(StreamInfo::CoreResponseFlag::OverloadManager);
   sendLocalReply(Code::ServiceUnavailable, "envoy overloaded", nullptr, std::nullopt,
                  StreamInfo::ResponseCodeDetails::get().Overload);
   return sent_local_reply_;
@@ -318,8 +325,9 @@ bool DynamicModuleHttpFilter::sendShedLocalReplyForUpstreamResponse() {
     return false;
   }
   // In an upstream filter chain the stream info is the downstream one, which keeps the details of
-  // the response of an earlier attempt, while a local reply of another upstream filter records its
-  // details on the attempt's own stream info.
+  // the response of an earlier attempt. A local reply of another upstream filter reaches this
+  // filter only when the router routes it through the upstream filter chain, and then records its
+  // details on the attempt's own stream info, which nothing else writes.
   const OptRef<UpstreamStreamFilterCallbacks> upstream_callbacks =
       decoder_callbacks_->upstreamCallbacks();
   if (upstream_callbacks.has_value() &&
