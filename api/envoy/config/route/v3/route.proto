@@ -201,6 +201,18 @@ message RouteConfiguration {
 message Vhds {
   option (udpa.annotations.versioning).previous_message_type = "envoy.api.v2.Vhds";
 
+  // Configuration for on-demand VHDS subscription behavior.
+  message OnDemandConfig {
+    // Initial resource names to subscribe to when starting the VHDS Delta xDS subscription,
+    // sent verbatim in the initial ``DeltaDiscoveryRequest.resource_names_subscribe`` field
+    // (for example, ``<route_config_name>/<domain>``).
+    //
+    // If empty or unset, VHDS starts with an empty resource list (legacy wildcard
+    // subscription), preserving existing behavior.
+    repeated string initial_resources = 1
+        [(validate.rules).repeated = {items {string {min_len: 1}}}];
+  }
+
   // Configuration source specifier for VHDS.
   core.v3.ConfigSource config_source = 1 [(validate.rules).message = {required: true}];
 
@@ -218,4 +230,7 @@ message Vhds {
   // ``init_fetch_timeout`` stat.
   google.protobuf.BoolValue wait_for_warm_on_init = 2
       [(xds.annotations.v3.field_status).work_in_progress = true];
+
+  // Optional configuration for on-demand VHDS subscription behavior.
+  OnDemandConfig on_demand_config = 3 [(xds.annotations.v3.field_status).work_in_progress = true];
 }
