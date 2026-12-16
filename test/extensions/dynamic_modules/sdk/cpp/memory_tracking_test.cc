@@ -82,7 +82,7 @@ bool setMemoryLimit(uint64_t limit_bytes) {
   return envoy_dynamic_module_on_program_set_memory_limit(limit_bytes);
 }
 
-// Lifts the limit, which returns the idle credit of this thread and of exited threads to the pool,
+// Lifts the limit, which returns the idle credit of this thread to the pool,
 // so that the reserved bytes are the bytes allocated while no other thread is running.
 uint64_t allocatedBytes() {
   EXPECT_TRUE(setMemoryLimit(MaxLimitBytes));
@@ -691,6 +691,27 @@ TEST_F(MemoryTrackingRaceTest, RejectedLimitRefusesNoAllocationThatFits) {
   EXPECT_FALSE(setMemoryLimit(8 << 20));
   joinRacingThread();
   EXPECT_NE(nullptr, racing_result.load());
+}
+
+// A looser limit skips the probe of the global scope. A setter that raises the limit further while
+// the first one waits for the lock makes the first limit stricter than the current one, and since
+// it skipped the probe, it is rejected.
+TEST_F(MemoryTrackingRaceTest, LimitThatBecameStricterAfterSkippingTheProbeIsRejected) {
+  const uint64_t base = allocatedBytes() + (64 << 20);
+  ASSERT_TRUE(setMemoryLimit(base));
+  race_handler.store(pauseRacingThread);
+  pause_point.store(static_cast<int>(MemoryTrackingTestHookPoint::AfterProbe));
+  std::atomic<int> raised{-1};
+  std::thread setter([&raised, base] {
+    racing_thread.store(pthread_self());
+    raised.store(setMemoryLimit(base * 2) ? 1 : 0);
+  });
+  ASSERT_TRUE(waitForPause(1));
+  ASSERT_TRUE(setMemoryLimit(base * 4));
+  resumes.fetch_add(1);
+  setter.join();
+  race_handler.store(nullptr);
+  EXPECT_EQ(0, raised.load());
 }
 
 TEST_F(MemoryTrackingRaceTest, LooserLimitIgnoresReservationBeingGivenBack) {

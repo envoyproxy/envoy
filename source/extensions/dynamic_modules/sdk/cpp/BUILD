@@ -118,8 +118,8 @@ cc_library(
     alwayslink = True,
 )
 
-# The memory tracking library without -z nodelete, for the test of a module that the library finds
-# unloadable.
+# The memory tracking library without -z nodelete, for the test of a module that the library keeps
+# loaded itself.
 cc_library(
     name = "memory_tracking_without_nodelete",
     testonly = True,

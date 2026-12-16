@@ -2,9 +2,11 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <latch>
 #include <memory>
 #include <new>
 #include <string>
+#include <thread>
 
 #include "source/extensions/dynamic_modules/abi/abi.h"
 
@@ -159,11 +161,40 @@ TEST(MemoryTrackingInterposedTest, FailsClosedWhenModuleHidesTheMarker) {
   }
 }
 
-// A module that can be unloaded could leave an exiting thread to run the library after it is gone,
-// so it tracks nothing. Its handle stays open, so that it is never unloaded here.
-TEST(MemoryTrackingInterposedTest, FailsClosedWhenModuleLacksNodelete) {
-  expectTrackingOff("MEMORY_TRACKING_WITHOUT_NODELETE_MODULE",
-                    "is not linked with -Wl,-z,nodelete, so it reports no memory");
+// A module linked without -Wl,-z,nodelete keeps itself loaded, so a thread that allocated through
+// it before Envoy closed it exits without running unmapped code, and it still tracks its memory.
+TEST(MemoryTrackingInterposedTest, StaysLoadedWithoutNodelete) {
+  const char* path = std::getenv("MEMORY_TRACKING_WITHOUT_NODELETE_MODULE");
+  ASSERT_NE(nullptr, path);
+  void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+  ASSERT_NE(nullptr, handle) << dlerror();
+  auto* module_new = reinterpret_cast<void* (*)(size_t)>(dlsym(handle, "_Znwm"));
+  auto* module_delete = reinterpret_cast<void (*)(void*)>(dlsym(handle, "_ZdlPv"));
+  auto* get_memory_usage = reinterpret_cast<bool (*)(envoy_dynamic_module_type_memory_usage*)>(
+      dlsym(handle, "envoy_dynamic_module_on_program_get_memory_usage"));
+  ASSERT_NE(nullptr, module_new);
+  ASSERT_NE(nullptr, module_delete);
+  ASSERT_NE(nullptr, get_memory_usage);
+
+  // The thread takes a slot of the module, whose release runs when the thread exits.
+  std::latch allocated(1);
+  std::latch closed(1);
+  std::thread thread([&] {
+    module_delete(module_new(64));
+    allocated.count_down();
+    closed.wait();
+  });
+  allocated.wait();
+  envoy_dynamic_module_type_memory_usage usage{};
+  EXPECT_TRUE(get_memory_usage(&usage));
+  ASSERT_EQ(0, dlclose(handle));
+  void* still_loaded = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+  EXPECT_NE(nullptr, still_loaded);
+  closed.count_down();
+  thread.join();
+  if (still_loaded != nullptr) {
+    dlclose(still_loaded);
+  }
 }
 
 // Threads that allocated through the module run its code when they exit, so closing the module

@@ -31,9 +31,9 @@
 // so Envoy reports no memory for it and fails every load whose configuration requests a limit.
 //
 // The module must reach this operator new and its own virtual tables, and Envoy may export its own.
-// The library therefore links the module with -Wl,-Bsymbolic and -Wl,-z,nodelete, and a module that
-// lacks either flag, or that resolves operator new or the C++ standard library elsewhere, reports
-// no memory and rejects every limit, since nothing would enforce it. The module must therefore
+// The library therefore links the module with -Wl,-Bsymbolic, and a module that lacks it, or that
+// resolves operator new or the C++ standard library elsewhere, reports no memory and rejects every
+// limit, since nothing would enforce it. The module must therefore
 // link the C++ standard library and every C++ library that the module uses statically, so that
 // exactly its own allocations go through this operator new. Every module that links this library
 // rejects a stricter limit while one such module is loaded globally, since the modules loaded after
@@ -74,7 +74,7 @@
 // threads of the module allocate, and while it holds a process-wide lock that loading and unloading
 // any module waits on, so the hook never calls back into Envoy. A limit at or above the current one
 // is accepted, and 0 removes the limit. A stricter limit is rejected when the module reserves more
-// than it once the idle credit of the calling thread and of free slots returns to the pool, and
+// than it once the idle credit of the calling thread returns to the pool, and
 // the module then keeps its previous limit and Envoy fails the load. While a stricter limit lands,
 // a reservation made under the previous limit can hold the reserved bytes above it for a moment,
 // which can refuse an allocation that fits.
@@ -142,7 +142,9 @@ constinit thread_local size_t thread_slot = UnassignedSlot;
 // The key whose destructor hands the slot of an exiting thread over to the next thread. A
 // thread-local destructor would take the lock of the dynamic loader when it is registered, which a
 // thread that loads a module holds while the module waits for another thread. Threads that exit
-// after the module is closed still run the destructor, so the module is linked with -z nodelete.
+// after the module is closed still run the destructor, so a thread takes a slot only once the
+// module has made itself impossible to unload, which module_pinned says.
+constinit std::atomic<bool> module_pinned{false};
 pthread_key_t slot_releaser_key;
 bool slot_releaser_key_created = false;
 constinit pthread_once_t slot_releaser_key_once = PTHREAD_ONCE_INIT;
@@ -161,6 +163,9 @@ void releaseThreadSlot(void* slot_plus_one) {
 [[gnu::cold, gnu::noinline]] size_t acquireThreadSlot() {
   // A thread that finds every slot taken does not look again.
   thread_slot = NoSlot;
+  if (!module_pinned.load(std::memory_order_acquire)) {
+    return NoSlot;
+  }
   pthread_once(&slot_releaser_key_once, [] {
     slot_releaser_key_created = pthread_key_create(&slot_releaser_key, releaseThreadSlot) == 0;
   });
@@ -199,9 +204,9 @@ int64_t creditBatch(int64_t limit_bytes) {
 // returns false if no allocation was counted yet.
 bool readMemoryUsage(envoy_dynamic_module_type_memory_usage& usage);
 
-// Whether the module reaches the operator new of this library and its own C++ standard library and,
-// as a shared object, is linked with -Wl,-Bsymbolic and -Wl,-z,nodelete. Written once while the
-// module loads, before Envoy calls any hook.
+// Whether the module keeps itself loaded, reaches the operator new of this library and its own C++
+// standard library and, as a shared object, is linked with -Wl,-Bsymbolic and exports the marker.
+// Written once while the module loads, before Envoy calls any hook.
 bool linkage_is_sound = false;
 
 // Logs at load why the module tracks nothing.
@@ -234,34 +239,68 @@ bool inSharedObject(const Dl_info& own) {
   return true;
 }
 
-// The link flag that a shared object that the library is linked into lacks, -Wl,-Bsymbolic or
-// -Wl,-z,nodelete, or nullptr. A shared object without a dynamic section lacks both.
-const char* missingLinkFlag(const Dl_info& own) {
+// Whether a shared object that the library is linked into lacks -Wl,-Bsymbolic. A shared object
+// without a dynamic section lacks it.
+bool lacksSymbolicBinding(const Dl_info& own) {
   if (!inSharedObject(own)) {
-    return nullptr;
+    return false;
   }
-  bool symbolic = false;
-  bool nodelete = false;
   for (const Elf64_Dyn* entry = &_DYNAMIC[0]; entry != nullptr && entry->d_tag != DT_NULL;
        ++entry) {
     if (entry->d_tag == DT_SYMBOLIC ||
         (entry->d_tag == DT_FLAGS && (entry->d_un.d_val & DF_SYMBOLIC) != 0)) {
-      symbolic = true;
-    } else if (entry->d_tag == DT_FLAGS_1) {
-      nodelete = (entry->d_un.d_val & DF_1_NODELETE) != 0;
+      return false;
     }
   }
-  if (!symbolic) {
-    return "-Wl,-Bsymbolic";
+  return true;
+}
+
+// Keeps the shared object that own describes loaded for as long as the process runs, as
+// -Wl,-z,nodelete would, so that a thread that exits after Envoy closes the module never runs
+// unmapped code. Returns whether the object stays loaded.
+bool pinModule(const Dl_info& own) {
+  if (!inSharedObject(own)) {
+    return true;
   }
-  return nodelete ? nullptr : "-Wl,-z,nodelete";
+  void* self = dlopen(own.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+  if (self == nullptr) {
+    return false;
+  }
+  dlclose(self);
+  return true;
+}
+
+// Whether the shared object that own describes exports the marker, looked up by name through a
+// handle to the object itself, which a module loaded by path finds while it loads.
+bool exportsMarker(const Dl_info& own) {
+  void* self = dlopen(own.dli_fname, RTLD_NOW | RTLD_NOLOAD);
+  if (self == nullptr) {
+    return false;
+  }
+  const bool exported = dlsym(self, "envoy_dynamic_module_cpp_memory_tracking") ==
+                        reinterpret_cast<void*>(&envoy_dynamic_module_cpp_memory_tracking);
+  dlclose(self);
+  return exported;
 }
 
 [[gnu::constructor]] void checkLinkage() {
   Dl_info own;
   if (dladdr(reinterpret_cast<void*>(&readMemoryUsage), &own) == 0) {
+    static constexpr char Message[] =
+        "dynamic module memory tracking is off: the module could not find its own object, so it "
+        "reports no memory usage and rejects every memory limit.";
+    logTrackingOff(Message, sizeof(Message) - 1);
     return;
   }
+  // First, so that a module that tracks nothing is safe to close as well.
+  if (!pinModule(own)) {
+    static constexpr char Message[] =
+        "dynamic module memory tracking is off: the module could not keep itself loaded, so it "
+        "reports no memory usage and rejects every memory limit.";
+    logTrackingOff(Message, sizeof(Message) - 1);
+    return;
+  }
+  module_pinned.store(true, std::memory_order_release);
   const auto in_module = [&own](void* function) {
     Dl_info used;
     return dladdr(function, &used) != 0 && used.dli_fbase == own.dli_fbase;
@@ -286,26 +325,20 @@ const char* missingLinkFlag(const Dl_info& own) {
     return;
   }
   // Without -Bsymbolic the virtual functions of the module can bind to the same instantiation in
-  // Envoy or another module, and free through its operator delete, and without -z nodelete an
-  // exiting thread can run the library after the module is unloaded.
-  if (const char* flag = missingLinkFlag(own); flag != nullptr) {
-    char message[200];
-    const int length = std::snprintf(message, sizeof(message),
-                                     "dynamic module memory tracking is off: the module is not "
-                                     "linked with %s, so it reports no memory usage and rejects "
-                                     "every memory limit. Link the module with %s.",
-                                     flag, flag);
-    logTrackingOff(message, static_cast<size_t>(std::clamp<int>(length, 0, sizeof(message) - 1)));
+  // Envoy or another module, and free through its operator delete.
+  if (lacksSymbolicBinding(own)) {
+    static constexpr char Message[] =
+        "dynamic module memory tracking is off: the module is not linked with -Wl,-Bsymbolic, so "
+        "it reports no memory usage and rejects every memory limit. Link the module with "
+        "-Wl,-Bsymbolic.";
+    logTrackingOff(Message, sizeof(Message) - 1);
     return;
   }
   // A version script can hide the marker, which the probe of a stricter limit then could not see
-  // in the global scope. `dladdr` reports only exported symbols, so the marker is exported when the
-  // nearest one starts at its address. An executable, which this library is not meant for, is not
-  // checked.
-  Dl_info marker;
-  if (inSharedObject(own) &&
-      (dladdr(reinterpret_cast<void*>(&envoy_dynamic_module_cpp_memory_tracking), &marker) == 0 ||
-       marker.dli_saddr != reinterpret_cast<void*>(&envoy_dynamic_module_cpp_memory_tracking))) {
+  // in the global scope. The marker is looked up by name in the module's own scope, since the
+  // linker can fold the empty function into another exported one at the same address. An
+  // executable, which this library is not meant for, is not checked.
+  if (inSharedObject(own) && !exportsMarker(own)) {
     static constexpr char Message[] =
         "dynamic module memory tracking is off: the module does not export "
         "envoy_dynamic_module_cpp_memory_tracking, so it reports no memory usage and rejects every "
@@ -327,23 +360,12 @@ bool readMemoryUsage(envoy_dynamic_module_type_memory_usage& usage) {
   return true;
 }
 
-// Returns the credit of the calling thread and of the free slots to the pool, so that it does not
-// count against a new limit.
+// Returns the credit of the calling thread to the pool, so that it does not count against a new
+// limit. A free slot holds no credit, since a thread that exits returns its own.
 void reclaimIdleCredit() {
-  const size_t own_slot = thread_slot;
-  for (size_t slot = 0; slot < ThreadSlots; ++slot) {
-    const bool owned = slot == own_slot;
-    bool in_use = false;
-    // A free slot is held while its credit is taken, so that no thread acquires it meanwhile.
-    if (owned || (!slot_in_use[slot].load(std::memory_order_relaxed) &&
-                  slot_in_use[slot].compare_exchange_strong(in_use, true, std::memory_order_acquire,
-                                                            std::memory_order_relaxed))) {
-      reserved.value.fetch_sub(credits[slot].value.exchange(0, std::memory_order_relaxed),
-                               std::memory_order_relaxed);
-      if (!owned) {
-        slot_in_use[slot].store(false, std::memory_order_release);
-      }
-    }
+  if (const size_t own_slot = thread_slot; own_slot < ThreadSlots) {
+    reserved.value.fetch_sub(credits[own_slot].value.exchange(0, std::memory_order_relaxed),
+                             std::memory_order_relaxed);
   }
 }
 
@@ -377,16 +399,15 @@ bool setLimit(uint64_t limit_bytes) {
   }
   const int64_t new_limit = limit_bytes == 0 ? MaxLimitBytes : static_cast<int64_t>(limit_bytes);
   // A stricter limit than the current one is rejected when it could hold the allocations of other
-  // modules. A looser limit or a removal holds less, and Envoy's own loading never moves a module
-  // it loaded locally into the global scope, so a limit that was safe stays safe once loosened.
-  // A module loaded globally that depends on this one would move it there, which this library
-  // cannot see. The probe
-  // takes the loader lock, so it runs before limit_update_mutex, which a thread that loads another
-  // module can wait on while it holds the loader lock.
+  // modules. A looser limit or a removal holds less, so it needs no probe. A module loaded globally
+  // that depends on this one moves it into the global scope, and a limit it accepted before stays
+  // in force then. The probe takes the loader lock, so it runs before limit_update_mutex, which a
+  // thread that loads another module can wait on while it holds the loader lock.
   const bool probed = new_limit < limit.load(std::memory_order_seq_cst);
   if (probed && limitCouldHoldOtherModules()) {
     return false;
   }
+  MEMORY_TRACKING_TEST_HOOK(AfterProbe);
   std::lock_guard<std::mutex> lock(limit_update_mutex.value);
   if (!linkage_is_sound) {
     return false;

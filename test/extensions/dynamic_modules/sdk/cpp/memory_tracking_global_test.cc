@@ -34,7 +34,8 @@ SetMemoryLimit loadSetMemoryLimit(const char* variable, int mode) {
       dlsym(handle, "envoy_dynamic_module_on_program_set_memory_limit"));
 }
 
-// A module loaded locally takes a limit.
+// A module loaded locally takes a limit. The tests run in this order, since a module stays loaded
+// and the next test loads modules globally.
 TEST(MemoryTrackingGlobalTest, TakesLimitWhenLoadedLocally) {
   SetMemoryLimit set_memory_limit = loadSetMemoryLimit("MEMORY_TRACKING_LOCAL_MODULE", RTLD_LOCAL);
   ASSERT_NE(nullptr, set_memory_limit);

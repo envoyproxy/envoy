@@ -135,7 +135,7 @@ cc_binary(
     deps = ["//source/extensions/dynamic_modules/sdk/cpp:memory_tracking_without_symbolic"],
 )
 
-# A module linked without -Wl,-z,nodelete.
+# A module linked without -Wl,-z,nodelete, which the library keeps loaded itself.
 cc_binary(
     name = "libmemory_tracking_without_nodelete.so",
     testonly = True,
