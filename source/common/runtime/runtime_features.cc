@@ -82,6 +82,11 @@ RUNTIME_GUARD(envoy_reloadable_features_dynamic_modules_skip_empty_buffered_appe
 // When enabled, the filter factory of an ECDS HTTP filter uses the stats prefix of its parent
 // (e.g. "http.<stat_prefix>.") rather than "extension_config_discovery.<type>.<name>.".
 RUNTIME_GUARD(envoy_reloadable_features_ecds_filter_use_parent_stats_prefix);
+// When enabled, the first pick or preconnect after the slow start window ends rebuilds every
+// priority of a round robin or least request balancer that built an EDF schedule during the window,
+// so equal weights return to the unweighted pick and unequal weights get their full weights without
+// waiting for a host update.
+RUNTIME_GUARD(envoy_reloadable_features_edf_lb_refresh_after_slow_start);
 RUNTIME_GUARD(envoy_reloadable_features_eds_reuse_unchanged_hosts);
 // When enabled, per-priority host updates that arrive during a main-thread batch host update are
 // posted to the worker threads as a single batched cross-thread update at the end of the batch,
