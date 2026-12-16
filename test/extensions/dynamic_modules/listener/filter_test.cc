@@ -543,6 +543,42 @@ TEST_P(DynamicModuleListenerFilterLanguageTest, DynamicMetadata) {
   EXPECT_EQ(std::string("\x01\x02", 2), typed_metadata.value());
 }
 
+#ifndef __SANITIZE_ADDRESS__
+// A filter and a filter configuration of the C++ SDK whose onDestroy throws, such as on an
+// allocation that the memory limit of the module refuses, are freed anyway.
+TEST_F(DynamicModuleListenerFilterTest, CppFreesFilterAndConfigWhoseOnDestroyThrows) {
+  const std::string path = testSharedObjectPath("listener_integration_test", "cpp");
+  // A second handle keeps the module loaded, so that its counters stay readable after the
+  // configuration closes its own.
+  auto counters = newDynamicModule(path, false);
+  ASSERT_OK(counters);
+  auto freed_filters =
+      counters.value()->getFunctionPointer<uint64_t (*)()>("throw_on_destroy_freed_filters");
+  auto freed_factories =
+      counters.value()->getFunctionPointer<uint64_t (*)()>("throw_on_destroy_freed_factories");
+  ASSERT_OK(freed_filters);
+  ASSERT_OK(freed_factories);
+  const uint64_t filters_before = freed_filters.value()();
+  const uint64_t factories_before = freed_factories.value()();
+
+  auto dynamic_module = newDynamicModule(path, false);
+  ASSERT_OK(dynamic_module);
+  auto filter_config_or_status = newDynamicModuleListenerFilterConfig(
+      "throw_on_destroy", "", DefaultMetricsNamespace, std::move(dynamic_module.value()),
+      cluster_manager_, *stats_.rootScope(), main_thread_dispatcher_);
+  ASSERT_OK(filter_config_or_status);
+  DynamicModuleListenerFilterConfigSharedPtr filter_config = filter_config_or_status.value();
+  filter_config_or_status = absl::InternalError("released");
+  auto filter = std::make_unique<DynamicModuleListenerFilter>(filter_config);
+  EXPECT_EQ(Network::FilterStatus::Continue, filter->onAccept(callbacks_));
+
+  filter.reset();
+  EXPECT_EQ(filters_before + 1, freed_filters.value()());
+  filter_config.reset();
+  EXPECT_EQ(factories_before + 1, freed_factories.value()());
+}
+#endif
+
 } // namespace ListenerFilters
 } // namespace DynamicModules
 } // namespace Extensions

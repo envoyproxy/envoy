@@ -6,6 +6,7 @@
 #include "envoy/extensions/http/header_formatters/dynamic_modules/v3/dynamic_modules.pb.h"
 
 #include "source/common/common/fmt.h"
+#include "source/extensions/http/header_formatters/dynamic_modules/header_formatter.h"
 
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/integration/http_integration.h"
@@ -185,6 +186,35 @@ auto DynamicModulesIntegrationTestValues = testing::Values("rust", "go");
 INSTANTIATE_TEST_SUITE_P(Languages, DynamicModuleHeaderFormatterIntegrationTest,
                          DynamicModulesIntegrationTestValues,
                          DynamicModuleHeaderFormatterIntegrationTest::paramName);
+
+#ifndef __SANITIZE_ADDRESS__
+// A configuration of the C++ SDK whose onDestroy throws, such as on an allocation that the memory
+// limit of the module refuses, is freed anyway. The C++ module needs the callbacks of every
+// extension that this test exports, so it loads here rather than in the unit test.
+TEST(DynamicModuleHeaderFormatterCppTest, FreesConfigWhoseOnDestroyThrows) {
+  const std::string path =
+      Extensions::DynamicModules::testSharedObjectPath("header_formatter_integration_test", "cpp");
+  auto counters = Extensions::DynamicModules::newDynamicModule(path, /*do_not_close=*/true);
+  ASSERT_TRUE(counters.ok()) << counters.status();
+  auto freed_configs =
+      counters.value()->getFunctionPointer<uint64_t (*)()>("throw_on_destroy_freed_configs");
+  ASSERT_TRUE(freed_configs.ok()) << freed_configs.status();
+  const uint64_t configs_before = freed_configs.value()();
+
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main_thread");
+  auto dynamic_module = Extensions::DynamicModules::newDynamicModule(path, /*do_not_close=*/true);
+  ASSERT_TRUE(dynamic_module.ok()) << dynamic_module.status();
+  auto config =
+      Extensions::Http::HeaderFormatters::DynamicModules::newDynamicModuleHeaderFormatterConfig(
+          "throw_on_destroy", "", std::move(dynamic_module.value()), *dispatcher);
+  ASSERT_TRUE(config.ok()) << config.status();
+
+  config = absl::InternalError("released");
+  dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_EQ(configs_before + 1, freed_configs.value()());
+}
+#endif
 
 } // namespace
 } // namespace Envoy

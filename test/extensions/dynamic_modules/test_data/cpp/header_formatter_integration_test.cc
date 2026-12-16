@@ -13,6 +13,7 @@
 #include <format>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -161,6 +162,33 @@ public:
 REGISTER_HEADER_FORMATTER_CONFIG_FACTORY(PreserveCaseConfigFactory, "preserve_case");
 REGISTER_HEADER_FORMATTER_CONFIG_FACTORY(CountingConfigFactory, "counting");
 REGISTER_HEADER_FORMATTER_CONFIG_FACTORY(DeclineConfigFactory, "decline_formatter");
+
+// The configurations of throw_on_destroy that the SDK freed although their onDestroy threw.
+std::atomic<uint64_t> freed_throw_on_destroy_configs{0};
+
+extern "C" uint64_t throw_on_destroy_freed_configs() {
+  return freed_throw_on_destroy_configs.load();
+}
+
+// A configuration whose onDestroy throws, such as on a refused allocation, so that the destroy hook
+// of the SDK can be checked to free it anyway.
+class ThrowOnDestroyConfig : public HeaderFormatterConfig {
+public:
+  ~ThrowOnDestroyConfig() override { freed_throw_on_destroy_configs.fetch_add(1); }
+
+  std::unique_ptr<HeaderFormatter> create(HeaderFormatterHandle&) const override { return nullptr; }
+  void onDestroy() override { throw std::runtime_error("onDestroy failed on purpose"); }
+};
+
+class ThrowOnDestroyConfigFactory : public HeaderFormatterConfigFactory {
+public:
+  std::unique_ptr<HeaderFormatterConfig> create(HeaderFormatterConfigHandle&,
+                                                std::string_view) override {
+    return std::make_unique<ThrowOnDestroyConfig>();
+  }
+};
+
+REGISTER_HEADER_FORMATTER_CONFIG_FACTORY(ThrowOnDestroyConfigFactory, "throw_on_destroy");
 
 } // namespace DynamicModules
 } // namespace Envoy

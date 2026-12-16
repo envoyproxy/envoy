@@ -140,6 +140,30 @@ TEST(DynamicModuleEarlyHeaderMutationTest, MutateIsConcurrent) {
   }
 }
 
+#ifndef __SANITIZE_ADDRESS__
+// A mutation of the C++ SDK whose onDestroy throws, such as on an allocation that the memory limit
+// of the module refuses, is freed anyway.
+TEST(DynamicModuleEarlyHeaderMutationTest, CppFreesMutationWhoseOnDestroyThrows) {
+  const std::string path = Extensions::DynamicModules::testSharedObjectPath(
+      "early_header_mutation_integration_test", "cpp");
+  auto counters = Extensions::DynamicModules::newDynamicModule(path, /*do_not_close=*/true);
+  ASSERT_THAT(counters.status(), IsOk());
+  auto freed_mutations =
+      counters.value()->getFunctionPointer<uint64_t (*)()>("throw_on_destroy_freed_mutations");
+  ASSERT_THAT(freed_mutations.status(), IsOk());
+  const uint64_t mutations_before = freed_mutations.value()();
+
+  auto dynamic_module = Extensions::DynamicModules::newDynamicModule(path, /*do_not_close=*/true);
+  ASSERT_THAT(dynamic_module.status(), IsOk());
+  auto extension = newDynamicModuleEarlyHeaderMutation("throw_on_destroy", "",
+                                                       std::move(dynamic_module.value()));
+  ASSERT_THAT(extension.status(), IsOk());
+
+  extension = absl::InternalError("released");
+  EXPECT_EQ(mutations_before + 1, freed_mutations.value()());
+}
+#endif
+
 } // namespace
 } // namespace DynamicModules
 } // namespace EarlyHeaderMutation

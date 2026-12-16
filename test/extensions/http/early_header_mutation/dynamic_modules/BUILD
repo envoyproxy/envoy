@@ -52,6 +52,7 @@ envoy_extension_cc_dyn_module_test(
         "//test/extensions/dynamic_modules/test_data/c:early_header_mutation_no_op",
         "//test/extensions/dynamic_modules/test_data/c:early_header_mutation_rewrite",
         "//test/extensions/dynamic_modules/test_data/c:early_header_mutation_stop_chain",
+        "//test/extensions/dynamic_modules/test_data/cpp:early_header_mutation_integration_test",
     ],
     extension_names = ["envoy.http.early_header_mutation.dynamic_modules"],
     rbe_pool = {

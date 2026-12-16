@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <format>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -158,6 +159,33 @@ public:
 REGISTER_EARLY_HEADER_MUTATION_CONFIG_FACTORY(TestMutationConfigFactory, "test_mutation");
 REGISTER_EARLY_HEADER_MUTATION_CONFIG_FACTORY(StopChainConfigFactory, "stop_chain");
 REGISTER_EARLY_HEADER_MUTATION_CONFIG_FACTORY(CountingConfigFactory, "counting");
+
+// The mutations of throw_on_destroy that the SDK freed although their onDestroy threw.
+std::atomic<uint64_t> freed_throw_on_destroy_mutations{0};
+
+extern "C" uint64_t throw_on_destroy_freed_mutations() {
+  return freed_throw_on_destroy_mutations.load();
+}
+
+// A mutation whose onDestroy throws, such as on a refused allocation, so that the destroy hook of
+// the SDK can be checked to free it anyway.
+class ThrowOnDestroyMutation : public EarlyHeaderMutation {
+public:
+  ~ThrowOnDestroyMutation() override { freed_throw_on_destroy_mutations.fetch_add(1); }
+
+  bool mutate(HeaderMap&, EarlyHeaderMutationHandle&) const override { return true; }
+  void onDestroy() override { throw std::runtime_error("onDestroy failed on purpose"); }
+};
+
+class ThrowOnDestroyConfigFactory : public EarlyHeaderMutationConfigFactory {
+public:
+  std::unique_ptr<EarlyHeaderMutation> create(EarlyHeaderMutationConfigHandle&,
+                                              std::string_view) override {
+    return std::make_unique<ThrowOnDestroyMutation>();
+  }
+};
+
+REGISTER_EARLY_HEADER_MUTATION_CONFIG_FACTORY(ThrowOnDestroyConfigFactory, "throw_on_destroy");
 
 } // namespace DynamicModules
 } // namespace Envoy
