@@ -112,7 +112,13 @@ The :ref:`EWMA controller
 separate, opt-in alternative to the gradient controller. It learns a baseline from completed
 requests without temporarily reducing concurrency to measure minRTT. This avoids rejecting
 healthy traffic during a probe or replacing the baseline with the result of a single unlucky probe.
-A sustained latency increase can still become part of the baseline.
+
+.. note::
+
+    During sustained overload, the controller can learn a baseline that includes time spent
+    waiting in a queue. As the baseline rises, the controller may raise the concurrency limit
+    to ``max_concurrency_limit`` while the upstream is still overloaded. If the upstream is
+    already at capacity, admitting more requests can increase latency without improving throughput.
 
 The controller summarizes RTT with a percentile (p50 by default) once it has at least ten
 completed requests. A window with ten or more completions supplies the RTT for both the limit and
