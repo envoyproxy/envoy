@@ -28,6 +28,7 @@
 #include "test/test_common/test_runtime.h"
 
 using testing::_;
+using testing::AnyNumber;
 using testing::AtLeast;
 using testing::DoAll;
 using testing::InSequence;
@@ -389,6 +390,33 @@ TEST_F(ClusterTest, BasicFlow) {
   EXPECT_EQ(nullptr, lb_->chooseHost(setHostAndReturnContext("host1:0")).host);
 }
 
+// An address change updates the host in place, so its cross priority host map entry moves with it,
+// and once the host is removed a new host at its first address takes that entry.
+TEST_F(ClusterTest, InPlaceAddressChangeMovesCrossPriorityHostMapEntry) {
+  initialize(default_yaml_config_, false);
+  makeTestHost("host1:0", "1.2.3.4");
+  EXPECT_CALL(*this, onMemberUpdateCb(_, _)).Times(AnyNumber());
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host1:0", host_map_["host1:0"]));
+  ASSERT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  const Upstream::HostSharedPtr first =
+      cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0];
+
+  updateTestHostAddress("host1:0", "2.3.4.5");
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host1:0", host_map_["host1:0"]));
+  ASSERT_EQ(first, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0]);
+  EXPECT_EQ(nullptr, cluster_->prioritySet().crossPriorityHostMap()->findHost("1.2.3.4:0"));
+  EXPECT_EQ(first, cluster_->prioritySet().crossPriorityHostMap()->findHost("2.3.4.5:0"));
+
+  update_callbacks_->onDnsHostRemove("host1:0");
+  EXPECT_TRUE(cluster_->prioritySet().crossPriorityHostMap()->empty());
+
+  makeTestHost("host2:0", "1.2.3.4");
+  EXPECT_OK(update_callbacks_->onDnsHostAddOrUpdate("host2:0", host_map_["host2:0"]));
+  ASSERT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  EXPECT_EQ(cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0],
+            cluster_->prioritySet().crossPriorityHostMap()->findHost("1.2.3.4:0"));
+}
+
 // With coalescing, several DNS results in one loop pass publish one host-set update.
 TEST_F(ClusterTest, CoalescedAddsPublishOnce) {
   initialize(default_yaml_config_, false, true);
@@ -413,6 +441,27 @@ TEST_F(ClusterTest, CoalescedAddsPublishOnce) {
   EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(3), SizeIs(0)));
   host_update_flush_->invokeCallback();
   EXPECT_EQ(3UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+}
+
+// A host whose address changes in place before its add is published gets no cross priority host
+// map entry until the publish, which adds it at its current address.
+TEST_F(ClusterTest, CoalescedInPlaceAddressChangeBeforePublish) {
+  initialize(default_yaml_config_, false, true);
+  makeTestHost("host1:0", "1.2.3.4");
+  EXPECT_CALL(*host_update_flush_, scheduleCallbackCurrentIteration()).Times(AnyNumber());
+  EXPECT_CALL(*this, onMemberUpdateCb(_, _)).Times(0);
+  EXPECT_TRUE(update_callbacks_->onDnsHostAddOrUpdate("host1:0", host_map_["host1:0"]).ok());
+  updateTestHostAddress("host1:0", "2.3.4.5");
+  EXPECT_TRUE(update_callbacks_->onDnsHostAddOrUpdate("host1:0", host_map_["host1:0"]).ok());
+  EXPECT_TRUE(cluster_->prioritySet().crossPriorityHostMap()->empty());
+  testing::Mock::VerifyAndClearExpectations(this);
+
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(1), SizeIs(0)));
+  host_update_flush_->invokeCallback();
+  ASSERT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+  EXPECT_EQ(nullptr, cluster_->prioritySet().crossPriorityHostMap()->findHost("1.2.3.4:0"));
+  EXPECT_EQ(cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0],
+            cluster_->prioritySet().crossPriorityHostMap()->findHost("2.3.4.5:0"));
 }
 
 // A host added and removed in the same pass is published only as removed, so workers drain any
