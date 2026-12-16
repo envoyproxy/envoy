@@ -18654,9 +18654,11 @@ pub extern "C" fn envoy_dynamic_module_callback_http_filter_config_disable_hooks
   hooks != u64::MAX
 }
 
-// The calls the HTTP filter config set rejection message stub received.
-static HTTP_FILTER_CONFIG_SET_REJECTION_MESSAGE_CALLS: std::sync::Mutex<Vec<(usize, String)>> =
-  std::sync::Mutex::new(Vec::new());
+// The calls the HTTP filter config set rejection message stub received on this test's thread.
+thread_local! {
+  static HTTP_FILTER_CONFIG_SET_REJECTION_MESSAGE_CALLS: std::cell::RefCell<Vec<(usize, String)>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+}
 
 // Accepts any message but one, so the test sees both results pass through.
 #[no_mangle]
@@ -18666,10 +18668,11 @@ pub extern "C" fn envoy_dynamic_module_callback_http_filter_config_set_rejection
 ) -> bool {
   let message = module_buffer_to_string(rejection_message);
   let recorded = message != "late";
-  HTTP_FILTER_CONFIG_SET_REJECTION_MESSAGE_CALLS
-    .lock()
-    .unwrap()
-    .push((filter_config_envoy_ptr as usize, message));
+  HTTP_FILTER_CONFIG_SET_REJECTION_MESSAGE_CALLS.with(|calls| {
+    calls
+      .borrow_mut()
+      .push((filter_config_envoy_ptr as usize, message));
+  });
   recorded
 }
 
@@ -18746,15 +18749,15 @@ fn test_http_filter_config_set_rejection_message() {
   let mut config = EnvoyHttpFilterConfigImpl { raw_ptr };
   assert!(config.set_rejection_message("invalid directive at line 3"));
   assert!(!config.set_rejection_message("late"));
-  assert_eq!(
-    *HTTP_FILTER_CONFIG_SET_REJECTION_MESSAGE_CALLS
-      .lock()
-      .unwrap(),
-    vec![
-      (0x5eed, "invalid directive at line 3".to_string()),
-      (0x5eed, "late".to_string()),
-    ]
-  );
+  HTTP_FILTER_CONFIG_SET_REJECTION_MESSAGE_CALLS.with(|calls| {
+    assert_eq!(
+      *calls.borrow(),
+      vec![
+        (0x5eed, "invalid directive at line 3".to_string()),
+        (0x5eed, "late".to_string()),
+      ]
+    );
+  });
 }
 
 #[test]
