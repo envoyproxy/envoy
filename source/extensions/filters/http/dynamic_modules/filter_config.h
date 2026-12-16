@@ -286,8 +286,6 @@ public:
   Extensions::DynamicModules::MetricRegistry& metrics() { return metrics_; }
   const Extensions::DynamicModules::MetricRegistry& metrics() const { return metrics_; }
 
-  const std::string& filterName() const { return filter_name_; }
-
   /**
    * Creates the per-thread caches of labeled metric children, once per config. The ``define_*``
    * callbacks call this when the module defines a labeled metric, which it does during
