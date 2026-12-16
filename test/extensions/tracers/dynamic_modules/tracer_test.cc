@@ -404,8 +404,9 @@ TEST_P(DriverWithSdkTest, StartSpanReturnsNullSpan) {
 
   auto span =
       driver_->startSpan(tracing_config_, trace_context, stream_info_, "null_span", decision);
-  EXPECT_NE(span, nullptr);
-  // The returned span should be a NullSpan since the module returned nullptr.
+  ASSERT_NE(span, nullptr);
+  // The module returned no span, so the host falls back to a NullSpan.
+  EXPECT_EQ(dynamic_cast<DynamicModuleSpan*>(span.get()), nullptr);
   span->finishSpan();
 }
 
@@ -415,9 +416,13 @@ TEST_P(DriverWithSdkTest, SpawnChildReturnsNullSpan) {
 
   auto span =
       driver_->startSpan(tracing_config_, trace_context, stream_info_, "test_operation", decision);
+  ASSERT_NE(span, nullptr);
+  ASSERT_NE(dynamic_cast<DynamicModuleSpan*>(span.get()), nullptr);
+
   auto child = span->spawnChild(tracing_config_, "null_span", SystemTime{});
-  EXPECT_NE(child, nullptr);
-  // The returned child should be a NullSpan since the module returned nullptr.
+  ASSERT_NE(child, nullptr);
+  // The module returned no child, so the host falls back to a NullSpan.
+  EXPECT_EQ(dynamic_cast<DynamicModuleSpan*>(child.get()), nullptr);
   child->finishSpan();
 }
 
