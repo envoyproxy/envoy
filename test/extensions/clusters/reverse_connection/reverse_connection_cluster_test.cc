@@ -2910,8 +2910,8 @@ public:
     runWorker();
   }
 
-  // Creates node_id's host as a request does, and the main thread adds it at once, since
-  // onboarding opens no pool for a host the cluster has not added.
+  // Creates node_id's host as a request does, and the main thread adds it at once, so the worker
+  // holds it, since onboarding opens no pool for a host the worker's priority set lacks.
   void addHost(const std::string& node_id) { ASSERT_NE(chooseNode(node_id), nullptr); }
 
   // Whether the tunnel fd is still parked, without taking it.
@@ -3023,7 +3023,9 @@ TEST_F(ReverseConnectionOnboardingTest, WorkerWithoutTheHostRefusesThoughTheMain
   const Upstream::HostSharedPtr host = hostInMap("node-a");
   ASSERT_NE(host, nullptr);
   EXPECT_THAT(priorityHosts(), ElementsAre(host));
+  // A worker's set has host set 0 from the cluster's first update, without this host.
   Upstream::PrioritySetImpl stale_worker_set;
+  stale_worker_set.getOrCreateHostSet(0);
   worker_priority_set_ = &stale_worker_set;
   RevConCluster::LoadBalancer lb(cluster_);
 

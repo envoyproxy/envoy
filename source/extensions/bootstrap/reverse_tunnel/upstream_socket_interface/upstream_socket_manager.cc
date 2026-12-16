@@ -787,13 +787,11 @@ void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
     buffer.add(partial_it->second);
     fd_to_partial_ping_.erase(partial_it);
   }
-  // Responses that arrive together raise one edge event, so one read takes all of them up to a
-  // bound past the miss_threshold_ responses after which misses close the socket. A read that
-  // stops at the bound leaves the rest for the next event.
+  // Responses that arrive together raise one edge event, so one read takes all of them, up to far
+  // more than a socket is sent pings for. A native edge raises no event for bytes left past the
+  // cap, so they wait for the next bytes to arrive.
   constexpr uint64_t kMaxPingReadBytes = 16 * 1024;
-  const uint64_t max_read = std::min<uint64_t>(
-      kMaxPingReadBytes, (static_cast<uint64_t>(miss_threshold_) + 1) * ping_size);
-  Api::IoCallUint64Result result = io_handle.read(buffer, std::make_optional(max_read));
+  Api::IoCallUint64Result result = io_handle.read(buffer, std::make_optional(kMaxPingReadBytes));
   // An edge raised by bytes an earlier read already took finds nothing to read.
   if (result.wouldBlock()) {
     if (buffer.length() > 0) {
@@ -841,8 +839,11 @@ void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
   if (responses > 0) {
     ENVOY_LOG(trace, "reverse_tunnel: received {} ping responses. fd: {}.", responses, fd);
     fd_to_timer_map_[fd]->disableTimer();
-    // Reset miss counter on success.
-    fd_to_ping_misses_.erase(fd);
+    // Reset miss counter on success, unless unexpected bytes follow in this read, so a peer that
+    // pads every response still reaches the threshold.
+    if (match != RpingPrefixMatch::NotRping) {
+      fd_to_ping_misses_.erase(fd);
+    }
     if (auto unanswered_it = fd_to_unanswered_pings_.find(fd);
         unanswered_it != fd_to_unanswered_pings_.end()) {
       if (unanswered_it->second <= responses) {

@@ -144,6 +144,9 @@ protected:
   bool verifyFDToUnansweredPingsMap(int fd) {
     return socket_manager_->fd_to_unanswered_pings_.contains(fd);
   }
+  bool verifyFDToPartialPingMap(int fd) {
+    return socket_manager_->fd_to_partial_ping_.contains(fd);
+  }
 
   bool verifyFDToSocketItMap(int fd) {
     return socket_manager_->fd_to_socket_it_map_.find(fd) !=
@@ -1006,15 +1009,22 @@ TEST_F(TestUpstreamSocketManager, OnPingResponseReadError) {
 TEST_F(TestUpstreamSocketManager, OnPingResponseWouldBlockKeepsTheSocketAndItsTail) {
   socket_manager_->addConnectionSocket("test-node", "test-cluster", createMockSocket(123),
                                        std::chrono::seconds(30));
-  readOnIdleSocket(123, "RPI");
-
   NiceMock<Network::MockIoHandle> io_handle;
   EXPECT_CALL(io_handle, fdDoNotUse()).WillRepeatedly(Return(123));
   EXPECT_CALL(io_handle, read(_, _))
-      .WillOnce(
-          Return(Api::IoCallUint64Result{0, Network::IoSocketError::getIoSocketEagainError()}));
+      .Times(2)
+      .WillRepeatedly([](Buffer::Instance&, std::optional<uint64_t>) {
+        return Api::IoCallUint64Result{0, Network::IoSocketError::getIoSocketEagainError()};
+      });
+  // With no tail, nothing is kept.
   socket_manager_->onPingResponse(io_handle);
   EXPECT_TRUE(verifyFDToNodeMap(123));
+  EXPECT_FALSE(verifyFDToPartialPingMap(123));
+
+  readOnIdleSocket(123, "RPI");
+  socket_manager_->onPingResponse(io_handle);
+  EXPECT_TRUE(verifyFDToNodeMap(123));
+  EXPECT_TRUE(verifyFDToPartialPingMap(123));
   EXPECT_FALSE(verifyFDToPingMissesMap(123));
 
   // Without the kept tail, these bytes would be a miss.
@@ -3341,9 +3351,9 @@ TEST_F(TestUpstreamSocketManager, OnboardingAcceptsASocketWhoseResponseIsSplitAc
   EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
 }
 
-// A read asks for one response more than the miss threshold lets a socket owe, so it takes
-// every response owed, up to a fixed cap.
-TEST_F(TestUpstreamSocketManager, PingReadAsksForOneResponseMoreThanTheMissThreshold) {
+// A read asks for a fixed 16 KiB whatever the miss threshold, since answered pings clear misses
+// and a socket can owe more responses than the threshold.
+TEST_F(TestUpstreamSocketManager, PingReadAsksFor16KiBWhateverTheMissThreshold) {
   socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(970),
                                        std::chrono::seconds(30));
   std::vector<std::optional<uint64_t>> asked;
@@ -3359,7 +3369,27 @@ TEST_F(TestUpstreamSocketManager, PingReadAsksForOneResponseMoreThanTheMissThres
   socket_manager_->onPingResponse(io_handle);
   socket_manager_->setMissThreshold(100000);
   socket_manager_->onPingResponse(io_handle);
-  EXPECT_THAT(asked, ElementsAre(std::optional<uint64_t>(20), std::optional<uint64_t>(16384)));
+  EXPECT_THAT(asked, ElementsAre(std::optional<uint64_t>(16384), std::optional<uint64_t>(16384)));
+}
+
+// Unexpected bytes after a response keep the miss count, so a peer that pads every response is
+// closed at the threshold.
+TEST_F(TestUpstreamSocketManager, PaddedResponsesReachTheMissThreshold) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(973),
+                                       std::chrono::seconds(30));
+  EXPECT_CALL(idleIoHandle("node-a"), write(_)).WillRepeatedly([](Buffer::Instance& buffer) {
+    const uint64_t length = buffer.length();
+    buffer.drain(length);
+    return Api::IoCallUint64Result{length, Api::IoError::none()};
+  });
+  for (int i = 0; i < 2; ++i) {
+    socket_manager_->sendPingForConnection(973);
+    readOnIdleSocket(973, "RPINGWRONG");
+    EXPECT_TRUE(verifyFDToNodeMap(973)) << i;
+  }
+  socket_manager_->sendPingForConnection(973);
+  readOnIdleSocket(973, "RPINGWRONG");
+  EXPECT_FALSE(verifyFDToNodeMap(973));
 }
 
 // A tail after whole responses waits for the rest of its response.
