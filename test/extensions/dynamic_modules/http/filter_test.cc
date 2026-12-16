@@ -846,48 +846,48 @@ TEST_F(DynamicModuleHttpLoadShedPointTest, LocalReplyFromElsewherePassesThrough)
   }
 }
 
-// In an upstream filter chain, the stream info is the downstream one, which keeps the details of
-// the response of an earlier attempt. The local reply of another upstream filter on a retried
-// attempt, routed through the upstream filter chain, records its details on the attempt's own
-// stream info, and passes through unchanged.
-TEST_F(DynamicModuleHttpLoadShedPointTest, LocalReplyOfUpstreamFilterOnRetryPassesThrough) {
+// The per-route actions of an upstream composite filter create this filter in an upstream filter
+// chain, where upstream filters get no load shed point. The filter only finds that out at its first
+// hook, so a stream that the point shed there reaches the module from that hook on, as one that
+// the point accepted.
+TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamInUpstreamChainReachesTheModule) {
   auto config = newConfigWithLoadShedPoint();
+  const uint64_t before = stream_calls_();
+  auto filter = newShedFilter(config);
+  EXPECT_EQ(before, stream_calls_());
+
+  NiceMock<Http::MockUpstreamStreamFilterCallbacks> upstream_callbacks;
+  ON_CALL(decoder_callbacks_, upstreamCallbacks())
+      .WillByDefault(
+          testing::Return(makeOptRef<UpstreamStreamFilterCallbacks>(upstream_callbacks)));
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter->decodeHeaders(request_headers, true));
+  // The filter creation and the request headers hooks.
+  EXPECT_EQ(before + 2, stream_calls_());
+  EXPECT_FALSE(decoder_callbacks_.stream_info_.hasResponseFlag(
+      StreamInfo::CoreResponseFlag::OverloadManager));
+  filter->onDestroy();
+}
+
+// The same holds when the first hook of the filter in an upstream filter chain is a response hook,
+// so the response of the upstream reaches the module rather than being replaced.
+TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamInUpstreamChainReachesTheModuleAtTheResponse) {
+  auto config = newConfigWithLoadShedPoint();
+  const uint64_t before = stream_calls_();
   auto filter = newShedFilter(config);
 
   NiceMock<Http::MockUpstreamStreamFilterCallbacks> upstream_callbacks;
-  upstream_callbacks.upstream_stream_info_.response_code_details_ = "rate_limited";
   ON_CALL(decoder_callbacks_, upstreamCallbacks())
       .WillByDefault(
           testing::Return(makeOptRef<UpstreamStreamFilterCallbacks>(upstream_callbacks)));
   decoder_callbacks_.stream_info_.setResponseCodeDetails(
       StreamInfo::ResponseCodeDetails::get().ViaUpstream);
   EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
-  TestResponseHeaderMapImpl response_headers{{":status", "429"}};
-  EXPECT_EQ(FilterHeadersStatus::Continue, filter->encodeHeaders(response_headers, false));
-  EXPECT_FALSE(decoder_callbacks_.stream_info_.hasResponseFlag(
-      StreamInfo::CoreResponseFlag::OverloadManager));
-  filter->onDestroy();
-}
-
-// In an upstream filter chain, a response from the upstream leaves the attempt's own details unset,
-// and the shed answer replaces it. The response flag goes on the stream info that the router keeps
-// for the local replies of upstream filters, so that a retried attempt leaves no flag on the
-// downstream stream.
-TEST_F(DynamicModuleHttpLoadShedPointTest, UpstreamResponseInUpstreamChainIsAnswered) {
-  auto config = newConfigWithLoadShedPoint();
-  auto filter = newShedFilter(config);
-
-  NiceMock<Http::MockUpstreamStreamFilterCallbacks> upstream_callbacks;
-  ON_CALL(decoder_callbacks_, upstreamCallbacks())
-      .WillByDefault(
-          testing::Return(makeOptRef<UpstreamStreamFilterCallbacks>(upstream_callbacks)));
-  decoder_callbacks_.stream_info_.setResponseCodeDetails(
-      StreamInfo::ResponseCodeDetails::get().ViaUpstream);
-  expectShedLocalReply();
   TestResponseHeaderMapImpl response_headers{{":status", "200"}};
-  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter->encodeHeaders(response_headers, false));
-  EXPECT_TRUE(upstream_callbacks.upstream_stream_info_.hasResponseFlag(
-      StreamInfo::CoreResponseFlag::OverloadManager));
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter->encodeHeaders(response_headers, false));
+  // The filter creation and the response headers hooks.
+  EXPECT_EQ(before + 2, stream_calls_());
   EXPECT_FALSE(decoder_callbacks_.stream_info_.hasResponseFlag(
       StreamInfo::CoreResponseFlag::OverloadManager));
   filter->onDestroy();

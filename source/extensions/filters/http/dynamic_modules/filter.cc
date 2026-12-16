@@ -49,6 +49,18 @@ void DynamicModuleHttpFilter::initializeInModuleFilter() {
   maybeRegisterDownstreamWatermarkCallbacks();
 }
 
+void DynamicModuleHttpFilter::acceptShedStreamInUpstreamChain() {
+  if (!shed_load_ || !decoder_callbacks_->upstreamCallbacks().has_value()) {
+    return;
+  }
+  // Upstream filters get no load shed point, since a local reply of theirs answers one attempt,
+  // which the router can retry. The per-route actions of an upstream composite filter create this
+  // filter as a downstream one, so it only finds out here that it runs in an upstream filter chain.
+  shed_load_ = false;
+  in_module_filter_ = config_->on_http_filter_new_(config_->in_module_config_, thisAsVoidPtr());
+  maybeRegisterDownstreamWatermarkCallbacks();
+}
+
 void DynamicModuleHttpFilter::maybeRegisterDownstreamWatermarkCallbacks() {
   if (downstream_watermark_callbacks_registered_ || decoder_callbacks_ == nullptr ||
       in_module_filter_ == nullptr) {
@@ -152,6 +164,7 @@ void DynamicModuleHttpFilter::destroy(OptRef<Event::Dispatcher> dispatcher) {
 }
 
 FilterHeadersStatus DynamicModuleHttpFilter::decodeHeaders(RequestHeaderMap&, bool end_of_stream) {
+  acceptShedStreamInUpstreamChain();
   HookScope hook_scope(*this);
   if (in_module_filter_ == nullptr) {
     if (shed_load_) {
@@ -172,6 +185,7 @@ FilterHeadersStatus DynamicModuleHttpFilter::decodeHeaders(RequestHeaderMap&, bo
 };
 
 FilterDataStatus DynamicModuleHttpFilter::decodeData(Buffer::Instance& chunk, bool end_of_stream) {
+  acceptShedStreamInUpstreamChain();
   if (in_module_filter_ == nullptr) {
     sendShedLocalReply();
     return FilterDataStatus::StopIterationNoBuffer;
@@ -193,6 +207,7 @@ FilterDataStatus DynamicModuleHttpFilter::decodeData(Buffer::Instance& chunk, bo
 };
 
 FilterTrailersStatus DynamicModuleHttpFilter::decodeTrailers(RequestTrailerMap&) {
+  acceptShedStreamInUpstreamChain();
   if (in_module_filter_ == nullptr) {
     sendShedLocalReply();
     return FilterTrailersStatus::StopIteration;
@@ -223,6 +238,7 @@ Filter1xxHeadersStatus DynamicModuleHttpFilter::encode1xxHeaders(ResponseHeaderM
 }
 
 FilterHeadersStatus DynamicModuleHttpFilter::encodeHeaders(ResponseHeaderMap&, bool end_of_stream) {
+  acceptShedStreamInUpstreamChain();
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
     return sendShedLocalReplyForUpstreamResponse() ? FilterHeadersStatus::StopIteration
                                                    : FilterHeadersStatus::Continue;
@@ -242,6 +258,7 @@ FilterHeadersStatus DynamicModuleHttpFilter::encodeHeaders(ResponseHeaderMap&, b
 };
 
 FilterDataStatus DynamicModuleHttpFilter::encodeData(Buffer::Instance& chunk, bool end_of_stream) {
+  acceptShedStreamInUpstreamChain();
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
     return sendShedLocalReplyForUpstreamResponse() ? FilterDataStatus::StopIterationNoBuffer
                                                    : FilterDataStatus::Continue;
@@ -263,6 +280,7 @@ FilterDataStatus DynamicModuleHttpFilter::encodeData(Buffer::Instance& chunk, bo
 };
 
 FilterTrailersStatus DynamicModuleHttpFilter::encodeTrailers(ResponseTrailerMap&) {
+  acceptShedStreamInUpstreamChain();
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
     return sendShedLocalReplyForUpstreamResponse() ? FilterTrailersStatus::StopIteration
                                                    : FilterTrailersStatus::Continue;
@@ -300,14 +318,7 @@ bool DynamicModuleHttpFilter::sendShedLocalReply() {
   if (!shed_load_ || sent_local_reply_) {
     return false;
   }
-  // In an upstream filter chain the flag goes where the router keeps the state of the local replies
-  // of upstream filters, so that a retried attempt leaves none on the downstream stream.
-  const OptRef<UpstreamStreamFilterCallbacks> upstream_callbacks =
-      decoder_callbacks_->upstreamCallbacks();
-  StreamInfo::StreamInfo& stream_info = upstream_callbacks.has_value()
-                                            ? upstream_callbacks->localReplyStreamInfo()
-                                            : decoder_callbacks_->streamInfo();
-  stream_info.setResponseFlag(StreamInfo::CoreResponseFlag::OverloadManager);
+  decoder_callbacks_->streamInfo().setResponseFlag(StreamInfo::CoreResponseFlag::OverloadManager);
   sendLocalReply(Code::ServiceUnavailable, "envoy overloaded", nullptr, std::nullopt,
                  StreamInfo::ResponseCodeDetails::get().Overload);
   return sent_local_reply_;
@@ -322,16 +333,6 @@ bool DynamicModuleHttpFilter::sendShedLocalReplyForUpstreamResponse() {
   const std::optional<std::string>& details =
       decoder_callbacks_->streamInfo().responseCodeDetails();
   if (!details.has_value() || *details != StreamInfo::ResponseCodeDetails::get().ViaUpstream) {
-    return false;
-  }
-  // In an upstream filter chain the stream info is the downstream one, which keeps the details of
-  // the response of an earlier attempt. A local reply of another upstream filter reaches this
-  // filter only when the router routes it through the upstream filter chain, and then records its
-  // details on the attempt's own stream info, which nothing else writes.
-  const OptRef<UpstreamStreamFilterCallbacks> upstream_callbacks =
-      decoder_callbacks_->upstreamCallbacks();
-  if (upstream_callbacks.has_value() &&
-      upstream_callbacks->upstreamStreamInfo().responseCodeDetails().has_value()) {
     return false;
   }
   return sendShedLocalReply();

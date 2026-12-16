@@ -313,6 +313,13 @@ public:
 
 private:
   /**
+   * Creates the in-module filter of a stream that the load shed point shed when the filter runs in
+   * an upstream filter chain, so that the stream reaches the module as if the point had accepted
+   * it. Each request and response hook calls this first.
+   */
+  void acceptShedStreamInUpstreamChain();
+
+  /**
    * Answers the request of a stream that the load shed point shed, unless the stream was not shed
    * or the answer was already sent. A filter that a composite filter creates late, or whose other
    * delegated filter holds the headers, can first see the request body or trailers, or the

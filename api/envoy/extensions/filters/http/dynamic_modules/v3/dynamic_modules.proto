@@ -104,9 +104,9 @@ message DynamicModuleFilter {
   // :ref:`bypasses the overload manager
   // <envoy_v3_api_field_config.listener.v3.Listener.bypass_overload_manager>`. A filter that the
   // route configuration or the Filter Chain Discovery Service (FCDS) creates on such a listener
-  // still gets the point, as does a filter that the per-route actions of an upstream composite
-  // filter create, which checks it once per upstream attempt, as the overload manager documentation
-  // describes.
+  // still gets the point, as the overload manager documentation describes. A filter that the
+  // per-route actions of an upstream composite filter create runs in an upstream filter chain and
+  // never sheds.
   //
   // If not specified, defaults to empty, and the filter never sheds its streams.
   string load_shed_point = 5;

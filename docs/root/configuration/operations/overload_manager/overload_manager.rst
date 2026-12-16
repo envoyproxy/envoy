@@ -407,29 +407,29 @@ come from the bootstrap, so add the point there before a filter configuration na
 that the route configuration creates, such as through the :ref:`filter chain filter
 <arch_overview_http_filters_filter_chain_filter>` or the per-route actions of a composite filter,
 or that FCDS creates, on a listener that bypasses the overload manager still gets the point, and
-sheds. So does a filter that the per-route actions of an upstream composite filter create, which
-checks the point once per upstream attempt rather than once per stream, and whose ``503`` a retry
-policy that covers it can retry by default. As for the local replies of other upstream filters, its
-``OM`` flag goes on the upstream attempt, which the upstream access log reads, rather than on the
-downstream stream.
+sheds. The per-route actions of an upstream composite filter create the filter as a downstream
+one, so it gets the point there too, but it finds at its first hook that it runs in an upstream
+filter chain and never sheds there, since its answer would end one attempt that the router can
+retry.
 
 The filter answers a shed stream from the first of its request headers, body or trailers hooks that
 runs, or from its response headers, body or trailers hooks for a response from the upstream. A
 filter that a composite filter creates late, or whose other delegated filter holds the headers, can
 see a later hook first. An answer on the response path replaces a response that the upstream
-already produced, and an answer after the response started
-resets the stream instead. Any other response, such as a local reply of another filter or of the
-connection manager, passes through unchanged.
+already produced, and an answer after the response started resets the stream instead. Any other
+response, such as a local reply of another filter or of the connection manager, passes through
+unchanged.
 
-In a downstream filter chain, the filter's ``503`` carries the ``OM``
+The filter's ``503`` carries the ``OM``
 :ref:`response flag <config_access_log_format_response_flags>` and the ``overload``
 :ref:`response code details <config_http_conn_man_details>`, while the ``503`` of the connection
 manager and of the router at their own points carries no ``OM`` flag, so the access log tells them
 apart. The filter's ``503`` has no :ref:`x-envoy-local-overloaded
 <config_http_conn_man_headers_x-envoy-local-overloaded>` header and does not count in
 ``downstream_rq_overload_close``. The point's ``shed_load_count`` counts it, and also counts
-streams that Envoy answered before they reached the filter and streams for which a matcher skips
-the filter, so it can exceed the filter's ``503`` replies. For the same reason, the accepted load
+streams that Envoy answered before they reached the filter, streams for which a matcher skips the
+filter and streams of a filter in an upstream filter chain, so it can exceed the filter's ``503``
+replies. For the same reason, the accepted load
 that a synchronous feedback resource monitor sees includes streams for which the module creates a
 filter but never sees the request. A module that also checks the same point through its own load
 shed point callbacks counts the load of a stream twice, and a point that Envoy itself also checks,
