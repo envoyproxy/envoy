@@ -5523,6 +5523,19 @@ TEST_P(MainPrioritySetCrossPriorityHostMapTest, SameHostMovedToLowerPriorityIsNo
   EXPECT_TRUE(priority_set_.crossPriorityHostMap()->empty());
 }
 
+// Two hosts at one priority can share an address. Removing the one that does not own the entry must
+// not evict the one that does.
+TEST_P(MainPrioritySetCrossPriorityHostMapTest, RemovalOfHostWithoutEntryKeepsOwner) {
+  HostSharedPtr owner = makeHost("tcp://127.0.0.1:80");
+  HostSharedPtr other = makeHost("tcp://127.0.0.1:80");
+  updateHosts(0, {owner, other}, {owner, other}, {});
+  EXPECT_EQ(owner, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+
+  updateHosts(0, {owner}, {}, {other});
+  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(owner, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+}
+
 // Batch update that updates the hosts of the given priorities in order, with all the hosts healthy.
 class UpdateHostsInOrderBatch : public PrioritySet::BatchUpdateCb {
 public:
@@ -8646,8 +8659,8 @@ INSTANTIATE_TEST_SUITE_P(StrictAndLogical, DnsEmptyResponseHoldTest, testing::Bo
                            return info.param ? "Logical" : "Strict";
                          });
 
-// A response with no addresses within the hold keeps the hosts and publishes no update, and the
-// first one after it removes them.
+// Responses with no addresses keep the hosts and publish no update until the hold has passed since
+// the first of them, and the first one after that removes them.
 TEST_P(DnsEmptyResponseHoldTest, KeepsHostsUntilHoldEnds) {
   setUpCluster("empty_response_hold_time: 30s");
   respond({"127.0.0.1", "127.0.0.2"});
@@ -8660,7 +8673,8 @@ TEST_P(DnsEmptyResponseHoldTest, KeepsHostsUntilHoldEnds) {
   EXPECT_EQ(hostsFor(2), hostCount());
   EXPECT_EQ(1, emptyUpdates());
 
-  simTime().advanceTimeWait(std::chrono::seconds(19));
+  // The hold counts from the first response with no addresses, not from the last one with them.
+  simTime().advanceTimeWait(std::chrono::seconds(29));
   respond({});
   EXPECT_EQ(hostsFor(2), hostCount());
   EXPECT_EQ(2, emptyUpdates());
@@ -8690,8 +8704,8 @@ TEST_P(DnsEmptyResponseHoldTest, KeepsHostsUntilHoldEnds) {
   EXPECT_EQ(0, stats().update_failure_.value());
 }
 
-// The hold counts from the last response that returned addresses.
-TEST_P(DnsEmptyResponseHoldTest, ResponseWithAddressesRestartsHold) {
+// A response with addresses ends the hold, so the next response with no addresses starts a new one.
+TEST_P(DnsEmptyResponseHoldTest, ResponseWithAddressesEndsHold) {
   setUpCluster("empty_response_hold_time: 30s");
   respond({"127.0.0.1"});
   simTime().advanceTimeWait(std::chrono::seconds(20));
@@ -8706,20 +8720,30 @@ TEST_P(DnsEmptyResponseHoldTest, ResponseWithAddressesRestartsHold) {
   respond({});
   EXPECT_EQ(hostsFor(2), hostCount());
 
-  simTime().advanceTimeWait(std::chrono::seconds(5));
+  simTime().advanceTimeWait(std::chrono::seconds(29));
+  respond({});
+  EXPECT_EQ(hostsFor(2), hostCount());
+
+  simTime().advanceTimeWait(std::chrono::seconds(1));
   respond({});
   EXPECT_EQ(0, hostCount());
 }
 
-// A repeated answer with the same addresses restarts the hold, as a changed one does.
-TEST_P(DnsEmptyResponseHoldTest, UnchangedResponseRestartsHold) {
+// A repeated answer with the same addresses ends the hold, as a changed one does.
+TEST_P(DnsEmptyResponseHoldTest, UnchangedResponseEndsHold) {
   setUpCluster("empty_response_hold_time: 30s");
   respond({"127.0.0.1"});
+  respond({});
   simTime().advanceTimeWait(std::chrono::seconds(20));
   respond({"127.0.0.1"});
   simTime().advanceTimeWait(std::chrono::seconds(20));
   respond({});
+  simTime().advanceTimeWait(std::chrono::seconds(29));
+  respond({});
   EXPECT_EQ(1, hostCount());
+  simTime().advanceTimeWait(std::chrono::seconds(1));
+  respond({});
+  EXPECT_EQ(0, hostCount());
 }
 
 // A first answer with no addresses has nothing to hold.
@@ -8735,7 +8759,7 @@ TEST_P(DnsEmptyResponseHoldTest, FirstEmptyResponseHoldsNothing) {
   EXPECT_EQ(1, hostCount());
 }
 
-// A failed resolution keeps the hosts and does not restart the hold.
+// A failed resolution keeps the hosts and neither starts, ends nor restarts the hold.
 TEST_P(DnsEmptyResponseHoldTest, FailureKeepsHostsAndHoldClock) {
   setUpCluster("empty_response_hold_time: 30s");
   respond({"127.0.0.1", "127.0.0.2"});
@@ -8743,8 +8767,13 @@ TEST_P(DnsEmptyResponseHoldTest, FailureKeepsHostsAndHoldClock) {
   fail();
   EXPECT_EQ(hostsFor(2), hostCount());
   EXPECT_EQ(1, stats().update_failure_.value());
-  // The failure neither clears the hold nor restarts it.
+
+  simTime().advanceTimeWait(std::chrono::seconds(20));
+  respond({});
+  EXPECT_EQ(hostsFor(2), hostCount());
   simTime().advanceTimeWait(std::chrono::seconds(5));
+  fail();
+  simTime().advanceTimeWait(std::chrono::seconds(20));
   respond({});
   EXPECT_EQ(hostsFor(2), hostCount());
   simTime().advanceTimeWait(std::chrono::seconds(5));
@@ -8760,12 +8789,16 @@ TEST_P(DnsEmptyResponseHoldTest, HoldIsPerEndpoint) {
   }
   setUpCluster("empty_response_hold_time: 30s", {"foo.bar.com", "bar.baz.com"});
   respond({"127.0.0.1"}, 0);
-  simTime().advanceTimeWait(std::chrono::seconds(20));
   respond({"127.0.0.2"}, 1);
   EXPECT_EQ(2, hostCount());
 
+  respond({}, 0);
+  simTime().advanceTimeWait(std::chrono::seconds(20));
+  respond({}, 1);
+  EXPECT_EQ(2, hostCount());
+
   simTime().advanceTimeWait(std::chrono::seconds(10));
-  respond({"127.0.0.2"}, 1);
+  respond({}, 1);
   respond({}, 0);
   ASSERT_EQ(1, hostCount());
   EXPECT_EQ("127.0.0.2:443",
@@ -8784,22 +8817,28 @@ TEST_P(DnsEmptyResponseHoldTest, RejectsHoldBelowOneMillisecond) {
       EnvoyException, "Proto constraint validation failed.*EmptyResponseHoldTime");
 }
 
-// A response with no addresses carries no TTL, so with respect_dns_ttl it schedules the next
-// resolution at the refresh rate, whether it is held or ends the hold.
-TEST_P(DnsEmptyResponseHoldTest, EmptyResponseUsesRefreshRateWithRespectDnsTtl) {
+// A TTL longer than the hold still has its first response with no addresses held, since the hold
+// starts with that response. Such a response carries no TTL, so with respect_dns_ttl it schedules
+// the next resolution at the refresh rate, whether it is held or ends the hold.
+TEST_P(DnsEmptyResponseHoldTest, HoldsEmptyResponseAfterTtlLongerThanHold) {
   setUpCluster("empty_response_hold_time: 30s\n        respect_dns_ttl: true");
-  EXPECT_CALL(*resolvers_[0]->timer_, enableTimer(std::chrono::milliseconds(20000), _));
+  EXPECT_CALL(*resolvers_[0]->timer_, enableTimer(std::chrono::milliseconds(300000), _));
   resolvers_[0]->dns_callback_(
       Network::DnsResolver::ResolutionStatus::Completed, "",
-      TestUtility::makeDnsResponse({"127.0.0.1"}, std::chrono::seconds(20)));
+      TestUtility::makeDnsResponse({"127.0.0.1"}, std::chrono::seconds(300)));
   ASSERT_EQ(1, hostCount());
 
-  simTime().advanceTimeWait(std::chrono::seconds(20));
+  simTime().advanceTimeWait(std::chrono::seconds(300));
   respond({});
   EXPECT_EQ(1, hostCount());
   EXPECT_EQ(1, emptyUpdates());
 
-  simTime().advanceTimeWait(std::chrono::seconds(10));
+  simTime().advanceTimeWait(std::chrono::seconds(29));
+  respond({});
+  EXPECT_EQ(1, hostCount());
+  EXPECT_EQ(2, emptyUpdates());
+
+  simTime().advanceTimeWait(std::chrono::seconds(1));
   respond({});
   EXPECT_EQ(0, hostCount());
 }
@@ -8830,6 +8869,7 @@ TEST_P(DnsEmptyResponseHoldTest, HoldExpiryFollowsHostRemovalRules) {
     host->healthFlagClear(Host::HealthFlag::PENDING_ACTIVE_HC);
   }
 
+  respond({});
   simTime().advanceTimeWait(std::chrono::seconds(30));
   respond({});
   if (logical()) {
@@ -8867,6 +8907,7 @@ TEST_P(DnsEmptyResponseHoldTest, IgnoreHealthOnHostRemovalEndsHoldForHealthyHost
     host->healthFlagClear(Host::HealthFlag::PENDING_ACTIVE_HC);
   }
 
+  respond({});
   simTime().advanceTimeWait(std::chrono::seconds(29));
   respond({});
   EXPECT_EQ(hostsFor(2), hostCount());
@@ -8875,6 +8916,34 @@ TEST_P(DnsEmptyResponseHoldTest, IgnoreHealthOnHostRemovalEndsHoldForHealthyHost
   respond({});
   EXPECT_EQ(0, hostCount());
   EXPECT_EQ(hostsFor(2), hosts_removed_);
+}
+
+// Logical DNS changes its host's address in place, and once the hold removes that host its first
+// address takes the host that comes back there in the cross priority host map.
+TEST_P(DnsEmptyResponseHoldTest, RemovedLogicalHostLeavesNoStaleAddress) {
+  if (!logical()) {
+    GTEST_SKIP() << "strict DNS replaces a host rather than changing its address";
+  }
+  setUpCluster("empty_response_hold_time: 30s");
+  respond({"127.0.0.1"});
+  ASSERT_EQ(1, hostCount());
+  const HostSharedPtr first = hosts()[0];
+  respond({"127.0.0.2"});
+  ASSERT_EQ(1, hostCount());
+  ASSERT_EQ(first, hosts()[0]);
+  EXPECT_EQ(nullptr, cluster_->prioritySet().crossPriorityHostMap()->findHost("127.0.0.1:443"));
+  EXPECT_EQ(first, cluster_->prioritySet().crossPriorityHostMap()->findHost("127.0.0.2:443"));
+
+  respond({});
+  simTime().advanceTimeWait(std::chrono::seconds(30));
+  respond({});
+  ASSERT_EQ(0, hostCount());
+  EXPECT_TRUE(cluster_->prioritySet().crossPriorityHostMap()->empty());
+
+  respond({"127.0.0.1"});
+  ASSERT_EQ(1, hostCount());
+  EXPECT_NE(first, hosts()[0]);
+  EXPECT_EQ(hosts()[0], cluster_->prioritySet().crossPriorityHostMap()->findHost("127.0.0.1:443"));
 }
 
 // Without the field, strict DNS removes the hosts on the first response with no addresses, and

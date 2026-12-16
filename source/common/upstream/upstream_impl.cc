@@ -1193,6 +1193,40 @@ void MainPrioritySetImpl::usePersistentCrossPriorityHostMap() {
   use_persistent_cross_priority_host_map_ = true;
 }
 
+void MainPrioritySetImpl::updateCrossPriorityHostAddress(
+    const HostSharedPtr& host, const Network::Address::InstanceConstSharedPtr& old_address) {
+  const std::string old_key = addressToString(old_address);
+  std::string new_key = addressToString(host->address());
+  if (old_key == new_key) {
+    return;
+  }
+
+  if (use_persistent_cross_priority_host_map_) {
+    const HostSharedPtr* existing_host = persistent_cross_priority_host_map_.find(old_key);
+    if (existing_host == nullptr || *existing_host != host) {
+      return;
+    }
+    persistent_cross_priority_host_map_.erase(old_key);
+    persistent_cross_priority_host_map_.insert(std::move(new_key), host);
+    cross_priority_host_map_ =
+        std::make_shared<PersistentHostLookupMap>(persistent_cross_priority_host_map_);
+    return;
+  }
+
+  const HostMap& current = mutable_cross_priority_host_map_ != nullptr
+                               ? *mutable_cross_priority_host_map_
+                               : *const_cross_priority_host_map_;
+  const auto existing_host = current.find(old_key);
+  if (existing_host == current.end() || existing_host->second != host) {
+    return;
+  }
+  if (mutable_cross_priority_host_map_ == nullptr) {
+    mutable_cross_priority_host_map_ = std::make_shared<HostMap>(*const_cross_priority_host_map_);
+  }
+  mutable_cross_priority_host_map_->erase(old_key);
+  mutable_cross_priority_host_map_->emplace(std::move(new_key), host);
+}
+
 void MainPrioritySetImpl::updateCrossPriorityHostMap(uint32_t priority,
                                                      const HostVector& hosts_added,
                                                      const HostVector& hosts_removed) {
@@ -1205,10 +1239,11 @@ void MainPrioritySetImpl::updateCrossPriorityHostMap(uint32_t priority,
     for (const auto& host : hosts_removed) {
       const auto host_address = addressToString(host->address());
       const HostSharedPtr* existing_host = persistent_cross_priority_host_map_.find(host_address);
-      // Only delete from the current priority to protect from situations where
-      // the add operation was already executed and has already moved the metadata of the host
-      // from a higher priority value to a lower priority value.
-      if (existing_host != nullptr && (*existing_host)->priority() == priority) {
+      // Only delete the entry this host holds, and only from the current priority to protect
+      // from situations where the add operation was already executed and has already moved the
+      // metadata of the host from a higher priority value to a lower priority value.
+      if (existing_host != nullptr && *existing_host == host &&
+          (*existing_host)->priority() == priority) {
         persistent_cross_priority_host_map_.erase(host_address);
         if (!pending_cross_priority_hosts_added_.empty()) {
           if (auto pending = pending_cross_priority_hosts_added_.find(host_address);
@@ -1244,10 +1279,10 @@ void MainPrioritySetImpl::updateCrossPriorityHostMap(uint32_t priority,
     const auto host_address = addressToString(host->address());
     const auto existing_host = mutable_cross_priority_host_map_->find(host_address);
     if (existing_host != mutable_cross_priority_host_map_->end()) {
-      // Only delete from the current priority to protect from situations where
-      // the add operation was already executed and has already moved the metadata of the host
-      // from a higher priority value to a lower priority value.
-      if (existing_host->second->priority() == priority) {
+      // Only delete the entry this host holds, and only from the current priority to protect
+      // from situations where the add operation was already executed and has already moved the
+      // metadata of the host from a higher priority value to a lower priority value.
+      if (existing_host->second == host && existing_host->second->priority() == priority) {
         mutable_cross_priority_host_map_->erase(existing_host);
         if (!pending_cross_priority_hosts_added_.empty()) {
           if (auto pending = pending_cross_priority_hosts_added_.find(host_address);

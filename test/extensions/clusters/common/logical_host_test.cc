@@ -2,8 +2,10 @@
 #include "source/common/network/utility.h"
 #include "source/common/router/string_accessor_impl.h"
 #include "source/common/stream_info/filter_state_impl.h"
+#include "source/common/upstream/upstream_impl.h"
 #include "source/extensions/clusters/common/logical_host.h"
 
+#include "test/common/upstream/utility.h"
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/network/transport_socket.h"
@@ -313,6 +315,91 @@ TEST_F(LogicalHostOrcaReportingConnectionTest, CallerResolvedFactoryUsed) {
   EXPECT_CALL(*connection, connectionInfoSetter()).Times(AnyNumber());
   EXPECT_CALL(*connection, streamInfo()).Times(AnyNumber());
   host_->createOrcaReportingConnection(dispatcher, nullptr, factory, host_->orcaReportingAddress());
+}
+
+// The cross priority host map of the main thread priority set, with both the flat and the
+// persistent backing, for a logical host whose address changes in place.
+class LogicalHostCrossPriorityHostMapTest : public testing::TestWithParam<bool> {
+protected:
+  LogicalHostCrossPriorityHostMapTest() {
+    if (GetParam()) {
+      priority_set_.usePersistentCrossPriorityHostMap();
+    }
+    priority_set_.getOrCreateHostSet(0);
+  }
+
+  std::shared_ptr<Upstream::LogicalHost>
+  makeLogicalHost(const Network::Address::InstanceConstSharedPtr& address) {
+    return std::move(Upstream::LogicalHost::create(info_, "foo.bar.com", address, {address},
+                                                   locality_lb_endpoints_, lb_endpoint_, nullptr)
+                         .value());
+  }
+
+  void updateHosts(const Upstream::HostVector& hosts, const Upstream::HostVector& hosts_added,
+                   const Upstream::HostVector& hosts_removed) {
+    priority_set_.updateHosts(0,
+                              Upstream::updateHostsParams(
+                                  std::make_shared<const Upstream::HostVector>(hosts),
+                                  Upstream::HostsPerLocalityImpl::empty()),
+                              {}, hosts_added, hosts_removed, std::nullopt);
+  }
+
+  Upstream::HostSharedPtr findHost(absl::string_view address) {
+    return priority_set_.crossPriorityHostMap()->findHost(address);
+  }
+
+  Upstream::MainPrioritySetImpl priority_set_;
+  std::shared_ptr<NiceMock<Upstream::MockClusterInfo>> info_{
+      std::make_shared<NiceMock<Upstream::MockClusterInfo>>()};
+  envoy::config::endpoint::v3::LocalityLbEndpoints locality_lb_endpoints_;
+  envoy::config::endpoint::v3::LbEndpoint lb_endpoint_;
+  const Network::Address::InstanceConstSharedPtr address_a_{
+      *Network::Utility::resolveUrl("tcp://127.0.0.1:80")};
+  const Network::Address::InstanceConstSharedPtr address_b_{
+      *Network::Utility::resolveUrl("tcp://127.0.0.1:81")};
+};
+
+INSTANTIATE_TEST_SUITE_P(PersistentBacking, LogicalHostCrossPriorityHostMapTest, testing::Bool());
+
+// A host whose address changes in place moves its entry to the new address, so removing it frees
+// the old address for a new host.
+TEST_P(LogicalHostCrossPriorityHostMapTest, AddressChangeMovesEntry) {
+  std::shared_ptr<Upstream::LogicalHost> host = makeLogicalHost(address_a_);
+  updateHosts({host}, {host}, {});
+  host->setNewAddresses(address_b_, {address_b_}, lb_endpoint_);
+  priority_set_.updateCrossPriorityHostAddress(host, address_a_);
+  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(nullptr, findHost("127.0.0.1:80"));
+  EXPECT_EQ(host, findHost("127.0.0.1:81"));
+
+  // The old address no longer names the host, so a second call changes nothing.
+  priority_set_.updateCrossPriorityHostAddress(host, address_a_);
+  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(host, findHost("127.0.0.1:81"));
+
+  updateHosts({}, {}, {host});
+  EXPECT_TRUE(priority_set_.crossPriorityHostMap()->empty());
+
+  std::shared_ptr<Upstream::LogicalHost> next = makeLogicalHost(address_a_);
+  updateHosts({next}, {next}, {});
+  EXPECT_EQ(next, findHost("127.0.0.1:80"));
+}
+
+// A host whose address changes in place onto an address another host owns leaves that entry with
+// its owner, and removing the changed host later does not evict it.
+TEST_P(LogicalHostCrossPriorityHostMapTest, AddressChangeKeepsOwnerOfNewAddress) {
+  std::shared_ptr<Upstream::LogicalHost> owner = makeLogicalHost(address_b_);
+  std::shared_ptr<Upstream::LogicalHost> host = makeLogicalHost(address_a_);
+  updateHosts({owner, host}, {owner, host}, {});
+  host->setNewAddresses(address_b_, {address_b_}, lb_endpoint_);
+  priority_set_.updateCrossPriorityHostAddress(host, address_a_);
+  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(nullptr, findHost("127.0.0.1:80"));
+  EXPECT_EQ(owner, findHost("127.0.0.1:81"));
+
+  updateHosts({owner}, {}, {host});
+  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(owner, findHost("127.0.0.1:81"));
 }
 
 } // namespace Clusters

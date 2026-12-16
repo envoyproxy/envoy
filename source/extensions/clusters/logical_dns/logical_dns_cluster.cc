@@ -181,7 +181,9 @@ void LogicalDnsCluster::startResolve() {
 
             // Make sure that we have an updated address for admin display, health
             // checking, and creating real host connections.
+            const Network::Address::InstanceConstSharedPtr old_address = logical_host_->address();
             logical_host_->setNewAddresses(new_address, address_list, lbEndpoint());
+            priority_set_.updateCrossPriorityHostAddress(logical_host_, old_address);
           } else {
             info_->configUpdateStats().update_no_rebuild_.inc();
           }

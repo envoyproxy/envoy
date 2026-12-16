@@ -97,6 +97,53 @@ It also emits *update_empty* for a resolution with no addresses that
 :ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
 holds.
 
+.. _arch_overview_service_discovery_dns_empty_response_hold:
+
+DNS answers with no addresses
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The DNS cluster extension's
+:ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
+lets a strict or logical DNS endpoint keep its hosts through DNS resolutions that complete with no
+addresses. The hold starts with the first such resolution while the endpoint has hosts, so it holds
+at least one such resolution whatever the refresh rate or the TTL. Until the hold has passed, each
+such resolution keeps the hosts and counts *update_success* and *update_empty*. The first one that
+completes after the hold removes the hosts. A resolution that returns addresses ends the hold, so the
+next one with no addresses starts a new hold. A resolution that fails keeps the hosts whether or not
+the field is set, and neither starts nor ends the hold.
+
+A resolver that reports an NXDOMAIN or a NODATA answer as completed, as c-ares does, gives a
+resolution with no addresses. One that reports it as a failure, as getaddrinfo does, gives a failed
+resolution, so the hosts stay with no time limit, though getaddrinfo still completes with no
+addresses when the name has addresses only outside
+:ref:`dns_lookup_family <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.dns_lookup_family>`.
+
+Without the field, strict DNS removes the hosts on the first resolution with no addresses, and
+logical DNS keeps its host, counts such a resolution as *update_failure* and schedules the next one
+at :ref:`dns_failure_refresh_rate <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.dns_failure_refresh_rate>`.
+With the field set, logical DNS treats such a resolution as strict DNS does, as a success that counts
+*update_success* and schedules the next resolution at the refresh rate. Once the hold has passed it
+removes its host at once, whatever
+:ref:`skip_draining_on_resolution <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.skip_draining_on_resolution>`
+says, and builds a new host on the next resolution that returns addresses.
+
+Strict DNS removes hosts after the hold as it removes any host that leaves DNS. With active health
+checking, a host that still passes its checks stays until it fails them and the next resolution
+completes, unless
+:ref:`ignore_health_on_host_removal <envoy_v3_api_field_config.cluster.v3.Cluster.ignore_health_on_host_removal>`
+is set.
+
+The hold lives with the cluster, so a cluster update that rebuilds the cluster starts without it. The
+field is ignored, with a warning at load, when
+``envoy.reloadable_features.enable_new_dns_implementation`` is false.
+
+.. note::
+
+  A held address may stop serving while it is held, for example when every pod behind a headless
+  Kubernetes service has gone and its name returns no records. Keep the hold no longer than such an
+  address can safely receive traffic. Health checking and outlier detection can take such a host out
+  of rotation, within the limits the panic threshold and the maximum ejection percentage set.
+
 .. _arch_overview_service_discovery_types_original_destination:
 
 Original destination

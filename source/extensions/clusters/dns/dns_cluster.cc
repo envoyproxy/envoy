@@ -359,7 +359,9 @@ absl::Status DnsClusterImpl::ResolveTarget::updateLogicalDnsHosts(const ParsedDn
   ENVOY_LOG(debug, "DNS hosts have changed for {}", dns_address_);
   if (parent_.skip_draining_on_resolution_ && logical_host_ != nullptr) {
     // Update the existing logical host in place to avoid draining its connection pools.
+    const Network::Address::InstanceConstSharedPtr old_address = logical_host_->address();
     logical_host_->setNewAddresses(parsed.primary_address, parsed.address_list, lb_endpoint_);
+    parent_.priority_set_.updateCrossPriorityHostAddress(logical_host_, old_address);
   } else {
     auto logical_host_or_error =
         LogicalHost::create(parent_.info_, hostname_, parsed.primary_address, parsed.address_list,
@@ -376,14 +378,16 @@ absl::Status DnsClusterImpl::ResolveTarget::updateLogicalDnsHosts(const ParsedDn
   return absl::OkStatus();
 }
 
-bool DnsClusterImpl::ResolveTarget::holdHostsOnEmptyResponse(
-    const ParsedDnsResponse& parsed) const {
+bool DnsClusterImpl::ResolveTarget::holdHostsOnEmptyResponse(const ParsedDnsResponse& parsed) {
   if (parent_.empty_response_hold_time_.count() == 0 || !parsed.address_list.empty() ||
-      !last_non_empty_resolution_.has_value()) {
+      hosts_.empty()) {
     return false;
   }
-  return time_source_.monotonicTime() - *last_non_empty_resolution_ <
-         parent_.empty_response_hold_time_;
+  const MonotonicTime now = time_source_.monotonicTime();
+  if (!first_empty_response_.has_value()) {
+    first_empty_response_ = now;
+  }
+  return now - *first_empty_response_ < parent_.empty_response_hold_time_;
 }
 
 absl::Status DnsClusterImpl::ResolveTarget::updateStrictDnsHosts(const ParsedDnsResponse& parsed) {
@@ -460,7 +464,7 @@ void DnsClusterImpl::ResolveTarget::startResolve() {
                       dns_address_, hosts_.size(),
                       std::chrono::duration_cast<std::chrono::milliseconds>(
                           parent_.empty_response_hold_time_ -
-                          (time_source_.monotonicTime() - *last_non_empty_resolution_))
+                          (time_source_.monotonicTime() - *first_empty_response_))
                           .count());
             parent_.info_->configUpdateStats().update_empty_.inc();
           } else {
@@ -474,9 +478,9 @@ void DnsClusterImpl::ResolveTarget::startResolve() {
             parent_.info_->configUpdateStats().update_failure_.inc();
             return;
           }
-          if (parent_.empty_response_hold_time_.count() > 0 && !parsed.address_list.empty()) {
-            // The hold counts from the last resolution whose addresses became the hosts.
-            last_non_empty_resolution_ = time_source_.monotonicTime();
+          if (!parsed.address_list.empty()) {
+            // A response with addresses ends the hold, so the next one without starts a new one.
+            first_empty_response_.reset();
           }
 
           // reset failure backoff strategy because there was a success.

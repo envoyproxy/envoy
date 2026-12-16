@@ -304,8 +304,12 @@ absl::Status Cluster::addOrUpdateHost(
         //                     cluster would create multiple logical hosts based on those addresses.
         //                     We will leave this is a follow up depending on need.
         ENVOY_LOG(debug, "updating dfproxy cluster host address '{}'", host);
+        const Network::Address::InstanceConstSharedPtr old_address =
+            host_map_it->second.logical_host_->address();
         host_map_it->second.logical_host_->setNewAddresses(
             host_info->address(), host_info->addressList(), dummy_lb_endpoint_);
+        priority_set_.updateCrossPriorityHostAddress(host_map_it->second.logical_host_,
+                                                     old_address);
         return absl::OkStatus();
       }
       ENVOY_LOG(debug, "replacing dfproxy cluster host '{}' on address change", host);

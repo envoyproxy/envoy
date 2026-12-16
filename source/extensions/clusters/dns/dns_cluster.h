@@ -74,9 +74,10 @@ private:
     ParsedDnsResponse parseDnsResponse(const std::list<Network::DnsResponse>& response);
     absl::Status updateLogicalDnsHosts(const ParsedDnsResponse& parsed);
     absl::Status updateStrictDnsHosts(const ParsedDnsResponse& parsed);
-    // True when a response with no addresses arrives within empty_response_hold_time of the last
-    // one that returned addresses, so the hosts stay as they are.
-    bool holdHostsOnEmptyResponse(const ParsedDnsResponse& parsed) const;
+    // True when a response with no addresses arrives while there are hosts and within
+    // empty_response_hold_time of the first such response since the last one with addresses, so
+    // the hosts stay as they are. The first such response starts the hold.
+    bool holdHostsOnEmptyResponse(const ParsedDnsResponse& parsed);
 
     DnsClusterImpl& parent_;
     Network::ActiveDnsQuery* active_query_{};
@@ -88,10 +89,10 @@ private:
     const Event::TimerPtr resolve_timer_;
     TimeSource& time_source_;
     HostVector hosts_;
-    // When the last resolution whose addresses became hosts_ completed, which bounds how long
-    // empty_response_hold_time keeps hosts_ after a response with no addresses. It is set only
-    // while the hold is configured.
-    std::optional<MonotonicTime> last_non_empty_resolution_;
+    // When the first response with no addresses since the last one with addresses arrived while
+    // there were hosts, which starts empty_response_hold_time. It is set only while the hold is
+    // configured.
+    std::optional<MonotonicTime> first_empty_response_;
 
     // Host map for current resolve target. When we have multiple resolve targets, multiple targets
     // may contain two different hosts with the same address. This has two effects:
