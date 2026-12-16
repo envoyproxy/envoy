@@ -6,8 +6,8 @@
 //! writes back into the Envoy-side span.
 //!
 //! Pinned test values:
-//! - Trace/span ids are `"trace-{id}"`/`"span-{id}"`, where `id` comes from one counter per
-//!   tracer config. A child shares its parent's trace id.
+//! - Trace/span ids are `"trace-{id}"`/`"span-{id}"`, where `id` comes from one counter per tracer
+//!   config. A child shares its parent's trace id.
 //! - `"null_span"` as `operation_name`/`name` makes `start_span`/`spawn_child` return `None`.
 //! - Baggage keys equal the hook's parameter name (e.g. `operation` from `set_operation`), except
 //!   `set_tag`/`set_baggage`, which use the caller's key directly.
