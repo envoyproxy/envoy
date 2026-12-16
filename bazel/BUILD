@@ -1430,3 +1430,5 @@ alias(
     name = "cpp_runfiles",
     actual = "@bazel_tools//tools/cpp/runfiles",
 )
+
+exports_files(["rules_rust_miri.patch"])

@@ -1,8 +1,9 @@
-load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "string_flag")
 load("@envoy_rust_crate_index//:defs.bzl", "all_crate_deps", "crate_deps")
 load("@rules_cc//cc:defs.bzl", "cc_library")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_static_library", "rust_test")
+load("@rules_rust//rust:miri.bzl", "miri_test")
 load(
     "//bazel:envoy_build_system.bzl",
     "envoy_extension_package",
@@ -117,4 +118,26 @@ rust_test(
         normal = True,
         normal_dev = True,
     ) + [":build_script"],
+)
+
+bool_flag(
+    name = "miri",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "miri_enabled",
+    flag_values = {":miri": "true"},
+)
+
+# Run explicitly with --config=miri.
+miri_test(
+    name = "envoy_proxy_dynamic_modules_rust_sdk_miri_test",
+    timeout = "long",
+    crate = ":envoy_proxy_dynamic_modules_rust_sdk_test",
+    tags = ["manual"],
+    target_compatible_with = select({
+        ":miri_enabled": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )

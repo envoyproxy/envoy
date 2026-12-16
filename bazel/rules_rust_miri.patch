@@ -1,0 +1,1049 @@
+Backport of https://github.com/bazelbuild/rules_rust/pull/4495
+Applies after the registry patches for rules_rust 0.74.0.envoy.1.
+
+diff --git a/rust/BUILD.bazel b/rust/BUILD.bazel
+index e26955f..8a64aef 100644
+--- a/rust/BUILD.bazel
++++ b/rust/BUILD.bazel
+@@ -11,6 +11,10 @@ toolchain_type(
+     name = "toolchain_type",
+ )
+ 
++toolchain_type(
++    name = "miri_toolchain_type",
++)
++
+ alias(
+     name = "toolchain",
+     actual = "toolchain_type",
+diff --git a/rust/miri.bzl b/rust/miri.bzl
+new file mode 100644
+index 0000000..62a5a47
+--- /dev/null
++++ b/rust/miri.bzl
+@@ -0,0 +1,32 @@
++# Copyright 2026 The Bazel Authors. All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#    http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Run existing Rust tests under Miri using Bazel-managed tools and standard library.
++
++In MODULE.bazel, use the `miri` extension, call `miri.toolchain()`, expose its
++`rust_miri` repository, and register `@rust_miri//:toolchain`. The ordinary Rust
++extension must provide the same nightly for native build scripts and proc macros.
++The Miri extension defaults to the rules_rust nightly date.
++
++`miri_test(name = "tests_miri", crate = ":tests")` interprets an existing
++`rust_test`. It accepts driver options in `miri_flags` and libtest options in
++`args`, and supports Bazel's `--test_filter` and `--test_arg`.
++"""
++
++load("//rust/private:miri.bzl", _miri_test = "miri_test", _rust_miri_toolchain = "rust_miri_toolchain")
++load("//rust/private:miri_repository.bzl", _miri = "miri")
++
++miri = _miri
++miri_test = _miri_test
++rust_miri_toolchain = _rust_miri_toolchain
+diff --git a/rust/private/miri.bzl b/rust/private/miri.bzl
+new file mode 100644
+index 0000000..8328b5c
+--- /dev/null
++++ b/rust/private/miri.bzl
+@@ -0,0 +1,299 @@
++# Copyright 2026 The Bazel Authors. All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#    http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Experimental direct-driver Miri support for existing Rust test targets."""
++
++load("//rust/private:common.bzl", "rust_common")
++load("//rust/private:miri_sysroot.bzl", "MiriSysrootInfo")
++
++_TOOLCHAIN = Label("//rust:miri_toolchain_type")
++
++_MiriInfo = provider(
++    doc = "The Miri compilation of a crate, separate from its native artifacts.",
++    fields = {
++        "crate": "Original CrateInfo.",
++        "direct": "List of (extern name, artifact) pairs, including native proc macros.",
++        "env": "Expanded compilation environment.",
++        "env_files": "Build-script and crate environment files.",
++        "flag_files": "Build-script compiler flag files.",
++        "inputs": "Transitive source, generated, and compiled inputs.",
++        "libraries": "Map of Rust crate owner labels to Miri artifacts.",
++        "native_libs": "Native proc-macro artifacts and their dependencies.",
++        "out_dir": "The crate's build-script output directory, if any.",
++        "output": "Miri library artifact, or None for the interpreted root.",
++        "runfiles": "Runtime data inherited from the source crate graph.",
++        "rustc_flags": "Crate flags, including inherited test features.",
++    },
++)
++
++def _transition_impl(_settings, _attr):
++    return {
++        str(Label("//rust/toolchain/channel")): "nightly",
++        str(Label("//rust/settings:collect_cfgs")): True,
++    }
++
++_transition = transition(
++    implementation = _transition_impl,
++    inputs = [],
++    outputs = [str(Label("//rust/toolchain/channel")), str(Label("//rust/settings:collect_cfgs"))],
++)
++
++def _crate(target):
++    if rust_common.crate_info in target:
++        return target[rust_common.crate_info]
++    if rust_common.test_crate_info in target:
++        return target[rust_common.test_crate_info].crate
++    return None
++
++def _args(info, toolchain):
++    crate = info.crate
++    args = [
++        crate.root.path + ("/" + crate.root_path if crate.root_path else ""),
++        "--crate-name=" + crate.name,
++        "--crate-type=" + ("bin" if crate.is_test else "rlib"),
++        "--edition=" + crate.edition,
++        "--target=" + toolchain.target_triple,
++        "--sysroot=" + toolchain.sysroot,
++        "--cfg=miri",
++    ]
++    args.extend(info.rustc_flags)
++    if crate.is_test:
++        args.append("--test")
++    for name, output in info.direct:
++        args.extend(["--extern", name + "=" + output.path])
++    dirs = {output.dirname: True for output in info.libraries.values() + info.native_libs.to_list()}
++    for directory in sorted(dirs):
++        args.append("-Ldependency=" + directory)
++    return args
++
++def _wrapper_args(info, include_flags = True):
++    args = []
++    for env_file in info.env_files:
++        args.extend(["--env-file", env_file.path])
++    if include_flags:
++        for flag_file in info.flag_files:
++            args.extend(["--arg-file", flag_file.path])
++    if info.out_dir:
++        args.extend(["--out-dir", info.out_dir.path])
++    return args
++
++def _aspect_impl(target, ctx):
++    crate = _crate(target)
++    if not crate or crate.type == "proc-macro":
++        return []
++    if crate.type not in ("lib", "rlib", "bin"):
++        fail("Miri supports Rust libraries and tests, got {} ({})".format(target.label, crate.type))
++    toolchain = ctx.toolchains[_TOOLCHAIN]
++    dep_info = target[rust_common.dep_info]
++    if dep_info.transitive_noncrates.to_list():
++        fail("Miri does not support native linker inputs: {}".format(target.label))
++
++    libraries = {}
++    native_libs = []
++    transitive_inputs = [crate.srcs, crate.compile_data, crate.data, dep_info.transitive_proc_macro_data]
++    candidates = list(getattr(ctx.rule.attr, "deps", []))
++    wrapped = getattr(ctx.rule.attr, "crate", None)
++    if wrapped:
++        candidates.append(wrapped)
++    inherited_flags = []
++    data_runfiles = [data[DefaultInfo].default_runfiles for data in getattr(ctx.rule.attr, "data", [])]
++    for dep in candidates:
++        if _MiriInfo in dep:
++            info = dep[_MiriInfo]
++            libraries.update(info.libraries)
++            native_libs.append(info.native_libs)
++            transitive_inputs.append(info.inputs)
++            data_runfiles.append(info.runfiles)
++            if dep == wrapped:
++                inherited_flags = info.rustc_flags
++
++    direct = []
++    direct_inputs = []
++    for dep in dep_info.direct_crates.to_list():
++        if dep.dep.type == "proc-macro":
++            output = dep.dep.output
++            direct_inputs.append(output)
++            native_libs.append(depset([output]))
++
++            # Proc macros and their dependencies execute natively. Their metadata
++            # must be produced by the nightly compiler matching the Miri driver.
++            for variant in crate.proc_macro_deps.to_list():
++                if variant.dep_info:
++                    transitive_inputs.append(variant.dep_info.transitive_crate_outputs)
++                    native_libs.append(variant.dep_info.transitive_crate_outputs)
++        else:
++            output = libraries.get(dep.dep.owner)
++            if not output:
++                fail("No Miri dependency for {} in {}".format(dep.dep.owner, target.label))
++        direct.append((dep.name, output))
++
++    env_files = list(crate.rustc_env_files)
++    flag_files = []
++    out_dir = None
++    for variant in crate.deps.to_list():
++        build = variant.build_info
++        if not build:
++            continue
++        if build.rustc_env:
++            env_files.append(build.rustc_env)
++        if build.flags:
++            flag_files.append(build.flags)
++        if build.out_dir:
++            if out_dir and out_dir != build.out_dir:
++                fail("Multiple build-script OUT_DIRs for {}".format(target.label))
++            out_dir = build.out_dir
++        if build.compile_data:
++            transitive_inputs.append(build.compile_data)
++    for build in dep_info.transitive_build_infos.to_list():
++        direct_inputs.extend([file for file in [build.out_dir, build.rustc_env, build.flags] if file])
++        if build.compile_data:
++            transitive_inputs.append(build.compile_data)
++    direct_inputs.extend(env_files + flag_files)
++    if out_dir:
++        direct_inputs.append(out_dir)
++    flags = inherited_flags + list(getattr(ctx.rule.attr, "rustc_flags", []))
++    cfgs = {cfg: True for cfg in crate.cfgs}
++    if wrapped and _MiriInfo in wrapped:
++        cfgs.update({cfg: True for cfg in wrapped[_MiriInfo].crate.cfgs})
++    for cfg in cfgs:
++        flags.extend(["--cfg", cfg])
++    inputs = depset(direct_inputs, transitive = transitive_inputs)
++    output = None
++    if not crate.is_test:
++        output = ctx.actions.declare_file("{}.miri/lib{}.rlib".format(ctx.label.name, crate.name))
++        libraries[ctx.label] = output
++    fields = dict(
++        crate = crate,
++        direct = direct,
++        env = dict(crate.rustc_env),
++        env_files = env_files,
++        flag_files = flag_files,
++        inputs = inputs,
++        libraries = libraries,
++        native_libs = depset(transitive = native_libs),
++        output = output,
++        out_dir = out_dir,
++        runfiles = ctx.runfiles(transitive_files = crate.data).merge_all(data_runfiles),
++        rustc_flags = flags,
++    )
++    info = _MiriInfo(**fields)
++    if output:
++        args = ctx.actions.args()
++        args.add_all(_wrapper_args(info))
++        args.add_all(["--subst", "pwd=${pwd}", "--", toolchain.miri.path])
++        args.add_all(_args(info, toolchain))
++        args.add_all(["-Cmetadata=" + str(ctx.label), "--emit=link=" + output.path])
++        ctx.actions.run(
++            executable = ctx.executable._process_wrapper,
++            arguments = [args],
++            inputs = depset(transitive = [inputs, toolchain.all_files]),
++            outputs = [output],
++            env = info.env | {"MIRI_BE_RUSTC": "target", "MIRI_SYSROOT": toolchain.sysroot},
++            mnemonic = "MiriRustc",
++            progress_message = "Compiling Miri dependency %{label}",
++        )
++        fields["inputs"] = depset([output], transitive = [inputs])
++        info = _MiriInfo(**fields)
++    return [info]
++
++_miri_aspect = aspect(
++    implementation = _aspect_impl,
++    attr_aspects = ["deps", "crate"],
++    attrs = {
++        "_process_wrapper": attr.label(default = Label("//util/process_wrapper"), executable = True, cfg = "exec"),
++    },
++    toolchains = [_TOOLCHAIN],
++)
++
++def _runfile_key(file, workspace):
++    path = file.short_path
++    return path[3:] if path.startswith("../") else workspace + "/" + path
++
++def _miri_test_impl(ctx):
++    target = ctx.attr.crate
++    info = target[_MiriInfo]
++    if not info.crate.is_test:
++        fail("crate must be a rust_test target")
++    if "MIRI_BE_RUSTC" in ctx.attr.env:
++        fail("MIRI_BE_RUSTC would compile the test instead of interpreting it")
++    toolchain = ctx.toolchains[_TOOLCHAIN]
++    files = depset([ctx.executable._process_wrapper], transitive = [info.inputs, info.runfiles.files, toolchain.all_files])
++    manifest = ctx.actions.declare_file(ctx.label.name + ".miri.json")
++    ctx.actions.write(manifest, json.encode({
++        "args": _wrapper_args(info, include_flags = False) + ["--subst", "pwd=${pwd}", "--", toolchain.miri.path] + _args(info, toolchain) + ctx.attr.miri_flags,
++        "env": info.env | ctx.attr.env | {"MIRI_SYSROOT": toolchain.sysroot},
++        "files": {file.path: _runfile_key(file, ctx.workspace_name) for file in files.to_list()},
++        "flag_files": [file.path for file in info.flag_files],
++        "process_wrapper": ctx.executable._process_wrapper.path,
++        "test_args": ctx.attr.args,
++    }))
++    runner = ctx.actions.declare_file(ctx.label.name + (".exe" if ctx.executable._runner.extension == "exe" else ""))
++    ctx.actions.symlink(output = runner, target_file = ctx.executable._runner, is_executable = True)
++    runfiles = ctx.runfiles(files = [manifest], transitive_files = files)
++    runfiles = runfiles.merge(ctx.attr._runner[DefaultInfo].default_runfiles)
++    return [
++        DefaultInfo(executable = runner, runfiles = runfiles),
++        OutputGroupInfo(miri_manifest = depset([manifest])),
++        RunEnvironmentInfo(environment = {"RULES_RUST_MIRI_MANIFEST": _runfile_key(manifest, ctx.workspace_name)}),
++    ]
++
++miri_test = rule(
++    implementation = _miri_test_impl,
++    cfg = _transition,
++    attrs = {
++        "crate": attr.label(
++            doc = "An existing rust_test. Its Rust graph is reanalyzed with the nightly toolchain.",
++            mandatory = True,
++            aspects = [_miri_aspect],
++        ),
++        "env": attr.string_dict(doc = "Extra compilation and interpretation environment variables."),
++        "miri_flags": attr.string_list(doc = "Flags for the Miri driver. Libtest arguments use args or --test_arg."),
++        "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
++        "_process_wrapper": attr.label(default = Label("//util/process_wrapper"), executable = True, cfg = "exec"),
++        "_runner": attr.label(default = Label("//tools/miri:runner"), executable = True, cfg = "exec"),
++    },
++    test = True,
++    toolchains = [_TOOLCHAIN],
++    doc = "Run an existing rust_test under Miri with a native launcher and a separately compiled dependency graph.",
++)
++
++def _toolchain_impl(ctx):
++    if ctx.attr.sysroot:
++        root = ctx.attr.sysroot[MiriSysrootInfo].root
++        sysroot = root.path
++        sysroot_files = [root]
++    elif ctx.file.sysroot_anchor:
++        sysroot = ctx.file.sysroot_anchor.dirname
++        sysroot_files = [ctx.file.sysroot_anchor] + ctx.files.sysroot_files
++    else:
++        fail("A generated sysroot or a sysroot_anchor must be provided")
++    return [platform_common.ToolchainInfo(
++        miri = ctx.file.miri,
++        sysroot = sysroot,
++        target_triple = ctx.attr.target_triple,
++        all_files = depset([ctx.file.miri] + sysroot_files + ctx.files.runtime_files),
++    )]
++
++rust_miri_toolchain = rule(
++    implementation = _toolchain_impl,
++    attrs = {
++        "miri": attr.label(doc = "The direct Miri driver, from the same nightly as the Rust toolchain.", mandatory = True, allow_single_file = True, cfg = "exec"),
++        "runtime_files": attr.label_list(doc = "Driver runtime libraries, including librustc_driver and LLVM where needed.", allow_files = True, cfg = "exec"),
++        "sysroot": attr.label(doc = "A Bazel-built Miri standard library.", providers = [MiriSysrootInfo]),
++        "sysroot_anchor": attr.label(doc = "An anchor file for a custom prebuilt Miri standard library.", allow_single_file = True),
++        "sysroot_files": attr.label_list(doc = "The complete MIR-enabled sysroot, including libtest.", allow_files = True),
++        "target_triple": attr.string(doc = "The target triple interpreted by Miri.", mandatory = True),
++    },
++    doc = "Declare a Miri driver and matching MIR-enabled standard library as Bazel inputs.",
++)
+diff --git a/rust/private/miri_repository.bzl b/rust/private/miri_repository.bzl
+new file mode 100644
+index 0000000..e517f3b
+--- /dev/null
++++ b/rust/private/miri_repository.bzl
+@@ -0,0 +1,227 @@
++# Copyright 2026 The Bazel Authors. All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#    http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Pinned Miri tools and a generated Bazel graph for the Rust standard library."""
++
++load("//rust/private:common.bzl", "DEFAULT_NIGHTLY_ISO_DATE")
++
++_PINNED_SHA256 = {
++    "cargo-nightly-x86_64-unknown-linux-gnu": "5665b7bd28d7ce0593db66c8aebc6f6d75a89e08c61f1afcc6d5f014b5c2b44c",
++    "miri-nightly-x86_64-unknown-linux-gnu": "931a0fcf41ebcea325a7181c74b5433c28f199da1584db4c7d9930d25a4275b9",
++    "rust-src-nightly": "d73a9c8439409e7c30f61ae37ad62083c2338d6f4862cf24379dda066893a231",
++    "rustc-nightly-x86_64-unknown-linux-gnu": "da3f210ee0abb038bb0e6aa86fff703c437cd80d40746975156d204d942fbc3a",
++}
++
++def _host_triple(rctx):
++    arch = {"aarch64": "aarch64", "amd64": "x86_64", "arm64": "aarch64", "x86_64": "x86_64"}.get(rctx.os.arch)
++    system = {"linux": "unknown-linux-gnu", "mac os x": "apple-darwin"}.get(rctx.os.name)
++    if not arch or not system:
++        fail("Miri toolchain provisioning requires a supported Unix host, got {} {}".format(rctx.os.name, rctx.os.arch))
++    return arch + "-" + system
++
++def _component(rctx, component, triple, output, directory):
++    name = component + "-nightly" + ("-" + triple if triple else "")
++    url = "https://static.rust-lang.org/dist/{}/{}.tar.xz".format(rctx.attr.iso_date, name)
++    checksum = rctx.attr.sha256s.get(name)
++    if not checksum and rctx.attr.iso_date == "2026-11-26":
++        checksum = _PINNED_SHA256.get(name)
++    if not checksum:
++        checksum_file = name + ".sha256"
++        rctx.download(url + ".sha256", checksum_file)
++        checksum = rctx.read(checksum_file).split()[0]
++    rctx.download_and_extract(url, output = output, sha256 = checksum, stripPrefix = name + "/" + directory)
++
++def _locked_packages(lock):
++    packages = []
++    for block in lock.split("[[package]]")[1:]:
++        package = {}
++        for line in block.splitlines():
++            for key in ["name", "version", "source", "checksum"]:
++                prefix = key + " = "
++                if line.startswith(prefix):
++                    package[key] = json.decode(line[len(prefix):])
++        if package.get("source", "").startswith("registry+"):
++            packages.append(package)
++    return packages
++
++def _repository_impl(rctx):
++    triple = _host_triple(rctx)
++    _component(rctx, "rustc", triple, "compiler", "rustc")
++    _component(rctx, "miri", triple, "compiler", "miri-preview")
++    _component(rctx, "cargo", triple, "compiler", "cargo")
++    _component(rctx, "rust-src", "", "library", "rust-src/lib/rustlib/src/rust/library")
++
++    # Cargo is used only to resolve the locked source graph during repository
++    # setup. Every standard-library crate is subsequently compiled by a Bazel
++    # action; no Cargo build or network access occurs in those actions.
++    for package in _locked_packages(rctx.read("library/Cargo.lock")):
++        name = package["name"] + "-" + package["version"]
++        output = "vendor/" + name
++        rctx.download_and_extract(
++            "https://static.crates.io/crates/{}/{}.crate".format(package["name"], name),
++            output = output,
++            sha256 = package["checksum"],
++            stripPrefix = name,
++            type = "tar.gz",
++        )
++        rctx.file(output + "/.cargo-checksum.json", json.encode({"files": {}, "package": package["checksum"]}))
++    rctx.file(".cargo/config.toml", "\n".join([
++        "[source.crates-io]",
++        'replace-with = "vendored-sources"',
++        "[source.vendored-sources]",
++        "directory = {}".format(json.encode(str(rctx.path("vendor")))),
++        "",
++    ]))
++    result = rctx.execute([
++        str(rctx.path("compiler/bin/cargo")),
++        "metadata",
++        "--manifest-path",
++        str(rctx.path("library/sysroot/Cargo.toml")),
++        "--format-version=1",
++        "--filter-platform=" + triple,
++        "--offline",
++        "--locked",
++    ], environment = {
++        "CARGO_HOME": str(rctx.path(".cargo-home")),
++        "RUSTC": str(rctx.path("compiler/bin/rustc")),
++    })
++    if result.return_code:
++        fail("Resolving the pinned Miri sysroot failed:\n" + result.stderr)
++    metadata = json.decode(result.stdout)
++    packages = {package["id"]: package for package in metadata["packages"]}
++    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
++    roots = [package["id"] for package in metadata["packages"] if package["name"] == "sysroot"]
++    needed = {key: True for key in roots}
++
++    # The source graph is acyclic, but Starlark has no unbounded while loop.
++    for _ in nodes:
++        before = len(needed)
++        for key in list(needed):
++            for dep in nodes[key]["deps"]:
++                if any([kind["kind"] != "dev" for kind in dep["dep_kinds"]]):
++                    needed[dep["pkg"]] = True
++        if len(needed) == before:
++            break
++    names = {key: "stdlib_" + packages[key]["name"].replace("-", "_") + "_" + packages[key]["version"].replace(".", "_") for key in needed}
++    core_key = [key for key in needed if packages[key]["name"] == "core"][0]
++    builtins_key = [key for key in needed if packages[key]["name"] == "compiler_builtins"][0]
++    root = str(rctx.path("")) + "/"
++    build = [
++        'load("@rules_rust//cargo:defs.bzl", "cargo_build_script")',
++        'load("@rules_rust//rust:miri.bzl", "rust_miri_toolchain")',
++        'load("@rules_rust//rust/private:miri_sysroot.bzl", "miri_stdlib", "miri_sysroot")',
++        'package(default_visibility = ["//visibility:public"])',
++        'filegroup(name = "sources", srcs = glob(["library/**", "vendor/**"]))',
++        'filegroup(name = "runtime", srcs = glob(["compiler/lib/*"], allow_empty = True))',
++        "_ROOT = " + repr("external/" + rctx.name),
++    ]
++    for key in sorted(needed):
++        package = packages[key]
++        node = nodes[key]
++        library = [target for target in package["targets"] if "lib" in target["kind"] or "rlib" in target["kind"]][0]
++        source = library["src_path"].removeprefix(root)
++        manifest_dir = package["manifest_path"].removeprefix(root).removesuffix("/Cargo.toml")
++        script = [target for target in package["targets"] if "custom-build" in target["kind"]]
++        if script:
++            script_source = script[0]["src_path"].removeprefix(root)
++            build.append('''cargo_build_script(
++    name = {name},
++    srcs = [{source}],
++    crate_root = {source},
++    compile_data = [":sources"],
++    data = [":sources"],
++    crate_features = {features},
++    edition = {edition},
++    pkg_name = {pkg_name},
++    version = {version},
++    build_script_env = {{"CARGO_CFG_MIRI": "", "CARGO_MANIFEST_DIR": _ROOT + "/" + {manifest_dir}}},
++)'''.format(
++                name = repr(names[key] + "_build"),
++                source = repr(script_source),
++                features = repr(node["features"]),
++                edition = repr(script[0]["edition"]),
++                pkg_name = repr(package["name"]),
++                version = repr(package["version"]),
++                manifest_dir = repr(manifest_dir),
++            ))
++        deps = [dep for dep in node["deps"] if dep["pkg"] in needed and any([kind["kind"] == None for kind in dep["dep_kinds"]])]
++
++        # Like Cargo's build-std mode, provide the implicit core dependency even
++        # for crates whose manifests do not explicitly name it.
++        implicit = [core_key] if key != core_key and not any([dep["name"] == "core" for dep in deps]) else []
++        if key not in [core_key, builtins_key] and not any([dep["name"] == "compiler_builtins" for dep in deps]):
++            implicit.append(builtins_key)
++        build.append('''miri_stdlib(
++    name = {name},
++    crate_name = {crate_name},
++    crate_root = {source},
++    srcs = [":sources"],
++    crate_features = {features},
++    edition = {edition},
++    rustc_env = {rustc_env},
++    package_manifest = {package_manifest},
++    deps = {deps},
++    implicit_deps = {implicit},
++    aliases = {aliases},
++    build_script = {script},
++    miri = "compiler/bin/miri",
++    runtime_files = [":runtime"],
++    library_manifest = "library/Cargo.toml",
++    target_triple = {triple},
++)'''.format(
++            name = repr(names[key]),
++            crate_name = repr(library["name"]),
++            source = repr(source),
++            features = repr(node["features"]),
++            edition = repr(library["edition"]),
++            rustc_env = repr({
++                "CARGO_PKG_NAME": package["name"],
++                "CARGO_PKG_VERSION": package["version"],
++                "CARGO_PKG_VERSION_MAJOR": package["version"].split(".")[0],
++                "CARGO_PKG_VERSION_MINOR": package["version"].split(".")[1],
++                "CARGO_PKG_VERSION_PATCH": package["version"].split(".")[2].split("-")[0],
++            }),
++            package_manifest = repr(package["manifest_path"].removeprefix(root)),
++            deps = repr([":" + names[dep["pkg"]] for dep in deps]),
++            implicit = repr([":" + names[dep] for dep in implicit]),
++            aliases = repr({names[dep["pkg"]]: dep["name"] for dep in deps}),
++            script = repr(":" + names[key] + "_build") if script else "None",
++            triple = repr(triple),
++        ))
++    cpu = "aarch64" if triple.startswith("aarch64") else "x86_64"
++    os = "macos" if "darwin" in triple else "linux"
++    build.append('''miri_sysroot(name = "sysroot", crates = {roots}, target_triple = {triple})
++rust_miri_toolchain(name = "implementation", miri = "compiler/bin/miri", sysroot = ":sysroot", runtime_files = [":runtime"], target_triple = {triple})
++toolchain(name = "toolchain", toolchain = ":implementation", toolchain_type = "@rules_rust//rust:miri_toolchain_type", exec_compatible_with = {constraints}, target_compatible_with = {constraints})
++'''.format(roots = repr([":" + names[key] for key in roots]), triple = repr(triple), constraints = repr(["@platforms//cpu:" + cpu, "@platforms//os:" + os])))
++    rctx.file("BUILD.bazel", "\n".join(build))
++
++_repository = repository_rule(
++    implementation = _repository_impl,
++    attrs = {"iso_date": attr.string(mandatory = True), "sha256s": attr.string_dict()},
++)
++
++def _extension_impl(mctx):
++    for module in mctx.modules:
++        for toolchain in module.tags.toolchain:
++            _repository(name = toolchain.name, iso_date = toolchain.iso_date, sha256s = toolchain.sha256s)
++
++miri = module_extension(
++    implementation = _extension_impl,
++    tag_classes = {"toolchain": tag_class(attrs = {
++        "iso_date": attr.string(default = DEFAULT_NIGHTLY_ISO_DATE),
++        "name": attr.string(default = "rust_miri"),
++        "sha256s": attr.string_dict(),
++    })},
++)
+diff --git a/rust/private/miri_sysroot.bzl b/rust/private/miri_sysroot.bzl
+new file mode 100644
+index 0000000..50457bb
+--- /dev/null
++++ b/rust/private/miri_sysroot.bzl
+@@ -0,0 +1,137 @@
++# Copyright 2026 The Bazel Authors. All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#    http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Build the Miri standard library from its pinned source crate graph."""
++
++load("//rust/private:providers.bzl", "BuildInfo")
++
++MiriSysrootInfo = provider(doc = "A standard library built for interpretation by Miri.", fields = {"root": "The generated MIR-enabled sysroot directory."})
++_StdCrateInfo = provider(doc = "A MIR-enabled standard-library crate and its dependencies.", fields = {"files": "Transitive MIR libraries.", "name": "Rust crate name.", "output": "The crate's MIR library."})
++
++def _stdlib_impl(ctx):
++    output = ctx.actions.declare_file("{}.miri/lib{}.rlib".format(ctx.label.name, ctx.attr.crate_name))
++    args = ctx.actions.args()
++    env = {
++        "CARGO_MANIFEST_DIR": "${pwd}/" + ctx.file.package_manifest.dirname,
++        "MIRI_BE_RUSTC": "target",
++        "MIRI_CALLED_FROM_SETUP": "1",
++        "MIRI_LIB_SRC": ctx.file.library_manifest.dirname,
++        "MIRI_SYSROOT": output.dirname,
++    }
++    env.update(ctx.attr.rustc_env)
++    build_files = []
++    if ctx.attr.build_script:
++        build = ctx.attr.build_script[BuildInfo]
++        if build.rustc_env:
++            args.add_all(["--env-file", build.rustc_env])
++            build_files.append(build.rustc_env)
++        if build.flags:
++            args.add_all(["--arg-file", build.flags])
++            build_files.append(build.flags)
++        if build.out_dir:
++            args.add_all(["--out-dir", build.out_dir])
++            build_files.append(build.out_dir)
++    args.add_all(["--subst", "pwd=${pwd}", "--", ctx.file.miri])
++    args.add(ctx.file.crate_root)
++    args.add_all([
++        "--crate-name=" + ctx.attr.crate_name,
++        "--crate-type=rlib",
++        "--edition=" + ctx.attr.edition,
++        "--target=" + ctx.attr.target_triple,
++        "--cfg=miri",
++        "-Zforce-unstable-if-unmarked",
++        "-Zunstable-options",
++        "-Aunexpected_cfgs",
++        "--cap-lints=allow",
++        "-Cdebug-assertions=off",
++        "-Coverflow-checks=on",
++        "-Cpanic=" + ("abort" if ctx.attr.crate_name == "panic_abort" else "unwind"),
++        "-Cmetadata=" + str(ctx.label),
++    ])
++    for feature in ctx.attr.crate_features:
++        args.add_all(["--cfg", 'feature="{}"'.format(feature)])
++    libraries = depset(transitive = [dep[_StdCrateInfo].files for dep in ctx.attr.deps + ctx.attr.implicit_deps])
++    for dep in ctx.attr.deps:
++        args.add_all(["--extern", ctx.attr.aliases.get(dep.label.name, dep.label.name) + "=" + dep[_StdCrateInfo].output.path])
++    for dep in ctx.attr.implicit_deps:
++        crate = dep[_StdCrateInfo]
++        args.add_all(["--extern", "noprelude:" + crate.name + "=" + crate.output.path])
++    for directory in sorted({file.dirname: True for file in libraries.to_list()}):
++        args.add("-Ldependency=" + directory)
++    args.add(output, format = "--emit=link=%s")
++    ctx.actions.run(
++        executable = ctx.executable._process_wrapper,
++        arguments = [args],
++        inputs = depset(ctx.files.srcs + ctx.files.runtime_files + [ctx.file.miri, ctx.file.crate_root, ctx.file.library_manifest, ctx.file.package_manifest] + build_files, transitive = [libraries]),
++        outputs = [output],
++        env = env,
++        mnemonic = "MiriStdlib",
++        progress_message = "Compiling Miri standard library %{label}",
++    )
++    return [DefaultInfo(files = depset([output])), _StdCrateInfo(name = ctx.attr.crate_name, output = output, files = depset([output], transitive = [libraries]))]
++
++miri_stdlib = rule(
++    implementation = _stdlib_impl,
++    attrs = {
++        "aliases": attr.string_dict(),
++        "build_script": attr.label(providers = [BuildInfo]),
++        "crate_features": attr.string_list(),
++        "crate_name": attr.string(mandatory = True),
++        "crate_root": attr.label(mandatory = True, allow_single_file = True),
++        "deps": attr.label_list(providers = [_StdCrateInfo]),
++        "edition": attr.string(mandatory = True),
++        "implicit_deps": attr.label_list(providers = [_StdCrateInfo]),
++        "library_manifest": attr.label(mandatory = True, allow_single_file = True),
++        "miri": attr.label(mandatory = True, allow_single_file = True, cfg = "exec"),
++        "package_manifest": attr.label(mandatory = True, allow_single_file = True),
++        "runtime_files": attr.label_list(allow_files = True, cfg = "exec"),
++        "rustc_env": attr.string_dict(),
++        "srcs": attr.label_list(allow_files = True),
++        "target_triple": attr.string(mandatory = True),
++        "_process_wrapper": attr.label(default = Label("//util/process_wrapper"), executable = True, cfg = "exec"),
++    },
++)
++
++def _nightly_impl(_settings, _attr):
++    return {str(Label("//rust/toolchain/channel")): "nightly"}
++
++_nightly = transition(implementation = _nightly_impl, inputs = [], outputs = [str(Label("//rust/toolchain/channel"))])
++
++def _sysroot_impl(ctx):
++    root = ctx.actions.declare_directory(ctx.label.name)
++    libraries = depset(transitive = [crate[_StdCrateInfo].files for crate in ctx.attr.crates])
++    args = ctx.actions.args()
++    args.add("--assemble-sysroot")
++    args.add_all([root], expand_directories = False)
++    args.add(ctx.attr.target_triple)
++    args.add_all(libraries)
++    ctx.actions.run(
++        executable = ctx.executable._runner,
++        arguments = [args],
++        inputs = libraries,
++        outputs = [root],
++        mnemonic = "MiriSysroot",
++    )
++    return [DefaultInfo(files = depset([root])), MiriSysrootInfo(root = root)]
++
++miri_sysroot = rule(
++    implementation = _sysroot_impl,
++    cfg = _nightly,
++    attrs = {
++        "crates": attr.label_list(providers = [_StdCrateInfo]),
++        "target_triple": attr.string(mandatory = True),
++        "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
++        "_runner": attr.label(default = Label("//tools/miri:runner"), executable = True, cfg = "exec"),
++    },
++)
+diff --git a/tools/miri/BUILD.bazel b/tools/miri/BUILD.bazel
+new file mode 100644
+index 0000000..65a4760
+--- /dev/null
++++ b/tools/miri/BUILD.bazel
+@@ -0,0 +1,23 @@
++load("//rust:defs.bzl", "rust_binary", "rust_test")
++
++rust_binary(
++    name = "runner",
++    srcs = ["runner.rs"],
++    edition = "2021",
++    target_compatible_with = select({
++        "@platforms//os:linux": [],
++        "@platforms//os:macos": [],
++        "@platforms//os:windows": [],
++        "//conditions:default": ["@platforms//:incompatible"],
++    }),
++    visibility = ["//visibility:public"],
++    deps = [
++        "//rust/runfiles",
++        "@rules_rust_tinyjson//:tinyjson",
++    ],
++)
++
++rust_test(
++    name = "runner_test",
++    crate = ":runner",
++)
+diff --git a/tools/miri/runner.rs b/tools/miri/runner.rs
+new file mode 100644
+index 0000000..a13c431
+--- /dev/null
++++ b/tools/miri/runner.rs
+@@ -0,0 +1,266 @@
++// Copyright 2026 The Bazel Authors. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++//! Execute Miri from declared runfiles without relying on a shell or Cargo.
++
++use std::collections::HashMap;
++use std::env;
++use std::fs;
++use std::path::{Component, Path, PathBuf};
++use std::process::{self, Command};
++
++use tinyjson::JsonValue;
++
++fn object(value: &JsonValue) -> Result<&HashMap<String, JsonValue>, String> {
++    value.get().ok_or_else(|| "expected a JSON object".into())
++}
++
++fn string(value: &JsonValue) -> Result<&str, String> {
++    value
++        .get::<String>()
++        .map(String::as_str)
++        .ok_or_else(|| "expected a JSON string".into())
++}
++
++fn field<'a>(value: &'a JsonValue, key: &str) -> Result<&'a JsonValue, String> {
++    object(value)?
++        .get(key)
++        .ok_or_else(|| format!("missing manifest field {key}"))
++}
++
++fn relative_path(path: &str) -> Result<&Path, String> {
++    let path = Path::new(path);
++    if path.as_os_str().is_empty()
++        || path
++            .components()
++            .any(|part| !matches!(part, Component::Normal(_)))
++    {
++        return Err(format!(
++            "invalid execroot-relative input: {}",
++            path.display()
++        ));
++    }
++    Ok(path)
++}
++
++// Match the process wrapper's newline escaping for build-script flag files.
++fn flag_lines(content: &str) -> Vec<String> {
++    let mut result = Vec::new();
++    let mut pending = String::new();
++    for line in content.lines().filter(|line| !line.is_empty()) {
++        let slashes = line.chars().rev().take_while(|c| *c == '\\').count();
++        pending.push_str(line.trim_end_matches('\\'));
++        pending.extend(std::iter::repeat_n('\\', slashes / 2));
++        if slashes % 2 == 1 {
++            pending.push('\n');
++        } else {
++            result.push(std::mem::take(&mut pending));
++        }
++    }
++    result
++}
++
++fn strings(value: &JsonValue) -> Result<Vec<&str>, String> {
++    value
++        .get::<Vec<JsonValue>>()
++        .ok_or("expected array")?
++        .iter()
++        .map(string)
++        .collect()
++}
++
++#[cfg(unix)]
++fn stage_input(source: &Path, destination: &Path) -> std::io::Result<()> {
++    std::os::unix::fs::symlink(source, destination)
++}
++
++#[cfg(windows)]
++fn stage_input(source: &Path, destination: &Path) -> std::io::Result<()> {
++    if source.is_dir() {
++        // Windows agents need not have privileges to create symlinks.
++        fs::create_dir_all(destination)?;
++        for entry in fs::read_dir(source)? {
++            let entry = entry?;
++            stage_input(&entry.path(), &destination.join(entry.file_name()))?;
++        }
++    } else {
++        fs::copy(source, destination)?;
++    }
++    Ok(())
++}
++
++/// Build scripts embed execroot-relative paths in env/flag files and generated
++/// code. Recreate that layout from declared inputs in the test's temporary
++/// directory instead of rewriting opaque generated files or referring back to
++/// the build machine's execroot. The same layout works with manifest runfiles.
++fn materialize(
++    root: &Path,
++    files: &HashMap<String, JsonValue>,
++    resolve: impl Fn(&str) -> Option<PathBuf>,
++) -> Result<(), String> {
++    let mut entries: Vec<_> = files.iter().collect();
++    entries.sort_by_key(|(path, _)| path.len());
++    for (path, key) in entries {
++        let destination = root.join(relative_path(path)?);
++        let key = string(key)?;
++        let source = resolve(key).ok_or_else(|| format!("runfile not found: {key}"))?;
++        if !source.is_absolute() || !source.exists() {
++            return Err(format!(
++                "runfile is missing or not absolute: {}",
++                source.display()
++            ));
++        }
++        // Tree artifacts may already contain a separately declared file.
++        if destination.exists() {
++            continue;
++        }
++        fs::create_dir_all(destination.parent().unwrap()).map_err(|e| e.to_string())?;
++        stage_input(&source, &destination)
++            .map_err(|e| format!("cannot stage {}: {e}", destination.display()))?;
++    }
++    Ok(())
++}
++
++fn run() -> Result<i32, String> {
++    let runfiles = runfiles::Runfiles::create().map_err(|e| e.to_string())?;
++    let manifest_key = env::var("RULES_RUST_MIRI_MANIFEST").map_err(|e| e.to_string())?;
++    // Manifest keys are canonical repository names, already resolved by Bazel.
++    let manifest_path = runfiles
++        .rlocation(&manifest_key)
++        .ok_or_else(|| format!("manifest not found: {manifest_key}"))?;
++    let manifest: JsonValue = fs::read_to_string(manifest_path)
++        .map_err(|e| e.to_string())?
++        .parse()
++        .map_err(|e| format!("invalid Miri manifest: {e}"))?;
++    let root = PathBuf::from(env::var_os("TEST_TMPDIR").ok_or("TEST_TMPDIR is not set")?)
++        .join("miri-execroot");
++    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
++    let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
++    materialize(&root, object(field(&manifest, "files")?)?, |key| {
++        runfiles.rlocation(key)
++    })?;
++
++    let executable = root.join(relative_path(string(field(
++        &manifest,
++        "process_wrapper",
++    )?)?)?);
++    let mut command = Command::new(executable);
++    command.current_dir(&root);
++    command.args(strings(field(&manifest, "args")?)?);
++    // process_wrapper appends --arg-file contents to its child arguments.
++    // Read them here so compiler flags precede Miri's libtest separator.
++    for file in strings(field(&manifest, "flag_files")?)? {
++        let content =
++            fs::read_to_string(root.join(relative_path(file)?)).map_err(|e| e.to_string())?;
++        command.args(flag_lines(&content));
++    }
++    command.args(["--", "--test-threads=1"]);
++    command.args(strings(field(&manifest, "test_args")?)?);
++    if let Some(filter) = env::var_os("TESTBRIDGE_TEST_ONLY").filter(|v| !v.is_empty()) {
++        command.arg(filter);
++    }
++    command.args(env::args_os().skip(1));
++    command.env_remove("MIRI_BE_RUSTC");
++    for (key, value) in object(field(&manifest, "env")?)? {
++        command.env(key, string(value)?);
++    }
++    let status = command
++        .status()
++        .map_err(|e| format!("cannot execute Miri: {e}"))?;
++    Ok(status.code().unwrap_or(1))
++}
++
++fn main() {
++    if env::args().nth(1).as_deref() == Some("--assemble-sysroot") {
++        let mut args = env::args_os().skip(2);
++        let root = PathBuf::from(args.next().expect("missing sysroot output"));
++        let triple = args.next().expect("missing target triple");
++        let library = root.join("lib/rustlib").join(triple).join("lib");
++        fs::create_dir_all(&library).expect("cannot create sysroot");
++        for source in args.map(PathBuf::from) {
++            let destination = library.join(source.file_name().unwrap());
++            assert!(
++                !destination.exists(),
++                "duplicate sysroot crate: {}",
++                destination.display()
++            );
++            fs::copy(source, destination).expect("cannot copy sysroot library");
++        }
++        fs::write(root.join("anchor"), "").expect("cannot write sysroot anchor");
++        return;
++    }
++    match run() {
++        Ok(code) => process::exit(code),
++        Err(error) => {
++            eprintln!("Miri launcher: {error}");
++            process::exit(1);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn rejects_paths_outside_execroot() {
++        for path in ["", "../escape", "/absolute", "a/../escape", "./local"] {
++            assert!(relative_path(path).is_err(), "{path}");
++        }
++        assert!(relative_path("external/repo/bin/miri").is_ok());
++        assert!(relative_path("bazel-out/cfg/bin/generated.out_dir").is_ok());
++    }
++
++    #[test]
++    fn preserves_build_script_flag_escaping() {
++        assert_eq!(
++            flag_lines("--cfg=from_build_script\n--cfg=has_escaped\\\nnewline\n"),
++            vec!["--cfg=from_build_script", "--cfg=has_escaped\nnewline"]
++        );
++    }
++
++    #[test]
++    fn stages_generated_trees_and_external_files() {
++        let temp = PathBuf::from(env::var_os("TEST_TMPDIR").unwrap());
++        let source = temp.join("source");
++        let root = temp.join("execroot");
++        fs::create_dir_all(&source).unwrap();
++        fs::create_dir_all(&root).unwrap();
++        fs::write(source.join("generated.rs"), "const VALUE: u8 = 7;").unwrap();
++        let files = HashMap::from([
++            (
++                "bazel-out/cfg/bin/build.out_dir".into(),
++                JsonValue::String("generated".into()),
++            ),
++            (
++                "external/repo/value.rs".into(),
++                JsonValue::String("value".into()),
++            ),
++        ]);
++        materialize(&root, &files, |key| match key {
++            "generated" => Some(source.clone()),
++            "value" => Some(source.join("generated.rs")),
++            _ => None,
++        })
++        .unwrap();
++        assert_eq!(
++            fs::read(root.join("bazel-out/cfg/bin/build.out_dir/generated.rs")).unwrap(),
++            fs::read(source.join("generated.rs")).unwrap()
++        );
++        assert_eq!(
++            fs::read(root.join("external/repo/value.rs")).unwrap(),
++            fs::read(source.join("generated.rs")).unwrap()
++        );
++    }
++}
+diff --git a/util/process_wrapper/BUILD.tinyjson.bazel b/util/process_wrapper/BUILD.tinyjson.bazel
+index ba9158e..b3b5b83 100644
+--- a/util/process_wrapper/BUILD.tinyjson.bazel
++++ b/util/process_wrapper/BUILD.tinyjson.bazel
+@@ -15,5 +15,5 @@ rust_library_without_process_wrapper(
+         "@platforms//os:windows": ["-Cstrip=debuginfo"],
+         "//conditions:default": [],
+     }),
+-    visibility = ["@rules_rust//util/process_wrapper:__pkg__"],
++    visibility = ["@rules_rust//tools/miri:__pkg__", "@rules_rust//util/process_wrapper:__pkg__"],
+ )
