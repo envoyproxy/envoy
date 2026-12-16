@@ -74,8 +74,8 @@ change, unless the DNS cluster extension's
 is false in the new DNS implementation, and are not drained on a DNS resolution that completes with
 no addresses, unless its
 :ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
-is set, in which case the first such resolution after the hold removes the host and drains its
-connections, as
+is set in the new DNS implementation, in which case the first such resolution after the hold removes
+the host and drains its connections, as
 :ref:`DNS answers with no addresses <arch_overview_service_discovery_dns_empty_response_hold>`
 describes.
 
@@ -209,16 +209,17 @@ The DNS cluster extension's
 lets a strict or logical DNS endpoint keep its hosts through DNS resolutions that complete with no
 addresses. The hold starts with the first such resolution while the endpoint has hosts, so it holds
 at least one such resolution whatever the refresh rate or the TTL. Until the hold has passed, each
-such resolution keeps the hosts and counts *update_success* and *update_empty*. The first one that
-completes after the hold removes the hosts, so they outlive the first such resolution by the hold
-rounded up to the next refresh, plus any jitter. A resolution that returns addresses ends the hold,
-so the next one with no addresses starts a new hold. A resolution that fails keeps the hosts
-whether or not the field is set, and neither starts nor ends the hold.
+such resolution keeps the hosts and counts *update_success* and *update_empty*, so a rising
+*update_empty* shows a hold in progress. The first such resolution that completes after the hold
+removes the hosts, so they stay for at least the hold and until the next resolution after it, and
+longer while resolutions fail. A resolution that returns addresses ends the hold, so the next one
+with no addresses starts a new hold. A resolution that fails keeps the hosts whether or not the
+field is set, and neither starts nor ends the hold.
 
 A resolver that reports an NXDOMAIN or a NODATA answer as completed, as c-ares does, gives a
-resolution with no addresses. One that reports it as a failure, as getaddrinfo does, gives a failed
-resolution, so the hosts stay with no time limit, though getaddrinfo still completes with no
-addresses when the name has addresses only outside
+resolution with no addresses. One that reports it as a failure, as getaddrinfo and Hickory do, gives
+a failed resolution, so the hosts stay with no time limit, though getaddrinfo still completes with
+no addresses when the name has addresses only outside
 :ref:`dns_lookup_family <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.dns_lookup_family>`.
 
 Without the field, strict DNS removes the hosts on the first resolution with no addresses, by the
@@ -230,9 +231,11 @@ counts *update_success* and schedules the next resolution at the refresh rate, s
 the field bounds how long the host outlives such resolutions. Once the hold has passed it removes
 its host at once, whatever
 :ref:`skip_draining_on_resolution <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.skip_draining_on_resolution>`
-or health checking says, and builds a new host on the next resolution that returns addresses. With
-the field set, logical DNS no longer counts such resolutions as *update_failure*, so once the hold has
-passed the membership statistics, such as *membership_total*, show the removal.
+or health checking says, which is an exception to the health checking rules of
+:ref:`eventually consistent service discovery <arch_overview_service_discovery_eventually_consistent>`,
+and builds a new host on the next resolution that returns addresses. Since such resolutions no
+longer count *update_failure*, watch the membership statistics, such as *membership_total*, for the
+removal.
 
 Strict DNS removes hosts as it removes any host that leaves DNS. With active health checking, a
 host that still passes its checks stays until it fails them and the next resolution completes,
@@ -240,22 +243,22 @@ unless
 :ref:`ignore_health_on_host_removal <envoy_v3_api_field_config.cluster.v3.Cluster.ignore_health_on_host_removal>`
 is set.
 
-The hold lives with the cluster. A cluster update that rebuilds the cluster, and a restart, build it
-with no hosts, so one that lands while DNS returns no addresses leaves the endpoint empty. Change
-the field, or roll it back, while DNS returns addresses. The field is ignored, with a warning when
-the cluster is created, when
-``envoy.reloadable_features.enable_new_dns_implementation`` is false.
+The hold lives with the cluster, so anything that rebuilds the cluster, such as a change to any of
+its fields or a restart, starts it with no hosts, and a rebuild while DNS returns no addresses
+leaves the endpoint empty. Change the cluster, or roll it back, while DNS returns addresses. The
+field is ignored, with a warning when the cluster is created, when
+``envoy.reloadable_features.enable_new_dns_implementation`` is false, and that flag takes effect
+only for clusters created after it changes.
 
 .. note::
 
   A held address may stop serving while it is held, for example when every pod behind a headless
-  Kubernetes service has gone and its name returns no records. Keep the hold no longer than such an
-  address can safely receive traffic. Health checking and outlier detection can take such a host out
-  of rotation, within the limits the panic threshold and the maximum ejection percentage set. When
-  every held address has stopped serving, the default panic threshold still sends traffic to all of
-  them, so set
+  Kubernetes service has gone and its name returns no records, and it may have been given to
+  another workload, such as a reused pod IP. An answer with addresses that should not have been
+  trusted also outlives the empty answers that follow it for the hold. Keep the hold, plus a refresh
+  interval, no longer than such an address can safely receive traffic. Health checking and outlier
+  detection take such a host out of rotation only within the limits the panic threshold and the
+  maximum ejection percentage set, so a held set that has stopped serving keeps receiving traffic
+  unless
   :ref:`healthy_panic_threshold <envoy_v3_api_field_config.cluster.v3.Cluster.CommonLbConfig.healthy_panic_threshold>`
-  to 0% where that matters. A held
-  address may also have been given to another workload, such as a reused pod IP, and an answer with
-  addresses that should not have been trusted now outlives the empty answers that follow it for the
-  hold.
+  is low enough and, for outlier detection, the maximum ejection percentage is high enough.

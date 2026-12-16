@@ -8617,11 +8617,10 @@ protected:
 
   // Sends a resolution that takes the failure path. The first failure after a success reschedules
   // below the 1s failure refresh rate, rather than at the 5s refresh rate.
-  void respondAsFailure(Network::DnsResolver::ResolutionStatus status,
-                        const std::list<std::string>& addresses = {}) {
+  void respondAsFailure(Network::DnsResolver::ResolutionStatus status) {
     EXPECT_CALL(*resolvers_[0]->timer_,
                 enableTimer(testing::Lt(std::chrono::milliseconds(1000)), _));
-    resolvers_[0]->dns_callback_(status, "", TestUtility::makeDnsResponse(addresses));
+    resolvers_[0]->dns_callback_(status, "", TestUtility::makeDnsResponse({}));
   }
 
   void fail() { respondAsFailure(Network::DnsResolver::ResolutionStatus::Failure); }
