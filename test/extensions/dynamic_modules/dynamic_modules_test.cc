@@ -1036,8 +1036,8 @@ TEST(MemoryStatsReporter, ReportsTheMemoryOfEachModuleName) {
   testing::NiceMock<Event::MockDispatcher> dispatcher;
   auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
   const std::chrono::milliseconds interval(5000);
-  // Once when the reporter starts, and again after each of the six reports below.
-  EXPECT_CALL(*timer, enableTimer(interval, testing::_)).Times(7);
+  // Once when the reporter starts, and again after each of the seven reports below.
+  EXPECT_CALL(*timer, enableTimer(interval, testing::_)).Times(8);
   MemoryStatsReporter reporter(dispatcher, scope, interval);
   EXPECT_EQ(nullptr, TestUtility::findGauge(
                          store, "dynamic_modules.memory.reserved_bytes.module_name.memory_module"));
@@ -1047,6 +1047,8 @@ TEST(MemoryStatsReporter, ReportsTheMemoryOfEachModuleName) {
       store, "dynamic_modules.memory.reserved_bytes.module_name.memory_module");
   ASSERT_NE(nullptr, gauge);
   EXPECT_EQ(1000U, gauge->value());
+  // A hot restart does not add the memory of the parent's modules.
+  EXPECT_EQ(Stats::Gauge::ImportMode::NeverImport, gauge->importMode());
   EXPECT_EQ("dynamic_modules.memory.reserved_bytes", gauge->tagExtractedName());
   EXPECT_THAT(gauge->tags(), testing::ElementsAre(Stats::Tag{"module_name", "memory_module"}));
   EXPECT_EQ(8U, memoryRefusedAllocations(scope, "memory_module"));
@@ -1090,6 +1092,10 @@ TEST(MemoryStatsReporter, ReportsTheMemoryOfEachModuleName) {
   setMemoryUsage(**copy, true, 500, 9);
   module->reset();
   copy->reset();
+  timer->invokeCallback();
+  EXPECT_EQ(0U, gauge->value());
+  EXPECT_EQ(22U, memoryRefusedAllocations(scope, "memory_module"));
+  // The refusals of the released objects count once.
   timer->invokeCallback();
   EXPECT_EQ(0U, gauge->value());
   EXPECT_EQ(22U, memoryRefusedAllocations(scope, "memory_module"));

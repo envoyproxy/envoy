@@ -53,16 +53,18 @@ struct ModuleMemoryReport {
 /**
  * Records in the process-wide registry of loaded modules that one more DynamicModule holds the
  * loaded object. A registration while no other DynamicModule holds the object records its name and
- * memory usage hook. Every refusal that the module reports counts when no earlier load counted
- * its refusals. Otherwise the object stayed loaded since an earlier registration, so only the
- * refusals after its first report from now on count, and the refusals counted then do not count
- * again. A registration while another DynamicModule holds the object only counts the reference.
+ * memory usage hook. Every refusal that the module reports counts when the loader knows that no
+ * earlier load counted its refusals. A static module, and an object that stayed loaded since an
+ * earlier registration, count only the refusals after their first report from now on, so that
+ * refusals that an earlier load counted do not count again. A registration while another
+ * DynamicModule holds the object only counts the reference.
  * @param handle the handle of the loaded object, nullptr for a statically linked module.
  * @param static_module_name the name of a statically linked module, empty otherwise.
  * @param name the name to record for the object.
  * @param on_program_get_memory_usage the memory usage hook of the module, or nullptr.
- * @param newly_loaded whether no earlier load counted the refusals of the object, which holds when
- * this load ran the program init of a shared object successfully for the first time.
+ * @param newly_loaded whether the loader knows that no earlier load counted the refusals of the
+ * object, which it knows only when this load ran the program init of a shared object successfully
+ * for the first time.
  */
 void registerLoadedModule(const void* handle, absl::string_view static_module_name,
                           absl::string_view name,

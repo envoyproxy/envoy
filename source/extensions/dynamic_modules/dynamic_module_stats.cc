@@ -67,7 +67,8 @@ Stats::Counter& refusedAllocationsCounter(Stats::Scope& scope, absl::string_view
 
 MemoryStatsReporter::MemoryStatsReporter(Event::Dispatcher& main_thread_dispatcher,
                                          Stats::Scope& scope, std::chrono::milliseconds interval)
-    : scope_(scope), interval_(interval), timer_(main_thread_dispatcher.createTimer([this] {
+    : scope_(scope.getShared()), interval_(interval),
+      timer_(main_thread_dispatcher.createTimer([this] {
         report();
         timer_->enableTimer(interval_);
       })) {
@@ -76,7 +77,8 @@ MemoryStatsReporter::MemoryStatsReporter(Event::Dispatcher& main_thread_dispatch
 
 MemoryStatsReporter::~MemoryStatsReporter() {
   // Drops the refusals that this server did not report, so that a later server in this process
-  // does not count them. The refusals of a module released after this still reach that server.
+  // does not count them. The refusals of a module released after this still reach the later
+  // server.
   takeModuleMemoryReports();
 }
 
@@ -120,15 +122,15 @@ void MemoryStatsReporter::report() {
 
   absl::flat_hash_set<std::string> reported_names;
   for (const auto& [stat_name, usage] : usage_by_stat_name) {
-    refusedAllocationsCounter(scope_, stat_name).add(usage.new_refused_allocations);
+    refusedAllocationsCounter(*scope_, stat_name).add(usage.new_refused_allocations);
     if (usage.reserved_bytes.has_value()) {
-      reservedBytesGauge(scope_, stat_name).set(*usage.reserved_bytes);
+      reservedBytesGauge(*scope_, stat_name).set(*usage.reserved_bytes);
       reported_names.insert(stat_name);
     }
   }
   for (const std::string& stat_name : reported_names_) {
     if (!reported_names.contains(stat_name)) {
-      reservedBytesGauge(scope_, stat_name).set(0);
+      reservedBytesGauge(*scope_, stat_name).set(0);
     }
   }
   reported_names_ = std::move(reported_names);

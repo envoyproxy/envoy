@@ -578,12 +578,13 @@ pub struct MemoryUsage {
 /// A source of the memory that a module reports to Envoy through [`report_memory_usage`].
 ///
 /// Envoy calls [`MemoryUsageSource::memory_usage`] through the
-/// `envoy_dynamic_module_on_program_get_memory_usage` event hook only after the program init of
-/// the module succeeded, on the thread that loads or releases the module and on the main thread,
-/// so it must not call a callback that only the main thread can call. The last call, when Envoy
-/// releases the module, comes before Envoy unloads the module. Loading and releasing any module
-/// wait while it runs, so it must return promptly, must not load or release a module, and must not
-/// wait for a lock that the module holds while it calls Envoy.
+/// `envoy_dynamic_module_on_program_get_memory_usage` event hook only after the program init of the
+/// module succeeded, on any thread that loads or releases the module and on the main thread, so it
+/// can only call the callbacks that any thread can call, such as the log callback. Envoy never runs
+/// two calls of it at once, but a call can run while other hooks of the module run on other
+/// threads. The last call, when Envoy releases the module, comes before Envoy unloads it. Loading
+/// and releasing any module wait while it runs, so it must return promptly, must not load or
+/// release a module, and must not wait for a lock that the module holds while it calls Envoy.
 pub trait MemoryUsageSource: Sync {
   /// Returns the memory of the module, or `None` when it has none to report, so that Envoy reports
   /// nothing for the module.
