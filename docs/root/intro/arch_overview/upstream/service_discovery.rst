@@ -211,10 +211,10 @@ addresses. The hold starts with the first such resolution while the endpoint has
 at least one such resolution whatever the refresh rate or the TTL. Until the hold has passed, each
 such resolution keeps the hosts and counts *update_success* and *update_empty*, so a rising
 *update_empty* shows a hold in progress. The first such resolution that completes after the hold
-removes the hosts, so they stay for at least the hold and until the next resolution after it, and
-longer while resolutions fail. A resolution that returns addresses ends the hold, so the next one
-with no addresses starts a new hold. A resolution that fails keeps the hosts whether or not the
-field is set, and neither starts nor ends the hold.
+removes the hosts, by the host removal rules below, so they stay for at least the hold and until
+the next resolution after it, and longer while resolutions fail. A resolution that returns
+addresses ends the hold, so the next one with no addresses starts a new hold. A resolution that
+fails keeps the hosts whether or not the field is set, and neither starts nor ends the hold.
 
 A resolver that reports an NXDOMAIN or a NODATA answer as completed, as c-ares does, gives a
 resolution with no addresses. One that reports it as a failure, as getaddrinfo and Hickory do, gives
@@ -256,9 +256,6 @@ only for clusters created after it changes.
   Kubernetes service has gone and its name returns no records, and it may have been given to
   another workload, such as a reused pod IP. An answer with addresses that should not have been
   trusted also outlives the empty answers that follow it for the hold. Keep the hold, plus a refresh
-  interval, no longer than such an address can safely receive traffic. Health checking and outlier
-  detection take such a host out of rotation only within the limits the panic threshold and the
-  maximum ejection percentage set, so a held set that has stopped serving keeps receiving traffic
-  unless
-  :ref:`healthy_panic_threshold <envoy_v3_api_field_config.cluster.v3.Cluster.CommonLbConfig.healthy_panic_threshold>`
-  is low enough and, for outlier detection, the maximum ejection percentage is high enough.
+  interval and its jitter, no longer than such an address can safely receive traffic. Health
+  checking and outlier detection take such a host out of rotation only within the limits the panic
+  threshold and the maximum ejection percentage set.
