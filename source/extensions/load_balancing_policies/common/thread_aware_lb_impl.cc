@@ -19,25 +19,26 @@ namespace {
 void normalizeHostWeights(const HostVector& hosts, double normalized_locality_weight,
                           NormalizedHostWeightVector& normalized_host_weights,
                           double& min_normalized_weight, double& max_normalized_weight) {
-  // sum should be at most uint32_t max value for validated endpoints, unless removed hosts are
-  // temporarily retained with PENDING_DYNAMIC_REMOVAL alongside newly added hosts.
-  uint64_t sum = 0;
-  bool has_pending_dynamic_removal = false;
+  // Regular (non-PENDING_DYNAMIC_REMOVAL) host weights must sum to at most uint32_t max value for
+  // validated endpoints. Hosts temporarily retained with PENDING_DYNAMIC_REMOVAL are excluded from
+  // this validation sum so their retained weights do not trigger a false ENVOY_BUG alongside newly
+  // added endpoints, while all hosts contribute to total_sum for weight normalization.
+  uint64_t total_sum = 0;
+  uint64_t regular_sum = 0;
   for (const auto& host : hosts) {
-    sum += host->weight();
-    has_pending_dynamic_removal = has_pending_dynamic_removal ||
-                                  host->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL);
-  }
-  if (sum > std::numeric_limits<uint32_t>::max() && !has_pending_dynamic_removal) {
-    IS_ENVOY_BUG("weights should have been previously validated in validateEndpoints()");
-    return;
-  }
-  if (sum == 0) {
-    return;
+    const uint32_t weight = host->weight();
+    total_sum += weight;
+    if (!host->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL)) {
+      regular_sum += weight;
+      if (regular_sum > std::numeric_limits<uint32_t>::max()) {
+        IS_ENVOY_BUG("weights should have been previously validated in validateEndpoints()");
+        return;
+      }
+    }
   }
 
   for (const auto& host : hosts) {
-    const double weight = host->weight() * normalized_locality_weight / sum;
+    const double weight = host->weight() * normalized_locality_weight / total_sum;
     normalized_host_weights.push_back({host, weight});
     min_normalized_weight = std::min(min_normalized_weight, weight);
     max_normalized_weight = std::max(max_normalized_weight, weight);

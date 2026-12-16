@@ -397,6 +397,111 @@ static void bmMixedRoutes(benchmark::State& state) {
   }
 }
 
+// N routes that each match a path and the :method header with a regex, as a route table that
+// limits each API to its methods does. The request has an allowed method and matches the last
+// route, so every route before it passes its method check and fails on its path.
+static RouteConfiguration genMethodMatchRouteConfig(int n,
+                                                    RouteMatch::PathSpecifierCase match_type) {
+  RouteConfiguration route_config;
+  VirtualHost* v_host = route_config.add_virtual_hosts();
+  v_host->set_name("default");
+  v_host->add_domains("*");
+  for (int i = 0; i < n; ++i) {
+    Route* route = v_host->add_routes();
+    route->mutable_direct_response()->set_status(200);
+    RouteMatch* match = route->mutable_match();
+    switch (match_type) {
+    case RouteMatch::PathSpecifierCase::kPrefix:
+      match->set_prefix(absl::StrCat("/shelves/shelf_", i, "/"));
+      break;
+    case RouteMatch::PathSpecifierCase::kPath:
+      match->set_path(absl::StrCat("/shelves/shelf_", i, "/route_", i));
+      break;
+    case RouteMatch::PathSpecifierCase::kPathSeparatedPrefix:
+      match->set_path_separated_prefix(absl::StrCat("/shelves/shelf_", i));
+      break;
+    default:
+      PANIC("reached unexpected code");
+    }
+    auto* method = match->add_headers();
+    method->set_name(":method");
+    method->mutable_string_match()->mutable_safe_regex()->set_regex("GET|POST");
+  }
+  return route_config;
+}
+
+static void bmMethodMatchRoutes(benchmark::State& state, RouteMatch::PathSpecifierCase match_type) {
+  const int n = state.range(0);
+  Api::ApiPtr api = Api::createApiForTest();
+  NiceMock<Server::Configuration::MockServerFactoryContext> factory_context;
+  NiceMock<Envoy::StreamInfo::MockStreamInfo> stream_info;
+  ON_CALL(factory_context, api()).WillByDefault(ReturnRef(*api));
+  std::shared_ptr<ConfigImpl> config = *ConfigImpl::create(
+      genMethodMatchRouteConfig(n, match_type), factory_context,
+      ProtobufMessage::getNullValidationVisitor(), factory_context.initManager(), true);
+  const Http::TestRequestHeaderMapImpl headers = genRequestHeaders(n - 1);
+  RELEASE_ASSERT(config->route(headers, stream_info, 0).route != nullptr, "no route matched");
+  for (auto _ : state) { // NOLINT
+    config->route(headers, stream_info, 0);
+  }
+}
+
+// N routes that share one prefix and differ only by an exact header, as a table that splits traffic
+// by tenant does. Every route before the last one passes its path check and fails on its header.
+static RouteConfiguration genHeaderOnlyRouteConfig(int n, absl::string_view prefix) {
+  RouteConfiguration route_config;
+  VirtualHost* v_host = route_config.add_virtual_hosts();
+  v_host->set_name("default");
+  v_host->add_domains("*");
+  for (int i = 0; i < n; ++i) {
+    Route* route = v_host->add_routes();
+    route->mutable_direct_response()->set_status(200);
+    RouteMatch* match = route->mutable_match();
+    match->set_prefix(std::string(prefix));
+    auto* tenant = match->add_headers();
+    tenant->set_name("x-tenant");
+    tenant->mutable_string_match()->set_exact(absl::StrCat("tenant_", i));
+  }
+  return route_config;
+}
+
+static void bmHeaderSplitRoutes(benchmark::State& state, absl::string_view prefix) {
+  const int n = state.range(0);
+  Api::ApiPtr api = Api::createApiForTest();
+  NiceMock<Server::Configuration::MockServerFactoryContext> factory_context;
+  NiceMock<Envoy::StreamInfo::MockStreamInfo> stream_info;
+  ON_CALL(factory_context, api()).WillByDefault(ReturnRef(*api));
+  std::shared_ptr<ConfigImpl> config = *ConfigImpl::create(
+      genHeaderOnlyRouteConfig(n, prefix), factory_context,
+      ProtobufMessage::getNullValidationVisitor(), factory_context.initManager(), true);
+  Http::TestRequestHeaderMapImpl headers = genRequestHeaders(0);
+  headers.addCopy(Http::LowerCaseString("x-tenant"), absl::StrCat("tenant_", n - 1));
+  RELEASE_ASSERT(config->route(headers, stream_info, 0).route != nullptr, "no route matched");
+  for (auto _ : state) { // NOLINT
+    config->route(headers, stream_info, 0);
+  }
+}
+
+// The routes match the prefix "/", which every request path passes before its header fails.
+static void bmHeaderOnlyRoutes(benchmark::State& state) { bmHeaderSplitRoutes(state, "/"); }
+
+// The routes share a narrower prefix, which every visited route passes before its header fails.
+static void bmSharedPrefixHeaderRoutes(benchmark::State& state) {
+  bmHeaderSplitRoutes(state, "/shelves/");
+}
+
+static void bmPrefixRoutesWithMethodMatch(benchmark::State& state) {
+  bmMethodMatchRoutes(state, RouteMatch::PathSpecifierCase::kPrefix);
+}
+
+static void bmExactPathRoutesWithMethodMatch(benchmark::State& state) {
+  bmMethodMatchRoutes(state, RouteMatch::PathSpecifierCase::kPath);
+}
+
+static void bmPathSeparatedPrefixRoutesWithMethodMatch(benchmark::State& state) {
+  bmMethodMatchRoutes(state, RouteMatch::PathSpecifierCase::kPathSeparatedPrefix);
+}
+
 /**
  * Route config with `n` virtual hosts, each keyed by a distinct exact lower-case FQDN domain. The
  * benchmarked request authority matches the last virtual host, so route() exercises the
@@ -440,6 +545,11 @@ static void bmVirtualHostLookup(benchmark::State& state) {
 
 BENCHMARK(bmPlainRoutes)->RangeMultiplier(2)->Ranges({{64, 2 << 10}});
 BENCHMARK(bmMixedRoutes)->RangeMultiplier(2)->Ranges({{64, 2 << 10}});
+BENCHMARK(bmPrefixRoutesWithMethodMatch)->RangeMultiplier(2)->Ranges({{64, 2 << 10}});
+BENCHMARK(bmExactPathRoutesWithMethodMatch)->RangeMultiplier(2)->Ranges({{64, 2 << 10}});
+BENCHMARK(bmPathSeparatedPrefixRoutesWithMethodMatch)->RangeMultiplier(2)->Ranges({{64, 2 << 10}});
+BENCHMARK(bmHeaderOnlyRoutes)->RangeMultiplier(2)->Ranges({{64, 2 << 10}});
+BENCHMARK(bmSharedPrefixHeaderRoutes)->RangeMultiplier(2)->Ranges({{64, 2 << 10}});
 BENCHMARK(bmVirtualHostLookup)->RangeMultiplier(2)->Ranges({{1, 2 << 9}});
 
 } // namespace

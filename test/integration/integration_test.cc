@@ -9,6 +9,7 @@
 #include "envoy/registry/registry.h"
 
 #if defined(__linux__)
+#include "source/common/api/os_sys_calls_impl.h"
 #include "source/common/api/os_sys_calls_impl_linux.h"
 #endif
 #include "source/common/common/cpu_affinity.h"
@@ -27,6 +28,7 @@
 #include "test/test_common/network_utility.h"
 #include "test/test_common/printers.h"
 #include "test/test_common/registry.h"
+#include "test/test_common/simulated_time_system.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 #include "test/test_common/utility.h"
 
@@ -172,6 +174,63 @@ TEST_P(IntegrationTest, BindFailureInNetworkNamespace) {
   // One call enters the network namespace and one leaves it.
   EXPECT_EQ(2, fake_setns.calls());
   // Shut down the server before linux_os_calls and fake_setns go out of scope.
+  test_server_.reset();
+}
+
+// Whether the calling thread is inside the network namespace faked by ToggleFakeNetns.
+thread_local bool in_fake_netns = false;
+
+// Fakes setns() like FakeSetns and tracks whether the calling thread is inside the namespace. Each
+// execInNetworkNamespace() calls setns() once to enter the namespace and once to leave it.
+class ToggleFakeNetns : public Api::LinuxOsSysCallsImpl {
+public:
+  Api::SysCallIntResult setns(int, int) const override {
+    in_fake_netns = !in_fake_netns;
+    return {0, 0};
+  }
+};
+
+// Fails socket(2) with EMFILE inside the faked network namespace, as when the process is out of
+// file descriptors.
+class FailSocketInFakeNetns : public Api::OsSysCallsImpl {
+public:
+  Api::SysCallSocketResult socket(int domain, int type, int protocol) override {
+    if (in_fake_netns) {
+      failures_++;
+      return {INVALID_SOCKET, EMFILE};
+    }
+    return Api::OsSysCallsImpl::socket(domain, type, protocol);
+  }
+
+  uint32_t failures() const { return failures_; }
+
+private:
+  std::atomic<uint32_t> failures_{0};
+};
+
+// Verify that a listener whose socket cannot be created in its network namespace (e.g. because the
+// process is out of file descriptors) fails gracefully instead of crashing the server.
+TEST_P(IntegrationTest, ListenerSocketExhaustionInNetworkNamespace) {
+  ToggleFakeNetns fake_setns;
+  TestThreadsafeSingletonInjector<Api::LinuxOsSysCallsImpl> linux_os_calls{&fake_setns};
+  FailSocketInFakeNetns fail_socket;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls{&fail_socket};
+  // The namespace file only has to exist since setns() is faked.
+  const std::string netns_path = TestEnvironment::writeStringToFileForTest("netns", "");
+  // Do not wait for listeners to start as the listener will fail.
+  defer_listener_finalization_ = true;
+
+  config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) -> void {
+    auto* socket_address = bootstrap.mutable_static_resources()
+                               ->mutable_listeners(0)
+                               ->mutable_address()
+                               ->mutable_socket_address();
+    socket_address->set_network_namespace_filepath(netns_path);
+  });
+  initialize();
+  test_server_->waitForCounter("listener_manager.listener_create_failure", Ge(1));
+  EXPECT_GE(fail_socket.failures(), 1);
+  // Shut down the server before the injected syscalls go out of scope.
   test_server_.reset();
 }
 #endif
@@ -1260,6 +1319,63 @@ TEST_P(IntegrationTest, MissingDelimiter) {
   EXPECT_THAT(log, Not(HasSubstr("DC")));
 }
 
+// With `reject_obsolete_line_folding` on the connection manager, a request with a folded header
+// gets a 400 that names the cause, and nothing reaches the upstream.
+TEST_P(IntegrationTest, RejectObsFoldInRequest) {
+  config_helper_.addConfigModifier(
+      [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+              hcm) -> void {
+        hcm.mutable_http_protocol_options()->mutable_reject_obsolete_line_folding()->set_value(
+            true);
+      });
+  useAccessLog("%RESPONSE_CODE% %RESPONSE_CODE_DETAILS%");
+  initialize();
+
+  std::string response;
+  sendRawHttpAndWaitForResponse(
+      lookupPort("http"), "GET / HTTP/1.1\r\nHost: host\r\nfoo: bar\r\n baz\r\n\r\n", &response);
+  EXPECT_THAT(response, StartsWith("HTTP/1.1 400 Bad Request\r\n"));
+  EXPECT_THAT(waitForAccessLog(access_log_name_), HasSubstr("400 http1.obsolete_line_folding"));
+  test_server_->waitForCounter("http.config_test.downstream_cx_protocol_error", Eq(1));
+  EXPECT_EQ(test_server_->counter("http1.obsolete_line_folding")->value(), 1);
+  EXPECT_EQ(test_server_->counter("cluster.cluster_0.upstream_rq_total")->value(), 0);
+}
+
+// With `reject_obsolete_line_folding` on the cluster, an upstream response with a folded header
+// fails as a protocol error and the client gets a 502.
+TEST_P(IntegrationTest, RejectObsFoldInResponse) {
+  config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) -> void {
+    ConfigHelper::HttpProtocolOptions protocol_options;
+    protocol_options.mutable_explicit_http_config()
+        ->mutable_http_protocol_options()
+        ->mutable_reject_obsolete_line_folding()
+        ->set_value(true);
+    ConfigHelper::setProtocolOptions(*bootstrap.mutable_static_resources()->mutable_clusters(0),
+                                     protocol_options);
+  });
+  initialize();
+
+  auto tcp_client = makeTcpConnection(lookupPort("http"));
+  ASSERT_TRUE(tcp_client->write("GET / HTTP/1.1\r\nHost: host\r\n\r\n"));
+
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+  std::string data;
+  ASSERT_TRUE(fake_upstream_connection->waitForData(
+      FakeRawConnection::waitForInexactMatch("\r\n\r\n"), &data));
+  ASSERT_TRUE(fake_upstream_connection->write("HTTP/1.1 200 OK\r\n"
+                                              "foo: bar\r\n"
+                                              " baz\r\n"
+                                              "Content-Length: 0\r\n\r\n"));
+
+  tcp_client->waitForData("\r\n\r\n", false);
+  EXPECT_THAT(tcp_client->data(), StartsWith("HTTP/1.1 502 Bad Gateway\r\n"));
+  ASSERT_TRUE(fake_upstream_connection->waitForDisconnect());
+  tcp_client->close();
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_protocol_error", Eq(1));
+  EXPECT_EQ(test_server_->counter("cluster.cluster_0.http1.obsolete_line_folding")->value(), 1);
+}
+
 TEST_P(IntegrationTest, ConnectionTermination) {
   useAccessLog("%RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS%");
   initialize();
@@ -1970,8 +2086,8 @@ TEST_P(IntegrationTest, TestDelayedConnectionTeardownOnGracefulClose) {
   EXPECT_TRUE(response->complete());
   EXPECT_EQ("413", response->headers().getStatusValue());
   // With no delayed close processing, Envoy will close the connection immediately after flushing
-  // and this should instead return true.
-  EXPECT_FALSE(codec_client_->waitForDisconnect(std::chrono::milliseconds(500)));
+  // and this should instead return true. Keep the wait below the one-second close timeout.
+  EXPECT_FALSE(codec_client_->waitForDisconnect(std::chrono::milliseconds(100)));
 
   // Issue a local close and check that the client did not pick up a remote close which can happen
   // when delayed close semantics are disabled.
@@ -2015,6 +2131,64 @@ TEST_P(IntegrationTest, TestDelayedConnectionTeardownConfig) {
   // close.
   EXPECT_TRUE(codec_client_->waitForDisconnect(std::chrono::milliseconds(500)));
   EXPECT_EQ(codec_client_->lastConnectionEvent(), Network::ConnectionEvent::RemoteClose);
+}
+
+class IntegrationTestWithSimulatedTime : public Event::TestUsingSimulatedTime,
+                                         public IntegrationTest {
+protected:
+  static constexpr std::chrono::seconds kIdleTimeout{1};
+  static constexpr std::chrono::seconds kDrainTimeout{1};
+  static constexpr std::chrono::seconds kDelayedCloseTimeout{100};
+
+  // Serves one request, then lets the idle timeout start a drain sequence and runs it to its end.
+  void idleTimeoutThroughDrain() {
+    autonomous_upstream_ = true;
+    config_helper_.addConfigModifier(
+        [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+               hcm) {
+          hcm.mutable_common_http_protocol_options()->mutable_idle_timeout()->set_seconds(
+              kIdleTimeout.count());
+          hcm.mutable_drain_timeout()->set_seconds(kDrainTimeout.count());
+          hcm.mutable_delayed_close_timeout()->set_seconds(kDelayedCloseTimeout.count());
+        });
+    initialize();
+
+    codec_client_ = makeHttpConnection(lookupPort("http"));
+    auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_THAT(response->headers(), HttpStatusIs("200"));
+    test_server_->waitForCounter("http.config_test.downstream_rq_completed", Eq(1));
+
+    timeSystem().advanceTimeWait(kIdleTimeout);
+    test_server_->waitForCounter("http.config_test.downstream_cx_idle_timeout", Eq(1));
+    timeSystem().advanceTimeWait(kDrainTimeout);
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, IntegrationTestWithSimulatedTime,
+                         ValuesIn(TestEnvironment::getIpVersionsForTest()), testParamToString);
+
+// A connection closed by the idle timeout has no response in flight, so it is closed as soon as the
+// drain sequence ends rather than after the delayed close timeout.
+TEST_P(IntegrationTestWithSimulatedTime, IdleTimeoutSkipsDelayedClose) {
+  idleTimeoutThroughDrain();
+
+  // Waiting on a counter advances simulated time, so a delayed close would eventually fire too.
+  test_server_->waitForCounter("http.config_test.downstream_cx_destroy_local", Eq(1));
+  EXPECT_EQ(0,
+            test_server_->counter("http.config_test.downstream_cx_delayed_close_timeout")->value());
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+  EXPECT_EQ(codec_client_->lastConnectionEvent(), Network::ConnectionEvent::RemoteClose);
+}
+
+TEST_P(IntegrationTestWithSimulatedTime, IdleTimeoutDelayedCloseWithRuntimeGuardOff) {
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.http1_skip_delayed_close_on_idle_drain", "false");
+  idleTimeoutThroughDrain();
+
+  timeSystem().advanceTimeWait(kDelayedCloseTimeout);
+  test_server_->waitForCounter("http.config_test.downstream_cx_delayed_close_timeout", Eq(1));
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
 }
 
 // Test that if the route cache is cleared, it doesn't cause problems.

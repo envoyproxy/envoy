@@ -120,12 +120,22 @@ public:
  */
 class LoadMetricStatsImpl : public LoadMetricStats {
 public:
+  LoadMetricStatsImpl() = default;
+  /**
+   * @param host_load_updates the host load updates of the host's cluster, which are marked after
+   *        every add() if envoy.restart_features.lrs_skip_idle_clusters is enabled, see
+   *        HostLoadUpdates.
+   */
+  explicit LoadMetricStatsImpl(HostLoadUpdates& host_load_updates)
+      : host_load_updates_(host_load_updates.enabled() ? &host_load_updates : nullptr) {}
+
   void add(const absl::string_view key, double value) override;
   StatMapPtr latch() override;
 
 private:
   absl::Mutex mu_;
   StatMapPtr map_ ABSL_GUARDED_BY(mu_);
+  HostLoadUpdates* const host_load_updates_{nullptr};
 };
 
 /**
@@ -183,7 +193,10 @@ public:
     return endpoint_metadata_;
   }
   std::size_t metadataHash() const override {
-    absl::ReaderMutexLock lock(metadata_mutex_);
+    absl::MutexLock lock(metadata_mutex_);
+    if (endpoint_metadata_hash_ == 0 && endpoint_metadata_ != nullptr) {
+      endpoint_metadata_hash_ = MessageUtil::hash(*endpoint_metadata_);
+    }
     return endpoint_metadata_hash_;
   }
   void metadata(MetadataConstSharedPtr new_metadata) override {
@@ -191,7 +204,7 @@ public:
     {
       absl::WriterMutexLock lock(metadata_mutex_);
       endpoint_metadata_ = new_metadata;
-      endpoint_metadata_hash_ = new_metadata ? MessageUtil::hash(*new_metadata) : 0;
+      endpoint_metadata_hash_ = 0;
       // Update data members dependent on metadata.
       socket_factory_ = new_socket_factory;
     }
@@ -300,7 +313,8 @@ private:
   std::atomic<bool> canary_;
   mutable absl::Mutex metadata_mutex_;
   MetadataConstSharedPtr endpoint_metadata_ ABSL_GUARDED_BY(metadata_mutex_);
-  std::size_t endpoint_metadata_hash_ ABSL_GUARDED_BY(metadata_mutex_){0};
+  // Zero until metadataHash() computes it.
+  mutable std::size_t endpoint_metadata_hash_ ABSL_GUARDED_BY(metadata_mutex_){0};
   const MetadataConstSharedPtr locality_metadata_;
   const std::shared_ptr<const envoy::config::core::v3::Locality> locality_;
   Stats::StatNameDynamicStorage locality_zone_stat_name_;
@@ -1003,7 +1017,7 @@ public:
     return *http_protocol_options_;
   }
   absl::Status configureLbPolicies(const envoy::config::cluster::v3::Cluster& config,
-                                   Server::Configuration::ServerFactoryContext& context);
+                                   Server::Configuration::UpstreamFactoryContext& context);
   ProtocolOptionsConfigConstSharedPtr
   extensionProtocolOptions(const std::string& name) const override;
   OptRef<const Http::ClientCodecFactory> upstreamHttpClientCodecFactory() const override {
@@ -1055,6 +1069,8 @@ public:
   }
 
   ClusterLoadReportStats& loadReportStats() const override { return load_report_stats_; }
+
+  HostLoadUpdates& hostLoadUpdates() const override { return host_load_updates_; }
 
   ClusterTimeoutBudgetStatsOptRef timeoutBudgetStats() const override {
     if (optional_cluster_stats_ == nullptr ||
@@ -1220,6 +1236,7 @@ private:
   mutable ClusterEndpointStats endpoint_stats_;
   Stats::IsolatedStoreImpl load_report_stats_store_;
   mutable ClusterLoadReportStats load_report_stats_;
+  mutable HostLoadUpdates host_load_updates_;
   const std::unique_ptr<OptionalClusterStats> optional_cluster_stats_;
   const uint64_t features_;
   mutable ResourceManagers resource_managers_;
@@ -1407,6 +1424,7 @@ private:
 
   void finishInitialization();
   void reloadHealthyHosts(const HostSharedPtr& host);
+  void updateMembershipStats();
 
   std::function<absl::Status()> initialization_complete_callback_;
   uint64_t pending_initialize_health_checks_{};

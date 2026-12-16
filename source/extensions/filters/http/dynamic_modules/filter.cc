@@ -15,8 +15,26 @@ namespace DynamicModules {
 namespace HttpFilters {
 
 DynamicModuleHttpFilter::~DynamicModuleHttpFilter() {
-  // In a well-formed filter chain onDestroy() has already run and this is a no-op.
+  // In a well-formed filter chain onDestroy() has already run and these are no-ops. Setting
+  // destroyed_ keeps a scheduler created by the destroy hook inactive.
+  destroyed_ = true;
+  if (scheduler_target_ != nullptr) {
+    scheduler_target_->clear();
+  }
   destroy();
+}
+
+const DynamicModuleSchedulerTargetSharedPtr<DynamicModuleHttpFilter>&
+DynamicModuleHttpFilter::ensureSchedulerTarget() {
+  if (scheduler_target_ == nullptr) {
+    scheduler_target_ = std::make_shared<DynamicModuleSchedulerTarget<DynamicModuleHttpFilter>>();
+    // Otherwise setDecoderFilterCallbacks() initializes it, or it stays inactive after onDestroy().
+    if (Event::Dispatcher* worker_dispatcher = dispatcher();
+        worker_dispatcher != nullptr && !destroyed_) {
+      scheduler_target_->initialize(*worker_dispatcher, weak_from_this());
+    }
+  }
+  return scheduler_target_;
 }
 
 void DynamicModuleHttpFilter::initializeInModuleFilter() {
@@ -34,19 +52,37 @@ void DynamicModuleHttpFilter::maybeRegisterDownstreamWatermarkCallbacks() {
   downstream_watermark_callbacks_registered_ = true;
 }
 
+bool DynamicModuleHttpFilter::streamControlBlocked(absl::string_view operation) {
+  if (!in_local_reply_hook_ && !stream_completed_) {
+    return false;
+  }
+  ENVOY_LOG(debug, "dynamic module: dropping {}, since {}", operation,
+            in_local_reply_hook_ ? "a local reply is in progress" : "the stream has completed");
+  return true;
+}
+
 void DynamicModuleHttpFilter::onStreamComplete() {
-  HookScope hook_scope(*this);
-  if (in_module_filter_ == nullptr) {
+  // The stream is already complete, so nothing the module sends or resets from here on reaches it,
+  // whether or not the configuration disables the hook.
+  stream_completed_ = true;
+  // The hook is null when the configuration disables it.
+  const auto on_stream_complete = config_->on_http_filter_stream_complete_;
+  if (in_module_filter_ == nullptr || on_stream_complete == nullptr) {
     return;
   }
-  config_->on_http_filter_stream_complete_(thisAsVoidPtr(), in_module_filter_);
+  HookScope hook_scope(*this);
+  on_stream_complete(thisAsVoidPtr(), in_module_filter_);
 }
 
 void DynamicModuleHttpFilter::onDestroy() {
+  // Stop the schedulers before the module hooks below, which may join a module thread that is
+  // committing an event.
+  if (scheduler_target_ != nullptr) {
+    scheduler_target_->clear();
+  }
   destroyed_ = true;
   // Read before the cache is cleared below, because destroy() defers the module hook onto it.
   OptRef<Event::Dispatcher> worker_dispatcher = makeOptRefFromPtr(dispatcher());
-  // Clear the cached dispatcher so any concurrent foreign-thread `commit()` short-circuits.
   cached_dispatcher_.store(nullptr, std::memory_order_release);
   // Pair with the register in maybeRegisterDownstreamWatermarkCallbacks(); the underlying
   // removeDownstreamWatermarkCallbacks() asserts the callback was previously added.
@@ -126,13 +162,19 @@ FilterHeadersStatus DynamicModuleHttpFilter::decodeHeaders(RequestHeaderMap&, bo
 };
 
 FilterDataStatus DynamicModuleHttpFilter::decodeData(Buffer::Instance& chunk, bool end_of_stream) {
-  HookScope hook_scope(*this);
   if (in_module_filter_ == nullptr) {
     return FilterDataStatus::StopIterationNoBuffer;
   }
+  const auto on_request_body = config_->on_http_filter_request_body_;
+  if (on_request_body == nullptr) {
+    // The configuration disables this hook, so go on as if it returned Continue.
+    decode_in_continue_ = true;
+    return FilterDataStatus::Continue;
+  }
+  HookScope hook_scope(*this);
   current_request_body_ = &chunk;
   const envoy_dynamic_module_type_on_http_filter_request_body_status status =
-      config_->on_http_filter_request_body_(thisAsVoidPtr(), in_module_filter_, end_of_stream);
+      on_request_body(thisAsVoidPtr(), in_module_filter_, end_of_stream);
   current_request_body_ = nullptr;
   decode_in_continue_ =
       status == envoy_dynamic_module_type_on_http_filter_request_body_status_Continue;
@@ -140,19 +182,24 @@ FilterDataStatus DynamicModuleHttpFilter::decodeData(Buffer::Instance& chunk, bo
 };
 
 FilterTrailersStatus DynamicModuleHttpFilter::decodeTrailers(RequestTrailerMap&) {
-  HookScope hook_scope(*this);
   if (in_module_filter_ == nullptr) {
     return FilterTrailersStatus::StopIteration;
   }
+  const auto on_request_trailers = config_->on_http_filter_request_trailers_;
+  if (on_request_trailers == nullptr) {
+    // The configuration disables this hook, so go on as if it returned Continue.
+    decode_in_continue_ = true;
+    return FilterTrailersStatus::Continue;
+  }
+  HookScope hook_scope(*this);
   const envoy_dynamic_module_type_on_http_filter_request_trailers_status status =
-      config_->on_http_filter_request_trailers_(thisAsVoidPtr(), in_module_filter_);
+      on_request_trailers(thisAsVoidPtr(), in_module_filter_);
   decode_in_continue_ =
       status == envoy_dynamic_module_type_on_http_filter_request_trailers_status_Continue;
   return static_cast<FilterTrailersStatus>(status);
 }
 
 FilterMetadataStatus DynamicModuleHttpFilter::decodeMetadata(MetadataMap&) {
-  decode_in_continue_ = true;
   return FilterMetadataStatus::Continue;
 }
 
@@ -164,25 +211,37 @@ Filter1xxHeadersStatus DynamicModuleHttpFilter::encode1xxHeaders(ResponseHeaderM
 }
 
 FilterHeadersStatus DynamicModuleHttpFilter::encodeHeaders(ResponseHeaderMap&, bool end_of_stream) {
-  HookScope hook_scope(*this);
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
     return FilterHeadersStatus::Continue;
   }
+  const auto on_response_headers = config_->on_http_filter_response_headers_;
+  if (on_response_headers == nullptr) {
+    // The configuration disables this hook, so go on as if it returned Continue.
+    encode_in_continue_ = true;
+    return FilterHeadersStatus::Continue;
+  }
+  HookScope hook_scope(*this);
   const envoy_dynamic_module_type_on_http_filter_response_headers_status status =
-      config_->on_http_filter_response_headers_(thisAsVoidPtr(), in_module_filter_, end_of_stream);
+      on_response_headers(thisAsVoidPtr(), in_module_filter_, end_of_stream);
   encode_in_continue_ =
       status == envoy_dynamic_module_type_on_http_filter_response_headers_status_Continue;
   return static_cast<FilterHeadersStatus>(status);
 };
 
 FilterDataStatus DynamicModuleHttpFilter::encodeData(Buffer::Instance& chunk, bool end_of_stream) {
-  HookScope hook_scope(*this);
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
     return FilterDataStatus::Continue;
   }
+  const auto on_response_body = config_->on_http_filter_response_body_;
+  if (on_response_body == nullptr) {
+    // The configuration disables this hook, so go on as if it returned Continue.
+    encode_in_continue_ = true;
+    return FilterDataStatus::Continue;
+  }
+  HookScope hook_scope(*this);
   current_response_body_ = &chunk;
   const envoy_dynamic_module_type_on_http_filter_response_body_status status =
-      config_->on_http_filter_response_body_(thisAsVoidPtr(), in_module_filter_, end_of_stream);
+      on_response_body(thisAsVoidPtr(), in_module_filter_, end_of_stream);
   current_response_body_ = nullptr;
   encode_in_continue_ =
       status == envoy_dynamic_module_type_on_http_filter_response_body_status_Continue;
@@ -190,19 +249,24 @@ FilterDataStatus DynamicModuleHttpFilter::encodeData(Buffer::Instance& chunk, bo
 };
 
 FilterTrailersStatus DynamicModuleHttpFilter::encodeTrailers(ResponseTrailerMap&) {
-  HookScope hook_scope(*this);
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
     return FilterTrailersStatus::Continue;
   }
+  const auto on_response_trailers = config_->on_http_filter_response_trailers_;
+  if (on_response_trailers == nullptr) {
+    // The configuration disables this hook, so go on as if it returned Continue.
+    encode_in_continue_ = true;
+    return FilterTrailersStatus::Continue;
+  }
+  HookScope hook_scope(*this);
   const envoy_dynamic_module_type_on_http_filter_response_trailers_status status =
-      config_->on_http_filter_response_trailers_(thisAsVoidPtr(), in_module_filter_);
+      on_response_trailers(thisAsVoidPtr(), in_module_filter_);
   encode_in_continue_ =
       status == envoy_dynamic_module_type_on_http_filter_response_trailers_status_Continue;
   return static_cast<FilterTrailersStatus>(status);
 };
 
 FilterMetadataStatus DynamicModuleHttpFilter::encodeMetadata(MetadataMap&) {
-  encode_in_continue_ = true;
   return FilterMetadataStatus::Continue;
 }
 
@@ -210,21 +274,33 @@ void DynamicModuleHttpFilter::sendLocalReply(
     Code code, absl::string_view body,
     std::function<void(ResponseHeaderMap& headers)> modify_headers,
     const std::optional<Grpc::Status::GrpcStatus> grpc_status, absl::string_view details) {
+  if (streamControlBlocked("send_response")) {
+    return;
+  }
   sent_local_reply_ = true;
   decoder_callbacks_->sendLocalReply(code, body, modify_headers, grpc_status, details);
 }
 
 void DynamicModuleHttpFilter::sendResponseHeaders(ResponseHeaderMapPtr&& headers, bool end_stream) {
+  if (streamControlBlocked("send_response_headers")) {
+    return;
+  }
   sent_local_reply_ = true;
   decoder_callbacks_->encodeHeaders(std::move(headers), end_stream, "");
 }
 
 void DynamicModuleHttpFilter::sendResponseData(Buffer::Instance& data, bool end_stream) {
+  if (streamControlBlocked("send_response_data")) {
+    return;
+  }
   sent_local_reply_ = true;
   decoder_callbacks_->encodeData(data, end_stream);
 }
 
 void DynamicModuleHttpFilter::sendResponseTrailers(ResponseTrailerMapPtr&& trailers) {
+  if (streamControlBlocked("send_response_trailers")) {
+    return;
+  }
   sent_local_reply_ = true;
   decoder_callbacks_->encodeTrailers(std::move(trailers));
 }
@@ -320,11 +396,10 @@ void DynamicModuleHttpFilter::HttpCalloutCallback::onFailure(
   filter.http_callouts_.erase(it);
 
   // Check if the filter is destroyed before the callout completed.
-  if (!filter.in_module_filter_) {
+  if (!filter.in_module_filter_ || filter.decoder_callbacks_ == nullptr) {
     return;
   }
 
-  DynamicModuleHttpFilter::HookScope hook_scope(filter);
   // request_ is not null if the callout is actually sent to the upstream cluster.
   // This allows us to avoid inlined calls to onFailure() method (which results in a reentrant to
   // the modules) when the async client immediately fails the callout.
@@ -338,9 +413,18 @@ void DynamicModuleHttpFilter::HttpCalloutCallback::onFailure(
       result = envoy_dynamic_module_type_http_callout_result_ExceedResponseBufferLimit;
       break;
     }
-    filter.config_->on_http_filter_http_callout_done_(filter.thisAsVoidPtr(),
-                                                      filter.in_module_filter_, callout_id, result,
-                                                      nullptr, 0, nullptr, 0);
+    // This can run inside a cluster manager update, so report it from a posted callback.
+    filter.decoder_callbacks_->dispatcher().post(
+        [weak_filter = filter.weak_from_this(), callout_id, result]() {
+          DynamicModuleHttpFilterSharedPtr filter = weak_filter.lock();
+          if (filter == nullptr || filter->in_module_filter_ == nullptr) {
+            return;
+          }
+          DynamicModuleHttpFilter::HookScope hook_scope(*filter);
+          filter->config_->on_http_filter_http_callout_done_(filter->thisAsVoidPtr(),
+                                                             filter->in_module_filter_, callout_id,
+                                                             result, nullptr, 0, nullptr, 0);
+        });
   }
 }
 
@@ -353,14 +437,14 @@ void DynamicModuleHttpFilter::onScheduled(uint64_t event_id) {
 }
 
 void DynamicModuleHttpFilter::continueDecoding() {
-  if (decoder_callbacks_ && !decode_in_continue_) {
+  if (decoder_callbacks_ && !decode_in_continue_ && !streamControlBlocked("continue_decoding")) {
     decoder_callbacks_->continueDecoding();
     decode_in_continue_ = true;
   }
 }
 
 void DynamicModuleHttpFilter::continueEncoding() {
-  if (encoder_callbacks_ && !encode_in_continue_) {
+  if (encoder_callbacks_ && !encode_in_continue_ && !streamControlBlocked("continue_encoding")) {
     encoder_callbacks_->continueEncoding();
     encode_in_continue_ = true;
   }
@@ -441,17 +525,48 @@ DynamicModuleHttpFilter::startHttpStream(uint64_t* stream_id_out, absl::string_v
 
 void DynamicModuleHttpFilter::resetHttpStream(uint64_t stream_id) {
   auto it = http_stream_callouts_.find(stream_id);
-  if (it == http_stream_callouts_.end() || !it->second->stream_) {
+  if (it == http_stream_callouts_.end()) {
     return;
   }
+  // Envoy reset the stream and has not reported it yet.
+  if (it->second->stream_ == nullptr) {
+    reportHttpStreamReset(stream_id);
+    return;
+  }
+  it->second->reset_by_module_ = true;
   it->second->stream_->reset();
+}
+
+void DynamicModuleHttpFilter::reportHttpStreamReset(uint64_t stream_id) {
+  auto it = http_stream_callouts_.find(stream_id);
+  if (it == http_stream_callouts_.end()) {
+    return;
+  }
+  // Get the async client callback out of the map first to ensure it's cleaned up when this function
+  // returns.
+  auto callback = std::move(it->second);
+  http_stream_callouts_.erase(it);
+
+  // Check if the filter is destroyed before we can invoke the callback.
+  if (in_module_filter_ == nullptr || decoder_callbacks_ == nullptr) {
+    return;
+  }
+
+  HookScope hook_scope(*this);
+  config_->on_http_filter_http_stream_reset_(
+      thisAsVoidPtr(), in_module_filter_, stream_id,
+      envoy_dynamic_module_type_http_stream_reset_reason_LocalReset);
 }
 
 bool DynamicModuleHttpFilter::sendStreamData(uint64_t stream_id, Buffer::Instance& data,
                                              bool end_stream) {
   auto it = http_stream_callouts_.find(stream_id);
-  if (it == http_stream_callouts_.end() || !it->second->stream_) {
+  if (it == http_stream_callouts_.end()) {
     return false;
+  }
+  // Envoy reset the stream and reports it later, so the data is dropped.
+  if (it->second->stream_ == nullptr) {
+    return true;
   }
   it->second->stream_->sendData(data, end_stream);
   return true;
@@ -460,8 +575,12 @@ bool DynamicModuleHttpFilter::sendStreamData(uint64_t stream_id, Buffer::Instanc
 bool DynamicModuleHttpFilter::sendStreamTrailers(uint64_t stream_id,
                                                  Http::RequestTrailerMapPtr trailers) {
   auto it = http_stream_callouts_.find(stream_id);
-  if (it == http_stream_callouts_.end() || !it->second->stream_) {
+  if (it == http_stream_callouts_.end()) {
     return false;
+  }
+  // Envoy reset the stream and reports it later, so the trailers are dropped.
+  if (it->second->stream_ == nullptr) {
+    return true;
   }
 
   // Store the trailers in the callback to keep them alive, since AsyncStream stores a pointer.
@@ -597,28 +716,35 @@ void DynamicModuleHttpFilter::HttpStreamCalloutCallback::onReset() {
   DynamicModuleHttpFilter& filter = filter_;
   const uint64_t callout_id = callout_id_;
 
-  // Get the async client callback out of the map first to ensure it's cleaned up when this function
-  // returns.
-  auto it = filter.http_stream_callouts_.find(callout_id);
-  if (it == filter.http_stream_callouts_.end()) {
+  if (!filter.http_stream_callouts_.contains(callout_id)) {
     return;
   }
-  auto callback = std::move(it->second);
-  filter.http_stream_callouts_.erase(it);
 
   // Any in map callback must have a non-null stream_, reset it.
   ASSERT(stream_ != nullptr);
   stream_ = nullptr;
 
-  // Check if the filter is destroyed before we can invoke the callback.
-  if (filter.in_module_filter_ == nullptr || filter.decoder_callbacks_ == nullptr) {
+  // The module hears about a reset that it requested before its call returns.
+  if (reset_by_module_) {
+    filter.reportHttpStreamReset(callout_id);
     return;
   }
 
-  DynamicModuleHttpFilter::HookScope hook_scope(filter);
-  filter.config_->on_http_filter_http_stream_reset_(
-      filter.thisAsVoidPtr(), filter.in_module_filter_, callout_id_,
-      envoy_dynamic_module_type_http_stream_reset_reason_LocalReset);
+  // Check if the filter is destroyed before we can invoke the callback.
+  if (filter.in_module_filter_ == nullptr || filter.decoder_callbacks_ == nullptr) {
+    filter.http_stream_callouts_.erase(callout_id);
+    return;
+  }
+
+  // This can run inside a cluster manager update, so report it from a posted callback. Until then
+  // the stream stays in the map, so that a reset by the module still reaches it inline.
+  filter.decoder_callbacks_->dispatcher().post(
+      [weak_filter = filter.weak_from_this(), callout_id]() {
+        DynamicModuleHttpFilterSharedPtr filter = weak_filter.lock();
+        if (filter != nullptr) {
+          filter->reportHttpStreamReset(callout_id);
+        }
+      });
 }
 
 Http::LocalErrorStatus
@@ -627,11 +753,15 @@ DynamicModuleHttpFilter::onLocalReply(const Http::StreamFilterBase::LocalReplyDa
     return Http::LocalErrorStatus::Continue;
   }
   HookScope hook_scope(*this);
+  // The filter manager runs this hook with a local reply in progress, and asserts that no other
+  // local reply starts under it, so the hook never nests.
+  in_local_reply_hook_ = true;
   envoy_dynamic_module_type_envoy_buffer details_buffer{data.details_.data(), data.details_.size()};
   const envoy_dynamic_module_type_on_http_filter_local_reply_status status =
       config_->on_http_filter_local_reply_(thisAsVoidPtr(), in_module_filter_,
                                            static_cast<uint32_t>(data.code_), details_buffer,
                                            data.reset_imminent_);
+  in_local_reply_hook_ = false;
   return static_cast<Http::LocalErrorStatus>(status);
 }
 

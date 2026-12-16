@@ -38,11 +38,6 @@ public:
     std::vector<Http::Protocol> protocols_;
   };
 
-  enum class StreamCreationResult {
-    ImmediateResult,
-    StreamCreationPending,
-  };
-
   // This is a class which wraps a caller's connection pool callbacks to
   // auto-retry pools in the case of connection failure.
   //
@@ -70,7 +65,7 @@ public:
       ~ConnectionAttemptCallbacks() override;
       void deleteIsPending() override {}
 
-      StreamCreationResult newStream();
+      void newStream();
 
       // ConnectionPool::Callbacks
       void onPoolFailure(ConnectionPool::PoolFailureReason reason,
@@ -98,12 +93,12 @@ public:
     void cancel(Envoy::ConnectionPool::CancelPolicy cancel_policy) override;
 
     // Attempt to create a new stream for pool.
-    StreamCreationResult newStream(ConnectionPool::Instance& pool);
+    void newStream(ConnectionPool::Instance& pool);
 
     // Called on pool failure or timeout to kick off another connection attempt.
-    // Returns the StreamCreationResult if there is a failover pool and a
-    // connection has been attempted, an empty optional otherwise.
-    std::optional<StreamCreationResult> tryAnotherConnection();
+    // Returns true if there is a failover pool and a connection has been
+    // attempted, false otherwise.
+    bool tryAnotherConnection();
 
     // This timer is registered when an initial HTTP/3 attempt is started.
     // The timeout for TCP failover and HTTP/3 happy eyeballs are the same, so
@@ -136,7 +131,7 @@ public:
     bool shouldAttemptSecondHttp3Connection();
     // This kicks off an HTTP/3 happy eyeballs attempt, connecting to the second
     // address in the host's address list.
-    ConnectivityGrid::StreamCreationResult attemptSecondHttp3Connection();
+    void attemptSecondHttp3Connection();
 
   private:
     // Removes this from the owning list, deleting it.

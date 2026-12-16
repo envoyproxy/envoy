@@ -1,13 +1,11 @@
 #include "envoy/extensions/filters/http/mcp_json_rest_bridge/v3/mcp_json_rest_bridge.pb.h"
 #include "envoy/http/codec.h"
-#include "envoy/network/address.h"
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/protobuf/utility.h"
 
 #include "test/integration/fake_access_log.h"
-#include "test/integration/http_integration.h"
-#include "test/test_common/environment.h"
+#include "test/integration/http_protocol_integration.h"
 #include "test/test_common/registry.h"
 #include "test/test_common/utility.h"
 
@@ -34,22 +32,20 @@ void expectJsonRpcParseErrorResponse(IntegrationStreamDecoder& response) {
           R"json({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"JSON parse error"}})json"));
 }
 
-class McpJsonRestBridgeIntegrationTest : public testing::TestWithParam<Network::Address::IpVersion>,
-                                         public HttpIntegrationTest {
+class McpJsonRestBridgeIntegrationTest : public HttpProtocolIntegrationTest {
 public:
-  McpJsonRestBridgeIntegrationTest() : HttpIntegrationTest(Http::CodecType::HTTP2, GetParam()) {}
-
-  void SetUp() override { setUpstreamProtocol(Http::CodecType::HTTP2); }
-
   void initializeFilter(const std::string& config) {
     config_helper_.prependFilter(config);
     initialize();
   }
 };
 
-INSTANTIATE_TEST_SUITE_P(IpVersions, McpJsonRestBridgeIntegrationTest,
-                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
-                         TestUtility::ipTestParamsToString);
+INSTANTIATE_TEST_SUITE_P(Protocols, McpJsonRestBridgeIntegrationTest,
+                         testing::ValuesIn(HttpProtocolIntegrationTest::getProtocolTestParams(
+                             /*downstream_protocols=*/{Http::CodecType::HTTP1,
+                                                       Http::CodecType::HTTP2},
+                             /*upstream_protocols=*/{Http::CodecType::HTTP2})),
+                         HttpProtocolIntegrationTest::protocolTestParamsToString);
 
 TEST_P(McpJsonRestBridgeIntegrationTest, InitializeSuccess) {
   const std::string config = R"EOF(
@@ -133,7 +129,12 @@ TEST_P(McpJsonRestBridgeIntegrationTest, InitializedSuccess) {
   ASSERT_TRUE(response->waitForEndStream());
   EXPECT_THAT(response->headers().getStatusValue(), StrEq("202"));
   EXPECT_THAT(response->headers().getContentTypeValue(), IsEmpty());
-  EXPECT_THAT(response->headers().getContentLengthValue(), IsEmpty());
+  if (downstreamProtocol() == Http::CodecType::HTTP1) {
+    // The HTTP/1 codec frames a headers-only response with an explicit "Content-Length: 0".
+    EXPECT_THAT(response->headers().getContentLengthValue(), StrEq("0"));
+  } else {
+    EXPECT_THAT(response->headers().getContentLengthValue(), IsEmpty());
+  }
   EXPECT_THAT(response->body(), IsEmpty());
 }
 
@@ -2135,10 +2136,51 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallTraceContextExtractionDisabled
 }
 
 TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallStreamingErrorResponse) {
+  FakeAccessLogFactory factory;
+  Registry::InjectFactory<AccessLog::AccessLogInstanceFactory> factory_register(factory);
+
+  bool metadata_verified = false;
+  factory.setLogCallback(
+      [&metadata_verified](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+        const auto& dynamic_metadata = stream_info.dynamicMetadata().filter_metadata();
+        auto it = dynamic_metadata.find("envoy.filters.http.mcp_json_rest_bridge");
+        if (it != dynamic_metadata.end()) {
+          Protobuf::Struct expected_metadata;
+          MessageUtil::loadFromJson(R"json({
+            "status": "mcp_json_rest_bridge_response_http_status_error",
+            "method": "tools/call",
+            "backend_response_code": 500,
+            "params": {
+              "name": "create_api_key",
+              "arguments": {
+                "parent": "projects/foo",
+                "key": {
+                  "displayName": "bar"
+                }
+              }
+            }
+          })json",
+                                    expected_metadata);
+          EXPECT_TRUE(TestUtility::protoEqual(expected_metadata, it->second))
+              << "got:\n"
+              << it->second.DebugString() << "\nexpected:\n"
+              << expected_metadata.DebugString();
+          metadata_verified = true;
+        }
+      });
+
+  config_helper_.addConfigModifier([](ConfigHelper::HttpConnectionManager& hcm) {
+    auto* access_log = hcm.add_access_log();
+    access_log->set_name("envoy.access_loggers.test");
+    test::integration::accesslog::FakeAccessLog access_log_config;
+    std::ignore = access_log->mutable_typed_config()->PackFrom(access_log_config);
+  });
+
   const std::string config = R"EOF(
     name: envoy.filters.http.mcp_json_rest_bridge
     typed_config:
       "@type": type.googleapis.com/envoy.extensions.filters.http.mcp_json_rest_bridge.v3.McpJsonRestBridge
+      request_storage_mode: DYNAMIC_METADATA
       tool_config:
         tools:
           - name: "create_api_key"
@@ -2207,6 +2249,9 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallStreamingErrorResponse) {
     }
   })";
   EXPECT_EQ(nlohmann::json::parse(response->body()), nlohmann::json::parse(expected_rpc_response));
+  cleanupUpstreamAndDownstream();
+  test_server_.reset();
+  EXPECT_TRUE(metadata_verified);
 }
 
 TEST_P(McpJsonRestBridgeIntegrationTest, PerRouteOnlyNoOpModeIntegrationTest) {
@@ -2376,10 +2421,51 @@ TEST_P(McpJsonRestBridgeIntegrationTest, PerRouteOnlyWithExplicitPerRouteConfigW
 }
 
 TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallHeadersOnly204SyntheticSuccessResult) {
+  FakeAccessLogFactory factory;
+  Registry::InjectFactory<AccessLog::AccessLogInstanceFactory> factory_register(factory);
+
+  bool metadata_verified = false;
+  factory.setLogCallback(
+      [&metadata_verified](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+        const auto& dynamic_metadata = stream_info.dynamicMetadata().filter_metadata();
+        auto it = dynamic_metadata.find("envoy.filters.http.mcp_json_rest_bridge");
+        if (it != dynamic_metadata.end()) {
+          Protobuf::Struct expected_metadata;
+          MessageUtil::loadFromJson(R"json({
+            "status": "mcp_json_rest_bridge_ok",
+            "method": "tools/call",
+            "backend_response_code": 204,
+            "params": {
+              "name": "create_api_key",
+              "arguments": {
+                "parent": "projects/foo",
+                "key": {
+                  "displayName": "bar"
+                }
+              }
+            }
+          })json",
+                                    expected_metadata);
+          EXPECT_TRUE(TestUtility::protoEqual(expected_metadata, it->second))
+              << "got:\n"
+              << it->second.DebugString() << "\nexpected:\n"
+              << expected_metadata.DebugString();
+          metadata_verified = true;
+        }
+      });
+
+  config_helper_.addConfigModifier([](ConfigHelper::HttpConnectionManager& hcm) {
+    auto* access_log = hcm.add_access_log();
+    access_log->set_name("envoy.access_loggers.test");
+    test::integration::accesslog::FakeAccessLog access_log_config;
+    std::ignore = access_log->mutable_typed_config()->PackFrom(access_log_config);
+  });
+
   const std::string config = R"EOF(
     name: envoy.filters.http.mcp_json_rest_bridge
     typed_config:
       "@type": type.googleapis.com/envoy.extensions.filters.http.mcp_json_rest_bridge.v3.McpJsonRestBridge
+      request_storage_mode: DYNAMIC_METADATA
       tool_config:
         tools:
           - name: "create_api_key"
@@ -2439,6 +2525,9 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallHeadersOnly204SyntheticSuccess
     }
   })";
   EXPECT_EQ(nlohmann::json::parse(response->body()), nlohmann::json::parse(expected_rpc_response));
+  cleanupUpstreamAndDownstream();
+  test_server_.reset();
+  EXPECT_TRUE(metadata_verified);
 }
 
 TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallHeadersOnly5xxSyntheticErrorResult) {
@@ -2784,10 +2873,42 @@ TEST_P(McpJsonRestBridgeIntegrationTest,
 }
 
 TEST_P(McpJsonRestBridgeIntegrationTest, ToolsListHeadersOnly204SyntheticServerError) {
+  FakeAccessLogFactory factory;
+  Registry::InjectFactory<AccessLog::AccessLogInstanceFactory> factory_register(factory);
+
+  bool metadata_verified = false;
+  factory.setLogCallback(
+      [&metadata_verified](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+        const auto& dynamic_metadata = stream_info.dynamicMetadata().filter_metadata();
+        auto it = dynamic_metadata.find("envoy.filters.http.mcp_json_rest_bridge");
+        if (it != dynamic_metadata.end()) {
+          Protobuf::Struct expected_metadata;
+          MessageUtil::loadFromJson(R"json({
+            "status": "mcp_json_rest_bridge_response_failed_to_parse_json_rpc",
+            "method": "tools/list",
+            "backend_response_code": 204
+          })json",
+                                    expected_metadata);
+          EXPECT_TRUE(TestUtility::protoEqual(expected_metadata, it->second))
+              << "got:\n"
+              << it->second.DebugString() << "\nexpected:\n"
+              << expected_metadata.DebugString();
+          metadata_verified = true;
+        }
+      });
+
+  config_helper_.addConfigModifier([](ConfigHelper::HttpConnectionManager& hcm) {
+    auto* access_log = hcm.add_access_log();
+    access_log->set_name("envoy.access_loggers.test");
+    test::integration::accesslog::FakeAccessLog access_log_config;
+    std::ignore = access_log->mutable_typed_config()->PackFrom(access_log_config);
+  });
+
   const std::string config = R"EOF(
     name: envoy.filters.http.mcp_json_rest_bridge
     typed_config:
       "@type": type.googleapis.com/envoy.extensions.filters.http.mcp_json_rest_bridge.v3.McpJsonRestBridge
+      request_storage_mode: DYNAMIC_METADATA
       tool_config:
         tool_list_http_rule:
           get: "/v1/tools"
@@ -2830,6 +2951,9 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsListHeadersOnly204SyntheticServerE
       nlohmann::json::parse(response->body()),
       nlohmann::json::parse(
           R"json({"jsonrpc":"2.0","id":9,"error":{"code":-32000,"message":"Server error"}})json"));
+  cleanupUpstreamAndDownstream();
+  test_server_.reset();
+  EXPECT_TRUE(metadata_verified);
 }
 
 TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallWithHeaderAndCookieBindings) {
@@ -3037,49 +3161,9 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallIgnoresRestrictedHeaders) {
   EXPECT_THAT(response->headers().getStatusValue(), StrEq("200"));
 }
 
-class McpJsonRestBridgeHttp1IntegrationTest
-    : public testing::TestWithParam<Network::Address::IpVersion>,
-      public HttpIntegrationTest {
-public:
-  McpJsonRestBridgeHttp1IntegrationTest()
-      : HttpIntegrationTest(Http::CodecType::HTTP1, GetParam()) {}
-
-  void initializeFilter(const std::string& config) {
-    config_helper_.prependFilter(config);
-    initialize();
-  }
-};
-
-INSTANTIATE_TEST_SUITE_P(IpVersions, McpJsonRestBridgeHttp1IntegrationTest,
-                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
-                         TestUtility::ipTestParamsToString);
-
-TEST_P(McpJsonRestBridgeHttp1IntegrationTest, InitializedAckHasContentLengthZero) {
-  initializeFilter(R"EOF(
-    name: envoy.filters.http.mcp_json_rest_bridge
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.mcp_json_rest_bridge.v3.McpJsonRestBridge
-  )EOF");
-
-  codec_client_ = makeHttpConnection(lookupPort("http"));
-
-  auto response = codec_client_->makeRequestWithBody(
-      Http::TestRequestHeaderMapImpl{{":method", "POST"},
-                                     {":path", "/mcp"},
-                                     {":scheme", "http"},
-                                     {":authority", "host"},
-                                     {"content-type", "application/json"}},
-      R"({"jsonrpc": "2.0", "method": "notifications/initialized"})");
-
-  ASSERT_TRUE(response->waitForEndStream());
-  EXPECT_THAT(response->headers().getStatusValue(), StrEq("202"));
-  EXPECT_THAT(response->headers().getContentLengthValue(), StrEq("0"));
-  EXPECT_THAT(response->body(), IsEmpty());
-}
-
-// An HTTP/1 POST request with "Content-Length: 0" has no body, so the codec ends the request at the
+// A POST request with "Content-Length: 0" has no body, so the codec ends the request at the
 // headers and the filter never sees decodeData().
-TEST_P(McpJsonRestBridgeHttp1IntegrationTest, ContentLengthZeroPostReturnsParseError) {
+TEST_P(McpJsonRestBridgeIntegrationTest, ContentLengthZeroPostReturnsParseError) {
   initializeFilter(R"EOF(
     name: envoy.filters.http.mcp_json_rest_bridge
     typed_config:

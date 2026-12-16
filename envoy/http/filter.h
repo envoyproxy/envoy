@@ -160,6 +160,12 @@ enum class FilterDataStatus {
   // Note that if a local reply was sent, no further iteration for either data or trailers
   // for the current filter and the filters following will happen. A local reply can be
   // triggered via sendLocalReply() or encodeHeaders().
+  //
+  // When the runtime guard ``envoy.reloadable_features.filter_manager_per_filter_buffer`` is
+  // enabled, the filter is treated as having consumed the frame: whatever it leaves in a frame
+  // that was replayed from an earlier filter's buffer is dropped, as it is for a frame that came
+  // from the codec. A filter that wants to keep the data must move it out of the frame (e.g. with
+  // addDecodedData()/addEncodedData()). A frame replayed from the filter's own buffer is kept.
   StopIterationNoBuffer
 };
 
@@ -236,6 +242,16 @@ public:
 
   // Returns a handle to the upstream stream's stream info.
   virtual StreamInfo::StreamInfo& upstreamStreamInfo() PURE;
+
+  // Returns a handle to the downstream stream's stream info.
+  virtual StreamInfo::StreamInfo& downstreamStreamInfo() PURE;
+
+  // Returns the stream info that records the DownstreamProtocolError flag before a local reply.
+  // This is the upstream stream info when the local reply goes through the upstream HTTP filter
+  // chain (the router copies DownstreamProtocolError to the downstream stream info when forwarding
+  // or resetting), and the downstream stream info otherwise. This should only be used by the
+  // upstream codec filter.
+  virtual StreamInfo::StreamInfo& localReplyStreamInfo() { return upstreamStreamInfo(); }
 
   // Returns the WebTransport session of the *downstream* stream paired with this upstream request,
   // if any. Used by the upstream WebTransport codec to obtain the downstream session so it can
@@ -663,12 +679,22 @@ public:
   /**
    * @return const Buffer::Instance* the currently buffered data as buffered by this filter or
    *         previous ones in the filter chain. May be nullptr if nothing has been buffered yet.
+   *
+   * When the runtime guard ``envoy.reloadable_features.filter_manager_per_filter_buffer`` is
+   * enabled, each filter has its own buffer and this returns only the data held by the calling
+   * filter: the data it stopped and buffered, the data parked at it by a StopAll status, and the
+   * data it added with addDecodedData(). Data buffered by other filters in the chain is not
+   * visible. May be nullptr if the calling filter has not buffered anything yet.
    */
   virtual const Buffer::Instance* decodingBuffer() PURE;
 
   /**
    * Allows modifying the decoding buffer. May only be called before any data has been continued
    * past the calling filter.
+   *
+   * When the runtime guard ``envoy.reloadable_features.filter_manager_per_filter_buffer`` is
+   * enabled, this modifies the data held by the calling filter only (see decodingBuffer()), and may
+   * be called whenever the calling filter holds buffered data.
    */
   virtual void modifyDecodingBuffer(std::function<void(Buffer::Instance&)> callback) PURE;
 
@@ -694,6 +720,13 @@ public:
    * buffered, so that the further filters will not receive decodeData() before decodeHeaders().
    *
    * It is an error to call this method in any other case.
+   *
+   * When the runtime guard ``envoy.reloadable_features.filter_manager_per_filter_buffer`` is
+   * enabled, the data is added to the calling filter's own buffer and is sent on from the calling
+   * filter when it continues, so it is only seen by the calling filter's decodingBuffer() and by
+   * later filters. In case 1), if several filters add a body while the headers pass through the
+   * chain, the bodies are combined in the buffer of the first filter that added one and sent once
+   * from there, so a later adding filter no longer holds the body it added.
    *
    * See also injectDecodedDataToFilterChain() for a different way of passing data to further
    * filters and also how the two methods are different.
@@ -872,6 +905,34 @@ public:
    * It is not safe to call this from under the stack of a DownstreamWatermarkCallbacks callback.
    */
   virtual void removeDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) PURE;
+
+  /**
+   * This routine is called by StreamFilterSidestreamWatermarkCallbacks to subscribe a side-stream
+   * (e.g., an ext_proc gRPC stream) to watermark events on the downstream stream and downstream
+   * connection only, excluding encoder filter buffer watermarks.
+   *
+   * Unlike addDownstreamWatermarkCallbacks() (which fires on both downstream connection, stream
+   * watermarks and encoder filter buffer watermarks), side-streams must not be paused when an
+   * encoder filter buffer fills up, because the encoder filter may be waiting on the side-stream
+   * response to drain its buffer (which would cause a deadlock).
+   *
+   * Immediately after subscribing, the side-stream will get a high watermark callback for each
+   * outstanding backed up downstream stream or connection buffer.
+   */
+  virtual void addSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) PURE;
+
+  /**
+   * This routine is called by StreamFilterSidestreamWatermarkCallbacks to stop subscribing a
+   * side-stream to watermark events on the downstream stream and downstream connection.
+   *
+   * It is not safe to call this from under the stack of a DownstreamWatermarkCallbacks callback.
+   */
+  virtual void removeSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) PURE;
+
+  /**
+   * Check whether any downstream stream/connection high watermark events are currently active.
+   */
+  virtual bool downstreamAboveHighWatermark() const PURE;
 
   /**
    * This routine can be called by a filter to subscribe to watermark events on the upstream request
@@ -1091,6 +1152,11 @@ public:
 
   /**
    * Called at the end of the stream, when all data has been decoded.
+   *
+   * Note: filters must not call addDecodedData(), addDecodedTrailers(), or synchronously call
+   * continueDecoding() from decodeComplete(). Calling sendLocalReply(), resetStream(), or
+   * sendGoAwayAndClose() aborts further decoder filter chain iteration, with local replies
+   * deferred until decodeComplete() returns.
    */
   virtual void decodeComplete() {}
 };
@@ -1119,12 +1185,22 @@ public:
   /**
    * @return const Buffer::Instance* the currently buffered data as buffered by this filter or
    *         previous ones in the filter chain. May be nullptr if nothing has been buffered yet.
+   *
+   * When the runtime guard ``envoy.reloadable_features.filter_manager_per_filter_buffer`` is
+   * enabled, each filter has its own buffer and this returns only the data held by the calling
+   * filter: the data it stopped and buffered, the data parked at it by a StopAll status, and the
+   * data it added with addEncodedData(). Data buffered by other filters in the chain is not
+   * visible. May be nullptr if the calling filter has not buffered anything yet.
    */
   virtual const Buffer::Instance* encodingBuffer() PURE;
 
   /**
    * Allows modifying the encoding buffer. May only be called before any data has been continued
    * past the calling filter.
+   *
+   * When the runtime guard ``envoy.reloadable_features.filter_manager_per_filter_buffer`` is
+   * enabled, this modifies the data held by the calling filter only (see encodingBuffer()), and may
+   * be called whenever the calling filter holds buffered data.
    */
   virtual void modifyEncodingBuffer(std::function<void(Buffer::Instance&)> callback) PURE;
 
@@ -1150,6 +1226,13 @@ public:
    * buffered, so that the further filters will not receive encodeData() before encodeHeaders().
    *
    * It is an error to call this method in any other case.
+   *
+   * When the runtime guard ``envoy.reloadable_features.filter_manager_per_filter_buffer`` is
+   * enabled, the data is added to the calling filter's own buffer and is sent on from the calling
+   * filter when it continues, so it is only seen by the calling filter's encodingBuffer() and by
+   * later filters. In case 1), if several filters add a body while the headers pass through the
+   * chain, the bodies are combined in the buffer of the first filter that added one and sent once
+   * from there, so a later adding filter no longer holds the body it added.
    *
    * See also injectEncodedDataToFilterChain() for a different way of passing data to further
    * filters and also how the two methods are different.
@@ -1204,6 +1287,9 @@ public:
    *
    * When called in encodeData, the trailers map will be initialized to an empty map and returned by
    * reference. Calling this function more than once is invalid.
+   *
+   * Filters after the caller observe end_stream == false on the current data frame and then receive
+   * the new trailers via encodeTrailers(), including when one of them stops data iteration.
    *
    * @return a reference to the newly created trailers map.
    */
@@ -1319,6 +1405,10 @@ public:
 
   /**
    * Called at the end of the stream, when all data has been encoded.
+   *
+   * Note: filters must not call addEncodedData(), addEncodedTrailers(), or synchronously call
+   * continueEncoding() from encodeComplete(). Calling sendLocalReply(), resetStream(), or
+   * sendGoAwayAndClose() aborts further encoder filter chain iteration.
    */
   virtual void encodeComplete() {}
 };
@@ -1418,6 +1508,17 @@ public:
    * @param filter supplies the filter to add.
    */
   virtual void addStreamFilter(Http::StreamFilterSharedPtr filter) PURE;
+
+  /**
+   * Hints how many filter factories the chain about to be created runs, so the implementation can
+   * reserve storage for the filters they add. FilterChainUtility::createFilterChainForFactories()
+   * calls this once before it runs the factories, and a filter factory should not call it. The
+   * count is the factories enabled by default, those whose config is missing included. A route may
+   * enable or disable factories, and a factory may add no filter or several, so the count is a hint
+   * and never a limit. The default implementation does nothing.
+   * @param filter_count supplies the number of filter factories enabled by default.
+   */
+  virtual void reserveFilters(uint32_t /* filter_count */) {}
 
   /**
    * Add an access log handler that is called when the stream is destroyed.

@@ -5,12 +5,14 @@
 #include "envoy/init/manager.h"
 #include "envoy/secret/secret_provider.h"
 #include "envoy/server/factory_context.h"
+#include "envoy/server/overload/load_shed_point.h"
 #include "envoy/upstream/cluster_manager.h"
 
 #include "source/common/secret/secret_provider_impl.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
 #include "source/extensions/dynamic_modules/metric_registry.h"
+#include "source/extensions/dynamic_modules/scheduler.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -92,21 +94,25 @@ public:
    * @param init_manager the init manager to register dynamic secret subscriptions with, if any.
    * This is only valid for the duration of ``envoy_dynamic_module_on_http_filter_config_new`` and
    * is cleared afterwards.
+   * @param load_shed_point_provider the provider of the load shed points the module can check, if
+   * any.
    */
-  DynamicModuleHttpFilterConfig(const absl::string_view filter_name,
-                                const absl::string_view filter_config,
-                                const absl::string_view metrics_namespace,
-                                DynamicModulePtr dynamic_module, Stats::Scope& stats_scope,
-                                Server::Configuration::ServerFactoryContext& context,
-                                OptRef<Init::Manager> init_manager = std::nullopt);
+  DynamicModuleHttpFilterConfig(
+      const absl::string_view filter_name, const absl::string_view filter_config,
+      const absl::string_view metrics_namespace, DynamicModulePtr dynamic_module,
+      Stats::Scope& stats_scope, Server::Configuration::ServerFactoryContext& context,
+      OptRef<Init::Manager> init_manager = std::nullopt,
+      OptRef<Server::LoadShedPointProvider> load_shed_point_provider = std::nullopt);
 
   ~DynamicModuleHttpFilterConfig();
 
   // The corresponding in-module configuration.
   envoy_dynamic_module_type_http_filter_config_module_ptr in_module_config_ = nullptr;
 
-  // The function pointers for the module related to the HTTP filter. All of them are resolved
-  // during the construction of the config and made sure they are not nullptr after that.
+  // The function pointers for the module related to the HTTP filter. The required ones are resolved
+  // during the construction of the config and made sure they are not nullptr after that, except
+  // for the hooks the configuration disables. Those are nullptr, and the filter answers them
+  // without calling the module. See envoy_dynamic_module_callback_http_filter_config_disable_hooks.
 
   OnHttpConfigDestroyType on_http_filter_config_destroy_ = nullptr;
   OnHttpFilterNewType on_http_filter_new_ = nullptr;
@@ -140,6 +146,10 @@ public:
 
   Envoy::Upstream::ClusterManager& cluster_manager_;
   Event::Dispatcher& main_thread_dispatcher_;
+  // Shared with the schedulers of this config. Initialized once the config is held by a shared
+  // pointer, before the module can create a scheduler, and cleared at the start of the destructor.
+  const DynamicModuleSchedulerTargetSharedPtr<DynamicModuleHttpFilterConfig> scheduler_target_{
+      std::make_shared<DynamicModuleSchedulerTarget<DynamicModuleHttpFilterConfig>>()};
   const Stats::ScopeSharedPtr stats_scope_;
   // Shared metrics registry composed from stats_scope_.
   Extensions::DynamicModules::MetricRegistry metrics_;
@@ -164,11 +174,26 @@ public:
   // freeze rather than a stale ``false``.
   std::atomic<bool> secret_subscription_frozen_{false};
 
+  // Set by the factory once ``envoy_dynamic_module_on_http_filter_config_new`` has returned, after
+  // which ``disableHooks`` refuses to disable more hooks. Uses the same release/acquire contract as
+  // ``stat_creation_frozen_`` above. The factory then reads ``disabled_hooks_`` once and clears the
+  // hooks it names, before the configuration reaches any worker.
+  std::atomic<bool> hook_disabling_frozen_{false};
+
+  // The hooks that ``disableHooks`` disabled, as a set of
+  // ``envoy_dynamic_module_type_http_filter_skippable_hook`` bits. Written only before
+  // ``hook_disabling_frozen_`` is set, and then read once by the factory.
+  uint64_t disabled_hooks_ = 0;
+
   // The init manager to register dynamic secret subscriptions with, so that a listener does not
   // start serving before its secrets have been delivered. Only valid while the module's
   // ``config_new`` hook is running: the referenced init manager belongs to the filter chain factory
   // context, so the factory clears this right after the hook returns.
   OptRef<Init::Manager> init_manager_;
+
+  // The provider of the load shed points that the module can check. It is empty for upstream
+  // filters and when the factory context of the filter bypasses the overload manager.
+  const OptRef<Server::LoadShedPointProvider> load_shed_point_provider_;
 
   bool terminal_filter_ = false;
 
@@ -190,6 +215,18 @@ public:
    * @return a 1-based ID that can be passed to ``getGenericSecretById``, or 0 on failure.
    */
   size_t subscribeGenericSecret(absl::string_view name, absl::string_view sds_config_source);
+
+  /**
+   * Adds hooks to those that Envoy does not call for the filters of this configuration.
+   *
+   * This is only callable during ``envoy_dynamic_module_on_http_filter_config_new``, since the
+   * factory applies the set once that hook returns, before any worker can create a filter.
+   *
+   * @param hooks the set of ``envoy_dynamic_module_type_http_filter_skippable_hook`` bits.
+   * @return true if the hooks are disabled, false if none of them is, when called after the
+   * configuration was created or when the set holds a bit this Envoy does not define.
+   */
+  bool disableHooks(uint64_t hooks);
 
   /**
    * @param id the ID previously returned by ``subscribeGenericSecret``.
@@ -268,8 +305,9 @@ private:
    */
   class HttpCalloutCallback : public Http::AsyncClient::Callbacks {
   public:
-    HttpCalloutCallback(DynamicModuleHttpFilterConfig& config, uint64_t id)
-        : config_(config), callout_id_(id) {}
+    HttpCalloutCallback(DynamicModuleHttpFilterConfig& config, uint64_t id,
+                        Event::Dispatcher& dispatcher)
+        : config_(config), callout_id_(id), dispatcher_(dispatcher) {}
     ~HttpCalloutCallback() override = default;
 
     void onSuccess(const Http::AsyncClient::Request& request,
@@ -284,6 +322,8 @@ private:
   private:
     DynamicModuleHttpFilterConfig& config_;
     const uint64_t callout_id_{};
+    // The dispatcher of the thread that runs the callout.
+    Event::Dispatcher& dispatcher_;
   };
 
   /**
@@ -292,8 +332,9 @@ private:
   class HttpStreamCalloutCallback : public Http::AsyncClient::StreamCallbacks,
                                     public Event::DeferredDeletable {
   public:
-    HttpStreamCalloutCallback(DynamicModuleHttpFilterConfig& config, uint64_t callout_id)
-        : callout_id_(callout_id), config_(config) {}
+    HttpStreamCalloutCallback(DynamicModuleHttpFilterConfig& config, uint64_t callout_id,
+                              Event::Dispatcher& dispatcher)
+        : callout_id_(callout_id), config_(config), dispatcher_(dispatcher) {}
     ~HttpStreamCalloutCallback() override = default;
 
     void onHeaders(Http::ResponseHeaderMapPtr&& headers, bool end_stream) override;
@@ -307,9 +348,13 @@ private:
     Http::RequestTrailerMapPtr request_trailers_ = nullptr;
     const uint64_t callout_id_{};
     bool cleaned_up_ = false;
+    // Set when the module resets the stream.
+    bool reset_by_module_ = false;
 
   private:
     DynamicModuleHttpFilterConfig& config_;
+    // The dispatcher of the thread that runs the stream.
+    Event::Dispatcher& dispatcher_;
   };
 
   /**
@@ -317,6 +362,11 @@ private:
    * various event hooks.
    */
   void* thisAsVoidPtr() { return static_cast<void*>(this); }
+
+  /**
+   * Removes the stream and reports its reset to the module.
+   */
+  void reportHttpStreamReset(uint64_t stream_id);
 
   uint64_t getNextCalloutId() { return next_callout_id_++; }
 
@@ -329,28 +379,8 @@ private:
       http_stream_callouts_;
 };
 
-class DynamicModuleHttpFilterConfigScheduler {
-public:
-  explicit DynamicModuleHttpFilterConfigScheduler(
-      std::weak_ptr<DynamicModuleHttpFilterConfig> config)
-      : config_(std::move(config)) {}
-
-  void commit(uint64_t event_id) {
-    // Lock the config so its dispatcher member stays valid across `post`.
-    auto config_shared = config_.lock();
-    if (!config_shared) {
-      return;
-    }
-    config_shared->main_thread_dispatcher_.post([config = config_, event_id]() {
-      if (std::shared_ptr<DynamicModuleHttpFilterConfig> cs = config.lock()) {
-        cs->onScheduled(event_id);
-      }
-    });
-  }
-
-private:
-  std::weak_ptr<DynamicModuleHttpFilterConfig> config_;
-};
+using DynamicModuleHttpFilterConfigScheduler =
+    DynamicModuleScheduler<DynamicModuleHttpFilterConfig>;
 
 class DynamicModuleHttpPerRouteFilterConfig : public Router::RouteSpecificFilterConfig {
 public:
@@ -393,6 +423,8 @@ newDynamicModuleHttpPerRouteConfig(const absl::string_view filter_name,
  * @param init_manager the init manager that dynamic secret subscriptions created by the module are
  * registered with. When absent, such subscriptions start immediately instead of gating the owner's
  * initialization.
+ * @param load_shed_point_provider the provider of the load shed points the module can check, if
+ * any.
  * @return a shared pointer to the new config object or an error if the module could not be loaded.
  */
 absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilterConfig(
@@ -400,7 +432,8 @@ absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilte
     const absl::string_view metrics_namespace, const bool terminal_filter,
     Extensions::DynamicModules::DynamicModulePtr dynamic_module, Stats::Scope& stats_scope,
     Server::Configuration::ServerFactoryContext& context,
-    OptRef<Init::Manager> init_manager = std::nullopt);
+    OptRef<Init::Manager> init_manager = std::nullopt,
+    OptRef<Server::LoadShedPointProvider> load_shed_point_provider = std::nullopt);
 
 } // namespace HttpFilters
 } // namespace DynamicModules
