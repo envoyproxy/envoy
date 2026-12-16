@@ -70,9 +70,9 @@
 // any module waits on, so the hook never calls back into Envoy. A limit at or above the current one
 // is accepted, and 0 removes the limit. A stricter limit is rejected when the module reserves more
 // than it once the idle credit of the calling thread and of exited threads returns to the pool, and
-// the module then keeps its previous limit and Envoy fails the load. While
-// a stricter limit lands, a reservation made under the previous limit can hold the reserved bytes
-// above it for a moment, which can refuse an allocation that fits.
+// the module then keeps its previous limit and Envoy fails the load. While a stricter limit lands,
+// a reservation made under the previous limit can hold the reserved bytes above it for a moment,
+// which can refuse an allocation that fits.
 //
 // A refused allocation runs the new handler as the default operator new does, and then throws
 // std::bad_alloc, or returns nullptr from a `std::nothrow` form. An event hook that lets the

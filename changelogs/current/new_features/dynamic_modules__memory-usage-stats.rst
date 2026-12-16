@@ -7,6 +7,6 @@ counter, tagged with ``module_name``, which is the configured ``name`` of the mo
 name, and refreshed at the bootstrap ``stats_flush_interval``. In the Rust SDK, a module passes any
 ``MemoryUsageSource``, such as its ``TrackingAllocator``, to ``memory::report_memory_usage``.
 In the C++ SDK, a module that links the ``memory_tracking`` library, which replaces its global
-``operator new`` and ``operator delete``, implements the hook. The
-dynamic modules TLS certificate validator now rejects a remote module source before loading, so it
-no longer loads a cached remote module, which its configuration never supported.
+``operator new`` and ``operator delete``, implements the hook.
+The dynamic modules TLS certificate validator now rejects a remote module source before loading, so
+it no longer loads a cached remote module, which its configuration never supported.
