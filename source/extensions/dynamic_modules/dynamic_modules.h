@@ -167,7 +167,8 @@ std::string moduleNameFromPath(const std::filesystem::path& object_file_path);
  * incremented, so every dynamic-module extension that loads by name reports load failures
  * consistently without repeating the bookkeeping at each call site. Pass the server context
  * (``ServerFactoryContext``), NOT a listener context — see incrementLoadFailure(). It also starts
- * the dynamic_modules.memory statistics, see MemoryStatsReporter::startIfNeeded().
+ * the dynamic_modules.memory statistics and registers the ``/dynamic_modules`` admin endpoint, see
+ * MemoryStatsReporter::startIfNeeded().
  * @param stat_name the configured name of the extension instance using the module (e.g.
  * ``filter_name``, ``transport_socket_name``); used as the ``config_name`` tag. Falls back to
  * ``default`` if empty. Only used when ``context`` is provided.
@@ -288,8 +289,9 @@ struct DynamicModuleLoadResult {
  * ``filter_name``, ``transport_socket_name``, ``lb_policy_name``). Falls back to ``default`` if
  * empty.
  * @param context the server factory context, used to access the singleton, cluster, dispatcher and
- * random generator needed for remote fetches and background caching, to count load failures and to
- * start the dynamic_modules.memory statistics. May be absent; in that case a remote source is
+ * random generator needed for remote fetches and background caching, to count load failures, to
+ * start the dynamic_modules.memory statistics and to register the ``/dynamic_modules`` admin
+ * endpoint. May be absent; in that case a remote source is
  * rejected with an error while local-file and by-name sources still load.
  * @param init_manager the init manager used to register the asynchronous remote fetch target. May
  * be absent; in that case a remote source that is not already cached is rejected with an error.

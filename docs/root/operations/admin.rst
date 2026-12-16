@@ -1049,14 +1049,15 @@ modify different aspects of the server:
   Lists every :ref:`dynamic module <arch_overview_dynamic_modules>` that Envoy holds loaded, as
   JSON, for the modules of every extension. Envoy registers the endpoint the first time that a
   configuration reaches the dynamic module loader on its main thread, whether or not the load
-  succeeds, so a 404 means that none has reached it there. A module that only a worker loads
-  without a factory context, such as the Hickory DNS resolver's, registers nothing. Envoy registers
-  the endpoint before any module code runs, so a bootstrap extension module that registers an admin
-  handler on the path gets no handler. When an extension that is not a dynamic module took the path
-  first, Envoy logs a warning and lists nothing. A module that no extension
-  holds anymore is not listed, even when ``do_not_close`` keeps it mapped, and neither is a module
-  whose ``envoy_dynamic_module_on_program_init`` failed. Each entry of ``modules``, sorted by
-  ``name`` and then ``path``, has these fields:
+  succeeds, so a 404 means that none has reached it there. A module that only a worker loads without
+  a factory context, such as the Hickory DNS resolver's, does not register the endpoint by itself.
+  Envoy registers the endpoint before the module of any bootstrap extension runs, so a bootstrap
+  extension module that registers an admin handler on the path gets no handler. When an extension
+  that is not a dynamic module took the path first, Envoy logs a warning, and the path serves that
+  extension's handler. A module that no extension holds anymore is not listed, even when
+  ``do_not_close`` keeps it mapped, and neither is a module whose
+  ``envoy_dynamic_module_on_program_init`` failed. Each entry of ``modules``, sorted by ``name`` and
+  then ``path``, has these fields:
 
   * ``name``: the configured :ref:`name
     <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.name>` of the module, or

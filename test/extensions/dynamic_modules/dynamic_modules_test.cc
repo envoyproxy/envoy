@@ -1820,9 +1820,11 @@ TEST(LoadedModulesAdmin, ListsStaticAndSharedModules) {
 // A module that stays loaded after its last holder releases it keeps the ABI version and the open
 // flags of the load that opened it, although a later load reuses it without its program init.
 TEST(LoadedModulesAdmin, ResidentModuleKeepsTheValuesOfItsFirstOpen) {
-  // A copy of its own, since do_not_close keeps the module loaded for the rest of the process.
+  // Every run loads a copy of its own, since do_not_close keeps the module loaded for the rest of
+  // the process.
+  static int runs = 0;
   const std::filesystem::path path =
-      TestEnvironment::temporaryPath("abi_version_mismatch_resident.so");
+      TestEnvironment::temporaryPath(absl::StrCat("abi_version_mismatch_resident_", ++runs, ".so"));
   std::filesystem::remove(path);
   std::filesystem::copy_file(testSharedObjectPath("abi_version_mismatch", "c"), path);
   absl::StatusOr<DynamicModulePtr> module;

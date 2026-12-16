@@ -77,7 +77,7 @@ Stats::Gauge& limitBytesGauge(Stats::Scope& scope, absl::string_view stat_module
 }
 
 // The response is a documented interface, in docs/root/operations/admin.rst, so its field names and
-// its order stay stable.
+// the order of its fields stay stable.
 Http::Code handlerLoadedModules(Http::ResponseHeaderMap& response_headers,
                                 Buffer::Instance& response, Server::AdminStream&) {
   std::vector<LoadedModule> modules = loadedModules();
@@ -118,8 +118,9 @@ void registerLoadedModulesAdminHandler(OptRef<Server::Admin> admin) {
   if (!admin.has_value()) {
     return;
   }
-  // Every load of a dynamic module reaches this before any module code runs, so only an extension
-  // that is not a dynamic module can hold the path already.
+  // A module can register an admin handler only as a bootstrap extension, whose load passes a
+  // server context and so reaches this first, so only an extension that is not a dynamic module
+  // can hold the path already.
   if (!admin->addHandler(std::string(LoadedModulesAdminPath), "list the loaded dynamic modules",
                          handlerLoadedModules, /*removable=*/false,
                          /*mutates_server_state=*/false)) {
