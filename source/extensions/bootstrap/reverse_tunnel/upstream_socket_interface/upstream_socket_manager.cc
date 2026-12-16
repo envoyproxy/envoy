@@ -794,6 +794,14 @@ void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
   const uint64_t max_read = std::min<uint64_t>(
       kMaxPingReadBytes, (static_cast<uint64_t>(miss_threshold_) + 1) * ping_size);
   Api::IoCallUint64Result result = io_handle.read(buffer, std::make_optional(max_read));
+  // An edge raised by bytes an earlier read already took finds nothing to read.
+  if (result.wouldBlock()) {
+    if (buffer.length() > 0) {
+      fd_to_partial_ping_[fd] = buffer.toString();
+    }
+    rearm_read_event();
+    return;
+  }
   if (!result.ok()) {
     ENVOY_LOG(debug, "reverse_tunnel: Read error on FD: {}: error - {}", fd,
               result.err_->getErrorDetails());
@@ -830,10 +838,33 @@ void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
     buffer.drain(ping_size);
     ++responses;
   }
+  if (responses > 0) {
+    ENVOY_LOG(trace, "reverse_tunnel: received {} ping responses. fd: {}.", responses, fd);
+    fd_to_timer_map_[fd]->disableTimer();
+    // Reset miss counter on success.
+    fd_to_ping_misses_.erase(fd);
+    if (auto unanswered_it = fd_to_unanswered_pings_.find(fd);
+        unanswered_it != fd_to_unanswered_pings_.end()) {
+      if (unanswered_it->second <= responses) {
+        fd_to_unanswered_pings_.erase(unanswered_it);
+      } else {
+        unanswered_it->second -= responses;
+      }
+    }
+    if (auto* ext = getUpstreamExtension()) {
+      auto lifecycle_it = fd_to_lifecycle_info_.find(fd);
+      if (lifecycle_it != fd_to_lifecycle_info_.end()) {
+        ext->emitSyntheticLifecycleLog(kLifecycleEventIdlePingAck, lifecycle_it->second,
+                                       dispatcher_.timeSource(),
+                                       AccessLog::AccessLogType::TcpUpstreamConnected);
+      }
+    }
+  }
   if (match == RpingPrefixMatch::NotRping) {
     ENVOY_LOG(debug, "reverse_tunnel: response is not RPING. fd: {}.", fd);
-    // Treat as a miss; do not immediately kill unless threshold crossed. Nothing after the bytes
-    // can be read as a response, so the read goes with them.
+    // Treat as a miss, after the whole responses before it; do not immediately kill unless
+    // threshold crossed. Nothing after the bytes can be read as a response, so the rest of the
+    // read goes with them.
     onPingMiss(fd, true /* unexpected_data */);
     rearm_read_event();
     return;
@@ -845,27 +876,6 @@ void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
     ENVOY_LOG(debug, "reverse_tunnel: FD: {}: no complete ping data yet", fd);
     rearm_read_event();
     return;
-  }
-  ENVOY_LOG(trace, "reverse_tunnel: received {} ping responses. fd: {}.", responses, fd);
-  fd_to_timer_map_[fd]->disableTimer();
-  // Reset miss counter on success.
-  fd_to_ping_misses_.erase(fd);
-  if (auto unanswered_it = fd_to_unanswered_pings_.find(fd);
-      unanswered_it != fd_to_unanswered_pings_.end()) {
-    if (unanswered_it->second <= responses) {
-      fd_to_unanswered_pings_.erase(unanswered_it);
-    } else {
-      unanswered_it->second -= responses;
-    }
-  }
-
-  if (auto* ext = getUpstreamExtension()) {
-    auto lifecycle_it = fd_to_lifecycle_info_.find(fd);
-    if (lifecycle_it != fd_to_lifecycle_info_.end()) {
-      ext->emitSyntheticLifecycleLog(kLifecycleEventIdlePingAck, lifecycle_it->second,
-                                     dispatcher_.timeSource(),
-                                     AccessLog::AccessLogType::TcpUpstreamConnected);
-    }
   }
 
   // Re-arm the per-connection send timer with jitter.

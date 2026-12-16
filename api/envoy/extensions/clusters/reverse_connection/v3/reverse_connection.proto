@@ -97,8 +97,8 @@ message ReverseConnectionClusterConfig {
   // one parked on that worker.
   //
   // An update or removal of the cluster drains its pools, which closes the idle onboarded
-  // connections, so their initiators redial. A new node's tunnel stays parked until the cluster
-  // adds the node's host, so every pool onboarding fills is one such a drain reaches.
+  // connections, so their initiators redial. A tunnel stays parked until its worker holds the
+  // node's host, so every pool onboarding fills is one such a drain reaches.
   //
   // When set, the cluster fails to load unless it uses explicit HTTP/2 with a
   // ``connection_keepalive`` whose ``interval`` is at least 1s, sets ``idle_timeout`` to 0, sets a

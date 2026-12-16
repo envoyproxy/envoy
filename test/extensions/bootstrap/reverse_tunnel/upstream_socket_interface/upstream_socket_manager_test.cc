@@ -141,6 +141,9 @@ protected:
   void erasePingInterval(int fd) { socket_manager_->fd_to_ping_interval_map_.erase(fd); }
 
   bool verifyFDToPingMissesMap(int fd) { return socket_manager_->fd_to_ping_misses_.contains(fd); }
+  bool verifyFDToUnansweredPingsMap(int fd) {
+    return socket_manager_->fd_to_unanswered_pings_.contains(fd);
+  }
 
   bool verifyFDToSocketItMap(int fd) {
     return socket_manager_->fd_to_socket_it_map_.find(fd) !=
@@ -990,13 +993,34 @@ TEST_F(TestUpstreamSocketManager, OnPingResponseReadError) {
   EXPECT_CALL(*mock_io_handle, fdDoNotUse()).WillRepeatedly(Return(123));
 
   EXPECT_CALL(*mock_io_handle, read(_, _))
-      .WillOnce(
-          Return(Api::IoCallUint64Result{0, Network::IoSocketError::getIoSocketEagainError()}));
+      .WillOnce(Return(Api::IoCallUint64Result{0, Network::IoSocketError::create(ECONNRESET)}));
 
   socket_manager_->onPingResponse(*mock_io_handle);
 
   EXPECT_FALSE(verifyFDToNodeMap(123));
   EXPECT_FALSE(verifyFDToClusterMap(123));
+}
+
+// An edge raised by bytes an earlier read took finds nothing, which leaves the socket and its
+// partly read response alone.
+TEST_F(TestUpstreamSocketManager, OnPingResponseWouldBlockKeepsTheSocketAndItsTail) {
+  socket_manager_->addConnectionSocket("test-node", "test-cluster", createMockSocket(123),
+                                       std::chrono::seconds(30));
+  readOnIdleSocket(123, "RPI");
+
+  NiceMock<Network::MockIoHandle> io_handle;
+  EXPECT_CALL(io_handle, fdDoNotUse()).WillRepeatedly(Return(123));
+  EXPECT_CALL(io_handle, read(_, _))
+      .WillOnce(
+          Return(Api::IoCallUint64Result{0, Network::IoSocketError::getIoSocketEagainError()}));
+  socket_manager_->onPingResponse(io_handle);
+  EXPECT_TRUE(verifyFDToNodeMap(123));
+  EXPECT_FALSE(verifyFDToPingMissesMap(123));
+
+  // Without the kept tail, these bytes would be a miss.
+  readOnIdleSocket(123, "NG");
+  EXPECT_FALSE(verifyFDToPingMissesMap(123));
+  EXPECT_TRUE(verifyFDToNodeMap(123));
 }
 
 TEST_F(TestUpstreamSocketManager, OnPingResponseConnectionClosed) {
@@ -3315,6 +3339,63 @@ TEST_F(TestUpstreamSocketManager, OnboardingAcceptsASocketWhoseResponseIsSplitAc
   EXPECT_FALSE(verifyFDToPingMissesMap(966));
   EXPECT_EQ(socket_manager_->onboardSocket(966, onboarding), TunnelOnboardingResult::ConnectFailed);
   EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
+}
+
+// A read asks for one response more than the miss threshold lets a socket owe, so it takes
+// every response owed, up to a fixed cap.
+TEST_F(TestUpstreamSocketManager, PingReadAsksForOneResponseMoreThanTheMissThreshold) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(970),
+                                       std::chrono::seconds(30));
+  std::vector<std::optional<uint64_t>> asked;
+  NiceMock<Network::MockIoHandle> io_handle;
+  EXPECT_CALL(io_handle, fdDoNotUse()).WillRepeatedly(Return(970));
+  EXPECT_CALL(io_handle, read(_, _))
+      .Times(2)
+      .WillRepeatedly([&](Buffer::Instance& buffer, std::optional<uint64_t> max_length) {
+        asked.push_back(max_length);
+        buffer.add("RPING");
+        return Api::IoCallUint64Result{5, Api::IoError::none()};
+      });
+  socket_manager_->onPingResponse(io_handle);
+  socket_manager_->setMissThreshold(100000);
+  socket_manager_->onPingResponse(io_handle);
+  EXPECT_THAT(asked, ElementsAre(std::optional<uint64_t>(20), std::optional<uint64_t>(16384)));
+}
+
+// A tail after whole responses waits for the rest of its response.
+TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketWhoseReadEndsInsideTheNextResponse) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(971),
+                                       std::chrono::seconds(30));
+  EXPECT_CALL(idleIoHandle("node-a"), write(_)).WillRepeatedly([](Buffer::Instance& buffer) {
+    const uint64_t length = buffer.length();
+    buffer.drain(length);
+    return Api::IoCallUint64Result{length, Api::IoError::none()};
+  });
+  FakeTunnelOnboarding onboarding;
+  socket_manager_->sendPingForConnection(971);
+  readOnIdleSocket(971, "RPINGRP");
+  EXPECT_FALSE(verifyFDToUnansweredPingsMap(971));
+  EXPECT_EQ(socket_manager_->onboardSocket(971, onboarding), TunnelOnboardingResult::NotParked);
+
+  readOnIdleSocket(971, "ING");
+  EXPECT_EQ(socket_manager_->onboardSocket(971, onboarding), TunnelOnboardingResult::ConnectFailed);
+  EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
+}
+
+// Whole responses before unexpected bytes still answer their pings, and the bytes are a miss.
+TEST_F(TestUpstreamSocketManager, ResponsesBeforeUnexpectedBytesAnswerTheirPings) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(972),
+                                       std::chrono::seconds(30));
+  EXPECT_CALL(idleIoHandle("node-a"), write(_)).WillRepeatedly([](Buffer::Instance& buffer) {
+    const uint64_t length = buffer.length();
+    buffer.drain(length);
+    return Api::IoCallUint64Result{length, Api::IoError::none()};
+  });
+  socket_manager_->sendPingForConnection(972);
+  readOnIdleSocket(972, "RPINGWRONG");
+  EXPECT_FALSE(verifyFDToUnansweredPingsMap(972));
+  EXPECT_TRUE(verifyFDToPingMissesMap(972));
+  EXPECT_TRUE(verifyFDToNodeMap(972));
 }
 
 // The rest of a partly read response would reach the pool's codec, even one no ping asked for.

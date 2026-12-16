@@ -108,10 +108,10 @@ public:
    * this manager's onboarding slot, and a connect through ReverseTunnelAcceptor::socket() takes a
    * socket only from there. The slot is disarmed before this returns.
    *
-   * A socket with a ping whose response it has not read, or with a miss recorded, is refused, since
-   * a response that arrives after the hand-off split across reads would reach the HTTP/2 codec. So
-   * the caller hands a socket over once every ping it was sent is answered. A read event reads one
-   * response, so a socket whose responses once arrive together can stay refused. The caller calls
+   * A socket with a ping whose response it has not read, with part of a response read, or with a
+   * miss recorded, is refused, since the rest of a response that arrives after the hand-off would
+   * reach the HTTP/2 codec. So the caller hands a socket over once every ping it was sent is
+   * answered. The caller calls
    * this in the same dispatcher callback that found the socket parked, since a closed socket's FD
    * can name a new socket by the next one. A call made while addConnectionSocket() still registers
    * the socket, a call from inside that socket's own ping read before the read is done with the

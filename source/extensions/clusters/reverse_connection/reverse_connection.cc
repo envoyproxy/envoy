@@ -287,16 +287,9 @@ RevConCluster::onboardTunnel(const std::string& node_id, bool& post_add_pending_
       if (onboarded_hosts_ >= resources.connections().max()) {
         return TunnelOnboardingResult::HostLimit;
       }
-      // A worker's priority set gets a host only from the main thread, and destroying the worker's
-      // cluster drains the pools of that set's hosts alone, so a pool opened before then outlives
-      // a cluster update. The main thread posts a host to the workers in the task that takes it
-      // off the queue, ahead of any cluster update it handles later, so a host off the queue is
-      // drained. A host counted here was off it already.
+      // No worker holds a new host until the main thread adds it, below.
       if (host == nullptr) {
         createHost(node_id, *socket_manager, post_add_pending_hosts);
-        return TunnelOnboardingResult::HostPending;
-      }
-      if (std::find(pending_hosts_.begin(), pending_hosts_.end(), host) != pending_hosts_.end()) {
         return TunnelOnboardingResult::HostPending;
       }
     }
@@ -308,7 +301,18 @@ RevConCluster::onboardTunnel(const std::string& node_id, bool& post_add_pending_
     ++entry.onboardings_in_flight_;
   }
 
-  TunnelOnboardingResult result = openIdleConnection(*thread_local_cluster, host);
+  // Destroying a worker's cluster drains the pools of the hosts in that worker's own priority set
+  // alone, which gets a host only from the main thread, and not at all once the cluster has left
+  // the cluster manager. So a pool opened for a host the set lacks would outlive a cluster update.
+  // The scan reads only this worker's state, so it runs outside the lock.
+  const auto& worker_host_sets = thread_local_cluster->prioritySet().hostSetsPerPriority();
+  const bool worker_holds_host =
+      !worker_host_sets.empty() &&
+      std::find(worker_host_sets[0]->hosts().begin(), worker_host_sets[0]->hosts().end(), host) !=
+          worker_host_sets[0]->hosts().end();
+  TunnelOnboardingResult result = worker_holds_host
+                                      ? openIdleConnection(*thread_local_cluster, host)
+                                      : TunnelOnboardingResult::HostPending;
   // A connection the pool opened without the slotted socket fails its connect.
   if (result == TunnelOnboardingResult::Onboarded && !socket_manager->onboardingSlotTaken()) {
     result = TunnelOnboardingResult::ConnectFailed;

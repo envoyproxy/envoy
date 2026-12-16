@@ -20,8 +20,9 @@ namespace ReverseConnection {
 enum class TunnelOnboardingResult {
   // The cluster did not opt in to onboarding.
   NotEnabled,
-  // The socket is not parked on this worker, it is draining, a ping it was sent is unanswered or a
-  // miss is recorded, the call comes from inside the socket's own ping read before it is done,
+  // The socket is not parked on this worker, it is draining, a ping it was sent is unanswered, part
+  // of a response is read or a miss is recorded, the call comes from inside the socket's own ping
+  // read before it is done,
   // another onboarding call is running on this worker, or the worker has no socket manager or no
   // onboarding slot armed for the call.
   NotParked,
@@ -29,9 +30,9 @@ enum class TunnelOnboardingResult {
   Overflow,
   // Onboarding counts max_connections hosts and none for the tunnel's node.
   HostLimit,
-  // The node's host is new and the main thread has yet to add it to the cluster, so this worker
-  // may not hold it, and a cluster update would not drain its pool. A later call onboards the
-  // tunnel once the host is added.
+  // This worker's priority set does not hold the node's host, as for a new node until the main
+  // thread adds its host, so a cluster update would not drain its pool. A later call onboards the
+  // tunnel once the worker holds the host.
   HostPending,
   // The cluster has no pool for the host on this worker, a runtime override set a pool limit, the
   // cluster was replaced, or the pool refused as draining or not HTTP/2.
@@ -63,7 +64,7 @@ public:
   /**
    * Opens one idle connection in the default-priority pool of node_id's host on the calling
    * worker. A new node's host is created if the cluster's bounds allow it, and the call refuses
-   * with HostPending until the cluster adds that host. Called only on a worker, from
+   * with HostPending until the calling worker holds that host. Called only on a worker, from
    * inside UpstreamSocketManager::onboardSocket(), whose armed slot holds the socket the
    * connection takes; a call without one is refused.
    * @param node_id the node the tunnel registered, tenant-scoped under tenant isolation.

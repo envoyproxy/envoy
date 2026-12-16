@@ -2792,8 +2792,9 @@ public:
   }
 
   void TearDown() override {
-    // A test's hook captures its own locals, which are gone by now.
+    // A test's hook and worker set are its own locals, which are gone by now.
     before_pool_ = nullptr;
+    worker_priority_set_ = nullptr;
     // The pools close their connections, and so their tunnels, while the socket manager is alive.
     clearPools();
     worker_dispatcher_->clearDeferredDeleteList();
@@ -2813,6 +2814,12 @@ public:
     ON_CALL(server_context_.cluster_manager_.thread_local_cluster_, info()).WillByDefault([this]() {
       return cluster_->info();
     });
+    // The worker holds what the main thread's priority set holds, as it does once each update's
+    // post runs, unless a test gives it a set of its own.
+    ON_CALL(server_context_.cluster_manager_.thread_local_cluster_, prioritySet())
+        .WillByDefault([this]() -> const Upstream::PrioritySet& {
+          return worker_priority_set_ != nullptr ? *worker_priority_set_ : cluster_->prioritySet();
+        });
   }
 
   void onPoolIdle(const Upstream::HostConstSharedPtr& host) {
@@ -2929,6 +2936,8 @@ public:
   absl::flat_hash_map<Upstream::HostConstSharedPtr, PoolEntry> pools_;
   std::vector<Upstream::HostConstSharedPtr> pool_hosts_;
   std::function<void()> before_pool_;
+  // The worker's own priority set, when a test sets one.
+  const Upstream::PrioritySet* worker_priority_set_{nullptr};
   bool clearing_pools_{false};
   absl::flat_hash_map<int, Network::IoHandlePtr> peers_;
 };
@@ -3003,6 +3012,62 @@ TEST_F(ReverseConnectionOnboardingTest, RequestsQueuedHostRefusesOnboardingUntil
   EXPECT_EQ(socketManager().onboardSocket(tunnel, lb), TunnelOnboardingResult::Onboarded);
   runWorker();
   EXPECT_THAT(pool_hosts_, ElementsAre(host));
+}
+
+// A cluster that left the cluster manager still adds its queued hosts, but posts them to no worker,
+// so onboarding reads the worker's own priority set, not the main thread's.
+TEST_F(ReverseConnectionOnboardingTest, WorkerWithoutTheHostRefusesThoughTheMainThreadAddedIt) {
+  setupOnboardingCluster(onboardingCluster());
+  const int tunnel = parkTunnel("node-a");
+  addHost("node-a");
+  const Upstream::HostSharedPtr host = hostInMap("node-a");
+  ASSERT_NE(host, nullptr);
+  EXPECT_THAT(priorityHosts(), ElementsAre(host));
+  Upstream::PrioritySetImpl stale_worker_set;
+  worker_priority_set_ = &stale_worker_set;
+  RevConCluster::LoadBalancer lb(cluster_);
+
+  EXPECT_EQ(socketManager().onboardSocket(tunnel, lb), TunnelOnboardingResult::HostPending);
+  runWorker();
+  EXPECT_THAT(pool_hosts_, testing::IsEmpty());
+  EXPECT_TRUE(isParked(tunnel));
+  // The refusal gives back the count the call took.
+  EXPECT_EQ(onboardedHostCount(), 0);
+
+  worker_priority_set_ = nullptr;
+  EXPECT_EQ(socketManager().onboardSocket(tunnel, lb), TunnelOnboardingResult::Onboarded);
+  runWorker();
+  EXPECT_THAT(pool_hosts_, ElementsAre(host));
+}
+
+// New nodes' hosts are created before any of them counts, so a burst makes a host for each, as
+// requests do, and the bound refuses the ones past it once they are added. cleanup() removes them.
+TEST_F(ReverseConnectionOnboardingTest, BurstOfNewNodesMakesAHostEachAndTheBoundRefusesTheRest) {
+  auto cluster_config = onboardingCluster();
+  setCircuitBreakers(cluster_config, 1, 1);
+  setupOnboardingCluster(cluster_config);
+  holdPosts();
+  const int node_a = parkTunnel("node-a");
+  const int node_b = parkTunnel("node-b");
+  RevConCluster::LoadBalancer lb(cluster_);
+  EXPECT_EQ(socketManager().onboardSocket(node_a, lb), TunnelOnboardingResult::HostPending);
+  EXPECT_EQ(socketManager().onboardSocket(node_b, lb), TunnelOnboardingResult::HostPending);
+  EXPECT_EQ(hostMapSize(), 2);
+  EXPECT_EQ(onboardedHostCount(), 0);
+
+  runPosted();
+  EXPECT_EQ(socketManager().onboardSocket(node_a, lb), TunnelOnboardingResult::Onboarded);
+  runWorker();
+  // Closing node-a's tunnel frees the cluster breaker, while its host counts until cleanup().
+  closeInitiator(node_a);
+  EXPECT_EQ(socketManager().onboardSocket(node_b, lb), TunnelOnboardingResult::HostLimit);
+  EXPECT_TRUE(isParked(node_b));
+  EXPECT_EQ(onboardedHostCount(), 1);
+
+  callCleanup();
+  callCleanup();
+  EXPECT_EQ(hostMapSize(), 0);
+  EXPECT_EQ(onboardedHostCount(), 0);
 }
 
 // cleanup() adds the queued hosts itself, after which onboarding goes ahead.

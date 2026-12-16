@@ -301,8 +301,7 @@ private:
   absl::node_hash_map<std::string, HostEntry> host_map_;
   // Hosts in host_map_ that no priority set update has added yet. Every host in host_map_ is in
   // the priority set or here, and the first host queued after the queue empties posts
-  // addPendingHosts(), so the hosts created before it runs share one update. Onboarding opens no
-  // pool for a host here.
+  // addPendingHosts(), so the hosts created before it runs share one update.
   Upstream::HostVector pending_hosts_ ABSL_GUARDED_BY(host_map_lock_);
   // Hosts in host_map_ with onboarding_counted_ set. Onboarding counts a host before it opens the
   // host's first connection, and gives the count back only when no call for the host opened a
