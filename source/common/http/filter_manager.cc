@@ -1344,14 +1344,17 @@ void FilterManager::sendLocalReply(
     return;
   }
 
+  // The details may alias the stored response code details, which are replaced below.
+  const std::string details_copy(details);
+
   onBeforeLocalReply();
 
-  localReplyStreamInfo().setResponseCodeDetails(details);
-  StreamFilterBase::LocalReplyData data{code, grpc_status, details, false, body};
+  localReplyStreamInfo().setResponseCodeDetails(details_copy);
+  StreamFilterBase::LocalReplyData data{code, grpc_status, details_copy, false, body};
   onLocalReply(data);
   if (data.reset_imminent_) {
     ENVOY_STREAM_LOG(debug, "Resetting stream due to {}. onLocalReply requested reset.", *this,
-                     details);
+                     details_copy);
     resetStream(Http::StreamResetReason::LocalReset, "");
     return;
   }
@@ -1381,14 +1384,14 @@ void FilterManager::sendLocalReply(
              "envoy.reloadable_features.reverse_conn_force_local_reply") &&
          (state_.filter_call_state_ & FilterCallState::IsDecodingMask))) {
       prepareLocalReplyViaFilterChain(is_grpc_request, code, body, modify_headers, is_head_request,
-                                      grpc_status, details);
+                                      grpc_status, details_copy);
     } else {
       sendLocalReplyViaFilterChain(is_grpc_request, code, body, modify_headers, is_head_request,
-                                   grpc_status, details);
+                                   grpc_status, details_copy);
     }
   } else if (!state_.non_100_response_headers_encoded_) {
     ENVOY_STREAM_LOG(debug, "Sending local reply with details {} directly to the encoder", *this,
-                     details);
+                     details_copy);
     // In this case, at least the header and possibly the body has started
     // processing through the filter chain, but no non-informational headers
     // have been sent downstream. To ensure that filters don't get their
@@ -1400,7 +1403,7 @@ void FilterManager::sendLocalReply(
     // If we land in this branch, response headers have already been sent to the client.
     // All we can do at this point is reset the stream.
     ENVOY_STREAM_LOG(debug, "Resetting stream due to {}. Prior headers have already been sent",
-                     *this, details);
+                     *this, details_copy);
     // TODO(snowp): This means we increment the tx_reset stat which we weren't doing previously.
     // Intended?
     resetStream(Http::StreamResetReason::LocalReset, "");

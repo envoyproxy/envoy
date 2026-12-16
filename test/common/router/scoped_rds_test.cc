@@ -586,6 +586,8 @@ key: { fragments: [{ string_key: second }] }
                   }
                 }
               });
+  EXPECT_EQ(0, notifications);
+  handle->reportInstalled();
   EXPECT_EQ(1, notifications);
   pushRdsConfig({"foo_routes"}, "2", R"EOF(
 name: {}

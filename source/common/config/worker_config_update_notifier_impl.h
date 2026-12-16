@@ -24,8 +24,8 @@ using WorkerConfigUpdateNotifierImplSharedPtr = std::shared_ptr<WorkerConfigUpda
  * stay registered even if no one holds the returned pointer.
  *
  * Subsystems that install resources on the workers register each resource as a Source, so that
- * callbacks that are added after the resource has been installed on every worker are invoked with
- * it right away, and call notify() whenever a new version has been installed on every worker.
+ * CallbackHandle::reportInstalled() can report the versions that have been installed on every
+ * worker, and call notify() whenever a new version has been installed on every worker.
  */
 class WorkerConfigUpdateNotifierImpl : public WorkerConfigUpdateNotifier,
                                        public Singleton::Instance {
@@ -51,9 +51,9 @@ public:
   static WorkerConfigUpdateNotifierImplSharedPtr get(Singleton::Manager& singleton_manager);
 
   // Config::WorkerConfigUpdateNotifier
-  ABSL_MUST_USE_RESULT Common::CallbackHandlePtr addCallback(absl::string_view resource_type,
-                                                             absl::string_view resource_name,
-                                                             Callback callback) override;
+  ABSL_MUST_USE_RESULT CallbackHandlePtr addCallback(absl::string_view resource_type,
+                                                     absl::string_view resource_name,
+                                                     Callback callback) override;
 
   using WorkerConfigUpdateNotifier::addCallback;
 
@@ -82,6 +82,7 @@ private:
   };
   using CallbackList = std::list<CallbackEntry>;
   using SourceList = std::list<const Source*>;
+  class CallbackHandleImpl;
 
   // Shared with the handles, so that they can outlive the notifier.
   struct Registry {

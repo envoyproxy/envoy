@@ -1449,6 +1449,15 @@ TEST_P(MultiHealthCheckIntegrationTest, HostRemoveAfterStart) {
   empty_cla.set_cluster_name("cluster_1");
   eds_helper_.setEds({empty_cla});
 
+  // The host is kept until it fails a health check. The initial load is the first success.
+  test_server_->waitForCounter("cluster.cluster_1.update_success", Ge(2));
+  EXPECT_EQ(1, test_server_->gauge("cluster.cluster_1.membership_total")->value());
+
+  // Close a connection so that happens now, rather than when the health check times out.
+  result = hc_connections_[0]->close();
+  RELEASE_ASSERT(result, result.message());
+  hc_connections_[0].reset();
+
   test_server_->waitForGauge("cluster.cluster_1.membership_total", Eq(0));
 }
 

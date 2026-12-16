@@ -17,6 +17,7 @@ envoy_cc_library(
         ":runtime_features_lib",
         "//envoy/runtime:extensible_runtime_interface",
         "//source/common/singleton:threadsafe_singleton",
+        "@abseil-cpp//absl/flags:flag",
         "@abseil-cpp//absl/strings",
     ],
 )
@@ -143,6 +144,7 @@ envoy_cc_library(
     ],
     deps = [
         ":breaking_changes_flags",
+        ":extensible_runtime_lib",
         "//envoy/stream_info:filter_state_interface",
         "@abseil-cpp//absl/container:inlined_vector",
         "@abseil-cpp//absl/flags:flag",

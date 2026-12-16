@@ -4,6 +4,7 @@
 
 #include "source/common/singleton/threadsafe_singleton.h"
 
+#include "absl/flags/flag.h"
 #include "absl/strings/string_view.h"
 
 namespace Envoy {
@@ -28,6 +29,15 @@ bool connectionRuntimeFeatureEnabled(absl::string_view feature,
 
 // Evaluate whether a request-level runtime feature is enabled.
 bool requestRuntimeFeatureEnabled(absl::string_view feature,
+                                  const StreamInfo::StreamInfo& stream_info);
+
+// Same as the functions above, for callers that already hold the flag of the feature, such as the
+// breaking change macros in breaking_changes.h. When no provider is registered, the flag is read
+// directly instead of being looked up by the feature name.
+bool runtimeFeatureEnabled(const absl::Flag<bool>& flag, absl::string_view feature);
+bool connectionRuntimeFeatureEnabled(const absl::Flag<bool>& flag, absl::string_view feature,
+                                     const StreamInfo::StreamInfo& stream_info);
+bool requestRuntimeFeatureEnabled(const absl::Flag<bool>& flag, absl::string_view feature,
                                   const StreamInfo::StreamInfo& stream_info);
 
 } // namespace ExtensibleRuntime

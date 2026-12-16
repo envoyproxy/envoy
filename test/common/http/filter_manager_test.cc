@@ -800,6 +800,48 @@ TEST_F(FilterManagerTest, OnLocalReply) {
   filter_manager_->destroyFilters();
 }
 
+TEST_F(FilterManagerTest, OnLocalReplyWithDetailsAliasingStreamInfoDetails) {
+  initialize();
+
+  std::shared_ptr<MockStreamDecoderFilter> decoder_filter(new NiceMock<MockStreamDecoderFilter>());
+
+  RequestHeaderMapPtr headers{
+      new TestRequestHeaderMapImpl{{":authority", "host"}, {":path", "/"}, {":method", "GET"}}};
+
+  ON_CALL(filter_manager_callbacks_, requestHeaders()).WillByDefault(Return(makeOptRef(*headers)));
+
+  EXPECT_CALL(filter_factory_, createFilterChain(_))
+      .WillRepeatedly([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+        createDecoderFilterFactoryCb(decoder_filter)(callbacks);
+        return true;
+      });
+
+  filter_manager_->createDownstreamFilterChain();
+  filter_manager_->requestHeadersInitialized();
+  filter_manager_->decodeHeaders(*headers, true);
+
+  // Longer than small-string optimization so the stored details live in a heap buffer.
+  const std::string long_details(128, 'd');
+  filter_manager_->streamInfo().setResponseCodeDetails(long_details);
+  const absl::string_view aliased_details =
+      filter_manager_->streamInfo().responseCodeDetails().value();
+
+  EXPECT_CALL(*decoder_filter, onLocalReply(_))
+      .WillOnce(
+          [&](const StreamFilterBase::LocalReplyData& local_reply_data) -> Http::LocalErrorStatus {
+            EXPECT_EQ(local_reply_data.details_, long_details);
+            return LocalErrorStatus::ContinueAndResetStream;
+          });
+  EXPECT_CALL(filter_manager_callbacks_, resetStream(_, _));
+  decoder_filter->callbacks_->sendLocalReply(Code::InternalServerError, "body", nullptr,
+                                             std::nullopt, aliased_details);
+
+  ASSERT_TRUE(filter_manager_->streamInfo().responseCodeDetails().has_value());
+  EXPECT_EQ(filter_manager_->streamInfo().responseCodeDetails().value(), long_details);
+
+  filter_manager_->destroyFilters();
+}
+
 TEST_F(FilterManagerTest, MultipleOnLocalReply) {
   initialize();
 

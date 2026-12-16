@@ -10,10 +10,10 @@ SINGLETON_MANAGER_REGISTRATION(worker_config_update_notifier);
 
 namespace {
 
-class RegistrationHandle : public Common::CallbackHandle {
+class SourceHandle : public Common::CallbackHandle {
 public:
-  explicit RegistrationHandle(std::function<void()> remove) : remove_(std::move(remove)) {}
-  ~RegistrationHandle() override {
+  explicit SourceHandle(std::function<void()> remove) : remove_(std::move(remove)) {}
+  ~SourceHandle() override {
     ASSERT_IS_MAIN_OR_TEST_THREAD();
     remove_();
   }
@@ -31,35 +31,63 @@ WorkerConfigUpdateNotifierImpl::get(Singleton::Manager& singleton_manager) {
       [] { return std::make_shared<WorkerConfigUpdateNotifierImpl>(); }, /*pin=*/true);
 }
 
-Common::CallbackHandlePtr
-WorkerConfigUpdateNotifierImpl::addCallback(absl::string_view resource_type,
-                                            absl::string_view resource_name, Callback callback) {
-  ASSERT_IS_MAIN_OR_TEST_THREAD();
-  const std::shared_ptr<Registry> registry = registry_;
-  Key key{std::string(resource_type), std::string(resource_name)};
-  CallbackList& callbacks = registry->callbacks_[key];
-  const auto entry = callbacks.insert(callbacks.end(), CallbackEntry{std::move(callback)});
-  auto handle = std::make_unique<RegistrationHandle>(
-      [registry, key, entry]() { registry->removeCallback(key, entry); });
+class WorkerConfigUpdateNotifierImpl::CallbackHandleImpl
+    : public WorkerConfigUpdateNotifier::CallbackHandle {
+public:
+  CallbackHandleImpl(std::shared_ptr<Registry> registry, Key key, CallbackList::iterator entry)
+      : registry_(std::move(registry)), key_(std::move(key)), entry_(entry) {}
 
-  if (registry->invoking()) {
-    // The callback still receives later updates. It isn't caught up, which could recurse, nor
-    // invoked by the notification that is in progress.
-    IS_ENVOY_BUG("a worker config update callback was added while callbacks were being invoked");
-    return handle;
+  ~CallbackHandleImpl() override {
+    ASSERT_IS_MAIN_OR_TEST_THREAD();
+    registry_->removeCallback(key_, entry_);
   }
-  // Catch up with what is already installed, before the callback can be invoked by notify(). The
-  // callback can't destroy its handle, which it doesn't have yet, so it's invoked unconditionally.
-  if (const auto sources = registry->sources_.find(key); sources != registry->sources_.end()) {
+
+  // WorkerConfigUpdateNotifier::CallbackHandle
+  void reportInstalled() override {
+    ASSERT_IS_MAIN_OR_TEST_THREAD();
+    // The callback may destroy this handle, so the handle isn't accessed once it's invoked. The
+    // entry is only erased once the invocation ends, so it stays valid.
+    const std::shared_ptr<Registry> registry = registry_;
+    const CallbackList::iterator entry = entry_;
+    if (registry->invoking()) {
+      IS_ENVOY_BUG("worker config updates were reported while callbacks were being invoked");
+      return;
+    }
+    const auto sources = registry->sources_.find(key_);
+    if (sources == registry->sources_.end()) {
+      return;
+    }
     registry->beginInvoking(sources->first, *entry);
-    // Ends the invocation even if the callback throws, e.g. when it is added by a listener whose
-    // creation fails. Declared after the handle, so that it runs first.
+    // Ends the invocation even if the callback throws, e.g. when it is reported to by a listener
+    // whose creation fails.
     Cleanup end_invoking([&registry]() { registry->endInvoking(); });
     for (const Source* source : sources->second) {
+      if (!entry->active_) {
+        // The callback destroyed its handle.
+        return;
+      }
       source->reportInstalled(entry->callback_);
     }
   }
-  return handle;
+
+private:
+  const std::shared_ptr<Registry> registry_;
+  const Key key_;
+  const CallbackList::iterator entry_;
+};
+
+WorkerConfigUpdateNotifier::CallbackHandlePtr
+WorkerConfigUpdateNotifierImpl::addCallback(absl::string_view resource_type,
+                                            absl::string_view resource_name, Callback callback) {
+  ASSERT_IS_MAIN_OR_TEST_THREAD();
+  // The callback still receives later updates, but isn't invoked by the notification that is in
+  // progress.
+  ENVOY_BUG(!registry_->invoking(),
+            "a worker config update callback was added while callbacks were being invoked");
+  Key key{std::string(resource_type), std::string(resource_name)};
+  CallbackList& callbacks = registry_->callbacks_[key];
+  const auto entry = callbacks.insert(callbacks.end(), CallbackEntry{std::move(callback)});
+  return std::make_unique<CallbackHandleImpl>(registry_, std::move(key), entry);
 }
 
 Common::CallbackHandlePtr WorkerConfigUpdateNotifierImpl::addSource(absl::string_view resource_type,
@@ -70,7 +98,7 @@ Common::CallbackHandlePtr WorkerConfigUpdateNotifierImpl::addSource(absl::string
   Key key{std::string(resource_type), std::string(resource_name)};
   SourceList& sources = registry->sources_[key];
   const auto entry = sources.insert(sources.end(), &source);
-  return std::make_unique<RegistrationHandle>([registry, key = std::move(key), entry]() {
+  return std::make_unique<SourceHandle>([registry, key = std::move(key), entry]() {
     // The callback that is being invoked may be holding a reference to the source's resource, so
     // there is no safe way to continue. Sources of other resources are unaffected.
     RELEASE_ASSERT(

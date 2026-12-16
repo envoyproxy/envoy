@@ -93,15 +93,25 @@ To introduce and track a breaking change:
    ``%FILTER_STATE(envoy.breaking_changes_tracker:PLAIN)%``.
 
 3. To check in the code whether the breaking change is enabled or disabled, use the
-   ``BREAKING_CHANGE_ENABLED`` macro:
+   ``BREAKING_CHANGE_ENABLED`` macro, or the ``REQUEST_BREAKING_CHANGE_ENABLED`` macro to evaluate
+   it with the ``StreamInfo`` of a request:
 
    .. code-block:: cpp
 
+     // Without request context:
      if (BREAKING_CHANGE_ENABLED(my_breaking_change)) {
        // Code path when the breaking change is enabled.
      } else {
        // Code path when the breaking change is disabled.
      }
+
+     // With request context:
+     if (REQUEST_BREAKING_CHANGE_ENABLED(my_breaking_change, stream_info)) {
+       // ...
+     }
+
+   Both macros call the :ref:`extensible runtime <arch_overview_runtime_extensible_runtime>`
+   functions to evaluate the breaking change.
 
 .. _arch_overview_runtime_breaking_changes_observability:
 
