@@ -14,5 +14,5 @@ refused allocation throws ``std::bad_alloc``, which fails an event hook that doe
 refusal in a destructor, a ``noexcept`` function or a thread that the module owns terminates the
 process, so such code does not allocate, or allocates only with a ``std::nothrow`` form and checks
 for null. The library works on Linux in a module that links the C++ standard library and its C++
-libraries statically and is not loaded globally, as :ref:`the memory statistics
-<arch_overview_dynamic_modules_stats>` describe.
+libraries statically, and a module loaded globally rejects every limit, as :ref:`the memory
+statistics <arch_overview_dynamic_modules_stats>` describe.

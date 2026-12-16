@@ -33,8 +33,9 @@
 // links the module with -Wl,-Bsymbolic-functions, and a module that resolves operator new or the
 // C++ standard library elsewhere reports no memory and rejects every limit, since nothing would
 // enforce it. The module must therefore link the C++ standard library and every C++ library that
-// the module uses statically, and it must not be loaded globally, so that exactly its own
-// allocations go through this operator new. The checks see only the calls of the module itself, so
+// the module uses statically, so that exactly its own allocations go through this operator new, and
+// a module loaded globally rejects every limit, since the modules loaded after it would reach its
+// operator new. The checks see only the calls of the module itself, so
 // they cannot tell when a C++ library that the module uses is shared, and the count then misses or
 // miscounts that library's allocations without an error. The library works only on Linux, and it
 // keeps the module loaded as if do_not_close were set, since exiting threads run its code.
@@ -65,9 +66,9 @@
 // hook from the thread that loads or releases a configuration, which can be any thread, while the
 // threads of the module allocate, and while it holds a process-wide lock that loading and unloading
 // any module waits on, so the hook never calls back into Envoy. A limit at or above the current one
-// is accepted, and 0 removes the limit. A stricter limit is rejected when
-// the module reserves more than it once the idle credit of the calling thread and of exited threads
-// returns to the pool, and the module then keeps its previous limit and Envoy fails the load. While
+// is accepted, and 0 removes the limit. A stricter limit is rejected when the module reserves more
+// than it once the idle credit of the calling thread and of exited threads returns to the pool, and
+// the module then keeps its previous limit and Envoy fails the load. While
 // a stricter limit lands, a reservation made under the previous limit can hold the reserved bytes
 // above it for a moment, which can refuse an allocation that fits.
 //
@@ -262,9 +263,29 @@ void acceptLimit(int64_t new_limit) {
   limit_reached.store(false, std::memory_order_relaxed);
 }
 
+// Whether the module is loaded globally, where the modules loaded after it would reach its operator
+// new. The global scope takes the module in only after its constructors ran, so this is checked
+// when a limit is set rather than at load.
+bool loadedGlobally() {
+  void* program = dlopen(nullptr, RTLD_NOW | RTLD_NOLOAD);
+  if (program == nullptr) {
+    return true;
+  }
+  const bool global = dlsym(program, "envoy_dynamic_module_on_program_set_memory_limit") ==
+                      reinterpret_cast<void*>(&envoy_dynamic_module_on_program_set_memory_limit);
+  dlclose(program);
+  return global;
+}
+
 // Sets the limit, or removes it when limit_bytes is 0.
 bool setLimit(uint64_t limit_bytes) {
   if (limit_bytes > static_cast<uint64_t>(MaxLimitBytes)) {
+    return false;
+  }
+  // A module loaded globally rejects every limit. The probe takes the loader lock, so it runs
+  // before limit_update_mutex, which a thread that loads another module can wait on while it holds
+  // the loader lock.
+  if (limit_bytes != 0 && loadedGlobally()) {
     return false;
   }
   const int64_t new_limit = limit_bytes == 0 ? MaxLimitBytes : static_cast<int64_t>(limit_bytes);

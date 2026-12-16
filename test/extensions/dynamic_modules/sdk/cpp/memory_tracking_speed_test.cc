@@ -1,5 +1,6 @@
 // Measures what the memory tracking library adds to an allocation, against malloc and free of the
-// same size. This binary links the library, so its operator new and delete are the tracked ones.
+// same size. This binary links the library, so its operator new and delete are the tracked ones,
+// over the malloc that the binary links, while a module inside Envoy runs over Envoy's.
 
 #include <cstddef>
 #include <cstdint>
@@ -21,7 +22,7 @@ namespace DynamicModules {
 namespace {
 
 void setLimit(const benchmark::State&) {
-  if (!envoy_dynamic_module_on_program_set_memory_limit(uint64_t{1} << 30)) {
+  if (!envoy_dynamic_module_on_program_set_memory_limit(uint64_t{16} << 20)) {
     std::abort();
   }
 }
@@ -40,7 +41,7 @@ void bmMallocFree(benchmark::State& state) {
     std::free(memory);
   }
 }
-BENCHMARK(bmMallocFree)->Arg(64)->Arg(4096)->ThreadRange(1, 8);
+BENCHMARK(bmMallocFree)->Arg(64)->Arg(4096)->Arg(16384)->ThreadRange(1, 8);
 
 void bmTrackedNewDelete(benchmark::State& state) {
   const size_t size = static_cast<size_t>(state.range(0));
@@ -50,12 +51,14 @@ void bmTrackedNewDelete(benchmark::State& state) {
     ::operator delete(memory);
   }
 }
-BENCHMARK(bmTrackedNewDelete)->Arg(64)->Arg(4096)->ThreadRange(1, 8);
-// Under a limit every reservation of credit checks it.
+BENCHMARK(bmTrackedNewDelete)->Arg(64)->Arg(4096)->Arg(16384)->ThreadRange(1, 8);
+// A limit of 16 MiB makes a batch 2 KiB, so an allocation of 4 KiB or more takes its credit from
+// the shared pool and its free hands it back, which the default batch of 64 KiB does not.
 BENCHMARK(bmTrackedNewDelete)
     ->Name("bmTrackedNewDeleteUnderLimit")
     ->Arg(64)
     ->Arg(4096)
+    ->Arg(16384)
     ->ThreadRange(1, 8)
     ->Setup(setLimit)
     ->Teardown(removeLimit);

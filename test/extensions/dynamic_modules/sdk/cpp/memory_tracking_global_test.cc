@@ -1,0 +1,56 @@
+#include <dlfcn.h>
+
+#include <cstdint>
+#include <cstdlib>
+
+#include "source/extensions/dynamic_modules/abi/abi.h"
+
+#include "gtest/gtest.h"
+
+// The modules log through this callback, which this test exports alone, as Envoy exports only its
+// callbacks and not its operator new.
+extern "C" void envoy_dynamic_module_callback_log_v2(envoy_dynamic_module_type_log_level,
+                                                     envoy_dynamic_module_type_module_buffer,
+                                                     envoy_dynamic_module_type_module_buffer,
+                                                     uint32_t) {}
+
+namespace Envoy {
+namespace DynamicModules {
+namespace {
+
+using SetMemoryLimit = bool (*)(uint64_t);
+
+SetMemoryLimit loadSetMemoryLimit(const char* variable, int mode) {
+  const char* path = std::getenv(variable);
+  if (path == nullptr) {
+    return nullptr;
+  }
+  void* handle = dlopen(path, RTLD_NOW | mode);
+  if (handle == nullptr) {
+    return nullptr;
+  }
+  return reinterpret_cast<SetMemoryLimit>(
+      dlsym(handle, "envoy_dynamic_module_on_program_set_memory_limit"));
+}
+
+// A module loaded locally takes a limit.
+TEST(MemoryTrackingGlobalTest, TakesLimitWhenLoadedLocally) {
+  SetMemoryLimit set_memory_limit = loadSetMemoryLimit("MEMORY_TRACKING_LOCAL_MODULE", RTLD_LOCAL);
+  ASSERT_NE(nullptr, set_memory_limit);
+  EXPECT_TRUE(set_memory_limit(uint64_t{1} << 30));
+  EXPECT_TRUE(set_memory_limit(0));
+}
+
+// A module loaded globally puts its operator new first in the global scope, where the modules
+// loaded after it would reach it, so it rejects every limit and still takes the removal of one.
+TEST(MemoryTrackingGlobalTest, RejectsLimitWhenLoadedGlobally) {
+  SetMemoryLimit set_memory_limit =
+      loadSetMemoryLimit("MEMORY_TRACKING_GLOBAL_MODULE", RTLD_GLOBAL);
+  ASSERT_NE(nullptr, set_memory_limit);
+  EXPECT_FALSE(set_memory_limit(uint64_t{1} << 30));
+  EXPECT_TRUE(set_memory_limit(0));
+}
+
+} // namespace
+} // namespace DynamicModules
+} // namespace Envoy

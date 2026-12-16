@@ -156,6 +156,42 @@ cc_test(
     ],
 )
 
+# A module that links the memory tracking library, for the test that loads it globally. It is its
+# own object, since loading a module globally also makes every later load of it global.
+cc_binary(
+    name = "libmemory_tracking_global.so",
+    testonly = True,
+    linkshared = True,
+    deps = ["//source/extensions/dynamic_modules/sdk/cpp:memory_tracking"],
+)
+
+cc_test(
+    name = "memory_tracking_global_test",
+    srcs = ["memory_tracking_global_test.cc"],
+    data = [
+        ":libmemory_tracking_global.so",
+        ":libmemory_tracking_symbolic.so",
+    ],
+    env = {
+        "MEMORY_TRACKING_GLOBAL_MODULE": "$(rootpath :libmemory_tracking_global.so)",
+        "MEMORY_TRACKING_LOCAL_MODULE": "$(rootpath :libmemory_tracking_symbolic.so)",
+    },
+    # Exports the log callback alone, as Envoy exports its callbacks and not its operator new.
+    linkopts = [
+        "-Wl,--export-dynamic-symbol=envoy_dynamic_module_callback_log_v2",
+        "-ldl",
+    ],
+    linkstatic = True,
+    tags = [
+        "no_san",
+        "nocoverage",
+    ],
+    deps = [
+        "//source/extensions/dynamic_modules/abi",
+        "@googletest//:gtest_main",
+    ],
+)
+
 # Measures what the memory tracking library adds to an allocation. It is a plain binary since the
 # library replaces operator new, which the allocator of Envoy's test binaries also defines.
 cc_binary(
