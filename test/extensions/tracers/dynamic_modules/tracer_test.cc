@@ -382,7 +382,6 @@ public:
 };
 
 auto DriverWithSdkTestValues = testing::Values("rust");
-// auto DriverWithSdkTestValues = testing::Values("rust", "go", "cpp");
 
 INSTANTIATE_TEST_SUITE_P(
     Languages, DriverWithSdkTest, DriverWithSdkTestValues,
