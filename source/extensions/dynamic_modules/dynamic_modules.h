@@ -291,8 +291,9 @@ struct DynamicModuleLoadResult {
  * @param context the server factory context, used to access the singleton, cluster, dispatcher and
  * random generator needed for remote fetches and background caching, to count load failures, to
  * start the dynamic_modules.memory statistics and to register the ``/dynamic_modules`` admin
- * endpoint. May be absent; in that case a remote source is
- * rejected with an error while local-file and by-name sources still load.
+ * endpoint. May be absent; in that case a remote source is rejected with an error while local-file
+ * and by-name sources still load, and a load on the main thread starts the statistics and
+ * registers the endpoint with the server context of the process.
  * @param init_manager the init manager used to register the asynchronous remote fetch target. May
  * be absent; in that case a remote source that is not already cached is rejected with an error.
  * @param on_loaded invoked on the main thread with the loaded module once an asynchronous remote

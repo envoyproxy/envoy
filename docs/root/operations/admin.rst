@@ -1049,13 +1049,13 @@ modify different aspects of the server:
   Lists every :ref:`dynamic module <arch_overview_dynamic_modules>` that Envoy holds loaded, as
   JSON, for the modules of every extension. Envoy registers the endpoint the first time that a
   configuration reaches the dynamic module loader on its main thread, whether or not the load
-  succeeds, so a 404 means that none has reached it there. A module that only a worker loads without
-  a factory context, such as the Hickory DNS resolver's, does not register the endpoint by itself.
-  Envoy registers the endpoint before the module of any bootstrap extension runs, so a bootstrap
-  extension module that registers an admin handler on the path gets no handler. When an extension
-  that is not a dynamic module took the path first, Envoy logs a warning, and the path serves that
-  extension's handler. A module that no extension holds anymore is not listed, even when
-  ``do_not_close`` keeps it mapped, and neither is a module whose
+  succeeds, so a 404 means that none has reached it there. A module that a worker loads without a
+  factory context, such as the Hickory DNS resolver of a UDP DNS filter, does not register the
+  endpoint by itself. Envoy registers the endpoint before the module of any bootstrap extension
+  runs, so a bootstrap extension module that registers an admin handler on the path gets no handler.
+  When an extension that is not a dynamic module took the path first, Envoy logs a warning, and the
+  path serves that extension's handler. A module that no extension holds anymore is not listed, even
+  when ``do_not_close`` keeps it mapped, and neither is a module whose
   ``envoy_dynamic_module_on_program_init`` failed. Each entry of ``modules``, sorted by ``name`` and
   then ``path``, has these fields:
 
@@ -1063,11 +1063,12 @@ modify different aspects of the server:
     <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.name>` of the module, or
     else its file name without the ``lib`` prefix and the extension, as the first load since Envoy
     last held no reference to the module set it.
-  * ``path``: the path that the loading configuration gave the loader, or empty for a module linked
-    statically into Envoy. It is not resolved, so a module that the dynamic linker found on its
-    search path shows the bare ``lib<name>.so``, and the file at the path can differ from the
-    loaded module after the file was replaced or its symbolic link retargeted while the module
-    stayed loaded. A remote module is loaded from a cached file named after its SHA-256.
+  * ``path``: the path that the configuration of the first load since Envoy last held no reference
+    to the module gave the loader, or empty for a module linked statically into Envoy. It is not
+    resolved, so a module that the dynamic linker found on its search path shows the bare
+    ``lib<name>.so``, and the file at the path can differ from the loaded module after the file was
+    replaced or its symbolic link retargeted while the module stayed loaded. A remote module is
+    loaded from a cached file named after its SHA-256.
   * ``static``: whether the module is linked statically into Envoy.
   * ``references``: the number of loads that still hold the module.
   * ``abi_version``: the ABI version that the ``envoy_dynamic_module_on_program_init`` of the module
