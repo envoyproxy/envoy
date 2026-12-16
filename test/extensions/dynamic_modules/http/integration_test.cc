@@ -1067,7 +1067,10 @@ TEST_P(DynamicModulesIntegrationTest, ContinueAfterAReplayedBodyStopsAgain) {
   Cleanup cleanup([this]() { cleanupUpstreamAndDownstream(); });
   codec_client_->sendData(encoder_decoder.first, 10, true);
 
-  waitForNextUpstreamRequest();
+  // A stalled body fails these waits instead of aborting the test, so the cleanup closes the
+  // stream.
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
   ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
   EXPECT_EQ(11U, upstream_request_->bodyLength());
   upstream_request_->encodeHeaders(default_response_headers_, true);
