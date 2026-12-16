@@ -11112,10 +11112,6 @@ typedef envoy_dynamic_module_type_stats_iteration_action (
  * envoy_dynamic_module_callback_bootstrap_extension_iterate_counters is called by the module to
  * iterate over all counters in the stats store.
  *
- * This must be called on the main thread. To call from other threads, use the scheduler mechanism
- * to post an event to the main thread first. Off the main thread this reports an Envoy bug and
- * does not iterate.
- *
  * @param extension_envoy_ptr is the pointer to the DynamicModuleBootstrapExtension object.
  * @param iterator_fn is the callback function to call for each counter.
  * @param user_data is the user data to pass to the callback function.
@@ -11140,10 +11136,6 @@ typedef envoy_dynamic_module_type_stats_iteration_action (
 /**
  * envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges is called by the module to
  * iterate over all gauges in the stats store.
- *
- * This must be called on the main thread. To call from other threads, use the scheduler mechanism
- * to post an event to the main thread first. Off the main thread this reports an Envoy bug and
- * does not iterate.
  *
  * @param extension_envoy_ptr is the pointer to the DynamicModuleBootstrapExtension object.
  * @param iterator_fn is the callback function to call for each gauge.

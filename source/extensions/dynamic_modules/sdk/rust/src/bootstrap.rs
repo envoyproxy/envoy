@@ -798,16 +798,12 @@ pub trait EnvoyBootstrapExtension {
   ///
   /// The callback receives the counter name and its current value.
   /// Return `true` to continue iteration, `false` to stop.
-  ///
-  /// This must be called on the main thread.
   fn iterate_counters(&self, callback: &mut dyn FnMut(&str, u64) -> bool);
 
   /// Iterate over all gauges in the stats store.
   ///
   /// The callback receives the gauge name and its current value.
   /// Return `true` to continue iteration, `false` to stop.
-  ///
-  /// This must be called on the main thread.
   fn iterate_gauges(&self, callback: &mut dyn FnMut(&str, u64) -> bool);
 
   /// Watch a runtime key. The extension then receives [`BootstrapExtension::on_runtime_update`]

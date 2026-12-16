@@ -44,6 +44,18 @@ absl::string_view serializeMetricName(const Envoy::Stats::Metric& metric,
   return absl::string_view(buffer.data(), required);
 }
 
+// A module may iterate on any thread. Off the main thread, hands `snapshot` to the main thread to
+// destroy: it may hold the last references to stats whose scopes were removed during the
+// iteration, and stats are released on the main thread.
+template <class StatSharedPtr>
+void releaseSnapshotOnMainThread(const DynamicModuleBootstrapExtension& extension,
+                                 std::vector<StatSharedPtr>&& snapshot) {
+  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
+    extension.getExtensionConfig().main_thread_dispatcher_.post(
+        [snapshot = std::move(snapshot)]() mutable { snapshot.clear(); });
+  }
+}
+
 } // namespace
 
 extern "C" {
@@ -204,7 +216,7 @@ void envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
   // from the callback would otherwise re-enter the non-recursive allocator lock and deadlock. The
   // snapshot holds a reference to each counter so it stays alive during iteration, and a local name
   // buffer keeps a nested iteration from clobbering it.
-  const std::vector<Envoy::Stats::CounterSharedPtr> counters = stats_store.counters();
+  std::vector<Envoy::Stats::CounterSharedPtr> counters = stats_store.counters();
   std::vector<char> name_buffer;
   for (const auto& counter : counters) {
     absl::string_view name = serializeMetricName(*counter, name_buffer);
@@ -214,6 +226,7 @@ void envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
       break;
     }
   }
+  releaseSnapshotOnMainThread(*extension, std::move(counters));
 }
 
 void envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
@@ -226,7 +239,7 @@ void envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
   // from the callback would otherwise re-enter the non-recursive allocator lock and deadlock. The
   // snapshot holds a reference to each gauge so it stays alive during iteration, and a local name
   // buffer keeps a nested iteration from clobbering it.
-  const std::vector<Envoy::Stats::GaugeSharedPtr> gauges = stats_store.gauges();
+  std::vector<Envoy::Stats::GaugeSharedPtr> gauges = stats_store.gauges();
   std::vector<char> name_buffer;
   for (const auto& gauge : gauges) {
     absl::string_view name = serializeMetricName(*gauge, name_buffer);
@@ -236,6 +249,7 @@ void envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
       break;
     }
   }
+  releaseSnapshotOnMainThread(*extension, std::move(gauges));
 }
 
 void envoy_dynamic_module_callback_bootstrap_extension_get_active_resource_names(

@@ -1045,6 +1045,57 @@ TEST_F(BootstrapAbiImplTest, IterateGauges) {
   EXPECT_EQ(data.count, 2);
 }
 
+// A module may iterate on any thread. Off the main thread, each snapshot is handed to the main
+// thread to destroy, since it may hold the last references to stats whose scopes were removed
+// during the iteration, and stats are released on the main thread.
+TEST_F(BootstrapAbiImplTest, IterateOffMainThreadReleasesSnapshotsOnMainThread) {
+  Stats::Counter& counter = context_.store_.counterFromString("counter.one");
+  Stats::Gauge& gauge =
+      context_.store_.gaugeFromString("gauge.one", Stats::Gauge::ImportMode::Accumulate);
+
+  auto dynamic_module =
+      Extensions::DynamicModules::newDynamicModule(testDataDir() + "/libbootstrap_no_op.so", false);
+  ASSERT_OK(dynamic_module);
+  auto config = newDynamicModuleBootstrapExtensionConfig("test", "config", DefaultMetricsNamespace,
+                                                         std::move(dynamic_module.value()),
+                                                         dispatcher_, context_, context_.store_);
+  ASSERT_OK(config);
+  auto extension = std::make_unique<DynamicModuleBootstrapExtension>(config.value());
+  extension->initializeInModuleExtension();
+
+  const uint32_t counter_refs = counter.use_count();
+  const uint32_t gauge_refs = gauge.use_count();
+  std::vector<Event::PostCb> releases;
+  EXPECT_CALL(dispatcher_, post(_)).Times(2).WillRepeatedly([&](Event::PostCb cb) {
+    releases.push_back(std::move(cb));
+  });
+  auto count = [](envoy_dynamic_module_type_envoy_buffer, uint64_t,
+                  void* user_data) -> envoy_dynamic_module_type_stats_iteration_action {
+    ++*static_cast<int*>(user_data);
+    return envoy_dynamic_module_type_stats_iteration_action_Continue;
+  };
+  int counters_seen = 0;
+  int gauges_seen = 0;
+  std::thread thread([&]() {
+    envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
+        static_cast<void*>(extension.get()), count, &counters_seen);
+    envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
+        static_cast<void*>(extension.get()), count, &gauges_seen);
+  });
+  thread.join();
+  EXPECT_EQ(1, counters_seen);
+  EXPECT_EQ(1, gauges_seen);
+
+  // The posted callbacks own the snapshots until the main thread runs them.
+  EXPECT_EQ(counter_refs + 1, counter.use_count());
+  EXPECT_EQ(gauge_refs + 1, gauge.use_count());
+  for (Event::PostCb& release : releases) {
+    release();
+  }
+  EXPECT_EQ(counter_refs, counter.use_count());
+  EXPECT_EQ(gauge_refs, gauge.use_count());
+}
+
 // iterate_counters honors a Stop return by ending iteration immediately.
 TEST_F(BootstrapAbiImplTest, IterateCountersHonorsStop) {
   context_.store_.counterFromString("counter.one").add(1);
@@ -3445,28 +3496,6 @@ TEST_F(BootstrapAbiImplTest, MainThreadCallbacksOffMainThreadFailClosed) {
              envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_removal_result_NotAllowed,
              envoy_dynamic_module_callback_bootstrap_extension_filter_chain_config_writer_remove(
                  nullptr, {"chain", 5}));
-       }},
-      {"envoy_dynamic_module_callback_bootstrap_extension_iterate_counters",
-       [] {
-         envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
-             nullptr,
-             [](envoy_dynamic_module_type_envoy_buffer, uint64_t,
-                void*) -> envoy_dynamic_module_type_stats_iteration_action {
-               ADD_FAILURE() << "iterated off the main thread";
-               return envoy_dynamic_module_type_stats_iteration_action_Stop;
-             },
-             nullptr);
-       }},
-      {"envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges",
-       [] {
-         envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
-             nullptr,
-             [](envoy_dynamic_module_type_envoy_buffer, uint64_t,
-                void*) -> envoy_dynamic_module_type_stats_iteration_action {
-               ADD_FAILURE() << "iterated off the main thread";
-               return envoy_dynamic_module_type_stats_iteration_action_Stop;
-             },
-             nullptr);
        }},
   };
   for (const auto& [callback_name, call] : calls) {

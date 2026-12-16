@@ -4025,6 +4025,20 @@ protected:
     thread->join();
   }
 
+  // Releases on another thread the last reference to `stat`, which no evictable scope held. Debug
+  // builds that can identify the main thread assert on that release, so there it runs in a death
+  // test and `stat` stays alive here.
+  // @return whether the release ran in this process.
+  template <class StatSharedPtr> bool releaseRegularStatOnAnotherThread(StatSharedPtr& stat) {
+#if !defined(NDEBUG) && TEST_THREAD_SUPPORTED
+    EXPECT_DEATH(releaseOnAnotherThread(stat), "isMainThread");
+    return false;
+#else
+    releaseOnAnotherThread(stat);
+    return true;
+#endif
+  }
+
   void runMainThread() { main_thread_dispatcher_->run(Event::Dispatcher::RunType::NonBlock); }
 
   const std::thread::id main_thread_id_{std::this_thread::get_id()};
@@ -4082,17 +4096,12 @@ TEST_F(StatsThreadLocalStoreDeferredDeletionTest, RegularCounterReleasedOnAnothe
   runMainThread();
   EXPECT_EQ(std::thread::id(), counter_destroyed_on_);
 
-#if TEST_THREAD_SUPPORTED
-  EXPECT_DEBUG_DEATH(releaseOnAnotherThread(counter), "isMainThread");
-#else
-  releaseOnAnotherThread(counter);
-#endif
-#ifdef NDEBUG
-  EXPECT_EQ(std::thread::id(), counter_destroyed_on_);
-  EXPECT_TRUE(alloc_.hasDeferredDeletionsForTest());
-  runMainThread();
-  EXPECT_EQ(main_thread_id_, counter_destroyed_on_);
-#endif
+  if (releaseRegularStatOnAnotherThread(counter)) {
+    EXPECT_EQ(std::thread::id(), counter_destroyed_on_);
+    EXPECT_TRUE(alloc_.hasDeferredDeletionsForTest());
+    runMainThread();
+    EXPECT_EQ(main_thread_id_, counter_destroyed_on_);
+  }
 }
 
 // Likewise for a histogram.
@@ -4103,12 +4112,11 @@ TEST_F(StatsThreadLocalStoreDeferredDeletionTest, RegularHistogramReleasedOnAnot
   scope.reset();
   runMainThread();
 
-  EXPECT_DEBUG_DEATH(releaseOnAnotherThread(histogram), "isMainThread");
-#ifdef NDEBUG
-  EXPECT_TRUE(alloc_.hasDeferredDeletionsForTest());
-  runMainThread();
-  EXPECT_FALSE(alloc_.hasDeferredDeletionsForTest());
-#endif
+  if (releaseRegularStatOnAnotherThread(histogram)) {
+    EXPECT_TRUE(alloc_.hasDeferredDeletionsForTest());
+    runMainThread();
+    EXPECT_FALSE(alloc_.hasDeferredDeletionsForTest());
+  }
 }
 
 // A stat released on the main thread is deleted right away, even if it is evictable.
