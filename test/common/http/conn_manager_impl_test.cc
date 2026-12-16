@@ -5858,10 +5858,10 @@ TEST_F(HttpConnectionManagerImplTest, RouteResolutionStatsDisabledByDefault) {
   EXPECT_FALSE(fake_stats_.findHistogramByString("downstream_rq_route_resolutions").has_value());
 }
 
-// Verify probeRoute evaluates alternate headers against the snapped route config without mutating
+// Verify findRoute evaluates alternate headers against the snapped route config without mutating
 // the cached route, stream info, or route resolution count, forwards stream_id_ and streamInfo(),
 // and returns nullptr once route cache is blocked.
-TEST_F(HttpConnectionManagerImplTest, ProbeRouteDoesNotMutateCachedRoute) {
+TEST_F(HttpConnectionManagerImplTest, FindRouteDoesNotMutateCachedRoute) {
   setup();
   setupFilterChain(1, 0);
 
@@ -5900,9 +5900,9 @@ TEST_F(HttpConnectionManagerImplTest, ProbeRouteDoesNotMutateCachedRoute) {
                                              {":path", "/v1/alt"},
                                              {":method", "POST"},
                                              {"x-forwarded-proto", "https"}};
-        Router::RouteConstSharedPtr probed =
-            decoder_filters_[0]->callbacks_->downstreamCallbacks()->probeRoute(alt_headers);
-        EXPECT_EQ(probed_route, probed);
+        Router::RouteConstSharedPtr found =
+            decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(alt_headers);
+        EXPECT_EQ(probed_route, found);
 
         TestRequestHeaderMapImpl missing_headers{{":authority", "missing.example.com"},
                                                  {":path", "/v1/missing"},
@@ -5910,7 +5910,7 @@ TEST_F(HttpConnectionManagerImplTest, ProbeRouteDoesNotMutateCachedRoute) {
                                                  {"x-forwarded-proto", "https"}};
         EXPECT_EQ(
             nullptr,
-            decoder_filters_[0]->callbacks_->downstreamCallbacks()->probeRoute(missing_headers));
+            decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(missing_headers));
 
         // Cached route, stream info, and route resolution count remain untouched.
         EXPECT_EQ(original_route.get(), decoder_filters_[0]->callbacks_->route().ptr());
@@ -5923,21 +5923,21 @@ TEST_F(HttpConnectionManagerImplTest, ProbeRouteDoesNotMutateCachedRoute) {
   startRequest(true);
   decoder_filters_[0]->callbacks_->encodeHeaders(
       ResponseHeaderMapPtr{new TestResponseHeaderMapImpl{{":status", "200"}}}, false, "details");
-  // Once response headers are sent, route cache is blocked and probeRoute returns nullptr.
+  // Once response headers are sent, route cache is blocked and findRoute returns nullptr.
   TestRequestHeaderMapImpl post_response_headers{{":authority", "alt.example.com"},
                                                  {":path", "/v1/alt"},
                                                  {":method", "POST"},
                                                  {"x-forwarded-proto", "https"}};
   EXPECT_EQ(
       nullptr,
-      decoder_filters_[0]->callbacks_->downstreamCallbacks()->probeRoute(post_response_headers));
+      decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(post_response_headers));
   doRemoteClose();
 }
 
-// Verify probeRoute resolves SRDS scopes against the probed headers, returns nullptr when the
+// Verify findRoute resolves SRDS scopes against the given headers, returns nullptr when the
 // scope has no RouteConfig, observes main-thread SRDS updates when enabled, and never mutates the
 // stream's cached route.
-TEST_F(HttpConnectionManagerImplTest, ProbeRouteWithScopedRoutes) {
+TEST_F(HttpConnectionManagerImplTest, FindRouteWithScopedRoutes) {
   setup(SetupOpts().setUseSrds(true));
   setupFilterChain(1, 0);
 
@@ -6006,38 +6006,38 @@ TEST_F(HttpConnectionManagerImplTest, ProbeRouteWithScopedRoutes) {
       .WillOnce([&](RequestHeaderMap&, bool) -> FilterHeadersStatus {
         EXPECT_EQ(route1.get(), decoder_filters_[0]->callbacks_->route().ptr());
 
-        // Probing an alternate scope resolves against route_config2.
+        // Finding a route in an alternate scope resolves against route_config2.
         TestRequestHeaderMapImpl bar_headers{{":authority", "host"},
                                              {":method", "GET"},
                                              {"scope_key", "bar"},
                                              {"x-forwarded-proto", "https"},
                                              {":path", "/bar"}};
         EXPECT_EQ(route2,
-                  decoder_filters_[0]->callbacks_->downstreamCallbacks()->probeRoute(bar_headers));
+                  decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(bar_headers));
 
-        // Probing an unmatched scope returns nullptr without crashing.
+        // Finding a route in an unmatched scope returns nullptr without crashing.
         TestRequestHeaderMapImpl missing_scope_headers{{":authority", "host"},
                                                        {":method", "GET"},
                                                        {"scope_key", "unknown"},
                                                        {"x-forwarded-proto", "https"},
                                                        {":path", "/unknown"}};
-        EXPECT_EQ(nullptr, decoder_filters_[0]->callbacks_->downstreamCallbacks()->probeRoute(
+        EXPECT_EQ(nullptr, decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(
                                missing_scope_headers));
 
-        // Updating the provider's ScopedConfig leaves probeRoute on the snapped config while
+        // Updating the provider's ScopedConfig leaves findRoute on the snapped config while
         // envoy.reloadable_features.srds_update_on_main_thread is disabled (default).
         ON_CALL(scoped_route_config_provider_, getConfig())
             .WillByDefault(Return(updated_scoped_config));
         EXPECT_EQ(route2,
-                  decoder_filters_[0]->callbacks_->downstreamCallbacks()->probeRoute(bar_headers));
+                  decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(bar_headers));
 
-        // With envoy.reloadable_features.srds_update_on_main_thread enabled, probeRoute observes
+        // With envoy.reloadable_features.srds_update_on_main_thread enabled, findRoute observes
         // the updated ScopedConfig without mutating the stream's cached route.
         TestScopedRuntime scoped_runtime;
         scoped_runtime.mergeValues(
             {{"envoy.reloadable_features.srds_update_on_main_thread", "true"}});
         EXPECT_EQ(route_updated,
-                  decoder_filters_[0]->callbacks_->downstreamCallbacks()->probeRoute(bar_headers));
+                  decoder_filters_[0]->callbacks_->downstreamCallbacks()->findRoute(bar_headers));
 
         EXPECT_EQ(route1.get(), decoder_filters_[0]->callbacks_->route().ptr());
         EXPECT_EQ(route1.get(), decoder_filters_[0]->callbacks_->streamInfo().route().ptr());

@@ -423,7 +423,7 @@ public:
    * cache is blocked (after response headers are encoded), no route configuration is available, or
    * no route matches.
    */
-  virtual Router::RouteConstSharedPtr probeRoute(const RequestHeaderMap&) const { return nullptr; }
+  virtual Router::RouteConstSharedPtr findRoute(const RequestHeaderMap&) const { return nullptr; }
 
   /**
    * Clears the route cache for the current request. This must be called when a filter has modified

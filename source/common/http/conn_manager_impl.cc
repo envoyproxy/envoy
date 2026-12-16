@@ -2597,7 +2597,7 @@ ConnectionManagerImpl::ActiveStream::routeSharedPtr(const Router::RouteCallback&
 }
 
 Router::RouteConstSharedPtr
-ConnectionManagerImpl::ActiveStream::probeRoute(const RequestHeaderMap& headers) const {
+ConnectionManagerImpl::ActiveStream::findRoute(const RequestHeaderMap& headers) const {
   if (route_cache_blocked_) {
     return nullptr;
   }
