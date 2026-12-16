@@ -75,10 +75,10 @@ constexpr absl::string_view ConnectionTerminationCountedFilterStateName =
 class ConnectionTerminationCounted : public StreamInfo::FilterState::Object {};
 
 // Returns true if outlier detection has already counted the termination of the upstream connection
-// the request ran on, and marks that connection as counted otherwise. Every upstream that raises
-// ConnectionTermination hands onPoolReady the stream info of its upstream connection, so every
-// stream on that connection shares its filter state, and of the streams that one close resets only
-// the first counts. This relies on ConnectionTermination being raised only when the connection
+// the request ran on, and marks that connection as counted otherwise. Every in-tree upstream that
+// raises ConnectionTermination hands onPoolReady the stream info of its upstream connection, so
+// every stream on that connection shares its filter state, and of the streams that one close resets
+// only the first counts. This relies on ConnectionTermination being raised only when the connection
 // closes, since a marked connection counts no later termination, so an upstream filter that resets
 // one stream of an open connection with ConnectionTermination leaves that connection's later close
 // uncounted. No in-tree upstream filter resets with that reason. On HTTP/3 the per-stream mapping

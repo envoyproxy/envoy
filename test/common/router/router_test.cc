@@ -2017,6 +2017,20 @@ TEST_F(RouterConnectionResetTest, ProtocolErrorCountsEveryStream) {
                       "upstream_reset_before_response_started{protocol_error}");
 }
 
+// Only a connection termination marks the connection or skips a report, so a stream reset for
+// another reason counts whether it comes before or after the counted termination.
+TEST_F(RouterConnectionResetTest, OtherResetReasonsCountAroundConnectionTermination) {
+  countConnectionTerminationOnce();
+  expectOutlierResults(3, 3);
+  newUpstreamConnection();
+  sendAndResetRequest(Http::StreamResetReason::ProtocolError, Http::Code::BadGateway,
+                      "upstream_reset_before_response_started{protocol_error}");
+  sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
+                      Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
+  sendAndResetRequest(Http::StreamResetReason::ProtocolError, Http::Code::BadGateway,
+                      "upstream_reset_before_response_started{protocol_error}");
+}
+
 TEST_F(RouterTest, UpstreamTimeoutAllStatsEmission) {
   NiceMock<Http::MockRequestEncoder> encoder;
   Http::ResponseDecoder* response_decoder = nullptr;
