@@ -1319,11 +1319,11 @@ void Filter::onDownstreamEvent(Network::ConnectionEvent event) {
     downstream_closed_ = true;
     if (downstream_reset_draining_) {
       downstream_reset_draining_ = false;
-      config_->stats().downstream_cx_reset_drain_active_.dec();
       if (read_callbacks_->connection().localCloseReason() ==
           StreamInfo::LocalCloseReasons::get().ResetDrainTimeout) {
         config_->stats().downstream_cx_reset_drain_timeout_.inc();
       }
+      config_->stats().downstream_cx_reset_drain_active_.dec();
     }
     // Record the downstream connection end time point for COMMON_DURATION access logging.
     getStreamInfo().downstreamTiming().onDownstreamConnectionEnd(

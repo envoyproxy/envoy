@@ -800,6 +800,8 @@ TEST_P(TcpProxyResetDrainIntegrationTest, FlushesBufferedResponseBeforeReset) {
   expectDownstreamReset();
   EXPECT_EQ(tcp_client_->data(), response_);
   test_server_->waitForGauge("tcp.tcpproxy_stats.downstream_cx_reset_drain_active", Eq(0));
+  EXPECT_EQ(0,
+            test_server_->counter("tcp.tcpproxy_stats.downstream_cx_reset_drain_timeout")->value());
 }
 
 TEST_P(TcpProxyResetDrainIntegrationTest, ResetsWhenDrainTimesOut) {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <memory>
 
@@ -20,6 +21,7 @@
 #include "source/common/common/scope_tracker.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/network/connection_socket_impl.h"
+#include "source/common/network/io_socket_error_impl.h"
 #include "source/common/network/raw_buffer_socket.h"
 #include "source/common/network/socket_option_factory.h"
 #include "source/common/network/socket_option_impl.h"
@@ -347,7 +349,14 @@ void ConnectionImpl::checkResetDrain() {
     socklen_t error_size = sizeof(error);
     if (socket_->getSocketOption(SOL_SOCKET, SO_ERROR, &error, &error_size).return_value_ == 0 &&
         error != 0) {
-      if (error == SOCKET_ERROR_CONNRESET) {
+#ifdef __linux__
+      // Linux reports a reset in CLOSE_WAIT as EPIPE.
+      if (error == EPIPE) {
+        error = SOCKET_ERROR_CONNRESET;
+      }
+#endif
+      if (error != SOCKET_ERROR_AGAIN && IoSocketError::create(error)->getErrorCode() ==
+                                             Api::IoError::IoErrorCode::ConnectionReset) {
         setDetectedCloseType(StreamInfo::DetectedCloseType::RemoteReset);
       }
       closeSocket(ConnectionEvent::RemoteClose);

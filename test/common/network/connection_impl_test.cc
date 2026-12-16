@@ -1,3 +1,4 @@
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -3672,7 +3673,11 @@ TEST_F(ConnectionResetDrainTest, DetectsResetWhilePollingAfterDownstreamFin) {
       .WillOnce(Return(IoResult{PostIoAction::KeepOpen, 0, true}));
   EXPECT_CALL(*handle_, enableFileEvents(0));
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Read));
+#ifdef __linux__
+  expectSocketError(EPIPE);
+#else
   expectSocketError(SOCKET_ERROR_CONNRESET);
+#endif
   EXPECT_CALL(*deadline, disableTimer());
   EXPECT_CALL(*poll, disableTimer());
   expectReset(ConnectionEvent::RemoteClose);
