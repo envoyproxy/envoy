@@ -278,6 +278,15 @@ func (f *filter) decodeHeaders(header api.RequestHeaderMap, endStream bool) api.
 	if f.panic == "decode-header" {
 		badcode()
 	}
+	if f.panic == "not-in-go" {
+		// Set a header after DecodeHeaders returned: Envoy answers CAPINotInGo, so the shim
+		// records the panic and reports it on the next call into Go.
+		go func() {
+			defer f.callbacks.DecoderFilterCallbacks().RecoverPanic()
+			time.Sleep(50 * time.Millisecond)
+			header.Set("x-not-in-go", "1")
+		}()
+	}
 
 	if f.newPath != "" {
 		header.SetPath(f.newPath)
