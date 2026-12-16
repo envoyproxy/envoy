@@ -415,39 +415,44 @@ absl::Status Utility::validateTerminalFilters(const std::string& name,
 
 absl::Status Utility::validateInitialResources(
     const Protobuf::RepeatedPtrField<std::string>& initial_resources) {
-  absl::flat_hash_set<absl::string_view> seen;
-  // Configured '<prefix>/*' collections.
-  std::vector<absl::string_view> collections;
+  if (isWildcardInitialResources(initial_resources)) {
+    return absl::OkStatus();
+  }
+
+  // Collection namespaces (including the trailing '/') for configured '<prefix>/*' entries.
+  absl::flat_hash_set<absl::string_view> collections;
+  // Ordinary resource names.
+  absl::flat_hash_set<absl::string_view> names;
   for (const std::string& name : initial_resources) {
     if (name.empty()) {
       return absl::InvalidArgumentError("initial_resources must not contain empty entries.");
     }
-    if (!seen.insert(name).second) {
-      return absl::InvalidArgumentError(
-          fmt::format("initial_resources contains duplicate entry '{}'.", name));
-    }
     if (name == Wildcard) {
-      if (initial_resources.size() != 1) {
-        return absl::InvalidArgumentError("'*' must be the only entry in initial_resources.");
-      }
-      continue;
+      return absl::InvalidArgumentError("'*' must be the only entry in initial_resources.");
     }
     if (absl::EndsWith(name, "/*")) {
       if (name.size() == 2) {
         return absl::InvalidArgumentError(
             "initial_resources entry '/*' must have a non-empty prefix.");
       }
-      collections.push_back(name);
+      if (!collections.insert(absl::string_view(name).substr(0, name.size() - 1)).second) {
+        return absl::InvalidArgumentError(
+            fmt::format("initial_resources contains duplicate entry '{}'.", name));
+      }
+    } else if (!names.insert(name).second) {
+      return absl::InvalidArgumentError(
+          fmt::format("initial_resources contains duplicate entry '{}'.", name));
     }
   }
 
-  for (const absl::string_view collection : collections) {
-    // The collection namespace including the trailing '/'.
-    const absl::string_view collection_namespace = collection.substr(0, collection.size() - 1);
-    for (const std::string& name : initial_resources) {
-      if (name != collection && absl::StartsWith(name, collection_namespace)) {
-        return absl::InvalidArgumentError(fmt::format(
-            "initial_resources entry '{}' overlaps with collection '{}'.", name, collection));
+  for (const absl::string_view name : names) {
+    const size_t pos = name.rfind('/');
+    if (pos != absl::string_view::npos) {
+      const absl::string_view collection_namespace = name.substr(0, pos + 1);
+      if (collections.contains(collection_namespace)) {
+        return absl::InvalidArgumentError(
+            fmt::format("initial_resources entry '{}' overlaps with collection '{}*'.", name,
+                        collection_namespace));
       }
     }
   }
@@ -456,8 +461,7 @@ absl::Status Utility::validateInitialResources(
 
 bool Utility::isWildcardInitialResources(
     const Protobuf::RepeatedPtrField<std::string>& initial_resources) {
-  return initial_resources.empty() ||
-         (initial_resources.size() == 1 && initial_resources[0] == Wildcard);
+  return initial_resources.size() == 1 && initial_resources[0] == Wildcard;
 }
 
 } // namespace Config

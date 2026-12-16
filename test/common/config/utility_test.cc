@@ -1092,6 +1092,9 @@ TEST(UtilityTest, ValidateInitialResourcesAcceptsValidLists) {
   EXPECT_OK(Utility::validateInitialResources(initialResources({"*"})));
   EXPECT_OK(Utility::validateInitialResources(initialResources({"foo/*"})));
   EXPECT_OK(Utility::validateInitialResources(initialResources({"foo/*", "bar/*"})));
+  EXPECT_OK(Utility::validateInitialResources(initialResources({"foo/*", "foox/*"})));
+  EXPECT_OK(Utility::validateInitialResources(initialResources({"foo/*", "foo/sub/*"})));
+  EXPECT_OK(Utility::validateInitialResources(initialResources({"foo/*", "foo/sub/bar"})));
   EXPECT_OK(Utility::validateInitialResources(initialResources({"foo/*", "bar", "foobar/baz"})));
 }
 
@@ -1129,14 +1132,10 @@ TEST(UtilityTest, ValidateInitialResourcesRejectsResourceOverlappingCollection) 
   EXPECT_THAT(Utility::validateInitialResources(initialResources({"foo/bar", "foo/*"})),
               HasStatusMessage("initial_resources entry 'foo/bar' overlaps with collection "
                                "'foo/*'."));
-  // Nested collections overlap too.
-  EXPECT_THAT(Utility::validateInitialResources(initialResources({"foo/*", "foo/bar/*"})),
-              HasStatusMessage("initial_resources entry 'foo/bar/*' overlaps with collection "
-                               "'foo/*'."));
 }
 
 TEST(UtilityTest, IsWildcardInitialResources) {
-  EXPECT_TRUE(Utility::isWildcardInitialResources(initialResources({})));
+  EXPECT_FALSE(Utility::isWildcardInitialResources(initialResources({})));
   EXPECT_TRUE(Utility::isWildcardInitialResources(initialResources({"*"})));
   EXPECT_FALSE(Utility::isWildcardInitialResources(initialResources({"foo"})));
   EXPECT_FALSE(Utility::isWildcardInitialResources(initialResources({"foo", "bar"})));

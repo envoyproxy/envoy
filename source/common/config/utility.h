@@ -447,15 +447,14 @@ public:
 
   // Validates a list of initial resource names for an xDS subscription. Each entry must be a
   // non-empty plain resource name, a non-empty '<prefix>/*' glob collection, or the wildcard '*'.
-  // Entries must be unique, '*' must be the only entry if present, and no entry may fall under the
-  // namespace of a configured '<prefix>/*' collection.
+  // Entries must be unique, '*' must be the only entry if present, and no ordinary resource name
+  // may overlap with a configured '<prefix>/*' collection.
   static absl::Status
   validateInitialResources(const Protobuf::RepeatedPtrField<std::string>& initial_resources);
 
   /**
    * @param initial_resources the initial resource names of an xDS subscription.
-   * @return true if the list is empty or consists solely of the wildcard ``*``, i.e. the
-   *         subscription uses wildcard semantics.
+   * @return true if the list consists solely of the wildcard ``*``.
    */
   static bool
   isWildcardInitialResources(const Protobuf::RepeatedPtrField<std::string>& initial_resources);
