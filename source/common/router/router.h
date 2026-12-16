@@ -642,6 +642,7 @@ private:
                               std::optional<uint64_t> code);
   void completeRetry();
   void clearRouterAutoSniAndSan();
+  void setRetryRequestHeaders(TimeoutRetry is_timeout_retry);
   void updateUpstreamTransportSocketOptions(const Http::RequestHeaderMap& headers);
   void doRetry(bool can_send_early_data, bool can_use_http3, TimeoutRetry is_timeout_retry);
   void continueDoRetry(bool can_send_early_data, bool can_use_http3, TimeoutRetry is_timeout_retry,
@@ -692,6 +693,10 @@ private:
   // response forwarded downstream
   UpstreamRequest* final_upstream_request_ = nullptr;
   Http::RequestHeaderMap* downstream_headers_{};
+  // Snapshot of request headers taken before setting x-envoy-attempt-count and running
+  // finalizeRequestHeaders() on Attempt 1 when restoreRequestHeadersOnRetry() is enabled and
+  // hedging is disabled. Released eagerly if retries are disabled or once retries complete.
+  Http::RequestHeaderMapPtr pre_modification_headers_;
   Http::RequestTrailerMap* downstream_trailers_{};
   MonotonicTime downstream_request_complete_time_;
   MetadataMatchCriteriaConstPtr metadata_match_;

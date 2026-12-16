@@ -375,6 +375,12 @@ public:
   virtual bool refreshClusterOnRetry() const PURE;
 
   /**
+   * @return whether request headers should be snapshotted prior to route header finalization on
+   *         the initial attempt and restored prior to each non-hedged retry attempt.
+   */
+  virtual bool restoreRequestHeadersOnRetry() const { return false; }
+
+  /**
    * Creates the RetryState to be used for a request with this retry policy.
    * @param request_headers the request headers.
    * @param cluster the upstream cluster info.

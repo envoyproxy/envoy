@@ -676,6 +676,19 @@ Http::FilterHeadersStatus Filter::decodeHeaders(Http::RequestHeaderMap& headers,
                                          grpc_request_, hedging_params_.hedge_on_per_try_timeout_,
                                          config_->respect_expected_rq_timeout_);
 
+  // Snapshot pre-modification request headers before setting x-envoy-attempt-count and running
+  // route_entry_->finalizeRequestHeaders(), so retries can restore clean headers and re-run
+  // finalization for the target attempt. Note that this snapshot is taken after finalTimeout(), so
+  // onRetryAttempt() and refreshRouteCluster() briefly see Attempt 1's timeout headers until
+  // setRetryRequestHeaders() refreshes them before finalizeRequestHeaders(). Excluded when
+  // hedge_on_per_try_timeout_ is enabled because earlier hedged attempts remain in flight sharing
+  // *downstream_headers_ (e.g., UpstreamCodecFilter::latched_headers_).
+  const auto* effective_retry_policy = getEffectiveRetryPolicy();
+  if (effective_retry_policy != nullptr && effective_retry_policy->restoreRequestHeadersOnRetry() &&
+      !hedging_params_.hedge_on_per_try_timeout_) {
+    pre_modification_headers_ = Http::createHeaderMap<Http::RequestHeaderMapImpl>(headers);
+  }
+
   // Set x-envoy-attempt-count before finalizeRequestHeaders so it can be referenced.
   include_attempt_count_in_request_ = route_entry_->includeAttemptCountInRequest();
   if (include_attempt_count_in_request_) {
@@ -838,6 +851,10 @@ bool Filter::continueDecodeHeaders(Http::RequestHeaderMap& headers, bool end_str
     cross_cluster_retry_ = effective_retry_policy->refreshClusterOnRetry() &&
                            !hedging_params_.hedge_on_per_try_timeout_ &&
                            callbacks_->downstreamCallbacks().has_value();
+  }
+  if (pre_modification_headers_ != nullptr &&
+      (retry_state_ == nullptr || !retry_state_->enabled())) {
+    pre_modification_headers_.reset();
   }
 
   absl::InlinedVector<std::reference_wrapper<const ShadowPolicy>, 2> active_shadow_policies;
@@ -2080,17 +2097,19 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
   // Check if this upstream request was already retried, for instance after
   // hitting a per try timeout. Don't retry it if we already have.
   if (!retry_complete_ && retry_state_) {
+    const Http::RequestHeaderMap& request_headers_for_retry_check =
+        pre_modification_headers_ != nullptr ? *pre_modification_headers_ : *downstream_headers_;
     if (upstream_request.retried()) {
       // We already retried this request (presumably for a per try timeout) so
       // we definitely won't retry it again. Check if we would have retried it
       // if we could.
       bool retry_as_early_data; // Not going to be used as we are not retrying.
-      could_not_retry = retry_state_->wouldRetryFromHeaders(*headers, *downstream_headers_,
-                                                            retry_as_early_data) !=
+      could_not_retry = retry_state_->wouldRetryFromHeaders(
+                            *headers, request_headers_for_retry_check, retry_as_early_data) !=
                         RetryState::RetryDecision::NoRetry;
     } else {
       const RetryStatus retry_status = retry_state_->shouldRetryHeaders(
-          *headers, *downstream_headers_,
+          *headers, request_headers_for_retry_check,
           [this, can_use_http3 = upstream_request.upstreamStreamOptions().can_use_http3_,
            had_early_data = upstream_request.upstreamStreamOptions().can_send_early_data_](
               bool disable_early_data) -> void {
@@ -2564,6 +2583,7 @@ void Filter::runRetryOptionsPredicates(UpstreamRequest& retriable_request) {
 void Filter::completeRetry() {
   if (!retry_complete_) {
     retry_complete_ = true;
+    pre_modification_headers_.reset();
     if (retry_state_ != nullptr) {
       retry_state_->onRetryComplete(callbacks_->streamInfo());
     }
@@ -2667,6 +2687,13 @@ void Filter::doRetry(bool can_send_early_data, bool can_use_http3, TimeoutRetry 
     clearRouterAutoSniAndSan();
   }
 
+  if (pre_modification_headers_ != nullptr) {
+    // Restore pre-modification headers in place to preserve StreamInfo::request_headers_ pointer
+    // identity.
+    downstream_headers_->clear();
+    Http::RequestHeaderMapImpl::copyFrom(*downstream_headers_, *pre_modification_headers_);
+  }
+
   if (retry_state_) {
     retry_state_->onRetryAttempt(*downstream_headers_, callbacks_->streamInfo());
   }
@@ -2695,6 +2722,26 @@ void Filter::doRetry(bool can_send_early_data, bool can_use_http3, TimeoutRetry 
                      cluster_info->name());
     expired_clusters_.emplace_back(std::move(cluster_));
     cluster_ = std::move(cluster_info);
+  }
+
+  if (pre_modification_headers_ != nullptr) {
+    // Stamp per-attempt router headers before finalizeRequestHeaders() so formatters referencing
+    // them see Attempt N's fresh values and request_headers_to_remove stays symmetric with
+    // Attempt 1.
+    setRetryRequestHeaders(is_timeout_retry);
+
+    const Formatter::Context formatter_context(downstream_headers_, {}, {}, {}, {},
+                                               &callbacks_->activeSpan());
+    route_entry_->finalizeRequestHeaders(*downstream_headers_, formatter_context,
+                                         callbacks_->streamInfo(),
+                                         !config_->suppress_envoy_headers_);
+
+    // Strip internal control headers consumed during initial decodeHeaders()/RetryState setup so
+    // neither restored client headers nor headers re-added by request_headers_to_add leak
+    // upstream.
+    downstream_headers_->removeEnvoyUpstreamStreamDurationMs();
+    downstream_headers_->removeEnvoyUpstreamRequestTimeoutAltResponse();
+    RetryStateImpl::stripRetryHeaders(*downstream_headers_);
   }
 
   if (refresh_transport_and_lb_on_retry_) {
@@ -2746,21 +2793,7 @@ void Filter::doRetry(bool can_send_early_data, bool can_use_http3, TimeoutRetry 
   });
 }
 
-void Filter::continueDoRetry(bool can_send_early_data, bool can_use_http3,
-                             TimeoutRetry is_timeout_retry, GenericConnPoolPtr generic_conn_pool) {
-  ASSERT(generic_conn_pool != nullptr);
-  if (refresh_transport_and_lb_on_retry_) {
-    FilterUtility::setUpstreamScheme(
-        *downstream_headers_,
-        callbacks_->streamInfo().downstreamAddressProvider().sslConnection() != nullptr,
-        generic_conn_pool->host()->transportSocketFactory().sslCtx() != nullptr,
-        callbacks_->streamInfo().shouldSchemeMatchUpstream());
-  }
-  maybeEnableUpstreamHalfClose(*generic_conn_pool);
-  UpstreamRequestPtr upstream_request = std::make_unique<UpstreamRequest>(
-      *this, std::move(generic_conn_pool), can_send_early_data, can_use_http3,
-      static_cast<bool>(upstream_half_close_enabled_) /*enable_half_close*/);
-
+void Filter::setRetryRequestHeaders(TimeoutRetry is_timeout_retry) {
   if (include_attempt_count_in_request_) {
     downstream_headers_->setEnvoyAttemptCount(attempt_count_);
   }
@@ -2783,6 +2816,30 @@ void Filter::continueDoRetry(bool can_send_early_data, bool can_use_http3,
   FilterUtility::setTimeoutHeaders(elapsed_time.count(), timeout_, *route_entry_,
                                    *downstream_headers_, !config_->suppress_envoy_headers_,
                                    grpc_request_, hedging_params_.hedge_on_per_try_timeout_);
+}
+
+void Filter::continueDoRetry(bool can_send_early_data, bool can_use_http3,
+                             TimeoutRetry is_timeout_retry, GenericConnPoolPtr generic_conn_pool) {
+  ASSERT(generic_conn_pool != nullptr);
+  if (refresh_transport_and_lb_on_retry_ || pre_modification_headers_ != nullptr) {
+    FilterUtility::setUpstreamScheme(
+        *downstream_headers_,
+        callbacks_->streamInfo().downstreamAddressProvider().sslConnection() != nullptr,
+        generic_conn_pool->host()->transportSocketFactory().sslCtx() != nullptr,
+        callbacks_->streamInfo().shouldSchemeMatchUpstream());
+  }
+  // When pre_modification_headers_ is active, per-attempt router headers were already stamped in
+  // doRetry() before finalizeRequestHeaders() (symmetric with Attempt 1, so
+  // request_headers_to_remove can also remove them). Run this block before constructing
+  // UpstreamRequest so UpstreamRequest's span_->injectContext() runs after all header mutations.
+  if (pre_modification_headers_ == nullptr) {
+    setRetryRequestHeaders(is_timeout_retry);
+  }
+
+  maybeEnableUpstreamHalfClose(*generic_conn_pool);
+  UpstreamRequestPtr upstream_request = std::make_unique<UpstreamRequest>(
+      *this, std::move(generic_conn_pool), can_send_early_data, can_use_http3,
+      static_cast<bool>(upstream_half_close_enabled_) /*enable_half_close*/);
 
   UpstreamRequest* upstream_request_tmp = upstream_request.get();
   LinkedList::moveIntoList(std::move(upstream_request), upstream_requests_);

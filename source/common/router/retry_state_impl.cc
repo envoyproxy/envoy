@@ -47,7 +47,13 @@ RetryStateImpl::create(const RetryPolicy& route_policy, Http::RequestHeaderMap& 
                                  priority, true));
   }
 
-  // Consume all retry related headers to avoid them being propagated to the upstream
+  // Consume all retry related headers to avoid them being propagated to the upstream.
+  stripRetryHeaders(request_headers);
+
+  return ret;
+}
+
+void RetryStateImpl::stripRetryHeaders(Http::RequestHeaderMap& request_headers) {
   request_headers.removeEnvoyRetryOn();
   request_headers.removeEnvoyRetryGrpcOn();
   request_headers.removeEnvoyMaxRetries();
@@ -55,8 +61,6 @@ RetryStateImpl::create(const RetryPolicy& route_policy, Http::RequestHeaderMap& 
   request_headers.removeEnvoyRetriableHeaderNames();
   request_headers.removeEnvoyRetriableStatusCodes();
   request_headers.removeEnvoyUpstreamRequestPerTryTimeoutMs();
-
-  return ret;
 }
 
 RetryStateImpl::RetryStateImpl(const RetryPolicy& route_policy,
