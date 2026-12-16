@@ -697,7 +697,7 @@ public:
   MOCK_METHOD(SystemTime, lastUpdated, (), (const));
   MOCK_METHOD(absl::Status, onConfigUpdate, ());
   MOCK_METHOD(ConfigConstSharedPtr, configCast, (), (const));
-  MOCK_METHOD(void, requestVirtualHostsUpdate,
+  MOCK_METHOD(Common::CallbackHandlePtr, requestVirtualHostsUpdate,
               (const std::string&, Event::Dispatcher&,
                std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb,
                std::optional<std::chrono::milliseconds> timeout));

@@ -28,9 +28,8 @@
 namespace Envoy {
 namespace Router {
 
-// Identifies the stream waiting for an on-demand scope update, so that a request that stopped
-// waiting (the stream ended, or gave up after its on-demand timeout) does not stay queued.
-using OnDemandRequester = Config::OnDemandRequestQueue::Requester;
+// The requests waiting for an on-demand route discovery, by the resource they wait for.
+using RouteConfigRequestQueue = Envoy::Config::OnDemandRequestQueue<Http::RouteConfigUpdateResult>;
 
 // Scoped routing configuration utilities.
 namespace ScopedRoutesConfigProviderUtil {
@@ -136,12 +135,15 @@ public:
 
   const ScopedRouteMap& scopedRouteMap() const { return scoped_route_map_; }
 
-  void
+  // The returned handle withdraws the request from the queue when it is destroyed, e.g. because
+  // the stream that asked for it is gone, instead of leaving it queued until the route
+  // configuration arrives, which may be never. Requests for the same scope that are in flight
+  // together share the `timeout` of the first one.
+  Common::CallbackHandlePtr
   onDemandRdsUpdate(std::shared_ptr<Router::ScopeKey> scope_key,
                     Event::Dispatcher& thread_local_dispatcher,
                     Http::RouteConfigUpdatedCallback&& route_config_updated_cb,
                     std::weak_ptr<Envoy::Config::ConfigSubscriptionCommonBase> weak_subscription,
-                    OnDemandRequester requester = std::nullopt,
                     std::optional<std::chrono::milliseconds> timeout = std::nullopt);
 
 private:
@@ -171,13 +173,11 @@ private:
     }
     ConfigConstSharedPtr routeConfig() { return route_provider_->configCast(); }
 
-    // If `requester` is set, the callback is dropped without running once it expires, e.g. because
-    // the stream that asked for it is gone or gave up waiting, instead of staying queued until the
-    // route configuration arrives, which may be never. Callbacks queued while another one is
-    // waiting share its `timeout`, after which they run with a timed out result.
-    void addOnDemandUpdateCallback(Config::OnDemandRequestQueue::Callback callback,
-                                   OnDemandRequester requester = std::nullopt,
-                                   std::optional<std::chrono::milliseconds> timeout = std::nullopt);
+    // Callbacks queued while another one is waiting share its `timeout`, after which they run with
+    // a timed out result. The request is withdrawn when the handle of `registration` is destroyed.
+    void addOnDemandUpdateCallback(RouteConfigRequestQueue::Callback callback,
+                                   RouteConfigRequestQueue::RegistrationSharedPtr registration,
+                                   std::optional<std::chrono::milliseconds> timeout);
 
     // Runs all the callback from worker thread to continue filter chain.
     void runOnDemandUpdateCallback();
@@ -213,7 +213,7 @@ private:
     Common::CallbackHandlePtr rds_update_callback_handle_;
     Common::CallbackHandlePtr rds_removal_callback_handle_;
     // The requests waiting for the scope's route configuration, under the scope's name.
-    Config::OnDemandRequestQueue on_demand_requests_;
+    RouteConfigRequestQueue on_demand_requests_;
   };
 
   using RdsRouteConfigProviderHelperPtr = std::unique_ptr<RdsRouteConfigProviderHelper>;
@@ -293,15 +293,14 @@ public:
   ScopedRdsConfigSubscription& subscription() const {
     return *static_cast<ScopedRdsConfigSubscription*>(subscription_.get());
   }
-  void onDemandRdsUpdate(std::shared_ptr<Router::ScopeKey> scope_key,
-                         Event::Dispatcher& thread_local_dispatcher,
-                         Http::RouteConfigUpdatedCallback&& route_config_updated_cb,
-                         OnDemandRequester requester = std::nullopt,
-                         std::optional<std::chrono::milliseconds> timeout = std::nullopt) const {
-    subscription().onDemandRdsUpdate(
+  Common::CallbackHandlePtr
+  onDemandRdsUpdate(std::shared_ptr<Router::ScopeKey> scope_key,
+                    Event::Dispatcher& thread_local_dispatcher,
+                    Http::RouteConfigUpdatedCallback&& route_config_updated_cb,
+                    std::optional<std::chrono::milliseconds> timeout = std::nullopt) const {
+    return subscription().onDemandRdsUpdate(
         std::move(scope_key), thread_local_dispatcher, std::move(route_config_updated_cb),
-        std::weak_ptr<Envoy::Config::ConfigSubscriptionCommonBase>(subscription_),
-        std::move(requester), timeout);
+        std::weak_ptr<Envoy::Config::ConfigSubscriptionCommonBase>(subscription_), timeout);
   }
 };
 

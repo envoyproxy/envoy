@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "envoy/common/callback.h"
 #include "envoy/http/filter.h"
 #include "envoy/http/request_id_extension.h"
 #include "envoy/network/filter.h"
@@ -308,9 +309,12 @@ private:
     SystemTime lastUpdated() const override { return time_source_.systemTime(); }
     absl::Status onConfigUpdate() override { return absl::OkStatus(); }
     Router::ConfigConstSharedPtr configCast() const override { return config_; }
-    void requestVirtualHostsUpdate(const std::string&, Event::Dispatcher&,
-                                   std::weak_ptr<Http::RouteConfigUpdatedCallback>,
-                                   std::optional<std::chrono::milliseconds>) override {}
+    Common::CallbackHandlePtr
+    requestVirtualHostsUpdate(const std::string&, Event::Dispatcher&,
+                              std::weak_ptr<Http::RouteConfigUpdatedCallback>,
+                              std::optional<std::chrono::milliseconds>) override {
+      return nullptr;
+    }
 
     Router::ConfigConstSharedPtr config_;
     std::optional<ConfigInfo> config_info_;

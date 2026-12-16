@@ -16,6 +16,7 @@ envoy_cc_library(
     srcs = ["on_demand_update.cc"],
     hdrs = ["on_demand_update.h"],
     deps = [
+        "//envoy/common:callback",
         "//envoy/event:dispatcher_interface",
         "//envoy/http:filter_interface",
         "//envoy/server:filter_config_interface",

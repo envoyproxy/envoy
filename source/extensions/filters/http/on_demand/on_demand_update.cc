@@ -192,12 +192,14 @@ OptRef<const Router::Route> OnDemandRouteUpdate::handleMissingRoute() {
   filter_iteration_state_ = Http::FilterHeadersStatus::StopIteration;
   // The timeout is a property of the filter, not of the route: there is no route yet. Requests for
   // the same virtual host (or scope) that are in flight together share the first one's deadline.
-  callbacks_->downstreamCallbacks()->requestRouteConfigUpdate(route_config_updated_callback_,
-                                                              config_->routeDiscoveryTimeout());
+  route_config_update_handle_ = callbacks_->downstreamCallbacks()->requestRouteConfigUpdate(
+      route_config_updated_callback_, config_->routeDiscoveryTimeout());
   // decodeHeaders() is completed.
   decode_headers_active_ = false;
   // A callback that already ran means there was nothing to discover.
-  if (!route_update_completed_sync_) {
+  if (route_update_completed_sync_) {
+    route_config_update_handle_.reset();
+  } else {
     startRouteDiscovery(start);
   }
   return callbacks_->route();
@@ -272,17 +274,20 @@ void OnDemandRouteUpdate::setDecoderFilterCallbacks(Http::StreamDecoderFilterCal
   callbacks_ = &callbacks;
 }
 
-// A weak_ptr copy of the route_config_updated_callback_ is kept by the on-demand request queue in
-// of the route config provider. Same about cluster_discovery_callback kept by
+// A weak_ptr copy of the route_config_updated_callback_ is kept by the route config provider's
+// queue of on-demand requests. Same about cluster_discovery_callback kept by
 // ClusterDiscoveryManager in pending_clusters_. By resetting the pointers in onDestroy() callback
 // we ensure that this filter/filter-chain will not be resumed if the corresponding has been closed.
+// The handle of the request, which also withdraws it from the queue, is reset with them.
 void OnDemandRouteUpdate::onDestroy() {
+  route_config_update_handle_.reset();
   route_config_updated_callback_.reset();
   cluster_discovery_handle_.reset();
 }
 
 // Runs before the access logs (onDestroy() does not), so they can show a cancelled discovery.
 void OnDemandRouteUpdate::onStreamComplete() {
+  route_config_update_handle_.reset();
   // Still in flight: the stream ended before the discovery did.
   if (route_discovery_in_flight_) {
     discoveryState().routeCancelled();
@@ -318,6 +323,8 @@ void OnDemandRouteUpdate::onRouteConfigUpdateCompletion(Http::RouteConfigUpdateR
   }
 
   finishRouteDiscovery(result);
+  // Nothing is waiting anymore.
+  route_config_update_handle_.reset();
 
   if (result.timed_out_) {
     // Same as a route that was not found: the router replies with a 404. The subscription is kept,

@@ -224,6 +224,7 @@ envoy_cc_library(
     deps = [
         ":config_lib",
         ":vhds_lib",
+        "//envoy/common:callback",
         "//envoy/router:rds_interface",
         "//envoy/router:route_config_update_info_interface",
         "//envoy/server:factory_context_interface",
@@ -277,6 +278,7 @@ envoy_cc_library(
     ],
     deps = [
         ":config_lib",
+        "//envoy/common:callback",
         "//envoy/http:codes_interface",
         "//envoy/local_info:local_info_interface",
         "//envoy/router:rds_interface",
@@ -302,6 +304,7 @@ envoy_cc_library(
     deps = [
         ":config_lib",
         ":route_provider_manager_lib",
+        "//envoy/common:callback",
         "//envoy/config:subscription_interface",
         "//envoy/http:codes_interface",
         "//envoy/local_info:local_info_interface",
@@ -345,6 +348,7 @@ envoy_cc_library(
     deps = [
         ":rds_lib",
         ":scoped_config_lib",
+        "//envoy/common:callback",
         "//envoy/config:config_provider_interface",
         "//envoy/config:subscription_interface",
         "//envoy/router:route_config_provider_manager_interface",

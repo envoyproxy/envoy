@@ -4,39 +4,38 @@ namespace Envoy {
 namespace Http {
 
 // TODO(chaoqin-li1123): Make on demand vhds and on demand srds works at the same time.
-void RdsRouteConfigUpdateRequester::requestRouteConfigUpdate(
+Common::CallbackHandlePtr RdsRouteConfigUpdateRequester::requestRouteConfigUpdate(
     RouteCache& route_cache, Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
     std::optional<Router::ConfigConstSharedPtr> route_config, Event::Dispatcher& dispatcher,
     RequestHeaderMap& request_headers, std::optional<std::chrono::milliseconds> timeout) {
   if (route_config.has_value() && route_config.value()->usesVhds()) {
     const absl::string_view host = request_headers.getHostValue();
     if (!host.empty()) {
-      requestVhdsUpdate(absl::AsciiStrToLower(host), dispatcher, std::move(route_config_updated_cb),
-                        timeout);
-      return;
+      return requestVhdsUpdate(absl::AsciiStrToLower(host), dispatcher,
+                               std::move(route_config_updated_cb), timeout);
     }
   } else if (scope_key_builder_.has_value()) {
     Router::ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(request_headers);
     // If scope_key is not null, the scope exists but RouteConfiguration is not initialized.
     if (scope_key != nullptr) {
-      requestSrdsUpdate(route_cache, std::move(scope_key), dispatcher,
-                        std::move(route_config_updated_cb), timeout);
-      return;
+      return requestSrdsUpdate(route_cache, std::move(scope_key), dispatcher,
+                               std::move(route_config_updated_cb), timeout);
     }
   }
   // Continue the filter chain if no on demand update is requested.
   (*route_config_updated_cb)(Http::RouteConfigUpdateResult(false));
+  return nullptr;
 }
 
-void RdsRouteConfigUpdateRequester::requestVhdsUpdate(
+Common::CallbackHandlePtr RdsRouteConfigUpdateRequester::requestVhdsUpdate(
     const std::string& host_header, Event::Dispatcher& thread_local_dispatcher,
     Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
     std::optional<std::chrono::milliseconds> timeout) {
-  route_config_provider_->requestVirtualHostsUpdate(host_header, thread_local_dispatcher,
-                                                    std::move(route_config_updated_cb), timeout);
+  return route_config_provider_->requestVirtualHostsUpdate(
+      host_header, thread_local_dispatcher, std::move(route_config_updated_cb), timeout);
 }
 
-void RdsRouteConfigUpdateRequester::requestSrdsUpdate(
+Common::CallbackHandlePtr RdsRouteConfigUpdateRequester::requestSrdsUpdate(
     RouteCache& route_cache, Router::ScopeKeyPtr scope_key,
     Event::Dispatcher& thread_local_dispatcher,
     Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
@@ -63,11 +62,11 @@ void RdsRouteConfigUpdateRequester::requestSrdsUpdate(
               (*cb)(scope_exist&& route_cache.hasCachedRoute());
             }
           });
-  // The weak pointer also tells the provider when the request stopped waiting (the stream ended,
-  // or the on_demand filter gave up on its timeout), so it can drop the queued request.
-  scoped_route_config_provider_->onDemandRdsUpdate(
+  // The handle tells the provider when the request stopped waiting (the stream ended), so it can
+  // drop the queued request.
+  return scoped_route_config_provider_->onDemandRdsUpdate(
       std::move(scope_key), thread_local_dispatcher, std::move(scoped_route_config_updated_cb),
-      std::weak_ptr<Http::RouteConfigUpdatedCallback>(route_config_updated_cb), timeout);
+      timeout);
 }
 
 REGISTER_FACTORY(RdsRouteConfigUpdateRequesterFactory, RouteConfigUpdateRequesterFactory);

@@ -101,7 +101,7 @@ public:
   MOCK_METHOD(void, setRoute, (Router::RouteConstSharedPtr));
   MOCK_METHOD(void, clearRouteCache, ());
   MOCK_METHOD(std::optional<Router::ConfigConstSharedPtr>, routeConfig, ());
-  MOCK_METHOD(void, requestRouteConfigUpdate,
+  MOCK_METHOD(Common::CallbackHandlePtr, requestRouteConfigUpdate,
               (Http::RouteConfigUpdatedCallbackSharedPtr,
                std::optional<std::chrono::milliseconds>));
   MOCK_METHOD(Tracing::Span&, activeSpan, ());
@@ -235,7 +235,7 @@ public:
   MOCK_METHOD(OptRef<const Router::Route>, route, (const Router::RouteCallback&));
   MOCK_METHOD(Router::RouteConstSharedPtr, routeSharedPtr, (const Router::RouteCallback&));
   MOCK_METHOD(void, setRoute, (Router::RouteConstSharedPtr));
-  MOCK_METHOD(void, requestRouteConfigUpdate,
+  MOCK_METHOD(Common::CallbackHandlePtr, requestRouteConfigUpdate,
               (Http::RouteConfigUpdatedCallbackSharedPtr,
                std::optional<std::chrono::milliseconds>));
   MOCK_METHOD(void, clearRouteCache, ());

@@ -305,7 +305,7 @@ bool RouteConfigUpdateReceiverImpl::virtualHostExists(const std::string& alias) 
   return config->virtualHostExists(VhdsSubscription::aliasToDomainName(alias));
 }
 
-void RouteConfigUpdateReceiverImpl::requestVirtualHostsUpdate(
+Common::CallbackHandlePtr RouteConfigUpdateReceiverImpl::requestVirtualHostsUpdate(
     const std::string& for_domain, Event::Dispatcher& thread_local_dispatcher,
     std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb,
     std::optional<std::chrono::milliseconds> timeout) {
@@ -313,35 +313,42 @@ void RouteConfigUpdateReceiverImpl::requestVirtualHostsUpdate(
   // execute the callback. still_alive shared_ptr will be deallocated when the current instance of
   // the RouteConfigUpdateReceiverImpl is deallocated; we rely on a weak_ptr to still_alive flag to
   // determine if the RouteConfigUpdateReceiverImpl instance is still valid.
-  factory_context_.mainThreadDispatcher().post([this,
-                                                maybe_still_alive =
-                                                    std::weak_ptr<bool>(still_alive_),
-                                                for_domain, &thread_local_dispatcher,
-                                                route_config_updated_cb, timeout]() -> void {
-    if (!maybe_still_alive.lock()) {
-      return;
-    }
-    const std::string& route_config_name = !base_.warming_state_.route_config_name_.empty()
-                                               ? base_.warming_state_.route_config_name_
-                                               : base_.route_config_name_;
-    const std::string alias = VhdsSubscription::domainNameToAlias(route_config_name, for_domain);
-    if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.vhds_answered_alias_cache") &&
-        vhdsResourceIdAnswered(alias)) {
-      // The server has already answered for this alias and the published route configuration
-      // reflects that answer, so the request can be answered locally. The delta subscription
-      // to the alias is persistent: if the virtual host appears or changes later, the server
-      // pushes an update on its own.
-      notifyCallback(thread_local_dispatcher, route_config_updated_cb, virtualHostExists(alias));
-      return;
-    }
-    updateOnDemand(alias);
-    on_demand_requests_.add(
-        alias,
-        [&thread_local_dispatcher, route_config_updated_cb](Http::RouteConfigUpdateResult result) {
-          notifyCallback(thread_local_dispatcher, route_config_updated_cb, result);
-        },
-        route_config_updated_cb, timeout);
-  });
+  // The handle withdraws the request from the queue when the stream is gone. It is posted to the
+  // main thread after the request, which is queued by then.
+  auto registration = std::make_shared<RouteConfigRequestQueue::Registration>();
+  auto handle =
+      RouteConfigRequestQueue::createHandle(factory_context_.mainThreadDispatcher(), registration);
+  factory_context_.mainThreadDispatcher().post(
+      [this, maybe_still_alive = std::weak_ptr<bool>(still_alive_), for_domain,
+       &thread_local_dispatcher, route_config_updated_cb, timeout, registration]() -> void {
+        if (!maybe_still_alive.lock()) {
+          return;
+        }
+        const std::string& route_config_name = !base_.warming_state_.route_config_name_.empty()
+                                                   ? base_.warming_state_.route_config_name_
+                                                   : base_.route_config_name_;
+        const std::string alias =
+            VhdsSubscription::domainNameToAlias(route_config_name, for_domain);
+        if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.vhds_answered_alias_cache") &&
+            vhdsResourceIdAnswered(alias)) {
+          // The server has already answered for this alias and the published route configuration
+          // reflects that answer, so the request can be answered locally. The delta subscription
+          // to the alias is persistent: if the virtual host appears or changes later, the server
+          // pushes an update on its own.
+          notifyCallback(thread_local_dispatcher, route_config_updated_cb,
+                         virtualHostExists(alias));
+          return;
+        }
+        updateOnDemand(alias);
+        on_demand_requests_.add(
+            alias,
+            [&thread_local_dispatcher,
+             route_config_updated_cb](Http::RouteConfigUpdateResult result) {
+              notifyCallback(thread_local_dispatcher, route_config_updated_cb, result);
+            },
+            std::move(registration), timeout);
+      });
+  return handle;
 }
 
 void RouteConfigUpdateReceiverImpl::onVhdsConfigPublished() {

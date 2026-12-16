@@ -3,6 +3,7 @@
 #include <list>
 #include <string>
 
+#include "envoy/common/callback.h"
 #include "envoy/config/route/v3/route.pb.h"
 #include "envoy/config/route/v3/route_components.pb.h"
 #include "envoy/rds/config_traits.h"
@@ -22,6 +23,9 @@
 
 namespace Envoy {
 namespace Router {
+
+// The requests waiting for an on-demand route discovery, by the resource they wait for.
+using RouteConfigRequestQueue = Envoy::Config::OnDemandRequestQueue<Http::RouteConfigUpdateResult>;
 
 class ConfigTraitsImpl : public Rds::ConfigTraits {
 public:
@@ -46,7 +50,8 @@ public:
       : config_traits_(factory_context.messageValidationContext().dynamicValidationVisitor()),
         base_(config_traits_, proto_traits, factory_context), factory_context_(factory_context),
         stat_prefix_(stat_prefix), from_rds_(from_rds),
-        on_demand_requests_(factory_context.mainThreadDispatcher()) {}
+        on_demand_requests_(factory_context.mainThreadDispatcher(),
+                            Http::RouteConfigUpdateResult::timedOut()) {}
   ~RouteConfigUpdateReceiverImpl() override {
     base_.warmer_.setObserver({});
     base_.warmer_.abortWarming();
@@ -99,7 +104,7 @@ public:
     const auto it = requested_vhds_resource_ids_.find(resource_id);
     return it != requested_vhds_resource_ids_.end() ? it->second : false;
   }
-  void
+  Common::CallbackHandlePtr
   requestVirtualHostsUpdate(const std::string& for_domain,
                             Event::Dispatcher& thread_local_dispatcher,
                             std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb,
@@ -147,7 +152,7 @@ private:
   // the server has answered each of them in a published update.
   absl::flat_hash_map<std::string, bool> requested_vhds_resource_ids_;
   // The requests waiting for an alias to be answered, by alias.
-  Config::OnDemandRequestQueue on_demand_requests_;
+  RouteConfigRequestQueue on_demand_requests_;
   // A flag used to determine if this instance of RouteConfigUpdateReceiverImpl hasn't been
   // deallocated. Please also see a comment in requestVirtualHostsUpdate() method implementation.
   std::shared_ptr<bool> still_alive_{std::make_shared<bool>(true)};

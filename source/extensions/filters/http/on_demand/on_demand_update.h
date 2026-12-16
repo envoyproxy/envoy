@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 
+#include "envoy/common/callback.h"
 #include "envoy/extensions/filters/http/on_demand/v3/on_demand.pb.h"
 #include "envoy/extensions/filters/http/on_demand/v3/on_demand.pb.validate.h"
 #include "envoy/http/filter.h"
@@ -265,6 +266,9 @@ private:
   OnDemandFilterConfigSharedPtr config_;
   Http::StreamDecoderFilterCallbacks* callbacks_{};
   Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_callback_;
+  // Withdraws the request for the route config update when the stream stops waiting for it, so it
+  // does not stay queued until the management server answers, which may be never.
+  Common::CallbackHandlePtr route_config_update_handle_;
   Upstream::ClusterDiscoveryCallbackHandlePtr cluster_discovery_handle_;
   Envoy::Http::FilterHeadersStatus filter_iteration_state_{Http::FilterHeadersStatus::Continue};
   bool decode_headers_active_{false};

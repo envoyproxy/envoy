@@ -201,7 +201,8 @@ ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::RdsRouteConfigProvide
     envoy::extensions::filters::network::http_connection_manager::v3::Rds& rds,
     Init::Manager& init_manager)
     : parent_(parent), scope_name_(scope_name), on_demand_(false),
-      on_demand_requests_(parent.factory_context_.mainThreadDispatcher()) {
+      on_demand_requests_(parent.factory_context_.mainThreadDispatcher(),
+                          Http::RouteConfigUpdateResult::timedOut()) {
   initRdsConfigProvider(rds, init_manager);
 }
 
@@ -210,7 +211,8 @@ ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::RdsRouteConfigProvide
 ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::RdsRouteConfigProviderHelper(
     ScopedRdsConfigSubscription& parent, std::string scope_name)
     : parent_(parent), scope_name_(scope_name), on_demand_(true),
-      on_demand_requests_(parent.factory_context_.mainThreadDispatcher()) {
+      on_demand_requests_(parent.factory_context_.mainThreadDispatcher(),
+                          Http::RouteConfigUpdateResult::timedOut()) {
   parent_.stats_.on_demand_scopes_.inc();
 }
 
@@ -222,7 +224,8 @@ ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::RdsRouteConfigProvide
 // 4. After route provider has been initialized, if RouteConfiguration is null,
 // cache the callback and wait for RouteConfiguration to come.
 void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::addOnDemandUpdateCallback(
-    Config::OnDemandRequestQueue::Callback callback, OnDemandRequester requester,
+    RouteConfigRequestQueue::Callback callback,
+    RouteConfigRequestQueue::RegistrationSharedPtr registration,
     std::optional<std::chrono::milliseconds> timeout) {
   // If RouteConfiguration has been initialized, run the callback to continue in filter chain,
   // otherwise cache it and wait for the route table to be initialized. If RouteConfiguration hasn't
@@ -232,7 +235,7 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::addOnDemandUpdat
     callback(Http::RouteConfigUpdateResult(true));
     return;
   }
-  on_demand_requests_.add(scope_name_, std::move(callback), std::move(requester), timeout);
+  on_demand_requests_.add(scope_name_, std::move(callback), std::move(registration), timeout);
   // Initialize the rds provider if it has not been initialized. There is potential race here
   // because other worker threads may also post callback to on demand update the RouteConfiguration
   // associated with this scope. If rds provider has been initialized, just wait for
@@ -685,14 +688,19 @@ ScopedRdsConfigSubscription::detectUpdateConflictAndCleanupRemoved(
   return clean_removed_resources;
 }
 
-void ScopedRdsConfigSubscription::onDemandRdsUpdate(
+Common::CallbackHandlePtr ScopedRdsConfigSubscription::onDemandRdsUpdate(
     std::shared_ptr<Router::ScopeKey> scope_key, Event::Dispatcher& thread_local_dispatcher,
     Http::RouteConfigUpdatedCallback&& route_config_updated_cb,
     std::weak_ptr<Envoy::Config::ConfigSubscriptionCommonBase> weak_subscription,
-    OnDemandRequester requester, std::optional<std::chrono::milliseconds> timeout) {
+    std::optional<std::chrono::milliseconds> timeout) {
+  // The handle withdraws the request from the queue when the stream is gone. It is posted to the
+  // main thread after the request, which is queued by then.
+  auto registration = std::make_shared<RouteConfigRequestQueue::Registration>();
+  auto handle =
+      RouteConfigRequestQueue::createHandle(factory_context_.mainThreadDispatcher(), registration);
   factory_context_.mainThreadDispatcher().post([this, &thread_local_dispatcher, scope_key,
                                                 route_config_updated_cb, weak_subscription,
-                                                requester = std::move(requester), timeout]() {
+                                                registration = std::move(registration), timeout]() {
     // If the subscription has been destroyed, return immediately.
     if (!weak_subscription.lock()) {
       thread_local_dispatcher.post([route_config_updated_cb] { route_config_updated_cb(false); });
@@ -707,7 +715,7 @@ void ScopedRdsConfigSubscription::onDemandRdsUpdate(
       return;
     }
     // Wrap the thread local dispatcher inside the callback.
-    Config::OnDemandRequestQueue::Callback thread_local_updated_callback =
+    RouteConfigRequestQueue::Callback thread_local_updated_callback =
         [route_config_updated_cb, &thread_local_dispatcher](Http::RouteConfigUpdateResult result) {
           thread_local_dispatcher.post(
               [route_config_updated_cb, result] { route_config_updated_cb(result); });
@@ -726,9 +734,10 @@ void ScopedRdsConfigSubscription::onDemandRdsUpdate(
       return;
     }
     // On demand initialization inside main thread.
-    provider_iter->second->addOnDemandUpdateCallback(thread_local_updated_callback, requester,
+    provider_iter->second->addOnDemandUpdateCallback(thread_local_updated_callback, registration,
                                                      timeout);
   });
+  return handle;
 }
 
 ScopedRdsConfigProvider::ScopedRdsConfigProvider(

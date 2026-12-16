@@ -9,6 +9,7 @@
 
 #include "envoy/access_log/access_log.h"
 #include "envoy/buffer/buffer.h"
+#include "envoy/common/callback.h"
 #include "envoy/common/scope_tracker.h"
 #include "envoy/event/dispatcher.h"
 #include "envoy/grpc/status.h"
@@ -360,18 +361,21 @@ public:
 
   // `timeout` is how long the request may wait, if it is bounded. Requests for the same virtual
   // host (or scope) that are in flight at the same time share the deadline of the first one.
-  virtual void requestRouteConfigUpdate(
+  // The returned handle, which may be null, withdraws the request when it is destroyed, so a
+  // request whose stream is gone does not stay queued.
+  virtual Common::CallbackHandlePtr requestRouteConfigUpdate(
       RouteCache& route_cache, Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
       std::optional<Router::ConfigConstSharedPtr> route_config, Event::Dispatcher& dispatcher,
       RequestHeaderMap& request_headers, std::optional<std::chrono::milliseconds> timeout) PURE;
-  virtual void requestVhdsUpdate(const std::string& host_header,
-                                 Event::Dispatcher& thread_local_dispatcher,
-                                 Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
-                                 std::optional<std::chrono::milliseconds> timeout) PURE;
-  virtual void requestSrdsUpdate(RouteCache& route_cache, Router::ScopeKeyPtr scope_key,
-                                 Event::Dispatcher& thread_local_dispatcher,
-                                 Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
-                                 std::optional<std::chrono::milliseconds> timeout) PURE;
+  virtual Common::CallbackHandlePtr
+  requestVhdsUpdate(const std::string& host_header, Event::Dispatcher& thread_local_dispatcher,
+                    Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
+                    std::optional<std::chrono::milliseconds> timeout) PURE;
+  virtual Common::CallbackHandlePtr
+  requestSrdsUpdate(RouteCache& route_cache, Router::ScopeKeyPtr scope_key,
+                    Event::Dispatcher& thread_local_dispatcher,
+                    Http::RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
+                    std::optional<std::chrono::milliseconds> timeout) PURE;
 };
 
 class RouteConfigUpdateRequesterFactory : public Config::UntypedFactory {
@@ -472,9 +476,12 @@ public:
    * propagated to the worker thread, or with a timed out result when `timeout` expired.
    * @param timeout how long the request may wait, if it is bounded. Requests for the same virtual
    * host (or scope) that are in flight at the same time share the deadline of the first one.
+   * @return a handle, which may be null, that withdraws the request when it is destroyed, so a
+   * request whose stream is gone does not stay queued.
    */
-  virtual void requestRouteConfigUpdate(RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
-                                        std::optional<std::chrono::milliseconds> timeout) PURE;
+  virtual Common::CallbackHandlePtr
+  requestRouteConfigUpdate(RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb,
+                           std::optional<std::chrono::milliseconds> timeout) PURE;
 
   /**
    * Enables independent half close for the current stream: the stream is not reset when the

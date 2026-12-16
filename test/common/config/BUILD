@@ -19,7 +19,6 @@ envoy_cc_test(
         "//source/common/config:on_demand_request_queue_lib",
         "//test/mocks/event:event_mocks",
         "//test/test_common:simulated_time_system_lib",
-        "@abseil-cpp//absl/strings",
     ],
 )
 

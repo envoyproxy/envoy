@@ -15,7 +15,6 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
-using testing::DoAll;
 using testing::Return;
 using testing::ReturnRef;
 using testing::SaveArg;
@@ -124,7 +123,10 @@ TEST_F(OnDemandFilterTest, TestDecodeHeadersRouteConfigUpdateCompletesSynchronou
   // returns, i.e. while decode_headers_active_ is still true.
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_, _))
       .WillOnce([](Http::RouteConfigUpdatedCallbackSharedPtr callback,
-                   std::optional<std::chrono::milliseconds>) -> void { (*callback)(true); });
+                   std::optional<std::chrono::milliseconds>) -> Common::CallbackHandlePtr {
+        (*callback)(true);
+        return nullptr;
+      });
   // continueDecoding() must not be called from within decodeHeaders().
   EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
   filter_->decodeHeaders(headers, true);
@@ -523,6 +525,17 @@ public:
     return !absl::holds_alternative<absl::monostate>(field(name));
   }
 
+  // The handle of the route config update request, which tells when it is destroyed.
+  class TrackedHandle : public Common::CallbackHandle {
+  public:
+    explicit TrackedHandle(bool* destroyed) : destroyed_(destroyed) {}
+    ~TrackedHandle() override { *destroyed_ = true; }
+
+  private:
+    bool* destroyed_;
+  };
+  bool handle_destroyed_{false};
+
   // The timeout the filter asked the route config update with.
   std::optional<std::chrono::milliseconds> requested_timeout_;
 
@@ -532,7 +545,12 @@ public:
     Http::TestRequestHeaderMapImpl headers{{":authority", "foo.example.com"}};
     EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(Return(OptRef<const Router::Route>{}));
     EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_, _))
-        .WillOnce(DoAll(SaveArg<0>(&callback), SaveArg<1>(&requested_timeout_)));
+        .WillOnce([this, &callback](Http::RouteConfigUpdatedCallbackSharedPtr cb,
+                                    std::optional<std::chrono::milliseconds> timeout) {
+          callback = std::move(cb);
+          requested_timeout_ = timeout;
+          return std::make_unique<TrackedHandle>(&handle_destroyed_);
+        });
     EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, true));
     EXPECT_EQ(1UL, counter("route_discovery_requested"));
     EXPECT_EQ(1UL, pending("route_discovery_pending"));
@@ -605,9 +623,11 @@ TEST_F(OnDemandFilterStatsTest, SynchronousRouteUpdateCompletionIsNotADiscovery)
   Http::TestRequestHeaderMapImpl headers;
   EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(Return(OptRef<const Router::Route>{}));
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_, _))
-      .WillOnce(
-          Invoke([](Http::RouteConfigUpdatedCallbackSharedPtr callback,
-                    std::optional<std::chrono::milliseconds>) -> void { (*callback)(false); }));
+      .WillOnce(Invoke([](Http::RouteConfigUpdatedCallbackSharedPtr callback,
+                          std::optional<std::chrono::milliseconds>) -> Common::CallbackHandlePtr {
+        (*callback)(false);
+        return nullptr;
+      }));
   filter_->decodeHeaders(headers, true);
   EXPECT_EQ(0UL, counter("route_discovery_requested"));
   EXPECT_EQ(0UL, counter("route_discovery_found"));
@@ -757,6 +777,34 @@ TEST_F(OnDemandFilterStatsTest, RouteDiscoveryWithoutTimeoutIsUnbounded) {
   (*callback)(true);
   EXPECT_EQ(1UL, counter("route_discovery_found"));
   EXPECT_EQ(0UL, counter("route_discovery_timeout"));
+}
+
+// The filter holds the handle of the request while it waits, and drops it, which withdraws the
+// request, as soon as it stops waiting.
+TEST_F(OnDemandFilterStatsTest, RouteDiscoveryHandleIsHeldWhileWaiting) {
+  setupWithStats(false);
+  auto callback = startRouteDiscovery();
+  EXPECT_FALSE(handle_destroyed_);
+
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  (*callback)(true);
+  EXPECT_TRUE(handle_destroyed_);
+}
+
+TEST_F(OnDemandFilterStatsTest, RouteDiscoveryHandleIsDroppedWhenTheStreamCompletes) {
+  setupWithStats(false);
+  startRouteDiscovery();
+  EXPECT_FALSE(handle_destroyed_);
+  filter_->onStreamComplete();
+  EXPECT_TRUE(handle_destroyed_);
+}
+
+TEST_F(OnDemandFilterStatsTest, RouteDiscoveryHandleIsDroppedWhenTheFilterIsDestroyed) {
+  setupWithStats(false);
+  startRouteDiscovery();
+  EXPECT_FALSE(handle_destroyed_);
+  filter_->onDestroy();
+  EXPECT_TRUE(handle_destroyed_);
 }
 
 TEST_F(OnDemandFilterStatsTest, ClusterDiscoveryAvailable) {

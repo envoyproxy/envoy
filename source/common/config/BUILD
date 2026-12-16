@@ -10,14 +10,14 @@ envoy_package()
 
 envoy_cc_library(
     name = "on_demand_request_queue_lib",
-    srcs = ["on_demand_request_queue.cc"],
     hdrs = ["on_demand_request_queue.h"],
     deps = [
+        "//envoy/common:callback",
         "//envoy/event:dispatcher_interface",
         "//envoy/event:timer_interface",
-        "//envoy/http:filter_interface",
+        "//source/common/common:assert_lib",
         "//source/common/event:deferred_task",
-        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:node_hash_map",
     ],
 )
 

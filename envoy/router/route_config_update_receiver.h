@@ -4,6 +4,7 @@
 #include <memory>
 #include <optional>
 
+#include "envoy/common/callback.h"
 #include "envoy/common/pure.h"
 #include "envoy/common/time.h"
 #include "envoy/config/route/v3/route.pb.h"
@@ -62,8 +63,10 @@ public:
    * propagated to worker threads, or with a timed out result when `timeout` expired
    * @param timeout how long the request may wait, if it is bounded. Requests for the same domain
    * that are in flight at the same time share the deadline of the first one.
+   * @return a handle, which may be null, that withdraws the request when it is destroyed, so a
+   * request whose stream is gone does not stay queued.
    */
-  virtual void
+  virtual Common::CallbackHandlePtr
   requestVirtualHostsUpdate(const std::string& for_domain,
                             Event::Dispatcher& thread_local_dispatcher,
                             std::weak_ptr<Http::RouteConfigUpdatedCallback> route_config_updated_cb,
