@@ -43,18 +43,41 @@ namespace {
 
 using ::Envoy::StatusHelpers::HasStatusMessage;
 
-// Test ObjectFactory used by the Rust SDK typed filter state test. Creates a StringAccessorImpl
-// from the provided bytes.
-class HttpTypedObjectForRustFactory : public StreamInfo::FilterState::ObjectFactory {
+class HttpTypedObject : public Router::StringAccessorImpl {
 public:
-  std::string name() const override { return "envoy.test.http_typed_object_for_rust"; }
-  std::unique_ptr<StreamInfo::FilterState::Object>
-  createFromBytes(absl::string_view data) const override {
-    return std::make_unique<Router::StringAccessorImpl>(data);
+  using Router::StringAccessorImpl::StringAccessorImpl;
+
+  bool hasFieldSupport() const override { return true; }
+  FieldType getField(absl::string_view field) const override {
+    if (field == "value") {
+      return asString();
+    }
+    if (field == "length") {
+      return static_cast<int64_t>(asString().size());
+    }
+    if (field == "empty") {
+      return absl::string_view{};
+    }
+    if (field == "zero") {
+      return int64_t{0};
+    }
+    if (field == "delta") {
+      return int64_t{-42};
+    }
+    return absl::monostate{};
   }
 };
 
-REGISTER_FACTORY(HttpTypedObjectForRustFactory, StreamInfo::FilterState::ObjectFactory);
+class HttpTypedObjectForSdkFactory : public StreamInfo::FilterState::ObjectFactory {
+public:
+  std::string name() const override { return "envoy.test.http_typed_object_for_sdk"; }
+  std::unique_ptr<StreamInfo::FilterState::Object>
+  createFromBytes(absl::string_view data) const override {
+    return std::make_unique<HttpTypedObject>(data);
+  }
+};
+
+REGISTER_FACTORY(HttpTypedObjectForSdkFactory, StreamInfo::FilterState::ObjectFactory);
 
 // The test hooks below replace module hooks and record how Envoy calls them.
 size_t test_hook_calls = 0;
@@ -1291,7 +1314,7 @@ TEST_P(DynamicModuleHttpLanguageTests, FilterStateCallbacks) {
   const auto* value = stream_info.filterState()->getDataReadOnly<Router::StringAccessor>("key");
   ASSERT_EQ(value, nullptr);
   const auto* typed_value = stream_info.filterState()->getDataReadOnly<Router::StringAccessor>(
-      "envoy.test.http_typed_object_for_rust");
+      "envoy.test.http_typed_object_for_sdk");
   ASSERT_NE(typed_value, nullptr);
   EXPECT_EQ(typed_value->serializeAsString(), "typed_value");
   const auto* shared_value =

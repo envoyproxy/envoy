@@ -3306,6 +3306,41 @@ bool envoy_dynamic_module_callback_http_get_filter_state_typed(
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* result);
 
 /**
+ * Read a string field from a stream filter state object without serializing the object.
+ *
+ * @param filter_envoy_ptr is the pointer to the HTTP filter.
+ * @param key is the filter state object key.
+ * @param field is the field name understood by that object.
+ * @param result must be non-null. It receives a borrowed string, valid until the object is
+ * modified or replaced or the current event hook returns, whichever comes first. On failure it
+ * receives an empty buffer.
+ * @return true for a string field, including an empty string. False if stream info, the object or
+ * the field is missing, the object does not support field access, or the field is not a string.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_http_get_filter_state_field_string(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    envoy_dynamic_module_type_envoy_buffer* result);
+
+/**
+ * Read a signed integer field from a stream filter state object without serializing the object.
+ *
+ * @param filter_envoy_ptr is the pointer to the HTTP filter.
+ * @param key is the filter state object key.
+ * @param field is the field name understood by that object.
+ * @param result must be non-null. It receives the integer on success and is unchanged on failure.
+ * @return true for an integer field, including zero. False in the same cases as
+ * envoy_dynamic_module_callback_http_get_filter_state_field_string, except that an integer
+ * field succeeds and a string field fails.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_http_get_filter_state_field_int(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    int64_t* result);
+
+/**
  * envoy_dynamic_module_callback_http_has_filter_state is called by the module to check whether a
  * filter state entry with the given key exists, regardless of its type. Unlike the getter
  * callbacks, this does not read or serialize the stored object.
