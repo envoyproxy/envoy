@@ -322,3 +322,25 @@ message ExtensionConfigSource {
   // configuration updates are rejected if they do not match any type URL in the set.
   repeated string type_urls = 4 [(validate.rules).repeated = {min_items: 1}];
 }
+
+// Configuration for on-demand xDS subscription behavior.
+message OnDemandConfig {
+  // Initial resources to subscribe to when starting the xDS Delta subscription. Each element takes
+  // one of the following forms:
+  //
+  // * An ordinary resource name. How the name maps to the wire resource name (for example,
+  //   whether a parent prefix is prepended) is defined by the enclosing xDS configuration.
+  // [#comment: * A prefixed glob collection ``<prefix>/*``, with a non-empty prefix. An ordinary
+  //   resource name must not overlap with a configured ``<prefix>/*`` collection (for example,
+  //   ``foo/*`` and ``foo/bar`` must not both be configured).]
+  // * The wildcard collection ``*``. If set, it must be the only element in the list, and the
+  //   subscription uses wildcard semantics rather than on-demand semantics.
+  //
+  // Must contain at least one element when this configuration is set explicitly, to avoid
+  // falling back to legacy empty-list wildcard semantics. Elements must be unique.
+  repeated string initial_resources = 1 [(validate.rules).repeated = {
+    min_items: 1
+    unique: true
+    items {string {min_len: 1}}
+  }];
+}

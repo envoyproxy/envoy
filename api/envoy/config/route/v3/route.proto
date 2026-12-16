@@ -201,32 +201,6 @@ message RouteConfiguration {
 message Vhds {
   option (udpa.annotations.versioning).previous_message_type = "envoy.api.v2.Vhds";
 
-  // Configuration for on-demand VHDS subscription behavior.
-  message OnDemandConfig {
-    // Initial virtual host resources (without the ``<route_config_name>/`` prefix) to subscribe
-    // to when starting the VHDS Delta xDS subscription. Each element takes one of the following
-    // forms:
-    //
-    // * An ordinary resource name, such as ``example.com``. Envoy prepends
-    //   ``<route_config_name>/`` to it before sending it in the initial
-    //   ``DeltaDiscoveryRequest.resource_names_subscribe`` field (for example, ``example.com`` is
-    //   sent as ``<route_config_name>/example.com``).
-    // * A prefixed glob collection ``<prefix>/*``, such as ``foo/*``, which is likewise sent as
-    //   ``<route_config_name>/<prefix>/*``. The prefix must be non-empty.
-    // * The wildcard collection ``*``. If set, it must be the only element in the list, and the
-    //   subscription uses wildcard semantics rather than on-demand semantics.
-    //
-    // Must contain at least one element when ``on_demand_config`` is set explicitly, to avoid
-    // falling back to legacy empty-list wildcard semantics. Elements must be unique, and an
-    // ordinary resource name must not overlap with a configured ``<prefix>/*`` collection (for
-    // example, ``foo/*`` and ``foo/bar`` must not both be configured).
-    repeated string initial_resources = 1 [(validate.rules).repeated = {
-      min_items: 1
-      unique: true
-      items {string {min_len: 1}}
-    }];
-  }
-
   // Configuration source specifier for VHDS.
   core.v3.ConfigSource config_source = 1 [(validate.rules).message = {required: true}];
 
@@ -246,5 +220,12 @@ message Vhds {
       [(xds.annotations.v3.field_status).work_in_progress = true];
 
   // Optional configuration for on-demand VHDS subscription behavior.
-  OnDemandConfig on_demand_config = 3 [(xds.annotations.v3.field_status).work_in_progress = true];
+  //
+  // For VHDS, each non-wildcard entry in :ref:`initial_resources
+  // <envoy_v3_api_field_config.core.v3.OnDemandConfig.initial_resources>` is specified without
+  // the ``<route_config_name>/`` prefix; the data plane prepends ``<route_config_name>/`` before
+  // sending it in the initial ``DeltaDiscoveryRequest.resource_names_subscribe`` field (for
+  // example, ``example.com`` is sent as ``<route_config_name>/example.com``).
+  core.v3.OnDemandConfig on_demand_config = 3
+      [(xds.annotations.v3.field_status).work_in_progress = true];
 }
