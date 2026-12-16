@@ -93,12 +93,12 @@ bool checkAndMarkConnectionTerminationCounted(UpstreamRequest& upstream_request)
   if (filter_state == nullptr) {
     return false;
   }
-  if (filter_state->hasDataWithName(ConnectionTerminationCountedFilterStateName)) {
-    // An object of another type under this name, which only config or a loaded extension can
-    // set, leaves the connection unmarked, so each of its terminations counts.
-    return filter_state->getDataReadOnly<ConnectionTerminationCounted>(
-               ConnectionTerminationCountedFilterStateName) != nullptr;
+  if (filter_state->getDataReadOnly<ConnectionTerminationCounted>(
+          ConnectionTerminationCountedFilterStateName) != nullptr) {
+    return true;
   }
+  // This replaces an object of another type under this name, which only config or a loaded
+  // extension can set.
   filter_state->setData(ConnectionTerminationCountedFilterStateName,
                         std::make_shared<ConnectionTerminationCounted>(),
                         StreamInfo::FilterState::LifeSpan::Connection);

@@ -1988,12 +1988,12 @@ TEST_F(RouterConnectionResetTest, ConnectionTerminationLeavesNoMarkerByDefault) 
   EXPECT_FALSE(connectionMarkedCounted());
 }
 
-// An object of another type under the marker's name, as config could set, does not mark the
-// connection, so every stream that the close resets counts and the object stays.
-TEST_F(RouterConnectionResetTest, ConnectionTerminationIgnoresOtherObjectUnderMarkerName) {
+// An object of another type under the marker's name, as config could set, is replaced by the
+// marker, so the close still counts once.
+TEST_F(RouterConnectionResetTest, ConnectionTerminationReplacesOtherObjectUnderMarkerName) {
   class OtherObject : public StreamInfo::FilterState::Object {};
   countConnectionTerminationOnce();
-  expectOutlierResults(2, 2);
+  expectOutlierResults(2, 1);
   newUpstreamConnection();
   upstream_stream_info_.filter_state_->setData(
       "envoy.router.outlier_detection_connection_termination_counted",
@@ -2002,7 +2002,7 @@ TEST_F(RouterConnectionResetTest, ConnectionTerminationIgnoresOtherObjectUnderMa
                       Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
   sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
                       Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
-  EXPECT_NE(nullptr, upstream_stream_info_.filter_state_->getDataReadOnly<OtherObject>(
+  EXPECT_EQ(nullptr, upstream_stream_info_.filter_state_->getDataReadOnly<OtherObject>(
                          "envoy.router.outlier_detection_connection_termination_counted"));
 }
 
