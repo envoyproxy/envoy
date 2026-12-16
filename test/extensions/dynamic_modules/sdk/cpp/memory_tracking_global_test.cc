@@ -42,8 +42,11 @@ TEST(MemoryTrackingGlobalTest, TakesLimitWhenLoadedLocally) {
 }
 
 // A module loaded globally puts its operator new first in the global scope, where the modules
-// loaded after it would reach it, so it rejects every limit and still takes the removal of one.
+// loaded after it would reach it, so it rejects every limit and still takes the removal of one. An
+// object loaded globally before it that exports the same hook, as a module of another SDK does,
+// does not change that.
 TEST(MemoryTrackingGlobalTest, RejectsLimitWhenLoadedGlobally) {
+  ASSERT_NE(nullptr, loadSetMemoryLimit("MEMORY_TRACKING_HOOK_ONLY_MODULE", RTLD_GLOBAL));
   SetMemoryLimit set_memory_limit =
       loadSetMemoryLimit("MEMORY_TRACKING_GLOBAL_MODULE", RTLD_GLOBAL);
   ASSERT_NE(nullptr, set_memory_limit);

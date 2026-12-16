@@ -157,12 +157,24 @@ cc_test(
 )
 
 # A module that links the memory tracking library, for the test that loads it globally. It is its
-# own object, since loading a module globally also makes every later load of it global.
+# own object, since loading a module globally also makes every later load of it global, and its
+# soname keeps its bytes apart from the module that the test loads locally, so that an executor
+# that hardlinks identical files never makes the two one object.
 cc_binary(
     name = "libmemory_tracking_global.so",
     testonly = True,
+    linkopts = ["-Wl,-soname,libmemory_tracking_global.so"],
     linkshared = True,
     deps = ["//source/extensions/dynamic_modules/sdk/cpp:memory_tracking"],
+)
+
+# An object that exports the memory limit hook and no operator new, as a module of another SDK
+# does, for the test that loads it globally before the memory tracking module.
+cc_binary(
+    name = "libmemory_tracking_hook_only.so",
+    testonly = True,
+    srcs = ["memory_tracking_hook_only.c"],
+    linkshared = True,
 )
 
 cc_test(
@@ -170,10 +182,12 @@ cc_test(
     srcs = ["memory_tracking_global_test.cc"],
     data = [
         ":libmemory_tracking_global.so",
+        ":libmemory_tracking_hook_only.so",
         ":libmemory_tracking_symbolic.so",
     ],
     env = {
         "MEMORY_TRACKING_GLOBAL_MODULE": "$(rootpath :libmemory_tracking_global.so)",
+        "MEMORY_TRACKING_HOOK_ONLY_MODULE": "$(rootpath :libmemory_tracking_hook_only.so)",
         "MEMORY_TRACKING_LOCAL_MODULE": "$(rootpath :libmemory_tracking_symbolic.so)",
     },
     # Exports the log callback alone, as Envoy exports its callbacks and not its operator new.

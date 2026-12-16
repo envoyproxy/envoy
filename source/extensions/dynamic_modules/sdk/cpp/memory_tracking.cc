@@ -12,6 +12,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 #include "source/extensions/dynamic_modules/abi/abi.h"
@@ -33,10 +34,11 @@
 // links the module with -Wl,-Bsymbolic-functions, and a module that resolves operator new or the
 // C++ standard library elsewhere reports no memory and rejects every limit, since nothing would
 // enforce it. The module must therefore link the C++ standard library and every C++ library that
-// the module uses statically, so that exactly its own allocations go through this operator new, and
-// a module loaded globally rejects every limit, since the modules loaded after it would reach its
-// operator new. The checks see only the calls of the module itself, so
-// they cannot tell when a C++ library that the module uses is shared, and the count then misses or
+// the module uses statically, so that exactly its own allocations go through this operator new. A
+// module loaded globally whose operator new comes first in the global scope rejects every limit,
+// since the modules loaded after it would reach that operator new. The checks see only the calls of
+// the module itself, so they cannot tell when a C++ library that the module uses is shared, and the
+// count then misses or
 // miscounts that library's allocations without an error. The library works only on Linux, and it
 // keeps the module loaded as if do_not_close were set, since exiting threads run its code.
 //
@@ -263,16 +265,23 @@ void acceptLimit(int64_t new_limit) {
   limit_reached.store(false, std::memory_order_relaxed);
 }
 
-// Whether the module is loaded globally, where the modules loaded after it would reach its operator
-// new. The global scope takes the module in only after its constructors ran, so this is checked
-// when a limit is set rather than at load.
+// Whether the operator new of this module is the first one in the global scope, which the modules
+// loaded after it reach, as it is when the module is loaded globally and nothing before it in that
+// scope exports one. The global scope takes the module in only after its constructors ran, so this
+// is checked when a limit is set rather than at load.
 bool loadedGlobally() {
   void* program = dlopen(nullptr, RTLD_NOW | RTLD_NOLOAD);
   if (program == nullptr) {
     return true;
   }
-  const bool global = dlsym(program, "envoy_dynamic_module_on_program_set_memory_limit") ==
-                      reinterpret_cast<void*>(&envoy_dynamic_module_on_program_set_memory_limit);
+  // `_Znwm` and `_Znam` are operator new(size_t) and operator new[](size_t) where size_t is
+  // unsigned long, as on every 64-bit Linux target.
+  static_assert(std::is_same_v<size_t, unsigned long>);
+  const bool global =
+      dlsym(program, "_Znwm") ==
+          reinterpret_cast<void*>(static_cast<void* (*)(size_t)>(&::operator new)) ||
+      dlsym(program, "_Znam") ==
+          reinterpret_cast<void*>(static_cast<void* (*)(size_t)>(&::operator new[]));
   dlclose(program);
   return global;
 }
@@ -282,9 +291,9 @@ bool setLimit(uint64_t limit_bytes) {
   if (limit_bytes > static_cast<uint64_t>(MaxLimitBytes)) {
     return false;
   }
-  // A module loaded globally rejects every limit. The probe takes the loader lock, so it runs
-  // before limit_update_mutex, which a thread that loads another module can wait on while it holds
-  // the loader lock.
+  // A module that the modules loaded after it would reach rejects every limit. The probe takes the
+  // loader lock, so it runs before limit_update_mutex, which a thread that loads another module can
+  // wait on while it holds the loader lock.
   if (limit_bytes != 0 && loadedGlobally()) {
     return false;
   }
