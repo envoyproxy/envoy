@@ -569,7 +569,7 @@ pub struct MemoryUsage {
   /// the idle credit of a [`TrackingAllocator`], up to two batches of 64 KiB in each of its 256
   /// thread slots without a limit, which a slot keeps after its thread exits. A module without a
   /// memory limit, or one that does not reserve memory for its allocations, reports its best count
-  /// of the heap bytes that it holds.
+  /// of the bytes of memory that it holds.
   pub reserved_bytes: u64,
   /// The allocations that the module refused under its memory limit since it was loaded.
   pub refused_allocations: u64,

@@ -722,7 +722,7 @@ typedef struct envoy_dynamic_module_type_memory_usage {
   // can exceed its live allocations by the memory that its allocator holds in reserve, such as the
   // credit that it reserved for its threads and has not allocated yet. A module without a memory
   // limit, or one that does not reserve memory for its allocations, reports its best count of the
-  // heap bytes that it holds.
+  // bytes of memory that it holds.
   uint64_t reserved_bytes;
   // The allocations that the module refused under its memory limit since it was loaded.
   uint64_t refused_allocations;
