@@ -2,6 +2,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -61,13 +62,32 @@ public:
   FilterState::LifeSpan lifeSpan() const override { return life_span_; }
   FilterStateSharedPtr parent() const override { return parent_; }
 
-  // Removes entries stored directly at this instance's life_span_ (without touching parent_)
-  // that are present in `other`.
-  void eraseKeysPresentIn(const FilterState& other);
+  // Ensures parent_ is materialized (if life_span_ < TopSpan) and returns it.
+  FilterStateSharedPtr ensureParent();
 
-  // Merges entries from this hierarchy with life_span_ <= max_life_span (parent tiers first)
-  // into target via standard target.setData() and target.setIndexedData().
-  void mergeInto(FilterState& target, FilterState::LifeSpan max_life_span) const;
+  // Returns true if this instance directly stores any string or indexed entries (without checking
+  // parent_).
+  bool hasLocalData() const { return !data_storage_.empty() || indexed_count_ > 0; }
+
+  // Local-only lookup helpers (without traversing parent_) returning std::nullopt when absent.
+  bool hasLocalDataWithName(absl::string_view data_name) const;
+  bool hasLocalIndexedData(FilterStateIndex index) const;
+  std::optional<const Object*> getLocalDataReadOnlyGeneric(absl::string_view data_name) const;
+  std::optional<std::shared_ptr<Object>>
+  getLocalDataSharedMutableGeneric(absl::string_view data_name);
+  std::optional<const Object*> getLocalIndexedDataReadOnlyGeneric(FilterStateIndex index) const;
+  std::optional<std::shared_ptr<Object>>
+  getLocalIndexedDataSharedMutableGeneric(FilterStateIndex index);
+  std::optional<const Object*> getLocalIndexedDataReadOnlyCanonical(FilterStateIndex index,
+                                                                    bool& is_canonical) const;
+  std::optional<Object*> getLocalIndexedDataMutableCanonical(FilterStateIndex index,
+                                                             bool& is_canonical);
+
+  // Moves all entries stored directly on this instance into target via target.setData() and
+  // target.setIndexedData()/setIndexedDataGeneric() (preserving canonical indexed status). Empties
+  // local storage before mutating target so re-entrant callbacks from overwritten destructors
+  // observe an already-emptied local state.
+  void moveLocalInto(FilterState& target);
 
 protected:
   void setIndexedDataGeneric(
@@ -88,6 +108,9 @@ private:
     StreamSharingMayImpactPooling stream_sharing_{StreamSharingMayImpactPooling::None};
     bool is_canonical_{false};
   };
+
+  const StoredObject* findLocalObject(absl::string_view data_name) const;
+  const StoredObject* findLocalIndexedObject(FilterStateIndex index) const;
 
   FilterStateSharedPtr parent_{};
   const FilterState::LifeSpan life_span_;

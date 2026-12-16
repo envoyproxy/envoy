@@ -786,6 +786,7 @@ envoy_cc_test(
     deps = [
         "//envoy/stream_info:filter_state_interface",
         "//source/common/common:assert_lib",
+        "//source/common/network:upstream_server_name_lib",
         "//source/common/router:string_accessor_lib",
         "//source/common/router:upstream_filter_state_lib",
         "//source/common/stream_info:filter_state_lib",
