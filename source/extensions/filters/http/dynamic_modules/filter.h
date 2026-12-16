@@ -34,8 +34,9 @@ public:
 
   /**
    * Initializes the in-module filter, unless the load shed point of the configuration sheds the
-   * stream, in which case the first request hook, or the first response hook for a response from
-   * the upstream, answers the request without calling into the module.
+   * stream, in which case the first request headers, body or trailers hook, or the first response
+   * headers, body or trailers hook for a response from the upstream, answers the request without
+   * calling into the module.
    */
   void initializeInModuleFilter();
 
@@ -313,9 +314,9 @@ public:
 private:
   /**
    * Answers the request of a stream that the load shed point shed, unless the stream was not shed
-   * or the answer was already sent. A filter that a composite filter creates late first sees the
-   * request body or trailers, or the response headers or trailers, so each of those hooks calls
-   * this when the module created no filter.
+   * or the answer was already sent. A filter that a composite filter creates late, or resumes
+   * past, can first see the request body or trailers, or the response headers, body or trailers,
+   * so each of those hooks calls this when the module created no filter.
    * @return true if the answer was sent.
    */
   bool sendShedLocalReply();

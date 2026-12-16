@@ -243,7 +243,8 @@ FilterHeadersStatus DynamicModuleHttpFilter::encodeHeaders(ResponseHeaderMap&, b
 
 FilterDataStatus DynamicModuleHttpFilter::encodeData(Buffer::Instance& chunk, bool end_of_stream) {
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
-    return FilterDataStatus::Continue;
+    return sendShedLocalReplyForUpstreamResponse() ? FilterDataStatus::StopIterationNoBuffer
+                                                   : FilterDataStatus::Continue;
   }
   const auto on_response_body = config_->on_http_filter_response_body_;
   if (on_response_body == nullptr) {

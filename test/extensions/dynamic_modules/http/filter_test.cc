@@ -772,8 +772,30 @@ TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamFirstSeenAtResponseHeadersI
   EXPECT_EQ(before, stream_calls_());
 }
 
-// A composite filter can create this filter on the response trailers, after the response headers
-// went out, so the shed answer there resets the stream.
+// A composite filter that resumes past a delegated filter can hand this filter the response body
+// first, so the 503 replaces a response from the upstream rather than the response passing unshed.
+TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamFirstSeenAtResponseBodyIsAnswered) {
+  auto config = newConfigWithLoadShedPoint();
+  const uint64_t before = stream_calls_();
+  auto filter = newShedFilter(config);
+
+  decoder_callbacks_.stream_info_.setResponseCodeDetails(
+      StreamInfo::ResponseCodeDetails::get().ViaUpstream);
+  expectShedLocalReply();
+  Buffer::OwnedImpl response_body("response");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter->encodeData(response_body, false));
+  EXPECT_TRUE(decoder_callbacks_.stream_info_.hasResponseFlag(
+      StreamInfo::CoreResponseFlag::OverloadManager));
+
+  TestResponseTrailerMapImpl response_trailers{{"checksum", "1"}};
+  EXPECT_EQ(FilterTrailersStatus::Continue, filter->encodeTrailers(response_trailers));
+  filter->onDestroy();
+  filter.reset();
+  EXPECT_EQ(before, stream_calls_());
+}
+
+// A composite filter that resumes past a delegated filter can hand this filter the response
+// trailers first, after the response headers went out, so the shed answer there resets the stream.
 TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamFirstSeenAtResponseTrailersIsAnswered) {
   auto config = newConfigWithLoadShedPoint();
   const uint64_t before = stream_calls_();
@@ -797,7 +819,7 @@ TEST_F(DynamicModuleHttpLoadShedPointTest, ShedStreamFirstSeenAtResponseTrailers
 TEST_F(DynamicModuleHttpLoadShedPointTest, LocalReplyFromElsewherePassesThrough) {
   for (const std::optional<std::string>& details :
        {std::optional<std::string>(), std::optional<std::string>("local_rate_limited"),
-        std::optional<std::string>("")}) {
+        std::optional<std::string>(""), std::optional<std::string>("overload")}) {
     SCOPED_TRACE(details.value_or("no details"));
     auto config = newConfigWithLoadShedPoint();
     const uint64_t before = stream_calls_();

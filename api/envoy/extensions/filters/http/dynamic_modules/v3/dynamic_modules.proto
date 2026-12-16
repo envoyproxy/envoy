@@ -95,14 +95,15 @@ message DynamicModuleFilter {
   // it. The client answers the request with a ``503`` local reply, the ``OM`` (overload manager)
   // :ref:`response flag <config_access_log_format_response_flags>` and the ``overload``
   // :ref:`response code details <config_http_conn_man_details>`, from the first of these hooks of
-  // the filter that runs: the request headers, body or trailers, or the response headers or
+  // the filter that runs: the request headers, body or trailers, or the response headers, body or
   // trailers of a response from the upstream. A filter that a composite filter creates late can see
-  // the response first. An answer sent after the response started resets the stream instead. A
-  // local reply of another filter or of the connection manager always passes through unchanged.
-  // The point's ``shed_load_count`` counts the shed streams.
+  // the response first. An answer sent after the response started resets the stream instead. Any
+  // other response, such as a local reply of another filter or of the connection manager, passes
+  // through unchanged. The point's ``shed_load_count`` counts the shed streams.
   //
   // The client checks the point even for a stream that it answers before this filter sees the
-  // request headers, such as with an early local reply or from an earlier filter, so
+  // request headers, such as with an early local reply or from an earlier filter, and for a stream
+  // for which a matcher skips this filter, so
   // ``shed_load_count`` and the accepted load that a synchronous feedback resource monitor sees can
   // exceed the ``503`` replies of this filter. A module that also checks the same point through its
   // own load shed point callbacks counts the load of a stream twice.
@@ -114,9 +115,9 @@ message DynamicModuleFilter {
   // route configuration creates, such as through a :ref:`route based filter chain
   // <arch_overview_http_filters_route_based_filter_chain>` or the per-route actions of a composite
   // filter, or that the Filter Chain Discovery Service (FCDS) creates, does not see that its
-  // listener bypasses the overload manager, so it gets the point and sheds. The per-route actions
-  // of a composite filter are built as downstream filters, so they are not rejected inside an
-  // upstream composite filter either.
+  // listener bypasses the overload manager, so it gets the point and sheds. Nor are the per-route
+  // actions of an upstream composite filter rejected, and there the client checks the point once
+  // per upstream attempt.
   //
   // If not specified, defaults to empty, and the filter never sheds its streams.
   string load_shed_point = 5;

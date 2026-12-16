@@ -1133,6 +1133,37 @@ TEST_F(DynamicModuleFilterConfigTest, LoadShedPointOnListenerBypassingOverloadMa
                                "test_filter"));
 }
 
+// A filter that the route configuration creates, such as through the per-route actions of a
+// composite filter, gets a factory context that does not see a listener that bypasses the overload
+// manager, so it still gets the point and sheds.
+TEST_F(DynamicModuleFilterConfigTest, RouteCreatedFilterGetsLoadShedPoint) {
+  ON_CALL(context_, shouldBypassOverloadManager()).WillByDefault(testing::Return(true));
+  NiceMock<Server::MockLoadShedPoint> load_shed_point;
+  EXPECT_CALL(context_.server_factory_context_.overload_manager_,
+              getLoadShedPoint(absl::string_view("my_module.memory")))
+      .WillOnce(testing::Return(&load_shed_point));
+
+  DynamicModuleConfigFactory factory;
+  Server::Configuration::ExtraFactoryContext extra_context{
+      context_.serverFactoryContext().messageValidationVisitor(), "stats"};
+  auto cb_or_error =
+      factory.createHttpFilterFactoryFromProto(noOpConfigWithLoadShedPoint("my_module.memory"),
+                                               context_.serverFactoryContext(), extra_context);
+  ASSERT_TRUE(cb_or_error.ok()) << cb_or_error.status();
+
+  NiceMock<Http::MockFilterChainFactoryCallbacks> filter_callbacks;
+  NiceMock<Event::MockDispatcher> worker_dispatcher{"worker_0"};
+  ON_CALL(filter_callbacks, dispatcher()).WillByDefault(ReturnRef(worker_dispatcher));
+  Http::StreamFilterSharedPtr filter;
+  EXPECT_CALL(filter_callbacks, addStreamFilter(testing::_)).WillOnce(testing::SaveArg<0>(&filter));
+  cb_or_error.value()(filter_callbacks);
+
+  auto* dynamic_module_filter =
+      dynamic_cast<Extensions::DynamicModules::HttpFilters::DynamicModuleHttpFilter*>(filter.get());
+  ASSERT_NE(nullptr, dynamic_module_filter);
+  EXPECT_EQ(&load_shed_point, dynamic_module_filter->getFilterConfig().load_shed_point_);
+}
+
 } // namespace Configuration
 } // namespace Server
 } // namespace Envoy

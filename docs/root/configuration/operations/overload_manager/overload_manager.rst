@@ -404,14 +404,17 @@ names. Envoy rejects the filter's configuration when the overload manager has no
 name, or when the filter would get none as above, rather than let the filter never shed. A filter
 created by the route configuration or FCDS on a listener that bypasses the overload manager still
 gets the point, and sheds, as does a filter that the per-route actions of an upstream composite
-filter create. The filter answers a shed stream from the first of its request headers, body or
-trailers hooks that runs, or from its response headers or trailers hooks for a response from the
-upstream, which a filter that a composite filter creates late can see first. An answer after the
-response started resets the stream instead. A local reply of another filter or of the connection
-manager always passes through unchanged. The filter's ``503`` has no
+filter create, which checks the point once per upstream attempt rather than once per stream. The
+filter answers a shed stream from the first of its request headers, body or trailers hooks that
+runs, or from its response headers, body or trailers hooks for a response from the upstream, which
+a filter that a composite filter creates late can see first. An answer on the response path
+replaces a response that the upstream already produced, and an answer after the response started
+resets the stream instead. Any other response, such as a local reply of another filter or of the
+connection manager, passes through unchanged. The filter's ``503`` has no
 :ref:`x-envoy-local-overloaded <config_http_conn_man_headers_x-envoy-local-overloaded>` header and
 does not count in ``downstream_rq_overload_close``. Count it with the point's ``shed_load_count``,
-which also counts streams that Envoy answered before they reached the filter.
+which also counts streams that Envoy answered before they reached the filter, and streams for which
+a matcher skips the filter.
 
 Envoy's load shed points are:
 
