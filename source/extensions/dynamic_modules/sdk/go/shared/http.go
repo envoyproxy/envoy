@@ -361,12 +361,16 @@ type HttpFilterHandle interface {
 
 	// ContinueRequest continues the request stream processing.
 	// NOTE: This function should only be called when the plugin chains are hung up because
-	// of asynchronous operations.
+	// of asynchronous operations. A call while the request is iterating, such as one from inside
+	// the request headers hook, is ignored. To resume the request from inside a body or trailers
+	// hook, return BodyStatusContinue or TrailersStatusContinue from that hook instead.
 	ContinueRequest()
 
 	// ContinueResponse continues the response stream processing.
 	// NOTE: This function should only be called when the plugin chains are hung up because
-	// of asynchronous operations.
+	// of asynchronous operations. A call while the response is iterating, such as one from inside
+	// the response headers hook, is ignored. To resume the response from inside a body or trailers
+	// hook, return BodyStatusContinue or TrailersStatusContinue from that hook instead.
 	ContinueResponse()
 
 	// ClearRouteCache clears the cached route for the stream.
