@@ -357,8 +357,7 @@ std::unique_ptr<ChildSpan> SpanImpl::spawnChild(std::string_view operation) {
 // returning the hook's fail-closed status, as the Rust SDK does.
 enum class HttpHookFailure {
   // Sends a 500 local reply, unless the filter sent its own local reply. For the request path,
-  // where
-  // nothing has been sent downstream yet.
+  // where nothing has been sent downstream yet.
   LocalReply,
   // Resets the stream. For the response path and the asynchronous hooks, where a response may
   // already be on its way downstream.
@@ -1901,12 +1900,12 @@ envoy_dynamic_module_on_http_filter_local_reply(
                 reset_imminent));
         return module_status;
       });
-  // A nested hook that failed the filter during this hook could not end the stream, since Envoy
-  // drops a reset or a reply made from inside a local reply hook. The failed filter's response
-  // hooks would then hold a reply that another filter sent, so the stream is reset instead. The
-  // filter's own reply, sent before this hook, skips those hooks and goes out, unless the module
-  // asked for the reset. Inside a watermark hook the failure already waits for a scheduled event,
-  // which ends the stream outside Envoy's walk over the watermark callbacks.
+  // A nested hook that failed the filter during this hook could not end the stream, since the
+  // dynamic modules filter drops a reset or a reply made from inside a local reply hook. The failed
+  // filter's response hooks would then hold a reply that another filter sent, so the stream is
+  // reset instead. The filter's own reply, sent before this hook, skips those hooks and goes out,
+  // unless the module asked for the reset. Inside a watermark hook the failure already waits for a
+  // scheduled event, which ends the stream outside Envoy's walk over the watermark callbacks.
   if (!failed_before && plugin_handle->failed_ && http_watermark_hook_depth == 0) {
     return own_reply &&
                    module_status !=

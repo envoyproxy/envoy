@@ -532,11 +532,27 @@ TEST_P(DynamicModulesIntegrationTest, CppHttpFilterExceptionInsideItsOwnLocalRep
 
   EXPECT_TRUE(response->complete());
   EXPECT_EQ("403", response->headers().Status()->value().getStringView());
+  EXPECT_EQ("denied", response->body());
+  expectNoCppHookAfterThrow(1);
+}
+
+// The same, when the module's local reply hook also asks for a reset, which the SDK keeps.
+TEST_P(DynamicModulesIntegrationTest,
+       CppHttpFilterExceptionInsideItsOwnLocalReplyKeepsTheModuleReset) {
+  if (GetParam() != "cpp") {
+    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+  }
+  initializeFilter("throw_in_hook", "http_stream_reset_in_own_local_reply_and_reset");
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_TRUE(response->waitForReset());
+
+  EXPECT_FALSE(response->complete());
   expectNoCppHookAfterThrow(1);
 }
 
 // A callout stream hook that throws while the request headers hook resets that stream resets the
-// downstream stream, and the request headers hook returns its stop status.
+// downstream stream.
 TEST_P(DynamicModulesIntegrationTest, CppHttpFilterNestedExceptionInRequestHeadersResetsTheStream) {
   if (GetParam() != "cpp") {
     GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";

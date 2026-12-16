@@ -207,7 +207,8 @@ struct ThrowInHookMetrics {
 // - http_stream_reset_in_local_reply starts a callout stream that the local reply hook of the
 //   route's direct response resets, and the stream's reset hook throws.
 // - http_stream_reset_in_own_local_reply does the same from the local reply hook of the 403 that
-//   the request headers hook sends.
+//   the request headers hook sends, and http_stream_reset_in_own_local_reply_and_reset also asks
+//   for a reset from that hook.
 // - http_stream_reset_in_request_headers starts a callout stream and resets it from the request
 //   headers hook, and the stream's reset hook throws.
 // - http_stream_headers starts a callout stream, stops the request headers and throws when the
@@ -254,7 +255,7 @@ public:
       handle_.setDownstreamWatermarkCallbacks(*this);
     }
     if (hook_ == "request_headers_after_local_reply" || hook_ == "local_reply" ||
-        hook_ == "http_stream_reset_in_own_local_reply") {
+        hook_.starts_with("http_stream_reset_in_own_local_reply")) {
       handle_.sendLocalResponse(403, {}, "denied", "throw_in_hook_denied");
       reached("request_headers_after_local_reply");
     }
@@ -283,8 +284,11 @@ public:
   LocalReplyStatus onLocalReply(uint32_t, std::string_view, bool) override {
     reached("local_reply");
     if (hook_ == "http_stream_reset_in_local_reply" ||
-        hook_ == "http_stream_reset_in_own_local_reply") {
+        hook_.starts_with("http_stream_reset_in_own_local_reply")) {
       resetCalloutStream();
+    }
+    if (hook_ == "http_stream_reset_in_own_local_reply_and_reset") {
+      return LocalReplyStatus::ContinueAndResetStream;
     }
     return LocalReplyStatus::Continue;
   }
