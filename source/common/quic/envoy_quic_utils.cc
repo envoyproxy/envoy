@@ -204,9 +204,11 @@ Http::StreamResetReason quicRstErrorToEnvoyRemoteResetReason(quic::QuicRstStream
   case quic::QUIC_REFUSED_STREAM:
     return Http::StreamResetReason::RemoteRefusedStreamReset;
   case quic::QUIC_STREAM_CONNECTION_ERROR:
-    // quiche sets this code only on the streams of a closing connection and decodes no peer
-    // RESET_STREAM or STOP_SENDING code to it. The router relies on that to count a connection
-    // termination once per upstream connection for outlier detection.
+    // This maps only the code of a peer RESET_STREAM or STOP_SENDING, and quiche decodes no IETF
+    // code to this one, so a connection close resets its streams through OnConnectionClosed
+    // instead. A RESET_STREAM_AT code reaches here uncast, so this holds only while Envoy does not
+    // negotiate it. The router relies on that to count a connection termination once per upstream
+    // connection for outlier detection.
     return Http::StreamResetReason::ConnectionTermination;
   case quic::QUIC_STREAM_CONNECT_ERROR:
     return Http::StreamResetReason::ConnectError;
