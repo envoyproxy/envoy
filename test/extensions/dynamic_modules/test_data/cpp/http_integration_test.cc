@@ -192,15 +192,27 @@ public:
 
 REGISTER_HTTP_FILTER_CONFIG_FACTORY(ThrowOnNewConfigFactory, "throw_on_filter_new");
 
-// Throws from the hook that the configuration names, so the tests can check how the SDK ends the
-// stream. Each hook that runs after the throw increments throw_in_hook_after_throw_total, and each
-// onDestroy increments throw_in_hook_destroyed_total, which the tests read once the stream is gone.
 struct ThrowInHookMetrics {
   MetricID after_throw = 0;
   MetricID destroyed = 0;
 };
 
-class ThrowInHookFilter : public HttpFilter, public HttpCalloutCallback, public HttpStreamCallback {
+// Throws from the hook that the configuration names, so the tests can check how the SDK ends the
+// stream. Each hook that runs after the throw increments throw_in_hook_after_throw_total, and each
+// onDestroy increments throw_in_hook_destroyed_total, which the tests read once the stream is gone.
+// A few configurations set up the hook that throws first:
+// - scheduled and http_callout_done stop the request headers and throw from the event.
+// - request_headers_after_local_reply sends a 403 from the request headers hook and then throws.
+// - local_reply sends a 403 from the request headers hook, whose local reply hook throws.
+// - http_stream_reset_in_local_reply starts a callout stream that the local reply hook of the
+//   route's direct response resets, and the stream's reset hook throws.
+// - downstream_watermark throws from the high watermark hook.
+// - http_stream_reset_in_watermark starts a callout stream that the high watermark hook resets,
+//   and the stream's reset hook throws.
+class ThrowInHookFilter : public HttpFilter,
+                          public HttpCalloutCallback,
+                          public HttpStreamCallback,
+                          public DownstreamWatermarkCallbacks {
 public:
   ThrowInHookFilter(HttpFilterHandle& handle, std::string hook, ThrowInHookMetrics metrics)
       : handle_(handle), hook_(std::move(hook)), metrics_(metrics) {}
@@ -217,12 +229,17 @@ public:
       handle_.httpCallout("cluster_0", headers, "", 5000, *this);
       return HeadersStatus::Stop;
     }
-    if (hook_ == "http_stream_reset") {
-      // The route answers with a direct response, whose local reply hook resets this stream.
+    if (hook_ == "http_stream_reset_in_local_reply" || hook_ == "http_stream_reset_in_watermark") {
       const HeaderView headers[] = {
           {":method", "POST"}, {":path", "/stream"}, {":authority", "callout"}};
-      stream_id_ = handle_.startHttpStream("cluster_0", headers, "", false, 5000, *this).second;
-      return HeadersStatus::Continue;
+      stream_id_ = handle_
+                       .startHttpStream(hook_ == "http_stream_reset_in_watermark" ? "cluster_1"
+                                                                                  : "cluster_0",
+                                        headers, "", false, 5000, *this)
+                       .second;
+    }
+    if (hook_ == "downstream_watermark" || hook_ == "http_stream_reset_in_watermark") {
+      handle_.setDownstreamWatermarkCallbacks(*this);
     }
     if (hook_ == "request_headers_after_local_reply" || hook_ == "local_reply") {
       handle_.sendLocalResponse(403, {}, "denied", "throw_in_hook_denied");
@@ -252,27 +269,47 @@ public:
   }
   LocalReplyStatus onLocalReply(uint32_t, std::string_view, bool) override {
     reached("local_reply");
-    if (hook_ == "http_stream_reset" && stream_id_ != 0) {
-      handle_.resetHttpStream(stream_id_);
+    if (hook_ == "http_stream_reset_in_local_reply") {
+      resetCalloutStream();
     }
     return LocalReplyStatus::Continue;
   }
+  void onAboveWriteBufferHighWatermark() override {
+    reached("downstream_watermark");
+    if (hook_ == "http_stream_reset_in_watermark") {
+      resetCalloutStream();
+    }
+  }
+  void onBelowWriteBufferLowWatermark() override {}
   void onHttpCalloutDone(HttpCalloutResult, std::span<const HeaderView>,
                          std::span<const BufferView>) override {
     reached("http_callout_done");
   }
-  void onHttpStreamHeaders(uint64_t, std::span<const HeaderView>, bool) override {}
-  void onHttpStreamData(uint64_t, std::span<const BufferView>, bool) override {}
-  void onHttpStreamTrailers(uint64_t, std::span<const HeaderView>) override {}
-  void onHttpStreamComplete(uint64_t) override {}
+  void onHttpStreamHeaders(uint64_t, std::span<const HeaderView>, bool) override {
+    reached("http_stream_headers");
+  }
+  void onHttpStreamData(uint64_t, std::span<const BufferView>, bool) override {
+    reached("http_stream_data");
+  }
+  void onHttpStreamTrailers(uint64_t, std::span<const HeaderView>) override {
+    reached("http_stream_trailers");
+  }
+  void onHttpStreamComplete(uint64_t) override { reached("http_stream_complete"); }
   void onHttpStreamReset(uint64_t, HttpStreamResetReason) override {
     stream_id_ = 0;
-    reached("http_stream_reset");
+    // The hooks that reset the stream name where they do it, and the reset hook throws for both.
+    reached(hook_.starts_with("http_stream_reset_in_") ? hook_ : "http_stream_reset");
   }
   void onStreamComplete() override { reached("stream_complete"); }
   void onDestroy() override { handle_.incrementCounterValue(metrics_.destroyed, 1); }
 
 private:
+  void resetCalloutStream() {
+    if (stream_id_ != 0) {
+      handle_.resetHttpStream(stream_id_);
+    }
+  }
+
   void reached(std::string_view hook) {
     if (threw_) {
       handle_.incrementCounterValue(metrics_.after_throw, 1);

@@ -1412,9 +1412,10 @@ enum class LocalReplyStatus : uint32_t {
 
 /**
  * An HTTP filter instance, created for each stream. When a request, response or asynchronous hook
- * throws, the SDK logs the exception, never calls the filter again apart from onDestroy, and ends
- * the stream, with a 500 from a request hook and a reset otherwise. An exception from a watermark
- * or the local reply hook is only logged.
+ * throws, the SDK logs the exception, never calls the filter again apart from onDestroy, so the
+ * stream complete and callout callbacks are skipped too, and ends the stream, with a 500 from a
+ * request hook unless the filter sent its own local reply, and a reset otherwise. An exception from
+ * a watermark or the local reply hook is only logged.
  */
 class HttpFilter {
 public:

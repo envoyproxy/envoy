@@ -156,6 +156,14 @@ filter_config:
 
     config_helper_.addConfigModifier(setEnableDownstreamTrailersHttp1());
     config_helper_.addConfigModifier(setEnableUpstreamTrailersHttp1());
+    if (add_cluster_1_) {
+      // After the modifiers above, which expect cluster_0 alone, so that cluster_1 copies it.
+      config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+        auto* cluster = bootstrap.mutable_static_resources()->add_clusters();
+        cluster->MergeFrom(bootstrap.static_resources().clusters(0));
+        cluster->set_name("cluster_1");
+      });
+    }
     config_helper_.prependFilter(
         fmt::format(filter_config, module_name, filter_name, type_url, config), !upstream_filter);
     initialize();
@@ -164,6 +172,10 @@ filter_config:
   void expectCppRequestHookExceptionSendsA500(const std::string& hook);
   void expectCppHookExceptionResetsTheStream(const std::string& hook);
   void expectNoCppHookAfterThrow(uint64_t after_throw);
+  IntegrationStreamDecoderPtr sendRequestAboveTheWatermark(const std::string& hook);
+
+  // Whether initializeFilter adds cluster_1, a copy of cluster_0 on a second upstream.
+  bool add_cluster_1_ = false;
 
   void runHeaderCallbacksTest(bool upstream_filter) {
     initializeFilter("header_callbacks", "dog:cat", "",
@@ -332,7 +344,6 @@ void DynamicModulesIntegrationTest::expectCppRequestHookExceptionSendsA500(
   IntegrationStreamDecoderPtr response;
   EXPECT_LOG_CONTAINS_ALL_OF(
       Envoy::ExpectedLogMessages({{"error", "caught exception at the ABI boundary"},
-                                  {"error", "so the SDK fails the stream with a 500"},
                                   {"debug", "dynamic_module_filter_exception"}}),
       {
         auto encoder_decoder = codec_client_->startRequest(Http::TestRequestHeaderMapImpl{
@@ -359,9 +370,7 @@ void DynamicModulesIntegrationTest::expectCppHookExceptionResetsTheStream(const 
   codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
   IntegrationStreamDecoderPtr response;
   EXPECT_LOG_CONTAINS_ALL_OF(
-      Envoy::ExpectedLogMessages({{"error", "caught exception at the ABI boundary"},
-                                  {"error", "so the SDK resets the stream"}}),
-      {
+      Envoy::ExpectedLogMessages({{"error", "caught exception at the ABI boundary"}}), {
         response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
         if (hook != "scheduled") {
           // The callout or the request reaches the upstream, which answers it.
@@ -390,7 +399,7 @@ void DynamicModulesIntegrationTest::expectNoCppHookAfterThrow(uint64_t after_thr
             test_server_->counter("dynamicmodulescustom.throw_in_hook_after_throw_total")->value());
 }
 
-// The request headers hook stops the headers before it throws, so a later hook cannot continue
+// The SDK stops the request headers when the hook throws, so a later hook cannot continue
 // them and they never reach the upstream.
 TEST_P(DynamicModulesIntegrationTest, CppHttpFilterRequestHeadersExceptionSendsA500) {
   if (GetParam() != "cpp") {
@@ -500,9 +509,56 @@ TEST_P(DynamicModulesIntegrationTest,
         direct_response->set_status(200);
         direct_response->mutable_body()->set_inline_string("ok");
       });
-  initializeFilter("throw_in_hook", "http_stream_reset");
+  initializeFilter("throw_in_hook", "http_stream_reset_in_local_reply");
   codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
   auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_TRUE(response->waitForReset());
+
+  EXPECT_FALSE(response->complete());
+  expectNoCppHookAfterThrow(0);
+}
+
+// Sets a small buffer limit and adds cluster_1 on a second upstream for the callout streams, then
+// sends a request whose large response from cluster_0 takes the downstream connection above its
+// high watermark.
+IntegrationStreamDecoderPtr
+DynamicModulesIntegrationTest::sendRequestAboveTheWatermark(const std::string& hook) {
+  setUpstreamCount(2);
+  add_cluster_1_ = true;
+  config_helper_.setBufferLimits(1024, 1024);
+  initializeFilter("throw_in_hook", hook);
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest(0);
+  upstream_request_->encodeHeaders(default_response_headers_, false);
+  upstream_request_->encodeData(64 * 1024, true);
+  return response;
+}
+
+// A throw in the high watermark hook is only logged, and the response completes.
+TEST_P(DynamicModulesIntegrationTest, CppHttpFilterWatermarkExceptionKeepsTheFilterRunning) {
+  if (GetParam() != "cpp") {
+    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+  }
+  auto response = sendRequestAboveTheWatermark("downstream_watermark");
+  ASSERT_TRUE(response->waitForEndStream());
+
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().Status()->value().getStringView());
+  EXPECT_EQ(64 * 1024, response->body().size());
+  test_server_->waitForCounter("dynamicmodulescustom.throw_in_hook_destroyed_total",
+                               testing::Eq(1));
+  EXPECT_LT(0,
+            test_server_->counter("dynamicmodulescustom.throw_in_hook_after_throw_total")->value());
+}
+
+// A callout stream hook that throws inside the high watermark hook cannot end the stream there, so
+// the SDK resets it from a scheduled event.
+TEST_P(DynamicModulesIntegrationTest, CppHttpFilterExceptionInsideAWatermarkHookResetsTheStream) {
+  if (GetParam() != "cpp") {
+    GTEST_SKIP() << "the throw_in_hook filter is only in the cpp test module";
+  }
+  auto response = sendRequestAboveTheWatermark("http_stream_reset_in_watermark");
   ASSERT_TRUE(response->waitForReset());
 
   EXPECT_FALSE(response->complete());
