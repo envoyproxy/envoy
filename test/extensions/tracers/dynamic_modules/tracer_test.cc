@@ -594,7 +594,8 @@ TEST_P(DriverWithSdkTest, SpanBaggageRoundTrips) {
   EXPECT_EQ(span->getBaggage("key"), "value");
   EXPECT_TRUE(span->getBaggage("unset_key").empty());
 
-  // Ensures setBaggage wasn't misrouted to the tag hook, since the fixture writes both to one map.
+  // Ensures setBaggage wasn't routed to the tag hook instead, since the fixture writes both to
+  // one map.
   auto counter = TestUtility::findCounter(store_, "test_ns.tags_set");
   ASSERT_NE(counter, nullptr);
   EXPECT_EQ(counter->value(), 0);
