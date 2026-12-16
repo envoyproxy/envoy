@@ -118,6 +118,19 @@ cc_library(
     alwayslink = True,
 )
 
+# The memory tracking library without -z nodelete, for the test of a module that the library finds
+# unloadable.
+cc_library(
+    name = "memory_tracking_without_nodelete",
+    testonly = True,
+    srcs = ["memory_tracking.cc"],
+    linkopts = [opt for opt in MEMORY_TRACKING_LINKOPTS if opt != "-Wl,-z,nodelete"],
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//test/extensions/dynamic_modules/sdk/cpp:__pkg__"],
+    deps = ["//source/extensions/dynamic_modules/abi"],
+    alwayslink = True,
+)
+
 # Fake implementations for simple type like header map or buffer.
 # Used for testing.
 cc_library(

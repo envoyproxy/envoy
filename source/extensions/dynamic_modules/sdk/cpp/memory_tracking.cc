@@ -1,4 +1,5 @@
 #include <dlfcn.h>
+#include <elf.h>
 #include <malloc.h>
 #include <pthread.h>
 
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -29,17 +31,20 @@
 // envoy_dynamic_module_on_program_set_memory_limit. A module that does not link it exports neither,
 // so Envoy reports no memory for it and fails every load whose configuration requests a limit.
 //
-// The module must reach this operator new, and Envoy may export its own. The library therefore
-// links the module with -Wl,-Bsymbolic, and a module that resolves operator new or the
-// C++ standard library elsewhere reports no memory and rejects every limit, since nothing would
-// enforce it. The module must therefore link the C++ standard library and every C++ library that
-// the module uses statically, so that exactly its own allocations go through this operator new. A
-// module loaded globally rejects every limit, since the modules loaded after it would reach its
-// operators, unless another module that links this library was loaded globally before it. The
-// checks see only the calls of the module itself, so they cannot tell when a C++ library that the
-// module uses is shared, and the count then misses or miscounts that library's allocations without
-// an error. The library works only on Linux, and it keeps the module loaded as if do_not_close were
-// set, since exiting threads run its code.
+// The module must reach this operator new and its own virtual tables, and Envoy may export its own.
+// The library therefore links the module with -Wl,-Bsymbolic and -Wl,-z,nodelete, and a module that
+// lacks either flag, or that resolves operator new or the C++ standard library elsewhere, reports
+// no memory and rejects every limit, since nothing would enforce it. The module must therefore
+// link the C++ standard library and every C++ library that the module uses statically, so that
+// exactly its own allocations go through this operator new. Every module that links this library
+// rejects every limit while one such module is loaded globally, since the modules loaded after it
+// bind its operators and template instantiations and so allocate against its limit, and the
+// library cannot tell which module the global scope holds beyond the first. A module whose
+// operators the global scope resolves into it rejects every limit too. The checks see only the
+// calls of the module itself, so they cannot tell when a C++ library that the module uses is
+// shared, and the count then misses or miscounts that library's allocations without an error. The
+// library works only on Linux, and it keeps the module loaded as if do_not_close were set, since
+// exiting threads run its code.
 //
 // Every thread reserves credit for its allocations from a shared pool in batches and spends it in a
 // slot that only it writes, with a plain load and store, so counting costs no atomic
@@ -75,11 +80,12 @@
 //
 // A refused allocation runs the new handler as the default operator new does, and then throws
 // std::bad_alloc, or returns nullptr from a `std::nothrow` form. An event hook that lets the
-// exception escape fails as it does on any other exception, and the SDK logs the exception at error
-// level. A refused allocation in a destructor, in a `noexcept` function or on a thread that the
-// module owns terminates the process, so such code does not allocate, or allocates only with a
-// `std::nothrow` form and checks for null, which the standard containers do not do. The first
-// refusal under each accepted limit is logged.
+// exception escape fails as it does on any other exception, and the SDK logs the 1st, 2nd, 4th,
+// 8th and later power of two std::bad_alloc that its hooks catch. A refused allocation in a
+// destructor, in a `noexcept` function or on a thread that the module owns terminates the process,
+// so such code does not allocate, or allocates only with a `std::nothrow` form and checks for null,
+// which the standard containers do not do. The first refusal under each accepted limit is logged,
+// and an allocation that the new handler satisfies is not counted as refused.
 //
 // The usable size of every allocation is counted, since a delete is not always given the size.
 // Memory that C libraries allocate with malloc, memory mapped with mmap, and memory that Envoy
@@ -199,6 +205,40 @@ void logTrackingOff(const char* message, size_t length) {
                                        envoy_dynamic_module_type_module_buffer{nullptr, 0}, 0);
 }
 
+// The dynamic section of the object that this library is linked into, which the linker defines.
+extern "C" [[gnu::weak, gnu::visibility("hidden")]] Elf64_Dyn _DYNAMIC[];
+
+#ifndef DF_1_PIE
+#define DF_1_PIE 0x08000000
+#endif
+
+// Whether a shared object that the library is linked into lacks -Wl,-Bsymbolic or -Wl,-z,nodelete.
+// An executable binds its own symbols first and is never unloaded, so it needs neither, and is
+// told apart from a shared object by its type and, for a position independent one, its flags.
+const char* missingLinkFlag(const Dl_info& own) {
+  const Elf64_Dyn* dynamic = &_DYNAMIC[0];
+  if (dynamic == nullptr || static_cast<const Elf64_Ehdr*>(own.dli_fbase)->e_type != ET_DYN) {
+    return nullptr;
+  }
+  bool symbolic = false;
+  bool nodelete = false;
+  for (const Elf64_Dyn* entry = dynamic; entry->d_tag != DT_NULL; ++entry) {
+    if (entry->d_tag == DT_SYMBOLIC ||
+        (entry->d_tag == DT_FLAGS && (entry->d_un.d_val & DF_SYMBOLIC) != 0)) {
+      symbolic = true;
+    } else if (entry->d_tag == DT_FLAGS_1) {
+      if ((entry->d_un.d_val & DF_1_PIE) != 0) {
+        return nullptr;
+      }
+      nodelete = (entry->d_un.d_val & DF_1_NODELETE) != 0;
+    }
+  }
+  if (!symbolic) {
+    return "-Wl,-Bsymbolic";
+  }
+  return nodelete ? nullptr : "-Wl,-z,nodelete";
+}
+
 [[gnu::constructor]] void checkLinkage() {
   Dl_info own;
   if (dladdr(reinterpret_cast<void*>(&readMemoryUsage), &own) == 0) {
@@ -225,6 +265,19 @@ void logTrackingOff(const char* message, size_t length) {
         "itself, so it reports no memory usage and rejects every memory limit. Link the module "
         "with the C++ standard library statically.";
     logTrackingOff(Message, sizeof(Message) - 1);
+    return;
+  }
+  // Without -Bsymbolic the virtual functions of the module can bind to the same instantiation in
+  // Envoy or another module, and free through its operator delete, and without -z nodelete an
+  // exiting thread can run the library after the module is unloaded.
+  if (const char* flag = missingLinkFlag(own); flag != nullptr) {
+    char message[200];
+    const int length = std::snprintf(message, sizeof(message),
+                                     "dynamic module memory tracking is off: the module is not "
+                                     "linked with %s, so it reports no memory usage and rejects "
+                                     "every memory limit. Link the module with %s.",
+                                     flag, flag);
+    logTrackingOff(message, static_cast<size_t>(std::clamp<int>(length, 0, sizeof(message) - 1)));
     return;
   }
   linkage_is_sound = true;
@@ -268,21 +321,54 @@ void acceptLimit(int64_t new_limit) {
   limit_reached.store(false, std::memory_order_relaxed);
 }
 
-// Whether this module is the first module that links this library in the global scope, where the
-// modules loaded after it reach its operators, as it is when it is loaded globally. A module that
-// links this library and is loaded globally before it keeps the operators of the global scope for
-// as long as the process runs, since the library keeps every such module loaded. The global scope
-// takes the module in only after its constructors ran, so this is checked when a limit is set
-// rather than at load.
-bool loadedGlobally() {
+// The mangled names of the operators that this library replaces.
+constexpr const char* ReplacedOperators[] = {
+    "_Znwm",
+    "_Znam",
+    "_ZnwmRKSt9nothrow_t",
+    "_ZnamRKSt9nothrow_t",
+    "_ZnwmSt11align_val_t",
+    "_ZnamSt11align_val_t",
+    "_ZnwmSt11align_val_tRKSt9nothrow_t",
+    "_ZnamSt11align_val_tRKSt9nothrow_t",
+    "_ZdlPv",
+    "_ZdaPv",
+    "_ZdlPvRKSt9nothrow_t",
+    "_ZdaPvRKSt9nothrow_t",
+    "_ZdlPvm",
+    "_ZdaPvm",
+    "_ZdlPvSt11align_val_t",
+    "_ZdaPvSt11align_val_t",
+    "_ZdlPvSt11align_val_tRKSt9nothrow_t",
+    "_ZdaPvSt11align_val_tRKSt9nothrow_t",
+    "_ZdlPvmSt11align_val_t",
+    "_ZdaPvmSt11align_val_t",
+};
+
+// Whether the modules loaded after this one could allocate against its limit: the global scope
+// holds a module that links this library, this one or another, whose operators and template
+// instantiations later modules bind, or it resolves one of the operators of this module. The
+// library keeps every module that links it loaded, so such a module stays in the global scope for
+// as long as the process runs. The global scope takes a module in only after its constructors ran,
+// so this is checked when a limit is set rather than at load.
+bool reachableFromGlobalScope() {
+  Dl_info own;
+  if (dladdr(reinterpret_cast<void*>(&envoy_dynamic_module_cpp_memory_tracking), &own) == 0) {
+    return true;
+  }
   void* program = dlopen(nullptr, RTLD_NOW | RTLD_NOLOAD);
   if (program == nullptr) {
     return true;
   }
-  const bool global = dlsym(program, "envoy_dynamic_module_cpp_memory_tracking") ==
-                      reinterpret_cast<void*>(&envoy_dynamic_module_cpp_memory_tracking);
+  bool reachable = dlsym(program, "envoy_dynamic_module_cpp_memory_tracking") != nullptr;
+  for (size_t i = 0; !reachable && i < std::size(ReplacedOperators); ++i) {
+    Dl_info found;
+    void* symbol = dlsym(program, ReplacedOperators[i]);
+    reachable =
+        symbol != nullptr && dladdr(symbol, &found) != 0 && found.dli_fbase == own.dli_fbase;
+  }
   dlclose(program);
-  return global;
+  return reachable;
 }
 
 // Sets the limit, or removes it when limit_bytes is 0.
@@ -293,7 +379,7 @@ bool setLimit(uint64_t limit_bytes) {
   // A module that the modules loaded after it would reach rejects every limit. The probe takes the
   // loader lock, so it runs before limit_update_mutex, which a thread that loads another module can
   // wait on while it holds the loader lock.
-  if (limit_bytes != 0 && loadedGlobally()) {
+  if (limit_bytes != 0 && reachableFromGlobalScope()) {
     return false;
   }
   const int64_t new_limit = limit_bytes == 0 ? MaxLimitBytes : static_cast<int64_t>(limit_bytes);
@@ -427,15 +513,16 @@ inline void uncharge(size_t slot, int64_t bytes) {
   }
 }
 
-// Allocates the given bytes if they fit within the limit, or returns nullptr.
-inline void* allocate(size_t size, size_t alignment) {
+// Allocates the given bytes if they fit within the limit, or returns nullptr and sets
+// refusing_limit to the limit that refused them, or to 0 when malloc failed.
+inline void* allocate(size_t size, size_t alignment, int64_t& refusing_limit) {
+  refusing_limit = 0;
   if (size > static_cast<size_t>(MaxLimitBytes)) {
+    refusing_limit = MaxLimitBytes;
     return nullptr;
   }
   const size_t slot = threadSlot();
-  int64_t refusing_limit = 0;
   if (!charge(slot, static_cast<int64_t>(size), refusing_limit)) {
-    recordRefusal(size, refusing_limit);
     return nullptr;
   }
   const size_t allocation_size = std::max<size_t>(size, 1);
@@ -449,6 +536,7 @@ inline void* allocate(size_t size, size_t alignment) {
   }
   if (memory == nullptr) {
     uncharge(slot, static_cast<int64_t>(size));
+    refusing_limit = 0;
     return nullptr;
   }
   // The allocator rounds the size up, and the rounded size is what the module holds.
@@ -456,7 +544,6 @@ inline void* allocate(size_t size, size_t alignment) {
   if (rounding > 0 && !charge(slot, rounding, refusing_limit)) {
     std::free(memory);
     uncharge(slot, static_cast<int64_t>(size));
-    recordRefusal(size, refusing_limit);
     return nullptr;
   }
   return memory;
@@ -471,33 +558,55 @@ inline void deallocate(void* memory) {
   uncharge(threadSlot(), usable_size);
 }
 
-// Runs the new handler until the allocation succeeds, as the default operator new does.
-[[gnu::cold, gnu::noinline]] void* allocateWithNewHandler(size_t size, size_t alignment) {
+// Counts a final refusal by a limit, which refusing_limit names, or nothing when malloc failed.
+inline void recordFinalRefusal(size_t size, int64_t refusing_limit) {
+  if (refusing_limit != 0) {
+    recordRefusal(size, refusing_limit);
+  }
+}
+
+// Runs the new handler until the allocation succeeds, as the default operator new does, and counts
+// the refusal when there is no handler left to run.
+[[gnu::cold, gnu::noinline]] void* allocateWithNewHandler(size_t size, size_t alignment,
+                                                          int64_t refusing_limit) {
   while (true) {
     const std::new_handler handler = std::get_new_handler();
     if (handler == nullptr) {
+      recordFinalRefusal(size, refusing_limit);
       throw std::bad_alloc();
     }
-    handler();
-    if (void* memory = allocate(size, alignment); memory != nullptr) {
+    try {
+      handler();
+    } catch (...) {
+      // A handler that throws ends the allocation, which is then refused.
+      recordFinalRefusal(size, refusing_limit);
+      throw;
+    }
+    if (void* memory = allocate(size, alignment, refusing_limit); memory != nullptr) {
       return memory;
     }
   }
 }
 
 inline void* allocateOrThrow(size_t size, size_t alignment) {
-  void* memory = allocate(size, alignment);
-  return memory != nullptr ? memory : allocateWithNewHandler(size, alignment);
+  int64_t refusing_limit = 0;
+  void* memory = allocate(size, alignment, refusing_limit);
+  return memory != nullptr ? memory : allocateWithNewHandler(size, alignment, refusing_limit);
 }
 
 void* allocateOrNull(size_t size, size_t alignment) noexcept {
-  void* memory = allocate(size, alignment);
-  // Without a new handler a refusal is final, so it returns null without throwing.
-  if (memory != nullptr || std::get_new_handler() == nullptr) {
+  int64_t refusing_limit = 0;
+  void* memory = allocate(size, alignment, refusing_limit);
+  if (memory != nullptr) {
     return memory;
   }
+  // Without a new handler a refusal is final, so it returns null without throwing.
+  if (std::get_new_handler() == nullptr) {
+    recordFinalRefusal(size, refusing_limit);
+    return nullptr;
+  }
   try {
-    return allocateWithNewHandler(size, alignment);
+    return allocateWithNewHandler(size, alignment, refusing_limit);
   } catch (...) {
     return nullptr;
   }

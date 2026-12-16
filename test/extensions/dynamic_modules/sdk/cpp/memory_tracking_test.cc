@@ -411,11 +411,15 @@ TEST_F(MemoryTrackingTest, RefusesAllocationsBeyondLimit) {
   sink = retried_without_throwing.get();
   EXPECT_NE(nullptr, retried_without_throwing);
   EXPECT_EQ(nullptr, memory_for_new_handler);
+  // An allocation that the new handler satisfies is not refused.
+  EXPECT_EQ(refused_before + 4, refusedAllocations());
 
-  // The forms that do not throw return null when the new handler throws.
+  // The forms that do not throw return null when the new handler throws, which refuses the
+  // allocation.
   std::set_new_handler([] { throw std::bad_alloc(); });
   EXPECT_EQ(nullptr, new (std::nothrow) char[16 << 20]);
   std::set_new_handler(nullptr);
+  EXPECT_EQ(refused_before + 5, refusedAllocations());
 }
 
 std::string refusalMessage(uint64_t limit_bytes, size_t bytes) {
@@ -655,6 +659,18 @@ TEST_F(MemoryTrackingRaceTest, SetterStoresLimitBeforeChecking) {
   joinRacingThread();
   EXPECT_EQ(nullptr, racing_result.load());
   EXPECT_LE(reservedBytes(), before + (8 << 20));
+}
+
+// An allocation that fits the accepted limit and races a stricter limit that the setter then
+// rejects retries under the setter's lock and succeeds, so a rejected limit refuses nothing.
+TEST_F(MemoryTrackingRaceTest, RejectedLimitRefusesNoAllocationThatFits) {
+  race_handler.store(allocateWhileLimitIsUnchecked);
+  startRacingAllocation(64 << 10);
+  std::unique_ptr<char[]> held(new char[16 << 20]);
+  sink = held.get();
+  EXPECT_FALSE(setMemoryLimit(8 << 20));
+  joinRacingThread();
+  EXPECT_NE(nullptr, racing_result.load());
 }
 
 TEST_F(MemoryTrackingRaceTest, LooserLimitIgnoresReservationBeingGivenBack) {

@@ -13,6 +13,7 @@ In the C++ SDK, a module that links the ``memory_tracking`` library implements t
 refused allocation throws ``std::bad_alloc``, which fails an event hook that does not catch it. A
 refusal in a destructor, a ``noexcept`` function or a thread that the module owns terminates the
 process, so such code does not allocate, or allocates only with a ``std::nothrow`` form and checks
-for null. The library works on Linux in a module that links the C++ standard library and its C++
-libraries statically, and a module loaded globally rejects every limit, as :ref:`the memory
+for null. The library works on Linux in a module linked with ``-Wl,-Bsymbolic`` and
+``-Wl,-z,nodelete`` that links the C++ standard library and its C++ libraries statically, and every
+such module rejects every limit while one of them is loaded globally, as :ref:`the memory
 statistics <arch_overview_dynamic_modules_stats>` describe.

@@ -94,25 +94,66 @@ TEST(MemoryTrackingInterposedTest, TracksWhenModuleUsesItsOwnOperatorNew) {
   dlclose(handle);
 }
 
-// The module reaches a function of the C++ standard library in this test, as it would in a shared
-// standard library, whose allocations the module cannot count.
-TEST(MemoryTrackingInterposedTest, FailsClosedWhenModuleUsesAnotherStandardLibrary) {
-  const char* path = std::getenv("MEMORY_TRACKING_SHARED_RUNTIME_MODULE");
-  ASSERT_NE(nullptr, path);
+// Loads the module that the variable names and checks that it logs the message, rejects a limit,
+// and reports no memory usage even after it allocated through its own operator new. Returns the
+// handle.
+void* expectTrackingOff(const char* variable, const char* message) {
+  const char* path = std::getenv(variable);
+  EXPECT_NE(nullptr, path);
+  if (path == nullptr) {
+    return nullptr;
+  }
   void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-  ASSERT_NE(nullptr, handle) << dlerror();
-  EXPECT_NE(std::string::npos, logged_messages.find("C++ standard library statically"));
+  EXPECT_NE(nullptr, handle) << dlerror();
+  if (handle == nullptr) {
+    return nullptr;
+  }
+  EXPECT_NE(std::string::npos, logged_messages.find(message)) << logged_messages;
   auto* set_memory_limit = reinterpret_cast<bool (*)(uint64_t)>(
       dlsym(handle, "envoy_dynamic_module_on_program_set_memory_limit"));
   auto* get_memory_usage = reinterpret_cast<bool (*)(envoy_dynamic_module_type_memory_usage*)>(
       dlsym(handle, "envoy_dynamic_module_on_program_get_memory_usage"));
-  ASSERT_NE(nullptr, set_memory_limit);
-  ASSERT_NE(nullptr, get_memory_usage);
+  EXPECT_NE(nullptr, set_memory_limit);
+  EXPECT_NE(nullptr, get_memory_usage);
+  auto* module_new = reinterpret_cast<void* (*)(size_t)>(dlsym(handle, "_Znwm"));
+  auto* module_delete = reinterpret_cast<void (*)(void*)>(dlsym(handle, "_ZdlPv"));
+  EXPECT_NE(nullptr, module_new);
+  EXPECT_NE(nullptr, module_delete);
+  if (set_memory_limit != nullptr && get_memory_usage != nullptr && module_new != nullptr &&
+      module_delete != nullptr) {
+    EXPECT_FALSE(set_memory_limit(uint64_t{1} << 30));
+    module_delete(module_new(64));
+    envoy_dynamic_module_type_memory_usage usage{};
+    EXPECT_FALSE(get_memory_usage(&usage));
+  }
+  return handle;
+}
 
-  EXPECT_FALSE(set_memory_limit(uint64_t{1} << 30));
-  envoy_dynamic_module_type_memory_usage usage{};
-  EXPECT_FALSE(get_memory_usage(&usage));
-  dlclose(handle);
+// The module reaches a function of the C++ standard library in this test, as it would in a shared
+// standard library, whose allocations the module cannot count.
+TEST(MemoryTrackingInterposedTest, FailsClosedWhenModuleUsesAnotherStandardLibrary) {
+  void* handle =
+      expectTrackingOff("MEMORY_TRACKING_SHARED_RUNTIME_MODULE", "C++ standard library statically");
+  if (handle != nullptr) {
+    dlclose(handle);
+  }
+}
+
+// -Bsymbolic-functions binds the functions of the module inside it but not its virtual tables,
+// through which it would free with the operator delete of this test, so the module tracks nothing.
+TEST(MemoryTrackingInterposedTest, FailsClosedWhenModuleLacksBsymbolic) {
+  void* handle = expectTrackingOff("MEMORY_TRACKING_SYMBOLIC_FUNCTIONS_MODULE",
+                                   "is not linked with -Wl,-Bsymbolic, so it reports no memory");
+  if (handle != nullptr) {
+    dlclose(handle);
+  }
+}
+
+// A module that can be unloaded could leave an exiting thread to run the library after it is gone,
+// so it tracks nothing. Its handle stays open, so that it is never unloaded here.
+TEST(MemoryTrackingInterposedTest, FailsClosedWhenModuleLacksNodelete) {
+  expectTrackingOff("MEMORY_TRACKING_WITHOUT_NODELETE_MODULE",
+                    "is not linked with -Wl,-z,nodelete, so it reports no memory");
 }
 
 // Threads that allocated through the module run its code when they exit, so closing the module

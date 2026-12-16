@@ -125,6 +125,24 @@ cc_binary(
     deps = ["//source/extensions/dynamic_modules/sdk/cpp:memory_tracking"],
 )
 
+# A module linked with -Wl,-Bsymbolic-functions in place of -Wl,-Bsymbolic, which binds its
+# functions inside it but not its vtables.
+cc_binary(
+    name = "libmemory_tracking_symbolic_functions.so",
+    testonly = True,
+    linkopts = ["-Wl,-Bsymbolic-functions"],
+    linkshared = True,
+    deps = ["//source/extensions/dynamic_modules/sdk/cpp:memory_tracking_without_symbolic"],
+)
+
+# A module linked without -Wl,-z,nodelete.
+cc_binary(
+    name = "libmemory_tracking_without_nodelete.so",
+    testonly = True,
+    linkshared = True,
+    deps = ["//source/extensions/dynamic_modules/sdk/cpp:memory_tracking_without_nodelete"],
+)
+
 # A module that reaches std::get_new_handler in the test instead of in itself, as a module reaches
 # a shared C++ standard library. The toolchain links the C++ standard library statically into every
 # module, so the module wraps the function and the test exports the wrapper.
@@ -144,12 +162,16 @@ cc_test(
         ":libmemory_tracking_interposed.so",
         ":libmemory_tracking_shared_runtime.so",
         ":libmemory_tracking_symbolic.so",
+        ":libmemory_tracking_symbolic_functions.so",
+        ":libmemory_tracking_without_nodelete.so",
     ],
     env = {
         "MEMORY_TRACKING_CHURN_MODULE": "$(rootpath :libmemory_tracking_churn.so)",
         "MEMORY_TRACKING_INTERPOSED_MODULE": "$(rootpath :libmemory_tracking_interposed.so)",
         "MEMORY_TRACKING_SHARED_RUNTIME_MODULE": "$(rootpath :libmemory_tracking_shared_runtime.so)",
+        "MEMORY_TRACKING_SYMBOLIC_FUNCTIONS_MODULE": "$(rootpath :libmemory_tracking_symbolic_functions.so)",
         "MEMORY_TRACKING_SYMBOLIC_MODULE": "$(rootpath :libmemory_tracking_symbolic.so)",
+        "MEMORY_TRACKING_WITHOUT_NODELETE_MODULE": "$(rootpath :libmemory_tracking_without_nodelete.so)",
     },
     # Exports the log callback, the operator new and the std::get_new_handler wrapper of the test,
     # which the interposed and shared runtime modules reach in place of their own.
@@ -199,6 +221,20 @@ cc_binary(
     linkshared = True,
 )
 
+# A module that links the memory tracking library and whose version script exports its hooks and
+# operators and hides the library's marker, for the test that loads it globally.
+cc_binary(
+    name = "libmemory_tracking_hidden_marker.so",
+    testonly = True,
+    additional_linker_inputs = ["memory_tracking_hidden_marker.map"],
+    linkopts = [
+        "-Wl,-soname,libmemory_tracking_hidden_marker.so",
+        "-Wl,--version-script=$(location memory_tracking_hidden_marker.map)",
+    ],
+    linkshared = True,
+    deps = ["//source/extensions/dynamic_modules/sdk/cpp:memory_tracking"],
+)
+
 # A second module that links the memory tracking library, for the test that loads it globally after
 # the first, with its own soname so that its bytes differ from the first's.
 cc_binary(
@@ -225,6 +261,7 @@ cc_test(
     data = [
         ":libmemory_tracking_all_operators.so",
         ":libmemory_tracking_global.so",
+        ":libmemory_tracking_hidden_marker.so",
         ":libmemory_tracking_hook_only.so",
         ":libmemory_tracking_new_only.so",
         ":libmemory_tracking_second_global.so",
@@ -233,6 +270,7 @@ cc_test(
     env = {
         "MEMORY_TRACKING_ALL_OPERATORS_MODULE": "$(rootpath :libmemory_tracking_all_operators.so)",
         "MEMORY_TRACKING_GLOBAL_MODULE": "$(rootpath :libmemory_tracking_global.so)",
+        "MEMORY_TRACKING_HIDDEN_MARKER_MODULE": "$(rootpath :libmemory_tracking_hidden_marker.so)",
         "MEMORY_TRACKING_HOOK_ONLY_MODULE": "$(rootpath :libmemory_tracking_hook_only.so)",
         "MEMORY_TRACKING_NEW_ONLY_MODULE": "$(rootpath :libmemory_tracking_new_only.so)",
         "MEMORY_TRACKING_SECOND_GLOBAL_MODULE": "$(rootpath :libmemory_tracking_second_global.so)",

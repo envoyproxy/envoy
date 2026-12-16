@@ -42,13 +42,31 @@ TEST(MemoryTrackingGlobalTest, TakesLimitWhenLoadedLocally) {
   EXPECT_TRUE(set_memory_limit(0));
 }
 
-// A module loaded globally puts its operators in the global scope, where the modules loaded after
-// it would reach them, so it rejects every limit and still takes the removal of one. Objects loaded
-// globally before it that export the same hook, as a module of another SDK does, only some forms of
-// operator new, as a module linked with a static libstdc++ does, or every form, as a module that
-// Envoy can unload and so leave this module's operators first does, do not change that. A second
-// module that links the library and is loaded globally after it stays behind it, whose operators
-// the later modules reach, so the second one takes a limit.
+// A module loaded globally whose operators the global scope resolves into it rejects every limit,
+// even when a version script hides the library's marker, and still takes the removal of one. A
+// module loaded locally still takes a limit, since the global scope holds no marker. The tests run
+// in this order, since a module stays loaded.
+TEST(MemoryTrackingGlobalTest, RejectsLimitWhenTheGlobalScopeResolvesItsOperators) {
+  SetMemoryLimit set_memory_limit =
+      loadSetMemoryLimit("MEMORY_TRACKING_HIDDEN_MARKER_MODULE", RTLD_GLOBAL);
+  ASSERT_NE(nullptr, set_memory_limit);
+  EXPECT_FALSE(set_memory_limit(uint64_t{1} << 30));
+  EXPECT_TRUE(set_memory_limit(0));
+
+  SetMemoryLimit local_set_memory_limit =
+      loadSetMemoryLimit("MEMORY_TRACKING_LOCAL_MODULE", RTLD_LOCAL);
+  ASSERT_NE(nullptr, local_set_memory_limit);
+  EXPECT_TRUE(local_set_memory_limit(uint64_t{1} << 30));
+  EXPECT_TRUE(local_set_memory_limit(0));
+}
+
+// Once a module that links the library is loaded globally, the modules loaded after it bind its
+// operators and template instantiations, so every module that links the library rejects every
+// limit: the one loaded globally, a second one loaded globally after it, and one loaded locally.
+// Each still takes the removal of a limit. Objects loaded globally before it that export the same
+// hook, as a module of another SDK does, only some forms of operator new, as a module linked with a
+// static libstdc++ does, or every form, as a module that does not link the library does, do not
+// change that.
 TEST(MemoryTrackingGlobalTest, RejectsLimitWhenLoadedGlobally) {
   ASSERT_NE(nullptr, loadSetMemoryLimit("MEMORY_TRACKING_HOOK_ONLY_MODULE", RTLD_GLOBAL));
   ASSERT_NE(nullptr, load("MEMORY_TRACKING_NEW_ONLY_MODULE", RTLD_GLOBAL));
@@ -62,8 +80,14 @@ TEST(MemoryTrackingGlobalTest, RejectsLimitWhenLoadedGlobally) {
   SetMemoryLimit second_set_memory_limit =
       loadSetMemoryLimit("MEMORY_TRACKING_SECOND_GLOBAL_MODULE", RTLD_GLOBAL);
   ASSERT_NE(nullptr, second_set_memory_limit);
-  EXPECT_TRUE(second_set_memory_limit(uint64_t{1} << 30));
+  EXPECT_FALSE(second_set_memory_limit(uint64_t{1} << 30));
   EXPECT_TRUE(second_set_memory_limit(0));
+
+  SetMemoryLimit local_set_memory_limit =
+      loadSetMemoryLimit("MEMORY_TRACKING_LOCAL_MODULE", RTLD_LOCAL);
+  ASSERT_NE(nullptr, local_set_memory_limit);
+  EXPECT_FALSE(local_set_memory_limit(uint64_t{1} << 30));
+  EXPECT_TRUE(local_set_memory_limit(0));
 }
 
 } // namespace

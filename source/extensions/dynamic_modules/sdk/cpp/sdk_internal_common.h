@@ -66,10 +66,12 @@ inline void logAbiException(const char* function_name, const char* what) {
       envoy_dynamic_module_type_module_buffer{nullptr, 0}, 0);
 }
 
-// Whether to log the refused allocation that a hook just threw. A module at its memory limit can
-// fail a hook on every request with one, so only the first, the second, the fourth and so on are
-// logged, while the module's memory statistics count every refusal.
-inline bool shouldLogRefusedAllocation() {
+// Whether to log the std::bad_alloc that a hook just threw, which is a refused allocation when the
+// module is at its memory limit. Such a module can fail a hook on every request, so only the first,
+// the second, the fourth and so on are logged, while the module's memory statistics count every
+// refusal. The count is hidden, so that each module keeps its own rather than sharing the first
+// copy that the dynamic linker finds.
+[[gnu::visibility("hidden")]] inline bool shouldLogRefusedAllocation() {
   static std::atomic<uint64_t> refused{0};
   const uint64_t count = refused.fetch_add(1, std::memory_order_relaxed) + 1;
   return (count & (count - 1)) == 0;
