@@ -608,26 +608,43 @@ void EdsClusterImpl::reloadHealthyHostsWithGracefulHostRemoval(const bool remove
   }
   const bool reload_pending = std::exchange(graceful_host_removal_reload_pending_, false);
 
-  // Hosts retained with PENDING_DYNAMIC_REMOVAL in a priority are kept while at least one host in
-  // that priority is still warming up and the priority has not yet reached the healthy panic
-  // threshold (or, for priorities without warming hosts of their own, while another priority in
-  // the cluster is warming up and no priority in the cluster has reached the healthy panic
-  // threshold), and are removed once the threshold is met, warming ends, or they are no longer
-  // healthy.
+  // Hosts retained with PENDING_DYNAMIC_REMOVAL are evaluated under two regimes:
+  //
+  // 1. Cross-priority retention active (cluster_has_warming_host &&
+  //    !cluster_meets_panic_threshold): at least one priority in the cluster is still warming up
+  //    and no priority has reached healthy_panic_threshold yet. All healthy retained hosts remain
+  //    kept across priorities until a priority reaches healthy_panic_threshold or cluster-wide
+  //    warming ends. Keeping them without trimming on each intermediate health-check pass avoids
+  //    repeated host-removal and load-balancer rebuild churn during warmup while preserving
+  //    single-priority behavior.
+  //
+  // 2. Cross-priority retention inactive (!cluster_has_warming_host ||
+  //    cluster_meets_panic_threshold): either no priority is warming up or at least one priority
+  //    has reached healthy_panic_threshold, so cross-priority borrowing has ended. Each priority
+  //    is now restricted to its own retention budget (warmup_state[priority].max_retained_hosts):
+  //    priorities without warming hosts of their own (or already at healthy_panic_threshold) have
+  //    budget 0 and drop all retained hosts, while still-warming priorities below
+  //    healthy_panic_threshold keep at most their own eligible_hosts - healthy_hosts retained
+  //    hosts and trim any excess borrowed hosts.
+  //
+  // Because updatePrioritiesWithGracefulHostRemoval() appends retained hosts in retention-priority
+  // order (own-budget freshly removed first, then own-budget previously retained, then borrowed),
+  // keeping the first `retention_budget` healthy retained hosts in host_set->hosts() order
+  // deterministically evicts borrowed and older retained hosts first. Any retained host that is no
+  // longer healthy (!canRetainHost(host)) is always removed regardless of budget.
   const auto& host_sets = prioritySet().hostSetsPerPriority();
   std::vector<PriorityWarmupState> warmup_state;
   bool cluster_has_warming_host = false;
   bool cluster_meets_panic_threshold = false;
   bool has_hosts_to_remove = false;
-  const auto should_remove_host_in_priority = [&](size_t priority, const Host& host) {
-    if (!host.healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL)) {
-      return false;
+  const auto retention_budget_for_priority = [&](size_t priority) -> size_t {
+    if (health_checker_ == nullptr) {
+      return 0;
     }
-    const bool retain_in_priority = health_checker_ != nullptr &&
-                                    ((warmup_state[priority].has_warming_host &&
-                                      !warmup_state[priority].meets_panic_threshold) ||
-                                     (cluster_has_warming_host && !cluster_meets_panic_threshold));
-    return !retain_in_priority || !canRetainHost(host);
+    if (cluster_has_warming_host && !cluster_meets_panic_threshold) {
+      return std::numeric_limits<size_t>::max();
+    }
+    return warmup_state[priority].max_retained_hosts;
   };
   if (has_retained_hosts_) {
     const uint64_t panic_threshold_percent = healthyPanicThresholdPercent();
@@ -641,10 +658,18 @@ void EdsClusterImpl::reloadHealthyHostsWithGracefulHostRemoval(const bool remove
           cluster_meets_panic_threshold || warmup_state[priority].meets_panic_threshold;
     }
     for (size_t priority = 0; priority < host_sets.size() && !has_hosts_to_remove; ++priority) {
-      const auto& hosts = host_sets[priority]->hosts();
-      has_hosts_to_remove = std::any_of(hosts.begin(), hosts.end(), [&](const HostSharedPtr& host) {
-        return should_remove_host_in_priority(priority, *host);
-      });
+      const size_t retention_budget = retention_budget_for_priority(priority);
+      size_t kept_retained = 0;
+      for (const HostSharedPtr& host : host_sets[priority]->hosts()) {
+        if (!host->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL)) {
+          continue;
+        }
+        if (!canRetainHost(*host) || kept_retained >= retention_budget) {
+          has_hosts_to_remove = true;
+          break;
+        }
+        ++kept_retained;
+      }
     }
   }
 
@@ -697,14 +722,20 @@ void EdsClusterImpl::reloadHealthyHostsWithGracefulHostRemoval(const bool remove
   bool remaining_retained_hosts = false;
   for (uint32_t priority = 0; priority < host_sets.size(); ++priority) {
     const auto& host_set = host_sets[priority];
+    const size_t retention_budget =
+        priority < warmup_state.size() ? retention_budget_for_priority(priority) : 0;
+    size_t kept_retained = 0;
     auto hosts = std::make_shared<HostVector>();
     HostVector hosts_removed;
+    absl::flat_hash_set<const Host*> removed_host_set;
     for (const HostSharedPtr& host : host_set->hosts()) {
-      if (should_remove_host_in_priority(priority, *host)) {
-        hosts_removed.push_back(host);
-        continue;
-      }
       if (host->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL)) {
+        if (!canRetainHost(*host) || kept_retained >= retention_budget) {
+          removed_host_set.insert(host.get());
+          hosts_removed.push_back(host);
+          continue;
+        }
+        ++kept_retained;
         remaining_retained_hosts = true;
       }
       hosts->push_back(host);
@@ -719,8 +750,11 @@ void EdsClusterImpl::reloadHealthyHostsWithGracefulHostRemoval(const bool remove
       ENVOY_LOG(debug, "removing {} retained hosts from priority {} of cluster {}",
                 hosts_removed.size(), priority, info_->name());
       const auto& original_buckets = host_set->hostsPerLocality().get();
+      // Filter by exact removed host pointers rather than re-evaluating the stateful retention
+      // budget predicate, because hosts_per_locality iterates by locality bucket rather than
+      // host_set->hosts() order.
       hosts_per_locality = hosts_per_locality->filter(
-          {[&](const Host& host) { return !should_remove_host_in_priority(priority, host); }})[0];
+          {[&](const Host& host) { return !removed_host_set.contains(&host); }})[0];
       // Also remove the localities left without any host, along with their weights, so that the
       // localities of the priority are the same as if it was rebuilt from the configuration.
       const auto& buckets = hosts_per_locality->get();

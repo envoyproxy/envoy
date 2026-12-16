@@ -3381,6 +3381,55 @@ TEST_F(EdsGracefulHostRemovalTest, CrossPriorityRetentionCappedByClusterWarmingD
   EXPECT_THAT(hostAddresses(3), testing::ElementsAre("1.2.3.4:110", "1.2.3.4:111"));
 }
 
+// Validate that when a still-warming priority borrowed excess retained hosts from another
+// priority's warming deficit, reaching healthy_panic_threshold in that other priority ends
+// cross-priority retention and trims the still-warming priority down to its own retention budget.
+TEST_F(EdsGracefulHostRemovalTest,
+       CrossPriorityBorrowedHostsTrimmedWhenAnotherPriorityReachesPanicThreshold) {
+  initializeCluster();
+  addEndpoint(80, 0, 0, "region_a");
+  addEndpoint(81, 0, 0, "region_b");
+  addEndpoint(82, 0, 0, "region_b");
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Replace the 3 healthy P0 hosts with 1 warming P0 endpoint (own deficit 1) and 2 warming P1
+  // endpoints (own deficit 2; cluster deficit 3). P0 retains all 3 old hosts (80 from its own
+  // budget, plus 81 and 82 borrowed from P1's unused deficit).
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(90, 0, 0, "region_c");
+  addEndpoint(91, 1);
+  addEndpoint(92, 1);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0),
+              testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81", "1.2.3.4:82"));
+  EXPECT_EQ(3UL, hostSet(0).healthyHosts().size());
+  EXPECT_EQ(3UL, hostSet(0).hostsPerLocality().get().size());
+  EXPECT_TRUE(hostSet(1).healthyHosts().empty());
+
+  // 91 passes active HC in P1 (1/2 = 50% >= 50% panic threshold): cross-priority retention ends,
+  // so P0 trims its 2 borrowed hosts (81, 82) and keeps only 80 (its own max_retained_hosts = 1),
+  // removing the emptied region_b locality bucket.
+  Event::MockTimer* timer = expectGracefulHostRemovalTimer();
+  passActiveHealthCheck(findHost("1.2.3.4:91"));
+  EXPECT_TRUE(timer->enabled());
+  timer->invokeCallback();
+  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:90", "1.2.3.4:80"));
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  EXPECT_EQ(1UL, hostSet(0).healthyHosts().size());
+  EXPECT_EQ(2UL, hostSet(0).hostsPerLocality().get().size());
+  EXPECT_EQ(1UL, hostSet(1).healthyHosts().size());
+
+  // Once 90 in P0 passes active HC (1/1 = 100% >= 50%), P0 drops its last retained host 80 as well.
+  passActiveHealthCheck(findHost("1.2.3.4:90"));
+  EXPECT_TRUE(timer->enabled());
+  timer->invokeCallback();
+  EXPECT_THAT(hostAddresses(0), testing::ElementsAre("1.2.3.4:90"));
+  EXPECT_THAT(retainedHostAddresses(0), testing::IsEmpty());
+  EXPECT_EQ(1UL, hostSet(0).healthyHosts().size());
+  EXPECT_EQ(1UL, hostSet(0).hostsPerLocality().get().size());
+}
+
 // Validate that if a reload was deferred during an active batch update, a subsequent single-host
 // health transition reloads all priorities rather than taking the single-priority fast path.
 TEST_F(EdsGracefulHostRemovalTest,

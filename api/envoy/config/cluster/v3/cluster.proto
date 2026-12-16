@@ -275,8 +275,8 @@ message Cluster {
     //     retained hosts are removed even if healthy capacity remains below
     //     ``healthy_panic_threshold``, so unreachable or degraded replacement endpoints do not keep
     //     removed hosts retained indefinitely.
-    //   * To bound memory and active health checking overhead during rapid EDS churn, each warming
-    //     priority below ``healthy_panic_threshold`` retains at most
+    //   * To bound memory and active health checking overhead during rapid EDS churn, on each EDS
+    //     update each warming priority below ``healthy_panic_threshold`` retains at most
     //     ``eligible_endpoints - healthy_endpoints`` healthy removed hosts of its own (where
     //     ``eligible_endpoints`` is the priority's configured endpoints excluding ``DRAINING`` and
     //     immediate health check failures, and ``healthy_endpoints`` is those already strictly
@@ -284,8 +284,15 @@ message Cluster {
     //     unused portion of the cluster-wide warming deficit
     //     (``sum(eligible_endpoints - healthy_endpoints)`` across warming priorities) may be used
     //     to retain healthy removed hosts across priorities in priority order, so total healthy
-    //     capacity never exceeds the cluster's eligible advertised size. Freshly removed healthy
-    //     hosts are preferred over previously retained hosts when enforcing these caps.
+    //     capacity immediately after an EDS update never exceeds the cluster's eligible advertised
+    //     size. Freshly removed healthy hosts are preferred over previously retained hosts when
+    //     enforcing these caps. During subsequent active health check transitions while no
+    //     priority has reached ``healthy_panic_threshold``, newly healthy endpoints join existing
+    //     retained hosts without trimming one-by-one (so healthy capacity may temporarily exceed
+    //     the advertised size until ``healthy_panic_threshold`` is reached or warming ends); once
+    //     any priority reaches ``healthy_panic_threshold``, cross-priority retention ends and any
+    //     still-warming priority trims its retained hosts down to its own
+    //     ``eligible_endpoints - healthy_endpoints`` cap.
     //   * This option cannot be combined with :ref:`close_connections_on_host_set_change
     //     <envoy_v3_api_field_config.cluster.v3.Cluster.CommonLbConfig.close_connections_on_host_set_change>`.
     bool graceful_host_removal = 3 [(xds.annotations.v3.field_status).work_in_progress = true];
