@@ -221,11 +221,12 @@ message Vhds {
 
   // Optional configuration for on-demand VHDS subscription behavior.
   //
-  // For VHDS, each non-wildcard entry in :ref:`initial_resources
-  // <envoy_v3_api_field_config.core.v3.OnDemandConfig.initial_resources>` is specified without
-  // the ``<route_config_name>/`` prefix; the data plane prepends ``<route_config_name>/`` before
-  // sending it in the initial ``DeltaDiscoveryRequest.resource_names_subscribe`` field (for
-  // example, ``example.com`` is sent as ``<route_config_name>/example.com``).
+  // For VHDS, every entry in :ref:`initial_resources
+  // <envoy_v3_api_field_config.core.v3.OnDemandConfig.initial_resources>` (including ``*``) is
+  // specified without the ``<route_config_name>/`` prefix; the data plane prepends
+  // ``<route_config_name>/`` before sending it in the initial
+  // ``DeltaDiscoveryRequest.resource_names_subscribe`` field (for example, ``example.com`` is sent
+  // as ``<route_config_name>/example.com``, and ``*`` is sent as ``<route_config_name>/*``).
   core.v3.OnDemandConfig on_demand_config = 3
       [(xds.annotations.v3.field_status).work_in_progress = true];
 }

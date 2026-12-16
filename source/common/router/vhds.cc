@@ -100,10 +100,6 @@ VhdsSubscription::VhdsSubscription(const envoy::config::route::v3::RouteConfigur
       initial_resources_([&route_config]() {
         absl::flat_hash_set<std::string> resources;
         const auto& configured = route_config.vhds().on_demand_config().initial_resources();
-        if (Envoy::Config::Utility::isWildcardInitialResources(configured)) {
-          // No resources or a lone '*' configures a wildcard subscription (empty initial set).
-          return resources;
-        }
         resources.reserve(configured.size());
         for (const auto& name : configured) {
           resources.emplace(domainNameToAlias(route_config.name(), name));

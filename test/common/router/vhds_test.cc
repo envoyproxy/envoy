@@ -983,11 +983,11 @@ TEST_F(VhdsTest, OnDemandConfigRejectsEmptyInitialResource) {
                           "InitialResources.*value length must be at least 1");
 }
 
-TEST_F(VhdsTest, OnDemandConfigSingleWildcardStartsWildcardSubscription) {
+TEST_F(VhdsTest, OnDemandConfigSingleWildcardSubscribesToRouteConfigWildcard) {
   const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
       default_vhds_config_ + "  on_demand_config: {initial_resources: [\"*\"]}\n");
   EXPECT_NO_THROW(TestUtility::validate(route_config));
-  expectSubscriptionStartsWith(route_config, {});
+  expectSubscriptionStartsWith(route_config, {absl::StrCat("my_route/", "*")});
 }
 
 TEST_F(VhdsTest, OnDemandConfigWildcardWithOtherResourcesIsRejected) {
