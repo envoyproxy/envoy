@@ -262,6 +262,39 @@ protected:
     return SSL_get_SSL_CTX(ssl);
   }
 
+  // Configures tls_context_ with the test handshaker and one certificate.
+  void useHandshakerWithCertificate() {
+    envoy::config::core::v3::TypedExtensionConfig* custom_handshaker =
+        tls_context_.mutable_common_tls_context()->mutable_custom_handshaker();
+    custom_handshaker->set_name(HandshakerFactoryImplForDownstreamTest::kFactoryName);
+    std::ignore = custom_handshaker->mutable_typed_config()->PackFrom(Protobuf::BoolValue());
+    auto* tls_certificate = tls_context_.mutable_common_tls_context()->add_tls_certificates();
+    tls_certificate->mutable_certificate_chain()->set_inline_bytes(
+        TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
+            "{{ test_rundir }}/test/common/tls/test_data/selfsigned_cert.pem")));
+    tls_certificate->mutable_private_key()->set_inline_bytes(
+        TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
+            "{{ test_rundir }}/test/common/tls/test_data/selfsigned_key.pem")));
+  }
+
+  // Returns whether a server context created from tls_context_, with `sslctx_cb` as the
+  // handshaker's SSL_CTX callback, builds credentials.
+  bool buildsCredentials(Ssl::SslCtxCb sslctx_cb) {
+    CustomProcessObjectForTest custom_process_object_for_test(std::move(sslctx_cb));
+    auto process_context_impl = std::make_unique<Envoy::ProcessContextImpl>(
+        static_cast<Envoy::ProcessObject&>(custom_process_object_for_test));
+    NiceMock<Server::Configuration::MockTransportSocketFactoryContext> mock_factory_ctx;
+    EXPECT_CALL(mock_factory_ctx.server_context_.api_, processContext())
+        .WillRepeatedly(Return(ProcessContextOptRef(*process_context_impl)));
+    auto server_context_config =
+        *Extensions::TransportSockets::Tls::ServerContextConfigImpl::create(
+            tls_context_, mock_factory_ctx, {}, false);
+    Ssl::ServerContextSharedPtr server_context = *context_manager_->createSslServerContext(
+        *stats_store_.rootScope(), *server_context_config, nullptr);
+    return dynamic_cast<ServerContextImpl&>(*server_context).getTlsContexts().front().credential_ !=
+           nullptr;
+  }
+
   NiceMock<Server::Configuration::MockServerFactoryContext> server_factory_context_;
   Stats::IsolatedStoreImpl stats_store_{server_factory_context_.serverScope().symbolTable()};
   std::unique_ptr<Extensions::TransportSockets::Tls::ContextManagerImpl> context_manager_;
@@ -304,39 +337,27 @@ TEST_F(HandshakerFactoryDownstreamTest, ServerHandshakerProvidesCertificates) {
 TEST_F(HandshakerFactoryDownstreamTest, ServerHandshakerProvidingSigalgsGetsNoCredentials) {
   HandshakerFactoryImplForDownstreamTest handshaker_factory;
   Registry::InjectFactory<Ssl::HandshakerFactory> registered_factory(handshaker_factory);
-  envoy::config::core::v3::TypedExtensionConfig* custom_handshaker =
-      tls_context_.mutable_common_tls_context()->mutable_custom_handshaker();
-  custom_handshaker->set_name(HandshakerFactoryImplForDownstreamTest::kFactoryName);
-  std::ignore = custom_handshaker->mutable_typed_config()->PackFrom(Protobuf::BoolValue());
-  auto* tls_certificate = tls_context_.mutable_common_tls_context()->add_tls_certificates();
-  tls_certificate->mutable_certificate_chain()->set_inline_bytes(
-      TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
-          "{{ test_rundir }}/test/common/tls/test_data/selfsigned_cert.pem")));
-  tls_certificate->mutable_private_key()->set_inline_bytes(
-      TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
-          "{{ test_rundir }}/test/common/tls/test_data/selfsigned_key.pem")));
-
-  CustomProcessObjectForTest custom_process_object_for_test(/*cb=*/[](SSL_CTX*) {});
-  auto process_context_impl = std::make_unique<Envoy::ProcessContextImpl>(
-      static_cast<Envoy::ProcessObject&>(custom_process_object_for_test));
-  NiceMock<Server::Configuration::MockTransportSocketFactoryContext> mock_factory_ctx;
-  EXPECT_CALL(mock_factory_ctx.server_context_.api_, processContext())
-      .WillRepeatedly(Return(ProcessContextOptRef(*process_context_impl)));
+  useHandshakerWithCertificate();
 
   for (const bool provides_sigalgs : {false, true}) {
     SCOPED_TRACE(provides_sigalgs);
     Ssl::HandshakerCapabilities capabilities;
     capabilities.provides_sigalgs = provides_sigalgs;
     handshaker_factory.setCapabilities(capabilities);
-    auto server_context_config =
-        *Extensions::TransportSockets::Tls::ServerContextConfigImpl::create(
-            tls_context_, mock_factory_ctx, {}, false);
-    Ssl::ServerContextSharedPtr server_context = *context_manager_->createSslServerContext(
-        *stats_store_.rootScope(), *server_context_config, nullptr);
-    const std::vector<Ssl::TlsContext>& tls_contexts =
-        dynamic_cast<ServerContextImpl&>(*server_context).getTlsContexts();
-    EXPECT_EQ(!provides_sigalgs, tls_contexts.front().credential_ != nullptr);
+    EXPECT_EQ(!provides_sigalgs, buildsCredentials(/*sslctx_cb=*/nullptr));
   }
+}
+
+// A handshaker that configures the SSL_CTX keeps its context from building credentials, which don't
+// inherit what it sets on the SSL_CTX's certificate, such as a private key method or an OCSP
+// response.
+TEST_F(HandshakerFactoryDownstreamTest, ServerHandshakerConfiguringSslCtxGetsNoCredentials) {
+  HandshakerFactoryImplForDownstreamTest handshaker_factory;
+  Registry::InjectFactory<Ssl::HandshakerFactory> registered_factory(handshaker_factory);
+  useHandshakerWithCertificate();
+
+  EXPECT_TRUE(buildsCredentials(/*sslctx_cb=*/nullptr));
+  EXPECT_FALSE(buildsCredentials(/*sslctx_cb=*/[](SSL_CTX*) {}));
 }
 
 } // namespace

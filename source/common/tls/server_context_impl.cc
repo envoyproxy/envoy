@@ -330,11 +330,15 @@ ServerContextImpl::ServerContextImpl(
   // Build the credentials from which the TLS library selects certificates. A credential signs
   // with the TLS library's default signing algorithms, since it doesn't inherit the signing
   // algorithms set on the SSL_CTX, by `signature_algorithms` or a compliance policy. So a context
-  // that changes them, or whose handshaker provides them, gets no credentials. All the certificates
-  // of a context get credentials, or none do, so that the context selects them all the same way.
+  // that changes them, or whose handshaker provides them, gets no credentials. Nor does a context
+  // whose handshaker configures the SSL_CTX, since a credential doesn't inherit what that sets on
+  // the SSL_CTX's certificate either, such as a private key method or an OCSP response. All the
+  // certificates of a context get credentials, or none do, so that the context selects them all
+  // the same way.
   bool build_credentials =
       config.signatureAlgorithms().empty() && !config.compliancePolicy().has_value() &&
-      !config.capabilities().provides_sigalgs && !config.capabilities().provides_certificates;
+      !config.capabilities().provides_sigalgs && !config.capabilities().provides_certificates &&
+      config.sslctxCb() == nullptr;
   for (size_t i = 0; build_credentials && i < tls_certificates.size(); ++i) {
     const Ssl::TlsContext& ctx = tls_contexts_[i];
     build_credentials =
