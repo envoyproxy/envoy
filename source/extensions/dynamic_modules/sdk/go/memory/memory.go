@@ -1,6 +1,6 @@
 // Package memory reports the memory of the Go runtime of a dynamic module to Envoy, which sets the
-// dynamic_modules.memory.reserved_bytes gauge of the module at each stats flush. A module opts in
-// by importing the package for its side effect.
+// dynamic_modules.memory.reserved_bytes gauge of the module on a timer of its own every
+// stats_flush_interval. A module opts in by importing the package for its side effect.
 //
 //	import _ "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/memory"
 //
@@ -12,18 +12,18 @@
 // soft limit never refuses an allocation, so the hook reports zero refused allocations. The count
 // includes the objects on the Go heap, the goroutine stacks, the metadata of the runtime and the
 // free heap that the runtime has not returned to the operating system. The scavenger of the runtime
-// can keep some free heap indefinitely, and returns it at once when the runtime nears a memory
-// limit, so the reported bytes can stay above the live memory of the module after a garbage
-// collection. Memory that the module allocates through cgo is not counted. The hook returns false
-// when the runtime does not report one of these metrics.
+// can keep some free heap indefinitely, and returns more of it as the runtime nears a memory limit,
+// so the reported bytes can stay above the live memory of the module after a garbage collection.
+// Memory that the module allocates through cgo is not counted. The hook returns false when the
+// runtime does not report one of these metrics.
 //
 // Envoy calls the hook only after envoy_dynamic_module_on_program_init succeeded, from any thread,
 // while it holds a process-wide lock that loading and unloading any module waits on, so the hook
-// must return promptly and must not call back into Envoy. The ABI does not promise that two calls
-// never overlap, so the hook reads runtime/metrics into samples allocated once, and a call that
-// finds another call reading returns the bytes of the last completed read instead of waiting. The
-// hook can still wait briefly on the lock of the runtime that every reader of runtime/metrics in
-// the module shares.
+// must return promptly and must not call back into Envoy. That lock keeps two calls from
+// overlapping, but the ABI does not promise it, so a call that finds another call reading returns
+// the bytes of the last completed read instead of waiting. The hook reads runtime/metrics into
+// samples allocated once, so that it does not allocate, and it can still wait briefly on the lock
+// of the runtime that every reader of runtime/metrics in the module shares.
 package memory
 
 /*
