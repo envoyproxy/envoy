@@ -402,11 +402,15 @@ Network::ConnectionSocketPtr UpstreamSocketManager::checkOutSocket(
   if (!onboarded && counted_idle_fds_.erase(fd) != 0) {
     decrementIdleCount(node_id);
   }
-  // Both kinds of checkout leave the idle pool, so both leave the idle gauge.
+  // Both kinds of checkout leave the idle pool, so both leave the idle gauge, under the node's
+  // record the gauge rose under. A reference, since this runs on every request's checkout.
   if (auto* extension = getUpstreamExtension()) {
-    extension->updateIdleSocketStats(
-        getClusterForNode(node_id), false /* increment */, tenant_isolation_enabled_,
-        /*emit_detailed_stats=*/!skip_detailed_stats_fds_.contains(fd));
+    const auto cluster_it = node_to_cluster_map_.find(node_id);
+    if (cluster_it != node_to_cluster_map_.end()) {
+      extension->updateIdleSocketStats(
+          cluster_it->second, false /* increment */, tenant_isolation_enabled_,
+          /*emit_detailed_stats=*/!skip_detailed_stats_fds_.contains(fd));
+    }
   }
 
   // The read event's callback refers to the list entry erased above.
@@ -839,7 +843,7 @@ void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
   // Re-arm the per-connection send timer with jitter.
   rearmPingSendTimer(fd);
   // Nothing below reads the socket's per-fd state but the re-arm's lookup, which skips an erased
-  // event, so the socket can be handed over from here.
+  // event, so onboarding on an answered ping can hand the socket over from here.
   fd_in_ping_read_ = previous_fd_in_ping_read;
   rearm_read_event();
 }

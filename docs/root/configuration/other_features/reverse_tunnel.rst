@@ -245,7 +245,7 @@ the handshake (empty when the initiator does not advertise them).
   onboards tunnels. Its later ``tunnel_closed`` event reads
   ``socket_state`` ``in_use``, as for any handed-off socket. It records nothing in the worker's
   ``<stat_prefix>.<worker>.cx_upgrade_time`` histogram, which measures how long a socket waits for
-  its first request, and records the time from the hand-off to its close in
+  its first request, and records the time from the handoff to its close in
   ``<stat_prefix>.<worker>.cx_post_upgrade_lifetime``.
 
 **Close reason values** (the ``close_reason`` field, present only in ``tunnel_closed`` events):
