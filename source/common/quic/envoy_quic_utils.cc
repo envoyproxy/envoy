@@ -204,6 +204,9 @@ Http::StreamResetReason quicRstErrorToEnvoyRemoteResetReason(quic::QuicRstStream
   case quic::QUIC_REFUSED_STREAM:
     return Http::StreamResetReason::RemoteRefusedStreamReset;
   case quic::QUIC_STREAM_CONNECTION_ERROR:
+    // quiche sets this code only on the streams of a closing connection and decodes no peer
+    // RESET_STREAM or STOP_SENDING code to it. The router relies on that to count a connection
+    // termination once per upstream connection for outlier detection.
     return Http::StreamResetReason::ConnectionTermination;
   case quic::QUIC_STREAM_CONNECT_ERROR:
     return Http::StreamResetReason::ConnectError;
