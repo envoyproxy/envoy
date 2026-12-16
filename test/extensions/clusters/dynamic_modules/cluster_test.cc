@@ -1276,9 +1276,9 @@ TEST_F(DynamicModuleClusterTest, LbHostDataFollowsHostAcrossMembershipUpdates) {
       ASSERT_TRUE(addSimpleHosts(*cluster,
                                  {"127.0.0.1:10001", "127.0.0.1:10002", "127.0.0.1:10003"},
                                  {1, 1, 1}, hosts, priority));
-      EXPECT_EQ(persistent, dynamic_cast<const PersistentHostSet*>(
-                                cluster->prioritySet().hostSetsPerPriority()[priority].get()) !=
-                                nullptr);
+      EXPECT_EQ(persistent,
+                dynamic_cast<const PersistentHostSet*>(
+                    cluster->prioritySet().hostSetsPerPriority()[priority].get()) != nullptr);
       auto& talb = result->second;
       EXPECT_OK(talb->initialize());
       auto lb = talb->factory()->create({cluster->prioritySet()});
