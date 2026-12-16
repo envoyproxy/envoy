@@ -314,9 +314,8 @@ statistics <arch_overview_dynamic_modules_stats>` and the :ref:`dynamic module r
 <config_overload_manager_dynamic_modules>` with ``memory_usage`` set, called the memory monitor
 below. That section also shows how to shed load below the limit that :ref:`memory_limit_bytes
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.memory_limit_bytes>` requests.
-A module whose SDK does not implement this event hook reports nothing, and a module whose SDK does
-not implement the optional ``envoy_dynamic_module_on_program_set_memory_limit`` event hook cannot
-take a limit.
+A module that does not export this event hook reports nothing, and a module that does not export the
+optional ``envoy_dynamic_module_on_program_set_memory_limit`` event hook cannot take a limit.
 
 Envoy never counts toward a module the memory that Envoy holds for it, such as buffered request and
 response bodies, headers and filter state. The :ref:`fixed heap monitor
@@ -338,14 +337,14 @@ the SDK's documentation of ``TrackingAllocator`` describes. The limit applies to
 so the allocator can refuse an allocation while the module holds less than the limit by up to the
 same amount. Just after the limit changes, the threads other than the one that changed it keep their
 old credit until they next free memory. Setting a limit first returns the idle credit of the thread
-that sets it and of the slots of threads that exited, but the idle credit of the other live threads
-still counts, so a small limit can fail to apply while the module holds little.
+that sets it and of the free slots of threads that exited, but the idle credit of the other live
+threads still counts, so a small limit can fail to apply while the module holds little.
 
-Envoy calls the event hook from the timer of the memory statistics, while it holds the process-wide
-lock that loading and unloading any module wait on, from each refresh of a memory monitor on the
-main thread, at each load shed decision on the thread that makes it, and, under the same lock,
-when a module is first loaded or last released, so calls overlap. A
-``TrackingAllocator`` answers with a few atomic loads.
+Envoy calls ``envoy_dynamic_module_on_program_get_memory_usage`` from the timer of the memory
+statistics, while it holds the process-wide lock that loading and unloading any module wait on, from
+each refresh of a memory monitor on the main thread, at each load shed decision on the thread that
+makes it, and, under the same lock, when a module is first loaded or last released, so calls
+overlap. A ``TrackingAllocator`` answers with a few atomic loads.
 
 Graph and alert on these statistics:
 
