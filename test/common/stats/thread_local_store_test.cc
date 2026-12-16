@@ -4082,7 +4082,11 @@ TEST_F(StatsThreadLocalStoreDeferredDeletionTest, RegularCounterReleasedOnAnothe
   runMainThread();
   EXPECT_EQ(std::thread::id(), counter_destroyed_on_);
 
+#if TEST_THREAD_SUPPORTED
   EXPECT_DEBUG_DEATH(releaseOnAnotherThread(counter), "isMainThread");
+#else
+  releaseOnAnotherThread(counter);
+#endif
 #ifdef NDEBUG
   EXPECT_EQ(std::thread::id(), counter_destroyed_on_);
   EXPECT_TRUE(alloc_.hasDeferredDeletionsForTest());

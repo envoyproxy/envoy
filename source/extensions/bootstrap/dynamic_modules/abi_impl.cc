@@ -197,12 +197,6 @@ bool envoy_dynamic_module_callback_bootstrap_extension_get_histogram_summary(
 void envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
     envoy_dynamic_module_type_bootstrap_extension_envoy_ptr extension_envoy_ptr,
     envoy_dynamic_module_type_counter_iterator_fn iterator_fn, void* user_data) {
-  // The snapshot below may hold the last references to stats whose scopes were removed, and stats
-  // must be destroyed on the main thread.
-  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
-    IS_ENVOY_BUG(absl::StrCat(__func__, " must be called on the main thread"));
-    return;
-  }
   auto* extension = static_cast<DynamicModuleBootstrapExtension*>(extension_envoy_ptr);
   Envoy::Stats::Store& stats_store = extension->statsStore();
 
@@ -225,11 +219,6 @@ void envoy_dynamic_module_callback_bootstrap_extension_iterate_counters(
 void envoy_dynamic_module_callback_bootstrap_extension_iterate_gauges(
     envoy_dynamic_module_type_bootstrap_extension_envoy_ptr extension_envoy_ptr,
     envoy_dynamic_module_type_gauge_iterator_fn iterator_fn, void* user_data) {
-  // See envoy_dynamic_module_callback_bootstrap_extension_iterate_counters().
-  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
-    IS_ENVOY_BUG(absl::StrCat(__func__, " must be called on the main thread"));
-    return;
-  }
   auto* extension = static_cast<DynamicModuleBootstrapExtension*>(extension_envoy_ptr);
   Envoy::Stats::Store& stats_store = extension->statsStore();
 
