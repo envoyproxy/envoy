@@ -482,6 +482,35 @@ TEST_P(ClientSideWeightedRoundRobinLoadBalancerTest, SlowStartConfig_RampUp) {
   EXPECT_LT(final_ratio, 1.3);
 }
 
+// Hosts whose weights stay the same get no weight update, so the worker balancer keeps the schedule
+// it built during slow start until the first pick after the window rebuilds it with the full
+// weights. The fixed weights stand for load reports that hold steady, since the fixture runs no
+// weight update. With the seed pinned at 0, the heavy host takes every one of the first eight picks
+// without the rebuild.
+TEST_P(ClientSideWeightedRoundRobinLoadBalancerTest,
+       SlowStartWindowEndRebuildsWithoutWeightUpdate) {
+  lb_config_.round_robin_overrides_.mutable_slow_start_config()
+      ->mutable_slow_start_window()
+      ->set_seconds(60);
+  EXPECT_CALL(random_, random()).WillRepeatedly(testing::Return(0));
+  hostSet().healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80", 1),
+                              makeTestHost(info_, "tcp://127.0.0.1:81", 3)};
+  hostSet().hosts_ = hostSet().healthy_hosts_;
+  init(false);
+  simTime().advanceTimeWait(std::chrono::seconds(61));
+
+  int light = 0;
+  int heavy = 0;
+  for (int i = 0; i < 8; ++i) {
+    const auto host = lb_->chooseHost(nullptr).host;
+    light += host == hostSet().healthy_hosts_[0] ? 1 : 0;
+    heavy += host == hostSet().healthy_hosts_[1] ? 1 : 0;
+  }
+  EXPECT_GE(light, 1);
+  EXPECT_GE(heavy, 5);
+  EXPECT_EQ(8, light + heavy);
+}
+
 INSTANTIATE_TEST_SUITE_P(PrimaryOrFailoverAndLegacyOrNew,
                          ClientSideWeightedRoundRobinLoadBalancerTest,
                          ::testing::Values(LoadBalancerTestParam{true},
