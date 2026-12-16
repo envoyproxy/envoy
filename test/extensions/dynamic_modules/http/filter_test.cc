@@ -715,7 +715,7 @@ TEST_F(DynamicModuleHttpDisabledHooksTest, HookScopeWrapsOnlyTheCall) {
 }
 
 // A filter whose module failed to create it still fails the request closed, and the response of a
-// local reply the module sent passes through without calling the module.
+// local reply the module sent passes through.
 TEST_F(DynamicModuleHttpDisabledHooksTest, EarlierGuardsWinOverDisabledHooks) {
   auto config = newConfig("http_disabled_hooks", std::to_string(EverySkippableHook));
   {
@@ -4828,6 +4828,27 @@ TEST_F(DynamicModuleHttpFilterContinueTest, ReplayedRequestTrailersThatStopKeepT
   filter_->continueDecoding();
 }
 
+// The same for the response trailers.
+TEST_F(DynamicModuleHttpFilterContinueTest, ReplayedResponseTrailersThatStopKeepTheirStop) {
+  Buffer::OwnedImpl body("body");
+  EXPECT_CALL(encoder_callbacks_, continueEncoding())
+      .WillOnce([&]() {
+        EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(body, false));
+        EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->encodeTrailers(response_trailers_));
+      })
+      .WillOnce(testing::Return());
+
+  test_response_headers_status =
+      envoy_dynamic_module_type_on_http_filter_response_headers_status_StopAllIterationAndBuffer;
+  EXPECT_EQ(FilterHeadersStatus::StopAllIterationAndBuffer,
+            filter_->encodeHeaders(response_headers_, false));
+
+  test_response_trailers_status =
+      envoy_dynamic_module_type_on_http_filter_response_trailers_status_StopIteration;
+  filter_->continueEncoding();
+  filter_->continueEncoding();
+}
+
 // A 1xx response never changes the filter's iteration state, so the 1xx hook leaves a stopped
 // response resumable. The filter manager sends 1xx headers before the final ones, so this order
 // only pins that the 1xx hook does not write the flag.
@@ -4940,6 +4961,15 @@ TEST_F(DynamicModuleHttpFilterContinueTest, SecondContinueAfterAStopIsIgnored) {
   filter_->continueDecoding();
   filter_->continueEncoding();
   filter_->continueEncoding();
+}
+
+// The response of the module's own local reply passes the filter without calling the module, so a
+// response headers hook that would stop never runs.
+TEST_F(DynamicModuleHttpFilterContinueTest, ResponseHeadersAfterALocalReplySkipTheModule) {
+  test_response_headers_status =
+      envoy_dynamic_module_type_on_http_filter_response_headers_status_StopIteration;
+  filter_->sendLocalReply(Code::Forbidden, "", nullptr, std::nullopt, "denied");
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, false));
 }
 
 // After a module that stopped on the response headers sends its own response body or trailers,
