@@ -8557,8 +8557,7 @@ protected:
 
   // Sets up one resolver per name. The mock matches the newest expectation first, so the resolvers
   // are stored in reverse order of creation to line up with the targets.
-  void setUpCluster(absl::string_view hold,
-                    const std::vector<std::string>& names = {"foo.bar.com"},
+  void setUpCluster(absl::string_view hold, const std::vector<std::string>& names = {"foo.bar.com"},
                     absl::string_view cluster_fields = "",
                     std::shared_ptr<MockHealthChecker> health_checker = nullptr) {
     scoped_runtime_.mergeValues(
@@ -8601,8 +8600,8 @@ protected:
                                       TestUtility::makeDnsResponse(addresses));
   }
 
-  // Sends a resolution that takes the failure path, which reschedules at the 1s failure refresh
-  // rate, jittered below it, rather than the 5s refresh rate.
+  // Sends a resolution that takes the failure path. The first failure after a success reschedules
+  // below the 1s failure refresh rate, rather than at the 5s refresh rate.
   void respondAsFailure(Network::DnsResolver::ResolutionStatus status,
                         const std::list<std::string>& addresses = {}) {
     EXPECT_CALL(*resolvers_[0]->timer_,
@@ -8770,6 +8769,37 @@ TEST_P(DnsEmptyResponseHoldTest, RejectsHoldBelowOneMillisecond) {
       EnvoyException, "Proto constraint validation failed.*EmptyResponseHoldTime");
 }
 
+// A response with no addresses carries no TTL, so with respect_dns_ttl it schedules the next
+// resolution at the refresh rate, whether it is held or ends the hold.
+TEST_P(DnsEmptyResponseHoldTest, EmptyResponseUsesRefreshRateWithRespectDnsTtl) {
+  setUpCluster("empty_response_hold_time: 30s\n        respect_dns_ttl: true");
+  EXPECT_CALL(*resolvers_[0]->timer_, enableTimer(std::chrono::milliseconds(20000), _));
+  resolvers_[0]->dns_callback_(
+      Network::DnsResolver::ResolutionStatus::Completed, "",
+      TestUtility::makeDnsResponse({"127.0.0.1"}, std::chrono::seconds(20)));
+  ASSERT_EQ(1, hostCount());
+
+  simTime().advanceTimeWait(std::chrono::seconds(20));
+  respond({});
+  EXPECT_EQ(1, hostCount());
+  EXPECT_EQ(1, emptyUpdates());
+
+  simTime().advanceTimeWait(std::chrono::seconds(10));
+  respond({});
+  EXPECT_EQ(0, hostCount());
+}
+
+// The smallest hold the config accepts is 1ms.
+TEST_P(DnsEmptyResponseHoldTest, AcceptsOneMillisecondHold) {
+  setUpCluster("empty_response_hold_time: 0.001s");
+  respond({"127.0.0.1"});
+  respond({});
+  EXPECT_EQ(1, hostCount());
+  simTime().advanceTimeWait(std::chrono::milliseconds(1));
+  respond({});
+  EXPECT_EQ(0, hostCount());
+}
+
 // After the hold, strict DNS removes hosts as it removes any host that leaves DNS, so with active
 // health checking a host that passes its checks stays until it fails them. Logical DNS removes its
 // host at once. The other cases keep skip_draining_on_resolution at its default of true, so this
@@ -8805,8 +8835,13 @@ TEST_P(DnsEmptyResponseHoldTest, HoldExpiryFollowsHostRemovalRules) {
   EXPECT_NE(failing, hosts()[0]->address()->asString());
 }
 
-// With ignore_health_on_host_removal, the end of the hold removes hosts that pass their checks.
+// With ignore_health_on_host_removal, the end of the hold removes strict DNS hosts that pass their
+// checks. Logical DNS removes its host whatever the health checker says, which
+// HoldExpiryFollowsHostRemovalRules covers.
 TEST_P(DnsEmptyResponseHoldTest, IgnoreHealthOnHostRemovalEndsHoldForHealthyHosts) {
+  if (logical()) {
+    GTEST_SKIP() << "logical DNS removal does not read health";
+  }
   auto health_checker = std::make_shared<NiceMock<MockHealthChecker>>();
   setUpCluster("empty_response_hold_time: 30s", {"foo.bar.com"},
                "ignore_health_on_host_removal: true", health_checker);
