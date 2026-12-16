@@ -5,7 +5,6 @@ package envoy.extensions.resource_monitors.dynamic_modules.v3;
 import "envoy/extensions/dynamic_modules/v3/dynamic_modules.proto";
 
 import "google/protobuf/any.proto";
-import "google/protobuf/wrappers.proto";
 
 import "udpa/annotations/status.proto";
 import "validate/validate.proto";
@@ -24,24 +23,13 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // pressure is the ratio of the usage of the resource to its limit. See
 // :ref:`Dynamic Modules <config_overload_manager_dynamic_modules>`.
 message DynamicModuleResourceMonitor {
-  // Reports the memory that the module reports through its
-  // ``envoy_dynamic_module_on_program_get_memory_usage`` event hook as the pressure of the
-  // resource.
+  // Derives the pressure of the resource from the memory that the module reports through its
+  // ``envoy_dynamic_module_on_program_get_memory_usage`` event hook.
   message MemoryUsage {
     // The heap size in bytes that the pressure is relative to, which must be greater than 0. The
     // pressure is the bytes that the module has reserved for its allocations divided by this value,
     // and a pressure above 1 is reported as 1.
-    //
-    // If not specified, defaults to the limit that this monitor requests with the
-    // ``memory_limit_bytes`` of its own ``dynamic_module_config``, not the limit that the module
-    // enforces. The module enforces the strictest limit that the configurations the client keeps
-    // request, and the request of this monitor lasts as long as the monitor, so the limit of the
-    // module is never looser than this default. When another configuration requests a stricter
-    // limit, or the module kept a stricter limit that it refused to loosen or remove, the module
-    // refuses allocations before the pressure reaches 1, so request the same limit in every
-    // configuration of the module or set this field. If neither this field nor
-    // ``memory_limit_bytes`` is set, the configuration is rejected.
-    google.protobuf.UInt64Value max_heap_size_bytes = 1 [(validate.rules).uint64 = {gt: 0}];
+    uint64 max_heap_size_bytes = 1 [(validate.rules).uint64 = {gt: 0}];
   }
 
   // Specifies the shared-object level configuration. This field is required.

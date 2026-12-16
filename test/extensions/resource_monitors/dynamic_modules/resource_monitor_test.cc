@@ -495,10 +495,10 @@ TEST_F(DynamicModuleMemoryResourceMonitorTest, WarnsOnceWhenModuleDoesNotReport)
   EXPECT_CALL(callbacks_, onFailure(_)).Times(2);
   EXPECT_LOG_CONTAINS("warn",
                       "The dynamic module of a memory resource monitor does not report its memory "
-                      "usage, so the monitor reports no pressure and sheds no load until it does. "
-                      "Either the module never registered a memory usage source, such as with "
-                      "memory::report_memory_usage in the Rust SDK, or it has not allocated "
-                      "memory yet",
+                      "usage, so the monitor keeps the pressure of its last successful refresh, or "
+                      "0 before one, until it does. Either the module never registered a memory "
+                      "usage source, such as with memory::report_memory_usage in the Rust SDK, it "
+                      "has not allocated memory yet, or it stopped reporting",
                       monitor_->updateResourceUsage(callbacks_));
   EXPECT_LOG_NOT_CONTAINS("warn", "does not report its memory usage",
                           monitor_->updateResourceUsage(callbacks_));

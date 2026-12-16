@@ -144,9 +144,10 @@ typed_config:
                                              module_name, load_shed_point_name));
   }
 
-  // Monitors the memory that the given module reports, relative to the given memory limit, which
-  // the monitor sets on the module, and adds the given overload manager fields. The refresh
-  // interval of 60 s leaves the load shed points as the only readers of the monitor during a test.
+  // Monitors the memory that the given module reports, with both the memory limit that the
+  // configuration of the monitor requests for the module and the heap size of the monitor set to
+  // the given value, and adds the given overload manager fields. The refresh interval of 60 s
+  // leaves the load shed points as the only readers of the monitor during a test.
   void initializeMemoryUsageMonitor(const std::string& module_name,
                                     const std::string& memory_limit_bytes,
                                     const std::string& overload_manager_fields) {
@@ -162,9 +163,9 @@ resource_monitors:
       do_not_close: true
       memory_limit_bytes: )EOF",
                                                memory_limit_bytes, R"EOF(
-    memory_usage: {}
-)EOF",
-                                               overload_manager_fields));
+    memory_usage:
+      max_heap_size_bytes: )EOF",
+                                               memory_limit_bytes, "\n", overload_manager_fields));
   }
 
   // Sends a request with the given header to the HTTP filter of the module and expects the reply to
@@ -295,9 +296,9 @@ TEST_P(DynamicModuleResourceMonitorIntegrationTest, RemovesTheHardLimitWithItsCo
 
 TEST_P(DynamicModuleResourceMonitorIntegrationTest, ShedsLoadOnModuleMemoryUsage) {
   // The monitor needs no resource monitor in the module. Its pressure is the memory of the module
-  // over the 4 MiB limit that it sets, and the filter of the same module checks a load shed point
-  // on it before it retains memory, which sheds every request that would retain memory from 70% of
-  // the limit.
+  // over its 4 MiB heap size, which is also the limit that its configuration requests, and the
+  // filter of the same module checks a load shed point on it before it retains memory, which sheds
+  // every request that would retain memory from 70% of the limit.
   addMemoryFilter("memory_tracking_integration_test", "memory_tracking.retain");
   initializeMemoryUsageMonitor("memory_tracking_integration_test", "4194304", R"EOF(
 loadshed_points:
