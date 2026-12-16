@@ -1122,8 +1122,7 @@ bool EdfLoadBalancerBase::noHostsAreInSlowStart() const {
 void EdfLoadBalancerBase::refreshIfSlowStartEnded() {
   // The guard is read before the clock, so while it is off this check reads no clock. Only the
   // rebuild clears the mark, so turning the guard on reaches a balancer whose window has ended.
-  if (!rebuild_after_slow_start_ ||
-      !ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.edf_lb_refresh_after_slow_start") ||
+  if (!ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.edf_lb_refresh_after_slow_start") ||
       !noHostsAreInSlowStart()) {
     return;
   }
@@ -1137,7 +1136,9 @@ void EdfLoadBalancerBase::refreshIfSlowStartEnded() {
 }
 
 HostConstSharedPtr EdfLoadBalancerBase::peekAnotherHost(LoadBalancerContext* context) {
-  refreshIfSlowStartEnded();
+  if (rebuild_after_slow_start_) {
+    refreshIfSlowStartEnded();
+  }
   if (tooManyPreconnects(stashed_random_.size(), total_healthy_hosts_)) {
     return nullptr;
   }
@@ -1169,7 +1170,9 @@ HostConstSharedPtr EdfLoadBalancerBase::peekAnotherHost(LoadBalancerContext* con
 }
 
 HostConstSharedPtr EdfLoadBalancerBase::chooseHostOnce(LoadBalancerContext* context) {
-  refreshIfSlowStartEnded();
+  if (rebuild_after_slow_start_) {
+    refreshIfSlowStartEnded();
+  }
   const std::optional<HostsSource> hosts_source = hostSourceToUse(context, random(false));
   if (!hosts_source) {
     return nullptr;

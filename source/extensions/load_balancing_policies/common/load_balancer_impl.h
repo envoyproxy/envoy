@@ -563,7 +563,8 @@ private:
 
   // Rebuilds every priority once an EDF schedule built during a slow start window outlives the
   // window, since no host update may follow it. The rebuild runs only while
-  // envoy.reloadable_features.edf_lb_refresh_after_slow_start is on.
+  // envoy.reloadable_features.edf_lb_refresh_after_slow_start is on. Callers test
+  // rebuild_after_slow_start_ first, so a pick without such a schedule makes no call.
   void refreshIfSlowStartEnded();
 
   // Scheduler for each valid HostsSource.
