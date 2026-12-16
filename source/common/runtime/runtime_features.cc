@@ -220,9 +220,10 @@ RUNTIME_GUARD(envoy_reloadable_features_orca_weight_manager_use_named_metrics_fi
 // default because success rate and failure percentage detection then lose the failures of the
 // other streams, which count only as connect successes in split mode, and in split mode the connect
 // success of any later stream to the host resets the consecutive count.
-// TODO(agrawroh): flip to true once success rate and failure percentage detection count every
-// stream a lost connection resets, and in split mode a host whose every connection closes while
-// carrying streams still reaches a consecutive local origin failure threshold above 1.
+// TODO(agrawroh): replace the skipped reports with one that each detector counts in its own way,
+// so that success rate and failure percentage detection count every stream a lost connection
+// resets and in split mode a host whose every connection closes while carrying streams still
+// reaches a consecutive local origin failure threshold above 1, then flip to true.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_outlier_detection_count_connection_termination_once);
 RUNTIME_GUARD(envoy_reloadable_features_p384_default_ecdh_curves);
 RUNTIME_GUARD(envoy_reloadable_features_pqc_default_ecdh_curves);

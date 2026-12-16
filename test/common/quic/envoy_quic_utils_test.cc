@@ -348,7 +348,7 @@ TEST(EnvoyQuicUtilsTest, QuicResetErrorToEnvoyResetReason) {
 
 // The router can count a connection termination once per upstream connection, which relies on no
 // peer RESET_STREAM or STOP_SENDING code mapping to it while the connection stays open. This checks
-// every code up to 0x1000, the WebTransport codes and the largest varint.
+// every code up to 0x1000, the two WebTransport codes quiche decodes and the largest varint.
 TEST(EnvoyQuicUtilsTest, PeerResetStreamCodesNeverMapToConnectionTermination) {
   std::vector<uint64_t> ietf_codes;
   for (uint64_t code = 0; code <= 0x1000; ++code) {

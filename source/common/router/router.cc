@@ -87,7 +87,7 @@ class ConnectionTerminationCounted : public StreamInfo::FilterState::Object {};
 // of QUIC_STREAM_CONNECTION_ERROR keeps to that, since quiche decodes no IETF RESET_STREAM or
 // STOP_SENDING code to it and Envoy does not negotiate RESET_STREAM_AT.
 bool checkAndMarkConnectionTerminationCounted(UpstreamRequest& upstream_request) {
-  const StreamInfo::FilterStateSharedPtr filter_state =
+  const StreamInfo::FilterStateSharedPtr& filter_state =
       upstream_request.streamInfo().upstreamInfo()->upstreamFilterState();
   // Defensive. Every in-tree upstream raises ConnectionTermination after onPoolReady, which sets
   // the upstream filter state. Only an upstream filter that resets its stream with
